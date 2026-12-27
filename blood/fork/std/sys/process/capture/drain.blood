@@ -1,0 +1,522 @@
+/// Stream draining, wait/reap, and pipe-end cleanup helpers for `capture.blood`.
+namespace std;
+
+/// Polls `child`'s captured streams and appends what each wrote to `out` and `err_text` until
+/// both reach end of file or the child ends, closing each read end then. One [[std.sys.Poll]] queue
+/// watches both streams, so a child writing more than one pipe holds cannot block forever. A child
+/// with a run budget gets each wait capped at what the budget has left, and the run fails `TimedOut`
+/// naming `program` once the budget is spent. `limit` bounds each captured stream: a chunk that
+/// would push it past the cap keeps the fitting prefix and fails `EFBIG`, so the read stops there.
+priv fn drain(mut child: std.sys.Child, program: str, limit: u64, mut out: std.Vec<u8>, mut err_text: std.Vec<u8>) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    if raw_of(child.out.read) < 0 && raw_of(child.err.read) < 0 {
+        return
+    }
+    let failed: std.Option<std.sys.IoError> = provide { std.sys.Poll.Live } {
+        let p: std.sys.Poller = std.sys.Poll.open()?;
+        let events: std.Vec<std.sys.PollEvent> = std.Vec.new();
+        let outcome: std.Option<std.sys.IoError> = try {
+            drain_streams(mut p, mut child, program, limit, mut out, mut err_text, mut events)?;
+            std.Option.None
+        } catch {
+            std.sys.IoError { kind, path } => std.Option.Some { value: std.sys.io(kind, path) },
+        };
+        let close_err: std.Option<std.sys.IoError> = try {
+            std.sys.Poll.close(mut p)?;
+            std.Option.None
+        } catch {
+            std.sys.IoError { kind, path } => std.Option.Some { value: std.sys.io(kind, path) },
+        };
+        match outcome {
+            std.Option.Some { .. } => outcome,
+            std.Option.None {} => close_err,
+        }
+    };
+    match failed {
+        std.Option.Some { value } => fail value,
+        std.Option.None {} => (),
+    }
+}
+
+/// Registers `child`'s open read ends with `p` and drains them until both reach end of file or the
+/// child ends. The child's own end is looked at first: a grandchild keeps a pipe its child wrote and
+/// closed open for as long as it runs, so waiting only on the pipes would never answer. Once it is
+/// gone, what its pipes still hold is read out and closed ([[drain_ready]]), as [[ended]] does.
+priv fn drain_streams(
+    mut p: std.sys.Poller,
+    mut child: std.sys.Child,
+    program: str,
+    limit: u64,
+    mut out: std.Vec<u8>,
+    mut err_text: std.Vec<u8>,
+    mut events: std.Vec<std.sys.PollEvent>,
+) needs { std.os.Libc, std.sys.ProcSys } fails { std.sys.IoError } {
+    provide { std.sys.Poll.Live } {
+        let open: u64 = 0;
+        if raw_of(child.out.read) >= 0 {
+            std.sys.Poll.register(mut p, raw_of(child.out.read), stream_token(0, false), std.sys.Interest.of(.Readable))?;
+            open = open + 1
+        };
+        if raw_of(child.err.read) >= 0 {
+            std.sys.Poll.register(mut p, raw_of(child.err.read), stream_token(0, true), std.sys.Interest.of(.Readable))?;
+            open = open + 1
+        };
+        loop {
+            if open == 0 {
+                break
+            };
+            match exit_now(child)? {
+                std.Option.Some { value: status } => {
+                    child.phase = match child.phase {
+                        std.sys.ChildPhase.Spawned { pid } => reaped_phase(pid, child.grouped, status),
+                        std.sys.ChildPhase.Reaped { .. } => child.phase,
+                        std.sys.ChildPhase.Built => std.sys.ChildPhase.Reaped { exit: status, pgid: std.Option.None },
+                    };
+                    let out_fd: i32 = raw_of(child.out.read);
+                    if out_fd >= 0 { drain_ready_limited(out_fd, mut out, limit, program)?; close_read(mut child.out) };
+                    let err_fd: i32 = raw_of(child.err.read);
+                    if err_fd >= 0 { drain_ready_limited(err_fd, mut err_text, limit, program)?; close_read(mut child.err) };
+                    break
+                },
+                std.Option.None {} => (),
+            };
+            let wait_ns: std.Option<u64> = drain_wait_ns(child.budget, program)?;
+            let ready: u64 = std.sys.Poll.wait(mut p, mut events, wait_ns)?;
+            for k: u64 in 0..ready {
+                let ev: std.sys.PollEvent = events[k];
+                if stream_ready(ev) {
+                    let is_err: bool = stream_err(ev.token);
+                    if is_err && raw_of(child.err.read) >= 0 {
+                        let fd: i32 = raw_of(child.err.read);
+                        if read_chunk_limited(fd, mut err_text, limit, program)? == 0 {
+                            std.sys.Poll.deregister(mut p, fd)?;
+                            close_read(mut child.err);
+                            open = open - 1
+                        }
+                    } else if !is_err && raw_of(child.out.read) >= 0 {
+                        let fd: i32 = raw_of(child.out.read);
+                        if read_chunk_limited(fd, mut out, limit, program)? == 0 {
+                            std.sys.Poll.deregister(mut p, fd)?;
+                            close_read(mut child.out);
+                            open = open - 1
+                        }
+                    }
+                }
+            };
+            continue
+        }
+    }
+}
+
+/// How `child` ended when the host already reports it: `None` while it runs, else the exit it kept.
+priv fn exit_now(child: std.sys.Child) -> std.Option<std.sys.Exit> needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let phase: std.sys.ChildPhase = child.phase
+    match phase {
+        std.sys.ChildPhase.Spawned { pid } => poll_exit(pid)?,
+        std.sys.ChildPhase.Reaped { exit, .. } => std.Option.Some { value: exit },
+        std.sys.ChildPhase.Built => std.Option.Some { value: std.sys.Exit.Unknown },
+    }
+}
+
+/// What one wait in a single child's drain may block for: the budget's remainder or
+/// [[RUN_EXIT_POLL_NS]], whichever is shorter, so the child's own end is seen while a pipe lies open.
+priv fn drain_wait_ns(budget: std.sys.RunBudget, program: str) -> std.Option<u64> fails { std.sys.IoError } {
+    let slice: u64 = RUN_EXIT_POLL_NS
+    match poll_wait_ns(budget, program)? {
+        std.Option.None {} => std.Option.Some { value: slice },
+        std.Option.Some { value: left } => std.Option.Some { value: if left < slice { left } else { slice } },
+    }
+}
+
+/// Like [[poll_wait_ns]], evaluated against a caller-supplied monotonic timestamp `now`.
+priv fn poll_wait_ns_at(budget: std.sys.RunBudget, now: u64, program: str) -> std.Option<u64> fails { std.sys.IoError } {
+    if budget.limit_ns == 0 {
+        std.Option.None
+    } else {
+        let spent: u64 = if now > budget.started { now - budget.started } else { 0 };
+        if spent >= budget.limit_ns {
+            fail std.sys.io(std.sys.IoKind.TimedOut, program)
+        };
+        std.Option.Some { value: budget.limit_ns - spent }
+    }
+}
+
+/// What one wait in a budgeted drain may block for: `None` (wait for ever) with no budget, else
+/// the nanoseconds the budget has left, and the run fails `TimedOut` naming `program` when none is.
+priv fn poll_wait_ns(budget: std.sys.RunBudget, program: str) -> std.Option<u64> fails { std.sys.IoError } {
+    poll_wait_ns_at(budget, std.rt.monotonic_ns(), program)?
+}
+
+/// Appends up to `limit - out.len()` bytes of `chunk` to `out`; if `chunk` would exceed
+/// `limit` bytes, keeps the fitting prefix inside the cap and fails `EFBIG` (27).
+priv fn append_captured(mut out: std.Vec<u8>, chunk: [u8], limit: u64, path: str) fails { std.sys.IoError } {
+    let cur: u64 = out.len();
+    if cur > limit {
+        fail std.sys.io_of(CAPTURE_TOO_BIG_ERRNO, path)
+    };
+    let room: u64 = limit - cur;
+    if chunk.len > room {
+        if room > 0u64 {
+            out.push_bytes(chunk[0u64..room])
+        };
+        fail std.sys.io_of(CAPTURE_TOO_BIG_ERRNO, path)
+    };
+    if chunk.len > 0u64 {
+        out.push_bytes(chunk)
+    }
+}
+
+/// Reads once from `raw` and appends up to `limit` total bytes to `out`; returns how many bytes
+/// it read, `0` at end of file. Raw accumulation preserves multi-byte UTF-8 sequences split across
+/// chunks.
+priv fn read_chunk_limited(raw: i32, mut out: std.Vec<u8>, limit: u64, path: str) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(std.sys.READ_CHUNK, 0);
+        let n: u64 = try {
+            std.sys.read_raw(raw, mut buf)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        };
+        if n > 0 {
+            append_captured(mut out, buf[0..n], limit, path)?
+        };
+        n
+    }
+}
+
+/// Reads once from `raw` and appends the raw bytes to `out` under `std.sys.MAX_CAPTURE_BYTES`.
+priv fn read_chunk(raw: i32, mut out: std.Vec<u8>) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    read_chunk_limited(raw, mut out, std.sys.MAX_CAPTURE_BYTES, "")?
+}
+
+/// Decodes `bytes` as UTF-8, replacing each maximal ill-formed subsequence with U+FFFD.
+pub fn std.sys.decode_utf8_lossy(bytes: std.Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Reads once from `raw` into `buf` (at most `std.os.IO_MAX` bytes), retrying `EINTR`
+/// on POSIX and dispatching to `win_read` on Windows (so pipe and stdin reads work over
+/// `win_fd_table` slots); `0` is end of file.
+pub fn std.sys.read_raw(raw: i32, mut buf: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    wrap_borrowed_fd_raw(raw).read(mut buf)?
+}
+
+/// Closes `child`'s read ends, then its write ends, then its action set, and reaps it, returning
+/// how it ended (`Unknown` for a child that never started). Closing a read end first lets a
+/// child blocked writing into a pipe nobody drains finish and be waited on.
+priv fn abandon(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+    close_read(mut child.out);
+    close_read(mut child.err);
+    close_write(mut child.out);
+    close_write(mut child.err);
+    close_actions(mut child);
+    reap(mut child)
+}
+
+/// Destroys `child`'s action set once, when this run made one, and re-zeroes the words either way
+/// so a later close never frees stale bytes. A set whose `actions_init` failed is never destroyed:
+/// on Darwin that is a null pointer the host's destroy would dereference.
+priv fn close_actions(mut child: std.sys.Child) needs { std.sys.ProcSys } {
+    if !(std.os.target() is .Windows) {
+        if !(std.os.target() is .Wasm) {
+            if child.actions_live {
+                std.sys.ProcSys.actions_destroy(mut child.actions);
+                child.actions_live = false
+            }
+        }
+    };
+    child.actions = std.sys.SpawnActions { words: [0; 12] }
+}
+
+/// Waits for a `Spawned` child and moves it to `Reaped` with how it ended: one blocking wait
+/// with no budget, and with one, [[wait_budgeted]] until the child ends or the budget is spent,
+/// then `SIGKILL` and one blocking wait. A child the host already reaped (or never started) ends
+/// `Unknown`, and a `Reaped` child keeps the exit it got.
+priv fn reap(mut child: std.sys.Child) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+    let phase: std.sys.ChildPhase = child.phase;
+    match phase {
+        std.sys.ChildPhase.Spawned { pid } => {
+            let exit: std.sys.Exit = if child.budget.limit_ns == 0 {
+                wait_blocking(pid)
+            } else {
+                wait_budgeted(child.budget, pid, child.grouped, mut child.spent)
+            };
+            child.phase = reaped_phase(pid, child.grouped, exit);
+            exit
+        },
+        std.sys.ChildPhase.Reaped { exit, .. } => exit,
+        std.sys.ChildPhase.Built => std.sys.Exit.Unknown,
+    }
+}
+
+/// One blocking wait for `pid`, retrying `EINTR` so a signal never leaks a zombie: how it ended,
+/// `Unknown` when the host had no answer for it. A child can close its streams long before it exits,
+/// so the caller's `PoolTasks` runnable token goes to another carrier meanwhile.
+priv fn wait_blocking(pid: std.sys.SpawnPid) -> std.sys.Exit needs { std.sys.ProcSys } {
+    if std.os.target() is .Windows { return std.sys.Exit.Unknown };
+    if std.os.target() is .Wasm { return std.sys.Exit.Unknown };
+    let st: std.sys.SpawnStatus = std.sys.SpawnStatus { value: 0 };
+    let tok: std.rt.BlockToken = std.rt.enter_blocking(.Syscall);
+    defer std.rt.exit_blocking(tok);
+    loop {
+        let got: std.os.Attempt<i32> = try {
+            std.os.Attempt.Done { value: std.sys.ProcSys.wait(pid.value, mut st, 0)? }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        };
+        match got {
+            std.os.Attempt.Done { value } => break if value < 0 { std.sys.Exit.Unknown } else { std.sys.wait_exit(st.value) },
+            std.os.Attempt.Again => continue,
+            std.os.Attempt.Err { .. } => break std.sys.Exit.Unknown,
+        }
+    }
+}
+
+/// Waits for `pid` within `budget`: probes `WNOHANG` first, then waits on the kernel's
+/// child-exit notification (`kqueue` `EVFILT_PROC`/`NOTE_EXIT` on Darwin, `pidfd_open` + `poll`
+/// on Linux, with bounded exponential-backoff fallback) until the child ends or the budget runs
+/// out, then `SIGKILL` through [[kill_tree]] and one blocking wait, so a child that outlived its
+/// budget still ends, and its whole group goes with it rather than a bare signal to a pid the
+/// host may have recycled. A child that closed its streams and kept running is covered here too:
+/// the budget bounds the whole run, past draining. The exit is `Unknown` when the host had no
+/// answer, and a look the host refuses `EINVAL`/`EBADF` ([[poll_exit]] answers `ECHILD` and
+/// retries `EINTR` before here) is no answer either: it reads as still running, so the deadline
+/// below still ends the wait by killing the group first instead of one blocking wait that
+/// outlives the budget.
+priv fn wait_budgeted(
+    budget: std.sys.RunBudget,
+    pid: std.sys.SpawnPid,
+    grouped: bool,
+    mut timed_out: bool,
+) -> std.sys.Exit needs { std.os.Libc, std.sys.ProcSys } {
+    let waiter: ProcExitWaitState = .Unopened
+    defer proc_exit_waiter_close(mut waiter)
+    loop {
+        let looked: std.Option<std.sys.Exit> = try {
+            poll_exit(pid)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => std.Option<std.sys.Exit>.None,
+        }
+        if looked is .Some(value) {
+            break value
+        }
+        let now: u64 = std.rt.monotonic_ns()
+        let spent: u64 = if now > budget.started { now - budget.started } else { 0 }
+        if spent >= budget.limit_ns {
+            timed_out = true
+            kill_tree(pid, grouped)
+            break wait_blocking(pid)
+        }
+        let rem_ns: u64 = budget.limit_ns - spent
+        if waiter is .Unopened {
+            match proc_exit_waiter_open(pid.value) {
+                .ProbeFirst(opened) => {
+                    waiter = opened
+                    continue
+                },
+                .Ready(opened) => {
+                    waiter = opened
+                },
+            }
+        }
+        proc_exit_waiter_step(mut waiter, rem_ns)
+        continue
+    }
+}
+
+/// `waitpid`'s encoding of how a child ended: its exit code, the signal that killed it, or
+/// `Unknown` for a stop or an encoding this host does not use.
+pub fn std.sys.wait_exit(bits: i32) -> std.sys.Exit {
+    let low: i32 = bits & 127;
+    if low == 0 {
+        std.sys.Exit.Code { code: ((bits >> 8) & 255).to_u8() }
+    } else if low != 127 {
+        std.sys.Exit.Signal { number: low.to_u8() }
+    } else {
+        std.sys.Exit.Unknown
+    }
+}
+
+/// Closes `ends`' read end, if it is still open.
+priv fn close_read(mut ends: std.sys.PipeEnds) needs { std.os.Libc } {
+    let end: std.sys.PipeEnd = ends.read;
+    ends.read = std.sys.PipeEnd.Closed;
+    close_end(end)
+}
+
+/// Closes `ends`' write end, if it is still open.
+priv fn close_write(mut ends: std.sys.PipeEnds) needs { std.os.Libc } {
+    let end: std.sys.PipeEnd = ends.write;
+    ends.write = std.sys.PipeEnd.Closed;
+    close_end(end)
+}
+
+/// Closes `end`'s descriptor, if it is open.
+priv fn close_end(end: std.sys.PipeEnd) needs { std.os.Libc } {
+    match end {
+        std.sys.PipeEnd.Open { raw } => std.sys.close_raw(raw),
+        std.sys.PipeEnd.Closed => (),
+    }
+}
+
+/// The descriptor `end` holds, `-1` for `Closed`: a poll slot holding `-1` is one the poll ignores.
+priv fn raw_of(end: std.sys.PipeEnd) -> i32 {
+    match end {
+        std.sys.PipeEnd.Open { raw } => raw,
+        std.sys.PipeEnd.Closed => -1,
+    }
+}
+
+/// Closes descriptor `raw`, ignoring the error of a descriptor already closed; `-1` is none.
+pub fn std.sys.close_raw(raw: i32) needs { std.os.Libc } {
+    if raw >= 0 {
+        let fd: std.os.Fd = std.os.from_raw(raw);
+        std.os.close_quiet(move fd)
+    }
+}
+
+priv fn is_capture(s: std.sys.Stream) -> bool {
+    s.eq(std.sys.Stream.Capture)
+}
+
+priv fn is_file(s: std.sys.Stream) -> bool {
+    match s {
+        std.sys.Stream.File { .. } => true,
+        _ => false,
+    }
+}
+
+/// The path `s` writes to, or `program` for a stream that isn't a file.
+/// hand: copy until a result can say it borrows the bytes it hands back (b3677)
+priv fn named_stream(s: std.sys.Stream, program: str) -> str {
+    match s {
+        std.sys.Stream.File { path, .. } => path.clone(),
+        _ => program.clone(),
+    }
+}
+
+/// Non-blocking drain of `ends.read` into `out`, restoring blocking mode when still open or
+/// closing `ends.read` on EOF so `PipeChild.close` can finish through `drain`.
+priv fn pipe_close_poller_quiet(mut poller: std.Vec<std.sys.Poller>) needs { std.os.Libc } {
+    if poller.len() > 0u64 {
+        provide { std.sys.Poll.Live } {
+            let _ = try std.sys.Poll.close(mut poller[0u64]);
+        };
+        poller.clear()
+    }
+}
+
+/// Which captured child stream a streaming read on [[std.sys.PipeChild]] targets.
+@derive(Copy)
+priv enum PipeStream {
+    Stdout,
+    Stderr,
+}
+
+/// Deregisters `ends.read` from `poller` (when open) before closing it quietly.
+priv fn pipe_close_read_end(mut poller: std.Vec<std.sys.Poller>, mut ends: std.sys.PipeEnds) needs { std.os.Libc } {
+    let raw: i32 = raw_of(ends.read);
+    if raw >= 0 && poller.len() > 0u64 {
+        provide { std.sys.Poll.Live } {
+            let _ = try std.sys.Poll.deregister(mut poller[0u64], raw);
+        }
+    };
+    close_read(mut ends)
+}
+
+/// Drains non-blocking descriptor `raw` into `out` until `EAGAIN` or EOF (setting `eof = true` on
+/// EOF) without closing `raw`, so callers can deregister it from a poller before closing.
+priv fn pipe_drain_ready_raw(
+    raw: i32,
+    mut scratch: buf<u8>,
+    mut out: std.Vec<u8>,
+    program: str,
+    mut eof: bool,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let moved: u64 = 0u64;
+    let buf: [u8] = std.buf.slice_u8_mut(mut scratch, 0u64, std.sys.READ_CHUNK);
+    let err: std.Option<std.sys.IoError> = loop {
+        let step: std.Result<u64, i32> = try {
+            std.Result.Ok(std.sys.read_raw(raw, mut buf)?)
+        } catch {
+            std.os.Errno { code } => std.Result.Err(code),
+        };
+        match step {
+            std.Result.Ok(n) => if n == 0u64 {
+                eof = true;
+                break std.Option.None
+            } else {
+                let app_err: std.Option<std.sys.IoError> = try {
+                    append_captured(mut out, buf[0u64..n], std.sys.MAX_CAPTURE_BYTES, program)?;
+                    std.Option.None
+                } catch {
+                    e => std.Option.Some { value: e },
+                };
+                if app_err is std.Option.Some { .. } { break app_err };
+                moved += n;
+                continue
+            },
+            std.Result.Err(code) => if code == std.os.EAGAIN {
+                break std.Option.None
+            } else {
+                break std.Option.Some { value: std.sys.io_of(code, program) }
+            },
+        }
+    };
+    if err is std.Option.Some { value } { fail value };
+    moved
+}
+
+priv fn pipe_drain_ready_stream(
+    mut ends: std.sys.PipeEnds,
+    mut scratch: buf<u8>,
+    mut out: std.Vec<u8>,
+    program: str,
+) -> u64 needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw: i32 = raw_of(ends.read);
+    if raw < 0 { return 0u64 };
+    let eof: bool = false;
+    let moved: u64 = pipe_drain_ready_raw(raw, mut scratch, mut out, program, mut eof)?;
+    if eof { close_read(mut ends) };
+    moved
+}
+
+priv fn pipe_drain_sibling(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut ends: std.sys.PipeEnds,
+    mut scratch: buf<u8>,
+    mut out: std.Vec<u8>,
+    program: str,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    let raw: i32 = raw_of(ends.read);
+    if raw < 0 { return };
+    // Drain at most one chunk per poll cycle so continuous sibling output cannot starve the
+    // requested stream or overrun a caller's `read_within` deadline.
+    let buf: [u8] = std.buf.slice_u8_mut(mut scratch, 0u64, std.sys.READ_CHUNK);
+    let step: std.Result<u64, i32> = try {
+        std.Result.Ok(std.sys.read_raw(raw, mut buf)?)
+    } catch {
+        std.os.Errno { code } => std.Result.Err(code),
+    };
+    match step {
+        std.Result.Ok(n) => if n == 0u64 {
+            pipe_close_read_end(mut poller, mut ends)
+        } else {
+            append_captured(mut out, buf[0u64..n], std.sys.MAX_CAPTURE_BYTES, program)?
+        },
+        std.Result.Err(code) => if code != std.os.EAGAIN {
+            fail std.sys.io_of(code, program)
+        },
+    }
+}
+
+priv fn pipe_wait_poller(
+    mut poller: std.Vec<std.sys.Poller>,
+    mut events: std.Vec<std.sys.PollEvent>,
+    wait_ns: std.Option<u64>,
+) needs { std.os.Libc } fails { std.sys.IoError } {
+    if poller.len() > 0u64 {
+        provide { std.sys.Poll.Live } {
+            let _ = std.sys.Poll.wait(mut poller[0u64], mut events, wait_ns)?;
+        }
+    }
+}

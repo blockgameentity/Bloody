@@ -1,0 +1,457 @@
+/// Standalone C11 ABI for `libblood_diff`: the same line diff, unified patch and fuzzy edit
+/// matcher `pkg/diff` gives Blood, reachable from C, from `bun:ffi`, and from a freestanding
+/// `wasm32-unknown-unknown` module.
+///
+/// Build both carriers from this one package:
+///   `blood build pkg/diff --cdylib --target wasm32-unknown-unknown -o libblood_diff.wasm`
+///   `blood build pkg/diff --cdylib -o libblood_diff.so --emit-header blood_diff.h`
+///
+/// Every slice crosses as `(const uint8_t *ptr, size_t len)`. Every writer returns the total
+/// byte count it needs and writes `min(total, cap)` bytes, so a caller can size a buffer with one
+/// `cap == 0` call. Nothing here panics on arbitrary bytes: lengths are checked before every
+/// index, a request whose answer cannot be stated in 64 bits answers `BDIFF_ERR_OVERFLOW`, and
+/// malformed UTF-8 is compared as opaque bytes rather than decoded.
+///
+/// Two things a caller must get right, because they are the caller's half of the contract:
+///
+/// - **A pointer and its length are one promise.** `(NULL, 0)` is the one legal null: it is how a
+///   sizing probe asks for a length without lending a buffer. `(NULL, n)` for `n > 0`, or a length
+///   no machine could hold, is rejected before entering Blood. The native trap firewall returns
+///   zero; freestanding Wasm traps. Nonempty slices must refer to live memory, and the output
+///   must be disjoint from the inputs.
+/// - **A JavaScript string is UTF-16, and these bytes are UTF-8.** `Buffer.from(text, "utf8")`
+///   replaces every unpaired surrogate (`0xD800..0xDFFF`) with U+FFFD, three bytes where the
+///   caller's code units held one, so every byte offset and span afterwards describes a different
+///   string than the one the caller is holding. Reject or pass through unpaired surrogates
+///   *before* encoding — that is what `edit.ts`'s own `String` comparisons assume — and convert
+///   the answered byte offsets back with one `Buffer.byteLength` per offset. The package never
+///   traps on such bytes; it simply answers about the text it was handed.
+namespace diff
+
+/// ABI version, exposed so a loader can refuse a module it does not understand.
+pub const BDIFF_ABI_VERSION: u32 = 1u32
+
+/// `blood_diff_unified` flags: the `Index:` line, the 67 `=` underline, and the `---`/`+++` pair
+/// (`fileDiff` asks for all three; `structuredPatch` alone asks for none).
+pub const BDIFF_INDEX: u32 = JSF_INDEX
+pub const BDIFF_UNDERLINE: u32 = JSF_UNDERLINE
+pub const BDIFF_FILE_HEADERS: u32 = JSF_FILE_HEADERS
+pub const BDIFF_HEADERS_ALL: u32 = JSF_ALL
+
+/// `blood_edit_find` answers: which of `edit.ts`'s passes matched, and the buffer layout.
+pub const BDIFF_TIER_EXACT: u32 = 0u32
+pub const BDIFF_TIER_UNICODE: u32 = 1u32
+pub const BDIFF_TIER_TRAILING: u32 = 2u32
+pub const BDIFF_TIER_NONE: u32 = 3u32
+pub const BDIFF_MATCH_HEADER: u64 = 8u64
+pub const BDIFF_MATCH_RECORD: u64 = 16u64
+pub const BDIFF_RUN_HEADER: u64 = 16u64
+pub const BDIFF_RUN_RECORD: u64 = 40u64
+
+/// `blood_edit_replace` flags: replace every match (`edit.ts`'s `replaceAll`), not the first.
+pub const BDIFF_REPLACE_ALL: u32 = 1u32
+
+pub const BDIFF_ERR_NONE: i64 = 0i64
+pub const BDIFF_ERR_OVERFLOW: i64 = -1i64
+
+/// `n` bytes as a C `int64_t`, or `-1` past `INT64_MAX` (a length no machine can hold).
+priv fn as_len(n: u64) -> i64 {
+    if n > std.i64.MAX.to_u64() { BDIFF_ERR_OVERFLOW } else { n.to_i64() }
+}
+
+/// Copies `src[0..min(src.len, cap)]` into the caller's `out` and returns `src.len`.
+priv fn finish(src: [u8], mut out: [u8]) -> i64 {
+    let ret = as_len(src.len)
+    if ret < 0i64 { return ret }
+    let _ = std.slice.copy_bytes(mut out, src)
+    ret
+}
+
+priv fn abi_jsdiff_starts(old: [u8], move sa: Vec<u64>, new: [u8], move sb: Vec<u64>) -> (JsDiff, Vec<u64>, Vec<u64>) {
+    let runs: Vec<Edit> = []
+    let n = sa.len() - 1
+    let m = sb.len() - 1
+    let trace: Vec<u32> = []
+    if n > 0 && m > 0 || n + m <= JS_MAX_D {
+        let row: Vec<u32> = []
+        if sparse_script(old, sa, new, sb, mut trace, mut row, mut runs) {
+            let st = stats(runs.view_of())
+            let d = st.added + st.deleted
+            let mn = std.num.min(n, m)
+            if mn <= JS_WORK_BUDGET && d * (d + 3) + (2 * d + 1) * mn <= JS_WORK_BUDGET {
+                return (JsDiff { runs, exact: true }, sa, sb)
+            }
+            runs.clear()
+        }
+    }
+    let work = JsScratch {}
+    if js_exact(old, sa, new, sb, mut work, mut runs) {
+        return (JsDiff { runs, exact: true }, sa, sb)
+    }
+    let la = hashed(old, move sa)
+    let lb = hashed(new, move sb)
+    let fb = diff_prepared(old, la, new, lb)
+    (JsDiff { runs: fb, exact: false }, la.starts, lb.starts)
+}
+
+pub fn abi_version() -> u32 { BDIFF_ABI_VERSION }
+
+priv fn emit_single_runs(pl: u64, na: u64, nb: u64, sl: u64, mut out: Vec<Edit>) {
+    out.clear()
+    if pl > 0 { emit(mut out, .Equal, 0, pl, 0, pl) }
+    if na > 0 { emit(mut out, .Delete, pl, na, pl, 0) }
+    if nb > 0 { emit(mut out, .Insert, pl + na, 0, pl, nb) }
+    if sl > 0 { emit(mut out, .Equal, pl + na, sl, pl + nb, sl) }
+}
+
+/// Exact forward-Myers fast path for a non-colliding single pure insert/delete or 1-for-1 replace.
+priv fn try_single_raw_edit(old: [u8], new: [u8], pref: u64, pl: u64, suf: u64, sl: u64,
+                            na_m: u64, check_js_budget: bool, mut out: Vec<Edit>) -> bool {
+    let ma = old[pref..old.len - suf]; let mb = new[pref..new.len - suf]
+    if ma.len > 0 && mb.len > 0 && (na_m != 1 || std.bytes.find_byte(mb, 0, mb.len, '\n') + 1 < mb.len) { return false }
+    let nb_m = line_count(mb)
+    if (na_m == 0 && nb_m == 0) || (na_m > 0 && nb_m > 0 && (na_m != 1 || nb_m != 1)) { return false }
+    let nf = pl + na_m + sl; let mf = pl + nb_m + sl; let d = na_m + nb_m
+    if nf >= SLOT_LIMIT || mf >= SLOT_LIMIT || d > trace_limit(nf + mf) { return false }
+    if check_js_budget {
+        let mn = std.num.min(nf, mf)
+        if ((nf == 0 || mf == 0) && nf + mf > JS_MAX_D) || mn > JS_WORK_BUDGET || d * (d + 3) + (2 * d + 1) * mn > JS_WORK_BUDGET { return false }
+    }
+    if suf > 0 && d > 1 {
+        let so = old.len - suf; let snl = std.bytes.find_byte(old, so, old.len, '\n')
+        let s0 = old[so..if snl < old.len { snl + 1 } else { old.len }]
+        if (na_m > 0 && nb_m > 0 && (bytes_eq_inline(ma, s0) || bytes_eq_inline(mb, s0)))
+            || (na_m == 0 && nb_m > 1 && std.bytes.find(mb, 0, mb.len, s0) < mb.len)
+            || (nb_m == 0 && na_m > 1 && std.bytes.find(ma, 0, ma.len, s0) < ma.len) { return false }
+    }
+    emit_single_runs(pl, na_m, nb_m, sl, mut out)
+    true
+}
+
+/// Returns `(kind, pref, pl, suf, na_m)` where `kind` is 0=miss, 1=equal, 2=single edit.
+priv fn abi_try_trim(old: [u8], new: [u8], mut out: Vec<Edit>) -> (u8, u64, u64, u64, u64) {
+    if old.len < TRIM_MIN_BYTES || new.len < TRIM_MIN_BYTES {
+        return if old.len == new.len && std.bytes.eq(old, new) { (1u8, 0, line_count(old), 0, 0) } else { (0u8, 0, 0, 0, 0) }
+    }
+    let (raw_p, pl) = common_prefix_with_lines(old, new)
+    if raw_p == old.len && raw_p == new.len { return (1u8, 0, if old[old.len - 1] == '\n' { pl } else { pl + 1 }, 0, 0) }
+    let pref = snap_prefix_line(old, raw_p)
+    let (suf, suf_nl) = common_suffix_lines_counted(old, new, pref)
+    if pref + suf >= TRIM_MIN_BYTES {
+        let sl = if suf == 0 { 0 } else if old[old.len - 1] == '\n' { suf_nl } else { suf_nl + 1 }
+        let na_m = line_count(old[pref..old.len - suf])
+        if try_single_raw_edit(old, new, pref, pl, suf, sl, na_m, true, mut out) { return (2u8, pref, pl, suf, na_m) }
+    }
+    (0u8, 0, 0, 0, 0)
+}
+
+priv fn abi_build_patch(file_a: [u8], file_b: [u8], old: [u8], new: [u8], hdr_a: [u8], hdr_b: [u8],
+                        context: u32, flags: u32) -> JsPatch {
+    let cur = std.bytes.Bytes.new(); let hdr = 128 + file_a.len * 2 + file_b.len + hdr_a.len + hdr_b.len
+    let runs: Vec<Edit> = []; let (kind, pref, pl, suf, na_m) = abi_try_trim(old, new, mut runs)
+    if kind == 1u8 {
+        let patch = std.bytes.Bytes.with_capacity(hdr); let z: [u64; 1] = [0u64]
+        let c = jsdiff_patch_into_at(old, z, new, z, runs.view_of(), flags, file_a, file_b, hdr_a, hdr_b, 0, 0, mut patch, mut cur)
+        return JsPatch { patch, additions: c.additions, deletions: c.deletions, hunks: c.hunks }
+    }
+    if kind == 2u8 {
+        let ctx = context.to_u64(); let ws = rewind_lines(old, pref, ctx)
+        let ae = advance_lines(old, old.len - suf, ctx); let be = advance_lines(new, new.len - suf, ctx)
+        let lead = line_count(old[ws..pref]); let trail = line_count(old[old.len - suf..ae])
+        emit_single_runs(lead, na_m, line_count(new[pref..new.len - suf]), trail, mut runs)
+        let wa = old[ws..ae]; let wb = new[ws..be]; let sa = split_starts(wa); let sb = split_starts(wb)
+        let patch = std.bytes.Bytes.with_capacity(hdr + 128 + wa.len + wb.len)
+        let c = jsdiff_patch_into_at(wa, sa.view_of(), wb, sb.view_of(), runs.view_of(), flags, file_a, file_b, hdr_a, hdr_b, ctx, pl - lead, mut patch, mut cur)
+        return JsPatch { patch, additions: c.additions, deletions: c.deletions, hunks: c.hunks }
+    }
+    let (js, sa, sb) = abi_jsdiff_starts(old, split_starts(old), new, split_starts(new))
+    let patch = std.bytes.Bytes.with_capacity(hdr + 128 + js.runs.len() * 64)
+    let c = jsdiff_patch_into_at(old, sa, new, sb, js.runs.view_of(), flags, file_a, file_b, hdr_a, hdr_b, context.to_u64(), 0, mut patch, mut cur)
+    JsPatch { patch, additions: c.additions, deletions: c.deletions, hunks: c.hunks }
+}
+
+/// The unified patch `jsdiff 8.0.4` writes for `old` -> `new`: byte for byte when the search stays
+/// inside its exact budget, and a bounded, round-trip-exact replacement when a pathological
+/// rewrite would have made Myers quadratic. `flags` selects the header block, `context` the
+/// unchanged lines each hunk keeps (jsdiff's default is 4).
+pub fn abi_unified(file_a: [u8], file_b: [u8], old: [u8], new: [u8], hdr_a: [u8], hdr_b: [u8],
+                context: u32, flags: u32, mut out: [u8]) -> i64 {
+    let form = abi_build_patch(file_a, file_b, old, new, hdr_a, hdr_b, context, flags)
+    finish(form.patch.view_of(), mut out)
+}
+
+/// The fused `fileDiff` call: a 16-byte header (`additions`, `deletions`, `hunks`, `patch length`)
+/// and the patch, in one crossing. A short buffer gets the first `cap` bytes of that answer.
+pub fn abi_patch(file_a: [u8], file_b: [u8], old: [u8], new: [u8], hdr_a: [u8], hdr_b: [u8],
+              context: u32, flags: u32, mut out: [u8]) -> i64 {
+    let form = abi_build_patch(file_a, file_b, old, new, hdr_a, hdr_b, context, flags)
+    let patch: [u8] = form.patch.view_of()
+    let ret = packed_total(BDIFF_RUN_HEADER, patch.len, 1u64)
+    if ret < 0i64 { return ret }
+    if !fields_fit(form.additions, form.deletions, form.hunks, patch.len) { return BDIFF_ERR_OVERFLOW }
+    let total = ret.to_u64()
+    let limit = if out.len < total { out.len } else { total }
+    put_u32_cap(mut out, 0, form.additions.to_u32(), limit)
+    put_u32_cap(mut out, 4, form.deletions.to_u32(), limit)
+    put_u32_cap(mut out, 8, form.hunks.to_u32(), limit)
+    put_u32_cap(mut out, 12, patch.len.to_u32(), limit)
+    if limit > BDIFF_RUN_HEADER {
+        let _ = std.slice.copy_bytes(mut out[BDIFF_RUN_HEADER..limit], patch)
+    }
+    ret
+}
+
+/// The structured line script: a 16-byte header (`runs`, exact flag, additions, deletions) and one
+/// 40-byte record per maximal run (`op`, `a_start`, `a_len`, `b_start`, `b_len`), all little-endian.
+/// `op` is `0` keep, `1` delete, `2` insert. A short buffer gets the first `cap` bytes.
+pub fn abi_lines(old: [u8], new: [u8], mut out: [u8]) -> i64 {
+    let runs: Vec<Edit> = []
+    let (kind, _, pl, _, _) = abi_try_trim(old, new, mut runs)
+    if kind == 1u8 {
+        if pl > 0 { emit(mut runs, .Equal, 0, pl, 0, pl) }
+        return pack_runs(runs, pl <= JS_MAX_LINES, mut out)
+    }
+    if kind == 2u8 { return pack_runs(runs, true, mut out) }
+    let (js, _, _) = abi_jsdiff_starts(old, split_starts(old), new, split_starts(new))
+    pack_runs(js.runs, js.exact, mut out)
+}
+
+priv fn pack_runs(runs: [Edit], exact: bool, mut out: [u8]) -> i64 {
+    let ret = packed_total(BDIFF_RUN_HEADER, runs.len, BDIFF_RUN_RECORD)
+    if ret < 0i64 { return ret }
+    let stats = stats(runs)
+    if !fields_fit(stats.added, stats.deleted, runs.len, 0u64) { return BDIFF_ERR_OVERFLOW }
+    let total = ret.to_u64()
+    let limit = if out.len < total { out.len } else { total }
+    put_u32_cap(mut out, 0, runs.len.to_u32(), limit)
+    put_u32_cap(mut out, 4, if exact { 1u32 } else { 0u32 }, limit)
+    put_u32_cap(mut out, 8, stats.added.to_u32(), limit)
+    put_u32_cap(mut out, 12, stats.deleted.to_u32(), limit)
+    for i in 0..runs.len {
+        let e = runs[i]
+        let at = BDIFF_RUN_HEADER + i * BDIFF_RUN_RECORD
+        put_u32_cap(mut out, at, match e.op {
+            EditOp.Equal => 0u32,
+            EditOp.Delete => 1u32,
+            EditOp.Insert => 2u32,
+        }, limit)
+        put_u32_cap(mut out, at + 4, 0u32, limit)
+        put_u64_cap(mut out, at + 8, e.a_start, limit)
+        put_u64_cap(mut out, at + 16, e.a_len, limit)
+        put_u64_cap(mut out, at + 24, e.b_start, limit)
+        put_u64_cap(mut out, at + 32, e.b_len, limit)
+    }
+    ret
+}
+
+/// Every place `edit.ts`'s `matchView` would replace `search` in `source`: the 8-byte header
+/// (`count`, `tier`) and one 16-byte record per span (`start`, `end`) in source bytes. Tier `0`
+/// is the exact LF view, `1` the typographic quote/dash/space normalization, `2` the
+/// whitespace-trimmed line block, and `3` no match. A short buffer gets the first `cap` bytes,
+/// so a `(NULL, 0)` sizing probe returns the length without touching memory.
+///
+/// This is the *ordinary* edit's view. The one edit whose spans depend on both strings is the
+/// endings-only pair (`oldString` and `newString` that differ only in `\r`), which `edit.ts`
+/// answers by searching the raw bytes for `oldString` with nothing normalized; `blood_edit_replace`
+/// holds that pair and applies it, so ask it when the two strings differ only in `\r`.
+pub fn abi_edit_find(source: [u8], search: [u8], mut out: [u8]) -> i64 {
+    let found = edit_matches(source, search)
+    let ret = packed_total(BDIFF_MATCH_HEADER, found.spans.len(), BDIFF_MATCH_RECORD)
+    if ret < 0i64 { return ret }
+    if !fields_fit(found.spans.len(), 0u64, 0u64, 0u64) { return BDIFF_ERR_OVERFLOW }
+    let total = ret.to_u64()
+    let limit = if out.len < total { out.len } else { total }
+    put_u32_cap(mut out, 0, found.spans.len().to_u32(), limit)
+    put_u32_cap(mut out, 4, match found.tier {
+        MatchTier.Exact => BDIFF_TIER_EXACT,
+        MatchTier.Unicode => BDIFF_TIER_UNICODE,
+        MatchTier.Trailing => BDIFF_TIER_TRAILING,
+        MatchTier.None => BDIFF_TIER_NONE,
+    }, limit)
+    for i in 0..found.spans.len() {
+        let sp = found.spans[i]
+        let at = BDIFF_MATCH_HEADER + i * BDIFF_MATCH_RECORD
+        put_u64_cap(mut out, at, sp.start, limit)
+        put_u64_cap(mut out, at + 8, sp.end, limit)
+    }
+    ret
+}
+
+/// `header + count * record` bytes as a C `int64_t`, or `-1` when the total cannot be stated: a
+/// caller that gets `-1` never sees a wrapped or truncated length.
+priv fn packed_total(header: u64, count: u64, record: u64) -> i64 {
+    if count > (std.u64.MAX - header) / record { return BDIFF_ERR_OVERFLOW }
+    as_len(header + count * record)
+}
+
+/// Whether every 32-bit header field can state its value exactly: one field that would not fit
+/// answers `-1` instead of silently dropping its high bits.
+priv fn fields_fit(a1: u64, a2: u64, a3: u64, a4: u64) -> bool {
+    let max = std.u32.MAX.to_u64()
+    a1 <= max && a2 <= max && a3 <= max && a4 <= max
+}
+
+/// A little-endian `u32` at `at`, writing only the bytes that fit under `limit`: a truncated
+/// buffer gets a truncated field, never a store past its end.
+@inline
+priv fn put_u32_cap(mut out: [u8], at: u64, v: u32, limit: u64) {
+    let cap = if limit < out.len { limit } else { out.len }
+    if at <= cap && cap - at >= 4u64 {
+        std.bytes.store_u32_le_slice(mut out, at, v)
+        return
+    }
+    let k = at
+    while k < limit && k < at + 4u64 {
+        out[k] = ((v >> ((k - at) * 8u64).to_u32()) & 0xffu32).to_u8()
+        k += 1
+    }
+}
+
+/// A little-endian `u64` at `at`, capped the same way.
+@inline
+priv fn put_u64_cap(mut out: [u8], at: u64, v: u64, limit: u64) {
+    let cap = if limit < out.len { limit } else { out.len }
+    if at <= cap && cap - at >= 8u64 {
+        std.bytes.store_u64_le_slice(mut out, at, v)
+        return
+    }
+    let k = at
+    while k < limit && k < at + 8u64 {
+        out[k] = ((v >> ((k - at) * 8u64)) & 0xffu64).to_u8()
+        k += 1
+    }
+}
+/// `source` with every match of `search` replaced by `replacement`, exactly as `edit.ts` builds
+/// it: the same matched spans, the same line-ending preservation inside the replaced regions.
+pub fn abi_edit_replace(source: [u8], search: [u8], replacement: [u8], flags: u32, mut out: [u8]) -> i64 {
+    let text = edit_apply(source, search, replacement, (flags & BDIFF_REPLACE_ALL) != 0u32)
+    finish(text.view_of(), mut out)
+}
+
+// ── Exports ──────────────────────────────────────────────────────────────────────────────────
+
+/// ABI version (`1`).
+@export("blood_diff_abi_version")
+pub fn c_version() -> u32 { abi_version() }
+
+/// The unified patch `diff@8.0.4` writes. Returns its length and writes `min(len, cap)` bytes.
+@export("blood_diff_unified")
+pub fn c_unified(file_a: [u8], file_b: [u8], old: [u8], new: [u8], hdr_a: [u8], hdr_b: [u8],
+             context: u32, flags: u32, mut out: [u8]) -> i64 {
+    abi_unified(file_a, file_b, old, new, hdr_a, hdr_b, context, flags, mut out)
+}
+
+/// `fileDiff` in one crossing: header (additions, deletions, hunks, patch length) then the patch.
+@export("blood_diff_patch")
+pub fn c_patch(file_a: [u8], file_b: [u8], old: [u8], new: [u8], hdr_a: [u8], hdr_b: [u8],
+           context: u32, flags: u32, mut out: [u8]) -> i64 {
+    abi_patch(file_a, file_b, old, new, hdr_a, hdr_b, context, flags, mut out)
+}
+
+/// The structured line script: 16-byte header, then 40-byte runs.
+@export("blood_diff_lines")
+pub fn c_lines(old: [u8], new: [u8], mut out: [u8]) -> i64 {
+    abi_lines(old, new, mut out)
+}
+
+/// Every span `edit.ts` would replace: 8-byte header (`count`, `tier`), then 16-byte spans.
+@export("blood_edit_find")
+pub fn c_edit_find(source: [u8], search: [u8], mut out: [u8]) -> i64 {
+    abi_edit_find(source, search, mut out)
+}
+
+/// `source` with every fuzzy match replaced, byte for byte what `edit.ts` commits.
+@export("blood_edit_replace")
+pub fn c_edit_replace(source: [u8], search: [u8], replacement: [u8], flags: u32, mut out: [u8]) -> i64 {
+    abi_edit_replace(source, search, replacement, flags, mut out)
+}
+
+/// Flags for the reusable API, separate from the one-shot header flags.
+pub const BDIFF_MINIMAL: u32 = 1u32
+pub const BDIFF_ERR_INVALID: i64 = -2i64
+
+/// The registry owns the base and all search and rendering buffers. It
+/// never holds a revision, label or output pointer across a call.
+priv struct AbiDiffer {
+    priv differ: Differ
+    priv js: JsScratch = JsScratch {}
+    priv fallback: Vec<JsFallback> = []
+    priv patch: std.bytes.Bytes
+    priv hunk: std.bytes.Bytes
+}
+
+/// Standard preserves jsdiff's exact flag and tie-breaks. Minimal uses
+/// the reusable editor search without its heuristic cutoffs.
+priv fn abi_update(mut state: AbiDiffer, revision: [u8], flags: u32) -> bool {
+    if flags == BDIFF_MINIMAL {
+        state.differ.update(revision, .Minimal)
+        return true
+    }
+    state.differ.scratch.edits.clear()
+    let base_v = state.differ.base.view_of(); let n = state.differ.left.len() - 1
+    if base_v.len == revision.len && std.bytes.eq(base_v, revision) {
+        if n > 0 { emit(mut state.differ.scratch.edits, .Equal, 0, n, 0, n) }
+        state.differ.right_dirty = true; return n <= JS_MAX_LINES
+    }
+    index_into(revision, mut state.differ.right); state.differ.right_dirty = false
+    // The sparse wave uses jsdiff's deletion tie-break. A successful
+    // bounded trace is exact, including on a one-sided edit within MAX_D.
+    let m = state.differ.right.len() - 1
+    if (n > 0 && m > 0 || n + m <= JS_MAX_D)
+       && sparse_within(state.differ.base, state.differ.left, revision, state.differ.right,
+                        mut state.differ.scratch.trace, mut state.differ.scratch.edits, JS_WORK_BUDGET) { return true }
+    if js_exact(state.differ.base, state.differ.left, revision, state.differ.right,
+                mut state.js, mut state.differ.scratch.edits) { return true }
+    js_bounded_runs(mut state.differ, mut state.fallback, revision)
+    false
+}
+
+/// The registry owns the bytes after this call, including on wasm32.
+@export("blood_differ_new")
+pub fn c_differ_new(base: [u8]) -> u64 {
+    let owned: Vec<u8> = []
+    owned.push_bytes(base)
+    let state = AbiDiffer {
+        differ: Differ.new(move owned),
+        patch: std.bytes.Bytes.new(),
+        hunk: std.bytes.Bytes.new(),
+    }
+    match std.hot.try_box_new_shared<AbiDiffer>(move state) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+/// Same packed header and 40-byte records as blood_diff_lines.
+@export("blood_differ_lines")
+pub fn c_differ_lines(handle: u64, revision: [u8], flags: u32, mut out: [u8]) -> i64 {
+    if flags > BDIFF_MINIMAL { return BDIFF_ERR_INVALID }
+    let .Some(state) = std.hot.try_box_take<AbiDiffer>(handle) else { return BDIFF_ERR_INVALID }
+    defer { std.hot.box_put<AbiDiffer>(handle, move state) }
+    let exact = abi_update(mut state, revision, flags)
+    pack_runs(state.differ.edits(), exact, mut out)
+}
+
+/// The two file labels select the ---/+++ header pair, with empty suffixes.
+@export("blood_differ_unified")
+pub fn c_differ_unified(handle: u64, revision: [u8], old_label: [u8], new_label: [u8],
+                        context: u32, flags: u32, mut out: [u8]) -> i64 {
+    if flags > BDIFF_MINIMAL { return BDIFF_ERR_INVALID }
+    let .Some(state) = std.hot.try_box_take<AbiDiffer>(handle) else { return BDIFF_ERR_INVALID }
+    defer { std.hot.box_put<AbiDiffer>(handle, move state) }
+    let _ = abi_update(mut state, revision, flags)
+    let edits = state.differ.scratch.edits.view_of()
+    let trivial = edits.len == 0 || (edits.len == 1 && (edits[0].op is .Equal))
+    if state.differ.right_dirty && !trivial { index_into(revision, mut state.differ.right); state.differ.right_dirty = false }
+    let _ = jsdiff_patch_into(state.differ.base, state.differ.left, revision,
+                              if trivial { state.differ.left.view_of() } else { state.differ.right.view_of() },
+                              state.differ.scratch.edits, BDIFF_FILE_HEADERS, old_label, new_label, "", "",
+                              context.to_u64(), mut state.patch, mut state.hunk)
+    finish(state.patch.view_of(), mut out)
+}
+
+/// As with other registry handles, the caller serializes free with updates.
+@export("blood_differ_free")
+pub fn c_differ_free(handle: u64) {
+    let _ = std.hot.try_box_drop<AbiDiffer>(handle)
+}

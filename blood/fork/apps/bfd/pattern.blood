@@ -1,0 +1,1169 @@
+/// How `PATTERN` is compared: empty, a plain substring (`-F`, or a pattern with no regex
+/// metacharacter), a shell glob (`-g`), or a `pkg/regex` pattern compiled once.
+namespace bfd
+
+/// Whether `c` is a regex metacharacter, so a pattern with none of them stays a plain substring.
+priv fn is_meta(c: u8) -> bool {
+    match c {
+        '^' | '$' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\' => true,
+        _ => false,
+    }
+}
+
+priv fn needs_regex(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        if is_meta(raw[i]) { return true }
+    }
+    false
+}
+
+/// Whether `raw` holds an uppercase ASCII letter, which turns smart case off.
+priv fn has_upper(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        if std.text.is_ascii_upper(raw[i]) { return true }
+    }
+    false
+}
+
+/// Whether `raw` holds any ASCII letter; literals without one need no case folding.
+priv fn has_ascii_alpha(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        if std.text.is_ascii_alpha(raw[i]) { return true }
+    }
+    false
+}
+
+/// Bitmask `0x20` when `c` is a lowercase ASCII letter, else `0`, so `(b | mask) == c` tests
+/// exact or ASCII-folded equality in one bitwise op for all 256 byte values.
+@inline
+priv fn alpha_mask(c: u8) -> u8 {
+    if std.text.is_ascii_lower(c) { 32u8 } else { 0u8 }
+}
+
+/// Little-endian 4-byte `alpha_mask` word for pre-lowercased `nv[off..off + 4]`.
+priv fn fold_word_mask(nv: [u8], off: u64) -> u32 {
+    alpha_mask(nv[off]).to_u32()
+        | (alpha_mask(nv[off + 1u64]).to_u32() << 8u32)
+        | (alpha_mask(nv[off + 2u64]).to_u32() << 16u32)
+        | (alpha_mask(nv[off + 3u64]).to_u32() << 24u32)
+}
+
+/// Returns an owned copy of `raw` with every ASCII uppercase byte lowered.
+priv fn lower_bytes_of(raw: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0..raw.len {
+        b.push_byte(std.text.ascii_lower(raw[i]))
+    }
+    b
+}
+
+/// Whether `buf` equals pre-lowercased `needle_lo` under ASCII case folding (`buf.len == needle_lo.len`).
+@inline
+@overflow(wrap)
+priv fn eq_folded_lower(buf: [u8], needle_lo: [u8]) -> bool {
+    for i in 0u64..buf.len {
+        if std.text.ascii_lower(buf[i]) != needle_lo[i] { return false }
+    }
+    true
+}
+
+priv fn literal_needle_bytes(flavor: std.path.PathFlavor, raw: [u8], case: Case) -> std.bytes.Bytes {
+    let norm_bs: bool = flavor is std.path.PathFlavor.Windows
+    let fold: bool = case is .Folded
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len)
+    for i in 0..raw.len {
+        let c: u8 = raw[i]
+        let mapped: u8 = if norm_bs && c == '\\' {
+            '/'
+        } else if fold {
+            std.text.ascii_lower(c)
+        } else {
+            c
+        }
+        b.push_byte(mapped)
+    }
+    b
+}
+
+priv fn normalize_glob_str(flavor: std.path.PathFlavor, text: str) -> str {
+    if !(flavor is std.path.PathFlavor.Windows) || std.bytes.find_byte(text, 0, text.len, '\\') >= text.len {
+        return text.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len)
+    for i in 0..text.len {
+        let c: u8 = text.byte(i)
+        b.push_byte(if c == '\\' { '/' } else { c })
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => text.clone() }
+}
+
+/// The byte range a pattern matched inside one name or path; `lo == hi` is a match with nothing
+/// to colour (an empty pattern).
+@derive(Copy)
+priv struct Span { priv lo: u64, priv hi: u64 }
+
+priv enum Compiled {
+    Empty,
+    Exact { needle: std.bytes.Bytes, k1: u64, k2: u64, c1: u8, c2: u8, w0: u32, w1: u32 },
+    /// `--exact` case-sensitively: the whole subject must equal the needle.
+    Whole { needle: std.bytes.Bytes },
+    /// `--exact` under ASCII case folding: equal length and every byte folds equal.
+    WholeFolded { needle_lo: std.bytes.Bytes },
+    /// `--exact` under Unicode simple folding: the first match must span the whole subject.
+    WholeWide { needle: std.bytes.Bytes },
+    /// ASCII case folding: the needle lowered byte by byte with precomputed rare-pair offsets and
+    /// 4-byte `0x20` fold masks, so short subjects avoid per-byte `ascii_lower` branches.
+    Folded {
+        needle_lo: std.bytes.Bytes,
+        k1: u64, k2: u64,
+        c1: u8, m1: u8, c2: u8, m2: u8,
+        first: u8, upper: u8, alpha: bool,
+        w0: u32, mw0: u32, w1: u32, mw1: u32,
+    },
+    /// Unicode simple case folding (CaseFolding.txt C and S): the needle keeps its own scalars and
+    /// both sides fold scalar by scalar, so CAFÉ finds café (and K finds the Kelvin sign).
+    FoldedWide { needle: std.bytes.Bytes },
+    /// Leaf-only `*` / `**` glob with no other metacharacters: matches every leaf whole.
+    GlobAny,
+    /// Leaf-only `*suffix` glob (e.g. `*.json`); `suffix` is pre-lowercased when `folded`.
+    GlobSuffix { suffix: std.bytes.Bytes, last: u8, last_mask: u8, folded: bool },
+    /// Leaf-only `prefix*` glob (e.g. `test_*`); `prefix` is pre-lowercased when `folded`.
+    GlobPrefix { prefix: std.bytes.Bytes, first: u8, first_mask: u8, folded: bool },
+    /// Leaf-only `prefix*suffix` glob (e.g. `test_*.blood`); both pre-lowercased when `folded`.
+    GlobAffix {
+        prefix: std.bytes.Bytes, suffix: std.bytes.Bytes,
+        first: u8, first_mask: u8, last: u8, last_mask: u8, folded: bool,
+    },
+    /// Leaf-only `*mid*` glob without case folding; returns the whole leaf span `0..len`.
+    GlobContainsExact { needle: std.bytes.Bytes, k1: u64, k2: u64, c1: u8, c2: u8, w0: u32, w1: u32 },
+    /// Leaf-only `*mid*` glob with ASCII case folding; returns the whole leaf span `0..len`.
+    GlobContainsFolded {
+        needle_lo: std.bytes.Bytes,
+        k1: u64, k2: u64,
+        c1: u8, m1: u8, c2: u8, m2: u8,
+        first: u8, upper: u8, alpha: bool,
+        w0: u32, mw0: u32, w1: u32, mw1: u32,
+    },
+    Glob { pat: str, folded: bool },
+    Regex { re: regex.Matcher, pre: RegexPre },
+}
+
+/// Optional sound required-ASCII-literal prefilter extracted from `regex.PatternInfo`.
+priv enum RegexPre {
+    None,
+    Exact { needle: std.bytes.Bytes, k1: u64, k2: u64, c1: u8, c2: u8, w0: u32, w1: u32 },
+    Folded { needle_lo: std.bytes.Bytes, k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8, first: u8, upper: u8, alpha: bool, w0: u32, mw0: u32, w1: u32, mw1: u32 },
+}
+
+/// Per-directory hoisted outcome for plain `-p` (`--full-path`) literal patterns on POSIX.
+@derive(Copy)
+priv enum PathDirMode { Fallback, All, None, Leaf, LeafPrefix { tail_off: u64, folded: bool } }
+
+/// A compiled pattern: its matcher variant and whether it runs on the leaf name or full path.
+/// The extra `--and` patterns must match the same subject too, so the compiled set answers "all of
+/// these", never "any of these".
+pub struct Pattern {
+    priv compiled: Compiled,
+    reach: Reach,
+    /// The `--and` matchers: the same reach as the first, so each one reads the same subject.
+    priv ands: Vec<Compiled>,
+}
+
+/// Compiles a pattern for `flavor`: under `PathFlavor.Windows`, `\\` normalizes to `/` for
+/// literal and glob patterns (never regex, preserving escapes such as `\\.` and `\\d`).
+pub fn Pattern.compile_in(
+    flavor: std.path.PathFlavor,
+    text: str,
+    kind: Kind,
+    case: Case,
+    reach: Reach,
+) -> Pattern fails { regex.Refused } {
+    if text.len == 0 {
+        return Pattern { compiled: .Empty, reach, ands: [] }
+    }
+    let compiled: Compiled = match kind {
+        Kind.Literal => if case is .Folded {
+            folded_literal(flavor, text)
+        } else {
+            make_exact(literal_needle_bytes(flavor, text, case))
+        },
+        Kind.Exact => if case is .Folded {
+            if !std.bytes.is_ascii(text) {
+                .WholeWide { needle: literal_needle_bytes(flavor, text, .Exact) }
+            } else if !has_ascii_alpha(text) {
+                .Whole { needle: literal_needle_bytes(flavor, text, .Exact) }
+            } else {
+                .WholeFolded { needle_lo: literal_needle_bytes(flavor, text, .Folded) }
+            }
+        } else {
+            .Whole { needle: literal_needle_bytes(flavor, text, .Exact) }
+        },
+        Kind.Glob => compile_glob(normalize_glob_str(flavor, text), case is .Folded, reach),
+        Kind.Regex => {
+            // `fd` answers lookaround with a regex parse error, so a pattern this dialect can parse
+            // must never quietly mean something else: a bare `(?!a)` matched every entry at
+            // offset 0, which reads as a filter and filters nothing. The parsed tree is the one
+            // fact that tells an assertion from the `(?!` bytes `[(?!]`/`\(?!a` merely spell.
+            let body: str = if case is .Folded { "(?i)$text" } else { text.clone() }
+            let shift: u64 = if case is .Folded { 4u64 } else { 0u64 }
+            // fd uses Rust's regex crate, whose classes are Unicode by default: \w, \d, \s and
+            // their negations must agree with it (café is one \w, １２３ is \d). The pinned
+            // Unicode parse reads UCD 16.0.0, so an ASCII-only table is never the answer here.
+            let parsed: regex.Parsed = try { regex.parse_unicode(body)? } catch {
+                regex.Refused { from, to, why } => fail regex.Refused {
+                    from: if from >= shift { from - shift } else { 0u64 },
+                    to: if to >= shift { to - shift } else { 0u64 },
+                    why,
+                },
+            }
+            let info: regex.PatternInfo = parsed.info()
+            if info.has_lookaround {
+                fail regex.Refused {
+                    from: 0u64,
+                    to: text.len,
+                    why: "lookaround is not supported, as fd refuses it too (use -g or -F for a literal)",
+                }
+            }
+            let m: regex.Matcher = try { regex.Matcher.from_parsed(parsed, regex.CompileOptions {})? } catch {
+                regex.Refused { from, to, why } => fail regex.Refused {
+                    from: if from >= shift { from - shift } else { 0u64 },
+                    to: if to >= shift { to - shift } else { 0u64 },
+                    why,
+                },
+            }
+            .Regex { re: m, pre: build_regex_pre(info) }
+        },
+    }
+    Pattern { compiled, reach, ands: [] }
+}
+
+priv fn pair_parts(nv: [u8]) -> (u64, u64, u8, u8, u32, u32) {
+    let m: u64 = nv.len
+    if m == 1u64 {
+        return (0u64, 0u64, nv[0], nv[0], 0u32, 0u32)
+    }
+    let (k1_raw, k2_raw): (u64, u64) = std.bytes.find_pair_offsets(nv)
+    let k1: u64 = if k1_raw < m { k1_raw } else { 0u64 }
+    let k2: u64 = if k2_raw < m && k2_raw != k1 {
+        k2_raw
+    } else if k1 == 0u64 {
+        1u64
+    } else {
+        0u64
+    }
+    let w0: u32 = if m >= 4u64 { std.bytes.load_u32_le(nv, 0u64) } else { 0u32 }
+    let w1: u32 = if m >= 4u64 { std.bytes.load_u32_le(nv, m - 4u64) } else { 0u32 }
+    (k1, k2, nv[k1], nv[k2], w0, w1)
+}
+
+priv fn make_exact(move needle: std.bytes.Bytes) -> Compiled {
+    if needle.len() == 0u64 { return .Empty }
+    let (k1, k2, c1, c2, w0, w1) = pair_parts(needle.view_of())
+    .Exact { needle: move needle, k1, k2, c1, c2, w0, w1 }
+}
+
+priv fn make_folded(move needle_lo: std.bytes.Bytes) -> Compiled {
+    let m: u64 = needle_lo.len()
+    if m == 0u64 { return .Empty }
+    let nv: [u8] = needle_lo.view_of()
+    let (k1, k2, c1, c2, w0, w1) = pair_parts(nv)
+    let m1: u8 = alpha_mask(c1)
+    let m2: u8 = alpha_mask(c2)
+    let first: u8 = nv[0]
+    let alpha: bool = std.text.is_ascii_lower(first)
+    let upper: u8 = first ^ 32u8
+    let mw0: u32 = if m >= 4u64 { fold_word_mask(nv, 0u64) } else { 0u32 }
+    let mw1: u32 = if m >= 4u64 { fold_word_mask(nv, m - 4u64) } else { 0u32 }
+    .Folded { needle_lo: move needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 }
+}
+
+priv fn build_regex_pre(info: regex.PatternInfo) -> RegexPre {
+    if info.required_literals.len() != 1u64 { return RegexPre.None }
+    let raw: [u8] = info.required_literals[0u64].text
+    if raw.len < 2u64 || !std.bytes.is_ascii(raw) { return RegexPre.None }
+    let c: Compiled = if !info.required_literals[0u64].fold || !has_ascii_alpha(raw) { make_exact(bytes_from_slice(raw)) } else { make_folded(lower_bytes_of(raw)) }
+    match move c {
+        Compiled.Exact { needle, k1, k2, c1, c2, w0, w1 } => RegexPre.Exact { needle: move needle, k1, k2, c1, c2, w0, w1 },
+        Compiled.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } =>
+            RegexPre.Folded { needle_lo: move needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 },
+        _ => RegexPre.None,
+    }
+}
+
+@inline(always)
+priv fn regex_pre_ok(pre: RegexPre, buf: [u8]) -> bool {
+    match pre {
+        RegexPre.None => true,
+        RegexPre.Exact { needle, k1, k2, c1, c2, w0, w1 } => find_exact_pair(buf, needle.view_of(), k1, k2, c1, c2, w0, w1) < buf.len,
+        RegexPre.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } =>
+            find_folded_pair(buf, needle_lo.view_of(), k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1) < buf.len,
+    }
+}
+
+@inline(always)
+priv fn matches_regex(re: regex.Matcher, pre: RegexPre, buf: [u8]) -> bool { regex_pre_ok(pre, buf) && regex.is_match_bytes(re, buf) }
+
+priv fn path_dir_verdict(abs_dir: [u8], nv: [u8], folded: bool, dir_hit: bool) -> PathDirMode {
+    if dir_hit { return PathDirMode.All }
+    let i: u64 = nv.len
+    while i > 0u64 { i -= 1u64; if nv[i] == '/' { break } }
+    if nv[i] != '/' { return PathDirMode.Leaf }
+    let pre_len: u64 = i + 1u64
+    let dl: u64 = abs_dir.len
+    let eq: bool = dl >= pre_len && (if folded { eq_folded_lower(abs_dir[dl - pre_len..dl], nv[0u64..pre_len]) } else { std.bytes.eq(abs_dir[dl - pre_len..dl], nv[0u64..pre_len]) })
+    if eq { PathDirMode.LeafPrefix { tail_off: pre_len, folded } } else { PathDirMode.None }
+}
+
+/// Evaluates a `-p` literal across `abs_dir` (ending with `/`): since leaves contain no `/`, any
+/// crossing match must align the literal's last `/` with the trailing `/` of `abs_dir`.
+priv fn pattern_path_dir_mode(p: Pattern, abs_dir: [u8]) -> PathDirMode {
+    let dl: u64 = abs_dir.len
+    if !(p.reach is .Path) || p.ands.len() != 0u64 || (std.path.host_flavor() is std.path.PathFlavor.Windows) || dl == 0u64 || abs_dir[dl - 1u64] != '/' {
+        return PathDirMode.Fallback
+    }
+    match p.compiled {
+        Compiled.Empty => PathDirMode.All,
+        Compiled.Exact { needle, k1, k2, c1, c2, w0, w1 } => path_dir_verdict(abs_dir, needle.view_of(), false, find_exact_pair(abs_dir, needle.view_of(), k1, k2, c1, c2, w0, w1) < dl),
+        Compiled.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } =>
+            path_dir_verdict(abs_dir, needle_lo.view_of(), true, find_folded_pair(abs_dir, needle_lo.view_of(), k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1) < dl),
+        _ => PathDirMode.Fallback,
+    }
+}
+
+@inline(always)
+priv fn matches_path_leaf_prefix(p: Pattern, leaf: [u8], tail_off: u64, folded: bool) -> bool {
+    let nv: [u8] = match p.compiled { Compiled.Exact { needle, .. } => needle.view_of(), Compiled.Folded { needle_lo, .. } => needle_lo.view_of(), _ => return false }
+    let tlen: u64 = nv.len - tail_off
+    leaf.len >= tlen && (if folded { eq_folded_lower(leaf[0u64..tlen], nv[tail_off..nv.len]) } else { std.bytes.eq(leaf[0u64..tlen], nv[tail_off..nv.len]) })
+}
+
+/// Extra POSIX `-p` directory hint when [[pattern_path_dir_mode]] returns `Fallback`:
+/// returns `(mode, folded, off)` where 3=full-path, 4=regex-pre-on-leaf, 5=glob-leaf-only,
+/// 6=glob-leaf-suffix-pre, 7=impossible (skip dir's emits), 8=regex-pre-leaf-prefix,
+/// 9=glob-dir-matched-leaf-suffix.
+priv fn pattern_path_fallback_hint(p: Pattern, abs_dir: [u8]) -> (u8, bool, u64) {
+    let dl: u64 = abs_dir.len
+    if p.ands.len() != 0u64 || dl < 2u64 || abs_dir[dl - 1u64] != '/' { return (3u8, false, 0u64) }
+    match p.compiled {
+        Compiled.Regex { pre, .. } => match pre {
+            RegexPre.Exact { needle, k1, k2, c1, c2, w0, w1 } => {
+                let nv: [u8] = needle.view_of()
+                match path_dir_verdict(abs_dir, nv, false, find_exact_pair(abs_dir, nv, k1, k2, c1, c2, w0, w1) < dl) {
+                    PathDirMode.None => (7u8, false, 0u64),
+                    PathDirMode.Leaf => (4u8, false, 0u64),
+                    PathDirMode.LeafPrefix { tail_off, .. } => (8u8, false, tail_off),
+                    _ => (3u8, false, 0u64),
+                }
+            },
+            RegexPre.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } => {
+                let nv: [u8] = needle_lo.view_of()
+                match path_dir_verdict(abs_dir, nv, true, find_folded_pair(abs_dir, nv, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1) < dl) {
+                    PathDirMode.None => (7u8, false, 0u64),
+                    PathDirMode.Leaf => (4u8, true, 0u64),
+                    PathDirMode.LeafPrefix { tail_off, .. } => (8u8, true, tail_off),
+                    _ => (3u8, false, 0u64),
+                }
+            },
+            RegexPre.None => (3u8, false, 0u64),
+        },
+        Compiled.Glob { pat, folded } => {
+            let n: u64 = pat.len
+            let i: u64 = 0u64; let last_sl: u64 = n; let tail_dstar: bool = false
+            while i < n {
+                let c: u8 = pat.byte(i)
+                if c == '\\' {
+                    if i + 1u64 < n && pat.byte(i + 1u64) == '/' { return (3u8, false, 0u64) }
+                    i += if i + 1u64 < n { 2u64 } else { 1u64 }
+                    continue
+                }
+                if c == '[' {
+                    match glob_class_end(pat, i) {
+                        (end, .None) => {
+                            if std.bytes.find_byte(pat, i, end, '/') < end || std.bytes.find_byte(pat, i, end, ':') < end { return (3u8, false, 0u64) }
+                            i = end
+                        },
+                        (_, .Some(_)) => return (3u8, false, 0u64),
+                    }
+                    continue
+                }
+                if c == '{' { return (3u8, false, 0u64) }
+                if c == '/' { last_sl = i; tail_dstar = false; i += 1u64; continue }
+                if last_sl < n && c == '*' && i + 1u64 < n && pat.byte(i + 1u64) == '*' { tail_dstar = true }
+                i += 1u64
+            }
+            if last_sl == 0u64 || last_sl + 1u64 >= n || tail_dstar { return (3u8, false, 0u64) }
+            let cm: walk.CaseMode = if folded { .Insensitive } else { .Sensitive }
+            let t0: u64 = last_sl + 1u64
+            let plain_suf: bool = pat.byte(t0) == '*' && t0 + 1u64 < n
+            if plain_suf {
+                for k in t0 + 1u64..n {
+                    let c: u8 = pat.byte(k)
+                    if c == '*' || c == '?' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\' { plain_suf = false; break }
+                }
+            }
+            let dir_ends_dstar: bool = last_sl >= 2u64 && pat.byte(last_sl - 1u64) == '*' && pat.byte(last_sl - 2u64) == '*'
+            if !dir_ends_dstar {
+                if !walk.glob_at_bytes(pat[0u64..last_sl], abs_dir[0u64..dl - 1u64], cm) { return (7u8, false, 0u64) }
+                if plain_suf { return (9u8, folded, t0 + 1u64) }
+                return (5u8, folded, t0)
+            }
+            if plain_suf { (6u8, folded, t0 + 1u64) } else { (3u8, false, 0u64) }
+        },
+        _ => (3u8, false, 0u64),
+    }
+}
+
+@inline(always)
+priv fn matches_regex_pre_prefix(pre: RegexPre, leaf: [u8], tail_off: u64, folded: bool) -> bool {
+    let nv: [u8] = match pre {
+        RegexPre.Exact { needle, .. } => needle.view_of(),
+        RegexPre.Folded { needle_lo, .. } => needle_lo.view_of(),
+        RegexPre.None => return true,
+    }
+    let tlen: u64 = nv.len - tail_off
+    leaf.len >= tlen && (if folded { eq_folded_lower(leaf[0u64..tlen], nv[tail_off..nv.len]) } else { std.bytes.eq(leaf[0u64..tlen], nv[tail_off..nv.len]) })
+}
+
+/// The folded literal for `raw`: ASCII-lowered and byte-wide for a plain ASCII needle (promoting
+/// letter-free ASCII directly to exact), or Unicode simple folding for non-ASCII needles.
+priv fn folded_literal(flavor: std.path.PathFlavor, raw: [u8]) -> Compiled {
+    if std.bytes.is_ascii(raw) {
+        let b: std.bytes.Bytes = literal_needle_bytes(flavor, raw, .Folded)
+        if !has_ascii_alpha(b.view_of()) {
+            return make_exact(move b)
+        }
+        return make_folded(move b)
+    }
+    .FoldedWide { needle: literal_needle_bytes(flavor, raw, .Exact) }
+}
+
+/// Specializes simple `*`-only globs (exact, `*`, `*suffix`, `prefix*`, `prefix*suffix`, `*mid*`)
+/// into direct byte matchers so leaf matching skips `walk.glob_at_bytes` segment parsing.
+/// Matches `walk.glob_at_bytes` semantics (ASCII case folding only; `*` never crosses `/`, so
+/// wildcard forms specialize only for `Reach.Leaf` where subjects hold no separator).
+priv fn compile_glob(pat: str, folded: bool, reach: Reach) -> Compiled {
+    let n: u64 = pat.len
+    if n == 0u64 { return .Empty }
+    let has_star: bool = false
+    for i in 0u64..n {
+        let c: u8 = pat.byte(i)
+        if c == '*' {
+            has_star = true
+        } else if c == '?' || c == '[' || c == ']' || c == '{' || c == '}' || c == '\\' || c == '/' {
+            return .Glob { pat: pat.clone(), folded }
+        }
+    }
+    if !has_star {
+        if folded && has_ascii_alpha(pat) {
+            return .WholeFolded { needle_lo: lower_bytes_of(pat) }
+        }
+        return .Whole { needle: bytes_from_slice(pat) }
+    }
+    if !(reach is .Leaf) {
+        return .Glob { pat: pat.clone(), folded }
+    }
+    let lead_star: bool = pat.byte(0u64) == '*'
+    let trail_star: bool = pat.byte(n - 1u64) == '*'
+    let lits: u64 = 0u64
+    let s0: u64 = 0u64
+    let e0: u64 = 0u64
+    let s1: u64 = 0u64
+    let e1: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && pat.byte(i) == '*' { i += 1u64 }
+        if i >= n { break }
+        let st: u64 = i
+        while i < n && pat.byte(i) != '*' { i += 1u64 }
+        if lits == 0u64 {
+            s0 = st; e0 = i
+        } else if lits == 1u64 {
+            s1 = st; e1 = i
+        } else {
+            return .Glob { pat: pat.clone(), folded }
+        }
+        lits += 1u64
+    }
+    if lits == 0u64 { return .GlobAny }
+    let p_bytes: [u8] = pat
+    if lits == 1u64 {
+        let lit: [u8] = p_bytes[s0..e0]
+        let eff_fold: bool = folded && has_ascii_alpha(lit)
+        let lb: std.bytes.Bytes = if eff_fold { lower_bytes_of(lit) } else { bytes_from_slice(lit) }
+        let lv: [u8] = lb.view_of()
+        if lead_star && !trail_star {
+            let last: u8 = lv[lv.len - 1u64]
+            let last_mask: u8 = if eff_fold { alpha_mask(last) } else { 0u8 }
+            return .GlobSuffix { suffix: move lb, last, last_mask, folded: eff_fold }
+        }
+        if !lead_star && trail_star {
+            let first: u8 = lv[0u64]
+            let first_mask: u8 = if eff_fold { alpha_mask(first) } else { 0u8 }
+            return .GlobPrefix { prefix: move lb, first, first_mask, folded: eff_fold }
+        }
+        if !eff_fold {
+            let (k1, k2, c1, c2, w0, w1) = pair_parts(lv)
+            return .GlobContainsExact { needle: move lb, k1, k2, c1, c2, w0, w1 }
+        }
+        match move make_folded(move lb) {
+            .Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } =>
+                return .GlobContainsFolded { needle_lo: move needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 },
+            other => return move other,
+        }
+    }
+    if !lead_star && !trail_star {
+        let pre: [u8] = p_bytes[s0..e0]
+        let suf: [u8] = p_bytes[s1..e1]
+        let eff_fold: bool = folded && (has_ascii_alpha(pre) || has_ascii_alpha(suf))
+        let pb: std.bytes.Bytes = if eff_fold { lower_bytes_of(pre) } else { bytes_from_slice(pre) }
+        let sb: std.bytes.Bytes = if eff_fold { lower_bytes_of(suf) } else { bytes_from_slice(suf) }
+        let first: u8 = pb.view_of()[0u64]
+        let first_mask: u8 = if eff_fold { alpha_mask(first) } else { 0u8 }
+        let last: u8 = sb.view_of()[sb.len() - 1u64]
+        let last_mask: u8 = if eff_fold { alpha_mask(last) } else { 0u8 }
+        return .GlobAffix { prefix: move pb, suffix: move sb, first, first_mask, last, last_mask, folded: eff_fold }
+    }
+    .Glob { pat: pat.clone(), folded }
+}
+
+pub fn Pattern.compile(text: str, kind: Kind, case: Case, reach: Reach) -> Pattern fails { regex.Refused } {
+    Pattern.compile_in(std.path.host_flavor(), text, kind, case, reach)?
+}
+
+/// Compiles a literal pattern holding arbitrary raw OS bytes (possibly non-UTF-8) for `flavor`.
+pub fn Pattern.compile_raw_literal_in(
+    flavor: std.path.PathFlavor,
+    raw: [u8],
+    case: Case,
+    reach: Reach,
+) -> Pattern {
+    let compiled: Compiled = if raw.len == 0 {
+        .Empty
+    } else if case is .Folded {
+        folded_literal(flavor, raw)
+    } else {
+        make_exact(literal_needle_bytes(flavor, raw, case))
+    }
+    Pattern { compiled, reach, ands: [] }
+}
+
+/// Compiles a literal pattern holding arbitrary raw OS bytes (possibly non-UTF-8).
+pub fn Pattern.compile_raw_literal(raw: [u8], case: Case, reach: Reach) -> Pattern {
+    Pattern.compile_raw_literal_in(std.path.host_flavor(), raw, case, reach)
+}
+
+/// Compiles `--exact` over arbitrary raw OS bytes: the whole subject must equal the needle.
+pub fn Pattern.compile_raw_exact(raw: [u8], case: Case, reach: Reach) -> Pattern {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let compiled: Compiled = if raw.len == 0 {
+        .Empty
+    } else if case is .Folded {
+        if !std.bytes.is_ascii(raw) {
+            .WholeWide { needle: literal_needle_bytes(flavor, raw, .Exact) }
+        } else if !has_ascii_alpha(raw) {
+            .Whole { needle: literal_needle_bytes(flavor, raw, .Exact) }
+        } else {
+            .WholeFolded { needle_lo: literal_needle_bytes(flavor, raw, .Folded) }
+        }
+    } else {
+        .Whole { needle: literal_needle_bytes(flavor, raw, .Exact) }
+    }
+    Pattern { compiled, reach, ands: [] }
+}
+
+/// Whether this pattern selects every entry on its own: its primary matcher is empty and no
+/// `--and` pattern narrows it, so `bfd -p --and PAT ''` still runs the `--and` pattern.
+@inline
+pub fn Pattern.is_empty(p: Pattern) -> bool {
+    p.compiled is .Empty && p.ands.len() == 0
+}
+
+priv fn find_exact_long(buf: [u8], needle: [u8]) -> u64 {
+    std.bytes.find(buf, 0u64, buf.len, needle)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn verify_exact_at(buf: [u8], needle: [u8], m: u64, i: u64, w0: u32, w1: u32) -> bool {
+    if m == 2u64 { return true }
+    if m == 3u64 {
+        return buf[i] == needle[0] && buf[i + 1u64] == needle[1] && buf[i + 2u64] == needle[2]
+    }
+    if m <= 8u64 {
+        return std.bytes.load_u32_le(buf, i) == w0 && std.bytes.load_u32_le(buf, i + m - 4u64) == w1
+    }
+    std.bytes.load_u32_le(buf, i) == w0
+        && std.bytes.load_u32_le(buf, i + m - 4u64) == w1
+        && std.bytes.eq(buf[i + 4u64..i + m - 4u64], needle[4u64..m - 4u64])
+}
+
+@overflow(wrap)
+priv fn find_exact_pair(
+    buf: [u8], needle: [u8], k1: u64, k2: u64, c1: u8, c2: u8, w0: u32, w1: u32,
+) -> u64 {
+    let m: u64 = needle.len
+    let n: u64 = buf.len
+    if m == 0u64 { return 0u64 }
+    if n < m { return n }
+    if n >= 64u64 { return find_exact_long(buf, needle) }
+    if m == 1u64 {
+        if n >= 16u64 {
+            let vc1: simd<u8, 16> = std.simd.u8x16.splat(c1)
+            let at: u64 = 0u64
+            while at + 16u64 <= n {
+                let mask: u32 = std.simd.boolx16.bitmask(std.simd.u8x16.load(buf, at) == vc1)
+                if mask != 0u32 { return at + std.u32.trailing_zeros(mask).to_u64() }
+                at += 16u64
+            }
+            if at < n {
+                let tail: u64 = n - 16u64
+                let mask: u32 = std.simd.boolx16.bitmask(std.simd.u8x16.load(buf, tail) == vc1)
+                if mask != 0u32 { return tail + std.u32.trailing_zeros(mask).to_u64() }
+            }
+            return n
+        }
+        for i in 0u64..n {
+            if buf[i] == c1 { return i }
+        }
+        return n
+    }
+    if k1 >= m || k2 >= m { return n }
+    let z: simd<u8, 16> = std.simd.u8x16.splat(0u8)
+    find_pair_short(buf, needle, k1, k2, c1, 0u8, c2, 0u8, w0, 0u32, w1, 0u32, std.simd.u8x16.splat(c1), z, std.simd.u8x16.splat(c2), z, true)
+}
+
+priv fn span_exact_pair(
+    buf: [u8], needle: [u8], k1: u64, k2: u64, c1: u8, c2: u8, w0: u32, w1: u32,
+) -> Option<Span> {
+    let at: u64 = find_exact_pair(buf, needle, k1, k2, c1, c2, w0, w1)
+    if at < buf.len || needle.len == 0u64 { .Some(Span { lo: at, hi: at + needle.len }) } else { .None }
+}
+
+/// The whole subject, or nothing: `--exact` never accepts a substring.
+priv fn span_whole(buf: [u8], needle: [u8]) -> Option<Span> {
+    if buf.len == needle.len && std.bytes.eq(buf, needle) {
+        .Some(Span { lo: 0u64, hi: buf.len })
+    } else {
+        .None
+    }
+}
+
+/// [[span_whole]] under ASCII case folding: equal length and every byte folds equal.
+priv fn span_whole_folded(buf: [u8], needle_lo: [u8]) -> Option<Span> {
+    if buf.len == needle_lo.len && eq_folded_lower(buf, needle_lo) {
+        .Some(Span { lo: 0u64, hi: buf.len })
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn match_glob_suffix(buf: [u8], suffix: [u8], last: u8, last_mask: u8, folded: bool) -> bool {
+    let slen: u64 = suffix.len
+    if buf.len < slen { return false }
+    if (buf[buf.len - 1u64] | last_mask) != last { return false }
+    if slen == 1u64 { return true }
+    let off: u64 = buf.len - slen
+    if folded {
+        eq_folded_lower(buf[off..buf.len - 1u64], suffix[0u64..slen - 1u64])
+    } else {
+        std.bytes.eq(buf[off..buf.len - 1u64], suffix[0u64..slen - 1u64])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn match_glob_prefix(buf: [u8], prefix: [u8], first: u8, first_mask: u8, folded: bool) -> bool {
+    let plen: u64 = prefix.len
+    if buf.len < plen { return false }
+    if (buf[0u64] | first_mask) != first { return false }
+    if plen == 1u64 { return true }
+    if folded {
+        eq_folded_lower(buf[1u64..plen], prefix[1u64..plen])
+    } else {
+        std.bytes.eq(buf[1u64..plen], prefix[1u64..plen])
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn match_glob_affix(
+    buf: [u8], prefix: [u8], suffix: [u8],
+    first: u8, first_mask: u8, last: u8, last_mask: u8, folded: bool,
+) -> bool {
+    let plen: u64 = prefix.len
+    let slen: u64 = suffix.len
+    if buf.len < plen + slen { return false }
+    if (buf[buf.len - 1u64] | last_mask) != last || (buf[0u64] | first_mask) != first { return false }
+    let off: u64 = buf.len - slen
+    if folded {
+        eq_folded_lower(buf[off..buf.len - 1u64], suffix[0u64..slen - 1u64])
+            && eq_folded_lower(buf[1u64..plen], prefix[1u64..plen])
+    } else {
+        std.bytes.eq(buf[off..buf.len - 1u64], suffix[0u64..slen - 1u64])
+            && std.bytes.eq(buf[1u64..plen], prefix[1u64..plen])
+    }
+}
+
+/// [[span_whole]] under Unicode simple folding: the earliest match must span the subject, which
+/// it does exactly when it starts at 0 and ends at the end.
+priv fn span_whole_wide(buf: [u8], needle: [u8]) -> Option<Span> {
+    match span_uni_fold(buf, needle) {
+        .Some(sp) => if sp.lo == 0u64 && sp.hi == buf.len {
+            .Some(Span { lo: 0u64, hi: buf.len })
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+/// The scalar at `d[at..]` and how many bytes spell it, or `(0, 0)` when those bytes are not a
+/// well-formed UTF-8 scalar (a lone continuation byte, a truncated run, an overlong encoding or a
+/// surrogate). A raw OS name reaches this with bytes that are not UTF-8 at all, so it answers the
+/// fact instead of trapping.
+priv fn scalar_at_bytes(d: [u8], at: u64) -> (u32, u64) {
+    if at >= d.len { return (0u32, 0u64) }
+    let b0: u8 = d[at]
+    if b0 < 128u8 { return (b0.to_u32(), 1u64) }
+    let width: u64 = std.text.scalar_len(b0)
+    if at + width > d.len { return (0u32, 0u64) }
+    for i in 1..width {
+        if (d[at + i] & 192u8) != 128u8 { return (0u32, 0u64) }
+    }
+    let z: u32 = d[at + 1u64].to_u32() & 63u32
+    let c: u32 = if width == 2u64 {
+        (b0.to_u32() & 31u32) << 6u32 | z
+    } else if width == 3u64 {
+        (b0.to_u32() & 15u32) << 12u32 | z << 6u32 | (d[at + 2u64].to_u32() & 63u32)
+    } else {
+        (b0.to_u32() & 7u32) << 18u32 | z << 12u32 | (d[at + 2u64].to_u32() & 63u32) << 6u32
+            | (d[at + 3u64].to_u32() & 63u32)
+    }
+    let least: u32 = if width == 2u64 { 128u32 } else if width == 3u64 { 2048u32 } else { 65536u32 }
+    if c < least || c > 1114111u32 || (c >= 55296u32 && c <= 57343u32) { return (0u32, 0u64) }
+    (c, width)
+}
+
+/// One scalar comparison under simple case folding: false when either side is an ill-formed run
+/// (those bytes only ever match themselves, which `fold_match_at` handles before this).
+priv fn fold_eq_scalar(h: u32, n: u32) -> bool {
+    std.text.fold_char(std.text.Char(h)) == std.text.fold_char(std.text.Char(n))
+}
+
+/// The byte end when `needle` matches the raw bytes of `d` starting exactly at `at` under simple
+/// case folding, or none. Ill-formed bytes compare one for one, so a raw needle still matches a
+/// raw name losslessly.
+priv fn fold_match_at(d: [u8], at: u64, needle: [u8]) -> Option<u64> {
+    let hi: u64 = at
+    let ni: u64 = 0
+    while ni < needle.len {
+        if hi >= d.len { return .None }
+        let (nc, nw): (u32, u64) = scalar_at_bytes(needle, ni)
+        let (hc, hw): (u32, u64) = scalar_at_bytes(d, hi)
+        if nw == 0u64 || hw == 0u64 {
+            // A byte no decoder carries matches one byte, and only the same one: a raw name keeps
+            // every byte it has instead of collapsing into a stand-in scalar.
+            if d[hi] != needle[ni] { return .None }
+            hi += 1u64
+            ni += 1u64
+            continue
+        }
+        if !fold_eq_scalar(hc, nc) { return .None }
+        hi += hw
+        ni += nw
+    }
+    .Some(hi)
+}
+
+/// Whether the lowercase ASCII letter `c` is the simple fold of a non-ASCII scalar, so a prefilter
+/// over its two case bytes alone would miss that scalar's own encoding: Kelvin K (U+212A) folds
+/// to `k`, and the long s (U+017F) folds to `s`.
+@inline
+priv fn folds_from_wide(c: u8) -> bool {
+    c == 'k' || c == 's'
+}
+
+/// First occurrence of `needle` in `d` under Unicode simple case folding, over raw bytes. A
+/// needle that starts in ASCII uses its two case bytes as the prefilter (one SWAR pass finds the
+/// candidates), so the scalar walk runs only where a match could start.
+priv fn span_uni_fold(d: [u8], needle: [u8]) -> Option<Span> {
+    let n: u64 = needle.len
+    if n == 0u64 { return .Some(Span { lo: 0, hi: 0 }) }
+    if d.len == 0u64 { return .None }
+    let lo: u8 = std.text.ascii_lower(needle[0])
+    let up: u8 = if lo != needle[0] { needle[0] } else { lo ^ 32u8 }
+    // A needle that starts in ASCII prefilters on its two case bytes, but only when no non-ASCII
+    // scalar folds to that letter: simple folding takes the Kelvin sign (U+212A) to `k` and the
+    // long s (U+017F) to `s`, so those two letters scan every scalar start instead.
+    let ascii_prefilter: bool = needle[0] < 128u8 && !folds_from_wide(lo)
+    let at: u64 = 0
+    while at < d.len {
+        let hit: u64 = if ascii_prefilter {
+            std.bytes.find_byte2(d, at, d.len, lo, up)
+        } else {
+            at
+        }
+        if hit >= d.len { return .None }
+        if fold_match_at(d, hit, needle) is .Some(hi) { return .Some(Span { lo: hit, hi }) }
+        at = hit + 1u64
+    }
+    .None
+}
+
+/// First occurrence of pre-lowercased `needle_lo` in `buf` (`buf.len` >= 64) under ASCII folding.
+@overflow(wrap)
+priv fn find_folded_long(
+    buf: [u8], needle_lo: [u8],
+    first: u8, upper: u8, alpha: bool,
+    w0: u32, mw0: u32, w1: u32, mw1: u32,
+) -> u64 {
+    let m: u64 = needle_lo.len
+    let n: u64 = buf.len
+    let lim: u64 = n - m + 1u64
+    let at: u64 = 0u64
+    while at < lim {
+        let hit: u64 = if alpha {
+            std.bytes.find_byte2(buf, at, lim, first, upper)
+        } else {
+            std.bytes.find_byte(buf, at, lim, first)
+        }
+        if hit >= lim { return n }
+        if m == 1u64 { return hit }
+        if m == 2u64 {
+            if std.text.ascii_lower(buf[hit + 1u64]) == needle_lo[1u64] { return hit }
+        } else if m == 3u64 {
+            if std.text.ascii_lower(buf[hit + 1u64]) == needle_lo[1u64]
+                && std.text.ascii_lower(buf[hit + 2u64]) == needle_lo[2u64] { return hit }
+        } else if m <= 8u64 {
+            if (std.bytes.load_u32_le(buf, hit) | mw0) == w0
+                && (std.bytes.load_u32_le(buf, hit + m - 4u64) | mw1) == w1 { return hit }
+        } else if (std.bytes.load_u32_le(buf, hit) | mw0) == w0
+            && (std.bytes.load_u32_le(buf, hit + m - 4u64) | mw1) == w1
+            && eq_folded_lower(buf[hit + 4u64..hit + m - 4u64], needle_lo[4u64..m - 4u64])
+        {
+            return hit
+        }
+        at = hit + 1u64
+    }
+    n
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn verify_folded_at(
+    buf: [u8], needle_lo: [u8], m: u64, i: u64,
+    w0: u32, mw0: u32, w1: u32, mw1: u32,
+) -> bool {
+    if m == 2u64 { return true }
+    if m == 3u64 {
+        return std.text.ascii_lower(buf[i]) == needle_lo[0u64]
+            && std.text.ascii_lower(buf[i + 1u64]) == needle_lo[1u64]
+            && std.text.ascii_lower(buf[i + 2u64]) == needle_lo[2u64]
+    }
+    if m <= 8u64 {
+        return (std.bytes.load_u32_le(buf, i) | mw0) == w0
+            && (std.bytes.load_u32_le(buf, i + m - 4u64) | mw1) == w1
+    }
+    (std.bytes.load_u32_le(buf, i) | mw0) == w0
+        && (std.bytes.load_u32_le(buf, i + m - 4u64) | mw1) == w1
+        && eq_folded_lower(buf[i + 4u64..i + m - 4u64], needle_lo[4u64..m - 4u64])
+}
+
+/// First occurrence of pre-lowercased `needle_lo` in `buf` under ASCII case folding, or `buf.len`.
+@overflow(wrap)
+priv fn find_folded_pair(
+    buf: [u8], needle_lo: [u8],
+    k1: u64, k2: u64, c1: u8, m1: u8, c2: u8, m2: u8,
+    first: u8, upper: u8, alpha: bool,
+    w0: u32, mw0: u32, w1: u32, mw1: u32,
+) -> u64 {
+    let m: u64 = needle_lo.len
+    let n: u64 = buf.len
+    if m == 0u64 { return 0u64 }
+    if n < m { return n }
+    if n >= 64u64 { return find_folded_long(buf, needle_lo, first, upper, alpha, w0, mw0, w1, mw1) }
+    if m == 1u64 {
+        if n >= 16u64 {
+            let vc1: simd<u8, 16> = std.simd.u8x16.splat(c1)
+            let vm1: simd<u8, 16> = std.simd.u8x16.splat(m1)
+            let at: u64 = 0u64
+            while at + 16u64 <= n {
+                let mask: u32 = std.simd.boolx16.bitmask((std.simd.u8x16.load(buf, at) | vm1) == vc1)
+                if mask != 0u32 { return at + std.u32.trailing_zeros(mask).to_u64() }
+                at += 16u64
+            }
+            if at < n {
+                let tail: u64 = n - 16u64
+                let mask: u32 = std.simd.boolx16.bitmask((std.simd.u8x16.load(buf, tail) | vm1) == vc1)
+                if mask != 0u32 { return tail + std.u32.trailing_zeros(mask).to_u64() }
+            }
+            return n
+        }
+        for i in 0u64..n {
+            if (buf[i] | m1) == c1 { return i }
+        }
+        return n
+    }
+    if k1 >= m || k2 >= m { return n }
+    find_pair_short(buf, needle_lo, k1, k2, c1, m1, c2, m2, w0, mw0, w1, mw1, std.simd.u8x16.splat(c1), std.simd.u8x16.splat(m1), std.simd.u8x16.splat(c2), std.simd.u8x16.splat(m2), false)
+}
+
+/// Inline rare-pair core for `2 <= nv.len <= buf.len < 64` with caller-supplied SIMD splats.
+@inline(always)
+@overflow(wrap)
+priv fn find_pair_short(
+    buf: [u8], nv: [u8], k1: u64, k2: u64,
+    c1: u8, m1: u8, c2: u8, m2: u8,
+    w0: u32, mw0: u32, w1: u32, mw1: u32,
+    vc1: simd<u8, 16>, vm1: simd<u8, 16>, vc2: simd<u8, 16>, vm2: simd<u8, 16>,
+    exact: bool,
+) -> u64 {
+    let m: u64 = nv.len; let n: u64 = buf.len; let lim: u64 = n - m + 1u64
+    if lim >= 16u64 {
+        let at: u64 = 0u64
+        while at + 16u64 <= lim {
+            let mask: u32 = if exact {
+                std.simd.boolx16.bitmask(std.simd.u8x16.load(buf, k1 + at) == vc1)
+                    & std.simd.boolx16.bitmask(std.simd.u8x16.load(buf, k2 + at) == vc2)
+            } else {
+                std.simd.boolx16.bitmask((std.simd.u8x16.load(buf, k1 + at) | vm1) == vc1)
+                    & std.simd.boolx16.bitmask((std.simd.u8x16.load(buf, k2 + at) | vm2) == vc2)
+            }
+            while mask != 0u32 {
+                let i: u64 = at + std.u32.trailing_zeros(mask).to_u64()
+                if (if exact { verify_exact_at(buf, nv, m, i, w0, w1) } else { verify_folded_at(buf, nv, m, i, w0, mw0, w1, mw1) }) { return i }
+                mask = mask & (mask - 1u32)
+            }
+            at += 16u64
+        }
+        if at < lim {
+            let tail: u64 = lim - 16u64
+            let mask: u32 = if exact {
+                std.simd.boolx16.bitmask(std.simd.u8x16.load(buf, k1 + tail) == vc1)
+                    & std.simd.boolx16.bitmask(std.simd.u8x16.load(buf, k2 + tail) == vc2)
+            } else {
+                std.simd.boolx16.bitmask((std.simd.u8x16.load(buf, k1 + tail) | vm1) == vc1)
+                    & std.simd.boolx16.bitmask((std.simd.u8x16.load(buf, k2 + tail) | vm2) == vc2)
+            }
+            while mask != 0u32 {
+                let i: u64 = tail + std.u32.trailing_zeros(mask).to_u64()
+                if (if exact { verify_exact_at(buf, nv, m, i, w0, w1) } else { verify_folded_at(buf, nv, m, i, w0, mw0, w1, mw1) }) { return i }
+                mask = mask & (mask - 1u32)
+            }
+        }
+        return n
+    }
+    let a: [u8] = buf[k1..k1 + lim]
+    let b: [u8] = buf[k2..k2 + lim]
+    for i in 0u64..lim {
+        if (a[i] | m1) == c1 && (b[i] | m2) == c2
+            && (if exact { verify_exact_at(buf, nv, m, i, w0, w1) } else { verify_folded_at(buf, nv, m, i, w0, mw0, w1, mw1) })
+        { return i }
+    }
+    n
+}
+
+/// Hoisted rare-pair search delegating 1-byte needles and `>= 64`-byte subjects to the full helpers.
+@inline(always)
+priv fn find_pair_hoisted(
+    buf: [u8], nv: [u8], k1: u64, k2: u64,
+    c1: u8, m1: u8, c2: u8, m2: u8,
+    w0: u32, mw0: u32, w1: u32, mw1: u32,
+    vc1: simd<u8, 16>, vm1: simd<u8, 16>, vc2: simd<u8, 16>, vm2: simd<u8, 16>,
+    exact: bool, first: u8, upper: u8, alpha: bool,
+) -> u64 {
+    let m: u64 = nv.len; let n: u64 = buf.len
+    if n < m { return n }
+    if m == 1u64 || n >= 64u64 || k1 >= m || k2 >= m {
+        return if exact { find_exact_pair(buf, nv, k1, k2, c1, c2, w0, w1) }
+            else { find_folded_pair(buf, nv, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1) }
+    }
+    find_pair_short(buf, nv, k1, k2, c1, m1, c2, m2, w0, mw0, w1, mw1, vc1, vm1, vc2, vm2, exact)
+}
+
+/// Whether compiled matcher `c` matches `buf` without computing a highlight span.
+@inline(always)
+priv fn matches_compiled(c: Compiled, buf: [u8]) -> bool {
+    match c {
+        Compiled.Empty => true,
+        Compiled.Exact { needle, k1, k2, c1, c2, w0, w1 } =>
+            find_exact_pair(buf, needle.view_of(), k1, k2, c1, c2, w0, w1) < buf.len,
+        Compiled.Whole { needle } => buf.len == needle.len() && std.bytes.eq(buf, needle.view_of()),
+        Compiled.WholeFolded { needle_lo } => buf.len == needle_lo.len() && eq_folded_lower(buf, needle_lo.view_of()),
+        Compiled.WholeWide { needle } => span_whole_wide(buf, needle.view_of()) is .Some(_),
+        Compiled.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } =>
+            find_folded_pair(buf, needle_lo.view_of(), k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1) < buf.len,
+        Compiled.FoldedWide { needle } => span_uni_fold(buf, needle.view_of()) is .Some(_),
+        Compiled.GlobAny => true,
+        Compiled.GlobSuffix { suffix, last, last_mask, folded } =>
+            match_glob_suffix(buf, suffix.view_of(), last, last_mask, folded),
+        Compiled.GlobPrefix { prefix, first, first_mask, folded } =>
+            match_glob_prefix(buf, prefix.view_of(), first, first_mask, folded),
+        Compiled.GlobAffix { prefix, suffix, first, first_mask, last, last_mask, folded } =>
+            match_glob_affix(buf, prefix.view_of(), suffix.view_of(), first, first_mask, last, last_mask, folded),
+        Compiled.GlobContainsExact { needle, k1, k2, c1, c2, w0, w1 } =>
+            find_exact_pair(buf, needle.view_of(), k1, k2, c1, c2, w0, w1) < buf.len,
+        Compiled.GlobContainsFolded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } =>
+            find_folded_pair(buf, needle_lo.view_of(), k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1) < buf.len,
+        Compiled.Glob { pat, folded } => walk.glob_at_bytes(pat, buf, if folded { .Insensitive } else { .Sensitive }),
+        Compiled.Regex { re, pre } => matches_regex(re, pre, buf),
+    }
+}
+
+/// Matches `p` against arbitrary raw OS bytes without trapping on invalid UTF-8, and without
+/// dropping the entry either: every engine reads the bytes themselves, so a name a decoder cannot
+/// carry is searched like any other (fd prints it too).
+@inline
+pub fn Pattern.span_one_bytes(p: Pattern, buf: [u8]) -> Option<Span> {
+    span_of_compiled(p.compiled, buf)
+}
+
+/// Whether `p` matches `leaf` (both primary and `--and` matchers) when no highlight span is needed.
+@inline(always)
+pub fn Pattern.matches_leaf(p: Pattern, leaf: [u8]) -> bool {
+    if !matches_compiled(p.compiled, leaf) { return false }
+    p.ands.len() == 0u64 || p.extra_match(leaf)
+}
+
+/// Highlight span of `p` inside `leaf` (both primary and `--and` matchers) when `p.reach is .Leaf`.
+@inline
+fn Pattern.span_leaf(p: Pattern, leaf: [u8]) -> Option<Span> {
+    if p.ands.len() > 0u64 && !p.extra_match(leaf) { return .None }
+    span_of_compiled(p.compiled, leaf)
+}
+
+/// [[Pattern.span_one_bytes]] for one matcher, so the `--and` test reads a pattern's matcher
+/// without building a whole `Pattern` for it.
+pub fn span_of_compiled(c: Compiled, buf: [u8]) -> Option<Span> {
+    match c {
+        Compiled.Empty => .Some(Span { lo: 0, hi: 0 }),
+        Compiled.Exact { needle, k1, k2, c1, c2, w0, w1 } => span_exact_pair(buf, needle.view_of(), k1, k2, c1, c2, w0, w1),
+        Compiled.Whole { needle } => span_whole(buf, needle.view_of()),
+        Compiled.WholeFolded { needle_lo } => span_whole_folded(buf, needle_lo.view_of()),
+        Compiled.WholeWide { needle } => span_whole_wide(buf, needle.view_of()),
+        Compiled.Folded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } => {
+            let nv: [u8] = needle_lo.view_of()
+            let at: u64 = find_folded_pair(buf, nv, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1)
+            if at < buf.len { .Some(Span { lo: at, hi: at + nv.len }) } else { .None }
+        },
+        Compiled.FoldedWide { needle } => span_uni_fold(buf, needle.view_of()),
+        Compiled.GlobAny => .Some(Span { lo: 0u64, hi: buf.len }),
+        Compiled.GlobSuffix { suffix, last, last_mask, folded } =>
+            if match_glob_suffix(buf, suffix.view_of(), last, last_mask, folded) { .Some(Span { lo: 0u64, hi: buf.len }) } else { .None },
+        Compiled.GlobPrefix { prefix, first, first_mask, folded } =>
+            if match_glob_prefix(buf, prefix.view_of(), first, first_mask, folded) { .Some(Span { lo: 0u64, hi: buf.len }) } else { .None },
+        Compiled.GlobAffix { prefix, suffix, first, first_mask, last, last_mask, folded } =>
+            if match_glob_affix(buf, prefix.view_of(), suffix.view_of(), first, first_mask, last, last_mask, folded) { .Some(Span { lo: 0u64, hi: buf.len }) } else { .None },
+        Compiled.GlobContainsExact { needle, k1, k2, c1, c2, w0, w1 } =>
+            if find_exact_pair(buf, needle.view_of(), k1, k2, c1, c2, w0, w1) < buf.len { .Some(Span { lo: 0u64, hi: buf.len }) } else { .None },
+        Compiled.GlobContainsFolded { needle_lo, k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1 } =>
+            if find_folded_pair(buf, needle_lo.view_of(), k1, k2, c1, m1, c2, m2, first, upper, alpha, w0, mw0, w1, mw1) < buf.len { .Some(Span { lo: 0u64, hi: buf.len }) } else { .None },
+        Compiled.Glob { pat, folded } => if walk.glob_at_bytes(pat, buf, if folded { .Insensitive } else { .Sensitive }) {
+            .Some(Span { lo: 0, hi: buf.len })
+        } else {
+            .None
+        },
+        Compiled.Regex { re, pre } => if !regex_pre_ok(pre, buf) { .None } else { match regex.find_bytes(re, buf) {
+            .Some(sp) => .Some(Span { lo: sp.lo, hi: sp.hi }),
+            .None => .None,
+        } },
+    }
+}
+
+/// Adds one `--and` pattern: every extra pattern must match the same subject as the first.
+pub fn Pattern.and_text(mut p: Pattern, text: str, kind: Kind, case: Case) fails { regex.Refused } {
+    let extra: Pattern = Pattern.compile_in(std.path.host_flavor(), text, kind, case, p.reach)?
+    p.ands.push(extra.compiled)
+}
+
+/// Whether every `--and` matcher matches `subject` (the leaf or the whole path the caller chose).
+@inline
+pub fn Pattern.extra_match(p: Pattern, subject: [u8]) -> bool {
+    if p.ands.len() == 0u64 { return true }
+    for i in 0..p.ands.len() {
+        if !matches_compiled(p.ands[i], subject) { return false }
+    }
+    true
+}
+/// The index just past the `]` that closes the class opened at `open`, or the syntax error that
+/// stops it. Mirrors the matcher's class grammar (a leading `!`/`^`, a literal first `]`,
+/// `\`-escapes, `[:name:]` tokens) and rejects the malformed classes `globset`/fd reject.
+priv fn glob_class_end(text: str, open: u64) -> (u64, Option<str>) {
+    let n: u64 = text.len
+    let j: u64 = open + 1u64
+    if j < n && (text.byte(j) == '!' || text.byte(j) == '^') { j += 1u64 }
+    let first: bool = true
+    while j < n {
+        let c: u8 = text.byte(j)
+        if !first && c == ']' { return (j + 1u64, .None) }
+        if c == '[' && j + 1u64 < n && text.byte(j + 1u64) == ':' {
+            let k: u64 = j + 2u64
+            let found: bool = false
+            let close: u64 = 0u64
+            while k + 1u64 < n {
+                if text.byte(k) == ':' && text.byte(k + 1u64) == ']' { close = k + 2u64; found = true; break }
+                k += 1u64
+            }
+            if found {
+                if close < n { j = close; first = false; continue }
+                // `[[:alpha:]`: fd/globset read the token's own `]` as the class close.
+                return (n, .None)
+            }
+        }
+        let v: u64 = c.to_u64()
+        if c == '\\' && j + 1u64 < n {
+            v = text.byte(j + 1u64).to_u64()
+            j += 2u64
+        } else {
+            j += 1u64
+        }
+        first = false
+        if j < n && text.byte(j) == '-' && j + 1u64 < n && text.byte(j + 1u64) != ']' {
+            j += 1u64
+            let w: u64 = 0u64
+            let took: bool = false
+            if j < n {
+                if text.byte(j) == '\\' && j + 1u64 < n { w = text.byte(j + 1u64).to_u64(); took = true; j += 2u64 }
+                else { w = text.byte(j).to_u64(); took = true; j += 1u64 }
+            }
+            if took && w < v {
+                let lo: str = std.text.from_utf8_lossy([v.to_u8()])
+                let hi: str = std.text.from_utf8_lossy([w.to_u8()])
+                return (j, .Some("invalid range; '$lo' > '$hi'"))
+            }
+        }
+    }
+    (n, .Some("unclosed character class; missing ']'"))
+}
+
+/// The first syntax error fd would refuse in a `-g` glob, or `None` when the matcher reads it.
+/// Classes are validated by [[glob_class_end]]; a brace group must be opened and closed.
+pub fn glob_syntax_error(text: str) -> Option<str> {
+    let n: u64 = text.len
+    let braces: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = text.byte(i)
+        if c == '\\' {
+            if i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+            continue
+        }
+        if c == '{' { braces += 1u64; i += 1u64; continue }
+        if c == '}' {
+            if braces == 0u64 { return .Some("unopened alternate group; missing '{' (escape it with '[}]')") }
+            braces -= 1u64; i += 1u64; continue
+        }
+        if c == '[' {
+            match glob_class_end(text, i) {
+                (end, .Some(why)) => return .Some(why),
+                (end, .None) => i = end,
+            }
+            continue
+        }
+        i += 1u64
+    }
+    if braces > 0u64 { return .Some("unclosed alternate group; missing '}' (escape it with '[{]')") }
+    .None
+}

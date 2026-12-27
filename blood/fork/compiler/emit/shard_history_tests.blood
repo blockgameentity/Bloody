@@ -1,0 +1,129 @@
+/// Unit tests for `compiler/emit/shard/history.blood`: size cap enforcement and prior-snapshot
+/// preservation.
+namespace blood.emit;
+
+priv fn sht_u64_of_len(bytes: u64) -> u64 {
+    if bytes <= 1u64 { 0u64 } else if bytes >= 10u64 { 0xffffffffffffffffu64 } else { 1u64 << ((bytes - 1u64) * 7u64) }
+}
+
+/// Build a `ShardHistoryRow` whose `bind.Pack` encoding is `want` bytes (for `want` in `10..=82`).
+priv fn sht_row_of_len(bucket: u8, want: u64) -> ShardHistoryRow {
+    let extra = want - 10u64
+    let lens: Vec<u64> = Vec.filled(8u64, 1u64)
+    let rem = extra
+    for i: u64 in 0u64..8u64 {
+        let add = if rem > 9u64 { 9u64 } else { rem }
+        lens[i] = 1u64 + add
+        rem = rem - add
+    }
+    let spec = blood.Hash {
+        a: sht_u64_of_len(lens[0]), b: sht_u64_of_len(lens[1]),
+        c: sht_u64_of_len(lens[2]), d: sht_u64_of_len(lens[3]),
+    }
+    let names = blood.Hash {
+        a: sht_u64_of_len(lens[4]), b: sht_u64_of_len(lens[5]),
+        c: sht_u64_of_len(lens[6]), d: sht_u64_of_len(lens[7]),
+    }
+    ShardHistoryRow { bucket: ShardBucket.body(bucket), spec, names }
+}
+
+/// Return `(body_len, frame_len)` for `rows` using the exact framing `shard_history_save` writes.
+priv fn sht_measure_frame(body: [u8]) -> u64 {
+    let digest = blood.digest(SHARD_HISTORY_DOMAIN, body)
+    let wrap: Vec<u8> = []
+    bind.Pack.pack(digest, mut wrap.items)
+    bind.Pack.pack(body.len(), mut wrap.items)
+    wrap.len() + body.len()
+}
+
+/// Tune the final row of `rows` (with packed `prefix` of `rows[0..n-1]`) so the framed byte length
+/// equals `target_frame`, returning `(body_len, frame_len)`.
+priv fn sht_tune_last(mut rows: Vec<ShardHistoryRow>, mut body: Vec<u8>, prefix_len: u64, target_frame: u64) -> (u64, u64) {
+    let last_idx = rows.len() - 1u64
+    let want: u64 = 46u64
+    for step: u64 in 0u64..32u64 {
+        let row = sht_row_of_len((step % 256u64).to_u8(), want)
+        body.truncate(prefix_len)
+        bind.Pack.pack(row, mut body.items)
+        let flen = sht_measure_frame(body.view_of())
+        if flen == target_frame {
+            rows[last_idx] = row
+            return (body.len(), flen)
+        }
+        if flen < target_frame {
+            let diff = target_frame - flen
+            if want + diff <= 82u64 { want = want + diff } else { want = 82u64 }
+        } else {
+            let diff = flen - target_frame
+            if want > 10u64 + diff { want = want - diff } else { want = 10u64 }
+        }
+    }
+    assert false
+    (0u64, 0u64)
+}
+
+test "shard_history_save enforces SHARD_HISTORY_MAX_BYTES without clobbering prior history" {
+    provide { std.os.Libc } {
+        let dir = std.os.temp_dir("/tmp", "shard-history-cap")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let path = "$dir/h.v1"
+        let a = ShardHistoryRow { bucket: ShardBucket.body(3u8), spec: ed_hash(1u64), names: ed_hash(10u64) }
+        let b = ShardHistoryRow { bucket: ShardBucket.std_archive(7u8), spec: ed_hash(2u64), names: ed_hash(20u64) }
+        assert shard_history_save(path, [a, b])
+
+        let hold_fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+        defer { std.os.close_quiet(move hold_fd) }
+        let before_id = std.sys.stat_meta(std.os.lstat(path)?).file_id()
+
+        let wide = sht_row_of_len(0u8, 82u64)
+        let wide_len = blood.codec.pack(wide).len()
+        assert wide_len == 82u64
+
+        // `body` itself exceeds `SHARD_HISTORY_MAX_BYTES`: returns `false`, preserves prior file.
+        let body_over: Vec<ShardHistoryRow> = Vec.filled(SHARD_HISTORY_MAX_BYTES / wide_len + 2u64, wide)
+        assert !shard_history_save(path, move body_over)
+        let after_body_id = std.sys.stat_meta(std.os.lstat(path)?).file_id()
+        if before_id is Option.Some { .. } { assert after_body_id == before_id }
+        let kept1 = shard_history_load(path) ?? []
+        assert kept1.len() == 2u64 && kept1[0].bucket == ShardBucket.body(3u8) && kept1[1].bucket == ShardBucket.std_archive(7u8)
+        assert std.os.list_dir(dir)?.len() == 1u64
+
+        // Absent path receives no file when the snapshot is oversized.
+        let absent = "$dir/absent.v1"
+        let absent_over: Vec<ShardHistoryRow> = Vec.filled(SHARD_HISTORY_MAX_BYTES / wide_len + 2u64, wide)
+        assert !shard_history_save(absent, move absent_over)
+        assert !emit_regular_file_present(absent, false)
+        assert std.os.list_dir(dir)?.len() == 1u64
+
+        // Prepare a row count where tuning the last row (10..=82 bytes) spans `SHARD_HISTORY_MAX_BYTES`
+        // and `+ 1` while keeping `body.len() <= SHARD_HISTORY_MAX_BYTES`.
+        let n_rows = (SHARD_HISTORY_MAX_BYTES - 60u64) / wide_len + 1u64
+        let rows: Vec<ShardHistoryRow> = Vec.filled(n_rows, wide)
+        let body: Vec<u8> = Vec.with_capacity(SHARD_HISTORY_MAX_BYTES + 128u64)
+        bind.Pack.pack(n_rows, mut body.items)
+        for _i: u64 in 0u64..(n_rows - 1u64) { bind.Pack.pack(wide, mut body.items) }
+        let prefix_len = body.len()
+        assert prefix_len + 82u64 <= SHARD_HISTORY_MAX_BYTES
+        assert prefix_len + 10u64 + 44u64 < SHARD_HISTORY_MAX_BYTES
+        assert prefix_len + 82u64 + 40u64 > SHARD_HISTORY_MAX_BYTES + 1u64
+
+        // `body.len() <= SHARD_HISTORY_MAX_BYTES < frame.len()` (exact `+ 1`): rejected, prior kept.
+        let (over_blen, over_flen) = sht_tune_last(mut rows, mut body, prefix_len, SHARD_HISTORY_MAX_BYTES + 1u64)
+        assert over_blen <= SHARD_HISTORY_MAX_BYTES && over_flen == SHARD_HISTORY_MAX_BYTES + 1u64
+        assert !shard_history_save(path, rows.clone())
+        let after_wrap_id = std.sys.stat_meta(std.os.lstat(path)?).file_id()
+        if before_id is Option.Some { .. } { assert after_wrap_id == before_id }
+        let kept2 = shard_history_load(path) ?? []
+        assert kept2.len() == 2u64 && kept2[0].bucket == ShardBucket.body(3u8) && kept2[1].bucket == ShardBucket.std_archive(7u8)
+        assert std.os.list_dir(dir)?.len() == 1u64
+
+        // Exact `frame.len() == SHARD_HISTORY_MAX_BYTES` boundary: accepted and loads back.
+        let (fit_blen, fit_flen) = sht_tune_last(mut rows, mut body, prefix_len, SHARD_HISTORY_MAX_BYTES)
+        assert fit_blen < SHARD_HISTORY_MAX_BYTES && fit_flen == SHARD_HISTORY_MAX_BYTES
+        let exact_path = "$dir/exact.v1"
+        assert shard_history_save(exact_path, move rows)
+        assert std.sys.stat_meta(std.os.lstat(exact_path)?).len == SHARD_HISTORY_MAX_BYTES
+        let loaded = shard_history_load(exact_path) ?? []
+        assert loaded.len() == n_rows
+    }
+}

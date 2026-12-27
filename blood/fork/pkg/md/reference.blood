@@ -1,0 +1,309 @@
+namespace md
+
+priv struct RefBook {
+    priv bytes: Out
+    priv map: Map<str, Target>
+    priv key_bytes: u64
+}
+
+priv fn ref_book_new() -> RefBook {
+    RefBook { bytes: Out.new(0), map: Map.new(), key_bytes: 0 }
+}
+
+/// Live byte usage of stored reference definitions (excluding spare capacity).
+priv fn ref_book_bytes(refs: RefBook) -> u64 {
+    out_len(refs.bytes)
+        + refs.key_bytes
+        + refs.map.len() * (std.mem.size_of<str>() + std.mem.size_of<Target>())
+}
+
+@inline
+priv fn label_space(b: u8) -> bool {
+    is_space(b) || b == '\n' || b == '\r'
+}
+
+/// First unescaped close of a nonempty link label. Count source scalars,
+/// including backslashes, before folding. An inner '[' disqualifies it.
+priv fn label_end(s: [u8], open: u64) -> Option<u64> {
+    let i = open + 1
+    let count: u64 = 0
+    let text = false
+    while i < s.len && count <= 999 {
+        let b = s[i]
+        if b == '[' { return .None }
+        if b == ']' {
+            if text { return .Some(i) }
+            return .None
+        }
+        if !label_space(b) { text = true }
+        if (b & 0xc0) != 0x80 { count += 1 }
+        if b == '\\' && i + 1 < s.len && inl_punct(s[i + 1]) {
+            count += 1
+            i += 1
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The key is folded source text, not rendered inline content. Pending
+/// whitespace is emitted only if another non-whitespace scalar follows.
+priv fn label_key(s: [u8], open: u64, close: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(close - open - 1)
+    let pending = false
+    let i = open + 1
+    while i < close {
+        let b = s[i]
+        if label_space(b) {
+            pending = out.len() > 0
+            i += 1
+            continue
+        }
+        if pending { out.push_byte(' '); pending = false }
+        if b < 128 {
+            out.push_byte(std.text.ascii_lower(b))
+            i += 1
+        } else {
+            let (cp, next) = md_scalar(s, i)
+            push_fold(mut out, cp)
+            i = next
+        }
+    }
+    out.into_str() ?? ""
+}
+
+/// True when `s[from..to]` is already case-folded ASCII with no label whitespace or uppercase.
+/// Index `i` stays within `from..=to <= s.len`.
+@inline(always) @overflow(wrap)
+priv fn ref_is_folded_ascii(s: [u8], from: u64, to: u64) -> bool {
+    let i: u64 = from
+    while i < to {
+        let b: u8 = s[i]
+        if b <= 32u8 || b >= 127u8 || (b - 65u8) <= 25u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Fold and look up `s[open + 1..close]` in `refs.map` without allocating on ASCII labels
+/// up to 128 bytes (falling back to `label_key` for longer or non-ASCII labels).
+@overflow(wrap)
+priv fn ref_lookup(refs: RefBook, s: [u8], open: u64, close: u64) -> Option<Target> {
+    if ref_is_folded_ascii(s, open + 1u64, close) {
+        return refs.map.lookup_bytes(s[open + 1u64..close])
+    }
+    let raw_len: u64 = close - open - 1u64
+    if raw_len <= 128u64 {
+        let buf: [u8; 128] = [0u8; 128]
+        let pos: u64 = 0u64
+        let pending: bool = false
+        let ascii: bool = true
+        let i: u64 = open + 1u64
+        while i < close {
+            let b: u8 = s[i]
+            if b >= 128u8 { ascii = false; break }
+            if b <= 32u8 && label_space(b) {
+                pending = pos > 0u64
+            } else {
+                if pending { buf[pos] = ' '; pos += 1u64; pending = false }
+                buf[pos] = if (b - 65u8) <= 25u8 { b | 32u8 } else { b }
+                pos += 1u64
+            }
+            i += 1u64
+        }
+        if ascii { return refs.map.lookup_bytes(buf[0..pos]) }
+    }
+    refs.map.lookup_str(label_key(s, open, close))
+}
+
+/// Resolve full, collapsed and shortcut forms. An explicit second label
+/// takes precedence even if it has no definition (§6.3).
+priv fn ref_resolve(refs: RefBook, s: [u8], open: u64, close: u64) -> Option<(Target, u64)> {
+    if refs.map.len() == 0 { return .None }
+    let after = close + 1
+    let end = after
+    if after < s.len && s[after] == '[' {
+        if after + 1 < s.len && s[after + 1] == ']' { end += 2 }
+        else if label_end(s, after) is .Some(last) {
+            let .Some(record) = ref_lookup(refs, s, after, last) else { return .None }
+            return .Some((record, last + 1))
+        }
+    }
+    let .Some(last) = label_end(s, open) else { return .None }
+    if last != close { return .None }
+    let .Some(record) = ref_lookup(refs, s, open, close) else { return .None }
+    .Some((record, end))
+}
+
+/// If an attempted title on a later line fails, the previous line is
+/// still a complete definition. Trailing junk on the *same* line is fatal.
+priv fn definition_tail(s: [u8], after: u64) -> Option<(Option<Span>, u64)> {
+    let last = after_spaces(s, after)
+    let at = if last < s.len && s[last] == '\n' { after_spaces(s, last + 1) } else { last }
+    if at > after && title_span(s, at) is .Some(title) {
+        let end = after_spaces(s, title.end + 1)
+        if end == s.len { return .Some((.Some(title), end)) }
+        if s[end] == '\n' { return .Some((.Some(title), end + 1)) }
+    }
+    if last < s.len && s[last] != '\n' { return .None }
+    .Some((.None, if last < s.len { last + 1 } else { last }))
+}
+
+/// The block reader supplies a deindented, LF-normalized paragraph. Consume
+/// definitions only at its start. Recording is idempotent across replay.
+priv fn ref_prefix(s: [u8], mut refs: RefBook) -> u64 {
+    let i: u64 = 0
+    while i < s.len && s[i] == '[' {
+        let .Some(close) = label_end(s, i) else { break }
+        if close + 1 >= s.len || s[close + 1] != ':' { break }
+        // CommonMark §4.7 permits only spaces/tabs and at most one line ending after ':'.
+        let at = raw_skip_ws(s, close + 2)
+        let .Some(dst) = destination(s, at) else { break }
+        let (span, after) = dst
+        if at == after { break }
+        let .Some(tail) = definition_tail(s, after) else { break }
+        let (title, end) = tail
+        let key_opt: Option<str> = if ref_is_folded_ascii(s, i + 1u64, close) {
+            let raw = s[i + 1u64..close]
+            if refs.map.lookup_bytes(raw) is .None { .Some(std.text.from_utf8_lossy(raw)) } else { .None }
+        } else if ref_lookup(refs, s, i, close) is .None {
+            .Some(label_key(s, i, close))
+        } else {
+            .None
+        }
+        if key_opt is .Some(key) {
+            refs.key_bytes += key.len
+            let target = store_target(s, span, title, .Document, mut refs.bytes)
+            refs.map.insert(move key, target)
+        }
+        i = end
+    }
+    i
+}
+
+/// std.text.fold_char is the simple fold. The 104 multi-scalar expansions
+/// below are all status F rows of `CaseFolding.txt`
+/// (Unicode 16.0), ordered by code point.
+priv struct Fold {
+    priv key: u32
+    priv value: str
+}
+
+priv const EXPANSIONS: [Fold; 104] = [
+    Fold { key: 0x00df, value: "ss" },
+    Fold { key: 0x0130, value: "i\u{307}" },
+    Fold { key: 0x0149, value: "\u{2bc}n" },
+    Fold { key: 0x01f0, value: "j\u{30c}" },
+    Fold { key: 0x0390, value: "\u{3b9}\u{308}\u{301}" },
+    Fold { key: 0x03b0, value: "\u{3c5}\u{308}\u{301}" },
+    Fold { key: 0x0587, value: "\u{565}\u{582}" },
+    Fold { key: 0x1e96, value: "h\u{331}" },
+    Fold { key: 0x1e97, value: "t\u{308}" },
+    Fold { key: 0x1e98, value: "w\u{30a}" },
+    Fold { key: 0x1e99, value: "y\u{30a}" },
+    Fold { key: 0x1e9a, value: "a\u{2be}" },
+    Fold { key: 0x1e9e, value: "ss" },
+    Fold { key: 0x1f50, value: "\u{3c5}\u{313}" },
+    Fold { key: 0x1f52, value: "\u{3c5}\u{313}\u{300}" },
+    Fold { key: 0x1f54, value: "\u{3c5}\u{313}\u{301}" },
+    Fold { key: 0x1f56, value: "\u{3c5}\u{313}\u{342}" },
+    Fold { key: 0x1f80, value: "\u{1f00}\u{3b9}" },
+    Fold { key: 0x1f81, value: "\u{1f01}\u{3b9}" },
+    Fold { key: 0x1f82, value: "\u{1f02}\u{3b9}" },
+    Fold { key: 0x1f83, value: "\u{1f03}\u{3b9}" },
+    Fold { key: 0x1f84, value: "\u{1f04}\u{3b9}" },
+    Fold { key: 0x1f85, value: "\u{1f05}\u{3b9}" },
+    Fold { key: 0x1f86, value: "\u{1f06}\u{3b9}" },
+    Fold { key: 0x1f87, value: "\u{1f07}\u{3b9}" },
+    Fold { key: 0x1f88, value: "\u{1f00}\u{3b9}" },
+    Fold { key: 0x1f89, value: "\u{1f01}\u{3b9}" },
+    Fold { key: 0x1f8a, value: "\u{1f02}\u{3b9}" },
+    Fold { key: 0x1f8b, value: "\u{1f03}\u{3b9}" },
+    Fold { key: 0x1f8c, value: "\u{1f04}\u{3b9}" },
+    Fold { key: 0x1f8d, value: "\u{1f05}\u{3b9}" },
+    Fold { key: 0x1f8e, value: "\u{1f06}\u{3b9}" },
+    Fold { key: 0x1f8f, value: "\u{1f07}\u{3b9}" },
+    Fold { key: 0x1f90, value: "\u{1f20}\u{3b9}" },
+    Fold { key: 0x1f91, value: "\u{1f21}\u{3b9}" },
+    Fold { key: 0x1f92, value: "\u{1f22}\u{3b9}" },
+    Fold { key: 0x1f93, value: "\u{1f23}\u{3b9}" },
+    Fold { key: 0x1f94, value: "\u{1f24}\u{3b9}" },
+    Fold { key: 0x1f95, value: "\u{1f25}\u{3b9}" },
+    Fold { key: 0x1f96, value: "\u{1f26}\u{3b9}" },
+    Fold { key: 0x1f97, value: "\u{1f27}\u{3b9}" },
+    Fold { key: 0x1f98, value: "\u{1f20}\u{3b9}" },
+    Fold { key: 0x1f99, value: "\u{1f21}\u{3b9}" },
+    Fold { key: 0x1f9a, value: "\u{1f22}\u{3b9}" },
+    Fold { key: 0x1f9b, value: "\u{1f23}\u{3b9}" },
+    Fold { key: 0x1f9c, value: "\u{1f24}\u{3b9}" },
+    Fold { key: 0x1f9d, value: "\u{1f25}\u{3b9}" },
+    Fold { key: 0x1f9e, value: "\u{1f26}\u{3b9}" },
+    Fold { key: 0x1f9f, value: "\u{1f27}\u{3b9}" },
+    Fold { key: 0x1fa0, value: "\u{1f60}\u{3b9}" },
+    Fold { key: 0x1fa1, value: "\u{1f61}\u{3b9}" },
+    Fold { key: 0x1fa2, value: "\u{1f62}\u{3b9}" },
+    Fold { key: 0x1fa3, value: "\u{1f63}\u{3b9}" },
+    Fold { key: 0x1fa4, value: "\u{1f64}\u{3b9}" },
+    Fold { key: 0x1fa5, value: "\u{1f65}\u{3b9}" },
+    Fold { key: 0x1fa6, value: "\u{1f66}\u{3b9}" },
+    Fold { key: 0x1fa7, value: "\u{1f67}\u{3b9}" },
+    Fold { key: 0x1fa8, value: "\u{1f60}\u{3b9}" },
+    Fold { key: 0x1fa9, value: "\u{1f61}\u{3b9}" },
+    Fold { key: 0x1faa, value: "\u{1f62}\u{3b9}" },
+    Fold { key: 0x1fab, value: "\u{1f63}\u{3b9}" },
+    Fold { key: 0x1fac, value: "\u{1f64}\u{3b9}" },
+    Fold { key: 0x1fad, value: "\u{1f65}\u{3b9}" },
+    Fold { key: 0x1fae, value: "\u{1f66}\u{3b9}" },
+    Fold { key: 0x1faf, value: "\u{1f67}\u{3b9}" },
+    Fold { key: 0x1fb2, value: "\u{1f70}\u{3b9}" },
+    Fold { key: 0x1fb3, value: "\u{3b1}\u{3b9}" },
+    Fold { key: 0x1fb4, value: "\u{3ac}\u{3b9}" },
+    Fold { key: 0x1fb6, value: "\u{3b1}\u{342}" },
+    Fold { key: 0x1fb7, value: "\u{3b1}\u{342}\u{3b9}" },
+    Fold { key: 0x1fbc, value: "\u{3b1}\u{3b9}" },
+    Fold { key: 0x1fc2, value: "\u{1f74}\u{3b9}" },
+    Fold { key: 0x1fc3, value: "\u{3b7}\u{3b9}" },
+    Fold { key: 0x1fc4, value: "\u{3ae}\u{3b9}" },
+    Fold { key: 0x1fc6, value: "\u{3b7}\u{342}" },
+    Fold { key: 0x1fc7, value: "\u{3b7}\u{342}\u{3b9}" },
+    Fold { key: 0x1fcc, value: "\u{3b7}\u{3b9}" },
+    Fold { key: 0x1fd2, value: "\u{3b9}\u{308}\u{300}" },
+    Fold { key: 0x1fd3, value: "\u{3b9}\u{308}\u{301}" },
+    Fold { key: 0x1fd6, value: "\u{3b9}\u{342}" },
+    Fold { key: 0x1fd7, value: "\u{3b9}\u{308}\u{342}" },
+    Fold { key: 0x1fe2, value: "\u{3c5}\u{308}\u{300}" },
+    Fold { key: 0x1fe3, value: "\u{3c5}\u{308}\u{301}" },
+    Fold { key: 0x1fe4, value: "\u{3c1}\u{313}" },
+    Fold { key: 0x1fe6, value: "\u{3c5}\u{342}" },
+    Fold { key: 0x1fe7, value: "\u{3c5}\u{308}\u{342}" },
+    Fold { key: 0x1ff2, value: "\u{1f7c}\u{3b9}" },
+    Fold { key: 0x1ff3, value: "\u{3c9}\u{3b9}" },
+    Fold { key: 0x1ff4, value: "\u{3ce}\u{3b9}" },
+    Fold { key: 0x1ff6, value: "\u{3c9}\u{342}" },
+    Fold { key: 0x1ff7, value: "\u{3c9}\u{342}\u{3b9}" },
+    Fold { key: 0x1ffc, value: "\u{3c9}\u{3b9}" },
+    Fold { key: 0xfb00, value: "ff" },
+    Fold { key: 0xfb01, value: "fi" },
+    Fold { key: 0xfb02, value: "fl" },
+    Fold { key: 0xfb03, value: "ffi" },
+    Fold { key: 0xfb04, value: "ffl" },
+    Fold { key: 0xfb05, value: "st" },
+    Fold { key: 0xfb06, value: "st" },
+    Fold { key: 0xfb13, value: "\u{574}\u{576}" },
+    Fold { key: 0xfb14, value: "\u{574}\u{565}" },
+    Fold { key: 0xfb15, value: "\u{574}\u{56b}" },
+    Fold { key: 0xfb16, value: "\u{57e}\u{576}" },
+    Fold { key: 0xfb17, value: "\u{574}\u{56d}" },
+]
+
+priv fn push_fold(mut out: std.bytes.Bytes, cp: u32) {
+    let lo: u64 = 0
+    let hi: u64 = EXPANSIONS.len()
+    while lo < hi {
+        let mid = (lo + hi) >> 1
+        let key = EXPANSIONS[mid].key
+        if key == cp { out.push_str(EXPANSIONS[mid].value); return }
+        if key < cp { lo = mid + 1 } else { hi = mid }
+    }
+    let _ = out.push_scalar(std.text.fold_char(std.text.Char(cp)))
+}

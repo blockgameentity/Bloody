@@ -1,0 +1,1520 @@
+/// Lowers the AST into IR with an iterative work stack.
+namespace bawk2;
+
+// ─── Pass 1: Iterative AST -> IR Lowering ────────────────────────────────────
+
+@derive(Copy, std.Eq)
+priv struct ValRef {
+    pub bank: u8,
+    pub reg: u32,
+}
+
+@derive(Copy, std.Eq)
+priv struct LoopCtx {
+    pub break_lbl: u32,
+    pub cont_lbl: u32,
+    pub forin_depth: u32,
+}
+
+@derive(Copy, std.Eq)
+priv enum VarLoc {
+    Local { slot: u32 },
+    Global { id: u32 },
+    Special { sv: SpecialVar },
+    Argv,
+    Environ,
+}
+
+priv fn resolve_var(mut ctx: OptCtx, fi: u64, name: str, line: u32) -> VarLoc fails { CompileError } {
+    if name == "ARGV" { return VarLoc.Argv }
+    if name == "ENVIRON" { return VarLoc.Environ }
+    if classify_special_var(name) is .Some(sv) { return VarLoc.Special { sv } }
+    if fi >= FN_USER_BASE.to_u64() {
+        if ctx.funcs[fi].local_map.lookup_str(name) is .Some(slot) { return VarLoc.Local { slot } }
+    }
+    let gid: u32 = ensure_global(mut ctx, name, line)?
+    VarLoc.Global { id: gid }
+}
+
+priv fn resolve_array_var(mut ctx: OptCtx, fi: u64, name: str, line: u32) -> (u8, u32) fails { CompileError } {
+    if name == "ARGV" { return (ARR_KIND_ARGV, 0u32) }
+    if name == "ENVIRON" { return (ARR_KIND_ENVIRON, 0u32) }
+    if classify_special_var(name) is .Some(_) {
+        fail CompileError { line, msg: "cannot index special scalar variable as array" }
+    }
+    if fi >= FN_USER_BASE.to_u64() {
+        if ctx.funcs[fi].local_map.lookup_str(name) is .Some(slot) {
+            if ctx.funcs[fi].local_kinds[slot.to_u64()] is SymKind.Scalar {
+                fail CompileError { line, msg: "parameter used as both scalar and array" }
+            }
+            ctx.funcs[fi].local_kinds[slot.to_u64()] = SymKind.Array
+            return (ARR_KIND_LOCAL, slot)
+        }
+    }
+    let gid: u32 = ensure_global(mut ctx, name, line)?
+    if ctx.global_kinds[gid.to_u64()] is SymKind.Scalar {
+        fail CompileError { line, msg: "global variable used as both scalar and array" }
+    }
+    ctx.global_kinds[gid.to_u64()] = SymKind.Array;
+    (ARR_KIND_GLOBAL, gid)
+}
+
+priv fn coerce_to_v(mut ctx: OptCtx, fi: u64, vr: ValRef, line: u32) -> u32 {
+    if vr.bank == BANK_V { return vr.reg }
+    if vr.bank == BANK_I {
+        let dst: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_INT })
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.I2V, 0u8, dst, vr.reg, 0u32, line))
+        return dst
+    }
+    let dst: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_FLOAT })
+    ctx.funcs[fi].insts.push(mk_ir(IrKind.F2V, 0u8, dst, vr.reg, 0u32, line))
+    dst
+}
+
+priv fn coerce_to_f(mut ctx: OptCtx, fi: u64, vr: ValRef, line: u32) -> u32 {
+    if vr.bank == BANK_F { return vr.reg }
+    if vr.bank == BANK_I {
+        let dst: u32 = fresh_f(mut ctx.funcs[fi], true)
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.I2F, 0u8, dst, vr.reg, 0u32, line))
+        return dst
+    }
+    let dst: u32 = fresh_f(mut ctx.funcs[fi], false)
+    ctx.funcs[fi].insts.push(mk_ir(IrKind.V2F, 0u8, dst, vr.reg, 0u32, line))
+    dst
+}
+
+priv fn coerce_to_i_int(mut ctx: OptCtx, fi: u64, vr: ValRef, line: u32) -> u32 {
+    if vr.bank == BANK_I { return vr.reg }
+    if vr.bank == BANK_F {
+        let dst: u32 = fresh_i(mut ctx.funcs[fi], false)
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.F2I, 0u8, dst, vr.reg, 0u32, line))
+        return dst
+    }
+    let dst: u32 = fresh_i(mut ctx.funcs[fi], false)
+    ctx.funcs[fi].insts.push(mk_ir(IrKind.V2I, 0u8, dst, vr.reg, 0u32, line))
+    dst
+}
+
+priv fn coerce_to_bool(mut ctx: OptCtx, fi: u64, vr: ValRef, line: u32) -> u32 fails { CompileError } {
+    if vr.bank == BANK_I {
+        if ctx.funcs[fi].i_is_bool[vr.reg.to_u64()] {
+            return vr.reg
+        }
+        let zc: u32 = add_i_const(mut ctx, 0, line)?
+        let zr: u32 = fresh_i(mut ctx.funcs[fi], true)
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstI, 0u8, zr, zc, 0u32, line))
+        let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.CmpI, RelOp.Ne.bytecode_tag(), dst, vr.reg, zr, line))
+        return dst
+    }
+    if vr.bank == BANK_F {
+        let zc: u32 = add_f_const(mut ctx, 0.0, line)?
+        let zr: u32 = fresh_f(mut ctx.funcs[fi], true)
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstF, 0u8, zr, zc, 0u32, line))
+        let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.CmpF, RelOp.Ne.bytecode_tag(), dst, vr.reg, zr, line))
+        return dst
+    }
+    let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+    ctx.funcs[fi].insts.push(mk_ir(IrKind.V2I, 1u8, dst, vr.reg, 0u32, line))
+    dst
+}
+
+priv fn emit_forin_unwind(mut ctx: OptCtx, fi: u64, count: u32, line: u32) {
+    for _ in 0..count {
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.ForInEnd, 0u8, 0u32, 0u32, 0u32, line))
+    }
+}
+
+priv fn expr_const_field(ast: ProgramAst, eid: ExprId) -> Option<u32> {
+    let cur: ExprId = eid
+    loop {
+        match ast.exprs[cur.raw.to_u64()] {
+            .Group { expr } => { cur = expr },
+            .NumLit { val } => {
+                if val.is_finite() && val >= 0.0 && val <= MAX_FIELD_INDEX.to_f64() && val.floor() == val {
+                    return .Some(val.to_u32())
+                }
+                return .None
+            },
+            _ => return .None,
+        }
+    }
+}
+
+priv fn unwrap_group(ast: ProgramAst, eid: ExprId) -> ExprId {
+    let cur: ExprId = eid
+    loop {
+        match ast.exprs[cur.raw.to_u64()] {
+            .Group { expr } => { cur = expr },
+            _ => return cur,
+        }
+    }
+}
+
+priv fn emit_load_rec0(mut ctx: OptCtx, fi: u64, line: u32) -> u32 {
+    let dst: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_RECSPAN | AWK_TY_STR | AWK_TY_STRNUM })
+    ctx.funcs[fi].insts.push(mk_ir(IrKind.LdFldV, 1u8, dst, 0u32, 0u32, line))
+    dst
+}
+
+@derive(Copy, std.Eq)
+priv struct LvalInfo {
+    pub kind: u32,
+    pub slot: u32,
+    pub key_vreg: u32,
+    pub arr_kind: u8,
+}
+
+priv fn emit_v(mut ctx: OptCtx, fi: u64, ty_bits: u8, op: IrKind, flags: u8, a: u32, b: u32, line: u32) -> ValRef {
+    let r: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: ty_bits })
+    ctx.funcs[fi].insts.push(mk_ir(op, flags, r, a, b, line))
+    ValRef { bank: BANK_V, reg: r }
+}
+
+priv fn emit_lval_load(mut ctx: OptCtx, fi: u64, lv: LvalInfo, line: u32) -> ValRef {
+    let fld_bits: u8 = AWK_TY_RECSPAN | AWK_TY_STR | AWK_TY_STRNUM
+    if lv.kind == TGT_GLOBAL_V { return emit_v(mut ctx, fi, AWK_TY_ANY, IrKind.LdG, BANK_V, lv.slot, 0u32, line) }
+    if lv.kind == TGT_LOCAL_V { return emit_v(mut ctx, fi, AWK_TY_ANY, IrKind.LdL, BANK_V, lv.slot, 0u32, line) }
+    if lv.kind == TGT_SPECIAL { return emit_v(mut ctx, fi, AWK_TY_ANY, IrKind.LdSpec, 0u8, lv.slot, 0u32, line) }
+    if lv.kind == TGT_FLD_CONST { return emit_v(mut ctx, fi, fld_bits, IrKind.LdFldV, 1u8, lv.slot, 0u32, line) }
+    if lv.kind == TGT_FLD_IREG { return emit_v(mut ctx, fi, fld_bits, IrKind.LdFldV, 0u8, lv.slot, 0u32, line) }
+    emit_v(mut ctx, fi, AWK_TY_ANY, IrKind.ArrLd, lv.arr_kind, lv.slot, lv.key_vreg, line)
+}
+
+priv fn emit_lval_store(mut ctx: OptCtx, fi: u64, lv: LvalInfo, vr: ValRef, line: u32) {
+    let reg: u32 = coerce_to_v(mut ctx, fi, vr, line)
+    if lv.kind == TGT_GLOBAL_V {
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.StG, BANK_V, lv.slot, reg, 0u32, line))
+        return
+    }
+    if lv.kind == TGT_LOCAL_V {
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.StL, BANK_V, lv.slot, reg, 0u32, line))
+        return
+    }
+    if lv.kind == TGT_SPECIAL {
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.StSpec, 0u8, lv.slot, reg, 0u32, line))
+        return
+    }
+    if lv.kind == TGT_FLD_CONST {
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.StFld, 1u8, lv.slot, reg, 0u32, line))
+        return
+    }
+    if lv.kind == TGT_FLD_IREG {
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.StFld, 0u8, lv.slot, reg, 0u32, line))
+        return
+    }
+    ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrSt, lv.arr_kind, lv.slot, lv.key_vreg, reg, line))
+}
+
+@derive(Copy, std.Eq)
+priv enum Task {
+    Stmt { sid: u32 },
+    Expr { eid: u32, need_val: bool },
+    Lval { eid: u32 },
+    JoinKeys { n: u32, line: u32 },
+    DropVal,
+    CoerceTopToV { line: u32 },
+    EmitLabel { lbl: u32 },
+    EmitJmp { lbl: u32 },
+    JmpIfFalse { lbl: u32, line: u32 },
+    JmpIfTrue { lbl: u32, line: u32 },
+    UnaryDone { op: UnOp, line: u32, need_val: bool },
+    BinaryDone { op: BinOp, line: u32, need_val: bool },
+    RelDone { op: RelOp, line: u32, need_val: bool },
+    FieldDone { line: u32, need_val: bool },
+    LvalFieldDone,
+    LvalIndexDone { eid: u32, line: u32 },
+    IndexDone { eid: u32, line: u32, need_val: bool },
+    InArrayDone { eid: u32, line: u32, need_val: bool },
+    MatchConstDone { re_idx: u32, neg: bool, line: u32, need_val: bool },
+    LogicMid { is_and: bool, rhs: u32, res_i: u32, done_lbl: u32, line: u32 },
+    LogicEnd { res_i: u32, done_lbl: u32, line: u32, need_val: bool },
+    TernMid { then_e: u32, else_e: u32, res_v: u32, else_lbl: u32, done_lbl: u32, line: u32 },
+    TernStoreThen { res_v: u32, done_lbl: u32, line: u32 },
+    TernEnd { res_v: u32, done_lbl: u32, line: u32, need_val: bool },
+    AssignDone { op: AssignOp, line: u32, need_val: bool },
+    IncrDone { kind: IncrKind, line: u32, need_val: bool },
+    BuiltinDone { eid: u32, func: BuiltinFn, argc: u32, line: u32, need_val: bool, sep_is_regex: bool },
+    SubDone { mode: SubMode, has_const_re: bool, re_idx: u32, has_target: bool, line: u32, need_val: bool },
+    CallDone { eid: u32, argc: u32, line: u32, need_val: bool },
+    CallArgVar { eid: u32, line: u32 },
+    GetlineDone { has_tgt: bool, has_src: bool, is_pipe: bool, line: u32, need_val: bool },
+    PrintDone { is_printf: bool, argc: u32, redir: RedirKind, has_tgt: bool, fmt_eid: u32, has_fmt_eid: bool, line: u32 },
+    IfCondDone { then_s: u32, has_else: bool, else_s: u32, line: u32 },
+    DelElemDone { sid: u32, line: u32 },
+    PushLoop { break_lbl: u32, cont_lbl: u32 },
+    PopLoop,
+    ForInInit { sid: u32, body: u32, head_lbl: u32, break_lbl: u32, line: u32 },
+    ForInPop,
+    ExitDone { has_code: bool, line: u32 },
+    ReturnDone { has_val: bool, line: u32 },
+    RangeRuleStart { gid: u32, end_e: u32, has_act: bool, act_s: u32, skip_lbl: u32, line: u32 },
+    RangeRuleEnd { gid: u32, line: u32 },
+    PushConstStr { sc: u32, line: u32 },
+    RangeCheck { gid: u32, active_lbl: u32, line: u32 },
+}
+
+priv fn push_join_keys(mut stack: Vec<Task>, keys: Vec<ExprId>, line: u32) {
+    let n: u64 = keys.len()
+    stack.push(Task.JoinKeys { n: n.to_u32(), line })
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        stack.push(Task.Expr { eid: keys[i].raw, need_val: true })
+    }
+}
+
+priv fn emit_arith_assign(mut ctx: OptCtx, fi: u64, op: AssignOp, lv: LvalInfo, cur: ValRef, rhs: ValRef, line: u32) -> ValRef {
+    let lf: u32 = coerce_to_f(mut ctx, fi, cur, line)
+    let rf: u32 = coerce_to_f(mut ctx, fi, rhs, line)
+    let dst: u32 = fresh_f(mut ctx.funcs[fi], false)
+    match op {
+        .Set => (),
+        .Add => ctx.funcs[fi].insts.push(mk_ir(IrKind.AddF, 0u8, dst, lf, rf, line)),
+        .Sub => ctx.funcs[fi].insts.push(mk_ir(IrKind.SubF, 0u8, dst, lf, rf, line)),
+        .Mul => ctx.funcs[fi].insts.push(mk_ir(IrKind.MulF, 0u8, dst, lf, rf, line)),
+        .Div => ctx.funcs[fi].insts.push(mk_ir(IrKind.DivModF, 0u8, dst, lf, rf, line)),
+        .Mod => ctx.funcs[fi].insts.push(mk_ir(IrKind.DivModF, 1u8, dst, lf, rf, line)),
+        .Pow => ctx.funcs[fi].insts.push(mk_ir(IrKind.PowF, 0u8, dst, lf, rf, line)),
+    }
+    let out: ValRef = ValRef { bank: BANK_F, reg: dst }
+    emit_lval_store(mut ctx, fi, lv, out, line)
+    out
+}
+
+priv fn resolve_scalar_lval(
+    mut ctx: OptCtx, fi: u64, name: str, line: u32, arr_msg: str, builtin_msg: str,
+) -> LvalInfo fails { CompileError } {
+    match resolve_var(mut ctx, fi, name, line)? {
+        .Local { slot } => {
+            if ctx.funcs[fi].local_kinds[slot.to_u64()] is SymKind.Array {
+                fail CompileError { line, msg: arr_msg.clone() }
+            }
+            ctx.funcs[fi].local_kinds[slot.to_u64()] = SymKind.Scalar
+            LvalInfo { kind: TGT_LOCAL_V, slot, key_vreg: 0u32, arr_kind: 0u8 }
+        },
+        .Global { id } => {
+            if ctx.global_kinds[id.to_u64()] is SymKind.Array {
+                fail CompileError { line, msg: arr_msg.clone() }
+            }
+            ctx.global_kinds[id.to_u64()] = SymKind.Scalar
+            LvalInfo { kind: TGT_GLOBAL_V, slot: id, key_vreg: 0u32, arr_kind: 0u8 }
+        },
+        .Special { sv } => LvalInfo { kind: TGT_SPECIAL, slot: sv.bytecode_tag().to_u32(), key_vreg: 0u32, arr_kind: 0u8 },
+        .Argv | .Environ => fail CompileError { line, msg: builtin_msg.clone() },
+    }
+}
+
+priv fn emit_loop_jump(mut ctx: OptCtx, fi: u64, loops: [LoopCtx], forin_depth: u32, is_break: bool, line: u32) fails { CompileError } {
+    if loops.len == 0 {
+        let msg: str = if is_break { "break statement outside of loop" } else { "continue statement outside of loop" }
+        fail CompileError { line, msg }
+    }
+    let lc: LoopCtx = loops[loops.len - 1]
+    if forin_depth > lc.forin_depth {
+        emit_forin_unwind(mut ctx, fi, forin_depth - lc.forin_depth, line)
+    }
+    let lbl: u32 = if is_break { lc.break_lbl } else { lc.cont_lbl }
+    ctx.funcs[fi].insts.push(mk_ir(IrKind.Jmp, 0u8, 0u32, lbl, 0u32, line))
+}
+
+@inline
+priv fn pop_val(mut vals: Vec<ValRef>) -> ValRef {
+    let v: ValRef = vals[vals.len() - 1]
+    vals.truncate(vals.len() - 1)
+    v
+}
+
+@inline
+priv fn pop_lval(mut lvals: Vec<LvalInfo>) -> LvalInfo {
+    let v: LvalInfo = lvals[lvals.len() - 1]
+    lvals.truncate(lvals.len() - 1)
+    v
+}
+
+priv fn run_lower_stack(
+    ast: ProgramAst,
+    mut ctx: OptCtx,
+    mut re_cache: RegexCache,
+    fi: u64,
+    mut stack: Vec<Task>,
+) fails { CompileError } {
+    let vals: Vec<ValRef> = []
+    let lvals: Vec<LvalInfo> = []
+    let loops: Vec<LoopCtx> = []
+    let forin_depth: u32 = 0u32
+
+    while stack.len() > 0 {
+        let task: Task = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        match task {
+            .PushConstStr { sc, line } => {
+                vals.push(emit_v(mut ctx, fi, AWK_TY_STR, IrKind.ConstS, 0u8, sc, 0u32, line))
+            },
+            .RangeCheck { gid, active_lbl, line } => {
+                let st_v: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_INT })
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.LdG, BANK_V, st_v, gid, 0u32, line))
+                let st_b: u32 = fresh_i(mut ctx.funcs[fi], true)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.V2I, 1u8, st_b, st_v, 0u32, line))
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpTrue, 0u8, st_b, active_lbl, 0u32, line))
+            },
+            .CoerceTopToV { line } => {
+                let vr: ValRef = vals[vals.len() - 1]
+                let reg: u32 = coerce_to_v(mut ctx, fi, vr, line)
+                vals[vals.len() - 1] = ValRef { bank: BANK_V, reg }
+            },
+            .DropVal => {
+                if vals.len() > 0 { vals.truncate(vals.len() - 1) }
+            },
+            .EmitLabel { lbl } => {
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.Label, 0u8, lbl, 0u32, 0u32, 0u32))
+            },
+            .EmitJmp { lbl } => {
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.Jmp, 0u8, 0u32, lbl, 0u32, 0u32))
+            },
+            .JmpIfFalse { lbl, line } => {
+                let vr: ValRef = pop_val(mut vals)
+                let br: u32 = coerce_to_bool(mut ctx, fi, vr, line)?
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpFalse, 0u8, br, lbl, 0u32, line))
+            },
+            .JmpIfTrue { lbl, line } => {
+                let vr: ValRef = pop_val(mut vals)
+                let br: u32 = coerce_to_bool(mut ctx, fi, vr, line)?
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpTrue, 0u8, br, lbl, 0u32, line))
+            },
+            .PushLoop { break_lbl, cont_lbl } => {
+                loops.push(LoopCtx { break_lbl, cont_lbl, forin_depth })
+            },
+            .PopLoop => {
+                if loops.len() > 0 { loops.truncate(loops.len() - 1) }
+            },
+            .ForInPop => {
+                if forin_depth > 0u32 { forin_depth -= 1u32 }
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.ForInEnd, 0u8, 0u32, 0u32, 0u32, 0u32))
+            },
+            .JoinKeys { n, line } => {
+                let nu: u64 = n.to_u64()
+                let start: u64 = vals.len() - nu
+                let acc: u32 = coerce_to_v(mut ctx, fi, vals[start], line)
+                let k: u64 = 1
+                while k < nu {
+                    let sep: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_STR })
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.LdSpec, 0u8, sep, SpecialVar.Subsep.bytecode_tag().to_u32(), 0u32, line))
+                    let t1: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_STR })
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.ConcatTake, if k > 1 { 1u8 } else { 0u8 }, t1, acc, sep, line))
+                    let rhs: u32 = coerce_to_v(mut ctx, fi, vals[start + k], line)
+                    let t2: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_STR })
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.ConcatTake, 1u8, t2, t1, rhs, line))
+                    acc = t2
+                    k += 1
+                }
+                vals.truncate(start)
+                vals.push(ValRef { bank: BANK_V, reg: acc })
+            },
+            .Lval { eid } => {
+                let ue: ExprId = unwrap_group(ast, ExprId { raw: eid })
+                let line: u32 = ast.expr_lines[ue.raw.to_u64()]
+                match ast.exprs[ue.raw.to_u64()] {
+                    .Var { name } => lvals.push(resolve_scalar_lval(mut ctx, fi, name, line, "cannot assign to array as scalar", "cannot assign to built-in array")?),
+                    .Field { expr } => {
+                        match expr_const_field(ast, expr) {
+                            .Some(k) => lvals.push(LvalInfo { kind: TGT_FLD_CONST, slot: k, key_vreg: 0u32, arr_kind: 0u8 }),
+                            .None => {
+                                stack.push(Task.LvalFieldDone)
+                                stack.push(Task.Expr { eid: expr.raw, need_val: true })
+                            },
+                        }
+                    },
+                    .Index { keys, .. } => {
+                        stack.push(Task.LvalIndexDone { eid: ue.raw, line })
+                        push_join_keys(mut stack, keys, line)
+                    },
+                    _ => fail CompileError { line, msg: "illegal assignment target" },
+                }
+            },
+            .LvalFieldDone => {
+                let vr: ValRef = pop_val(mut vals)
+                let ir: u32 = coerce_to_i_int(mut ctx, fi, vr, 0u32)
+                lvals.push(LvalInfo { kind: TGT_FLD_IREG, slot: ir, key_vreg: 0u32, arr_kind: 0u8 })
+            },
+            .LvalIndexDone { eid, line } => {
+                let kv: ValRef = pop_val(mut vals)
+                match ast.exprs[eid.to_u64()] {
+                    .Index { arr_name, .. } => {
+                        let (ak, aslot) = resolve_array_var(mut ctx, fi, arr_name, line)?
+                        lvals.push(LvalInfo { kind: TGT_ARR_ELEM, slot: aslot, key_vreg: kv.reg, arr_kind: ak })
+                    },
+                    _ => (),
+                }
+            },
+            .Expr { eid, need_val } => {
+                let ue: ExprId = unwrap_group(ast, ExprId { raw: eid })
+                let line: u32 = ast.expr_lines[ue.raw.to_u64()]
+                match ast.exprs[ue.raw.to_u64()] {
+                    .NumLit { val } => {
+                        if !need_val { continue }
+                        if is_exact_i53(val) {
+                            let c: u32 = add_i_const(mut ctx, val.to_i64(), line)?
+                            let r: u32 = fresh_i(mut ctx.funcs[fi], val == 0.0 || val == 1.0)
+                            ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstI, 0u8, r, c, 0u32, line))
+                            vals.push(ValRef { bank: BANK_I, reg: r })
+                        } else {
+                            let c: u32 = add_f_const(mut ctx, val, line)?
+                            let r: u32 = fresh_f(mut ctx.funcs[fi], !is_neg_zero(val))
+                            ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstF, 0u8, r, c, 0u32, line))
+                            vals.push(ValRef { bank: BANK_F, reg: r })
+                        }
+                    },
+                    .StrLit { bytes } => {
+                        if !need_val { continue }
+                        let c: u32 = add_str_const(mut ctx, bytes.view_of(), line)?
+                        vals.push(emit_v(mut ctx, fi, AWK_TY_STR, IrKind.ConstS, 0u8, c, 0u32, line))
+                    },
+                    .RegexLit { pat } => {
+                        let re_idx: u32 = add_regex(mut ctx, mut re_cache, pat.view_of(), line)?
+                        let rec0: u32 = emit_load_rec0(mut ctx, fi, line)
+                        if need_val {
+                            let r: u32 = fresh_i(mut ctx.funcs[fi], true)
+                            ctx.funcs[fi].insts.push(mk_ir(IrKind.MatchConst, 0u8, r, rec0, re_idx, line))
+                            vals.push(ValRef { bank: BANK_I, reg: r })
+                        }
+                    },
+                    .Var { name } => {
+                        let lv: LvalInfo = resolve_scalar_lval(mut ctx, fi, name, line, "cannot use array in scalar context", "cannot use built-in array in scalar context")?
+                        if need_val { vals.push(emit_lval_load(mut ctx, fi, lv, line)) }
+                    },
+                    .Group { .. } => (),
+                    .Field { expr } => {
+                        match expr_const_field(ast, expr) {
+                            .Some(k) => {
+                                if need_val {
+                                    vals.push(emit_v(mut ctx, fi, AWK_TY_RECSPAN | AWK_TY_STR | AWK_TY_STRNUM, IrKind.LdFldV, 1u8, k, 0u32, line))
+                                }
+                            },
+                            .None => {
+                                stack.push(Task.FieldDone { line, need_val })
+                                stack.push(Task.Expr { eid: expr.raw, need_val: true })
+                            },
+                        }
+                    },
+                    .Index { keys, .. } => {
+                        // Always execute ArrLd even if !need_val (array element vivification!).
+                        stack.push(Task.IndexDone { eid: ue.raw, line, need_val })
+                        push_join_keys(mut stack, keys, line)
+                    },
+                    .InArray { keys, .. } => {
+                        stack.push(Task.InArrayDone { eid: ue.raw, line, need_val })
+                        push_join_keys(mut stack, keys, line)
+                    },
+                    .Unary { op, expr } => {
+                        stack.push(Task.UnaryDone { op, line, need_val })
+                        stack.push(Task.Expr { eid: expr.raw, need_val: true })
+                    },
+                    .Binary { op, lhs, rhs } => {
+                        if op is BinOp.And || op is BinOp.Or {
+                            let is_and: bool = op is BinOp.And
+                            let res_i: u32 = fresh_i(mut ctx.funcs[fi], true)
+                            let done_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                            stack.push(Task.LogicMid { is_and, rhs: rhs.raw, res_i, done_lbl, line })
+                            stack.push(Task.Expr { eid: lhs.raw, need_val: true })
+                            if !need_val {
+                                // Drop happens after LogicEnd pushes; handle via wrapper.
+                                let mid: Task = stack[stack.len() - 2]
+                                let le: Task = stack[stack.len() - 1]
+                                stack.truncate(stack.len() - 2)
+                                stack.push(Task.DropVal)
+                                stack.push(mid)
+                                stack.push(le)
+                            }
+                            continue
+                        }
+                        if op is BinOp.Match || op is BinOp.NotMatch {
+                            let ur: ExprId = unwrap_group(ast, rhs)
+                            match ast.exprs[ur.raw.to_u64()] {
+                                .RegexLit { pat } => {
+                                    let re_idx: u32 = add_regex(mut ctx, mut re_cache, pat.view_of(), line)?
+                                    stack.push(Task.MatchConstDone { re_idx, neg: op is BinOp.NotMatch, line, need_val })
+                                    stack.push(Task.Expr { eid: lhs.raw, need_val: true })
+                                    continue
+                                },
+                                _ => (),
+                            }
+                        }
+                        stack.push(Task.BinaryDone { op, line, need_val })
+                        stack.push(Task.Expr { eid: rhs.raw, need_val: true })
+                        stack.push(Task.Expr { eid: lhs.raw, need_val: true })
+                    },
+                    .Rel { op, lhs, rhs } => {
+                        stack.push(Task.RelDone { op, line, need_val })
+                        stack.push(Task.Expr { eid: rhs.raw, need_val: true })
+                        stack.push(Task.Expr { eid: lhs.raw, need_val: true })
+                    },
+                    .Ternary { cond, then_e, else_e } => {
+                        let res_v: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_ANY })
+                        let else_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                        let done_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                        if !need_val { stack.push(Task.DropVal) }
+                        stack.push(Task.TernMid { then_e: then_e.raw, else_e: else_e.raw, res_v, else_lbl, done_lbl, line })
+                        stack.push(Task.Expr { eid: cond.raw, need_val: true })
+                    },
+                    .Assign { op, target, rhs } => {
+                        stack.push(.AssignDone { op, line, need_val })
+                        stack.push(Task.Expr { eid: rhs.raw, need_val: true })
+                        stack.push(Task.Lval { eid: target.raw })
+                    },
+                    .Incr { kind, target } => {
+                        stack.push(Task.IncrDone { kind, line, need_val })
+                        stack.push(Task.Lval { eid: target.raw })
+                    },
+                    .Builtin { func, args } => {
+                        let (lo, hi) = builtin_arity_bounds(func)
+                        let argc: u64 = args.len()
+                        if argc < lo || argc > hi {
+                            fail CompileError { line, msg: "wrong number of arguments to builtin function" }
+                        }
+                        if func is BuiltinFn.Sub || func is BuiltinFn.Gsub {
+                            let mode: SubMode = if func is BuiltinFn.Sub { SubMode.Sub } else { SubMode.Gsub }
+                            let up: ExprId = unwrap_group(ast, args[0])
+                            let has_const_re: bool = false
+                            let re_idx: u32 = 0u32
+                            match ast.exprs[up.raw.to_u64()] {
+                                .RegexLit { pat } => {
+                                    re_idx = add_regex(mut ctx, mut re_cache, pat.view_of(), line)?
+                                    has_const_re = true
+                                },
+                                _ => (),
+                            }
+                            let has_target: bool = argc == 3
+                            stack.push(Task.SubDone { mode, has_const_re, re_idx, has_target, line, need_val })
+                            if has_target {
+                                stack.push(Task.Lval { eid: args[2].raw })
+                            }
+                            stack.push(Task.Expr { eid: args[1].raw, need_val: true })
+                            if !has_const_re {
+                                stack.push(Task.Expr { eid: args[0].raw, need_val: true })
+                            }
+                            continue
+                        }
+                        if func is BuiltinFn.Length && argc == 1 {
+                            let ua: ExprId = unwrap_group(ast, args[0])
+                            match ast.exprs[ua.raw.to_u64()] {
+                                .Var { name } => {
+                                    let is_arr_or_unk: bool = false
+                                    let ak: u8 = 0u8
+                                    let aslot: u32 = 0u32
+                                    match resolve_var(mut ctx, fi, name, line)? {
+                                        .Argv => { is_arr_or_unk = true; ak = ARR_KIND_ARGV; aslot = 0u32 },
+                                        .Environ => { is_arr_or_unk = true; ak = ARR_KIND_ENVIRON; aslot = 0u32 },
+                                        .Local { slot } => {
+                                            if !(ctx.funcs[fi].local_kinds[slot.to_u64()] is SymKind.Scalar) {
+                                                // Do NOT commit SymKind here (length(u) leaves u uncommitted!).
+                                                is_arr_or_unk = true
+                                                ak = ARR_KIND_LOCAL
+                                                aslot = slot
+                                            }
+                                        },
+                                        .Global { id } => {
+                                            if !(ctx.global_kinds[id.to_u64()] is SymKind.Scalar) {
+                                                is_arr_or_unk = true
+                                                ak = ARR_KIND_GLOBAL
+                                                aslot = id
+                                            }
+                                        },
+                                        .Special { .. } => (),
+                                    }
+                                    if is_arr_or_unk {
+                                        if need_val {
+                                            let r: u32 = fresh_i(mut ctx.funcs[fi], false)
+                                            ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrLen, ak | 4u8, r, aslot, 0u32, line))
+                                            vals.push(ValRef { bank: BANK_I, reg: r })
+                                        }
+                                        continue
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                        if func is BuiltinFn.Split {
+                            let ua: ExprId = unwrap_group(ast, args[1])
+                            match ast.exprs[ua.raw.to_u64()] {
+                                .Var { name } => {
+                                    let (ak, aslot) = resolve_array_var(mut ctx, fi, name, line)?
+                                    let sep_is_regex: bool = if argc == 3 {
+                                        let us0: ExprId = unwrap_group(ast, args[2])
+                                        ast.exprs[us0.raw.to_u64()] is ExprNode.RegexLit { .. }
+                                    } else {
+                                        false
+                                    }
+                                    stack.push(Task.BuiltinDone { eid: ue.raw, func, argc: argc.to_u32(), line, need_val, sep_is_regex })
+                                    if argc == 3 {
+                                        let us: ExprId = unwrap_group(ast, args[2])
+                                        match ast.exprs[us.raw.to_u64()] {
+                                            .RegexLit { pat } => {
+                                                let sc: u32 = add_str_const(mut ctx, pat.view_of(), line)?
+                                                stack.push(Task.PushConstStr { sc, line })
+                                            },
+                                            _ => stack.push(Task.Expr { eid: args[2].raw, need_val: true }),
+                                        }
+                                    }
+                                    lvals.push(LvalInfo { kind: TGT_ARR_ELEM, slot: aslot, key_vreg: 0u32, arr_kind: ak })
+                                    stack.push(Task.Expr { eid: args[0].raw, need_val: true })
+                                    continue
+                                },
+                                _ => fail CompileError { line, msg: "second argument to split must be an array" },
+                            }
+                        }
+                        stack.push(Task.BuiltinDone { eid: ue.raw, func, argc: argc.to_u32(), line, need_val, sep_is_regex: false })
+                        let k: u64 = argc
+                        while k > 0 {
+                            k -= 1
+                            if func is BuiltinFn.Match && k == 1 {
+                                let ur: ExprId = unwrap_group(ast, args[1])
+                                match ast.exprs[ur.raw.to_u64()] {
+                                    .RegexLit { pat } => {
+                                        let _ = add_regex(mut ctx, mut re_cache, pat.view_of(), line)?
+                                        let sc: u32 = add_str_const(mut ctx, pat.view_of(), line)?
+                                        stack.push(Task.PushConstStr { sc, line })
+                                        continue
+                                    },
+                                    _ => (),
+                                }
+                            }
+                            stack.push(Task.Expr { eid: args[k].raw, need_val: true })
+                        }
+                    },
+                    .Call { name, args } => {
+                        if !ctx.fn_map.contains_str(name) {
+                            fail CompileError { line, msg: "calling undefined function $name" }
+                        }
+                        let argc: u64 = args.len()
+                        stack.push(Task.CallDone { eid: ue.raw, argc: argc.to_u32(), line, need_val })
+                        let k: u64 = argc
+                        while k > 0 {
+                            k -= 1
+                            let ua: ExprId = unwrap_group(ast, args[k])
+                            let is_bare_non_spec: bool = match ast.exprs[ua.raw.to_u64()] {
+                                .Var { name: aname } => classify_special_var(aname) is .None,
+                                _ => false,
+                            }
+                            if is_bare_non_spec {
+                                stack.push(Task.CallArgVar { eid: args[k].raw, line })
+                            } else {
+                                stack.push(Task.Expr { eid: args[k].raw, need_val: true })
+                            }
+                        }
+                    },
+                    .Getline { target, source, is_pipe } => {
+                        let has_tgt: bool = target is .Some(_)
+                        let has_src: bool = source is .Some(_)
+                        stack.push(Task.GetlineDone { has_tgt, has_src, is_pipe, line, need_val })
+                        if source is .Some(se) { stack.push(Task.Expr { eid: se.raw, need_val: true }) }
+                        if target is .Some(te) { stack.push(Task.Lval { eid: te.raw }) }
+                    },
+                }
+            },
+            .FieldDone { line, need_val } => {
+                let vr: ValRef = pop_val(mut vals)
+                let ir: u32 = coerce_to_i_int(mut ctx, fi, vr, line)
+                let dst: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_RECSPAN | AWK_TY_STR | AWK_TY_STRNUM })
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.LdFldV, 0u8, dst, ir, 0u32, line))
+                if need_val { vals.push(ValRef { bank: BANK_V, reg: dst }) }
+            },
+            .IndexDone { eid, line, need_val } => {
+                let kv: ValRef = pop_val(mut vals)
+                match ast.exprs[eid.to_u64()] {
+                    .Index { arr_name, .. } => {
+                        let (ak, aslot) = resolve_array_var(mut ctx, fi, arr_name, line)?
+                        let dst: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_ANY })
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrLd, ak, dst, aslot, kv.reg, line))
+                        if need_val { vals.push(ValRef { bank: BANK_V, reg: dst }) }
+                    },
+                    _ => (),
+                }
+            },
+            .InArrayDone { eid, line, need_val } => {
+                let kv: ValRef = pop_val(mut vals)
+                match ast.exprs[eid.to_u64()] {
+                    .InArray { arr_name, .. } => {
+                        let (ak, aslot) = resolve_array_var(mut ctx, fi, arr_name, line)?
+                        if need_val {
+                            let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+                            ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrIn, ak, dst, aslot, kv.reg, line))
+                            vals.push(ValRef { bank: BANK_I, reg: dst })
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .MatchConstDone { re_idx, neg, line, need_val } => {
+                let hv: ValRef = pop_val(mut vals)
+                let hreg: u32 = coerce_to_v(mut ctx, fi, hv, line)
+                if need_val {
+                    let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.MatchConst, if neg { 1u8 } else { 0u8 }, dst, hreg, re_idx, line))
+                    vals.push(ValRef { bank: BANK_I, reg: dst })
+                }
+            },
+            .UnaryDone { op, line, need_val } => {
+                let vr: ValRef = pop_val(mut vals)
+                if !need_val { continue }
+                match op {
+                    .Plus => {
+                        let fr: u32 = coerce_to_f(mut ctx, fi, vr, line)
+                        vals.push(ValRef { bank: BANK_F, reg: fr })
+                    },
+                    .Neg => {
+                        let fr: u32 = coerce_to_f(mut ctx, fi, vr, line)
+                        let dst: u32 = fresh_f(mut ctx.funcs[fi], false)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.NegF, 0u8, dst, fr, 0u32, line))
+                        vals.push(ValRef { bank: BANK_F, reg: dst })
+                    },
+                    .Not => {
+                        let br: u32 = coerce_to_bool(mut ctx, fi, vr, line)?
+                        let zc: u32 = add_i_const(mut ctx, 0, line)?
+                        let zr: u32 = fresh_i(mut ctx.funcs[fi], true)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstI, 0u8, zr, zc, 0u32, line))
+                        let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.CmpI, RelOp.Eq.bytecode_tag(), dst, br, zr, line))
+                        vals.push(ValRef { bank: BANK_I, reg: dst })
+                    },
+                }
+            },
+            .BinaryDone { op, line, need_val } => {
+                let rhs: ValRef = vals[vals.len() - 1]
+                let lhs: ValRef = vals[vals.len() - 2]
+                vals.truncate(vals.len() - 2)
+                match op {
+                    .Add | .Sub | .Mul => {
+                        let lf: u32 = coerce_to_f(mut ctx, fi, lhs, line)
+                        let rf: u32 = coerce_to_f(mut ctx, fi, rhs, line)
+                        if !need_val { continue }
+                        let dst: u32 = fresh_f(mut ctx.funcs[fi], false)
+                        let k: IrKind = if op is BinOp.Add { IrKind.AddF } else if op is BinOp.Sub { IrKind.SubF } else { IrKind.MulF }
+                        ctx.funcs[fi].insts.push(mk_ir(k, 0u8, dst, lf, rf, line))
+                        vals.push(ValRef { bank: BANK_F, reg: dst })
+                    },
+                    .Div | .Mod => {
+                        let lf: u32 = coerce_to_f(mut ctx, fi, lhs, line)
+                        let rf: u32 = coerce_to_f(mut ctx, fi, rhs, line)
+                        let dst: u32 = fresh_f(mut ctx.funcs[fi], false)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.DivModF, if op is BinOp.Mod { 1u8 } else { 0u8 }, dst, lf, rf, line))
+                        if need_val { vals.push(ValRef { bank: BANK_F, reg: dst }) }
+                    },
+                    .Pow => {
+                        let lf: u32 = coerce_to_f(mut ctx, fi, lhs, line)
+                        let rf: u32 = coerce_to_f(mut ctx, fi, rhs, line)
+                        let dst: u32 = fresh_f(mut ctx.funcs[fi], false)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.PowF, 0u8, dst, lf, rf, line))
+                        if need_val { vals.push(ValRef { bank: BANK_F, reg: dst }) }
+                    },
+                    .Concat => {
+                        if !need_val { continue }
+                        let lv: u32 = coerce_to_v(mut ctx, fi, lhs, line)
+                        let rv: u32 = coerce_to_v(mut ctx, fi, rhs, line)
+                        vals.push(emit_v(mut ctx, fi, AWK_TY_STR, IrKind.ConcatTake, 0u8, lv, rv, line))
+                    },
+                    .Match | .NotMatch => {
+                        let lv: u32 = coerce_to_v(mut ctx, fi, lhs, line)
+                        let rv: u32 = coerce_to_v(mut ctx, fi, rhs, line)
+                        let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.MatchDyn, if op is BinOp.NotMatch { 1u8 } else { 0u8 }, dst, lv, rv, line))
+                        if need_val { vals.push(ValRef { bank: BANK_I, reg: dst }) }
+                    },
+                    .And | .Or => (),
+                }
+            },
+            .RelDone { op, line, need_val } => {
+                let rhs: ValRef = vals[vals.len() - 1]
+                let lhs: ValRef = vals[vals.len() - 2]
+                vals.truncate(vals.len() - 2)
+                if !need_val { continue }
+                let dst: u32 = fresh_i(mut ctx.funcs[fi], true)
+                if lhs.bank == BANK_I && rhs.bank == BANK_I {
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.CmpI, op.bytecode_tag(), dst, lhs.reg, rhs.reg, line))
+                } else if (lhs.bank == BANK_I || lhs.bank == BANK_F) && (rhs.bank == BANK_I || rhs.bank == BANK_F) {
+                    let lf: u32 = coerce_to_f(mut ctx, fi, lhs, line)
+                    let rf: u32 = coerce_to_f(mut ctx, fi, rhs, line)
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.CmpF, op.bytecode_tag(), dst, lf, rf, line))
+                } else {
+                    let lv: u32 = coerce_to_v(mut ctx, fi, lhs, line)
+                    let rv: u32 = coerce_to_v(mut ctx, fi, rhs, line)
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.CmpV, op.bytecode_tag(), dst, lv, rv, line))
+                }
+                vals.push(ValRef { bank: BANK_I, reg: dst })
+            },
+            .LogicMid { is_and, rhs, res_i, done_lbl, line } => {
+                let lv: ValRef = pop_val(mut vals)
+                let lb: u32 = coerce_to_bool(mut ctx, fi, lv, line)?
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.MovI, 0u8, res_i, lb, 0u32, line))
+                let jk: IrKind = if is_and { IrKind.JmpFalse } else { IrKind.JmpTrue }
+                ctx.funcs[fi].insts.push(mk_ir(jk, 0u8, lb, done_lbl, 0u32, line))
+                stack.push(Task.LogicEnd { res_i, done_lbl, line, need_val: true })
+                stack.push(Task.Expr { eid: rhs, need_val: true })
+            },
+            .LogicEnd { res_i, done_lbl, line, need_val } => {
+                let rv: ValRef = pop_val(mut vals)
+                let rb: u32 = coerce_to_bool(mut ctx, fi, rv, line)?
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.MovI, 0u8, res_i, rb, 0u32, line))
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.Label, 0u8, done_lbl, 0u32, 0u32, line))
+                if need_val { vals.push(ValRef { bank: BANK_I, reg: res_i }) }
+            },
+            .TernMid { then_e, else_e, res_v, else_lbl, done_lbl, line } => {
+                let cv: ValRef = pop_val(mut vals)
+                let cb: u32 = coerce_to_bool(mut ctx, fi, cv, line)?
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpFalse, 0u8, cb, else_lbl, 0u32, line))
+                stack.push(Task.TernEnd { res_v, done_lbl, line, need_val: true })
+                stack.push(Task.Expr { eid: else_e, need_val: true })
+                stack.push(Task.EmitLabel { lbl: else_lbl })
+                stack.push(Task.TernStoreThen { res_v, done_lbl, line })
+                stack.push(Task.Expr { eid: then_e, need_val: true })
+            },
+            .TernStoreThen { res_v, done_lbl, line } => {
+                let tv: ValRef = pop_val(mut vals)
+                let tr: u32 = coerce_to_v(mut ctx, fi, tv, line)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.MovV, 0u8, res_v, tr, 0u32, line))
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.Jmp, 0u8, 0u32, done_lbl, 0u32, line))
+            },
+            .TernEnd { res_v, done_lbl, line, need_val } => {
+                let ev: ValRef = pop_val(mut vals)
+                let er: u32 = coerce_to_v(mut ctx, fi, ev, line)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.MovV, 0u8, res_v, er, 0u32, line))
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.Label, 0u8, done_lbl, 0u32, 0u32, line))
+                if need_val { vals.push(ValRef { bank: BANK_V, reg: res_v }) }
+            },
+            .AssignDone { op, line, need_val } => {
+                let rhs: ValRef = pop_val(mut vals)
+                let lv: LvalInfo = pop_lval(mut lvals)
+                if op is AssignOp.Set {
+                    emit_lval_store(mut ctx, fi, lv, rhs, line)
+                    if need_val { vals.push(rhs) }
+                } else if lv.kind == TGT_ARR_ELEM && op is .Add && !need_val {
+                    let df: u32 = coerce_to_f(mut ctx, fi, rhs, line)
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrAdd, lv.arr_kind, lv.slot, lv.key_vreg, df, line))
+                } else {
+                    // Load after lowering rhs so mutations to the target in rhs are preserved.
+                    let cur = emit_lval_load(mut ctx, fi, lv, line)
+                    let out: ValRef = emit_arith_assign(mut ctx, fi, op, lv, cur, rhs, line)
+                    if need_val { vals.push(out) }
+                }
+            },
+            .IncrDone { kind, line, need_val } => {
+                let lv: LvalInfo = pop_lval(mut lvals)
+                if lv.kind == TGT_FLD_CONST || lv.kind == TGT_FLD_IREG {
+                    let dst: u32 = fresh_f(mut ctx.funcs[fi], false)
+                    let fl: u8 = kind.bytecode_tag() | (if lv.kind == TGT_FLD_CONST { 0x10u8 } else { 0u8 })
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.IncFld, fl, dst, lv.slot, 0u32, line))
+                    if need_val { vals.push(ValRef { bank: BANK_F, reg: dst }) }
+                    continue
+                }
+                if lv.kind == TGT_ARR_ELEM && !need_val {
+                    let is_inc_a: bool = kind is IncrKind.PreInc || kind is IncrKind.PostInc
+                    let dc: u32 = add_f_const(mut ctx, if is_inc_a { 1.0 } else { -1.0 }, line)?
+                    let dr: u32 = fresh_f(mut ctx.funcs[fi], true)
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstF, 0u8, dr, dc, 0u32, line))
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrAdd, lv.arr_kind, lv.slot, lv.key_vreg, dr, line))
+                    continue
+                }
+                let is_inc: bool = kind is IncrKind.PreInc || kind is IncrKind.PostInc
+                let is_post: bool = kind is IncrKind.PostInc || kind is IncrKind.PostDec
+                let cur: ValRef = emit_lval_load(mut ctx, fi, lv, line)
+                let cf: u32 = coerce_to_f(mut ctx, fi, cur, line)
+                let oc: u32 = add_f_const(mut ctx, 1.0, line)?
+                let one_r: u32 = fresh_f(mut ctx.funcs[fi], true)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstF, 0u8, one_r, oc, 0u32, line))
+                let nf: u32 = fresh_f(mut ctx.funcs[fi], false)
+                ctx.funcs[fi].insts.push(mk_ir(if is_inc { IrKind.AddF } else { IrKind.SubF }, 0u8, nf, cf, one_r, line))
+                emit_lval_store(mut ctx, fi, lv, ValRef { bank: BANK_F, reg: nf }, line)
+                if need_val {
+                    vals.push(ValRef { bank: BANK_F, reg: if is_post { cf } else { nf } })
+                }
+            },
+            .SubDone { mode, has_const_re, re_idx, has_target, line, need_val } => {
+                let lv: LvalInfo = if has_target {
+                    let t: LvalInfo = pop_lval(mut lvals)
+                    t
+                } else {
+                    LvalInfo { kind: TGT_FLD_CONST, slot: 0u32, key_vreg: 0u32, arr_kind: 0u8 }
+                }
+                let repl_v: ValRef = pop_val(mut vals)
+                let repl_r: u32 = coerce_to_v(mut ctx, fi, repl_v, line)
+                let pat_slot: u32 = re_idx
+                let pat_is_vreg: bool = !has_const_re
+                if pat_is_vreg {
+                    let pv: ValRef = pop_val(mut vals)
+                    pat_slot = coerce_to_v(mut ctx, fi, pv, line)
+                }
+                let mid: u32 = push_sub_meta(mut ctx, IrSubMeta {
+                    pat_is_vreg,
+                    pat_slot,
+                    repl_vreg: repl_r,
+                    tgt_kind: lv.kind,
+                    tgt_slot: lv.slot,
+                    key_vreg: lv.key_vreg,
+                    arr_kind: lv.arr_kind,
+                }, line)?
+                let dst: u32 = fresh_i(mut ctx.funcs[fi], false)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.SubOp, mode.bytecode_tag(), dst, mid, lv.arr_kind.to_u32(), line))
+                if need_val { vals.push(ValRef { bank: BANK_I, reg: dst }) }
+            },
+            .BuiltinDone { eid, func, argc, line, need_val, sep_is_regex } => {
+                let _ = eid
+                let regs: Vec<u32> = []
+                let split_extra: u32 = 0u32
+                let split_ak: u8 = 0u8
+                if func is BuiltinFn.Split {
+                    let lv: LvalInfo = pop_lval(mut lvals)
+                    split_extra = lv.slot
+                    split_ak = lv.arr_kind
+                    let n_pushed: u64 = if argc == 3u32 { 2 } else { 1 }
+                    let start: u64 = vals.len() - n_pushed
+                    regs.push(coerce_to_v(mut ctx, fi, vals[start], line))
+                    if argc == 3u32 {
+                        regs.push(coerce_to_v(mut ctx, fi, vals[start + 1], line))
+                    }
+                    vals.truncate(start)
+                } else {
+                    let nu: u64 = argc.to_u64()
+                    let start: u64 = vals.len() - nu
+                    for i in 0..nu {
+                        regs.push(coerce_to_v(mut ctx, fi, vals[start + i], line))
+                    }
+                    vals.truncate(start)
+                }
+                let al: u32 = push_arg_list(mut ctx, move regs, line)?
+                let ret_ty: AwkType = match func {
+                    .Sprintf | .Substr | .Tolower | .Toupper => AwkType { bits: AWK_TY_STR },
+                    .Length | .Index | .Match | .Split | .System | .Close | .Fflush => AwkType { bits: AWK_TY_INT },
+                    _ => AwkType { bits: AWK_TY_FLOAT },
+                }
+                let dst: u32 = fresh_v(mut ctx.funcs[fi], ret_ty)
+                let split_b: u32 = split_ak.to_u32() | (if sep_is_regex { 4u32 } else { 0u32 })
+                let ins: IrInst = mk_ir(IrKind.CallBuiltin, func.bytecode_tag(), dst, al, split_b, line)
+                ins.extra = split_extra
+                ctx.funcs[fi].insts.push(ins)
+                if need_val { vals.push(ValRef { bank: BANK_V, reg: dst }) }
+            },
+            .CallArgVar { eid, line } => {
+                let ue: ExprId = unwrap_group(ast, ExprId { raw: eid })
+                match ast.exprs[ue.raw.to_u64()] {
+                    .Var { name } => {
+                        match resolve_var(mut ctx, fi, name, line)? {
+                            .Local { slot } => {
+                                vals.push(emit_v(mut ctx, fi, AWK_TY_ANY, IrKind.LdL, BANK_V, slot, 0u32, line))
+                            },
+                            .Global { id } => {
+                                vals.push(emit_v(mut ctx, fi, AWK_TY_ANY, IrKind.LdG, BANK_V, id, 0u32, line))
+                            },
+                            .Argv | .Environ | .Special { .. } => (),
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .CallDone { eid, argc, line, need_val } => {
+                match ast.exprs[eid.to_u64()] {
+                    .Call { name, args } => {
+                        let fn_idx: u32 = match ctx.fn_map.lookup_str(name) {
+                            .Some(idx) => idx,
+                            .None => fail CompileError { line, msg: "calling undefined function $name" },
+                        }
+                        let n_expr: u64 = 0
+                        let nu: u64 = argc.to_u64()
+                        for k in 0..nu {
+                            let ua: ExprId = unwrap_group(ast, args[k])
+                            let takes_val: bool = true
+                            match ast.exprs[ua.raw.to_u64()] {
+                                .Var { name: aname } => {
+                                    if classify_special_var(aname) is .None {
+                                        match resolve_var(mut ctx, fi, aname, line)? {
+                                            .Argv | .Environ | .Special { .. } => { takes_val = false },
+                                            _ => (),
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            }
+                            if takes_val { n_expr += 1 }
+                        }
+                        let base: u64 = vals.len() - n_expr
+                        let ei: u64 = 0
+                        let cargs: Vec<IrCallArg> = []
+                        for k in 0..nu {
+                            let ua: ExprId = unwrap_group(ast, args[k])
+                            match ast.exprs[ua.raw.to_u64()] {
+                                .Var { name: aname } => {
+                                    if classify_special_var(aname) is .None {
+                                        match resolve_var(mut ctx, fi, aname, line)? {
+                                            .Argv => cargs.push(IrCallArg { arg_kind: ARG_KIND_ARGV, slot: 0u32, snap: OPT_U32_SENTINEL }),
+                                            .Environ => cargs.push(IrCallArg { arg_kind: ARG_KIND_ENVIRON, slot: 0u32, snap: OPT_U32_SENTINEL }),
+                                            .Local { slot } => {
+                                                let vr: ValRef = vals[base + ei]
+                                                ei += 1
+                                                cargs.push(IrCallArg { arg_kind: ARG_KIND_LOCAL, slot, snap: vr.reg })
+                                            },
+                                            .Global { id } => {
+                                                let vr: ValRef = vals[base + ei]
+                                                ei += 1
+                                                cargs.push(IrCallArg { arg_kind: ARG_KIND_GLOBAL, slot: id, snap: vr.reg })
+                                            },
+                                            .Special { .. } => (),
+                                        }
+                                        continue
+                                    }
+                                },
+                                _ => (),
+                            }
+                            let vr: ValRef = vals[base + ei]
+                            ei += 1
+                            let vreg: u32 = coerce_to_v(mut ctx, fi, vr, line)
+                            cargs.push(IrCallArg { arg_kind: ARG_KIND_VREG, slot: vreg, snap: OPT_U32_SENTINEL })
+                        }
+                        vals.truncate(base)
+                        let mid: u32 = push_call_meta(mut ctx, fn_idx, move cargs, need_val, line)?
+                        let dst: u32 = if need_val {
+                            fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_ANY })
+                        } else {
+                            OPT_U32_SENTINEL
+                        }
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.CallFn, 0u8, dst, fn_idx, mid, line))
+                        if need_val { vals.push(ValRef { bank: BANK_V, reg: dst }) }
+                    },
+                    _ => (),
+                }
+            },
+            .GetlineDone { has_tgt, has_src, is_pipe, line, need_val } => {
+                let src_vreg: u32 = if has_src {
+                    let sv: ValRef = pop_val(mut vals)
+                    coerce_to_v(mut ctx, fi, sv, line)
+                } else {
+                    0u32
+                }
+                let lv: LvalInfo = if has_tgt {
+                    let t: LvalInfo = pop_lval(mut lvals)
+                    t
+                } else {
+                    LvalInfo { kind: TGT_FLD_CONST, slot: 0u32, key_vreg: 0u32, arr_kind: 0u8 }
+                }
+                let mode: GetlineMode = if is_pipe {
+                    if has_tgt { GetlineMode.IntoVarPipe } else { GetlineMode.FromPipe }
+                } else if has_src {
+                    if has_tgt { GetlineMode.IntoVarFile } else { GetlineMode.FromFile }
+                } else {
+                    if has_tgt { GetlineMode.IntoVar } else { GetlineMode.Plain }
+                }
+                let mid: u32 = push_getline_meta(mut ctx, IrGetlineMeta {
+                    mode,
+                    tgt_kind: lv.kind,
+                    tgt_slot: lv.slot,
+                    key_vreg: lv.key_vreg,
+                    arr_kind: lv.arr_kind,
+                    src_vreg,
+                }, line)?
+                let dst: u32 = fresh_i(mut ctx.funcs[fi], false)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.Getline, mode.bytecode_tag(), dst, mid, 0u32, line))
+                if need_val { vals.push(ValRef { bank: BANK_I, reg: dst }) }
+            },
+            .PrintDone { is_printf, argc, redir, has_tgt, fmt_eid, has_fmt_eid, line } => {
+                let redir_v: u32 = if has_tgt {
+                    let tv: ValRef = pop_val(mut vals)
+                    coerce_to_v(mut ctx, fi, tv, line)
+                } else {
+                    0u32
+                }
+                let nu: u64 = argc.to_u64()
+                let start: u64 = vals.len() - nu
+                if !is_printf && nu == 0 {
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.PrintRec, redir.bytecode_tag(), redir_v, 0u32, 0u32, line))
+                    continue
+                }
+                if is_printf {
+                    if nu == 0 {
+                        fail CompileError { line, msg: "printf requires a format string" }
+                    }
+                    let plan_opt: Option<u32> = if has_fmt_eid {
+                        let uf: ExprId = unwrap_group(ast, ExprId { raw: fmt_eid })
+                        match ast.exprs[uf.raw.to_u64()] {
+                            .StrLit { bytes } => try_compile_fmt(mut ctx, bytes.view_of()),
+                            _ => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                    let fmt_reg: u32 = coerce_to_v(mut ctx, fi, vals[start], line)
+                    let regs: Vec<u32> = []
+                    for i in 1..nu {
+                        regs.push(coerce_to_v(mut ctx, fi, vals[start + i], line))
+                    }
+                    vals.truncate(start)
+                    let al: u32 = push_arg_list(mut ctx, move regs, line)?
+                    match plan_opt {
+                        .Some(pid) => {
+                            let ins: IrInst = mk_ir(IrKind.PrintFmt, redir.bytecode_tag() | 0x20u8, pid, al, redir_v, line)
+                            ctx.funcs[fi].insts.push(ins)
+                        },
+                        .None => {
+                            let ins: IrInst = mk_ir(IrKind.PrintFmt, redir.bytecode_tag(), fmt_reg, al, redir_v, line)
+                            ctx.funcs[fi].insts.push(ins)
+                        },
+                    }
+                    continue
+                }
+                let regs: Vec<u32> = []
+                for i in 0..nu {
+                    regs.push(coerce_to_v(mut ctx, fi, vals[start + i], line))
+                }
+                vals.truncate(start)
+                let al: u32 = push_arg_list(mut ctx, move regs, line)?
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.PrintArgs, redir.bytecode_tag(), redir_v, al, 0u32, line))
+            },
+            .IfCondDone { then_s, has_else, else_s, line } => {
+                let cv: ValRef = pop_val(mut vals)
+                let cb: u32 = coerce_to_bool(mut ctx, fi, cv, line)?
+                if has_else {
+                    let else_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                    let end_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpFalse, 0u8, cb, else_lbl, 0u32, line))
+                    stack.push(Task.EmitLabel { lbl: end_lbl })
+                    stack.push(Task.Stmt { sid: else_s })
+                    stack.push(Task.EmitLabel { lbl: else_lbl })
+                    stack.push(Task.EmitJmp { lbl: end_lbl })
+                    stack.push(Task.Stmt { sid: then_s })
+                } else {
+                    let end_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpFalse, 0u8, cb, end_lbl, 0u32, line))
+                    stack.push(Task.EmitLabel { lbl: end_lbl })
+                    stack.push(Task.Stmt { sid: then_s })
+                }
+            },
+            .DelElemDone { sid, line } => {
+                let kv: ValRef = pop_val(mut vals)
+                match ast.stmts[sid.to_u64()] {
+                    .DeleteElem { arr_name, .. } => {
+                        let (ak, aslot) = resolve_array_var(mut ctx, fi, arr_name, line)?
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrDel, ak, aslot, kv.reg, 0u32, line))
+                    },
+                    _ => (),
+                }
+            },
+            .ForInInit { sid, body, head_lbl, break_lbl, line } => {
+                match ast.stmts[sid.to_u64()] {
+                    .ForIn { var_name, arr_name, .. } => {
+                        let (ak, aslot) = resolve_array_var(mut ctx, fi, arr_name, line)?
+                        let vloc: LvalInfo = resolve_scalar_lval(mut ctx, fi, var_name, line, "for-in loop variable cannot be an array", "for-in loop variable cannot be an array")?
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.ForInBeg, ak, 0u32, aslot, 0u32, line))
+                        forin_depth += 1u32
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.Label, 0u8, head_lbl, 0u32, 0u32, line))
+                        let ok_i: u32 = fresh_i(mut ctx.funcs[fi], true)
+                        let key_v: u32 = fresh_v(mut ctx.funcs[fi], AwkType { bits: AWK_TY_STR })
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.ForInNext, 0u8, ok_i, key_v, 0u32, line))
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpFalse, 0u8, ok_i, break_lbl, 0u32, line))
+                        emit_lval_store(mut ctx, fi, vloc, ValRef { bank: BANK_V, reg: key_v }, line)
+                        stack.push(Task.ForInPop)
+                        stack.push(Task.EmitLabel { lbl: break_lbl })
+                        stack.push(Task.PopLoop)
+                        stack.push(Task.EmitJmp { lbl: head_lbl })
+                        stack.push(Task.Stmt { sid: body })
+                        loops.push(LoopCtx { break_lbl, cont_lbl: head_lbl, forin_depth })
+                    },
+                    _ => (),
+                }
+            },
+            .ExitDone { has_code, line } => {
+                if has_code {
+                    let cv: ValRef = pop_val(mut vals)
+                    let ci: u32 = coerce_to_i_int(mut ctx, fi, cv, line)
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.ExitProg, 1u8, 0u32, ci, 0u32, line))
+                } else {
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.ExitProg, 2u8, 0u32, 0u32, 0u32, line))
+                }
+            },
+            .ReturnDone { has_val, line } => {
+                emit_forin_unwind(mut ctx, fi, forin_depth, line)
+                if has_val {
+                    let rv: ValRef = pop_val(mut vals)
+                    let reg: u32 = coerce_to_v(mut ctx, fi, rv, line)
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.Ret, BANK_V, 0u32, reg, 0u32, line))
+                } else {
+                    ctx.funcs[fi].insts.push(mk_ir(IrKind.Ret, 3u8, 0u32, 0u32, 0u32, line))
+                }
+            },
+            .RangeRuleStart { gid, end_e, has_act, act_s, skip_lbl, line } => {
+                let sv: ValRef = pop_val(mut vals)
+                let sb: u32 = coerce_to_bool(mut ctx, fi, sv, line)?
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpFalse, 0u8, sb, skip_lbl, 0u32, line))
+                let oc: u32 = add_i_const(mut ctx, 1, line)?
+                let oi: u32 = fresh_i(mut ctx.funcs[fi], true)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstI, 0u8, oi, oc, 0u32, line))
+                let ov: u32 = coerce_to_v(mut ctx, fi, ValRef { bank: BANK_I, reg: oi }, line)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.StG, BANK_V, gid, ov, 0u32, line))
+                if has_act {
+                    stack.push(Task.Stmt { sid: act_s })
+                } else {
+                    stack.push(Task.PrintDone { is_printf: false, argc: 0u32, redir: RedirKind.None, has_tgt: false, fmt_eid: 0u32, has_fmt_eid: false, line })
+                }
+                stack.push(Task.RangeRuleEnd { gid, line })
+                stack.push(Task.Expr { eid: end_e, need_val: true })
+            },
+            .RangeRuleEnd { gid, line } => {
+                let ev: ValRef = pop_val(mut vals)
+                let eb: u32 = coerce_to_bool(mut ctx, fi, ev, line)?
+                let keep_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.JmpFalse, 0u8, eb, keep_lbl, 0u32, line))
+                let zc: u32 = add_i_const(mut ctx, 0, line)?
+                let zi: u32 = fresh_i(mut ctx.funcs[fi], true)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.ConstI, 0u8, zi, zc, 0u32, line))
+                let zv: u32 = coerce_to_v(mut ctx, fi, ValRef { bank: BANK_I, reg: zi }, line)
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.StG, BANK_V, gid, zv, 0u32, line))
+                ctx.funcs[fi].insts.push(mk_ir(IrKind.Label, 0u8, keep_lbl, 0u32, 0u32, line))
+            },
+            .Stmt { sid } => {
+                let line: u32 = ast.stmt_lines[sid.to_u64()]
+                match ast.stmts[sid.to_u64()] {
+                    .Empty => (),
+                    .Expr { expr } => {
+                        stack.push(Task.Expr { eid: expr.raw, need_val: false })
+                    },
+                    .Block { stmts } => {
+                        let i: u64 = stmts.len()
+                        while i > 0 {
+                            i -= 1
+                            stack.push(Task.Stmt { sid: stmts[i].raw })
+                        }
+                    },
+                    .Print { is_printf, args, redir, target } => {
+                        let argc: u64 = args.len()
+                        let has_tgt: bool = target is .Some(_)
+                        let has_fmt_eid: bool = is_printf && argc > 0
+                        let fmt_eid: u32 = if has_fmt_eid { args[0].raw } else { 0u32 }
+                        stack.push(Task.PrintDone { is_printf, argc: argc.to_u32(), redir, has_tgt, fmt_eid, has_fmt_eid, line })
+                        if target is .Some(te) { stack.push(Task.Expr { eid: te.raw, need_val: true }) }
+                        let i: u64 = argc
+                        while i > 0 {
+                            i -= 1
+                            stack.push(Task.CoerceTopToV { line })
+                            stack.push(Task.Expr { eid: args[i].raw, need_val: true })
+                        }
+                    },
+                    .If { cond, then_s, else_s } => {
+                        match else_s {
+                            .Some(es) => stack.push(Task.IfCondDone { then_s: then_s.raw, has_else: true, else_s: es.raw, line }),
+                            .None => stack.push(Task.IfCondDone { then_s: then_s.raw, has_else: false, else_s: 0u32, line }),
+                        }
+                        stack.push(Task.Expr { eid: cond.raw, need_val: true })
+                    },
+                    .While { cond, body } => {
+                        let head: u32 = fresh_label(mut ctx.funcs[fi])
+                        let brk: u32 = fresh_label(mut ctx.funcs[fi])
+                        stack.push(Task.EmitLabel { lbl: brk })
+                        stack.push(Task.PopLoop)
+                        stack.push(Task.EmitJmp { lbl: head })
+                        stack.push(Task.Stmt { sid: body.raw })
+                        stack.push(Task.PushLoop { break_lbl: brk, cont_lbl: head })
+                        stack.push(Task.JmpIfFalse { lbl: brk, line })
+                        stack.push(Task.Expr { eid: cond.raw, need_val: true })
+                        stack.push(Task.EmitLabel { lbl: head })
+                    },
+                    .DoWhile { body, cond } => {
+                        let top: u32 = fresh_label(mut ctx.funcs[fi])
+                        let cont: u32 = fresh_label(mut ctx.funcs[fi])
+                        let brk: u32 = fresh_label(mut ctx.funcs[fi])
+                        stack.push(Task.EmitLabel { lbl: brk })
+                        stack.push(Task.JmpIfTrue { lbl: top, line })
+                        stack.push(Task.Expr { eid: cond.raw, need_val: true })
+                        stack.push(Task.EmitLabel { lbl: cont })
+                        stack.push(Task.PopLoop)
+                        stack.push(Task.Stmt { sid: body.raw })
+                        stack.push(Task.PushLoop { break_lbl: brk, cont_lbl: cont })
+                        stack.push(Task.EmitLabel { lbl: top })
+                    },
+                    .For { init, cond, post, body } => {
+                        let head: u32 = fresh_label(mut ctx.funcs[fi])
+                        let cont: u32 = fresh_label(mut ctx.funcs[fi])
+                        let brk: u32 = fresh_label(mut ctx.funcs[fi])
+                        stack.push(Task.EmitLabel { lbl: brk })
+                        stack.push(Task.EmitJmp { lbl: head })
+                        if post is .Some(ps) { stack.push(Task.Stmt { sid: ps.raw }) }
+                        stack.push(Task.EmitLabel { lbl: cont })
+                        stack.push(Task.PopLoop)
+                        stack.push(Task.Stmt { sid: body.raw })
+                        stack.push(Task.PushLoop { break_lbl: brk, cont_lbl: cont })
+                        if cond is .Some(ce) {
+                            stack.push(Task.JmpIfFalse { lbl: brk, line })
+                            stack.push(Task.Expr { eid: ce.raw, need_val: true })
+                        }
+                        stack.push(Task.EmitLabel { lbl: head })
+                        if init is .Some(is_) { stack.push(Task.Stmt { sid: is_.raw }) }
+                    },
+                    .ForIn { body, .. } => {
+                        let head: u32 = fresh_label(mut ctx.funcs[fi])
+                        let brk: u32 = fresh_label(mut ctx.funcs[fi])
+                        stack.push(Task.ForInInit { sid, body: body.raw, head_lbl: head, break_lbl: brk, line })
+                    },
+                    .DeleteElem { keys, .. } => {
+                        stack.push(Task.DelElemDone { sid, line })
+                        push_join_keys(mut stack, keys, line)
+                    },
+                    .DeleteAll { arr_name } => {
+                        let (ak, aslot) = resolve_array_var(mut ctx, fi, arr_name, line)?
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.ArrDelAll, ak, aslot, 0u32, 0u32, line))
+                    },
+                    .Break => emit_loop_jump(mut ctx, fi, loops.view_of(), forin_depth, true, line)?,
+                    .Continue => emit_loop_jump(mut ctx, fi, loops.view_of(), forin_depth, false, line)?,
+                    .Next => {
+                        emit_forin_unwind(mut ctx, fi, forin_depth, line)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.NextRec, 0u8, 0u32, 0u32, 0u32, line))
+                    },
+                    .Nextfile => {
+                        emit_forin_unwind(mut ctx, fi, forin_depth, line)
+                        ctx.funcs[fi].insts.push(mk_ir(IrKind.NextFile, 0u8, 0u32, 0u32, 0u32, line))
+                    },
+                    .Exit { code } => {
+                        match code {
+                            .Some(ce) => {
+                                stack.push(Task.ExitDone { has_code: true, line })
+                                stack.push(Task.Expr { eid: ce.raw, need_val: true })
+                            },
+                            .None => stack.push(Task.ExitDone { has_code: false, line }),
+                        }
+                    },
+                    .Return { val } => {
+                        if fi < FN_USER_BASE.to_u64() {
+                            fail CompileError { line, msg: "return statement outside of function" }
+                        }
+                        match val {
+                            .Some(ve) => {
+                                stack.push(Task.ReturnDone { has_val: true, line })
+                                stack.push(Task.Expr { eid: ve.raw, need_val: true })
+                            },
+                            .None => stack.push(Task.ReturnDone { has_val: false, line }),
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn pass1_lower(ast: ProgramAst, mut ctx: OptCtx, mut re_cache: RegexCache) fails { CompileError } {
+    // Register user functions first so forward calls resolve cleanly.
+    for i in 0..ast.funcs.len() {
+        let name: str = ast.funcs[i].name
+        let line: u32 = ast.funcs[i].line
+        if ctx.fn_map.contains_str(name) {
+            fail CompileError { line, msg: "duplicate function definition" }
+        }
+        if classify_builtin_name(name) is .Some(_) || classify_special_var(name) is .Some(_) || name == "ARGV" || name == "ENVIRON" {
+            fail CompileError { line, msg: "function name conflicts with built-in" }
+        }
+        let _ = ctx.fn_map.put(name.clone(), i.to_u32())
+        let f: IrFunc = ir_func_new(name, line)
+        f.active = true
+        f.n_params = ast.funcs[i].params.len().to_u32()
+        for p in 0..ast.funcs[i].params.len() {
+            let pname: str = ast.funcs[i].params[p].name
+            if pname == name || classify_special_var(pname) is .Some(_) || pname == "ARGV" || pname == "ENVIRON" {
+                fail CompileError { line, msg: "invalid function parameter name" }
+            }
+            if f.local_map.contains_str(pname) {
+                fail CompileError { line, msg: "duplicate function parameter name" }
+            }
+            let _ = ensure_local(mut f, pname)
+        }
+        ctx.funcs.push(move f)
+    }
+
+    // BEGIN
+    if ast.begins.len() > 0 {
+        let fi: u64 = FN_BEGIN.to_u64()
+        ctx.funcs[fi].active = true
+        let stack: Vec<Task> = []
+        let i: u64 = ast.begins.len()
+        while i > 0 {
+            i -= 1
+            stack.push(Task.Stmt { sid: ast.begins[i].raw })
+        }
+        run_lower_stack(ast, mut ctx, mut re_cache, fi, mut stack)?
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.ExitProg, 0u8, 0u32, 0u32, 0u32, 0u32))
+    }
+
+    // MAIN rules
+    if ast.rules.len() > 0 {
+        let fi: u64 = FN_MAIN.to_u64()
+        ctx.funcs[fi].active = true
+        let stack: Vec<Task> = []
+        let i: u64 = ast.rules.len()
+        while i > 0 {
+            i -= 1
+            let rule: RuleAst = ast.rules[i]
+            if rule.action is .Some(_) { ctx.main_has_action = true }
+            match rule.pat {
+                .Always => {
+                    match rule.action {
+                        .Some(sid) => stack.push(Task.Stmt { sid: sid.raw }),
+                        .None => stack.push(Task.PrintDone { is_printf: false, argc: 0u32, redir: RedirKind.None, has_tgt: false, fmt_eid: 0u32, has_fmt_eid: false, line: rule.line }),
+                    }
+                },
+                .Single { pat } => {
+                    let skip: u32 = fresh_label(mut ctx.funcs[fi])
+                    stack.push(Task.EmitLabel { lbl: skip })
+                    match rule.action {
+                        .Some(sid) => stack.push(Task.Stmt { sid: sid.raw }),
+                        .None => stack.push(Task.PrintDone { is_printf: false, argc: 0u32, redir: RedirKind.None, has_tgt: false, fmt_eid: 0u32, has_fmt_eid: false, line: rule.line }),
+                    }
+                    stack.push(Task.JmpIfFalse { lbl: skip, line: rule.line })
+                    stack.push(Task.Expr { eid: pat.raw, need_val: true })
+                },
+                .Range { start, end } => {
+                    ctx.main_has_range = true
+                    let ridx: u32 = ctx.range_count
+                    ctx.range_count += 1u32
+                    let gid: u32 = alloc_internal_global(mut ctx, "__rng_", ridx, rule.line)?
+                    ctx.range_state_globals.push(gid)
+                    let skip: u32 = fresh_label(mut ctx.funcs[fi])
+                    let active_lbl: u32 = fresh_label(mut ctx.funcs[fi])
+                    let (has_act, act_s) = match rule.action {
+                        .Some(sid) => (true, sid.raw),
+                        .None => (false, 0u32),
+                    }
+                    stack.push(Task.EmitLabel { lbl: skip })
+                    if has_act {
+                        stack.push(Task.Stmt { sid: act_s })
+                    } else {
+                        stack.push(Task.PrintDone { is_printf: false, argc: 0u32, redir: RedirKind.None, has_tgt: false, fmt_eid: 0u32, has_fmt_eid: false, line: rule.line })
+                    }
+                    stack.push(Task.RangeRuleEnd { gid, line: rule.line })
+                    stack.push(Task.Expr { eid: end.raw, need_val: true })
+                    stack.push(Task.EmitLabel { lbl: active_lbl })
+                    stack.push(Task.EmitJmp { lbl: skip })
+                    stack.push(Task.RangeRuleStart { gid, end_e: end.raw, has_act, act_s, skip_lbl: skip, line: rule.line })
+                    stack.push(Task.Expr { eid: start.raw, need_val: true })
+                    stack.push(Task.RangeCheck { gid, active_lbl, line: rule.line })
+                },
+            }
+        }
+        run_lower_stack(ast, mut ctx, mut re_cache, fi, mut stack)?
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.ExitProg, 0u8, 0u32, 0u32, 0u32, 0u32))
+    }
+
+    // END
+    if ast.ends.len() > 0 {
+        let fi: u64 = FN_END.to_u64()
+        ctx.funcs[fi].active = true
+        let stack: Vec<Task> = []
+        let i: u64 = ast.ends.len()
+        while i > 0 {
+            i -= 1
+            stack.push(Task.Stmt { sid: ast.ends[i].raw })
+        }
+        run_lower_stack(ast, mut ctx, mut re_cache, fi, mut stack)?
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.ExitProg, 0u8, 0u32, 0u32, 0u32, 0u32))
+    }
+
+    // User functions
+    for i in 0..ast.funcs.len() {
+        let fi: u64 = FN_USER_BASE.to_u64() + i
+        let stack: Vec<Task> = [Task.Stmt { sid: ast.funcs[i].body.raw }]
+        run_lower_stack(ast, mut ctx, mut re_cache, fi, mut stack)?
+        ctx.funcs[fi].insts.push(mk_ir(IrKind.Ret, 3u8, 0u32, 0u32, 0u32, ast.funcs[i].line))
+    }
+}

@@ -1,0 +1,977 @@
+/// Loop induction refinement: `vb_loop_refine`, unsigned monotone slot analysis, and `idx <= seq.len` refinement.
+namespace blood.prove;
+
+/// Resolve an unsigned `base - sub` loop mask when `facts` proves `base >= sub` without underflow.
+priv fn vb_mask_sub_aff(facts: FlowFacts, base_opt: Option<Aff>, bits: u8, sub: u64) -> Option<Aff> {
+    let Option.Some { value: ba } = base_opt else { return Option.None }
+    if sub == 0u64 || sub > std.i64.MAX.to_u64() { return Option.None }
+    let Option.Some { value: Span.Unsigned { bits: sb, lo, .. } } = FlowFacts.aff_span(facts, ba) else { return Option.None }
+    if sb != bits || lo < sub { return Option.None }
+    let Option.Some { value: off } = sub_i64(ba.offset, sub.to_i64()) else { return Option.None }
+    let out = Aff { root: ba.root, offset: off, scale: ba.scale }
+    if FlowFacts.aff_span(facts, out) is Option.Some { value: Span.Unsigned { bits: ob, .. } } && ob == bits { Option.Some { value: out } } else { Option.None }
+}
+
+/// Normalize a slot's entry span to its declared scalar integer width and signedness.
+/// Returns `None` when the slot is not an integer scalar, signedness differs, or the span leaves
+/// the declared range (for example, a narrow `BufFilled(0u8)` length stored in a `u64` slot keeps
+/// `[lo, hi]` with `bits = 64` instead of capping induction at `unsigned_max(8)`).
+priv fn vb_slot_init_span(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, si: u64, ispan: Span) -> Option<Span> {
+    if si >= f.slots.len() { return Option.None }
+    match (vb_ty_span(types, f.slots[si].ty), ispan) {
+        (Option.Some { value: Span.Unsigned { bits: sb, .. } }, Span.Unsigned { lo, hi, .. }) =>
+            if lo <= hi && hi <= unsigned_max(sb) { Option.Some { value: Span.Unsigned { bits: sb, lo, hi } } } else { Option.None }
+        (Option.Some { value: Span.Signed { bits: sb, .. } }, Span.Signed { lo, hi, .. }) =>
+            if lo <= hi && lo >= signed_min(sb) && hi <= signed_max(sb) { Option.Some { value: Span.Signed { bits: sb, lo, hi } } } else { Option.None }
+        _ => Option.None
+    }
+}
+
+priv fn vb_loop_refine(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    between: Vec<bool>,
+    head: u64,
+    written: Vec<bool>,
+    mut lw: LoopWrites,
+    init_vals: Vec<Option<Aff>>,
+    raw_init_spans: Vec<Option<Span>>,
+    init_facts: FlowFacts,
+    field_hazard: bool,
+    mut pool: BirPool,
+    mut j_env: BirEnv,
+) {
+    let init_spans: Vec<Option<Span>> = [
+        match raw_init_spans[si] {
+            Option.Some { value } => vb_slot_init_span(types, f, si, value)
+            Option.None => Option<Span>.None
+        }
+        for si: u64 in 0..raw_init_spans.len()
+    ]
+    let touched = false
+    let steps = Vec.filled(written.len(), LoopStep.Unknown)
+    let safe_wrap = Vec.filled(written.len(), false)
+    let hdr_ready = false
+    let hdr_chain: Vec<(u64, u64, u32, bool)> = []
+    let hdr_leaves: Vec<(u32, bool)> = []
+    let nb = f.blocks.len()
+    let once_cache = OnceIterCache {}
+    for si: u64 in 0..written.len() {
+        if !written[si] || si >= init_spans.len() || lw.store_cnt[si] == 0 || lw.bad_write[si] { continue }
+        let Option.Some { value: ispan } = init_spans[si] else { continue }
+        let su32 = si.to_u32()
+        let need_once = si < lw.step_exit_bad.len() && lw.step_exit_bad[si] && !lw.multi_in_blk[si]
+        let sk0 = vb_slot_step_lw_raw(types, f, cfg, between, head, lw, su32, !need_once)
+        if need_once && !(sk0 is LoopStep.Unknown) && vb_once_bad_lazy(cfg, between, head, nb, mut lw, mut once_cache, si) {
+            sk0 = LoopStep.Unknown
+        }
+        let sk1 = if sk0 is LoopStep.Unknown { vb_slot_monotone_multi(f, cfg, head, lw, init_spans, su32) } else { sk0 }
+        let sk = if sk1 is LoopStep.Unknown {
+            let cs = if need_once && vb_once_cached_bad(once_cache, si) {
+                LoopStep.Unknown
+            } else {
+                vb_slot_sym_step_up_raw(f, cfg, between, head, written, lw, init_spans, su32, !need_once)
+            }
+            if need_once && !(cs is LoopStep.Unknown) && vb_once_bad_lazy(cfg, between, head, nb, mut lw, mut once_cache, si) {
+                LoopStep.Unknown
+            } else {
+                cs
+            }
+        } else {
+            sk1
+        }
+        let offset_bnd: Option<Aff> = Option.None
+        if ispan is Span.Unsigned { bits, .. } && (sk is LoopStep.StepUp || sk is LoopStep.StepDown { checked: false, .. }) {
+            if !hdr_ready {
+                hdr_ready = true
+                if vb_header_body(f, cfg, between, head) is Option.Some { value: bb0 } {
+                    hdr_chain = vb_header_guard_chain(f, cfg, between, head, bb0)
+                }
+            }
+            if hdr_chain.len() > 0 {
+                if sk is LoopStep.StepUp { step, .. } {
+                    let iv = if si < init_vals.len() { init_vals[si] } else { Option<Aff>.None }
+                    for (gh, gbb, cond, sense0) in hdr_chain {
+                        hdr_leaves.clear()
+                        vb_guard_leaves(f, cfg, gh, cond, sense0, 0, mut hdr_leaves)
+                        let g = VbStepGuard { head: gh, body_bb: gbb, slot: su32, step, bits, field_hazard, init_val: iv, ispan }
+                        offset_bnd = vb_step_guard_bound(types, f, cfg, hdr_leaves, written, lw, mut pool, mut j_env, g, StepGuardForm.PlusK)
+                        if offset_bnd is Option.None {
+                            offset_bnd = vb_step_guard_bound(types, f, cfg, hdr_leaves, written, lw, mut pool, mut j_env, g, StepGuardForm.MinusSlot)
+                        }
+                        if offset_bnd is Option.None {
+                            offset_bnd = vb_sum_guard_bound(types, f, cfg, hdr_leaves, written, lw, mut pool, mut j_env, g)
+                        }
+                        if offset_bnd is Option.Some { break }
+                    }
+                }
+                match sk {
+                    LoopStep.StepUp { step, checked: false } | LoopStep.StepDown { step, checked: false } => {
+                        let is_up = sk is LoopStep.StepUp
+                        let ok_w = is_up && offset_bnd is Option.Some
+                        if !ok_w {
+                            for (gh, gbb, cond, sense0) in hdr_chain {
+                                hdr_leaves.clear()
+                                vb_guard_leaves(f, cfg, gh, cond, sense0, 0, mut hdr_leaves)
+                                if vb_wrap_step_safe(types, f, cfg, gh, gbb, hdr_leaves, written, lw, mut pool, mut j_env, su32, is_up, step, bits, field_hazard) { ok_w = true; break }
+                            }
+                        }
+                        if ok_w {
+                            safe_wrap[si] = true
+                            sk = if is_up { LoopStep.StepUp { step, checked: true } } else { LoopStep.StepDown { step, checked: true } }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        steps[si] = sk
+        match (sk, ispan) {
+            (LoopStep.StepUp { step, checked }, Span.Unsigned { bits, lo: 0, hi: 0 }) if step >= 2 && (checked || is_pow2_i64(step)) => {
+                let kv = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo: 0, hi: unsigned_max(bits) / step.to_u64() } })
+                vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: kv, offset: 0, scale: step } }); touched = true
+            }
+            (LoopStep.StepUp { checked: true, .. } | LoopStep.MonotoneUp, Span.Unsigned { bits, lo, .. }) => {
+                let v = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo, hi: unsigned_max(bits) } })
+                vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: v, offset: 0 } })
+                if si < init_vals.len() && init_vals[si] is Option.Some { value: ia } && ia.scale == 1 { FlowFacts.add_edge(mut j_env.facts, ia.root, v, 0, ia.offset, BoundKind.Inclusive); touched = true }
+            }
+            (LoopStep.StepUp { checked: true, .. } | LoopStep.MonotoneUp, Span.Signed { bits, lo, .. }) => {
+                let v = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Signed { bits, lo, hi: signed_max(bits) } })
+                vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: v, offset: 0 } })
+                if si < init_vals.len() && init_vals[si] is Option.Some { value: ia } && ia.scale == 1 { FlowFacts.add_edge(mut j_env.facts, ia.root, v, 0, ia.offset, BoundKind.Inclusive); touched = true }
+            }
+            (LoopStep.StepDown { checked: true, .. } | LoopStep.MonotoneDown, Span.Unsigned { bits, hi, .. }) => {
+                let v = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo: 0, hi } })
+                vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: v, offset: 0 } })
+                if si < init_vals.len() && init_vals[si] is Option.Some { value: ia } && ia.scale == 1 { FlowFacts.add_edge(mut j_env.facts, v, ia.root, ia.offset, 0, BoundKind.Inclusive); touched = true }
+            }
+            (LoopStep.StepDown { checked: true, .. } | LoopStep.MonotoneDown, Span.Signed { bits, hi, .. }) => {
+                let v = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Signed { bits, lo: signed_min(bits), hi } })
+                vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: v, offset: 0 } })
+                if si < init_vals.len() && init_vals[si] is Option.Some { value: ia } && ia.scale == 1 { FlowFacts.add_edge(mut j_env.facts, v, ia.root, ia.offset, 0, BoundKind.Inclusive); touched = true }
+            }
+            _ => ()
+        }
+        if offset_bnd is Option.Some { value: ba } && si < j_env.slot_val.len() && j_env.slot_val[si] is Option.Some { value: ca } {
+            let _ = FlowFacts.apply_guard_with(mut j_env.facts, CmpGuard { op: CmpOp.Le, lhs: ca, rhs: ba }, true, mut pool.sc)
+            touched = true
+        }
+    }
+    if vb_loop_refine_idx_len(types, f, cfg, between, head, written, init_vals, init_spans, lw, steps, field_hazard, mut pool, mut j_env) { touched = true }
+    if vb_loop_refine_unsigned_mono(types, f, cfg, head, written, init_vals, init_spans, lw, steps, mut pool, mut j_env) { touched = true }
+    if touched { let _ = FlowFacts.propagate_edges_with(mut j_env.facts, mut pool.sc) }
+    let counter = vb_loop_counter(types, f, cfg, between, head, written, field_hazard, mut pool, mut j_env)
+    let conjs = vb_header_conjs(types, f, cfg, between, head, written, field_hazard, mut pool, mut j_env)
+    let is_counter = Vec.filled(written.len(), false)
+    for i: u64 in 0..conjs.len() {
+        let su = conjs[i].slot.to_u64()
+        if su < is_counter.len() { is_counter[su] = true }
+    }
+    let counter_once = false
+    if counter is Option.Some { value: (ci, ba, inclusive) } && ci < steps.len() && ci < init_spans.len() {
+        if ci < is_counter.len() { is_counter[ci] = true }
+        counter_once = vb_slot_writes_once_per_iter(cfg, between, head, f.blocks.len(), lw, ci.to_u32())
+        let latch_ok = vb_latch_stores(f, cfg, between, head, ci.to_u32())
+        let checked_or_mono = steps[ci] is LoopStep.StepUp { checked: true, .. } || steps[ci] is LoopStep.MonotoneUp
+        let counts = match steps[ci] {
+            LoopStep.StepUp { step, checked } => checked || (step == 1 && counter_once)
+            LoopStep.MonotoneUp => true
+            _ => false
+        }
+        if latch_ok && counts && init_spans[ci] is Option.Some { value: Span.Unsigned { bits: cbits, lo: c_lo, hi: c_hi } } {
+            let ba_hi: Option<u64> = match FlowFacts.aff_span(j_env.facts, ba) {
+                Option.Some { value: Span.Unsigned { hi, .. } } => Option.Some { value: hi }
+                _ => Option.None
+            }
+            // Checked strided counters (`step >= 2`) increment by `step` on every backedge
+            // (`latch_ok`), so `ceil((hi - c_lo) / step)` (resp. `floor((hi - c_lo) / step) + 1`
+            // for `<=`) bounds entered iterations without overflow near `u64.MAX`. Keep `step == 1`
+            // and wrapping steps unchanged; `entry_max` below stays derived from `ba_hi` (or the
+            // `CAP_LIMIT` fallback), not `trips - 1`, since `ci` still ranges up to `hi - 1` / `hi`.
+            let trips_opt: Option<u64> = match ba_hi {
+                Option.Some { value: hi } => match steps[ci] {
+                    LoopStep.StepUp { step, checked: true } if step >= 2 => {
+                        let step_u = step.to_u64()
+                        if !inclusive {
+                            Option.Some { value: if hi > c_lo { (hi - c_lo - 1) / step_u + 1 } else { 0 } }
+                        } else if hi < c_lo {
+                            Option.Some { value: 0 }
+                        } else {
+                            let q = (hi - c_lo) / step_u
+                            if q < std.u64.MAX { Option.Some { value: q + 1 } } else { Option.None }
+                        }
+                    }
+                    _ =>
+                        if !inclusive {
+                            Option.Some { value: hi }
+                        } else if hi < std.u64.MAX && (checked_or_mono || hi < unsigned_max(cbits)) {
+                            Option.Some { value: hi + 1 }
+                        } else {
+                            Option.None
+                        }
+                }
+                Option.None => Option.None
+            }
+            let (trips_capped, used_cap): (Option<u64>, bool) = match trips_opt {
+                Option.Some { value: t } if t <= compiler.CAP_LIMIT => (Option.Some { value: t }, false)
+                _ => if compiler.CAP_LIMIT < unsigned_max(cbits) && vb_loop_indexed_by_counter(types, f, cfg, between, head, lw, ci.to_u32()) {
+                    (Option.Some { value: compiler.CAP_LIMIT }, true)
+                } else {
+                    (trips_opt, false)
+                }
+            }
+            if trips_capped is Option.Some { value: trips } && trips != std.u64.MAX {
+                let counter_bound: Option<(u32, u64)> = if counter_once && steps[ci] is LoopStep.StepUp { step, .. } && step >= 1 {
+                    let entry_max = if used_cap {
+                        if trips > 0 { trips - 1 } else { 0 }
+                    } else {
+                        match ba_hi {
+                            Option.Some { value: hi } => if inclusive { hi } else if hi > 0 { hi - 1 } else { 0 }
+                            Option.None => if trips > 0 { trips - 1 } else { 0 }
+                        }
+                    }
+                    if entry_max <= std.u64.MAX - step.to_u64() {
+                        Option.Some { value: (ci.to_u32(), entry_max + step.to_u64()) }
+                    } else {
+                        Option.None
+                    }
+                } else {
+                    Option.None
+                }
+                let accum_touched = false
+                for si: u64 in 0..written.len() {
+                    if !written[si] || is_counter[si] || !(steps[si] is LoopStep.Unknown || steps[si] is LoopStep.MonotoneUp || steps[si] is LoopStep.StepUp) || lw.store_cnt[si] == 0 || lw.bad_accum[si] || lw.multi_in_blk[si] { continue }
+                    let Option.Some { value: Span.Unsigned { bits, lo, hi } } = init_spans[si] else { continue }
+                    let Option.Some { value: m } = vb_loop_slot_accum(types, f, cfg, between, head, lw, si.to_u32(), counter_bound) else { continue }
+                    if m == 0 || trips + 1 <= (unsigned_max(bits) - hi) / m {
+                        let scale: i64 = match steps[si] {
+                            LoopStep.StepUp { step, checked } =>
+                                if lo == 0 && hi == 0 && step >= 2 && (checked || is_pow2_i64(step)) && m == step.to_u64() { step } else { 1 }
+                            _ => 1
+                        }
+                        let v_hi = if scale >= 2 { trips } else { hi + trips * m }
+                        // Reuse the freshly minted header root for `si` so tightening by `trips`
+                        // preserves `vb_loop_refine_idx_len`, `offset_bnd`, and `unsigned_mono`
+                        // edges instead of orphaning them (and never widens an already tighter `hi`).
+                        let reused: Option<u32> = if si < j_env.slot_val.len() {
+                            match j_env.slot_val[si] {
+                                Option.Some { value: prev } if prev.scale == scale && prev.offset == 0 && prev.root.to_u64() < j_env.facts.spans.len() =>
+                                    match j_env.facts.spans[prev.root.to_u64()] {
+                                        Option.Some { value: Span.Unsigned { bits: pb, lo: plo, hi: phi } } if pb == bits => {
+                                            let nlo = if plo > lo { plo } else { lo }
+                                            let nhi = if phi < v_hi { phi } else { v_hi }
+                                            if nlo <= nhi {
+                                                if nlo > plo || nhi < phi {
+                                                    FlowFacts.set_span(mut j_env.facts, prev.root.to_u64(), Option.Some { value: Span.Unsigned { bits, lo: nlo, hi: nhi } })
+                                                    accum_touched = true
+                                                }
+                                                Option.Some { value: prev.root }
+                                            } else { Option.None }
+                                        }
+                                        _ => Option.None
+                                    }
+                                _ => Option.None
+                            }
+                        } else { Option.None }
+                        let v = match reused {
+                            Option.Some { value: rv } => rv
+                            Option.None => {
+                                let nv = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo, hi: v_hi } })
+                                vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: nv, offset: 0, scale } })
+                                nv
+                            }
+                        }
+                        let s_iv = if si < init_vals.len() { init_vals[si] } else { Option<Aff>.None }
+                        if scale == 1 && s_iv is Option.Some { value: ia } && ia.scale == 1 { FlowFacts.add_edge(mut j_env.facts, ia.root, v, 0, ia.offset, BoundKind.Inclusive); accum_touched = true }
+                        let c_iv = if ci < init_vals.len() { init_vals[ci] } else { Option<Aff>.None }
+                        if steps[ci] is LoopStep.StepUp { step: cstep, .. } && vb_accum_link_counter(mut pool.sc, init_facts, mut j_env.facts, v, scale, bits, lo, hi, s_iv, m, cstep, cbits, c_lo, c_hi, c_iv, if ci < j_env.slot_val.len() { j_env.slot_val[ci] } else { Option<Aff>.None }) { accum_touched = true }
+                    }
+                }
+                if accum_touched { let _ = FlowFacts.propagate_edges_with(mut j_env.facts, mut pool.sc) }
+            }
+        }
+    }
+    for si: u64 in 0..written.len() {
+        if !written[si] || !(steps[si] is LoopStep.Unknown) || si >= init_vals.len() || lw.store_cnt[si] == 0 || lw.bad_write[si] { continue }
+        if !(vb_ty_span(types, f.slots[si].ty) is Option.Some { value: Span.Unsigned }) { continue }
+        let macc: Option<LoopMask> = Option.None; let mok = true
+        for (rs, _, _, rsrc) in lw.stores {
+            if rs != si.to_u32() { continue }
+            let Option.Some { value: mk } = vb_masked_src(types, f, cfg, between, written, lw, rsrc, 0) else { mok = false; break }
+            if macc is Option.Some { value: prev } && prev != mk { mok = false; break }
+            macc = Option.Some { value: mk }
+        }
+        if !mok { continue }
+        let Option.Some { value: mask } = macc else { continue }
+        if mask is LoopMask.Const { bits, value } {
+            if si < init_spans.len() && init_spans[si] is Option.Some { value: Span.Unsigned { bits: ib, hi: ihi, .. } } && ib == bits && ihi <= value && j_env.slot_val[si] is Option.Some { value: cur } {
+                let cid = if bits == 64 { vb_const_u64(mut pool, mut j_env, value) } else { vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo: value, hi: value } }) }
+                let _ = FlowFacts.apply_guard_with(mut j_env.facts, CmpGuard { op: CmpOp.Le, lhs: cur, rhs: Aff { root: cid, offset: 0 } }, true, mut pool.sc)
+            }
+            continue
+        }
+        let ma_o: Option<Aff> = match mask {
+            LoopMask.Slot { slot } => vb_slot_val_peek(pool, j_env, slot)
+            LoopMask.Reg { reg } => vb_reg(j_env, reg)
+            LoopMask.SlotSub { slot, bits, sub } => vb_mask_sub_aff(j_env.facts, vb_slot_val_peek(pool, j_env, slot), bits, sub)
+            LoopMask.RegSub { reg, bits, sub } => vb_mask_sub_aff(j_env.facts, vb_reg(j_env, reg), bits, sub)
+            LoopMask.Const { .. } => Option<Aff>.None
+        }
+        match (ma_o, init_vals[si], j_env.slot_val[si]) {
+            (Option.Some { value: ma }, Option.Some { value: ia }, Option.Some { value: cur }) => {
+                if FlowFacts.proves_le_with(init_facts, ia, ma, BoundKind.Inclusive, mut pool.sc) {
+                    let _ = FlowFacts.apply_guard_with(mut j_env.facts, CmpGuard { op: CmpOp.Le, lhs: cur, rhs: ma }, true, mut pool.sc)
+                }
+            }
+            _ => ()
+        }
+    }
+    // Every conjunct of the header's guard is an induction bound the loop keeps, so `p < lim &&
+    // q < lim` yields two counters and not just the first one a depth-first scan happens to meet.
+    let cok = Vec.filled(conjs.len(), false)
+    let clo = Vec.filled(conjs.len(), 0i64)
+    let chi = Vec.filled(conjs.len(), 0i64)
+    for i: u64 in 0..conjs.len() {
+        let c = conjs[i]
+        let su = c.slot.to_u64()
+        if su >= steps.len() || su >= init_spans.len() || su >= init_vals.len() || su >= j_env.slot_val.len() { continue }
+        let Option.Some { value: (dlo, dhi, checked) } = vb_slot_delta(f, cfg, between, head, lw, c.slot) else { continue }
+        // A `Wrap` step can pass the bound, wrap below it and re-enter unless the header guard
+        // proved every wrapping store in the body stays in range (`safe_wrap`).
+        if !checked && !safe_wrap[su] { continue }
+        if !vb_slot_writes_once_per_iter(cfg, between, head, f.blocks.len(), lw, c.slot) { continue }
+        if !vb_latch_stores(f, cfg, between, head, c.slot) { continue }
+        let Option.Some { value: ia } = init_vals[su] else { continue }
+        let Option.Some { value: ca } = j_env.slot_val[su] else { continue }
+        // `slot <= bound` is only an invariant of a *uniform* step, and only when the step divides
+        // both the entry value and the bound: `i < bound` exits one step late, so `i` at the header
+        // can reach `bound - 1 + step`, which is `<= bound` exactly when the grid is aligned. A
+        // mixed step overshoots and asserts nothing.
+        let uniform = dlo == dhi && dlo > 0
+        let fits = if !uniform { false }
+            else if dlo == 1 { ca.scale == 1 }
+            else { ca.scale == dhi && c.bound.scale == dhi && ca.offset % dhi == 0 && c.bound.offset % dhi == 0 }
+        if !fits { continue }
+        // The entry check runs on the live facts, not the pre-loop snapshot: a literal guard bound
+        // is minted here, so the snapshot has no span for it. The live facts only ever add facts
+        // that hold at entry, so a proof from them still shows the guard is enterable.
+        if !FlowFacts.proves_le_with(j_env.facts, ia, c.bound, BoundKind.Inclusive, mut pool.sc) { continue }
+        // The header bound is `slot <= bound` for a strict guard and `slot <= bound + step` for an
+        // inclusive one: `while i <= 4 { i += 1 }` reaches 5 at the header, and asserting 4 there
+        // would contradict the exit edge `!(i <= 4)` and mark that exit dead.
+        let head_bound: Option<Aff> = match c.op {
+            CmpOp.Lt => Option.Some { value: c.bound }
+            CmpOp.Le => match add_i64(c.bound.offset, dhi) {
+                Option.Some { value: off } => Option.Some { value: Aff { root: c.bound.root, offset: off, scale: c.bound.scale } }
+                Option.None => Option.None
+            }
+            _ => Option.None
+        }
+        if head_bound is Option.Some { value: hb } { let _ = FlowFacts.apply_guard_with(mut j_env.facts, CmpGuard { op: CmpOp.Le, lhs: ca, rhs: hb }, true, mut pool.sc) }
+        cok[i] = true
+        clo[i] = dlo / ca.scale
+        chi[i] = dhi / ca.scale
+    }
+    // Lockstep: a counter that gains no more than another every iteration keeps its lead, so the
+    // pair's initial difference bounds them for the whole loop (only uniform `step == 1` counters
+    // qualify here: mixed steps are skipped above and wider uniform steps carry `scale > 1`).
+    let linked = false
+    for i: u64 in 0..conjs.len() {
+        if !cok[i] { continue }
+        for j: u64 in (i + 1)..conjs.len() {
+            if !cok[j] { continue }
+            let Option.Some { value: ca } = j_env.slot_val[conjs[i].slot.to_u64()] else { continue }
+            let Option.Some { value: cb } = j_env.slot_val[conjs[j].slot.to_u64()] else { continue }
+            // A difference edge relates two plain counters only: a scaled counter's root is not in
+            // value units, and a signed/unsigned or narrow/wide pair has no shared ordering.
+            if ca.scale != 1 || cb.scale != 1 { continue }
+            let Option.Some { value: spa } = vb_ty_span(types, f.slots[conjs[i].slot.to_u64()].ty) else { continue }
+            let Option.Some { value: spb } = vb_ty_span(types, f.slots[conjs[j].slot.to_u64()].ty) else { continue }
+            if !same_int_family(spa, spb) { continue }
+            let Option.Some { value: ia } = init_vals[conjs[i].slot.to_u64()] else { continue }
+            let Option.Some { value: ja } = init_vals[conjs[j].slot.to_u64()] else { continue }
+            // The pair's initial difference is a number only when both entry values sit on one
+            // root (so their offsets are comparable) or both are known point constants. Offsets
+            // across two distinct symbolic roots (`p = 0` vs `q = param`) say nothing about
+            // each other, so no edge may be drawn from them.
+            let d0_o: Option<i64> = Option.None
+            if ia.scale == 1 && ja.scale == 1 && ia.root == ja.root {
+                d0_o = sub_i64(ia.offset, ja.offset)
+            } else {
+                let i64_max = std.i64.MAX.to_u64()
+                match (FlowFacts.aff_span(j_env.facts, ia), FlowFacts.aff_span(j_env.facts, ja)) {
+                    (Option.Some { value: Span.Unsigned { bits: ba, lo: la, hi: ha } }, Option.Some { value: Span.Unsigned { bits: bb, lo: lb, hi: hb } })
+                        if ba == bb && la == ha && lb == hb && ha <= i64_max && hb <= i64_max => {
+                        d0_o = sub_i64(ha.to_i64(), hb.to_i64())
+                    }
+                    (Option.Some { value: Span.Signed { bits: ba, lo: la, hi: ha } }, Option.Some { value: Span.Signed { bits: bb, lo: lb, hi: hb } })
+                        if ba == bb && la == ha && lb == hb => {
+                        d0_o = sub_i64(ha, hb)
+                    }
+                    _ => ()
+                }
+            }
+            let Option.Some { value: d0 } = d0_o else { continue }
+            let Option.Some { value: span_ij } = sub_i64(cb.offset, ca.offset) else { continue }
+            if chi[i] <= clo[j] {
+                if add_i64(d0, span_ij) is Option.Some { value: cc } {
+                    FlowFacts.add_edge(mut j_env.facts, ca.root, cb.root, cc, 0, BoundKind.Inclusive)
+                    linked = true
+                }
+            }
+            if chi[j] <= clo[i] {
+                let Option.Some { value: nd0 } = sub_i64(0, d0) else { continue }
+                let Option.Some { value: nwant } = sub_i64(0, span_ij) else { continue }
+                if add_i64(nd0, nwant) is Option.Some { value: cc } {
+                    FlowFacts.add_edge(mut j_env.facts, cb.root, ca.root, cc, 0, BoundKind.Inclusive)
+                    linked = true
+                }
+            }
+        }
+    }
+    if linked { let _ = FlowFacts.propagate_edges_with(mut j_env.facts, mut pool.sc) }
+    // Pre-latch clamp back-propagation: the last value of `slot` stored on every path round the
+    // loop is the one a post-dominating guard clamped, so that guard's bound holds at the header.
+    // Only when the header is the guard's one door (`vb_header_body`) and the *entry* value already
+    // satisfies the clamp (`init_spans`): iteration 0 reaches the header before any clamp runs, so
+    // an unknown entry value (`acc = param`) may exceed it.
+    if vb_header_body(f, cfg, between, head) is Option.Some { .. } {
+        for si: u64 in 0..written.len() {
+            if !written[si] || si >= j_env.slot_val.len() || si >= init_spans.len() || lw.store_cnt[si] == 0 || lw.bad_write[si] { continue }
+            let Option.Some { value: Span.Unsigned { bits: ib, lo: _, hi: ih } } = init_spans[si] else { continue }
+            let Option.Some { value: ca } = j_env.slot_val[si] else { continue }
+            let idx = ca.root.to_u64()
+            if ca.scale != 1 || ca.offset != 0 || idx >= j_env.facts.spans.len() { continue }
+            let Option.Some { value: (cb, ch) } = vb_prelatch_clamp(types, f, cfg, between, head, lw, written, mut pool, mut j_env, si.to_u32(), field_hazard) else { continue }
+            match j_env.facts.spans[idx] {
+                Option.Some { value: Span.Unsigned { bits, lo, hi } } => if cb == bits && cb == ib && ih <= ch && ch < hi && ch >= lo {
+                    FlowFacts.set_span(mut j_env.facts, idx, Option.Some { value: Span.Unsigned { bits, lo, hi: ch } })
+                    let _ = FlowFacts.propagate_edges_with(mut j_env.facts, mut pool.sc)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+// --- Dominator-tree walk (`Mode.Check` zero-clone, `Mode.Infer` copy-on-upgrade) ---
+
+priv fn vb_const_ge(f: compiler.BirFunction, cfg: BirCfg, reg: u32, min_v: u64) -> bool {
+    match vb_const_reg_span(f, cfg, reg) {
+        Option.Some { value: Span.Unsigned { lo, hi, .. } } => lo == hi && lo >= min_v
+        Option.Some { value: Span.Signed { lo, hi, .. } } => lo == hi && lo >= min_v.to_i64()
+        _ => false
+    }
+}
+
+/// Validate and normalize a slot's unsigned entry span against its declared scalar integer type.
+/// Rejects out-of-range, inverted, non-unsigned, signed-slot, and non-scalar slots, returning the
+/// declared unsigned bit width alongside `[lo, hi]`.
+priv fn vb_slot_unsigned_init(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, si: u64, raw: Option<Span>) -> Option<(u8, u64, u64)> {
+    let Option.Some { value: Span.Unsigned { bits: rb, lo: rlo, hi: rhi } } = raw else { return Option.None }
+    if rb == 0u8 || rb > 64u8 || rlo > rhi || rhi > unsigned_max(rb) { return Option.None }
+    match vb_slot_init_span(types, f, si, Span.Unsigned { bits: rb, lo: rlo, hi: rhi }) {
+        Option.Some { value: Span.Unsigned { bits, lo, hi } } => Option.Some((bits, lo, hi))
+        _ => Option.None
+    }
+}
+
+/// Strip up to 4 same-type single-def `Copy` ops in the same block `bi` before `lim`.
+priv fn vb_strip_copy_in_blk(f: compiler.BirFunction, cfg: BirCfg, bi: u64, lim: u64, reg: u32) -> u32 {
+    if bi >= f.blocks.len() { return reg }
+    let r = reg
+    for _: u64 in 0..4 {
+        if !cfg_single_def(cfg, r) { break }
+        if cfg.def_block.get(r.to_u64()).to_u64() != bi { break }
+        let di = cfg.def_inst.get(r.to_u64()).to_u64()
+        if di >= lim || di >= f.blocks[bi].insts.len() { break }
+        if f.blocks[bi].insts[di].op is compiler.BirOp.Copy { src, .. }
+            && r.to_u64() < f.reg_types.len() && src.to_u64() < f.reg_types.len()
+            && f.reg_types[src.to_u64()] == f.reg_types[r.to_u64()]
+        { r = src } else { break }
+    }
+    r
+}
+
+/// Direction of an unsigned written slot across the loop: `1` if every store leaves the slot
+/// non-decreasing (`s' >= s`, allowing variable non-negative addends), `-1` if non-increasing
+/// (`s' <= s`, allowing variable non-negative subtrahends), `0` otherwise. Unlike
+/// `LoopStep.MonotoneUp`/`MonotoneDown`, does not assert strict progress (never feeds trip counts).
+priv fn vb_slot_unsigned_mono_dir(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    head: u64,
+    lw: LoopWrites,
+    steps: Vec<LoopStep>,
+    slot: u32,
+) -> i8 {
+    let su = slot.to_u64()
+    if su >= f.slots.len() || su >= lw.bad_write.len() || lw.bad_write[su] { return 0i8 }
+    let sty = f.slots[su].ty
+    if !(vb_ty_span(types, sty) is Option.Some { value: Span.Unsigned }) { return 0i8 }
+    if su < steps.len() {
+        match steps[su] {
+            LoopStep.StepUp { checked: true, .. } | LoopStep.MonotoneUp => return 1i8
+            LoopStep.StepDown { checked: true, .. } | LoopStep.MonotoneDown => return -1i8
+            _ => ()
+        }
+    }
+    if su >= lw.store_cnt.len() || lw.store_cnt[su] == 0 { return 0i8 }
+    let dir: i8 = 0i8
+    for (rs, bi, ii, raw_src) in lw.stores {
+        if rs != slot { continue }
+        if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() || !cfg_dominates(cfg, head, bi) { return 0i8 }
+        let src = vb_strip_copy_in_blk(f, cfg, bi, ii, raw_src)
+        if !cfg_single_def(cfg, src) || src.to_u64() >= f.reg_types.len() || f.reg_types[src.to_u64()] != sty { return 0i8 }
+        let db = cfg.def_block.get(src.to_u64()).to_u64()
+        let ai = cfg.def_inst.get(src.to_u64()).to_u64()
+        if db != bi || ai >= ii || ai >= f.blocks[bi].insts.len() { return 0i8 }
+        let sd: i8 = match f.blocks[bi].insts[ai].op {
+            compiler.BirOp.Binary { operand_ty, op, lhs, rhs, .. } if operand_ty == sty && lhs.to_u64() < f.reg_types.len() && rhs.to_u64() < f.reg_types.len() && f.reg_types[lhs.to_u64()] == sty && f.reg_types[rhs.to_u64()] == sty => match op {
+                compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddNoWrap =>
+                    if vb_cur_load(f, cfg, bi, ai, ii, slot, lhs) || vb_cur_load(f, cfg, bi, ai, ii, slot, rhs) { 1i8 } else { return 0i8 }
+                compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubNoWrap =>
+                    if vb_cur_load(f, cfg, bi, ai, ii, slot, lhs) { -1i8 } else { return 0i8 }
+                _ => return 0i8
+            }
+            _ => return 0i8
+        }
+        if dir == 0i8 { dir = sd } else if dir != sd { return 0i8 }
+    }
+    dir
+}
+
+/// Whether `reg` at `(bi, ii)` holds the current value of `target` (either a `LoadPlace` or the
+/// immediately preceding `StorePlace` RHS in `bi`, with no intervening hazard on `target`).
+priv fn vb_is_cur_slot_val(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, bi: u64, ii: u64, target: u32, raw_reg: u32) -> bool {
+    if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() { return false }
+    let reg = vb_strip_copy_in_blk(f, cfg, bi, ii, raw_reg)
+    if !cfg_single_def(cfg, reg) { return false }
+    let haz = cfg.flags.has_field_alias_hazard
+    let db = cfg.def_block.get(reg.to_u64()).to_u64()
+    let di = cfg.def_inst.get(reg.to_u64()).to_u64()
+    if db == bi && di < ii && f.blocks[bi].insts[di].op is compiler.BirOp.LoadPlace { place, .. }
+        && place.root == target && place.projections.len() == 0
+    {
+        return for j: u64 in (di + 1)..ii { if bir_slot_hazard_with(types, f, f.blocks[bi].insts[j], target, haz) { break false } } else { true }
+    }
+    let k = ii
+    while k > 0 {
+        k -= 1
+        let inst = f.blocks[bi].insts[k]
+        if inst.op is compiler.BirOp.StorePlace { place, src } && place.root == target && place.projections.len() == 0 {
+            return vb_strip_copy_in_blk(f, cfg, bi, k, src) == reg
+        }
+        if bir_slot_hazard_with(types, f, inst, target, haz) { return false }
+    }
+    false
+}
+
+/// Refines unsigned loop-carried slots with variable-step non-decreasing (`s >= s_0`) /
+/// non-increasing (`s <= s_0`) bounds, plus 2-slot copy-tracking order invariants (`x <= y` when
+/// `x_0 <= y_0`, `y` is non-decreasing, and every write to `x` copies the current value of `y`;
+/// and the dual `x >= y` when `y` is non-increasing).
+priv fn vb_loop_refine_unsigned_mono(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    head: u64,
+    written: Vec<bool>,
+    init_vals: Vec<Option<Aff>>,
+    init_spans: Vec<Option<Span>>,
+    lw: LoopWrites,
+    steps: Vec<LoopStep>,
+    mut pool: BirPool,
+    mut j_env: BirEnv,
+) -> bool {
+    let nw = written.len()
+    let added = false
+    for si: u64 in 0..nw {
+        if !written[si] || si >= init_spans.len() || si >= steps.len() || si >= j_env.slot_val.len() || !(steps[si] is LoopStep.Unknown) { continue }
+        let Option.Some((bits, lo, hi)) = vb_slot_unsigned_init(types, f, si, init_spans[si]) else { continue }
+        let d = vb_slot_unsigned_mono_dir(types, f, cfg, head, lw, steps, si.to_u32())
+        if d == 1i8 {
+            let v = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo, hi: unsigned_max(bits) } })
+            vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: v, offset: 0 } })
+            if si < init_vals.len() && init_vals[si] is Option.Some { value: ia } && ia.scale == 1 && vb_aff_unsigned(j_env.facts, ia) {
+                FlowFacts.add_edge(mut j_env.facts, ia.root, v, 0, ia.offset, BoundKind.Inclusive)
+            }
+            added = true
+        } else if d == -1i8 {
+            let v = vb_mint(mut pool, mut j_env, Option.Some { value: Span.Unsigned { bits, lo: 0, hi } })
+            vb_set_slot_val(mut j_env, si.to_u32(), Option.Some { value: Aff { root: v, offset: 0 } })
+            if si < init_vals.len() && init_vals[si] is Option.Some { value: ia } && ia.scale == 1 && vb_aff_unsigned(j_env.facts, ia) {
+                FlowFacts.add_edge(mut j_env.facts, v, ia.root, ia.offset, 0, BoundKind.Inclusive)
+            }
+            added = true
+        }
+    }
+    // 2-slot trailing/leading copy-tracking invariant (`anchor = ip` while `ip` is non-decreasing).
+    for xi: u64 in 0..nw {
+        if !written[xi] || xi >= f.slots.len() || xi >= init_spans.len() || xi >= init_vals.len() || xi >= j_env.slot_val.len() || xi >= lw.store_cnt.len() || xi >= lw.bad_write.len() { continue }
+        if lw.store_cnt[xi] == 0 || lw.bad_write[xi] { continue }
+        if !(vb_slot_unsigned_init(types, f, xi, init_spans[xi]) is Option.Some) { continue }
+        let Option.Some { value: ix } = init_vals[xi] else { continue }
+        let Option.Some { value: cx } = j_env.slot_val[xi] else { continue }
+        if cx.scale != 1 || cx.offset != 0 || !vb_aff_unsigned(j_env.facts, cx) { continue }
+        let xs = xi.to_u32()
+        let xty = f.slots[xi].ty
+        // Candidate `y` from the first store to `xi` (a direct load or preceding store of `y`).
+        let cand_y: Option<u32> = Option.None
+        for (rs, bi, ii, raw_src) in lw.stores {
+            if rs != xs { continue }
+            if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() || !cfg_dominates(cfg, head, bi) { cand_y = Option.None; break }
+            let src = vb_strip_copy_in_blk(f, cfg, bi, ii, raw_src)
+            let hit: Option<u32> = if cfg_single_def(cfg, src) && cfg.def_block.get(src.to_u64()).to_u64() == bi {
+                let di = cfg.def_inst.get(src.to_u64()).to_u64()
+                if di < ii && f.blocks[bi].insts[di].op is compiler.BirOp.LoadPlace { place, .. } && place.projections.len() == 0 {
+                    Option.Some(place.root)
+                } else { Option.None }
+            } else { Option.None }
+            let hit2 = if hit is Option.Some { hit } else {
+                let k = ii
+                let fnd: Option<u32> = Option.None
+                while k > 0 {
+                    k -= 1
+                    if f.blocks[bi].insts[k].op is compiler.BirOp.StorePlace { place, src: ysrc }
+                        && place.projections.len() == 0 && place.root != xs
+                        && vb_strip_copy_in_blk(f, cfg, bi, k, ysrc) == src
+                    { fnd = Option.Some(place.root); break }
+                }
+                fnd
+            }
+            match (cand_y, hit2) {
+                (Option.None, Option.Some(y)) if y != xs => cand_y = Option.Some(y)
+                (Option.Some(prev), Option.Some(y)) if prev == y => ()
+                _ => { cand_y = Option.None; break }
+            }
+        }
+        let Option.Some(ys) = cand_y else { continue }
+        let yi = ys.to_u64()
+        if yi >= nw || yi >= f.slots.len() || yi >= init_spans.len() || yi >= init_vals.len() || yi >= j_env.slot_val.len() || yi >= lw.bad_write.len() { continue }
+        if f.slots[yi].ty != xty || !(vb_slot_unsigned_init(types, f, yi, init_spans[yi]) is Option.Some) { continue }
+        let dy = vb_slot_unsigned_mono_dir(types, f, cfg, head, lw, steps, ys)
+        if dy == 0i8 { continue }
+        let all_ok = for (rs, bi, ii, raw_src) in lw.stores {
+            if rs == xs && !vb_is_cur_slot_val(types, f, cfg, bi, ii, ys, raw_src) { break false }
+        } else { true }
+        if !all_ok { continue }
+        let Option.Some { value: iy } = init_vals[yi] else { continue }
+        let Option.Some { value: cy } = j_env.slot_val[yi] else { continue }
+        if cy.scale != 1 || cy.offset != 0 || !vb_aff_unsigned(j_env.facts, cy) { continue }
+        if dy == 1i8 && vb_proves_u_le(mut pool.sc, j_env.facts, ix, iy, BoundKind.Inclusive) {
+            FlowFacts.add_edge(mut j_env.facts, cx.root, cy.root, 0, 0, BoundKind.Inclusive)
+            added = true
+        } else if dy == -1i8 && vb_proves_u_le(mut pool.sc, j_env.facts, iy, ix, BoundKind.Inclusive) {
+            FlowFacts.add_edge(mut j_env.facts, cy.root, cx.root, 0, 0, BoundKind.Inclusive)
+            added = true
+        }
+    }
+    added
+}
+
+/// Fallback for `vb_slot_step_lw_raw` when a slot is updated in nested blocks or repeatedly in
+/// one block (so `step_exit_bad` or `multi_in_blk` is set), or scaled by a checked factor `>= 2`
+/// from a proven-positive entry value. Every store must be dominated by `head` and trap/forbid wrap.
+priv fn vb_slot_monotone_multi(f: compiler.BirFunction, cfg: BirCfg, head: u64, lw: LoopWrites, init_spans: Vec<Option<Span>>, slot: u32) -> LoopStep {
+    let su = slot.to_u64()
+    if su >= f.slots.len() || lw.store_cnt[su] == 0 || lw.bad_write[su] { return LoopStep.Unknown }
+    let sty = f.slots[su].ty
+    let init_pos = su < init_spans.len() && match init_spans[su] {
+        Option.Some { value: Span.Unsigned { lo, .. } } => lo >= 1
+        Option.Some { value: Span.Signed { lo, .. } } => lo >= 1
+        _ => false
+    }
+    let dir: i8 = 0
+    for (rs, bi, ii, src) in lw.stores {
+        if rs != slot { continue }
+        if !cfg_dominates(cfg, head, bi) || !cfg_single_def(cfg, src) { return LoopStep.Unknown }
+        let db = cfg.def_block.get(src.to_u64()).to_u64(); let ai = cfg.def_inst.get(src.to_u64()).to_u64()
+        if db != bi || ai >= ii { return LoopStep.Unknown }
+        let compiler.BirOp.Binary { operand_ty, op, lhs, rhs, .. } = f.blocks[bi].insts[ai].op else { return LoopStep.Unknown }
+        if operand_ty != sty { return LoopStep.Unknown }
+        let sd: i8 = match op {
+            compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntAddNoWrap => {
+                let kr = if vb_cur_load(f, cfg, bi, ai, ii, slot, lhs) { rhs } else if vb_cur_load(f, cfg, bi, ai, ii, slot, rhs) { lhs } else { return LoopStep.Unknown }
+                if vb_const_ge(f, cfg, kr, 1u64) { 1i8 } else { return LoopStep.Unknown }
+            }
+            compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntSubNoWrap =>
+                if vb_cur_load(f, cfg, bi, ai, ii, slot, lhs) && vb_const_ge(f, cfg, rhs, 1u64) { -1i8 } else { return LoopStep.Unknown }
+            compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntMulNoWrap if init_pos => {
+                let kr = if vb_cur_load(f, cfg, bi, ai, ii, slot, lhs) { rhs } else if vb_cur_load(f, cfg, bi, ai, ii, slot, rhs) { lhs } else { return LoopStep.Unknown }
+                if vb_const_ge(f, cfg, kr, 2u64) { 1i8 } else { return LoopStep.Unknown }
+            }
+            _ => return LoopStep.Unknown
+        }
+        if dir == 0 { dir = sd } else if dir != sd { return LoopStep.Unknown }
+    }
+    if dir == 1 { LoopStep.MonotoneUp } else if dir == -1 { LoopStep.MonotoneDown } else { LoopStep.Unknown }
+}
+
+priv fn vb_op_seq_len_if_prestep(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    between: Vec<bool>,
+    head: u64,
+    written: Vec<bool>,
+    field_hazard: bool,
+    su: u32,
+    bi: u64,
+    ii: u64,
+    op: compiler.BirOp,
+    mut pool: BirPool,
+    mut j_env: BirEnv,
+) -> Option<Aff> {
+    match op {
+        compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, index, bounds, .. }
+        | compiler.BirOp.BufSet { place, index, bounds, .. } => {
+            let pr = place.root.to_u64()
+            let upto = place.projections.len()
+            if bounds is compiler.Bounds.IndexMax || pr >= f.slots.len() || pr >= written.len() || written[pr] || (field_hazard && pool.field_alias_hazard) || (upto > 0 && field_hazard && !vb_slot_is_field_local(pool, place.root)) { return Option.None }
+            for p in place.projections { if !(p is compiler.BirProj.Field) { return Option.None } }
+            let ct = vb_unwrap_borrow(types, compiler.place_ty(f, place)).to_u64()
+            if ct >= types.len() || !(types[ct] is compiler.BirTypeNode.Buf) { return Option.None }
+            if !vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii) { return Option.None }
+            vb_ensure_slot(types, f, mut pool, mut j_env, place.root)
+            vb_place_len_upto(types, f, mut pool, mut j_env, place.root, place.projections, upto)
+        }
+        compiler.BirOp.CheckBounds { place, index } => {
+            let pr = place.root.to_u64()
+            let upto = place.projections.len()
+            if pr >= f.slots.len() || pr >= written.len() || written[pr] || (field_hazard && pool.field_alias_hazard) || (upto > 0 && field_hazard && !vb_slot_is_field_local(pool, place.root)) { return Option.None }
+            for p in place.projections { if !(p is compiler.BirProj.Field) { return Option.None } }
+            let ct = vb_unwrap_borrow(types, compiler.place_ty(f, place)).to_u64()
+            if ct >= types.len() { return Option.None }
+            let ok = match types[ct] {
+                compiler.BirTypeNode.Buf | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str => true
+                compiler.BirTypeNode.Array { len, .. } => len.to_u64() <= compiler.CAP_LIMIT
+                _ => false
+            }
+            if !ok || !vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii) { return Option.None }
+            vb_ensure_slot(types, f, mut pool, mut j_env, place.root)
+            vb_place_len_upto(types, f, mut pool, mut j_env, place.root, place.projections, upto)
+        }
+        compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.StorePlace { place, .. } =>
+            vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, place, mut pool, mut j_env)
+        compiler.BirOp.SwapPlaces { a, b } => match vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, a, mut pool, mut j_env) {
+            Option.Some { value: la } => Option.Some { value: la }
+            Option.None => vb_place_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, b, mut pool, mut j_env)
+        }
+        _ => Option.None
+    }
+}
+
+priv fn vb_place_seq_len_if_prestep(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    between: Vec<bool>,
+    head: u64,
+    written: Vec<bool>,
+    field_hazard: bool,
+    su: u32,
+    bi: u64,
+    ii: u64,
+    place: compiler.BirPlace,
+    mut pool: BirPool,
+    mut j_env: BirEnv,
+) -> Option<Aff> {
+    let pr = place.root.to_u64()
+    if place.projections.len() == 0 || pr >= f.slots.len() || pr >= written.len() || written[pr] { return Option.None }
+    let cur_ty = vb_unwrap_borrow(types, f.slots[pr].ty)
+    for pi: u64 in 0..place.projections.len() {
+        match place.projections[pi] {
+            compiler.BirProj.Index { index, bounds, .. } => {
+                if bounds is compiler.Bounds.IndexMax || (pi > 0 && field_hazard && !vb_slot_is_field_local(pool, place.root)) || cur_ty.to_u64() >= types.len() { return Option.None }
+                let ok = match types[cur_ty.to_u64()] {
+                    compiler.BirTypeNode.Buf | compiler.BirTypeNode.Slice | compiler.BirTypeNode.Str => !(field_hazard && pool.field_alias_hazard)
+                    compiler.BirTypeNode.Array { len, .. } => len.to_u64() <= compiler.CAP_LIMIT
+                    _ => false
+                }
+                if !ok || !vb_reg_is_prestep_load(f, cfg, between, head, su, index, bi, ii) { return Option.None }
+                vb_ensure_slot(types, f, mut pool, mut j_env, place.root)
+                return vb_place_len_upto(types, f, mut pool, mut j_env, place.root, place.projections, pi)
+            }
+            compiler.BirProj.Field { field_ty, .. } => cur_ty = vb_unwrap_borrow(types, field_ty)
+            _ => return Option.None
+        }
+    }
+    Option.None
+}
+
+
+priv fn vb_reg_is_prestep_load(f: compiler.BirFunction, cfg: BirCfg, between: Vec<bool>, head: u64, slot: u32, reg: u32, use_bb: u64, use_ii: u64) -> bool {
+    let r = reg
+    for _: u64 in 0..5 {
+        if !cfg_single_def(cfg, r) { return false }
+        let db = cfg.def_block.get(r.to_u64()).to_u64()
+        let di = cfg.def_inst.get(r.to_u64()).to_u64()
+        if db >= f.blocks.len() || di >= f.blocks[db].insts.len() { return false }
+        match f.blocks[db].insts[di].op {
+            compiler.BirOp.Copy { src, .. } => r = src
+            compiler.BirOp.LoadPlace { place, .. } =>
+                return place.root == slot && place.projections.len() == 0
+                    && db < between.len() && between[db]
+                    && cfg_dominates(cfg, head, db) && cfg_dominates(cfg, db, use_bb)
+                    && (db != use_bb || di < use_ii)
+            _ => return false
+        }
+    }
+    false
+}
+
+priv fn vb_idx_len_shared_preds(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    between: Vec<bool>,
+    head: u64,
+    written: Vec<bool>,
+    field_hazard: bool,
+    su: u32,
+    bi: u64,
+    mut pool: BirPool,
+    mut j_env: BirEnv,
+) -> Vec<Aff> {
+    let nb = f.blocks.len()
+    let p0 = cfg.pred_off.get(bi).to_u64()
+    let p1 = cfg.pred_off.get(bi + 1).to_u64()
+    if p1 - p0 < 2 { return [] }
+    let rpreds: Vec<u64> = []
+    for pi: u64 in p0..p1 {
+        let p = cfg.pred_from.get(pi).to_u64()
+        if p >= nb { return [] }
+        if !cfg.reachable.get(p) { continue }
+        if p >= between.len() || !between[p] || cfg_dominates(cfg, bi, p) { return [] }
+        let dup_p = false
+        for ri: u64 in 0..rpreds.len() { if rpreds[ri] == p { dup_p = true; break } }
+        if !dup_p { rpreds.push(p) }
+    }
+    if rpreds.len() < 2 { return [] }
+    let shared: Vec<Aff> = []
+    let first_p = rpreds[0]
+    for ii: u64 in 0..f.blocks[first_p].insts.len() {
+        let Option.Some { value: la } = vb_op_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, first_p, ii, f.blocks[first_p].insts[ii].op, mut pool, mut j_env) else { continue }
+        if la.scale != 1 { continue }
+        let dup = false
+        for sai: u64 in 0..shared.len() { if vb_aff_eq(shared[sai], la) { dup = true; break } }
+        if !dup { shared.push(la) }
+    }
+    for rpi: u64 in 1..rpreds.len() {
+        if shared.len() == 0 { return [] }
+        let p = rpreds[rpi]
+        let keep = Vec.filled(shared.len(), false)
+        let kept = false
+        for ii: u64 in 0..f.blocks[p].insts.len() {
+            let Option.Some { value: la } = vb_op_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, p, ii, f.blocks[p].insts[ii].op, mut pool, mut j_env) else { continue }
+            if la.scale != 1 { continue }
+            for sai: u64 in 0..shared.len() {
+                if !keep[sai] && vb_aff_eq(shared[sai], la) { keep[sai] = true; kept = true }
+            }
+        }
+        if !kept { return [] }
+        let w: u64 = 0
+        for sai: u64 in 0..shared.len() {
+            if keep[sai] { shared[w] = shared[sai]; w += 1 }
+        }
+        shared.truncate(w)
+    }
+    shared
+}
+
+/// Inductive loop-header invariant `i <= seq.len()` for a `u64` counter stepping by `+1` at most
+/// once per iteration: if `i_0 <= seq.len()` (including `i_0 == 0`) and every `i += 1` store is
+/// strictly preceded by a dominating index `seq[i]` of a length-invariant sequence (`len <=
+/// CAP_LIMIT`), then each completed step starts from `i < seq.len()` and lands at `i + 1 <=
+/// seq.len()`. On loop exit (`!(i < n)`), `n <= i <= seq.len()` follows automatically.
+priv fn vb_loop_refine_idx_len(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    cfg: BirCfg,
+    between: Vec<bool>,
+    head: u64,
+    written: Vec<bool>,
+    init_vals: Vec<Option<Aff>>,
+    init_spans: Vec<Option<Span>>,
+    lw: LoopWrites,
+    steps: Vec<LoopStep>,
+    field_hazard: bool,
+    mut pool: BirPool,
+    mut j_env: BirEnv,
+) -> bool {
+    let nb = f.blocks.len()
+    let added = false
+    for si: u64 in 0..written.len() {
+        if !written[si] || si >= init_spans.len() || si >= init_vals.len() || si >= j_env.slot_val.len() || si >= steps.len() { continue }
+        if !(steps[si] is LoopStep.StepUp { step: 1, .. }) { continue }
+        if lw.store_cnt[si] == 0 || lw.bad_write[si] || lw.multi_in_blk[si] { continue }
+        let Option.Some { value: Span.Unsigned { bits: 64, lo: ilo, hi: ihi } } = init_spans[si] else { continue }
+        let Option.Some { value: cur } = j_env.slot_val[si] else { continue }
+        if cur.scale != 1 || cur.offset != 0 { continue }
+        let su = si.to_u32()
+        let first_bi = nb
+        let dom_ok = true
+        for (rs, sbi, _, _) in lw.stores {
+            if rs == su {
+                if sbi >= nb || !cfg_dominates(cfg, head, sbi) { dom_ok = false; break }
+                if first_bi == nb { first_bi = sbi }
+            }
+        }
+        if !dom_ok || first_bi == nb { continue }
+        let single_exit = lw.store_cnt[si] == 1 && !lw.step_exit_bad[si]
+        let once_checked = single_exit
+        let once_ok = single_exit
+        let bi = first_bi
+        for _: u64 in 0..32 {
+            if bi >= nb || bi >= between.len() || !between[bi] { break }
+            let all_dom = for (rs, sbi, _, _) in lw.stores { if rs == su && !cfg_dominates(cfg, bi, sbi) { break false } } else { true }
+            if all_dom {
+                let lim = f.blocks[bi].insts.len()
+                for (rs, sbi, sii, _) in lw.stores { if rs == su && sbi == bi && sii < lim { lim = sii } }
+                for ii: u64 in 0..lim {
+                    let Option.Some { value: la } = vb_op_seq_len_if_prestep(types, f, cfg, between, head, written, field_hazard, su, bi, ii, f.blocks[bi].insts[ii].op, mut pool, mut j_env) else { continue }
+                    if la.scale != 1 { continue }
+                    if !once_checked {
+                        once_checked = true
+                        once_ok = vb_slot_writes_once_per_iter(cfg, between, head, nb, lw, su)
+                    }
+                    if !once_ok { break }
+                    let init_ok = (ilo == 0 && ihi == 0)
+                        || (init_vals[si] is Option.Some { value: ia } && vb_proves_u_le(mut pool.sc, j_env.facts, ia, la, BoundKind.Inclusive))
+                    if init_ok {
+                        FlowFacts.add_edge(mut j_env.facts, cur.root, la.root, la.offset, 0, BoundKind.Inclusive)
+                        added = true
+                    }
+                }
+                if once_checked && !once_ok { break }
+                if bi != head && cfg.pred_off.get(bi + 1).to_u64() - cfg.pred_off.get(bi).to_u64() >= 2 {
+                    let shared = vb_idx_len_shared_preds(types, f, cfg, between, head, written, field_hazard, su, bi, mut pool, mut j_env)
+                    for sai: u64 in 0..shared.len() {
+                        let la = shared[sai]
+                        if !once_checked {
+                            once_checked = true
+                            once_ok = vb_slot_writes_once_per_iter(cfg, between, head, nb, lw, su)
+                        }
+                        if !once_ok { break }
+                        let init_ok = (ilo == 0 && ihi == 0)
+                            || (init_vals[si] is Option.Some { value: ia } && vb_proves_u_le(mut pool.sc, j_env.facts, ia, la, BoundKind.Inclusive))
+                        if init_ok {
+                            FlowFacts.add_edge(mut j_env.facts, cur.root, la.root, la.offset, 0, BoundKind.Inclusive)
+                            added = true
+                        }
+                    }
+                    if once_checked && !once_ok { break }
+                }
+            }
+            if bi == head { break }
+            let nxt = cfg.idom.get(bi).to_u64()
+            if nxt == bi || nxt >= nb { break }
+            bi = nxt
+        }
+    }
+    added
+}

@@ -1,0 +1,929 @@
+/// Filesystem persistence, atomic writes, change-polling reload, and Ghostty config discovery
+/// for `bterm` (`namespace bterm`). Kept separate from `config.blood` so pure parsing and
+/// rendering stay free of `std.sys.Fs` and `std.sys.Env`.
+namespace bterm
+
+priv const CIO_MAX_CONFIG_BYTES: u64 = 1_048_576u64
+priv const CIO_ERR_EXISTS: str = "config_exists"
+
+@derive(Copy, Eq, Show)
+priv struct BtFileStamp {
+    exists: bool,
+    len: u64,
+    mtime_ns: i64,
+    inode: u64,
+}
+
+/// Returns a sentinel stamp representing a missing or unread config file.
+priv fn cio_empty_stamp() -> BtFileStamp {
+    BtFileStamp {
+        exists: false,
+        len: 0u64,
+        mtime_ns: 0i64,
+        inode: 0u64,
+    }
+}
+
+@derive(Eq, Show)
+priv enum BtConfigStatus {
+    Default,
+    Loaded,
+    Error(str),
+}
+
+priv struct BtConfigStore {
+    path: str,
+    stamp: BtFileStamp,
+    raw: str,
+    status: BtConfigStatus,
+    warnings: Vec<str>,
+    ghostty_path: Option<str>,
+    save_seq: u64,
+    transient_err: bool = false,
+}
+
+priv fn cio_is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn cio_join_rel(base: str, rel: str, sep: u8) -> str {
+    let end: u64 = base.len()
+    while end > 0u64 && cio_is_sep(base.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end + 1u64 + rel.len())
+    if end > 0u64 {
+        out.push_str(base[0u64..end])
+    }
+    out.push_byte(sep)
+    out.push_str(rel)
+    out.into_str_lossy()
+}
+
+priv fn cio_clone_status(status: BtConfigStatus) -> BtConfigStatus {
+    match status {
+        .Default => .Default,
+        .Loaded => .Loaded,
+        .Error(msg) => .Error(msg.clone()),
+    }
+}
+
+priv fn cio_fmt_io_error(prefix: str, kind: std.sys.IoKind, err_path: str) -> str {
+    let reason: str = std.sys.IoKind.message(kind)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + err_path.len() + reason.len() + 2u64)
+    out.push_str(prefix)
+    if !err_path.is_empty() {
+        out.push_str(err_path)
+        out.push_str(": ")
+    }
+    out.push_str(reason)
+    out.into_str_lossy()
+}
+
+priv fn cio_fmt_utf8_error(at: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("config file is not valid UTF-8 at byte ")
+    out.push_u64(at)
+    out.into_str_lossy()
+}
+
+priv fn cio_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    cio_stat_checked(path) is .Present(_)
+}
+
+priv fn cio_stat_follow(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv enum BtReadResult {
+    Ok(str),
+    TransientErr(str),
+    PermanentErr(str),
+}
+
+priv fn cio_classify_invalid_read(path: str, prefix: str, kind: std.sys.IoKind, err_path: str) -> BtReadResult needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(cio_stat_follow(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match st_opt {
+        .Some(st) => {
+            if !(st.kind is std.sys.FileKind.File) {
+                .PermanentErr("config file is not a regular file")
+            } else if st.len > CIO_MAX_CONFIG_BYTES {
+                .PermanentErr("config file exceeds 1 MiB")
+            } else {
+                .TransientErr(cio_fmt_io_error(prefix, kind, err_path))
+            }
+        },
+        .None => .TransientErr(cio_fmt_io_error(prefix, kind, err_path)),
+    }
+}
+
+priv fn cio_read_text_bounded(path: str, prefix: str) -> BtReadResult needs { std.sys.Fs } {
+    let bytes_res: Result<std.bytes.Bytes, BtReadResult> = try {
+        .Ok(std.sys.Fs.read_regular_bounded(path, CIO_MAX_CONFIG_BYTES)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is std.sys.IoKind.Invalid {
+                .Err(cio_classify_invalid_read(path, prefix, kind, err_path))
+            } else if kind is std.sys.IoKind.IsDir {
+                .Err(.PermanentErr(cio_fmt_io_error(prefix, kind, err_path)))
+            } else {
+                .Err(.TransientErr(cio_fmt_io_error(prefix, kind, err_path)))
+            }
+        },
+    }
+    let bytes: std.bytes.Bytes = match move bytes_res {
+        .Ok(b) => b,
+        .Err(res) => return res,
+    }
+    try {
+        .Ok(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { at } => .PermanentErr(cio_fmt_utf8_error(at)),
+    }
+}
+
+/// Deep-clones all 22 fields of `BtConfig`, including `font_features` and `keys`.
+priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
+    let feat_len: u64 = cfg.font_features.len()
+    let font_features: Vec<str> = Vec.with_capacity<str>(feat_len)
+    let fi: u64 = 0u64
+    while fi < feat_len {
+        font_features.push(cfg.font_features[fi].clone())
+        fi += 1u64
+    }
+    let key_len: u64 = cfg.keys.len()
+    let keys: Vec<BtKeybind> = Vec.with_capacity<BtKeybind>(key_len)
+    let ki: u64 = 0u64
+    while ki < key_len {
+        keys.push(BtKeybind {
+            chord: cfg.keys[ki].chord.clone(),
+            action: cfg.keys[ki].action.clone(),
+        })
+        ki += 1u64
+    }
+    BtConfig {
+        theme: cfg.theme.clone(),
+        font_family: cfg.font_family.clone(),
+        font_size: cfg.font_size,
+        line_height: cfg.line_height,
+        cell_width: cfg.cell_width,
+        font_features,
+        padding_x: cfg.padding_x,
+        padding_y: cfg.padding_y,
+        background_opacity: cfg.background_opacity,
+        glass: cfg.glass,
+        unfocused_split_opacity: cfg.unfocused_split_opacity,
+        option_as_alt: cfg.option_as_alt,
+        scrollback_lines: cfg.scrollback_lines,
+        shell_integration: cfg.shell_integration,
+        confirm_close: cfg.confirm_close,
+        copy_on_select: cfg.copy_on_select,
+        clipboard_write: cfg.clipboard_write,
+        bell_visual: cfg.bell_visual,
+        bell_haptic: cfg.bell_haptic,
+        cursor_blink: cfg.cursor_blink,
+        quick_terminal_hotkey: cfg.quick_terminal_hotkey.clone(),
+        keys,
+    }
+}
+
+/// Resolves the default `bterm` config file path from `XDG_CONFIG_HOME`, then `APPDATA` (on
+/// Windows, ahead of `HOME` so Git Bash and Explorer launches share `%APPDATA%\bterm\config.toml`),
+/// then `HOME`.
+priv fn cio_default_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        return .Some(cio_join_rel(xdg, "bterm/config.toml", '/'))
+    }
+    if std.os.target() is .Windows {
+        if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
+            return .Some(cio_join_rel(appdata, "bterm\\config.toml", '\\'))
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some(cio_join_rel(home, ".config/bterm/config.toml", '/'))
+    }
+    .None
+}
+
+/// Returns the first existing Ghostty configuration file in standard lookup order.
+priv fn cio_ghostty_config_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+            let mac_path: str = cio_join_rel(home, "Library/Application Support/com.mitchellh.ghostty/config", '/')
+            if cio_path_exists(mac_path) {
+                return .Some(mac_path)
+            }
+        }
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
+        let xdg_path: str = cio_join_rel(xdg, "ghostty/config", '/')
+        if cio_path_exists(xdg_path) {
+            return .Some(xdg_path)
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        let home_path: str = cio_join_rel(home, ".config/ghostty/config", '/')
+        if cio_path_exists(home_path) {
+            return .Some(home_path)
+        }
+    }
+    .None
+}
+
+priv enum BtStatResult {
+    Missing,
+    Present(BtFileStamp),
+    Err(str),
+}
+
+/// Reads metadata for `path` following symlinks, distinguishing `IoKind.NotFound` from other filesystem errors.
+priv fn cio_stat_checked(path: str) -> BtStatResult needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Missing
+    }
+    try {
+        let st: std.sys.Stat = cio_stat_follow(path)?
+        .Present(BtFileStamp {
+            exists: true,
+            len: st.len,
+            mtime_ns: st.modified.ns,
+            inode: st.inode,
+        })
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is std.sys.IoKind.NotFound {
+                .Missing
+            } else {
+                .Err(cio_fmt_io_error("failed to stat config: ", kind, err_path))
+            }
+        },
+    }
+}
+
+/// Reads metadata for `path` as a `BtFileStamp`, returning `cio_empty_stamp()` when empty or absent.
+priv fn cio_stat(path: str) -> BtFileStamp needs { std.sys.Fs } {
+    match cio_stat_checked(path) {
+        .Present(st) => st,
+        .Missing | .Err(_) => cio_empty_stamp(),
+    }
+}
+
+/// Loads `path` into a `(BtConfig, BtConfigStore)` pair and probes for a Ghostty config to import.
+/// Missing or empty paths return `cfg_default()` with `BtConfigStatus.Default`.
+priv fn cio_load(path: str) -> (BtConfig, BtConfigStore) needs { std.sys.Env, std.sys.Fs } {
+    let ghostty_path: Option<str> = cio_ghostty_config_path()
+    let stamp: BtFileStamp = match cio_stat_checked(path) {
+        .Missing => {
+            return (
+                cfg_default(),
+                BtConfigStore {
+                    path: path.clone(),
+                    stamp: cio_empty_stamp(),
+                    raw: "",
+                    status: .Default,
+                    warnings: Vec.new<str>(),
+                    ghostty_path,
+                    save_seq: 0u64,
+                },
+            )
+        },
+        .Err(msg) => {
+            return (
+                cfg_default(),
+                BtConfigStore {
+                    path: path.clone(),
+                    stamp: cio_empty_stamp(),
+                    raw: "",
+                    status: .Error(msg),
+                    warnings: Vec.new<str>(),
+                    ghostty_path,
+                    save_seq: 0u64,
+                    transient_err: true,
+                },
+            )
+        },
+        .Present(st) => st,
+    }
+    let read_res: BtReadResult = cio_read_text_bounded(path, "failed to read config: ")
+    let raw: str = match move read_res {
+        .Ok(text) => text,
+        .TransientErr(msg) => {
+            return (
+                cfg_default(),
+                BtConfigStore {
+                    path: path.clone(),
+                    stamp: cio_empty_stamp(),
+                    raw: "",
+                    status: .Error(msg),
+                    warnings: Vec.new<str>(),
+                    ghostty_path,
+                    save_seq: 0u64,
+                    transient_err: true,
+                },
+            )
+        },
+        .PermanentErr(msg) => {
+            return (
+                cfg_default(),
+                BtConfigStore {
+                    path: path.clone(),
+                    stamp,
+                    raw: "",
+                    status: .Error(msg),
+                    warnings: Vec.new<str>(),
+                    ghostty_path,
+                    save_seq: 0u64,
+                    transient_err: false,
+                },
+            )
+        },
+    }
+    let parsed: Result<BtConfigLoad, str> = cfg_parse_toml(raw)
+    match move parsed {
+        .Ok(load) => {
+            let BtConfigLoad { config, warnings } = move load
+            (
+                config,
+                BtConfigStore {
+                    path: path.clone(),
+                    stamp,
+                    raw,
+                    status: .Loaded,
+                    warnings,
+                    ghostty_path,
+                    save_seq: 0u64,
+                },
+            )
+        },
+        .Err(msg) => (
+            cfg_default(),
+            BtConfigStore {
+                path: path.clone(),
+                stamp,
+                raw,
+                status: .Error(msg),
+                warnings: Vec.new<str>(),
+                ghostty_path,
+                save_seq: 0u64,
+            },
+        ),
+    }
+}
+
+/// Polls `store.path` for metadata changes, reloading on valid edits, resetting to `cfg_default()`
+/// when deleted, and returning `.None` with `BtConfigStatus.Error` when the updated file cannot be
+/// stat'd, read, or parsed so callers retain their last-known-good configuration.
+priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { std.sys.Fs } {
+    if store.path.is_empty() {
+        return .None
+    }
+    let next_stamp: BtFileStamp = match cio_stat_checked(store.path) {
+        .Missing => {
+            let had_file: bool = store.stamp.exists || (store.status is BtConfigStatus.Loaded)
+            let had_err: bool = store.status is BtConfigStatus.Error(_)
+            let was_transient: bool = store.transient_err
+            if had_file || had_err || was_transient {
+                store.stamp = cio_empty_stamp()
+                store.raw = ""
+                store.status = .Default
+                store.warnings.clear()
+                store.transient_err = false
+                if had_file || (had_err && !was_transient) {
+                    return .Some(cfg_default())
+                }
+            }
+            return .None
+        },
+        .Err(msg) => {
+            store.status = .Error(msg)
+            store.transient_err = true
+            return .None
+        },
+        .Present(st) => st,
+    }
+    if next_stamp == store.stamp && !store.transient_err {
+        return .None
+    }
+    let read_res: BtReadResult = cio_read_text_bounded(store.path, "failed to read config: ")
+    let raw: str = match move read_res {
+        .Ok(text) => text,
+        .TransientErr(msg) => {
+            store.status = .Error(msg)
+            store.transient_err = true
+            return .None
+        },
+        .PermanentErr(msg) => {
+            store.stamp = next_stamp
+            store.raw = ""
+            store.status = .Error(msg)
+            store.transient_err = false
+            return .None
+        },
+    }
+    let same_stamp: bool = next_stamp == store.stamp
+    let was_transient: bool = store.transient_err
+    store.stamp = next_stamp
+    store.transient_err = false
+    let parsed: Result<BtConfigLoad, str> = cfg_parse_toml(raw)
+    match move parsed {
+        .Ok(load) => {
+            let BtConfigLoad { config, warnings } = move load
+            let unchanged: bool = same_stamp && was_transient && raw == store.raw
+            store.raw = raw
+            store.status = .Loaded
+            store.warnings = move warnings
+            if unchanged {
+                .None
+            } else {
+                .Some(move config)
+            }
+        },
+        .Err(msg) => {
+            store.raw = raw
+            store.status = .Error(msg)
+            .None
+        },
+    }
+}
+
+priv fn cio_is_dir_requiring_path(flavor: std.path.PathFlavor, path: str) -> bool {
+    let n: u64 = path.len()
+    if n == 0u64 {
+        return false
+    }
+    if std.path.is_sep_in(flavor, path.byte(n - 1u64)) {
+        return true
+    }
+    std.path.file_name_view_in(flavor, path) is .None
+}
+
+priv fn cio_host_parent(path: str) -> Option<str> {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let par_opt: Option<str> = try {
+        .Some(std.path.parent_in(flavor, path)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    match move par_opt {
+        .Some(par) => {
+            if par.is_empty() {
+                .None
+            } else {
+                .Some(par)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn cio_ensure_parent_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    match cio_host_parent(path) {
+        .Some(dir) => {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+                .Ok(())
+            } catch {
+                std.sys.IoError { kind, path: err_path } => {
+                    .Err(cio_fmt_io_error("failed to create config directory: ", kind, err_path))
+                },
+            }
+        },
+        .None => .Ok(()),
+    }
+}
+
+priv fn cio_lstat_checked(path: str, prefix: str) -> Result<Option<std.sys.Stat>, str> needs { std.sys.Fs } {
+    try {
+        .Ok(.Some(std.sys.Fs.stat(path)?))
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is std.sys.IoKind.NotFound {
+                .Ok(.None)
+            } else {
+                .Err(cio_fmt_io_error(prefix, kind, err_path))
+            }
+        },
+    }
+}
+
+priv fn cio_canonical_entry_path(flavor: std.path.PathFlavor, path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let parent_path: str = match cio_host_parent(path) {
+        .Some(par) => par,
+        .None => ".",
+    }
+    let res_parent_res: Result<str, str> = try {
+        .Ok(std.sys.Fs.resolve(parent_path)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            .Err(cio_fmt_io_error("failed to resolve config directory: ", kind, err_path))
+        },
+    }
+    let res_parent: str = match move res_parent_res {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+    let leaf_opt: Option<str> = try {
+        .Some(std.path.file_name_in(flavor, path)?)
+    } catch {
+        std.NotFound {} => .None,
+    }
+    let leaf: str = match move leaf_opt {
+        .Some(name) => name,
+        .None => return .Err("config path has no file name"),
+    }
+    .Ok(std.path.join_in(flavor, res_parent, leaf))
+}
+
+priv fn cio_walk_has_more(w: std.path.ResolveWalk) -> bool {
+    let i: u64 = 0u64
+    while i < w.queue.len() {
+        let seg: str = w.queue[i]
+        if seg.len() > 0u64 && seg != "." {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cio_walk_next_is_dotdot(w: std.path.ResolveWalk) -> bool {
+    let i: u64 = w.queue.len()
+    while i > 0u64 {
+        i -= 1u64
+        let seg: str = w.queue[i]
+        if seg.len() > 0u64 && seg != "." {
+            return seg == ".."
+        }
+    }
+    false
+}
+
+priv fn cio_check_bak_overlap(
+    cand: str,
+    cand_st: Option<std.sys.Stat>,
+    check_fid: bool,
+    res_bak: str,
+    bak_exists: bool,
+    bak_fid: Option<std.sys.FileId>,
+) -> Result<(), str> {
+    if cand == res_bak {
+        return .Err("config file resolves to its own backup path; refusing to overwrite")
+    }
+    if bak_exists && check_fid {
+        if cand_st is .Some(st) {
+            match (bak_fid, st.file_id()) {
+                (.Some(bf), .Some(cf)) => {
+                    if bf == cf {
+                        return .Err("config file resolves to its own backup path; refusing to overwrite")
+                    }
+                },
+                _ => return .Err("cannot verify whether backup path aliases config file"),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Walks `path` via `std.path.ResolveWalk` (matching `std.sys.Fs.resolve` prefix preservation and
+/// `std.path.MAX_SYMLINKS`), rejecting directory-requiring paths or final-component symlink targets
+/// and optionally rejecting any traversed or terminal entry overlapping `forbid_bak`.
+/// Returns the resolved target path when the final component is a symlink, or `path` otherwise.
+priv fn cio_inspect_write_target(path: str, forbid_bak: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if cio_is_dir_requiring_path(flavor, path) {
+        return .Err("config path targets a directory")
+    }
+    let has_bak: bool = false
+    let res_bak: str = ""
+    let bak_exists: bool = false
+    let bak_kind: std.sys.FileKind = std.sys.FileKind.File
+    let bak_fid: Option<std.sys.FileId> = .None
+    if forbid_bak is .Some(bak) {
+        has_bak = true
+        let rb_res: Result<str, str> = cio_canonical_entry_path(flavor, bak)
+        res_bak = match move rb_res {
+            .Ok(p) => p,
+            .Err(msg) => return .Err(msg),
+        }
+        let bs_res: Result<Option<std.sys.Stat>, str> = cio_lstat_checked(bak, "failed to stat config backup: ")
+        let bs_opt: Option<std.sys.Stat> = match move bs_res {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        if bs_opt is .Some(bst) {
+            bak_exists = true
+            bak_kind = bst.kind
+            bak_fid = bst.file_id()
+        }
+    }
+    let base: str = if std.sys.resolve_needs_cwd_in(flavor, path) {
+        let probe: str = if std.path.is_abs_in(flavor, path) { "\\" } else { "." }
+        let cwd_res: Result<str, str> = try {
+            .Ok(std.sys.Fs.resolve(probe)?)
+        } catch {
+            std.sys.IoError { kind, path: err_path } => {
+                .Err(cio_fmt_io_error("failed to resolve working directory: ", kind, err_path))
+            },
+        }
+        match move cwd_res {
+            .Ok(p) => p,
+            .Err(msg) => return .Err(msg),
+        }
+    } else {
+        ""
+    }
+    let w: std.path.ResolveWalk = std.path.resolve_start_in(flavor, base, path)
+    let final_was_link: bool = false
+    loop {
+        let cand: str = match std.path.resolve_next(mut w) {
+            .Some { value } => value,
+            .None {} => break,
+        }
+        let has_more: bool = cio_walk_has_more(w)
+        let cs_res: Result<Option<std.sys.Stat>, str> = cio_lstat_checked(cand, "failed to stat config: ")
+        let cand_st: Option<std.sys.Stat> = match move cs_res {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        let is_link: bool = match cand_st {
+            .Some(st) => st.kind is std.sys.FileKind.Symlink,
+            .None => false,
+        }
+        if is_link {
+            if !has_more {
+                final_was_link = true
+            }
+            if has_bak {
+                let ov_res: Result<(), str> = cio_check_bak_overlap(
+                    cand,
+                    cand_st,
+                    bak_kind is std.sys.FileKind.Symlink,
+                    res_bak,
+                    bak_exists,
+                    bak_fid,
+                )
+                match move ov_res {
+                    .Ok(()) => {},
+                    .Err(msg) => return .Err(msg.clone()),
+                }
+            }
+            let rl_res: Result<str, str> = try {
+                .Ok(std.sys.Fs.read_link(cand)?)
+            } catch {
+                std.sys.IoError { kind, path: err_path } => {
+                    .Err(cio_fmt_io_error("failed to read config symlink: ", kind, err_path))
+                },
+            }
+            let raw_target: str = match move rl_res {
+                .Ok(t) => t,
+                .Err(msg) => return .Err(msg),
+            }
+            if raw_target.is_empty() {
+                return .Err("config symlink target is empty")
+            }
+            if !has_more && cio_is_dir_requiring_path(flavor, raw_target) {
+                return .Err("config symlink targets a directory")
+            }
+            let step_res: Result<(), str> = try {
+                std.path.resolve_link(mut w, raw_target, path)?
+                .Ok(())
+            } catch {
+                std.sys.IoError { kind, path: err_path } => {
+                    .Err(cio_fmt_io_error("failed to resolve config symlink: ", kind, err_path))
+                },
+            }
+            match move step_res {
+                .Ok(()) => {},
+                .Err(msg) => return .Err(msg),
+            }
+        } else if has_more {
+            match cand_st {
+                .Some(st) => {
+                    if !(st.kind is std.sys.FileKind.Dir) {
+                        return .Err(cio_fmt_io_error("failed to resolve config path: ", .NotDir, cand))
+                    }
+                    if has_bak {
+                        let ov_res: Result<(), str> = cio_check_bak_overlap(
+                            cand,
+                            cand_st,
+                            bak_kind is std.sys.FileKind.Dir,
+                            res_bak,
+                            bak_exists,
+                            bak_fid,
+                        )
+                        match move ov_res {
+                            .Ok(()) => {},
+                            .Err(msg) => return .Err(msg.clone()),
+                        }
+                    }
+                },
+                .None => {
+                    if cio_walk_next_is_dotdot(w) {
+                        return .Err(cio_fmt_io_error("failed to resolve config path: ", .NotFound, cand))
+                    }
+                },
+            }
+        } else if has_bak {
+            let ov_res: Result<(), str> = cio_check_bak_overlap(
+                cand,
+                cand_st,
+                final_was_link && !(bak_kind is std.sys.FileKind.Symlink),
+                res_bak,
+                bak_exists,
+                bak_fid,
+            )
+            match move ov_res {
+                .Ok(()) => {},
+                .Err(msg) => return .Err(msg.clone()),
+            }
+        }
+    }
+    let resolved: str = std.path.resolve_finish(w)
+    if cio_is_dir_requiring_path(flavor, resolved) {
+        return .Err("config path targets a directory")
+    }
+    if final_was_link {
+        .Ok(resolved)
+    } else {
+        .Ok(path.clone())
+    }
+}
+
+priv fn cio_write_resolved(
+    mut store: BtConfigStore,
+    target: str,
+    text: str,
+    next_status: BtConfigStatus,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match cio_ensure_parent_dir(target) {
+        .Ok(()) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    let write_res: Result<(), str> = try {
+        std.sys.write_text(target, text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            .Err(cio_fmt_io_error("failed to write config: ", kind, err_path))
+        },
+    }
+    match move write_res {
+        .Ok(()) => {},
+        .Err(msg) => return .Err(msg),
+    }
+    store.save_seq += 1u64
+    store.raw = text.clone()
+    store.stamp = cio_stat(target)
+    store.status = cio_clone_status(next_status)
+    store.warnings.clear()
+    store.transient_err = false
+    .Ok(())
+}
+
+/// Atomically writes `text` to `store.path` via `std.sys.write_text` (which delegates to
+/// `std.sys.Fs.write`), resolving symlinks so dotfile links stay intact, creating missing parent
+/// directories, clearing `store.warnings`, and refreshing `store.raw`, `store.stamp`, and
+/// `store.status`.
+priv fn cio_write_atomic(mut store: BtConfigStore, text: str, next_status: BtConfigStatus) -> Result<(), str> needs { std.sys.Fs } {
+    if store.path.is_empty() {
+        return .Err("config path is empty")
+    }
+    let target: str = match cio_inspect_write_target(store.path, .None) {
+        .Ok(p) => p,
+        .Err(msg) => return .Err(msg),
+    }
+    cio_write_resolved(mut store, target, text, next_status)
+}
+
+/// Renders `cfg` as canonical TOML and writes it atomically to `store.path`.
+/// Refuses to overwrite when `store.status` is `.Error(_)`.
+priv fn cio_save_config(mut store: BtConfigStore, cfg: BtConfig) -> Result<(), str> needs { std.sys.Fs } {
+    if store.status is BtConfigStatus.Error(_) {
+        return .Err("Config has errors; fix config.toml before saving")
+    }
+    let rendered: str = cfg_render_toml(cfg)
+    cio_write_atomic(mut store, rendered, .Loaded)
+}
+
+/// Persists a single field update via `cfg_apply_edit` for a loaded config (preserving user
+/// comments and formatting), or renders `cfg_render_toml(cfg)` when creating a missing default
+/// config. Refuses to overwrite `.Error` configs, externally modified/removed files, or edit errors.
+priv fn cio_save_field(mut store: BtConfigStore, cfg: BtConfig, key_path: str, raw_value: str, as_string: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if store.path.is_empty() {
+        return .Err("no config path")
+    }
+    if store.status is BtConfigStatus.Error(_) {
+        return .Err("Config has errors; fix config.toml before saving")
+    }
+    let disk_missing: bool = match cio_stat_checked(store.path) {
+        .Err(msg) => return .Err(msg),
+        .Present(cur) => {
+            if !store.stamp.exists || cur != store.stamp {
+                return .Err("Config changed on disk; reload before saving")
+            }
+            false
+        },
+        .Missing => {
+            if store.stamp.exists {
+                return .Err("Config was removed on disk; reload before saving")
+            }
+            true
+        },
+    }
+    let next_text: str = if (store.status is BtConfigStatus.Default) && disk_missing {
+        cfg_render_toml(cfg)
+    } else {
+        match cfg_apply_edit(store.raw, key_path, raw_value, as_string) {
+            .Ok(edited) => edited,
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    cio_write_atomic(mut store, next_text, .Loaded)
+}
+
+priv fn cio_backup_file(src_path: str, bak_path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let orig_res: Result<std.bytes.Bytes, str> = try {
+        .Ok(std.sys.Fs.read_regular_bounded(src_path, CIO_MAX_CONFIG_BYTES)?)
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            .Err(cio_fmt_io_error("failed to read config for backup: ", kind, err_path))
+        },
+    }
+    let orig_bytes: std.bytes.Bytes = match move orig_res {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    let orig_vec: Vec<u8> = std.bytes.Bytes.into_vec(move orig_bytes)
+    try {
+        std.sys.Fs.write(bak_path, orig_vec)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            .Err(cio_fmt_io_error("failed to write config backup: ", kind, err_path))
+        },
+    }
+}
+
+/// Reads the discovered Ghostty config at `store.ghostty_path`, converts it via `cfg_import_ghostty`,
+/// saves canonical TOML to `store.path`, and stores import warnings on `store`. When `store.path`
+/// already exists, returns `.Err(CIO_ERR_EXISTS)` unless `allow_overwrite` is `true`, in which case
+/// the existing file is first backed up atomically to `<path>.bak`.
+priv fn cio_import_ghostty(mut store: BtConfigStore, allow_overwrite: bool) -> Result<BtConfig, str> needs { std.sys.Fs } {
+    if store.path.is_empty() {
+        return .Err("config path is empty")
+    }
+    let gp: str = match store.ghostty_path {
+        .Some(p) => p.clone(),
+        .None => return .Err("no Ghostty config path available"),
+    }
+    match cio_stat_checked(gp) {
+        .Missing => return .Err("Ghostty config file not found"),
+        .Err(msg) => return .Err(msg),
+        .Present(_) => {},
+    }
+    let had_existing: bool = match cio_stat_checked(store.path) {
+        .Err(msg) => return .Err(msg),
+        .Present(_) => {
+            if !allow_overwrite {
+                return .Err(CIO_ERR_EXISTS)
+            }
+            true
+        },
+        .Missing => false,
+    }
+    let read_res: BtReadResult = cio_read_text_bounded(gp, "failed to read Ghostty config: ")
+    let src: str = match move read_res {
+        .Ok(text) => text,
+        .TransientErr(msg) | .PermanentErr(msg) => return .Err(msg),
+    }
+    let loaded: BtConfigLoad = cfg_import_ghostty(src)
+    let BtConfigLoad { config, warnings } = move loaded
+    let rendered: str = cfg_render_toml(config)
+    if had_existing {
+        let bak_path: str = std.text.concat(store.path, ".bak")
+        let target: str = match cio_inspect_write_target(store.path, .Some(bak_path.clone())) {
+            .Ok(p) => p,
+            .Err(msg) => return .Err(msg),
+        }
+        let bak_res: Result<(), str> = cio_backup_file(target, bak_path)
+        match move bak_res {
+            .Ok(()) => {},
+            .Err(msg) => return .Err(msg.clone()),
+        }
+        match cio_write_resolved(mut store, target, rendered, .Loaded) {
+            .Ok(()) => {},
+            .Err(msg) => return .Err(msg),
+        }
+    } else {
+        match cio_write_atomic(mut store, rendered, .Loaded) {
+            .Ok(()) => {},
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    store.warnings = move warnings
+    .Ok(move config)
+}

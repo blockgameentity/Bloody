@@ -1,0 +1,631 @@
+namespace shader
+
+// The WGSL subset's front end: lexer and parser into flat arenas (`Prog`). Names resolve while
+// parsing (locals to frame slots, `frame.x`/`params.x` to field indices, calls to user functions
+// or builtin codes), so the interpreter never looks a name up per pixel. README.md lists the
+// subset; anything else is refused with a line number.
+
+/// A refusal from the shader front end, schema or interpreter, with the 1-based source line
+/// (0 = none).
+@derive(Eq, Show)
+pub struct Error { pub msg: str, pub line: u64 }
+
+pub fn serr(move msg: str, line: u64) -> Error { Error { msg, line } }
+
+/// `line N: msg`, or the bare message when the error has no line.
+pub fn Error.text(e: Error) -> str {
+    if e.line > 0 { "line ${e.line}: ${e.msg}" } else { e.msg.clone() }
+}
+
+// ---------------------------------------------------------------- lexer
+
+pub const T_IDENT: u8 = 0
+pub const T_FLOAT: u8 = 1
+pub const T_INT: u8 = 2
+pub const T_PUNCT: u8 = 3
+pub const T_EOF: u8 = 4
+priv const T_HEX_FLOAT: u8 = 5
+
+/// A token: kind, source span, line; numbers carry their value (`ik` = the int literal's kind).
+@derive(Copy)
+pub struct Tok { pub kind: u8, pub a: u64, pub b: u64, pub line: u64, pub fv: f64, pub iv: u64, pub ik: u8 }
+
+pub fn is_alpha(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+pub fn is_digit(c: u8) -> bool { std.text.is_ascii_digit(c) }
+
+/// Three-, two- then one-byte punctuators, longest first.
+@inline(always)
+priv fn punct_len(s: str, i: u64) -> u64 {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if i + 1 >= n { return 1 }
+    let b0: u8 = bs[i]
+    let b1: u8 = bs[i + 1]
+    match b0 {
+        '<' => if b1 == '<' {
+            if i + 2 < n && bs[i + 2] == '=' { 3 } else { 2 }
+        } else if b1 == '=' { 2 } else { 1 },
+        '>' => if b1 == '>' {
+            if i + 2 < n && bs[i + 2] == '=' { 3 } else { 2 }
+        } else if b1 == '=' { 2 } else { 1 },
+        '=' | '!' | '*' | '/' | '%' | '^' => if b1 == '=' { 2 } else { 1 },
+        '&' => if b1 == '&' || b1 == '=' { 2 } else { 1 },
+        '|' => if b1 == '|' || b1 == '=' { 2 } else { 1 },
+        '+' => if b1 == '+' || b1 == '=' { 2 } else { 1 },
+        '-' => if b1 == '-' || b1 == '=' || b1 == '>' { 2 } else { 1 },
+        _ => 1,
+    }
+}
+
+priv fn in_table(s: str, table: [str]) -> bool {
+    for t in table {
+        if t == s { return true }
+    }
+    false
+}
+
+/// Advances past a `//` or nested `/* ... */` comment at `s[i..end]`, updating `line` for LF
+/// bytes inside block comments. Returns `.None` when `s[i..end]` does not start a comment; a `//`
+/// comment stops before its terminating `\n` so callers handle line breaks themselves.
+priv fn skip_wgsl_comment(s: str, i: u64, end: u64, mut line: u64) -> Option<u64> fails { Error } {
+    if i + 1 >= end || s.byte(i) != '/' { return .None }
+    let next = s.byte(i + 1)
+    if next == '/' {
+        let bs: [u8] = s
+        return .Some(std.bytes.find_byte(bs, i + 2, end, '\n'))
+    }
+    if next != '*' { return .None }
+    let depth: u64 = 1
+    let j = i + 2
+    while depth > 0 {
+        if j + 1 >= end { fail serr("unterminated block comment", line) }
+        if s.byte(j) == '\n' { line += 1 }
+        if s.byte(j) == '/' && s.byte(j + 1) == '*' {
+            depth += 1
+            j += 2
+        } else if s.byte(j) == '*' && s.byte(j + 1) == '/' {
+            depth -= 1
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    .Some(j)
+}
+
+/// The tokens of `s`, ending in one `T_EOF`. Nested block comments are skipped.
+pub fn lex(s: str) -> Vec<Tok> fails { Error } {
+    let out: Vec<Tok> = Vec.with_capacity<Tok>(s.len() / 4u64 + 2u64)
+    let i: u64 = 0
+    let line: u64 = 1
+    let n: u64 = s.len()
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == '\n' {
+            line += 1
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if skip_wgsl_comment(s, i, n, mut line)? is .Some(end) {
+            i = end
+            continue
+        }
+        if is_alpha(c) || c >= 128 {
+            let a: u64 = i
+            while i < n && (is_alpha(s.byte(i)) || is_digit(s.byte(i)) || s.byte(i) >= 128) { i += 1 }
+            out.push(Tok { kind: T_IDENT, a, b: i, line, fv: 0.0, iv: 0, ik: K_A })
+            continue
+        }
+        if is_digit(c) || (c == '.' && i + 1 < n && is_digit(s.byte(i + 1))) {
+            out.push(lex_number(s, mut i, line)?)
+            continue
+        }
+        let l: u64 = punct_len(s, i)
+        out.push(Tok { kind: T_PUNCT, a: i, b: i + l, line, fv: 0.0, iv: 0, ik: K_A })
+        i += l
+    }
+    out.push(Tok { kind: T_EOF, a: n, b: n, line, fv: 0.0, iv: 0, ik: K_A })
+    out
+}
+
+/// The literal starting at `at` (hex, decimal, float with `.`/exponent/`f`, `u`/`i` suffixes).
+priv fn lex_number(s: str, mut at: u64, line: u64) -> Tok fails { Error } {
+    let n: u64 = s.len()
+    let a: u64 = at
+    let i: u64 = at
+    if s.byte(i) == '0' && i + 1 < n && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X') {
+        i += 2
+        let digits_start: u64 = i
+        let v: u64 = 0
+        let overflow: bool = false
+        while i < n {
+            let .Some(d) = std.enc.hex_nibble(s.byte(i)) else { break }
+            if v > 0x07ffffffffffffff {
+                overflow = true
+            } else {
+                v = v * 16 + d.to_u64()
+            }
+            i += 1
+        }
+        let has_int: bool = i > digits_start
+        let has_dot: bool = i < n && s.byte(i) == '.'
+        let has_exp: bool = i < n && (s.byte(i) == 'p' || s.byte(i) == 'P')
+        if has_dot || (has_int && has_exp) {
+            if has_dot {
+                let frac_start: u64 = i + 1
+                if !has_int && !(frac_start < n && (std.enc.hex_nibble(s.byte(frac_start)) is .Some(_))) {
+                    fail serr("hex literal needs at least one digit", line)
+                }
+                i = frac_start
+                while i < n && (std.enc.hex_nibble(s.byte(i)) is .Some(_)) { i += 1 }
+            }
+            if i < n && (s.byte(i) == 'p' || s.byte(i) == 'P') {
+                i += 1
+                if i < n && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+                let exp_start: u64 = i
+                while i < n && is_digit(s.byte(i)) { i += 1 }
+                if i == exp_start { fail serr("hex float exponent needs at least one digit", line) }
+                if i < n && (s.byte(i) == 'f' || s.byte(i) == 'h') { i += 1 }
+            }
+            at = i
+            return Tok { kind: T_HEX_FLOAT, a, b: i, line, fv: 0.0, iv: 0, ik: K_AF }
+        }
+        if !has_int { fail serr("hex literal needs at least one digit", line) }
+        if overflow { fail serr("integer literal out of range", line) }
+        let k: u8 = int_suffix(s, mut i)
+        int_literal_fits(k, v, line)?
+        at = i
+        return Tok { kind: T_INT, a, b: i, line, fv: 0.0, iv: v, ik: k }
+    }
+    let float: bool = false
+    let suffixed: bool = false
+    while i < n && is_digit(s.byte(i)) { i += 1 }
+    if i < n && s.byte(i) == '.' {
+        float = true
+        i += 1
+        while i < n && is_digit(s.byte(i)) { i += 1 }
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        float = true
+        i += 1
+        if i < n && (s.byte(i) == '-' || s.byte(i) == '+') { i += 1 }
+        while i < n && is_digit(s.byte(i)) { i += 1 }
+    }
+    let text: str = s[a..i]
+    if i < n && s.byte(i) == 'f' {
+        float = true
+        suffixed = true
+        i += 1
+    }
+    if float {
+        let fv: f64 = std.num.parse_f64(text) ?? fail serr("bad float literal `$text`", line)
+        at = i
+        return Tok { kind: T_FLOAT, a, b: i, line, fv, iv: 0, ik: if suffixed { K_F } else { K_AF } }
+    }
+    let k: u8 = int_suffix(s, mut i)
+    let v: u64 = std.num.parse_u64(text) ?? fail serr("bad integer literal `$text`", line)
+    int_literal_fits(k, v, line)?
+    at = i
+    Tok { kind: T_INT, a, b: i, line, fv: 0.0, iv: v, ik: k }
+}
+
+/// Suffixed literals keep their concrete width; an unsuffixed one is a 64-bit AbstractInt.
+priv fn int_literal_fits(k: u8, v: u64, line: u64) fails { Error } {
+    if k == K_U && v > 0xffffffff { fail serr("integer literal out of range", line) }
+    if k == K_I && v > 0x7fffffff { fail serr("integer literal out of range", line) }
+    if k == K_A && v > 0x7fffffffffffffff { fail serr("integer literal out of range", line) }
+}
+
+priv fn int_suffix(s: str, mut i: u64) -> u8 {
+    if i < s.len() && s.byte(i) == 'u' {
+        i += 1
+        return K_U
+    }
+    if i < s.len() && s.byte(i) == 'i' {
+        i += 1
+        return K_I
+    }
+    K_A
+}
+
+// ---------------------------------------------------------------- program arenas
+
+// Expression ops.
+pub const E_LIT: u8 = 0
+pub const E_LOCAL: u8 = 1
+pub const E_CONST: u8 = 2
+pub const E_FRAME: u8 = 3
+pub const E_PARAM: u8 = 4
+pub const E_SWZ: u8 = 5
+pub const E_BIN: u8 = 6
+pub const E_NEG: u8 = 7
+pub const E_NOT: u8 = 8
+pub const E_BNOT: u8 = 9
+pub const E_AND: u8 = 10
+pub const E_OR: u8 = 11
+pub const E_CALL: u8 = 12
+pub const E_BUILTIN: u8 = 13
+pub const E_CTOR: u8 = 14
+pub const E_BITCAST: u8 = 15
+
+// Binary operators.
+pub const B_ADD: u32 = 0
+pub const B_SUB: u32 = 1
+pub const B_MUL: u32 = 2
+pub const B_DIV: u32 = 3
+pub const B_MOD: u32 = 4
+pub const B_LT: u32 = 5
+pub const B_LE: u32 = 6
+pub const B_GT: u32 = 7
+pub const B_GE: u32 = 8
+pub const B_EQ: u32 = 9
+pub const B_NE: u32 = 10
+pub const B_AND: u32 = 11
+pub const B_OR: u32 = 12
+pub const B_XOR: u32 = 13
+pub const B_SHL: u32 = 14
+pub const B_SHR: u32 = 15
+
+/// One expression node. `a`/`b`/`c` are child indices or codes by op; calls keep their
+/// arguments at `args[a .. a + n]`; `ty` is a constructor's or bitcast's target (kind*8+lanes).
+@derive(Copy)
+pub struct Ex { pub op: u8, pub ty: u8, pub n: u32, pub a: u32, pub b: u32, pub c: u32, pub lit: V, pub line: u32 }
+
+// Statement ops.
+pub const S_STORE: u8 = 0
+pub const S_ASSIGN: u8 = 1
+pub const S_IF: u8 = 2
+pub const S_LOOP: u8 = 3
+pub const S_BREAK: u8 = 4
+pub const S_CONTINUE: u8 = 5
+pub const S_RETURN: u8 = 6
+pub const S_EXPR: u8 = 7
+pub const S_BLOCK: u8 = 8
+
+/// One statement. STORE: slot `a` = expr `b` (coerced to `ty` when set). ASSIGN: slot `a`, lane
+/// mask/swizzle `c` (lanes `n`, 0 = whole), compound op `ty` (255 = plain), expr `b`.
+/// IF: cond `a`, then-block `b`, else-block `c` (NONE = none). LOOP: cond `a` (NONE = forever),
+/// body block `b`, continuing statement `c` (NONE = none). RETURN: expr `a` (NONE = none).
+/// BLOCK: statements `list[a .. a + n]`.
+@derive(Copy)
+pub struct St { pub op: u8, pub ty: u8, pub n: u32, pub a: u32, pub b: u32, pub c: u32, pub line: u32 }
+
+pub const NONE: u32 = 0xffffffff
+
+/// A user function: parameter count (slots 0..arity), declared parameter and return types
+/// (kind*8+lanes, 0 = none), frame size and body block (NONE for a skipped entry point).
+pub struct Func { pub name: str, pub arity: u32, pub ptys: Vec<u8>, pub ret: u8, pub slots: u32, pub body: u32 }
+
+/// A module-scope constant, evaluated once at load.
+pub struct GConst { pub name: str, pub ty: u8, pub expr: u32 }
+
+/// A `Params` field: name, type (kind*8+lanes) and the source line it was declared on.
+pub struct Field { pub name: str, pub ty: u8, pub line: u64 }
+
+/// A parsed shader: the arenas, the functions, constants and the Params layout. `entry` is
+/// the `shade` function's index.
+pub struct Prog {
+    priv exprs: Vec<Ex>
+    priv args: Vec<u32>
+    priv stmts: Vec<St>
+    priv list: Vec<u32>
+    priv funcs: Vec<Func>
+    priv consts: Vec<GConst>
+    priv const_vals: Vec<V>
+    priv params_line: u64 = 0
+    priv frame_line: u64 = 0
+    priv fields: Vec<Field>
+    priv entry: u32
+}
+
+/// The host's `Frame` uniform fields, in binding order (`frame.<name>`).
+pub const FRAME_FIELDS: [str; 6] = ["resolution", "time", "dpr", "pointer", "seed", "pad0"]
+
+// ---------------------------------------------------------------- types
+
+pub fn ty_of(k: u8, n: u8) -> u8 { k * 8 + n }
+pub fn ty_k(t: u8) -> u8 { t / 8 }
+pub fn ty_n(t: u8) -> u8 { t % 8 }
+
+/// The scalar/vector type a name spells (`f32`, `vec3f`, `vec2u`, ...), or 0. `vec2`/`vec3`/
+/// `vec4` alone answer lanes with kind 7 (to be completed by `<T>`).
+priv fn type_name(s: str) -> u8 {
+    if s == "f32" { return ty_of(K_F, 1) }
+    if s == "i32" { return ty_of(K_I, 1) }
+    if s == "u32" { return ty_of(K_U, 1) }
+    if s == "bool" { return ty_of(K_B, 1) }
+    if s.len() == 5 && s.starts_with("vec") {
+        let d: u8 = s.byte(3)
+        if d < '2' || d > '4' { return 0 }
+        let n: u8 = d - '0'
+        let c: u8 = s.byte(4)
+        if c == 'f' { return ty_of(K_F, n) }
+        if c == 'i' { return ty_of(K_I, n) }
+        if c == 'u' { return ty_of(K_U, n) }
+        return 0
+    }
+    if s == "vec2" { return ty_of(7, 2) }
+    if s == "vec3" { return ty_of(7, 3) }
+    if s == "vec4" { return ty_of(7, 4) }
+    0
+}
+
+/// The WGSL spelling of a type code (`f32`, `vec3f`, `vec2u`).
+pub fn ty_show(t: u8) -> str {
+    let k: u8 = ty_k(t)
+    let n: u8 = ty_n(t)
+    let sc: str = if k == K_F { "f32" } else if k == K_I { "i32" } else if k == K_U { "u32" } else { "bool" }
+    if n == 1 { return sc }
+    if k == K_B { return "vec${n.to_u64()}<bool>" }
+    let suf: str = if k == K_F { "f" } else if k == K_I { "i" } else { "u" }
+    "vec${n.to_u64()}$suf"
+}
+
+// ---------------------------------------------------------------- builtins
+
+/// Builtin functions by code (an `E_BUILTIN` node's `b`).
+pub const BUILTIN_NAMES: [str; 47] = [
+    "abs", "sign", "floor", "ceil", "round", "trunc", "fract", "sqrt", "inverseSqrt", "exp",
+    "exp2", "log", "log2", "pow", "sin", "cos", "tan", "asin", "acos", "atan",
+    "atan2", "sinh", "cosh", "tanh", "min", "max", "clamp", "saturate", "mix", "step",
+    "smoothstep", "length", "distance", "dot", "cross", "normalize", "reflect", "fma", "degrees", "radians",
+    "any", "all", "select", "countOneBits", "reverseBits", "firstLeadingBit", "faceForward",
+]
+
+priv fn builtin_code(s: str) -> u32 {
+    match s {
+        "abs" => 0u32, "sign" => 1u32, "floor" => 2u32, "ceil" => 3u32, "round" => 4u32, "trunc" => 5u32, "fract" => 6u32,
+        "sqrt" => 7u32, "inverseSqrt" => 8u32, "exp" => 9u32, "exp2" => 10u32, "log" => 11u32, "log2" => 12u32, "pow" => 13u32,
+        "sin" => 14u32, "cos" => 15u32, "tan" => 16u32, "asin" => 17u32, "acos" => 18u32, "atan" => 19u32, "atan2" => 20u32,
+        "sinh" => 21u32, "cosh" => 22u32, "tanh" => 23u32, "min" => 24u32, "max" => 25u32, "clamp" => 26u32, "saturate" => 27u32,
+        "mix" => 28u32, "step" => 29u32, "smoothstep" => 30u32, "length" => 31u32, "distance" => 32u32, "dot" => 33u32,
+        "cross" => 34u32, "normalize" => 35u32, "reflect" => 36u32, "fma" => 37u32, "degrees" => 38u32, "radians" => 39u32,
+        "any" => 40u32, "all" => 41u32, "select" => 42u32, "countOneBits" => 43u32, "reverseBits" => 44u32,
+        "firstLeadingBit" => 45u32, "faceForward" => 46u32,
+        _ => NONE,
+    }
+}
+
+// ---------------------------------------------------------------- module
+
+/// Skips a `@...` attribute list (`@group(0) @binding(1)`, `@fragment`).
+priv fn Parser.skip_attrs(mut p: Parser) {
+    while p.is("@") {
+        if p.peek_at(1).kind != T_IDENT { return }
+        p.pos += 2
+        if p.is("(") {
+            let depth: u64 = 0
+            loop {
+                if p.peek().kind == T_EOF { break }
+                if p.is("(") { depth += 1 }
+                if p.is(")") {
+                    depth -= 1
+                    if depth == 0 {
+                        p.pos += 1
+                        break
+                    }
+                }
+                p.pos += 1
+            }
+        }
+    }
+}
+
+/// The index of the Params field named `name`.
+pub fn field_index(p: Prog, name: str) -> Option<u64> {
+    for i in 0..p.fields.len() {
+        if p.fields[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// `struct Params { .. }` (the cursor is past `struct`); the host's `Frame` block is skipped.
+pub fn Parser.parse_struct(mut p: Parser) fails { Error } {
+    let line: u64 = p.line()
+    let name: str = p.ident()?
+    if name == "Frame" {
+        if p.prog.frame_line > 0 { fail serr("duplicate Frame", line) }
+        p.prog.frame_line = line
+        p.expect("{")?
+        while !p.accept("}") {
+            if p.peek().kind == T_EOF || p.is("{") { fail serr("unterminated Frame", line) }
+            p.pos += 1
+        }
+        return
+    }
+    if name != "Params" { fail serr("struct `$name`: only `Params` is in the subset", line) }
+    if p.prog.params_line > 0 { fail serr("duplicate Params", line) }
+    p.prog.params_line = line
+    p.expect("{")?
+    while !p.accept("}") {
+        let fl: u64 = p.line()
+        let f: str = p.ident()?
+        if p.prog.fields.len() >= MAX_FIELDS { fail serr("too many Params fields", fl) }
+        if p.field_ix.contains(f) { fail serr("duplicate Params field `$f`", fl) }
+        p.expect(":")?
+        let ty: u8 = p.parse_type()?
+        if ty_k(ty) == K_B { fail serr("Params.$f: bool is not allowed in a uniform; use u32 with @bool", fl) }
+        let _ = p.field_ix.insert(f.clone(), p.prog.fields.len())
+        p.prog.fields.push(Field { name: f, ty, line: fl })
+        if !p.accept(",") {
+            p.expect("}")?
+            break
+        }
+    }
+    if p.prog.fields.len() == 0 { fail serr("Params needs at least one field", line) }
+}
+
+/// Most fields a `Params` struct may declare.
+pub const MAX_FIELDS: u64 = 1024
+
+priv fn Parser.parse_fn(mut p: Parser, index: u64, mut log: SwizzleLog) fails { Error } {
+    if index >= p.prog.funcs.len() { fail serr("unexpected function", p.line()) }
+    let name: str = p.ident()?
+    p.expect("(")?
+    p.clear_scope()
+    p.marks.clear()
+    p.slots = 0
+    let ptys: Vec<u8> = []
+    let seen_params: std.Set<str> = std.Set.new()
+    while !p.accept(")") {
+        p.skip_attrs()
+        let pl: u64 = p.line()
+        let pn: str = p.ident()?
+        if !seen_params.insert(pn.clone()) { fail serr("duplicate parameter `${pn}`", pl) }
+        p.expect(":")?
+        let ty: u8 = p.parse_type()?
+        let _ = p.declare(pn, false)
+        ptys.push(ty)
+        if !p.accept(",") {
+            p.expect(")")?
+            break
+        }
+    }
+    let ret: u8 = 0
+    if p.accept("->") {
+        p.skip_attrs()
+        ret = p.parse_type()?
+    }
+    let body: u32 = parse_block_with(mut p, mut log)?
+    let arity: u32 = ptys.len().to_u32()
+    p.prog.funcs[index] = Func { name, arity, ptys, ret, slots: p.slots, body }
+}
+
+/// Lexes `src`, checks delimiter balance and nesting, and collects module-scope function names
+/// (pass 1: functions may be used before they are declared).
+pub fn index_module(src: str) -> Parser fails { Error } {
+    let toks: Vec<Tok> = lex(src)?
+    let p: Parser = Parser {
+        src: src.clone(), toks, pos: 0,
+        prog: Prog { exprs: [], args: [], stmts: [], list: [], funcs: [], consts: [], const_vals: [], fields: [], entry: NONE },
+        fn_names: [], scope: [], marks: [], slots: 0,
+    }
+    let delimiters: Vec<u8> = []
+    for i in 0..p.toks.len() {
+        let t: Tok = p.toks[i]
+        if t.kind == T_PUNCT {
+            let c: u8 = p.src.byte(t.a)
+            if t.b - t.a == 1 && (c == '{' || c == '(' || c == '[') {
+                if delimiters.len() >= 64 { fail serr("WGSL nesting limit exceeded", t.line) }
+                delimiters.push(if c == '{' { '}' } else if c == '(' { ')' } else { ']' })
+            }
+            if t.b - t.a == 1 && (c == '}' || c == ')' || c == ']') {
+                if (delimiters.pop() ?? 0u8) != c { fail serr("unexpected `${p.text(t)}`", t.line) }
+            }
+        }
+        if delimiters.len() == 0 && t.kind == T_IDENT && i + 1 < p.toks.len() && t.b - t.a == 2 && p.src[t.a..t.b] == "fn" {
+            let name: str = p.text(p.toks[i + 1])
+            if p.fn_ix.contains(name) { fail serr("duplicate function `$name`", t.line) }
+            let _ = p.fn_ix.insert(name.clone(), p.fn_names.len())
+            p.fn_names.push(name)
+        }
+    }
+    if delimiters.len() != 0 { fail serr("unclosed delimiter", p.toks[p.toks.len() - 1].line) }
+    p
+}
+
+/// The entry points `WGSL_ENTRY` declares; the interpreter skips them.
+priv const ENTRY_NAMES: [str; 3] = ["shader_vs", "shader_fs", "shader_fs_pm"]
+
+/// Skips an entry point (`fn shader_vs(@builtin(..) ..) -> .. { .. }`); the cursor is past `fn`.
+priv fn Parser.skip_fn(mut p: Parser) fails { Error } {
+    let line: u64 = p.line()
+    let _ = p.ident()?
+    if !p.is("(") { fail serr("expected `(`", p.line()) }
+    let d: u64 = 0
+    loop {
+        if p.is("(") { d += 1 }
+        if p.is(")") { d -= 1 }
+        p.pos += 1
+        if d == 0 { break }
+    }
+    while !p.is("{") {
+        if p.peek().kind == T_EOF || p.is(";") || p.is("}") || p.is("fn") { fail serr("expected function body", line) }
+        p.pos += 1
+    }
+    d = 0
+    loop {
+        if p.is("{") { d += 1 }
+        if p.is("}") { d -= 1 }
+        p.pos += 1
+        if d == 0 { break }
+    }
+}
+
+/// `var<uniform> frame: Frame;` or `var<uniform> params: Params;` (the cursor is past `var`),
+/// each once: the only module-scope variables in the subset.
+priv fn Parser.parse_uniform_var(mut p: Parser, mut seen: Vec<str>) fails { Error } {
+    let line: u64 = p.line()
+    p.expect("<")?
+    p.expect("uniform")?
+    p.expect(">")?
+    let name: str = p.ident()?
+    p.expect(":")?
+    let ty: str = p.ident()?
+    p.expect(";")?
+    if !((name == "frame" && ty == "Frame") || (name == "params" && ty == "Params")) {
+        fail serr("module-scope `var $name` is not in the subset", line)
+    }
+    if seen.contains(name) { fail serr("duplicate `var $name`", line) }
+    seen.push(name)
+}
+
+/// Parses a whole module: host block, prelude, shader, entry points (entry points with
+/// `@builtin` parameters are skipped: the interpreter calls `shade` itself).
+pub fn parse(src: str) -> Prog fails { Error } {
+    let log = SwizzleLog {}
+    let (prog, _) = parse_with_tokens(src, mut log)?
+    prog
+}
+
+priv fn parse_with_tokens(src: str, mut log: SwizzleLog) -> (Prog, Vec<Tok>) fails { Error } {
+    let p = index_module(src)?
+    for fname in p.fn_names {
+        p.prog.funcs.push(Func { name: fname.clone(), arity: 0, ptys: [], ret: 0, slots: 0, body: NONE })
+    }
+    let fi: u64 = 0
+    let uniforms: Vec<str> = []
+    while p.peek().kind != T_EOF {
+        p.skip_attrs()
+        let line: u64 = p.line()
+        if p.accept("struct") {
+            p.parse_struct()?
+        } else if p.accept("fn") {
+            if fi >= p.prog.funcs.len() || p.text(p.peek()) != p.prog.funcs[fi].name { fail serr("unexpected function", line) }
+            if in_table(p.prog.funcs[fi].name, ENTRY_NAMES) {
+                p.skip_fn()?
+            } else {
+                p.parse_fn(fi, mut log)?
+            }
+            fi += 1
+        } else if p.accept("const") {
+            let name: str = p.ident()?
+            let ty: u8 = 0
+            if p.accept(":") { ty = p.parse_type()? }
+            p.expect("=")?
+            p.clear_scope()
+            let e: u32 = p.parse_expr()?
+            p.expect(";")?
+            if p.const_ix.contains(name) { fail serr("duplicate `const $name`", line) }
+            let _ = p.const_ix.insert(name.clone(), p.prog.consts.len().to_u32())
+            p.prog.consts.push(GConst { name, ty, expr: e })
+        } else if p.accept("var") {
+            p.parse_uniform_var(mut uniforms)?
+        } else if !p.accept(";") {
+            fail serr("unexpected `${p.text(p.peek())}` at module scope", line)
+        }
+    }
+    if fi != p.prog.funcs.len() { fail serr("malformed function declaration", 0) }
+    for i in 0..p.prog.funcs.len() {
+        if p.prog.funcs[i].name == "shade" { p.prog.entry = i.to_u32() }
+    }
+    if p.prog.entry == NONE { fail serr("no `fn shade(uv: vec2f, px: vec2f) -> vec4f`", 0) }
+    let f: view Func = p.prog.funcs[p.prog.entry.to_u64()]
+    let v2: u8 = ty_of(K_F, 2)
+    if f.arity != 2 || f.ptys[0] != v2 || f.ptys[1] != v2 || f.ret != ty_of(K_F, 4) { fail serr("`shade` must be fn shade(uv: vec2f, px: vec2f) -> vec4f", 0) }
+    (move p.prog, move p.toks)
+}

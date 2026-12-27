@@ -1,0 +1,136 @@
+namespace bsqlite
+
+// Frozen public consumer tests, kept verbatim with the same-file helpers they
+// (or another public file) use; 1 helper adapted where marked.
+
+// A local commit must not silently edit a second owner of the leaf.
+// A corrupt input must remain byte-identical with no RETURNING output.
+priv fn refuse_shared_leaf(image: Vec<u8>, sql: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/db", image)?
+    assert try { let _ = write_test_script(sql)?; false } catch { e => e is .Corrupt }
+    assert std.sys.Fs.stat("/out")?.len == 0 && std.sys.Fs.read("/db")? == image
+    assert !std.sys.Fs.exists("/db-journal")? && !std.sys.Fs.exists("/db-wal")?
+}
+
+test "local ownership: an overflow chain in another table's index claims every page" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.MemFs } {
+        let body = mem_repeat_str(1000, 'x')
+        let sql = "PRAGMA page_size=512; BEGIN; CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT); INSERT INTO t VALUES(1,'old'); CREATE TABLE b(k TEXT); CREATE INDEX by_k ON b(k); INSERT INTO b VALUES('$body'); COMMIT"
+        let _ = write_test_script(sql)?
+        let image = std.sys.Fs.read("/db")?
+        let root = image.view_of()[1536..2048]
+        let h = page_layout(root, 0)?
+        assert h.kind == PAGE_LEAF_INDEX && h.count == 1
+        let c = index_cell(root, h, 0)?
+        assert c.total > c.local + 508
+        let edit = "UPDATE t SET v='new' WHERE id=1 RETURNING id"
+        assert write_test_script(edit)? == "1\n"
+        put_be32(mut image, 1536 + c.payload_off + c.local, 2)
+        refuse_shared_leaf(image, edit)?
+    }
+}
+
+test "local ownership: a secondary child cannot also be a primary leaf" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("${edit_seed(144)}; PRAGMA journal_mode=DELETE")?
+        let image = std.sys.Fs.read("/db")?
+        assert image[512] == PAGE_INTERIOR_TABLE && image[1024] == PAGE_INTERIOR_INDEX
+        let last = be32(image.view_of(), 512 + 8)?
+        assert image[(last.to_u64() - 1) * 512] == PAGE_LEAF_TABLE
+        put_be32(mut image, 1024 + 8, last)
+        refuse_shared_leaf(image, "UPDATE t SET v='edit' WHERE id=144 RETURNING id")?
+    }
+}
+
+// Adapted helper (test bodies stay verbatim): the frozen version called
+// catalog_row, link_freelist, bump_header and zero_image, writer internals
+// that were later removed. The same image is built here with island pack_tree and
+// the bk_t32 header writes those helpers performed.
+priv fn ownership_wal() -> Vec<u8> fails { Error } {
+    let image = bk_header_image(512, 4)
+    image[18] = 2
+    image[19] = 2
+    let catalog: Vec<WriteRow> = [
+        WriteRow { id: 1, vals: [.Text(own_bytes("table")), .Text(own_bytes("t")), .Text(own_bytes("t")), .Int(2),
+            .Text(own_bytes("CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT)"))] },
+        WriteRow { id: 2, vals: [.Text(own_bytes("table")), .Text(own_bytes("b")), .Text(own_bytes("b")), .Int(3),
+            .Text(own_bytes("CREATE TABLE b(x)"))] },
+    ]
+    pack_tree(mut image, 512, 1, .Table, catalog, [], [])?
+    let rows: Vec<WriteRow> = [WriteRow { id: 1, vals: [.Null, .Text(own_bytes("old"))] }]
+    pack_tree(mut image, 512, 2, .Table, rows, [], [])?
+    let other: Vec<WriteRow> = [WriteRow { id: 1, vals: [.Blob(Vec.filled(1000, 0u8))] }]
+    pack_tree(mut image, 512, 3, .Table, other, [], [])?
+    // link_freelist(image, 512, [4]): one trunk page with no leaves.
+    bk_t32(mut image, 32, 4)
+    bk_t32(mut image, 36, 1)
+    bk_t32(mut image, 3 * 512, 0)
+    bk_t32(mut image, 3 * 512 + 4, 0)
+    // bump_header(image, 512): change counter, page count, version-valid-for, writer version.
+    let counter: u32 = be32(image.view_of(), 24)?.wrapping_add(1)
+    bk_t32(mut image, 24, counter)
+    bk_t32(mut image, 28, (image.len() / 512).to_u32())
+    bk_t32(mut image, 92, counter)
+    bk_t32(mut image, 96, 3_055_000)
+    image
+}
+
+priv fn borrow_target(mut image: Vec<u8>) fails { Error } {
+    let page = image.view_of()[1024..1536]
+    let c = table_leaf_cell(page, page_cell_off(page, 0, 0)?, 512)?
+    assert c.total > c.local + 508
+    put_be32(mut image, 1024 + c.payload_off + c.local, 2)
+}
+
+test "local ownership: WAL validates resident and staged writers before publishing pages" {
+    if std.os.target_os() == 2 { return }
+    for edit in [
+        "INSERT INTO t VALUES(2,'new') RETURNING id",
+        "BEGIN; UPDATE t SET v='new' WHERE id=1 RETURNING id; UPDATE t SET v='end' WHERE id=1; COMMIT",
+        "BEGIN; SAVEPOINT s; UPDATE t SET v='new' WHERE id=1 RETURNING id; RELEASE s; COMMIT",
+    ] {
+        provide { std.sys.MemFs } {
+            let image = ownership_wal()?
+            borrow_target(mut image)?
+            refuse_shared_leaf(image, edit)?
+        }
+    }
+}
+
+test "local ownership: inherited WAL uses current page edges and refuses a second owner" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.MemFs } {
+        let image = ownership_wal()?
+        std.sys.Fs.write("/db", image)?
+        assert write_test_script("UPDATE t SET v='one' WHERE id=1 RETURNING v")? == "one\n"
+        let wal = std.sys.Fs.read("/db-wal")?
+        assert wal.len() == WAL_HEADER_LEN + 512 + WAL_FRAME_HEADER_LEN
+        borrow_target(mut image)?
+        std.sys.Fs.write("/db", image)?
+        let edit = "UPDATE t SET v='two' WHERE id=1 RETURNING v"
+        assert try { let _ = write_test_script(edit)?; false } catch { e => e is .Corrupt }
+        assert std.sys.Fs.stat("/out")?.len == 0 && std.sys.Fs.read("/db")? == image
+        assert std.sys.Fs.read("/db-wal")? == wal
+    }
+}
+
+test "local ownership: trailing leaf index cell overflow cannot alias the target leaf" {
+    if std.os.target_os() == 2 { return }
+    provide { std.sys.MemFs } {
+        let body = mem_repeat_str(1000, 'y')
+        let sql = "PRAGMA page_size=512; BEGIN; CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT); INSERT INTO t VALUES(1,'old'); CREATE TABLE b(k TEXT); CREATE INDEX by_k ON b(k); INSERT INTO b VALUES('a'); INSERT INTO b VALUES('b'); INSERT INTO b VALUES('$body'); COMMIT"
+        let _ = write_test_script(sql)?
+        let image = std.sys.Fs.read("/db")?
+        let root = image.view_of()[1536..2048]
+        let h = page_layout(root, 0)?
+        assert h.kind == PAGE_LEAF_INDEX && h.count == 3
+        let c = index_cell(root, h, 2)?
+        assert c.total > c.local + 508
+        let edit = "UPDATE t SET v='new' WHERE id=1 RETURNING id"
+        assert write_test_script(edit)? == "1\n"
+        put_be32(mut image, 1536 + c.payload_off + c.local, 2)
+        refuse_shared_leaf(image, edit)?
+    }
+}

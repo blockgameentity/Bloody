@@ -1,0 +1,437 @@
+/// `omit_empty`, encode/absent body generators, and transparent-wrapper lowering.
+namespace std;
+
+/// Whether a field marked `omit_empty` holds something: `Some` for an `Option`, `Clear` or `Set`
+/// for a `FieldPatch`, items for a `Vec`, a non-empty `str`, or an entry for a `std.Map<str, T>`.
+/// Any other field type refuses naming what to write instead. Every question is asked of `b`'s
+/// arena, so a member of a generic flattened into another record answers for the type it is
+/// instantiated at.
+priv fn json_not_empty(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    f: std.meta.Field,
+    v: std.meta.Expr,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    match json_empty_kind(s, b, f.ty) {
+        Option.Some { value: JsonEmptyKind.Option } => {
+            if json_b_ty_node(b, f.ty) is std.meta.TyNode.Named { def, args: _ } {
+                quote { !($v is $def.None) }
+            } else {
+                fail std.meta.Refused { field: f.name.clone(), reason: json_bad_empty_in(s, b, f) }
+            }
+        },
+        .Some(.FieldPatch) => {
+            if json_b_ty_node(b, f.ty) is .Named { def, .. } {
+                quote { !($v is $def.Unchanged) }
+            } else {
+                fail std.meta.Refused { field: f.name.clone(), reason: json_bad_empty_in(s, b, f) }
+            }
+        },
+        Option.Some { value: JsonEmptyKind.Vec } => quote { std.buf.len($v.items) > 0 },
+        Option.Some { value: JsonEmptyKind.Str } => quote { $v != "" },
+        Option.Some { value: JsonEmptyKind.StrMap } => quote { std.Map.len($v) > 0 },
+        Option.None => fail std.meta.Refused { field: f.name.clone(), reason: json_bad_empty_in(s, b, f) },
+    }
+}
+
+/// The value expression each participating slot is written from, in `nodes`' depth-first
+/// order: a leaf names its field, through `base` for a member of a nested flattened struct
+/// (`parent.child`) or through the bound `l_<name>` at the top level of an enum variant.
+priv fn json_collect_encode_vals(mut b: std.meta.Builder, nodes: std.Vec<JsonPlanNode>, base: std.Option<std.meta.Expr>, local_prefix: str, mut vals: std.Vec<std.meta.Expr>) {
+    for node in nodes {
+        match node {
+            JsonPlanNode.Leaf { field_name, .. } => vals.push(json_member_expr(mut b, base, local_prefix, field_name)),
+            JsonPlanNode.Flat { field_name, children, .. } => {
+                let inner: std.meta.Expr = json_member_expr(mut b, base, local_prefix, field_name)
+                json_collect_encode_vals(mut b, children, std.Option.Some { value: inner }, local_prefix, mut vals)
+            },
+        }
+    }
+}
+
+/// `parent.field` when `base` holds the enclosing value, else the bound local `prefix + field`.
+priv fn json_member_expr(mut b: std.meta.Builder, base: std.Option<std.meta.Expr>, prefix: str, field_name: str) -> std.meta.Expr {
+    match base {
+        .Some(parent) => quote { $parent.$field_name },
+        std.Option.None => std.meta.local(mut b, prefix.concat(field_name)),
+    }
+}
+
+/// `{"name":value,..}` for the slots that take part, as statements. A member marked
+/// `omit_empty` writes its key only while it holds something, so when any member is marked
+/// each member asks the cursor for its comma: `j_after_open` saves where the record opened,
+/// and a comma is written only once something has followed. A record with no marked member
+/// writes its commas where it always did. `vals` is parallel to `plan.slots`.
+priv fn json_record(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    plan: JsonPlan,
+    vals: std.Vec<std.meta.Expr>,
+    open_lit: str,
+    close_lit: str,
+    has_prefix_member: bool,
+    mut stmts: std.Vec<std.meta.Expr>,
+) fails { std.meta.Refused } {
+    let conditional: bool = false
+    for ws in plan.slots { if ws.policy.omit_empty { conditional = true; } }
+    let text: str = open_lit.clone()
+    let first: bool = !has_prefix_member
+    let guaranteed: bool = has_prefix_member
+    let need_cur: bool = false
+    let opened: bool = false
+    let members: std.Vec<std.meta.Expr> = []
+    let n: u64 = plan.slots.len()
+    for i: u64 in 0..n {
+        let ws = plan.slots[i]; let pol = ws.policy
+        if pol.participates {
+            let v = vals[i]; let val = if pol.raw { json_put_raw(mut b, v) } else { json_encode_call(mut b, s, cx.enc, std.meta.field_self(ws.field), v) }
+            if !conditional {
+                if !first { text.push(","); }; text.push(json_lit(pol.name)); text.push(":")
+                stmts.push(json_put_lit(mut b, text)); text = ""; stmts.push(val)
+            } else {
+                if !opened { need_cur = !has_prefix_member && pol.omit_empty; stmts.push(json_put_lit(mut b, open_lit)); opened = true; }
+                let kl: str = json_lit(pol.name); kl.push(":")
+                let head = if first { json_put_lit(mut b, kl) } else if guaranteed { json_put_lit(mut b, ",".concat(kl)) } else {
+                    let (cur, op, wc, nc) = (std.meta.param(mut b, 2), std.meta.local(mut b, "j_after_open"), json_put_lit(mut b, ",".concat(kl)), json_put_lit(mut b, kl))
+                    quote { if $cur > $op { $wc } else { $nc } }
+                }
+                if pol.omit_empty { let p = json_not_empty(mut b, s, ws.field, v)?; members.push(quote { if $p { $head; $val } else { () } }); }
+                else { guaranteed = true; members.push(head); members.push(val); }
+            }
+            first = false
+        }
+    }
+    if !conditional { text.push(close_lit); stmts.push(json_put_lit(mut b, text)); }
+    else {
+        if need_cur { let (u, cur, bd) = (cx.u64_ty, std.meta.param(mut b, 2), quote { ..$members; }); stmts.push(std.meta.let_expr(mut b, "j_after_open", u, cur, bd)); }
+        else { for e in members { stmts.push(e); } }
+        stmts.push(json_put_lit(mut b, close_lit))
+    }
+}
+
+/// One enum arm's writer: externally tagged (`"Wire"` or `{"Wire":{..}}`) when `tag` is empty,
+/// or internally tagged (`{"<tag>":"Wire"}` or `{"<tag>":"Wire",..}`) when `tag` is set.
+priv fn json_variant_encode(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, v: std.meta.Variant, v_wire: str, tag: str, deny_unknown: bool, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
+    let plan: JsonPlan = json_plan_record_with_case(mut b, s, v.fields, s.target.id, std.Option<std.meta.Def>.None, fields_case)?
+    json_refuse_deny_flatten(plan, v.name, deny_unknown)?
+    let any: bool = json_plan_has_participating(plan)
+    if tag.len() == 0 {
+        if !any { return json_put_lit(mut b, json_lit(v_wire)) }
+        let vals: std.Vec<std.meta.Expr> = []
+        json_collect_encode_vals(mut b, plan.nodes, std.Option.None, "l_", mut vals)
+        let stmts: std.Vec<std.meta.Expr> = std.Vec.new()
+        json_record(mut b, s, cx, plan, vals, "{".concat(json_lit(v_wire)).concat(":{"), "}}", false, mut stmts)?
+        return quote { ..$stmts; }
+    }
+    json_check_tag_collision(plan.slots, tag)?
+    let tag_open: str = "{".concat(json_lit(tag)).concat(":").concat(json_lit(v_wire))
+    if !any { return json_put_lit(mut b, tag_open.concat("}")) }
+    let vals: std.Vec<std.meta.Expr> = []
+    json_collect_encode_vals(mut b, plan.nodes, std.Option.None, "l_", mut vals)
+    let stmts: std.Vec<std.meta.Expr> = std.Vec.new()
+    json_record(mut b, s, cx, plan, vals, tag_open, "}", true, mut stmts)?
+    quote { ..$stmts; }
+}
+
+priv fn json_encode_body(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, tag: str, deny_unknown: bool, fields_case: JsonCase) -> std.meta.Expr fails { std.meta.Refused } {
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { linear: _, fields } => {
+            let plan: JsonPlan = json_plan_record(mut b, s, fields, s.target.id, std.Option.Some(s.target))?
+            json_refuse_deny_flatten(plan, cx.name, deny_unknown)?
+            let vals: std.Vec<std.meta.Expr> = []
+            let base: std.Option<std.meta.Expr> = std.Option.Some { value: std.meta.param(mut b, 0) }
+            json_collect_encode_vals(mut b, plan.nodes, base, "", mut vals)
+            let stmts: std.Vec<std.meta.Expr> = std.Vec.new()
+            json_record(mut b, s, cx, plan, vals, "{", "}", false, mut stmts)?
+            quote { ..$stmts; }
+        },
+        std.meta.DefShape.Enum { linear: _, variants } => {
+            let enum_case: JsonCase = json_enum_case(s, s.target, variants)?
+            let wire_names: std.Vec<str> = [json_variant_wire_name(v, enum_case)? for v in variants]
+            json_check_unique_variants(variants, wire_names)?
+            let arms: std.Vec<std.meta.MatchArm> = std.Vec.new()
+            for i: u64 in 0..variants.len() {
+                let v: std.meta.Variant = variants[i]
+                let v_wire: str = wire_names[i]
+                let pat: std.meta.Pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "l_", v.fields)
+                let body: std.meta.Expr = json_variant_encode(mut b, s, cx, v, v_wire, tag, deny_unknown, fields_case)?
+                arms.push(std.meta.arm(mut b, pat, body))
+            }
+            let scrut: std.meta.Expr = std.meta.param(mut b, 0)
+            quote { match $scrut { ..$arms } }
+        },
+        _ => quote { () },
+    }
+}
+
+/// The `absent` body: each member's own `absent` in a struct, a `flatten` member's struct
+/// assembled the same way from the members it inlines. A `default` member asks `std.Default`.
+/// A refined field has no `absent` of its own: the base's may break the rule, so asking for one
+/// fails naming the rule the value would have to keep. An enum never had one.
+priv fn json_absent_body(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx) -> std.meta.Expr fails { std.meta.Refused } {
+    let zero: std.meta.Expr = quote { 0 }
+    match std.meta.def_info(s, s.target).shape {
+        std.meta.DefShape.Struct { linear: _, fields } => {
+            let plan: JsonPlan = json_plan_record(mut b, s, fields, s.target.id, std.Option.Some(s.target))?
+            let inits: std.Vec<std.meta.FieldInit> = []
+            for node in plan.nodes {
+                if !json_node_computed(s, b, plan.slots, node) {
+                    inits.push(std.meta.FieldInit { name: json_node_name(node), value: json_absent_node(mut b, s, cx, plan.slots, node, zero)? })
+                }
+            }
+            let target: std.meta.Def = s.target
+            quote { $target { ..$inits } }
+        },
+        _ => {
+            json_fail(mut b, cx, zero, std.Option.None, cx.name, "Missing")
+        },
+    }
+}
+
+/// A plan node's absent value: a leaf's own (`()` when the text never writes it, the rule it
+/// names when refined, `std.Default` when marked default, else its type's `absent`), or a
+/// flattened struct assembled from its members' absent values.
+priv fn json_absent_node(mut b: std.meta.Builder, s: std.meta.Schema, cx: JsonCx, slots: std.Vec<JsonSlot>, node: JsonPlanNode, zero: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    match node {
+        JsonPlanNode.Leaf { slot_idx, .. } => {
+            let ws: JsonSlot = slots[slot_idx]
+            if ws.slot is std.Option.Some { .. } {
+                match ws.field.refined {
+                    std.Option.Some { value: r } => json_fail(mut b, cx, zero, std.Option.Some(ws.policy.name.clone()), std.meta.refined_what(r), "Missing"),
+                    std.Option.None {} => json_presence_expr(mut b, s, cx, ws.field, ws.policy.presence, JsonAbsentMode.AbsentOnly)?,
+                }
+            } else {
+                quote { () }
+            }
+        },
+        JsonPlanNode.Flat { struct_def, children, .. } => {
+            let inits: std.Vec<std.meta.FieldInit> = []
+            for child in children {
+                if !json_node_computed(s, b, slots, child) {
+                    inits.push(std.meta.FieldInit { name: json_node_name(child), value: json_absent_node(mut b, s, cx, slots, child, zero)? })
+                }
+            }
+            quote { $struct_def { ..$inits } }
+        },
+    }
+}
+
+/// The recursive walk's writer writes every member under its own name, unconditionally, so a
+/// `rename`, a `rename_all`, a `flatten` or an `omit_empty` there would be silently ignored:
+/// refuse it naming the member and the way out.
+priv fn json_walk_no_omit(s: std.meta.Schema, variants: std.Vec<std.meta.Variant>) fails { std.meta.Refused } {
+    let header: JsonHeaderPolicy = json_header_policy(s, s.target)?
+    json_refuse_transparent(s, s.target, header)?
+    if header.tag.len() > 0 {
+        fail std.meta.Refused {
+            field: json_def_name(s, s.target),
+            reason: "tag is not supported on a recursive target: its writer always writes each variant's own wrapper",
+        }
+    }
+    if !(header.case is JsonCase.None) {
+        fail std.meta.Refused {
+            field: json_def_name(s, s.target),
+            reason: "rename_all is not supported on a recursive target: its writer always writes each variant's own name",
+        }
+    }
+    if !(header.fields_case is JsonCase.None) {
+        fail std.meta.Refused {
+            field: json_def_name(s, s.target),
+            reason: "rename_all_fields is not supported on a recursive target: its writer always writes each field's own name",
+        }
+    }
+    for v: std.meta.Variant in variants {
+        if !(json_attr_rename_all(v.attrs, v.name)? is JsonCase.None) {
+            fail std.meta.Refused {
+                field: v.name.clone(),
+                reason: "rename_all is not supported on a recursive target: its writer always writes each variant's own name",
+            }
+        }
+        if json_variant_wire_name(v, JsonCase.None)? != v.name {
+            fail std.meta.Refused {
+                field: v.name.clone(),
+                reason: "rename is not supported on a recursive target: its writer always writes each variant's own name",
+            }
+        }
+        let fields_case: JsonCase = json_fields_case(v.fields)?
+        for f: std.meta.Field in v.fields {
+            let pol: JsonFieldPolicy = json_field_policy(s, f)?
+            if !(fields_case is JsonCase.None) {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "rename_all is not supported on a recursive target: its writer always writes each field's own name",
+                }
+            }
+            if pol.name != f.name {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "rename is not supported on a recursive target: its writer always writes each field's own name",
+                }
+            }
+            if pol.flatten {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "flatten is not supported on a recursive target: its writer always writes every member in place",
+                }
+            }
+            if pol.omit_empty {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "omit_empty is not supported on a recursive target: its writer always writes every member, so leave the field's key always written",
+                }
+            }
+            if pol.raw {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "raw is not supported on a recursive enum: its writer walks members without the field's policy, so write the member as a quoted str or write the impl by hand",
+                }
+            }
+            // Every default form is refused here, not just `default: true`: a `= ...` initializer
+            // (`Literal` or `Computed`) never reaches a recursive `Self` field either, because
+            // `json_node_computed` leaves the target field to the stack reader, whose `absent` arm
+            // fails `Missing` at runtime. Refuse at derive time instead of surprising the author.
+            if std.meta.target_field(s, f) && !(pol.presence is JsonPresence.Required) {
+                fail std.meta.Refused {
+                    field: f.name.clone(),
+                    reason: "default is not supported on a recursive Self field: a recursive read requires the child to be present",
+                }
+            }
+        }
+    }
+}
+
+/// Validates and returns the sole field and its policy for a `@std.Json(transparent)` struct.
+/// Refuses structs whose field count is not 1, direct recursive `Self` fields, `()` fields (no
+/// `Json` impl), and any field-level `@std.Json(..)` attribute other than `raw` (which selects a
+/// raw JSON text codec rather than an object-key rule).
+priv fn json_transparent_field(
+    s: std.meta.Schema,
+    b: std.meta.Builder,
+    fields: std.Vec<std.meta.Field>,
+) -> (std.meta.Field, JsonFieldPolicy) fails { std.meta.Refused } {
+    if fields.len() != 1 {
+        fail std.meta.Refused {
+            field: json_def_name(s, s.target),
+            reason: "transparent requires a struct with exactly one field",
+        }
+    }
+    let f: std.meta.Field = fields[0]
+    for a in f.attrs {
+        if a.key == "transparent" {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "transparent is only valid on a struct header, not fields",
+            }
+        }
+        if a.key == "tag" {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "tag is only valid on an enum header, not fields",
+            }
+        }
+        if a.key == "rename_all_fields" {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "rename_all_fields is only valid on an enum header, not fields",
+            }
+        }
+        if a.key == "deny_unknown_fields" {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "deny_unknown_fields is only valid on a struct or enum header, not fields",
+            }
+        }
+        if a.key != "raw" {
+            fail std.meta.Refused {
+                field: f.name.clone(),
+                reason: "transparent cannot be combined with ${a.key}",
+            }
+        }
+    }
+    let pol: JsonFieldPolicy = json_field_policy_in(s, b, f, JsonCase.None)?
+    if !pol.participates {
+        let tname: str = json_def_name(s, s.trait_def)
+        fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "transparent requires a field with a `${tname}` impl; `()` has no JSON representation",
+        }
+    }
+    if json_b_target_field(s, b, f) {
+        fail std.meta.Refused {
+            field: f.name.clone(),
+            reason: "transparent cannot wrap a direct recursive Self field",
+        }
+    }
+    (f.clone(), pol)
+}
+
+/// `to_json` body for a `@std.Json(transparent)` struct: delegates directly to its sole field.
+priv fn json_transparent_encode(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    f: std.meta.Field,
+    pol: JsonFieldPolicy,
+) -> std.meta.Expr {
+    let base: std.meta.Expr = std.meta.param(mut b, 0)
+    let val: std.meta.Expr = json_member_expr(mut b, std.Option.Some { value: base }, "", f.name)
+    if pol.raw {
+        json_put_raw(mut b, val)
+    } else {
+        json_encode_call(mut b, s, cx.enc, std.meta.field_self(f), val)
+    }
+}
+
+/// `from_json_at` body for a `@std.Json(transparent)` struct: reads its sole field directly at the
+/// caller's `depth` (no enclosing JSON object is opened) and wraps it in `Self`.
+priv fn json_transparent_decode_at(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    f: std.meta.Field,
+    pol: JsonFieldPolicy,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let depth: std.meta.Expr = std.meta.param(mut b, 2)
+    let read: std.meta.Expr = if pol.raw {
+        json_read_raw(mut b, depth)
+    } else {
+        json_read_at(mut b, cx, depth)
+    }
+    let checked: std.meta.Expr = match f.refined {
+        std.Option.Some { value: r } => {
+            let fnone: std.meta.Expr = json_field_none(mut b, cx)
+            json_present_refined(mut b, cx, f, r, 0u64, read, fnone)?
+        },
+        std.Option.None {} => read,
+    }
+    let inits: std.Vec<std.meta.FieldInit> = [
+        std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, "j_f0") },
+    ]
+    let target: std.meta.Def = s.target
+    let built: std.meta.Expr = quote { $target { ..$inits } }
+    std.meta.let_expr(mut b, "j_f0", f.ty, checked, built)
+}
+
+/// `absent` body for a `@std.Json(transparent)` struct: delegates to the sole field's absence rule
+/// (or its declared initializer when computed), reporting `.None` as `field` when a refined inner
+/// type has no absent value.
+priv fn json_transparent_absent(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    cx: JsonCx,
+    f: std.meta.Field,
+    pol: JsonFieldPolicy,
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let zero: std.meta.Expr = quote { 0 }
+    let inits: std.Vec<std.meta.FieldInit> = []
+    if !(pol.presence is JsonPresence.Computed) {
+        let val: std.meta.Expr = match f.refined {
+            std.Option.Some { value: r } => json_fail(mut b, cx, zero, std.Option.None, std.meta.refined_what(r), "Missing"),
+            std.Option.None {} => json_presence_expr(mut b, s, cx, f, pol.presence, JsonAbsentMode.AbsentOnly)?,
+        }
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: val })
+    }
+    let target: std.meta.Def = s.target
+    quote { $target { ..$inits } }
+}

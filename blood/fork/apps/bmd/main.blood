@@ -1,0 +1,391 @@
+namespace bmd
+
+pub const VERSION_TRIPLE: str = "0.1.0"
+
+pub const READ_CHUNK: u64 = 65_536
+
+@derive(Copy)
+priv enum Dialect {
+    @cli.Command(flag: true, long: "commonmark", help: "CommonMark 0.31.2 (HTML unless --ansi)")
+    CommonMark
+    @cli.Command(flag: true, help: "GitHub Flavored Markdown (HTML unless --ansi)")
+    Gfm
+}
+
+@derive(Copy)
+pub enum Output {
+    @cli.Command(flag: true, help: "Write semantic HTML5")
+    Html
+    @cli.Command(flag: true, help: "Write ANSI for a terminal (the default)")
+    Ansi
+}
+
+/// Render Markdown and GFM for a terminal or a page.
+@derive(cli.Command)
+priv struct Cli {
+    priv dialect: Option<Dialect>
+    priv output: Option<Output>
+    @cli.Command(help: "Trust raw HTML, and all URL schemes with --commonmark or --gfm")
+    priv unsafe_html: bool
+    // Preserve every spelling, including non-UTF-8, until width validation.
+    @cli.Command(value_name: "N", complete: "none", help: "Wrap ANSI at N columns (default 80)")
+    priv width: Vec<std.path.OsPath>
+    // Check option arity even with -V, but skip value validation and file access.
+    @cli.Command(short: "V", help: "Print the version")
+    priv version: bool
+    @cli.Command(positional: true, complete: "files", help: "Read FILE or stdin (omitted or -); -- - reads a file named -")
+    priv file: Option<cli.RawOperand>
+}
+
+priv const BMD_SPEC: cli.Spec = cli.describe<Cli>("bmd")
+
+pub struct Args {
+    flavor: md.Flavor
+    output: Output
+    width: u64
+    unsafe_html: bool
+    file: Option<std.path.OsPath>
+}
+
+pub enum Action {
+    Version
+    Render { args: Args }
+}
+
+/// Accept only nonzero decimal widths: no sign or trailing characters.
+priv fn positive_width(bytes: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let n = try { std.bytes.parse_u64(bytes, 10, mut at)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None,
+    }
+    if n > 0 && at == bytes.len() { .Some(n) } else { .None }
+}
+
+pub fn parse_raw_words(raw: [std.bytes.Bytes]) -> Action fails { cli.Usage } {
+    let m = cli.matches_bytes(BMD_SPEC.clone(), raw)?
+    let c = cli.Command.decode<Cli>(m, cli.ROOT_CMD)?
+    if c.version { return .Version }
+    let unsafe_html = c.unsafe_html
+    let flavor: md.Flavor = match c.dialect {
+        .Some(.CommonMark) => .CommonMark,
+        .Some(.Gfm) => .Gfm,
+        .None => .Document,
+    }
+    let output: Output = match c.output {
+        .Some(mode) => mode,
+        .None => if flavor == .Document { .Ansi } else { .Html },
+    }
+    let width: u64 = 80
+    for word in c.width {
+        let .Some(n) = positive_width(word.view_of()) else {
+            fail cli.invalid(m, cli.ROOT_CMD, "width", word.display_safe(), "a positive number", "")
+        }
+        width = n
+    }
+    let file: Option<std.path.OsPath> = match c.file {
+        .Some(op) => if op.is_stdin() { .None } else { .Some(op.path) },
+        .None => .None,
+    }
+    Action.Render(Args { flavor, output, width, unsafe_html, file })
+}
+
+pub struct ClosedOutput {}
+
+priv fn write_stdout(text: [u8]) needs { std.sys.Stdio } fails { ClosedOutput, std.sys.IoError } {
+    let ok = try { std.sys.Stdio.write_out_or_broken_pipe(text)? } catch {
+        e => fail e.with_path("<stdout>"),
+    }
+    if !ok { fail ClosedOutput {} }
+}
+
+pub fn renderer(a: Args) -> md.Renderer {
+    match a.output {
+        .Ansi => md.Renderer.ansi(a.width, a.flavor),
+        .Html => md.Renderer.html(md.Options {
+            flavor: a.flavor, heading_ids: a.flavor == .Document, unsafe_html: a.unsafe_html,
+        }),
+    }
+}
+
+priv fn flush(mut out: md.Out) needs { std.sys.Stdio } fails { ClosedOutput, std.sys.IoError } {
+    if out.view_of().len() == 0 { return }
+    write_stdout(out.view_of())?
+    out.clear()
+}
+
+pub fn finish(mut r: md.Renderer, mut out: md.Out) needs { std.sys.Stdio } fails { ClosedOutput, std.sys.IoError } {
+    r.finish_into(mut out)
+    flush(mut out)?
+}
+
+/// Hold back only a valid proper prefix of an incomplete UTF-8 scalar. Both pipes
+/// and ordinary files can return a short read at any byte, including mid-scalar.
+/// Invalid trailing bytes are released immediately so `validate_utf8` reports them.
+@inline
+pub fn chunk_end(raw: std.bytes.Bytes, bytes_read: u64) -> u64 {
+    let s: [u8] = raw.view_of()
+    if bytes_read == 0 { s.len() } else { std.bytes.utf8_safe_prefix_len(s, s.len()) }
+}
+
+priv fn feed_chunk(mut r: md.Renderer, mut raw: std.bytes.Bytes, end: u64, mut out: md.Out) needs { std.sys.Stdio } fails { ClosedOutput, std.sys.IoError } {
+    if end > 0 {
+        r.feed(raw.view_range(0, end), mut out)
+        raw.consume(end)
+    }
+    flush(mut out)?
+}
+
+pub fn accept_chunk(mut r: md.Renderer, mut raw: std.bytes.Bytes, end: u64, mut out: md.Out) needs { std.sys.Stdio } fails { ClosedOutput, std.sys.IoError, std.Malformed } {
+    if end > 0 { std.bytes.validate_utf8(raw.view_range(0, end))? }
+    feed_chunk(mut r, mut raw, end, mut out)?
+}
+
+priv const SPOOL_DIR_MODE: u32 = 448u32
+priv const SPOOL_FILE_MODE: u32 = 384u32
+priv const SPOOL_ATTEMPTS: u64 = 64u64
+
+priv linear struct Spool {
+    priv dir: str
+    priv path: str
+    priv fd: std.os.Fd
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(path)).ok()
+}
+
+priv fn Spool.close_quiet(move s: Spool) needs { std.sys.Fs } {
+    let Spool { dir, path, fd } = move s
+    std.sys.Fs.close_quiet(move fd)
+    remove_quiet(path)
+    remove_quiet(dir)
+}
+
+/// Create an exclusive read-write scratch file through `std.sys.Fs`.
+/// `create_dir_mode(..., 0o700)` is atomic and refuses any existing entry, so
+/// the single `ReadWriteCreateNoFollow` descriptor stays private and replays via
+/// `std.sys.Fs.read_at` without ever closing or re-opening a path.
+priv fn Spool.open() -> Spool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let base = std.sys.temp_dir()
+    let (pid, seed) = std.sys.Fs.temp_seed("bmd")
+    for attempt in 0..SPOOL_ATTEMPTS {
+        let dir = std.os.temp_name_in(flavor, base, "bmd", pid, seed.wrapping_add(attempt))
+        let created = try {
+            std.sys.Fs.create_dir_mode(dir, SPOOL_DIR_MODE)?
+            true
+        } catch {
+            std.sys.IoError { kind: .Exists, .. } => false,
+            e => fail e.with_path(dir),
+        }
+        if !created { continue }
+        let path = std.path.join_in(flavor, dir, "spool")
+        let fd = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, SPOOL_FILE_MODE)?
+        } catch {
+            e => {
+                remove_quiet(dir)
+                fail e.with_path(path)
+            },
+        }
+        let meta = try { std.sys.Fs.stat_fd(fd)? } catch {
+            e => {
+                let err = e.with_path(path)
+                std.sys.Fs.close_quiet(move fd)
+                remove_quiet(path)
+                remove_quiet(dir)
+                fail err
+            },
+        }
+        if !(meta.kind is .File) || meta.len != 0 {
+            let err = std.sys.io(.Exists, path)
+            std.sys.Fs.close_quiet(move fd)
+            fail err
+        }
+        return Spool { dir, path, fd: move fd }
+    }
+    fail std.sys.io(.Exists, base)
+}
+
+@derive(Copy)
+priv enum ReadUntil {
+    Eof
+    Deferred
+}
+
+@derive(Copy)
+priv enum ReadKind {
+    Seq
+    At
+}
+
+@derive(Copy)
+priv enum ChunkMode {
+    Validate
+    Trusted
+}
+
+/// Stream chunks from `src_fd` (or stdin when `.None`) into `r`, returning why
+/// streaming stopped (`.Eof` or `.Deferred` once deferred output reaches
+/// `READ_CHUNK`) and the accepted byte count. Count accepted bytes, not the
+/// descriptor's offset: `raw` may still hold the leading bytes of a split UTF-8
+/// scalar.
+priv fn stream_chunks(
+    src_fd: Option<view std.os.Fd>,
+    kind: ReadKind,
+    start: u64,
+    path: str,
+    mut r: md.Renderer,
+    mut raw: std.bytes.Bytes,
+    mut out: md.Out,
+    until: ReadUntil,
+    mode: ChunkMode,
+    spool_fd: Option<view std.os.Fd>,
+    spool_path: str,
+) -> (ReadUntil, u64) needs { std.sys.Fs, std.sys.Stdio } fails { ClosedOutput, std.sys.IoError, std.Malformed } {
+    let pos: u64 = start
+    let offset: u64 = 0
+    loop {
+        let n = try {
+            match src_fd {
+                .None => std.sys.Stdio.read_in(mut raw)?,
+                .Some(fd) => match kind {
+                    .Seq => std.sys.Fs.read_some(fd, mut raw)?,
+                    .At => std.sys.Fs.read_at(fd, pos, READ_CHUNK, mut raw)?,
+                },
+            }
+        } catch {
+            e => fail e.with_path(path),
+        }
+        pos += n
+        let end = chunk_end(raw, n)
+        match spool_fd {
+            .Some(dst) => {
+                if end > 0 {
+                    let chunk = raw.view_range(0, end)
+                    if mode is .Validate { std.bytes.validate_utf8(chunk)? }
+                    try { std.sys.Fs.write_all(dst, chunk)? } catch {
+                        e => fail e.with_path(spool_path),
+                    }
+                }
+                feed_chunk(mut r, mut raw, end, mut out)?
+            },
+            .None => match mode {
+                .Validate => accept_chunk(mut r, mut raw, end, mut out)?,
+                .Trusted => feed_chunk(mut r, mut raw, end, mut out)?,
+            },
+        }
+        offset += end
+        if n == 0 { return (ReadUntil.Eof, offset) }
+        if until is .Deferred && r.deferred_bytes() >= READ_CHUNK { return (ReadUntil.Deferred, offset) }
+    }
+}
+
+/// A definition at EOF may resolve a link at the start of a pipe. Once enough
+/// output is waiting, index the remaining bytes while spooling just that
+/// validated suffix, then replay it from offset 0 of the same open descriptor.
+priv fn spool_stdin(mut r: md.Renderer, mut raw: std.bytes.Bytes, mut out: md.Out) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ClosedOutput, std.sys.IoError, std.Malformed } {
+    let spool = Spool.open()?
+    defer Spool.close_quiet(move spool)
+    let point = md.begin_index(mut r)
+    let (_, indexed) = stream_chunks(.None, .Seq, 0, "<stdin>", mut r, mut raw, mut out, .Eof, .Validate, .Some(spool.fd), spool.path)?
+    md.rewind(mut r, move point)
+    let (_, replayed) = stream_chunks(.Some(spool.fd), .At, 0, spool.path, mut r, mut raw, mut out, .Eof, .Trusted, .None, "")?
+    if replayed < indexed { fail std.sys.io(.UnexpectedEof, spool.path) }
+}
+
+priv fn read_stdin(mut r: md.Renderer, mut out: md.Out) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ClosedOutput, std.sys.IoError, std.Malformed } {
+    let raw = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let (stop, _) = stream_chunks(.None, .Seq, 0, "<stdin>", mut r, mut raw, mut out, .Deferred, .Validate, .None, "")?
+    if stop is .Deferred {
+        spool_stdin(mut r, mut raw, mut out)?
+    }
+}
+
+priv fn read_file(path: std.path.OsPath, mut r: md.Renderer, mut out: md.Out) needs { std.sys.Fs, std.sys.Stdio } fails { ClosedOutput, std.sys.IoError, std.Malformed } {
+    let shown = path.display_safe()
+    let fd = try { std.sys.Fs.open_os(path, .Read)? } catch {
+        e => fail e.with_path(shown),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let meta = try { std.sys.Fs.stat_fd(fd)? } catch {
+        e => fail e.with_path(shown),
+    }
+    if meta.kind is .Dir { fail std.sys.io(.IsDir, shown) }
+    let raw = std.bytes.Bytes.with_capacity(READ_CHUNK)
+    let until: ReadUntil = if meta.kind is .File && meta.len > READ_CHUNK { .Deferred } else { .Eof }
+    let (stop, offset) = stream_chunks(.Some(fd), .Seq, 0, shown, mut r, mut raw, mut out, until, .Validate, .None, "")?
+    if stop is .Deferred {
+        let point = md.begin_index(mut r)
+        let (_, indexed) = stream_chunks(.Some(fd), .Seq, 0, shown, mut r, mut raw, mut out, .Eof, .Validate, .None, "")?
+        md.rewind(mut r, move point)
+        let (_, replayed) = stream_chunks(.Some(fd), .At, offset, shown, mut r, mut raw, mut out, .Eof, .Validate, .None, "")?
+        if replayed < indexed { fail std.sys.io(.UnexpectedEof, shown) }
+    }
+}
+
+priv fn run_parsed(move parsed: Result<Action, cli.Usage>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { ClosedOutput, std.sys.IoError, std.Malformed } {
+    let action = match move parsed {
+        .Ok(action) => action
+        .Err(usage) => {
+            if usage.code != 0 { return cli.report(move usage) }
+            write_stdout(usage.message)?
+            return 0
+        }
+    }
+    let .Render(a) = action else {
+        write_stdout("bmd ${VERSION_TRIPLE}\n")?
+        return 0
+    }
+    let r = renderer(a)
+    let out = md.Out.new(READ_CHUNK * 2)
+    match a.file {
+        .Some(p) => read_file(p, mut r, mut out)?,
+        .None => read_stdin(mut r, mut out)?,
+    }
+    finish(mut r, mut out)?
+    0
+}
+
+priv fn exec_parsed(
+    move parsed: Result<Action, cli.Usage>,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        run_parsed(move parsed)?
+    } catch {
+        ClosedOutput {} => 0,
+        std.sys.IoError { kind, path } => {
+            let shown = if path.len() == 0 { "''" } else { path }
+            std.sys.Stdio.eprintln("bmd: $shown: $kind")
+            2
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bmd: the input is not UTF-8")
+            2
+        },
+    }
+}
+
+pub fn exec_raw_words(
+    raw: [std.bytes.Bytes],
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    exec_parsed(try parse_raw_words(raw))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        std.sys.Process.ignore_sigpipe()
+        let raw = std.os.args_bytes()
+        if std.os.target() is .Windows {
+            let parsed = try parse_raw_words(raw.view_of())
+            if parsed is .Ok(.Render(a)) && a.output is .Ansi {
+                provide { std.os.Libc } { let _ = std.sys.enable_vt_out() }
+            }
+            return exec_parsed(move parsed)
+        }
+        exec_raw_words(raw.view_of())
+    }
+}

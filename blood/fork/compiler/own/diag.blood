@@ -1,0 +1,413 @@
+namespace blood.own;
+
+pub struct CheckedBody {
+    cfg: blood.cfg.Cfg
+    domains: BodyDomains
+    mode: ModeResult
+    oracle: CalleeOracle
+    flow: FlowResult
+    live: LiveResult
+    facts: blood.Facts
+}
+
+priv fn diag_tag(mut args: Vec<blood.DiagArg>, tag: str, value: u32) {
+    args.push(blood.DiagArg.Word { text: tag.clone() })
+    args.push(blood.DiagArg.Num { n: value.to_u64() })
+}
+
+priv fn diag_local(mut args: Vec<blood.DiagArg>, tag: str, value: Option<u32>) {
+    if value is .Some(n) { diag_tag(mut args, tag, n) }
+}
+
+/// Translate a CFG `LocalId` ordinal to its exact `Presentation.locals` index, returning `None`
+/// for compiler-synthetic and `expand_cfg`-spliced locals so diagnostics never blame an unrelated
+/// binder.
+priv fn diag_pres_local(g: blood.cfg.Cfg, local: Option<u32>) -> Option<u32> {
+    let .Some(id) = local else { return Option<u32>.None }
+    if id.to_u64() < g.locals.rows.len() { g.locals.rows[id.to_u64()].pres_local } else { Option<u32>.None }
+}
+
+/// Resolve the binding expression of raw CFG local `local`, checking `op_g` (the closure body when
+/// `d.from_closure` is set) and falling back to enclosing `g` for captured locals.
+priv fn diag_binding_expr(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool, local: Option<u32>) -> Option<u32> {
+    if diag_binding(op_g, local) is .Some(value) {
+        if op_g.op_span(value) is .Some(expr) { return Option<u32>.Some(expr) }
+    }
+    if from_closure {
+        if diag_binding(g, local) is .Some(value) {
+            if g.op_span(value) is .Some(expr) { return Option<u32>.Some(expr) }
+        }
+    }
+    Option<u32>.None
+}
+
+priv fn diag_origin(g: blood.cfg.Cfg, mut args: Vec<blood.DiagArg>, tag: str, op: Option<blood.cfg.OpId>) {
+    if op is .Some(value) {
+        if g.op_span(value) is .Some(expr) { diag_tag(mut args, tag, expr) }
+    }
+}
+
+priv fn diag_binding(g: blood.cfg.Cfg, local: Option<u32>) -> Option<blood.cfg.OpId> {
+    let .Some(li) = local else { return Option<blood.cfg.OpId>.None }
+    for i in 0..g.ops.rows.len() {
+        match g.ops.rows[i] {
+            blood.cfg.Op.Bind { local: dst, site } if blood.Ordinal.index(dst) == li.to_u64() =>
+                return .Some(g.use_site(site).op)
+            blood.cfg.Op.Fill { dst, src } => {
+                let p = g.place(dst)
+                if p.steps.len() == 0 && p.root is blood.cfg.Root.Local { local: l } && blood.Ordinal.index(l) == li.to_u64() {
+                    for j in 0..g.ops.rows.len() {
+                        if g.ops.rows[j].defined_temp() is .Some(value) && value == src && g.op_span(blood.Ordinal.of(j)) is Option.Some {
+                            return .Some(blood.Ordinal.of(j))
+                        }
+                    }
+                    return .Some(blood.Ordinal.of(i))
+                }
+            }
+            _ => ()
+        }
+    }
+    Option<blood.cfg.OpId>.None
+}
+
+/// Build an `Unsupported { feature: Ownership }` with a concrete `PartialGap` rule code (never 0)
+/// and optional local index (`1..=7` in the low byte, `(local + 1) << 8` when known) so the
+/// renderer prints a causal sentence instead of a bare gap.
+priv fn own_ownership_gap(site: blood.Site, reason: blood.PartialGap, local: Option<u32>) -> blood.Unsupported {
+    let rule = match local {
+        .Some(k) => blood.partial_gap_rule(reason, k)
+        .None => blood.partial_gap_code(reason)
+    }
+    blood.Unsupported { feature: blood.Feature.Ownership, site, rule }
+}
+
+/// The local a rejection names first: the refused path's, the moved one, or the owner written.
+priv fn diag_why_local(w: Why) -> Option<u32> {
+    match w {
+        Why.Local { local } => Option.Some(local)
+        .Moved { local, .. }
+        | .Loan { local, .. }
+        | .Escape { local, .. }
+        | .Overwrite { local, .. } => local
+        _ => Option<u32>.None
+    }
+}
+
+priv fn diag_lender(w: Why) -> Option<u32> {
+    match w {
+        Why.Loan { lender } | Why.CallLoan { lender } | Why.Escape { lender, .. } => lender
+        _ => Option<u32>.None
+    }
+}
+
+priv fn diag_view_holder(w: Why) -> Option<u32> {
+    match w {
+        Why.Loan { view_holder } => view_holder
+        _ => Option<u32>.None
+    }
+}
+
+/// The op that took the loan a rejection names, else the one that bound `holder`.
+priv fn diag_borrow(g: blood.cfg.Cfg, w: Why, holder: Option<u32>) -> Option<blood.cfg.OpId> {
+    match w {
+        Why.Loan { borrow_op: Option.Some(value) } => Option.Some(value)
+        Why.CallLoan { borrow_op } | Why.Escape { borrow_op, .. } => Option.Some(borrow_op)
+        _ => diag_binding(g, holder)
+    }
+}
+
+priv fn diag_borrow_expr(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool, mut args: Vec<blood.DiagArg>, borrow_op: Option<blood.cfg.OpId>, holder: Option<u32>) {
+    if borrow_op is .Some(value) && op_g.op_span(value) is Option.Some {
+        diag_origin(op_g, mut args, "borrow_expr", borrow_op)
+    } else if diag_binding_expr(g, op_g, from_closure, holder) is .Some(be) {
+        diag_tag(mut args, "borrow_expr", be)
+    }
+}
+
+priv fn diag_exit_row(g: blood.cfg.Cfg, d: CheckDiag) -> u64 {
+    for block in g.blocks.rows {
+        let at_site = match (d.site, block.term_span) {
+            (blood.Site.Expr { id }, .Some(value)) => id == value
+            _ => false
+        }
+        if at_site && block.term is blood.cfg.Term.Raise { row } { return blood.Ordinal.index(row) }
+    }
+    0
+}
+
+priv fn diag_bound_name(bound: blood.SlotBound) -> str {
+    match bound.kind {
+        .Portable => "Portable"
+        .Shareable => "Shareable"
+        .Both => "Portable + Shareable"
+        .ServiceShareable => "Shareable service"
+        .ServiceStateless => "stateless Shareable service"
+        .CallbackShareable => "worker-safe callback"
+        .CallbackDetached => "detached zero-capture callback"
+    }
+}
+
+@inline
+priv fn diag_bound_args(bound: blood.SlotBound) -> Vec<blood.DiagArg> {
+    [blood.DiagArg.Word { text: diag_bound_name(bound) }, blood.DiagArg.Num { n: bound.slot.to_u64() }]
+}
+
+/// Render a crossing/marker `SlotBound` violation identically to `render_diag` for `Why.Bound`.
+priv fn render_bound_diag(site: blood.Site, bound: blood.SlotBound) -> blood.Diag {
+    blood.Diag { code: blood.Code.TraitImpl, site, args: diag_bound_args(bound) }
+}
+
+priv fn render_diag_in(g: blood.cfg.Cfg, op_g: blood.cfg.Cfg, from_closure: bool, d: CheckDiag) -> blood.Diag {
+    let args: Vec<blood.DiagArg> = []
+    let local = diag_why_local(d.why)
+    let lender = diag_lender(d.why)
+    let view_holder = diag_view_holder(d.why)
+    let pres_local = diag_pres_local(g, local)
+    let pres_lender = diag_pres_local(g, lender)
+    let pres_view = diag_pres_local(g, view_holder)
+    match d.code {
+        blood.Code.LiveView => if d.why is Why.TaskScopeEscape { borrow_op } {
+            diag_origin(op_g, mut args, "borrow_expr", borrow_op)
+            args.push(blood.DiagArg.Word { text: "a `Task` spawned inside `scope` cannot outlive that `scope` — consume it with `.join()` (or `.join_ok()`) or `Task.cancel(move task)` before `scope` exits" })
+        } else {
+            diag_local(mut args, "local", pres_local)
+            diag_local(mut args, "lender", pres_lender)
+            let param: Option<u32> = if lender is .Some(l) && l < g.header.param_count && l.to_u64() < g.locals.rows.len() && g.locals.rows[l.to_u64()].binder is blood.Binder.View { Option.Some(l) }
+                else if local is .Some(loc) && loc < g.header.param_count && loc.to_u64() < g.locals.rows.len() && g.locals.rows[loc.to_u64()].binder is blood.Binder.Mut { Option.Some(loc) }
+                else { Option.None }
+            diag_local(mut args, "param", diag_pres_local(g, param))
+            diag_local(mut args, "view", pres_view)
+            let holder = match view_holder { .Some(value) => Option.Some(value), .None => local }
+            diag_borrow_expr(g, op_g, from_closure, mut args, diag_borrow(op_g, d.why, holder), holder)
+        }
+        blood.Code.CallAliases => if d.why is Why.CallLoan { arg_op, other_op } {
+            diag_local(mut args, "lender", pres_lender)
+            diag_origin(op_g, mut args, "arg_expr", arg_op)
+            diag_origin(op_g, mut args, "other_expr", other_op)
+            diag_origin(op_g, mut args, "borrow_expr", diag_borrow(op_g, d.why, view_holder))
+        }
+        blood.Code.AliasedCallArguments => if d.why is Why.Args { first, second } {
+            args.push(blood.DiagArg.Num { n: first.to_u64() })
+            args.push(blood.DiagArg.Num { n: second.to_u64() })
+        }
+        blood.Code.CannotMutateImmutableBorrow => if local is .Some(raw_p) {
+            if pres_local is .Some(p) {
+                args.push(blood.DiagArg.Num { n: p.to_u64() })
+                if raw_p < g.header.param_count { diag_tag(mut args, "param", p) }
+            }
+        }
+        blood.Code.AliasedLoopSource => {
+            diag_local(mut args, "lender", pres_lender)
+            diag_origin(op_g, mut args, "borrow_expr", diag_borrow(op_g, d.why, view_holder))
+        }
+        blood.Code.MovedReadParam => {
+            let (param, through): (u32, Option<u32>) = match d.why {
+                Why.ReadParam { param, local: l } => (param, l)
+                _ => (0u32, local)
+            }
+            let pres_param = diag_pres_local(g, Option<u32>.Some(param))
+            if pres_param is .Some(pp) {
+                args.push(blood.DiagArg.Num { n: pp.to_u64() })
+                diag_tag(mut args, "param", pp)
+            }
+            let pres_through = diag_pres_local(g, through)
+            if through is .Some(l) && l != param {
+                if pres_through is .Some(pt) && !(pres_param is .Some(pp) && pt == pp) {
+                    diag_tag(mut args, "local", pt)
+                }
+                diag_borrow_expr(g, op_g, from_closure, mut args, diag_borrow(op_g, d.why, through), through)
+            }
+        }
+        blood.Code.UseAfterMove => {
+            if pres_local is .Some(value) { args.push(blood.DiagArg.Num { n: value.to_u64() }) }
+            if d.why is Why.Moved { move_op, field } {
+                diag_origin(op_g, mut args, "move_expr", move_op)
+                if field is .Some(value) { args.push(blood.DiagArg.Word { text: "moved_field" }); args.push(blood.DiagArg.Word { text: value.clone() }) }
+            }
+        }
+        blood.Code.MutPlaceEmpty => {
+            if pres_local is .Some(value) {
+                args.push(blood.DiagArg.Num { n: value.to_u64() })
+                args.push(blood.DiagArg.Num { n: diag_exit_row(op_g, d) })
+            }
+        }
+        blood.Code.ViewEscapes => {
+            args.push(blood.DiagArg.Word { text: if d.why is Why.Ceiling { text } { text.clone() } else { "borrowed view" } })
+            diag_local(mut args, "local", pres_local)
+            diag_local(mut args, "lender", pres_lender)
+            if lender is .Some(l) && l < g.header.param_count {
+                diag_local(mut args, "param", pres_lender)
+            }
+            if d.why is Why.Escape { binder, .. } { diag_local(mut args, "binder", diag_pres_local(g, binder)) }
+            let borrow_op = match d.why {
+                Why.Escape { borrow_op, .. } => Option.Some(borrow_op)
+                _ => Option<blood.cfg.OpId>.None
+            }
+            diag_borrow_expr(g, op_g, from_closure, mut args, borrow_op, lender)
+        }
+        blood.Code.LinearNotConsumed => {
+            if pres_local is .Some(value) { args.push(blood.DiagArg.Num { n: value.to_u64() }) }
+            if d.why is .Overwrite { field, subplace, mode, .. } {
+                diag_tag(mut args, "overwrite", 1)
+                match mode {
+                    .Direct => ()
+                    .InPlace => diag_tag(mut args, "overwrite_in_place", 1)
+                    .Partial => diag_tag(mut args, "overwrite_partial", 1)
+                }
+                if field is .Some(value) && value != "" {
+                    args.push(.Word("overwritten_field"))
+                    args.push(.Word(value.clone()))
+                } else if subplace {
+                    diag_tag(mut args, "overwrite_part", 1)
+                }
+            } else {
+                let primary_expr: Option<u32> = match d.site {
+                    .Expr { id } => .Some(id)
+                    _ => .None
+                }
+                if diag_binding_expr(g, op_g, from_closure, local) is .Some(be)
+                    && !(primary_expr is .Some(pe) && pe == be)
+                {
+                    diag_tag(mut args, "bind_expr", be)
+                }
+            }
+        }
+        blood.Code.NotCopyable => match d.why {
+            Why.CloneBound => args.push(blood.DiagArg.Word { text: "duplicating a value of a type parameter (`.clone()`, `.to_owned()`) needs a `std.Clone` bound on it: add one where the parameter is declared, as `<T: Shape + std.Clone>`" })
+            Why.RepeatCopy => args.push(blood.DiagArg.Word { text: "`[x; n]` copies `x` into every element, so its type must copy: give a type parameter a `std.Copy` bound, mark the type `@derive(Copy)`, or write the elements out with `.clone()`" })
+            _ => ()
+        }
+        blood.Code.InvalidIntrinsicSignature => if d.why is Why.Ceiling { text } {
+            args.push(blood.DiagArg.Word { text: text.clone() })
+        }
+        blood.Code.InvalidErrorType => {
+            if d.why is Why.LinearError { slot } && slot is .Some(value) { args.push(blood.DiagArg.Def { slot: value.clone() }) }
+            args.push(blood.DiagArg.Word { text: "failure types must satisfy `Discard` because unwinding drops them on unhandled paths" })
+        }
+        blood.Code.TraitImpl => if d.why is Why.Bound { bound } { args = diag_bound_args(bound) }
+        .WorkerViolation => if d.why is .Worker { violation, capture } {
+            args.push(.Word(violation.name()))
+            match violation {
+                .LayerState { field } | .DetachedLayerState { field } =>
+                    args.push(.Word(field.clone()))
+                .UnsharedExtern { origin } => {
+                    args.push(.Num(origin.a))
+                    args.push(.Num(origin.b))
+                }
+                .CaptureNotPortable | .LinearCapture => if capture is .Some(cap) {
+                    args.push(.Num(cap.pres_local.to_u64()))
+                    args.push(.Ty(cap.ty.clone()))
+                    args.push(.Conv(cap.mode))
+                }
+                .DetachedCapture | .DetachedService => ()
+            }
+        }
+        _ => ()
+    }
+    blood.Diag { code: d.code, site: d.site, args }
+}
+
+/// Diagnostic evidence is the public printer contract: tagged local ordinals, tagged
+/// source ExprIds (never OpIds), and the positional arguments expected by each Code. A
+/// `MovedReadParam` from a take out of a read-only root (`check_authority`'s note) names its
+/// local, not its param, and prints param 0 as it always has, until that note carries its param.
+priv fn render_diag(g: blood.cfg.Cfg, d: CheckDiag) -> blood.Diag {
+    match d.from_closure {
+        .Some(ci) if ci.to_u64() < g.closures.rows.len() => render_diag_in(g, g.closures.rows[ci.to_u64()].body, true, d)
+        _ => render_diag_in(g, g, false, d)
+    }
+}
+
+/// Look only at type parameters reachable from the `mut` formal, in the callee's own
+/// signature. A bound on another argument says nothing about what this one may hold.
+priv fn diag_open_formal(env: blood.Sigs, row: u32, ty: blood.TyId) -> bool {
+    let sig = env.sig_view(row.to_u64())
+    for node in blood.detach_ty(sig.types, ty).types.nodes {
+        let blood.TyNode.Param { index } = node else { continue }
+        if index.to_u64() >= sig.generics.len() { continue }
+        let bounded = for bound in sig.generics[index.to_u64()].bounds {
+            let target = blood.row_from(env, row, bound.target) ?? continue
+            if blood.storable_trait_sig(env.sig_view(target.to_u64())) { break true }
+        } else { false }
+        if !bounded { return true }
+    }
+    false
+}
+
+/// A generic `mut` formal can keep a sibling argument even when the caller instantiates
+/// it with an owned type. Look at the formal that received the loan, not unrelated generics.
+priv fn diag_generic_borrow(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, d: CheckDiag, mut args: Vec<blood.DiagArg>) {
+    if d.from_closure is .Some { return }
+    if d.code is blood.Code.CannotMutateImmutableBorrow && d.why is Why.Local { local } {
+        if local < g.header.param_count || local.to_u64() >= g.locals.rows.len() { return }
+        let l = g.locals.rows[local.to_u64()]
+        if l.pres_local is .None || g.ops.rows.any(|op| op is blood.cfg.Op.Bind { local: id } && blood.Ordinal.index(id) == local.to_u64()) { return }
+        if g.type_node(l.ty) is .Some(blood.TyNode.Param { index }) && !type_param_storable(g.types, env, g.evidence, index) {
+            diag_tag(mut args, "storable_param", index)
+        }
+        return
+    }
+    if !(d.code is blood.Code.LiveView) { return }
+    let Why.Loan { view_holder: .Some(holder), borrow_op: .Some(op), .. } = d.why else { return }
+    if blood.Ordinal.index(op) >= g.ops.rows.len() || holder.to_u64() >= g.locals.rows.len() { return }
+    // A different field of the same root could be holding a real view.
+    if sg_may_borrow(domains, g.locals.rows[holder.to_u64()].ty) { return }
+    let blood.cfg.Op.Call { callee, args: actuals, conventions, .. } = g.ops.rows[blood.Ordinal.index(op)] else { return }
+    let blood.Callee.Slot { slot } = callee else { return }
+    for i in 0..actuals.len() {
+        if i >= conventions.len() || conventions[i] != blood.Binder.Mut { continue }
+        let .Some(root) = check_arg_root_local(g, actuals[i]) else { continue }
+        if blood.Ordinal.index(root) != holder.to_u64() || sg_may_borrow(domains, sg_arg_ty(g, actuals[i])) { continue }
+        let .Some(SgFormal.Row { row, ty }) = sg_callee_formal(g, env, callee, i) else { continue }
+        if diag_open_formal(env, row, ty) {
+            args.push(blood.DiagArg.Def { slot: blood.SlotPath { slots: [slot] } })
+            return
+        }
+    }
+}
+
+/// Tag a `LiveView` whose holder is a slice (`[T]` or `view [T]`) so the renderer advises
+/// `.to_vec()` when `T` can be retained as an independent owned copy (`1`), or finishing the view
+/// alone (`2`), instead of `.clone()` (a no-op on slices). Matches `live_view_clause` precedence
+/// (named `lender` selects `local` before `view_holder`) and requires a named `local` so
+/// `diag_detail_tail` never prints the raw tag when `access_causal_clause` returns `.None`.
+priv fn diag_slice_loan(
+    g: blood.cfg.Cfg,
+    domains: BodyDomains,
+    d: CheckDiag,
+    mut args: Vec<blood.DiagArg>,
+) {
+    if !(d.code is .LiveView) { return }
+    let .Loan { local, lender, view_holder, .. } = d.why else { return }
+    let .Some(loc) = local else { return }
+    if diag_pres_local(g, local) is .None { return }
+    let target = if diag_pres_local(g, lender) is .Some {
+        loc
+    } else if view_holder is .Some(vh) {
+        vh
+    } else if lender is .Some {
+        loc
+    } else {
+        return
+    }
+    if target.to_u64() >= g.locals.rows.len() { return }
+    let inner = blood.ty_strip_view(g.types, g.locals.rows[target.to_u64()].ty)
+    let .Some(.Slice { elem }) = g.type_node(inner) else { return }
+    let ei = blood.Ordinal.index(elem)
+    if ei >= domains.type_own.len() { return }
+    let kind: u32 = if own_can_retain_copy(domains.type_own[ei]) { 1 } else { 2 }
+    diag_tag(mut args, "slice_view", kind)
+}
+
+/// A judged body's rejections, rendered: crossing's, then its rules'. A job that may not cross
+/// to another thread is refused for that first; what it does once there is moot.
+priv fn own_judged_diags(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomains, rules: Vec<CheckDiag>, crossing: Vec<CheckDiag>) -> Vec<blood.Diag> {
+    let out = [render_diag(g, d) for d in crossing]
+    for d in rules {
+        let diag = render_diag(g, d)
+        diag_generic_borrow(g, env, domains, d, mut diag.args)
+        diag_slice_loan(g, domains, d, mut diag.args)
+        out.push(move diag)
+    }
+    out
+}

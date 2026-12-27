@@ -1,0 +1,346 @@
+/// The Mach-O 64 `MH_OBJECT` writer: the same [[compiler.ObjImage]] an encoder produces, laid out
+/// as `__TEXT,__text` plus `__TEXT,__const`, with one `LC_SEGMENT_64`, `LC_BUILD_VERSION` and
+/// `LC_SYMTAB`, and the `ARM64_RELOC_*` / `X86_64_RELOC_*` entries a Darwin link line resolves.
+///
+/// A Mach-O relocation carries its addend in the field itself, so the writer folds each
+/// [[compiler.RelocSite]] addend into the bytes and writes the zero-or-adjusted word a linker
+/// expects (`-4` of the ELF PC-relative delta is the linker's own convention on x86-64).
+namespace compiler;
+
+/// `VM_PROT` read | write | execute, what a linked image's `__TEXT` ends up as.
+priv const MACHO_PROT_ALL: u32 = 7
+
+priv const MACHO_SEGMENT_CMD_BYTES: u64 = 72
+priv const MACHO_RELOC_BYTES: u64 = 8
+
+priv const X86_64_RELOC_UNSIGNED: u32 = 0
+priv const X86_64_RELOC_SIGNED: u32 = 1
+priv const X86_64_RELOC_BRANCH: u32 = 2
+priv const ARM64_RELOC_UNSIGNED: u32 = 0
+priv const ARM64_RELOC_BRANCH26: u32 = 2
+priv const ARM64_RELOC_PAGE21: u32 = 3
+priv const ARM64_RELOC_PAGEOFF12: u32 = 4
+
+/// The Mach-O type and PC-relative bit of one relocation kind.
+@derive(Copy)
+pub struct MachoReloc {
+    r_type: u32
+    pcrel: bool
+}
+
+/// The Mach-O relocation a kind maps to on `target`, or none when the pair cannot exist.
+priv fn macho_reloc(target: ObjTarget, kind: RelocKind) -> Option<MachoReloc> {
+    match target {
+        ObjTarget.X86_64 => match kind {
+            RelocKind.Pc32 => .Some(MachoReloc { r_type: X86_64_RELOC_SIGNED, pcrel: true }),
+            RelocKind.Plt32 => .Some(MachoReloc { r_type: X86_64_RELOC_BRANCH, pcrel: true }),
+            RelocKind.Abs64 => .Some(MachoReloc { r_type: X86_64_RELOC_UNSIGNED, pcrel: false }),
+            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => .None,
+        },
+        ObjTarget.Aarch64 => match kind {
+            RelocKind.Branch26 | .Jump26 => .Some(MachoReloc { r_type: ARM64_RELOC_BRANCH26, pcrel: true }),
+            RelocKind.Page21 => .Some(MachoReloc { r_type: ARM64_RELOC_PAGE21, pcrel: true }),
+            RelocKind.PageOff12 => .Some(MachoReloc { r_type: ARM64_RELOC_PAGEOFF12, pcrel: false }),
+            RelocKind.Abs64 => .Some(MachoReloc { r_type: ARM64_RELOC_UNSIGNED, pcrel: false }),
+            RelocKind.Pc32 | .Plt32 | .GotPcRel => .None,
+        },
+    }
+}
+
+/// Whether a relocation kind's addend lives in a raw integer field rather than instruction bits.
+priv fn macho_patches_field(kind: RelocKind) -> bool {
+    match kind {
+        RelocKind.Pc32 | .Plt32 | .Abs64 => true,
+        RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => false,
+    }
+}
+
+/// Bounds on the pre-adjustment x86-64 rel32 addend: `A + 4` must fit in `i32`, checked before
+/// adding so neither an `i64` overflow nor a narrowing cast can occur.
+priv const MACHO_REL32_ADDEND_MIN: i64 = -2_147_483_652
+priv const MACHO_REL32_ADDEND_MAX: i64 = 2_147_483_643
+
+/// The in-place addend a Mach-O field carries: x86-64 PC-relative fixups are relative to the end
+/// of the four-byte field, and the linker applies that `-4` itself, so the writer stores `A + 4`.
+priv fn macho_field_addend(target: ObjTarget, kind: RelocKind, addend: i64) -> i64 fails { ObjError } {
+    match target {
+        ObjTarget.X86_64 => match kind {
+            RelocKind.Pc32 | .Plt32 => {
+                if addend < MACHO_REL32_ADDEND_MIN || addend > MACHO_REL32_ADDEND_MAX { fail ObjError.Overflow }
+                addend + 4
+            }
+            RelocKind.Abs64 => addend,
+            RelocKind.Branch26 | .GotPcRel | .Jump26 | .Page21 | .PageOff12 => fail ObjError.UnsupportedReloc,
+        },
+        ObjTarget.Aarch64 => match kind {
+            RelocKind.Branch26 | .Jump26 | .Page21 | .PageOff12 => 0,
+            RelocKind.Abs64 => addend,
+            RelocKind.Pc32 | .Plt32 | .GotPcRel => fail ObjError.UnsupportedReloc,
+        },
+    }
+}
+
+/// The file offsets of every Mach-O piece, computed once before a byte is written.
+@derive(Copy)
+pub struct Macho64Layout {
+    text: u64
+    rodata: u64
+    reloc: u64
+    symtab: u64
+    strtab: u64
+    total: u64
+    cmdsize: u64
+}
+
+/// `relocation_info.r_symbolnum` is 24 bits wide.
+priv const MACHO_MAX_SYMBOLS: u64 = 0x00FF_FFFF
+
+/// Lays out a Mach-O 64 object and refuses 24-bit symbol or 32-bit offset/count overflows before
+/// any truncation or allocation.
+priv fn macho64_checked_layout(text_len: u64, rodata_len: u64, reloc_count: u64, sym_count: u64, strtab_len: u64) -> Macho64Layout fails { ObjError } {
+    let limit: u64 = std.u32.MAX_U64
+    if sym_count > MACHO_MAX_SYMBOLS
+        || text_len > limit
+        || rodata_len > limit
+        || reloc_count > limit
+        || strtab_len > limit {
+        fail ObjError.Overflow
+    }
+    let cmdsize: u64 = MACHO_SEGMENT_CMD_BYTES + 2 * binfmt.SECTION64_LEN + 24 + 24
+    let text: u64 = obj_checked_align_up(binfmt.MACH_HEADER_LEN + cmdsize, 16)?
+    let rodata: u64 = obj_checked_align_up(obj_checked_add(text, text_len)?, 8)?
+    let reloc: u64 = obj_checked_align_up(obj_checked_add(rodata, rodata_len)?, 8)?
+    let reloc_bytes: u64 = obj_checked_mul(reloc_count, MACHO_RELOC_BYTES)?
+    let symtab: u64 = obj_checked_align_up(obj_checked_add(reloc, reloc_bytes)?, 8)?
+    let sym_bytes: u64 = obj_checked_mul(sym_count, binfmt.NLIST64_LEN)?
+    let strtab: u64 = obj_checked_add(symtab, sym_bytes)?
+    let total: u64 = obj_checked_add(strtab, strtab_len)?
+    let layout: Macho64Layout = Macho64Layout {
+        text: text
+        rodata: rodata
+        reloc: reloc
+        symtab: symtab
+        strtab: strtab
+        total: total
+        cmdsize: cmdsize
+    }
+    if layout.text > limit
+        || layout.rodata > limit
+        || layout.reloc > limit
+        || layout.symtab > limit
+        || layout.strtab > limit
+        || layout.total > limit {
+        fail ObjError.Overflow
+    }
+    layout
+}
+
+/// A defined symbol's `n_value`: its section's address plus its offset inside that section.
+priv fn macho_sym_value(layout: Macho64Layout, s: ObjSymDef) -> u64 {
+    let addr: u64 = match s.section {
+        ObjSection.Text => 0,
+        ObjSection.Rodata => layout.rodata - layout.text,
+    }
+    addr + s.at
+}
+
+/// Writes one 8-byte Mach-O relocation entry.
+priv fn macho_write_reloc(mut out: binfmt.ByteSink, sym_index: Map<str, u64>, target: ObjTarget, r: RelocSite) {
+    let mr: MachoReloc = macho_reloc(target, r.kind) ?? MachoReloc { r_type: 0, pcrel: false }
+    // Mach-O symbol numbers are zero-based; the ELF writer's index starts at one.
+    let idx: u64 = symbol_index(sym_index, r.symbol)
+    let zero_based: u64 = if idx == 0 { 0 } else { idx - 1 }
+    let length: u32 = if r.kind is RelocKind.Abs64 { 3 } else { 2 }
+    let info: u32 = (zero_based.to_u32() & 0x00FF_FFFF) | (1 << 27) | (length << 25)
+    if mr.pcrel { info = info | (1 << 24) }
+    info = info | (mr.r_type << 28)
+    out.push_u32_le(r.at.to_u32())
+    out.push_u32_le(info)
+}
+
+/// Writes a fixed-width 16-byte section or segment name, NUL-padded.
+priv fn macho_name(mut out: binfmt.ByteSink, name: [u8]) {
+    out.push_bytes(name)
+    out.zeros(16 - name.len)
+}
+
+@derive(Copy)
+priv struct MachoSectionSpec {
+    priv addr: u64
+    priv size: u64
+    priv offset: u64
+    priv align: u32
+    priv reloff: u64
+    priv nreloc: u64
+    priv flags: u32
+}
+
+/// Writes one 80-byte `section_64`.
+priv fn macho_write_section(mut out: binfmt.ByteSink, sect: [u8], seg: [u8], spec: MachoSectionSpec) {
+    macho_name(mut out, sect)
+    macho_name(mut out, seg)
+    out.push_u64_le(spec.addr)
+    out.push_u64_le(spec.size)
+    out.push_u32_le(spec.offset.to_u32())
+    out.push_u32_le(spec.align)
+    out.push_u32_le(spec.reloff.to_u32())
+    out.push_u32_le(spec.nreloc.to_u32())
+    out.push_u32_le(spec.flags)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+}
+
+/// Writes the Mach-O 64 `MH_OBJECT` for `img`, for a caller that builds one image per shard.
+pub fn macho64_object_bytes(img: ObjImage) -> Vec<u8> fails { ObjError } { macho64_object(img)? }
+
+/// Writes the Mach-O 64 `MH_OBJECT` for `img`.
+priv fn macho64_object(img: ObjImage) -> Vec<u8> fails { ObjError } {
+    let (syms, sym_index) = elf64_symbols(img.symbols.view_of(), img.relocs.view_of())
+    let sym_count: u64 = syms.len()
+    if sym_count > MACHO_MAX_SYMBOLS { fail ObjError.Overflow }
+    let strtab: binfmt.ByteSink = binfmt.ByteSink.new()
+    strtab.push_u8(0)
+    let sym_names: Vec<u32> = []
+    for s in syms.view_of() {
+        if strtab.len() > std.u32.MAX_U64 { fail ObjError.Overflow }
+        sym_names.push(strtab.len().to_u32())
+        strtab.push_bytes(std.bytes.of_str(s.name))
+        strtab.push_u8(0)
+    }
+    let reloc_count: u64 = img.relocs.len()
+    let layout: Macho64Layout = macho64_checked_layout(img.text.len(), img.rodata.len(), reloc_count, sym_count, strtab.len())?
+    obj_check_defined_symbols(syms.view_of(), img.text.len(), img.rodata.len())?
+    let text_relocs: u64 = 0
+    let rodata_relocs: u64 = 0
+    for r in img.relocs.view_of() {
+        let limit: u64 = match r.section { ObjSection.Text => img.text.len(), ObjSection.Rodata => img.rodata.len() }
+        // A field whose end wraps past its section is outside it too: compare by subtraction so a
+        // huge `at` is a refusal, never a checked-add trap.
+        if r.at > limit || reloc_width(r.kind) > limit - r.at { fail ObjError.FieldOutsideSection }
+        let mr: Option<MachoReloc> = macho_reloc(img.target, r.kind)
+        if mr is .None { fail ObjError.UnsupportedReloc }
+        // An A64 branch/page fixup keeps its addend in instruction bits; only zero is encodable here.
+        if !macho_patches_field(r.kind) && r.addend != 0 { fail ObjError.UnsupportedReloc }
+        // Validate any raw-field addend before allocation so overflow is a refusal, not a trap.
+        if macho_patches_field(r.kind) {
+            let _ = macho_field_addend(img.target, r.kind, r.addend)?
+        }
+        if r.section is ObjSection.Rodata { rodata_relocs += 1 } else { text_relocs += 1 }
+    }
+    let out: binfmt.ByteSink = binfmt.ByteSink.with_capacity(layout.total)
+    out.push_u32_le(binfmt.MH_MAGIC_64)
+    let cpu: u32 = match img.target { ObjTarget.X86_64 => binfmt.CPU_TYPE_X86_64, ObjTarget.Aarch64 => binfmt.CPU_TYPE_ARM64 }
+    out.push_u32_le(cpu)
+    let sub: u32 = match img.target { ObjTarget.X86_64 => 3, ObjTarget.Aarch64 => 0 }
+    out.push_u32_le(sub)
+    out.push_u32_le(binfmt.MH_OBJECT)
+    out.push_u32_le(3)
+    out.push_u32_le(layout.cmdsize.to_u32())
+    out.push_u32_le(0)
+    out.push_u32_le(0)
+    // LC_SEGMENT_64: an unnamed segment holding the two `__TEXT` sections.
+    out.push_u32_le(binfmt.LC_SEGMENT_64)
+    out.push_u32_le((MACHO_SEGMENT_CMD_BYTES + 2 * binfmt.SECTION64_LEN).to_u32())
+    macho_name(mut out, b"")
+    out.push_u64_le(0)
+    let data_size: u64 = layout.rodata + img.rodata.len() - layout.text
+    out.push_u64_le(data_size)
+    out.push_u64_le(layout.text)
+    out.push_u64_le(data_size)
+    out.push_u32_le(MACHO_PROT_ALL)
+    out.push_u32_le(MACHO_PROT_ALL)
+    out.push_u32_le(2)
+    out.push_u32_le(0)
+    let text_reloff: u64 = if text_relocs > 0 { layout.reloc } else { 0 }
+    // `__const` starts at the aligned `__text` end, and each section owns its relocation table.
+    let const_addr: u64 = layout.rodata - layout.text
+    let const_reloff: u64 = if rodata_relocs > 0 { layout.reloc + text_relocs * MACHO_RELOC_BYTES } else { 0 }
+    let text_spec: MachoSectionSpec = MachoSectionSpec {
+        addr: 0
+        size: img.text.len()
+        offset: layout.text
+        align: 2
+        reloff: text_reloff
+        nreloc: text_relocs
+        flags: 0x8000_0400
+    }
+    macho_write_section(mut out, b"__text", b"__TEXT", text_spec)
+    let const_spec: MachoSectionSpec = MachoSectionSpec {
+        addr: const_addr
+        size: img.rodata.len()
+        offset: layout.rodata
+        align: 3
+        reloff: const_reloff
+        nreloc: rodata_relocs
+        flags: 0
+    }
+    macho_write_section(mut out, b"__const", b"__TEXT", const_spec)
+    // LC_BUILD_VERSION: macOS 11.0, the floor every arm64 Mac starts at.
+    out.push_u32_le(binfmt.LC_BUILD_VERSION)
+    out.push_u32_le(24)
+    out.push_u32_le(binfmt.PLATFORM_MACOS)
+    out.push_u32_le(0x000B_0000)
+    out.push_u32_le(0x000B_0000)
+    out.push_u32_le(0)
+    // LC_SYMTAB.
+    out.push_u32_le(binfmt.LC_SYMTAB)
+    out.push_u32_le(24)
+    out.push_u32_le(layout.symtab.to_u32())
+    out.push_u32_le(sym_count.to_u32())
+    out.push_u32_le(layout.strtab.to_u32())
+    out.push_u32_le(strtab.len().to_u32())
+    out.zeros(layout.text - out.len())
+    out.push_bytes(img.text.view_of())
+    out.zeros(layout.rodata - out.len())
+    out.push_bytes(img.rodata.view_of())
+    // Mach-O has no RELA section: the addend lives in the field itself.
+    for r in img.relocs.view_of() {
+        // Only a raw integer field holds its addend in place; an AArch64 branch keeps it in
+        // instruction bits, where the relocation itself already accounts for it.
+        if !macho_patches_field(r.kind) { continue }
+        let field: u64 = match r.section { ObjSection.Text => layout.text + r.at, ObjSection.Rodata => layout.rodata + r.at }
+        let addend: i64 = macho_field_addend(img.target, r.kind, r.addend)?
+        if r.kind is RelocKind.Abs64 {
+            let _ = out.patch_u64_le(field, addend.to_u64())
+        } else {
+            let _ = out.patch_u32_le(field, addend.to_i32().to_u32())
+        }
+    }
+    out.zeros(layout.reloc - out.len())
+    for r in img.relocs.view_of() {
+        if r.section is ObjSection.Text { macho_write_reloc(mut out, sym_index, img.target, r) }
+    }
+    for r in img.relocs.view_of() {
+        if r.section is ObjSection.Rodata { macho_write_reloc(mut out, sym_index, img.target, r) }
+    }
+    out.zeros(layout.symtab - out.len())
+    let i: u64 = 0
+    while i < syms.len() {
+        let s: ObjSymDef = syms[i]
+        out.push_u32_le(sym_names[i])
+        match s.kind {
+            ObjSymKind.Undefined => {
+                out.push_u8(binfmt.N_UNDF | binfmt.N_EXT)
+                out.push_u8(0)
+                out.push_u16_le(0)
+                out.push_u64_le(0)
+            }
+            ObjSymKind.Local => {
+                out.push_u8(binfmt.N_SECT)
+                out.push_u8(section_index(s.section).to_u8())
+                out.push_u16_le(0)
+                out.push_u64_le(macho_sym_value(layout, s))
+            }
+            ObjSymKind.Global => {
+                out.push_u8(binfmt.N_SECT | binfmt.N_EXT)
+                out.push_u8(section_index(s.section).to_u8())
+                out.push_u16_le(0)
+                out.push_u64_le(macho_sym_value(layout, s))
+            }
+        }
+        i += 1
+    }
+    out.push_bytes(strtab.view())
+    out.into_vec()
+}

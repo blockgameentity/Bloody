@@ -1,0 +1,293 @@
+/// `Track`: deterministic interleaved stereo procedural SFX accumulator (default 48 kHz f32)
+/// over `audio.Buffer`, plus shared low-level rendering helpers and a 64-bit arbitrary-rate
+/// RBJ biquad (`Biquad`).
+///
+/// Reuses `audio.SR`, `audio.ns_to_frame`, `audio.db_to_lin`, `audio.clamp_f64`,
+/// `audio.sinc8_stereo`, `audio.master_buffer_lufs`, and `audio.master_loop` from `pkg/audio`.
+namespace audio.sfx
+
+/// Default deterministic PRNG seed (golden ratio gamma).
+priv const SFX_DEFAULT_SEED: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+/// Hard cap on stereo frames in one track (20 min at 48 kHz / 10 min at 96 kHz / 5 min at
+/// 192 kHz), keeping every track allocation and render loop bounded even for absurd inputs.
+pub const SFX_MAX_FRAMES: u64 = 60_000_000u64
+
+/// Deterministic interleaved stereo procedural SFX track for sample-accurate cue rendering
+/// with zero external assets.
+pub struct Track {
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+    pub rng: u64
+}
+
+/// Allocates a silent stereo `Track` covering `duration_ns` at `sample_rate` Hz
+/// (defaulting `0` to `audio.SR` and a `0`-frame duration to 1 second), capped at
+/// `SFX_MAX_FRAMES` frames so no input can overflow or unboundedly allocate the buffer.
+pub fn Track.new(duration_ns: u64, sample_rate: u32) -> Track {
+    let sr = if sample_rate == 0u32 { audio.SR } else { sample_rate }
+    let frames = audio.ns_to_frame(duration_ns, sr)
+    let n: u64 = if frames == 0 { sr.to_u64() } else { frames }
+    let bounded = std.num.min(n, SFX_MAX_FRAMES)
+    Track {
+        sample_rate: sr
+        samples: Vec.filled(bounded * 2, 0.0)
+        rng: SFX_DEFAULT_SEED
+    }
+}
+
+/// Number of interleaved stereo frames in `tr`.
+pub fn Track.frames(tr: Track) -> u64 {
+    tr.samples.len() / 2
+}
+
+/// Transfers ownership of `tr`'s interleaved stereo buffer into an `audio.Buffer` with no copy.
+pub fn Track.to_buffer(move tr: Track) -> audio.Buffer {
+    let sr = tr.sample_rate
+    let samples = move tr.samples
+    audio.Buffer { sample_rate: sr, samples: move samples }
+}
+
+/// Transparent broadcast master delegating to `audio.master_buffer_lufs` (BS.1770-4 integrated
+/// loudness + 4x oversampled lookahead true-peak limiter).
+pub fn Track.master_clean(move tr: Track, target_lufs: f32, ceiling_dbtp: f32) -> audio.Buffer {
+    let buf = Track.to_buffer(move tr)
+    audio.master_buffer_lufs(buf, target_lufs, ceiling_dbtp)
+}
+
+/// Seam-warm cyclic loop master delegating to `audio.master_loop`.
+pub fn Track.master_loop(
+    move tr: Track,
+    target_lufs: f32,
+    ceiling_dbtp: f32,
+    preroll_ms: f32,
+) -> audio.Buffer {
+    let buf = Track.to_buffer(move tr)
+    audio.master_loop(buf, target_lufs, ceiling_dbtp, preroll_ms)
+}
+
+/// Additively mixes a stereo `audio.Buffer` into `tr` starting at `start_ns`, scaled by
+/// `gain_db`. When sample rates differ, reads `src` via `audio.sinc8_stereo`.
+pub fn Track.mix_buffer(mut tr: Track, src: audio.Buffer, start_ns: u64, gain_db: f32) {
+    let dst_frames = tr.frames()
+    let start = audio.ns_to_frame(start_ns, tr.sample_rate)
+    let src_frames = src.frames()
+    if start >= dst_frames || src_frames == 0 { return }
+    let gain = sfx_db_gain(gain_db)
+    if !(gain > 0.0) { return }
+    let src_sr = if src.sample_rate == 0u32 { tr.sample_rate } else { src.sample_rate }
+    let data = src.samples.view_of()
+    if src_sr == tr.sample_rate {
+        let n = std.num.min(src_frames, dst_frames - start)
+        for i in 0..n {
+            sfx_mix(mut tr, start + i, data[i * 2].to_f64() * gain, data[i * 2 + 1].to_f64() * gain)
+        }
+        return
+    }
+    let out_total = (src_frames * tr.sample_rate.to_u64() + src_sr.to_u64() / 2) / src_sr.to_u64()
+    let n = std.num.min(out_total, dst_frames - start)
+    let step = src_sr.to_f64() / tr.sample_rate.to_f64()
+    for i in 0..n {
+        let (l, r) = audio.sinc8_stereo(data, src_frames, i.to_f64() * step)
+        sfx_mix(mut tr, start + i, l.to_f64() * gain, r.to_f64() * gain)
+    }
+}
+
+/// Next deterministic zero-mean uniform bipolar sample in `[-1.0, 1.0)` from `tr`'s RNG stream.
+pub fn Track.white_noise(mut tr: Track) -> f64 {
+    sfx_next_bipolar(mut tr)
+}
+
+// ── Shared zero-alloc helpers ──────────────────────────────────────────────────────────────────
+
+/// Constant-power stereo pan gains `(cos, sin)` (`-1.0` left .. `+1.0` right; `~0.707` at centre).
+priv fn sfx_pan(pan: f32) -> (f64, f64) {
+    let p = audio.clamp_f64(pan.to_f64(), -1.0, 1.0)
+    let ang = (p + 1.0) * 0.25 * std.f64.PI
+    (std.f64.cos(ang), std.f64.sin(ang))
+}
+
+priv fn sfx_mix(mut tr: Track, fi: u64, l: f64, r: f64) {
+    if !std.f64.is_finite(l) || !std.f64.is_finite(r) { return }
+    let total = tr.samples.len() / 2
+    if fi < total {
+        let idx = fi * 2
+        let sum_l = audio.clamp_f64(tr.samples[idx].to_f64() + l, -1_000_000.0, 1_000_000.0)
+        let sum_r = audio.clamp_f64(tr.samples[idx + 1].to_f64() + r, -1_000_000.0, 1_000_000.0)
+        tr.samples[idx] = sum_l.to_f32()
+        tr.samples[idx + 1] = sum_r.to_f32()
+    }
+}
+
+/// Linear gain from dBFS: non-finite levels are silence, and the dB range is capped to
+/// `[-120, 24]` so a huge level never writes unbounded samples.
+priv fn sfx_db_gain(db: f32) -> f64 {
+    if !std.f32.is_finite(db) || db <= -120.0 { return 0.0 }
+    let capped = if db > 24.0 { 24.0 } else { db }
+    audio.db_to_lin(capped).to_f64()
+}
+
+/// Clamped linear gain: non-finite or zero gain is silence (`0.0`), and finite magnitude is
+/// capped at `16.0` (`+24 dB`) so extreme gains cannot overflow f32 samples.
+priv fn sfx_clamp_gain(gain: f64) -> f64 {
+    if !std.f64.is_finite(gain) || gain == 0.0 { return 0.0 }
+    audio.clamp_f64(gain, -16.0, 16.0)
+}
+
+/// Frames actually writable into `tr` from `start` for a span of `want` frames.
+priv fn sfx_span(tr: Track, start: u64, want: u64) -> u64 {
+    let total = tr.frames()
+    if start >= total { return 0 }
+    std.num.min(want, total - start)
+}
+
+/// Resolved render span for one cue: `want` is the full requested frame count that drives
+/// envelopes and phase, while `len` is the number of frames that fit in `tr` and is only the
+/// loop bound, so a cue crossing the track end is clipped rather than time-compressed.
+@derive(Copy)
+priv struct SfxCue {
+    priv start: u64
+    priv want: u64
+    priv len: u64
+}
+
+/// Resolves `dur_ms` at `at_ns` into `SfxCue`; `len == 0` when invalid or off the track.
+priv fn sfx_cue(tr: Track, at_ns: u64, dur_ms: f64) -> SfxCue {
+    if tr.sample_rate == 0u32 {
+        return SfxCue { start: 0u64, want: 0u64, len: 0u64 }
+    }
+    let sr = tr.sample_rate.to_f64()
+    let start = audio.ns_to_frame(at_ns, tr.sample_rate)
+    let want = sfx_ms_frames(sr, dur_ms)
+    if want == 0u64 {
+        return SfxCue { start, want: 0u64, len: 0u64 }
+    }
+    let len = sfx_span(tr, start, want)
+    SfxCue { start, want, len }
+}
+
+/// Milliseconds to frames at `sr`: non-finite or non-positive durations give `0`; huge finite
+/// durations saturate and are later bounded by [[sfx_span]].
+priv fn sfx_ms_frames(sr: f64, dur_ms: f64) -> u64 {
+    if !std.f64.is_finite(dur_ms) || !(dur_ms > 0.0) || !std.f64.is_finite(sr) || !(sr > 0.0) {
+        return 0
+    }
+    let raw = dur_ms * 0.001 * sr
+    if !(raw > 0.0) { return 0 }
+    (raw + 0.5).to_u64()
+}
+
+/// Seconds to frames at `sr`, with the same finite/saturating rules as [[sfx_ms_frames]].
+priv fn sfx_sec_frames(sr: f64, dur_s: f64) -> u64 {
+    if !std.f64.is_finite(dur_s) || !(dur_s > 0.0) || !std.f64.is_finite(sr) || !(sr > 0.0) {
+        return 0
+    }
+    let raw = dur_s * sr
+    if !(raw > 0.0) { return 0 }
+    (raw + 0.5).to_u64()
+}
+
+/// Chamberlin SVF damping: `1/q` above `q = 0.5`, else `0.5`; non-finite or huge `q` clamps
+/// to a positive finite damping in `[0.001, 2.0]`.
+priv fn sfx_svf_damp(q: f64) -> f64 {
+    if !std.f64.is_finite(q) || !(q > 0.5) { return 0.5 }
+    if q > 1000.0 { return 0.001 }
+    1.0 / q
+}
+
+/// Chamberlin SVF frequency coefficient `f = 2 sin(pi fc / sr)`, clamped below `0.22 sr` and
+/// below the stability limit `f^2 + 2 f damp < 4` with a 10% margin so its poles never leave
+/// the unit circle for any cutoff or damping.
+priv fn sfx_svf_fcoef(fc: f64, sr: f64, damp: f64) -> f64 {
+    if !std.f64.is_finite(fc) || !(fc > 0.0) || !std.f64.is_finite(sr) || !(sr > 0.0) {
+        return 0.0
+    }
+    let f_clamped = audio.clamp_f64(fc, 0.0, sr * 0.22)
+    let raw = 2.0 * std.f64.sin(std.f64.PI * f_clamped / sr)
+    let d = if std.f64.is_finite(damp) && damp > 0.0 { damp } else { 0.5 }
+    let limit = 0.9 * (std.f64.sqrt(d * d + 4.0) - d)
+    std.num.min(raw, limit)
+}
+
+/// Raised-cosine ramp: `0.0` at `u <= 0.0` (or NaN), `1.0` at `u >= 1.0`.
+priv fn sfx_ramp(u: f64) -> f64 {
+    if !(u > 0.0) { 0.0 } else if u >= 1.0 { 1.0 } else { 0.5 - 0.5 * std.f64.cos(std.f64.PI * u) }
+}
+
+/// Deterministic xorshift64 step yielding `(next_state, unit)` with `unit in [0.0, 1.0)`.
+priv fn xorshift64_unit(state: u64) -> (u64, f64) {
+    let x = if state == 0u64 { SFX_DEFAULT_SEED } else { state }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    let u: f64 = (x >> 11).to_f64() / 9007199254740992.0
+    (x, u)
+}
+
+/// True zero-mean uniform white noise sample in `[-1.0, 1.0)` (exact 2^53 mantissa scale).
+priv fn sfx_next_bipolar(mut tr: Track) -> f64 {
+    let (next, u) = xorshift64_unit(tr.rng)
+    tr.rng = next
+    u * 2.0 - 1.0
+}
+
+// ── 64-bit arbitrary-rate RBJ biquad ───────────────────────────────────────────────────────────
+
+/// Second-order Direct Form II Transposed biquad in `f64` for arbitrary sample rates
+/// (complements `audio.CytomicSvf`, which runs at fixed 48 kHz in `f32`).
+@derive(Copy)
+pub struct Biquad {
+    pub b0: f64
+    pub b1: f64
+    pub b2: f64
+    pub a1: f64
+    pub a2: f64
+    pub z1: f64
+    pub z2: f64
+}
+
+/// Advances `f` by one sample `x`.
+pub fn Biquad.step(mut f: Biquad, x: f64) -> f64 {
+    let y = f.b0 * x + f.z1
+    f.z1 = f.b1 * x - f.a1 * y + f.z2
+    f.z2 = f.b2 * x - f.a2 * y
+    y
+}
+
+/// Replaces `f`'s coefficients with a constant-0 dB-peak bandpass without clearing delay state.
+pub fn Biquad.set_bandpass(mut f: Biquad, sr: f64, f0: f64, q: f64) {
+    let c = biquad_bandpass(sr, f0, q)
+    f.b0 = c.b0
+    f.b1 = c.b1
+    f.b2 = c.b2
+    f.a1 = c.a1
+    f.a2 = c.a2
+}
+
+priv fn biquad_make(sr: f64, f0: f64, q: f64, highpass: bool) -> Biquad {
+    let hi = sr * 0.45
+    if !std.f64.is_finite(sr) || !(sr > 0.0) || !(hi > 0.0) {
+        return Biquad { b0: 0.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 }
+    }
+    let lo = if 20.0 < hi { 20.0 } else { hi * 0.5 }
+    let fc = audio.clamp_f64(f0, lo, hi)
+    let qq = if std.f64.is_finite(q) && q > 0.1 { if q > 1000.0 { 1000.0 } else { q } } else { 0.1 }
+    let w0 = std.f64.TAU * fc / sr
+    let cw = std.f64.cos(w0)
+    let sw = std.f64.sin(w0)
+    let alpha = sw / (2.0 * qq)
+    let a0 = 1.0 + alpha
+    let (b0, b1, b2): (f64, f64, f64) = if highpass {
+        let h = (1.0 + cw) * 0.5
+        (h / a0, -(1.0 + cw) / a0, h / a0)
+    } else {
+        (alpha / a0, 0.0, -alpha / a0)
+    }
+    Biquad { b0, b1, b2, a1: (-2.0 * cw) / a0, a2: (1.0 - alpha) / a0, z1: 0.0, z2: 0.0 }
+}
+
+/// Constant-0 dB-peak-gain 2-pole bandpass biquad (Audio EQ Cookbook).
+pub fn biquad_bandpass(sr: f64, f0: f64, q: f64) -> Biquad { biquad_make(sr, f0, q, false) }
+
+/// Second-order Butterworth/resonant high-pass biquad (Audio EQ Cookbook).
+pub fn biquad_highpass(sr: f64, f0: f64, q: f64) -> Biquad { biquad_make(sr, f0, q, true) }

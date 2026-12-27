@@ -1,0 +1,443 @@
+/// Needs and failure dependency graph resolution for signature nodes.
+/// Handles canonical ordering, bundle-cycle checks, derived impls, and impl needs/ops.
+namespace blood.check;
+
+priv fn sn_path_cmp(a: blood.SlotPath, b: blood.SlotPath, by_len: bool) -> Ordering {
+    if by_len {
+        if a.slots.len() < b.slots.len() { return Ordering.Less }
+        if a.slots.len() > b.slots.len() { return Ordering.Greater }
+    }
+    let n = if a.slots.len() < b.slots.len() { a.slots.len() } else { b.slots.len() }
+    for i in 0..n {
+        if a.slots[i] < b.slots[i] { return Ordering.Less }
+        if a.slots[i] > b.slots[i] { return Ordering.Greater }
+    }
+    if a.slots.len() < b.slots.len() { Ordering.Less } else if a.slots.len() > b.slots.len() { Ordering.Greater } else { Ordering.Equal }
+}
+
+priv fn sn_same_need(deps: blood.Sigs, a: blood.SlotPath, b: blood.SlotPath) -> bool {
+    if a == b { return true }
+    match (blood.row_at(deps, a), blood.row_at(deps, b)) {
+        (Option.Some(ra), Option.Some(rb)) => if ra == rb { true } else {
+            let sig_a = deps.sig_view(ra.to_u64())
+            let sig_b = deps.sig_view(rb.to_u64())
+            match (sig_a.node, sig_b.node) {
+                (blood.SigNode.Service { origin: oa, .. }, blood.SigNode.Service { origin: ob, .. }) => oa == ob
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn sn_needs_canonical(deps: blood.Sigs, move raw: Vec<blood.SlotPath>) -> Vec<blood.SlotPath> {
+    let ordered: Vec<blood.SlotPath> = move raw
+    let n = ordered.len()
+    if n <= 1 { return ordered }
+    ordered.sort_by(|a: blood.SlotPath, b: blood.SlotPath| -> Ordering { sn_path_cmp(a, b, true) })
+    let use_sets = n > 8
+    let seen_origins: Set<blood.NominalOrigin> = Set.new()
+    let seen_rows: Set<u32> = Set.new()
+    let seen_none: Vec<u64> = []
+    let write: u64 = 0
+    for read in 0..n {
+        let keep: bool = if !use_sets {
+            let dup = for k in 0..write {
+                if sn_same_need(deps, ordered[read], ordered[k]) { break true }
+            } else { false }
+            !dup
+        } else {
+            match blood.row_at(deps, ordered[read]) {
+                Option.Some(r) => if r.to_u64() < deps.sig_count() {
+                    let sig = deps.sig_view(r.to_u64())
+                    match sig.node {
+                        blood.SigNode.Service { origin, .. } => seen_origins.insert(origin)
+                        _ => seen_rows.insert(r)
+                    }
+                } else { seen_rows.insert(r) }
+                Option.None => {
+                    let dup = for idx in seen_none {
+                        if ordered[idx] == ordered[read] { break true }
+                    } else { false }
+                    if !dup { seen_none.push(write) }
+                    !dup
+                }
+            }
+        }
+        if keep {
+            if write != read { ordered.swap(write, read) }
+            write += 1
+        }
+    }
+    ordered.truncate(write)
+    if ordered.len() > 1 {
+        ordered.sort_by(|a: blood.SlotPath, b: blood.SlotPath| -> Ordering { sn_path_cmp(a, b, false) })
+    }
+    ordered
+}
+
+priv fn sn_bundle_cycle(active: Vec<blood.SlotPath>, start: u64, repeated: blood.SlotPath) -> blood.Rejected {
+    let chain: Vec<blood.DiagArg> = []
+    for k in start..active.len() { chain.push(blood.DiagArg.Def { slot: active[k].clone() }) }
+    chain.push(blood.DiagArg.Def { slot: repeated.clone() })
+    blood.Rejected { diags: [blood.Diag { site: blood.Site.Whole, code: blood.Code.ProviderCycle, args: chain }] }
+}
+
+/// Expand one `needs { ... }` entry into leaf `SigNode.Service` paths. Bundles expand recursively
+/// across member services, nested bundles, and member layers' target services, with cycle detection.
+priv fn sn_expand_need(
+    deps: blood.Sigs,
+    path: blood.SlotPath,
+    root: blood.SlotPath,
+    in_bundle: bool,
+    depth: u32,
+    mut active_rows: Vec<u32>,
+    mut active_paths: Vec<blood.SlotPath>,
+    mut best_len: Map<u32, u64>,
+    mut out: Vec<blood.SlotPath>,
+) fails { blood.Rejected, blood.Unsupported } {
+    let Option.Some(r) = blood.row_at(deps, path) else {
+        if !in_bundle { out.push(path.clone()); return }
+        fail sig_gap(blood.Construct.UnsignedDep)
+    }
+    let ru = r.to_u64()
+    if ru >= deps.sig_count() { fail sig_gap(blood.Construct.Malformed) }
+    let sig = deps.sig_view(ru)
+    match sig.node {
+        blood.SigNode.Service { .. } => out.push(path.clone())
+        blood.SigNode.Bundle => {
+            let cyc: Option<u64> = for i in 0..active_rows.len() {
+                if active_rows[i] == r { break Option.Some(i) }
+            } else { Option.None }
+            if cyc is Option.Some(start) { fail sn_bundle_cycle(active_paths, start, path) }
+            let plen = path.slots.len()
+            if best_len.get_cloned(r) is Option.Some(prev) && prev <= plen { return }
+            if depth > 64 { fail sig_gap(blood.Construct.BundleItems) }
+            if ru >= deps.edges.len() { fail sig_gap(blood.Construct.Malformed) }
+            active_rows.push(r)
+            active_paths.push(path.clone())
+            let member = path.clone()
+            let base_len = member.slots.len()
+            for k in 0..deps.edges[ru].len() {
+                if k > std.u16.MAX.to_u64() { fail sig_gap(blood.Construct.Malformed) }
+                if deps.edges[ru][k] is Option.None { fail sig_gap(blood.Construct.UnsignedDep) }
+                member.slots.push(k.to_u16())
+                let rebased = sig_rebase_path(deps, blood.SlotPath { slots: [] }, member, blood.Site.Whole)?
+                member.slots.truncate(base_len)
+                sn_expand_need(deps, rebased, root, true, depth + 1, mut active_rows, mut active_paths, mut best_len, mut out)?
+            }
+            active_rows.truncate(active_rows.len() - 1)
+            active_paths.truncate(active_paths.len() - 1)
+            best_len.insert(r, plen)
+        }
+        blood.SigNode.Layer { services, .. } if in_bundle => {
+            for svc in services {
+                let rebased = sig_rebase_path(deps, path, svc, blood.Site.Whole)?
+                let ok = blood.row_at(deps, rebased) is Option.Some(sr)
+                    && sr.to_u64() < deps.sig_count()
+                    && { let svc_sig = deps.sig_view(sr.to_u64()); svc_sig.node is blood.SigNode.Service }
+                if !ok { fail sn_kind_mismatch(root, "only a service or service bundle can be named inside `needs { ... }`") }
+                out.push(rebased)
+            }
+        }
+        blood.SigNode.Layer { services, .. } => {
+            let lname = if ru < deps.names.len() && deps.names[ru] != "" { blood.ingest.vis_label(deps.names[ru]) } else { "" }
+            let svcs: Vec<str> = []
+            for svc in services {
+                if (try sig_rebase_path(deps, path, svc, blood.Site.Whole)).ok() is Option.Some(rebased)
+                    && blood.row_at(deps, rebased) is Option.Some(sr)
+                    && sr.to_u64() < deps.names.len() {
+                    let sname = blood.ingest.vis_label(deps.names[sr.to_u64()])
+                    if sname != "" && !svcs.contains(sname) { svcs.push(sname) }
+                }
+            }
+            let detail = if lname != "" && svcs.len() > 0 {
+                " (`$lname` is a layer; write `needs { ${std.text.join(svcs, ", ")} }` to declare its service instead)"
+            } else if lname != "" {
+                " (`$lname` is a layer; name its service in `needs { ... }`, and use `provide { $lname }` at `main` / `test`)"
+            } else { "" }
+            fail sn_kind_mismatch(root, "only a service or service bundle can be named inside `needs { ... }`$detail")
+        }
+        _ => fail sn_kind_mismatch(root, "only a service or service bundle can be named inside `needs { ... }`")
+    }
+}
+
+pub fn sn_needs(d: blood.Def, deps: blood.Sigs, refs: Vec<std.meta.Def>) -> Vec<blood.SlotPath> fails { blood.Rejected, blood.Unsupported } {
+    let raw = sn_slots(d, refs)?
+    let expanded: Vec<blood.SlotPath> = []
+    let active_rows: Vec<u32> = []
+    let active_paths: Vec<blood.SlotPath> = []
+    let best_len = Map.new<u32, u64>()
+    for p in raw {
+        sn_expand_need(deps, p, p, false, 0, mut active_rows, mut active_paths, mut best_len, mut expanded)?
+    }
+    sn_needs_canonical(deps, move expanded)
+}
+
+/// Refuse a `fails { ... }` entry that is not a `struct` or `enum` with `InvalidErrorType`
+/// (including `Service`, which `effect_origin` still accepts for `needs` and provider checks).
+/// `SigNode.Test` stays `Construct.DefKind` during signing because `sig_sibling_placeholder`
+/// and `sig_identity_row` use it for unsigned peers.
+priv fn sn_check_fail_node(deps: blood.Sigs, path: blood.SlotPath) fails { blood.Rejected, blood.Unsupported } {
+    let row = blood.row_at(deps, path) ?? fail missing(blood.Site.Whole, blood.Construct.Malformed)
+    let ru = row.to_u64()
+    let tail = match deps.sig_view(ru).node {
+        .Struct | .Enum => return
+        .Test => fail missing(blood.Site.Whole, blood.Construct.DefKind)
+        .Service => "is a service, not an error type; declare a `struct` or `enum`, or list it in `needs { ... }`"
+        .Fn | .Const | .Layer | .Trait | .Impl | .Refined | .Bundle =>
+            "is not an error type; only a `struct` or `enum` can be named inside `fails { ... }`"
+    }
+    let name = sn_row_name(deps, ru)
+    let what = if name == "" { "this entry" } else { "`$name`" }
+    fail reject(blood.Site.Whole, blood.Code.InvalidErrorType, [blood.DiagArg.Def { slot: path.clone() }, blood.DiagArg.Word { text: "$what $tail" }])
+}
+
+pub fn sn_fails(d: blood.Def, deps: blood.Sigs, refs: Vec<std.meta.Def>) -> Vec<blood.SlotPath> fails { blood.Rejected, blood.Unsupported } {
+    let out: Vec<blood.SlotPath> = []
+    for p in sn_slots(d, refs)? {
+        sn_check_fail_node(deps, p)?
+        failure_insert(deps, mut out, p, blood.Site.Whole)?
+    }
+    out
+}
+
+/// `@derive impl T for X;` stores no members before expansion; its unexpanded sig maps no
+/// members (`ops` empty) until `sig_derived_stub_in` advertises the trait's declared op slots
+/// (expanded impls may still omit defaulted trait ops, inheriting the trait's default bodies).
+pub fn sn_derived_impl(deps: blood.Sigs, slot: u16) -> Vec<u32> fails { blood.Rejected, blood.Unsupported } {
+    if slot.to_u64() >= deps.slot.len() { fail sig_gap(blood.Construct.Malformed) }
+    let row: u64 = deps.slot[slot.to_u64()].to_u64()
+    if row >= deps.sig_count() { fail sig_gap(blood.Construct.UnsignedDep) }
+    let sig = deps.sig_view(row)
+    // `@derive(T)` makes an impl whose text isn't in the file, so the refusal names the whole definition,
+    // also for a written `@derive impl`.
+    match sig.node { blood.SigNode.Trait { .. } => [], _ => fail sn_not_a_trait(deps, row, "@derive", blood.Site.Whole)? }
+}
+
+/// The name of `row`, or `""` when the contract was signed without names.
+priv fn sn_row_name(deps: blood.Sigs, row: u64) -> str {
+    if row < deps.names.len() && deps.names[row] != "" && deps.names[row] != "?" { blood.ingest.vis_label(deps.names[row]) } else { "" }
+}
+
+/// Whether a `SigNode.Test` row is a settled `test` declaration or may be an unsigned stand-in
+/// (`sig_sibling_placeholder` or `sig_identity_row`) during contract signing.
+@derive(Copy)
+priv enum TraitRowPhase { Signing, Settled }
+
+/// Indefinite noun phrase naming a settled `SigNode` kind for diagnostics.
+priv fn sig_node_kind_phrase(node: blood.SigNode) -> str {
+    match node {
+        .Struct => "a struct"
+        .Enum => "an enum"
+        .Refined => "a refined type"
+        .Fn => "a function"
+        .Const => "a constant"
+        .Service => "a service"
+        .Layer => "a layer"
+        .Bundle => "a bundle"
+        .Trait => "a trait"
+        .Test => "a test"
+        .Impl => "an impl"
+    }
+}
+
+/// The refusal when `subject` (such as `` `impl` ``, `` `@derive` ``, or `a type bound`) gets a
+/// signature node that isn't a trait. Often that's a type of one's own called `Show` or `Eq`,
+/// which hides the trait in `std` from its whole namespace. During `Signing`, `SigNode.Test` stays
+/// a gap because `sig_sibling_placeholder` and `sig_identity_row` use it for unsigned peers; once
+/// `Settled`, it is a real `test` declaration. `SigNode.Trait` and `SigNode.Impl` never reach here
+/// from a valid caller, so they stay gaps too.
+priv fn not_a_trait_node(node: blood.SigNode, name: str, subject: str, at: blood.Site, phase: TraitRowPhase) -> blood.Rejected fails { blood.Unsupported } {
+    if node is .Test && phase is .Signing { fail sig_gap(.Malformed) }
+    if node is .Trait | .Impl {
+        match phase {
+            .Signing => fail sig_gap(.Malformed)
+            .Settled => fail missing(at, .Malformed)
+        }
+    }
+    let found = sig_node_kind_phrase(node)
+    let what = if name == "" { "this" } else { "`$name`" }
+    let msg = "$subject takes a trait, such as `std.Show`, and $what is $found"
+    reject(at, .TypeMismatch, [.Word(msg)])
+}
+
+priv fn sn_not_a_trait(deps: blood.Sigs, row: u64, taker: str, at: blood.Site) -> blood.Rejected fails { blood.Unsupported } {
+    not_a_trait_node(deps.sig_view(row).node, sn_row_name(deps, row), "`$taker`", at, .Signing)?
+}
+
+/// What each method of an impl needs, by trait op index (`mapped[k]` is method `k`'s), as
+/// written on the method; empty when no method needs a service.
+priv fn sn_trait_op_count(deps: blood.Sigs, slot: u16) -> u64 fails { blood.Unsupported } {
+    if slot.to_u64() >= deps.slot.len() { fail sig_gap(blood.Construct.Malformed) }
+    let row: u64 = deps.slot[slot.to_u64()].to_u64()
+    if row >= deps.sig_count() { fail sig_gap(blood.Construct.UnsignedDep) }
+    match deps.sig_view(row).node { blood.SigNode.Trait { ops, .. } => ops.len(), _ => fail sig_gap(blood.Construct.Malformed) }
+}
+
+pub fn sn_impl_needs(d: blood.Def, deps: blood.Sigs, ops: Vec<blood.DefOp>, mapped: Vec<u32>, declared_len: u64) -> Vec<blood.SigOpNeeds> fails { blood.Rejected, blood.Unsupported } {
+    let m = mapped.len()
+    let n = declared_len
+    if n == 0 || m == 0 { return [] }
+    let inv: Vec<u64> = Vec.filled(n, m)
+    for k in 0..m {
+        let idx = mapped[k].to_u64()
+        if idx >= n || inv[idx] != m { fail sig_gap(blood.Construct.ImplOps) }
+        inv[idx] = k
+    }
+    let out: Vec<blood.SigOpNeeds> = Vec.with_capacity(n)
+    let non_empty: u64 = 0
+    for i in 0..n {
+        let k = inv[i]
+        if k == m {
+            out.push(blood.SigOpNeeds { needs: [] })
+        } else {
+            let needs = sn_needs(d, deps, ops[k].func.services)?
+            if needs.len() != 0 { non_empty += 1 }
+            out.push(blood.SigOpNeeds { needs })
+        }
+    }
+    if non_empty == 0 { return [] }
+    if non_empty == 1 {
+        if m < n {
+            let union = blood.impl_needs_union(out)
+            for i in 0..n {
+                if inv[i] == m { out[i] = blood.SigOpNeeds { needs: union.clone() } }
+            }
+        }
+        return out
+    }
+    // Share one canonical SlotPath per service origin across ops when distinct bundles overlap.
+    let flat: Vec<blood.SlotPath> = []
+    for row in out { for q in row.needs { flat.push(q.clone()) } }
+    let canon = sn_needs_canonical(deps, move flat)
+    let by_origin: Map<blood.NominalOrigin, u64> = Map.new()
+    let by_row: Map<u32, u64> = Map.new()
+    let use_map = canon.len() > 8
+    if use_map {
+        for ci in 0..canon.len() {
+            if blood.row_at(deps, canon[ci]) is Option.Some(r) {
+                if r.to_u64() < deps.sig_count() {
+                    let sig = deps.sig_view(r.to_u64())
+                    match sig.node {
+                        blood.SigNode.Service { origin, .. } => if !by_origin.contains(origin) { by_origin.insert(origin, ci) }
+                        _ => if !by_row.contains(r) { by_row.insert(r, ci) }
+                    }
+                } else if !by_row.contains(r) { by_row.insert(r, ci) }
+            }
+        }
+    }
+    for i in 0..out.len() {
+        if out[i].needs.len() == 0 { continue }
+        let changed = false
+        let unified: Vec<blood.SlotPath> = Vec.with_capacity(out[i].needs.len())
+        for q in out[i].needs {
+            let hit: Option<u64> = if !use_map {
+                for ci in 0..canon.len() { if sn_same_need(deps, q, canon[ci]) { break Option.Some(ci) } } else { Option<u64>.None }
+            } else {
+                match blood.row_at(deps, q) {
+                    Option.Some(r) => if r.to_u64() < deps.sig_count() {
+                        let sig = deps.sig_view(r.to_u64())
+                        match sig.node {
+                            blood.SigNode.Service { origin, .. } => by_origin.get_cloned(origin)
+                            _ => by_row.get_cloned(r)
+                        }
+                    } else { by_row.get_cloned(r) }
+                    Option.None => for ci in 0..canon.len() { if q == canon[ci] { break Option.Some(ci) } } else { Option<u64>.None }
+                }
+            }
+            if hit is Option.Some(ci) && q != canon[ci] {
+                changed = true
+                unified.push(canon[ci].clone())
+            } else {
+                unified.push(q.clone())
+            }
+        }
+        if changed {
+            out[i] = blood.SigOpNeeds { needs: sn_needs_canonical(deps, move unified) }
+        }
+    }
+    if m < n {
+        let union = blood.impl_needs_union(out)
+        for i in 0..n {
+            if inv[i] == m { out[i] = blood.SigOpNeeds { needs: union.clone() } }
+        }
+    }
+    out
+}
+
+/// Impl operations live inside the decoded definition. Record the corresponding trait op
+/// index, not an invented definition hash or a position guessed from the impl's order.
+pub fn sn_impl_ops(deps: blood.Sigs, slot: u16, ops: Vec<blood.DefOp>) -> Vec<u32> fails { blood.Rejected, blood.Unsupported } {
+    if slot.to_u64() >= deps.slot.len() { fail sig_gap(blood.Construct.Malformed) }
+    let row: u64 = deps.slot[slot.to_u64()].to_u64()
+    if row >= deps.sig_count() { fail sig_gap(blood.Construct.UnsignedDep) }
+    let sig = deps.sig_view(row)
+    let blood.SigNode.Trait { ops: declared, defaults, .. } = sig.node else { fail sn_not_a_trait(deps, row, "impl", blood.Site.Decl { part: blood.DeclSitePart.Header })? }
+    let n = declared.len()
+    if n == 0 && ops.len() == 0 { return [] }
+    let by_name: Map<str, u64> = Map.new()
+    if n > 8 {
+        by_name.reserve(n)
+        for i in 0..n {
+            if !by_name.contains_str(declared[i].name) { by_name.insert(declared[i].name.clone(), i) }
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let out: Vec<u32> = Vec.with_capacity(n)
+    let matched: u64 = 0
+    let first_dup: Option<u64> = Option.None
+    let first_unknown: Option<u64> = Option.None
+    for k in 0..ops.len() {
+        let hit: Option<u64> = if by_name.len() != 0 {
+            by_name.lookup_str(ops[k].name)
+        } else {
+            for j in 0..n {
+                if declared[j].name == ops[k].name { break Option.Some(j) }
+            } else { Option.None }
+        }
+        let Option.Some(i) = hit else {
+            if first_unknown is Option.None { first_unknown = Option.Some(k) }
+            continue
+        }
+        if i > std.u32.MAX.to_u64() { fail sig_gap(blood.Construct.ImplOps) }
+        if seen[i] {
+            if first_dup is Option.None { first_dup = Option.Some(k) }
+            continue
+        }
+        seen[i] = true
+        matched += 1
+        out.push(i.to_u32())
+    }
+    if matched == n && ops.len() == n { return out }
+    let trait_name = sn_row_name(deps, row)
+    if matched < n {
+        let missing: Vec<str> = []
+        for j in 0..n {
+            if !seen[j] && !defaults.contains(j.to_u32()) { missing.push("`${declared[j].name}`") }
+        }
+        if missing.len() != 0 {
+            let noun = if missing.len() == 1 { "method" } else { "methods" }
+            let list = std.text.join(missing, ", ")
+            let msg = if trait_name != "" {
+                "impl is missing required $noun $list of trait `$trait_name`"
+            } else {
+                "impl is missing required $noun $list"
+            }
+            fail reject(blood.Site.Decl { part: blood.DeclSitePart.Header }, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: msg }])
+        }
+    }
+    if first_dup is Option.Some(k) {
+        let msg = "duplicate impl method `${ops[k].name}`: each trait method can be implemented only once in an impl"
+        fail reject(blood.Site.Decl { part: blood.DeclSitePart.Op { index: k } }, blood.Code.DuplicateDefinition, [blood.DiagArg.Word { text: msg }])
+    }
+    if first_unknown is Option.Some(k) {
+        let msg = if trait_name != "" {
+            "impl method `${ops[k].name}` is not declared by trait `$trait_name`"
+        } else {
+            "impl method `${ops[k].name}` is not declared by this trait"
+        }
+        fail reject(blood.Site.Decl { part: blood.DeclSitePart.Op { index: k } }, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: msg }])
+    }
+    out
+}

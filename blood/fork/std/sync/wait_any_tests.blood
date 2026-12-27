@@ -1,0 +1,1785 @@
+/// Tests for [[wait_any]] and [[IoSlot]]: the no-wait fast path for every source kind, deadlines,
+/// stale handles, cross-thread wakeups (inbox, channel send and close, a pipe, a scope cancel),
+/// `IoSlot.turn`'s bounded FIFO batches and pool bits, and a send/cancel/deadline stress loop.
+namespace std.sync;
+
+/// [[wt_wait]]'s answers besides a source index.
+priv const WT_NONE: u64 = 1000u64;
+priv const WT_CANCELLED: u64 = 2000u64;
+priv const WT_IOERR: u64 = 3000u64;
+priv const WT_MS: u64 = 1_000_000u64;
+priv const WT_SEC: u64 = 1_000_000_000u64;
+
+/// [[wait_any]] as one number: the winning index, or `WT_NONE` / `WT_CANCELLED` / `WT_IOERR`.
+priv fn wt_wait(mut s: IoSlot, srcs: [WaitSource], dl: Option<u64>) -> u64 needs { std.sys.Poll } {
+    try {
+        match wait_any(mut s, srcs, dl)? {
+            .Some(i) => i.to_u64(),
+            .None => WT_NONE,
+        }
+    } catch {
+        std.tasks.Cancelled {} => WT_CANCELLED,
+        std.sys.IoError { .. } => WT_IOERR,
+    }
+}
+
+priv fn wt_close(move s: IoSlot) -> bool needs { std.sys.Poll } {
+    try { IoSlot.close(move s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// [[IoSlot.remove]] with a queue error read as `false`.
+priv fn wt_remove(mut s: IoSlot, src: WaitSource) -> bool needs { std.sys.Poll } {
+    try { s.remove(src)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// [[IoSlot.io]] for `Interest.of(.Readable)`, with a queue error read as the none handle.
+priv fn wt_io(mut s: IoSlot, fd: std.os.BorrowedFd) -> WaitSource needs { std.sys.Poll } {
+    try { s.io(fd, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => WaitSource.none() }
+}
+
+/// [[IoSlot.turn]] with a queue error read as `WT_IOERR`.
+priv fn wt_turn(mut s: IoSlot, mut out: Vec<WaitSource>) -> u64 needs { std.sys.Poll } {
+    try { s.turn(mut out)? } catch { std.sys.IoError { .. } => WT_IOERR }
+}
+
+/// Tells the slot's `Poll.Test` queue that descriptor `fd` is readable.
+priv fn wt_ready(mut s: IoSlot, fd: i32) -> bool {
+    try { io_slot_test_ready(mut s, fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// A signal handle for inbox `src` of `s` (traps if `s` does not hold it).
+priv fn wt_sig(s: IoSlot, src: WaitSource) -> InboxSignal {
+    let found = io_slot_find_kind(s, src, WAIT_KIND_INBOX);
+    shared_check_live(found is .Some);
+    let slot = if found is .Some(v) { v } else { 0u64 };
+    inbox_signal_make(shared_inc(s.rows[slot].cell))
+}
+
+/// Fires inbox `src` of `s` once through a fresh handle.
+priv fn wt_fire(s: IoSlot, src: WaitSource) -> bool {
+    let sig = wt_sig(s, src);
+    let fresh = sig.signal();
+    InboxSignal.release(move sig);
+    fresh
+}
+
+/// Sleeps the calling thread for about `ns` (a timed park on a private word nobody wakes).
+priv fn wt_nap(ns: u64) {
+    let w = Atomic.new<u32>(0u32);
+    std.rt.park_point(atomic_addr_of(w), 0u32, .Some(ns));
+    let _ = Atomic.into_inner(move w);
+}
+
+priv fn wt_firing(s: IoSlot) -> u32 { std.rt.atomic_load_at<u32>(s.core + WAIT_CORE_FIRING, Ordering.Acquire) }
+
+/// The receive outcome of [[IoSlot.chan_recv]] as one number: the item, `WT_NONE` when empty,
+/// `WT_CANCELLED` when closed.
+priv fn wt_recv(mut s: IoSlot, c: ChanSource<u64>) -> u64 {
+    match s.chan_recv(c) {
+        Result.Ok(value) => value,
+        Result.Err(error) => if error == TryRecvError.Empty { WT_NONE } else { WT_CANCELLED },
+    }
+}
+
+/// A zeroed stand-in for a full pool page (`POOL_PAGE_BYTES`).
+priv fn wt_page() -> u64 {
+    let page = std.rt.cell_alloc(std.rt.POOL_PAGE_BYTES);
+    for k in 0u64..(std.rt.POOL_PAGE_BYTES / 8u64) { std.rt.atomic_store_at<u64>(page + k * 8u64, 0u64, Ordering.Release) }
+    page
+}
+priv fn wt_bits(page: u64, off: u64) -> u64 { std.rt.atomic_load_at<u64>(page + off, Ordering.Acquire) }
+
+/// Whether chan source `src` of `s` holds an item a wait moved into it.
+priv fn wt_held(s: IoSlot, src: WaitSource) -> bool {
+    let found = io_slot_find_kind(s, src, WAIT_KIND_CHAN);
+    shared_check_live(found is .Some);
+    let slot = if found is .Some(v) { v } else { 0u64 };
+    std.rt.atomic_load_at<u32>(s.rows[slot].cell + ARM_HELD, Ordering.Acquire) != 0u32
+}
+
+priv fn wt_drop_send_err(move err: SendError<InboxSignal>) {
+    match move err {
+        SendError.Full { item } => InboxSignal.release(move item),
+        SendError.Closed { item } => InboxSignal.release(move item),
+    }
+}
+
+/// The next signal handle on `ch` (`None` once it is closed and empty).
+priv fn wt_take_sig(ch: Channel<InboxSignal>) -> Option<InboxSignal> {
+    try { .Some(ch.recv()?) } catch { ChannelClosed { .. } => .None }
+}
+
+/// Spins (napping) until bound slot `pslot` of `page` reports `parked`, for at most ~10 s.
+priv fn wt_until_parked(page: u64, pslot: u64) -> bool {
+    loop (k: u64 = 0u64) {
+        if (wt_bits(page, std.rt.POOL_IOSLOT_PARKED_OFF) & (1u64 << pslot)) != 0u64 { break true }
+        if k >= 100_000u64 { break false }
+        wt_nap(100_000u64);
+        continue(k + 1u64)
+    }
+}
+
+/// Yields a VM fiber until bound slot `pslot` of `page` reports `parked`, then signals `sig`.
+priv fn InboxSignal.signal_when_parked(sig: InboxSignal, page: u64, pslot: u64) {
+    let bit: u64 = 1 << pslot
+    while (wt_bits(page, std.rt.POOL_IOSLOT_PARKED_OFF) & bit) == 0 { std.tasks.fiber_yield() }
+    let _ = sig.signal()
+}
+
+/// The two descriptors `pipe(2)` fills: the read end first, the write end second.
+@derive(Copy)
+@repr(C)
+priv struct WtFdPair { read_fd: i32, write_fd: i32 }
+
+@derive(Copy)
+@repr(C)
+priv struct WtByte { byte: u8 }
+
+/// `pipe`, `write` and `close` are thread-safe, so a worker may write the pipe a wait watches.
+@target(os: "linux", os: "macos")
+priv shareable extern service WtPipeSys {
+    fn pipe(mut ends: WtFdPair) -> i32 fails { std.os.Errno } = "pipe";
+    fn pipe_write(fd: i32, byte: WtByte, count: u64) -> i64 fails { std.os.Errno } = "write";
+    fn pipe_close(fd: i32) -> i32 fails { std.os.Errno } = "close";
+}
+
+test "WaitSource packs kind, slot and generation; the none handle is invalid" {
+    let none = WaitSource.none();
+    assert !none.is_valid();
+    let a = wait_source_make(WAIT_KIND_CHAN, 5u64, 7u32);
+    assert a.is_valid() && a.kind() == WaitKind.Chan;
+    assert wait_source_slot(a) == 5u64 && wait_source_gen(a) == 7u32;
+    let b = wait_source_make(WAIT_KIND_TIMER, WAIT_SLOT_LIMIT - 1u64, 0xFFFF_FFFFu32);
+    assert b.kind() == WaitKind.Timer && wait_source_slot(b) == WAIT_SLOT_LIMIT - 1u64 && wait_source_gen(b) == 0xFFFF_FFFFu32;
+    assert wait_source_make(WAIT_KIND_IO, 0u64, 1u32).kind() == WaitKind.Io;
+    assert wait_source_make(WAIT_KIND_INBOX, 0u64, 1u32).kind() == WaitKind.Inbox;
+    assert wait_decode(wait_tag(0u64)) is WaitOutcome.Won { i: 0u32 };
+    assert wait_decode(wait_tag(41u64) | 1u32) is WaitOutcome.Won { i: 41u32 };
+    assert wait_decode(WAIT_TAG_RECHECK) is .NoWinner
+    assert wait_decode(1u32) is WaitOutcome.Cancelled && wait_decode(WAIT_TAG_CANCEL) is WaitOutcome.Cancelled;
+}
+
+test "wait_any answers at once for a due timer, a signalled inbox, a queued or closed channel and a ready descriptor" {
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let far = s.timer(wait_clock_ns() + 3600u64 * WT_SEC);
+        let due = s.timer(0u64);
+        let ib = s.inbox();
+        // A due timer stays ready (level) until it is moved.
+        assert wt_wait(mut s, [far, due], .None) == 1u64;
+        assert wt_wait(mut s, [due, far], .None) == 0u64;
+        assert s.set_timer(due, wait_clock_ns() + 3600u64 * WT_SEC);
+        // An inbox signal is consumed by the wait that reports it; two signals coalesce into one.
+        assert wt_fire(s, ib) && !wt_fire(s, ib);
+        assert wt_wait(mut s, [far, ib], .None) == 1u64;
+        assert wt_wait(mut s, [far, ib], .Some(0u64)) == WT_NONE;
+        // A channel with a queued item, then a closed one: ready without taking the item.
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        assert ch.try_send(7u64).is_ok();
+        assert wt_wait(mut s, [far, ib, c.source()], .None) == 2u64;
+        assert wt_wait(mut s, [c.source()], .None) == 0u64 && ch.len() == 1u64;
+        assert wt_recv(mut s, c) == 7u64 && wt_recv(mut s, c) == WT_NONE;
+        assert wt_wait(mut s, [c.source(), ib], .Some(wait_clock_ns() + WT_MS)) == WT_NONE;
+        ch.close();
+        assert wt_wait(mut s, [ib, c.source()], .None) == 1u64;
+        assert wt_recv(mut s, c) == WT_CANCELLED;
+        // A descriptor the queue reports ready.
+        let fd = std.os.from_raw(41);
+        let io = wt_io(mut s, fd.borrow());
+        assert io.is_valid();
+        assert wt_ready(mut s, 41);
+        assert wt_wait(mut s, [far, io], .None) == 1u64;
+        // An elapsed deadline with nothing ready answers None without blocking.
+        assert wt_wait(mut s, [far, ib], .Some(wait_clock_ns())) == WT_NONE;
+        assert wt_firing(s) == 0u32;
+        assert s.remove_chan(move c) is .None;
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        assert wt_remove(mut s, io);
+        let _ = std.os.into_raw(move fd);
+        assert wt_close(move s);
+    }
+}
+
+test "wait_any in an already-cancelled scope fails Cancelled before looking at its sources, and takes no readiness" {
+    if chan_fibers_on() { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let res = scope {
+            std.tasks.scope_token().cancel();
+            let s = IoSlot.new();
+            let due = s.timer(0u64);
+            let r = wt_wait(mut s, [due], .None);
+            // A scan that finds a ready source after a cancel takes nothing: the signal stays pending.
+            let ib = s.inbox();
+            let _ = wt_fire(s, ib);
+            let gated = wait_scan_now(mut s, [ib], .None, true, 0u64).ready is .Some(WAIT_READY_CANCELLED);
+            let found = io_slot_find_kind(s, ib, WAIT_KIND_INBOX);
+            let cell = if found is .Some(v) { s.rows[v].cell } else { 0u64 };
+            let kept = cell != 0u64 && std.rt.atomic_load_at<u32>(cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
+            // A parked round that lost to an overlapping cancel hands a won signal back.
+            let took = inbox_take(cell);
+            wait_give_back(s, ib);
+            let back = took && std.rt.atomic_load_at<u32>(cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
+            let ok = wt_close(move s);
+            if ok && gated && kept && back { r } else { WT_IOERR }
+        };
+        assert res == WT_CANCELLED;
+    }
+}
+
+test "wait_register stops once a source or concurrent cancel claims the waiter" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = IoSlot.new();
+        let a = s.inbox();
+        let b = s.inbox();
+        let c = s.inbox();
+        assert wt_fire(s, a);
+        let claim_a = s.core;
+        let firing_a = s.core + WAIT_CORE_FIRING;
+        std.rt.atomic_store_at<u32>(claim_a, 0u32, Ordering.SeqCst);
+        let srcs: Vec<WaitSource> = [a, b, c];
+        let armed_end = wait_register(mut s, srcs.view_of(), .Direct)
+        assert armed_end == 1u64;
+        let sa = match io_slot_find_kind(s, a, WAIT_KIND_INBOX) { .Some(v) => v, .None => { assert false; 0u64 } };
+        let sb = match io_slot_find_kind(s, b, WAIT_KIND_INBOX) { .Some(v) => v, .None => { assert false; 0u64 } };
+        let sc = match io_slot_find_kind(s, c, WAIT_KIND_INBOX) { .Some(v) => v, .None => { assert false; 0u64 } };
+        assert s.rows[sa].armed && !s.rows[sb].armed && !s.rows[sc].armed;
+        assert std.rt.atomic_load_at<u32>(claim_a, Ordering.Acquire) == wait_tag(0u64);
+        // Pre-claimed wait_block returns immediately, and wait_teardown clears only 0..armed_end.
+        let empty_scan = WaitScan {
+            ready: .None,
+            live: 3,
+            io: false,
+            futexy: true,
+            due_i: 0,
+            due: .None,
+            has_now: false,
+            now: 0,
+        }
+        let pre_lim = WaitParkLimit.Backoff { max_ns: WT_MS, outer: wait_budget_start(1_234, 50) }
+        let (pre_outer, pre_pending) = wait_block(s, claim_a, .None, pre_lim, empty_scan)
+        assert wait_budget_rem(pre_outer) == 1_234 && pre_pending == 0
+        wait_teardown(mut s, srcs.view_of(), armed_end, firing_a);
+        assert !s.rows[sa].armed;
+        // Pre-cancelled claim skips all registrations and returns 0.
+        std.rt.atomic_store_at<u32>(claim_a, WAIT_TAG_CANCEL, Ordering.SeqCst);
+        assert wait_register(mut s, srcs.view_of(), .Direct) == 0
+        assert !s.rows[sa].armed && !s.rows[sb].armed && !s.rows[sc].armed;
+        assert wt_close(move s);
+    }
+}
+
+test "a mixed backoff leaves an inbox signal pending until the scan chooses it" {
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new()
+        let fd = std.os.from_raw(41)
+        let io = wt_io(mut s, fd.borrow())
+        let ib = s.inbox()
+        let sig = wt_sig(s, ib)
+        let sources: Vec<WaitSource> = [io, ib]
+        for early in [false, true] {
+            let scan = wait_scan_now(mut s, sources, .None, false, 0)
+            assert scan.io && scan.futexy && scan.ready is .None
+            assert wt_ready(mut s, 41)
+            if early {
+                assert sig.signal()
+                let lim = WaitParkLimit.Backoff { max_ns: WT_MS, outer: wait_budget_start(99, 10) }
+                let parked = wait_parked(mut s, sources, .None, lim, scan)
+                assert parked.outcome is .NoWinner && parked.pending_ns == 0
+                assert wait_budget_rem(parked.outer) == 99
+                assert !sig.signal()
+            } else {
+                // Fire twice between linking and teardown, before the descriptor wins.
+                wait_reset(s.core)
+                let end = wait_register(mut s, sources, .Mixed(0))
+                assert sig.signal()
+                assert !sig.signal()
+                assert std.rt.atomic_load_at<u32>(s.core, .Acquire) == WAIT_TAG_RECHECK
+                let firing = s.core + WAIT_CORE_FIRING
+                wait_teardown(mut s, sources, end, firing)
+            }
+            let poll = io_slot_poll(mut s, .Some(0)) ?? SlotPoll { events: WT_IOERR, end: .Woken }
+            assert poll.events == 1 && poll.end is .Ready
+            assert wait_poll_served_ns(poll.end) == 0
+            assert wt_wait(mut s, sources, .Some(0)) == 0
+            assert wt_wait(mut s, [ib], .Some(0)) == 0
+            assert wt_wait(mut s, [ib], .Some(0)) == WT_NONE
+        }
+        sig.release()
+        assert wt_remove(mut s, io)
+        let _ = std.os.into_raw(move fd)
+        assert wt_close(move s)
+    }
+}
+
+test "wait_any times out with every source pending, and an empty list waits only for a deadline" {
+    // WASM cannot block: a wait with nothing ready answers None at once there.
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let ib = s.inbox();
+        let far = s.timer(wait_clock_ns() + 3600u64 * WT_SEC);
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        let t0 = wait_clock_ns();
+        assert wt_wait(mut s, [ib, far, c.source()], .Some(t0 + 20u64 * WT_MS)) == WT_NONE;
+        let dt = wait_clock_ns() - t0;
+        assert dt >= 20u64 * WT_MS && dt < 10u64 * WT_SEC;
+        // No registration survives the wait: a later send queues its item instead of a hand-off.
+        assert ch.try_send(3u64).is_ok() && ch.len() == 1u64 && wt_firing(s) == 0u32;
+        let none: [WaitSource; 0] = [];
+        assert wt_wait(mut s, none, .None) == WT_NONE;
+        let t1 = wait_clock_ns();
+        assert wt_wait(mut s, none, .Some(t1 + 5u64 * WT_MS)) == WT_NONE;
+        assert wait_clock_ns() - t1 >= 5u64 * WT_MS;
+        // A timer that falls due ends a wait before its deadline.
+        let soon = s.timer(wait_clock_ns() + 10u64 * WT_MS);
+        assert wt_wait(mut s, [ib, soon], .Some(wait_clock_ns() + 10u64 * WT_SEC)) == 1u64;
+        // Both elapsed: a timer counts only if it fell due no later than the deadline.
+        let t0 = wait_clock_ns();
+        assert s.set_timer(soon, t0 - WT_MS);
+        assert wt_wait(mut s, [soon], .Some(t0 - 2u64 * WT_MS)) == WT_NONE;
+        assert wt_wait(mut s, [ib, soon], .Some(t0 - WT_MS / 2u64)) == 1u64;
+        assert s.remove_chan(move c) is .None;
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        assert wt_close(move s);
+    }
+}
+
+test "wait_any with a u64.MAX - 1 deadline on a VM fiber times out at u64.MAX - 1" {
+    if !chan_fibers_on() { return }
+    provide { std.sys.Poll.Test } {
+        std.tasks.fiber_sleep(std.u64.MAX - 2)
+        assert wait_clock_ns() == std.u64.MAX - 2
+        let s = IoSlot.new()
+        let none: [WaitSource; 0] = []
+        assert wt_wait(mut s, none, .Some(std.u64.MAX - 1)) == WT_NONE
+        assert wait_clock_ns() == std.u64.MAX - 1
+        assert wt_close(move s)
+    }
+}
+
+test "wait_any with a timer due at u64.MAX - 1 and no deadline returns that timer at u64.MAX - 1" {
+    if !chan_fibers_on() { return }
+    provide { std.sys.Poll.Test } {
+        std.tasks.fiber_sleep(std.u64.MAX - 2)
+        assert wait_clock_ns() == std.u64.MAX - 2
+        let s = IoSlot.new()
+        let ib = s.inbox()
+        let t = s.timer(std.u64.MAX - 1)
+        assert wt_wait(mut s, [ib, t], .None) == 1
+        assert wait_clock_ns() == std.u64.MAX - 1
+        assert wt_close(move s)
+    }
+}
+
+test "wait_any with a u64.MAX deadline or timer on a VM fiber stays wakeable without reaching u64.MAX" {
+    if !chan_fibers_on() { return }
+    provide { std.sys.Poll.Test } {
+        std.tasks.fiber_sleep(std.u64.MAX - 2)
+        assert wait_clock_ns() == std.u64.MAX - 2
+        let s = IoSlot.new()
+        let page = wt_page()
+        assert std.rt.io_slot_bind(mut s, page, 3)
+        wait_nap(s.core, 10)
+        assert wait_clock_ns() == std.u64.MAX - 1
+        wait_nap(s.core, 10)
+        assert wait_clock_ns() == std.u64.MAX - 1
+        let ib = s.inbox()
+        let sig = wt_sig(s, ib)
+        let sib1 = std.tasks.fiber_spawn({ => sig.signal_when_parked(page, 3) })
+        assert wt_wait(mut s, [ib], .Some(std.u64.MAX)) == 0
+        std.tasks.fiber_join(sib1)
+        assert wait_clock_ns() == std.u64.MAX - 1
+        let t = s.timer(std.u64.MAX)
+        let sib2 = std.tasks.fiber_spawn({ => sig.signal_when_parked(page, 3) })
+        assert wt_wait(mut s, [ib, t], .None) == 0
+        std.tasks.fiber_join(sib2)
+        assert wait_clock_ns() == std.u64.MAX - 1
+        InboxSignal.release(move sig)
+        assert wt_close(move s)
+        std.rt.cell_free(page)
+    }
+}
+
+test "a removed source's stale handle never fires, is refused, and never aliases the row's next occupant" {
+    if std.os.target_os() == 3u8 { return }
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let a = s.inbox();
+        let sig_a = wt_sig(s, a);
+        assert wt_remove(mut s, a);
+        assert !wt_remove(mut s, a) && !s.contains(a);
+        let b = s.inbox();
+        assert wait_source_slot(a) == wait_source_slot(b) && a != b && s.contains(b);
+        assert !sig_a.signal() && sig_a.is_closed();
+        assert wt_wait(mut s, [a], .Some(wait_clock_ns() + 2u64 * WT_MS)) == WT_NONE;
+        assert wt_wait(mut s, [a, b], .Some(wait_clock_ns() + 2u64 * WT_MS)) == WT_NONE;
+        let sig_b = wt_sig(s, b);
+        assert sig_b.signal();
+        assert wt_wait(mut s, [a, b, b], .None) == 1u64;
+        // A stale timer handle (its row now a far timer) never reports the old due deadline.
+        let t = s.timer(0u64);
+        assert wt_remove(mut s, t);
+        let t2 = s.timer(wait_clock_ns() + 3600u64 * WT_SEC);
+        assert wait_source_slot(t) == wait_source_slot(t2) && !s.set_timer(t, 0u64);
+        assert wt_wait(mut s, [t, t2], .Some(wait_clock_ns() + 2u64 * WT_MS)) == WT_NONE;
+        assert s.len() == 2u64;
+        InboxSignal.release(move sig_a);
+        InboxSignal.release(move sig_b);
+        assert wt_close(move s);
+    }
+}
+
+test "wait_any parked on a claim wakes when another thread signals an inbox, hands off a sent item or closes a channel" {
+    if chan_fibers_on() || std.os.target_os() == 3u8 { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Binding a stand-in pool page lets the firers wait until the waiter is really parked.
+        let page = wt_page();
+        let s = IoSlot.new();
+        assert std.rt.io_slot_bind(mut s, page, 3u64);
+        let far = s.timer(wait_clock_ns() + 3600u64 * WT_SEC);
+        let ib = s.inbox();
+        let sig = wt_sig(s, ib);
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        let cs = c.source();
+        let (w1, d1) = scope {
+            let t = fork { if wt_until_parked(page, 3u64) { let _ = sig.signal(); } };
+            let t0 = wait_clock_ns();
+            let w = wt_wait(mut s, [far, cs, ib], .Some(t0 + 30u64 * WT_SEC));
+            let d = wait_clock_ns() - t0;
+            let _ = std.tasks.Task.join(move t);
+            (w, d)
+        };
+        assert w1 == 2u64 && d1 < 10u64 * WT_SEC;
+        // A send while the wait is parked hands its item straight into the source (the queue stays
+        // empty); the source stays ready until the item is taken, and remove_chan hands it back.
+        let (w2, d2) = scope {
+            let t = fork { if wt_until_parked(page, 3u64) { let _ = ch.send(99u64); } };
+            let t0 = wait_clock_ns();
+            let w = wt_wait(mut s, [far, ib, cs], .Some(t0 + 30u64 * WT_SEC));
+            let d = wait_clock_ns() - t0;
+            let _ = std.tasks.Task.join(move t);
+            (w, d)
+        };
+        assert w2 == 2u64 && d2 < 10u64 * WT_SEC;
+        assert ch.len() == 0u64 && wt_held(s, cs);
+        assert wt_wait(mut s, [ib, cs], .None) == 1u64 && wt_held(s, cs);
+        assert ch.try_send(100u64).is_ok();
+        assert wt_recv(mut s, c) == 99u64 && !wt_held(s, cs);
+        assert wt_recv(mut s, c) == 100u64 && wt_recv(mut s, c) == WT_NONE;
+        let (w3, d3) = scope {
+            let t = fork { if wt_until_parked(page, 3u64) { ch.close(); } };
+            let t0 = wait_clock_ns();
+            let w = wt_wait(mut s, [cs, ib], .Some(t0 + 30u64 * WT_SEC));
+            let d = wait_clock_ns() - t0;
+            let _ = std.tasks.Task.join(move t);
+            (w, d)
+        };
+        assert w3 == 0u64 && d3 < 10u64 * WT_SEC && wt_recv(mut s, c) == WT_CANCELLED;
+        assert wt_firing(s) == 0u32 && wt_bits(page, std.rt.POOL_IOSLOT_PARKED_OFF) == 0u64;
+        assert s.remove_chan(move c) is .None;
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        InboxSignal.release(move sig);
+        assert wt_close(move s);
+        assert wt_bits(page, std.rt.POOL_IOSLOT_BIND_OFF) == 0u64;
+        std.rt.cell_free(page);
+    }
+}
+
+test "remove_chan hands back an item a parked wait took through a hand-off" {
+    if chan_fibers_on() || std.os.target_os() == 3u8 { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let page = wt_page();
+        let s = IoSlot.new();
+        assert std.rt.io_slot_bind(mut s, page, 4u64);
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        let cs = c.source();
+        let w = scope {
+            let t = fork { if wt_until_parked(page, 4u64) { let _ = ch.send(7u64); } };
+            let w = wt_wait(mut s, [cs], .Some(wait_clock_ns() + 30u64 * WT_SEC));
+            let _ = std.tasks.Task.join(move t);
+            w
+        };
+        assert w == 0u64 && wt_held(s, cs) && ch.len() == 0u64;
+        assert s.remove_chan(move c) is .Some(7u64);
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        assert wt_close(move s);
+        std.rt.cell_free(page);
+    }
+}
+
+priv layer CountingPoll: std.sys.Poll needs { std.sys.Poll, WtBatchGate } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let _ = WtBatchGate.begin_wait(timeout_ns)
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+@derive(Copy)
+priv enum MixedWake { Send, Signal, Cancel, Write, Close }
+
+/// A channel sender may hold an unrelated lock, even with lockdep enabled.
+priv fn send_under_lock(ch: Channel<u64>) {
+    let m = Mutex.new<u64>(99)
+    let sent = m.with { mut item => ch.try_send(item).is_ok() }
+    let _ = Mutex.into_inner(move m)
+    assert sent
+}
+
+priv fn mixed_wake_round(mut s: IoSlot, sources: [WaitSource], page: u64, wake: MixedWake, ch: Channel<u64>, sig: InboxSignal, wfd: i32) -> u64 needs { std.sys.Poll, std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let t = fork {
+            if wt_until_parked(page, 3) {
+                let fired = wait_clock_ns()
+                match wake {
+                    .Send => send_under_lock(ch),
+                    .Signal => { let _ = sig.signal() },
+                    .Cancel => tok.cancel(),
+                    .Close => ch.close(),
+                    .Write => {
+                        if std.os.linux() || std.os.target() is .MacOs {
+                            let written: i64 = try {
+                                provide { WtPipeSys } { WtPipeSys.pipe_write(wfd, WtByte { byte: 1 }, 1)? }
+                            } catch { std.os.Errno { .. } => -1 }
+                            assert written == 1
+                        }
+                    },
+                }
+                fired
+            } else { 0 }
+        }
+        let start = wait_clock_ns()
+        let w = wt_wait(mut s, sources, .Some(start + 10 * WT_SEC))
+        let woke = wait_clock_ns()
+        let fired = t.join_ok()
+        assert fired != 0
+        assert woke - start < 3 * WT_SEC
+        match wake {
+            .Send | .Signal | .Close => {
+                assert s.events.len() == 1
+                assert s.events[0].token == std.sys.WAKE_TOKEN
+            },
+            // Poll.Live suppresses the cancellation event.
+            .Cancel => assert woke.saturating_sub(fired) < WAIT_RECHECK_NS,
+            .Write => {},
+        }
+        w
+    }
+}
+
+test "wait_any sleeps through an idle pipe and channel and wakes on send, close, signal, cancellation or pipe input" {
+    if !(std.os.linux() || std.os.target() is .MacOs) || chan_fibers_on() { return }
+    provide { std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks, WtBatchStore } {
+        // A provider can close the queue before an already pinned sender fires.
+        let queue = std.sys.Poll.open()?
+        let cell = wait_poll_cell(mut queue)
+        assert cell != 0
+        std.sys.Poll.close(mut queue)?
+        wait_poll_wake(cell)
+        wait_poll_release(cell)
+
+        let ends = WtFdPair { read_fd: -1, write_fd: -1 }
+        let made = provide { WtPipeSys } { WtPipeSys.pipe(mut ends)? }
+        assert made == 0
+        let wfd = ends.write_fd
+        let rfd = std.os.from_raw(ends.read_fd)
+        let page = wt_page()
+        let s = IoSlot.new()
+        assert std.rt.io_slot_bind(mut s, page, 3)
+        let io = wt_io(mut s, rfd.borrow())
+        assert io.is_valid()
+        let ch = Channel.unbounded<u64>()
+        let r = receiver_clone_at<u64>(ch.ptr)
+        let c = s.chan(r)
+        let cs = c.source()
+        let ib = s.inbox()
+        let sig = wt_sig(s, ib)
+
+        provide { CountingPoll } {
+            for _ in 0..3 {
+                let deadline = wait_clock_ns() + 100 * WT_MS
+                assert wt_wait(mut s, [io, cs], .Some(deadline)) == WT_NONE
+                assert wait_clock_ns() >= deadline
+                if WtBatchGate.snapshot().waits > 0 { break }
+            }
+            let calls = WtBatchGate.snapshot().waits
+            assert calls > 0 && calls < 8
+        }
+        // A wake that arrived as a previous poll ended must not cause a backoff nap.
+        let retained = wait_poll_cell(mut s.poller)
+        assert retained != 0
+        wait_reset(s.core)
+        let end = wait_register(mut s, [io, ib], .Mixed(retained))
+        assert sig.signal()
+        let firing = s.core + WAIT_CORE_FIRING
+        wait_teardown(mut s, [io, ib], end, firing)
+        wait_poll_release(retained)
+        let late = io_slot_poll(mut s, .Some(0))
+            ?? SlotPoll { events: WT_IOERR, end: .TimedOut(WT_MS) }
+        assert late.events == 0 && late.end is .Woken
+        assert wait_poll_served_ns(late.end) == 0
+        assert s.events.len() == 1
+        assert s.events[0].token == std.sys.WAKE_TOKEN
+        assert wt_wait(mut s, [ib], .Some(0)) == 0
+        // A late wake also leaves `wait_mixed_poll` crediting 0 ns even when `claim` stays 0, while
+        // a timed `wait_mixed_poll` returns its pre-poll clock sample.
+        let retained2 = wait_poll_cell(mut s.poller)
+        assert retained2 != 0
+        wait_poll_wake(retained2)
+        let mp_late = wait_mixed_poll(
+            mut s,
+            [io, cs],
+            retained2,
+            .None,
+            .Some(50 * WT_MS),
+            .Some(WAIT_RECHECK_NS),
+        ) ?? MixedPoll { events: WT_IOERR, served_ns: WT_IOERR, observed_now: WT_IOERR }
+        assert mp_late.events == 0 && mp_late.served_ns == 0 && mp_late.observed_now == 0
+        let retained3 = wait_poll_cell(mut s.poller)
+        assert retained3 != 0
+        let before_mp = wait_clock_ns()
+        let mp_past = wait_mixed_poll(
+            mut s,
+            [io, cs],
+            retained3,
+            .Some(before_mp),
+            .Some(50 * WT_MS),
+            .Some(WAIT_RECHECK_NS),
+        ) ?? MixedPoll { events: WT_IOERR, served_ns: WT_IOERR, observed_now: 0 }
+        assert mp_past.events == 0 && mp_past.served_ns == 0 && mp_past.observed_now >= before_mp
+        // A stale cancellation wake is silently drained by `Poll.Live` (`s.events` stays empty),
+        // yet `io_slot_poll` must report `Woken`, not `TimedOut(0)`.
+        let stale_cell = wait_poll_cell(mut s.poller)
+        assert stale_cell != 0
+        std.rt.poll_cancel_wake(stale_cell)
+        wait_poll_release(stale_cell)
+        let stale = io_slot_poll(mut s, .Some(0))
+            ?? SlotPoll { events: WT_IOERR, end: .TimedOut(0) }
+        assert stale.events == 0 && s.events.is_empty() && stale.end is .Woken
+        let quiet_zero = io_slot_poll(mut s, .Some(0))
+            ?? SlotPoll { events: WT_IOERR, end: .Woken }
+        assert quiet_zero.events == 0 && quiet_zero.end is .TimedOut(0)
+        // A quiet system poll reports `TimedOut(ns)` with `0 < ns <= WT_MS` (exact `system_wait`
+        // credit is checked in `poll_tests`; `system_wait_rescued` may subtract elapsed entry time
+        // when no rescue thread is active). A wrapper skipping `Poll.Live` cannot reuse it.
+        let saw_timeout = false
+        for _ in 0..4 {
+            let quiet = io_slot_poll(mut s, .Some(WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .Woken }
+            if quiet.end is .Interrupted { continue }
+            assert quiet.events == 0
+            let .TimedOut(quiet_ns) = quiet.end else { assert false; break }
+            if quiet_ns == 0 { continue }
+            assert quiet_ns <= WT_MS && wait_poll_served_ns(quiet.end) == quiet_ns
+            saw_timeout = true
+            break
+        }
+        assert saw_timeout
+        provide { std.sys.Poll.Empty } {
+            let skipped = io_slot_poll(mut s, .Some(10 * WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .TimedOut(WT_MS) }
+            assert skipped.events == 0 && skipped.end is .Woken
+            assert wait_poll_served_ns(skipped.end) == 0
+        }
+        // The test provider rejects a system queue. Failure must also unlink every source.
+        provide { std.sys.Poll.Test } {
+            assert wt_wait(mut s, [io, cs, ib], .None) == WT_IOERR
+        }
+        let inbox = s.rows[wait_source_slot(ib)].cell
+        assert std.rt.atomic_load_at<u32>(inbox + INBOX_TAG, .Acquire) == 0
+        assert wt_firing(s) == 0
+        assert ch.try_send(7).is_ok()
+        assert ch.len() == 1
+        assert wt_recv(mut s, c) == 7
+        let wakes: [MixedWake; 5] = [.Send, .Signal, .Cancel, .Write, .Close]
+        for wake in wakes {
+            let winner = mixed_wake_round(mut s, [io, cs, ib], page, wake, ch, sig, wfd)
+            assert wt_firing(s) == 0
+            match wake {
+                .Send => {
+                    assert winner == 1
+                    assert wt_held(s, cs)
+                    assert wt_recv(mut s, c) == 99
+                },
+                .Signal => {
+                    assert winner == 2
+                    assert wt_wait(mut s, [ib], .Some(0)) == WT_NONE
+                },
+                .Cancel => assert winner == WT_CANCELLED,
+                .Write => {
+                    assert winner == 0
+                    let byte: [u8; 1] = [0]
+                    let n: u64 = try { provide { std.os.Libc } { rfd.read(mut byte)? } } catch { std.os.Errno { .. } => 0 }
+                    assert n == 1
+                },
+                .Close => {
+                    assert winner == 1
+                    assert wt_recv(mut s, c) == WT_CANCELLED
+                },
+            }
+        }
+        assert s.remove_chan(move c) is .None
+        Receiver.release(move r)
+        Channel.release(move ch)
+        InboxSignal.release(move sig)
+        assert wt_remove(mut s, io)
+        assert wt_close(move s)
+        std.rt.cell_free(page)
+        let rraw = std.os.into_raw(move rfd)
+        let a = provide { WtPipeSys } { WtPipeSys.pipe_close(rraw)? }
+        let b = provide { WtPipeSys } { WtPipeSys.pipe_close(wfd)? }
+        assert a == 0 && b == 0
+    }
+}
+
+test "a native scope cancel from another thread ends a parked wait_any with Cancelled" {
+    if chan_fibers_on() || std.os.target_os() == 3u8 { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let about = Atomic.new<u32>(0u32);
+        let page = wt_page();
+        let res: (u64, u64) = scope {
+            let tok = std.tasks.scope_token();
+            let waiter = fork {
+                let s = IoSlot.new();
+                let _ = std.rt.io_slot_bind(mut s, page, 6u64);
+                let ib = s.inbox();
+                let far = s.timer(wait_clock_ns() + 3600u64 * WT_SEC);
+                about.store(1u32, Ordering.Release);
+                let t0 = wait_clock_ns();
+                let w = wt_wait(mut s, [far, ib], .Some(t0 + 30u64 * WT_SEC));
+                let d = wait_clock_ns() - t0;
+                let pins = wt_firing(s);
+                let ok = wt_close(move s);
+                if ok && pins == 0u32 { (w, d) } else { (WT_IOERR, d) }
+            };
+            loop (k: u64 = 0u64) {
+                if about.load(Ordering.Acquire) != 0u32 || k >= 5000u64 { break }
+                wt_nap(WT_MS);
+                continue(k + 1u64)
+            }
+            // Cancel only once the waiter is parked on its claim word, so the futex node wakes it.
+            assert wt_until_parked(page, 6u64);
+            tok.cancel();
+            match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => (WT_IOERR, 0u64) }
+        };
+        let _ = Atomic.into_inner(move about);
+        assert res.0 == WT_CANCELLED && res.1 < 10u64 * WT_SEC;
+        assert wt_bits(page, std.rt.POOL_IOSLOT_BIND_OFF) == 0u64 && wt_bits(page, std.rt.POOL_IOSLOT_PARKED_OFF) == 0u64;
+        std.rt.cell_free(page);
+    }
+}
+
+test "a polling wait_any ends Cancelled on a scope cancel and leaves an inbox signal sent after it pending" {
+    if chan_fibers_on() || std.os.target_os() == 3u8 { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let page = wt_page();
+        let sigs = Channel.unbounded<InboxSignal>();
+        let sent = Atomic.new<u32>(0u32);
+        let res: (u64, bool) = scope {
+            let tok = std.tasks.scope_token();
+            let waiter = fork {
+                let s = IoSlot.new();
+                let _ = std.rt.io_slot_bind(mut s, page, 8u64);
+                let ib = s.inbox();
+                let fd = std.os.from_raw(45);
+                let io = wt_io(mut s, fd.borrow());
+                match sigs.send(move wt_sig(s, ib)) {
+                    Result.Ok { .. } => (),
+                    Result.Err(error) => wt_drop_send_err(move error),
+                }
+                let w = wt_wait(mut s, [io, ib], .Some(wait_clock_ns() + 30u64 * WT_SEC));
+                loop (k: u64 = 0u64) {
+                    if sent.load(Ordering.Acquire) != 0u32 || k >= 10_000u64 { break }
+                    wt_nap(WT_MS);
+                    continue(k + 1u64)
+                }
+                let found = io_slot_find_kind(s, ib, WAIT_KIND_INBOX);
+                let cell = if found is .Some(v) { s.rows[v].cell } else { 0u64 };
+                let pending = cell != 0u64 && std.rt.atomic_load_at<u32>(cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
+                let _ = wt_remove(mut s, io);
+                let _ = std.os.into_raw(move fd);
+                let ok = wt_close(move s);
+                if ok { (w, pending) } else { (WT_IOERR, pending) }
+            };
+            assert wt_until_parked(page, 8u64);
+            tok.cancel();
+            if wt_take_sig(sigs) is .Some(sig) {
+                let _ = sig.signal();
+                InboxSignal.release(move sig);
+            }
+            sent.store(1u32, Ordering.Release);
+            match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => (WT_IOERR, false) }
+        };
+        let _ = Atomic.into_inner(move sent);
+        sigs.close_drain(|move left: InboxSignal| { InboxSignal.release(move left); });
+        assert res.0 == WT_CANCELLED && res.1;
+        std.rt.cell_free(page);
+    }
+}
+
+test "IoSlot.turn reports timers, descriptors, inboxes then channels in bounded FIFO batches and keeps the pool bits honest" {
+    provide { std.sys.Poll.Test } {
+        let page = wt_page();
+        let s = IoSlot.new();
+        assert std.rt.io_slot_bind(mut s, page, 5u64) && s.is_bound();
+        assert wt_bits(page, std.rt.POOL_IOSLOT_BIND_OFF) == (1u64 << 5u64);
+        let fd = std.os.from_raw(41);
+        let io = wt_io(mut s, fd.borrow());
+        assert io.is_valid();
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        let inboxes: Vec<WaitSource> = [];
+        for k in 0u64..70u64 { inboxes.push(s.inbox()) }
+        let t = s.timer(0u64);
+        for k in 0u64..70u64 { assert wt_fire(s, inboxes[k]) }
+        assert ch.try_send(1u64).is_ok();
+        assert wt_ready(mut s, 41);
+        // A stale `ready` bit is cleared by the next turn, then set again for the work it leaves.
+        assert std.rt.pool_ioslot_set_ready_on(page, 5u64, true);
+        let out: Vec<WaitSource> = [];
+        assert wt_turn(mut s, mut out) == std.sys.POLL_BATCH && out.len() == 64u64;
+        assert out[0] == t && out[1] == io;
+        for k in 0u64..62u64 { assert out[k + 2u64] == inboxes[k] }
+        assert wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) == (1u64 << 5u64);
+        // A signal after its inbox was reported waits behind the older backlog.
+        assert wt_fire(s, inboxes[0]);
+        assert wt_turn(mut s, mut out) == 10u64;
+        for k in 0u64..8u64 { assert out[k] == inboxes[k + 62u64] }
+        assert out[8] == c.source() && out[9] == inboxes[0];
+        assert wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) == 0u64;
+        // A channel stays ready until its item is taken; a one-shot timer and readiness do not.
+        assert wt_turn(mut s, mut out) == 1u64 && out[0] == c.source();
+        assert wt_recv(mut s, c) == 1u64;
+        assert wt_turn(mut s, mut out) == 0u64 && out.len() == 0u64;
+        // A wait that parks leaves the parked bit clear behind it.
+        assert wt_wait(mut s, [inboxes[1]], .Some(wait_clock_ns() + 2u64 * WT_MS)) == WT_NONE;
+        assert wt_bits(page, std.rt.POOL_IOSLOT_PARKED_OFF) == 0u64;
+        assert s.remove_chan(move c) is .None;
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        assert wt_remove(mut s, io);
+        let _ = std.os.into_raw(move fd);
+        assert wt_close(move s);
+        assert wt_bits(page, std.rt.POOL_IOSLOT_BIND_OFF) == 0u64;
+        assert wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) == 0u64;
+        assert wt_bits(page, std.rt.POOL_IOSLOT_PARKED_OFF) == 0u64;
+        std.rt.cell_free(page);
+    }
+}
+
+test "turn and wait_any sharing a slot report each readiness once, and moving a queued timer drops its firing" {
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let inboxes: Vec<WaitSource> = [];
+        for k in 0u64..65u64 { inboxes.push(s.inbox()) }
+        for k in 0u64..65u64 { assert wt_fire(s, inboxes[k]) }
+        let out: Vec<WaitSource> = [];
+        assert wt_turn(mut s, mut out) == 64u64;
+        // The 65th signal sits in the backlog: a wait reports it, and the next turn does not.
+        assert wt_wait(mut s, [inboxes[64]], .None) == 0u64;
+        assert wt_turn(mut s, mut out) == 0u64;
+        assert wt_wait(mut s, [inboxes[64]], .Some(0u64)) == WT_NONE;
+        // A source a wait took from the backlog and that is queued again goes behind newer entries.
+        let more = s.inbox();
+        for k in 0u64..64u64 { assert wt_fire(s, inboxes[k]) }
+        assert wt_fire(s, inboxes[64]) && wt_fire(s, more);
+        assert wt_turn(mut s, mut out) == 64u64;
+        assert wt_wait(mut s, [inboxes[64]], .None) == 0u64;
+        assert wt_fire(s, inboxes[64]);
+        assert wt_turn(mut s, mut out) == 2u64 && out[0] == more && out[1] == inboxes[64];
+        let timers: Vec<WaitSource> = [];
+        for k in 0u64..65u64 { timers.push(s.timer(0u64)) }
+        assert wt_turn(mut s, mut out) == 64u64 && out[0] == timers[0];
+        assert s.set_timer(timers[64], wait_clock_ns() + 3600u64 * WT_SEC);
+        assert wt_turn(mut s, mut out) == 0u64;
+        assert s.set_timer(timers[64], 0u64);
+        assert wt_turn(mut s, mut out) == 1u64 && out[0] == timers[64];
+        // A queued timer due after a wait's deadline stays queued for the next turn (needs a
+        // running clock, so not on WASM).
+        let t1 = wait_clock_ns();
+        if t1 > 0u64 {
+            for k in 0u64..65u64 { assert s.set_timer(timers[k], t1) }
+            assert wt_turn(mut s, mut out) == 64u64;
+            assert wt_wait(mut s, [timers[64]], .Some(t1 - 1u64)) == WT_NONE;
+            assert wt_turn(mut s, mut out) == 1u64 && out[0] == timers[64];
+        }
+        assert wt_close(move s);
+    }
+}
+
+test "a bound slot's ready bit follows the live backlog when a wait or removal takes the last queued source" {
+    provide { std.sys.Poll.Test } {
+        let page = wt_page();
+        let s = IoSlot.new();
+        assert std.rt.io_slot_bind(mut s, page, 5u64);
+        let ibs: Vec<WaitSource> = [];
+        for k in 0u64..66u64 { ibs.push(s.inbox()) }
+        for k in 0u64..66u64 { assert wt_fire(s, ibs[k]) }
+        let out: Vec<WaitSource> = [];
+        assert wt_turn(mut s, mut out) == 64u64;
+        let bit = 1u64 << 5u64;
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) != 0u64;
+        assert wt_wait(mut s, [ibs[64]], .None) == 0u64;
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) != 0u64;
+        assert wt_remove(mut s, ibs[65]);
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) == 0u64;
+        assert wt_turn(mut s, mut out) == 0u64;
+        // Rebinding a slot with a live backlog marks the new worker ready.
+        assert wt_fire(s, ibs[0]) && wt_fire(s, ibs[1]);
+        for k in 2u64..66u64 { if k != 65u64 { assert wt_fire(s, ibs[k]) } }
+        assert wt_turn(mut s, mut out) == 64u64;
+        assert std.rt.io_slot_bind(mut s, page, 7u64);
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & (1u64 << 7u64)) != 0u64;
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) == 0u64;
+        assert wt_turn(mut s, mut out) == 1u64;
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & (1u64 << 7u64)) == 0u64;
+        assert wt_close(move s);
+        assert wt_bits(page, std.rt.POOL_IOSLOT_BIND_OFF) == 0u64;
+        std.rt.cell_free(page);
+    }
+}
+
+test "after a trap-unwind poison of a wait round, a send keeps its item queued instead of handing it to the abandoned arm" {
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let ch = Channel.unbounded<u64>();
+        let r = receiver_clone_at<u64>(ch.ptr);
+        let c = s.chan(r);
+        let cs = c.source();
+        let claim_a = s.core;
+        let firing_a = s.core + WAIT_CORE_FIRING;
+        std.rt.atomic_store_at<u32>(claim_a, 0u32, Ordering.SeqCst);
+        let armed_end = wait_register(mut s, [cs], .Direct)
+        assert armed_end == 1u64;
+        assert chan_wait_load(s.rows[wait_source_slot(cs)].cell).linked == CHAN_WAIT_LINKED;
+        // What `@__blood_export_unwind` does to the round's node when a trap skips the teardown:
+        // poison its private lock pair, then bump and wake its wake word, `claim`.
+        mutex_poison_at(s.core + WAIT_CORE_ULOCK, s.core + WAIT_CORE_UOWNER);
+        let _ = std.rt.atomic_fetch_add_at<u32>(claim_a, 1u32, Ordering.AcqRel);
+        std.rt.wake_all_u32(claim_a);
+        assert ch.try_send(5u64).is_ok() && ch.len() == 1u64 && !wt_held(s, cs);
+        // A trapped frame never tears down (its slot leaks); this test does, to free the slot.
+        wait_teardown(mut s, [cs], armed_end, firing_a);
+        assert wt_recv(mut s, c) == 5u64;
+        assert s.remove_chan(move c) is .None;
+        Receiver.release<u64>(move r);
+        Channel.release<u64>(move ch);
+        assert wt_close(move s);
+    }
+}
+
+test "a parked wait round inside an @export frame links its unwind node and unlinks it on return" {
+    let depth = std.rt.tls_get(TLS_EXPORT_DEPTH);
+    let base = std.rt.tls_get(TLS_HELD_MUTEX);
+    std.rt.tls_set(TLS_EXPORT_DEPTH, 1u64);
+    defer std.rt.tls_set(TLS_EXPORT_DEPTH, depth);
+    provide { std.sys.Poll.Test } {
+        let s = IoSlot.new();
+        let ib = s.inbox();
+        assert wt_wait(mut s, [ib], .Some(wait_clock_ns() + WT_MS)) == WT_NONE;
+        assert std.rt.tls_get(TLS_HELD_MUTEX) == base;
+        assert std.rt.atomic_load_at<u32>(s.core + WAIT_CORE_ULOCK, Ordering.Acquire) == MUTEX_UNLOCKED;
+        assert wt_close(move s);
+    }
+}
+
+/// One stress round's waiter: up to four waits on an inbox and a channel with a short deadline,
+/// draining whatever the channel holds after each, until its scope is cancelled. Answers the sum of
+/// the items it took, or `WT_IOERR` if a pin was left behind or the slot would not close.
+priv fn wt_stress_waiter(chan_a: u64, round: u64) -> u64 needs { std.sys.Poll } {
+    let s = IoSlot.new();
+    let r = receiver_clone_at<u64>(chan_a);
+    let c = s.chan(r);
+    let ib = s.inbox();
+    let sum = loop (k: u64 = 0u64, acc: u64 = 0u64) {
+        if k == 4u64 { break acc }
+        let w = wt_wait(mut s, [ib, c.source()], .Some(wait_clock_ns() + (round % 5u64) * 50_000u64));
+        let got = loop (g: u64 = 0u64) {
+            let v = wt_recv(mut s, c);
+            if v == WT_NONE || v == WT_CANCELLED { break g }
+            continue(g + v)
+        };
+        if w == WT_CANCELLED { break acc + got }
+        continue(k + 1u64, acc + got)
+    };
+    let pins = wt_firing(s);
+    let left = match s.remove_chan(move c) { .Some(v) => v, .None => 0u64 };
+    Receiver.release<u64>(move r);
+    let ok = wt_close(move s);
+    if ok && pins == 0u32 { sum + left } else { WT_IOERR }
+}
+
+test "stress: channel sends racing scope cancels and short deadlines lose no item and leave no pin" {
+    if chan_fibers_on() || std.os.target_os() == 3u8 { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ch = Channel.unbounded<u64>();
+        // A receiver for the whole run, so a round releasing its own never closes the channel.
+        let keep = receiver_clone_at<u64>(ch.ptr);
+        let chan_a = ch.ptr;
+        let rounds = 300u64;
+        let taken = loop (round: u64 = 0u64, acc: u64 = 0u64) {
+            if round == rounds { break acc }
+            let got: u64 = scope {
+                let tok = std.tasks.scope_token();
+                let waiter = fork { wt_stress_waiter(chan_a, round) };
+                let sender = fork { wt_nap((round % 7u64) * 10_000u64); let _ = ch.send(round + 1u64); };
+                wt_nap((round % 3u64) * 20_000u64);
+                if round % 2u64 == 0u64 { tok.cancel() }
+                let _ = std.tasks.Task.join(move sender);
+                match std.tasks.Task.join(move waiter) { .Ok(v) => v, .Err(_) => 0u64 }
+            };
+            assert got != WT_IOERR;
+            continue(round + 1u64, acc + got)
+        };
+        let rest = loop (acc: u64 = 0u64) {
+            match keep.try_recv() {
+                Result.Ok(value) => continue(acc + value),
+                Result.Err { .. } => break acc,
+            }
+        };
+        assert taken + rest == rounds * (rounds + 1u64) / 2u64;
+        Receiver.release<u64>(move keep);
+        Channel.release<u64>(move ch);
+    }
+}
+
+test "wait_restore_taken preserves queued FIFO order, bound ready bit, latched IO hit, and inbox signal" {
+    provide { std.sys.Poll.Test } {
+        let page = wt_page();
+        let s = IoSlot.new();
+        assert std.rt.io_slot_bind(mut s, page, 3u64);
+        let bit = 1u64 << 3u64;
+        let ibs: Vec<WaitSource> = [];
+        for k in 0u64..66u64 { ibs.push(s.inbox()) }
+        for k in 0u64..66u64 { assert wt_fire(s, ibs[k]) }
+        let out: Vec<WaitSource> = [];
+        assert wt_turn(mut s, mut out) == 64u64;
+        // ibs[64] is at the head of the backlog ahead of ibs[65].
+        assert wt_remove(mut s, ibs[65]);
+        let slot64 = match io_slot_find(s, ibs[64]) { .Some(v) => v, .None => 0u64 };
+        let prev64 = s.rows[slot64];
+        let saved_head = s.head;
+        let q = prev64;
+        q.queued = false;
+        q.hit = false;
+        s.rows[slot64] = q;
+        io_slot_settle(mut s);
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) == 0u64;
+        // Rolling back must restore the row, head, and bound ready bit without re-queueing at the back.
+        wait_restore_taken(mut s, slot64, prev64, saved_head, ibs[64]);
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) != 0u64;
+        assert wt_fire(s, ibs[0]);
+        assert wt_turn(mut s, mut out) == 2u64 && out[0] == ibs[64] && out[1] == ibs[0];
+        assert (wt_bits(page, std.rt.POOL_IOSLOT_READY_OFF) & bit) == 0u64;
+
+        // Rolling back a latched IO row restores hit without queueing it.
+        let io_row = IoRow {
+            gen: 1u32, kind: WAIT_KIND_IO, live: true, hit: true, queued: false, armed: false,
+            fd: -1, due: 0u64, cell: 0u64, qpos: 0u64,
+        };
+        let io_slot = s.rows.len();
+        s.rows.push(io_row);
+        let cleared = io_row;
+        cleared.hit = false;
+        s.rows[io_slot] = cleared;
+        wait_restore_taken(mut s, io_slot, io_row, s.head, wait_source_make(WAIT_KIND_IO, io_slot, 1u32));
+        assert s.rows[io_slot].hit && !s.rows[io_slot].queued;
+        let dead = io_row;
+        dead.live = false;
+        s.rows[io_slot] = dead;
+
+        // Rolling back a non-queued inbox take restores INBOX_PENDING.
+        let ib = s.inbox();
+        assert wt_fire(s, ib);
+        let ib_slot = match io_slot_find_kind(s, ib, WAIT_KIND_INBOX) { .Some(v) => v, .None => 0u64 };
+        let ib_prev = s.rows[ib_slot];
+        assert inbox_take(ib_prev.cell);
+        wait_restore_taken(mut s, ib_slot, ib_prev, s.head, ib);
+        assert std.rt.atomic_load_at<u32>(ib_prev.cell + INBOX_PENDING, Ordering.Acquire) != 0u32;
+
+        // Rolling back timer and channel is a no-op (nothing mutated on take).
+        let tm = s.timer(0u64);
+        let tm_slot = match io_slot_find(s, tm) { .Some(v) => v, .None => 0u64 };
+        wait_restore_taken(mut s, tm_slot, s.rows[tm_slot], s.head, tm);
+        assert wt_wait(mut s, [tm], .None) == 0u64;
+
+        assert wt_close(move s);
+        std.rt.cell_free(page);
+    }
+}
+
+test "IoSlot inbox_n tracks add and remove and still delivers inbox signals after dropping to zero" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = IoSlot.new();
+        let out: Vec<WaitSource> = [];
+        assert s.inbox_n == 0u64;
+        assert wt_turn(mut s, mut out) == 0u64;
+        let a = s.inbox();
+        let b = s.inbox();
+        assert s.inbox_n == 2u64;
+        let ra1 = try { s.remove(a)? } catch { std.sys.IoError { .. } => false };
+        let ra2 = try { s.remove(a)? } catch { std.sys.IoError { .. } => true };
+        assert ra1 && !ra2 && s.inbox_n == 1u64;
+        assert wt_fire(s, b);
+        assert wt_turn(mut s, mut out) == 1u64 && out[0] == b;
+        let rb = try { s.remove(b)? } catch { std.sys.IoError { .. } => false };
+        assert rb && s.inbox_n == 0u64;
+        assert wt_turn(mut s, mut out) == 0u64;
+        let c = s.inbox();
+        assert s.inbox_n == 1u64 && wt_fire(s, c);
+        assert wt_turn(mut s, mut out) == 1u64 && out[0] == c;
+        assert wt_close(move s);
+    }
+}
+
+test "wait_scan_now skips clock without timers and tracks earliest timer with lowest-index tie" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live } {
+        let s = IoSlot.new();
+        let ib = s.inbox();
+        let dead = s.inbox();
+        let _ = try { s.remove(dead)? } catch { std.sys.IoError { .. } => false };
+        let sc0 = wait_scan_now(mut s, [dead, ib], .None, false, 0u64);
+        assert sc0.ready is .None && sc0.live == 1u64 && !sc0.io && sc0.futexy && !sc0.has_now && sc0.due is .None;
+
+        let t_late = s.timer(std.u64.MAX);
+        let t_a = s.timer(std.u64.MAX - 1u64);
+        let t_b = s.timer(std.u64.MAX - 1u64);
+        let sc1 = wait_scan_now(mut s, [t_late, t_a, t_b], .None, false, 0u64);
+        let due_ok = match sc1.due { .Some(v) => v == std.u64.MAX - 1u64, .None => false };
+        assert sc1.ready is .None && sc1.live == 3u64 && !sc1.io && !sc1.futexy && sc1.has_now && sc1.due_i == 1u64 && due_ok;
+        assert wt_close(move s);
+    }
+}
+
+@derive(Copy, Eq)
+priv struct WtBatchCfg {
+    target_fd: i32 = -1
+    target_tok: u64 = 0u64
+    first_batch: u64 = 0u64
+    deliver_second: bool = false
+    skip_sys_reg: bool = false
+    cap_override: Option<u64> = .None
+    dl: u64 = 0u64
+    waits: u64 = 0u64
+    priv first_bound_ns: u64 = 0
+    second_was_zero: bool = false
+}
+
+priv shareable service WtBatchGate {
+    fn reset(cfg: WtBatchCfg);
+    fn note_register(fd: i32, tok: u64) -> bool;
+    fn skip_reg() -> bool;
+    fn cap_override() -> Option<u64>;
+    fn begin_wait(timeout_ns: Option<u64>) -> WtBatchCfg
+    fn snapshot() -> WtBatchCfg;
+}
+
+priv layer WtBatchStore(): WtBatchGate {
+    let state: std.sync.Shared<std.sync.Mutex<WtBatchCfg>> = std.sync.Shared.new_mutex<WtBatchCfg>(WtBatchCfg {});
+    fn reset(cfg: WtBatchCfg) {
+        std.sync.Shared.with_mutex<WtBatchCfg, ()>(state, |mut s: WtBatchCfg| { s = cfg });
+    }
+    fn note_register(fd: i32, tok: u64) -> bool {
+        std.sync.Shared.with_mutex<WtBatchCfg, bool>(state, |mut s: WtBatchCfg| -> bool {
+            if fd == s.target_fd { s.target_tok = tok }
+            s.skip_sys_reg
+        })
+    }
+    fn skip_reg() -> bool {
+        std.sync.Shared.with_mutex<WtBatchCfg, bool>(state, |mut s: WtBatchCfg| -> bool { s.skip_sys_reg })
+    }
+    fn cap_override() -> Option<u64> {
+        std.sync.Shared.with_mutex<WtBatchCfg, Option<u64>>(state, |mut s: WtBatchCfg| -> Option<u64> { s.cap_override })
+    }
+    fn begin_wait(timeout_ns: Option<u64>) -> WtBatchCfg {
+        std.sync.Shared.with_mutex<WtBatchCfg, WtBatchCfg>(state, |mut s: WtBatchCfg| -> WtBatchCfg {
+            s.waits += 1u64;
+            if s.waits == 1 && timeout_ns is .Some(ns) { s.first_bound_ns = ns }
+            if s.waits == 2 { s.second_was_zero = timeout_ns is .Some(0) }
+            s
+        })
+    }
+    fn snapshot() -> WtBatchCfg {
+        std.sync.Shared.with_mutex<WtBatchCfg, WtBatchCfg>(state, |mut s: WtBatchCfg| -> WtBatchCfg { s })
+    }
+}
+
+priv layer WtBatchPoll: std.sys.Poll needs { std.sys.Poll, WtBatchGate } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if WtBatchGate.note_register(fd, token.raw) { return }
+        std.sys.Poll.register(mut p, fd, token, interest)?;
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        if WtBatchGate.skip_reg() { return }
+        std.sys.Poll.deregister(mut p, fd)?;
+    }
+    fn batch_capacity() -> u64 {
+        match WtBatchGate.cap_override() {
+            .Some(c) => c,
+            .None => std.sys.Poll.batch_capacity(),
+        }
+    }
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear();
+        let snap = WtBatchGate.begin_wait(timeout_ns)
+        if snap.waits == 1u64 {
+            while wait_clock_ns() < snap.dl { wt_nap(WT_MS) }
+            let dummy = snap.target_tok ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+            for _ in 0u64..snap.first_batch {
+                out.push(std.sys.PollEvent { token: std.sys.Token { raw: dummy }, readable: true, writable: false, hangup: false, error: false });
+            }
+            return snap.first_batch;
+        }
+        if snap.deliver_second {
+            out.push(std.sys.PollEvent { token: std.sys.Token { raw: snap.target_tok }, readable: true, writable: false, hangup: false, error: false });
+            return 1u64;
+        }
+        let dummy = snap.target_tok ^ 0xFFFF_FFFF_FFFF_FFFFu64;
+        for _ in 0u64..snap.first_batch {
+            out.push(std.sys.PollEvent { token: std.sys.Token { raw: dummy }, readable: true, writable: false, hangup: false, error: false });
+        }
+        snap.first_batch
+    }
+    ..
+}
+
+priv fn wt_run_batch_case(
+    fd: std.os.BorrowedFd,
+    raw_fd: i32,
+    extra_fds: u64,
+    first_batch: u64,
+    deliver_second: bool,
+    skip_sys_reg: bool,
+    cap_override: Option<u64>,
+) -> (u64, u64, bool, u64, bool) needs { std.sys.Poll, WtBatchGate } {
+    for _ in 0u64..8u64 {
+        let dl = wait_clock_ns() + 10u64 * WT_MS;
+        WtBatchGate.reset(WtBatchCfg { target_fd: raw_fd, first_batch, deliver_second, skip_sys_reg, cap_override, dl });
+        let s = IoSlot.new();
+        let io = wt_io(mut s, fd);
+        let valid = io.is_valid();
+        let extras: Vec<WaitSource> = [];
+        for i in 0u64..extra_fds {
+            let ef = std.os.from_raw(raw_fd + 1i32 + i.to_i32());
+            let es = wt_io(mut s, ef.borrow());
+            let _ = std.os.into_raw(move ef);
+            valid = valid && es.is_valid();
+            extras.push(es);
+        }
+        let cap = std.sys.Poll.batch_capacity();
+        let is_sys = s.poller.is_system();
+        let res = if valid { wt_wait(mut s, [io], .Some(dl)) } else { WT_IOERR };
+        let removed = if io.is_valid() { wt_remove(mut s, io) } else { false };
+        for es in extras {
+            if es.is_valid() { removed = removed && wt_remove(mut s, es) }
+        }
+        let closed = wt_close(move s);
+        assert valid && removed && closed;
+        let snap = WtBatchGate.snapshot();
+        if snap.waits > 0u64 {
+            return (res, snap.waits, snap.second_was_zero, cap, is_sys);
+        }
+    }
+    assert false;
+    (WT_NONE, 0u64, false, 0u64, false)
+}
+
+test "an untimed mixed wait bounds a failed wake, backs off on unrelated events and respects another wake token" {
+    if std.os.target() is .Wasm || chan_fibers_on() { return }
+    provide { std.sys.Poll.Live, WtBatchStore } {
+        provide { WtBatchPoll } {
+            let fd = std.os.from_raw(41)
+            for mismatched in [false, true] {
+                WtBatchGate.reset(WtBatchCfg { target_fd: 41, first_batch: 1, deliver_second: true, skip_sys_reg: true })
+                let s = IoSlot.new()
+                let io = wt_io(mut s, fd.borrow())
+                let ib = s.inbox()
+                assert io.is_valid() && s.poller.is_system()
+                if mismatched {
+                    let bound = try {
+                        let w = s.poller.waker(std.sys.Token { raw: 42 })?
+                        w.release()
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                    assert bound
+                    assert wait_poll_cell(mut s.poller) == 0
+                }
+                let start = wait_clock_ns()
+                assert wt_wait(mut s, [io, ib], .None) == 0
+                if !mismatched { assert wait_clock_ns() - start >= WAIT_IO_SLICE_NS }
+                let snap = WtBatchGate.snapshot()
+                assert snap.waits == 2
+                assert snap.second_was_zero
+                if mismatched {
+                    assert snap.first_bound_ns == WAIT_IO_SLICE_NS
+                } else {
+                    assert snap.first_bound_ns == WAIT_RECHECK_NS
+                }
+                assert wt_remove(mut s, io)
+                assert wt_close(move s)
+            }
+            let _ = std.os.into_raw(move fd)
+        }
+    }
+}
+
+test "wait_any uses Poll.batch_capacity for retry threshold, budget, and custom overrides" {
+    if chan_fibers_on() { return }
+    provide { std.sys.Poll.Test } {
+        assert std.sys.Poll.batch_capacity() == std.sys.POLL_BATCH;
+    }
+    provide { std.sys.Poll.Live } {
+        let want_sys: u64 = if std.os.linux() { 512u64 } else { std.sys.POLL_BATCH };
+        assert std.sys.Poll.batch_capacity() == want_sys;
+    }
+
+    provide { WtBatchStore } {
+        // 1. Poll.Test inherits POLL_BATCH (64) even on Linux: 62 stops, 63 retries once.
+        provide { std.sys.Poll.Test } {
+            provide { WtBatchPoll } {
+                let fake = std.os.from_raw(100i32);
+                let (r62, w62, _, c62, s62) = wt_run_batch_case(fake.borrow(), 100i32, 0u64, 62u64, true, false, .None);
+                let (r63, w63, z63, c63, _) = wt_run_batch_case(fake.borrow(), 100i32, 0u64, 63u64, true, false, .None);
+                // io_n=1 -> budget = 2*1/64 + 1 = 1 (2 waits); io_n=32 -> budget = 2*32/64 + 1 = 2 (3 waits).
+                let (rs1, ws1, zs1, _, _) = wt_run_batch_case(fake.borrow(), 100i32, 0u64, 63u64, false, false, .None);
+                let (rs32, ws32, zs32, _, _) = wt_run_batch_case(fake.borrow(), 100i32, 31u64, 63u64, false, false, .None);
+                // A provider returning 0 clamps safely to 1 (no div-by-zero; io_n=1 -> budget = 3 -> 4 waits).
+                let (r0, w0, _, c0, _) = wt_run_batch_case(fake.borrow(), 100i32, 0u64, 0u64, false, false, .Some(0u64));
+                let _ = std.os.into_raw(move fake);
+                assert !s62 && c62 == 64u64 && r62 == WT_NONE && w62 == 1u64;
+                assert c63 == 64u64 && r63 == 0u64 && w63 == 2u64 && z63;
+                assert rs1 == WT_NONE && ws1 == 2u64 && zs1;
+                assert rs32 == WT_NONE && ws32 == 3u64 && zs32;
+                assert c0 == 0u64 && r0 == WT_NONE && w0 == 4u64;
+            }
+        }
+
+        // 2. Live Poll.Live on Linux uses 512, honors custom batch_capacity overrides, and shrinks
+        //    the 32-fd budget from 2 retries (3 waits) to 1 retry (2 waits).
+        if std.os.linux() {
+            provide { std.sys.Poll.Live } {
+                provide { WtBatchPoll } {
+                    let ends = WtFdPair { read_fd: -1, write_fd: -1 };
+                    let made = provide { WtPipeSys } { WtPipeSys.pipe(mut ends)? };
+                    assert made == 0;
+                    let wfd = ends.write_fd;
+                    let rraw0 = ends.read_fd;
+                    let rfd = std.os.from_raw(rraw0);
+                    let (r64, w64, _, c64, s64) = wt_run_batch_case(rfd.borrow(), rraw0, 0u64, 64u64, true, false, .None);
+                    let (r510, w510, _, c510, _) = wt_run_batch_case(rfd.borrow(), rraw0, 0u64, 510u64, true, false, .None);
+                    let (r511, w511, z511, c511, _) = wt_run_batch_case(rfd.borrow(), rraw0, 0u64, 511u64, true, false, .None);
+                    let (rs1, ws1, zs1, _, _) = wt_run_batch_case(rfd.borrow(), rraw0, 0u64, 511u64, false, false, .None);
+                    // Wrapper over Poll.Live overriding batch_capacity to 64 still retries at 63.
+                    let (rcap, wcap, zcap, ccap, scap) = wt_run_batch_case(rfd.borrow(), rraw0, 0u64, 63u64, true, false, .Some(64u64));
+                    let rraw = std.os.into_raw(move rfd);
+                    let ca_ok = match (try { provide { WtPipeSys } { WtPipeSys.pipe_close(rraw)? } }) { .Ok { value } => value == 0, .Err { .. } => false };
+                    let cb_ok = match (try { provide { WtPipeSys } { WtPipeSys.pipe_close(wfd)? } }) { .Ok { value } => value == 0, .Err { .. } => false };
+                    assert ca_ok && cb_ok;
+                    assert s64 && c64 == 512u64 && r64 == WT_NONE && w64 == 1u64;
+                    assert c510 == 512u64 && r510 == WT_NONE && w510 == 1u64;
+                    assert c511 == 512u64 && r511 == 0u64 && w511 == 2u64 && z511;
+                    assert rs1 == WT_NONE && ws1 == 2u64 && zs1;
+                    assert scap && ccap == 64u64 && rcap == 0u64 && wcap == 2u64 && zcap;
+
+                    // 32 registered fds on Linux Poll.Live: budget = 2*32/512 + 1 = 1 (2 waits, vs 3 at batch=64).
+                    let fake = std.os.from_raw(100i32);
+                    let (rs32, ws32, zs32, c32, s32) = wt_run_batch_case(fake.borrow(), 100i32, 31u64, 511u64, false, true, .None);
+                    let _ = std.os.into_raw(move fake);
+                    assert s32 && c32 == 512u64 && rs32 == WT_NONE && ws32 == 2u64 && zs32;
+                }
+            }
+        }
+    }
+}
+
+priv layer std.sys.Poll.Interrupted: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(
+        mut p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        _timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        std.sys.test_poll_set_interrupted(mut p, true)?
+        0
+    }
+    ..
+}
+
+priv layer std.sys.Poll.Empty: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(
+        mut _p: std.sys.Poller,
+        mut out: Vec<std.sys.PollEvent>,
+        _timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        0
+    }
+    ..
+}
+
+test "wait_any credits only host-backed poll timeouts and completed mixed-backoff slices" {
+    // Poll completion classification: only backend-reported `TimedOut(served_ns)` earns credit.
+    assert wait_poll_served_ns(.Ready) == 0
+    assert wait_poll_served_ns(.Woken) == 0
+    assert wait_poll_served_ns(.Interrupted) == 0
+    assert wait_poll_served_ns(.Cancelled) == 0
+    assert wait_poll_served_ns(.Simulated) == 0
+    assert wait_poll_served_ns(.TimedOut(0)) == 0
+    assert wait_poll_served_ns(.TimedOut(500)) == 500
+
+    // `Poll.Test` returns `Simulated` (never credited), an `EINTR` wrapper returns `Interrupted`,
+    // and a cancelled scope returns `Cancelled`. `PoolTasks` keeps this test on the native runner
+    // so the native mixed-backoff assertions below always execute (not skipped under VM fibers).
+    if chan_fibers_on() || std.os.target_os() == 3 { return }
+    provide { std.sys.Poll.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let s = IoSlot.new()
+        let fd = std.os.from_raw(43)
+        let io = wt_io(mut s, fd.borrow())
+        assert io.is_valid() && !s.poller.is_system()
+        let sim = io_slot_poll(mut s, .Some(10 * WT_MS))
+            ?? SlotPoll { events: WT_IOERR, end: .TimedOut(WT_MS) }
+        assert sim.events == 0 && sim.end is .Simulated
+        assert wait_poll_served_ns(sim.end) == 0
+        provide { std.sys.Poll.Interrupted } {
+            let intr = io_slot_poll(mut s, .Some(10 * WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .TimedOut(WT_MS) }
+            assert intr.events == 0 && intr.end is .Interrupted
+            assert wait_poll_served_ns(intr.end) == 0
+        }
+        // A wrapper that skips the underlying `Poll` layer right after `EINTR` must not inherit the
+        // stale `interrupted` flag (checked ahead of `!is_system()` in `io_slot_poll`).
+        assert s.poller.was_interrupted()
+        provide { std.sys.Poll.Empty } {
+            let after_intr = io_slot_poll(mut s, .Some(10 * WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .Interrupted }
+            assert after_intr.events == 0 && after_intr.end is .Simulated
+            assert !s.poller.was_interrupted()
+        }
+        let cancelled = scope {
+            std.tasks.scope_token().cancel()
+            io_slot_poll(mut s, .Some(10 * WT_MS))
+                ?? SlotPoll { events: WT_IOERR, end: .TimedOut(WT_MS) }
+        }
+        assert cancelled.events == 0 && cancelled.end is .Cancelled
+        assert wait_poll_served_ns(cancelled.end) == 0
+
+        // Mixed backoff folds completed slices and observed deadlines into `outer`, while leaving
+        // `outer` untouched on an immediate source claim and leaving timers for the ordered scan.
+        let ib = s.inbox()
+        let sig = wt_sig(s, ib)
+        let t0 = wait_clock_ns()
+        let far_at = t0 + 60 * WT_SEC
+        let far = s.timer(far_at)
+        let srcs: Vec<WaitSource> = [far, io, ib]
+        let scan = wait_scan_now(mut s, srcs, .None, true, t0)
+        assert scan.ready is .None && scan.io && scan.futexy
+        let outer0 = wait_budget_start(60 * WT_SEC, t0)
+        let timed = wait_parked(
+            mut s,
+            srcs,
+            .Some(far_at),
+            .Backoff { max_ns: WT_MS, outer: outer0 },
+            scan,
+        )
+        assert timed.outcome is .NoWinner && timed.pending_ns == 0
+        assert wait_budget_rem(timed.outer) <= 60 * WT_SEC - WT_MS
+        assert wait_budget_rem(timed.outer) > 0
+
+        // An already-signalled inbox claims immediately without charging `outer`, even when an
+        // earlier-index timer is present.
+        assert sig.signal()
+        let woken = wait_parked(
+            mut s,
+            srcs,
+            .Some(far_at),
+            .Backoff { max_ns: WT_MS, outer: outer0 },
+            scan,
+        )
+        assert woken.outcome is .NoWinner && woken.pending_ns == 0
+        assert wait_budget_rem(woken.outer) == 60 * WT_SEC
+        assert wt_wait(mut s, [ib], .Some(0)) == 0
+
+        // A timer expiring inside mixed backoff returns `NoWinner` (for ordered scan) and drains
+        // `outer` to 0. Passing `has_now = true` with `dt0` keeps the scan deterministic.
+        let dt0 = wait_clock_ns()
+        let due_at = dt0 + 5 * WT_MS
+        assert s.set_timer(far, due_at)
+        let due_scan = wait_scan_now(mut s, srcs, .None, true, dt0)
+        assert due_scan.ready is .None
+        let due_outer = wait_budget_start(5 * WT_MS, dt0)
+        let hit = wait_parked(
+            mut s,
+            srcs,
+            .Some(due_at),
+            .Backoff { max_ns: 50 * WT_MS, outer: due_outer },
+            due_scan,
+        )
+        assert hit.outcome is .NoWinner && hit.pending_ns == 0
+        assert wait_budget_rem(hit.outer) == 0
+        sig.release()
+        assert wt_remove(mut s, io)
+        let _ = std.os.into_raw(move fd)
+        assert wt_close(move s)
+    }
+}
+
+test "wait_any deadline budget terminates on stalled, zero, backward, and recovering clocks" {
+    // Normal advancing clock tracks exact time until the absolute deadline; `peek` does not charge.
+    let until: u64 = 10_000
+    let b0 = wait_budget_start(until - 1_000, 1_000)
+    let p0 = wait_deadline_peek(b0)
+    assert p0.rem_ns == 9_000 && p0.step_ns == 9_000 && p0.nap_ns == 0
+    let d1 = wait_deadline_step(p0.budget, until, 4_000, 0)
+    assert d1.rem_ns == 6_000 && d1.step_ns == 6_000 && d1.nap_ns == 0
+    assert until - d1.rem_ns == 4_000
+    let d2 = wait_deadline_step(d1.budget, until, 10_000, 6_000)
+    assert d2.rem_ns == 0 && d2.step_ns == 0 && d2.nap_ns == 0
+
+    // Stalled and backward clocks debit served slices and advance `until - rem_ns` to `until` so
+    // timers fire and deadlines expire without double-charging a later catch-up.
+    let st0 = wait_budget_start(until - 1_000, 1_000)
+    let st1 = wait_deadline_step(st0, until, 1_000, 0)
+    assert st1.rem_ns == 9_000
+    let st2 = wait_deadline_step(st1.budget, until, 1_000, 4_000)
+    assert st2.rem_ns == 5_000 && until - st2.rem_ns == 5_000
+    let st3 = wait_deadline_step(st2.budget, until, 0, 2_000)
+    assert st3.rem_ns == 3_000 && until - st3.rem_ns == 7_000
+    let st4 = wait_deadline_step(st3.budget, until, 7_000, 0)
+    assert st4.rem_ns == 3_000
+    let st5 = wait_deadline_step(st4.budget, until, 1_000, 3_000)
+    assert st5.rem_ns == 0 && until - st5.rem_ns == until
+
+    // Zero clock throughout drains a relative-from-zero deadline purely from served slices.
+    let z0 = wait_budget_start(50_000, 0)
+    assert !wait_budget_has_baseline(z0)
+    let z1 = wait_deadline_step(z0, 50_000, 0, 20_000)
+    assert z1.rem_ns == 30_000 && z1.step_ns == 30_000
+    let z2 = wait_deadline_step(z1.budget, 50_000, 0, 30_000)
+    assert z2.rem_ns == 0 && z2.step_ns == 0
+
+    // Transient zero at entry with a real absolute deadline caps each park to `WAIT_IO_SLICE_NS`
+    // while the baseline is missing (never an uptime-length park), then re-seeds and unclamps once
+    // the clock recovers after a bounded slice.
+    let abs_until: u64 = 1_000_050_000_000
+    let r0 = wait_budget_start(abs_until, 0)
+    let rp = wait_deadline_peek(r0)
+    assert rp.rem_ns == abs_until && rp.step_ns == WAIT_IO_SLICE_NS
+    let r_still_zero = wait_deadline_step(rp.budget, abs_until, 0, WAIT_IO_SLICE_NS)
+    assert r_still_zero.rem_ns == abs_until - WAIT_IO_SLICE_NS
+    assert r_still_zero.step_ns == WAIT_IO_SLICE_NS
+    let r1 = wait_deadline_step(r_still_zero.budget, abs_until, 1_000_010_000_000, WAIT_IO_SLICE_NS)
+    assert wait_budget_has_baseline(r1.budget)
+    assert r1.rem_ns == 40_000_000 && r1.step_ns == 40_000_000
+    let r2 = wait_deadline_step(r1.budget, abs_until, 1_000_030_000_000, 0)
+    assert r2.rem_ns == 20_000_000 && r2.step_ns == 20_000_000
+    let r3 = wait_deadline_step(r2.budget, abs_until, 1_000_060_000_000, 0)
+    assert r3.rem_ns == 0 && r3.step_ns == 0
+
+    // Baseline recovery behind the already-credited floor preserves `last_now = until - rem` so a
+    // subsequent catch-up reading is never double-charged and the timer cannot fire early.
+    let ten_ms = 10 * WT_MS
+    let fl0 = wait_budget_start(ten_ms, 0)
+    let fl1 = wait_deadline_step(fl0, ten_ms, 0, WT_MS)
+    assert fl1.rem_ns == 9 * WT_MS && fl1.step_ns == WAIT_IO_SLICE_NS
+    let fl2 = wait_deadline_step(fl1.budget, ten_ms, WT_MS, WT_MS)
+    assert wait_budget_has_baseline(fl2.budget)
+    assert fl2.rem_ns == 8 * WT_MS && fl2.step_ns == 8 * WT_MS
+    let fl3 = wait_deadline_step(fl2.budget, ten_ms, 2 * WT_MS, 0)
+    assert fl3.rem_ns == 8 * WT_MS
+    let fl4 = wait_deadline_step(fl3.budget, ten_ms, 9 * WT_MS, 0)
+    assert fl4.rem_ns == WT_MS
+    let fl5 = wait_deadline_step(fl4.budget, ten_ms, ten_ms, 0)
+    assert fl5.rem_ns == 0
+
+    // `wait_deadline_observe` retains a pre-poll expiry or advancing sample even when the next
+    // outer clock read fails back to `0`, and still credits sleep served after that sample.
+    let obs_until: u64 = 1_000_001_000_000
+    let obs_exp = wait_deadline_observe(wait_budget_start(obs_until, 0), obs_until, obs_until)
+    assert wait_deadline_step(obs_exp, obs_until, 0, 0).rem_ns == 0
+    let obs_mid = wait_deadline_observe(
+        wait_budget_start(obs_until, 0),
+        obs_until,
+        1_000_000_400_000,
+    )
+    assert wait_budget_rem(obs_mid) == 600_000 && wait_budget_has_baseline(obs_mid)
+    assert wait_deadline_step(obs_mid, obs_until, 0, 600_000).rem_ns == 0
+
+    // Nested relative backoff: zero-start -> recovery stays sleep-only while `until - now >= rem`
+    // (never treating `until - rem` as a credited floor), then tightens once `until - now < rem`.
+    let bo_outer0 = wait_budget_start(abs_until, 0)
+    let bo_zero = wait_block_budget(.Some(abs_until), .Some(WAIT_IO_SLICE_NS), 0)
+    assert wait_budget_rem(bo_zero) == WAIT_IO_SLICE_NS && !wait_budget_has_baseline(bo_zero)
+    let (bo_rec, bo_o1) = wait_backoff_step(
+        bo_zero,
+        bo_outer0,
+        .Some(abs_until),
+        1_000_000_000_000,
+        0,
+    )
+    assert bo_rec.rem_ns == WAIT_IO_SLICE_NS && !wait_budget_has_baseline(bo_rec.budget)
+    assert wait_budget_rem(bo_o1) == 50_000_000 && wait_budget_has_baseline(bo_o1)
+    let (bo_tight, bo_o2) = wait_backoff_step(
+        bo_rec.budget,
+        bo_o1,
+        .Some(abs_until),
+        1_000_049_600_000,
+        0,
+    )
+    assert bo_tight.rem_ns == 400_000 && wait_budget_has_baseline(bo_tight.budget)
+    assert wait_budget_rem(bo_o2) == 400_000
+    let (bo_exp, bo_o3) = wait_backoff_step(bo_tight.budget, bo_o2, .Some(abs_until), abs_until, 0)
+    assert bo_exp.rem_ns == 0 && wait_budget_rem(bo_o3) == 0
+    let bo_none = wait_budget_start(0, 0)
+    let bo_untimed = wait_block_budget(.None, .Some(WAIT_IO_SLICE_NS), 0)
+    let (bo_untimed_rec, _) = wait_backoff_step(bo_untimed, bo_none, .None, 1_000_000_000_000, 0)
+    assert bo_untimed_rec.rem_ns == WAIT_IO_SLICE_NS
+    let (bo_done, _) = wait_backoff_step(
+        bo_untimed_rec.budget,
+        bo_none,
+        .None,
+        1_000_000_000_000,
+        WAIT_IO_SLICE_NS,
+    )
+    assert bo_done.rem_ns == 0
+
+    // Mixed backoff: zero start -> completed relative slice -> recovered post-park reading short of
+    // `until` -> failed outer read keeps the 1 ms remainder without double-charging the slice.
+    let pp_until = 1_000_010 * WT_MS
+    let pp_outer0 = wait_deadline_observe(wait_budget_start(pp_until, 0), pp_until, 0)
+    let pp_rel0 = wait_block_budget(.Some(pp_until), .Some(WT_MS), 0)
+    let (pp_rel1, pp_outer1) = wait_backoff_step(
+        pp_rel0,
+        pp_outer0,
+        .Some(pp_until),
+        1_000_009 * WT_MS,
+        WT_MS,
+    )
+    assert pp_rel1.rem_ns == 0
+    assert wait_budget_has_baseline(pp_outer1) && wait_budget_rem(pp_outer1) == WT_MS
+    assert wait_deadline_step(pp_outer1, pp_until, 0, 0).rem_ns == WT_MS
+    assert wait_deadline_step(pp_outer1, pp_until, 1_000_009 * WT_MS, 0).rem_ns == WT_MS
+
+    // Mixed backoff on a stalled clock debits a completed slice from `outer` once (not twice on the
+    // next outer read or on a later catch-up to the credited floor).
+    let st_until = 1_000 + 10 * WT_MS
+    let st_outer0 = wait_budget_start(10 * WT_MS, 1_000)
+    let st_rel0 = wait_block_budget(.Some(st_until), .Some(WT_MS), 1_000)
+    let (st_rel1, st_outer1) = wait_backoff_step(st_rel0, st_outer0, .Some(st_until), 1_000, WT_MS)
+    assert st_rel1.rem_ns == 0 && wait_budget_rem(st_outer1) == 9 * WT_MS
+    assert wait_deadline_step(st_outer1, st_until, 1_000, 0).rem_ns == 9 * WT_MS
+    assert wait_deadline_step(st_outer1, st_until, 1_000 + WT_MS, 0).rem_ns == 9 * WT_MS
+
+    // Mixed backoff with `outer`'s credited floor ahead of the relative baseline: a small clock
+    // advance behind the floor drains `outer` and stops immediately (or caps the next step to the
+    // remaining `outer` budget without double-charging a later reading behind that floor).
+    let ah_until = 10 * WT_MS
+    let ah_rel0 = wait_block_budget(.Some(ah_until), .Some(WT_MS), 8 * WT_MS)
+    let ah_ex_o0 = wait_budget_start(WT_MS, 9 * WT_MS)
+    let (ah_ex_r1, ah_ex_o1) = wait_backoff_step(
+        ah_rel0,
+        ah_ex_o0,
+        .Some(ah_until),
+        8_500_000,
+        WT_MS,
+    )
+    assert ah_ex_r1.rem_ns == 0 && ah_ex_r1.step_ns == 0 && wait_budget_rem(ah_ex_o1) == 0
+    let ah_pt_o0 = wait_budget_start(1_200_000, 8_800_000)
+    let (ah_pt_r1, ah_pt_o1) = wait_backoff_step(
+        ah_rel0,
+        ah_pt_o0,
+        .Some(ah_until),
+        8_500_000,
+        WT_MS,
+    )
+    assert ah_pt_r1.rem_ns == 200_000 && ah_pt_r1.step_ns == 200_000
+    assert wait_budget_rem(ah_pt_o1) == 200_000
+    let (ah_pt_r2, ah_pt_o2) = wait_backoff_step(
+        ah_pt_r1.budget,
+        ah_pt_o1,
+        .Some(ah_until),
+        9 * WT_MS,
+        0,
+    )
+    assert ah_pt_r2.rem_ns == 200_000 && wait_budget_rem(ah_pt_o2) == 200_000
+    let (ah_pt_r3, ah_pt_o3) = wait_backoff_step(
+        ah_pt_r2.budget,
+        ah_pt_o2,
+        .Some(ah_until),
+        9 * WT_MS,
+        200_000,
+    )
+    assert ah_pt_r3.rem_ns == 0 && wait_budget_rem(ah_pt_o3) == 0
+    let ah_cap = wait_budget_cap(ah_rel0, wait_budget_start(300_000, 9_700_000))
+    assert wait_budget_rem(ah_cap) == 300_000
+
+    // Nested relative backoff: nonzero-start -> transient zero -> catch-up does not double-charge.
+    let nz_o0 = wait_budget_start(50_000_000, 1_000_000_000_000)
+    let bo_nz = wait_block_budget(.Some(abs_until), .Some(WAIT_IO_SLICE_NS), 1_000_000_000_000)
+    assert wait_budget_rem(bo_nz) == WAIT_IO_SLICE_NS && wait_budget_has_baseline(bo_nz)
+    let (bo_drop, nz_o1) = wait_backoff_step(bo_nz, nz_o0, .Some(abs_until), 0, 400_000)
+    assert bo_drop.rem_ns == 600_000 && bo_drop.step_ns == 600_000
+    assert wait_budget_rem(nz_o1) == 49_600_000
+    let (bo_catch, nz_o2) = wait_backoff_step(
+        bo_drop.budget,
+        nz_o1,
+        .Some(abs_until),
+        1_000_000_400_000,
+        0,
+    )
+    assert bo_catch.rem_ns == 600_000 && wait_budget_rem(nz_o2) == 49_600_000
+    let (bo_adv, nz_o3) = wait_backoff_step(
+        bo_catch.budget,
+        nz_o2,
+        .Some(abs_until),
+        1_000_000_700_000,
+        0,
+    )
+    assert bo_adv.rem_ns == 300_000 && wait_budget_rem(nz_o3) == 49_300_000
+    let (bo_end, nz_o4) = wait_backoff_step(
+        bo_adv.budget,
+        nz_o3,
+        .Some(abs_until),
+        1_000_001_000_000,
+        0,
+    )
+    assert bo_end.rem_ns == 0 && wait_budget_rem(nz_o4) == 49_000_000
+
+    // Repeated zero-sleep returns on a stalled clock trigger the first bounded nap on the 64th
+    // consecutive return (after an uncharged `peek` and stalled/zero `observe`) and drain to zero.
+    let nap_cap = std.rt.WAIT_FALLBACK_INIT_NS
+    let storm_until = 5_000 + nap_cap + 25_000
+    let cur0 = wait_deadline_peek(wait_budget_start(storm_until - 5_000, 5_000)).budget
+    let cur = wait_deadline_observe(wait_deadline_observe(cur0, storm_until, 5_000), storm_until, 0)
+    let naps: u64 = 0
+    let first_nap_at: u64 = 0
+    let slept: u64 = 0
+    let iters: u64 = 0
+    while iters < 300 {
+        let ds = wait_deadline_step(cur, storm_until, 5_000, slept)
+        cur = ds.budget
+        if ds.rem_ns == 0 { break }
+        iters += 1
+        if ds.nap_ns != 0 {
+            if first_nap_at == 0 { first_nap_at = iters }
+            naps += 1
+            slept = ds.nap_ns
+        } else {
+            slept = 0
+        }
+    }
+    assert wait_budget_rem(cur) == 0 && naps == 2 && first_nap_at == 64
+}

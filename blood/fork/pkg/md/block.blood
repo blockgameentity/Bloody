@@ -1,0 +1,447 @@
+namespace md
+
+/// Whether a list is tight (item paragraphs written inline) or loose (each in a `<p>`).
+@derive(Copy, Eq, Show)
+pub enum Fit {
+    Tight
+    Loose
+}
+
+/// A pipe table column's alignment, from its delimiter cell.
+@derive(Copy, Eq, Show)
+pub enum Align {
+    None
+    Left
+    Right
+    Center
+}
+
+/// Half-open byte span `[start, end)` into a batch or table text slice.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Byte length of `span` (0 when `span.start >= span.end`).
+@inline(always)
+pub fn Span.len(span: Span) -> u64 {
+    if span.end >= span.start { span.end - span.start } else { 0u64 }
+}
+
+/// True when `span` covers zero bytes.
+@inline(always)
+pub fn Span.is_empty(span: Span) -> bool {
+    span.start >= span.end
+}
+
+/// Borrow `data[span.start..span.end]`, returning an empty slice if `span` is out of bounds.
+@inline(always)
+pub fn Span.slice(span: Span, data: [u8]) -> [u8] {
+    if span.start <= span.end && span.end <= data.len { data[span.start..span.end] } else { data[0..0] }
+}
+
+/// Optional GFM task list checkbox marker on a list item (`[ ]` or `[x]`).
+@derive(Copy, Eq, Show)
+pub enum TaskState {
+    None
+    Unchecked
+    Checked
+}
+
+/// One source line: `at` and `end` bound its text without the line feed (a CR before one is
+/// dropped), and `next` starts the line after it.
+@derive(Copy)
+priv struct Line {
+    priv at: u64
+    priv end: u64
+    priv next: u64
+}
+
+/// Opening fence metadata without allocating the info string.
+@derive(Copy)
+priv struct FenceSpan {
+    priv ch: u8
+    priv run: u64
+    priv info: Span
+}
+
+/// Opening ATX heading metadata without allocating the heading string.
+@derive(Copy)
+priv struct AtxSpan {
+    priv level: u64
+    priv st: u64
+    priv en: u64
+}
+
+/// Whether a list marker starts an unordered bullet list or an ordered list with a start number.
+/// For subsequent items in an ordered list, `start` carries that item's incremented ordinal.
+@derive(Copy, Eq, Show)
+pub enum ListKind {
+    Bullet
+    Ordered { start: u64 }
+}
+
+/// The header is parsed once. `cell` indexes the enclosing table's `text` slice; the matching
+/// delimiter supplies its alignment. Pass `cell.slice(table_text)` to `Inlines.parse_cell` so
+/// escaped `\|` markers are unescaped before inline parsing. A `TableLayout` indexes a batch's
+/// `columns` slice, and `body` is the byte offset of the first body row inside that table's `text`.
+@derive(Copy, Eq, Show)
+pub struct TableColumn {
+    pub cell: Span
+    pub align: Align
+}
+
+/// Column slice bounds and body offset for a `Block.Table` event.
+@derive(Copy, Eq, Show)
+pub struct TableLayout {
+    pub start: u64
+    pub end: u64
+    pub body: u64
+}
+
+/// Reusable inline and table scratch buffers plus accumulated link reference definitions.
+/// Passed to `EventStream` batch callbacks so callers can parse inline content via `Inlines.parse`
+/// (or `Inlines.parse_cell` for table cells) without re-allocating scratch arenas or losing
+/// document-scoped reference links.
+pub struct Inlines {
+    priv inl: InlScratch
+    priv cell_buf: Out
+    priv cell_unesc: Out
+    priv dspans: Vec<Span>
+    priv rspans: Vec<Span>
+}
+
+priv fn block_scratch_new() -> Inlines {
+    Inlines {
+        inl: inl_scratch_new(),
+        cell_buf: Out.new(0),
+        cell_unesc: Out.new(0),
+        dspans: [],
+        rspans: [],
+    }
+}
+
+@inline @overflow(wrap)
+priv fn line_at_b(s: [u8], at: u64) -> Line {
+    let n: u64 = s.len
+    let nl: u64 = std.bytes.find_byte(s, at, n, 10u8)
+    let end: u64 = if nl > at && s[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    Line { at, end, next: if nl < n { nl + 1u64 } else { n } }
+}
+
+@inline(always)
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\t' }
+
+@inline
+priv fn after_spaces(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len && is_space(s[i]) { i += 1 }
+    i
+}
+
+@inline(always) @overflow(wrap)
+priv fn blank_between_b(s: [u8], from: u64, to: u64) -> bool {
+    let i: u64 = from
+    while i < to {
+        if !is_space(s[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn run_len_b(s: [u8], from: u64, to: u64, ch: u8) -> u64 {
+    let i: u64 = from
+    while i < to && s[i] == ch { i = i + 1u64 }
+    i - from
+}
+
+/// Both renderers pad ragged rows to the header width, up to a cumulative
+/// allowance for synthetic cells. A wide header followed by many one-cell
+/// rows must not expand to the product of rows and columns.
+@inline
+priv fn row_width(cols: u64, present: u64, through: u64, mut padded: u64) -> u64 {
+    if present >= cols { return cols }
+    let missing = cols - present
+    if padded + missing > 1024 + (through >> 3) { return present }
+    padded += missing
+    cols
+}
+
+/// Openers receive the first non-space offset. Only the container scanner
+/// interprets indentation (in columns, not bytes).
+@inline
+priv fn fence_open_b(s: [u8], at: u64) -> Option<FenceSpan> {
+    let ch = s[at]
+    let run = run_len_b(s, at, s.len, ch)
+    if run < 3 { return .None }
+    let st = at + run
+    if ch == '`' && std.bytes.find_byte(s, st, s.len, '`') < s.len { return .None }
+    .Some(FenceSpan { ch, run, info: Span { start: st, end: s.len } })
+}
+
+@inline
+priv fn atx_open_b(s: [u8], at: u64) -> Option<AtxSpan> {
+    let level = run_len_b(s, at, s.len, '#')
+    if level > 6 { return .None }
+    let after = at + level
+    if after < s.len && !is_space(s[after]) { return .None }
+    let st = after_spaces(s, after)
+    let en = s.len
+    while en > st && is_space(s[en - 1]) { en -= 1 }
+    let k = en
+    while k > st && s[k - 1] == '#' { k -= 1 }
+    if k == st || is_space(s[k - 1]) {
+        en = k
+        while en > st && is_space(s[en - 1]) { en -= 1 }
+    }
+    .Some(AtxSpan { level, st, en })
+}
+
+/// Only called for a prospective `=` or `-` underline.
+@inline
+priv fn setext_level_b(s: [u8], at: u64) -> u64 {
+    let end = at + run_len_b(s, at, s.len, s[at])
+    if !blank_between_b(s, end, s.len) { return 0 }
+    if s[at] == '=' { 1 } else { 2 }
+}
+
+@inline @overflow(wrap)
+priv fn digit_run_b(s: [u8], from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i < to && std.text.is_ascii_digit(s[i]) { i = i + 1u64 }
+    i - from
+}
+
+@inline @overflow(wrap)
+priv fn parse_small_u64_b(s: [u8], from: u64, to: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in from..to { v = v * 10u64 + (s[i] - 48u8).to_u64() }
+    v
+}
+
+@inline
+priv fn strip_task_b(s: [u8], st: u64, en: u64) -> (TaskState, u64) {
+    if en - st >= 4u64
+        && s[st] == '['
+        && (s[st + 1u64] == ' ' || s[st + 1u64] == 120u8 || s[st + 1u64] == 88u8)
+        && s[st + 2u64] == ']'
+        && is_space(s[st + 3u64])
+    {
+        let state: TaskState = if s[st + 1u64] != ' ' { TaskState.Checked } else { TaskState.Unchecked }
+        (state, st + 4u64)
+    } else {
+        (TaskState.None, st)
+    }
+}
+
+/// Whether the backslash run before `i` makes it escaped.
+@inline(always) @overflow(wrap)
+priv fn escaped_at_b(s: [u8], i: u64) -> bool {
+    let n: u64 = 0u64
+    let k: u64 = i
+    while k > 0u64 && s[k - 1u64] == '\\' { n = n + 1u64; k = k - 1u64 }
+    (n & 1u64) == 1u64
+}
+
+/// Next unescaped `|` in `s[from..en]` outside matched backtick code spans (anchored at `base`),
+/// or `en` when none exists. Uses the SIMD single-byte scan when `has_ticks` is false and falls
+/// back lazily to an O(N) backtick table otherwise.
+@inline @overflow(wrap)
+priv fn next_row_pipe(s: [u8], base: u64, from: u64, en: u64, has_ticks: bool, may_escape: bool, mut ticks: LazyVec) -> u64 {
+    let i: u64 = from
+    while i < en {
+        let hit: u64 = if has_ticks {
+            std.bytes.find_byte2(s, i, en, 124u8, 96u8)
+        } else {
+            std.bytes.find_byte(s, i, en, 124u8)
+        }
+        if hit >= en { return en }
+        if has_ticks && s[hit] == 96u8 {
+            if may_escape && escaped_at_b(s, hit) {
+                i = hit + 1u64
+            } else {
+                let nticks: u64 = run_len_b(s, hit, en, 96u8)
+                i = match lazy_find_tick_in(mut ticks, s[base..en], hit - base, nticks) {
+                    .Some(rel) => base + rel + nticks,
+                    .None => hit + nticks,
+                }
+            }
+        } else if !may_escape || !escaped_at_b(s, hit) {
+            return hit
+        } else {
+            i = hit + 1u64
+        }
+    }
+    en
+}
+
+/// Whether `s[from..to]` contains an unescaped `|` outside matched backtick code spans.
+@inline @overflow(wrap)
+priv fn has_unescaped_pipe_b(s: [u8], from: u64, to: u64) -> bool {
+    let has_ticks: bool = std.bytes.find_byte(s, from, to, 96u8) < to
+    let ticks: LazyVec = LazyVec.Direct
+    next_row_pipe(s, from, from, to, has_ticks, true, mut ticks) < to
+}
+
+/// Replaces unescaped `\|` with `|` inside `s[from..to]` into `dst`.
+@overflow(wrap)
+priv fn unescape_pipes_into(mut dst: Out, s: [u8], from: u64, to: u64) {
+    let seg: u64 = from
+    let i: u64 = from
+    while i < to {
+        let hit: u64 = std.bytes.find_byte(s, i, to, 124u8)
+        if hit >= to { break }
+        if escaped_at_b(s, hit) && hit > from {
+            out_bytes(mut dst, s[seg..hit - 1u64])
+            out_byte(mut dst, 124u8)
+            seg = hit + 1u64
+        }
+        i = hit + 1u64
+    }
+    if seg < to { out_bytes(mut dst, s[seg..to]) }
+}
+
+@inline(always) @overflow(wrap)
+priv fn push_trimmed_span(s: [u8], seg: u64, end: u64, mut out: Vec<Span>) {
+    let cs: u64 = seg
+    let ce: u64 = end
+    if cs < ce && s[cs] == ' ' { cs = cs + 1u64 }
+    if cs < ce && s[cs] <= 32u8 {
+        while cs < ce && md_is_ascii_space(s[cs]) { cs = cs + 1u64 }
+    }
+    if ce > cs && s[ce - 1u64] == ' ' { ce = ce - 1u64 }
+    if ce > cs && s[ce - 1u64] <= 32u8 {
+        while ce > cs && md_is_ascii_space(s[ce - 1u64]) { ce = ce - 1u64 }
+    }
+    out.push(Span { start: cs, end: ce })
+}
+
+/// Splits row `s[from..to]` into trimmed byte spans inside `s` without allocating strings,
+/// keeping `|` inside matched backtick code spans together with its cell.
+/// Scans 32 bytes at a time for `|` and `` ` ``; handles matched single-backtick spans inline
+/// and only falls back to `next_row_pipe` / `LazyVec` on multi-backtick or unmatched runs.
+@overflow(wrap)
+priv fn split_row_spans_ex(s: [u8], from: u64, to: u64, may_escape: bool, mut out: Vec<Span>) {
+    out.clear()
+    let st: u64 = from
+    let en: u64 = to
+    while st < en && is_space(s[st]) { st = st + 1u64 }
+    while en > st && is_space(s[en - 1u64]) { en = en - 1u64 }
+    if st < en && s[st] == 124u8 { st = st + 1u64 }
+    if en > st && s[en - 1u64] == 124u8 && (!may_escape || !escaped_at_b(s, en - 1u64)) { en = en - 1u64 }
+    let sub: [u8] = s[0u64..en]
+    let fallback: bool = false
+    let pipe_v = std.simd.u8x32.splat(124u8)
+    let tick_v = std.simd.u8x32.splat(96u8)
+    let seg: u64 = st
+    let p: u64 = st
+    let skip_to: u64 = st
+    if en >= 32u64 {
+        let lim32: u64 = en - 32u64
+        while p <= lim32 {
+            let v = std.simd.u8x32.load(sub, p)
+            let m: u64 = ((v == pipe_v) | (v == tick_v)).bitmask().to_u64()
+            while m != 0u64 {
+                let hit: u64 = p + m.trailing_zeros()
+                m = m & (m - 1u64)
+                if hit < skip_to { continue }
+                if sub[hit] == 124u8 {
+                    if !may_escape || hit == 0u64 || sub[hit - 1u64] != '\\' || !escaped_at_b(sub, hit) {
+                        push_trimmed_span(sub, seg, hit, mut out)
+                        seg = hit + 1u64
+                    }
+                } else {
+                    if may_escape && hit > 0u64 && sub[hit - 1u64] == '\\' && escaped_at_b(sub, hit) {
+                        continue
+                    }
+                    if hit + 1u64 >= en || sub[hit + 1u64] == 96u8 {
+                        fallback = true
+                        break
+                    }
+                    let j: u64 = hit + 1u64
+                    while j < en && sub[j] != 96u8 { j += 1u64 }
+                    if j >= en || (j + 1u64 < en && sub[j + 1u64] == 96u8) {
+                        fallback = true
+                        break
+                    }
+                    skip_to = j + 1u64
+                }
+            }
+            if fallback { break }
+            p += 32u64
+            if skip_to > p { p = skip_to }
+        }
+    }
+    if !fallback {
+        while p < en {
+            let b: u8 = sub[p]
+            if b == 124u8 {
+                if !may_escape || p == 0u64 || sub[p - 1u64] != '\\' || !escaped_at_b(sub, p) {
+                    push_trimmed_span(sub, seg, p, mut out)
+                    seg = p + 1u64
+                }
+                p += 1u64
+            } else if b == 96u8 {
+                if may_escape && p > 0u64 && sub[p - 1u64] == '\\' && escaped_at_b(sub, p) {
+                    p += 1u64
+                } else if p + 1u64 >= en || sub[p + 1u64] == 96u8 {
+                    fallback = true
+                    break
+                } else {
+                    let j: u64 = p + 1u64
+                    while j < en && sub[j] != 96u8 { j += 1u64 }
+                    if j >= en || (j + 1u64 < en && sub[j + 1u64] == 96u8) {
+                        fallback = true
+                        break
+                    }
+                    p = j + 1u64
+                }
+            } else {
+                p += 1u64
+            }
+        }
+    }
+    if fallback {
+        let ticks: LazyVec = LazyVec.Direct
+        let scan_from: u64 = seg
+        while scan_from < en {
+            let hit: u64 = next_row_pipe(s, st, scan_from, en, true, may_escape, mut ticks)
+            if hit >= en { break }
+            push_trimmed_span(s, scan_from, hit, mut out)
+            scan_from = hit + 1u64
+        }
+        push_trimmed_span(s, scan_from, en, mut out)
+        return
+    }
+    push_trimmed_span(s, seg, en, mut out)
+}
+
+priv fn split_row_spans(s: [u8], from: u64, to: u64, mut out: Vec<Span>) {
+    split_row_spans_ex(s, from, to, true, mut out)
+}
+
+/// Split one pipe-table row line into trimmed cell spans indexing `row`, clearing `out` first.
+/// Pipes inside matched backtick code spans and escaped `\|` sequences stay within their cell;
+/// pass each sliced header or body cell to `Inlines.parse_cell` to unescape `\|` before parsing
+/// its inline content (including inside code spans).
+pub fn split_table_row(row: [u8], mut out: Vec<Span>) {
+    split_row_spans(row, 0, row.len, mut out)
+}
+
+@inline @overflow(wrap)
+priv fn align_of_b(s: [u8], from: u64, to: u64) -> Option<Align> {
+    let st: u64 = from
+    let en: u64 = to
+    while st < en && md_is_ascii_space(s[st]) { st = st + 1u64 }
+    while en > st && md_is_ascii_space(s[en - 1u64]) { en = en - 1u64 }
+    if st >= en { return .None }
+    let left: bool = s[st] == ':'
+    if left { st = st + 1u64 }
+    let right: bool = en > st && s[en - 1u64] == ':'
+    if right { en = en - 1u64 }
+    if en <= st { return .None }
+    for i in st..en { if s[i] != '-' { return .None } }
+    .Some(if left && right { Align.Center } else if right { Align.Right } else if left { Align.Left } else { Align.None })
+}

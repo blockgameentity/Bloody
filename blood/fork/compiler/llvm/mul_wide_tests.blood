@@ -1,0 +1,428 @@
+/// Tests for pairing same-block unsigned `IntMulHigh` and `IntMulWrap` operations onto a single
+/// double-width `mul nuw` so LLVM keeps both halves linked past `ConstantHoisting` and emits one
+/// `mulxq` (zero `imulq`) for constant-operand `std.u64.mul_wide` on `x86-64-v3`.
+namespace compiler;
+
+priv const WM_SECRET_POS: u64 = 0x2d35_8dcc_aa6c_78a5
+priv const WM_SECRET_NEG: u64 = 0x8bb8_4b93_962e_acc9
+priv const WM_SECRET_ALT: u64 = 0x4b33_a62e_d433_d4a3
+
+@derive(Copy, Eq)
+priv enum WmOrder { HiFirst, LoFirst }
+
+@derive(Copy, Eq)
+priv enum WmShape {
+    Same
+    Commuted
+    BetweenLocalStore
+    BetweenMutateLhs
+    BetweenBlackBox
+}
+
+@derive(Copy, Eq)
+priv enum WmConstSide { Lhs, Rhs }
+
+@derive(Copy, Eq)
+priv enum WmSplit { Unpaired, CrossBlock }
+
+priv fn wm_own_inst(op: BirOp, own: Option<OwnershipOp>) -> BirInst {
+    BirInst { op: op.clone(), ownership: own.clone(), origin: .None, body_start: 0, body_len: 0 }
+}
+
+priv fn wm_place(slot: u32) -> BirPlace {
+    BirPlace { root: slot, projections: [] }
+}
+
+priv fn wm_load_copy(dst: u32, slot: u32) -> BirInst {
+    let p = wm_place(slot)
+    wm_own_inst(.LoadPlace { dst, place: p.clone() }, .Some(OwnershipOp.Copy { dst, access: .Root { at: p } }))
+}
+
+priv fn wm_plain(op: BirOp) -> BirInst {
+    wm_own_inst(op, .None)
+}
+
+priv fn wm_store_fill(slot: u32, src: u32) -> BirInst {
+    let p = wm_place(slot)
+    wm_own_inst(.StorePlace { place: p.clone(), src }, .Some(OwnershipOp.Fill { access: .Root { at: p }, src: .Consume { reg: src } }))
+}
+
+priv fn wm_count_fn(mut f: BirFunction) {
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let blocks: Vec<BlockOwnership> = [
+        BlockOwnership {
+            dead_on_entry: [],
+            entry: [],
+            insts: Vec.filled(b.insts.len(), InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }),
+        }
+        for b in f.blocks
+    ]
+    f.counted = .Some(FnOwnership {
+        regs: Vec.filled(f.reg_types.len(), no_rc),
+        slots: Vec.filled(f.slots.len(), no_rc),
+        blocks,
+    })
+}
+
+priv fn wm_emit_single(move m: BirModule, move f: BirFunction, id: u64, target: str) -> str fails { Malformed, BodyGap } {
+    let refs: Vec<BirRef> = [tcallee(id)]
+    for r in m.refs { refs.push(r) }
+    m.refs = refs
+    m.functions.push(BirFunctionEntry { def: 0, function: move f })
+    let wire = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: move m, library: .None }
+    emit_fn_unit(ir_probe_unit(wire, [])?)?
+}
+
+/// Emits a two-parameter unsigned `hi ^ lo` fixture across all widths and `WmShape` variants.
+priv fn wm_mix_ir(sc: BirScalar, id: u64, order: WmOrder, shape: WmShape) -> str fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(sc)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+        BirParam { name: "c", slot: 2, ty: 1, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
+        BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
+        BirSlot { id: 2, name: "c", ty: 1, kind: .ParamValue },
+        BirSlot { id: 3, name: "tmp", ty: 1, kind: .Local },
+    ]
+    let first_op: BirBinOp = match order { .HiFirst => .IntMulHigh, .LoFirst => .IntMulWrap }
+    let second_op: BirBinOp = match order { .HiFirst => .IntMulWrap, .LoFirst => .IntMulHigh }
+    let insts: Vec<BirInst> = [
+        wm_load_copy(0, 0),
+        wm_load_copy(1, 1),
+        wm_plain(.Binary { dst: 2, operand_ty: 1, op: first_op, lhs: 0, rhs: 1 }),
+    ]
+    match shape {
+        .Same | .Commuted => ()
+        .BetweenLocalStore => { insts.push(wm_store_fill(3, 2)) }
+        .BetweenMutateLhs => {
+            insts.push(wm_load_copy(7, 2))
+            insts.push(wm_store_fill(0, 7))
+        }
+        .BetweenBlackBox => {
+            insts.push(wm_plain(.BlackBox { dst: 7, ty: 1, src: 2 }))
+        }
+    }
+    insts.push(wm_load_copy(3, 0))
+    insts.push(wm_load_copy(4, 1))
+    let (sl, sr) = if shape is .Commuted { (4u32, 3u32) } else { (3u32, 4u32) }
+    insts.push(wm_plain(.Binary { dst: 5, operand_ty: 1, op: second_op, lhs: sl, rhs: sr }))
+    insts.push(wm_plain(.Binary { dst: 6, operand_ty: 1, op: .BitXor, lhs: 2, rhs: 5 }))
+    let regs = Vec.filled(8, 1u32)
+    let f = ir_probe_fn(0, params, slots, 1, regs, [], 6)
+    f.blocks = [BirBlock { id: 0, label: "entry", insts, term: .Return { value: 6, origin: .None }, loop_origin: .None }]
+    wm_count_fn(mut f)
+    wm_emit_single(move m, move f, id, "x86_64-unknown-linux-gnu")?
+}
+
+/// Emits a `std.u64.mul_wide`-shaped function returning `struct Wide { hi: u64, lo: u64 }`.
+priv fn wm_struct_ir(id: u64, order: WmOrder, target: str) -> str fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(.U64), BirTypeNode.Struct { def: 1 }]
+    m.refs = [tlayout(id + 100)]
+    m.structs = [BirStructDef { def: 1, fields: fields([("hi", 1u32), ("lo", 1u32)]), field_ranges: no_ranges(), copy: true }]
+    let params: Vec<BirParam> = [
+        BirParam { name: "lhs", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "rhs", slot: 1, ty: 1, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "lhs", ty: 1, kind: .ParamValue },
+        BirSlot { id: 1, name: "rhs", ty: 1, kind: .ParamValue },
+    ]
+    let first_op: BirBinOp = match order { .HiFirst => .IntMulHigh, .LoFirst => .IntMulWrap }
+    let second_op: BirBinOp = match order { .HiFirst => .IntMulWrap, .LoFirst => .IntMulHigh }
+    let (hi_r, lo_r) = match order { .HiFirst => (2u32, 5u32), .LoFirst => (5u32, 2u32) }
+    let insts: Vec<BirInst> = [
+        wm_load_copy(0, 0),
+        wm_load_copy(1, 1),
+        wm_plain(.Binary { dst: 2, operand_ty: 1, op: first_op, lhs: 0, rhs: 1 }),
+        wm_load_copy(3, 0),
+        wm_load_copy(4, 1),
+        wm_plain(.Binary { dst: 5, operand_ty: 1, op: second_op, lhs: 3, rhs: 4 }),
+        wm_plain(.MakeStruct { dst: 6, struct_hash: 1, fields: [hi_r, lo_r] }),
+    ]
+    let regs: Vec<u32> = [1, 1, 1, 1, 1, 1, 2]
+    let f = ir_probe_fn(0, params, slots, 2, regs, [], 6)
+    f.inline_hint = true
+    f.blocks = [BirBlock { id: 0, label: "entry", insts, term: .Return { value: 6, origin: .None }, loop_origin: .None }]
+    wm_count_fn(mut f)
+    let ir = wm_emit_single(move m, move f, id, target)?
+    ir.replace("define hidden fastcc ", "define internal fastcc ")
+}
+
+/// Emits `let y = x ^ C; mul_hi(C, y) ^ wrapping_mul(C, y)` (or reversed) with direct `Const` ops,
+/// reproducing the exact two-use 64-bit constant shape that triggers LLVM `ConstantHoisting`.
+priv fn wm_inline_const_ir(id: u64, bits: u64, side: WmConstSide) -> str fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(.U64)]
+    let params: Vec<BirParam> = [BirParam { name: "x", slot: 0, ty: 1, convention: .Read }]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "x", ty: 1, kind: .ParamValue },
+        BirSlot { id: 1, name: "y", ty: 1, kind: .Local },
+    ]
+    let (hl, hr) = match side { .Lhs => (3u32, 4u32), .Rhs => (4u32, 3u32) }
+    let (ll, lr) = match side { .Lhs => (6u32, 7u32), .Rhs => (7u32, 6u32) }
+    let insts: Vec<BirInst> = [
+        wm_load_copy(0, 0),
+        wm_plain(.Const { dst: 1, value: .Scalar { scalar: .U64, bits } }),
+        wm_plain(.Binary { dst: 2, operand_ty: 1, op: .BitXor, lhs: 0, rhs: 1 }),
+        wm_store_fill(1, 2),
+        wm_plain(.Const { dst: 3, value: .Scalar { scalar: .U64, bits } }),
+        wm_load_copy(4, 1),
+        wm_plain(.Binary { dst: 5, operand_ty: 1, op: .IntMulHigh, lhs: hl, rhs: hr }),
+        wm_plain(.Const { dst: 6, value: .Scalar { scalar: .U64, bits } }),
+        wm_load_copy(7, 1),
+        wm_plain(.Binary { dst: 8, operand_ty: 1, op: .IntMulWrap, lhs: ll, rhs: lr }),
+        wm_plain(.Binary { dst: 9, operand_ty: 1, op: .BitXor, lhs: 5, rhs: 8 }),
+    ]
+    let regs = Vec.filled(10, 1u32)
+    let f = ir_probe_fn(0, params, slots, 1, regs, [], 9)
+    f.blocks = [BirBlock { id: 0, label: "entry", insts, term: .Return { value: 9, origin: .None }, loop_origin: .None }]
+    wm_count_fn(mut f)
+    wm_emit_single(move m, move f, id, "x86_64-unknown-linux-gnu")?
+}
+
+/// Emits an unpaired `IntMulHigh` or a cross-block split pair to verify neither is rewritten.
+priv fn wm_unpaired_and_split_ir(id: u64, split: WmSplit) -> str fails { Malformed, BodyGap } {
+    let m = empty_module()
+    m.types = [.Unit, ty_scalar(.U64)]
+    let params: Vec<BirParam> = [
+        BirParam { name: "a", slot: 0, ty: 1, convention: .Read },
+        BirParam { name: "b", slot: 1, ty: 1, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "a", ty: 1, kind: .ParamValue },
+        BirSlot { id: 1, name: "b", ty: 1, kind: .ParamValue },
+    ]
+    let regs = Vec.filled(7, 1u32)
+    let ret_r: u32 = match split { .CrossBlock => 6, .Unpaired => 2 }
+    let f = ir_probe_fn(0, params, slots, 1, regs, [], ret_r)
+    let b0: Vec<BirInst> = [
+        wm_load_copy(0, 0),
+        wm_load_copy(1, 1),
+        wm_plain(.Binary { dst: 2, operand_ty: 1, op: .IntMulHigh, lhs: 0, rhs: 1 }),
+    ]
+    if split is .CrossBlock {
+        let b1: Vec<BirInst> = [
+            wm_load_copy(3, 0),
+            wm_load_copy(4, 1),
+            wm_plain(.Binary { dst: 5, operand_ty: 1, op: .IntMulWrap, lhs: 3, rhs: 4 }),
+            wm_plain(.Binary { dst: 6, operand_ty: 1, op: .BitXor, lhs: 2, rhs: 5 }),
+        ]
+        f.blocks = [
+            BirBlock { id: 0, label: "entry", insts: b0, term: .Jump { target: 1 }, loop_origin: .None },
+            BirBlock { id: 1, label: "next", insts: b1, term: .Return { value: 6, origin: .None }, loop_origin: .None },
+        ]
+    } else {
+        f.blocks = [BirBlock { id: 0, label: "entry", insts: b0, term: .Return { value: 2, origin: .None }, loop_origin: .None }]
+    }
+    wm_count_fn(mut f)
+    wm_emit_single(move m, move f, id, "x86_64-unknown-linux-gnu")?
+}
+
+/// Counts lines inside assembly function `name:` (stopping at the next `.Lfunc_end` or `.size`)
+/// that contain the exact tab-delimited mnemonic `\t<mnem>\t` (or `\t<mnem> `).
+priv fn wm_count_mnem(asm: str, fn_name: str, mnem: str) -> u64 {
+    let in_fn = false
+    let count: u64 = 0
+    let header = "$fn_name:"
+    let pat_tab = "\t$mnem\t"
+    let pat_sp = "\t$mnem "
+    for line in asm.split("\n") {
+        if line.starts_with(header) {
+            in_fn = true
+            continue
+        }
+        if !in_fn { continue }
+        if line.starts_with(".Lfunc_end") || line.starts_with("\t.size") || line.starts_with("\t.cfi_endproc") {
+            break
+        }
+        if line.contains(pat_tab) || line.contains(pat_sp) { count += 1 }
+    }
+    count
+}
+
+test "same-block IntMulHigh and IntMulWrap share one wide mul nuw across widths, orders, and local stores, and bail out on mutation or splits" {
+    for (sc, bw, id) in [(BirScalar.U8, 8u64, 9101u64), (.U16, 16u64, 9102u64), (.U32, 32u64, 9103u64), (.U64, 64u64, 9104u64)] {
+        let ir = wm_mix_ir(sc, id, .HiFirst, .Same)?
+        assert ir.contains("%mw_p_0 = mul nuw i${bw * 2} %mw_l_0, %mw_r_0")
+        assert ir.contains(" = trunc i${bw * 2} %mw_p_0 to i$bw")
+        assert !ir.contains(" = mul i$bw ")
+    }
+
+    let ir_lo = wm_mix_ir(.U64, 9105, .LoFirst, .Same)?
+    assert ir_lo.contains("%mw_p_0 = mul nuw i128 %mw_l_0, %mw_r_0")
+    assert ir_lo.contains(" = trunc i128 %mw_p_0 to i64")
+    assert ir_lo.contains("%mw_h_0 = lshr i128 %mw_p_0, 64")
+    assert !ir_lo.contains(" = mul i64 ")
+
+    let ir_comm = wm_mix_ir(.U64, 9106, .HiFirst, .Commuted)?
+    assert ir_comm.contains("%mw_p_0 = mul nuw i128")
+    assert !ir_comm.contains(" = mul i64 ")
+
+    let ir_tmp = wm_mix_ir(.U64, 9107, .HiFirst, .BetweenLocalStore)?
+    assert ir_tmp.contains("%mw_p_0 = mul nuw i128")
+    assert !ir_tmp.contains(" = mul i64 ")
+
+    let ir_mut = wm_mix_ir(.U64, 9108, .HiFirst, .BetweenMutateLhs)?
+    assert ir_mut.contains("%mh_p_0 = mul i128")
+    assert ir_mut.contains(" = mul i64 ")
+    assert !ir_mut.contains("%mw_p_0")
+
+    let ir_bb = wm_mix_ir(.U64, 9109, .HiFirst, .BetweenBlackBox)?
+    assert ir_bb.contains("%mh_p_0 = mul i128")
+    assert ir_bb.contains(" = mul i64 ")
+    assert !ir_bb.contains("%mw_p_0")
+
+    let ir_cl = wm_inline_const_ir(9110, WM_SECRET_POS, .Lhs)?
+    assert ir_cl.contains("%mw_p_0 = mul nuw i128")
+    assert !ir_cl.contains(" = mul i64 ")
+
+    let ir_cr = wm_inline_const_ir(9111, WM_SECRET_POS, .Rhs)?
+    assert ir_cr.contains("%mw_p_0 = mul nuw i128")
+    assert !ir_cr.contains(" = mul i64 ")
+
+    let ir_only = wm_unpaired_and_split_ir(9112, .Unpaired)?
+    assert ir_only.contains("%mh_p_0 = mul i128")
+    assert !ir_only.contains("%mw_p_0")
+
+    let ir_split = wm_unpaired_and_split_ir(9113, .CrossBlock)?
+    assert ir_split.contains("%mh_p_0 = mul i128")
+    assert ir_split.contains(" = mul i64 ")
+    assert !ir_split.contains("%mw_p_0")
+}
+
+test "clang lowers constant-operand u64 mul_wide to a single mulxq with zero imulq on x86-64-v3 and matches uint128 parity" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let id_wide: u64 = 9201
+        let id_wide_lo: u64 = 9202
+        let id_cl: u64 = 9203
+        let id_cr: u64 = 9204
+        let id_mut: u64 = 9205
+
+        let sym_wide = fn_symbol(tsym(id_wide))
+        let sym_wide_lo = fn_symbol(tsym(id_wide_lo))
+        let sym_cl = fn_symbol(tsym(id_cl))
+        let sym_cr = fn_symbol(tsym(id_cr))
+        let sym_mut = fn_symbol(tsym(id_mut))
+
+        let pos_s = "${WM_SECRET_POS.to_i64()}"
+        let neg_s = "${WM_SECRET_NEG.to_i64()}"
+        let alt_s = "${WM_SECRET_ALT.to_i64()}"
+
+        let mod_ir = wm_struct_ir(id_wide, .HiFirst, "x86_64-unknown-linux-gnu")?
+        mod_ir.push("\ndefine { i64, i64 } @c_mul_wide(i64 %a, i64 %b) {\n  %w = call fastcc { i64, i64 } $sym_wide(i64 %a, i64 %b)\n  ret { i64, i64 } %w\n}\n")
+        mod_ir.push("\ndefine i64 @const_lhs_pos(i64 %x) {\n  %y = xor i64 %x, $pos_s\n  %w = call fastcc { i64, i64 } $sym_wide(i64 $pos_s, i64 %y)\n  %hi = extractvalue { i64, i64 } %w, 0\n  %lo = extractvalue { i64, i64 } %w, 1\n  %r = xor i64 %hi, %lo\n  ret i64 %r\n}\n")
+        mod_ir.push("\ndefine i64 @const_rhs_pos(i64 %x) {\n  %y = xor i64 %x, $pos_s\n  %w = call fastcc { i64, i64 } $sym_wide(i64 %y, i64 $pos_s)\n  %hi = extractvalue { i64, i64 } %w, 0\n  %lo = extractvalue { i64, i64 } %w, 1\n  %r = xor i64 %hi, %lo\n  ret i64 %r\n}\n")
+        mod_ir.push("\ndefine { i64, i64 } @const_lhs_pos_ret(i64 %x) {\n  %y = xor i64 %x, $pos_s\n  %w = call fastcc { i64, i64 } $sym_wide(i64 $pos_s, i64 %y)\n  ret { i64, i64 } %w\n}\n")
+        mod_ir.push("\ndefine { i64, i64 } @const_rhs_pos_ret(i64 %x) {\n  %y = xor i64 %x, $pos_s\n  %w = call fastcc { i64, i64 } $sym_wide(i64 %y, i64 $pos_s)\n  ret { i64, i64 } %w\n}\n")
+        mod_ir.push("\ndefine i64 @const_lhs_neg(i64 %x) {\n  %y = xor i64 %x, $neg_s\n  %w = call fastcc { i64, i64 } $sym_wide(i64 $neg_s, i64 %y)\n  %hi = extractvalue { i64, i64 } %w, 0\n  %lo = extractvalue { i64, i64 } %w, 1\n  %r = xor i64 %hi, %lo\n  ret i64 %r\n}\n")
+        mod_ir.push("\ndefine i64 @loop_rapid_mix(i64 %n, i64 %init) {\nentry:\n  br label %loop\nloop:\n  %i = phi i64 [ 0, %entry ], [ %ni, %loop ]\n  %h = phi i64 [ %init, %entry ], [ %nh, %loop ]\n  %y = xor i64 %h, $alt_s\n  %w = call fastcc { i64, i64 } $sym_wide(i64 $neg_s, i64 %y)\n  %hi = extractvalue { i64, i64 } %w, 0\n  %lo = extractvalue { i64, i64 } %w, 1\n  %m = xor i64 %hi, %lo\n  %nh = xor i64 %m, %h\n  %ni = add i64 %i, 1\n  %done_c = icmp eq i64 %ni, %n\n  br i1 %done_c, label %done, label %loop\ndone:\n  ret i64 %nh\n}\n")
+
+        let lo_ir = wm_struct_ir(id_wide_lo, .LoFirst, "x86_64-unknown-linux-gnu")?
+        lo_ir.push("\ndefine { i64, i64 } @c_mul_wide_lo(i64 %a, i64 %b) {\n  %w = call fastcc { i64, i64 } $sym_wide_lo(i64 %a, i64 %b)\n  ret { i64, i64 } %w\n}\n")
+        lo_ir.push("\ndefine i64 @lo_const_lhs_pos(i64 %x) {\n  %y = xor i64 %x, $pos_s\n  %w = call fastcc { i64, i64 } $sym_wide_lo(i64 $pos_s, i64 %y)\n  %hi = extractvalue { i64, i64 } %w, 0\n  %lo = extractvalue { i64, i64 } %w, 1\n  %r = xor i64 %hi, %lo\n  ret i64 %r\n}\n")
+
+        let cl_ir = wm_inline_const_ir(id_cl, WM_SECRET_POS, .Lhs)?.replace("define hidden fastcc ", "define internal fastcc ")
+        cl_ir.push("\ndefine i64 @inline_cl(i64 %x) {\n  %r = call fastcc i64 $sym_cl(i64 %x)\n  ret i64 %r\n}\n")
+        let cr_ir = wm_inline_const_ir(id_cr, WM_SECRET_POS, .Rhs)?.replace("define hidden fastcc ", "define internal fastcc ")
+        cr_ir.push("\ndefine i64 @inline_cr(i64 %x) {\n  %r = call fastcc i64 $sym_cr(i64 %x)\n  ret i64 %r\n}\n")
+        let mut_ir = wm_mix_ir(.U64, id_mut, .HiFirst, .BetweenMutateLhs)?
+        mut_ir.push("\ndefine i64 @c_mut_mix(i64 %a, i64 %b, i64 %c) {\n  %r = call fastcc i64 $sym_mut(i64 %a, i64 %b, i64 %c)\n  ret i64 %r\n}\n")
+
+        let dir = std.os.temp_dir("/tmp", "blood-mulwide")?
+        defer { let _ = try std.os.remove_all(dir) }
+        shard_test_write("$dir/wide.ll", mod_ir)?
+        shard_test_write("$dir/wide_lo.ll", lo_ir)?
+        shard_test_write("$dir/cl.ll", cl_ir)?
+        shard_test_write("$dir/cr.ll", cr_ir)?
+        shard_test_write("$dir/mut.ll", mut_ir)?
+
+        let _ = shard_test_command(["-c", "set -e; cc=\"$$1\"; d=\"$$2\"; \"$$cc\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O3 -march=x86-64-v3 -S \"$$d/wide.ll\" -o \"$$d/wide_v3.s\"; \"$$cc\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O2 -march=x86-64-v3 -S \"$$d/wide.ll\" -o \"$$d/wide_v3_o2.s\"; \"$$cc\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O3 -march=x86-64 -S \"$$d/wide.ll\" -o \"$$d/wide_base.s\"; \"$$cc\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O0 -march=x86-64-v3 -S \"$$d/wide.ll\" -o /dev/null; \"$$cc\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O3 -march=x86-64-v3 -S \"$$d/wide_lo.ll\" -o \"$$d/wide_lo_v3.s\"; \"$$cc\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O3 -march=x86-64-v3 -S \"$$d/cl.ll\" -o \"$$d/cl_v3.s\"; \"$$cc\" --target=x86_64-unknown-linux-gnu -Wno-override-module -O3 -march=x86-64-v3 -S \"$$d/cr.ll\" -o \"$$d/cr_v3.s\"; \"$$cc\" --target=aarch64-unknown-linux-gnu -Wno-override-module -O3 -S \"$$d/wide.ll\" -o /dev/null; \"$$cc\" --target=wasm32-unknown-unknown -Wno-override-module -O3 -S \"$$d/wide.ll\" -o /dev/null", "sh", cc.clone(), dir.clone()])?
+
+        let (asm_v3, asm_o2, asm_base, asm_lo, asm_cl, asm_cr) = provide { std.sys.SystemFs } {
+            (
+                std.sys.Fs.read_text("$dir/wide_v3.s")?,
+                std.sys.Fs.read_text("$dir/wide_v3_o2.s")?,
+                std.sys.Fs.read_text("$dir/wide_base.s")?,
+                std.sys.Fs.read_text("$dir/wide_lo_v3.s")?,
+                std.sys.Fs.read_text("$dir/cl_v3.s")?,
+                std.sys.Fs.read_text("$dir/cr_v3.s")?,
+            )
+        }
+
+        for name in ["c_mul_wide", "const_lhs_pos", "const_rhs_pos", "const_lhs_pos_ret", "const_rhs_pos_ret", "const_lhs_neg"] {
+            assert wm_count_mnem(asm_v3, name, "mulxq") == 1
+            assert wm_count_mnem(asm_v3, name, "imulq") == 0
+            assert wm_count_mnem(asm_o2, name, "mulxq") == 1
+            assert wm_count_mnem(asm_o2, name, "imulq") == 0
+            assert wm_count_mnem(asm_base, name, "mulq") == 1
+            assert wm_count_mnem(asm_base, name, "imulq") == 0
+        }
+        assert wm_count_mnem(asm_v3, "loop_rapid_mix", "mulxq") >= 1
+        assert wm_count_mnem(asm_v3, "loop_rapid_mix", "imulq") == 0
+        assert wm_count_mnem(asm_lo, "lo_const_lhs_pos", "mulxq") == 1
+        assert wm_count_mnem(asm_lo, "lo_const_lhs_pos", "imulq") == 0
+        assert wm_count_mnem(asm_cl, "inline_cl", "mulxq") == 1
+        assert wm_count_mnem(asm_cl, "inline_cl", "imulq") == 0
+        assert wm_count_mnem(asm_cr, "inline_cr", "mulxq") == 1
+        assert wm_count_mnem(asm_cr, "inline_cr", "imulq") == 0
+
+        if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+        let c_src = "#include <assert.h>\n#include <stdint.h>\n"
+        c_src.push("typedef struct { uint64_t hi; uint64_t lo; } Wide;\n")
+        c_src.push("extern Wide c_mul_wide(uint64_t, uint64_t);\n")
+        c_src.push("extern Wide c_mul_wide_lo(uint64_t, uint64_t);\n")
+        c_src.push("extern Wide const_lhs_pos_ret(uint64_t);\n")
+        c_src.push("extern Wide const_rhs_pos_ret(uint64_t);\n")
+        c_src.push("extern uint64_t const_lhs_pos(uint64_t);\n")
+        c_src.push("extern uint64_t const_rhs_pos(uint64_t);\n")
+        c_src.push("extern uint64_t const_lhs_neg(uint64_t);\n")
+        c_src.push("extern uint64_t loop_rapid_mix(uint64_t, uint64_t);\n")
+        c_src.push("extern uint64_t inline_cl(uint64_t);\n")
+        c_src.push("extern uint64_t inline_cr(uint64_t);\n")
+        c_src.push("extern uint64_t c_mut_mix(uint64_t, uint64_t, uint64_t);\n")
+        c_src.push("static const uint64_t CP = 0x2d358dccaa6c78a5ULL;\n")
+        c_src.push("static const uint64_t CN = 0x8bb84b93962eacc9ULL;\n")
+        c_src.push("static const uint64_t CA = 0x4b33a62ed433d4a3ULL;\n")
+        c_src.push("static void check_pair(uint64_t a, uint64_t b, uint64_t c) {\n")
+        c_src.push("  __uint128_t p = (__uint128_t)a * b;\n")
+        c_src.push("  uint64_t hi = (uint64_t)(p >> 64), lo = (uint64_t)p;\n")
+        c_src.push("  Wide w1 = c_mul_wide(a, b); assert(w1.hi == hi && w1.lo == lo);\n")
+        c_src.push("  Wide w2 = c_mul_wide_lo(a, b); assert(w2.hi == hi && w2.lo == lo);\n")
+        c_src.push("  __uint128_t pp = (__uint128_t)CP * (a ^ CP);\n")
+        c_src.push("  Wide wl = const_lhs_pos_ret(a); assert(wl.hi == (uint64_t)(pp >> 64) && wl.lo == (uint64_t)pp);\n")
+        c_src.push("  Wide wr = const_rhs_pos_ret(a); assert(wr.hi == (uint64_t)(pp >> 64) && wr.lo == (uint64_t)pp);\n")
+        c_src.push("  uint64_t mp = (uint64_t)(pp >> 64) ^ (uint64_t)pp;\n")
+        c_src.push("  assert(const_lhs_pos(a) == mp && const_rhs_pos(a) == mp);\n")
+        c_src.push("  assert(inline_cl(a) == mp && inline_cr(a) == mp);\n")
+        c_src.push("  __uint128_t pn = (__uint128_t)CN * (a ^ CN);\n")
+        c_src.push("  assert(const_lhs_neg(a) == ((uint64_t)(pn >> 64) ^ (uint64_t)pn));\n")
+        c_src.push("  uint64_t want_mut = hi ^ (uint64_t)((__uint128_t)c * b);\n")
+        c_src.push("  assert(c_mut_mix(a, b, c) == want_mut);\n")
+        c_src.push("}\n")
+        c_src.push("int main(void) {\n")
+        c_src.push("  uint64_t edges[] = { 0, 1, 2, 3, UINT64_MAX - 1, UINT64_MAX, 1ULL << 63, (1ULL << 63) - 1, 0x100000000ULL, CP, CN, CA };\n")
+        c_src.push("  for (unsigned i = 0; i < 12; i++) for (unsigned j = 0; j < 12; j++) check_pair(edges[i], edges[j], edges[(i + j + 1) % 12]);\n")
+        c_src.push("  uint64_t s = 0x123456789abcdef0ULL;\n")
+        c_src.push("  for (unsigned i = 0; i < 50000; i++) {\n")
+        c_src.push("    s ^= s << 13; s ^= s >> 7; s ^= s << 17; uint64_t a = s;\n")
+        c_src.push("    s ^= s << 13; s ^= s >> 7; s ^= s << 17; uint64_t b = s;\n")
+        c_src.push("    s ^= s << 13; s ^= s >> 7; s ^= s << 17; uint64_t c = s;\n")
+        c_src.push("    check_pair(a, b, c);\n")
+        c_src.push("  }\n")
+        c_src.push("  uint64_t h = 0x123456789abcdef0ULL;\n")
+        c_src.push("  for (unsigned i = 0; i < 17; i++) { __uint128_t p = (__uint128_t)CN * (h ^ CA); h ^= (uint64_t)(p >> 64) ^ (uint64_t)p; }\n")
+        c_src.push("  assert(loop_rapid_mix(17, 0x123456789abcdef0ULL) == h);\n")
+        c_src.push("  return 0;\n")
+        c_src.push("}\n")
+        shard_test_write("$dir/main.c", c_src)?
+        let _ = shard_test_command(["-c", "set -e; cd \"$$1\"; \"$$2\" -O3 -march=x86-64-v3 -Wno-override-module wide.ll wide_lo.ll cl.ll cr.ll mut.ll main.c -o check; ./check", "sh", dir.clone(), cc])?
+    }
+}

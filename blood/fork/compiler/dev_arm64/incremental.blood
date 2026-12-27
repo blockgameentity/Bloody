@@ -1,0 +1,116 @@
+/// Incremental link transaction. New symbols are visible while compiling the
+/// batch (including mutually recursive additions); roll them back on failure.
+/// Existing addresses and space cursors change only after the atomic rename.
+namespace blood.dev_arm64;
+
+pub struct Edit {
+    at: u64
+    bytes: std.bytes.Bytes
+}
+
+struct Transaction {
+    space: Space
+    stats: BackendStats
+    updates: Map<str, Symbol>
+    edits: Vec<Edit>
+    functions: Vec<str>
+}
+
+priv fn transaction(img: Image) -> Transaction {
+    let stats = blank_stats()
+    stats.total_pages = signed_pages(img.mach.limit)
+    Transaction { space: img.space, stats, updates: [], edits: [], functions: [] }
+}
+
+priv fn tx_pointer(mut tx: Transaction, at: u64, value: u64) {
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    bytes.push_u64_le(value)
+    tx.edits.push(Edit { at, bytes })
+}
+
+priv fn stage_function(mut tx: Transaction, img: Image, obj: compiler.ObjImage) fails { blood.dev.BackendFault } {
+    let name = obj.symbols[0].name
+    if tx.updates.contains(name) { fail invalid("duplicate edit $name") }
+    let sym = img.functions.get(name) ?? fail invalid("missing edited definition $name")
+    let size = obj.text.len()
+    let needed = if sym.capacity == 0 {
+        size
+    } else {
+        relocated_len(obj, img.functions, img.imports, sym.body, img.space.entries_end)?
+    }
+    if needed > sym.capacity {
+        let added = sym.capacity == 0
+        if !added { tx.stats.overflowed_slot = true }
+        let (body, capacity) = place_slot(
+            obj, img.functions, img.imports, tx.space.tail, img.space.entries_end,
+        )?
+        let end = body.checked_add(capacity)
+            ?? fail too_large("code reserve exhausted; cold rebuild required")
+        if end > img.mach.got { fail too_large("code reserve exhausted; cold rebuild required") }
+        sym.body = body
+        sym.capacity = capacity
+        tx.space.tail = end
+        tx_pointer(mut tx, dispatch_offset(img.mach,sym),dispatch_value(img.mach,sym))
+        let at = symbol_at(img.mach, sym)
+        if added {
+            let names = tx.space.names
+            let (rows, text) = function_rows(img.mach, name, sym, mut tx.space)?
+            tx.edits.push(Edit { at, bytes: rows })
+            tx.edits.push(Edit { at: names, bytes: text })
+        } else { tx_pointer(mut tx, at + 8, BASE_VM + sym.body) }
+    }
+    let bytes = relocate(obj, img.functions, img.imports, sym.body)?
+    if bytes.len() > sym.capacity { fail too_large("branch veneer overflow") }
+    tx.stats.functions_compiled += 1
+    tx.stats.bytes_compiled += size
+    // Do not dirty the unreachable suffix of a shortened body.
+    tx.edits.push(Edit { at: sym.body, bytes })
+    tx.updates.insert(name.clone(), sym)
+}
+
+priv fn stage_batch(mut tx: Transaction, mut img: Image, objects: Vec<compiler.ObjImage>) fails { blood.dev.BackendFault } {
+    for obj in objects {
+        let name = definition(obj)?
+        if img.functions.contains(name) { continue }
+        let entry = tx.space.entries
+        if entry >= tx.space.entries_end { fail too_large("no free entry") }
+        tx.space.entries += 8
+        tx.functions.push(name.clone())
+        img.functions.insert(name, Symbol { entry })
+    }
+    for obj in objects { stage_function(mut tx, img, obj)? }
+}
+
+/// Only changed and newly reached bodies are passed to the linker. A stale
+/// image, changed import plan or exhausted reserve requires a fresh emit.
+/// `clone_and_swap` takes the shared per-UID writer lock (`image_lock_path`,
+/// ordered after `dev_lock` when both are held) to serialize against concurrent
+/// patches and cold emits.
+pub fn patch_objects(mut img: Image, objects: Vec<compiler.ObjImage>) -> BackendStats needs { std.os.Libc } fails { blood.dev.BackendFault } {
+    provide { std.sys.Host } {
+        patch_profile(mut img, objects)?
+    }
+}
+
+priv fn patch_profile(mut img: Image, objects: Vec<compiler.ObjImage>) -> BackendStats needs { std.sys.Fs, std.sys.Clock, std.os.Libc } fails { blood.dev.BackendFault } {
+    let start = now()
+    let tx = transaction(img)
+    let next = try {
+        stage_batch(mut tx, mut img, objects)?
+        tx.stats.compile_ns = now() - start
+        clone_and_swap(img,tx.edits,mut tx.stats)?
+    } catch { e => {
+        for name in tx.functions { let _ = img.functions.remove(name) }
+        fail e
+    } }
+    for id in tx.updates.keys_view() {
+        if tx.updates.lookup(id) is .Some(sym) { img.functions.insert(id.clone(), sym) }
+    }
+    img.inode = next.inode
+    img.modified = next.modified.ns
+    img.space = tx.space
+    tx.stats.total_ns = now() - start
+    tx.stats.patch_ns = tx.stats.total_ns - tx.stats.compile_ns - tx.stats.sign_ns
+    img.stats = tx.stats
+    tx.stats
+}

@@ -1,0 +1,2021 @@
+/// SVG 1.1 scene parser and immediate-mode renderer with `<defs>`,
+/// `<linearGradient>`, `<use>`, `<g>` inheritance, inline `style="..."`,
+/// `viewBox` / `preserveAspectRatio`, and offscreen group opacity.
+namespace svg
+
+priv const MAX_USE_DEPTH: u64 = 16
+priv const ANCESTOR_SET_THRESHOLD: u64 = 16
+priv const MAX_LAYER_DEPTH: u64 = 16
+priv const MAX_TOTAL_LAYER_BYTES: u64 = 536_870_912
+priv const MAX_RENDER_LAYER_ALLOC_BYTES: u64 = 536_870_912
+priv const MAX_GRAD_HREF_DEPTH: u64 = 64
+priv const MAX_TOTAL_GRAD_STOPS: u64 = 65_536
+priv const MAX_ELEMENT_VISITS: u64 = 1_000_000
+// Per-render work budgets, charged again each time `<use>` repeats a subtree: parsed path
+// commands, one unit per attribute, plus scanned tag/attribute-name/attribute-value bytes (one unit
+// per `ATTR_BYTES_PER_COMMAND` bytes, including `transform` attributes), and derived segments.
+priv const MAX_TOTAL_PATH_COMMANDS: u64 = 8_000_000
+priv const MAX_TOTAL_PATH_SEGMENTS: u64 = 64_000_000
+priv const ATTR_BYTES_PER_COMMAND: u64 = 64
+priv const CLIP_EDGE_EPS: f64 = 1e-6
+
+pub struct RenderState {
+    pub transform: Transform,
+    pub fill: PaintRef,
+    pub stroke: PaintRef,
+    pub color: Rgba8,
+    pub fill_opacity: f64,
+    pub stroke_opacity: f64,
+    pub stroke_width: f64,
+    pub stroke_cap: LineCap,
+    pub stroke_join: LineJoin,
+    pub stroke_miter: f64,
+    pub fill_rule: FillRule,
+    pub display_none: bool,
+    pub visible: bool,
+    pub group_opacity: f64,
+    pub in_defs: bool,
+    pub pushed_ancestor: bool,
+}
+
+priv fn default_state() -> RenderState {
+    RenderState {
+        transform: tf_identity(),
+        fill: .Color(rgba_black()),
+        stroke: .None,
+        color: rgba_black(),
+        fill_opacity: 1.0,
+        stroke_opacity: 1.0,
+        stroke_width: 1.0,
+        stroke_cap: .Butt,
+        stroke_join: .Miter,
+        stroke_miter: 4.0,
+        fill_rule: .NonZero,
+        display_none: false,
+        visible: true,
+        group_opacity: 1.0,
+        in_defs: false,
+        pushed_ancestor: false,
+    }
+}
+
+@derive(Copy)
+priv struct IdEntry {
+    priv id: Span,
+    priv start: u64,
+}
+
+pub struct Viewport {
+    pub width: u64,
+    pub height: u64,
+    pub root_tf: Transform,
+    pub ref_w: f64,
+    pub ref_h: f64,
+}
+
+@derive(Copy, Eq)
+priv enum ViewportKind {
+    NestedSvg,
+    Symbol,
+}
+
+@derive(Copy, Eq)
+priv enum OverflowMode {
+    Clip,
+    Visible,
+}
+
+@derive(Copy)
+priv struct StateMeta {
+    priv overflow: OverflowMode,
+    priv stroke_width_pct: Option<f64>,
+    priv pushed_layer: bool,
+}
+
+@derive(Copy, Eq)
+priv enum DefIndexMode {
+    IdsOnly,
+    WithGradients,
+}
+
+@derive(Copy)
+priv enum StopColor {
+    Solid(Rgba8),
+    CurrentColor,
+}
+
+@derive(Copy)
+priv struct DefFrame {
+    priv color: Rgba8,
+    priv stop_color: StopColor,
+    priv stop_opacity: f64,
+    priv ref_w: f64,
+    priv ref_h: f64,
+}
+
+@derive(Copy)
+priv struct UseSize {
+    priv width: Option<f64>,
+    priv height: Option<f64>,
+}
+
+@derive(Copy)
+priv struct ViewportFrame {
+    priv depth: u64,
+    priv ref_w: f64,
+    priv ref_h: f64,
+    priv clip: ClipRect,
+}
+
+priv struct NestedViewport {
+    priv tf: Transform,
+    priv ref_w: f64,
+    priv ref_h: f64,
+    priv clip: ClipRect,
+}
+
+@derive(Copy)
+pub struct RenderStats {
+    pub fills: u64,
+    pub strokes: u64,
+}
+
+pub struct Context {
+    pub events: Vec<XmlEvent>,
+    pub event_attrs: Vec<XmlAttr>,
+    pub styles: Vec<XmlAttr>,
+    pub state_stack: Vec<RenderState>,
+    priv state_meta: Vec<StateMeta>,
+    priv vp_stack: Vec<ViewportFrame>,
+    pub path: PathBuf,
+    pub stroke_path: PathBuf,
+    pub stroke_sc: StrokeScratch,
+    pub raster_sc: RasterScratch,
+    pub shader: GradShader,
+    pub gradients: Vec<LinearGradient>,
+    priv grad_index: Vec<u64>,
+    priv ids: Vec<IdEntry>,
+    priv id_index: Vec<u64>,
+    pub layers: Vec<Canvas>,
+    pub layer_ops: Vec<f64>,
+    priv layer_pool: Vec<Canvas>,
+    priv layer_dirty: Vec<u64>,
+    priv dirty_min: u64,
+    priv dirty_max: u64,
+    priv layer_bytes: u64,
+    priv layer_alloc_bytes: u64,
+    pub entity_buf: std.bytes.Bytes,
+    pub ancestor_starts: Vec<u64>,
+    priv ancestor_counts: Map<u64, u64> = Map.new<u64, u64>(),
+    pub visit_count: u64,
+    priv path_commands: u64 = 0,
+    priv outline_commands: u64 = 0,
+    pub stats: RenderStats,
+}
+
+pub fn svg_context_new() -> Context {
+    Context {
+        events: Vec.with_capacity<XmlEvent>(64),
+        event_attrs: Vec.with_capacity<XmlAttr>(128),
+        styles: Vec.with_capacity<XmlAttr>(16),
+        state_stack: Vec.with_capacity<RenderState>(32),
+        state_meta: Vec.with_capacity<StateMeta>(32),
+        vp_stack: Vec.with_capacity<ViewportFrame>(4),
+        path: path_buf_new(256),
+        stroke_path: path_buf_new(256),
+        stroke_sc: stroke_scratch_new(),
+        raster_sc: raster_scratch_new(64, 64),
+        shader: grad_shader_new(),
+        gradients: Vec.with_capacity<LinearGradient>(16),
+        grad_index: Vec.with_capacity<u64>(0),
+        ids: Vec.with_capacity<IdEntry>(64),
+        id_index: Vec.with_capacity<u64>(0),
+        layers: Vec.with_capacity<Canvas>(4),
+        layer_ops: Vec.with_capacity<f64>(4),
+        layer_pool: Vec.with_capacity<Canvas>(4),
+        layer_dirty: Vec.with_capacity<u64>(8),
+        dirty_min: 0,
+        dirty_max: 0,
+        layer_bytes: 0,
+        layer_alloc_bytes: 0,
+        entity_buf: std.bytes.Bytes.with_capacity(256),
+        ancestor_starts: Vec.with_capacity<u64>(16),
+        ancestor_counts: Map.new<u64, u64>(),
+        visit_count: 0,
+        stats: RenderStats { fills: 0, strokes: 0 },
+    }
+}
+
+priv fn safe_diag(w: f64, h: f64) -> f64 {
+    let aw = std.f64.abs(w)
+    let ah = std.f64.abs(h)
+    let m = std.f64.max(aw, ah)
+    if !m.is_finite() || m <= 0.0 { return 0.0 }
+    let rw = aw / m
+    let rh = ah / m
+    let d = m * std.f64.sqrt((rw * rw + rh * rh) * 0.5)
+    if d.is_finite() { d } else { m }
+}
+
+priv fn u64_slice_contains(items: [u64], needle: u64) -> bool {
+    for v in items {
+        if v == needle { return true }
+    }
+    false
+}
+
+priv fn ancestor_count_inc(mut counts: Map<u64, u64>, pos: u64) {
+    let _: u64 = counts.update_or_insert(pos, || -> u64 { 1u64 }, |mut c: u64| -> () { c += 1u64 })
+}
+
+priv fn ancestor_count_dec(mut counts: Map<u64, u64>, pos: u64) {
+    if counts.remove(pos) is .Some(c) {
+        if c > 1u64 {
+            let _: u64 = counts.put(pos, c - 1u64)
+        }
+    }
+}
+
+/// Pushes an active ancestor event index onto `ctx.ancestor_starts` and lazily populates
+/// `ctx.ancestor_counts` once depth exceeds `ANCESTOR_SET_THRESHOLD`.
+priv fn ancestor_push(mut ctx: Context, pos: u64) {
+    ctx.ancestor_starts.push(pos)
+    if !ctx.ancestor_counts.is_empty() {
+        ancestor_count_inc(mut ctx.ancestor_counts, pos)
+    } else {
+        let n = ctx.ancestor_starts.len()
+        if n > ANCESTOR_SET_THRESHOLD {
+            ctx.ancestor_counts.reserve(n)
+            for i in 0..n {
+                let v = ctx.ancestor_starts[i]
+                ancestor_count_inc(mut ctx.ancestor_counts, v)
+            }
+        }
+    }
+}
+
+/// Pops the top entry of `ctx.ancestor_starts`, keeping `ctx.ancestor_counts` in sync.
+priv fn ancestor_pop(mut ctx: Context) {
+    let n = ctx.ancestor_starts.len()
+    if n == 0u64 { return }
+    let removed = ctx.ancestor_starts[n - 1u64]
+    ctx.ancestor_starts.truncate(n - 1u64)
+    if !ctx.ancestor_counts.is_empty() {
+        ancestor_count_dec(mut ctx.ancestor_counts, removed)
+    }
+}
+
+/// Truncates `ctx.ancestor_starts` down to `base`, keeping `ctx.ancestor_counts` in sync.
+priv fn ancestor_truncate(mut ctx: Context, base: u64) {
+    if base == 0u64 {
+        ctx.ancestor_starts.clear()
+        ctx.ancestor_counts.clear()
+        return
+    }
+    while ctx.ancestor_starts.len() > base {
+        ancestor_pop(mut ctx)
+    }
+}
+
+/// Clears `ctx.ancestor_starts` and `ctx.ancestor_counts` while keeping allocated capacity.
+priv fn ancestor_clear(mut ctx: Context) {
+    ctx.ancestor_starts.clear()
+    ctx.ancestor_counts.clear()
+}
+
+/// Returns true when `pos` is active in `ctx.ancestor_starts`, scanning linearly while the lazy
+/// index is empty (`<= ANCESTOR_SET_THRESHOLD`) and probing `ctx.ancestor_counts` otherwise.
+priv fn ancestor_contains(ctx: Context, pos: u64) -> bool {
+    if !ctx.ancestor_counts.is_empty() {
+        ctx.ancestor_counts.contains(pos)
+    } else {
+        u64_slice_contains(ctx.ancestor_starts.view_of(), pos)
+    }
+}
+
+priv fn find_attr(data: [u8], attrs: [XmlAttr], target: str) -> Option<Span> {
+    for a in attrs {
+        let ln = local_name(data, a.name)
+        if span_eq(data, ln, target) { return .Some(a.val) }
+    }
+    .None
+}
+
+/// Resolves an SVG `href` attribute per SVG 2 linking rules: an unprefixed `href`
+/// always takes precedence over `xlink:href`, regardless of attribute order.
+priv fn find_href_attr(data: [u8], attrs: [XmlAttr]) -> Option<Span> {
+    let xlink: Option<Span> = .None
+    for a in attrs {
+        if span_eq(data, a.name, "href") { return .Some(a.val) }
+        if xlink is .None && span_eq(data, a.name, "xlink:href") {
+            xlink = .Some(a.val)
+        }
+    }
+    xlink
+}
+
+/// Extracts the fragment identifier from an SVG `href` / `xlink:href` attribute (`#id` -> `id`).
+priv fn parse_local_href(data: [u8], attrs: [XmlAttr]) -> Option<Span> {
+    let .Some(raw) = find_href_attr(data, attrs) else { return .None }
+    let trimmed = trim_span(data, raw)
+    if trimmed.is_empty() || data[trimmed.start] != '#' { return .None }
+    .Some(Span { start: trimmed.start + 1, end: trimmed.end })
+}
+
+priv fn parse_transform_attr_into(data: [u8], s: Span, mut entity_buf: std.bytes.Bytes) -> Transform {
+    if span_has_entity(data, s) {
+        decode_entities_into(data, s, mut entity_buf)
+        return parse_transform(entity_buf.view_of(), Span { start: 0, end: entity_buf.len() })
+    }
+    parse_transform(data, s)
+}
+
+priv fn parse_viewbox_raw(data: [u8], s: Span) -> Option<(f64, f64, f64, f64)> {
+    let i0 = skip_ws(data, s.start, s.end)
+    let .Some(p0) = parse_f64_at(data, i0, s.end) else { return .None }
+    let i1 = skip_ws_comma(data, p0.1, s.end)
+    let .Some(p1) = parse_f64_at(data, i1, s.end) else { return .None }
+    let i2 = skip_ws_comma(data, p1.1, s.end)
+    let .Some(p2) = parse_f64_at(data, i2, s.end) else { return .None }
+    let i3 = skip_ws_comma(data, p2.1, s.end)
+    let .Some(p3) = parse_f64_at(data, i3, s.end) else { return .None }
+    if skip_ws(data, p3.1, s.end) != s.end { return .None }
+    .Some((p0.0, p1.0, p2.0, p3.0))
+}
+
+priv fn parse_viewbox(data: [u8], s: Span) -> Option<(f64, f64, f64, f64)> {
+    if span_has_entity(data, s) {
+        let buf = std.bytes.Bytes.new()
+        decode_entities_into(data, s, mut buf)
+        return parse_viewbox_raw(buf.view_of(), Span { start: 0, end: buf.len() })
+    }
+    parse_viewbox_raw(data, s)
+}
+
+priv fn compute_viewbox_tf(
+    data: [u8],
+    par_opt: Option<Span>,
+    vx: f64, vy: f64, vw: f64, vh: f64,
+    out_w: f64, out_h: f64,
+) -> Transform {
+    if vw <= 1e-12 || vh <= 1e-12 || out_w <= 0.0 || out_h <= 0.0 {
+        return tf_identity()
+    }
+    let sx = out_w / vw
+    let sy = out_h / vh
+    let align_x: f64 = 0.5
+    let align_y: f64 = 0.5
+    let is_none = false
+    let is_slice = false
+    if par_opt is .Some(raw) {
+        let s = trim_span(data, raw)
+        let i = s.start
+        while i < s.end {
+            i = skip_ws(data, i, s.end)
+            let ts = i
+            while i < s.end && !is_xml_ws(data[i]) { i += 1 }
+            let tok = Span { start: ts, end: i }
+            match tok.end - tok.start {
+                4u64 => if span_eq(data, tok, "none") { is_none = true },
+                5u64 => if span_eq(data, tok, "slice") { is_slice = true },
+                8u64 => {
+                    if span_eq(data, tok, "xMinYMin") { align_x = 0.0; align_y = 0.0 }
+                    else if span_eq(data, tok, "xMidYMin") { align_x = 0.5; align_y = 0.0 }
+                    else if span_eq(data, tok, "xMaxYMin") { align_x = 1.0; align_y = 0.0 }
+                    else if span_eq(data, tok, "xMinYMid") { align_x = 0.0; align_y = 0.5 }
+                    else if span_eq(data, tok, "xMidYMid") { align_x = 0.5; align_y = 0.5 }
+                    else if span_eq(data, tok, "xMaxYMid") { align_x = 1.0; align_y = 0.5 }
+                    else if span_eq(data, tok, "xMinYMax") { align_x = 0.0; align_y = 1.0 }
+                    else if span_eq(data, tok, "xMidYMax") { align_x = 0.5; align_y = 1.0 }
+                    else if span_eq(data, tok, "xMaxYMax") { align_x = 1.0; align_y = 1.0 }
+                },
+                _ => (),
+            }
+        }
+    }
+    let tf = if is_none {
+        Transform { a: sx, b: 0.0, c: 0.0, d: sy, e: -vx * sx, f: -vy * sy }
+    } else {
+        let sc = if is_slice { std.f64.max(sx, sy) } else { std.f64.min(sx, sy) }
+        let tx = -vx * sc + (out_w - vw * sc) * align_x
+        let ty = -vy * sc + (out_h - vh * sc) * align_y
+        Transform { a: sc, b: 0.0, c: 0.0, d: sc, e: tx, f: ty }
+    }
+    if tf.is_finite() { tf } else { tf_identity() }
+}
+
+priv fn dim_from_f64(v: f64) -> u64 fails { Error } {
+    if !v.is_finite() || v <= 0.0 { fail Error.InvalidDimension }
+    let rounded = v + 0.5
+    if !rounded.is_finite() || rounded >= (MAX_CANVAS_DIM + 1).to_f64() {
+        fail Error.CanvasTooLarge { width: MAX_CANVAS_DIM + 1, height: 0 }
+    }
+    let d = rounded.to_u64()
+    if d < 1 { 1 } else { d }
+}
+
+priv fn default_viewport(req_w: u64, req_h: u64) -> Viewport fails { Error } {
+    let w = if req_w > 0 { req_w } else { 300 }
+    let h = if req_h > 0 { req_h } else { 150 }
+    let _ = validate_canvas_size(w, h)?
+    Viewport { width: w, height: h, root_tf: tf_identity(), ref_w: w.to_f64(), ref_h: h.to_f64() }
+}
+
+priv fn parse_viewport(data: [u8], attrs: [XmlAttr], req_w: u64, req_h: u64) -> Viewport fails { Error } {
+    let has_w = false
+    let has_h = false
+    let svg_w = 300.0
+    let svg_h = 150.0
+    if find_attr(data, attrs, "width") is .Some(ws) {
+        let tw = trim_span(data, ws)
+        if !tw.is_empty() && data[tw.end - 1] != '%' {
+            svg_w = parse_length(data, tw, 300.0, std.f64.NAN)
+            has_w = svg_w.is_finite() && svg_w > 0.0
+        }
+    }
+    if find_attr(data, attrs, "height") is .Some(hs) {
+        let th = trim_span(data, hs)
+        if !th.is_empty() && data[th.end - 1] != '%' {
+            svg_h = parse_length(data, th, 150.0, std.f64.NAN)
+            has_h = svg_h.is_finite() && svg_h > 0.0
+        }
+    }
+    let has_vb = false
+    let vx = 0.0; let vy = 0.0; let vw = 0.0; let vh = 0.0
+    if find_attr(data, attrs, "viewBox") is .Some(vbs) {
+        if parse_viewbox(data, vbs) is .Some(vb) {
+            vx = vb.0; vy = vb.1; vw = vb.2; vh = vb.3
+            has_vb = vw.is_finite() && vh.is_finite() && vw > 0.0 && vh > 0.0
+        }
+    }
+    let nat_w = if has_w { svg_w } else if has_vb { if has_h { svg_h * (vw / vh) } else { vw } } else { 300.0 }
+    let nat_h = if has_h { svg_h } else if has_vb { if has_w { svg_w * (vh / vw) } else { vh } } else { 150.0 }
+    let out_w: u64 = if req_w > 0 {
+        req_w
+    } else if req_h > 0 {
+        dim_from_f64(req_h.to_f64() * (nat_w / nat_h))?
+    } else {
+        dim_from_f64(nat_w)?
+    }
+    let out_h: u64 = if req_h > 0 {
+        req_h
+    } else if req_w > 0 {
+        dim_from_f64(req_w.to_f64() * (nat_h / nat_w))?
+    } else {
+        dim_from_f64(nat_h)?
+    }
+    let _ = validate_canvas_size(out_w, out_h)?
+    let par = find_attr(data, attrs, "preserveAspectRatio")
+    let tf = if has_vb {
+        compute_viewbox_tf(data, par, vx, vy, vw, vh, out_w.to_f64(), out_h.to_f64())
+    } else {
+        let s = tf_scale(out_w.to_f64() / nat_w, out_h.to_f64() / nat_h)
+        if s.is_finite() { s } else { tf_identity() }
+    }
+    let ref_w = if has_vb { vw } else { nat_w }
+    let ref_h = if has_vb { vh } else { nat_h }
+    Viewport { width: out_w, height: out_h, root_tf: tf, ref_w, ref_h }
+}
+
+priv fn is_display_visible(data: [u8], v: Span) -> bool {
+    match v.end - v.start {
+        4u64 => span_eq_ascii_lower(data, v, "flex") || span_eq_ascii_lower(data, v, "grid")
+        5u64 => span_eq_ascii_lower(data, v, "block") || span_eq_ascii_lower(data, v, "table")
+        6u64 => span_eq_ascii_lower(data, v, "inline") || span_eq_ascii_lower(data, v, "run-in") || span_eq_ascii_lower(data, v, "marker")
+        7u64 => span_eq_ascii_lower(data, v, "compact")
+        8u64 => span_eq_ascii_lower(data, v, "contents")
+        9u64 => span_eq_ascii_lower(data, v, "list-item") || span_eq_ascii_lower(data, v, "table-row")
+        10u64 => span_eq_ascii_lower(data, v, "table-cell")
+        11u64 => span_eq_ascii_lower(data, v, "inline-flex") || span_eq_ascii_lower(data, v, "inline-grid")
+        12u64 => span_eq_ascii_lower(data, v, "inline-block") || span_eq_ascii_lower(data, v, "inline-table") || span_eq_ascii_lower(data, v, "table-column")
+        13u64 => span_eq_ascii_lower(data, v, "table-caption")
+        15u64 => span_eq_ascii_lower(data, v, "table-row-group")
+        18u64 => span_eq_ascii_lower(data, v, "table-header-group") || span_eq_ascii_lower(data, v, "table-footer-group") || span_eq_ascii_lower(data, v, "table-column-group")
+        _ => false
+    }
+}
+
+/// Parses a paint value, mapping `url(#id)` spans back into `doc` when `raw_val` is `.Some`.
+priv fn parse_prop_paint(
+    doc: [u8], raw_val: Option<Span>, vdata: [u8], v: Span,
+) -> Option<PaintRef> {
+    match raw_val {
+        .Some(raw) => parse_commented_paint(doc, raw, vdata, v)
+        .None => parse_paint(vdata, v)
+    }
+}
+
+/// Applies one presentation property (including explicit `inherit`) against the parent's computed
+/// `base` and `base_meta`. `key` slices `key_data`; `val` slices `vdata`; `raw_val` is `.Some`
+/// when `vdata` is a comment-stripped scratch buffer so `url(#id)` spans stay in `key_data`.
+priv fn apply_prop_kv(
+    key_data: [u8], key: Span, vdata: [u8], val: Span, raw_val: Option<Span>,
+    base: RenderState, base_meta: StateMeta,
+    mut st: RenderState, mut meta: StateMeta,
+) {
+    let v = trim_span(vdata, val)
+    if v.is_empty() { return }
+    let inherit = span_eq_ascii_lower(vdata, v, "inherit")
+    match key.end - key.start {
+        4 => if span_eq(key_data, key, "fill") {
+            if inherit {
+                st.fill = base.fill
+            } else if parse_prop_paint(key_data, raw_val, vdata, v) is .Some(p) {
+                st.fill = p
+            }
+        },
+        5 => if span_eq(key_data, key, "color") {
+            if parse_computed_color(vdata, v, base.color) is .Some(c) { st.color = c }
+        },
+        6 => if span_eq(key_data, key, "stroke") {
+            if inherit {
+                st.stroke = base.stroke
+            } else if parse_prop_paint(key_data, raw_val, vdata, v) is .Some(p) {
+                st.stroke = p
+            }
+        },
+        7 => if span_eq(key_data, key, "opacity") {
+            st.group_opacity = if inherit {
+                base.group_opacity
+            } else {
+                parse_opacity_span(vdata, v, st.group_opacity)
+            }
+        } else if span_eq(key_data, key, "display") {
+            if inherit {
+                st.display_none = base.display_none
+            } else if span_eq_ascii_lower(vdata, v, "none") {
+                st.display_none = true
+            } else if is_display_visible(vdata, v) {
+                st.display_none = false
+            }
+        },
+        8 => if span_eq(key_data, key, "overflow") {
+            if parse_overflow_val(vdata, v, base_meta.overflow) is .Some(m) { meta.overflow = m }
+        },
+        9 => if span_eq(key_data, key, "fill-rule") {
+            if inherit { st.fill_rule = base.fill_rule }
+            else if span_eq_ascii_lower(vdata, v, "evenodd") { st.fill_rule = .EvenOdd }
+            else if span_eq_ascii_lower(vdata, v, "nonzero") { st.fill_rule = .NonZero }
+        },
+        10 => if span_eq(key_data, key, "visibility") {
+            if inherit {
+                st.visible = base.visible
+            } else if span_eq_ascii_lower(vdata, v, "hidden") ||
+                span_eq_ascii_lower(vdata, v, "collapse") {
+                st.visible = false
+            } else if span_eq_ascii_lower(vdata, v, "visible") {
+                st.visible = true
+            }
+        },
+        12 => if span_eq(key_data, key, "fill-opacity") {
+            st.fill_opacity = if inherit {
+                base.fill_opacity
+            } else {
+                parse_opacity_span(vdata, v, st.fill_opacity)
+            }
+        } else if span_eq(key_data, key, "stroke-width") {
+            if inherit {
+                st.stroke_width = base.stroke_width
+                meta.stroke_width_pct = base_meta.stroke_width_pct
+            } else if vdata[v.end - 1] == '%' {
+                let fraction = parse_length(vdata, v, 1.0, std.f64.NAN)
+                if fraction >= 0.0 { meta.stroke_width_pct = .Some(fraction) }
+            } else {
+                let width = parse_length(vdata, v, 0.0, std.f64.NAN)
+                if width >= 0.0 {
+                    st.stroke_width = width
+                    meta.stroke_width_pct = .None
+                }
+            }
+        },
+        14 => if span_eq(key_data, key, "stroke-opacity") {
+            st.stroke_opacity = if inherit {
+                base.stroke_opacity
+            } else {
+                parse_opacity_span(vdata, v, st.stroke_opacity)
+            }
+        } else if span_eq(key_data, key, "stroke-linecap") {
+            if inherit { st.stroke_cap = base.stroke_cap }
+            else if span_eq_ascii_lower(vdata, v, "round") { st.stroke_cap = .Round }
+            else if span_eq_ascii_lower(vdata, v, "square") { st.stroke_cap = .Square }
+            else if span_eq_ascii_lower(vdata, v, "butt") { st.stroke_cap = .Butt }
+        },
+        15 => if span_eq(key_data, key, "stroke-linejoin") {
+            if inherit { st.stroke_join = base.stroke_join }
+            else if span_eq_ascii_lower(vdata, v, "round") { st.stroke_join = .Round }
+            else if span_eq_ascii_lower(vdata, v, "bevel") { st.stroke_join = .Bevel }
+            else if span_eq_ascii_lower(vdata, v, "miter") { st.stroke_join = .Miter }
+        },
+        17 => if span_eq(key_data, key, "stroke-miterlimit") {
+            if inherit {
+                st.stroke_miter = base.stroke_miter
+            } else {
+                let m = parse_f64_span(vdata, v, st.stroke_miter)
+                if m >= 1.0 { st.stroke_miter = m }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Resolves a `url(#id)` fragment span directly inside `data[raw]` so it never aliases `buf`.
+priv fn resolve_commented_url_span(data: [u8], raw: Span, buf: [u8], sid: Span) -> Option<Span> {
+    if !span_starts_with_lower(data, raw, "url(") { return .None }
+    let i = skip_css_ws_comments(data, raw.start + 4, raw.end)
+    if i >= raw.end { return .None }
+    let quoted = data[i] == '"' || data[i] == CSS_SQUOTE
+    let quote: u8 = if quoted { data[i] } else { 0 }
+    if quoted { i += 1 }
+    if i >= raw.end || data[i] != '#' { return .None }
+    i += 1
+    let id_len = sid.len()
+    if raw.end - i < id_len { return .None }
+    if !std.bytes.eq(data[i..i + id_len], buf[sid.start..sid.end]) { return .None }
+    let after = i + id_len
+    if quoted {
+        if after >= raw.end || data[after] != quote { return .None }
+        after += 1
+    }
+    let close = skip_css_ws_comments(data, after, raw.end)
+    if close >= raw.end || data[close] != ')' { return .None }
+    .Some(Span { start: i, end: i + id_len })
+}
+
+/// Parses a commented paint value using `entity_buf`, mapping `url(#id)` spans back into `data`.
+priv fn parse_commented_paint(
+    data: [u8], raw: Span, buf: [u8], stripped: Span,
+) -> Option<PaintRef> {
+    let .Some(paint) = parse_paint(buf, stripped) else { return .None }
+    match paint {
+        .Url(sid) => match resolve_commented_url_span(data, raw, buf, sid) {
+            .Some(orig) => .Some(.Url(orig))
+            .None => .None
+        }
+        .None | .Color(_) | .CurrentColor => .Some(paint)
+    }
+}
+
+/// Applies one inline CSS declaration, stripping internal comments via `entity_buf` when needed.
+priv fn apply_style_prop(
+    data: [u8], key: Span, val: Span,
+    base: RenderState, base_meta: StateMeta,
+    mut st: RenderState, mut meta: StateMeta, mut entity_buf: std.bytes.Bytes,
+) {
+    if strip_css_comments_into(data, val, mut entity_buf) {
+        let bv = entity_buf.view_of()
+        let bs = Span { start: 0, end: bv.len() }
+        apply_prop_kv(data, key, bv, bs, .Some(val), base, base_meta, mut st, mut meta)
+    } else {
+        apply_prop_kv(data, key, data, val, .None, base, base_meta, mut st, mut meta)
+    }
+}
+
+priv fn apply_element_attrs(
+    data: [u8],
+    attrs: [XmlAttr],
+    parent_meta: StateMeta,
+    mut st: RenderState,
+    mut meta: StateMeta,
+    mut styles: Vec<XmlAttr>,
+    mut entity_buf: std.bytes.Bytes,
+    mut path_commands: u64,
+) {
+    let inherited = st.clone()
+    let inherited_none = st.display_none
+    // `opacity` is non-inherited: snapshot the parent's computed value before resetting to 1.0.
+    st.group_opacity = 1.0
+    let style_span = span_empty()
+    let has_style = false
+    if attrs.len() > 0 && !charge_path_commands(mut path_commands, attrs.len()) {
+        return
+    }
+    let attr_bytes: u64 = 0
+    for a in attrs {
+        attr_bytes = attr_bytes.saturating_add(a.name.len()).saturating_add(a.val.len())
+    }
+    let attr_cost = attr_bytes_cost(attr_bytes)
+    if attr_cost > 0 && !charge_path_commands(mut path_commands, attr_cost) {
+        return
+    }
+    for a in attrs {
+        let k = local_name(data, a.name)
+        if span_eq(data, k, "transform") {
+            let tf = parse_transform_attr_into(data, a.val, mut entity_buf)
+            let composed = tf_mul(st.transform, tf)
+            if composed.is_finite() { st.transform = composed }
+        } else if span_eq(data, k, "style") {
+            style_span = a.val
+            has_style = true
+        } else {
+            apply_prop_kv(data, k, data, a.val, .None, inherited, parent_meta, mut st, mut meta)
+        }
+    }
+    if has_style {
+        parse_style_into(data, style_span, mut styles)
+        for decl in styles {
+            apply_style_prop(
+                data, decl.name, decl.val, inherited, parent_meta,
+                mut st, mut meta, mut entity_buf,
+            )
+        }
+    }
+    if inherited_none { st.display_none = true }
+}
+
+@derive(Copy, Eq)
+priv enum GradCoordUnit {
+    User,
+    Percent,
+}
+
+@derive(Copy)
+priv struct GradCoord {
+    priv value: f64,
+    priv unit: GradCoordUnit,
+}
+
+/// Parses a gradient coordinate, keeping percentages as unitless fractions (`v * 0.01`) so they
+/// resolve against the painted element's viewport under `userSpaceOnUse`.
+priv fn parse_grad_coord(data: [u8], raw: Span) -> Option<GradCoord> {
+    let s = trim_span(data, raw)
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return .None }
+    if pair.1 < s.end && data[pair.1] == '%' {
+        if pair.1 + 1 != s.end { return .None }
+        let res = pair.0 * 0.01
+        if res.is_finite() { .Some(GradCoord { value: res, unit: .Percent }) } else { .None }
+    } else {
+        let rest = trim_span(data, Span { start: pair.1, end: s.end })
+        if !rest.is_empty() && data[rest.start] == '%' { return .None }
+        let v = parse_length(data, s, 1.0, std.f64.NAN)
+        if v.is_finite() { .Some(GradCoord { value: v, unit: .User }) } else { .None }
+    }
+}
+
+priv fn parse_grad_elem(
+    data: [u8], attrs: [XmlAttr], ref_w: f64, ref_h: f64, mut entity_buf: std.bytes.Bytes,
+) -> LinearGradient {
+    let id = find_attr(data, attrs, "id") ?? span_empty()
+    let g = linear_gradient_new(id)
+    g.ref_w = ref_w
+    g.ref_h = ref_h
+    if find_attr(data, attrs, "gradientUnits") is .Some(us) {
+        let tu = trim_span(data, us)
+        if span_eq(data, tu, "userSpaceOnUse") { g.units = .UserSpaceOnUse; g.has_units = true }
+        else if span_eq(data, tu, "objectBoundingBox") {
+            g.units = .ObjectBoundingBox
+            g.has_units = true
+        }
+    }
+    if find_attr(data, attrs, "spreadMethod") is .Some(ss) {
+        let ts = trim_span(data, ss)
+        if span_eq(data, ts, "pad") { g.spread = .Pad; g.has_spread = true }
+        else if span_eq(data, ts, "reflect") { g.spread = .Reflect; g.has_spread = true }
+        else if span_eq(data, ts, "repeat") { g.spread = .Repeat; g.has_spread = true }
+    }
+    if find_attr(data, attrs, "x1") is .Some(s) {
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.x1 = c.value
+            g.has_x1 = true
+            if c.unit is .Percent { g.pct_mask |= 1 }
+        }
+    }
+    if find_attr(data, attrs, "y1") is .Some(s) {
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.y1 = c.value
+            g.has_y1 = true
+            if c.unit is .Percent { g.pct_mask |= 2 }
+        }
+    }
+    if find_attr(data, attrs, "x2") is .Some(s) {
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.x2 = c.value
+            g.has_x2 = true
+            if c.unit is .Percent { g.pct_mask |= 4 }
+        }
+    }
+    if find_attr(data, attrs, "y2") is .Some(s) {
+        if parse_grad_coord(data, s) is .Some(c) {
+            g.y2 = c.value
+            g.has_y2 = true
+            if c.unit is .Percent { g.pct_mask |= 8 }
+        }
+    }
+    if find_attr(data, attrs, "gradientTransform") is .Some(s) {
+        g.transform = parse_transform_attr_into(data, s, mut entity_buf); g.has_transform = true
+    }
+    if parse_local_href(data, attrs) is .Some(target_id) {
+        g.href = target_id
+    }
+    g
+}
+
+/// Parses a `color` value, treating `inherit` and `currentColor` as the parent's computed `color`.
+priv fn parse_computed_color(data: [u8], val: Span, parent: Rgba8) -> Option<Rgba8> {
+    let v = trim_span(data, val)
+    if v.is_empty() { return .None }
+    if span_eq_ascii_lower(data, v, "inherit") || span_eq_ascii_lower(data, v, "currentcolor") {
+        return .Some(parent)
+    }
+    parse_color(data, v)
+}
+
+/// Applies one definition-time property (`color`, `stop-color`, `stop-opacity`) onto `frame`.
+/// `stop-color: currentColor` stays symbolic so explicit `inherit` resolves on the `<stop>`.
+priv fn apply_def_prop(
+    key_data: [u8], key: Span, vdata: [u8], val: Span, parent: DefFrame, mut frame: DefFrame,
+) {
+    let v = trim_span(vdata, val)
+    if v.is_empty() { return }
+    match key.end - key.start {
+        5 => if span_eq(key_data, key, "color") {
+            if parse_computed_color(vdata, v, parent.color) is .Some(c) { frame.color = c }
+        },
+        10 => if span_eq(key_data, key, "stop-color") {
+            if span_eq_ascii_lower(vdata, v, "currentcolor") {
+                frame.stop_color = .CurrentColor
+            } else if span_eq_ascii_lower(vdata, v, "inherit") {
+                frame.stop_color = parent.stop_color
+            } else if parse_color(vdata, v) is .Some(c) {
+                frame.stop_color = .Solid(c)
+            }
+        },
+        12 => if span_eq(key_data, key, "stop-opacity") {
+            frame.stop_opacity = if span_eq_ascii_lower(vdata, v, "inherit") {
+                parent.stop_opacity
+            } else {
+                parse_opacity_span(vdata, v, frame.stop_opacity)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Resolves `color`, `stop-color`, and `stop-opacity` for one indexed element in a single pass.
+priv fn resolve_def_props(
+    data: [u8], attrs: [XmlAttr], parent: DefFrame, mut frame: DefFrame,
+    mut styles: Vec<XmlAttr>, mut entity_buf: std.bytes.Bytes,
+) {
+    let style_span = span_empty()
+    let has_style = false
+    for a in attrs {
+        let k = local_name(data, a.name)
+        if span_eq(data, k, "style") {
+            style_span = a.val
+            has_style = true
+        } else {
+            apply_def_prop(data, k, data, a.val, parent, mut frame)
+        }
+    }
+    if !has_style { return }
+    let color_needle: [u8] = "color"
+    let stop_needle: [u8] = "stop-"
+    let relevant =
+        std.bytes.find(data, style_span.start, style_span.end, color_needle) < style_span.end ||
+        std.bytes.find(data, style_span.start, style_span.end, stop_needle) < style_span.end
+    if !relevant { return }
+    parse_style_into(data, style_span, mut styles)
+    for d in styles {
+        let klen = d.name.end - d.name.start
+        if klen == 5 || klen == 10 || klen == 12 {
+            if strip_css_comments_into(data, d.val, mut entity_buf) {
+                let bv = entity_buf.view_of()
+                let bs = Span { start: 0, end: bv.len() }
+                apply_def_prop(data, d.name, bv, bs, parent, mut frame)
+            } else {
+                apply_def_prop(data, d.name, data, d.val, parent, mut frame)
+            }
+        }
+    }
+}
+
+/// Parses one `<stop>` element's `offset` with its already-resolved `color` and `opacity`.
+priv fn parse_grad_stop(
+    data: [u8], attrs: [XmlAttr], color: Rgba8, opacity: f64,
+) -> GradStop {
+    let off = 0.0
+    for a in attrs {
+        if span_eq(data, local_name(data, a.name), "offset") {
+            let tv = trim_span(data, a.val)
+            if parse_f64_at(data, tv.start, tv.end) is .Some(pr) {
+                let v = pr.0
+                if pr.1 < tv.end && data[pr.1] == '%' { v *= 0.01 }
+                off = clamp_f64(v, 0.0, 1.0)
+            }
+        }
+    }
+    GradStop { offset: off, color, opacity }
+}
+
+priv fn index_definitions(
+    data: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
+    root_ref_w: f64, root_ref_h: f64, mode: DefIndexMode, mut ctx: Context,
+) {
+    ctx.gradients.clear()
+    ctx.ids.clear()
+    let track_grad = mode is .WithGradients
+    let frames: Vec<DefFrame> = [DefFrame {
+        color: rgba_black(),
+        stop_color: .Solid(rgba_black()),
+        stop_opacity: 1.0,
+        ref_w: root_ref_w,
+        ref_h: root_ref_h,
+    }]
+    let seen_root_svg = false
+    let active_grad: Option<u64> = .None
+    let depth: u64 = 0
+    let grad_depth: u64 = 0
+
+    for idx in 0..events.len() {
+        match events[idx] {
+            .Open { name, self_close, attr_start, attr_len: attr_count } => {
+                let attrs = event_attrs[attr_start..attr_start + attr_count]
+                let ln = local_name(data, name)
+                let parent = frames[frames.len() - 1]
+                let elem = DefFrame {
+                    color: parent.color,
+                    stop_color: .Solid(rgba_black()),
+                    stop_opacity: 1.0,
+                    ref_w: parent.ref_w,
+                    ref_h: parent.ref_h,
+                }
+                if track_grad {
+                    if !self_close || (active_grad is .Some && span_eq(data, ln, "stop")) {
+                        resolve_def_props(
+                            data, attrs, parent, mut elem, mut ctx.styles, mut ctx.entity_buf,
+                        )
+                    }
+                    let is_svg = span_eq(data, ln, "svg")
+                    let is_sym = span_eq(data, ln, "symbol")
+                    if is_svg && !seen_root_svg {
+                        seen_root_svg = true
+                    } else if !self_close && (is_svg || is_sym) {
+                        let kind: ViewportKind = if is_sym { .Symbol } else { .NestedSvg }
+                        let no_size = UseSize { width: .None, height: .None }
+                        let (bw, bh) = resolve_viewport_box_size(
+                            data, attrs, kind, no_size, parent.ref_w, parent.ref_h,
+                        )
+                        if bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0 {
+                            elem.ref_w = bw
+                            elem.ref_h = bh
+                        }
+                        if parse_valid_viewbox(data, attrs) is .Some(vb) {
+                            if vb.2 > 0.0 && vb.3 > 0.0 {
+                                elem.ref_w = vb.2
+                                elem.ref_h = vb.3
+                            }
+                        }
+                    }
+                }
+                if find_attr(data, attrs, "id") is .Some(id) {
+                    if !id.is_empty() {
+                        ctx.ids.push(IdEntry { id, start: idx })
+                    }
+                }
+                if span_eq(data, ln, "linearGradient") {
+                    let g = parse_grad_elem(
+                        data, attrs, elem.ref_w, elem.ref_h, mut ctx.entity_buf,
+                    )
+                    ctx.gradients.push(move g)
+                    if !self_close {
+                        active_grad = .Some(ctx.gradients.len() - 1)
+                        grad_depth = depth
+                    }
+                } else if span_eq(data, ln, "stop") {
+                    if active_grad is .Some(gi) {
+                        let stop_col = match elem.stop_color {
+                            .Solid(c) => c
+                            .CurrentColor => elem.color
+                        }
+                        let st = parse_grad_stop(data, attrs, stop_col, elem.stop_opacity)
+                        let sn = ctx.gradients[gi].stops.len()
+                        if sn > 0 && st.offset < ctx.gradients[gi].stops[sn - 1].offset {
+                            st.offset = ctx.gradients[gi].stops[sn - 1].offset
+                        }
+                        ctx.gradients[gi].stops.push(st)
+                    }
+                }
+                if !self_close {
+                    depth += 1
+                    if track_grad { frames.push(elem) }
+                }
+            }
+            .Close => {
+                if depth > 0 {
+                    depth -= 1
+                    if track_grad && frames.len() > 1 {
+                        frames.truncate(frames.len() - 1)
+                    }
+                }
+                if (active_grad is .Some) && depth == grad_depth {
+                    active_grad = .None
+                }
+            }
+        }
+    }
+    if ctx.gradients.len() > 8u64 {
+        build_span_index(data, ctx.gradients.view_of(), mut ctx.grad_index, |g| g.id)
+    } else {
+        ctx.grad_index.clear()
+    }
+    if ctx.ids.len() > 8u64 {
+        build_span_index(data, ctx.ids.view_of(), mut ctx.id_index, |e| e.id)
+    } else {
+        ctx.id_index.clear()
+    }
+    resolve_gradient_hrefs(data, mut ctx.gradients, ctx.grad_index.view_of())
+}
+
+@overflow(wrap)
+priv fn span_hash(data: [u8], s: Span) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in s.start..s.end {
+        h = (h ^ data[i].to_u64()) * 1099511628211u64
+    }
+    h ^= h >> 30u64
+    h *= 0xbf58476d1ce4e5b9u64
+    h ^ (h >> 27u64)
+}
+
+priv fn reset_index_table(n: u64, mut tbl: Vec<u64>) -> u64 {
+    let cap: u64 = 32u64
+    while (cap >> 1u64) < n && cap < (1u64 << 62u64) { cap = cap << 1u64 }
+    if (cap >> 1u64) < n {
+        tbl.clear()
+        return 0u64
+    }
+    if tbl.len() == cap {
+        for i in 0..cap { tbl[i] = 0u64 }
+    } else {
+        tbl = Vec.filled(cap, 0u64)
+    }
+    cap
+}
+
+priv fn build_span_index<T>(data: [u8], items: [T], mut tbl: Vec<u64>, key_of: |T| -> Span) {
+    let n = items.len()
+    let cap = reset_index_table(n, mut tbl)
+    if cap == 0u64 { return }
+    let mask = cap - 1u64
+    for i in 0..n {
+        let key = key_of(items[i])
+        let slot = span_hash(data, key) & mask
+        loop {
+            let cur = tbl[slot]
+            if cur == 0u64 {
+                tbl[slot] = i + 1u64
+                break
+            }
+            if spans_eq(data, key_of(items[cur - 1u64]), key) { break }
+            slot = (slot + 1u64) & mask
+        }
+    }
+}
+
+priv fn find_span_index<T>(data: [u8], items: [T], tbl: [u64], id: Span, key_of: |T| -> Span) -> Option<u64> {
+    let cap = tbl.len()
+    if cap > 0u64 && (cap & (cap - 1u64)) == 0u64 {
+        let mask = cap - 1u64
+        let slot = span_hash(data, id) & mask
+        for _ in 0..cap {
+            let cur = tbl[slot]
+            if cur == 0u64 { return .None }
+            let idx = cur - 1u64
+            if idx < items.len() && spans_eq(data, key_of(items[idx]), id) { return .Some(idx) }
+            slot = (slot + 1u64) & mask
+        }
+        return .None
+    }
+    for i in 0..items.len() {
+        if spans_eq(data, key_of(items[i]), id) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_grad_index(data: [u8], grads: [LinearGradient], tbl: [u64], id: Span) -> Option<u64> {
+    find_span_index(data, grads, tbl, id, |g| g.id)
+}
+
+priv fn resolve_gradient_hrefs(data: [u8], mut grads: Vec<LinearGradient>, grad_index: [u64]) {
+    let n = grads.len()
+    if n <= 1u64 { return }
+    let no_grad: u64 = std.u64.MAX
+    let target: Vec<u64> = Vec.filled(n, no_grad)
+    let gv = grads.view_of()
+    for i in 0..n {
+        let href = gv[i].href
+        if !href.is_empty() {
+            if find_grad_index(data, gv, grad_index, href) is .Some(ti) {
+                if ti != i { target[i] = ti }
+            }
+        }
+    }
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let depth: Vec<u64> = Vec.filled(n, 0u64)
+    let chain: Vec<u64> = Vec.with_capacity(MAX_GRAD_HREF_DEPTH + 1u64)
+    let total_stops: u64 = 0u64
+    for i in 0..n {
+        let sl = grads[i].stops.len()
+        total_stops = if sl >= MAX_TOTAL_GRAD_STOPS || total_stops > MAX_TOTAL_GRAD_STOPS - sl {
+            MAX_TOTAL_GRAD_STOPS
+        } else {
+            total_stops + sl
+        }
+    }
+    for i in 0..n {
+        if state[i] != 0u8 { continue }
+        chain.clear()
+        let cur: u64 = i
+        loop {
+            state[cur] = 1u8
+            chain.push(cur)
+            let t = target[cur]
+            if t == no_grad || state[t] != 0u8 { break }
+            cur = t
+        }
+        let ci: u64 = chain.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            let c = chain[ci]
+            let ti = target[c]
+            if ti != no_grad && state[ti] == 2u8 && depth[ti] < MAX_GRAD_HREF_DEPTH {
+                depth[c] = depth[ti] + 1u64
+                if !grads[c].has_units && grads[ti].has_units {
+                    grads[c].units = grads[ti].units
+                    grads[c].has_units = true
+                }
+                if !grads[c].has_spread && grads[ti].has_spread {
+                    grads[c].spread = grads[ti].spread
+                    grads[c].has_spread = true
+                }
+                if !grads[c].has_x1 && grads[ti].has_x1 {
+                    grads[c].x1 = grads[ti].x1
+                    grads[c].has_x1 = true
+                    if (grads[ti].pct_mask & 1) != 0 { grads[c].pct_mask |= 1 }
+                }
+                if !grads[c].has_y1 && grads[ti].has_y1 {
+                    grads[c].y1 = grads[ti].y1
+                    grads[c].has_y1 = true
+                    if (grads[ti].pct_mask & 2) != 0 { grads[c].pct_mask |= 2 }
+                }
+                if !grads[c].has_x2 && grads[ti].has_x2 {
+                    grads[c].x2 = grads[ti].x2
+                    grads[c].has_x2 = true
+                    if (grads[ti].pct_mask & 4) != 0 { grads[c].pct_mask |= 4 }
+                }
+                if !grads[c].has_y2 && grads[ti].has_y2 {
+                    grads[c].y2 = grads[ti].y2
+                    grads[c].has_y2 = true
+                    if (grads[ti].pct_mask & 8) != 0 { grads[c].pct_mask |= 8 }
+                }
+                if !grads[c].has_transform && grads[ti].has_transform {
+                    grads[c].transform = grads[ti].transform; grads[c].has_transform = true
+                }
+                if grads[c].stops.len() == 0 && grads[ti].stops.len() > 0 {
+                    let cnt = grads[ti].stops.len()
+                    if cnt <= MAX_TOTAL_GRAD_STOPS - total_stops {
+                        grads[c].stops.reserve(cnt)
+                        for k in 0..cnt {
+                            let st = grads[ti].stops[k]
+                            grads[c].stops.push(st)
+                        }
+                        total_stops += cnt
+                    }
+                }
+            } else if ti != no_grad && state[ti] == 2u8 {
+                depth[c] = MAX_GRAD_HREF_DEPTH
+            }
+            state[c] = 2u8
+        }
+    }
+}
+
+priv fn find_id_start(data: [u8], ids: [IdEntry], tbl: [u64], id: Span) -> Option<u64> {
+    match find_span_index(data, ids, tbl, id, |e| e.id) {
+        .Some(idx) => .Some(ids[idx].start),
+        .None => .None,
+    }
+}
+
+@inline
+priv fn paint_solid(
+    mut canvas: Canvas, mut ctx: Context, tf: Transform,
+    rule: FillRule, col: u32, is_fill: bool, clip: ClipRect,
+) {
+    if is_fill {
+        raster_fill_solid_clipped(mut canvas, ctx.path, tf, rule, col, clip, mut ctx.raster_sc)
+        ctx.stats.fills += 1
+    } else {
+        raster_fill_solid_clipped(
+            mut canvas, ctx.stroke_path, tf, .NonZero, col, clip, mut ctx.raster_sc,
+        )
+        ctx.stats.strokes += 1
+    }
+}
+
+priv fn paint_path(
+    data: [u8],
+    mut canvas: Canvas,
+    st: RenderState,
+    mut ctx: Context,
+    is_fill: bool,
+    elem_opacity: f64,
+    frame: ViewportFrame,
+) {
+    let clip = frame.clip
+    let paint = if is_fill { st.fill } else { st.stroke }
+    let op = (if is_fill { st.fill_opacity } else { st.stroke_opacity }) * elem_opacity
+    if op <= 1e-6 { return }
+    let rule: FillRule = if is_fill { st.fill_rule } else { .NonZero }
+    let track = ctx.layers.len() > 0
+    if track { ctx.raster_sc.min_y = canvas.height; ctx.raster_sc.max_y = 0 }
+    match paint {
+        .None => {}
+        .Color(c) => paint_solid(
+            mut canvas, mut ctx, st.transform, rule, pack_premul(c, op), is_fill, clip,
+        )
+        .CurrentColor => paint_solid(
+            mut canvas, mut ctx, st.transform, rule, pack_premul(st.color, op), is_fill, clip,
+        )
+        .Url(id) => {
+            let grads = ctx.gradients.view_of()
+            let gidx = ctx.grad_index.view_of()
+            let .Some(gi) = find_grad_index(data, grads, gidx, id) else { return }
+            let bbox = if ctx.gradients[gi].units is .ObjectBoundingBox {
+                path_bbox(ctx.path)
+            } else {
+                bbox_empty()
+            }
+            if prepare_linear_gradient_for(
+                mut ctx.gradients[gi], st.transform, bbox,
+                frame.ref_w, frame.ref_h, op, mut ctx.shader,
+            ) {
+                let lut = ctx.gradients[gi].lut.view_of()
+                let ao = ctx.gradients[gi].lut_all_opaque
+                let az = ctx.gradients[gi].lut_all_zero
+                if is_fill {
+                    raster_fill_gradient_lut_clipped(
+                        mut canvas, ctx.path, st.transform, rule,
+                        ctx.shader, lut, ao, az, clip, mut ctx.raster_sc,
+                    )
+                    ctx.stats.fills += 1
+                } else {
+                    raster_fill_gradient_lut_clipped(
+                        mut canvas, ctx.stroke_path, st.transform, .NonZero,
+                        ctx.shader, lut, ao, az, clip, mut ctx.raster_sc,
+                    )
+                    ctx.stats.strokes += 1
+                }
+            }
+        }
+    }
+    if track && ctx.raster_sc.min_y < ctx.raster_sc.max_y {
+        if ctx.raster_sc.min_y < ctx.dirty_min { ctx.dirty_min = ctx.raster_sc.min_y }
+        if ctx.raster_sc.max_y > ctx.dirty_max { ctx.dirty_max = ctx.raster_sc.max_y }
+    }
+}
+
+priv fn attr_len(data: [u8], attrs: [XmlAttr], name: str, ref_len: f64, fallback: f64) -> f64 {
+    match find_attr(data, attrs, name) {
+        .Some(s) => parse_length(data, s, ref_len, fallback)
+        .None => fallback
+    }
+}
+
+/// Parses an optional finite length attribute, returning `.None` when absent or invalid.
+priv fn opt_attr_len(data: [u8], attrs: [XmlAttr], name: str, ref_len: f64) -> Option<f64> {
+    let .Some(s) = find_attr(data, attrs, name) else { return .None }
+    let v = parse_length(data, s, ref_len, std.f64.NAN)
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+/// Returns the default `overflow` for a non-root `tag` (`.Clip` on viewports, SVG 1.1 14.3.3).
+priv fn default_overflow(data: [u8], tag: Span) -> OverflowMode {
+    if span_eq(data, tag, "svg") || span_eq(data, tag, "symbol") {
+        .Clip
+    } else {
+        .Visible
+    }
+}
+
+/// Parses an `overflow` property token, resolving explicit `inherit` to `parent`.
+priv fn parse_overflow_val(data: [u8], val: Span, parent: OverflowMode) -> Option<OverflowMode> {
+    let v = trim_span(data, val)
+    if span_eq_ascii_lower(data, v, "visible") || span_eq_ascii_lower(data, v, "auto") {
+        .Some(.Visible)
+    } else if span_eq_ascii_lower(data, v, "hidden") || span_eq_ascii_lower(data, v, "scroll") {
+        .Some(.Clip)
+    } else if span_eq_ascii_lower(data, v, "inherit") {
+        .Some(parent)
+    } else {
+        .None
+    }
+}
+
+/// Floors `v` with a small inward tolerance for rounding noise, clamping into `[0, limit]`.
+priv fn clamp_clip_lo(v: f64, limit: u64) -> u64 {
+    let shifted = v + CLIP_EDGE_EPS
+    if !(shifted >= 1.0) { return 0 }
+    let f = std.f64.floor(shifted)
+    let lim_f = limit.to_f64()
+    if f >= lim_f { limit } else { f.to_u64() }
+}
+
+/// Ceils `v` with a small inward tolerance for rounding noise, clamping into `[0, limit]`.
+priv fn clamp_clip_hi(v: f64, limit: u64) -> u64 {
+    let shifted = v - CLIP_EDGE_EPS
+    if !(shifted > 0.0) { return 0 }
+    let c = std.f64.ceil(shifted)
+    let lim_f = limit.to_f64()
+    if c >= lim_f { limit } else { c.to_u64() }
+}
+
+/// Parses a finite, non-negative `viewBox` attribute when present.
+priv fn parse_valid_viewbox(data: [u8], attrs: [XmlAttr]) -> Option<(f64, f64, f64, f64)> {
+    let .Some(vbs) = find_attr(data, attrs, "viewBox") else { return .None }
+    let .Some(vb) = parse_viewbox(data, vbs) else { return .None }
+    let finite = vb.0.is_finite() && vb.1.is_finite() &&
+        vb.2.is_finite() && vb.3.is_finite()
+    if finite && vb.2 >= 0.0 && vb.3 >= 0.0 { .Some(vb) } else { .None }
+}
+
+/// Resolves the box `(width, height)` of a nested `<svg>` or instantiated `<symbol>`.
+priv fn resolve_viewport_box_size(
+    data: [u8], attrs: [XmlAttr], kind: ViewportKind, use_size: UseSize,
+    parent_w: f64, parent_h: f64,
+) -> (f64, f64) {
+    let w = match use_size.width {
+        .Some(v) => v
+        .None => match kind {
+            .Symbol => parent_w
+            .NestedSvg => opt_attr_len(data, attrs, "width", parent_w) ?? parent_w
+        }
+    }
+    let h = match use_size.height {
+        .Some(v) => v
+        .None => match kind {
+            .Symbol => parent_h
+            .NestedSvg => opt_attr_len(data, attrs, "height", parent_h) ?? parent_h
+        }
+    }
+    (w, h)
+}
+
+/// Projects `[0, w] x [0, h]` via `vp_tf`, rounds outward to pixels, and intersects `parent`.
+priv fn compute_nested_clip(
+    vp_tf: Transform, w: f64, h: f64, parent: ClipRect, cw: u64, ch: u64,
+) -> ClipRect {
+    let p0 = vp_tf.apply(0.0, 0.0)
+    let p1 = vp_tf.apply(w, 0.0)
+    let p2 = vp_tf.apply(0.0, h)
+    let p3 = vp_tf.apply(w, h)
+    let ok = p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite() &&
+        p2.x.is_finite() && p2.y.is_finite() && p3.x.is_finite() && p3.y.is_finite()
+    if !ok { return ClipRect { x0: 0, y0: 0, x1: 0, y1: 0 } }
+    let min_x = fmin_fin(fmin_fin(p0.x, p1.x), fmin_fin(p2.x, p3.x))
+    let max_x = fmax_fin(fmax_fin(p0.x, p1.x), fmax_fin(p2.x, p3.x))
+    let min_y = fmin_fin(fmin_fin(p0.y, p1.y), fmin_fin(p2.y, p3.y))
+    let max_y = fmax_fin(fmax_fin(p0.y, p1.y), fmax_fin(p2.y, p3.y))
+    let lx0 = clamp_clip_lo(min_x, cw)
+    let ly0 = clamp_clip_lo(min_y, ch)
+    let lx1 = clamp_clip_hi(max_x, cw)
+    let ly1 = clamp_clip_hi(max_y, ch)
+    let x0 = if lx0 > parent.x0 { lx0 } else { parent.x0 }
+    let y0 = if ly0 > parent.y0 { ly0 } else { parent.y0 }
+    let x1 = if lx1 < parent.x1 { lx1 } else { parent.x1 }
+    let y1 = if ly1 < parent.y1 { ly1 } else { parent.y1 }
+    if x0 >= x1 || y0 >= y1 {
+        ClipRect { x0: 0, y0: 0, x1: 0, y1: 0 }
+    } else {
+        ClipRect { x0, y0, x1, y1 }
+    }
+}
+
+/// Resolves a nested `<svg>` or instantiated `<symbol>` viewport; returns `.None` when disabled.
+priv fn resolve_nested_viewport(
+    data: [u8], attrs: [XmlAttr], kind: ViewportKind, use_size: UseSize,
+    overflow: OverflowMode, parent: ViewportFrame, base_tf: Transform, cw: u64, ch: u64,
+) -> Option<NestedViewport> {
+    let x = match kind {
+        .Symbol => 0.0
+        .NestedSvg => attr_len(data, attrs, "x", parent.ref_w, 0.0)
+    }
+    let y = match kind {
+        .Symbol => 0.0
+        .NestedSvg => attr_len(data, attrs, "y", parent.ref_h, 0.0)
+    }
+    let (w, h) = resolve_viewport_box_size(data, attrs, kind, use_size, parent.ref_w, parent.ref_h)
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return .None }
+    if w <= 0.0 || h <= 0.0 { return .None }
+    let vp_tf = if x != 0.0 || y != 0.0 { tf_mul(base_tf, tf_translate(x, y)) } else { base_tf }
+    if !vp_tf.is_finite() { return .None }
+    let clip = match overflow {
+        .Visible => parent.clip
+        .Clip => compute_nested_clip(vp_tf, w, h, parent.clip, cw, ch)
+    }
+    if clip.x0 >= clip.x1 || clip.y0 >= clip.y1 { return .None }
+    let ref_w = w
+    let ref_h = h
+    if parse_valid_viewbox(data, attrs) is .Some(vb) {
+        if vb.2 == 0.0 || vb.3 == 0.0 { return .None }
+        let par = find_attr(data, attrs, "preserveAspectRatio")
+        let vbtf = compute_viewbox_tf(data, par, vb.0, vb.1, vb.2, vb.3, w, h)
+        let combined = tf_mul(vp_tf, vbtf)
+        if !combined.is_finite() { return .None }
+        vp_tf = combined
+        ref_w = vb.2
+        ref_h = vb.3
+    }
+    .Some(NestedViewport { tf: vp_tf, ref_w, ref_h, clip })
+}
+
+priv fn build_shape_into(data: [u8], tag: Span, attrs: [XmlAttr], vp: Viewport, mut path: PathBuf, mut entity_buf: std.bytes.Bytes) -> bool {
+    if span_eq(data, tag, "path") {
+        let .Some(ds) = find_attr(data, attrs, "d") else { return false }
+        if span_has_entity(data, ds) {
+            decode_entities_into(data, ds, mut entity_buf)
+            parse_path_d(entity_buf.view_of(), Span { start: 0, end: entity_buf.len() }, mut path)
+        } else {
+            parse_path_d(data, ds, mut path)
+        }
+        true
+    } else if span_eq(data, tag, "rect") {
+        let x = attr_len(data, attrs, "x", vp.ref_w, 0.0)
+        let y = attr_len(data, attrs, "y", vp.ref_h, 0.0)
+        let w = attr_len(data, attrs, "width", vp.ref_w, 0.0)
+        let h = attr_len(data, attrs, "height", vp.ref_h, 0.0)
+        let rx = attr_len(data, attrs, "rx", vp.ref_w, -1.0)
+        let ry = attr_len(data, attrs, "ry", vp.ref_h, -1.0)
+        if rx < 0.0 && ry < 0.0 { rx = 0.0; ry = 0.0 }
+        else if rx < 0.0 { rx = ry }
+        else if ry < 0.0 { ry = rx }
+        build_rect_path(mut path, x, y, w, h, rx, ry)
+        true
+    } else if span_eq(data, tag, "circle") {
+        let cx = attr_len(data, attrs, "cx", vp.ref_w, 0.0)
+        let cy = attr_len(data, attrs, "cy", vp.ref_h, 0.0)
+        let r = match find_attr(data, attrs, "r") {
+            .Some(rs) => {
+                let tr = trim_span(data, rs)
+                let diag = if !tr.is_empty() && data[tr.end - 1] == '%' { safe_diag(vp.ref_w, vp.ref_h) } else { 0.0 }
+                parse_length(data, tr, diag, 0.0)
+            }
+            .None => 0.0
+        }
+        build_ellipse_path(mut path, cx, cy, r, r)
+        true
+    } else if span_eq(data, tag, "ellipse") {
+        let cx = attr_len(data, attrs, "cx", vp.ref_w, 0.0)
+        let cy = attr_len(data, attrs, "cy", vp.ref_h, 0.0)
+        let rx = attr_len(data, attrs, "rx", vp.ref_w, 0.0)
+        let ry = attr_len(data, attrs, "ry", vp.ref_h, 0.0)
+        build_ellipse_path(mut path, cx, cy, rx, ry)
+        true
+    } else if span_eq(data, tag, "line") {
+        let x1 = attr_len(data, attrs, "x1", vp.ref_w, 0.0)
+        let y1 = attr_len(data, attrs, "y1", vp.ref_h, 0.0)
+        let x2 = attr_len(data, attrs, "x2", vp.ref_w, 0.0)
+        let y2 = attr_len(data, attrs, "y2", vp.ref_h, 0.0)
+        path.clear()
+        path.move_to(x1, y1)
+        path.line_to(x2, y2)
+        true
+    } else if span_eq(data, tag, "polyline") {
+        let .Some(ps) = find_attr(data, attrs, "points") else { return false }
+        build_points_attr_into(data, ps, false, mut entity_buf, mut path)
+        true
+    } else if span_eq(data, tag, "polygon") {
+        let .Some(ps) = find_attr(data, attrs, "points") else { return false }
+        build_points_attr_into(data, ps, true, mut entity_buf, mut path)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn build_points_attr_into(
+    data: [u8],
+    raw: Span,
+    closed: bool,
+    mut entity_buf: std.bytes.Bytes,
+    mut path: PathBuf,
+) {
+    if span_has_entity(data, raw) {
+        decode_entities_into(data, raw, mut entity_buf)
+        build_points_path(entity_buf.view_of(), Span { start: 0, end: entity_buf.len() }, closed, mut path)
+    } else {
+        build_points_path(data, raw, closed, mut path)
+    }
+}
+
+/// Converts scanned tag or attribute bytes into path-command budget units.
+@inline
+priv fn attr_bytes_cost(bytes: u64) -> u64 {
+    bytes / ATTR_BYTES_PER_COMMAND
+}
+
+/// Charges `cost` units against `path_commands`, saturating above `MAX_TOTAL_PATH_COMMANDS`
+/// without wrapping. Returns `true` while total commands stay within `MAX_TOTAL_PATH_COMMANDS`
+/// so an exact-fit element still completes and subsequent visits stop via `render_budget_spent`.
+@inline
+priv fn charge_path_commands(mut path_commands: u64, cost: u64) -> bool {
+    if path_commands > MAX_TOTAL_PATH_COMMANDS || cost > MAX_TOTAL_PATH_COMMANDS - path_commands {
+        path_commands = MAX_TOTAL_PATH_COMMANDS + 1u64
+        return false
+    }
+    path_commands += cost
+    true
+}
+
+/// True once any per-render work budget is used up; rendering then stops and keeps what is painted.
+@inline
+priv fn render_budget_spent(ctx: Context) -> bool {
+    ctx.visit_count >= MAX_ELEMENT_VISITS || ctx.path_commands >= MAX_TOTAL_PATH_COMMANDS ||
+        ctx.outline_commands + ctx.raster_sc.curve_steps >= MAX_TOTAL_PATH_SEGMENTS
+}
+
+priv fn is_non_rendered_container(data: [u8], tag: Span) -> bool {
+    match tag.end - tag.start {
+        4u64 => span_eq(data, tag, "defs") || span_eq(data, tag, "mask") || span_eq(data, tag, "desc"),
+        5u64 => span_eq(data, tag, "title") || span_eq(data, tag, "style"),
+        6u64 => span_eq(data, tag, "symbol") || span_eq(data, tag, "filter") || span_eq(data, tag, "marker"),
+        7u64 => span_eq(data, tag, "pattern"),
+        8u64 => span_eq(data, tag, "clipPath") || span_eq(data, tag, "metadata"),
+        14u64 => span_eq(data, tag, "linearGradient") || span_eq(data, tag, "radialGradient"),
+        _ => false,
+    }
+}
+
+priv fn push_composite_layer_mode(op: f64, tracked: bool, mut canvas: Canvas, mut ctx: Context) -> bool {
+    if ctx.layers.len() >= MAX_LAYER_DEPTH { return false }
+    let w = canvas.width; let h = canvas.height
+    let max_px: u64 = MAX_TOTAL_LAYER_BYTES / 4u64
+    if w == 0u64 || h == 0u64 || h > max_px || w > max_px / h { return false }
+    let bytes: u64 = w * h * 4u64
+    if bytes > MAX_TOTAL_LAYER_BYTES - ctx.layer_bytes { return false }
+    if bytes > MAX_RENDER_LAYER_ALLOC_BYTES - ctx.layer_alloc_bytes { return false }
+    let layer_opt: Option<Canvas> = .None
+    let pn = ctx.layer_pool.len()
+    if pn > 0 && ctx.layer_pool[pn - 1].width == w && ctx.layer_pool[pn - 1].height == h {
+        layer_opt = .Some(std.mem.replace(mut ctx.layer_pool[pn - 1], canvas_empty()))
+        ctx.layer_pool.truncate(pn - 1)
+    } else {
+        if pn > 0 { ctx.layer_pool.clear() }
+        layer_opt = try { .Some(canvas_try_new(w, h)?) } catch {
+            Error.CanvasTooLarge { .. } | Error.InvalidDimension | Error.LimitExceeded => .None
+        }
+    }
+    if layer_opt is .Some(layer) {
+        let saved = std.mem.replace(mut canvas, move layer)
+        ctx.layers.push(move saved)
+        ctx.layer_ops.push(op)
+        ctx.layer_dirty.push(ctx.dirty_min)
+        ctx.layer_dirty.push(ctx.dirty_max)
+        ctx.dirty_min = if tracked { h } else { 0 }
+        ctx.dirty_max = if tracked { 0 } else { h }
+        ctx.layer_bytes += bytes
+        ctx.layer_alloc_bytes += bytes
+        true
+    } else {
+        false
+    }
+}
+
+priv fn push_composite_layer(op: f64, mut canvas: Canvas, mut ctx: Context) -> bool {
+    push_composite_layer_mode(op, false, mut canvas, mut ctx)
+}
+
+priv fn push_opacity_layer(op: f64, mut st: RenderState, mut canvas: Canvas, mut ctx: Context) -> bool {
+    if op >= 0.9999 { return false }
+    if push_composite_layer_mode(op, true, mut canvas, mut ctx) { return true }
+    st.fill_opacity *= op
+    st.stroke_opacity *= op
+    false
+}
+
+priv fn pop_composite_layer(mut canvas: Canvas, mut ctx: Context) {
+    if ctx.layers.len() == 0 { return }
+    let op = ctx.layer_ops[ctx.layer_ops.len() - 1]
+    ctx.layer_ops.truncate(ctx.layer_ops.len() - 1)
+    let last = ctx.layers.len() - 1
+    let parent_canvas = std.mem.replace(mut ctx.layers[last], canvas_empty())
+    ctx.layers.truncate(last)
+    let child_canvas = std.mem.replace(mut canvas, move parent_canvas)
+    let cw = child_canvas.width; let ch = child_canvas.height
+    let valid_bytes = ch == 0u64 || (cw <= std.u64.MAX / 4u64 && cw * 4u64 <= std.u64.MAX / ch)
+    let bytes: u64 = if valid_bytes { cw * ch * 4u64 } else { 0u64 }
+    ctx.layer_bytes = if valid_bytes && bytes <= ctx.layer_bytes { ctx.layer_bytes - bytes } else { 0u64 }
+    let y0 = ctx.dirty_min; let y1 = ctx.dirty_max
+    let dn = ctx.layer_dirty.len()
+    if dn >= 2 {
+        ctx.dirty_min = ctx.layer_dirty[dn - 2]
+        ctx.dirty_max = ctx.layer_dirty[dn - 1]
+        ctx.layer_dirty.truncate(dn - 2)
+    } else {
+        ctx.dirty_min = 0; ctx.dirty_max = canvas.height
+    }
+    if y0 < y1 {
+        composite_layer_rows(mut canvas, child_canvas, op, y0, y1)
+        if y0 < ctx.dirty_min { ctx.dirty_min = y0 }
+        if y1 > ctx.dirty_max { ctx.dirty_max = y1 }
+    }
+    if ctx.layer_pool.len() < MAX_LAYER_DEPTH && valid_bytes && cw > 0u64 && ch > 0u64 && cw == canvas.width && ch == canvas.height && child_canvas.pixels.len() == bytes && canvas.pixels.len() == bytes {
+        if y0 < y1 { canvas_clear_rows(mut child_canvas, y0, y1, 0u32) }
+        ctx.layer_pool.push(move child_canvas)
+    }
+}
+
+priv fn render_subtree(
+    data: [u8],
+    events: [XmlEvent],
+    event_attrs: [XmlAttr],
+    start_idx: u64,
+    single_element: bool,
+    use_size: UseSize,
+    vp: Viewport,
+    base_state: RenderState,
+    base_meta: StateMeta,
+    use_depth: u64,
+    mut canvas: Canvas,
+    mut ctx: Context,
+) {
+    if use_depth > MAX_USE_DEPTH || render_budget_spent(ctx) { return }
+    let idx = start_idx
+    let ev_len = events.len()
+    let stack_base = ctx.state_stack.len()
+    let vp_base = ctx.vp_stack.len()
+    let layer_base = ctx.layers.len()
+    let ancestor_base = ctx.ancestor_starts.len()
+    ctx.state_stack.push(base_state.clone())
+    ctx.state_meta.push(StateMeta { pushed_layer: false, ..base_meta })
+    let rel_depth: u64 = 0
+
+    while idx < ev_len && !render_budget_spent(ctx) {
+        let ev_idx = idx
+        idx += 1
+        match events[ev_idx] {
+            .Open { name, self_close, attr_start, attr_len: attr_count } => {
+                ctx.visit_count += 1
+                if ctx.visit_count > MAX_ELEMENT_VISITS { break }
+                let attrs = event_attrs[attr_start..attr_start + attr_count]
+                let tag_cost = attr_bytes_cost(name.len())
+                if tag_cost > 0u64 && !charge_path_commands(mut ctx.path_commands, tag_cost) { break }
+                let tag = local_name(data, name)
+                let parent_idx = ctx.state_stack.len() - 1
+                let st = ctx.state_stack[parent_idx].clone()
+                let parent_meta = ctx.state_meta[parent_idx]
+                let elem_meta = StateMeta {
+                    overflow: default_overflow(data, tag),
+                    stroke_width_pct: parent_meta.stroke_width_pct,
+                    pushed_layer: false,
+                }
+                st.pushed_ancestor = false
+                if single_element && rel_depth == 0 {
+                    st.in_defs = false
+                }
+                if is_non_rendered_container(data, tag) && !(single_element && rel_depth == 0 && span_eq(data, tag, "symbol")) {
+                    st.in_defs = true
+                }
+                let cur_frame = ctx.vp_stack[ctx.vp_stack.len() - 1]
+                let cur_vp = Viewport { ref_w: cur_frame.ref_w, ref_h: cur_frame.ref_h, ..vp }
+                apply_element_attrs(
+                    data, attrs, parent_meta, mut st, mut elem_meta,
+                    mut ctx.styles, mut ctx.entity_buf, mut ctx.path_commands,
+                )
+                if ctx.path_commands > MAX_TOTAL_PATH_COMMANDS { break }
+                let elem_op = st.group_opacity
+
+                // `visibility` is inherited and overridable by descendants (unlike
+                // `display: none` or `opacity: 0`), so `<use>` still expands its target.
+                if !st.in_defs && !st.display_none && elem_op > 1e-6 {
+                    if span_eq(data, tag, "use") {
+                        let ux = attr_len(data, attrs, "x", cur_frame.ref_w, 0.0)
+                        let uy = attr_len(data, attrs, "y", cur_frame.ref_h, 0.0)
+                        let child_use_size = UseSize {
+                            width: opt_attr_len(data, attrs, "width", cur_frame.ref_w),
+                            height: opt_attr_len(data, attrs, "height", cur_frame.ref_h),
+                        }
+                        if parse_local_href(data, attrs) is .Some(target_id) {
+                            let ids = ctx.ids.view_of()
+                            let id_idx = ctx.id_index.view_of()
+                            if find_id_start(data, ids, id_idx, target_id) is .Some(tpos) {
+                                if tpos != ev_idx && !ancestor_contains(ctx, tpos) {
+                                    let use_st = st.clone()
+                                    if ux != 0.0 || uy != 0.0 {
+                                        let tr = tf_translate(ux, uy)
+                                        let composed = tf_mul(use_st.transform, tr)
+                                        if composed.is_finite() { use_st.transform = composed }
+                                    }
+                                    let use_layered = push_opacity_layer(
+                                        elem_op, mut use_st, mut canvas, mut ctx,
+                                    )
+                                    let pushed_use = match find_attr(data, attrs, "id") {
+                                        .Some(id) => !id.is_empty()
+                                        .None => false
+                                    }
+                                    if pushed_use { ancestor_push(mut ctx, ev_idx) }
+                                    render_subtree(
+                                        data, events, event_attrs, tpos, true, child_use_size,
+                                        cur_vp, use_st, elem_meta, use_depth + 1,
+                                        mut canvas, mut ctx,
+                                    )
+                                    if use_layered && ctx.layers.len() > layer_base {
+                                        pop_composite_layer(mut canvas, mut ctx)
+                                    }
+                                    if pushed_use && ctx.ancestor_starts.len() > ancestor_base {
+                                        ancestor_pop(mut ctx)
+                                    }
+                                    if render_budget_spent(ctx) { break }
+                                }
+                            }
+                        }
+                    } else if st.visible && build_shape_into(
+                        data, tag, attrs, cur_vp, mut ctx.path, mut ctx.entity_buf,
+                    ) {
+                        if !charge_path_commands(mut ctx.path_commands, ctx.path.cmds.len()) { break }
+                        if !ctx.path.is_empty() {
+                            let has_fill = !(st.fill is .None)
+                            let draw_stroke = false
+                            if !(st.stroke is .None) {
+                                let stroke_width = match elem_meta.stroke_width_pct {
+                                    .Some(fraction) => fraction * safe_diag(cur_frame.ref_w, cur_frame.ref_h)
+                                    .None => st.stroke_width
+                                }
+                                if stroke_width.is_finite() && stroke_width > 1e-9 && path_transformed_finite(ctx.path, st.transform) {
+                                    let sc_factor = st.transform.max_scale()
+                                    let tol = std.f64.max(0.08 / sc_factor, 1e-9)
+                                    let ss = StrokeStyle {
+                                        width: stroke_width,
+                                        cap: st.stroke_cap,
+                                        join: st.stroke_join,
+                                        miter_limit: st.stroke_miter,
+                                    }
+                                    ctx.outline_commands += expand_stroke_in(ctx.path, ss, tol, st.transform, mut ctx.stroke_sc, mut ctx.stroke_path)
+                                    draw_stroke = !ctx.stroke_path.is_empty()
+                                }
+                            }
+                            let layer_base = ctx.layers.len()
+                            let saved_fo = st.fill_opacity
+                            let saved_so = st.stroke_opacity
+                            let isolate = has_fill && draw_stroke && elem_op < 0.9999 && elem_op > 1e-6
+                            let shape_layered = if isolate { push_opacity_layer(elem_op, mut st, mut canvas, mut ctx) } else { false }
+                            let draw_op = if isolate { 1.0 } else { elem_op }
+                            if has_fill {
+                                paint_path(data, mut canvas, st, mut ctx, true, draw_op, cur_frame)
+                            }
+                            if draw_stroke {
+                                paint_path(data, mut canvas, st, mut ctx, false, draw_op, cur_frame)
+                            }
+                            st.fill_opacity = saved_fo
+                            st.stroke_opacity = saved_so
+                            if shape_layered && ctx.layers.len() > layer_base { pop_composite_layer(mut canvas, mut ctx) }
+                        }
+                    }
+                }
+
+                if !self_close {
+                    if ctx.ids.len() > 0 {
+                        if find_attr(data, attrs, "id") is .Some(id) {
+                            if !id.is_empty() {
+                                ancestor_push(mut ctx, ev_idx)
+                                st.pushed_ancestor = true
+                            }
+                        }
+                    }
+                    let is_svg = span_eq(data, tag, "svg")
+                    let is_sym = span_eq(data, tag, "symbol")
+                    let is_group = span_eq(data, tag, "g") || is_svg ||
+                        span_eq(data, tag, "a") || is_sym
+                    let next_vp: Option<NestedViewport> = if (is_svg ||
+                        (single_element && rel_depth == 0 && is_sym)) &&
+                        !st.in_defs && !st.display_none && elem_op > 1e-6 {
+                        let kind: ViewportKind = if is_sym { .Symbol } else { .NestedSvg }
+                        let sz = if single_element && rel_depth == 0 {
+                            use_size
+                        } else {
+                            UseSize { width: .None, height: .None }
+                        }
+                        let resolved = resolve_nested_viewport(
+                            data, attrs, kind, sz, elem_meta.overflow, cur_frame, st.transform,
+                            canvas.width, canvas.height,
+                        )
+                        match resolved {
+                            .Some(nv) => {
+                                st.transform = nv.tf
+                                .Some(nv)
+                            }
+                            .None => {
+                                st.display_none = true
+                                .None
+                            }
+                        }
+                    } else {
+                        .None
+                    }
+                    let use_layer = is_group && !st.in_defs && !st.display_none &&
+                        elem_op < 0.9999 && elem_op > 1e-6
+                    let pushed_layer = if use_layer {
+                        push_opacity_layer(elem_op, mut st, mut canvas, mut ctx)
+                    } else {
+                        if is_group && elem_op <= 1e-6 { st.display_none = true }
+                        false
+                    }
+                    if next_vp is .Some(nv) {
+                        ctx.vp_stack.push(ViewportFrame {
+                            depth: ctx.state_stack.len(),
+                            ref_w: nv.ref_w,
+                            ref_h: nv.ref_h,
+                            clip: nv.clip,
+                        })
+                    }
+                    ctx.state_stack.push(move st)
+                    ctx.state_meta.push(StateMeta { pushed_layer, ..elem_meta })
+                    rel_depth += 1
+                } else if single_element && rel_depth == 0 {
+                    break
+                }
+            }
+            .Close => {
+                if rel_depth == 0 { break }
+                rel_depth -= 1
+                let top_idx = ctx.state_stack.len() - 1
+                let popped_anc = ctx.state_stack[top_idx].pushed_ancestor
+                let popped_layer = ctx.state_meta[top_idx].pushed_layer
+                ctx.state_stack.truncate(top_idx)
+                ctx.state_meta.truncate(top_idx)
+                let vn = ctx.vp_stack.len()
+                if vn > vp_base && ctx.vp_stack[vn - 1].depth == top_idx {
+                    ctx.vp_stack.truncate(vn - 1)
+                }
+                if popped_anc && ctx.ancestor_starts.len() > ancestor_base {
+                    ancestor_pop(mut ctx)
+                }
+                if popped_layer && ctx.layers.len() > layer_base {
+                    pop_composite_layer(mut canvas, mut ctx)
+                }
+                if single_element && rel_depth == 0 { break }
+            }
+        }
+    }
+    while ctx.layers.len() > layer_base {
+        pop_composite_layer(mut canvas, mut ctx)
+    }
+    ctx.vp_stack.truncate(vp_base)
+    ancestor_truncate(mut ctx, ancestor_base)
+    ctx.state_stack.truncate(stack_base)
+    ctx.state_meta.truncate(stack_base)
+}
+
+/// Inspects the root `<svg>` element and returns its resolved viewport and root transform.
+pub fn probe_svg_viewport(data: [u8], req_w: u64, req_h: u64) -> Viewport fails { Error } {
+    let scanner = xml.Scanner.with_options(xml_scanner_options())
+    let attrs: Vec<XmlAttr> = Vec.with_capacity<XmlAttr>(16)
+    let pos: u64 = 0
+    loop {
+        let .Some(token) = xml_stream_next(mut scanner, data, mut pos) else {
+            return default_viewport(req_w, req_h)?
+        }
+        if token.kind is .StartTag || token.kind is .EmptyTag {
+            let buf = scanner.buffer()
+            if token.named(buf, "svg") {
+                collect_token_attrs(token, buf, mut attrs)?
+                return parse_viewport(buf, attrs.view_of(), req_w, req_h)?
+            }
+        }
+    }
+}
+
+priv fn has_ascii_needle(data: [u8], needle: str) -> bool {
+    let n = data.len()
+    let m = needle.len()
+    if m == 0 || m > n { return false }
+    let nb: [u8] = needle
+    std.bytes.find(data, 0u64, n, nb) < n
+}
+
+/// Renders an SVG byte slice into `canvas` (clearing it to `bg_premul` when `clear` is set).
+/// Because this entry point cannot fail, exceeding the per-document XML limit (2,097,152 events
+/// or 4,194,304 attributes) stops scanning, skips definition indexing (disabling gradients and
+/// `<use>`), and renders only the scanned prefix. Use `render` or `render_with_background` to fail
+/// with `Error.LimitExceeded` instead.
+pub fn render_svg_into(
+    data: [u8],
+    vp: Viewport,
+    bg_premul: u32,
+    clear: bool,
+    mut canvas: Canvas,
+    mut ctx: Context,
+) {
+    if clear { canvas_clear(mut canvas, bg_premul) }
+    ctx.stats = RenderStats { fills: 0, strokes: 0 }
+    ctx.visit_count = 0
+    ctx.path_commands = 0
+    ctx.outline_commands = 0
+    ctx.raster_sc.curve_steps = 0
+    ancestor_clear(mut ctx)
+    ctx.state_stack.clear()
+    ctx.state_meta.clear()
+    ctx.vp_stack.clear()
+    ctx.layers.clear()
+    ctx.layer_ops.clear()
+    ctx.layer_dirty.clear()
+    ctx.dirty_min = 0
+    ctx.dirty_max = 0
+    ctx.layer_bytes = 0
+    ctx.layer_alloc_bytes = 0
+    let events = std.mem.replace(mut ctx.events, Vec.with_capacity<XmlEvent>(0))
+    let event_attrs = std.mem.replace(mut ctx.event_attrs, Vec.with_capacity<XmlAttr>(0))
+    // This in-place API cannot fail. Preserve events scanned before an error, but skip definition
+    // indexing in that partial document; fallible render entry points reject budget excess first.
+    let tokenized: bool = try {
+        tokenize_xml(data, mut events, mut event_attrs)?
+        true
+    } catch {
+        Error.CanvasTooLarge { .. } | Error.InvalidDimension | Error.LimitExceeded => false
+    }
+    let has_grad = tokenized && has_ascii_needle(data, "Gradient")
+    if has_grad || (tokenized && (has_ascii_needle(data, "<use") || has_ascii_needle(data, ":use"))) {
+        let mode: DefIndexMode = if has_grad { .WithGradients } else { .IdsOnly }
+        index_definitions(
+            data, events.view_of(), event_attrs.view_of(), vp.ref_w, vp.ref_h, mode, mut ctx,
+        )
+    } else {
+        ctx.gradients.clear()
+        ctx.grad_index.clear()
+        ctx.ids.clear()
+        ctx.id_index.clear()
+    }
+    for idx in 0..events.len() {
+        if events[idx] is .Open { name, self_close, attr_start, attr_len: attr_count } {
+            if span_eq(data, local_name(data, name), "svg") {
+                if !self_close {
+                    let attrs = event_attrs[attr_start..attr_start + attr_count]
+                    let root = default_state()
+                    root.transform = vp.root_tf
+                    let initial_meta = StateMeta {
+                        overflow: .Visible,
+                        stroke_width_pct: .None,
+                        pushed_layer: false,
+                    }
+                    let root_meta = initial_meta
+                    // Explicit `inherit` on the root resolves to the CSS initial value (visible).
+                    apply_element_attrs(
+                        data, attrs, initial_meta, mut root, mut root_meta,
+                        mut ctx.styles, mut ctx.entity_buf, mut ctx.path_commands,
+                    )
+                    let root_op = root.group_opacity
+                    if !root.display_none && root_op > 1e-6 && ctx.path_commands <= MAX_TOTAL_PATH_COMMANDS {
+                        if ctx.ids.len() > 0 {
+                            if find_attr(data, attrs, "id") is .Some(id) {
+                                if !id.is_empty() { ancestor_push(mut ctx, idx) }
+                            }
+                        }
+                        let pushed_root_layer = push_opacity_layer(
+                            root_op, mut root, mut canvas, mut ctx,
+                        )
+                        ctx.vp_stack.clear()
+                        ctx.vp_stack.push(ViewportFrame {
+                            depth: 0,
+                            ref_w: vp.ref_w,
+                            ref_h: vp.ref_h,
+                            clip: ClipRect { x0: 0, y0: 0, x1: canvas.width, y1: canvas.height },
+                        })
+                        let no_use_size = UseSize { width: .None, height: .None }
+                        render_subtree(
+                            data, events.view_of(), event_attrs.view_of(), idx + 1, false,
+                            no_use_size, vp, root, root_meta, 0, mut canvas, mut ctx,
+                        )
+                        ctx.vp_stack.clear()
+                        if pushed_root_layer {
+                            pop_composite_layer(mut canvas, mut ctx)
+                        }
+                        ancestor_clear(mut ctx)
+                    }
+                }
+                break
+            }
+        }
+    }
+    ctx.events = move events
+    ctx.event_attrs = move event_attrs
+}
+
+/// Renders `data` onto a transparent background and returns tightly packed straight RGBA8 pixels.
+/// Pass `width = 0` or `height = 0` to derive that dimension from the SVG's intrinsic size
+/// or `viewBox` (preserving aspect ratio when only one side is specified). Fails with
+/// `Error.LimitExceeded` when `data` exceeds 2,097,152 XML events or 4,194,304 attributes.
+pub fn render(data: [u8], width: u64, height: u64) -> Surface fails { Error } {
+    render_with_background(data, width, height, rgba_transparent())?
+}
+
+/// Renders `data` composited over `bg` and returns tightly packed straight RGBA8 pixels.
+/// Fails with `Error.LimitExceeded` when `data` exceeds 2,097,152 XML events or
+/// 4,194,304 attributes.
+pub fn render_with_background(data: [u8], width: u64, height: u64, bg: Rgba8) -> Surface fails { Error } {
+    validate_svg_xml(data)?
+    let vp = probe_svg_viewport(data, width, height)?
+    let canvas = canvas_try_new(vp.width, vp.height)?
+    let ctx = svg_context_new()
+    let bg_premul = pack_premul_rgba(bg)
+    render_svg_into(data, vp, bg_premul, bg_premul != 0, mut canvas, mut ctx)
+    canvas_into_surface(move canvas)
+}

@@ -1,0 +1,473 @@
+/// Self-contained C11 `.h` header emission for `blood build --cdylib --emit-header <path.h>`.
+/// Reuses `compiler.classify_export_signature` and `compiler.struct_plan`/`enum_layout` so every
+/// emitted prototype, struct, enum and `_Static_assert` matches Blood's exact C ABI.
+namespace blood.emit;
+
+@derive(Copy)
+priv enum CQual { ReadOnly, Mutable }
+@derive(Copy)
+priv enum CIndir { One, Two }
+@derive(Copy)
+priv enum UnitFields { Skip, CRecord }
+@derive(Copy)
+priv enum CRecordKind { Struct, Union }
+
+priv struct HdrShim {
+    priv module: compiler.BirModule
+    priv layout_rows: Map<blood.link.LayoutId, u32>
+    priv row_layouts: Map<u32, blood.link.LayoutId>
+    priv type_index: compiler.TableIndex
+    priv nom_done: Set<blood.link.LayoutId>
+}
+
+priv fn hdr_abi_memo(m: compiler.BirModule, is_p32: bool) -> compiler.AbiMemo {
+    let memo = compiler.abi_memo(m)
+    if is_p32 { memo.ptr = compiler.PtrWidth.B32 }
+    memo
+}
+
+priv fn hdr_shim_new() -> HdrShim {
+    HdrShim {
+        module: compiler.empty_module(),
+        layout_rows: Map.new(),
+        row_layouts: Map.new(),
+        type_index: compiler.TableIndex.new(),
+        nom_done: Set.new(),
+    }
+}
+
+/// A nominal's row, keyed by its lookup id. The header reads only sizes and field layouts, never
+/// a layout digest, so the row's ref is a stand-in that keeps its layout role.
+priv fn hdr_layout_row(mut st: HdrShim, lh: blood.link.LayoutId) -> u32 {
+    st.layout_rows.get(lh) ?? {
+        let row = st.module.refs.len().to_u32()
+        st.module.refs.push(compiler.BirRef.Layout { id: compiler.layout_hash_str("cdylib.layout.$row") })
+        st.layout_rows.insert(lh, row)
+        st.row_layouts.insert(row, lh)
+        row
+    }
+}
+
+priv enum HdrDefs { Layouts { defs: Vec<blood.link.LayoutId> }, Refs { refs: Vec<Option<blood.Hash>> } }
+
+priv fn hdr_def_layout(src: HdrDefs, def: u32) -> blood.link.LayoutId fails { EmitFault } {
+    let idx = def.to_u64()
+    match src {
+        HdrDefs.Layouts { defs } => if idx < defs.len() { defs[idx] } else { fail EmitFault.BodyGap { item: "cdylib-header", reason: "nominal def index out of bounds" } }
+        HdrDefs.Refs { refs } => if idx >= refs.len() {
+            fail EmitFault.BodyGap { item: "cdylib-header", reason: "unit ref index out of bounds" }
+        } else {
+            match refs[idx] { .Some(h) => blood.link.layout_id_content(h), .None => fail EmitFault.BodyGap { item: "cdylib-header", reason: "empty unit nominal ref" } }
+        }
+    }
+}
+
+/// Upper bound on nested BIR type hops in one type table (above `compiler.FOREIGN_DEPTH` = 16)
+/// so cyclic or malformed type tables terminate instead of looping or overflowing the stack.
+priv const HDR_MAX_TYPE_DEPTH: u64 = 64u64
+
+priv fn hdr_intern_nominal(lh: blood.link.LayoutId, nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>, mut st: HdrShim) -> u32 fails { EmitFault } {
+    let def_id = hdr_layout_row(mut st, lh)
+    if !st.nom_done.insert(lh) { return def_id }
+    let nom = nominals.get_cloned(lh) ?? fail EmitFault.BodyGap { item: "cdylib-header", reason: "missing nominal layout during header emission" }
+    match nom {
+        blood.link.NominalLayout.Struct { fields, field_ranges, types, defs, repr, align, linear, interior_mut, copy } => {
+            let src = HdrDefs.Layouts { defs }
+            let fs: Vec<compiler.BirField> = [compiler.BirField { name: f.name.clone(), ty: hdr_intern_ty(types, src, nominals, f.ty, 0u64, mut st)?, align: f.align, private: f.private } for f in fields]
+            st.module.structs.push(compiler.BirStructDef { def: def_id, fields: fs, field_ranges, repr, align, linear, interior_mut, copy })
+            st.module.struct_order.push(def_id)
+        }
+        blood.link.NominalLayout.Enum { variants, group, types, defs, repr, align, linear, copy } => {
+            let g_ids: Vec<u32> = [hdr_intern_nominal(gd, nominals, mut st)? for gd in group]
+            let src = HdrDefs.Layouts { defs }
+            let vs: Vec<compiler.BirVariantDef> = [compiler.BirVariantDef { name: v.name.clone(), fields: [compiler.BirField { name: f.name.clone(), ty: hdr_intern_ty(types, src, nominals, f.ty, 0u64, mut st)?, align: f.align, private: f.private } for f in v.fields], field_ranges: v.field_ranges.clone() } for v in variants]
+            st.module.enums.push(compiler.BirEnumDef { def: def_id, variants: vs, group: g_ids, repr, align, linear, copy })
+            st.module.enum_order.push(def_id)
+        }
+    }
+    def_id
+}
+
+priv fn hdr_intern_ty(types: Vec<compiler.BirTypeNode>, src: HdrDefs, nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>, ty: u32, depth: u64, mut st: HdrShim) -> u32 fails { EmitFault } {
+    if ty.to_u64() >= types.len() { fail EmitFault.BodyGap { item: "cdylib-header", reason: "type index out of bounds" } }
+    if depth > HDR_MAX_TYPE_DEPTH || depth >= types.len() {
+        fail EmitFault.BodyGap { item: "cdylib-header", reason: "cyclic or overly deep type in C header" }
+    }
+    let next = depth + 1u64
+    let node: compiler.BirTypeNode = match types[ty.to_u64()] {
+        compiler.BirTypeNode.Struct { def } => compiler.BirTypeNode.Struct { def: hdr_intern_nominal(hdr_def_layout(src, def)?, nominals, mut st)? }
+        compiler.BirTypeNode.Enum { def } => compiler.BirTypeNode.Enum { def: hdr_intern_nominal(hdr_def_layout(src, def)?, nominals, mut st)? }
+        compiler.BirTypeNode.Buf { elem } => compiler.BirTypeNode.Buf { elem: self(types, src, nominals, elem, next, mut st)? }
+        compiler.BirTypeNode.Slice { elem } => compiler.BirTypeNode.Slice { elem: self(types, src, nominals, elem, next, mut st)? }
+        compiler.BirTypeNode.View { elem } => compiler.BirTypeNode.View { elem: self(types, src, nominals, elem, next, mut st)? }
+        compiler.BirTypeNode.Mut { elem } => compiler.BirTypeNode.Mut { elem: self(types, src, nominals, elem, next, mut st)? }
+        compiler.BirTypeNode.RuntimeCell { kind, elem } => compiler.BirTypeNode.RuntimeCell { kind, elem: self(types, src, nominals, elem, next, mut st)? }
+        compiler.BirTypeNode.Array { elem, len } => compiler.BirTypeNode.Array { elem: self(types, src, nominals, elem, next, mut st)?, len }
+        compiler.BirTypeNode.Tuple { items } => compiler.BirTypeNode.Tuple { items: [self(types, src, nominals, it, next, mut st)? for it in items] }
+        compiler.BirTypeNode.Fn { params, ret } => compiler.BirTypeNode.Fn { params: [compiler.BirFnParam { ty: self(types, src, nominals, p.ty, next, mut st)?, convention: p.convention } for p in params], ret: self(types, src, nominals, ret, next, mut st)? }
+        compiler.BirTypeNode.Closure { params, ret, forwards_fails } => compiler.BirTypeNode.Closure { params: [compiler.BirFnParam { ty: self(types, src, nominals, p.ty, next, mut st)?, convention: p.convention } for p in params], ret: self(types, src, nominals, ret, next, mut st)?, forwards_fails }
+        other => other.clone()
+    }
+    blood.link.intern_node_indexed(node, mut st.module.types, mut st.type_index)
+}
+
+priv fn hdr_preassign_names(mut hs: HdrEmitState) {
+    let keys: Vec<blood.link.LayoutId> = []
+    for k in hs.st.layout_rows.keys_view() { keys.push(k) }
+    let labels: Vec<str> = []
+    for k in keys {
+        let raw = hs.name_by_lh.get_cloned(k) ?? "blood_type_${hdr_short_lh(k)}"
+        labels.push("${cdylib_c_ident(raw, "blood_type")}\t${blood.Hash.hex(blood.link.layout_id_hash(k))}")
+    }
+    let ord: Vec<u64> = [i for i in 0..labels.len()]
+    ord.sort_by(|a: u64, b: u64| -> Ordering { labels[a].cmp(labels[b]) })
+    for i in ord { let _ = hdr_assign_lh_name(mut hs, keys[i]) }
+}
+
+/// The C type an `@export` const was declared with: `bool`, or an integer of `bits` width.
+@derive(Copy)
+pub enum HeaderConstTy { Bool, Int { signed: bool, bits: u32 } }
+
+/// One `@export("NAME")` const a header publishes as `#define NAME value`: its folded literal
+/// as a sign and magnitude, and the type it was declared with.
+pub struct HeaderConst {
+    c_name: str
+    ty: HeaderConstTy
+    negative: bool = false
+    magnitude: u64
+}
+
+/// The header row for a definition carrying `@export("NAME")` on a `const`, or `None` for any
+/// other definition. Delegates validation to `blood.check.export_const` so checks match headers.
+pub fn cdylib_header_const(d: blood.Def) -> Option<HeaderConst> fails { EmitFault } {
+    let parsed = try { blood.check.export_const(d)? } catch {
+        blood.check.ExportConstFault { c_name, kind } => fail EmitFault.BodyGap {
+            item: c_name,
+            reason: blood.check.export_const_reason(kind),
+        }
+    }
+    let .Some(c) = parsed else { return .None }
+    let ty = match c.ty {
+        .Bool => HeaderConstTy.Bool
+        .Int { signed, bits } => HeaderConstTy.Int { signed, bits }
+    }
+    .Some(HeaderConst { c_name: c.c_name, ty, negative: c.negative, magnitude: c.magnitude })
+}
+
+/// The C11 spelling of an exported const's value: `1u`, `(-5)`, `UINT64_C(7)`, `INT64_C(-1)`,
+/// with each signed minimum written as `(-MAX - 1)` so no literal overflows.
+pub fn cdylib_const_c_value(c: HeaderConst) -> str {
+    match c.ty {
+        HeaderConstTy.Bool => if c.magnitude != 0u64 { "true" } else { "false" }
+        HeaderConstTy.Int { signed: false, bits } => if bits == 64u32 { "UINT64_C(${c.magnitude})" } else { "${c.magnitude}u" }
+        HeaderConstTy.Int { signed: true, bits } => {
+            let wide = bits == 64u32
+            if !c.negative { return if wide { "INT64_C(${c.magnitude})" } else { "${c.magnitude}" } }
+            let min_mag: u64 = 1u64 << (bits - 1u32).to_u64()
+            if c.magnitude == min_mag {
+                let m = min_mag - 1u64
+                return if wide { "(-INT64_C($m) - 1)" } else { "(-$m - 1)" }
+            }
+            if wide { "(-INT64_C(${c.magnitude}))" } else { "(-${c.magnitude})" }
+        }
+    }
+}
+
+/// The definition hash of every root `root_lins` names. Only a root may publish a prototype: a
+/// `@c_fn` runtime hook carries the same `export_name` as an `@export` (`resolve/items_more.blood`)
+/// and a `std` helper reaches the bundle through a dead branch (`if false { scope_unwind(0) }` in
+/// `std/rt_sync.blood`), so a scan by name alone would publish `blood_rt_scope_unwind` and
+/// `blood_rt_pool_entry` in a user's header.
+priv fn hdr_root_contents(root_lins: Vec<blood.ingest.Lineage>) -> Set<blood.Hash> {
+    let out = Set.new<blood.Hash>()
+    for lin in root_lins { out.insert(blood.DefSubject.id(blood.query.inst_bound(lin))) }
+    out
+}
+
+/// Return-type prefixes for `blood.drive_core.CDYLIB_HOST_HOOKS`, in matching index order.
+priv const HDR_HOST_HOOK_RETS: [str; 5] = ["int32_t ", "void ", "int32_t ", "const char *", "int32_t "]
+
+priv struct HdrCollected {
+    priv st: HdrShim
+    priv exports: Vec<HdrExportFn>
+    priv seen_names: Set<str>
+}
+
+priv struct HdrDecls {
+    priv decls: str
+    priv needs_arm_neon: bool
+}
+
+/// Validate, intern, and classify every exported root function into a single [[HdrShim]].
+priv fn hdr_collect_exports(
+    prog: blood.query.ClosedBundle,
+    param_names: Map<str, Vec<str>>,
+    root_lins: Vec<blood.ingest.Lineage>,
+    rt_hooks: Vec<str>,
+    is_wasm: bool,
+) -> HdrCollected fails { EmitFault } {
+    let st = hdr_shim_new()
+    let exports: Vec<HdrExportFn> = []
+    let seen_names = Set.new<str>()
+    let roots = hdr_root_contents(root_lins)
+    for cu in prog.units {
+        if !roots.contains(cu.content) { continue }
+        let sig_row = prog.def_rows.get_cloned(cu.content)
+        if sig_row is .Some(sr) && sr.to_u64() < prog.sigs.sig_count() {
+            let sig = prog.sigs.sig_view(sr.to_u64())
+            if sig.node is blood.SigNode.Fn { export_name: .None, .. } { continue }
+        }
+        let (f, local_types) = emit_decode_unit_body_only(cu.unit)?
+        // A `signal_safe` callback is a `hidden` symbol for C in the same image, never a prototype.
+        if f.signal_safe { continue }
+        let .Some(c_name) = f.export_name else { continue }
+        if blood.internal_runtime_symbol(c_name) { continue }
+        if hdr_is_c_keyword(c_name) {
+            fail EmitFault.BodyGap { item: c_name.clone(), reason: "@export name `$c_name` is a C/C++ keyword; a header cannot declare it" }
+        }
+        if hdr_is_std_c_macro(c_name) {
+            fail EmitFault.BodyGap { item: c_name.clone(), reason: "@export name `$c_name` collides with standard C macro; a header cannot declare it" }
+        }
+        if hdr_is_std_c_typedef(c_name) {
+            fail EmitFault.BodyGap { item: c_name.clone(), reason: "@export name `$c_name` collides with standard C typedef; a header cannot declare it" }
+        }
+        if !seen_names.insert_str_view(c_name) {
+            fail EmitFault.BodyGap { item: c_name.clone(), reason: "duplicate @export symbol: $c_name" }
+        }
+        if !is_wasm {
+            // Native `write_embed_api` always defines the unprefixed `blood_*` hooks and aliases
+            // `--rt-prefix` hooks onto them, so reject collisions with either set.
+            for hook in blood.drive_core.CDYLIB_HOST_HOOKS {
+                if hook == c_name {
+                    fail EmitFault.BodyGap { item: c_name.clone(), reason: "@export name `$c_name` collides with embedding-runtime hook" }
+                }
+            }
+            for hook in rt_hooks {
+                if hook == c_name {
+                    fail EmitFault.BodyGap { item: c_name.clone(), reason: "@export name `$c_name` collides with embedding-runtime hook" }
+                }
+            }
+        }
+        if hdr_is_builtin_helper(c_name) {
+            fail EmitFault.BodyGap { item: c_name.clone(), reason: "@export name `$c_name` collides with reserved header helper" }
+        }
+        let params: Vec<compiler.BirParam> = []
+        let src_names: Vec<str> = param_names.get_cloned(c_name) ?? []
+        let unit_refs = HdrDefs.Refs { refs: cu.unit.refs.clone() }
+        for pi in 0..f.params.len() {
+            let p = f.params[pi]
+            let pty = hdr_intern_ty(local_types, unit_refs, prog.nominals, p.ty, 0u64, mut st)?
+            let pname: str = if pi < src_names.len() { src_names[pi].clone() } else { "" }
+            params.push(compiler.BirParam { name: pname, slot: p.slot, ty: pty, convention: p.convention })
+        }
+        let ret_ty = hdr_intern_ty(local_types, unit_refs, prog.nominals, f.return_type, 0u64, mut st)?
+        let stub = compiler.BirFunction {
+            counted: Option.None, def: 0u32, always_inline: false, budget: Option.None, overflow: Option.None,
+            params: params.clone(), return_type: ret_ty, slots: [], reg_types: [], blocks: [],
+            uses_arena: false, fails: f.fails, wired: [], needs: [], call_caps: [],
+            export_name: Option.Some(c_name.clone()),
+        }
+        let plan = try { compiler.classify_export_signature(st.module, stub, c_name)? } catch {
+            compiler.ExportFault { reason } => fail EmitFault.BodyGap { item: c_name.clone(), reason }
+        }
+        exports.push(HdrExportFn { c_name, params, return_type: ret_ty, plan, sig_row })
+    }
+    HdrCollected { st, exports, seen_names }
+}
+
+/// Render helper typedefs, nominal definitions, sorted export prototypes, and runtime hooks inside `extern "C"`.
+priv fn hdr_render_decls(
+    prog: blood.query.ClosedBundle,
+    target: compiler.LlvmTarget,
+    is_p32: bool,
+    is_wasm: bool,
+    rt_hooks: Vec<str>,
+    move st: HdrShim,
+    move exports: Vec<HdrExportFn>,
+) -> HdrDecls fails { EmitFault } {
+    let name_by_lh = Map.new<blood.link.LayoutId, str>()
+    let lh_by_row = Map.new<u32, blood.link.LayoutId>()
+    let row_by_lh = Map.new<blood.link.LayoutId, u32>()
+    for h in prog.def_rows.keys_view() {
+        if prog.def_rows.get_cloned(h) is .Some(r) && r.to_u64() < prog.sigs.names.len() {
+            let lh = blood.link.layout_id_content(h)
+            name_by_lh.insert(lh, blood.ingest.vis_label(prog.sigs.names[r.to_u64()]))
+            if prog.nominals.contains(lh) || lh_by_row.get_cloned(r) is .None { lh_by_row.insert(r, lh) }
+            if !row_by_lh.contains(lh) { row_by_lh.insert(lh, r) }
+        }
+    }
+    let memo = hdr_abi_memo(st.module, is_p32)
+    let hs = HdrEmitState {
+        st, memo, is_p32, target, sigs: prog.sigs.clone(), name_by_lh, lh_by_row, row_by_lh,
+        c_name_by_lh: Map.new(), c_name_by_row: Map.new(), used_c_names: Set.new(),
+        opaque_decls: [], opaque_done: Set.new(), cfn_used: false, simd_defs: [], simd_done: Set.new(),
+        type_blocks: [], emitted_lh: Set.new(), visiting_lh: Set.new(), nominals: prog.nominals.clone(),
+    }
+    for e in exports { let _ = hs.used_c_names.insert_str_view(e.c_name) }
+    for hook in rt_hooks { let _ = hs.used_c_names.insert_str_view(hook) }
+    hdr_preassign_names(mut hs)
+    exports.sort_by(|a: HdrExportFn, b: HdrExportFn| -> Ordering { a.c_name.cmp(b.c_name) })
+    let protos: Vec<str> = [hdr_render_proto(mut hs, e)? for e in exports]
+    let needs_arm_neon = false
+    for sd in hs.simd_defs {
+        if hdr_simd_is_native_vec(sd) && (sd.size == 8u64 || sd.size == 16u64) { needs_arm_neon = true }
+    }
+    let decls = "\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n"
+    if hs.opaque_decls.len() > 0u64 {
+        decls.push("\n")
+        for d in compiler.sorted_text(hs.opaque_decls) { decls.push(d); decls.push("\n") }
+    }
+    if hs.cfn_used {
+        decls.push("\ntypedef void (*blood_cfn_t)(void);\n")
+    }
+    if hs.align_used {
+        decls.push(hdr_align_define())
+    }
+    if hs.f16_used {
+        decls.push("\n#ifndef blood_f16_defined\n#define blood_f16_defined\n")
+        decls.push("#if defined(__FLT16_MANT_DIG__)\ntypedef _Float16 blood_f16;\n")
+        decls.push("#else\ntypedef uint16_t blood_f16;\n#endif\n#endif\n")
+    }
+    if hs.f16_byval_used {
+        decls.push("\n#ifndef blood_f16_abi_checked\n#define blood_f16_abi_checked 1\n")
+        decls.push("#if !defined(__FLT16_MANT_DIG__)\n")
+        decls.push("#error \"by-value blood_f16 prototypes require native _Float16 support ")
+        decls.push("(Clang or GCC 12+)\"\n#endif\n#endif\n")
+    }
+    if hs.simd_defs.len() > 0u64 {
+        hs.simd_defs.sort_by(|a: HdrSimdDef, b: HdrSimdDef| -> Ordering { a.name.cmp(b.name) })
+        for sd in hs.simd_defs {
+            if hdr_simd_is_native_vec(sd) {
+                let msvc_arm64: str = if sd.size == 8u64 {
+                    "#elif defined(_MSC_VER) && defined(_M_ARM64)\ntypedef __n64 ${sd.name};\n#else\n#error \"${sd.name} requires Clang, GCC, or MSVC ARM64 vector ABI support\"\n"
+                } else if sd.size == 16u64 {
+                    "#elif defined(_MSC_VER) && defined(_M_ARM64)\ntypedef __n128 ${sd.name};\n#else\n#error \"${sd.name} requires Clang, GCC, or MSVC ARM64 vector ABI support\"\n"
+                } else {
+                    "#else\n#error \"${sd.name} requires Clang or GCC vector ABI support\"\n"
+                }
+                if sd.lane is compiler.BirScalar.F16 {
+                    let ext = "__attribute__((ext_vector_type(${sd.width})))"
+                    let vec = "__attribute__((vector_size(${sd.size})))"
+                    decls.push("\n#ifndef ${sd.name}_defined\n#define ${sd.name}_defined\n")
+                    decls.push("#if defined(__clang__) && defined(__FLT16_MANT_DIG__)\n")
+                    decls.push("typedef _Float16 ${sd.name} ${ext};\n")
+                    decls.push("#elif defined(__clang__)\n")
+                    decls.push("typedef uint16_t ${sd.name} ${ext};\n")
+                    decls.push("#elif defined(__GNUC__) && defined(__FLT16_MANT_DIG__)\n")
+                    decls.push("typedef _Float16 ${sd.name} ${vec};\n")
+                    decls.push("#elif defined(__GNUC__)\n")
+                    decls.push("typedef uint16_t ${sd.name} ${vec};\n")
+                    decls.push("${msvc_arm64}#endif\n#endif\n")
+                } else {
+                    let lane_c = hdr_scalar_c(sd.lane)
+                    decls.push("\n#ifndef ${sd.name}_defined\n#define ${sd.name}_defined\n#if defined(__clang__)\ntypedef $lane_c ${sd.name} __attribute__((ext_vector_type(${sd.width})));\n#elif defined(__GNUC__)\ntypedef $lane_c ${sd.name} __attribute__((vector_size(${sd.size})));\n${msvc_arm64}#endif\n#endif\n")
+                }
+            } else {
+                decls.push("\ntypedef struct ${sd.name} {\n    _Alignas(${sd.align}) ${hdr_scalar_c(sd.lane)} lanes[${sd.width}];\n} ${sd.name};\n")
+            }
+            decls.push(hdr_static_asserts(sd.name, sd.size, sd.align))
+            decls.push("\n")
+        }
+    }
+    for tb in hs.type_blocks { decls.push("\n"); decls.push(tb); decls.push("\n") }
+    if protos.len() > 0u64 {
+        decls.push("\n")
+        for p in protos { decls.push(p); decls.push("\n") }
+    }
+    if !is_wasm {
+        if rt_hooks.len() != HDR_HOST_HOOK_RETS.len {
+            fail EmitFault.BodyGap { item: "cdylib-header", reason: "embedding-runtime hook count mismatch" }
+        }
+        decls.push("\n/* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted\n   by its first allocation), and every refused call leaves a zero sentinel plus this\n   thread's trap record. */\n")
+        for i in 0..rt_hooks.len() {
+            decls.push("extern ${HDR_HOST_HOOK_RETS[i]}${rt_hooks[i]}(void);\n")
+        }
+    }
+    decls.push("\n#ifdef __cplusplus\n}\n#endif\n")
+    HdrDecls { decls, needs_arm_neon }
+}
+
+/// Validate exported const names against exports and rendered declarations, returning `#define` lines.
+priv fn hdr_render_consts(consts: Vec<HeaderConst>, mut seen_names: Set<str>, decls: str) -> Vec<str> fails { EmitFault } {
+    let defines: Vec<str> = []
+    let decls_idents: Option<Set<str>> = if consts.len() >= 16u64 || (consts.len() >= 4u64 && decls.len() > 256u64) {
+        Option<Set<str>>.Some(hdr_scan_collect_idents(decls, true))
+    } else {
+        Option<Set<str>>.None
+    }
+    for c in consts {
+        if hdr_is_c_keyword(c.c_name) {
+            fail EmitFault.BodyGap { item: c.c_name.clone(), reason: "@export name `${c.c_name}` is a C/C++ keyword; a header cannot declare it" }
+        }
+        if !seen_names.insert_str_view(c.c_name) {
+            fail EmitFault.BodyGap { item: c.c_name.clone(), reason: "duplicate @export C name: ${c.c_name}" }
+        }
+        let reserved = hdr_is_std_c_macro(c.c_name) || hdr_is_std_c_typedef(c.c_name) || hdr_is_builtin_helper(c.c_name)
+        let in_decls = if reserved {
+            false
+        } else if decls_idents is .Some(idents) {
+            idents.contains(c.c_name)
+        } else {
+            hdr_scan_has_ident(decls, c.c_name, true)
+        }
+        if reserved || in_decls {
+            fail EmitFault.BodyGap { item: c.c_name.clone(), reason: "@export const `${c.c_name}` collides with an identifier in the generated header" }
+        }
+        defines.push("#define ${c.c_name} ${cdylib_const_c_value(c)}")
+    }
+    defines
+}
+
+/// Assemble standard includes, const `#define`s, declarations, aliasing notice, and include guard.
+priv fn hdr_wrap_guarded(header_path: str, defines: Vec<str>, decls: str, needs_arm_neon: bool, rt_prefix: str) -> str {
+    let body = "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+    if needs_arm_neon {
+        body.push("#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)\n#include <arm_neon.h>\n#endif\n")
+    }
+    if defines.len() > 0u64 {
+        body.push("\n")
+        for d in defines { body.push(d); body.push("\n") }
+    }
+    body.push(decls)
+    let guard = cdylib_pick_guard(header_path, body, rt_prefix)
+    let out = "/* Generated by blood build --cdylib|--staticlib --emit-header. Do not edit. */\n"
+    out.push("/* Pointer aliasing contract for @export functions and @c_fn callbacks:\n")
+    out.push("   - Non-null `const` pointer and slice (`const T *`, `size_t`) parameters without\n")
+    out.push("     inline interior mutability may overlap other read-only parameters, but their\n")
+    out.push("     pointed-to bytes must not be modified through any other pointer (including\n")
+    out.push("     `extern` callbacks, ambient globals, or other threads) for the duration of\n")
+    out.push("     the call.\n")
+    out.push("   - Non-null mutable pointer and slice (`T *`, `size_t`) parameters require\n")
+    out.push("     exclusive access for the duration of the call: their pointed-to bytes must\n")
+    out.push("     not be read or written through any other pointer. Entry wrappers trap\n")
+    out.push("     pairwise overlap when at least one passed argument is writable, while callers\n")
+    out.push("     must uphold call-wide immutability and exclusivity against ambient globals,\n")
+    out.push("     `extern` callbacks, and other threads. */\n")
+    out.push("#ifndef $guard\n#define $guard\n\n")
+    out.push(body)
+    out.push("\n#endif /* $guard */\n")
+    out
+}
+
+/// Emit a deterministic, self-contained C11 `.h` header for the `@export` function on each of
+/// `root_lins`, every `@repr(C)` / `@repr(transparent)` struct, enum, or opaque handle it
+/// references, and `consts` (the library's `@export` consts, each a `#define` in the order given).
+/// `param_names` holds each export's source parameter names by C symbol; a missing one prints
+/// `pN`. `rt_prefix` renames the five native embedding-runtime host hooks structurally and
+/// prefixes the include guard when non-empty (empty or `blood` keeps the default spellings and
+/// guard; wasm emits no hooks). A closed unit that is not a root is reachable code, never a public
+/// library symbol. A const sharing its C name with another const or an exported function is
+/// refused.
+pub fn cdylib_emit_header_with(prog: blood.query.ClosedBundle, header_path: str, param_names: Map<str, Vec<str>>, root_lins: Vec<blood.ingest.Lineage>, consts: Vec<HeaderConst>, rt_prefix: str) -> str fails { EmitFault } {
+    let target = compiler.target_from_triple(prog.target) ?? fail EmitFault.InvalidTarget { target: prog.target.clone() }
+    if rt_prefix != "" && !blood.drive_core.rt_prefix_ok(rt_prefix) {
+        fail EmitFault.BodyGap { item: rt_prefix.clone(), reason: "invalid --rt-prefix `$rt_prefix`" }
+    }
+    let is_wasm = compiler.target_is_wasm(target)
+    let rt_hooks: Vec<str> = if is_wasm { [] } else { blood.drive_core.cdylib_host_hooks_for(rt_prefix) }
+    let is_p32 = compiler.c_abi_ptr(compiler.c_abi(target)) is compiler.PtrWidth.B32
+    let HdrCollected { st, exports, seen_names } = hdr_collect_exports(prog, param_names, root_lins, rt_hooks, is_wasm)?
+    let rendered = hdr_render_decls(prog, target, is_p32, is_wasm, rt_hooks, move st, move exports)?
+    let defines = hdr_render_consts(consts, mut seen_names, rendered.decls)?
+    hdr_wrap_guarded(header_path, defines, rendered.decls, rendered.needs_arm_neon, rt_prefix)
+}

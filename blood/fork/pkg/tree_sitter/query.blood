@@ -1,0 +1,2808 @@
+/// Tree-sitter `.scm` query compiler, bytecode representation, and `Language`/`Tree` inspection
+/// getters. Pure Blood: `deps: []`, zero `unsafe`, iterative compilation with explicit bounds on
+/// depth, steps, patterns, captures, and predicate strings. `query_new` and `query_new_bytes`
+/// draw a `SipKey` via `std.sys.Random` for temporary hash tables; `*_with_key` are pure.
+namespace tree_sitter
+
+/// Symbol metadata bit identifying a hidden supertype node in `Language.symbol_meta`.
+pub const META_SUPERTYPE: u8 = 4
+
+/// `QueryStep.depth` sentinel marking the end of a compiled pattern.
+priv const Q_STEP_DONE: u16 = std.u16.MAX
+/// `QueryStep.alt_step` sentinel indicating no alternative branch or jump target.
+priv const Q_STEP_NONE: u32 = std.u32.MAX
+/// Sentinel for an absent capture/index slot in temporary compiler lists.
+priv const Q_IDX_NONE: u32 = std.u32.MAX
+
+/// `QueryStep.flags` bit positions (shared with `query_cursor.blood`).
+priv const Q_FLAG_IS_NAMED: u16 = 1
+priv const Q_FLAG_IS_IMMEDIATE: u16 = 2
+priv const Q_FLAG_IS_LAST_CHILD: u16 = 4
+priv const Q_FLAG_IS_PASS_THROUGH: u16 = 8
+priv const Q_FLAG_IS_DEAD_END: u16 = 16
+priv const Q_FLAG_IS_MISSING: u16 = 32
+priv const Q_FLAG_ALT_IS_SKIP: u16 = 64
+priv const Q_FLAG_IS_INSIDE_ALT: u16 = 128
+priv const Q_FLAG_CONTAINS_CAPTURES: u16 = 256
+priv const Q_FLAG_ROOT_GUARANTEED: u16 = 512
+priv const Q_FLAG_PARENT_GUARANTEED: u16 = 1024
+/// Pure epsilon fork: falls through to `i + 1` and forks to `alt_step` without `QS_SEEKING_IMM`.
+priv const Q_FLAG_IS_EPSILON: u16 = 2048
+/// Marks a moved/cloned `Q_FLAG_ALT_IS_SKIP` edge whose original step was a parent's first-child
+/// boundary (`src_idx > 0 && steps[src_idx - 1].depth < depth`).
+priv const Q_FLAG_SKIP_FIRST_CHILD: u16 = 4096
+priv const Q_FLAG_CTRL_MASK: u16 = Q_FLAG_IS_DEAD_END | Q_FLAG_IS_PASS_THROUGH | Q_FLAG_IS_EPSILON
+
+/// Explicit resource bounds enforced during query compilation (matches `MAX_QUERY_PATTERN_DEPTH = 100`
+/// in upstream `libtree-sitter` and caps total bytecode/table growth and compile-time work).
+priv const Q_MAX_DEPTH: u16 = 100
+priv const Q_MAX_STEPS: u64 = 1_048_576
+priv const Q_MAX_PATTERNS: u64 = 65_535
+priv const Q_MAX_CAPTURES: u64 = 65_535
+priv const Q_MAX_STRINGS: u64 = 1_048_576
+priv const Q_MAX_STEP_CAPS: u64 = 255
+priv const Q_MAX_NEG_FIELDS: u64 = 255
+priv const Q_MAX_TOTAL_STEP_CAPS: u64 = 1_048_576
+priv const Q_MAX_TOTAL_NEG_FIELDS: u64 = 1_048_576
+priv const Q_MAX_ALT_OPS: u64 = 4_194_304
+
+/// Zero-based index of a compiled pattern within a `Query`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PatternId {
+    priv raw: u16,
+}
+
+/// Zero-based index of a distinct capture name within a `Query`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct CaptureId {
+    priv raw: u32,
+}
+
+/// Zero-based index of a distinct predicate string literal or operator within a `Query`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct StringId {
+    priv raw: u32,
+}
+
+/// Category of error reported by `query_new` / `query_new_bytes`.
+@derive(Copy, Eq, Show)
+pub enum QueryErrorKind {
+    Syntax,
+    NodeType,
+    Field,
+    Capture,
+    Structure,
+    Language,
+}
+
+/// Compilation error with the 0-based byte offset in the query source.
+@derive(Copy, Eq, Show)
+pub struct BadQuery {
+    pub offset: u32,
+    pub kind: QueryErrorKind,
+}
+
+/// Visibility/role classification of a grammar symbol (matches `TSSymbolType`).
+@derive(Copy, Eq, Show)
+pub enum SymbolType {
+    Regular,
+    Anonymous,
+    Supertype,
+    Auxiliary,
+}
+
+/// Static capture multiplicity for a `(PatternId, CaptureId)` pair (matches `TSQuantifier`).
+@derive(Copy, Eq, Show)
+pub enum Quantifier {
+    Zero,
+    ZeroOrOne,
+    ZeroOrMore,
+    One,
+    OneOrMore,
+}
+
+/// One element in a pattern's flat predicate stream (matches `TSQueryPredicateStep`).
+@derive(Copy, Eq)
+pub enum QueryPredicateStep {
+    Done,
+    Capture(CaptureId),
+    Text(StringId),
+}
+
+/// Directive kind extracted by `query_pattern_properties_into`.
+@derive(Copy, Eq, Show)
+pub enum PropertyKind {
+    Set,
+    AssertTrue,
+    AssertFalse,
+}
+
+/// Parsed `#set!`, `#is?`, or `#is-not?` property predicate entry.
+@derive(Copy, Eq)
+pub struct QueryProperty {
+    pub kind: PropertyKind,
+    pub key: StringId,
+    pub value: Option<StringId>,
+    pub capture: Option<CaptureId>,
+}
+
+/// Return the numeric index of `id`.
+@inline(always)
+pub fn PatternId.index(id: PatternId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Return the raw `u16` pattern index.
+@inline(always)
+pub fn PatternId.raw_u16(id: PatternId) -> u16 {
+    id.raw
+}
+
+/// Construct a `PatternId` from a raw `u16` index.
+@inline(always)
+pub fn PatternId.from_u16(raw: u16) -> PatternId {
+    PatternId { raw: raw }
+}
+
+/// Return the numeric index of `id`.
+@inline(always)
+pub fn CaptureId.index(id: CaptureId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Return the raw `u32` capture index.
+@inline(always)
+pub fn CaptureId.raw_u32(id: CaptureId) -> u32 {
+    id.raw
+}
+
+/// Construct a `CaptureId` from a raw `u32` index.
+@inline(always)
+pub fn CaptureId.from_u32(raw: u32) -> CaptureId {
+    CaptureId { raw: raw }
+}
+
+/// Return the numeric index of `id`.
+@inline(always)
+pub fn StringId.index(id: StringId) -> u64 {
+    id.raw.to_u64()
+}
+
+/// Return the raw `u32` string index.
+@inline(always)
+pub fn StringId.raw_u32(id: StringId) -> u32 {
+    id.raw
+}
+
+/// Construct a `StringId` from a raw `u32` index.
+@inline(always)
+pub fn StringId.from_u32(raw: u32) -> StringId {
+    StringId { raw: raw }
+}
+
+// -----------------------------------------------------------------------------
+// Public `Language` and `Tree` getters
+// -----------------------------------------------------------------------------
+
+/// Return the root node id of `tree`, or `.None` when empty.
+@inline(always)
+pub fn tree_root(tree: Tree) -> Option<u32> {
+    if tree.root == NODE_NONE {
+        .None
+    } else {
+        .Some(tree.root)
+    }
+}
+
+/// Return the Tree-sitter ABI version of `lang` (14 or 15).
+@inline(always)
+pub fn lang_abi_version(lang: Language) -> u32 {
+    lang.abi_version
+}
+
+/// Return the grammar's UTF-8 name bytes.
+@inline(always)
+pub fn lang_name(lang: Language) -> [u8] from { lang } {
+    lang.name.view_of()
+}
+
+/// Return `symbol_count + alias_count` (matches `ts_language_symbol_count`).
+@inline(always)
+pub fn lang_symbol_count(lang: Language) -> u32 {
+    lang.symbol_count + lang.alias_count
+}
+
+/// Return the decoded name bytes of `sym`, including `"ERROR"` and `"_ERROR"`.
+pub fn lang_symbol_name(lang: Language, sym: u16) -> Option<[u8]> from { lang } {
+    if sym == SYM_ERROR {
+        return .Some("ERROR")
+    }
+    if sym == SYM_ERROR_REPEAT {
+        return .Some("_ERROR")
+    }
+    let total = lang.symbol_count + lang.alias_count
+    if sym.to_u32() >= total {
+        return .None
+    }
+    let sp = lang.sym_names[sym.to_u64()]
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    .Some(lang.str_pool[off..off + len])
+}
+
+/// Return the raw `symbol_meta` byte for `sym`, matching `ts_language_symbol_metadata`.
+@inline(always)
+priv fn q_sym_meta(lang: Language, sym: u16) -> u8 {
+    if sym == SYM_ERROR {
+        META_VISIBLE | META_NAMED
+    } else if sym == SYM_ERROR_REPEAT {
+        0
+    } else {
+        let idx = sym.to_u64()
+        if idx < lang.symbol_meta.len() {
+            lang.symbol_meta[idx]
+        } else {
+            0
+        }
+    }
+}
+
+/// Return the `SymbolType` of `sym` (matches `ts_language_symbol_type`).
+pub fn lang_symbol_type(lang: Language, sym: u16) -> SymbolType {
+    let meta = q_sym_meta(lang, sym)
+    if (meta & META_VISIBLE) != 0 && (meta & META_NAMED) != 0 {
+        .Regular
+    } else if (meta & META_VISIBLE) != 0 {
+        .Anonymous
+    } else if (meta & META_SUPERTYPE) != 0 {
+        .Supertype
+    } else {
+        .Auxiliary
+    }
+}
+
+/// Look up a visible or supertype symbol by `(name, is_named)`, returning the lowest-index
+/// canonical symbol id (matches `ts_language_symbol_for_name`).
+pub fn lang_symbol_for_name(lang: Language, name: [u8], is_named: bool) -> Option<u16> {
+    if is_named && name.eq("ERROR") {
+        return .Some(SYM_ERROR)
+    }
+    let total = (lang.symbol_count + lang.alias_count).to_u64()
+    let i: u64 = 0
+    while i < total {
+        let meta = lang.symbol_meta[i]
+        if (meta & (META_VISIBLE | META_SUPERTYPE)) != 0 && ((meta & META_NAMED) != 0) == is_named {
+            let sp = lang.sym_names[i]
+            let off = sp.off.to_u64()
+            let len = sp.len.to_u64()
+            if len == name.len() && lang.str_pool[off..off + len].eq(name) {
+                return .Some(i.to_u16())
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Return the number of named fields in `lang` (excluding slot 0).
+@inline(always)
+pub fn lang_field_count(lang: Language) -> u32 {
+    lang.field_count
+}
+
+/// Return the field name bytes for 1-based `id`, or `.None` if `id == 0` or out of range.
+pub fn lang_field_name(lang: Language, id: u16) -> Option<[u8]> from { lang } {
+    if id == 0 || id.to_u32() > lang.field_count {
+        return .None
+    }
+    let sp = lang.field_names[id.to_u64()]
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    .Some(lang.str_pool[off..off + len])
+}
+
+/// Look up a 1-based field id by `name` (matches `ts_language_field_id_for_name`).
+pub fn lang_field_id_for_name(lang: Language, name: [u8]) -> Option<u16> {
+    let count = lang.field_count.to_u64()
+    let i: u64 = 1
+    while i <= count {
+        let sp = lang.field_names[i]
+        let off = sp.off.to_u64()
+        let len = sp.len.to_u64()
+        if len == name.len() && lang.str_pool[off..off + len].eq(name) {
+            return .Some(i.to_u16())
+        }
+        i += 1
+    }
+    .None
+}
+
+// -----------------------------------------------------------------------------
+// Compiled query bytecode & CSR structures
+// -----------------------------------------------------------------------------
+
+/// 24-byte flat VM instruction (zero per-step allocation).
+@derive(Copy)
+priv struct QueryStep {
+    priv symbol: u16,
+    priv supertype_symbol: u16,
+    priv field: u16,
+    priv depth: u16,
+    priv flags: u16,
+    priv cap_len: u8,
+    priv neg_len: u8,
+    priv alt_step: u32,
+    priv cap_start: u32,
+    priv neg_start: u32,
+}
+
+/// One root dispatch entry in the CSR pattern map.
+@derive(Copy)
+priv struct PatternEntry {
+    priv step_index: u32,
+    priv pattern_index: u16,
+    priv is_rooted: bool,
+    priv _pad: u8,
+}
+
+/// Raw entry retained to rebuild the CSR map after `query_disable_pattern`.
+@derive(Copy)
+priv struct RawPatEntry {
+    priv bucket_sym: u16,
+    priv pattern_index: u16,
+    priv step_index: u32,
+    priv is_rooted: bool,
+    priv _pad: u8,
+    priv _pad2: u16,
+}
+
+/// Per-pattern metadata and bytecode/predicate slices.
+@derive(Copy)
+priv struct QueryPattern {
+    priv pred_start: u32,
+    priv pred_len: u32,
+    priv start_byte: u32,
+    priv end_byte: u32,
+    priv is_rooted: bool,
+    priv disabled: bool,
+    priv _pad: u16,
+}
+
+/// Sparse `(capture, quantifier_byte)` entry for per-pattern capture quantifiers.
+@derive(Copy)
+priv struct CapQuantEntry {
+    priv cap: u32,
+    priv q: u8,
+    priv _pad: u8,
+    priv _pad2: u16,
+}
+
+/// Flat interned string table with keyed SipHash-1-3 open-addressing deduplication.
+priv struct InternTable {
+    priv key: std.crypto.SipKey,
+    priv bytes: Vec<u8>,
+    priv spans: Vec<std.bytes.Span>,
+    priv buckets: Vec<u32>,
+}
+
+/// Compiled Tree-sitter query. Reusable across trees and cursors; mutate only via
+/// `query_disable_pattern` and `query_disable_capture`.
+pub struct Query {
+    priv public_sym: Vec<u16>,
+    priv steps: Vec<QueryStep>,
+    priv step_captures: Vec<u32>,
+    priv negated_fields: Vec<u16>,
+    priv raw_entries: Vec<RawPatEntry>,
+    priv sym_pat_off: Vec<u32>,
+    priv pattern_map: Vec<PatternEntry>,
+    priv error_pats: Vec<PatternEntry>,
+    priv patterns: Vec<QueryPattern>,
+    priv pred_steps: Vec<QueryPredicateStep>,
+    priv cap_bytes: Vec<u8>,
+    priv cap_spans: Vec<std.bytes.Span>,
+    priv str_bytes: Vec<u8>,
+    priv str_spans: Vec<std.bytes.Span>,
+    priv pat_quant_off: Vec<u32>,
+    priv pat_quant_entries: Vec<CapQuantEntry>,
+    priv has_rootless: bool,
+    priv has_needs_parent: bool,
+}
+
+// -----------------------------------------------------------------------------
+// Quantifier semiring (matches `quantifier_{mul,join,add}` in `query.c`)
+// -----------------------------------------------------------------------------
+
+priv const Q_ZERO: u8 = 0
+priv const Q_ZERO_OR_ONE: u8 = 1
+priv const Q_ZERO_OR_MORE: u8 = 2
+priv const Q_ONE: u8 = 3
+priv const Q_ONE_OR_MORE: u8 = 4
+
+@inline
+priv fn q_quant_from_u8(v: u8) -> Quantifier {
+    if v == Q_ZERO_OR_ONE {
+        .ZeroOrOne
+    } else if v == Q_ZERO_OR_MORE {
+        .ZeroOrMore
+    } else if v == Q_ONE {
+        .One
+    } else if v == Q_ONE_OR_MORE {
+        .OneOrMore
+    } else {
+        .Zero
+    }
+}
+
+priv fn q_quant_mul(left: u8, right: u8) -> u8 {
+    if left == Q_ZERO || right == Q_ZERO {
+        Q_ZERO
+    } else if left == Q_ONE {
+        right
+    } else if right == Q_ONE {
+        left
+    } else if left == Q_ZERO_OR_MORE || right == Q_ZERO_OR_MORE {
+        Q_ZERO_OR_MORE
+    } else if left == Q_ZERO_OR_ONE {
+        if right == Q_ZERO_OR_ONE { Q_ZERO_OR_ONE } else { Q_ZERO_OR_MORE }
+    } else {
+        // left == Q_ONE_OR_MORE
+        if right == Q_ONE_OR_MORE { Q_ONE_OR_MORE } else { Q_ZERO_OR_MORE }
+    }
+}
+
+priv fn q_quant_join(left: u8, right: u8) -> u8 {
+    if left == right {
+        return left
+    }
+    if left == Q_ZERO_OR_MORE || right == Q_ZERO_OR_MORE {
+        return Q_ZERO_OR_MORE
+    }
+    if left == Q_ZERO || right == Q_ZERO {
+        let other = if left == Q_ZERO { right } else { left }
+        if other == Q_ONE || other == Q_ZERO_OR_ONE { Q_ZERO_OR_ONE } else { Q_ZERO_OR_MORE }
+    } else if left == Q_ZERO_OR_ONE || right == Q_ZERO_OR_ONE {
+        let other = if left == Q_ZERO_OR_ONE { right } else { left }
+        if other == Q_ONE { Q_ZERO_OR_ONE } else { Q_ZERO_OR_MORE }
+    } else {
+        // Q_ONE and Q_ONE_OR_MORE
+        Q_ONE_OR_MORE
+    }
+}
+
+priv fn q_quant_add(left: u8, right: u8) -> u8 {
+    if left == Q_ZERO {
+        right
+    } else if right == Q_ZERO {
+        left
+    } else if left == Q_ONE_OR_MORE || right == Q_ONE_OR_MORE || left == Q_ONE || right == Q_ONE {
+        Q_ONE_OR_MORE
+    } else {
+        Q_ZERO_OR_MORE
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Hash & intern table helpers
+// -----------------------------------------------------------------------------
+
+priv const Q_ANON_HASH_MIX: u64 = 0x9e37_79b9_7f4a_7c15
+
+priv fn q_random_key() -> std.crypto.SipKey needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.crypto.SipKey.random()? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+}
+
+priv fn q_next_pow2(n: u64) -> u64 {
+    let p: u64 = 16
+    while p < n && p < 4_194_304 {
+        p <<= 1
+    }
+    p
+}
+
+priv fn q_intern_new(key: std.crypto.SipKey) -> InternTable {
+    InternTable {
+        key: key,
+        bytes: Vec.with_capacity<u8>(128),
+        spans: Vec.with_capacity<std.bytes.Span>(16),
+        buckets: Vec.new<u32>(),
+    }
+}
+
+priv fn q_intern_rehash(mut t: InternTable, new_cap: u64) {
+    let buckets = Vec.filled<u32>(new_cap, Q_IDX_NONE)
+    let mask = new_cap - 1
+    for i in 0..t.spans.len() {
+        let sp = t.spans[i]
+        let off = sp.off.to_u64()
+        let len = sp.len.to_u64()
+        let slot = t.key.hash13(t.bytes[off..off + len]) & mask
+        while buckets[slot] != Q_IDX_NONE {
+            slot = (slot + 1) & mask
+        }
+        buckets[slot] = i.to_u32()
+    }
+    t.buckets = move buckets
+}
+
+priv fn q_intern_find_hashed(t: InternTable, data: [u8], hash: u64) -> Option<u32> {
+    if t.buckets.len() == 0 {
+        return .None
+    }
+    let mask = t.buckets.len() - 1
+    let slot = hash & mask
+    loop {
+        let idx = t.buckets[slot]
+        if idx == Q_IDX_NONE {
+            return .None
+        }
+        let sp = t.spans[idx.to_u64()]
+        let off = sp.off.to_u64()
+        let len = sp.len.to_u64()
+        if len == data.len() && t.bytes[off..off + len].eq(data) {
+            return .Some(idx)
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+priv fn q_intern_find(t: InternTable, data: [u8]) -> Option<u32> {
+    if t.buckets.len() == 0 {
+        return .None
+    }
+    q_intern_find_hashed(t, data, t.key.hash13(data))
+}
+
+priv fn q_intern_insert(mut t: InternTable, data: [u8], limit: u64, err_off: u32) -> u32 fails { BadQuery } {
+    let hash = t.key.hash13(data)
+    if q_intern_find_hashed(t, data, hash) is .Some(existing) {
+        return existing
+    }
+    if t.spans.len() >= limit || t.bytes.len() > std.u32.MAX.to_u64() - data.len() {
+        fail BadQuery { offset: err_off, kind: .Structure }
+    }
+    if (t.spans.len() + 1) * 2 > t.buckets.len() {
+        let new_cap = if t.buckets.len() == 0 { 16 } else { t.buckets.len() * 2 }
+        q_intern_rehash(mut t, new_cap)
+    }
+    let id = t.spans.len().to_u32()
+    let off = t.bytes.len().to_u32()
+    for byte in data {
+        t.bytes.push(byte)
+    }
+    t.spans.push(std.bytes.Span { off: off, len: data.len().to_u32() })
+    let mask = t.buckets.len() - 1
+    let slot = hash & mask
+    while t.buckets[slot] != Q_IDX_NONE {
+        slot = (slot + 1) & mask
+    }
+    t.buckets[slot] = id
+    id
+}
+
+/// Synthesize `public_sym` canonicalization map collapsing each `META_VISIBLE` symbol with
+/// duplicate `(name, is_named)` to the lowest-index `META_VISIBLE` symbol.
+priv fn q_build_public_sym(lang: Language, key: std.crypto.SipKey) -> Vec<u16> {
+    let total = (lang.symbol_count + lang.alias_count).to_u64()
+    let out = Vec.with_capacity<u16>(total)
+    if total == 0 {
+        return out
+    }
+    let cap = q_next_pow2(total * 2 + 1)
+    let mask = cap - 1
+    let buckets = Vec.filled<u32>(cap, Q_IDX_NONE)
+    let i: u64 = 0
+    while i < total {
+        let meta = lang.symbol_meta[i]
+        if (meta & META_VISIBLE) == 0 {
+            out.push(i.to_u16())
+        } else {
+            let is_named = (meta & META_NAMED) != 0
+            let sp = lang.sym_names[i]
+            let off = sp.off.to_u64()
+            let len = sp.len.to_u64()
+            let mix: u64 = if is_named { 0u64 } else { Q_ANON_HASH_MIX }
+            let slot = (key.hash13(lang.str_pool[off..off + len]) ^ mix) & mask
+            let found = i.to_u16()
+            loop {
+                let cur = buckets[slot]
+                if cur == Q_IDX_NONE {
+                    buckets[slot] = i.to_u32()
+                    break
+                }
+                let cu = cur.to_u64()
+                let cmeta = lang.symbol_meta[cu]
+                let csp = lang.sym_names[cu]
+                if ((cmeta & META_NAMED) != 0) == is_named
+                    && csp.len == sp.len
+                    && lang.str_pool[csp.off.to_u64()..csp.off.to_u64() + csp.len.to_u64()].eq(lang.str_pool[off..off + len])
+                {
+                    found = cur.to_u16()
+                    break
+                }
+                slot = (slot + 1) & mask
+            }
+            out.push(found)
+        }
+        i += 1
+    }
+    out
+}
+
+/// Canonicalize `sym` through `public_sym`, keeping `SYM_ERROR` and out-of-range ids intact.
+@inline(always)
+priv fn q_canon_sym(public_sym: Vec<u16>, sym: u16) -> u16 {
+    if sym == SYM_ERROR {
+        SYM_ERROR
+    } else if sym.to_u64() < public_sym.len() {
+        public_sym[sym.to_u64()]
+    } else {
+        sym
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Lexer helpers (matching `Stream` in `query.c`)
+// -----------------------------------------------------------------------------
+
+@inline
+priv fn q_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+@inline
+priv fn q_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+@inline
+priv fn q_is_ident_cont(b: u8) -> bool {
+    q_is_ident_start(b) || b == '.'
+}
+
+priv fn q_skip_ws(src: [u8], pos: u64) -> u64 {
+    let p = pos
+    let n = src.len()
+    while p < n {
+        let b = src[p]
+        if q_is_ws(b) {
+            p += 1
+        } else if b == ';' {
+            p += 1
+            while p < n && src[p] != '\n' {
+                p += 1
+            }
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn q_scan_ident(src: [u8], pos: u64) -> u64 {
+    let p = pos
+    let n = src.len()
+    while p < n && q_is_ident_cont(src[p]) {
+        p += 1
+    }
+    p
+}
+
+priv fn q_is_bare_wildcard(src: [u8], p: u64) -> bool {
+    let n = src.len()
+    if p >= n || src[p] != '_' {
+        return false
+    }
+    if p + 1 < n && q_is_ident_start(src[p + 1]) {
+        return false
+    }
+    let aw = q_skip_ws(src, p + 1)
+    aw >= n || src[aw] != ':'
+}
+
+/// Decode one double-quoted string literal starting at `src[pos] == '"'`, writing decoded
+/// bytes into `out` and returning the byte offset immediately after the closing `'"'`.
+/// Matches `ts_query__parse_string_literal` in `query.c`.
+priv fn q_parse_string(src: [u8], pos: u64, mut out: Vec<u8>) -> u64 fails { BadQuery } {
+    out.clear()
+    let start = pos
+    let n = src.len()
+    if pos >= n || src[pos] != '"' {
+        fail BadQuery { offset: start.to_u32(), kind: .Syntax }
+    }
+    let p = pos + 1
+    while p < n {
+        let b = src[p]
+        if b == '\\' {
+            p += 1
+            if p >= n {
+                fail BadQuery { offset: start.to_u32(), kind: .Syntax }
+            }
+            let esc = src[p]
+            if esc == 'n' {
+                out.push('\n')
+                p += 1
+            } else if esc == 'r' {
+                out.push('\r')
+                p += 1
+            } else if esc == 't' {
+                out.push('\t')
+                p += 1
+            } else if esc == '0' {
+                out.push('\0')
+                p += 1
+            } else {
+                // Copy escaped UTF-8 scalar verbatim; fall back to 1 byte on invalid input
+                // (matching `ts_decode_utf8`) so a truncated sequence cannot swallow `"` or `\n`.
+                let width = std.bytes.utf8_step(src, p) ?? 1
+                let k: u64 = 0
+                while k < width && p < n {
+                    out.push(src[p])
+                    p += 1
+                    k += 1
+                }
+            }
+        } else if b == '"' {
+            return p + 1
+        } else if b == '\n' {
+            fail BadQuery { offset: start.to_u32(), kind: .Syntax }
+        } else {
+            out.push(b)
+            p += 1
+        }
+    }
+    fail BadQuery { offset: start.to_u32(), kind: .Syntax }
+}
+
+// -----------------------------------------------------------------------------
+// Compiler builder state & iterative `.scm` parser
+// -----------------------------------------------------------------------------
+
+/// Pending linked-list capture attached to a step before finalization flattens them.
+@derive(Copy)
+priv struct PendingCap {
+    priv cap: u32,
+    priv next: u32,
+}
+
+@derive(Copy, Eq)
+priv enum ParseKind {
+    Alt,
+    Group,
+    Node,
+    Field,
+}
+
+/// Active frame on the explicit iterative parse stack.
+@derive(Copy)
+priv struct ParseFrame {
+    priv kind: ParseKind,
+    priv depth: u16,
+    priv nesting: u16,
+    priv is_immediate: bool,
+    priv is_inside_alt: bool,
+    priv child_is_immediate: bool,
+    priv has_child_step: bool,
+    priv first_branch_done: bool,
+    priv start_step: u32,
+    priv alt_branch_count: u32,
+    priv last_child_step: u32,
+    priv field_off: u32,
+    priv field_len: u32,
+    priv list_base: u32,
+    priv q_off: u32,
+    priv q_len: u32,
+}
+
+/// Active-frame capture quantifier entry with undo link into `QueryBuilder.cq_head` for O(1) lookup.
+@derive(Copy)
+priv struct CqStackEntry {
+    priv cap: u32,
+    priv prev_idx: u32,
+    priv hits: u32,
+    priv q: u8,
+    priv _pad: u8,
+    priv _pad2: u16,
+}
+
+priv struct QueryBuilder {
+    priv public_sym: Vec<u16>,
+    priv steps: Vec<QueryStep>,
+    priv step_cap_head: Vec<u32>,
+    priv pending_caps: Vec<PendingCap>,
+    priv negated_fields: Vec<u16>,
+    priv pred_steps: Vec<QueryPredicateStep>,
+    priv captures: InternTable,
+    priv strings: InternTable,
+    priv patterns: Vec<QueryPattern>,
+    priv raw_entries: Vec<RawPatEntry>,
+    priv pat_quant_off: Vec<u32>,
+    priv pat_quant_entries: Vec<CapQuantEntry>,
+    priv str_buf: Vec<u8>,
+    priv frames: Vec<ParseFrame>,
+    priv branch_indices: Vec<u32>,
+    priv frame_neg: Vec<u16>,
+    priv q_entries: Vec<CqStackEntry>,
+    priv q_tmp: Vec<CqStackEntry>,
+    priv cq_head: Vec<u32>,
+    priv suffix_caps: Vec<u32>,
+    priv cap_stamp: Vec<u32>,
+    priv cap_gen: u32,
+    priv step_stamp: Vec<u32>,
+    priv step_gen: u32,
+    priv clone_slot: Vec<u32>,
+    priv clone_base: Vec<u32>,
+    priv clone_reach: Vec<u8>,
+    priv clone_rev_head: Vec<u32>,
+    priv clone_rev_from: Vec<u32>,
+    priv clone_rev_next: Vec<u32>,
+    priv clone_q: Vec<u32>,
+    priv work_steps: Vec<u32>,
+    priv entry_steps: Vec<u32>,
+    priv alt_ops: u64,
+}
+
+priv fn q_step_new(symbol: u16, depth: u16, is_immediate: bool) -> QueryStep {
+    let flags: u16 = if is_immediate { Q_FLAG_IS_IMMEDIATE } else { 0 }
+    QueryStep {
+        symbol: symbol,
+        supertype_symbol: 0,
+        field: 0,
+        depth: depth,
+        flags: flags,
+        cap_len: 0,
+        neg_len: 0,
+        alt_step: Q_STEP_NONE,
+        cap_start: 0,
+        neg_start: 0,
+    }
+}
+
+priv fn q_push_step(mut b: QueryBuilder, step: QueryStep, err_off: u32) -> u32 fails { BadQuery } {
+    if b.steps.len() >= Q_MAX_STEPS {
+        fail BadQuery { offset: err_off, kind: .Structure }
+    }
+    let idx = b.steps.len().to_u32()
+    b.steps.push(step)
+    b.step_cap_head.push(Q_IDX_NONE)
+    idx
+}
+
+@inline
+priv fn q_charge_alt_op(mut b: QueryBuilder, err_off: u32) fails { BadQuery } {
+    b.alt_ops += 1
+    if b.alt_ops > Q_MAX_ALT_OPS {
+        fail BadQuery { offset: err_off, kind: .Structure }
+    }
+}
+
+@inline
+priv fn grow_u32(mut v: Vec<u32>, need: u64, fill: u32) {
+    if v.len() < need {
+        v.reserve(need - v.len())
+        while v.len() < need {
+            v.push(fill)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next_gen(mut stamp: Vec<u32>, cur: u32) -> u32 {
+    let g = cur + 1
+    if g == 0 {
+        let i: u64 = 0
+        while i < stamp.len() {
+            stamp[i] = 0
+            i += 1
+        }
+        1
+    } else {
+        g
+    }
+}
+
+priv fn q_try_mark(mut stamp: Vec<u32>, idx: u64, gen: u32) -> bool {
+    grow_u32(mut stamp, idx + 1, 0)
+    if stamp[idx] == gen {
+        return false
+    }
+    stamp[idx] = gen
+    true
+}
+
+priv fn q_next_step_gen(mut b: QueryBuilder) {
+    b.step_gen = next_gen(mut b.step_stamp, b.step_gen)
+}
+
+priv fn q_step_try_mark(mut b: QueryBuilder, idx: u64) -> bool {
+    q_try_mark(mut b.step_stamp, idx, b.step_gen)
+}
+
+@inline
+priv fn q_step_is_marked(b: QueryBuilder, idx: u64) -> bool {
+    idx < b.step_stamp.len() && b.step_stamp[idx] == b.step_gen
+}
+
+priv fn q_next_cap_gen(mut b: QueryBuilder) {
+    b.cap_gen = next_gen(mut b.cap_stamp, b.cap_gen)
+}
+
+priv fn q_cap_try_mark(mut b: QueryBuilder, cap: u32) -> bool {
+    q_try_mark(mut b.cap_stamp, cap.to_u64(), b.cap_gen)
+}
+
+priv fn q_add_step_cap(mut b: QueryBuilder, step_idx: u64, cap: u32, err_off: u32) fails { BadQuery } {
+    q_charge_alt_op(mut b, err_off)?
+    let cur = b.step_cap_head[step_idx]
+    let count: u64 = 0
+    while cur != Q_IDX_NONE {
+        q_charge_alt_op(mut b, err_off)?
+        let node = b.pending_caps[cur.to_u64()]
+        if node.cap == cap {
+            return
+        }
+        cur = node.next
+        count += 1
+    }
+    if count >= Q_MAX_STEP_CAPS || b.pending_caps.len() >= Q_MAX_TOTAL_STEP_CAPS {
+        fail BadQuery { offset: err_off, kind: .Structure }
+    }
+    let nid = b.pending_caps.len().to_u32()
+    b.pending_caps.push(PendingCap { cap: cap, next: b.step_cap_head[step_idx] })
+    b.step_cap_head[step_idx] = nid
+}
+
+/// Walk forward `alt_step` edges inside `[start..limit)` while staying on non-control steps.
+priv fn q_walk_alt_tail(mut b: QueryBuilder, start: u64, limit: u64, err_off: u32) -> u64 fails { BadQuery } {
+    let cur = start
+    while cur < limit {
+        let s = b.steps[cur]
+        if (s.flags & Q_FLAG_CTRL_MASK) != 0 {
+            break
+        }
+        let alt = s.alt_step
+        if alt != Q_STEP_NONE && alt.to_u64() > cur && alt.to_u64() < limit {
+            q_charge_alt_op(mut b, err_off)?
+            cur = alt.to_u64()
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+/// Collect all distinct non-control entry steps reachable from `start` within `[0..limit)`
+/// via zero-width transitions (`alt_step`, plus `i + 1` on `PASS_THROUGH` / `EPSILON`).
+priv fn q_collect_entry_steps(mut b: QueryBuilder, start: u32, limit: u64, err_off: u32) fails { BadQuery } {
+    b.work_steps.clear()
+    b.entry_steps.clear()
+    q_next_step_gen(mut b)
+    if start.to_u64() < limit {
+        b.work_steps.push(start)
+    }
+    let head: u64 = 0
+    while head < b.work_steps.len() {
+        let idx = b.work_steps[head].to_u64()
+        head += 1
+        if idx >= limit || !q_step_try_mark(mut b, idx) {
+            continue
+        }
+        q_charge_alt_op(mut b, err_off)?
+        let s = b.steps[idx]
+        if s.depth == Q_STEP_DONE {
+            continue
+        }
+        if (s.flags & Q_FLAG_IS_DEAD_END) != 0 {
+            if s.alt_step != Q_STEP_NONE && s.alt_step.to_u64() < limit {
+                b.work_steps.push(s.alt_step)
+            }
+            continue
+        }
+        if (s.flags & (Q_FLAG_IS_PASS_THROUGH | Q_FLAG_IS_EPSILON)) != 0 {
+            if idx + 1 < limit {
+                b.work_steps.push((idx + 1).to_u32())
+            }
+            if s.alt_step != Q_STEP_NONE && s.alt_step.to_u64() < limit {
+                b.work_steps.push(s.alt_step)
+            }
+            continue
+        }
+        b.entry_steps.push(idx.to_u32())
+        if s.alt_step != Q_STEP_NONE && s.alt_step.to_u64() < limit {
+            b.work_steps.push(s.alt_step)
+        }
+    }
+}
+
+/// Follow a chain of `Q_FLAG_IS_DEAD_END` jumps within `[0..limit)` and return its ultimate target.
+priv fn q_follow_dead_ends(mut b: QueryBuilder, target: u32, limit: u64, err_off: u32) -> u32 fails { BadQuery } {
+    let cur = target
+    let hops: u64 = 0
+    while cur != Q_STEP_NONE && cur.to_u64() < limit {
+        let s = b.steps[cur.to_u64()]
+        if (s.flags & Q_FLAG_IS_DEAD_END) == 0 || s.alt_step == Q_STEP_NONE {
+            break
+        }
+        q_charge_alt_op(mut b, err_off)?
+        hops += 1
+        if hops > limit {
+            break
+        }
+        cur = s.alt_step
+    }
+    cur
+}
+
+/// Redirect zero-width edges reachable from `start_step` that land on `rs_idx` (via zero or more
+/// `DEAD_END`s) to `after_idx`, breaking epsilon cycles in nullable `+` / `*` quantifiers without
+/// mutating shared `DEAD_END` steps reached after consuming a node.
+priv fn q_redirect_nullable_loop(
+    mut b: QueryBuilder,
+    start_step: u32,
+    rs_idx: u64,
+    after_idx: u32,
+    err_off: u32,
+) fails { BadQuery } {
+    b.work_steps.clear()
+    q_next_step_gen(mut b)
+    let lo = start_step.to_u64()
+    if lo < rs_idx {
+        b.work_steps.push(start_step)
+    }
+    let head: u64 = 0
+    while head < b.work_steps.len() {
+        let idx = b.work_steps[head].to_u64()
+        head += 1
+        if idx < lo || idx >= rs_idx || !q_step_try_mark(mut b, idx) {
+            continue
+        }
+        q_charge_alt_op(mut b, err_off)?
+        let s = b.steps[idx]
+        if (s.flags & Q_FLAG_IS_DEAD_END) != 0 {
+            continue
+        }
+        if s.alt_step != Q_STEP_NONE {
+            let dest = q_follow_dead_ends(mut b, s.alt_step, rs_idx, err_off)?
+            if dest.to_u64() == rs_idx {
+                b.steps[idx].alt_step = after_idx
+            } else if dest.to_u64() >= lo && dest.to_u64() < rs_idx {
+                b.work_steps.push(dest)
+            }
+        }
+        if (s.flags & (Q_FLAG_IS_PASS_THROUGH | Q_FLAG_IS_EPSILON)) != 0 {
+            let next_i = (idx + 1).to_u32()
+            let dest = q_follow_dead_ends(mut b, next_i, rs_idx, err_off)?
+            if dest.to_u64() >= lo && dest.to_u64() < rs_idx {
+                b.work_steps.push(dest)
+            }
+        }
+    }
+}
+
+/// Attach a zero-skip edge for `?` / `*` from `start_step`'s alternative tail to the current end.
+/// Preserves `query.c:3003-3020` single-`alternative_index` semantics (so `((a)? (b))?` allows
+/// skipping `(b)`, matching upstream `libtree-sitter`), while emitting a safe `EPSILON` trampoline
+/// whenever the tail is already a control step (`EPSILON`/`DEAD_END`) or holds another edge.
+priv fn q_skip_carry_flags(b: QueryBuilder, src_idx: u64) -> u16 {
+    let s = b.steps[src_idx]
+    let cf = Q_FLAG_ALT_IS_SKIP | (s.flags & (Q_FLAG_IS_IMMEDIATE | Q_FLAG_IS_LAST_CHILD | Q_FLAG_SKIP_FIRST_CHILD))
+    if (s.flags & Q_FLAG_IS_IMMEDIATE) != 0
+        && (s.flags & Q_FLAG_IS_EPSILON) == 0
+        && src_idx > 0
+        && b.steps[src_idx - 1].depth < s.depth
+    {
+        cf | Q_FLAG_SKIP_FIRST_CHILD
+    } else {
+        cf
+    }
+}
+
+priv fn q_attach_skip(
+    mut b: QueryBuilder,
+    start_step: u32,
+    limit: u64,
+    depth: u16,
+    allow_overwrite: u64,
+    err_off: u32,
+) fails { BadQuery } {
+    let cur = q_walk_alt_tail(mut b, start_step.to_u64(), limit, err_off)?
+    let cs = b.steps[cur]
+    let can_direct = (cs.flags & Q_FLAG_CTRL_MASK) == 0
+        && (cs.alt_step == Q_STEP_NONE
+            || (allow_overwrite != Q_IDX_NONE.to_u64() && cs.alt_step.to_u64() == allow_overwrite))
+    if can_direct {
+        b.steps[cur].alt_step = b.steps.len().to_u32()
+        b.steps[cur].flags |= Q_FLAG_ALT_IS_SKIP
+        return
+    }
+    let old_alt = cs.alt_step
+    let old_skip = cs.flags & Q_FLAG_ALT_IS_SKIP
+    let carry = q_skip_carry_flags(b, start_step.to_u64())
+    let exit_idx = q_push_step(mut b, q_step_new(0, depth, false), err_off)?
+    let bridge = q_step_new(0, cs.depth, false)
+    bridge.flags = Q_FLAG_IS_EPSILON | carry
+    let bridge_idx = q_push_step(mut b, bridge, err_off)?
+    let to_old = q_step_new(0, cs.depth, false)
+    to_old.flags = Q_FLAG_IS_DEAD_END
+    let _ = q_push_step(mut b, to_old, err_off)?
+    let new_end = b.steps.len().to_u32()
+    b.steps[exit_idx.to_u64()].flags |= Q_FLAG_IS_DEAD_END
+    b.steps[exit_idx.to_u64()].alt_step = new_end
+    b.steps[bridge_idx.to_u64()].alt_step = new_end
+    let eff_old = if old_alt == Q_STEP_NONE
+        || (allow_overwrite != Q_IDX_NONE.to_u64() && old_alt.to_u64() == allow_overwrite)
+    {
+        new_end
+    } else {
+        old_alt
+    }
+    b.steps[(bridge_idx + 1).to_u64()].alt_step = eff_old
+    b.steps[cur].alt_step = bridge_idx
+    if old_skip == 0 {
+        b.steps[cur].flags &= (std.u16.MAX ^ Q_FLAG_ALT_IS_SKIP)
+    }
+}
+
+priv fn q_clone_visit_edge(
+    mut b: QueryBuilder,
+    src_k: u32,
+    src_u: u64,
+    dst: u64,
+    tid: u64,
+    si: u64,
+    pat_end: u64,
+) -> bool {
+    if dst >= tid && dst < pat_end && dst != si {
+        let is_ctrl = (b.steps[dst].flags & Q_FLAG_CTRL_MASK) != 0
+        if dst < si || is_ctrl {
+            if q_step_try_mark(mut b, dst) {
+                let nk = b.work_steps.len().to_u32()
+                b.clone_slot[dst] = nk
+                b.work_steps.push(dst.to_u32())
+                b.clone_rev_head.push(Q_IDX_NONE)
+            }
+            let dst_k = b.clone_slot[dst].to_u64()
+            let eid = b.clone_rev_from.len().to_u32()
+            b.clone_rev_from.push(src_k)
+            b.clone_rev_next.push(b.clone_rev_head[dst_k])
+            b.clone_rev_head[dst_k] = eid
+            return false
+        }
+    }
+    dst >= si && (dst < pat_end || src_u >= si)
+}
+
+@inline
+priv fn q_clone_mapped(b: QueryBuilder, target: u32, tid: u64, pat_end: u64) -> Option<u64> {
+    if target == Q_STEP_NONE {
+        return .None
+    }
+    let a = target.to_u64()
+    if a >= tid && a < pat_end && q_step_is_marked(b, a) {
+        let dk = b.clone_slot[a].to_u64()
+        if b.clone_reach[dk] != 0 {
+            return .Some(dk)
+        }
+    }
+    .None
+}
+
+/// Clone the zero-width-reachable entry subgraph for a quantifier loop-back `si -> tid`,
+/// traversing through appended control trampolines in `[tid..pat_end)` so inner arms wrapped
+/// behind an outer bridge stay reachable while pruning every branch that cannot reach a
+/// non-control step inside `[tid..si)`. Bounded by `O(pat_len)` per loop-back (clones live at
+/// `>= pat_end` and are never revisited) and gated by `Q_MAX_ALT_OPS` / `Q_MAX_STEPS`.
+priv fn q_clone_inner_alt(
+    mut b: QueryBuilder,
+    tid: u64,
+    si: u64,
+    pat_end: u64,
+    err_off: u32,
+) fails { BadQuery } {
+    b.work_steps.clear()
+    b.clone_rev_head.clear()
+    b.clone_rev_from.clear()
+    b.clone_rev_next.clear()
+    q_next_step_gen(mut b)
+    if tid >= si || pat_end <= si {
+        return
+    }
+    grow_u32(mut b.clone_slot, pat_end, 0)
+    if !q_step_try_mark(mut b, tid) {
+        return
+    }
+    b.clone_slot[tid] = 0
+    b.work_steps.push(tid.to_u32())
+    b.clone_rev_head.push(Q_IDX_NONE)
+
+    let has_escape = false
+    let head: u64 = 0
+    while head < b.work_steps.len() {
+        let src_k = head.to_u32()
+        let u = b.work_steps[head].to_u64()
+        head += 1
+        q_charge_alt_op(mut b, err_off)?
+        let s = b.steps[u]
+        if s.alt_step != Q_STEP_NONE {
+            if q_clone_visit_edge(mut b, src_k, u, s.alt_step.to_u64(), tid, si, pat_end) {
+                has_escape = true
+            }
+        }
+        if (s.flags & (Q_FLAG_IS_EPSILON | Q_FLAG_IS_PASS_THROUGH)) != 0 {
+            if q_clone_visit_edge(mut b, src_k, u, u + 1, tid, si, pat_end) {
+                has_escape = true
+            }
+        }
+    }
+    if !has_escape {
+        return
+    }
+
+    // Reverse BFS from inner non-control steps in O(m) to retain only steps reaching `[tid..si)`.
+    let m = b.work_steps.len()
+    b.clone_reach.clear()
+    b.clone_q.clear()
+    let ri: u64 = 0
+    while ri < m {
+        let u = b.work_steps[ri].to_u64()
+        if u < si && (b.steps[u].flags & Q_FLAG_CTRL_MASK) == 0 {
+            b.clone_reach.push(1)
+            b.clone_q.push(ri.to_u32())
+        } else {
+            b.clone_reach.push(0)
+        }
+        ri += 1
+    }
+    let qh: u64 = 0
+    while qh < b.clone_q.len() {
+        let cur_k = b.clone_q[qh].to_u64()
+        qh += 1
+        let eid = b.clone_rev_head[cur_k]
+        while eid != Q_IDX_NONE {
+            q_charge_alt_op(mut b, err_off)?
+            let pk = b.clone_rev_from[eid.to_u64()].to_u64()
+            if b.clone_reach[pk] == 0 {
+                b.clone_reach[pk] = 1
+                b.clone_q.push(pk.to_u32())
+            }
+            eid = b.clone_rev_next[eid.to_u64()]
+        }
+    }
+    if b.clone_reach[0] == 0 {
+        b.steps[si].flags = Q_FLAG_IS_DEAD_END
+        b.steps[si].alt_step = (si + 1).to_u32()
+        return
+    }
+
+    b.clone_base.clear()
+    let k: u64 = 0
+    while k < m {
+        if b.clone_reach[k] == 0 {
+            b.clone_base.push(Q_STEP_NONE)
+            k += 1
+            continue
+        }
+        let u = b.work_steps[k].to_u64()
+        let copy = b.steps[u]
+        let ci = q_push_step(mut b, copy, err_off)?
+        b.step_cap_head[ci.to_u64()] = b.step_cap_head[u]
+        b.clone_base.push(ci)
+        let is_ctrl = (copy.flags & Q_FLAG_CTRL_MASK) != 0
+        if !is_ctrl {
+            let _ = q_push_step(mut b, q_step_new(0, copy.depth, false), err_off)?
+        } else if (copy.flags & (Q_FLAG_IS_EPSILON | Q_FLAG_IS_PASS_THROUGH)) != 0 {
+            let alt_ok = !(q_clone_mapped(b, copy.alt_step, tid, pat_end) is .None)
+            let ft_ok = !(q_clone_mapped(b, (u + 1).to_u32(), tid, pat_end) is .None)
+            if alt_ok && ft_ok {
+                let _ = q_push_step(mut b, q_step_new(0, copy.depth, false), err_off)?
+            }
+        }
+        k += 1
+    }
+
+    let p: u64 = 0
+    let skip_mask: u16 = Q_FLAG_ALT_IS_SKIP | Q_FLAG_IS_IMMEDIATE | Q_FLAG_IS_LAST_CHILD | Q_FLAG_SKIP_FIRST_CHILD
+    while p < m {
+        if b.clone_reach[p] == 0 {
+            p += 1
+            continue
+        }
+        let u = b.work_steps[p].to_u64()
+        let ci = b.clone_base[p].to_u64()
+        let orig = b.steps[u]
+        let new_alt = match q_clone_mapped(b, orig.alt_step, tid, pat_end) {
+            .Some(dk) => b.clone_base[dk],
+            .None => Q_STEP_NONE,
+        }
+        if (orig.flags & Q_FLAG_CTRL_MASK) == 0 {
+            b.steps[ci + 1].flags = Q_FLAG_IS_DEAD_END
+            b.steps[ci + 1].alt_step = (u + 1).to_u32()
+            b.steps[ci].alt_step = new_alt
+            if new_alt == Q_STEP_NONE {
+                b.steps[ci].flags &= (std.u16.MAX ^ (Q_FLAG_ALT_IS_SKIP | Q_FLAG_SKIP_FIRST_CHILD))
+            } else if (orig.flags & Q_FLAG_ALT_IS_SKIP) != 0 {
+                b.steps[ci].flags |= q_skip_carry_flags(b, u)
+            }
+        } else if (orig.flags & Q_FLAG_IS_DEAD_END) != 0 {
+            b.steps[ci].alt_step = new_alt
+        } else {
+            let new_ft = match q_clone_mapped(b, (u + 1).to_u32(), tid, pat_end) {
+                .Some(dk) => b.clone_base[dk],
+                .None => Q_STEP_NONE,
+            }
+            if new_alt != Q_STEP_NONE && new_ft != Q_STEP_NONE {
+                b.steps[ci].alt_step = new_alt
+                b.steps[ci + 1].flags = Q_FLAG_IS_DEAD_END
+                b.steps[ci + 1].alt_step = new_ft
+            } else if new_ft != Q_STEP_NONE {
+                b.steps[ci].flags = Q_FLAG_IS_DEAD_END
+                b.steps[ci].alt_step = new_ft
+            } else {
+                let carry: u16 = if (orig.flags & Q_FLAG_ALT_IS_SKIP) != 0 { orig.flags & skip_mask } else { 0 }
+                b.steps[ci].flags = Q_FLAG_IS_DEAD_END | carry
+                b.steps[ci].alt_step = new_alt
+            }
+        }
+        p += 1
+    }
+    b.steps[si].alt_step = b.clone_base[0]
+}
+
+priv fn q_cq_ensure(mut b: QueryBuilder, cap: u32) {
+    grow_u32(mut b.cq_head, cap.to_u64() + 1, Q_IDX_NONE)
+}
+
+priv fn q_cq_truncate(mut b: QueryBuilder, target: u64) {
+    while b.q_entries.len() > target {
+        let top = b.q_entries.len() - 1
+        let e = b.q_entries[top]
+        b.cq_head[e.cap.to_u64()] = e.prev_idx
+        b.q_entries.truncate(top)
+    }
+}
+
+priv fn q_cq_add_one(mut b: QueryBuilder, base: u64, cap: u32, q: u8) {
+    q_cq_ensure(mut b, cap)
+    let cu = cap.to_u64()
+    let h = b.cq_head[cu]
+    if h != Q_IDX_NONE && h.to_u64() >= base {
+        let hu = h.to_u64()
+        b.q_entries[hu].q = q_quant_add(b.q_entries[hu].q, q)
+        return
+    }
+    let idx = b.q_entries.len().to_u32()
+    b.q_entries.push(CqStackEntry { cap: cap, prev_idx: h, hits: 1, q: q, _pad: 0, _pad2: 0 })
+    b.cq_head[cu] = idx
+}
+
+priv fn q_cq_mul_range(mut b: QueryBuilder, base: u64, q: u8) {
+    if q == Q_ONE {
+        return
+    }
+    let i = base
+    while i < b.q_entries.len() {
+        b.q_entries[i].q = q_quant_mul(b.q_entries[i].q, q)
+        i += 1
+    }
+}
+
+/// Merge child slice `[c_off..len)` into parent slice `[p_off..c_off)` via `add` in O(child_len).
+priv fn q_cq_merge_add(mut b: QueryBuilder, p_off: u64, c_off: u64) -> u32 {
+    b.q_tmp.clear()
+    let n = b.q_entries.len()
+    let i = n
+    while i > c_off {
+        i -= 1
+        let e = b.q_entries[i]
+        b.cq_head[e.cap.to_u64()] = e.prev_idx
+        b.q_tmp.push(e)
+    }
+    b.q_entries.truncate(c_off)
+    let k = b.q_tmp.len()
+    while k > 0 {
+        k -= 1
+        let ce = b.q_tmp[k]
+        q_cq_add_one(mut b, p_off, ce.cap, ce.q)
+    }
+    (b.q_entries.len() - p_off).to_u32()
+}
+
+/// Merge child slice `[c_off..len)` into parent `.Alt` slice `[p_off..c_off)` via `join` in
+/// O(child_len). Absent-branch `Q_ZERO` joins are deferred to `q_cq_finalize_alt` via `hits`.
+priv fn q_cq_merge_join(mut b: QueryBuilder, p_off: u64, c_off: u64) -> u32 {
+    b.q_tmp.clear()
+    let i = b.q_entries.len()
+    while i > c_off {
+        i -= 1
+        let e = b.q_entries[i]
+        b.cq_head[e.cap.to_u64()] = e.prev_idx
+        b.q_tmp.push(e)
+    }
+    b.q_entries.truncate(c_off)
+    let k = b.q_tmp.len()
+    while k > 0 {
+        k -= 1
+        let ce = b.q_tmp[k]
+        q_cq_ensure(mut b, ce.cap)
+        let cu = ce.cap.to_u64()
+        let h = b.cq_head[cu]
+        if h != Q_IDX_NONE && h.to_u64() >= p_off {
+            let hu = h.to_u64()
+            b.q_entries[hu].q = q_quant_join(b.q_entries[hu].q, ce.q)
+            b.q_entries[hu].hits += 1
+        } else {
+            let idx = b.q_entries.len().to_u32()
+            b.q_entries.push(CqStackEntry {
+                cap: ce.cap,
+                prev_idx: h,
+                hits: 1,
+                q: q_quant_join(Q_ZERO, ce.q),
+                _pad: 0,
+                _pad2: 0,
+            })
+            b.cq_head[cu] = idx
+        }
+    }
+    (b.q_entries.len() - p_off).to_u32()
+}
+
+/// Apply deferred `Q_ZERO` joins for any capture absent from at least one alternation branch.
+priv fn q_cq_finalize_alt(mut b: QueryBuilder, p_off: u64, p_len: u64, branch_count: u32) {
+    let i = p_off
+    let end = p_off + p_len
+    while i < end {
+        if b.q_entries[i].hits < branch_count {
+            b.q_entries[i].q = q_quant_join(b.q_entries[i].q, Q_ZERO)
+        }
+        i += 1
+    }
+}
+
+/// Replace parent slice `[p_off..c_off)` with first-branch child slice `[c_off..len)`.
+priv fn q_cq_replace(mut b: QueryBuilder, p_off: u64, c_off: u64) -> u32 {
+    if p_off == c_off {
+        let i = c_off
+        while i < b.q_entries.len() {
+            b.q_entries[i].hits = 1
+            i += 1
+        }
+        return (b.q_entries.len() - p_off).to_u32()
+    }
+    b.q_tmp.clear()
+    let i = b.q_entries.len()
+    while i > c_off {
+        i -= 1
+        let e = b.q_entries[i]
+        b.cq_head[e.cap.to_u64()] = e.prev_idx
+        b.q_tmp.push(e)
+    }
+    b.q_entries.truncate(c_off)
+    q_cq_truncate(mut b, p_off)
+    let k = b.q_tmp.len()
+    while k > 0 {
+        k -= 1
+        let ce = b.q_tmp[k]
+        q_cq_add_one(mut b, p_off, ce.cap, ce.q)
+    }
+    (b.q_entries.len() - p_off).to_u32()
+}
+
+/// Parse one predicate body immediately after `#` or `.`, up to and including `)`.
+priv fn q_parse_predicate(mut b: QueryBuilder, src: [u8], pos: u64) -> u64 fails { BadQuery } {
+    let n = src.len()
+    let p = pos
+    if p >= n || !q_is_ident_start(src[p]) {
+        fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+    }
+    let name_start = p
+    p = q_scan_ident(src, p)
+    if p >= n || (src[p] != '?' && src[p] != '!') {
+        fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+    }
+    p += 1
+    let op_id = q_intern_insert(mut b.strings, src[name_start..p], Q_MAX_STRINGS, name_start.to_u32())?
+    b.pred_steps.push(.Text(StringId { raw: op_id }))
+    p = q_skip_ws(src, p)
+    loop {
+        if p >= n {
+            fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+        }
+        let ch = src[p]
+        if ch == ')' {
+            p += 1
+            b.pred_steps.push(.Done)
+            return q_skip_ws(src, p)
+        }
+        if ch == '@' {
+            p += 1
+            if p >= n || !q_is_ident_start(src[p]) {
+                fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+            }
+            let cs = p
+            p = q_scan_ident(src, p)
+            let .Some(cid) = q_intern_find(b.captures, src[cs..p]) else {
+                fail BadQuery { offset: cs.to_u32(), kind: .Capture }
+            }
+            b.pred_steps.push(.Capture(CaptureId { raw: cid }))
+        } else if ch == '"' {
+            let ss = p
+            p = q_parse_string(src, p, mut b.str_buf)?
+            let sid = q_intern_insert(mut b.strings, b.str_buf.view_of(), Q_MAX_STRINGS, ss.to_u32())?
+            b.pred_steps.push(.Text(StringId { raw: sid }))
+        } else if q_is_ident_start(ch) {
+            let ss = p
+            p = q_scan_ident(src, p)
+            let sid = q_intern_insert(mut b.strings, src[ss..p], Q_MAX_STRINGS, ss.to_u32())?
+            b.pred_steps.push(.Text(StringId { raw: sid }))
+        } else {
+            fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+        }
+        p = q_skip_ws(src, p)
+    }
+}
+
+/// Apply suffix quantifiers (`+`, `*`, `?`) and captures (`@name`) to the pattern starting at
+/// `start_step` (with its quantifiers stored in `b.q_entries[q_base..]`).
+priv fn q_parse_suffixes(
+    mut b: QueryBuilder,
+    src: [u8],
+    pos: u64,
+    start_step: u32,
+    depth: u16,
+    is_inside_alt: bool,
+    q_base: u64,
+) -> u64 fails { BadQuery } {
+    let p = q_skip_ws(src, pos)
+    let n = src.len()
+    let quant: u8 = Q_ONE
+    let has_steps = b.steps.len() > start_step.to_u64()
+    let cap_err_off: u32 = p.to_u32()
+    let saw_cap = false
+    while p < n {
+        let ch = src[p]
+        if ch == '+' {
+            quant = q_quant_join(Q_ONE_OR_MORE, quant)
+            p = q_skip_ws(src, p + 1)
+        } else if ch == '*' {
+            quant = q_quant_join(Q_ZERO_OR_MORE, quant)
+            p = q_skip_ws(src, p + 1)
+        } else if ch == '?' {
+            quant = q_quant_join(Q_ZERO_OR_ONE, quant)
+            p = q_skip_ws(src, p + 1)
+        } else if ch == '@' {
+            let at_off = p
+            p += 1
+            if p >= n || !q_is_ident_start(src[p]) {
+                fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+            }
+            let cs = p
+            p = q_scan_ident(src, p)
+            let cap_id = q_intern_insert(mut b.captures, src[cs..p], Q_MAX_CAPTURES, cs.to_u32())?
+            q_cq_add_one(mut b, q_base, cap_id, Q_ONE)
+            if has_steps {
+                if !saw_cap {
+                    saw_cap = true
+                    cap_err_off = at_off.to_u32()
+                    b.suffix_caps.clear()
+                    q_next_cap_gen(mut b)
+                }
+                if q_cap_try_mark(mut b, cap_id) {
+                    if b.suffix_caps.len() >= Q_MAX_STEP_CAPS {
+                        fail BadQuery { offset: at_off.to_u32(), kind: .Structure }
+                    }
+                    b.suffix_caps.push(cap_id)
+                }
+            }
+            p = q_skip_ws(src, p)
+        } else {
+            break
+        }
+    }
+
+    if saw_cap && b.suffix_caps.len() > 0 {
+        q_collect_entry_steps(mut b, start_step, b.steps.len(), cap_err_off)?
+        let ei: u64 = 0
+        while ei < b.entry_steps.len() {
+            let si = b.entry_steps[ei].to_u64()
+            let ci: u64 = 0
+            while ci < b.suffix_caps.len() {
+                let cap_id = b.suffix_caps[ci]
+                q_add_step_cap(mut b, si, cap_id, cap_err_off)?
+                ci += 1
+            }
+            ei += 1
+        }
+    }
+
+    if has_steps {
+        if quant == Q_ONE_OR_MORE {
+            let rs = q_step_new(0, depth, false)
+            rs.flags = Q_FLAG_IS_PASS_THROUGH | if is_inside_alt { Q_FLAG_IS_INSIDE_ALT } else { 0 }
+            rs.alt_step = start_step
+            let rs_idx = q_push_step(mut b, rs, p.to_u32())?
+            // Break zero-width epsilon cycles on nullable `+` groups (e.g. `((id)?)+)`).
+            q_redirect_nullable_loop(mut b, start_step, rs_idx.to_u64(), b.steps.len().to_u32(), p.to_u32())?
+        } else if quant == Q_ZERO_OR_MORE {
+            let rs = q_step_new(0, depth, false)
+            rs.flags = Q_FLAG_IS_PASS_THROUGH | if is_inside_alt { Q_FLAG_IS_INSIDE_ALT } else { 0 }
+            rs.alt_step = start_step
+            let rs_idx = q_push_step(mut b, rs, p.to_u32())?
+            let limit = rs_idx.to_u64()
+            q_attach_skip(mut b, start_step, limit, depth, limit, p.to_u32())?
+            q_redirect_nullable_loop(mut b, start_step, limit, b.steps.len().to_u32(), p.to_u32())?
+        } else if quant == Q_ZERO_OR_ONE {
+            let limit = b.steps.len()
+            q_attach_skip(mut b, start_step, limit, depth, Q_IDX_NONE.to_u64(), p.to_u32())?
+        }
+    }
+
+    q_cq_mul_range(mut b, q_base, quant)
+    p
+}
+
+/// Complete a just-parsed child pattern (applying suffixes and unwinding enclosing frames until
+/// a container needs its next child, or the top-level pattern finishes).
+/// Returns `(next_pos, top_finished)`.
+priv fn q_finish_pattern(
+    mut b: QueryBuilder,
+    lang: Language,
+    src: [u8],
+    pos: u64,
+    start_step: u32,
+    depth: u16,
+    is_inside_alt: bool,
+    q_base: u64,
+) -> (u64, bool) fails { BadQuery } {
+    let p = pos
+    let cur_start = start_step
+    let cur_depth = depth
+    let cur_in_alt = is_inside_alt
+    let cur_q_base = q_base
+    loop {
+        p = q_parse_suffixes(mut b, src, p, cur_start, cur_depth, cur_in_alt, cur_q_base)?
+        if b.frames.len() == 0 {
+            return (p, true)
+        }
+        let fi = b.frames.len() - 1
+        let f = b.frames[fi]
+        match f.kind {
+            .Alt => {
+                let new_len = if !f.first_branch_done {
+                    q_cq_replace(mut b, f.q_off.to_u64(), cur_q_base)
+                } else {
+                    q_cq_merge_join(mut b, f.q_off.to_u64(), cur_q_base)
+                }
+                b.frames[fi].q_len = new_len
+                b.frames[fi].first_branch_done = true
+                b.frames[fi].alt_branch_count += 1
+                b.branch_indices.push(cur_start)
+                // Placeholder dead-end slot between branches (last one is popped on `]` unless bridged).
+                let _ = q_push_step(mut b, q_step_new(0, f.depth, false), p.to_u32())?
+                return (p, false)
+            },
+            .Group => {
+                let new_len = q_cq_merge_add(mut b, f.q_off.to_u64(), cur_q_base)
+                b.frames[fi].q_len = new_len
+                b.frames[fi].child_is_immediate = false
+                return (p, false)
+            },
+            .Node => {
+                let new_len = q_cq_merge_add(mut b, f.q_off.to_u64(), cur_q_base)
+                b.frames[fi].q_len = new_len
+                if b.steps.len() > cur_start.to_u64() {
+                    b.frames[fi].last_child_step = cur_start
+                    b.frames[fi].has_child_step = true
+                }
+                b.frames[fi].child_is_immediate = false
+                return (p, false)
+            },
+            .Field => {
+                b.frames.truncate(fi)
+                let fo = f.field_off.to_u64()
+                let fl = f.field_len.to_u64()
+                let .Some(field_id) = lang_field_id_for_name(lang, src[fo..fo + fl]) else {
+                    fail BadQuery { offset: f.field_off, kind: .Field }
+                }
+                if b.steps.len() <= f.start_step.to_u64() {
+                    fail BadQuery { offset: f.field_off, kind: .Syntax }
+                }
+                q_collect_entry_steps(mut b, f.start_step, b.steps.len(), f.field_off)?
+                let ei: u64 = 0
+                while ei < b.entry_steps.len() {
+                    b.steps[b.entry_steps[ei].to_u64()].field = field_id
+                    ei += 1
+                }
+                let new_len = q_cq_merge_add(mut b, f.q_off.to_u64(), cur_q_base)
+                let _ = new_len
+                cur_start = f.start_step
+                cur_depth = f.depth
+                cur_in_alt = f.is_inside_alt
+                cur_q_base = f.q_off.to_u64()
+            },
+        }
+    }
+}
+
+/// Close the top `Alt`, `Group`, or `Node` frame on `]` / `)`, validate trailing anchors, and
+/// pass its resulting pattern into `q_finish_pattern`.
+priv fn q_close_top_frame(
+    mut b: QueryBuilder,
+    lang: Language,
+    src: [u8],
+    pos: u64,
+) -> (u64, bool) fails { BadQuery } {
+    if b.frames.len() == 0 {
+        fail BadQuery { offset: pos.to_u32(), kind: .Syntax }
+    }
+    let ch = src[pos]
+    let fi = b.frames.len() - 1
+    let f = b.frames[fi]
+    match f.kind {
+        .Alt => {
+            if ch != ']' || b.branch_indices.len() == f.list_base.to_u64() {
+                fail BadQuery { offset: pos.to_u32(), kind: .Syntax }
+            }
+            let orig_last_end = b.steps.len() - 1
+            let base = f.list_base.to_u64()
+            let last_bi = b.branch_indices.len() - 1
+            let has_trampoline = false
+            // Pass 1: chain each non-last branch's entry tail to the next branch without
+            // overwriting nested alternatives, skip edges, or control steps.
+            let i = base
+            while i < last_bi {
+                let s_idx = b.branch_indices[i].to_u64()
+                let next_idx = b.branch_indices[i + 1].to_u64()
+                let end_idx = next_idx - 1
+                if s_idx < end_idx {
+                    let tail = q_walk_alt_tail(mut b, s_idx, end_idx, pos.to_u32())?
+                    let ts = b.steps[tail]
+                    if (ts.flags & Q_FLAG_CTRL_MASK) == 0 && ts.alt_step == Q_STEP_NONE {
+                        b.steps[tail].alt_step = next_idx.to_u32()
+                    } else {
+                        has_trampoline = true
+                        let old_alt = ts.alt_step
+                        let carry: u16 = if (ts.flags & Q_FLAG_ALT_IS_SKIP) != 0 {
+                            q_skip_carry_flags(b, tail)
+                        } else {
+                            0
+                        }
+                        b.steps[tail].flags &= (std.u16.MAX ^ (Q_FLAG_ALT_IS_SKIP | Q_FLAG_SKIP_FIRST_CHILD))
+                        let bridge = q_step_new(0, ts.depth, false)
+                        bridge.flags = Q_FLAG_IS_EPSILON | carry
+                        bridge.alt_step = old_alt
+                        let bridge_idx = q_push_step(mut b, bridge, pos.to_u32())?
+                        let to_next = q_step_new(0, ts.depth, false)
+                        to_next.flags = Q_FLAG_IS_DEAD_END
+                        to_next.alt_step = next_idx.to_u32()
+                        let _ = q_push_step(mut b, to_next, pos.to_u32())?
+                        b.steps[tail].alt_step = bridge_idx
+                    }
+                }
+                i += 1
+            }
+            if !has_trampoline {
+                b.steps.truncate(orig_last_end)
+                b.step_cap_head.truncate(orig_last_end)
+            }
+            let join_target = b.steps.len().to_u32()
+            // Pass 2: link each branch's exit placeholder to `join_target` (and 0-step branches
+            // to an `EPSILON` fork so they do not clobber the link to the following branch).
+            let j = base
+            while j < last_bi {
+                let s_idx = b.branch_indices[j].to_u64()
+                let end_idx = b.branch_indices[j + 1].to_u64() - 1
+                if s_idx == end_idx {
+                    b.steps[s_idx].flags = Q_FLAG_IS_EPSILON
+                    b.steps[s_idx].alt_step = join_target
+                } else {
+                    b.steps[end_idx].alt_step = join_target
+                    b.steps[end_idx].flags |= Q_FLAG_IS_DEAD_END
+                }
+                j += 1
+            }
+            if has_trampoline {
+                b.steps[orig_last_end].alt_step = join_target
+                b.steps[orig_last_end].flags |= Q_FLAG_IS_DEAD_END
+            }
+            q_cq_finalize_alt(mut b, f.q_off.to_u64(), f.q_len.to_u64(), f.alt_branch_count)
+            b.branch_indices.truncate(base)
+            b.frames.truncate(fi)
+            q_cq_truncate(mut b, f.q_off.to_u64() + f.q_len.to_u64())
+            q_finish_pattern(mut b, lang, src, pos + 1, f.start_step, f.depth, f.is_inside_alt, f.q_off.to_u64())?
+        },
+        .Group => {
+            if ch != ')' {
+                fail BadQuery { offset: pos.to_u32(), kind: .Syntax }
+            }
+            b.frames.truncate(fi)
+            q_cq_truncate(mut b, f.q_off.to_u64() + f.q_len.to_u64())
+            q_finish_pattern(mut b, lang, src, pos + 1, f.start_step, f.depth, f.is_inside_alt, f.q_off.to_u64())?
+        },
+        .Node => {
+            if ch != ')' {
+                fail BadQuery { offset: pos.to_u32(), kind: .Syntax }
+            }
+            if f.child_is_immediate {
+                if !f.has_child_step {
+                    fail BadQuery { offset: pos.to_u32(), kind: .Syntax }
+                }
+                q_collect_entry_steps(mut b, f.last_child_step, b.steps.len(), pos.to_u32())?
+                let wi: u64 = 0
+                while wi < b.work_steps.len() {
+                    let idx = b.work_steps[wi].to_u64()
+                    if idx < b.steps.len() {
+                        let fl = b.steps[idx].flags
+                        if (fl & Q_FLAG_CTRL_MASK) == 0
+                            || ((fl & Q_FLAG_IS_EPSILON) != 0 && (fl & Q_FLAG_ALT_IS_SKIP) != 0)
+                        {
+                            b.steps[idx].flags |= Q_FLAG_IS_LAST_CHILD
+                        }
+                    }
+                    wi += 1
+                }
+            }
+            let nbase = f.list_base.to_u64()
+            let ncount = b.frame_neg.len() - nbase
+            if ncount > 0 {
+                if b.negated_fields.len() + ncount > Q_MAX_TOTAL_NEG_FIELDS {
+                    fail BadQuery { offset: pos.to_u32(), kind: .Structure }
+                }
+                let ns = b.negated_fields.len().to_u32()
+                let i = nbase
+                while i < b.frame_neg.len() {
+                    b.negated_fields.push(b.frame_neg[i])
+                    i += 1
+                }
+                let si = f.start_step.to_u64()
+                b.steps[si].neg_start = ns
+                b.steps[si].neg_len = ncount.to_u8()
+                b.frame_neg.truncate(nbase)
+            }
+            b.frames.truncate(fi)
+            q_cq_truncate(mut b, f.q_off.to_u64() + f.q_len.to_u64())
+            q_finish_pattern(mut b, lang, src, pos + 1, f.start_step, f.depth, f.is_inside_alt, f.q_off.to_u64())?
+        },
+        .Field => {
+            fail BadQuery { offset: pos.to_u32(), kind: .Syntax }
+        },
+    }
+}
+
+/// Parse one complete top-level S-expression pattern iteratively starting at `pos`.
+priv fn q_parse_one_top_pattern(mut b: QueryBuilder, lang: Language, src: [u8], start_pos: u64) -> u64 fails { BadQuery } {
+    b.frames.clear()
+    b.branch_indices.clear()
+    b.frame_neg.clear()
+    q_cq_truncate(mut b, 0)
+    let p = start_pos
+    let n = src.len()
+
+    loop {
+        // Determine incoming (depth, nesting, is_immediate, is_inside_alt) from enclosing frame,
+        // consuming any negated fields / anchors that precede the next child inside `Node` or `Group`.
+        let depth: u16 = 0
+        let nesting: u16 = 0
+        let is_imm = false
+        let in_alt = false
+        if b.frames.len() > 0 {
+            let fi = b.frames.len() - 1
+            let f = b.frames[fi]
+            match f.kind {
+                .Alt => {
+                    depth = f.depth
+                    nesting = f.nesting + 1
+                    is_imm = f.is_immediate
+                    in_alt = true
+                },
+                .Group => {
+                    if p < n && src[p] == '.' {
+                        let anchor_off = p
+                        b.frames[fi].child_is_immediate = true
+                        p = q_skip_ws(src, p + 1)
+                        if p < n && src[p] == ')' {
+                            fail BadQuery { offset: anchor_off.to_u32(), kind: .Syntax }
+                        }
+                    }
+                    depth = f.depth
+                    nesting = f.nesting + 1
+                    is_imm = b.frames[fi].child_is_immediate
+                    in_alt = f.is_inside_alt
+                },
+                .Node => {
+                    // Consume leading `!field` assertions inside a node pattern.
+                    while p < n && src[p] == '!' {
+                        p = q_skip_ws(src, p + 1)
+                        if p >= n || !q_is_ident_start(src[p]) {
+                            fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+                        }
+                        let fs = p
+                        p = q_scan_ident(src, p)
+                        let .Some(fid) = lang_field_id_for_name(lang, src[fs..p]) else {
+                            fail BadQuery { offset: fs.to_u32(), kind: .Field }
+                        }
+                        let nbase = f.list_base.to_u64()
+                        let dup = false
+                        let ni = nbase
+                        while ni < b.frame_neg.len() {
+                            if b.frame_neg[ni] == fid {
+                                dup = true
+                                break
+                            }
+                            ni += 1
+                        }
+                        if !dup {
+                            if b.frame_neg.len() - nbase >= Q_MAX_NEG_FIELDS {
+                                fail BadQuery { offset: fs.to_u32(), kind: .Structure }
+                            }
+                            b.frame_neg.push(fid)
+                        }
+                        p = q_skip_ws(src, p)
+                    }
+                    if p < n && src[p] == '.' {
+                        b.frames[fi].child_is_immediate = true
+                        p = q_skip_ws(src, p + 1)
+                    }
+                    depth = f.depth + 1
+                    nesting = f.nesting + 1
+                    is_imm = b.frames[fi].child_is_immediate
+                    in_alt = f.is_inside_alt
+                },
+                .Field => {
+                    depth = f.depth
+                    nesting = f.nesting + 1
+                    is_imm = f.is_immediate
+                    in_alt = f.is_inside_alt
+                },
+            }
+        }
+
+        if p >= n {
+            fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+        }
+        let ch = src[p]
+        if ch == ')' || ch == ']' {
+            let (np, done) = q_close_top_frame(mut b, lang, src, p)?
+            if done {
+                return np
+            }
+            p = np
+            continue
+        }
+        if nesting >= Q_MAX_DEPTH {
+            fail BadQuery { offset: p.to_u32(), kind: .Structure }
+        }
+
+        let start_step = b.steps.len().to_u32()
+        let q_base = b.q_entries.len().to_u32()
+
+        if ch == '[' {
+            p = q_skip_ws(src, p + 1)
+            b.frames.push(ParseFrame {
+                kind: .Alt,
+                depth: depth,
+                nesting: nesting,
+                is_immediate: is_imm,
+                is_inside_alt: in_alt,
+                child_is_immediate: false,
+                has_child_step: false,
+                first_branch_done: false,
+                start_step: start_step,
+                alt_branch_count: 0,
+                last_child_step: 0,
+                field_off: 0,
+                field_len: 0,
+                list_base: b.branch_indices.len().to_u32(),
+                q_off: q_base,
+                q_len: 0,
+            })
+        } else if ch == '(' {
+            p = q_skip_ws(src, p + 1)
+            if p >= n {
+                fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+            }
+            let inner = src[p]
+            if inner == '(' || inner == '"' || inner == '[' {
+                b.frames.push(ParseFrame {
+                    kind: .Group,
+                    depth: depth,
+                    nesting: nesting,
+                    is_immediate: is_imm,
+                    is_inside_alt: in_alt,
+                    child_is_immediate: is_imm,
+                    has_child_step: false,
+                    first_branch_done: false,
+                    start_step: start_step,
+                    alt_branch_count: 0,
+                    last_child_step: 0,
+                    field_off: 0,
+                    field_len: 0,
+                    list_base: 0,
+                    q_off: q_base,
+                    q_len: 0,
+                })
+            } else if inner == '#' || inner == '.' {
+                p = q_parse_predicate(mut b, src, p + 1)?
+                // Predicates emit no steps and accept no suffix modifiers.
+                if b.frames.len() == 0 {
+                    return p
+                }
+                let fi = b.frames.len() - 1
+                if b.frames[fi].kind is .Field {
+                    fail BadQuery { offset: b.frames[fi].field_off, kind: .Syntax }
+                }
+                if b.frames[fi].kind is .Alt {
+                    b.frames[fi].first_branch_done = true
+                    b.frames[fi].alt_branch_count += 1
+                    b.branch_indices.push(start_step)
+                    let _ = q_push_step(mut b, q_step_new(0, depth, false), p.to_u32())?
+                } else {
+                    b.frames[fi].child_is_immediate = false
+                }
+            } else if q_is_ident_start(inner) {
+                let ns = p
+                p = q_scan_ident(src, p)
+                let sym: u16 = 0
+                let is_missing = false
+                let name = src[ns..p]
+                if name.len() == 1 && name[0] == '_' {
+                    sym = 0
+                } else if name.eq("MISSING") {
+                    is_missing = true
+                    p = q_skip_ws(src, p)
+                    if p < n && q_is_ident_start(src[p]) {
+                        let ms = p
+                        p = q_scan_ident(src, p)
+                        let .Some(msym) = lang_symbol_for_name(lang, src[ms..p], true) else {
+                            fail BadQuery { offset: ms.to_u32(), kind: .NodeType }
+                        }
+                        sym = q_canon_sym(b.public_sym, msym)
+                    } else if p < n && src[p] == '"' {
+                        let ss = p
+                        p = q_parse_string(src, p, mut b.str_buf)?
+                        let .Some(msym) = lang_symbol_for_name(lang, b.str_buf.view_of(), false) else {
+                            fail BadQuery { offset: (ss + 1).to_u32(), kind: .NodeType }
+                        }
+                        sym = q_canon_sym(b.public_sym, msym)
+                    } else if p < n && src[p] == ')' {
+                        sym = 0
+                    } else {
+                        fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+                    }
+                } else {
+                    let .Some(rsym) = lang_symbol_for_name(lang, name, true) else {
+                        fail BadQuery { offset: ns.to_u32(), kind: .NodeType }
+                    }
+                    sym = q_canon_sym(b.public_sym, rsym)
+                }
+
+                let step = q_step_new(sym, depth, is_imm)
+                if sym != 0 && (q_sym_meta(lang, sym) & META_SUPERTYPE) != 0 {
+                    step.supertype_symbol = sym
+                    step.symbol = 0
+                }
+                if is_missing {
+                    step.flags |= Q_FLAG_IS_MISSING
+                }
+                if sym == 0 {
+                    step.flags |= Q_FLAG_IS_NAMED
+                }
+
+                // ABI 15 supertype slash syntax: `(supertype/subtype)` or `(supertype/"anon")`.
+                if p < n && src[p] == '/' {
+                    if step.supertype_symbol == 0 {
+                        let err_off: u32 = if ns > 0 { (ns - 1).to_u32() } else { 0 }
+                        fail BadQuery { offset: err_off, kind: .Structure }
+                    }
+                    p += 1
+                    let st_off = p
+                    let sub_sym: Option<u16> = .None
+                    if p < n && q_is_ident_start(src[p]) {
+                        p = q_scan_ident(src, p)
+                        sub_sym = lang_symbol_for_name(lang, src[st_off..p], true)
+                    } else if p < n && src[p] == '"' {
+                        p = q_parse_string(src, p, mut b.str_buf)?
+                        sub_sym = lang_symbol_for_name(lang, b.str_buf.view_of(), false)
+                    } else {
+                        fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+                    }
+                    let .Some(raw_sub) = sub_sym else {
+                        fail BadQuery { offset: st_off.to_u32(), kind: .NodeType }
+                    }
+                    step.symbol = q_canon_sym(b.public_sym, raw_sub)
+                }
+
+                let _ = q_push_step(mut b, step, ns.to_u32())?
+                p = q_skip_ws(src, p)
+                b.frames.push(ParseFrame {
+                    kind: .Node,
+                    depth: depth,
+                    nesting: nesting,
+                    is_immediate: is_imm,
+                    is_inside_alt: in_alt,
+                    child_is_immediate: false,
+                    has_child_step: false,
+                    first_branch_done: false,
+                    start_step: start_step,
+                    alt_branch_count: 0,
+                    last_child_step: 0,
+                    field_off: 0,
+                    field_len: 0,
+                    list_base: b.frame_neg.len().to_u32(),
+                    q_off: q_base,
+                    q_len: 0,
+                })
+            } else {
+                fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+            }
+        } else if q_is_bare_wildcard(src, p) {
+            let step = q_step_new(0, depth, is_imm)
+            let _ = q_push_step(mut b, step, p.to_u32())?
+            p = q_skip_ws(src, p + 1)
+            let (np, done) = q_finish_pattern(mut b, lang, src, p, start_step, depth, in_alt, q_base.to_u64())?
+            if done {
+                return np
+            }
+            p = np
+        } else if ch == '"' {
+            let ss = p
+            p = q_parse_string(src, p, mut b.str_buf)?
+            let .Some(rsym) = lang_symbol_for_name(lang, b.str_buf.view_of(), false) else {
+                fail BadQuery { offset: (ss + 1).to_u32(), kind: .NodeType }
+            }
+            let sym = q_canon_sym(b.public_sym, rsym)
+            let _ = q_push_step(mut b, q_step_new(sym, depth, is_imm), ss.to_u32())?
+            let (np, done) = q_finish_pattern(mut b, lang, src, p, start_step, depth, in_alt, q_base.to_u64())?
+            if done {
+                return np
+            }
+            p = np
+        } else if q_is_ident_start(ch) {
+            let fs = p
+            p = q_scan_ident(src, p)
+            let fl = p - fs
+            p = q_skip_ws(src, p)
+            if p >= n || src[p] != ':' {
+                fail BadQuery { offset: fs.to_u32(), kind: .Syntax }
+            }
+            p = q_skip_ws(src, p + 1)
+            b.frames.push(ParseFrame {
+                kind: .Field,
+                depth: depth,
+                nesting: nesting,
+                is_immediate: is_imm,
+                is_inside_alt: in_alt,
+                child_is_immediate: false,
+                has_child_step: false,
+                first_branch_done: false,
+                start_step: start_step,
+                alt_branch_count: 0,
+                last_child_step: 0,
+                field_off: fs.to_u32(),
+                field_len: fl.to_u32(),
+                list_base: 0,
+                q_off: q_base,
+                q_len: 0,
+            })
+        } else {
+            fail BadQuery { offset: p.to_u32(), kind: .Syntax }
+        }
+    }
+}
+
+/// Build the CSR root dispatch index from `raw_entries` (excluding disabled patterns).
+priv fn q_build_csr(
+    total_syms: u64,
+    steps: Vec<QueryStep>,
+    raw_entries: Vec<RawPatEntry>,
+    patterns: Vec<QueryPattern>,
+) -> (Vec<u32>, Vec<PatternEntry>, Vec<PatternEntry>, bool, bool) {
+    let off = Vec.filled<u32>(total_syms + 1, 0)
+    let err_pats = Vec.new<PatternEntry>()
+    let has_rootless = false
+    let has_needs_parent = false
+    let non_err: u64 = 0
+
+    let i: u64 = 0
+    while i < raw_entries.len() {
+        let e = raw_entries[i]
+        if !patterns[e.pattern_index.to_u64()].disabled {
+            if !e.is_rooted {
+                has_rootless = true
+            }
+            if steps[e.step_index.to_u64()].depth == 1 {
+                has_needs_parent = true
+            }
+            if e.bucket_sym == SYM_ERROR {
+                err_pats.push(PatternEntry {
+                    step_index: e.step_index,
+                    pattern_index: e.pattern_index,
+                    is_rooted: e.is_rooted,
+                    _pad: 0,
+                })
+            } else {
+                off[e.bucket_sym.to_u64() + 1] += 1
+                non_err += 1
+            }
+        }
+        i += 1
+    }
+
+    let s: u64 = 0
+    while s < total_syms {
+        off[s + 1] += off[s]
+        s += 1
+    }
+
+    let cursor = Vec.with_capacity<u32>(total_syms)
+    let c: u64 = 0
+    while c < total_syms {
+        cursor.push(off[c])
+        c += 1
+    }
+
+    let map = Vec.filled<PatternEntry>(non_err, PatternEntry {
+        step_index: 0,
+        pattern_index: 0,
+        is_rooted: true,
+        _pad: 0,
+    })
+
+    let j: u64 = 0
+    while j < raw_entries.len() {
+        let e = raw_entries[j]
+        if !patterns[e.pattern_index.to_u64()].disabled && e.bucket_sym != SYM_ERROR {
+            let b = e.bucket_sym.to_u64()
+            let dst = cursor[b].to_u64()
+            map[dst] = PatternEntry {
+                step_index: e.step_index,
+                pattern_index: e.pattern_index,
+                is_rooted: e.is_rooted,
+                _pad: 0,
+            }
+            cursor[b] = (dst + 1).to_u32()
+        }
+        j += 1
+    }
+
+    (move off, move map, move err_pats, has_rootless, has_needs_parent)
+}
+
+/// Recompute `Q_FLAG_CONTAINS_CAPTURES` and `Q_FLAG_ROOT_GUARANTEED` / `Q_FLAG_PARENT_GUARANTEED`.
+priv fn q_recompute_step_flags(mut steps: Vec<QueryStep>) {
+    let n = steps.len()
+    let i: u64 = 0
+    while i < n {
+        let d = steps[i].depth
+        if d == Q_STEP_DONE {
+            steps[i].flags |= Q_FLAG_ROOT_GUARANTEED | Q_FLAG_PARENT_GUARANTEED
+        } else {
+            let has_cap = steps[i].cap_len > 0
+            if !has_cap {
+                let j = i + 1
+                while j < n {
+                    let nd = steps[j].depth
+                    if nd == Q_STEP_DONE || nd <= d {
+                        break
+                    }
+                    if steps[j].cap_len > 0 {
+                        has_cap = true
+                        break
+                    }
+                    j += 1
+                }
+            }
+            if has_cap {
+                steps[i].flags |= Q_FLAG_CONTAINS_CAPTURES
+            } else {
+                steps[i].flags &= (std.u16.MAX ^ Q_FLAG_CONTAINS_CAPTURES)
+            }
+        }
+        i += 1
+    }
+}
+
+/// Compile a UTF-8 `.scm` query byte slice against `lang` using an explicit 128-bit `SipKey`
+/// for temporary intern and symbol-canonicalization tables (deterministic; requires no
+/// capabilities).
+pub fn query_new_bytes_with_key(lang: Language, src: [u8], key: std.crypto.SipKey) -> Query fails { BadQuery } {
+    if lang.abi_version < 14 || lang.abi_version > 15 {
+        fail BadQuery { offset: 0, kind: .Language }
+    }
+    if src.len() > std.u32.MAX.to_u64() {
+        fail BadQuery { offset: 0, kind: .Structure }
+    }
+
+    let public_sym = q_build_public_sym(lang, key)
+    let total_syms = public_sym.len()
+    let b = QueryBuilder {
+        public_sym: move public_sym,
+        steps: Vec.with_capacity<QueryStep>(32),
+        step_cap_head: Vec.with_capacity<u32>(32),
+        pending_caps: Vec.with_capacity<PendingCap>(32),
+        negated_fields: Vec.new<u16>(),
+        pred_steps: Vec.new<QueryPredicateStep>(),
+        captures: q_intern_new(key),
+        strings: q_intern_new(key),
+        patterns: Vec.with_capacity<QueryPattern>(8),
+        raw_entries: Vec.with_capacity<RawPatEntry>(16),
+        pat_quant_off: Vec.with_capacity<u32>(9),
+        pat_quant_entries: Vec.with_capacity<CapQuantEntry>(16),
+        str_buf: Vec.with_capacity<u8>(64),
+        frames: Vec.with_capacity<ParseFrame>(16),
+        branch_indices: Vec.with_capacity<u32>(16),
+        frame_neg: Vec.with_capacity<u16>(8),
+        q_entries: Vec.with_capacity<CqStackEntry>(16),
+        q_tmp: Vec.with_capacity<CqStackEntry>(16),
+        cq_head: Vec.with_capacity<u32>(16),
+        suffix_caps: Vec.with_capacity<u32>(8),
+        cap_stamp: Vec.with_capacity<u32>(16),
+        cap_gen: 0,
+        step_stamp: Vec.with_capacity<u32>(32),
+        step_gen: 0,
+        clone_slot: Vec.new<u32>(),
+        clone_base: Vec.new<u32>(),
+        clone_reach: Vec.new<u8>(),
+        clone_rev_head: Vec.new<u32>(),
+        clone_rev_from: Vec.new<u32>(),
+        clone_rev_next: Vec.new<u32>(),
+        clone_q: Vec.new<u32>(),
+        work_steps: Vec.with_capacity<u32>(16),
+        entry_steps: Vec.with_capacity<u32>(16),
+        alt_ops: 0,
+    }
+    b.pat_quant_off.push(0)
+
+    let p = q_skip_ws(src, 0)
+    let n = src.len()
+    while p < n {
+        if b.patterns.len() >= Q_MAX_PATTERNS {
+            fail BadQuery { offset: p.to_u32(), kind: .Structure }
+        }
+        let pat_idx = b.patterns.len().to_u16()
+        let pat_start_byte = p.to_u32()
+        let pat_step_start = b.steps.len().to_u32()
+        let pat_pred_start = b.pred_steps.len().to_u32()
+
+        p = q_parse_one_top_pattern(mut b, lang, src, p)?
+        let _ = q_push_step(mut b, q_step_new(0, Q_STEP_DONE, false), p.to_u32())?
+
+        let pat_step_len = b.steps.len().to_u32() - pat_step_start
+        let pat_pred_len = b.pred_steps.len().to_u32() - pat_pred_start
+        let pat_end_byte = p.to_u32()
+
+        // Store sparse capture quantifiers for this pattern (sorted not required; small per pattern).
+        let qi: u64 = 0
+        while qi < b.q_entries.len() {
+            let qe = b.q_entries[qi]
+            if qe.q != Q_ZERO {
+                b.pat_quant_entries.push(CapQuantEntry { cap: qe.cap, q: qe.q, _pad: 0, _pad2: 0 })
+            }
+            qi += 1
+        }
+        b.pat_quant_off.push(b.pat_quant_entries.len().to_u32())
+
+        // Register all root entry points via FIFO BFS over zero-width edges, skipping
+        // `DEAD_END`, `PASS_THROUGH`, and `EPSILON` steps so they are never placed in bucket 0.
+        let pat_rooted = true
+        let steps_len = b.steps.len()
+        q_collect_entry_steps(mut b, pat_step_start, steps_len, pat_end_byte)?
+        let ei: u64 = 0
+        while ei < b.entry_steps.len() {
+            let orig_idx = b.entry_steps[ei]
+            let st = b.steps[orig_idx.to_u64()]
+
+            // Compute whether this entry arm is rooted at depth 0 before any wildcard-root skip.
+            let orig_sd = st.depth
+            let orig_rooted = orig_sd == 0
+            let k = orig_idx.to_u64() + 1
+            while k < steps_len {
+                let cs = b.steps[k]
+                if (cs.flags & Q_FLAG_IS_DEAD_END) != 0 {
+                    break
+                }
+                if cs.depth == orig_sd {
+                    orig_rooted = false
+                    break
+                }
+                k += 1
+            }
+            if !orig_rooted {
+                pat_rooted = false
+            }
+
+            // Skip a leading unconstrained wildcard only when its first child is a concrete,
+            // non-immediate, non-control, non-optional node (`alt_step == Q_STEP_NONE`).
+            let entry_idx = orig_idx
+            let entry_rooted = orig_rooted
+            if st.symbol == 0
+                && st.supertype_symbol == 0
+                && st.depth == 0
+                && st.field == 0
+                && st.neg_len == 0
+                && (st.flags & Q_FLAG_IS_MISSING) == 0
+                && orig_idx.to_u64() + 1 < steps_len
+            {
+                let second = b.steps[orig_idx.to_u64() + 1]
+                if second.symbol != 0
+                    && second.depth == 1
+                    && (second.flags & (Q_FLAG_IS_IMMEDIATE | Q_FLAG_CTRL_MASK)) == 0
+                    && second.alt_step == Q_STEP_NONE
+                {
+                    entry_idx = orig_idx + 1
+                    entry_rooted = false
+                    st = second
+                }
+            }
+
+            // Index standalone supertype `(expression)` under its supertype symbol (disjoint from
+            // `META_VISIBLE` symbols) so wildcard dispatch stays empty for queries without `_`.
+            let bucket: u16 = if st.symbol != 0 {
+                st.symbol
+            } else if st.supertype_symbol != 0 {
+                st.supertype_symbol
+            } else {
+                0
+            }
+            b.raw_entries.push(RawPatEntry {
+                bucket_sym: bucket,
+                pattern_index: pat_idx,
+                step_index: entry_idx,
+                is_rooted: entry_rooted,
+                _pad: 0,
+                _pad2: 0,
+            })
+            ei += 1
+        }
+
+        b.patterns.push(QueryPattern {
+            pred_start: pat_pred_start,
+            pred_len: pat_pred_len,
+            start_byte: pat_start_byte,
+            end_byte: pat_end_byte,
+            is_rooted: pat_rooted,
+            disabled: false,
+            _pad: 0,
+        })
+
+        // Fix up quantifier loop-backs inside alternations so looping back after a match does not
+        // re-branch into subsequent outer alternation arms while preserving inner alternation arms.
+        let pat_start = pat_step_start.to_u64()
+        let pat_end = pat_start + pat_step_len.to_u64() - 1
+        let si = pat_start
+        while si < pat_end {
+            let s = b.steps[si]
+            if (s.flags & Q_FLAG_IS_PASS_THROUGH) != 0
+                && (s.flags & Q_FLAG_IS_INSIDE_ALT) != 0
+                && s.alt_step != Q_STEP_NONE
+                && s.alt_step.to_u64() < si
+            {
+                let tid = s.alt_step.to_u64()
+                q_clone_inner_alt(mut b, tid, si, pat_end, pat_end_byte)?
+            }
+            si += 1
+        }
+    }
+
+    // Flatten per-step capture linked lists into contiguous slices (preserving source order).
+    // Each step receives its own independent slice so `query_disable_capture` can mutate in place.
+    let step_captures = Vec.with_capacity<u32>(b.pending_caps.len())
+    let rev_buf = Vec.with_capacity<u32>(8)
+    let si: u64 = 0
+    while si < b.steps.len() {
+        let head = b.step_cap_head[si]
+        if head != Q_IDX_NONE {
+            rev_buf.clear()
+            let cur = head
+            while cur != Q_IDX_NONE {
+                let node = b.pending_caps[cur.to_u64()]
+                rev_buf.push(node.cap)
+                cur = node.next
+            }
+            if step_captures.len() + rev_buf.len() > Q_MAX_TOTAL_STEP_CAPS {
+                fail BadQuery { offset: 0, kind: .Structure }
+            }
+            b.steps[si].cap_start = step_captures.len().to_u32()
+            b.steps[si].cap_len = rev_buf.len().to_u8()
+            let ri = rev_buf.len()
+            while ri > 0 {
+                ri -= 1
+                step_captures.push(rev_buf[ri])
+            }
+        }
+        si += 1
+    }
+
+    q_recompute_step_flags(mut b.steps)
+    let (sym_pat_off, pattern_map, error_pats, has_rootless, has_needs_parent) = q_build_csr(total_syms, b.steps, b.raw_entries, b.patterns)
+
+    Query {
+        public_sym: move b.public_sym,
+        steps: move b.steps,
+        step_captures: move step_captures,
+        negated_fields: move b.negated_fields,
+        raw_entries: move b.raw_entries,
+        sym_pat_off: move sym_pat_off,
+        pattern_map: move pattern_map,
+        error_pats: move error_pats,
+        patterns: move b.patterns,
+        pred_steps: move b.pred_steps,
+        cap_bytes: move b.captures.bytes,
+        cap_spans: move b.captures.spans,
+        str_bytes: move b.strings.bytes,
+        str_spans: move b.strings.spans,
+        pat_quant_off: move b.pat_quant_off,
+        pat_quant_entries: move b.pat_quant_entries,
+        has_rootless: has_rootless,
+        has_needs_parent: has_needs_parent,
+    }
+}
+
+/// Compile a UTF-8 `.scm` query byte slice against `lang`, drawing a fresh 128-bit `SipKey`
+/// from [[std.sys.Random]] to key temporary intern and symbol-canonicalization tables.
+/// For deterministic compilation or callers without [[std.sys.Random]], use
+/// [[query_new_bytes_with_key]].
+pub fn query_new_bytes(lang: Language, src: [u8]) -> Query needs { std.sys.Random } fails { BadQuery, std.sys.IoError } {
+    let key = q_random_key()?
+    query_new_bytes_with_key(lang, src, key)?
+}
+
+/// Compile a `.scm` query string against `lang` using an explicit 128-bit `SipKey`
+/// (deterministic; requires no capabilities).
+pub fn query_new_with_key(lang: Language, src: str, key: std.crypto.SipKey) -> Query fails { BadQuery } {
+    let bytes: [u8] = src
+    query_new_bytes_with_key(lang, bytes, key)?
+}
+
+/// Compile a `.scm` query string against `lang`, drawing a fresh 128-bit `SipKey` from
+/// [[std.sys.Random]] to key temporary intern and symbol-canonicalization tables.
+/// For deterministic compilation or callers without [[std.sys.Random]], use [[query_new_with_key]].
+pub fn query_new(lang: Language, src: str) -> Query needs { std.sys.Random } fails { BadQuery, std.sys.IoError } {
+    let bytes: [u8] = src
+    query_new_bytes(lang, bytes)?
+}
+
+// -----------------------------------------------------------------------------
+// Query inspection & mutation
+// -----------------------------------------------------------------------------
+
+/// Return the canonical public symbol id synthesized for `sym` (matches `ts_language_public_symbol`).
+@inline(always)
+pub fn query_public_symbol(q: Query, sym: u16) -> u16 {
+    q_canon_sym(q.public_sym, sym)
+}
+
+/// Return the number of compiled patterns in `q`.
+@inline(always)
+pub fn query_pattern_count(q: Query) -> u32 {
+    q.patterns.len().to_u32()
+}
+
+/// Return the number of distinct capture names in `q`.
+@inline(always)
+pub fn query_capture_count(q: Query) -> u32 {
+    q.cap_spans.len().to_u32()
+}
+
+/// Return the number of distinct predicate string values in `q`.
+@inline(always)
+pub fn query_string_count(q: Query) -> u32 {
+    q.str_spans.len().to_u32()
+}
+
+/// Return the name bytes of capture `id` (without the leading `@`).
+pub fn query_capture_name(q: Query, id: CaptureId) -> [u8] from { q } {
+    let idx = id.raw.to_u64()
+    if idx >= q.cap_spans.len() {
+        return q.cap_bytes[0..0]
+    }
+    let sp = q.cap_spans[idx]
+    let off = sp.off.to_u64()
+    q.cap_bytes[off..off + sp.len.to_u64()]
+}
+
+/// Look up the `CaptureId` for `name` (without the leading `@`).
+pub fn query_capture_index_for_name(q: Query, name: [u8]) -> Option<CaptureId> {
+    let i: u64 = 0
+    while i < q.cap_spans.len() {
+        let sp = q.cap_spans[i]
+        let off = sp.off.to_u64()
+        let len = sp.len.to_u64()
+        if len == name.len() && q.cap_bytes[off..off + len].eq(name) {
+            return .Some(CaptureId { raw: i.to_u32() })
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Return the static quantifier of `cap` within `pat`.
+pub fn query_capture_quantifier(q: Query, pat: PatternId, cap: CaptureId) -> Quantifier {
+    let pi = pat.raw.to_u64()
+    if pi >= q.patterns.len() {
+        return .Zero
+    }
+    let lo = q.pat_quant_off[pi].to_u64()
+    let hi = q.pat_quant_off[pi + 1].to_u64()
+    let i = lo
+    while i < hi {
+        let e = q.pat_quant_entries[i]
+        if e.cap == cap.raw {
+            return q_quant_from_u8(e.q)
+        }
+        i += 1
+    }
+    .Zero
+}
+
+/// Return the decoded bytes of predicate string `id`.
+pub fn query_string_value(q: Query, id: StringId) -> [u8] from { q } {
+    let idx = id.raw.to_u64()
+    if idx >= q.str_spans.len() {
+        return q.str_bytes[0..0]
+    }
+    let sp = q.str_spans[idx]
+    let off = sp.off.to_u64()
+    q.str_bytes[off..off + sp.len.to_u64()]
+}
+
+/// Return the raw predicate step slice attached to `pat`.
+pub fn query_predicates_for_pattern(q: Query, pat: PatternId) -> [QueryPredicateStep] from { q } {
+    let pi = pat.raw.to_u64()
+    if pi >= q.patterns.len() {
+        return q.pred_steps[0..0]
+    }
+    let p = q.patterns[pi]
+    let off = p.pred_start.to_u64()
+    q.pred_steps[off..off + p.pred_len.to_u64()]
+}
+
+/// Return `(start_byte, end_byte)` of `pat` in the original query source.
+pub fn query_pattern_byte_range(q: Query, pat: PatternId) -> (u32, u32) {
+    let pi = pat.raw.to_u64()
+    if pi >= q.patterns.len() {
+        return (0, 0)
+    }
+    let p = q.patterns[pi]
+    (p.start_byte, p.end_byte)
+}
+
+/// Return whether every entry branch of `pat` has a single root node.
+pub fn query_is_pattern_rooted(q: Query, pat: PatternId) -> bool {
+    let pi = pat.raw.to_u64()
+    if pi >= q.patterns.len() {
+        return true
+    }
+    let p = q.patterns[pi]
+    if p.disabled { true } else { p.is_rooted }
+}
+
+/// Return whether `pat` may span multiple sibling nodes across a range boundary.
+/// Conservatively returns `!is_rooted` (regardless of disable state, matching
+/// `ts_query_is_pattern_non_local`; static reachability analysis is deferred).
+pub fn query_is_pattern_non_local(q: Query, pat: PatternId) -> bool {
+    let pi = pat.raw.to_u64()
+    if pi >= q.patterns.len() {
+        return false
+    }
+    !q.patterns[pi].is_rooted
+}
+
+/// Disable `pat` so future cursor executions skip it with zero runtime dispatch cost.
+pub fn query_disable_pattern(mut q: Query, pat: PatternId) {
+    let pi = pat.raw.to_u64()
+    if pi >= q.patterns.len() || q.patterns[pi].disabled {
+        return
+    }
+    q.patterns[pi].disabled = true
+    let total_syms = q.public_sym.len()
+    let (sym_pat_off, pattern_map, error_pats, has_rootless, has_needs_parent) = q_build_csr(total_syms, q.steps, q.raw_entries, q.patterns)
+    q.sym_pat_off = move sym_pat_off
+    q.pattern_map = move pattern_map
+    q.error_pats = move error_pats
+    q.has_rootless = has_rootless
+    q.has_needs_parent = has_needs_parent
+}
+
+/// Remove capture `name` from all steps while keeping existing `CaptureId` indices stable.
+pub fn query_disable_capture(mut q: Query, name: [u8]) {
+    let .Some(cid) = query_capture_index_for_name(q, name) else {
+        return
+    }
+    let target = cid.raw
+    let si: u64 = 0
+    while si < q.steps.len() {
+        let cl = q.steps[si].cap_len.to_u64()
+        if cl > 0 {
+            let cs = q.steps[si].cap_start.to_u64()
+            let w: u64 = 0
+            let r: u64 = 0
+            while r < cl {
+                let v = q.step_captures[cs + r]
+                if v != target {
+                    if w != r {
+                        q.step_captures[cs + w] = v
+                    }
+                    w += 1
+                }
+                r += 1
+            }
+            if w != cl {
+                q.steps[si].cap_len = w.to_u8()
+            }
+        }
+        si += 1
+    }
+    q_recompute_step_flags(mut q.steps)
+}
+
+/// Append all valid `#set!`, `#is?`, and `#is-not?` property directives for `pat` into `out`.
+/// Matches Rust `tree-sitter` `parse_property`: requires 1–3 arguments, at most one capture, and
+/// 1–2 string arguments (`key` and optional `value`); malformed directives are skipped.
+pub fn query_pattern_properties_into(q: Query, pat: PatternId, mut out: Vec<QueryProperty>) {
+    let steps = query_predicates_for_pattern(q, pat)
+    let i: u64 = 0
+    let n = steps.len()
+    while i < n {
+        let start = i
+        while i < n && !(steps[i] is .Done) {
+            i += 1
+        }
+        let end = i
+        if i < n {
+            i += 1
+        }
+        if end <= start + 1 {
+            continue
+        }
+        let .Text(op_id) = steps[start] else {
+            continue
+        }
+        let op = query_string_value(q, op_id)
+        let kind: Option<PropertyKind> = if op.eq("set!") {
+            .Some(.Set)
+        } else if op.eq("is?") {
+            .Some(.AssertTrue)
+        } else if op.eq("is-not?") {
+            .Some(.AssertFalse)
+        } else {
+            .None
+        }
+        let .Some(pk) = kind else {
+            continue
+        }
+        let argc = end - start - 1
+        if argc == 0 || argc > 3 {
+            continue
+        }
+        let key: Option<StringId> = .None
+        let val: Option<StringId> = .None
+        let cap: Option<CaptureId> = .None
+        let valid = true
+        let k = start + 1
+        while k < end {
+            match steps[k] {
+                .Capture(cid) => {
+                    if !(cap is .None) {
+                        valid = false
+                        break
+                    }
+                    cap = .Some(cid)
+                },
+                .Text(sid) => {
+                    if key is .None {
+                        key = .Some(sid)
+                    } else if val is .None {
+                        val = .Some(sid)
+                    } else {
+                        valid = false
+                        break
+                    }
+                },
+                .Done => {},
+            }
+            k += 1
+        }
+        if valid && key is .Some(kid) {
+            out.push(QueryProperty { kind: pk, key: kid, value: val, capture: cap })
+        }
+    }
+}

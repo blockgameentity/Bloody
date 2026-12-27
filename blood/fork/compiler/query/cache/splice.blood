@@ -1,0 +1,120 @@
+/// A selection changes one function but often rewrites two large records:
+/// its link plan and the page holding the link's ordered observations.
+/// An append can spell either as copies from the immutable base plus fresh
+/// bytes. The base is a physical span, never another splice.
+namespace blood.query
+
+@derive(Eq, std.Hash, bind.Pack, Copy)
+priv enum WideBlock { Link(u32), Page(u32) }
+
+@derive(Eq, bind.Pack, Copy)
+priv enum BlockForm { Direct, Anchor(WideBlock), Splice(Span) }
+
+@derive(Eq, bind.Pack)
+pub struct StoredBlock { priv span: Span, priv form: BlockForm = .Direct }
+
+pub fn StoredBlock.valid(block: StoredBlock, end: u64, image: Image) -> bool {
+    if !block.span.valid(end) { return false }
+    match block.form {
+        .Direct => true
+        .Anchor(_) => block.span.valid(image.base)
+        .Splice(source) => block.span.at >= image.base && source.valid(image.base) &&
+            block.span.len.to_u64() <= ANSWER_BLOCK && block.span.plain.to_u64() <= ANSWER_BLOCK
+    }
+}
+
+@derive(bind.Pack)
+priv struct CopyRun { priv at: u32, priv take: u32, priv insert: Vec<u8> }
+
+@derive(bind.Pack)
+priv struct Splice { priv length: u32, priv digest: blood_core.ContentDigest, priv runs: Vec<CopyRun> }
+
+priv const WIDE_BLOCK: u64 = 256 * 1024
+priv const SPLICE_RUNS: u64 = 64
+priv const SPLICE_STEP: u64 = 512
+priv const SPLICE_NEEDLE: u64 = 32
+
+/// Copy an exact prefix, then look just beyond a small literal for the
+/// next unchanged stretch. The search includes a preceding answer block's
+/// worth of bytes: a cold block can start with other, smaller facets.
+/// An unrelated edit or a busy block simply uses ordinary compression.
+priv fn splice_block(base: [u8], bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len == 0 || bytes.len > QUERY_UNPACK_LIMIT { return .None }
+    // Every run but the last consumes at least SPLICE_STEP bytes.
+    let runs: Vec<CopyRun> = Vec.with_capacity(std.num.min(SPLICE_RUNS, bytes.len / SPLICE_STEP + 1))
+    let i: u64 = 0
+    let j: u64 = 0
+    while j < bytes.len {
+        if runs.len() == SPLICE_RUNS { return .None }
+        let take = std.bytes.common_prefix_len(base[i..base.len], bytes[j..bytes.len])
+        let lo = j + take
+        let more = if bytes.len - lo < SPLICE_STEP + SPLICE_NEEDLE { bytes.len } else { lo + SPLICE_STEP }
+        runs.push(CopyRun { at: i.to_u32(), take: take.to_u32(), insert: bytes[lo..more].to_vec() })
+        if more == bytes.len { break }
+        let from = i + take
+        let end = std.num.min(base.len, from + ANSWER_BLOCK + SPLICE_STEP + SPLICE_NEEDLE)
+        i = std.bytes.find(base, from, end, bytes[more..more + SPLICE_NEEDLE])
+        if i == end { return .None }
+        j = more
+    }
+    let digest = block_digest(bytes)
+    let raw = blood_core.packed(Splice { length: bytes.len.to_u32(), digest, runs })
+    if raw.len() > ANSWER_BLOCK { return .None }
+    .Some(move raw)
+}
+
+priv fn apply_splice(base: [u8], changes: Splice) -> Vec<u8> fails { CacheFault } {
+    let len = changes.length.to_u64()
+    if len == 0 || len > QUERY_UNPACK_LIMIT || changes.runs.len() > SPLICE_RUNS { fail CacheFault.Damaged }
+    // Copies never step back, so a valid splice yields at most the base plus
+    // its inserts: bytes already in memory, whatever the header claims.
+    let held = base.len
+    for step in changes.runs { held = held + step.insert.len() }
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(len, held))
+    let cursor: u64 = 0
+    for step in changes.runs {
+        let from = step.at.to_u64()
+        let count = step.take.to_u64()
+        if from < cursor || from > base.len || count > base.len - from { fail CacheFault.Damaged }
+        if count + step.insert.len() > len - out.len() { fail CacheFault.Damaged }
+        cursor = from + count
+        out.push_bytes(base[from..cursor])
+        out.push_bytes(step.insert.view_of())
+    }
+    if out.len() != len || block_digest(out.view_of()) != changes.digest { fail CacheFault.Damaged }
+    out
+}
+
+priv fn cache_read_block(mut cache: Cache, image: Image, block: StoredBlock) -> Vec<u8> needs { std.sys.Fs } fails { CacheFault } {
+    let raw = cache_read_span(mut cache, image, block.span)?
+    let .Splice(source) = block.form else { return raw }
+    let changes = blood_core.unpacked_within<Splice>(raw.view_of(), QUERY_UNPACK_LIMIT) ?? fail CacheFault.Damaged
+    let base = cache_read_base(mut cache, image, source)?
+    apply_splice(base.view_of(), changes)?
+}
+
+/// Only a base can donate bytes. Rotation always starts a fresh set.
+pub fn Writer.remember(mut w: Writer, block: StoredBlock) {
+    // A whole compressed block smaller than the patch budget is already cheap.
+    if block.form is .Anchor(key) && block.span.len.to_u64() > ANSWER_BLOCK { w.anchors.insert(key, block.span) }
+}
+
+pub fn Writer.enqueue(
+    mut w: Writer, fd: std.os.Fd, move part: PendingBlock, key: Option<WideBlock>,
+) needs { std.sys.Fs } fails { CacheFault } {
+    if w.selection && part.raw.len() >= WIDE_BLOCK && key is .Some(id) {
+        if w.run.previous is .None {
+            part.form = .Anchor(id)
+        } else if w.anchors.get_cloned(id) is .Some(source) {
+            // A seeded install writes a rotated slot, so the frozen spans a
+            // splice copies still live in the directory that held the image.
+            let base = w.read_frozen(source)?
+            if splice_block(base.view_of(), part.raw.view_of()) is .Some(patch) {
+                part.raw = move patch
+                part.form = .Splice(source)
+            }
+        }
+    }
+    w.queue.push(move part)
+    if w.queue.len() >= FLUSH_BLOCKS { flush_pending(fd, mut w)? }
+}

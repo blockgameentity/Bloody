@@ -1,0 +1,802 @@
+/// The body shadow consumes a module, not Rust instruction text. The caller gets either the
+/// contiguous region of function definitions or a refusal; no partially emitted body escapes.
+namespace compiler;
+
+pub struct FnCtx { f: BirFunction, target: LlvmTarget, abi: FnAbi, ownership: FnOwnership, strings: StaticStrings, recoverable_handles: bool = false, never_static: Vec<u32> = [], staged: Vec<StagedConst> = [], staged_regs: Vec<StagedConstReg> = [], simd_isa: SimdIsa = SimdIsa.Generic, simd_dotprod: bool = false, rt_mode: RtMode = RtMode.Program, target_attrs: TargetCpuAttrs = TargetCpuAttrs {}, monotonic_contracts: bool = false, hoist_buf_grow: bool = true, with_cap_defs: Vec<u32> = [], switch_inline_defs: Vec<u32> = [], simd_features: u16 = 0u16, pub spin_loop_hint: bool = false, pub frame_addr_def: Option<u32> = .None, pub call_hints: Vec<(u32, CallHintKind)> = [], pub check_mode: TestCheckMode = .Assert }
+
+pub fn body_reg_ty(c: FnCtx, r: u32) -> u32 { c.f.reg_types[r.to_u64()] }
+
+/// Emits `std.rt.frame_address()` directly at its LLVM call site into `dst_ssa` so it reads
+/// the caller's own live frame on x86-64/AArch64 (and `0` on `wasm32`), even when the caller
+/// is cold or counted and skips leaf mirroring.
+priv fn emit_frame_address(mut e: Emit, mut fe: FnEmitter, target: LlvmTarget, dst_ssa: str) {
+    match target_profile(target).arch {
+        .X86_64 | .Aarch64 => {
+            let n = fresh_tmp(mut fe)
+            let fa_ir = "  %fa_~n = call ptr @llvm.frameaddress.p0(i32 0)\n"
+            fe.traps.sites.push(decl_row("@llvm.frameaddress.p0", DECL_FRAMEADDRESS.clone()))
+            emit_ir0(mut e.out, fe, fa_ir, n)
+            emit_ir1(mut e.out, fe, "  ~0 = ptrtoint ptr %fa_~n to i64\n", n, dst_ssa)
+        }
+        .Wasm32 => {
+            emit_ir1(mut e.out, fe, "  ~0 = add i64 0, 0\n", 0, dst_ssa)
+        }
+    }
+}
+
+priv const DECL_PREFETCH: str = "declare void @llvm.prefetch.p0(ptr nocapture readonly, i32 immarg, i32 immarg, i32 immarg) nounwind"
+
+/// Looks up a direct LLVM call-site hint (`select_*` or `prefetch_read_*`) for callee `key`.
+priv fn lookup_call_hint(hints: Vec<(u32, CallHintKind)>, key: u32) -> CallHintKind {
+    for (d, k) in hints {
+        if d == key { return k }
+    }
+    .None
+}
+
+/// Emits a `std.core.prefetch_read_*` call directly as a non-inbounds GEP + `@llvm.prefetch.p0`.
+priv fn emit_prefetch_read(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, elem_ty: str, slice_arg: BirCallArg, at_reg: u32) fails { BodyGap } {
+    if target_profile(c.target).arch is .Wasm32 { return }
+    let base_ptr: str = match slice_arg {
+        .ByPlace { place, .. } => {
+            let (p, _) = slice_slot_parts(mut e.out, mut fe, c, m, mut e.memo, place)?
+            p
+        }
+        .ByValue { reg, .. } => {
+            let n0 = fresh_tmp(mut fe)
+            let s = reg_ssa(fe, reg)
+            emit_ir1(mut e.out, fe, "  %pfp_~n = extractvalue { ptr, i64 } ~0, 0\n", n0, s)
+            ir_id("%pfp_", n0)
+        }
+    }
+    let n = fresh_tmp(mut fe)
+    let at_s = reg_ssa(fe, at_reg)
+    fe.traps.sites.push(decl_row("@llvm.prefetch.p0", DECL_PREFETCH.clone()))
+    emit_ir3(mut e.out, fe, "  %pfa_~n = getelementptr ~0, ptr ~1, i64 ~2\n  call void @llvm.prefetch.p0(ptr %pfa_~n, i32 0, i32 3, i32 1)\n", n, elem_ty, base_ptr, at_s)
+}
+
+priv fn rt_singleton_tls_word(mode: RtMode, target: LlvmTarget, tls: bool) -> str {
+    if !tls { "" } else { "${rt_tls_model(mode, target)} " }
+}
+
+/// A unit's own declaration for the singleton `s` it reads, at `mode` on `target`. The runtime
+/// unit defines each singleton strongly (`rt_singletons_defined_for`), so every generated unit
+/// emits an `external` declaration (with `dso_local` when linked into the same image, avoiding
+/// COFF duplicate-symbol errors without COMDAT and keeping Mach-O/ELF free of redundant
+/// `linkonce_odr` definitions). A `--dylib` running on its host's runtime (`RtMode.Shared`)
+/// omits `dso_local` so it binds dynamically to the host's exported block and thread id; Wasm
+/// omits it too, keeping a plain `thread_local`. Both owned and `RtMode.Shared` declarations use
+/// the full `row.bytes` reservation (512 bytes for `@__blood_rt_tls`).
+pub fn rt_cell_global_for(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> str {
+    let row = rt_singleton(s)
+    let tl = rt_singleton_tls_word(mode, target, row.tls)
+    let head = "${row.sym} = "
+    let tail = "global [${row.bytes} x i8]"
+    if mode is RtMode.Shared || target_is_wasm(target) {
+        "${head}external ${tl}${tail}, align ${row.align}\n"
+    } else {
+        "${head}external dso_local ${tl}${tail}, align ${row.align}\n"
+    }
+}
+
+/// [[rt_cell_global_for]] at the Linux ELF default for target-unaware callers.
+pub fn rt_cell_global(mode: RtMode, s: RtSingleton) -> str {
+    rt_cell_global_for(mode, LlvmTarget.X86_64Linux, s)
+}
+
+/// A unit's declaration row for singleton `s` at `mode` on `target`: an exported TLS accessor
+/// function declaration on Mach-O `RtMode.Shared`, or the external global declaration otherwise.
+pub fn rt_cell_row(mode: RtMode, target: LlvmTarget, s: RtSingleton) -> EmitRow {
+    let row = rt_singleton(s)
+    if row.tls && rt_tls_uses_accessor(mode, target) {
+        decl_row(rt_tls_accessor_sym(row.sym), rt_tls_accessor_decl(row.sym))
+    } else {
+        global_row(row.sym, rt_cell_global_for(mode, target, s), false)
+    }
+}
+
+/// Target-aware runtime singleton definitions for `rt.ll`: COFF emits a single strong
+/// `dso_local [thread_local] global` definition per singleton; Wasm emits plain
+/// `${link}thread_local global`; Unix and Mach-O keep the initial-exec word per mode.
+pub fn rt_singletons_defined_for(mode: RtMode, link: str, target: LlvmTarget) -> str {
+    let vis: str = if target_is_coff(target) { "dso_local " } else { link }
+    let out: str = ""
+    for s in [RtSingleton.Root, RtSingleton.Tls, RtSingleton.Tid] {
+        let row = rt_singleton(s)
+        let tl: str = rt_singleton_tls_word(mode, target, row.tls)
+        out.push("${row.sym} = ${vis}${tl}global [${row.bytes} x i8] zeroinitializer, align ${row.align}\n")
+    }
+    out
+}
+
+pub fn body_scalar(m: BirModule, ty: u32) -> BirScalar {
+    match m.types[ty.to_u64()] { BirTypeNode.Scalar { scalar } => scalar, _ => BirScalar.U8 }
+}
+
+/// One BirOp reaches exactly one family emitter. The match names every variant, so a new op is a
+/// compile error here rather than a silent fallthrough into whichever family ran next.
+/// When `nofull` is true, the caller has proved this `BufPush`'s destination buffer is a live
+/// allocation with `len < cap < CAP_LIMIT`, so the grow guard and capacity load can be omitted.
+pub fn push_core_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan, m: BirModule, op: BirOp, nofull: bool = false) fails { BodyGap } {
+    match op {
+        BirOp.Const { .. } | BirOp.Unary { .. } | BirOp.Binary { .. } | BirOp.MathUnary { .. } | BirOp.CarryArith { .. }
+        | BirOp.Cast { .. } | BirOp.BlackBox { .. } => push_scalar_op(mut e, mut fe, c, m, op)?
+        BirOp.Call { .. } | BirOp.CallFn { .. } => fail BodyGap { reason: "a call takes the whole walk: push_walk_op emits it" }
+        BirOp.LoadConstDef { .. } | BirOp.StrConst { .. } | BirOp.MakeFn { .. } | BirOp.MakeStackFn { .. }
+        | BirOp.ConstructRec { .. } | BirOp.TakeRec { .. } | BirOp.ContractBegin | BirOp.ContractEnd
+        | BirOp.TraceFail { .. } | BirOp.UnwindBegin { .. } | BirOp.UnwindEnd { .. } | BirOp.InterruptTake { .. } | BirOp.TestCheck { .. }
+        | BirOp.SiteHere { .. } | BirOp.TargetLinux { .. } | BirOp.TypeSize { .. } | BirOp.TargetOs { .. }
+        | BirOp.RtCellAddr { .. } | BirOp.CurrentTid { .. } | BirOp.RtSlicePtr { .. } | BirOp.CpuHas { .. } => push_control_op(mut e, mut fe, c, scan, m, op)?
+        BirOp.MakeEnum { .. } | BirOp.ExtractEnumTag { .. } | BirOp.ExtractEnumField { .. } | BirOp.CCall { .. }
+        | BirOp.LaneSplat { .. } | BirOp.LaneBinary { .. } | BirOp.LaneGet { .. } | BirOp.LaneOp { .. } | BirOp.CryptoSha256Blocks { .. } | BirOp.Crc32Ieee { .. } | BirOp.CryptoAesCtrXor { .. } | BirOp.CryptoGhashBlocks { .. } | BirOp.CryptoSha512Blocks { .. } | BirOp.CryptoSha1Blocks { .. } => push_call_op(mut e, mut fe, c, m, op)?
+        BirOp.StorePlace { .. } | BirOp.SliceLen { .. } | BirOp.ExtractField { .. } | BirOp.CheckBounds { .. }
+        | BirOp.ReadRecTag { .. } | BirOp.MakeTuple { .. } | BirOp.MakeStruct { .. } | BirOp.MakeArrayRepeat { .. }
+        | BirOp.SwapPlaces { .. } | BirOp.LendPlace { .. } =>
+            push_place_op(mut e.out, mut fe, c, m, mut e.memo, op)?
+        BirOp.RtLoadU8 { .. } | BirOp.RtLoadU64 { .. } | BirOp.RtAtomicLoadU64 { .. } | BirOp.RtStoreU8 { .. }
+        | BirOp.RtStoreU64 { .. } | BirOp.RtAtomicStoreU64 { .. } | BirOp.RtAtomicAddI64 { .. } | BirOp.RtMemcpy { .. }
+        | BirOp.RtMemmove { .. } | BirOp.RtMemcmp { .. } | BirOp.RtAlloc { .. } | BirOp.RtFree { .. } | BirOp.RtFreeGuarded { .. }
+        | BirOp.RtStateGet { .. } | BirOp.RtStateSet { .. } | BirOp.RtTrap { .. } | BirOp.RtStrParts { .. }
+        | BirOp.RtStrFromParts { .. } | BirOp.RtSliceFromParts { .. } | BirOp.RtJobParts { .. } | BirOp.RtBufFromParts { .. }
+        | BirOp.AtomicLoad { .. } | BirOp.AtomicStore { .. } | BirOp.AtomicRmw { .. } | BirOp.AtomicCmpXchg { .. }
+        | BirOp.AtomicFence { .. } | BirOp.AtomicAddr { .. } | BirOp.CellLoad { .. } | BirOp.CellStore { .. }
+        | .VolatileLoad | .VolatileStore | BirOp.Park { .. } =>
+            push_runtime_op(mut e.out, mut fe, c, m, mut e.memo, op)?
+        BirOp.StrLen { .. } | BirOp.StrSlice { .. } | BirOp.StrEq { .. } | BirOp.StrByte { .. }
+        | BirOp.StrConcat { .. } | BirOp.StrPush { .. } | BirOp.StrFromChar { .. } | BirOp.StrFromUtf8Unchecked { .. }
+        | BirOp.LoadLe { .. } | BirOp.StoreLe { .. } | BirOp.VolatileZero { .. } | BirOp.SliceSub { .. } | BirOp.BufIntoStr { .. } =>
+            push_rt_view(mut e.out, mut fe, c, m, mut e.memo, op)?
+        BirOp.BufNew { .. } | BirOp.BufLen { .. } | BirOp.BufSet { .. }
+        | BirOp.BufPush { .. } | BirOp.BufPushWithinCap { .. } | BirOp.BufGet { .. } | BirOp.BufSlice { .. } =>
+            push_buf_op(mut e.out, mut fe, c, m, mut e.memo, op, nofull)?
+        BirOp.BufPop { .. } | BirOp.BufTruncate { .. } | BirOp.BufDropFrom { .. } | BirOp.BufGrowU8 { .. } | BirOp.BufCopyBytes { .. }
+        | BirOp.BufStrView { .. } | BirOp.BufFilled { .. } =>
+            push_buf_resize(mut e.out, mut fe, c, m, mut e.memo, op)?
+        BirOp.PerfCounter { .. } | BirOp.ArenaSave { .. } | BirOp.ArenaRestore { .. } | BirOp.ArenaEmptySlice { .. }
+        | BirOp.ArenaAllocSlice { .. } | BirOp.QuoteDef { .. } | BirOp.MonotonicNs { .. } | BirOp.WallNs { .. } =>
+            push_region_op(mut e.out, mut fe, c, m, mut e.memo, op)?
+        BirOp.RtBindBorrow { dst, src, .. } => if dst != src { push_copy(mut e.out, mut fe, c, m, mut e.memo, dst, src, false)? }
+        BirOp.Copy { .. } | BirOp.HostIo { .. } | BirOp.LoadPlace { .. } | BirOp.DropSlot { .. }
+        | BirOp.TakeSlot { .. } =>
+            fail BodyGap { reason: "unported instruction" }
+    }
+}
+
+/// Destination, scalar width, operation kind, and operand registers for [[emit_carry_arith]].
+@derive(Copy)
+priv struct CarryArithSpec { dst: u32, scalar: BirScalar, op: BirCarryOp, lhs: u32, rhs: u32, carry: u32 }
+
+/// Emits branchless unsigned add-with-carry or sub-with-borrow via two `@llvm.u{add,sub}.with.overflow`
+/// calls combined with `or i1`, storing `(low, flag)` into `%areg_<spec.dst>`.
+priv fn emit_carry_arith(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, spec: CarryArithSpec) {
+    let CarryArithSpec { dst, scalar, op, lhs, rhs, carry } = spec
+    let ity = llvm_scalar(scalar)
+    let prefix = if op is BirCarryOp.Add { "uadd" } else { "usub" }
+    let al = scalar_layout(scalar).align
+    let n = fresh_tmp(mut fe)
+    let a = reg_ssa(fe, lhs)
+    let b = reg_ssa(fe, rhs)
+    let cin = reg_ssa(fe, carry)
+    let base = ir_id("%areg_", dst.to_u64())
+    let dty = body_reg_ty(c, dst)
+    emit_ir4(mut out, fe, "  %ca_p1_~n = call { ~0, i1 } @llvm.~1.with.overflow.~0(~0 ~2, ~0 ~3)\n", n, ity, prefix, a, b)
+    emit_ir1(mut out, fe, "  %ca_s1_~n = extractvalue { ~0, i1 } %ca_p1_~n, 0\n", n, ity)
+    emit_ir1(mut out, fe, "  %ca_c1_~n = extractvalue { ~0, i1 } %ca_p1_~n, 1\n", n, ity)
+    emit_ir2(mut out, fe, "  %ca_cz_~n = zext i1 ~0 to ~1\n", n, cin, ity)
+    emit_ir2(mut out, fe, "  %ca_p2_~n = call { ~0, i1 } @llvm.~1.with.overflow.~0(~0 %ca_s1_~n, ~0 %ca_cz_~n)\n", n, ity, prefix)
+    emit_ir1(mut out, fe, "  %ca_s2_~n = extractvalue { ~0, i1 } %ca_p2_~n, 0\n", n, ity)
+    emit_ir1(mut out, fe, "  %ca_c2_~n = extractvalue { ~0, i1 } %ca_p2_~n, 1\n", n, ity)
+    emit_ir0(mut out, fe, "  %ca_co_~n = or i1 %ca_c1_~n, %ca_c2_~n\n", n)
+    emit_ir0(mut out, fe, "  %ca_cb_~n = zext i1 %ca_co_~n to i8\n", n)
+    let p0 = field_gep(mut out, fe, m, mut memo, dty, 0, "%ca_f0_$n", base)
+    emit_ir3(mut out, fe, "  store ~0 %ca_s2_~n, ptr ~1, align ~2\n", n, ity, p0, ir_id("", al))
+    let p1 = field_gep(mut out, fe, m, mut memo, dty, 1, "%ca_f1_$n", base)
+    emit_ir1(mut out, fe, "  store i8 %ca_cb_~n, ptr ~0, align 1\n", n, p1)
+}
+
+/// The scalar ops: literals, unary and binary arithmetic, casts and the black box.
+pub fn push_scalar_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op: BirOp) fails { BodyGap } {
+    match op {
+        BirOp.Const { dst, value } => if value is BirLiteral.Scalar { scalar, .. } && is_float(scalar) { emit_float_literal(mut e.out, fe, fe.frame.regs[dst.to_u64()], value) }
+        BirOp.Unary { dst, ty, op: inst, src } => if lane_emit_parts(m, ty) is Option.Some(parts) {
+            emit_lane_unary(mut e.out, mut fe, parts, inst, dst, src)?
+        } else {
+            let lty: str = match m.types[ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, ty) }
+            emit_unary(mut e.out, mut fe, inst, body_scalar(m, ty), lty, fe.frame.regs[dst.to_u64()], fe.frame.regs[src.to_u64()])
+        }
+        BirOp.Binary { dst, operand_ty, op: inst, lhs, rhs } => if m.types[operand_ty.to_u64()] is BirTypeNode.Simd { lane, width } && (inst is BirBinOp.RotateLeft || inst is BirBinOp.RotateRight) {
+            emit_lane_rotate(mut e.out, mut fe, lane, width, inst, dst, lhs, body_scalar(m, body_reg_ty(c, rhs)), reg_ssa(fe, rhs))?
+        } else if m.types[operand_ty.to_u64()] is BirTypeNode.Unit {
+            // `()` has one value; the native dev backend leaves its `i8` placeholder unwritten
+            // (`ret_noundef`).
+            let d = reg_ssa(fe, dst)
+            match inst {
+                BirBinOp.Eq => push_select(mut e.out, fe, d, "i1", "true")
+                BirBinOp.Ne => push_select(mut e.out, fe, d, "i1", "false")
+                _ => fail BodyGap { reason: "unit binary op requires Eq or Ne" }
+            }
+        } else {
+            let sc = body_scalar(m, operand_ty); let sign = is_signed_int(sc)
+            let lty: str = match m.types[operand_ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, operand_ty) }
+            let mn: str = if inst is BirBinOp.IntAddNoWrap { if sign { "add nsw" } else { "add nuw" } } else if inst is BirBinOp.IntSubNoWrap { if sign { "sub nsw" } else { "sub nuw" } } else if inst is BirBinOp.IntMulNoWrap { if sign { "mul nsw" } else { "mul nuw" } } else { simple_binary(inst, scalar_class(sc)) }
+            if mn.len() > 0 {
+                let round_f16 = needs_wasm_f16_round(fe, sc, inst)
+                if fe.monotonic_contracts && is_float(sc) && is_float_arith_binop(inst) {
+                    let raw = "%fnan_r_${fresh_tmp(mut fe)}"
+                    if round_f16 {
+                        emit_wasm_f16_binop(mut e.out, mut fe, inst, reg_ssa(fe, lhs), reg_ssa(fe, rhs), raw)
+                    } else {
+                        e.out.push("  "); e.out.push(raw); e.out.push(" = "); e.out.push(mn); e.out.push(" "); e.out.push(lty); e.out.push(" "); e.out.push(fe.frame.regs[lhs.to_u64()]); e.out.push(", "); e.out.push(fe.frame.regs[rhs.to_u64()]); push_inst_end(mut e.out, fe)
+                    }
+                    emit_canon_nan(mut e.out, mut fe, sc, reg_ssa(fe, dst), raw)?
+                } else if round_f16 {
+                    emit_wasm_f16_binop(mut e.out, mut fe, inst, reg_ssa(fe, lhs), reg_ssa(fe, rhs), reg_ssa(fe, dst))
+                } else {
+                    e.out.push("  "); e.out.push(fe.frame.regs[dst.to_u64()]); e.out.push(" = "); e.out.push(mn); e.out.push(" "); e.out.push(lty); e.out.push(" "); e.out.push(fe.frame.regs[lhs.to_u64()]); e.out.push(", "); e.out.push(fe.frame.regs[rhs.to_u64()]); push_inst_end(mut e.out, fe)
+                }
+            }
+            else { emit_binary(mut e.out, mut fe, inst, BinOperands { ty: lty, sc, d: reg_ssa(fe, dst), l: reg_ssa(fe, lhs), r: reg_ssa(fe, rhs), division: division_plan(fe.divisions, dst) }) }
+        }
+        BirOp.CarryArith { dst, scalar, op: cop, lhs, rhs, carry } => {
+            emit_carry_arith(mut e.out, mut fe, c, m, mut e.memo, CarryArithSpec { dst, scalar, op: cop, lhs, rhs, carry })
+        }
+        BirOp.MathUnary { dst, scalar, op: inst, src } => {
+            let ty = llvm_scalar(scalar)
+            let name: str = math_unary_name(inst)
+            if fe.monotonic_contracts && !(inst is BirMathOp.Abs) {
+                let raw = "%fnan_r_${fresh_tmp(mut fe)}"
+                emit_ir4(mut e.out, fe, "  ~0 = call ~1 @llvm.~2(~1 ~3)\n", 0, raw, ty, "${name}.${float_suffix(scalar)}", reg_ssa(fe, src))
+                emit_canon_nan(mut e.out, mut fe, scalar, reg_ssa(fe, dst), raw)?
+            } else {
+                emit_ir4(mut e.out, fe, "  ~0 = call ~1 @llvm.~2(~1 ~3)\n", 0, reg_ssa(fe, dst), ty, "${name}.${float_suffix(scalar)}", reg_ssa(fe, src))
+            }
+        }
+        BirOp.Cast { dst, src_ty, dst_ty, kind, src } => {
+            let sty: str = match m.types[src_ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, src_ty) }
+            let dty: str = match m.types[dst_ty.to_u64()] { BirTypeNode.Bool => "i1", BirTypeNode.Scalar { scalar } => llvm_scalar(scalar), _ => llvm_ty(m, mut e.memo, dst_ty) }
+            let src_sc = body_scalar(m, src_ty)
+            let dst_sc = body_scalar(m, dst_ty)
+            let wasm_f16_src = wasm_f16_trunc_src(fe, kind, src_sc, dst_sc)
+            if fe.monotonic_contracts && (kind is .FloatExtend | .FloatTrunc) && is_float(dst_sc) {
+                let raw = "%fnan_r_${fresh_tmp(mut fe)}"
+                if wasm_f16_src is .Some(wsrc) {
+                    emit_wasm_f16_trunc(mut e.out, mut fe, wsrc, reg_ssa(fe, src), raw)
+                } else {
+                    let s = fe.frame.regs[src.to_u64()]
+                    emit_cast(mut e.out, fe, kind, src_sc, CastOperands { sty, dty, s, d: raw })
+                }
+                emit_canon_nan(mut e.out, mut fe, dst_sc, reg_ssa(fe, dst), raw)?
+            } else if wasm_f16_src is .Some(wsrc) {
+                emit_wasm_f16_trunc(mut e.out, mut fe, wsrc, reg_ssa(fe, src), reg_ssa(fe, dst))
+            } else {
+                let s = fe.frame.regs[src.to_u64()]
+                let d = fe.frame.regs[dst.to_u64()]
+                emit_cast(mut e.out, fe, kind, src_sc, CastOperands { sty, dty, s, d })
+            }
+        }
+        BirOp.BlackBox { dst, ty, src } => {
+            let d = reg_ssa(fe, dst)
+            let s = reg_ssa(fe, src)
+            if c.spin_loop_hint {
+                match target_profile(c.target).arch {
+                    .X86_64 => {
+                        fe.traps.sites.push(decl_row("@llvm.x86.sse2.pause", "declare void @llvm.x86.sse2.pause() nounwind"))
+                        inst_push(mut e.out, fe, "  call void @llvm.x86.sse2.pause()")
+                    }
+                    .Aarch64 => {
+                        fe.traps.sites.push(decl_row("@llvm.aarch64.isb", "declare void @llvm.aarch64.isb(i32) nounwind"))
+                        inst_push(mut e.out, fe, "  call void @llvm.aarch64.isb(i32 15)")
+                    }
+                    .Wasm32 => ()
+                }
+                let t = llvm_ty(m, mut e.memo, ty)
+                emit_ir3(mut e.out, fe, "  ~0 = select i1 true, ~1 ~2, ~1 ~2\n", 0, d, t, s)
+            } else if m.types[ty.to_u64()] is BirTypeNode.Bool {
+                let n = fresh_tmp(mut fe)
+                emit_ir1(mut e.out, fe, "  %bbz_~n = zext i1 ~0 to i32\n", n, s)
+                emit_ir0(mut e.out, fe, "  %bbo_~n = call i32 asm sideeffect \"\", \"=r,0,~~{memory}\"(i32 %bbz_~n)\n", n)
+                emit_ir1(mut e.out, fe, "  ~0 = trunc i32 %bbo_~n to i1\n", n, d)
+            } else if m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.F16 } {
+                let n = fresh_tmp(mut fe)
+                emit_ir1(mut e.out, fe, "  %bbh_~n = bitcast half ~0 to i16\n", n, s)
+                emit_ir0(mut e.out, fe, "  %bbz_~n = zext i16 %bbh_~n to i32\n", n)
+                emit_ir0(mut e.out, fe, "  %bbo_~n = call i32 asm sideeffect \"\", \"=r,0,~~{memory}\"(i32 %bbz_~n)\n", n)
+                emit_ir0(mut e.out, fe, "  %bbt_~n = trunc i32 %bbo_~n to i16\n", n)
+                emit_ir1(mut e.out, fe, "  ~0 = bitcast i16 %bbt_~n to half\n", n, d)
+            } else {
+                let t = llvm_ty(m, mut e.memo, ty)
+                emit_ir3(mut e.out, fe, "  ~0 = call ~1 asm sideeffect \"\", \"=r,0,~~{memory}\"(~1 ~2)\n", 0, d, t, s)
+            }
+        }
+        _ => fail BodyGap { reason: "scalar emitter received a non-scalar op" }
+    }
+}
+
+pub fn push_control_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, scan: CheckScan, m: BirModule, op: BirOp) fails { BodyGap } {
+    match op {
+        BirOp.LoadConstDef { dst, .. } if staged_reg(c, dst) => ()
+        BirOp.LoadConstDef { dst, def_hash } => match memo_static_const_text(m, e.memo, def_hash) {
+            Option.Some(value) => push_str_literal(mut e.out, mut fe, c, dst, value)?
+            Option.None => match memo_static_const_literal(m, e.memo, body_reg_ty(c, dst), def_hash) {
+                Option.Some(lit) => emit_float_literal(mut e.out, fe, reg_ssa(fe, dst), lit)
+                Option.None => retained_load(mut e.out, mut fe, c, m, mut e.memo, dst, memo_const_symbol(m, e.memo, def_hash)?)?
+            }
+        }
+        BirOp.StrConst { dst, value } => push_str_literal(mut e.out, mut fe, c, dst, value)?
+        BirOp.MakeFn { dst, code, captures } => push_make_fn(mut e.out, mut fe, c, m, mut e.memo, dst, code, captures)?
+        BirOp.MakeStackFn { dst, code, captures } => push_make_stack_fn(mut e.out, mut fe, c, m, mut e.memo, dst, code, captures)?
+        BirOp.ConstructRec { dst, enum_hash, variant_idx, fields } => construct_cell(mut e.out, mut fe, c, m, mut e.memo, dst, enum_hash, variant_idx, fields)?
+        BirOp.TakeRec { dst, enum_hash, variant_idx, field_idx, owner } => take_field(mut e.out, mut fe, c, m, mut e.memo, dst, enum_hash, variant_idx, field_idx, owner)?
+        BirOp.ContractBegin | BirOp.ContractEnd => ()
+        BirOp.TraceFail { .. } => ()
+        BirOp.UnwindBegin { dst } => push_unwind_begin(mut e, mut fe, c, dst)
+        BirOp.UnwindEnd { prev } => push_unwind_end(mut e, mut fe, c, prev)
+        BirOp.InterruptTake { dst } => push_interrupt_take(mut e, mut fe, c, dst)
+        BirOp.TestCheck { site, ok } => match fe.at {
+            Option.None => fail BodyGap { reason: "no instruction position" }
+            Option.Some(p) => {
+                let at: str = "${p.block}_${p.index}"
+                match scan.lookup_at(p.block, p.index) {
+                    Option.Some(state) => match state {
+                        CheckState.Full { arm } => push_check_row(mut e.out, mut fe, c, m, at, reg_ssa(fe, ok), arm)?
+                        CheckState.Miss => {
+                            if c.check_mode is .Skip { fail BodyGap { reason: "std.rt.test_skip check at $at is not a full text comparison" } }
+                            push_check_site_exit(mut e.out, mut fe, at, reg_ssa(fe, ok), reg_ssa(fe, site))
+                        }
+                        CheckState.Prop => {
+                            if c.check_mode is .Skip { fail BodyGap { reason: "std.rt.test_skip check at $at is not a full text comparison" } }
+                            let ok_s = reg_ssa(fe, ok)
+                            let prop_args = ", i64 ${reg_ssa(fe, site)}"
+                            push_check_exit(mut e.out, mut fe, CheckExitSpec { at: at, ok: ok_s, format: "@.chk_prop_fmt", args: prop_args })
+                        }
+                    }
+                    Option.None => fail BodyGap { reason: "unclassified check at $at" }
+                }
+            }
+        }
+        BirOp.SiteHere { dst } => if wasm_compact_traps_on(c.target, e.md.mode) {
+            inst_ir2(mut e.out, fe, "  ~0 = add i64 0, ~1", reg_ssa(fe, dst), ir_id("", wasm_compact_site_tag(fe_blame_sym(fe)).to_u64()))
+        } else {
+            let dst_s = reg_ssa(fe, dst)
+            let site = emitter_site(mut fe, pos_origin(fe))
+            inst_ir2(mut e.out, fe, "  ~0 = ptrtoint ptr ~1 to i64", dst_s, site)
+        }
+        BirOp.TargetLinux { dst } => {
+            let os: str = if target_os_tag(c.target) == 0u8 { "true" } else { "false" }
+            inst_ir2(mut e.out, fe, "  ~0 = or i1 ~1, false", reg_ssa(fe, dst), os)
+        }
+        .TypeSize { dst, ty, query } => {
+            let bits = layout_query(m, mut e.memo.abi, ty, query) ?? fail BodyGap { reason: "type_size: missing layout or field out of range" }
+            inst_ir2(mut e.out, fe, "  ~0 = add i64 0, ~1", reg_ssa(fe, dst), ir_id("", bits))
+        }
+        BirOp.TargetOs { dst } => {
+            let tag = target_os_tag(c.target)
+            match m.types[body_reg_ty(c, dst).to_u64()] {
+                BirTypeNode.Enum { def } => push_make_enum(mut e.out, mut fe, c, m, mut e.memo, dst, def, tag.to_u32(), [])?
+                _ => inst_ir2(mut e.out, fe, "  ~0 = add i8 0, ~1", reg_ssa(fe, dst), ir_id("", tag.to_u64()))
+            }
+        }
+        BirOp.RtCellAddr { dst, ty, cell } => {
+            let sa = type_size_align(m, mut e.memo.abi, ty)
+            let s = match cell { RtCell.Root => RtSingleton.Root, RtCell.Tls => RtSingleton.Tls }
+            let rc = rt_singleton(s)
+            let sym = rc.sym.clone()
+            if sa.size > rc.bytes || sa.align > rc.align {
+                fail BodyGap { reason: "the @lang struct at $sym is ${sa.size} bytes aligned ${sa.align}; the runtime reserves ${rc.bytes} bytes aligned ${rc.align}" }
+            }
+            fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, s))
+            if rc.tls {
+                let n = fresh_tmp(mut fe)
+                emit_ir2(mut e.out, fe, "  %rtcp_~n = ~0\n  ~1 = ptrtoint ptr %rtcp_~n to i64\n", n, rt_tls_addr_call(c.rt_mode, c.target, sym), reg_ssa(fe, dst))
+            } else { inst_ir2(mut e.out, fe, "  ~0 = ptrtoint ptr ~1 to i64", reg_ssa(fe, dst), sym) }
+        }
+        BirOp.CurrentTid { dst } => {
+            fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tid))
+            let n = fresh_tmp(mut fe)
+            emit_ir2(mut e.out, fe, "  %tidp_~n = ~0\n  ~1 = ptrtoint ptr %tidp_~n to i64\n", n, rt_tls_addr_call(c.rt_mode, c.target, "@__blood_tls_tid"), reg_ssa(fe, dst))
+        }
+        BirOp.CpuHas { dst, mask } => {
+            let allowed = x86_cpu_has_mask_allowed(c.target, c.target_attrs, c.simd_isa)
+            let dst_s = reg_ssa(fe, dst)
+            if fe.monotonic_contracts || allowed == 0u16 {
+                inst_ir1(mut e.out, fe, "  ~0 = or i1 false, false", dst_s)
+            } else {
+                let km_opt: Option<u16> = match reg_uint_const(fe, mask) {
+                    Option.Some(v) => if v <= 0xFFFFu64 { Option.Some(v.to_u16()) } else { Option.None },
+                    Option.None => Option.None
+                }
+                match km_opt {
+                    Option.Some(km) if km == 0u16 || (km & allowed) != km => inst_ir1(mut e.out, fe, "  ~0 = or i1 false, false", dst_s),
+                    Option.Some(km) => {
+                        push_x86_cpu_features_probe(mut fe.traps)
+                        let n = fresh_tmp(mut fe)
+                        emit_ir2(mut e.out, fe, "  %cpuf_~n = call fastcc i32 @__blood_cpu_features()\n  %cpub_~n = and i32 %cpuf_~n, ~0\n  ~1 = icmp eq i32 %cpub_~n, ~0\n", n, ir_id("", km.to_u64()), dst_s)
+                    }
+                    Option.None => {
+                        push_x86_cpu_features_probe(mut fe.traps)
+                        let n = fresh_tmp(mut fe)
+                        emit_ir3(mut e.out, fe, "  %cpuf_~n = call fastcc i32 @__blood_cpu_features()\n  %cpua_~n = and i32 %cpuf_~n, ~0\n  %cpun_~n = zext i16 ~1 to i32\n  %cpuz_~n = icmp ne i32 %cpun_~n, 0\n  %cpug_~n = and i32 %cpua_~n, %cpun_~n\n  %cpue_~n = icmp eq i32 %cpug_~n, %cpun_~n\n  ~2 = and i1 %cpuz_~n, %cpue_~n\n", n, ir_id("", allowed.to_u64()), reg_ssa(fe, mask), dst_s)
+                    }
+                }
+            }
+        }
+        BirOp.RtSlicePtr { dst, src } => {
+            let n = fresh_tmp(mut fe)
+            emit_ir2(mut e.out, fe, "  %rtslp_~n = extractvalue { ptr, i64 } ~0, 0\n  ~1 = ptrtoint ptr %rtslp_~n to i64\n", n, reg_ssa(fe, src), reg_ssa(fe, dst))
+        }
+        _ => fail BodyGap { reason: "control emitter received a foreign op" }
+    }
+}
+
+pub fn push_call_op(mut e: Emit, mut fe: FnEmitter, c: FnCtx, m: BirModule, op: BirOp) fails { BodyGap } {
+    match op {
+        BirOp.MakeEnum { dst, enum_hash, variant_idx, fields } => push_make_enum(mut e.out, mut fe, c, m, mut e.memo, dst, enum_hash, variant_idx, fields)?
+        BirOp.ExtractEnumTag { dst, enum_hash, src } => push_enum_tag(mut e.out, mut fe, c, m, mut e.memo, dst, enum_hash, src)?
+        BirOp.ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } => push_enum_field(mut e.out, mut fe, c, m, mut e.memo, dst, enum_hash, variant_idx, field_idx, src)?
+        BirOp.CCall { dst, errno, sig, args } => c_call(mut e.out, mut fe, c, m, mut e.memo, dst, errno, sig, args)?
+        BirOp.LaneSplat { dst, ty, src } => match lane_emit_parts(m, ty) {
+            Option.None => fail BodyGap { reason: "lane_splat: the operand type is not a lane vector" }
+            Option.Some(parts) => emit_lane_splat(mut e.out, mut fe, parts, dst, reg_ssa(fe, src))
+        }
+        BirOp.LaneBinary { dst, ty, op: inst, lhs, rhs } => match lane_emit_parts(m, ty) {
+            Option.None => fail BodyGap { reason: "lane_binary: the operand type is not a lane vector" }
+            Option.Some(parts) => emit_lane_binary_full(mut e.out, mut fe, parts, inst, dst, lhs, rhs)?
+        }
+        BirOp.LaneGet { dst, ty, src, index, bounds } => match lane_emit_parts(m, ty) {
+            Option.None => fail BodyGap { reason: "lane_get: the operand type is not a lane vector" }
+            Option.Some(parts) => emit_lane_get(mut e.out, mut fe, parts, reg_ssa(fe, dst), src, reg_ssa(fe, index), bounds)
+        }
+        BirOp.LaneOp { dst, ty, kind, args, place, bounds } => emit_lane_op(mut e.out, mut fe, c, m, mut e.memo, dst, ty, kind, args, place, bounds)?
+        BirOp.CryptoSha256Blocks { state, blocks, bounds } => emit_crypto_sha256_blocks(mut e.out, mut fe, c, m, mut e.memo, state, blocks, bounds)?
+        BirOp.Crc32Ieee { dst, crc, data } => emit_crc32_ieee(mut e.out, mut fe, c, dst, crc, data)
+        BirOp.CryptoAesCtrXor { dst_ok, dst, rk, iv_ctr, src, bounds } => emit_crypto_aes_ctr_xor(mut e.out, mut fe, c, m, mut e.memo, dst_ok, dst, rk, iv_ctr, src, bounds)?
+        BirOp.CryptoGhashBlocks { dst_ok, tag, h, blocks, bounds } => emit_crypto_ghash_blocks(mut e.out, mut fe, c, m, mut e.memo, dst_ok, tag, h, blocks, bounds)?
+        BirOp.CryptoSha512Blocks { dst_ok, state, blocks, bounds } => emit_crypto_sha512_blocks(mut e.out, mut fe, c, m, mut e.memo, dst_ok, state, blocks, bounds)?
+        BirOp.CryptoSha1Blocks { dst_ok, state, blocks, bounds } => emit_crypto_sha1_blocks(mut e.out, mut fe, c, m, mut e.memo, dst_ok, state, blocks, bounds)?
+        _ => fail BodyGap { reason: "call emitter received a foreign op" }
+    }
+}
+
+/// Increments the low-32-bit interrupt-mask depth in [[std.rt.TLS_MASK_DEPTH]] (saturating at
+/// [[std.rt.TLS_MASK_DEPTH_MASK]], preserving upper bits including
+/// [[std.rt.TLS_MASK_PENDING_BIT]]), yielding the prior depth as `i32`.
+priv fn push_unwind_begin(mut e: Emit, mut fe: FnEmitter, c: FnCtx, dst: u32) {
+    let rc = rt_singleton(RtSingleton.Tls)
+    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tls))
+    let n = fresh_tmp(mut fe)
+    let idx_ty = if target_ptr_width(c.target) is PtrWidth.B32 { "i32" } else { "i64" }
+    let off = std.rt.TLS_MASK_DEPTH
+    let mask = std.rt.TLS_MASK_DEPTH_MASK
+    let hi = mask ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let off_s = ir_id("", off)
+    let mask_s = ir_id("", mask)
+    let hi_s = ir_id("", hi)
+    emit_ir1(mut e.out, fe, "  %uwb_tp_~n = ~0\n", n, rt_tls_addr_call(c.rt_mode, c.target, rc.sym))
+    emit_ir2(mut e.out, fe, "  %uwb_p_~n = getelementptr inbounds i8, ptr %uwb_tp_~n, ~0 ~1\n", n, idx_ty, off_s)
+    emit_ir0(mut e.out, fe, "  %uwb_cur_~n = load i64, ptr %uwb_p_~n, align 8\n", n)
+    emit_ir1(mut e.out, fe, "  %uwb_d_~n = and i64 %uwb_cur_~n, ~0\n", n, mask_s)
+    emit_ir1(mut e.out, fe, "  %uwb_lt_~n = icmp ult i64 %uwb_d_~n, ~0\n", n, mask_s)
+    emit_ir0(mut e.out, fe, "  %uwb_inc_~n = add nuw nsw i64 %uwb_d_~n, 1\n", n)
+    emit_ir1(mut e.out, fe, "  %uwb_nd_~n = select i1 %uwb_lt_~n, i64 %uwb_inc_~n, i64 ~0\n", n, mask_s)
+    emit_ir1(mut e.out, fe, "  %uwb_hi_~n = and i64 %uwb_cur_~n, ~0\n", n, hi_s)
+    emit_ir0(mut e.out, fe, "  %uwb_nv_~n = or i64 %uwb_hi_~n, %uwb_nd_~n\n", n)
+    emit_ir0(mut e.out, fe, "  store i64 %uwb_nv_~n, ptr %uwb_p_~n, align 8\n", n)
+    emit_ir1(mut e.out, fe, "  ~0 = trunc i64 %uwb_d_~n to i32\n", n, reg_ssa(fe, dst))
+}
+
+/// Restores the low-32-bit interrupt-mask depth in [[std.rt.TLS_MASK_DEPTH]] from `prev`
+/// (zero-extended from `i32`) while keeping any upper bits currently set (including
+/// [[std.rt.TLS_MASK_PENDING_BIT]]).
+priv fn push_unwind_end(mut e: Emit, mut fe: FnEmitter, c: FnCtx, prev: u32) {
+    let rc = rt_singleton(RtSingleton.Tls)
+    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tls))
+    let n = fresh_tmp(mut fe)
+    let idx_ty = if target_ptr_width(c.target) is PtrWidth.B32 { "i32" } else { "i64" }
+    let off = std.rt.TLS_MASK_DEPTH
+    let hi = std.rt.TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64
+    let off_s = ir_id("", off)
+    let hi_s = ir_id("", hi)
+    emit_ir1(mut e.out, fe, "  %uwe_tp_~n = ~0\n", n, rt_tls_addr_call(c.rt_mode, c.target, rc.sym))
+    emit_ir2(mut e.out, fe, "  %uwe_p_~n = getelementptr inbounds i8, ptr %uwe_tp_~n, ~0 ~1\n", n, idx_ty, off_s)
+    emit_ir0(mut e.out, fe, "  %uwe_cur_~n = load i64, ptr %uwe_p_~n, align 8\n", n)
+    emit_ir1(mut e.out, fe, "  %uwe_hi_~n = and i64 %uwe_cur_~n, ~0\n", n, hi_s)
+    emit_ir1(mut e.out, fe, "  %uwe_lo_~n = zext i32 ~0 to i64\n", n, reg_ssa(fe, prev))
+    emit_ir0(mut e.out, fe, "  %uwe_nv_~n = or i64 %uwe_hi_~n, %uwe_lo_~n\n", n)
+    emit_ir0(mut e.out, fe, "  store i64 %uwe_nv_~n, ptr %uwe_p_~n, align 8\n", n)
+}
+
+/// The decimal spelling of [[std.rt.CONT_STATE_INTERRUPTED]] (`-1`) for the IR templates.
+priv const CONT_STATE_INTERRUPTED_IR: str = "${std.rt.CONT_STATE_INTERRUPTED.to_i64()}"
+
+/// If [[std.rt.TLS_CONT_STATE]] equals [[std.rt.CONT_STATE_INTERRUPTED]], resets it to
+/// [[std.rt.CONT_STATE_RUNNING]] and yields `true`; otherwise yields `false` without writing. A
+/// `signal_safe` body skips the TLS read and yields `false`.
+priv fn push_interrupt_take(mut e: Emit, mut fe: FnEmitter, c: FnCtx, dst: u32) {
+    if c.f.signal_safe {
+        inst_ir1(mut e.out, fe, "  ~0 = add i1 false, false", reg_ssa(fe, dst))
+        return
+    }
+    let rc = rt_singleton(RtSingleton.Tls)
+    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tls))
+    let n = fresh_tmp(mut fe)
+    let idx_ty = if target_ptr_width(c.target) is PtrWidth.B32 { "i32" } else { "i64" }
+    let off = std.rt.TLS_CONT_STATE
+    let running = std.rt.CONT_STATE_RUNNING
+    let off_s = ir_id("", off)
+    emit_ir0(mut e.out, fe, "  br label %itk_chk_~n\n", n)
+    push_ir_label_id(mut e.out, "itk_chk_", n)
+    emit_ir1(mut e.out, fe, "  %itk_tp_~n = ~0\n", n, rt_tls_addr_call(c.rt_mode, c.target, rc.sym))
+    emit_ir2(mut e.out, fe, "  %itk_p_~n = getelementptr inbounds i8, ptr %itk_tp_~n, ~0 ~1\n", n, idx_ty, off_s)
+    emit_ir0(mut e.out, fe, "  %itk_cur_~n = load i64, ptr %itk_p_~n, align 8\n", n)
+    emit_ir1(mut e.out, fe, "  %itk_unw_~n = icmp eq i64 %itk_cur_~n, ~0\n", n, CONT_STATE_INTERRUPTED_IR)
+    emit_ir0(mut e.out, fe, "  br i1 %itk_unw_~n, label %itk_clr_~n, label %itk_done_~n\n", n)
+    push_ir_label_id(mut e.out, "itk_clr_", n)
+    emit_ir1(mut e.out, fe, "  store i64 ~0, ptr %itk_p_~n, align 8\n", n, ir_id("", running))
+    emit_ir0(mut e.out, fe, "  br label %itk_done_~n\n", n)
+    push_ir_label_id(mut e.out, "itk_done_", n)
+    emit_ir1(mut e.out, fe, "  ~0 = phi i1 [ false, %itk_chk_~n ], [ true, %itk_clr_~n ]\n", n, reg_ssa(fe, dst))
+}
+
+/// Marks the current thread as unwinding a colourless interruption (`TLS_CONT_STATE` =
+/// [[std.rt.CONT_STATE_INTERRUPTED]]). No-op in a `signal_safe` body.
+pub fn push_interrupt_set(mut out: str, mut fe: FnEmitter, c: FnCtx) {
+    if c.f.signal_safe { return }
+    let rc = rt_singleton(RtSingleton.Tls)
+    fe.traps.sites.push(rt_cell_row(c.rt_mode, c.target, .Tls))
+    let n = fresh_tmp(mut fe)
+    let idx_ty = if target_ptr_width(c.target) is PtrWidth.B32 { "i32" } else { "i64" }
+    let off = std.rt.TLS_CONT_STATE
+    let off_s = ir_id("", off)
+    emit_ir1(mut out, fe, "  %its_tp_~n = ~0\n", n, rt_tls_addr_call(c.rt_mode, c.target, rc.sym))
+    emit_ir2(mut out, fe, "  %its_p_~n = getelementptr inbounds i8, ptr %its_tp_~n, ~0 ~1\n", n, idx_ty, off_s)
+    emit_ir1(mut out, fe, "  store i64 ~0, ptr %its_p_~n, align 8\n", n, CONT_STATE_INTERRUPTED_IR)
+}
+
+/// Reserve one 512-byte stack buffer in the function's entry block for Windows check diagnostics.
+priv fn ensure_check_ebuf(mut fe: FnEmitter) {
+    for i in 0..fe.allocas.len() {
+        if fe.allocas[i].name == "%chk_ebuf" { return }
+    }
+    fe.allocas.push(IrAlloca { name: "%chk_ebuf", ty: "[512 x i8]", align: 16 })
+}
+
+/// Write one check-failure diagnostic fragment to stderr: `@dprintf(2, ...)` on Unix, or stack
+/// `[512 x i8]` + `@snprintf` + `@__blood_rt_write_err` on Windows (zero `@dprintf` references).
+priv fn emit_check_print(mut out: str, mut fe: FnEmitter, id: str, fmt_args: str) {
+    if target_is_windows(fe.target) {
+        ensure_check_ebuf(mut fe)
+        emit_ir2(mut out, fe, "  %cwfmt_~0 = call i32 (ptr, i64, ptr, ...) @snprintf(ptr nonnull %chk_ebuf, i64 512, ~1)\n  %cwneg_~0 = icmp slt i32 %cwfmt_~0, 0\n  %cwpos_~0 = select i1 %cwneg_~0, i32 0, i32 %cwfmt_~0\n  %cwbig_~0 = icmp sgt i32 %cwpos_~0, 511\n  %cwcl_~0 = select i1 %cwbig_~0, i32 511, i32 %cwpos_~0\n  %cw64_~0 = zext i32 %cwcl_~0 to i64\n  call void @__blood_rt_write_err(ptr nonnull %chk_ebuf, i64 %cw64_~0)\n", 0, id, fmt_args)
+    } else {
+        emit_ir2(mut out, fe, "  %~0 = call i32 (i32, ptr, ...) @dprintf(i32 2, ~1)\n", 0, id, fmt_args)
+    }
+}
+
+pub fn push_check_operand(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, reg: u32, ty: u32) fails { BodyGap } {
+    if is_text_operand(m, ty) {
+        let p = text_parts(mut out, mut fe, c, m, reg)
+        emit_check_text(mut out, mut fe, p.ptr, p.len)
+    } else {
+        push_check_value(mut out, mut fe, m, reg_ssa(fe, reg), ty)?
+    }
+}
+
+/// Intern the sanitized `"file:line"` C string for the current `TestCheck` instruction, reusing
+/// `SITE_LOC_DOMAIN` / `loc_symbol` so checks and traps on the same line share one private global.
+priv fn check_loc_sym(mut fe: FnEmitter) -> Option<str> {
+    if fe.strip_blame { return Option<str>.None }
+    let origin = pos_origin(fe)
+    if emitter_loc_text(mut fe, origin) is Option.Some(loc_text) {
+        let loc_sym = loc_symbol(derive_hex64(SITE_LOC_DOMAIN, loc_text))
+        if !trap_has_site_key(mut fe.traps, CHK_LOC_FMT.sym) {
+            trap_push_site(mut fe.traps, cstr_row(CHK_LOC_FMT.sym, CHK_LOC_FMT.text))
+        }
+        if !trap_has_site_key(mut fe.traps, loc_sym) {
+            trap_push_site(mut fe.traps, loc_cstr_row(loc_sym, loc_text, fe.target))
+        }
+        return Option<str>.Some(loc_sym)
+    }
+    Option<str>.None
+}
+
+priv fn check_header_fmt_args(mut fe: FnEmitter, site_arg: str) -> (str, str) {
+    match check_loc_sym(mut fe) {
+        Option.Some(loc_sym) => (CHK_LOC_FMT.sym, ", ptr nonnull ${fe_blame_sym(fe)}, ptr nonnull $loc_sym")
+        Option.None => ("@.chk_miss_fmt", ", ptr nonnull ${fe_blame_sym(fe)}, i64 $site_arg")
+    }
+}
+
+/// One branch on success; a failed comparison prints the same values as the VM.
+pub fn push_check_row(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, at: str, ok: str, arm: CheckFull) fails { BodyGap } {
+    if c.check_mode is .Skip && !is_text_operand(m, arm.ty) {
+        fail BodyGap { reason: "std.rt.test_skip check at $at requires a text operand" }
+    }
+    let emit_skip = c.check_mode is .Skip && !target_is_wasm(c.target)
+    emit_ir2(mut out, fe, "  br i1 ~0, label %chk_ok_~1, label %chk_fail_~1\nchk_fail_~1:~r  %cfl_~1 = call i32 @fflush(ptr null)\n", 0, ok, at)
+    if emit_skip {
+        let pal = ptr_bytes(target_ptr_width(c.target))
+        emit_ir3(mut out, fe, "  %csk_fn_~0 = load atomic ptr, ptr ~1 acquire, align ~2\n  %csk_has_~0 = icmp ne ptr %csk_fn_~0, null\n  br i1 %csk_has_~0, label %chk_skip_~0, label %chk_print_~0\nchk_skip_~0:~r", 0, at, TEST_SKIP_HOOK_SYM, "$pal")
+        let reason = text_parts(mut out, mut fe, c, m, arm.l)
+        emit_ir3(mut out, fe, "  %csk_rc_~0 = call i32 %csk_fn_~0(ptr ~1, i64 ~2)\n  %csk_ok_~0 = icmp ne i32 %csk_rc_~0, 0\n  br i1 %csk_ok_~0, label %chk_exit_~0, label %chk_print_~0\nchk_print_~0:~r", 0, at, reason.ptr, reason.len)
+    }
+    let (hdr_fmt, hdr_args) = check_header_fmt_args(mut fe, "${arm.site}")
+    emit_check_print(mut out, mut fe, "chd_$at", "ptr nonnull ${hdr_fmt}${hdr_args}")
+    push_check_operand(mut out, mut fe, c, m, arm.l, arm.ty)?
+    emit_check_print(mut out, mut fe, "ccmp_$at", "ptr nonnull @.check_op_${check_comparison_index(arm.op)}")
+    push_check_operand(mut out, mut fe, c, m, arm.r, arm.ty)?
+    emit_check_print(mut out, mut fe, "cnl_$at", "ptr nonnull @.str_nl")
+    if emit_skip {
+        emit_ir2(mut out, fe, "  br label %chk_fail_end_~0\nchk_fail_end_~0:~r  br label %chk_exit_~0\nchk_exit_~0:~r  %csk_ec_~0 = phi i32 [ ~1, %chk_skip_~0 ], [ 1, %chk_fail_end_~0 ]\n", 0, at, "$TEST_SKIP_EXIT_CODE")
+    }
+    let exit_code = if emit_skip { "%csk_ec_$at" } else { "1" }
+    emit_ir2(mut out, fe, "  call void @_exit(i32 ~1)\n  unreachable\nchk_ok_~0:~r", 0, at, exit_code)
+}
+
+/// Print scalar registers inline; owned composites use the fallback without reading freed data.
+pub fn push_check_value(mut out: str, mut fe: FnEmitter, m: BirModule, value: str, ty: u32) fails { BodyGap } {
+    let n: u64 = fresh_tmp(mut fe)
+    if m.types[ty.to_u64()] is BirTypeNode.Bool {
+        emit_ir1(mut out, fe, "  %cbs_~n = select i1 ~0, ptr @.str_true, ptr @.str_false\n", n, value)
+        emit_check_print(mut out, mut fe, "cvp_$n", "ptr nonnull %cbs_$n")
+    } else if m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar } {
+        if is_float(scalar) {
+            push_check_float(mut out, mut fe, n, value, scalar)
+        } else {
+            let signed = is_signed_int(scalar)
+            let lt = llvm_scalar(scalar)
+            let ext: str = if signed { "sext" } else { "zext" }
+            let fmt: str = if signed { "@.chk_v_i64" } else { "@.chk_v_u64" }
+            if lt == "i64" {
+                emit_check_print(mut out, mut fe, "cvp_$n", "ptr nonnull $fmt, i64 $value")
+            } else {
+                emit_ir3(mut out, fe, "  %cvx_~n = ~0 ~1 ~2 to i64\n", n, ext, lt, value)
+                emit_check_print(mut out, mut fe, "cvp_$n", "ptr nonnull $fmt, i64 %cvx_$n")
+            }
+        }
+    } else {
+        emit_check_print(mut out, mut fe, "cop_$n", "ptr nonnull @.chk_opaque")
+    }
+}
+
+/// Match std.rt float spelling, including NaN, infinities and signed zero.
+pub fn push_check_float(mut out: str, mut fe: FnEmitter, n: u64, value: str, scalar: BirScalar) {
+    let narrow: bool = bit_width(scalar) < 64
+    let w: str = if narrow { "%cvf_$n" } else { value.clone() }
+    if narrow { emit_ir2(mut out, fe, "  %cvf_~n = fpext ~0 ~1 to double\n", n, "${llvm_scalar(scalar)}", value) }
+    let fmt: str = if narrow { "@.chk_v_e8" } else { "@.chk_v_e16" }
+    emit_ir1(mut out, fe, "  %cfn_~n = fcmp uno double ~0, ~0\n  %cfx_~n = bitcast double ~0 to i64\n  %cfa_~n = and i64 %cfx_~n, 9223372036854775807\n  %cfi_~n = icmp eq i64 %cfa_~n, 9218868437227405312\n  %cfz_~n = fcmp oeq double ~0, 0.000000e+00\n  %cfs_~n = or i1 %cfi_~n, %cfz_~n\n  %cfany_~n = or i1 %cfn_~n, %cfs_~n\n  br i1 %cfany_~n, label %cf_sp_~n, label %cf_num_~n\ncf_num_~:", n, w)
+    emit_check_print(mut out, mut fe, "cfp_$n", "ptr nonnull $fmt, double $w")
+    emit_ir0(mut out, fe, "  br label %cf_end_~n\ncf_sp_~:  br i1 %cfn_~n, label %cf_nan_~n, label %cf_rest_~n\ncf_nan_~:", n)
+    emit_check_print(mut out, mut fe, "cfnp_$n", "ptr nonnull @.chk_v_nan")
+    emit_ir0(mut out, fe, "  br label %cf_end_~n\ncf_rest_~:  %cfneg_~n = icmp ugt i64 %cfx_~n, 9223372036854775807\n  br i1 %cfi_~n, label %cf_inf_~n, label %cf_zero_~n\ncf_inf_~:  %cfis_~n = select i1 %cfneg_~n, ptr @.chk_v_ninf, ptr @.chk_v_inf\n", n)
+    emit_check_print(mut out, mut fe, "cfip_$n", "ptr nonnull %cfis_$n")
+    emit_ir0(mut out, fe, "  br label %cf_end_~n\ncf_zero_~:  %cfzs_~n = select i1 %cfneg_~n, ptr @.chk_v_nz, ptr @.chk_v_z\n", n)
+    emit_check_print(mut out, mut fe, "cfzp_$n", "ptr nonnull %cfzs_$n")
+    emit_ir0(mut out, fe, "  br label %cf_end_~n\ncf_end_~:", n)
+}
+
+/// The site label, ok register, format pointer, and trailing format args for a failed-check exit.
+@derive(Copy)
+priv struct CheckExitSpec { priv at: view str, priv ok: view str, priv format: view str, priv args: view str }
+
+/// Print a site fallback and exit through the failed-check status. `spec.args` is the argument
+/// text after the format pointer, ", i64 7" or "", so one format may take any number of them.
+priv fn push_check_exit(mut out: str, mut fe: FnEmitter, spec: CheckExitSpec) {
+    let at = spec.at
+    let ok = spec.ok
+    emit_ir2(mut out, fe, "  br i1 ~0, label %chk_ok_~1, label %chk_fail_~1\n", 0, ok, at)
+    out.push("chk_fail_"); out.push(at); out.push(":\n")
+    emit_ir1(mut out, fe, "  %cfl_~0 = call i32 @fflush(ptr null)\n", 0, at)
+    emit_check_print(mut out, mut fe, "cfp_$at", "ptr nonnull ${spec.format}${spec.args}")
+    emit_ir0(mut out, fe, "  call void @_exit(i32 1)\n  unreachable\n", 0)
+    out.push("chk_ok_"); out.push(at); out.push(":\n")
+}
+
+/// A check with no comparison row (an assert nested in a callee, or in a derived definition): name
+/// the definition it died in, printing `file:line` when source metadata is attached and falling
+/// back to `(site N)` when stripped or unavailable.
+pub fn push_check_site_exit(mut out: str, mut fe: FnEmitter, at: str, ok: str, site: str) {
+    let (hdr_fmt, hdr_args) = check_header_fmt_args(mut fe, site)
+    push_check_exit(mut out, mut fe, CheckExitSpec { at: at, ok: ok, format: hdr_fmt, args: hdr_args })
+}
+
+@derive(Copy)
+pub enum BoundsPolicy { Checked, Unchecked }
+
+pub struct Emit {
+    out: str = ""
+    memo: EmitMemo
+    md: ModuleMetadata
+    traps: TrapSiteTable
+    glue: Vec<u32>
+    flags: HeadFlags
+    bounds: BoundsPolicy
+}
+
+/// Take the unit's glue ids for one function's walk and leave an empty list: the walk then
+/// appends to ids no other owner shares, so its every push stays in place (b3891).
+pub fn take_glue(mut e: Emit) -> Vec<u32> {
+    std.mem.replace<Vec<u32>>(mut e.glue, Vec.new<u32>())
+}
+
+pub struct FnFlow {
+    pub scopes: Vec<u64> = [],
+    pub sp: u64 = 0,
+    pub prof: buf<str>,
+    pub latch: buf<str>,
+    pub lifetimes: Vec<LifetimeMark> = [],
+    pub nowrap_adds: buf<u64> = std.buf.new(),
+    pub nofull_pushes: buf<u64> = std.buf.new(),
+    pub wide_muls: Vec<WideMulSite> = [],
+    pub loop_idioms: Vec<LoopIdiom> = [],
+    pub buf_pushes: Vec<BufPushPlan> = [],
+    pub cow_hoists: Vec<CowHoist> = [],
+    pub vec_lits: Vec<VecLitPlan> = [],
+    pub tri_preheaders: Vec<TriPreheaderScope> = [],
+    pub tri_insts: Vec<TriInstAlias> = [],
+}
+
+pub struct FnEmit {
+    state: FnEmitter = plain_frame()
+    flow: FnFlow = FnFlow { prof: std.buf.new(), latch: std.buf.new() }
+    ctx: FnCtx
+    key: SymbolHash
+    steps: StepCount
+    ops: Vec<BirOp>
+    scan: CheckScan
+    inline_attr: InlineAttr = InlineAttr.Auto
+    /// The unit's own definition is `Hidden`; an attached leaf is `AvailableExternally`.
+    linkage: IrLinkage = IrLinkage.Hidden
+    /// Direct call sites to an `Internal`, non-exported, non-address-taken function inside its
+    /// owning shard; `0` when unknown, non-internal, address-taken, or uncalled.
+    call_sites: u64 = 0
+    source: Option<UnitSource> = Option<UnitSource>.None
+    /// The frozen `CalleeAbi` declaration attributes shared with every caller's declaration.
+    decl_attrs: str = ""
+    /// Optional precomputed CFG cycles reused by `prepare_function` to avoid recomputing SCCs.
+    priv precomputed_cycles: Option<BlockCycles> = .None
+    priv clmul_override: ClmulOverride = .Auto
+    priv clmul_twin_callees: Vec<u32> = []
+}
+
+/// Maximum direct call sites in the owning shard for forcing a small `Internal` `buf<T>` leaf
+/// inline (`takes_buf_place`), keeping duplication bounded while letting `AlwaysInlinerPass` run
+/// before `SimplifyCFG`.
+pub const BUF_PLACE_INLINE_MAX_CALLERS: u64 = 2;
+
+/// The native check slow path shares LLVM's number formats, including
+/// signed zero, NaN and infinities. Its eight words fit Darwin registers.
+priv fn push_dev_check(mut out: str, target: LlvmTarget) {
+    let fe = plain_frame()
+    fe.target = target
+    push_cstr_global(mut out, "@.check_string", CHECK_TEXT_ALPHABET)
+    push_cstr_global(mut out, CHK_LOC_FMT.sym, CHK_LOC_FMT.text)
+    out.push("define internal void @blood_dev_operand(i64 %kind, i64 %bits, i64 %len) cold #0 {\nentry:\n")
+    out.push("  switch i64 %kind, label %opaque [ i64 $CHECK_TEXT, label %text i64 $CHECK_BOOL, label %bool i64 $CHECK_UINT, label %uint i64 $CHECK_SINT, label %sint i64 $CHECK_F32, label %single i64 $CHECK_F64, label %double ]\n")
+    out.push("opaque:\n")
+    emit_check_print(mut out, mut fe, "po", "ptr nonnull @.chk_opaque")
+    out.push("  ret void\ntext:\n  %p = inttoptr i64 %bits to ptr\n")
+    emit_check_text(mut out, mut fe, "%p", "%len")
+    out.push("  ret void\nbool:\n  %b = trunc i64 %bits to i1\n  %t = select i1 %b, ptr @.str_true, ptr @.str_false\n")
+    emit_check_print(mut out, mut fe, "pb", "ptr nonnull %t")
+    out.push("  ret void\nuint:\n")
+    emit_check_print(mut out, mut fe, "pu", "ptr nonnull @.chk_v_u64, i64 %bits")
+    out.push("  ret void\nsint:\n")
+    emit_check_print(mut out, mut fe, "pi", "ptr nonnull @.chk_v_i64, i64 %bits")
+    out.push("  ret void\nsingle:\n  %lo = trunc i64 %bits to i32\n  %f = bitcast i32 %lo to float\n")
+    push_check_float(mut out, mut fe, 1, "%f", .F32)
+    out.push("  ret void\ndouble:\n  %d = bitcast i64 %bits to double\n")
+    push_check_float(mut out, mut fe, 2, "%d", .F64)
+    out.push("  ret void\n}\n")
+    let pal = ptr_bytes(target_ptr_width(target))
+    out.push("define hidden void @__blood_dev_check(i64 %kind, ptr %owner, i64 %site, i64 %lhs, i64 %llen, i64 %rhs, i64 %rlen, ptr %op) cold noreturn #0 {\nentry:\n  %fl = call i32 @fflush(ptr null)\n  %loc_flag = and i64 %kind, $CHECK_LOCATED_BIT\n  %has_loc = icmp ne i64 %loc_flag, 0\n  %base_kind = and i64 %kind, $CHECK_KIND_MASK\n  %skip_flag = and i64 %kind, $CHECK_SKIP_BIT\n  %is_skip = icmp ne i64 %skip_flag, 0\n  %is_text = icmp eq i64 %base_kind, $CHECK_TEXT\n  %try_skip = and i1 %is_skip, %is_text\n  br i1 %try_skip, label %skip_load, label %check_kind\nskip_load:\n  %sk_fn = load atomic ptr, ptr $TEST_SKIP_HOOK_SYM acquire, align $pal\n  %sk_has = icmp ne ptr %sk_fn, null\n  br i1 %sk_has, label %skip_call, label %check_kind\nskip_call:\n  %sk_ptr = inttoptr i64 %lhs to ptr\n  %sk_rc = call i32 %sk_fn(ptr %sk_ptr, i64 %llen)\n  %sk_ok = icmp ne i32 %sk_rc, 0\n  br i1 %sk_ok, label %exit_now, label %check_kind\ncheck_kind:\n  %prop = icmp eq i64 %base_kind, $CHECK_PROP\n  br i1 %prop, label %dispatch, label %header\ndispatch:\n")
+    emit_check_print(mut out, mut fe, "pp", "ptr nonnull @.chk_prop_fmt, i64 %site")
+    out.push("  br label %done\nheader:\n  %loc_nz = icmp ne i64 %site, 0\n  %use_loc = and i1 %has_loc, %loc_nz\n  br i1 %use_loc, label %hdr_loc, label %hdr_site\nhdr_loc:\n  %loc_ptr = inttoptr i64 %site to ptr\n")
+    emit_check_print(mut out, mut fe, "phl", "ptr nonnull ${CHK_LOC_FMT.sym}, ptr nonnull %owner, ptr nonnull %loc_ptr")
+    out.push("  br label %after_hdr\nhdr_site:\n")
+    emit_check_print(mut out, mut fe, "ph", "ptr nonnull @.chk_miss_fmt, ptr nonnull %owner, i64 %site")
+    out.push("  br label %after_hdr\nafter_hdr:\n  %miss = icmp eq i64 %base_kind, $CHECK_MISS\n  br i1 %miss, label %done, label %row\nrow:\n  call void @blood_dev_operand(i64 %base_kind, i64 %lhs, i64 %llen)\n")
+    emit_check_print(mut out, mut fe, "pc", "ptr nonnull %op")
+    out.push("  call void @blood_dev_operand(i64 %base_kind, i64 %rhs, i64 %rlen)\n")
+    emit_check_print(mut out, mut fe, "pn", "ptr nonnull @.str_nl")
+    out.push("  br label %done\ndone:\n  br label %exit_now\nexit_now:\n  %ec = phi i32 [ $TEST_SKIP_EXIT_CODE, %skip_call ], [ 1, %done ]\n  call void @_exit(i32 %ec)\n  unreachable\n}\n")
+}

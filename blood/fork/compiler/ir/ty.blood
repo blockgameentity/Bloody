@@ -1,0 +1,687 @@
+namespace blood;
+
+@derive(Eq, bind.Pack, Copy, Ordinal)
+pub struct TyId { priv raw: u32 }
+
+/// Type id 0, for a field default outside `blood`, where a literal cannot name `raw`.
+pub const TY_ZERO: TyId = TyId { raw: 0 }
+
+/// A checker unification variable: an index into the body's `InferTable`.
+@derive(Eq, Ord, std.Hash, Show, bind.Pack, Copy, Ordinal)
+pub struct UVarId { priv raw: u32 }
+
+@derive(Eq, bind.Pack, blood.Name, Copy)
+pub enum Binder { View, Mut, Move }
+
+/// Calling convention a source parameter binder maps to on BIR.
+pub fn binder_convention(b: Binder) -> compiler.ParamConvention {
+    match b {
+        Binder.View => compiler.ParamConvention.Read
+        Binder.Mut => compiler.ParamConvention.Inout
+        Binder.Move => compiler.ParamConvention.Move
+    }
+}
+
+/// BIR scalar corresponding to an enum's `@repr` tag integer.
+pub fn int_repr_scalar(r: IntRepr) -> compiler.BirScalar {
+    match r {
+        .U8 => .U8
+        .U16 => .U16
+        .U32 => .U32
+        .U64 => .U64
+        .I8 => .I8
+        .I16 => .I16
+        .I32 => .I32
+        .I64 => .I64
+    }
+}
+
+@derive(Eq, bind.Pack, Copy)
+pub struct SigParam { binder: Binder, ty: TyId }
+
+/// A path of dependency slots from the value's subject. Empty denotes self. When a callee's
+/// return type is imported into Core, prefix its path with the callee slot: f().x need not
+/// have a direct slot for the type of f(). No path component is a global hash or table row.
+@derive(Eq, bind.Pack)
+pub struct SlotPath { slots: Vec<u16>, forwarded: bool = false }
+
+/// The most slot rows one definition holds: a slot index is a u16, so indices 0..65535 name
+/// 65536 rows. Every stage that grows or bounds a slot table asks `slot_rows_ok`.
+priv const SLOT_ROWS_MAX: u64 = 65536
+/// The largest row a u16 slot index names; a path cannot point past it.
+priv const SLOT_INDEX_MAX: u16 = 65535
+
+/// Whether a slot table of `rows` rows fits: one row per u16 index, 65536 at most.
+pub fn slot_rows_ok(rows: u64) -> bool { rows <= SLOT_ROWS_MAX }
+
+/// Whether `i` is a row a u16 slot index can name.
+pub fn slot_index_fits(i: u64) -> bool { i <= SLOT_INDEX_MAX.to_u64() }
+
+pub fn SlotPath.is_forward_marker(p: SlotPath) -> bool { p.forwarded }
+
+/// Whether `p` is an empty, non-forwarded self-reference to the enclosing declaration.
+pub fn SlotPath.is_self(p: SlotPath) -> bool { !p.forwarded && p.slots.len() == 0 }
+
+/// Children are ids in the same table. Never is the bottom type of a diverging expression,
+/// not a declaration type and not Unit.
+@derive(Eq, bind.Pack)
+pub enum TyNode {
+    Unit
+    Never
+    Bool
+    Int { signed: bool, bits: u8 }
+    Float { bits: u8 }
+    Str
+    Named { slot: SlotPath, args: Vec<TyId> }
+    Param { index: u32 }
+    Slice { elem: TyId }
+    Array { len: u32, elem: TyId }
+    Tuple { items: Vec<TyId> }
+    /// A SIMD vector: lane is an Int or Float node.
+    Simd { lane: TyId, width: u32 }
+    Buf { elem: TyId }
+    Fn { params: Vec<SigParam>, ret: TyId }
+    Closure { params: Vec<SigParam>, ret: TyId, forwards_fails: bool }
+    View { elem: TyId }
+    Mut { elem: TyId }
+    Variant { slot: SlotPath, variant: u32 }
+    /// A checker inference variable (tag 18). Build-time only: a sealed `Sig`, `Cfg`, `Unit` or
+    /// `Key.Body` never holds one (`sig_wf_header` and `Cfg.validate` refuse it). A rejected
+    /// `Key.Types` receipt may name one in a diagnostic's `DiagArg.Ty` (rendered `?N`); tags 0..17
+    /// keep their wire.
+    Infer { var: UVarId }
+}
+
+/// Capturing nullary unit closures use a task packet. Ownership and both sides of
+/// LLVM closure lowering must agree on which environments snapshot their inputs.
+pub fn task_packet_shape(params: u64, unit_ret: bool, captures: u64) -> bool {
+    compiler.bir_task_packet_shape(params, unit_ret, captures)
+}
+
+/// The u64 word: what an index is checked as, the guess for a bare integer literal, and the
+/// type a quoted u64 carries. One spelling, so a change to it is one edit.
+/// `TyNode` is owned rather than `Copy`, so this is a function returning a fresh value.
+pub fn idx_int() -> TyNode { TyNode.Int { signed: false, bits: 64 } }
+
+/// Whether `t` is the index word.
+pub fn is_idx_int(t: TyNode) -> bool { t.eq(idx_int()) }
+
+/// Interned in first-use postorder. Equal types have equal ids only within this table.
+@derive(bind.Pack)
+pub struct Types { nodes: Vec<TyNode> }
+
+/// Whether `view T` and T compare as one type. The checker reads a view of T as a T (Collapse);
+/// at a write it keeps viewness (Distinct), so a Mut argument, a Move into an owned parameter, an
+/// assignment and an impl header compare `view T` with T as two types; cfg, lower and link compare
+/// the types as written (Exact), so check and lower answer a `view T` against T differently, and
+/// say so here.
+@derive(Copy)
+pub enum ViewRule { Collapse, Distinct, Exact }
+
+/// One step of "is x in table a the same type as y in table b", held inline so a step never
+/// allocates. Kid is one child pair under Kid.rule, the policy the step itself states for its
+/// children. Kids is `count` child pairs read in place with `ty_kid` (a tuple's items, a function
+/// or closure type's parameter types then its return), always Exact: a signature's children are
+/// compared as written, so an owned result is never a borrowed one however the enclosing value
+/// compares. Nominal is two nominal heads with `count` type arguments (a Variant has none), read
+/// with `ty_kid` and compared Exact as a container's element is, so `Vec<view str>` is never
+/// `Vec<str>`; it also needs both heads to name one definition, which only the caller's table of
+/// definitions can say, so the caller reads both slot paths in place from the two nodes.
+@derive(Copy)
+pub enum TyStep {
+    Differ
+    Same
+    Kid { left: TyId, right: TyId, rule: ViewRule }
+    Kids { count: u64 }
+    Nominal { count: u64 }
+}
+
+priv fn ty_walk_view(types: Types, id: TyId) -> (TyId, u64) {
+    let cur = id
+    let limit = types.nodes.len()
+    for depth in 0..=limit {
+        let i = Ordinal.index(cur)
+        if i < limit && types.nodes[i] is .View(elem) {
+            cur = elem
+            continue
+        }
+        return (cur, depth)
+    }
+    (cur, limit + 1)
+}
+
+/// Strip any leading `TyNode.View` wrappers from `id` in `types`, capped at `nodes.len() + 1`
+/// steps so a malformed cycle still terminates.
+pub fn ty_strip_view(types: Types, id: TyId) -> TyId {
+    ty_walk_view(types, id).0
+}
+
+/// Strip leading `TyNode.View` wrappers from `id`, returning `(base, depth)`, or `.None` when a
+/// row is out of bounds or the `View` chain is cyclic.
+pub fn ty_peel_view(types: Types, id: TyId) -> Option<(TyId, u64)> {
+    let (base, depth) = ty_walk_view(types, id)
+    let i = Ordinal.index(base)
+    if i >= types.nodes.len() || types.nodes[i] is .View { .None } else { .Some((base, depth)) }
+}
+
+/// Whether `id` starts with at least two leading `TyNode.View` wrappers (`view view ...`).
+pub fn ty_is_nested_view(types: Types, id: TyId) -> bool {
+    let i = Ordinal.index(id)
+    if i >= types.nodes.len() { return false }
+    let .View(elem) = types.nodes[i] else { return false }
+    let ei = Ordinal.index(elem)
+    ei < types.nodes.len() && types.nodes[ei] is .View
+}
+
+/// Whether `id` names the enclosing declaration's bare `Self` (empty, non-forwarded `Named` with
+/// no type arguments).
+pub fn ty_is_bare_self(types: Types, id: TyId) -> bool {
+    let i = Ordinal.index(id)
+    i < types.nodes.len() && types.nodes[i] is .Named { slot, args } && slot.is_self() && args.len() == 0
+}
+
+/// The id no table holds: what `ty_kid` answers past a node's children and `detach_ty` past a table.
+priv fn ty_absent() -> TyId { Ordinal.of(std.u32.MAX.to_u64()) }
+
+/// Child `i` of `t`'s node `id` as a Kids or Nominal step pairs it: a Tuple's item, a Named's type
+/// argument, or a Fn's or Closure's parameter type with its return last. Read in place, never
+/// collected; `ty_absent` past the node's children or for a node with none.
+pub fn ty_kid(t: Types, id: TyId, i: u64) -> TyId {
+    let at = Ordinal.index(id)
+    if at >= t.nodes.len() { return ty_absent() }
+    match t.nodes[at] {
+        TyNode.Tuple { items } => if i < items.len() { items[i] } else { ty_absent() }
+        TyNode.Named { args, .. } => if i < args.len() { args[i] } else { ty_absent() }
+        TyNode.Fn { params, ret } | TyNode.Closure { params, ret, .. } =>
+            if i < params.len() { params[i].ty } else if i == params.len() { ret } else { ty_absent() }
+        _ => ty_absent()
+    }
+}
+
+/// Whether two parameter lists pair the same binders, so only their types remain to compare.
+priv fn ty_binders_same(ps: Vec<SigParam>, qs: Vec<SigParam>) -> bool {
+    if ps.len() != qs.len() { false } else {
+        for i in 0..ps.len() { if !ps[i].binder.eq(qs[i].binder) { break false } } else { true }
+    }
+}
+
+/// The nodes with no child types. Same is reserved for these; a child-carrying variant without
+/// its own arm in ty_step answers Differ, never a Same by raw ids.
+priv fn ty_leaf(n: TyNode) -> bool {
+    n is TyNode.Unit || n is TyNode.Never || n is TyNode.Bool || n is TyNode.Int || n is TyNode.Float || n is TyNode.Str || n is TyNode.Param
+}
+
+/// The one shape rule for type sameness; check.ty_same, check.emit_same_step, link's plan_same_tree_node
+/// and the impl-overlap unifier walk with it. A node with no child types is the same when
+/// it is equal; two different shapes differ. A function or closure type's children are its
+/// parameters' types then its return, paired by the same binders — and a closure's forwards_fails —
+/// so ids from two tables never decide it; those children compare exactly, an owned result never a
+/// borrowed one, whatever policy the enclosing value came in under. A container — Slice, Buf, Array,
+/// Tuple, Simd or Mut — states Exact for its children for that same reason, as `InferTable.unify`
+/// does: a value may be read as a view, but `[view str]` is never `[str]` and `[mut view str]`
+/// never `[mut str]`. Every answer is inline: no child list is collected and no slot path cloned.
+pub fn ty_step(a: Types, x: TyId, b: Types, y: TyId, rule: ViewRule) -> TyStep {
+    let xi = Ordinal.index(x)
+    let yi = Ordinal.index(y)
+    if xi >= a.nodes.len() || yi >= b.nodes.len() { TyStep.Differ } else {
+        let collapse = rule is ViewRule.Collapse
+        match (a.nodes[xi], b.nodes[yi]) {
+            (TyNode.Named { args: xs, .. }, TyNode.Named { args: ys, .. }) =>
+                if xs.len() == ys.len() { TyStep.Nominal { count: xs.len() } } else { TyStep.Differ }
+            (TyNode.Variant { variant: v, .. }, TyNode.Variant { variant: w, .. }) =>
+                if v == w { TyStep.Nominal { count: 0 } } else { TyStep.Differ }
+            (TyNode.Slice { elem: e }, TyNode.Slice { elem: f }) => TyStep.Kid { left: e, right: f, rule: ViewRule.Exact }
+            (TyNode.Buf { elem: e }, TyNode.Buf { elem: f }) => TyStep.Kid { left: e, right: f, rule: ViewRule.Exact }
+            (TyNode.View { elem: e }, TyNode.View { elem: f }) => TyStep.Kid { left: e, right: f, rule }
+            (TyNode.View { elem: e }, _) if collapse => TyStep.Kid { left: e, right: y, rule }
+            (_, TyNode.View { elem: f }) if collapse => TyStep.Kid { left: x, right: f, rule }
+            (TyNode.Mut { elem: e }, TyNode.Mut { elem: f }) => TyStep.Kid { left: e, right: f, rule: ViewRule.Exact }
+            (TyNode.Array { len: m, elem: e }, TyNode.Array { len: k, elem: f }) => if m == k { TyStep.Kid { left: e, right: f, rule: ViewRule.Exact } } else { TyStep.Differ }
+            (TyNode.Simd { lane: e, width: m }, TyNode.Simd { lane: f, width: k }) => if m == k { TyStep.Kid { left: e, right: f, rule: ViewRule.Exact } } else { TyStep.Differ }
+            (TyNode.Tuple { items: xs }, TyNode.Tuple { items: ys }) => if xs.len() == ys.len() { TyStep.Kids { count: xs.len() } } else { TyStep.Differ }
+            (TyNode.Fn { params: ps, .. }, TyNode.Fn { params: qs, .. }) =>
+                if ty_binders_same(ps, qs) { TyStep.Kids { count: ps.len() + 1 } } else { TyStep.Differ }
+            (TyNode.Closure { params: ps, forwards_fails: f, .. }, TyNode.Closure { params: qs, forwards_fails: g, .. }) =>
+                if f == g && ty_binders_same(ps, qs) { TyStep.Kids { count: ps.len() + 1 } } else { TyStep.Differ }
+            (l, r) => if l.eq(r) && ty_leaf(l) { TyStep.Same } else { TyStep.Differ }
+        }
+    }
+}
+
+/// A type which crosses the boundary without its original table.
+@derive(bind.Pack)
+pub struct TyTree { types: Types, root: TyId }
+
+/// Arenas smaller than this scan linearly without allocating hash buckets.
+pub const TY_INTERN_LINEAR_LIMIT: u64 = 32
+
+@overflow(wrap)
+priv fn ty_hash_finish(h: u64) -> u64 {
+    let x = (h ^ (h >> 33)) * 0xff51afd7ed558ccdu64
+    x ^ (x >> 33)
+}
+
+priv fn ty_hash_slot(h: u64, p: SlotPath) -> u64 {
+    let out = fnv_mix_u64(h, p.slots.len())
+    out = fnv_mix_u64(out, if p.forwarded { 1u64 } else { 0u64 })
+    for s in p.slots { out = fnv_mix_u64(out, s.to_u64()) }
+    out
+}
+
+priv fn ty_hash_ids(h: u64, ids: Vec<TyId>) -> u64 {
+    let out = fnv_mix_u64(h, ids.len())
+    for id in ids { out = fnv_mix_u64(out, Ordinal.index(id)) }
+    out
+}
+
+priv fn ty_hash_params(h: u64, ps: Vec<SigParam>) -> u64 {
+    let out = fnv_mix_u64(h, ps.len())
+    for p in ps {
+        let tag: u64 = match p.binder { Binder.View => 1u64, Binder.Mut => 2u64, Binder.Move => 3u64 }
+        out = fnv_mix_u64(fnv_mix_u64(out, tag), Ordinal.index(p.ty))
+    }
+    out
+}
+
+/// Canonical in-memory structural hash (FNV-1a with a 64-bit finalizer) of one `TyNode`.
+/// Never persisted to disk or wire; mixes every field compared by `TyNode`'s derived `Eq`.
+pub fn ty_node_hash(node: TyNode) -> u64 {
+    let b = std.hash.FNV_BASIS
+    let h: u64 = match node {
+        TyNode.Unit => fnv_mix_u64(b, 1u64)
+        TyNode.Never => fnv_mix_u64(b, 2u64)
+        TyNode.Bool => fnv_mix_u64(b, 3u64)
+        TyNode.Int { signed, bits } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(b, 4u64), if signed { 1u64 } else { 0u64 }), bits.to_u64())
+        TyNode.Float { bits } => fnv_mix_u64(fnv_mix_u64(b, 5u64), bits.to_u64())
+        TyNode.Str => fnv_mix_u64(b, 6u64)
+        TyNode.Named { slot, args } => ty_hash_ids(ty_hash_slot(fnv_mix_u64(b, 7u64), slot), args)
+        TyNode.Param { index } => fnv_mix_u64(fnv_mix_u64(b, 8u64), index.to_u64())
+        TyNode.Slice { elem } => fnv_mix_u64(fnv_mix_u64(b, 9u64), Ordinal.index(elem))
+        TyNode.Array { len, elem } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(b, 10u64), len.to_u64()), Ordinal.index(elem))
+        TyNode.Tuple { items } => ty_hash_ids(fnv_mix_u64(b, 11u64), items)
+        TyNode.Simd { lane, width } => fnv_mix_u64(fnv_mix_u64(fnv_mix_u64(b, 12u64), Ordinal.index(lane)), width.to_u64())
+        TyNode.Buf { elem } => fnv_mix_u64(fnv_mix_u64(b, 13u64), Ordinal.index(elem))
+        TyNode.Fn { params, ret } => fnv_mix_u64(ty_hash_params(fnv_mix_u64(b, 14u64), params), Ordinal.index(ret))
+        TyNode.Closure { params, ret, forwards_fails } => fnv_mix_u64(fnv_mix_u64(ty_hash_params(fnv_mix_u64(b, 15u64), params), Ordinal.index(ret)), if forwards_fails { 1u64 } else { 0u64 })
+        TyNode.View { elem } => fnv_mix_u64(fnv_mix_u64(b, 16u64), Ordinal.index(elem))
+        TyNode.Mut { elem } => fnv_mix_u64(fnv_mix_u64(b, 17u64), Ordinal.index(elem))
+        TyNode.Variant { slot, variant } => fnv_mix_u64(ty_hash_slot(fnv_mix_u64(b, 18u64), slot), variant.to_u64())
+        TyNode.Infer { var } => fnv_mix_u64(fnv_mix_u64(b, 19u64), Ordinal.index(var))
+    }
+    ty_hash_finish(h)
+}
+
+/// Reusable structural index over any caller-owned `Types` arena, preserving its numbering.
+/// Scans linearly with no bucket allocation below `TY_INTERN_LINEAR_LIMIT`, then promotes to an
+/// open-addressed linear-probe table keyed by `ty_node_hash`. External shrinks reset the index;
+/// external appends backfill first-wins on the next lookup.
+pub struct TypeInterner {
+    priv hashes: Vec<u64> = []
+    priv buckets: Vec<Option<u32>> = []
+    priv indexed: u64 = 0
+}
+
+pub fn TypeInterner.new() -> TypeInterner { TypeInterner {} }
+
+priv fn ty_ix_place(nodes: Vec<TyNode>, hashes: Vec<u64>, mut buckets: Vec<Option<u32>>, idx: u64) {
+    let mask = buckets.len() - 1
+    let h = hashes[idx]
+    let node = nodes[idx]
+    let slot = h & mask
+    loop {
+        match buckets[slot] {
+            Option.None => { buckets[slot] = Option.Some(idx.to_u32()); break }
+            Option.Some(cand) => {
+                let c = cand.to_u64()
+                if hashes[c] == h && nodes[c] == node { break }
+                slot = (slot + 1) & mask
+                continue
+            }
+        }
+    }
+}
+
+priv fn ty_ix_grow(nodes: Vec<TyNode>, mut ix: TypeInterner, min_entries: u64) {
+    let cap: u64 = 16
+    while min_entries * 10 > cap * 7 { cap = cap * 2 }
+    let buckets: Vec<Option<u32>> = Vec.filled(cap, Option<u32>.None)
+    for i in 0..ix.hashes.len() { ty_ix_place(nodes, ix.hashes, mut buckets, i) }
+    ix.buckets = buckets
+}
+
+/// Sync `ix` with `nodes`, staying unallocated while `nodes` is below `TY_INTERN_LINEAR_LIMIT`.
+/// Returns `true` when `ix` is in hashed mode and ready to probe, `false` to scan linearly.
+priv fn ty_ix_sync(nodes: Vec<TyNode>, mut ix: TypeInterner) -> bool {
+    let n = nodes.len()
+    if ix.indexed > n {
+        ix.hashes = []
+        ix.buckets = []
+        ix.indexed = 0
+    }
+    if ix.buckets.len() == 0 && n < TY_INTERN_LINEAR_LIMIT { return false }
+    if ix.indexed == n { return true }
+    if ix.buckets.len() == 0 || n * 10 > ix.buckets.len() * 7 { ty_ix_grow(nodes, mut ix, n) }
+    for i in ix.indexed..n {
+        ix.hashes.push(ty_node_hash(nodes[i]))
+        ty_ix_place(nodes, ix.hashes, mut ix.buckets, i)
+    }
+    ix.indexed = n
+    true
+}
+
+priv fn ty_ix_find_linear(nodes: Vec<TyNode>, node: TyNode) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i] == node { break Option.Some(i) }
+    } else { Option<u64>.None }
+}
+
+priv fn ty_ix_probe(nodes: Vec<TyNode>, ix: TypeInterner, node: TyNode, h: u64) -> (Option<u64>, u64) {
+    let mask = ix.buckets.len() - 1
+    let slot = h & mask
+    loop {
+        match ix.buckets[slot] {
+            Option.None => break (Option<u64>.None, slot)
+            Option.Some(cand) => {
+                let c = cand.to_u64()
+                if ix.hashes[c] == h && nodes[c] == node { break (Option<u64>.Some(c), slot) }
+                slot = (slot + 1) & mask
+                continue
+            }
+        }
+    }
+}
+
+priv fn ty_ix_record_hashed(nodes: Vec<TyNode>, mut ix: TypeInterner, h: u64, slot: u64, idx: u64) {
+    ix.hashes.push(h)
+    ix.indexed = idx + 1
+    if (idx + 1) * 10 > ix.buckets.len() * 7 { ty_ix_grow(nodes, mut ix, idx + 1) }
+    else { ix.buckets[slot] = Option.Some(idx.to_u32()) }
+}
+
+priv fn ty_ix_intern_move_hashed(mut nodes: Vec<TyNode>, mut ix: TypeInterner, move node: TyNode, h: u64) -> u64 {
+    if ix.buckets.len() == 0 { ty_ix_grow(nodes, mut ix, 1) }
+    let (found, slot) = ty_ix_probe(nodes, ix, node, h)
+    if found is Option.Some(c) { return c }
+    let n = nodes.len()
+    nodes.push(move node)
+    ty_ix_record_hashed(nodes, mut ix, h, slot, n)
+    n
+}
+
+/// Remove `idx` from the linear-probe table by backward-shifting displaced entries in its run.
+priv fn ty_ix_unlink(hashes: Vec<u64>, mut buckets: Vec<Option<u32>>, mask: u64, idx: u64) {
+    let probe = hashes[idx] & mask
+    let hole: Option<u64> = loop {
+        match buckets[probe] {
+            Option.None => break Option<u64>.None
+            Option.Some(at) => {
+                if at.to_u64() == idx { break Option<u64>.Some(probe) }
+                probe = (probe + 1) & mask
+                continue
+            }
+        }
+    }
+    if hole is Option.Some(free) {
+        let at = free
+        let j = (free + 1) & mask
+        loop {
+            match buckets[j] {
+                Option.None => { buckets[at] = Option.None; break }
+                Option.Some(cand) => {
+                    let ideal = hashes[cand.to_u64()] & mask
+                    let between = if at < j { at < ideal && ideal <= j } else { ideal > at || ideal <= j }
+                    if !between { let moved = buckets[j]; buckets[at] = moved; at = j }
+                    j = (j + 1) & mask
+                    continue
+                }
+            }
+        }
+    }
+}
+
+/// Drop ids at and past `cut` before their nodes leave the arena, keeping rollback incremental
+/// instead of rescanning and rehashing the whole table from 0 on the next intern.
+pub fn TypeInterner.truncate(mut ix: TypeInterner, cut: u64) {
+    if cut >= ix.indexed { return }
+    if ix.buckets.len() == 0 {
+        ix.hashes = []
+        ix.indexed = 0
+        return
+    }
+    let mask = ix.buckets.len() - 1
+    let hi = ix.indexed
+    let hs = ix.hashes
+    for idx in cut..hi { ty_ix_unlink(hs, mut ix.buckets, mask, idx) }
+    ix.hashes.truncate(cut)
+    ix.indexed = cut
+}
+
+/// Intern `node` into `table`, moving it on insertion (no clone on hit or miss) and returning
+/// its first-use `TyId`.
+pub fn TypeInterner.intern(mut ix: TypeInterner, mut table: Types, move node: TyNode) -> TyId {
+    if !ty_ix_sync(table.nodes, mut ix) {
+        if ty_ix_find_linear(table.nodes, node) is Option.Some(i) { return Ordinal.of(i) }
+        let n = table.nodes.len()
+        table.nodes.push(move node)
+        return Ordinal.of(n)
+    }
+    let h = ty_node_hash(node)
+    Ordinal.of(ty_ix_intern_move_hashed(mut table.nodes, mut ix, move node, h))
+}
+
+/// Intern `node` into `table`, cloning only when `node` is absent, and returning its first-use
+/// `TyId`.
+pub fn TypeInterner.intern_borrowed(mut ix: TypeInterner, mut table: Types, node: TyNode) -> TyId {
+    if !ty_ix_sync(table.nodes, mut ix) {
+        if ty_ix_find_linear(table.nodes, node) is Option.Some(i) { return Ordinal.of(i) }
+        let n = table.nodes.len()
+        table.nodes.push(node.clone())
+        return Ordinal.of(n)
+    }
+    let h = ty_node_hash(node)
+    let (found, slot) = ty_ix_probe(table.nodes, ix, node, h)
+    if found is Option.Some(c) { return Ordinal.of(c) }
+    let n = table.nodes.len()
+    table.nodes.push(node.clone())
+    ty_ix_record_hashed(table.nodes, mut ix, h, slot, n)
+    Ordinal.of(n)
+}
+
+/// Arenas this small or smaller use a dense memo vector; larger ones use a sparse map so a
+/// small subtree at the tail never zero-fills the whole table.
+priv const DETACH_DENSE_MAX: u64 = 256
+
+/// The detach memo: dense rows indexed by source id, or a sparse map of visited source ids.
+priv enum DetachMemo {
+    Dense { entries: Vec<u64> }
+    Sparse { entries: Map<u64, u64> }
+}
+
+priv fn detach_memo_get(memo: DetachMemo, at: u64) -> u64 {
+    match memo {
+        DetachMemo.Dense { entries } => if at < entries.len() { entries[at] } else { 0 }
+        DetachMemo.Sparse { entries } => entries.lookup(at) ?? 0
+    }
+}
+
+priv fn detach_memo_set(mut memo: DetachMemo, at: u64, val: u64) {
+    let taken = std.mem.replace<DetachMemo>(mut memo, DetachMemo.Dense { entries: [] })
+    memo = match taken {
+        DetachMemo.Dense { entries } => {
+            if at < entries.len() { entries[at] = val }
+            DetachMemo.Dense { entries }
+        }
+        DetachMemo.Sparse { entries } => {
+            entries.insert(at, val)
+            DetachMemo.Sparse { entries }
+        }
+    }
+}
+
+/// The reachable part of `types` under `root`, renumbered and shared: a refusal travels with the
+/// handful of nodes `spell_ty` can walk instead of the whole checker arena (one `type_mismatch`
+/// copied every node twice, which is 14.1 s a refusal on a large subject).
+pub fn detach_ty(types: Types, root: TyId) -> TyTree {
+    let root_at = Ordinal.index(root)
+    if root_at >= types.nodes.len() {
+        return TyTree { types: Types { nodes: [] }, root: ty_absent() }
+    }
+    let kids: Vec<DetachFrame> = []
+    detach_push_kids(types, root_at, mut kids)
+    if kids.len() == 0 {
+        return TyTree { types: Types { nodes: [types.nodes[root_at].clone()] }, root: Ordinal.of(0) }
+    }
+    let memo = if types.nodes.len() <= DETACH_DENSE_MAX {
+        DetachMemo.Dense { entries: Vec.filled(types.nodes.len(), 0) }
+    } else {
+        DetachMemo.Sparse { entries: Map.new() }
+    }
+    let stack: Vec<DetachFrame> = Vec.with_capacity(kids.len() + 1)
+    stack.push(DetachFrame { at: root_at, exit: true })
+    for f in kids { stack.push(f) }
+    let out = Types { nodes: [] }
+    detach_memo_set(mut memo, root_at, 1)
+    let kept = detach_ty_node(types, mut out, mut memo, mut stack, root)
+    TyTree { types: out, root: kept }
+}
+
+@derive(Copy)
+priv struct DetachFrame { priv at: u64, priv exit: bool }
+
+priv fn detach_remap(memo: DetachMemo, id: TyId) -> TyId {
+    let m = detach_memo_get(memo, Ordinal.index(id))
+    if m > 1 { Ordinal.of(m - 2) } else { ty_absent() }
+}
+
+priv fn detach_push_kids(pool: Types, at: u64, mut stack: Vec<DetachFrame>) {
+    match pool.nodes[at] {
+        TyNode.Named { args, .. } => {
+            let i = args.len()
+            while i > 0 { i = i - 1; stack.push(DetachFrame { at: Ordinal.index(args[i]), exit: false }) }
+        }
+        TyNode.Slice { elem } | TyNode.Buf { elem } | TyNode.View { elem } | TyNode.Mut { elem } => stack.push(DetachFrame { at: Ordinal.index(elem), exit: false })
+        TyNode.Array { elem, .. } => stack.push(DetachFrame { at: Ordinal.index(elem), exit: false })
+        TyNode.Simd { lane, .. } => stack.push(DetachFrame { at: Ordinal.index(lane), exit: false })
+        TyNode.Tuple { items } => {
+            let i = items.len()
+            while i > 0 { i = i - 1; stack.push(DetachFrame { at: Ordinal.index(items[i]), exit: false }) }
+        }
+        TyNode.Fn { params, ret } | TyNode.Closure { params, ret, .. } => {
+            stack.push(DetachFrame { at: Ordinal.index(ret), exit: false })
+            let i = params.len()
+            while i > 0 { i = i - 1; stack.push(DetachFrame { at: Ordinal.index(params[i].ty), exit: false }) }
+        }
+        _ => ()
+    }
+}
+
+priv fn detach_rebuild(pool: Types, memo: DetachMemo, at: u64) -> TyNode {
+    match pool.nodes[at] {
+        TyNode.Named { slot, args } => TyNode.Named { slot: slot.clone(), args: [detach_remap(memo, a) for a in args] }
+        TyNode.Variant { slot, variant } => TyNode.Variant { slot: slot.clone(), variant }
+        TyNode.Slice { elem } => TyNode.Slice { elem: detach_remap(memo, elem) }
+        TyNode.Buf { elem } => TyNode.Buf { elem: detach_remap(memo, elem) }
+        TyNode.Array { len, elem } => TyNode.Array { len, elem: detach_remap(memo, elem) }
+        TyNode.Simd { lane, width } => TyNode.Simd { lane: detach_remap(memo, lane), width }
+        TyNode.Tuple { items } => TyNode.Tuple { items: [detach_remap(memo, t) for t in items] }
+        TyNode.View { elem } => TyNode.View { elem: detach_remap(memo, elem) }
+        TyNode.Mut { elem } => TyNode.Mut { elem: detach_remap(memo, elem) }
+        TyNode.Fn { params, ret } => TyNode.Fn { params: [SigParam { binder: p.binder, ty: detach_remap(memo, p.ty) } for p in params], ret: detach_remap(memo, ret) }
+        TyNode.Closure { params, ret, forwards_fails } => TyNode.Closure {
+            params: [SigParam { binder: p.binder, ty: detach_remap(memo, p.ty) } for p in params],
+            ret: detach_remap(memo, ret), forwards_fails }
+        leaf => leaf.clone()
+    }
+}
+
+/// Iterative postorder detach, so deep chains never overflow the stack and deduplication stays
+/// linear on large arenas. A memo entry is 0 while unreached, 1 while open on the work stack, and
+/// its row in `out` plus 2 once kept. An id outside `pool`, or a cycle back to an open node,
+/// answers `u32.MAX`, which `spell_ty` answers None for.
+priv fn detach_ty_node(pool: Types, mut out: Types, mut memo: DetachMemo, mut stack: Vec<DetachFrame>, id: TyId) -> TyId {
+    let ix = TypeInterner.new()
+    loop {
+        let frame = stack.pop() ?? break
+        let at = frame.at
+        if !frame.exit {
+            if at >= pool.nodes.len() || detach_memo_get(memo, at) != 0 { continue }
+            detach_memo_set(mut memo, at, 1)
+            stack.push(DetachFrame { at, exit: true })
+            detach_push_kids(pool, at, mut stack)
+        } else {
+            let node = detach_rebuild(pool, memo, at)
+            let kept = ix.intern(mut out, move node)
+            detach_memo_set(mut memo, at, Ordinal.index(kept) + 2)
+        }
+    }
+    detach_remap(memo, id)
+}
+
+/// Whether an `IntrinsicId.Cast` between `src` and `dst` is a lossless integer widening (or
+/// identity): `uN -> uM` (`N <= M`), `iN -> iM` (`N <= M`), or `uN -> iM` (`N < M`). Narrowing,
+/// sign-losing (`iN -> uM`), and float conversions return `false`.
+pub fn lossless_int_cast_tys(types: Types, src: TyId, dst: TyId) -> bool {
+    let si = Ordinal.index(src)
+    let di = Ordinal.index(dst)
+    if si >= types.nodes.len() || di >= types.nodes.len() { return false }
+    match (types.nodes[si], types.nodes[di]) {
+        (TyNode.Int { signed: sa, bits: ba }, TyNode.Int { signed: sb, bits: bb }) =>
+            (!sa && !sb && ba <= bb) || (sa && sb && ba <= bb) || (!sa && sb && ba < bb)
+        _ => false
+    }
+}
+
+/// Child `i` in signature order, without materializing a vector. A function
+/// or closure visits its parameters first, then its result.
+pub fn ty_child_at(n: TyNode, i: u64) -> Option<TyId> {
+    match n {
+        TyNode.Named { args } | TyNode.Tuple { items: args } => if i < args.len() { .Some(args[i]) } else { .None }
+        TyNode.Array { elem } | TyNode.Slice { elem } | TyNode.Buf { elem }
+        | TyNode.View { elem } | TyNode.Mut { elem } | TyNode.Simd { lane: elem } =>
+            if i == 0 { .Some(elem) } else { .None }
+        TyNode.Fn { params, ret } | TyNode.Closure { params, ret } => {
+            if i < params.len() { .Some(params[i].ty) } else if i == params.len() { .Some(ret) } else { .None }
+        }
+        TyNode.Unit | TyNode.Never | TyNode.Bool | TyNode.Int | TyNode.Float
+        | TyNode.Str | TyNode.Param | TyNode.Variant | TyNode.Infer => .None
+    }
+}
+
+/// Walkers that need an owned list can copy a stored list in bulk.
+pub fn ty_children(n: TyNode) -> Vec<TyId> {
+    if n is TyNode.Named { args } { return args.clone() }
+    if n is TyNode.Tuple { items } { return items.clone() }
+    let children: Vec<TyId> = []
+    while ty_child_at(n, children.len()) is .Some(child) { children.push(child) }
+    children
+}
+
+/// n with its children replaced by kids, in `ty_children`'s order and number; every other
+/// field (slot, length, width, binders, `forwards_fails`) is kept.
+/// Tests: `compiler/check/generic_tests.blood`.
+pub fn ty_with_children(n: TyNode, kids: Vec<TyId>) -> TyNode {
+    match n {
+        TyNode.Named { slot, .. } => TyNode.Named { slot: slot.clone(), args: kids.clone() }
+        TyNode.Tuple => TyNode.Tuple { items: kids.clone() }
+        TyNode.Array { len, .. } => TyNode.Array { len, elem: kids[0] }
+        TyNode.Slice => TyNode.Slice { elem: kids[0] }
+        TyNode.Buf => TyNode.Buf { elem: kids[0] }
+        TyNode.View => TyNode.View { elem: kids[0] }
+        TyNode.Mut => TyNode.Mut { elem: kids[0] }
+        TyNode.Simd { width, .. } => TyNode.Simd { lane: kids[0], width }
+        TyNode.Fn { params, .. } => TyNode.Fn { params: [SigParam { binder: params[i].binder, ty: kids[i] } for i in 0..params.len()], ret: kids[params.len()] }
+        TyNode.Closure { params, forwards_fails, .. } => TyNode.Closure { params: [SigParam { binder: params[i].binder, ty: kids[i] } for i in 0..params.len()], ret: kids[params.len()], forwards_fails }
+        TyNode.Unit | TyNode.Never | TyNode.Bool | TyNode.Int | TyNode.Float | TyNode.Str | TyNode.Param | TyNode.Variant | TyNode.Infer => n.clone()
+    }
+}
+
+/// The parts a value of this type holds itself, its `ty_children` when it stores them: a tuple's
+/// items, an array's or owned buffer's element, a SIMD lane. Borrows (slice, view, mut), functions and nominals are each walk's own
+/// decision, so they list nothing here.
+pub fn ty_stored(n: TyNode) -> Vec<TyId> {
+    match n {
+        TyNode.Tuple | TyNode.Array | TyNode.Buf | TyNode.Simd => ty_children(n)
+        TyNode.Named | TyNode.Slice | TyNode.View | TyNode.Mut | TyNode.Fn | TyNode.Closure
+            | TyNode.Unit | TyNode.Never | TyNode.Bool | TyNode.Int | TyNode.Float | TyNode.Str | TyNode.Param | TyNode.Variant | TyNode.Infer => []
+    }
+}

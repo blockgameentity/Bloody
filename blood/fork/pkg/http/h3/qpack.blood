@@ -1,0 +1,1594 @@
+/// QPACK header compression for HTTP/3 (RFC 9204).
+///
+/// Implements the complete 99-entry RFC 9204 Appendix A static table, dynamic table with FIFO
+/// eviction and absolute/relative/post-base addressing, incremental encoder/decoder stream
+/// codecs, blocked-stream signaling, and RFC 7541 Appendix B Huffman coding.
+namespace http.h3
+
+/// Number of entries in the RFC 9204 Appendix A static table.
+pub const QPACK_STATIC_LEN: u64 = 99u64
+
+/// Per-entry overhead in bytes for QPACK dynamic table & field section size accounting (RFC 9204 §3.2.1).
+pub const QPACK_ENTRY_OVERHEAD: u64 = 32u64
+
+/// Maximum number of streams whose dynamic references the encoder tracks before falling back to static literals.
+priv const QPACK_MAX_TRACKED_STREAMS: u64 = 1024u64
+
+/// Draws a fresh 128-bit `std.crypto.SipKey` from OS entropy (`std.sys.Random`),
+/// mapping `std.os.Errno` to `Error.Transport`.
+priv fn h3_random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Error } {
+    try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { code } => fail Error.Transport { detail: "failed to read random hash key (errno $code)" }
+    }
+}
+
+/// Outcome of decoding a QPACK-encoded field section (`HEADERS` frame payload).
+pub enum DecodeSectionResult {
+    /// Successfully decoded header list plus its Required Insert Count (`0` if static-only).
+    Decoded { headers: Vec<Header>, required_insert_count: u64 },
+    /// Decoder dynamic table has not yet reached `required_insert_count`; queue until encoder stream advances.
+    Blocked { required_insert_count: u64 },
+}
+
+// --------------------------------------------------------------------------
+// Prefix integer & string literal primitives (RFC 9204 §4.1)
+// --------------------------------------------------------------------------
+
+@inline
+priv fn encode_prefix_int(
+    value: u64,
+    prefix_bits: u8,
+    first_byte_prefix: u8,
+    mut out: std.bytes.Bytes,
+) {
+    let max_prefix: u64 = (1u64 << prefix_bits.to_u64()) - 1u64
+    if value < max_prefix {
+        out.push_byte(first_byte_prefix | value.to_u8())
+        return
+    }
+    out.push_byte(first_byte_prefix | max_prefix.to_u8())
+    let rem = value - max_prefix
+    while rem >= 128u64 {
+        out.push_byte(((rem & 127u64) | 128u64).to_u8())
+        rem = rem >> 7u64
+    }
+    out.push_byte(rem.to_u8())
+}
+
+/// Decodes a prefix integer with `prefix_bits` (1..=8) starting at `src[pos..]`.
+///
+/// Fails `Error.BufferTooSmall` when truncated, or `Error.QpackDecompression` on overflow.
+@inline
+priv fn decode_prefix_int(src: [u8], mut pos: u64, prefix_bits: u8) -> u64 fails { Error } {
+    if pos >= src.len() {
+        fail Error.BufferTooSmall { needed: 1u64 }
+    }
+    let mask: u64 = (1u64 << prefix_bits.to_u64()) - 1u64
+    let v: u64 = src[pos].to_u64() & mask
+    pos += 1u64
+    if v < mask {
+        return v
+    }
+    let shift: u64 = 0u64
+    loop {
+        if pos >= src.len() {
+            fail Error.BufferTooSmall { needed: 1u64 }
+        }
+        let b = src[pos]
+        pos += 1u64
+        if shift >= 63u64 {
+            fail Error.QpackDecompression { detail: "QPACK prefix integer overflow" }
+        }
+        let chunk = (b & 127u8).to_u64()
+        if chunk > (quic.MAX_VARINT >> shift) {
+            fail Error.QpackDecompression { detail: "QPACK prefix integer exceeds 62-bit limit" }
+        }
+        let add = chunk << shift
+        if v > quic.MAX_VARINT - add {
+            fail Error.QpackDecompression { detail: "QPACK prefix integer overflow" }
+        }
+        v += add
+        if (b & 128u8) == 0u8 {
+            return v
+        }
+        shift += 7u64
+    }
+}
+
+/// Encodes a QPACK string literal with `prefix_bits` (3, 5, or 7) and Huffman flag at bit `prefix_bits`.
+priv fn encode_qpack_string(
+    data: [u8],
+    prefix_bits: u8,
+    first_byte_prefix: u8,
+    use_huffman: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let h_flag: u8 = (1u64 << prefix_bits.to_u64()).to_u8()
+    if use_huffman && data.len() > 0u64 {
+        let hlen = huffman_encoded_len(data)
+        if hlen < data.len() {
+            encode_prefix_int(hlen, prefix_bits, first_byte_prefix | h_flag, mut out)
+            let _ = huffman_encode(data, mut out)
+            return
+        }
+    }
+    encode_prefix_int(data.len(), prefix_bits, first_byte_prefix, mut out)
+    out.push_bytes(data)
+}
+
+/// Maximum encoded string length for a Huffman (or raw) literal that can decode to at most
+/// `max_decoded` bytes (30-bit max code, 7-bit padding slack).
+priv fn qpack_max_encoded_len(max_decoded: u64, huffman: bool) -> u64 {
+    if !huffman {
+        max_decoded
+    } else if max_decoded > (std.u64.MAX - 7u64) / 30u64 {
+        std.u64.MAX
+    } else {
+        (max_decoded * 30u64 + 7u64) / 8u64
+    }
+}
+
+/// Exact ceiling lower bound inverse of `qpack_max_encoded_len`: the minimum number of decoded
+/// bytes that `enc_len` bytes of Huffman (or raw) input can produce.
+priv fn qpack_min_decoded_len(enc_len: u64, huffman: bool) -> u64 {
+    if !huffman {
+        enc_len
+    } else if enc_len == 0u64 {
+        0u64
+    } else {
+        (enc_len / 30u64) * 8u64 + ((enc_len % 30u64) * 8u64 + 22u64) / 30u64
+    }
+}
+
+/// Decodes a QPACK string literal into `out`, honoring `max_decoded` to prevent unbounded allocation.
+priv fn decode_qpack_string(
+    src: [u8],
+    mut pos: u64,
+    prefix_bits: u8,
+    max_decoded: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if pos >= src.len() {
+        fail Error.BufferTooSmall { needed: 1u64 }
+    }
+    let h_bit: u8 = (1u64 << prefix_bits.to_u64()).to_u8()
+    let huffman: bool = (src[pos] & h_bit) != 0u8
+    let slen = decode_prefix_int(src, mut pos, prefix_bits)?
+    let max_encoded = qpack_max_encoded_len(max_decoded, huffman)
+    if slen > max_encoded {
+        fail Error.FieldSectionTooLarge { size: slen, limit: max_encoded }
+    }
+    if src.len() - pos < slen {
+        fail Error.BufferTooSmall { needed: slen }
+    }
+    let raw = src[pos..pos + slen]
+    pos += slen
+    out.clear()
+    if huffman {
+        let decoded = huffman_decode(raw, mut out)?
+        if decoded > max_decoded {
+            out.clear()
+            fail Error.FieldSectionTooLarge { size: decoded, limit: max_decoded }
+        }
+    } else {
+        out.push_bytes(raw)
+    }
+}
+
+/// Returns the end position and minimum decoded length of a complete QPACK string literal after
+/// checking its encoded length against the maximum decoded length implied by the table capacity,
+/// without decoding it.
+priv fn peek_qpack_string_end(src: [u8], pos: u64, prefix_bits: u8, max_decoded: u64) -> (u64, u64) fails { Error } {
+    if pos >= src.len() {
+        fail Error.BufferTooSmall { needed: 1u64 }
+    }
+    let h_bit: u8 = (1u64 << prefix_bits.to_u64()).to_u8()
+    let huffman: bool = (src[pos] & h_bit) != 0u8
+    let cur: u64 = pos
+    let enc_len: u64 = decode_prefix_int(src, mut cur, prefix_bits)?
+    let max_encoded = qpack_max_encoded_len(max_decoded, huffman)
+    if enc_len > max_encoded {
+        fail Error.QpackEncoderStream { detail: "encoder stream string exceeds dynamic table capacity" }
+    }
+    if src.len() - cur < enc_len {
+        fail Error.BufferTooSmall { needed: enc_len }
+    }
+    (cur + enc_len, qpack_min_decoded_len(enc_len, huffman))
+}
+
+// --------------------------------------------------------------------------
+// Dynamic table (RFC 9204 §3.2)
+// --------------------------------------------------------------------------
+
+priv struct DynEntry {
+    name: std.bytes.Bytes,
+    value: std.bytes.Bytes,
+    size: u64,
+}
+
+priv struct DynTable {
+    entries: Vec<DynEntry> = [],
+    head: u64 = 0u64,
+    count: u64 = 0u64,
+    size: u64 = 0u64,
+    capacity: u64 = 0u64,
+    max_capacity: u64 = 0u64,
+    insert_count: u64 = 0u64,
+    dropped_count: u64 = 0u64,
+}
+
+priv fn DynTable.new(max_capacity: u64) -> DynTable {
+    DynTable { max_capacity }
+}
+
+priv fn DynTable.max_entries(t: DynTable) -> u64 {
+    t.max_capacity / QPACK_ENTRY_OVERHEAD
+}
+
+priv fn DynTable.evict_one(mut t: DynTable) {
+    if t.count == 0u64 { return }
+    let cap = t.entries.len()
+    t.size -= t.entries[t.head].size
+    t.entries[t.head].name.clear()
+    t.entries[t.head].value.clear()
+    t.head = (t.head + 1u64) % cap
+    t.count -= 1u64
+    t.dropped_count += 1u64
+}
+
+priv fn DynTable.set_capacity(mut t: DynTable, new_cap: u64) fails { Error } {
+    if new_cap > t.max_capacity {
+        fail Error.QpackEncoderStream { detail: "dynamic table capacity exceeds SETTINGS_QPACK_MAX_TABLE_CAPACITY" }
+    }
+    t.capacity = new_cap
+    while t.size > t.capacity && t.count > 0u64 {
+        t.evict_one()
+    }
+}
+
+priv fn DynTable.grow_ring(mut t: DynTable) {
+    let old_cap = t.entries.len()
+    let new_cap = if old_cap == 0u64 { 16u64 } else { old_cap * 2u64 }
+    let next: Vec<DynEntry> = Vec.with_capacity(new_cap)
+    for i in 0..t.count {
+        let idx = (t.head + i) % old_cap
+        let e = DynEntry {
+            name: t.entries[idx].name.clone(),
+            value: t.entries[idx].value.clone(),
+            size: t.entries[idx].size,
+        }
+        next.push(move e)
+    }
+    while next.len() < new_cap {
+        next.push(DynEntry { name: std.bytes.Bytes.new(), value: std.bytes.Bytes.new(), size: 0u64 })
+    }
+    t.entries = move next
+    t.head = 0u64
+}
+
+priv fn DynTable.insert(mut t: DynTable, name: [u8], value: [u8]) -> u64 fails { Error } {
+    let esize = name.len() + value.len() + QPACK_ENTRY_OVERHEAD
+    if esize > t.capacity {
+        fail Error.QpackEncoderStream { detail: "dynamic table entry exceeds current table capacity" }
+    }
+    while t.size + esize > t.capacity && t.count > 0u64 {
+        t.evict_one()
+    }
+    if t.count == t.entries.len() {
+        t.grow_ring()
+    }
+    let slot = (t.head + t.count) % t.entries.len()
+    let nb = std.bytes.Bytes.with_capacity(name.len())
+    nb.push_bytes(name)
+    let vb = std.bytes.Bytes.with_capacity(value.len())
+    vb.push_bytes(value)
+    t.entries[slot] = DynEntry { name: move nb, value: move vb, size: esize }
+    t.count += 1u64
+    t.size += esize
+    let abs_idx = t.insert_count
+    t.insert_count += 1u64
+    abs_idx
+}
+
+priv fn DynTable.slot_of(t: DynTable, abs_idx: u64) -> Option<u64> {
+    if abs_idx < t.dropped_count || abs_idx >= t.insert_count || t.entries.len() == 0u64 {
+        return .None
+    }
+    let off = abs_idx - t.dropped_count
+    .Some((t.head + off) % t.entries.len())
+}
+
+// --------------------------------------------------------------------------
+// Static table lookup (RFC 9204 Appendix A)
+// --------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct StaticMatch {
+    idx: u64,
+    exact: bool,
+}
+
+/// Fast O(1)-dispatched static table lookup returning exact (name+value) match if available,
+/// otherwise the first name-only match.
+priv fn find_static(name: [u8], value: [u8]) -> Option<StaticMatch> {
+    let nlen = name.len()
+    if nlen == 0u64 { return .None }
+    let b0 = name[0u64]
+    // Fast path for the most common HTTP/3 pseudo-headers and headers
+    if b0 == 58u8 { // ':'
+        if nlen == 7u64 {
+            if std.bytes.eq(name, ":method") {
+                if std.bytes.eq(value, "GET") { return .Some(StaticMatch { idx: 17u64, exact: true }) }
+                if std.bytes.eq(value, "POST") { return .Some(StaticMatch { idx: 20u64, exact: true }) }
+                if std.bytes.eq(value, "HEAD") { return .Some(StaticMatch { idx: 18u64, exact: true }) }
+                if std.bytes.eq(value, "PUT") { return .Some(StaticMatch { idx: 21u64, exact: true }) }
+                if std.bytes.eq(value, "DELETE") { return .Some(StaticMatch { idx: 16u64, exact: true }) }
+                if std.bytes.eq(value, "OPTIONS") { return .Some(StaticMatch { idx: 19u64, exact: true }) }
+                if std.bytes.eq(value, "CONNECT") { return .Some(StaticMatch { idx: 15u64, exact: true }) }
+                return .Some(StaticMatch { idx: 17u64, exact: false })
+            }
+            if std.bytes.eq(name, ":scheme") {
+                if std.bytes.eq(value, "https") { return .Some(StaticMatch { idx: 23u64, exact: true }) }
+                if std.bytes.eq(value, "http") { return .Some(StaticMatch { idx: 22u64, exact: true }) }
+                return .Some(StaticMatch { idx: 23u64, exact: false })
+            }
+            if std.bytes.eq(name, ":status") {
+                if value.len() == 3u64 {
+                    if std.bytes.eq(value, "200") { return .Some(StaticMatch { idx: 25u64, exact: true }) }
+                    if std.bytes.eq(value, "204") { return .Some(StaticMatch { idx: 64u64, exact: true }) }
+                    if std.bytes.eq(value, "304") { return .Some(StaticMatch { idx: 26u64, exact: true }) }
+                    if std.bytes.eq(value, "404") { return .Some(StaticMatch { idx: 27u64, exact: true }) }
+                    if std.bytes.eq(value, "400") { return .Some(StaticMatch { idx: 67u64, exact: true }) }
+                    if std.bytes.eq(value, "500") { return .Some(StaticMatch { idx: 71u64, exact: true }) }
+                    if std.bytes.eq(value, "503") { return .Some(StaticMatch { idx: 28u64, exact: true }) }
+                    if std.bytes.eq(value, "100") { return .Some(StaticMatch { idx: 63u64, exact: true }) }
+                    if std.bytes.eq(value, "103") { return .Some(StaticMatch { idx: 24u64, exact: true }) }
+                    if std.bytes.eq(value, "206") { return .Some(StaticMatch { idx: 65u64, exact: true }) }
+                    if std.bytes.eq(value, "302") { return .Some(StaticMatch { idx: 66u64, exact: true }) }
+                    if std.bytes.eq(value, "403") { return .Some(StaticMatch { idx: 68u64, exact: true }) }
+                    if std.bytes.eq(value, "421") { return .Some(StaticMatch { idx: 69u64, exact: true }) }
+                    if std.bytes.eq(value, "425") { return .Some(StaticMatch { idx: 70u64, exact: true }) }
+                }
+                return .Some(StaticMatch { idx: 25u64, exact: false })
+            }
+        } else if nlen == 5u64 && std.bytes.eq(name, ":path") {
+            if std.bytes.eq(value, "/") { return .Some(StaticMatch { idx: 1u64, exact: true }) }
+            return .Some(StaticMatch { idx: 1u64, exact: false })
+        } else if nlen == 10u64 && std.bytes.eq(name, ":authority") {
+            return .Some(StaticMatch { idx: 0u64, exact: value.len() == 0u64 })
+        }
+        return .None
+    }
+
+    // General static table lookup for regular headers (indices 2..=14 and 29..=98)
+    let name_hit: Option<u64> = .None
+    for i in 2u64..QPACK_STATIC_LEN {
+        if i >= 15u64 && i <= 28u64 { continue }
+        if i >= 63u64 && i <= 71u64 { continue }
+        let sname = QPACK_STATIC_NAME[i]
+        if sname.len() != nlen { continue }
+        if std.bytes.eq(name, sname) {
+            if std.bytes.eq(value, QPACK_STATIC_VALUE[i]) {
+                return .Some(StaticMatch { idx: i, exact: true })
+            }
+            if name_hit is .None {
+                name_hit = .Some(i)
+            }
+        }
+    }
+    match name_hit {
+        .Some(idx) => .Some(StaticMatch { idx, exact: false }),
+        .None => .None,
+    }
+}
+
+/// Returns the static table `(name, value)` pair at `idx` (`0..99`).
+pub fn qpack_static_entry(idx: u64) -> Option<(str, str)> {
+    if idx >= QPACK_STATIC_LEN { return .None }
+    .Some((QPACK_STATIC_NAME[idx], QPACK_STATIC_VALUE[idx]))
+}
+
+// --------------------------------------------------------------------------
+// QPACK Encoder (RFC 9204 §2.1 & §4.3)
+// --------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct StreamRef {
+    ric: u64,
+    min_abs: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct ActiveStreamRef {
+    sid: u64,
+    min_abs: u64,
+    max_ric: u64,
+}
+
+/// Stateful QPACK encoder supporting static-only mode and dynamic-table insertion with
+/// decoder-stream acknowledgement tracking (RFC 9204).
+pub struct QpackEncoder {
+    priv table: DynTable,
+    priv huffman: bool,
+    priv max_blocked_streams: u64,
+    priv known_received_count: u64,
+    priv dec_buf: std.bytes.Bytes,
+    /// Per-stream list of dynamic section references awaiting Section Acknowledgement.
+    priv stream_refs: std.SecureMap<u64, Vec<StreamRef>>,
+    /// Active streams currently tracked in `stream_refs` (for O(n_active) pin/blocked checks).
+    priv active_ref_streams: Vec<ActiveStreamRef>,
+}
+
+/// Creates a new `QpackEncoder` with initial peer limits (defaults to static-only until peer
+/// SETTINGS arrive), seeding its internal `std.SecureMap` from `std.sys.Random`.
+///
+/// For deterministic tests or caller-managed keys without `std.sys.Random`, use
+/// `QpackEncoder.with_key`.
+pub fn QpackEncoder.new(max_table_capacity: u64, max_blocked_streams: u64, huffman: bool) -> QpackEncoder needs { std.sys.Random } fails { Error } {
+    QpackEncoder.with_key(h3_random_sip_key()?, max_table_capacity, max_blocked_streams, huffman)
+}
+
+/// Creates a new `QpackEncoder` with initial peer limits and an explicit `std.crypto.SipKey`
+/// (pure and infallible; for deterministic tests or caller-managed keys).
+pub fn QpackEncoder.with_key(key: std.crypto.SipKey, max_table_capacity: u64, max_blocked_streams: u64, huffman: bool) -> QpackEncoder {
+    QpackEncoder {
+        table: DynTable.new(max_table_capacity),
+        huffman,
+        max_blocked_streams,
+        known_received_count: 0u64,
+        dec_buf: std.bytes.Bytes.new(),
+        stream_refs: std.SecureMap.with_key<u64, Vec<StreamRef>>(key),
+        active_ref_streams: [],
+    }
+}
+
+/// Returns the current dynamic table insert count.
+pub fn QpackEncoder.insert_count(e: QpackEncoder) -> u64 { e.table.insert_count }
+
+/// Returns the encoder's Known Received Count (RFC 9204 §2.1.4).
+pub fn QpackEncoder.known_received_count(e: QpackEncoder) -> u64 { e.known_received_count }
+
+/// Applies the peer's advertised QPACK limits and emits a `SetDynamicTableCapacity` instruction
+/// onto `enc_stream_out` when activating a non-zero dynamic table.
+pub fn QpackEncoder.configure(
+    mut e: QpackEncoder,
+    peer_max_capacity: u64,
+    peer_blocked_streams: u64,
+    desired_capacity: u64,
+    desired_blocked: u64,
+    mut enc_stream_out: std.bytes.Bytes,
+) fails { Error } {
+    let eff_max = if peer_max_capacity < desired_capacity { peer_max_capacity } else { desired_capacity }
+    let eff_blocked = if peer_blocked_streams < desired_blocked { peer_blocked_streams } else { desired_blocked }
+    let final_max = eff_max
+    if eff_max < e.table.capacity {
+        let barrier = e.min_evict_barrier(e.table.insert_count)
+        let pinned_bytes: u64 = 0u64
+        let abs_idx: u64 = e.table.dropped_count
+        while abs_idx < e.table.insert_count {
+            if abs_idx >= barrier {
+                match e.table.slot_of(abs_idx) {
+                    .Some(slot) => pinned_bytes += e.table.entries[slot].size,
+                    .None => (),
+                }
+            }
+            abs_idx += 1u64
+        }
+        if pinned_bytes > eff_max {
+            if pinned_bytes > peer_max_capacity {
+                fail Error.InvalidArgument { detail: "cannot shrink QPACK dynamic table below referenced entries" }
+            }
+            final_max = pinned_bytes
+        }
+    }
+    e.table.max_capacity = peer_max_capacity
+    e.max_blocked_streams = eff_blocked
+    if final_max != e.table.capacity {
+        e.table.set_capacity(final_max)?
+        // RFC 9204 §4.3.1: Set Dynamic Table Capacity (001xxxxx, 5-bit prefix)
+        encode_prefix_int(final_max, 5u8, 0x20u8, mut enc_stream_out)
+    }
+}
+
+/// Finds a dynamic table entry matching `(name, value)` whose index is safe to reference
+/// (already known received when blocking is disabled).
+priv fn QpackEncoder.find_dynamic(e: QpackEncoder, name: [u8], value: [u8], max_abs_excl: u64) -> Option<StaticMatch> {
+    if e.table.count == 0u64 || max_abs_excl <= e.table.dropped_count { return .None }
+    let cap = e.table.entries.len()
+    let name_hit: Option<u64> = .None
+    // Search newest-first so recently inserted entries win
+    let limit = if max_abs_excl < e.table.insert_count { max_abs_excl } else { e.table.insert_count }
+    let cur = limit
+    while cur > e.table.dropped_count {
+        cur -= 1u64
+        let off = cur - e.table.dropped_count
+        let slot = (e.table.head + off) % cap
+        if std.bytes.eq(e.table.entries[slot].name.view_of(), name) {
+            if std.bytes.eq(e.table.entries[slot].value.view_of(), value) {
+                return .Some(StaticMatch { idx: cur, exact: true })
+            }
+            if name_hit is .None {
+                name_hit = .Some(cur)
+            }
+        }
+    }
+    match name_hit {
+        .Some(idx) => .Some(StaticMatch { idx, exact: false }),
+        .None => .None,
+    }
+}
+
+/// Returns the minimum absolute dynamic index currently pinned by unacknowledged sections
+/// (or `insert_count` when no stream holds an unacknowledged dynamic reference).
+priv fn QpackEncoder.min_pinned_abs(e: QpackEncoder) -> u64 {
+    let min_abs = e.table.insert_count
+    for a in e.active_ref_streams {
+        if a.min_abs < min_abs { min_abs = a.min_abs }
+    }
+    min_abs
+}
+
+/// Returns the lowest absolute index that may not be evicted, accounting for unacknowledged
+/// sections, entries referenced by the current field section, and the decoder's Known Received Count.
+priv fn QpackEncoder.min_evict_barrier(e: QpackEncoder, section_min_abs: u64) -> u64 {
+    std.num.min<u64>(std.num.min<u64>(e.min_pinned_abs(), section_min_abs), e.known_received_count)
+}
+
+/// Counts streams currently blocked (having an unacknowledged section with `ric > known_received_count`)
+/// and reports whether `target_stream` is already counted among them.
+priv fn QpackEncoder.blocked_stream_count(e: QpackEncoder, target_stream: u64) -> (u64, bool) {
+    let count: u64 = 0u64
+    let target_blocked = false
+    for a in e.active_ref_streams {
+        if a.max_ric > e.known_received_count {
+            count += 1u64
+            if a.sid == target_stream { target_blocked = true }
+        }
+    }
+    (count, target_blocked)
+}
+
+priv fn QpackEncoder.drop_active_stream(mut e: QpackEncoder, sid: u64) {
+    let i: u64 = 0u64
+    while i < e.active_ref_streams.len() {
+        if e.active_ref_streams[i].sid == sid {
+            match (try e.active_ref_streams.swap_remove(i)) { .Ok(_) => (), .Err(_) => () }
+            return
+        }
+        i += 1u64
+    }
+}
+
+/// Checks whether inserting an entry of `esize` bytes would evict any entry pinned by
+/// unacknowledged sections, the current section, or not yet known received (RFC 9204 §2.1.1).
+priv fn QpackEncoder.can_evict_for(e: QpackEncoder, esize: u64, section_min_abs: u64) -> bool {
+    if e.table.size + esize <= e.table.capacity {
+        return true
+    }
+    let pinned = e.min_evict_barrier(section_min_abs)
+    if pinned <= e.table.dropped_count {
+        return false
+    }
+    let sim_size = e.table.size
+    let sim_abs = e.table.dropped_count
+    let cap = e.table.entries.len()
+    let sim_head = e.table.head
+    while sim_size + esize > e.table.capacity && sim_abs < e.table.insert_count {
+        if sim_abs >= pinned {
+            return false
+        }
+        sim_size -= e.table.entries[sim_head].size
+        sim_head = (sim_head + 1u64) % cap
+        sim_abs += 1u64
+    }
+    sim_size + esize <= e.table.capacity
+}
+
+/// Inserts `(name, value)` into the encoder's dynamic table and emits the RFC 9204 §4.3
+/// encoder-stream instruction if capacity and RFC 9204 §2.1.1 eviction constraints permit.
+priv fn QpackEncoder.insert_if_room(
+    mut e: QpackEncoder,
+    name: [u8],
+    value: [u8],
+    static_name_idx: Option<u64>,
+    section_min_abs: u64,
+    mut enc_stream_out: std.bytes.Bytes,
+) -> Option<u64> {
+    let esize = name.len() + value.len() + QPACK_ENTRY_OVERHEAD
+    if e.table.capacity == 0u64 || esize > e.table.capacity {
+        return .None
+    }
+    let max_entries = e.table.max_entries()
+    let max_inserts = if e.known_received_count > std.u64.MAX - max_entries {
+        std.u64.MAX
+    } else {
+        e.known_received_count + max_entries
+    }
+    if e.table.insert_count >= max_inserts {
+        return .None
+    }
+    if !e.can_evict_for(esize, section_min_abs) {
+        return .None
+    }
+    let abs_res = try e.table.insert(name, value)
+    let .Ok(abs_idx) = abs_res else { return .None }
+    match static_name_idx {
+        .Some(sidx) => {
+            // RFC 9204 §4.3.2: Insert With Name Reference (1Txxxxxx, T=1 static, 6-bit prefix)
+            encode_prefix_int(sidx, 6u8, 0xc0u8, mut enc_stream_out)
+            encode_qpack_string(value, 7u8, 0x00u8, e.huffman, mut enc_stream_out)
+        }
+        .None => {
+            // RFC 9204 §4.3.3: Insert With Literal Name (01Hxxxxx, 5-bit prefix)
+            encode_qpack_string(name, 5u8, 0x40u8, e.huffman, mut enc_stream_out)
+            encode_qpack_string(value, 7u8, 0x00u8, e.huffman, mut enc_stream_out)
+        }
+    }
+    .Some(abs_idx)
+}
+
+priv fn encode_literal_line(
+    static_name_idx: Option<u64>,
+    nv: [u8],
+    vv: [u8],
+    sensitive: bool,
+    use_huff: bool,
+    mut out: std.bytes.Bytes,
+) {
+    let n_bit: u8 = if sensitive { 0x20u8 } else { 0x00u8 }
+    match static_name_idx {
+        .Some(sidx) => {
+            encode_prefix_int(sidx, 4u8, 0x50u8 | n_bit, mut out)
+            encode_qpack_string(vv, 7u8, 0x00u8, use_huff, mut out)
+        }
+        .None => {
+            let lit_n: u8 = if sensitive { 0x10u8 } else { 0x00u8 }
+            encode_qpack_string(nv, 3u8, 0x20u8 | lit_n, use_huff, mut out)
+            encode_qpack_string(vv, 7u8, 0x00u8, use_huff, mut out)
+        }
+    }
+}
+
+@inline
+priv fn encode_static_line(nv: [u8], vv: [u8], sensitive: bool, use_huff: bool, mut out: std.bytes.Bytes) {
+    if find_static(nv, vv) is .Some(sm) {
+        if sm.exact {
+            encode_prefix_int(sm.idx, 6u8, 0xc0u8, mut out)
+        } else {
+            encode_literal_line(.Some(sm.idx), nv, vv, sensitive, use_huff, mut out)
+        }
+    } else {
+        encode_literal_line(.None, nv, vv, sensitive, use_huff, mut out)
+    }
+}
+
+priv fn qpack_encode_request_target(
+    mut e: QpackEncoder,
+    stream_id: u64,
+    target: RequestTarget,
+    extra: Vec<Header>,
+    mut out: std.bytes.Bytes,
+    mut enc_stream_out: std.bytes.Bytes,
+) fails { Error } {
+    if e.table.capacity > 0u64 {
+        let all: Vec<Header> = Vec.with_capacity(4u64 + extra.len())
+        push_request_headers(target.method, target.scheme, target.authority, target.path, extra, mut all)
+        e.encode_section(stream_id, all, mut out, mut enc_stream_out)?
+        return
+    }
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    encode_static_line(b":method", target.method, false, e.huffman, mut out)
+    if target.method != "CONNECT" {
+        encode_static_line(b":scheme", target.scheme, false, e.huffman, mut out)
+        if target.authority.len() > 0u64 {
+            encode_static_line(b":authority", target.authority, false, e.huffman, mut out)
+        }
+        encode_static_line(b":path", target.path, false, e.huffman, mut out)
+    } else {
+        encode_static_line(b":authority", target.authority, false, e.huffman, mut out)
+    }
+    for h in extra {
+        encode_static_line(h.name, h.value, h.sensitive, e.huffman, mut out)
+    }
+}
+
+priv fn qpack_encode_response_status(
+    mut e: QpackEncoder,
+    stream_id: u64,
+    status: u16,
+    extra: Vec<Header>,
+    mut out: std.bytes.Bytes,
+    mut enc_stream_out: std.bytes.Bytes,
+) fails { Error } {
+    if e.table.capacity > 0u64 {
+        let all: Vec<Header> = Vec.with_capacity(1u64 + extra.len())
+        all.push(Header.new(":status", "$status"))
+        for h in extra { all.push(h.clone()) }
+        e.encode_section(stream_id, all, mut out, mut enc_stream_out)?
+        return
+    }
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    if status == 200u16 {
+        out.push_byte(0xd9u8)
+    } else if status == 204u16 {
+        encode_prefix_int(64u64, 6u8, 0xc0u8, mut out)
+    } else if status == 304u16 {
+        out.push_byte(0xdau8)
+    } else if status == 404u16 {
+        out.push_byte(0xdbu8)
+    } else if status == 503u16 {
+        out.push_byte(0xdcu8)
+    } else if status == 400u16 {
+        encode_prefix_int(67u64, 6u8, 0xc0u8, mut out)
+    } else if status == 500u16 {
+        encode_prefix_int(71u64, 6u8, 0xc0u8, mut out)
+    } else {
+        let s = "$status"
+        encode_static_line(b":status", s, false, e.huffman, mut out)
+    }
+    for h in extra {
+        encode_static_line(h.name, h.value, h.sensitive, e.huffman, mut out)
+    }
+}
+
+/// Encodes `headers` for `stream_id` into `out` (QPACK Encoded Field Section, RFC 9204 §4.5).
+///
+/// Any dynamic-table encoder instructions generated are appended to `enc_stream_out`.
+pub fn QpackEncoder.encode_section(
+    mut e: QpackEncoder,
+    stream_id: u64,
+    headers: Vec<Header>,
+    mut out: std.bytes.Bytes,
+    mut enc_stream_out: std.bytes.Bytes,
+) fails { Error } {
+    if e.table.capacity == 0u64 {
+        out.push_byte(0x00u8)
+        out.push_byte(0x00u8)
+        for h in headers {
+            encode_static_line(h.name, h.value, h.sensitive, e.huffman, mut out)
+        }
+        return
+    }
+    if e.stream_refs.len() >= QPACK_MAX_TRACKED_STREAMS && !e.stream_refs.contains(stream_id) {
+        out.push_byte(0x00u8)
+        out.push_byte(0x00u8)
+        for h in headers {
+            encode_static_line(h.name, h.value, h.sensitive, e.huffman, mut out)
+        }
+        return
+    }
+
+    let (blk_count, already_blk) = e.blocked_stream_count(stream_id)
+    let can_block = already_blk || blk_count < e.max_blocked_streams
+    if e.table.insert_count > e.known_received_count && e.table.insert_count - e.known_received_count > e.table.max_entries() {
+        can_block = false
+    }
+    let base = e.table.insert_count
+    let body = std.bytes.Bytes.with_capacity(headers.len() * 24u64)
+    let ric: u64 = 0u64
+    let min_ref_abs: u64 = e.table.insert_count
+
+    for h in headers {
+        let nv = h.name
+        let vv = h.value
+        let sm = find_static(nv, vv)
+        if sm is .Some(m) && m.exact {
+            encode_prefix_int(m.idx, 6u8, 0xc0u8, mut body)
+            continue
+        }
+
+        let max_ref_excl = if can_block { e.table.insert_count } else { e.known_received_count }
+        if !h.sensitive && e.find_dynamic(nv, vv, max_ref_excl) is .Some(dm) && dm.exact {
+            if dm.idx < base {
+                // Pre-base Indexed Field Line (10xxxxxx, 6-bit prefix)
+                encode_prefix_int(base - 1u64 - dm.idx, 6u8, 0x80u8, mut body)
+            } else {
+                // Post-base Indexed Field Line (0001xxxx, 4-bit prefix)
+                encode_prefix_int(dm.idx - base, 4u8, 0x10u8, mut body)
+            }
+            if dm.idx + 1u64 > ric { ric = dm.idx + 1u64 }
+            if dm.idx < min_ref_abs { min_ref_abs = dm.idx }
+            continue
+        }
+
+        // Consider inserting non-sensitive headers into the dynamic table for reuse
+        let static_name_idx: Option<u64> = match sm {
+            .Some(m) => .Some(m.idx),
+            .None => .None,
+        }
+        if !h.sensitive && nv.len() + vv.len() <= 256u64 {
+            if e.insert_if_room(nv, vv, static_name_idx, min_ref_abs, mut enc_stream_out) is .Some(abs_idx) {
+                if can_block {
+                    // Reference newly inserted entry via Post-Base Indexed Field Line (0001xxxx)
+                    encode_prefix_int(abs_idx - base, 4u8, 0x10u8, mut body)
+                    if abs_idx + 1u64 > ric { ric = abs_idx + 1u64 }
+                    if abs_idx < min_ref_abs { min_ref_abs = abs_idx }
+                    continue
+                }
+            }
+        }
+
+        // Fall back to static name ref or literal
+        encode_literal_line(static_name_idx, nv, vv, h.sensitive, e.huffman, mut body)
+    }
+
+    // Encode Field Section Prefix (RFC 9204 §4.5.1)
+    if ric == 0u64 {
+        // RFC 9204 §4.5.1.2: when Required Insert Count is 0, Delta Base is 0 (0x00 0x00)
+        out.push_byte(0x00u8)
+        out.push_byte(0x00u8)
+    } else {
+        let max_entries = e.table.max_entries()
+        if max_entries == 0u64 {
+            fail Error.ProtocolError { code: ERR_INTERNAL_ERROR, detail: "QPACK dynamic reference with zero max_entries" }
+        }
+        let encoded_ric = (ric % (2u64 * max_entries)) + 1u64
+        encode_prefix_int(encoded_ric, 8u8, 0x00u8, mut out)
+        if base >= ric {
+            encode_prefix_int(base - ric, 7u8, 0x00u8, mut out)
+        } else {
+            encode_prefix_int(ric - base - 1u64, 7u8, 0x80u8, mut out)
+        }
+    }
+    out.push_bytes(body.view_of())
+
+    if ric > 0u64 {
+        let existed = e.stream_refs.contains(stream_id)
+        let refs = match e.stream_refs.remove(stream_id) {
+            .Some(v) => v,
+            .None => [],
+        }
+        refs.push(StreamRef { ric, min_abs: min_ref_abs })
+        e.stream_refs.insert(stream_id, move refs)
+        if !existed {
+            e.active_ref_streams.push(ActiveStreamRef { sid: stream_id, min_abs: min_ref_abs, max_ric: ric })
+        } else {
+            let i: u64 = 0u64
+            while i < e.active_ref_streams.len() {
+                if e.active_ref_streams[i].sid == stream_id {
+                    if min_ref_abs < e.active_ref_streams[i].min_abs {
+                        e.active_ref_streams[i].min_abs = min_ref_abs
+                    }
+                    if ric > e.active_ref_streams[i].max_ric {
+                        e.active_ref_streams[i].max_ric = ric
+                    }
+                    break
+                }
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Processes incoming bytes from the peer's QPACK decoder stream (RFC 9204 §4.4).
+pub fn QpackEncoder.feed_decoder_stream(mut e: QpackEncoder, chunk: [u8]) fails { Error } {
+    if chunk.len() == 0u64 { return }
+    e.dec_buf.push_bytes(chunk)
+    let buf = std.mem.take(mut e.dec_buf)
+    let src = buf.view_of()
+    let pos: u64 = 0u64
+    let n = src.len()
+    while pos < n {
+        let start = pos
+        let b = src[pos]
+        if (b & 0x80u8) != 0u8 {
+            // Section Acknowledgement (1xxxxxxx, 7-bit prefix)
+            let sid_res = try decode_prefix_int(src, mut pos, 7u8)
+            match sid_res {
+                .Err(.BufferTooSmall { .. }) => { pos = start; break }
+                .Err(err) => { fail Error.QpackDecoderStream { detail: "$err" } }
+                .Ok(sid) => {
+                    let refs = match e.stream_refs.remove(sid) {
+                        .Some(v) => v,
+                        .None => fail Error.QpackDecoderStream { detail: "Section Acknowledgement for stream without unacked section ($sid)" },
+                    }
+                    if refs.len() == 0u64 {
+                        e.drop_active_stream(sid)
+                        fail Error.QpackDecoderStream { detail: "Section Acknowledgement for empty stream queue ($sid)" }
+                    }
+                    let ack_ric = refs[0u64].ric
+                    if ack_ric > e.known_received_count {
+                        e.known_received_count = ack_ric
+                    }
+                    if refs.len() > 1u64 {
+                        let rest: Vec<StreamRef> = Vec.with_capacity(refs.len() - 1u64)
+                        for i in 1u64..refs.len() { rest.push(refs[i]) }
+                        let min_abs: u64 = rest[0u64].min_abs
+                        let max_ric: u64 = rest[0u64].ric
+                        let j: u64 = 1u64
+                        while j < rest.len() {
+                            if rest[j].min_abs < min_abs { min_abs = rest[j].min_abs }
+                            if rest[j].ric > max_ric { max_ric = rest[j].ric }
+                            j += 1u64
+                        }
+                        e.stream_refs.insert(sid, move rest)
+                        let k: u64 = 0u64
+                        while k < e.active_ref_streams.len() {
+                            if e.active_ref_streams[k].sid == sid {
+                                e.active_ref_streams[k].min_abs = min_abs
+                                e.active_ref_streams[k].max_ric = max_ric
+                                break
+                            }
+                            k += 1u64
+                        }
+                    } else {
+                        e.drop_active_stream(sid)
+                    }
+                }
+            }
+        } else if (b & 0x40u8) != 0u8 {
+            // Stream Cancellation (01xxxxxx, 6-bit prefix)
+            let sid_res = try decode_prefix_int(src, mut pos, 6u8)
+            match sid_res {
+                .Err(.BufferTooSmall { .. }) => { pos = start; break }
+                .Err(err) => { fail Error.QpackDecoderStream { detail: "$err" } }
+                .Ok(sid) => {
+                    let removed = e.stream_refs.remove(sid)
+                    if removed is .Some(_) {
+                        e.drop_active_stream(sid)
+                    }
+                }
+            }
+        } else {
+            // Insert Count Increment (00xxxxxx, 6-bit prefix)
+            let inc_res = try decode_prefix_int(src, mut pos, 6u8)
+            match inc_res {
+                .Err(.BufferTooSmall { .. }) => { pos = start; break }
+                .Err(err) => { fail Error.QpackDecoderStream { detail: "$err" } }
+                .Ok(inc) => {
+                    if inc == 0u64 {
+                        fail Error.QpackDecoderStream { detail: "Insert Count Increment of 0 is invalid" }
+                    }
+                    if inc > e.table.insert_count - e.known_received_count {
+                        fail Error.QpackDecoderStream { detail: "Insert Count Increment exceeds encoder insert count" }
+                    }
+                    e.known_received_count += inc
+                }
+            }
+        }
+    }
+    if pos < n {
+        let rem = std.bytes.Bytes.with_capacity(n - pos)
+        rem.push_bytes(src[pos..n])
+        e.dec_buf = move rem
+    }
+}
+
+// --------------------------------------------------------------------------
+// QPACK Decoder (RFC 9204 §2.2 & §4.3-4.5)
+// --------------------------------------------------------------------------
+
+/// Stateful QPACK decoder supporting static + dynamic tables, incremental encoder-stream
+/// decoding, blocked-stream signaling, and decoder-stream acknowledgement generation.
+pub struct QpackDecoder {
+    priv table: DynTable,
+    priv max_blocked_streams: u64,
+    priv max_field_section_size: u64,
+    priv max_header_fields: u64,
+    priv enc_buf: std.bytes.Bytes,
+    priv name_scratch: std.bytes.Bytes,
+    priv val_scratch: std.bytes.Bytes,
+    priv known_received_count: u64,
+}
+
+/// Creates a new `QpackDecoder` matching local advertised `Settings`.
+pub fn QpackDecoder.new(
+    max_table_capacity: u64,
+    max_blocked_streams: u64,
+    max_field_section_size: u64,
+    max_header_fields: u64,
+) -> QpackDecoder {
+    QpackDecoder {
+        table: DynTable.new(max_table_capacity),
+        max_blocked_streams,
+        max_field_section_size,
+        max_header_fields,
+        enc_buf: std.bytes.Bytes.new(),
+        name_scratch: std.bytes.Bytes.with_capacity(128u64),
+        val_scratch: std.bytes.Bytes.with_capacity(256u64),
+        known_received_count: 0u64,
+    }
+}
+
+/// Returns the decoder's current dynamic table insert count.
+pub fn QpackDecoder.insert_count(d: QpackDecoder) -> u64 { d.table.insert_count }
+
+/// Maximum decoded string length that can fit in a single entry at the current table capacity.
+priv fn QpackDecoder.max_insert_str_len(d: QpackDecoder) -> u64 {
+    if d.table.capacity >= QPACK_ENTRY_OVERHEAD { d.table.capacity - QPACK_ENTRY_OVERHEAD } else { 0u64 }
+}
+
+/// Emits a QPACK `Section Acknowledgement` instruction onto `dec_stream_out` (RFC 9204 §4.4.1).
+pub fn QpackDecoder.emit_section_ack(mut d: QpackDecoder, stream_id: u64, ric: u64, mut dec_stream_out: std.bytes.Bytes) {
+    if ric == 0u64 { return }
+    encode_prefix_int(stream_id, 7u8, 0x80u8, mut dec_stream_out)
+    if ric > d.known_received_count {
+        d.known_received_count = ric
+    }
+}
+
+/// Emits a QPACK `Stream Cancellation` instruction onto `dec_stream_out` (RFC 9204 §4.4.2).
+pub fn QpackDecoder.emit_stream_cancel(d: QpackDecoder, stream_id: u64, mut dec_stream_out: std.bytes.Bytes) {
+    encode_prefix_int(stream_id, 6u8, 0x40u8, mut dec_stream_out)
+}
+
+/// Emits an `Insert Count Increment` if unacknowledged encoder inserts exist (RFC 9204 §4.4.3).
+pub fn QpackDecoder.emit_insert_count_increment(mut d: QpackDecoder, mut dec_stream_out: std.bytes.Bytes) {
+    if d.table.insert_count > d.known_received_count {
+        let delta = d.table.insert_count - d.known_received_count
+        encode_prefix_int(delta, 6u8, 0x00u8, mut dec_stream_out)
+        d.known_received_count = d.table.insert_count
+    }
+}
+
+/// Processes incoming bytes from the peer's QPACK encoder stream (RFC 9204 §4.3).
+///
+/// Returns `true` if the dynamic table insert count advanced (caller should retry blocked streams).
+pub fn QpackDecoder.feed_encoder_stream(mut d: QpackDecoder, chunk: [u8]) -> bool fails { Error } {
+    if chunk.len() == 0u64 { return false }
+    let prev_ic = d.table.insert_count
+    d.enc_buf.push_bytes(chunk)
+    let buf = std.mem.take(mut d.enc_buf)
+    let pos: u64 = 0u64
+    let n: u64 = buf.len()
+    {
+        let src = buf.view_of()
+        while pos < n {
+            let start = pos
+            let b = src[pos]
+            if (b & 0x80u8) != 0u8 {
+                if d.table.capacity < QPACK_ENTRY_OVERHEAD {
+                    fail Error.QpackEncoderStream { detail: "dynamic table capacity too small for insert" }
+                }
+                // Insert With Name Reference (1Txxxxxx, 6-bit prefix)
+                let is_static = (b & 0x40u8) != 0u8
+                let max_str = d.max_insert_str_len()
+                let step: Result<(), Error> = try {
+                    let idx = decode_prefix_int(src, mut pos, 6u8)?
+                    let nlen: u64 = 0u64
+                    if is_static {
+                        if idx >= QPACK_STATIC_LEN {
+                            fail Error.QpackEncoderStream { detail: "static name index out of bounds ($idx)" }
+                        }
+                        nlen = QPACK_STATIC_NAME[idx].len()
+                    } else {
+                        if idx >= d.table.insert_count {
+                            fail Error.QpackEncoderStream { detail: "dynamic name relative index out of bounds ($idx)" }
+                        }
+                        let abs_idx = d.table.insert_count - 1u64 - idx
+                        let .Some(slot) = d.table.slot_of(abs_idx) else {
+                            fail Error.QpackEncoderStream { detail: "dynamic name reference already evicted ($abs_idx)" }
+                        }
+                        nlen = d.table.entries[slot].name.len()
+                    }
+                    if nlen > max_str {
+                        fail Error.QpackEncoderStream { detail: "encoder stream name exceeds dynamic table capacity" }
+                    }
+                    let max_val = max_str - nlen
+                    let _ = peek_qpack_string_end(src, pos, 7u8, max_val)?
+                    decode_qpack_string(src, mut pos, 7u8, max_val, mut d.val_scratch)?
+                    if is_static {
+                        let nb = bytes_from_str(QPACK_STATIC_NAME[idx])
+                        let _ = d.table.insert(nb.view_of(), d.val_scratch.view_of())?
+                    } else {
+                        let abs_idx = d.table.insert_count - 1u64 - idx
+                        let .Some(slot) = d.table.slot_of(abs_idx) else {
+                            fail Error.QpackEncoderStream { detail: "dynamic name reference already evicted ($abs_idx)" }
+                        }
+                        let name_copy = d.table.entries[slot].name.clone()
+                        let _ = d.table.insert(name_copy.view_of(), d.val_scratch.view_of())?
+                    }
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match step {
+                    .Ok(()) => ()
+                    .Err(.BufferTooSmall { .. }) => { pos = start; break }
+                    .Err(.QpackEncoderStream { detail }) => fail Error.QpackEncoderStream { detail: detail.clone() }
+                    .Err(other) => fail Error.QpackEncoderStream { detail: "$other" }
+                }
+            } else if (b & 0x40u8) != 0u8 {
+                if d.table.capacity < QPACK_ENTRY_OVERHEAD {
+                    fail Error.QpackEncoderStream { detail: "dynamic table capacity too small for insert" }
+                }
+                // Insert With Literal Name (01Hxxxxx, 5-bit prefix)
+                let max_str = d.max_insert_str_len()
+                let step: Result<(), Error> = try {
+                    let (after_name, min_nlen) = peek_qpack_string_end(src, start, 5u8, max_str)?
+                    if min_nlen > max_str {
+                        fail Error.QpackEncoderStream { detail: "encoder stream entry exceeds dynamic table capacity" }
+                    }
+                    let max_val_peek = max_str - min_nlen
+                    let _ = peek_qpack_string_end(src, after_name, 7u8, max_val_peek)?
+                    decode_qpack_string(src, mut pos, 5u8, max_str, mut d.name_scratch)?
+                    if d.name_scratch.len() > max_str {
+                        fail Error.QpackEncoderStream { detail: "encoder stream entry exceeds dynamic table capacity" }
+                    }
+                    let max_val = max_str - d.name_scratch.len()
+                    decode_qpack_string(src, mut pos, 7u8, max_val, mut d.val_scratch)?
+                    let _ = d.table.insert(d.name_scratch.view_of(), d.val_scratch.view_of())?
+                    .Ok(())
+                } catch { e => .Err(e) }
+                match step {
+                    .Ok(()) => ()
+                    .Err(.BufferTooSmall { .. }) => { pos = start; break }
+                    .Err(.QpackEncoderStream { detail }) => fail Error.QpackEncoderStream { detail: detail.clone() }
+                    .Err(other) => fail Error.QpackEncoderStream { detail: "$other" }
+                }
+            } else if (b & 0x20u8) != 0u8 {
+                // Set Dynamic Table Capacity (001xxxxx, 5-bit prefix)
+                let cap_res = try decode_prefix_int(src, mut pos, 5u8)
+                match cap_res {
+                    .Err(.BufferTooSmall { .. }) => { pos = start; break }
+                    .Err(other) => fail Error.QpackEncoderStream { detail: "$other" }
+                    .Ok(new_cap) => d.table.set_capacity(new_cap)?
+                }
+            } else {
+                // Duplicate (000xxxxx, 5-bit prefix)
+                let idx_res = try decode_prefix_int(src, mut pos, 5u8)
+                match idx_res {
+                    .Err(.BufferTooSmall { .. }) => { pos = start; break }
+                    .Err(other) => fail Error.QpackEncoderStream { detail: "$other" }
+                    .Ok(rel_idx) => {
+                        if rel_idx >= d.table.insert_count {
+                            fail Error.QpackEncoderStream { detail: "duplicate relative index out of bounds ($rel_idx)" }
+                        }
+                        let abs_idx = d.table.insert_count - 1u64 - rel_idx
+                        let .Some(slot) = d.table.slot_of(abs_idx) else {
+                            fail Error.QpackEncoderStream { detail: "duplicate entry already evicted ($abs_idx)" }
+                        }
+                        let name_copy = d.table.entries[slot].name.clone()
+                        let val_copy = d.table.entries[slot].value.clone()
+                        let _ = d.table.insert(name_copy.view_of(), val_copy.view_of())?
+                    }
+                }
+            }
+        }
+    }
+
+    if pos == 0u64 {
+        d.enc_buf = move buf
+    } else if pos < n {
+        buf.consume(pos)
+        d.enc_buf = move buf
+    }
+    d.table.insert_count > prev_ic
+}
+
+/// Decodes a QPACK Encoded Field Section (RFC 9204 §4.5).
+///
+/// Returns `DecodeSectionResult.Blocked` when `required_insert_count > insert_count`.
+pub fn QpackDecoder.decode_section(mut d: QpackDecoder, src: [u8]) -> DecodeSectionResult fails { Error } {
+    let pos: u64 = 0u64
+    let n = src.len()
+    if n < 2u64 {
+        fail Error.QpackDecompression { detail: "encoded field section shorter than 2-byte prefix" }
+    }
+    let encoded_ric = decode_prefix_int(src, mut pos, 8u8) catch { _ =>
+        fail Error.QpackDecompression { detail: "truncated Required Insert Count" }
+    }
+    if pos >= n {
+        fail Error.QpackDecompression { detail: "missing Delta Base byte" }
+    }
+    let sign = (src[pos] & 0x80u8) != 0u8
+    let delta_base = decode_prefix_int(src, mut pos, 7u8) catch { _ =>
+        fail Error.QpackDecompression { detail: "truncated Delta Base" }
+    }
+
+    // Reconstruct Required Insert Count (RFC 9204 §4.5.1.1)
+    let ric: u64 = 0u64
+    if encoded_ric != 0u64 {
+        let max_entries = d.table.max_entries()
+        if max_entries == 0u64 {
+            fail Error.QpackDecompression { detail: "non-zero Required Insert Count with zero dynamic table capacity" }
+        }
+        let full_range = 2u64 * max_entries
+        if encoded_ric > full_range {
+            fail Error.QpackDecompression { detail: "Encoded Insert Count exceeds 2 * MaxEntries" }
+        }
+        let max_value = d.table.insert_count + max_entries
+        let max_wrapped = (max_value / full_range) * full_range
+        ric = max_wrapped + encoded_ric - 1u64
+        if ric > max_value {
+            if ric <= full_range {
+                fail Error.QpackDecompression { detail: "Required Insert Count underflow during wrap decode" }
+            }
+            ric -= full_range
+        }
+        if ric == 0u64 {
+            fail Error.QpackDecompression { detail: "decoded Required Insert Count is 0" }
+        }
+    }
+
+    // Reconstruct Base (RFC 9204 §4.5.1.2)
+    let base: u64 = if !sign {
+        if delta_base > quic.MAX_VARINT - ric {
+            fail Error.QpackDecompression { detail: "Base overflow (ric + delta_base)" }
+        }
+        ric + delta_base
+    } else {
+        if ric <= delta_base {
+            fail Error.QpackDecompression { detail: "Base underflow (ric <= delta_base)" }
+        }
+        ric - delta_base - 1u64
+    }
+
+    if ric > d.table.insert_count {
+        return .Blocked { required_insert_count: ric }
+    }
+
+    let headers: Vec<Header> = Vec.with_capacity(4u64)
+    let section_size: u64 = 0u64
+    let max_ref_ric: u64 = 0u64
+    let max_str = d.max_field_section_size
+
+    while pos < n {
+        if headers.len() >= d.max_header_fields {
+            fail Error.FieldSectionTooLarge { size: headers.len() + 1u64, limit: d.max_header_fields }
+        }
+        let b = src[pos]
+        if (b & 0x80u8) != 0u8 {
+            let is_static = (b & 0x40u8) != 0u8
+            let idx = decode_prefix_int(src, mut pos, 6u8) catch { _ =>
+                fail Error.QpackDecompression { detail: "truncated indexed field line" }
+            }
+            if is_static {
+                if idx >= QPACK_STATIC_LEN {
+                    fail Error.QpackDecompression { detail: "static field index out of bounds ($idx)" }
+                }
+                let sname = QPACK_STATIC_NAME[idx]
+                let sval = QPACK_STATIC_VALUE[idx]
+                section_size += sname.len() + sval.len() + QPACK_ENTRY_OVERHEAD
+                if section_size > d.max_field_section_size {
+                    fail Error.FieldSectionTooLarge { size: section_size, limit: d.max_field_section_size }
+                }
+                headers.push(Header { name: sname, value: sval, sensitive: false })
+            } else {
+                if idx >= base {
+                    fail Error.QpackDecompression { detail: "pre-base dynamic index >= Base" }
+                }
+                let abs_idx = base - 1u64 - idx
+                if abs_idx >= ric {
+                    fail Error.QpackDecompression { detail: "dynamic index >= Required Insert Count" }
+                }
+                let .Some(slot) = d.table.slot_of(abs_idx) else {
+                    fail Error.QpackDecompression { detail: "dynamic entry evicted or missing ($abs_idx)" }
+                }
+                if abs_idx + 1u64 > max_ref_ric { max_ref_ric = abs_idx + 1u64 }
+                section_size += d.table.entries[slot].size
+                if section_size > d.max_field_section_size {
+                    fail Error.FieldSectionTooLarge { size: section_size, limit: d.max_field_section_size }
+                }
+                let ns = std.bytes.to_str(d.table.entries[slot].name.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header name" } }
+                let vs = std.bytes.to_str(d.table.entries[slot].value.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header value" } }
+                headers.push(Header { name: ns, value: vs, sensitive: false })
+            }
+        } else if (b & 0x40u8) != 0u8 {
+            let sensitive = (b & 0x20u8) != 0u8
+            let is_static = (b & 0x10u8) != 0u8
+            let idx = decode_prefix_int(src, mut pos, 4u8) catch { _ =>
+                fail Error.QpackDecompression { detail: "truncated literal-with-name-ref index" }
+            }
+            decode_qpack_string(src, mut pos, 7u8, max_str, mut d.val_scratch) catch { e =>
+                match e {
+                    .FieldSectionTooLarge { size, limit } => fail Error.FieldSectionTooLarge { size, limit },
+                    _ => fail Error.QpackDecompression { detail: "invalid value in literal-with-name-ref" },
+                }
+            }
+            let vs = std.bytes.to_str(d.val_scratch.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header value" } }
+            if is_static {
+                if idx >= QPACK_STATIC_LEN {
+                    fail Error.QpackDecompression { detail: "static name index out of bounds ($idx)" }
+                }
+                let sname = QPACK_STATIC_NAME[idx]
+                section_size += sname.len() + d.val_scratch.len() + QPACK_ENTRY_OVERHEAD
+                if section_size > d.max_field_section_size {
+                    fail Error.FieldSectionTooLarge { size: section_size, limit: d.max_field_section_size }
+                }
+                headers.push(Header { name: sname, value: vs, sensitive })
+            } else {
+                if idx >= base {
+                    fail Error.QpackDecompression { detail: "pre-base dynamic name ref >= Base" }
+                }
+                let abs_idx = base - 1u64 - idx
+                if abs_idx >= ric {
+                    fail Error.QpackDecompression { detail: "dynamic name ref >= Required Insert Count" }
+                }
+                let .Some(slot) = d.table.slot_of(abs_idx) else {
+                    fail Error.QpackDecompression { detail: "dynamic name entry evicted or missing ($abs_idx)" }
+                }
+                if abs_idx + 1u64 > max_ref_ric { max_ref_ric = abs_idx + 1u64 }
+                section_size += d.table.entries[slot].name.len() + d.val_scratch.len() + QPACK_ENTRY_OVERHEAD
+                if section_size > d.max_field_section_size {
+                    fail Error.FieldSectionTooLarge { size: section_size, limit: d.max_field_section_size }
+                }
+                let ns = std.bytes.to_str(d.table.entries[slot].name.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header name" } }
+                headers.push(Header { name: ns, value: vs, sensitive })
+            }
+        } else if (b & 0x20u8) != 0u8 {
+            let sensitive = (b & 0x10u8) != 0u8
+            decode_qpack_string(src, mut pos, 3u8, max_str, mut d.name_scratch) catch { e =>
+                match e {
+                    .FieldSectionTooLarge { size, limit } => fail Error.FieldSectionTooLarge { size, limit },
+                    _ => fail Error.QpackDecompression { detail: "invalid name in literal field line" },
+                }
+            }
+            decode_qpack_string(src, mut pos, 7u8, max_str, mut d.val_scratch) catch { e =>
+                match e {
+                    .FieldSectionTooLarge { size, limit } => fail Error.FieldSectionTooLarge { size, limit },
+                    _ => fail Error.QpackDecompression { detail: "invalid value in literal field line" },
+                }
+            }
+            section_size += d.name_scratch.len() + d.val_scratch.len() + QPACK_ENTRY_OVERHEAD
+            if section_size > d.max_field_section_size {
+                fail Error.FieldSectionTooLarge { size: section_size, limit: d.max_field_section_size }
+            }
+            let ns = std.bytes.to_str(d.name_scratch.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header name" } }
+            let vs = std.bytes.to_str(d.val_scratch.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header value" } }
+            headers.push(Header { name: ns, value: vs, sensitive })
+        } else if (b & 0x10u8) != 0u8 {
+            let pb_idx = decode_prefix_int(src, mut pos, 4u8) catch { _ =>
+                fail Error.QpackDecompression { detail: "truncated post-base indexed field line" }
+            }
+            if pb_idx > quic.MAX_VARINT - base {
+                fail Error.QpackDecompression { detail: "post-base index overflow" }
+            }
+            let abs_idx = base + pb_idx
+            if abs_idx >= ric {
+                fail Error.QpackDecompression { detail: "post-base index >= Required Insert Count" }
+            }
+            let .Some(slot) = d.table.slot_of(abs_idx) else {
+                fail Error.QpackDecompression { detail: "post-base dynamic entry missing ($abs_idx)" }
+            }
+            if abs_idx + 1u64 > max_ref_ric { max_ref_ric = abs_idx + 1u64 }
+            section_size += d.table.entries[slot].size
+            if section_size > d.max_field_section_size {
+                fail Error.FieldSectionTooLarge { size: section_size, limit: d.max_field_section_size }
+            }
+            let ns = std.bytes.to_str(d.table.entries[slot].name.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header name" } }
+            let vs = std.bytes.to_str(d.table.entries[slot].value.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header value" } }
+            headers.push(Header { name: ns, value: vs, sensitive: false })
+        } else {
+            let sensitive = (b & 0x08u8) != 0u8
+            let pb_idx = decode_prefix_int(src, mut pos, 3u8) catch { _ =>
+                fail Error.QpackDecompression { detail: "truncated post-base name reference" }
+            }
+            if pb_idx > quic.MAX_VARINT - base {
+                fail Error.QpackDecompression { detail: "post-base name index overflow" }
+            }
+            let abs_idx = base + pb_idx
+            if abs_idx >= ric {
+                fail Error.QpackDecompression { detail: "post-base name index >= Required Insert Count" }
+            }
+            let .Some(slot) = d.table.slot_of(abs_idx) else {
+                fail Error.QpackDecompression { detail: "post-base dynamic name entry missing ($abs_idx)" }
+            }
+            decode_qpack_string(src, mut pos, 7u8, max_str, mut d.val_scratch) catch { e =>
+                match e {
+                    .FieldSectionTooLarge { size, limit } => fail Error.FieldSectionTooLarge { size, limit },
+                    _ => fail Error.QpackDecompression { detail: "invalid value in post-base literal" },
+                }
+            }
+            if abs_idx + 1u64 > max_ref_ric { max_ref_ric = abs_idx + 1u64 }
+            section_size += d.table.entries[slot].name.len() + d.val_scratch.len() + QPACK_ENTRY_OVERHEAD
+            if section_size > d.max_field_section_size {
+                fail Error.FieldSectionTooLarge { size: section_size, limit: d.max_field_section_size }
+            }
+            let ns = std.bytes.to_str(d.table.entries[slot].name.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header name" } }
+            let vs = std.bytes.to_str(d.val_scratch.view_of()) catch { _ => fail Error.MessageError { detail: "non-UTF-8 header value" } }
+            headers.push(Header { name: ns, value: vs, sensitive })
+        }
+    }
+
+    // RFC 9204 §4.5.1: Required Insert Count MUST equal max referenced entry + 1
+    if ric != max_ref_ric {
+        fail Error.QpackDecompression { detail: "Required Insert Count ($ric) does not match highest referenced entry ($max_ref_ric)" }
+    }
+
+    .Decoded { headers: move headers, required_insert_count: ric }
+}
+
+priv const QPACK_STATIC_NAME: [str; 99] = [
+    ":authority",
+    ":path",
+    "age",
+    "content-disposition",
+    "content-length",
+    "cookie",
+    "date",
+    "etag",
+    "if-modified-since",
+    "if-none-match",
+    "last-modified",
+    "link",
+    "location",
+    "referer",
+    "set-cookie",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":method",
+    ":scheme",
+    ":scheme",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    "accept",
+    "accept",
+    "accept-encoding",
+    "accept-ranges",
+    "access-control-allow-headers",
+    "access-control-allow-headers",
+    "access-control-allow-origin",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "cache-control",
+    "content-encoding",
+    "content-encoding",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "content-type",
+    "range",
+    "strict-transport-security",
+    "strict-transport-security",
+    "strict-transport-security",
+    "vary",
+    "vary",
+    "x-content-type-options",
+    "x-xss-protection",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    ":status",
+    "accept-language",
+    "access-control-allow-credentials",
+    "access-control-allow-credentials",
+    "access-control-allow-headers",
+    "access-control-allow-methods",
+    "access-control-allow-methods",
+    "access-control-allow-methods",
+    "access-control-expose-headers",
+    "access-control-request-headers",
+    "access-control-request-method",
+    "access-control-request-method",
+    "alt-svc",
+    "authorization",
+    "content-security-policy",
+    "early-data",
+    "expect-ct",
+    "forwarded",
+    "if-range",
+    "origin",
+    "purpose",
+    "server",
+    "timing-allow-origin",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "x-forwarded-for",
+    "x-frame-options",
+    "x-frame-options",
+]
+
+priv const QPACK_STATIC_VALUE: [str; 99] = [
+    "",
+    "/",
+    "0",
+    "",
+    "0",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "CONNECT",
+    "DELETE",
+    "GET",
+    "HEAD",
+    "OPTIONS",
+    "POST",
+    "PUT",
+    "http",
+    "https",
+    "103",
+    "200",
+    "304",
+    "404",
+    "503",
+    "*/*",
+    "application/dns-message",
+    "gzip, deflate, br",
+    "bytes",
+    "cache-control",
+    "content-type",
+    "*",
+    "max-age=0",
+    "max-age=2592000",
+    "max-age=604800",
+    "no-cache",
+    "no-store",
+    "public, max-age=31536000",
+    "br",
+    "gzip",
+    "application/dns-message",
+    "application/javascript",
+    "application/json",
+    "application/x-www-form-urlencoded",
+    "image/gif",
+    "image/jpeg",
+    "image/png",
+    "text/css",
+    "text/html; charset=utf-8",
+    "text/plain",
+    "text/plain;charset=utf-8",
+    "bytes=0-",
+    "max-age=31536000",
+    "max-age=31536000; includesubdomains",
+    "max-age=31536000; includesubdomains; preload",
+    "accept-encoding",
+    "origin",
+    "nosniff",
+    "1; mode=block",
+    "100",
+    "204",
+    "206",
+    "302",
+    "400",
+    "403",
+    "421",
+    "425",
+    "500",
+    "",
+    "FALSE",
+    "TRUE",
+    "*",
+    "get",
+    "get, post, options",
+    "options",
+    "content-length",
+    "content-type",
+    "get",
+    "post",
+    "clear",
+    "",
+    "script-src 'none'; object-src 'none'; base-uri 'none'",
+    "1",
+    "",
+    "",
+    "",
+    "",
+    "prefetch",
+    "",
+    "*",
+    "1",
+    "",
+    "",
+    "deny",
+    "sameorigin",
+]

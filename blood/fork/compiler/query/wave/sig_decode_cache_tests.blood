@@ -1,0 +1,2193 @@
+namespace blood.query;
+
+priv fn sdc_struct_row(id: blood_core.DefId, tag: u64, field_name: str, move edges: Vec<Option<blood.ingest.Lineage>>) -> FrontSigRow {
+    let field = blood.SigField { name: field_name.clone(), ty: blood.Ordinal.of(0), has_default: false, private: false }
+    let node = blood.SigNode.Struct { origin: blood.NominalOrigin { a: id.hi, b: tag }, fields: [field], ownership: .Affine }
+    let row = spine_row(as_lineage(id), move node)
+    row.sig.types.nodes = [.Int { signed: false, bits: 64 }]
+    row.edges = move edges
+    row
+}
+
+priv fn sdc_outputs(row: FrontSigRow) -> Vec<blood_core.Output> {
+    let facts = blood.NominalShellFacts { flags: blood.SHELL_NEEDS_FIELDS, param_roles: Vec.filled(row.sig.generics.len(), 0u8) }
+    sig_outputs(row.clone(), move facts, false)
+}
+
+priv fn sdc_publish_settled(mut r: WaveRecorder, id: blood_core.DefId, row: FrontSigRow) {
+    let p = member_product(id, .Contract)
+    let outs = sdc_outputs(row)
+    let _ = r.memo.digests.remove(output_key(p, .Signature))
+    let _ = r.memo.digests.remove(output_key(p, .Fields))
+    for out in outs {
+        let key = output_key(p, out.facet)
+        r.memo.digests.insert(key, blood_core.projection(out).digest)
+    }
+    r.settled.insert(p, move outs)
+}
+
+priv fn sdc_field_name(row: FrontSigRow) -> str {
+    match row.sig.node {
+        .Struct { fields, .. } => if fields.len() > 0 { fields[0].name.clone() } else { "" }
+        _ => ""
+    }
+}
+
+@derive(Copy)
+priv struct SdcProbeStage { target: blood_core.DefId }
+
+impl blood_core.Stage<WaveRecorder> for SdcProbeStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, _product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let v = SigsView { dispatch_names: false }
+        let idx = SigsView.row(mut v, mut ctx, stage.target)?
+        SigsView.complete(mut v, mut ctx)?
+        let env = SigsView.finish(move v)
+        let sig = env.sig_view(idx.to_u64())
+        let label = match sig.node {
+            .Struct { fields, .. } => if fields.len() > 0 { fields[0].name.clone() } else { "" }
+            _ => ""
+        }
+        [blood_core.Output { facet: .TypedCore, answer: .Ready(std.bytes.of_str(label)) }]
+    }
+}
+
+test "sig decode cache invalidates across epochs on digest change, absence, refusal and lazy facet" {
+    let (fence, probe) = spine_probe()
+    let id = blood_core.DefId { hi: 91, lo: 1 }
+    let p = member_product(id, .Contract)
+    let sig_key = output_key(p, .Signature)
+    let fld_key = output_key(p, .Fields)
+    let r = WaveRecorder { at: fence.head, product: probe.product }
+    let row_v1 = sdc_struct_row(id, 1, "first", [])
+    sdc_publish_settled(mut r, id, row_v1.clone())
+
+    // Round 0: cold decode populates both signature and fields entries.
+    let got_v1 = FrontReads.layout(mut r, id)? ?? fail NotFound {}
+    assert sdc_field_name(got_v1) == "first"
+    assert r.memo.signatures.contains(id) && r.memo.fields.contains(id)
+    let sig_dig_v1 = r.memo.digests.get_cloned(sig_key) ?? fail NotFound {}
+    let fld_dig_v1 = r.memo.digests.get_cloned(fld_key) ?? fail NotFound {}
+
+    // Round 1 (same digest): retains entry, refreshes verified epoch, and still records both reads.
+    WaveRecorder.retry(mut r)
+    r.memo.epoch += 1
+    let got_v1b = FrontReads.layout(mut r, id)? ?? fail NotFound {}
+    assert sdc_field_name(got_v1b) == "first"
+    let v_sig = r.memo.signatures.get_view(id)
+    let v_fld = r.memo.fields.get_view(id)
+    assert v_sig is .Some(h) && h.verified == 1 && v_fld is .Some(h2) && h2.verified == 1
+    assert r.reads == [
+        blood_core.Read { selector: .Output(sig_key), seen: .Present(sig_dig_v1) }
+        blood_core.Read { selector: .Output(fld_key), seen: .Present(fld_dig_v1) }
+    ]
+
+    // Round 2 (digest change on fields and signature): stale entries invalidated and replaced.
+    WaveRecorder.retry(mut r)
+    r.memo.epoch += 1
+    let row_v2 = sdc_struct_row(id, 2, "second", [])
+    sdc_publish_settled(mut r, id, row_v2.clone())
+    let sig_dig_v2 = r.memo.digests.get_cloned(sig_key) ?? fail NotFound {}
+    let fld_dig_v2 = r.memo.digests.get_cloned(fld_key) ?? fail NotFound {}
+    assert sig_dig_v2 != sig_dig_v1 && fld_dig_v2 != fld_dig_v1
+    let got_v2 = FrontReads.layout(mut r, id)? ?? fail NotFound {}
+    assert sdc_field_name(got_v2) == "second"
+    assert r.reads == [
+        blood_core.Read { selector: .Output(sig_key), seen: .Present(sig_dig_v2) }
+        blood_core.Read { selector: .Output(fld_key), seen: .Present(fld_dig_v2) }
+    ]
+
+    // Round 3 (lazy facet: digest present, payload omitted from settled rows): must demand, not hit cache.
+    WaveRecorder.retry(mut r)
+    r.memo.epoch += 1
+    let sig_only = [out.clone() for out in sdc_outputs(row_v2.clone()) if out.facet is .Signature]
+    r.settled.insert(p, move sig_only)
+    assert (try FrontReads.layout(mut r, id)) is .Err(.Need(_))
+    assert r.demands == [.Output(fld_key)]
+    assert !r.memo.fields.contains(id)
+
+    // Round 4 (refused sibling facet): must fail and drop cached signature.
+    sdc_publish_settled(mut r, id, row_v2.clone())
+    WaveRecorder.retry(mut r)
+    let _ = FrontReads.signature(mut r, id)?
+    WaveRecorder.retry(mut r)
+    r.memo.epoch += 1
+    let refused_rows = sdc_outputs(row_v2.clone())
+    refused_rows.push(blood_core.Output { facet: .Diagnostics, answer: .Rejected([]) })
+    r.settled.insert(p, move refused_rows)
+    assert (try FrontReads.signature(mut r, id)) is .Err(.Need(_))
+    assert !r.memo.signatures.contains(id)
+
+    // Round 5 (settled absence): must drop cached signature and record Absent.
+    sdc_publish_settled(mut r, id, row_v2.clone())
+    WaveRecorder.retry(mut r)
+    let _ = FrontReads.signature(mut r, id)?
+    WaveRecorder.retry(mut r)
+    r.memo.epoch += 1
+    let _ = r.memo.digests.remove(sig_key)
+    let _ = r.memo.digests.remove(fld_key)
+    r.settled.insert(p, [])
+    assert FrontReads.signature(mut r, id)? is .None
+    assert !r.memo.signatures.contains(id)
+    assert r.reads == [blood_core.Read { selector: .Output(sig_key), seen: .Absent }]
+}
+
+test "sig decode cache retains across warm frontier_batch rounds and invalidates on digest change" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 92, "sdc", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let fence = owner.view().fence()
+            let req = cutoff_request()
+            let cache = engine_fresh(CacheStamp.of(owner), req.clone())
+            let wave = Wave { domains: req.domains, parameters: Map.new(), reconcile: false }
+            let f = ReadyFrontier {}
+            let id = blood_core.DefId { hi: 92, lo: 1 }
+            let p = member_product(id, .Contract)
+            let sig_key = output_key(p, .Signature)
+            let caller = member_product(blood_core.DefId { hi: 92, lo: 2 }, .Check)
+            let stage = SdcProbeStage { target: id }
+
+            // Seed v1 into wave.computed + wave.memo.digests.
+            let outs_v1 = sdc_outputs(sdc_struct_row(id, 1, "alpha", []))
+            for out in outs_v1 { wave.memo.digests.insert(output_key(p, out.facet), blood_core.projection(out).digest) }
+            let sig_dig_v1 = wave.memo.digests.get_cloned(sig_key) ?? fail NotFound {}
+            wave.computed.insert(p, move outs_v1)
+
+            // Round 1 (0 settlements): pools v1 into `wave.shared_front`; lane epoch stays 0.
+            let r1 = frontier_batch(mut owner, mut wave, mut f, stage, [Claim { product: caller, gap: .None }], [], 1)?
+            assert f.lanes.len() == 1 && f.lanes[0].memo.epoch == 0 && f.last_produced == 0
+            assert f.lanes[0].memo.signatures.len() == 0 && f.lanes[0].memo.fields.len() == 0
+            assert wave.shared_front.signatures.contains(id) && wave.shared_front.fields.contains(id)
+            match r1.slots[0] {
+                .Some(Ticket { answer: .Ready(prop1), .. }) => {
+                    assert prop1.outputs[0].answer == .Ready(std.bytes.of_str("alpha"))
+                }
+                _ => assert false
+            }
+
+            // Round 2 (same digest, 0 settlements): retains pooled v1 with epoch 0, still recording reads in Tracked proposal.
+            let r2 = frontier_batch(mut owner, mut wave, mut f, stage, [Claim { product: caller, gap: .None }], [], 1)?
+            assert f.lanes[0].memo.epoch == 0 && f.last_produced == 0
+            assert wave.shared_front.signatures.get_view(id) is .Some(hit_r2) && hit_r2.0.seen == .Present(sig_dig_v1)
+            assert wave.shared_front.fields.contains(id)
+            match r2.slots[0] {
+                .Some(Ticket { answer: .Ready(prop2), .. }) => {
+                    assert prop2.outputs[0].answer == .Ready(std.bytes.of_str("alpha"))
+                    assert prop2.evidence is .Tracked(entry) && entry.key.reads.contains(blood_core.Read { selector: .Output(sig_key), seen: .Present(sig_dig_v1) })
+                }
+                _ => assert false
+            }
+
+            // Round 3 (v2 settles via accept_task): evicts pooled v1, bumps produced, expires lanes to epoch 1, returns beta.
+            let outs_v2 = sdc_outputs(sdc_struct_row(id, 2, "beta", []))
+            let sig_dig_v2: Option<blood_core.ContentDigest> = .None
+            for out in outs_v2 {
+                if out.facet is .Signature { sig_dig_v2 = .Some(blood_core.projection(out).digest) }
+            }
+            let want_sig_v2 = sig_dig_v2 ?? fail NotFound {}
+            let prop_v2 = blood_core.Proposal { fence, outputs: move outs_v2, evidence: .RunOnly(.UnknownReach) }
+            accept_task(mut cache, mut wave, p, move prop_v2)?
+            assert wave.produced.len() == 1
+            assert !wave.shared_front.signatures.contains(id) && !wave.shared_front.fields.contains(id)
+            wave.gap = .None
+            let r3 = frontier_batch(mut owner, mut wave, mut f, stage, [Claim { product: caller, gap: .None }], [], 1)?
+            assert f.lanes[0].memo.epoch == 1 && f.last_produced == 1
+            assert wave.shared_front.signatures.get_view(id) is .Some(hit_r3) && hit_r3.0.seen == .Present(want_sig_v2)
+            assert wave.shared_front.fields.contains(id)
+            match r3.slots[0] {
+                .Some(Ticket { answer: .Ready(prop3), .. }) => {
+                    assert prop3.outputs[0].answer == .Ready(std.bytes.of_str("beta"))
+                    assert prop3.evidence is .Tracked(entry) && entry.key.reads.contains(blood_core.Read { selector: .Output(sig_key), seen: .Present(want_sig_v2) })
+                }
+                _ => assert false
+            }
+            cache.close()
+        }
+    }
+}
+
+test "sig decode cache bypasses active SCC ring members and never caches tentative ring rows" {
+    let (fence, probe) = spine_probe()
+    let peer_id = blood_core.DefId { hi: 93, lo: 1 }
+    let other_id = blood_core.DefId { hi: 93, lo: 2 }
+    let peer_p = member_product(peer_id, .Contract)
+    let sig_key = output_key(peer_p, .Signature)
+    let r = WaveRecorder { at: fence.head, product: probe.product }
+    sdc_publish_settled(mut r, peer_id, sdc_struct_row(peer_id, 1, "settled", []))
+    let _ = FrontReads.layout(mut r, peer_id)?
+    assert r.memo.signatures.contains(peer_id) && r.memo.fields.contains(peer_id)
+
+    // Place peer_p in active ring with tentative empty outputs: must bypass cached settled entry and record peer.
+    WaveRecorder.retry(mut r)
+    r.ring.insert(peer_p, [])
+    assert FrontReads.signature(mut r, peer_id)? is .None
+    assert r.peers == [sig_key] && r.reads.len() == 0
+
+    // With tentative non-empty outputs for a fresh peer_id not yet cached: must not insert into memo.
+    let fresh_id = blood_core.DefId { hi: 93, lo: 3 }
+    let fresh_p = member_product(fresh_id, .Contract)
+    WaveRecorder.retry(mut r)
+    r.ring.insert(fresh_p, sdc_outputs(sdc_struct_row(fresh_id, 3, "tentative", [])))
+    let got = FrontReads.layout(mut r, fresh_id)? ?? fail NotFound {}
+    assert sdc_field_name(got) == "tentative"
+    assert !r.memo.signatures.contains(fresh_id) && !r.memo.fields.contains(fresh_id)
+    assert r.peers.len() == 2 && r.reads.len() == 0
+
+    // Inside a non-empty ring, an unverified cross-epoch entry for a non-member is bypassed even when settled matches.
+    WaveRecorder.retry(mut r)
+    r.ring.clear()
+    sdc_publish_settled(mut r, other_id, sdc_struct_row(other_id, 1, "old", []))
+    let _ = FrontReads.signature(mut r, other_id)?
+    let other_sig_key = output_key(member_product(other_id, .Contract), .Signature)
+    // While a ring is active, revalidate_signature refuses cross-epoch revalidation even for a non-member.
+    WaveRecorder.retry(mut r)
+    r.memo.epoch += 1
+    r.ring.insert(peer_p, [])
+    let other_read = match r.memo.signatures.get_view(other_id) { .Some(h) => h.read, .None => fail NotFound {} }
+    assert !revalidate_signature(mut r, other_id, other_sig_key, other_read)
+    sdc_publish_settled(mut r, other_id, sdc_struct_row(other_id, 2, "new", []))
+    let got_other = FrontReads.layout(mut r, other_id)? ?? fail NotFound {}
+    assert sdc_field_name(got_other) == "new"
+}
+
+priv fn sdc_empty_row(id: blood_core.DefId) -> FrontSigRow {
+    spine_row(as_lineage(id), .Struct { origin: blood.NominalOrigin { a: id.hi, b: 1 }, fields: [], ownership: .Affine })
+}
+
+priv fn sdc_fill_memo(mut memo: FrontMemo, sig_count: u64, fields_count: u64, id_base: u64) {
+    let dummy_read = blood_core.Read {
+        selector: .Output(output_key(member_product(blood_core.DefId { hi: 94, lo: 1 }, .Contract), .Signature))
+        seen: .Present(blood_core.ContentDigest { a: 94, b: 1, c: 0, d: 0 })
+    }
+    let ep = memo.epoch
+    for i in 0..sig_count {
+        let id = blood_core.DefId { hi: 94, lo: id_base + i }
+        memo.signatures.insert(id, HotSignature { read: dummy_read, row: SigShellRow { row: sdc_empty_row(id), facts: .None }, verified: ep })
+    }
+    for i in 0..fields_count {
+        let id = blood_core.DefId { hi: 95, lo: id_base + i }
+        memo.fields.insert(id, HotFields { read: dummy_read, row: sdc_empty_row(id), verified: ep })
+    }
+}
+
+@derive(Copy)
+priv struct SdcBudgetStage {
+    priv sig_count: u64
+    priv fields_count: u64
+    priv id_base: u64
+    priv bump_odd: bool
+}
+
+impl blood_core.Stage<WaveRecorder> for SdcBudgetStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        let slot = match product.subject {
+            .Member(id) => id.lo
+            _ => 0u64
+        }
+        let extra = if stage.bump_odd && (slot % 2 == 1) { 1u64 } else { 0u64 }
+        sdc_fill_memo(mut ctx.memo, stage.sig_count + extra, stage.fields_count + extra, stage.id_base)
+        [blood_core.Output { facet: .TypedCore, answer: .Ready([]) }]
+    }
+}
+
+priv fn sdc_retained_totals(lanes: [Lane]) -> (u64, u64) {
+    let sigs = 0u64
+    let fields = 0u64
+    for i in 0..lanes.len {
+        sigs += lanes[i].memo.signatures.len()
+        fields += lanes[i].memo.fields.len()
+    }
+    (sigs, fields)
+}
+
+test "sig decode cache enforces bounded eviction in Lane.trim" {
+    let lane = Lane {}
+    // Reconcile mode retains the fixed 4096/2048 per-lane ceiling regardless of worker count.
+    let sig_share_64 = lane_budget(TOTAL_WARM_SIG_LIMIT, WARM_SIG_LIMIT, 64)
+    let fld_share_64 = lane_budget(TOTAL_WARM_FIELDS_LIMIT, WARM_FIELDS_LIMIT, 64)
+    assert sig_share_64 < LANE_SIG_LIMIT && fld_share_64 < LANE_FIELDS_LIMIT
+    sdc_fill_memo(mut lane.memo, sig_share_64 + 1, fld_share_64 + 1, 1)
+    lane.trim(64, true)
+    assert lane.memo.signatures.len() == sig_share_64 + 1 && lane.memo.fields.len() == fld_share_64 + 1
+    // A fresh lane at epoch 0 in warm mode must still trim against the shared warm budget.
+    lane.trim(64, false)
+    assert lane.memo.signatures.len() == 0 && lane.memo.fields.len() == 0
+    sdc_fill_memo(mut lane.memo, LANE_SIG_LIMIT + 1, LANE_FIELDS_LIMIT + 1, 1)
+    lane.trim(8, true)
+    assert lane.memo.signatures.len() == 0 && lane.memo.fields.len() == 0
+    // Warm mode at epoch 0 with <= 8 workers allows up to WARM_SIG_LIMIT / WARM_FIELDS_LIMIT.
+    sdc_fill_memo(mut lane.memo, LANE_SIG_LIMIT + 1, LANE_FIELDS_LIMIT + 1, 1)
+    lane.trim(8, false)
+    assert lane.memo.signatures.len() == LANE_SIG_LIMIT + 1 && lane.memo.fields.len() == LANE_FIELDS_LIMIT + 1
+    lane.memo.epoch = 2
+    sdc_fill_memo(mut lane.memo, WARM_SIG_LIMIT + 1, WARM_FIELDS_LIMIT + 1, 1)
+    lane.trim(8, false)
+    assert lane.memo.signatures.len() == 0 && lane.memo.fields.len() == 0
+    assert lane_budget(TOTAL_WARM_SIG_LIMIT, WARM_SIG_LIMIT, 1) == WARM_SIG_LIMIT
+    assert lane_budget(TOTAL_WARM_SIG_LIMIT, WARM_SIG_LIMIT, 8) == WARM_SIG_LIMIT
+    assert lane_budget(TOTAL_WARM_SIG_LIMIT, WARM_SIG_LIMIT, 32) == TOTAL_WARM_SIG_LIMIT / 32
+    assert lane_budget(TOTAL_WARM_FIELDS_LIMIT, WARM_FIELDS_LIMIT, 32) == TOTAL_WARM_FIELDS_LIMIT / 32
+    assert sig_share_64 == TOTAL_WARM_SIG_LIMIT / 64 && fld_share_64 == TOTAL_WARM_FIELDS_LIMIT / 64
+}
+
+test "sig decode cache enforces shared warm budget across fresh wide then narrow frontier_batch" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", 97, "sdc-budget", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store")?
+            let req = cutoff_request()
+            let workers = 64u64
+            let sig_share = lane_budget(TOTAL_WARM_SIG_LIMIT, WARM_SIG_LIMIT, workers)
+            let fld_share = lane_budget(TOTAL_WARM_FIELDS_LIMIT, WARM_FIELDS_LIMIT, workers)
+            let wide_tasks = [Claim { product: member_product(blood_core.DefId { hi: 99, lo: i }, .Check), gap: .None } for i in 0..workers]
+            let narrow = Claim { product: member_product(blood_core.DefId { hi: 99, lo: 1000 }, .Check), gap: .None }
+
+            // Round 1: fresh 64-lane warm batch (all lanes start at epoch 0).
+            // Fill `wave.shared_front` to capacity so per-lane overflow stays in the lanes instead
+            // of draining into the shared pool. Even lanes stop at the exact warm share; odd lanes
+            // exceed it by 1 while staying far below the 4096/2048 reconcile ceiling and must still be evicted.
+            let wave = Wave { domains: req.domains, parameters: Map.new(), reconcile: false }
+            let fill_read = blood_core.Read {
+                selector: .Output(output_key(member_product(blood_core.DefId { hi: 194, lo: 0 }, .Contract), .Signature))
+                seen: .Present(blood_core.ContentDigest { a: 194, b: 0, c: 0, d: 0 })
+            }
+            for i in 0..SHARED_SIG_LIMIT {
+                let fid = blood_core.DefId { hi: 194, lo: i }
+                wave.shared_front.signatures.insert(fid, (fill_read, SigShellRow { row: sdc_empty_row(fid), facts: .None }))
+            }
+            for i in 0..SHARED_FIELDS_LIMIT {
+                let fid = blood_core.DefId { hi: 195, lo: i }
+                wave.shared_front.fields.insert(fid, (fill_read, sdc_empty_row(fid)))
+            }
+            let f = ReadyFrontier {}
+            let wide_stage = SdcBudgetStage { sig_count: sig_share, fields_count: fld_share, id_base: 1, bump_odd: true }
+            let r1 = frontier_batch(mut owner, mut wave, mut f, wide_stage, wide_tasks.view_of(), [], workers)?
+            assert r1.active == workers && f.lanes.len() == workers && f.last_produced == 0
+            assert f.lanes[0].memo.signatures.len() == sig_share && f.lanes[0].memo.fields.len() == fld_share
+            assert f.lanes[1].memo.signatures.len() == 0 && f.lanes[1].memo.fields.len() == 0
+            for i in 0..workers {
+                assert f.lanes[i].memo.epoch == 0
+                assert f.lanes[i].memo.signatures.len() <= sig_share
+                assert f.lanes[i].memo.fields.len() <= fld_share
+            }
+            let (sigs1, flds1) = sdc_retained_totals(f.lanes.view_of())
+            assert sigs1 == (workers / 2) * sig_share && flds1 == (workers / 2) * fld_share
+            assert sigs1 <= TOTAL_WARM_SIG_LIMIT && flds1 <= TOTAL_WARM_FIELDS_LIMIT
+
+            // Round 2: narrow warm batch after a settlement expires all 64 lanes and leaves 63 idle.
+            // Lane 0 must still trim against the 64-lane share, and totals across all retained lanes stay bounded.
+            let _ = wave.produced.insert(member_product(blood_core.DefId { hi: 99, lo: 2001 }, .Check))
+            let over_stage = SdcBudgetStage { sig_count: sig_share + 1, fields_count: fld_share + 1, id_base: 100_000, bump_odd: false }
+            let r2 = frontier_batch(mut owner, mut wave, mut f, over_stage, [narrow], [], 1)?
+            assert r2.active == 1 && f.lanes.len() == workers && f.last_produced == 1
+            assert f.lanes[0].memo.signatures.len() == 0 && f.lanes[0].memo.fields.len() == 0
+            for i in 0..workers {
+                assert f.lanes[i].memo.epoch == 1
+                assert f.lanes[i].memo.signatures.len() <= sig_share
+                assert f.lanes[i].memo.fields.len() <= fld_share
+            }
+            let (sigs2, flds2) = sdc_retained_totals(f.lanes.view_of())
+            assert sigs2 == (workers / 2 - 1) * sig_share && flds2 == (workers / 2 - 1) * fld_share
+            assert sigs2 <= TOTAL_WARM_SIG_LIMIT && flds2 <= TOTAL_WARM_FIELDS_LIMIT
+
+            // Epoch saturation clears retained maps cleanly and wraps to 0 without reverting to reconcile limits.
+            sdc_fill_memo(mut f.lanes[0].memo, 1, 1, 200_000)
+            f.lanes[0].memo.epoch = std.u64.MAX
+            let _ = wave.produced.insert(member_product(blood_core.DefId { hi: 99, lo: 2002 }, .Check))
+            let _ = frontier_batch(mut owner, mut wave, mut f, SdcBudgetStage { sig_count: 0, fields_count: 0, id_base: 0, bump_odd: false }, [narrow], [], 1)?
+            assert f.lanes[0].memo.epoch == 0 && f.last_produced == 2
+            assert f.lanes[0].memo.signatures.len() == 0 && f.lanes[0].memo.fields.len() == 0
+            let _ = frontier_batch(mut owner, mut wave, mut f, over_stage, [narrow], [], 1)?
+            assert f.lanes[0].memo.epoch == 0 && f.lanes[0].memo.signatures.len() == 0 && f.lanes[0].memo.fields.len() == 0
+            let _ = wave.produced.insert(member_product(blood_core.DefId { hi: 99, lo: 2003 }, .Check))
+            let _ = frontier_batch(mut owner, mut wave, mut f, over_stage, [narrow], [], 1)?
+            assert f.lanes[0].memo.epoch == 1 && f.last_produced == 3
+            assert f.lanes[0].memo.signatures.len() == 0 && f.lanes[0].memo.fields.len() == 0
+
+            // Reconcile mode keeps epoch at 0 and pools the rows every lane decoded into one
+            // deduplicated shared front cache instead of 64 per-lane copies.
+            let rec_wave = Wave { domains: req.domains, parameters: Map.new(), reconcile: true }
+            let f_rec = ReadyFrontier {}
+            let rec_stage = SdcBudgetStage { sig_count: sig_share + 1, fields_count: fld_share + 1, id_base: 1, bump_odd: false }
+            let r_rec = frontier_batch(mut owner, mut rec_wave, mut f_rec, rec_stage, wide_tasks.view_of(), [], workers)?
+            assert r_rec.active == workers && f_rec.lanes.len() == workers
+            for i in 0..workers {
+                assert f_rec.lanes[i].memo.epoch == 0
+                assert f_rec.lanes[i].memo.signatures.len() == 0 && f_rec.lanes[i].memo.fields.len() == 0
+            }
+            assert rec_wave.shared_front.signatures.len() == sig_share + 1 && rec_wave.shared_front.fields.len() == fld_share + 1
+
+            // Switching to a narrow warm batch also trims idle lanes retained over the warm share.
+            for i in 0..workers {
+                sdc_fill_memo(mut f_rec.lanes[i].memo, sig_share + 1, fld_share + 1, 1)
+            }
+            let (sigs_before, flds_before) = sdc_retained_totals(f_rec.lanes.view_of())
+            assert sigs_before == workers * (sig_share + 1) && flds_before == workers * (fld_share + 1)
+            let _ = frontier_batch(mut owner, mut wave, mut f_rec, SdcBudgetStage { sig_count: 0, fields_count: 0, id_base: 0, bump_odd: false }, [narrow], [], 1)?
+            let (sigs_after, flds_after) = sdc_retained_totals(f_rec.lanes.view_of())
+            assert f_rec.lanes.len() == workers && sigs_after == 0 && flds_after == 0
+        }
+    }
+}
+
+test "sig decode cache preserves exact read-recording parity with uncached traversal" {
+    let (fence, probe) = spine_probe()
+    let a = blood_core.DefId { hi: 96, lo: 1 }
+    let b = blood_core.DefId { hi: 96, lo: 2 }
+    let c = blood_core.DefId { hi: 96, lo: 3 }
+    let missing = blood_core.DefId { hi: 96, lo: 4 }
+    let r_warm = WaveRecorder { at: fence.head, product: probe.product }
+    let r_cold = WaveRecorder { at: fence.head, product: probe.product }
+    let row_c = spine_row(as_lineage(c), .Test { params: [] })
+    let row_b = sdc_struct_row(b, 2, "b", [.Some(as_lineage(c))])
+    let row_a = sdc_struct_row(a, 1, "a", [.Some(as_lineage(b))])
+    sdc_publish_settled(mut r_warm, c, row_c.clone())
+    sdc_publish_settled(mut r_warm, b, row_b.clone())
+    sdc_publish_settled(mut r_warm, a, row_a.clone())
+    sdc_publish_settled(mut r_cold, c, row_c.clone())
+    sdc_publish_settled(mut r_cold, b, row_b.clone())
+    sdc_publish_settled(mut r_cold, a, row_a.clone())
+
+    // Seed warm cache on epoch 0, then bump to epoch 1 for cross-round parity check.
+    let v_seed = SigsView { dispatch_names: false }
+    let _ = SigsView.row(mut v_seed, mut r_warm, a)?
+    SigsView.complete(mut v_seed, mut r_warm)?
+    let _ = SigsView.finish(move v_seed)
+    WaveRecorder.retry(mut r_warm)
+    r_warm.memo.epoch += 1
+
+    let v_warm = SigsView { dispatch_names: false }
+    let v_cold = SigsView { dispatch_names: false }
+    let _ = SigsView.row(mut v_warm, mut r_warm, a)?
+    SigsView.complete(mut v_warm, mut r_warm)?
+    let _ = SigsView.row(mut v_cold, mut r_cold, a)?
+    SigsView.complete(mut v_cold, mut r_cold)?
+    assert r_warm.reads == r_cold.reads
+    assert r_warm.peers == r_cold.peers
+    assert r_warm.demands == r_cold.demands
+    let env_warm = SigsView.finish(move v_warm)
+    let env_cold = SigsView.finish(move v_cold)
+    assert env_warm.defs == env_cold.defs && env_warm.lineages == env_cold.lineages
+    let key_warm = blood_core.cache_key(probe, r_warm.reads.clone())?
+    let key_cold = blood_core.cache_key(probe, r_cold.reads.clone())?
+    assert key_warm == key_cold && blood_core.judgment(key_warm)? == blood_core.judgment(key_cold)?
+
+    // Also verify parity when .Fields is missing on a nominal whose .Signature is cached.
+    let row_m = sdc_struct_row(missing, 4, "m", [])
+    let sig_m = [out.clone() for out in sdc_outputs(row_m) if out.facet is .Signature]
+    let pm = member_product(missing, .Contract)
+    r_warm.settled.insert(pm, sig_m.clone())
+    r_cold.settled.insert(pm, move sig_m)
+    WaveRecorder.retry(mut r_warm)
+    let _ = FrontReads.signature(mut r_warm, missing)?
+    WaveRecorder.retry(mut r_warm)
+    WaveRecorder.retry(mut r_cold)
+    r_warm.memo.epoch += 1
+    assert (try FrontReads.layout(mut r_warm, missing)) is .Err(.Inconsistent)
+    assert (try FrontReads.layout(mut r_cold, missing)) is .Err(.Inconsistent)
+    assert r_warm.reads == r_cold.reads
+    assert r_warm.demands == r_cold.demands
+    assert r_warm.invalid == r_cold.invalid
+}
+
+/// A promoted lane keeps its decoded tables' slots, so the next round refills them without
+/// regrowing from empty.
+test "promote_shared_front empties a lane's tables in place and keeps their capacity" {
+    let dst = SharedFrontCache {}
+    let memo = FrontMemo { epoch: 2 }
+    sdc_fill_memo(mut memo, 64, 32, 1)
+    let sig_cap = memo.signatures.capacity()
+    let fld_cap = memo.fields.capacity()
+    assert sig_cap != 0 && fld_cap != 0
+    promote_shared_front(mut dst, mut memo)
+    assert dst.signatures.len() == 64 && dst.fields.len() == 32
+    assert memo.signatures.len() == 0 && memo.fields.len() == 0
+    assert memo.signatures.capacity() == sig_cap && memo.fields.capacity() == fld_cap
+    let newest_sig = blood_core.DefId { hi: 94, lo: 64 }
+    let newest_fields = blood_core.DefId { hi: 95, lo: 32 }
+    assert dst.signatures.keys_view()[0] == newest_sig && dst.fields.keys_view()[0] == newest_fields
+    // The next round's rows land in the kept tables; already shared rows are dropped, not kept.
+    sdc_fill_memo(mut memo, 64, 32, 1)
+    assert memo.signatures.capacity() == sig_cap && memo.fields.capacity() == fld_cap
+    promote_shared_front(mut dst, mut memo)
+    assert dst.signatures.len() == 64 && memo.signatures.len() == 0 && memo.fields.len() == 0
+}
+
+/// Every settled digest stays on the wave, however small the answer, so a reader of a settled
+/// facet records it without re-packing and re-hashing the payload.
+test "store_task keeps the digest of every settled output, small ones included" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = gc_pin()?
+            let cache = engine_fresh(pin, request)
+            let wave = Wave { domains: request.domains, parameters: Map.new(), publication: .ReadOnly }
+            let provider = member_product(blood_core.DefId { hi: 7, lo: 1 }, .Instance)
+            let probe = blood_core.Probe { product: provider, domain: wave.domains.at(.Instance) }
+            let key = output_key(provider, .Body)
+            let expected = blood_core.projection(blood_core.Output { facet: .Body, answer: .Ready(std.bytes.of_str("small")) }).digest
+            let source = output_key(member_product(blood_core.DefId { hi: 7, lo: 1 }, .Check), .TypedCore)
+            let src_digest = blood_core.digest("test.source", b"seed")
+            let producer = WaveRecorder { at: pin.fence.head, product: provider,
+                reads: [blood_core.Read { selector: .Output(source), seen: .Present(src_digest) }] }
+            let proposal = WaveRecorder.finish(move producer, pin.fence, probe, [blood_core.Output { facet: .Body, answer: .Ready(std.bytes.of_str("small")) }])?
+            accept_task(mut cache, mut wave, provider, move proposal)?
+            assert wave.memo.digests.get_cloned(key) == .Some(expected)
+            let caller = member_product(blood_core.DefId { hi: 7, lo: 2 }, .Link)
+            let r = WaveRecorder { at: pin.fence.head, product: caller, settled: move wave.computed, memo: move wave.memo }
+            assert blood_core.Reads.observe(mut r, .Output(key))? is .Some(.Ready(_))
+            assert r.reads == [blood_core.Read { selector: .Output(key), seen: .Present(expected) }]
+        }
+    }
+}
+
+priv fn sdc_promote_id(lo: u64) -> blood_core.DefId { blood_core.DefId { hi: 95, lo } }
+
+test "promote_shared_front moves verified rows in lane order, keeps stale and overflow rows, drops duplicates" {
+    let read = blood_core.Read {
+        selector: .Output(output_key(member_product(blood_core.DefId { hi: 95, lo: 0 }, .Contract), .Signature))
+        seen: .Present(blood_core.ContentDigest { a: 95, b: 0, c: 0, d: 0 })
+    }
+    let dst = SharedFrontCache {}
+    let memo = FrontMemo { epoch: 3 }
+    memo.signatures.insert(sdc_promote_id(1), HotSignature { read, row: SigShellRow { row: sdc_empty_row(sdc_promote_id(1)), facts: .None }, verified: 3 })
+    memo.signatures.insert(sdc_promote_id(2), HotSignature { read, row: SigShellRow { row: sdc_empty_row(sdc_promote_id(2)), facts: .None }, verified: 2 })
+    memo.signatures.insert(sdc_promote_id(3), HotSignature { read, row: SigShellRow { row: sdc_empty_row(sdc_promote_id(3)), facts: .None }, verified: 3 })
+    dst.signatures.insert(sdc_promote_id(3), (read, SigShellRow { row: sdc_empty_row(sdc_promote_id(3)), facts: .None }))
+    memo.bindings.insert(sdc_promote_id(4), HotBinding { read, name: .None })
+    memo.bindings.insert(sdc_promote_id(5), HotBinding { read, name: .None })
+    promote_shared_front(mut dst, mut memo)
+    // Verified rows move, the stale one stays local, the duplicate is dropped.
+    assert dst.signatures.len() == 2 && dst.signatures.keys_view()[1] == sdc_promote_id(1)
+    assert memo.signatures.len() == 1 && memo.signatures.contains(sdc_promote_id(2))
+    assert dst.bindings.len() == 2 && memo.bindings.len() == 0
+    // A lane's rows reach `dst` newest first.
+    assert dst.bindings.keys_view()[0] == sdc_promote_id(5) && dst.bindings.keys_view()[1] == sdc_promote_id(4)
+
+    // A table one short of its limit takes one row, the lane's newest; the overflow stays in the lane.
+    for i in 0..SHARED_FIELDS_LIMIT - 1 { dst.fields.insert(blood_core.DefId { hi: 96, lo: i }, (read, sdc_empty_row(sdc_promote_id(0)))) }
+    memo.fields.insert(sdc_promote_id(6), HotFields { read, row: sdc_empty_row(sdc_promote_id(6)), verified: 3 })
+    memo.fields.insert(sdc_promote_id(7), HotFields { read, row: sdc_empty_row(sdc_promote_id(7)), verified: 3 })
+    promote_shared_front(mut dst, mut memo)
+    assert dst.fields.len() == SHARED_FIELDS_LIMIT && dst.fields.contains(sdc_promote_id(7))
+    assert memo.fields.len() == 1 && memo.fields.contains(sdc_promote_id(6))
+    // A full table is skipped without touching the lane.
+    promote_shared_front(mut dst, mut memo)
+    assert memo.fields.len() == 1
+}
+
+test "a serial ring solve keeps the frontier's lanes and expires their rows only on a warm wave" {
+    let lanes: Vec<Lane> = [Lane {}, Lane {}]
+    sdc_fill_memo(mut lanes[0].memo, 3, 2, 1)
+    lanes[1].programs.push([])
+    // Reconcile answers only append, so every lane keeps its rows, epoch and programs.
+    reset_lanes_for_ring(mut lanes, true)
+    assert lanes.len() == 2 && lanes[0].memo.epoch == 0 && lanes[1].memo.epoch == 0
+    assert lanes[0].memo.signatures.len() == 3 && lanes[0].memo.fields.len() == 2 && lanes[1].programs.len() == 1
+    // A warm wave keeps the lanes and their tables, but every row revalidates before reuse.
+    reset_lanes_for_ring(mut lanes, false)
+    assert lanes.len() == 2 && lanes[0].memo.epoch == 1 && lanes[1].memo.epoch == 1
+    assert lanes[0].memo.signatures.len() == 3 && lanes[0].memo.fields.len() == 2
+    assert lanes[1].programs.len() == 0 && lanes[1].memo.programs.len() == 0
+    // At saturation the tables clear instead of wrapping onto a stamp a row still holds.
+    lanes[0].memo.epoch = std.u64.MAX
+    reset_lanes_for_ring(mut lanes, false)
+    assert lanes[0].memo.epoch == 0 && lanes[0].memo.signatures.len() == 0 && lanes[0].memo.fields.len() == 0
+    assert lanes[1].memo.epoch == 2
+}
+
+test "the wave's observation tables assign exactly the ordinals the interner alone does" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = gc_pin()?
+            let plain = engine_fresh(pin, request)
+            let cache = engine_fresh(pin, request)
+            // A reservation moves slots only, never an ordinal.
+            cache.ordinals.reserve(4096)
+            let obs = ObsTables {}
+            let owner = blood_core.DefId { hi: 41, lo: 1 }
+            let provider = member_product(owner, .Contract)
+            let unread = member_product(blood_core.DefId { hi: 41, lo: 9 }, .Contract)
+            let sig = output_key(provider, .Signature)
+            let v1 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v1"))
+            let v2 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v2"))
+            let readers: Vec<blood_core.Product> = []
+            let reads: Vec<blood_core.Read> = []
+            for round in 0..2 {
+                let seen = if round == 0 { v1 } else { v2 }
+                for lo in 2..5 {
+                    let reader = member_product(blood_core.DefId { hi: 41, lo }, .Check)
+                    readers.push(reader)
+                    reads.push(blood_core.Read { selector: .Output(sig), seen })
+                    readers.push(reader)
+                    reads.push(blood_core.Read { selector: .Output(output_key(provider, .Fields)), seen: .Absent })
+                    readers.push(reader)
+                    reads.push(blood_core.Read { selector: .Input(blood.store_v2.member(owner, .Binding)), seen })
+                }
+                // The owner's own check reads the facet as a local, not a foreign, observation.
+                readers.push(member_product(owner, .Check))
+                reads.push(blood_core.Read { selector: .Output(sig), seen })
+            }
+            // A reader still holding the first digest after the provider re-settled.
+            readers.push(member_product(blood_core.DefId { hi: 41, lo: 7 }, .Check))
+            reads.push(blood_core.Read { selector: .Output(sig), seen: v1 })
+            let got: Vec<u32> = []
+            for i in 0..reads.len() {
+                let want = observe_node(mut plain.ordinals, readers[i], reads[i])?
+                let last: Option<LastTask> = .None
+                let id = observe_tabled(mut cache, mut obs, false, readers[i], reads[i], mut last)?
+                assert id == want
+                got.push(id)
+            }
+            assert plain.ordinals.from_ord == cache.ordinals.from_ord
+            // Round one: foreign v1 for every reader, a distinct local id, then a new id after re-settlement.
+            assert got[0] == got[3] && got[0] == got[6] && got[9] != got[0]
+            assert got[10] != got[0] && got[10] == got[13] && got[19] != got[9]
+            assert got[got.len() - 1] == got[0]
+            // Signature and Fields, one side each, and the stale read left the foreign Signature
+            // entry on the digest it last interned. An input observation has no digest, so every
+            // round's foreign Binding read is one entry.
+            assert obs.outs.len() == 3 && obs.ins.len() == 1
+            assert obs.outs.get_cloned(OutObs { key: sig, foreign: true }) == .Some(ObsHit { seen: v1, id: got[0] })
+            assert obs.ins.get_cloned(InObs { key: blood.store_v2.member(owner, .Binding), foreign: true }) == .Some(got[2])
+            // An output nobody read is never interned.
+            let none: Option<LastTask> = .None
+            let idle = provider_task(mut cache.ordinals, unread, mut none)?
+            assert cache.ordinals.find(.Observation { node: .Output { task: idle, facet: .Signature, seen: v1 }, foreign: true })? == 0
+        }
+    }
+}
+
+/// One tracked entry's canonical key, as `WaveRecorder.finish` makes it.
+priv fn sdc_obs_entry(domains: StageDomains, reader: blood_core.Product, move reads: Vec<blood_core.Read>, move peers: Vec<blood_core.OutputKey>) -> blood_core.CacheEntry fails { blood_core.ReadFault } {
+    let probe = blood_core.Probe { product: reader, domain: domains.at(reader.phase) }
+    blood_core.CacheEntry { key: blood_core.cache_key(probe, move reads)?, outputs: [], peers: move peers }
+}
+
+/// Every read of an entry, then its peers, with the owner's own check reading locally.
+priv fn sdc_obs_round(domains: StageDomains, round: u64, sig: blood_core.OutputKey, other: blood_core.Product, binding: blood_core.InputKey, owner: blood_core.DefId) -> Vec<blood_core.CacheEntry> fails { blood_core.ReadFault } {
+    let v1 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v1"))
+    let v2 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v2"))
+    let tickets: Vec<blood_core.CacheEntry> = []
+    for lo in 3..6 {
+        let reader = member_product(blood_core.DefId { hi: 44, lo: lo + 10 * round }, .Check)
+        // Round 2 re-settles the signature; its first reader still holds the old digest.
+        let sig_seen = if round == 2 && lo != 3 { v2 } else { v1 }
+        let other_seen = if lo == 4 { v2 } else { v1 }
+        let reads: Vec<blood_core.Read> = [
+            blood_core.Read { selector: .Output(sig), seen: sig_seen },
+            blood_core.Read { selector: .Output(output_key(sig.provider, .Fields)), seen: .Absent },
+            blood_core.Read { selector: .Input(binding), seen: v1 },
+            blood_core.Read { selector: .Output(output_key(other, .Signature)), seen: other_seen },
+        ]
+        // A facet nobody has tabled yet, among reads that all hit.
+        if round == 1 && lo == 5 { reads.push(blood_core.Read { selector: .Output(output_key(other, .Members)), seen: v1 }) }
+        let peers: Vec<blood_core.OutputKey> = []
+        if lo == 5 { peers.push(output_key(member_product(blood_core.DefId { hi: 44, lo: 90 + round }, .Contract), .Signature)) }
+        tickets.push(sdc_obs_entry(domains, reader, move reads, move peers)?)
+    }
+    let local: Vec<blood_core.Read> = [
+        blood_core.Read { selector: .Output(sig), seen: if round == 2 { v2 } else { v1 } },
+        blood_core.Read { selector: .Input(binding), seen: v1 },
+    ]
+    tickets.push(sdc_obs_entry(domains, member_product(owner, .Check), move local, [])?)
+    tickets
+}
+
+test "a worker's resolution compacts to the same memos and ordinals as Thread 0" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = gc_pin()?
+            let serial = engine_fresh(pin, request)
+            let pooled = engine_fresh(pin, request)
+            let serial_obs = ObsTables {}
+            let pooled_obs = ObsTables { on: true }
+            let owner = blood_core.DefId { hi: 44, lo: 1 }
+            let provider = member_product(owner, .Contract)
+            let sig = output_key(provider, .Signature)
+            let other = member_product(blood_core.DefId { hi: 44, lo: 2 }, .Contract)
+            let binding = blood.store_v2.member(owner, .Binding)
+            let held = 0u64
+            let fast = 0u64
+            let mixed = 0u64
+            for round in 0..3 {
+                let tickets = sdc_obs_round(request.domains, round, sig, other, binding, owner)?
+                // The workers resolve the whole round against the tables as lent before it.
+                let pres: Vec<ObsPre> = []
+                for entry in tickets { pres.push(obs_pre(pooled_obs, entry.key.probe.product, entry.key.reads.view_of())) }
+                pres.reverse()
+                for entry in tickets {
+                    let pre = pres.pop() ?? fail NotFound {}
+                    if pre.holds(pooled, pooled_obs, entry.key.reads.view_of()) {
+                        held += 1
+                        if pre.todo.len() == 0 { fast += 1 } else if pre.todo.len() < entry.key.reads.len() { mixed += 1 }
+                    }
+                    let (want, _) = compact_memo(mut serial, mut serial_obs, entry, [], ObsPre {})?
+                    let (got, sorted) = compact_memo(mut pooled, mut pooled_obs, entry, [], move pre)?
+                    want.reads.sort()
+                    if !sorted { got.reads.sort() }
+                    assert got == want
+                }
+            }
+            assert held == 12 && fast == 2 && mixed == 6
+            assert pooled.ordinals.from_ord == serial.ordinals.from_ord
+            assert pooled.stats.work.observations == serial.stats.work.observations
+            assert pooled.stats.work.absent == serial.stats.work.absent && serial.stats.work.absent == 9
+            // A provider certified after the lend withdraws every resolution made against it.
+            let late: Vec<blood_core.Read> = [blood_core.Read { selector: .Output(sig), seen: blood_core.Presence.Present(blood_core.digest("test.obs", b"v2")) }]
+            let entry = sdc_obs_entry(request.domains, member_product(blood_core.DefId { hi: 44, lo: 70 }, .Check), move late, [])?
+            let pre = obs_pre(pooled_obs, entry.key.probe.product, entry.key.reads.view_of())
+            assert pre.todo.len() == 0 && pre.ids.len() == 1
+            let epoch = pooled_obs.epoch
+            certify_product(mut serial, mut serial_obs, provider, [])
+            certify_product(mut pooled, mut pooled_obs, provider, [])
+            assert pooled_obs.epoch == epoch + 1 && !pre.holds(pooled, pooled_obs, entry.key.reads.view_of())
+            let (want, _) = compact_memo(mut serial, mut serial_obs, entry, [], ObsPre {})?
+            let (got, _) = compact_memo(mut pooled, mut pooled_obs, entry, [], move pre)?
+            assert got == want && pooled.ordinals.from_ord == serial.ordinals.from_ord
+        }
+    }
+}
+
+test "a worker's resolution lifts the same reads and places the library word as Thread 0" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = gc_pin()?
+            let serial = engine_fresh(pin, request)
+            let pooled = engine_fresh(pin, request)
+            let node = Node.Library(blood_core.digest("test.obs", b"library"))
+            serial.library = serial.ordinals.intern(.Observation { node, foreign: false })?
+            pooled.library = pooled.ordinals.intern(.Observation { node, foreign: false })?
+            let serial_obs = ObsTables { lib: true }
+            let pooled_obs = ObsTables { on: true, lib: true }
+            let owner = blood_core.DefId { hi: 45, lo: 1 }
+            let lifted = member_product(owner, .Contract)
+            certify_product(mut serial, mut serial_obs, lifted, [])
+            certify_product(mut pooled, mut pooled_obs, lifted, [])
+            let exact = output_key(member_product(blood_core.DefId { hi: 45, lo: 2 }, .Contract), .Signature)
+            let v1 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v1"))
+            let fast = 0u64
+            let mixed = 0u64
+            for round in 0..2 {
+                let tickets: Vec<blood_core.CacheEntry> = []
+                for lo in 3..5 {
+                    let reader = member_product(blood_core.DefId { hi: 45, lo: lo + 10 * round }, .Check)
+                    let reads: Vec<blood_core.Read> = [
+                        blood_core.Read { selector: .Output(output_key(lifted, .Signature)), seen: v1 },
+                        blood_core.Read { selector: .Output(exact), seen: v1 },
+                        blood_core.Read { selector: .Input(blood.store_v2.member(owner, .Binding)), seen: v1 },
+                    ]
+                    // A library's candidate tier depends on the reader, so it is never tabled.
+                    if lo == 4 { reads.push(blood_core.Read { selector: .Input(blood_core.InputKey { subject: .Member(owner), kind: .Candidates }), seen: v1 }) }
+                    tickets.push(sdc_obs_entry(request.domains, reader, move reads, [])?)
+                }
+                let pres: Vec<ObsPre> = []
+                for entry in tickets { pres.push(obs_pre(pooled_obs, entry.key.probe.product, entry.key.reads.view_of())) }
+                pres.reverse()
+                for entry in tickets {
+                    let pre = pres.pop() ?? fail NotFound {}
+                    if pre.holds(pooled, pooled_obs, entry.key.reads.view_of()) && pre.high != 0 {
+                        if pre.todo.len() == 0 { fast += 1 } else { mixed += 1 }
+                    }
+                    let (want, _) = compact_memo(mut serial, mut serial_obs, entry, [], ObsPre {})?
+                    let (got, sorted) = compact_memo(mut pooled, mut pooled_obs, entry, [], move pre)?
+                    want.reads.sort()
+                    if !sorted { got.reads.sort() }
+                    assert got == want && got.reads.contains(pooled.library)
+                }
+            }
+            assert fast == 1 && mixed == 1
+            assert pooled.ordinals.from_ord == serial.ordinals.from_ord
+            assert pooled.stats.work.high_reads == serial.stats.work.high_reads && serial.stats.work.high_reads == 4
+        }
+    }
+}
+
+test "accepted readers of one settled facet share its interned observation" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = gc_pin()?
+            let cache = engine_fresh(pin, request)
+            let wave = Wave { domains: request.domains, parameters: Map.new(), publication: .WhenClean }
+            let owner = blood_core.DefId { hi: 43, lo: 1 }
+            let sig = output_key(member_product(owner, .Contract), .Signature)
+            let v1 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v1"))
+            let v2 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v2"))
+            let seen = [v1, v1, v2, v1, v1]
+            let ords: Vec<u32> = []
+            for i in 0..seen.len() {
+                // The last reader is the owner's own check: a local read of the same facet.
+                let lo = if i + 1 == seen.len() { 1u64 } else { i + 2 }
+                let reader = member_product(blood_core.DefId { hi: 43, lo }, .Check)
+                let probe = blood_core.Probe { product: reader, domain: wave.domains.at(.Check) }
+                let producer = WaveRecorder { at: pin.fence.head, product: reader,
+                    reads: [blood_core.Read { selector: .Output(sig), seen: seen[i] }] }
+                let proposal = WaveRecorder.finish(move producer, pin.fence, probe, [blood_core.Output { facet: .Verdict, answer: .Ready([]) }])?
+                accept_task(mut cache, mut wave, reader, move proposal)?
+                let memo = read_memo(mut cache, probe)? ?? fail NotFound {}
+                assert memo.reads.len() == 1
+                ords.push(memo.reads[0])
+            }
+            let task = cache.ordinals.task(sig.provider)?.to_u32()
+            let foreign_v1 = cache.ordinals.find(.Observation { node: .Output { task, facet: .Signature, seen: v1 }, foreign: true })?
+            assert foreign_v1 != 0 && ords[0] == foreign_v1 && ords[1] == foreign_v1 && ords[3] == foreign_v1
+            assert ords[2] != foreign_v1 && ords[2] == cache.ordinals.find(.Observation { node: .Output { task, facet: .Signature, seen: v2 }, foreign: true })?
+            assert ords[4] != foreign_v1 && ords[4] == cache.ordinals.find(.Observation { node: .Output { task, facet: .Signature, seen: v1 }, foreign: false })?
+            assert wave.obs.outs.len() == 2
+        }
+    }
+}
+
+priv fn sdc_loan_sig(params: u32) -> Option<blood.FactsSig> {
+    let s = blood.own.empty_sig(params)
+    s.hash = blood.own.sig_hash(s)
+    .Some(s)
+}
+
+priv fn sdc_loan_facts(params: u32) -> BodyFactsSig { BodyFactsSig { sig: sdc_loan_sig(params) } }
+
+priv fn sdc_loan_hash(facts: Option<blood.FactsSig>) -> Option<blood.Hash> {
+    match facts {
+        .Some(f) => .Some(f.hash)
+        .None => .None
+    }
+}
+
+priv fn sdc_publish_loan(mut r: WaveRecorder, id: blood_core.DefId, facts: BodyFactsSig) {
+    let p = member_product(id, .Access)
+    let out = blood_core.Output { facet: .ControlFlowLoan, answer: .Ready(blood_core.packed(facts)) }
+    r.memo.digests.insert(output_key(p, .ControlFlowLoan), blood_core.projection(out).digest)
+    let outs: Vec<blood_core.Output> = [move out]
+    r.settled.insert(p, move outs)
+}
+
+priv fn sdc_app_meta() -> Vec<u8> {
+    blood_core.packed(blood.PkgMeta { id: blood.PackageId.of_root("app"), trust: .User, allow_ffi: false, root: "app", entry: "" })
+}
+
+test "param digests hash each pinned parameter once and replay it on settled and pinned reads" {
+    let (fence, probe) = spine_probe()
+    let key = pkg_meta_key("app")
+    let bytes = sdc_app_meta()
+    let real = blood_core.input_digest(bytes)
+    let params = Map.new<blood_core.InputKey, Vec<u8>>()
+    params.insert(key, bytes.clone())
+    let digests = Map.new<blood_core.InputKey, blood_core.ContentDigest>()
+    let sealed: u64 = 0
+    seal_param_digests(mut digests, mut sealed, params)
+    assert digests.len() == 1 && sealed == 1 && digests.get_cloned(key) == .Some(real)
+    // A sealed key is never hashed again: a planted digest survives a second seal.
+    let planted = blood_core.digest("test.sdc.param", b"planted")
+    digests.insert(key, planted)
+    seal_param_digests(mut digests, mut sealed, params)
+    assert digests.get_cloned(key) == .Some(planted)
+
+    // A settled read replays the sealed digest instead of hashing the bytes again.
+    let h = Horizon { store: blood.store_v2.Store.new(7, "sdc"), parameters: params.clone(), computed: Map.new(), digests: Map.new(), param_digests: digests.clone() }
+    let hit = read_settled(h, fence.head, .Input(key)) ?? fail NotFound {}
+    assert hit.seen == .Present(planted)
+    assert hit.answer is .Some(.Ready(got)) && got == bytes
+    // Without a sealed digest it hashes, so a cold horizon records the same read as before.
+    let cold = Horizon { store: blood.store_v2.Store.new(7, "sdc"), parameters: params.clone(), computed: Map.new(), digests: Map.new() }
+    let miss = read_settled(cold, fence.head, .Input(key)) ?? fail NotFound {}
+    assert miss.seen == .Present(real)
+
+    // A serial recorder hashes a pinned key once and replays the memoized digest after.
+    let r = WaveRecorder { at: fence.head, product: probe.product }
+    r.pinned.insert(key, bytes.clone())
+    assert blood_core.Reads.observe(mut r, .Input(key))? is .Some(.Ready(_))
+    assert r.memo.param_digests.get_cloned(key) == .Some(real)
+    r.memo.param_digests.insert(key, planted)
+    assert blood_core.Reads.observe(mut r, .Input(key))? is .Some(.Ready(_))
+    assert r.reads == [
+        blood_core.Read { selector: .Input(key), seen: .Present(real) }
+        blood_core.Read { selector: .Input(key), seen: .Present(planted) }
+    ]
+}
+
+test "loan cache replays the exact read, revalidates across epochs and bypasses ring peers" {
+    let (fence, probe) = spine_probe()
+    let id = blood_core.DefId { hi: 98, lo: 1 }
+    let p = member_product(id, .Access)
+    let key = output_key(p, .ControlFlowLoan)
+    let row = spine_row(as_lineage(id), .Test { params: [] })
+    let warm = WaveRecorder { at: fence.head, product: probe.product }
+    let cold = WaveRecorder { at: fence.head, product: probe.product }
+    let v1 = sdc_loan_facts(1u32)
+    sdc_publish_loan(mut warm, id, v1)
+    sdc_publish_loan(mut cold, id, v1)
+    let digest_v1 = warm.memo.digests.get_cloned(key) ?? fail NotFound {}
+
+    // A cold decode fills the memo; a hit returns the same summary and records the same read
+    // an uncached traversal does.
+    let first = body_loan(mut warm, id, row.sig)?
+    assert warm.memo.loans.contains(id)
+    let again = body_loan(mut warm, id, row.sig)?
+    assert sdc_loan_hash(first) == sdc_loan_hash(v1.sig) && sdc_loan_hash(again) == sdc_loan_hash(v1.sig)
+    assert blood_core.Reads.observe(mut cold, .Output(key))? is .Some(.Ready(_))
+    assert blood_core.Reads.observe(mut cold, .Output(key))? is .Some(.Ready(_))
+    assert warm.reads == cold.reads
+    assert warm.reads == [
+        blood_core.Read { selector: .Output(key), seen: .Present(digest_v1) }
+        blood_core.Read { selector: .Output(key), seen: .Present(digest_v1) }
+    ]
+
+    // Next round, same digest: the row revalidates, refreshes its epoch and replays the read.
+    WaveRecorder.retry(mut warm)
+    warm.memo.epoch += 1
+    let kept = body_loan(mut warm, id, row.sig)?
+    assert sdc_loan_hash(kept) == sdc_loan_hash(v1.sig)
+    assert warm.memo.loans.get_view(id) is .Some(h) && h.verified == 1
+    assert warm.reads == [blood_core.Read { selector: .Output(key), seen: .Present(digest_v1) }]
+
+    // Next round, a re-settled summary: the stale row is replaced and the new digest recorded.
+    WaveRecorder.retry(mut warm)
+    warm.memo.epoch += 1
+    let v2 = sdc_loan_facts(2u32)
+    sdc_publish_loan(mut warm, id, v2)
+    let digest_v2 = warm.memo.digests.get_cloned(key) ?? fail NotFound {}
+    assert digest_v2 != digest_v1
+    let fresh = body_loan(mut warm, id, row.sig)?
+    assert sdc_loan_hash(fresh) == sdc_loan_hash(v2.sig)
+    assert warm.reads == [blood_core.Read { selector: .Output(key), seen: .Present(digest_v2) }]
+    assert warm.memo.loans.get_view(id) is .Some(h2) && h2.verified == 2
+
+    // An active ring peer bypasses the cached row: no read, one peer, and nothing new is kept.
+    WaveRecorder.retry(mut warm)
+    warm.ring.insert(p, [])
+    assert body_loan(mut warm, id, row.sig)? is .None
+    assert warm.peers == [key] && warm.reads.len() == 0
+    let peer = blood_core.DefId { hi: 98, lo: 2 }
+    let peer_p = member_product(peer, .Access)
+    WaveRecorder.retry(mut warm)
+    warm.ring.insert(peer_p, [])
+    assert body_loan(mut warm, peer, row.sig)? is .None
+    assert !warm.memo.loans.contains(peer)
+}
+
+test "promote_shared_front pools verified loan rows and keeps stale ones in the lane" {
+    let read = blood_core.Read {
+        selector: .Output(output_key(member_product(blood_core.DefId { hi: 98, lo: 0 }, .Access), .ControlFlowLoan))
+        seen: .Present(blood_core.ContentDigest { a: 98, b: 0, c: 0, d: 0 })
+    }
+    let dst = SharedFrontCache {}
+    let memo = FrontMemo { epoch: 2 }
+    let fresh = blood_core.DefId { hi: 98, lo: 3 }
+    let stale = blood_core.DefId { hi: 98, lo: 4 }
+    let dup = blood_core.DefId { hi: 98, lo: 5 }
+    let want = sdc_loan_sig(1u32)
+    memo.loans.insert(fresh, HotLoan { read, sig: want.clone(), verified: 2 })
+    memo.loans.insert(stale, HotLoan { read, sig: .None, verified: 1 })
+    memo.loans.insert(dup, HotLoan { read, sig: .None, verified: 2 })
+    dst.loans.insert(dup, (read, .None))
+    promote_shared_front(mut dst, mut memo)
+    assert dst.loans.len() == 2 && dst.loans.contains(fresh) && dst.loans.contains(dup)
+    assert memo.loans.len() == 1 && memo.loans.contains(stale)
+    assert dst.loans.get_cloned(fresh) is .Some((got_read, got)) && got_read == read && sdc_loan_hash(got) == sdc_loan_hash(want)
+}
+
+test "re-settling an Access product drops its cached loan from the wave and the shared front" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = gc_pin()?
+            let cache = engine_fresh(pin, request)
+            let wave = Wave { domains: request.domains, parameters: Map.new(), publication: .ReadOnly }
+            let id = blood_core.DefId { hi: 98, lo: 7 }
+            let other = blood_core.DefId { hi: 98, lo: 8 }
+            let provider = member_product(id, .Access)
+            let read = blood_core.Read { selector: .Output(output_key(provider, .ControlFlowLoan)), seen: .Present(blood_core.digest("test.sdc.loan", b"v1")) }
+            wave.memo.loans.insert(id, HotLoan { read, sig: .None })
+            wave.memo.loans.insert(other, HotLoan { read, sig: .None })
+            wave.shared_front.loans.insert(id, (read, .None))
+            wave.shared_front.loans.insert(other, (read, .None))
+            let probe = blood_core.Probe { product: provider, domain: wave.domains.at(.Access) }
+            let source = output_key(member_product(id, .Check), .TypedCore)
+            let producer = WaveRecorder { at: pin.fence.head, product: provider,
+                reads: [blood_core.Read { selector: .Output(source), seen: .Present(blood_core.digest("test.source", b"seed")) }] }
+            let facts = sdc_loan_facts(0u32)
+            let proposal = WaveRecorder.finish(move producer, pin.fence, probe, [blood_core.Output { facet: .ControlFlowLoan, answer: .Ready(blood_core.packed(facts)) }])?
+            accept_task(mut cache, mut wave, provider, move proposal)?
+            assert !wave.memo.loans.contains(id) && !wave.shared_front.loans.contains(id)
+            assert wave.memo.loans.contains(other) && wave.shared_front.loans.contains(other)
+        }
+    }
+}
+
+test "pkg meta cache decodes once, replays the exact pinned read and keeps no absence" {
+    let (fence, probe) = spine_probe()
+    let key = pkg_meta_key("app")
+    let bytes = sdc_app_meta()
+    let seen = blood_core.Presence.Present(blood_core.input_digest(bytes))
+    let warm = WaveRecorder { at: fence.head, product: probe.product }
+    let cold = WaveRecorder { at: fence.head, product: probe.product }
+    warm.pinned.insert(key, bytes.clone())
+    cold.pinned.insert(key, bytes.clone())
+    let first = FrontReads.pkg_meta(mut warm, "app")? ?? fail NotFound {}
+    assert warm.memo.pkg_metas.contains("app")
+    let again = FrontReads.pkg_meta(mut warm, "app")? ?? fail NotFound {}
+    assert first == again && first.root == "app"
+    let c1 = qt_pkg_meta(mut cold, "app")?
+    let c2 = qt_pkg_meta(mut cold, "app")?
+    assert c1 is .Some(m1) && m1 == first && c2 is .Some(m2) && m2 == again
+    assert warm.reads == cold.reads
+    assert warm.reads == [
+        blood_core.Read { selector: .Input(key), seen }
+        blood_core.Read { selector: .Input(key), seen }
+    ]
+    // The empty package reads nothing. An unpinned package demands on a serial recorder and
+    // is never kept, since a later replay may still pin it.
+    WaveRecorder.retry(mut warm)
+    assert FrontReads.pkg_meta(mut warm, "")? is .None && warm.reads.len() == 0
+    assert (try FrontReads.pkg_meta(mut warm, "other")) is .Err(.Unavailable)
+    assert !warm.memo.pkg_metas.contains("other")
+}
+
+test "seal_param_digests advances prefix cursor, skips pre-hashed tail keys, and resets on shrink" {
+    let params = Map.new<blood_core.InputKey, Vec<u8>>()
+    let digests = Map.new<blood_core.InputKey, blood_core.ContentDigest>()
+    let sealed: u64 = 0
+
+    // Empty map stays at 0.
+    seal_param_digests(mut digests, mut sealed, params)
+    assert sealed == 0 && digests.len() == 0
+
+    // Append 3 keys -> seals all 3 and advances cursor to 3.
+    let k0 = pkg_meta_key("p0")
+    let k1 = pkg_meta_key("p1")
+    let k2 = pkg_meta_key("p2")
+    let b0 = std.bytes.of_str("alpha")
+    let b1 = std.bytes.of_str("beta")
+    let b2 = std.bytes.of_str("gamma")
+    let d0 = blood_core.input_digest(b0)
+    let d1 = blood_core.input_digest(b1)
+    let d2 = blood_core.input_digest(b2)
+    params.insert(k0, b0)
+    params.insert(k1, b1)
+    params.insert(k2, b2)
+    seal_param_digests(mut digests, mut sealed, params)
+    assert sealed == 3 && digests.len() == 3
+    assert digests.get_cloned(k0) == .Some(d0)
+    assert digests.get_cloned(k1) == .Some(d1)
+    assert digests.get_cloned(k2) == .Some(d2)
+
+    // Append 0 keys -> cursor unchanged and prefix 0..3 is not probed.
+    // Swapping k0 out for an unrelated dummy entry preserves digests.len() == sealed == 3,
+    // so k0 remaining absent proves the prefix was skipped cleanly.
+    let dummy = pkg_meta_key("dummy")
+    let _ = digests.remove(k0)
+    digests.insert(dummy, d0)
+    seal_param_digests(mut digests, mut sealed, params)
+    assert sealed == 3 && !digests.contains(k0)
+    // Dropping the dummy makes digests.len() < sealed, resetting the cursor and restoring k0.
+    let _ = digests.remove(dummy)
+    seal_param_digests(mut digests, mut sealed, params)
+    assert sealed == 3 && digests.get_cloned(k0) == .Some(d0)
+
+    // Append 2 keys with the second pre-hashed out of order (as on a serial read).
+    let k3 = pkg_meta_key("p3")
+    let k4 = pkg_meta_key("p4")
+    let b3 = std.bytes.of_str("delta")
+    let b4 = std.bytes.of_str("epsilon")
+    let d3 = blood_core.input_digest(b3)
+    let d4 = blood_core.input_digest(b4)
+    let planted4 = blood_core.digest("test.sdc.param", b"prehashed-k4")
+    params.insert(k3, b3)
+    params.insert(k4, b4)
+    digests.insert(k4, planted4)
+    seal_param_digests(mut digests, mut sealed, params)
+    assert sealed == 5 && digests.len() == 5
+    assert digests.get_cloned(k3) == .Some(d3)
+    assert digests.get_cloned(k4) == .Some(planted4)
+
+    // Replacing the sentinel with the real digest matches a fresh full-scan seal.
+    digests.insert(k4, d4)
+    let full = Map.new<blood_core.InputKey, blood_core.ContentDigest>()
+    let full_sealed: u64 = 0
+    seal_param_digests(mut full, mut full_sealed, params)
+    assert full_sealed == 5 && digests == full
+
+    // Removing a middle key shrinks `params` (and swap-moves k4 into slot 1).
+    // Keeping `digests.len() == 5 >= sealed` isolates the `sealed > n` guard from `digests.len() < sealed`.
+    let _ = params.remove(k1)
+    let _ = digests.remove(k4)
+    let sentinel = pkg_meta_key("sentinel")
+    digests.insert(sentinel, d4)
+    assert sealed == 5 && digests.len() == 5
+    seal_param_digests(mut digests, mut sealed, params)
+    assert sealed == 4 && digests.contains(k4) && digests.get_cloned(k4) == .Some(d4)
+
+    // Clearing `digests` re-hashes all 4 remaining keys.
+    digests = Map.new()
+    seal_param_digests(mut digests, mut sealed, params)
+    assert sealed == 4 && digests.len() == 4
+    assert digests.get_cloned(k0) == .Some(d0) && digests.get_cloned(k2) == .Some(d2)
+    assert digests.get_cloned(k3) == .Some(d3) && digests.get_cloned(k4) == .Some(d4)
+    assert !digests.contains(k1)
+
+    // Replacing `params` with a smaller fresh map resets the cursor and seals the new keys.
+    let k5 = pkg_meta_key("p5")
+    let k6 = pkg_meta_key("p6")
+    let b5 = std.bytes.of_str("zeta")
+    let b6 = std.bytes.of_str("eta")
+    let d5 = blood_core.input_digest(b5)
+    let d6 = blood_core.input_digest(b6)
+    let fresh_params = Map.new<blood_core.InputKey, Vec<u8>>()
+    fresh_params.insert(k5, b5)
+    fresh_params.insert(k6, b6)
+    seal_param_digests(mut digests, mut sealed, fresh_params)
+    assert sealed == 2
+    assert digests.get_cloned(k5) == .Some(d5) && digests.get_cloned(k6) == .Some(d6)
+    let ref_fresh = Map.new<blood_core.InputKey, blood_core.ContentDigest>()
+    for key in fresh_params.keys_view() {
+        let .Some(raw) = fresh_params.get_view(key) else { continue }
+        ref_fresh.insert(key, blood_core.input_digest(raw.view_of()))
+    }
+    assert digests.get_cloned(k5) == ref_fresh.get_cloned(k5) && digests.get_cloned(k6) == ref_fresh.get_cloned(k6)
+}
+
+test "detach_waits skips untouched readers and preserves remaining order and frontier_release skips started sinks" {
+    let f = ReadyFrontier { bands: [[] for _ in 0..14], at: Vec.filled(14, 0u64) }
+    let p0 = member_product(blood_core.DefId { hi: 47, lo: 0 }, .Access)
+    let p1 = member_product(blood_core.DefId { hi: 47, lo: 1 }, .Access)
+    let p2 = member_product(blood_core.DefId { hi: 47, lo: 2 }, .Access)
+    let i0 = f.enqueue(p0, 0)
+    let i1 = f.enqueue(p1, 0)
+    let i2 = f.enqueue(p2, 0)
+    f.todo[i0].needs = 3
+    f.todo[i0].ahead = .Waiting
+    f.todo[i0].early = [i1, i2]
+    f.todo[i1].readers = [9u64, i0, 7u64, i0, 5u64]
+    f.todo[i2].readers = [8u64, 6u64]
+    let dropped = f.detach_waits(i0, [i0, i1, i2])?
+    assert dropped == 2 && f.todo[i0].needs == 1
+    assert f.todo[i0].ahead is .Released && f.todo[i0].early.len() == 0
+    assert f.todo[i1].readers == [9u64, 7u64, 5u64]
+    assert f.todo[i2].readers == [8u64, 6u64]
+
+    let wave = wave_empty(cutoff_request().domains)
+    f.todo[i0].started = true
+    f.todo[i1].started = true
+    f.todo[i2].started = true
+    assert !frontier_release(mut f, wave, QueryGroup { members: [p0, p1, p2] })?
+}
+
+test "mid-round obs eviction invalidates only readers of the certified provider until finish_round" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs } {
+            let request = cutoff_request()
+            let pin = gc_pin()?
+            let serial = engine_fresh(pin, request)
+            let pooled = engine_fresh(pin, request)
+            let lib_node = Node.Library(blood_core.digest("test.obs", b"library-mid"))
+            serial.library = serial.ordinals.intern(.Observation { node: lib_node, foreign: false })?
+            pooled.library = pooled.ordinals.intern(.Observation { node: lib_node, foreign: false })?
+            let serial_obs = ObsTables { lib: true }
+            let pooled_obs = ObsTables { on: true, lib: true }
+
+            let provider = member_product(blood_core.DefId { hi: 46, lo: 1 }, .Contract)
+            let unrelated = member_product(blood_core.DefId { hi: 46, lo: 2 }, .Contract)
+            let uncached = member_product(blood_core.DefId { hi: 46, lo: 3 }, .Contract)
+            let sig_p = output_key(provider, .Signature)
+            let sig_u = output_key(unrelated, .Signature)
+            let v1 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v1"))
+            let v2 = blood_core.Presence.Present(blood_core.digest("test.obs", b"v2"))
+
+            // Warm both `provider` and `unrelated` as exact reads at v1.
+            let warm = sdc_obs_entry(request.domains, member_product(blood_core.DefId { hi: 46, lo: 10 }, .Check), [
+                blood_core.Read { selector: .Output(sig_p), seen: v1 },
+                blood_core.Read { selector: .Output(sig_u), seen: v1 },
+            ], [])?
+            let _ = compact_memo(mut serial, mut serial_obs, warm, [], ObsPre {})?
+            let _ = compact_memo(mut pooled, mut pooled_obs, warm, [], ObsPre {})?
+
+            // Snapshot sibling pre-resolutions before the round starts.
+            let reader_entry = sdc_obs_entry(request.domains, member_product(blood_core.DefId { hi: 46, lo: 11 }, .Check), [
+                blood_core.Read { selector: .Output(sig_p), seen: v1 },
+            ], [])?
+            let other_entry = sdc_obs_entry(request.domains, member_product(blood_core.DefId { hi: 46, lo: 12 }, .Check), [
+                blood_core.Read { selector: .Output(sig_u), seen: v1 },
+            ], [])?
+            let stale_seen_entry = sdc_obs_entry(request.domains, member_product(blood_core.DefId { hi: 46, lo: 13 }, .Check), [
+                blood_core.Read { selector: .Output(sig_p), seen: v2 },
+            ], [])?
+            let after_entry = sdc_obs_entry(request.domains, member_product(blood_core.DefId { hi: 46, lo: 14 }, .Check), [
+                blood_core.Read { selector: .Output(sig_u), seen: v1 },
+            ], [])?
+            let pre_reader = obs_pre(pooled_obs, reader_entry.key.probe.product, reader_entry.key.reads.view_of())
+            let pre_other = obs_pre(pooled_obs, other_entry.key.probe.product, other_entry.key.reads.view_of())
+            let pre_stale = obs_pre(pooled_obs, stale_seen_entry.key.probe.product, stale_seen_entry.key.reads.view_of())
+            let pre_after = obs_pre(pooled_obs, after_entry.key.probe.product, after_entry.key.reads.view_of())
+            assert pre_reader.ids.len() == 1 && pre_reader.todo.len() == 0
+            assert pre_other.ids.len() == 1 && pre_other.todo.len() == 0
+            assert pre_stale.ids.len() == 0 && pre_stale.todo.len() == 1
+
+            // A round that only certifies an uncached provider does not bump epoch or populate pending_evict.
+            let epoch0 = pooled_obs.epoch
+            pooled_obs.begin_round()
+            certify_product(mut serial, mut serial_obs, uncached, [])
+            certify_product(mut pooled, mut pooled_obs, uncached, [])
+            assert pooled_obs.epoch == epoch0 && pooled_obs.pending_evict.len() == 0
+            pooled_obs.finish_round()
+            assert pooled_obs.epoch == epoch0
+
+            // Certifying a cached provider mid-round holds the epoch bump and invalidates only its readers.
+            pooled_obs.begin_round()
+            certify_product(mut serial, mut serial_obs, provider, [])
+            certify_product(mut pooled, mut pooled_obs, provider, [])
+            assert pooled_obs.epoch == epoch0 && pooled_obs.pending_evict.contains(provider)
+            assert !pre_reader.holds(pooled, pooled_obs, reader_entry.key.reads.view_of())
+            assert pre_other.holds(pooled, pooled_obs, other_entry.key.reads.view_of())
+            assert pre_stale.holds(pooled, pooled_obs, stale_seen_entry.key.reads.view_of())
+
+            let (want_r, _) = compact_memo(mut serial, mut serial_obs, reader_entry, [], ObsPre {})?
+            let (got_r, sorted_r) = compact_memo(mut pooled, mut pooled_obs, reader_entry, [], move pre_reader)?
+            want_r.reads.sort()
+            if !sorted_r { got_r.reads.sort() }
+            assert got_r == want_r && got_r.reads.contains(pooled.library)
+
+            let (want_o, _) = compact_memo(mut serial, mut serial_obs, other_entry, [], ObsPre {})?
+            let (got_o, sorted_o) = compact_memo(mut pooled, mut pooled_obs, other_entry, [], move pre_other)?
+            want_o.reads.sort()
+            if !sorted_o { got_o.reads.sort() }
+            assert got_o == want_o && !got_o.reads.contains(pooled.library)
+
+            let (want_s, _) = compact_memo(mut serial, mut serial_obs, stale_seen_entry, [], ObsPre {})?
+            let (got_s, sorted_s) = compact_memo(mut pooled, mut pooled_obs, stale_seen_entry, [], move pre_stale)?
+            want_s.reads.sort()
+            if !sorted_s { got_s.reads.sort() }
+            assert got_s == want_s && got_s.reads.contains(pooled.library)
+
+            assert pooled.ordinals.from_ord == serial.ordinals.from_ord
+            assert pooled.stats.work.high_reads == serial.stats.work.high_reads
+
+            // Round end clears `pending_evict`, bumps epoch once, and retires older `ObsPre`s.
+            pooled_obs.finish_round()
+            assert pooled_obs.epoch == epoch0 + 1 && pooled_obs.pending_evict.len() == 0
+            assert !pre_after.holds(pooled, pooled_obs, after_entry.key.reads.view_of())
+
+            // The high entry inserted during the round stays cached for the next round.
+            let next_pre = obs_pre(pooled_obs, member_product(blood_core.DefId { hi: 46, lo: 15 }, .Check), [
+                blood_core.Read { selector: .Output(sig_p), seen: v1 },
+            ])
+            assert next_pre.high == 1 && next_pre.ids.len() == 0 && next_pre.todo.len() == 0
+        }
+    }
+}
+
+test "admitted input digests match raw input_digest, handle absence and refresh on update" {
+    let (fence, _) = spine_probe()
+    let k_pres = blood.store_v2.member(blood_core.DefId { hi: 101, lo: 1 }, .Form)
+    let k_empty = blood.store_v2.member(blood_core.DefId { hi: 101, lo: 2 }, .Form)
+    let k_abs = blood.store_v2.member(blood_core.DefId { hi: 101, lo: 3 }, .Form)
+    let k_abs_vol = blood.store_v2.member(blood_core.DefId { hi: 101, lo: 4 }, .Form)
+    let b_v1 = std.bytes.of_str("form-v1")
+    let b_v2 = std.bytes.of_str("form-v2-updated")
+    let d_v1 = blood_core.input_digest(b_v1)
+    let d_v2 = blood_core.input_digest(b_v2)
+    let planted = blood_core.digest("test.sdc.admitted", b"planted")
+
+    let admitted = Map.new<blood_core.InputKey, AdmittedInput>()
+    admitted.insert(k_pres, AdmittedInput.of(blood.store_v2.InputValue { bytes: .Some(b_v1.clone()), stability: .Sealed }))
+    admitted.insert(k_empty, AdmittedInput.of(blood.store_v2.InputValue { bytes: .Some([]), stability: .Sealed }))
+    admitted.insert(k_abs, AdmittedInput.of(blood.store_v2.InputValue { bytes: .None, stability: .Sealed }))
+    admitted.insert(k_abs_vol, AdmittedInput.of(blood.store_v2.InputValue { bytes: .None, stability: .HostVolatile }))
+    let h = Horizon { store: blood.store_v2.Store.new(7, "sdc-adm"), parameters: Map.new(), computed: Map.new(), digests: Map.new(), admitted }
+
+    let r1 = read_settled(h, fence.head, .Input(k_pres)) ?? fail NotFound {}
+    assert r1.seen == .Present(d_v1) && !r1.volatile && r1.answer is .Some(.Ready(g1)) && g1 == b_v1
+    let re = read_settled(h, fence.head, .Input(k_empty)) ?? fail NotFound {}
+    assert re.seen == .Present(blood_core.input_digest([])) && !re.volatile && re.answer is .Some(.Ready(ge)) && ge.len() == 0
+    let ra = read_settled(h, fence.head, .Input(k_abs)) ?? fail NotFound {}
+    assert ra.seen is .Absent && ra.answer is .None && !ra.volatile
+    let rav = read_settled(h, fence.head, .Input(k_abs_vol)) ?? fail NotFound {}
+    assert rav.seen is .Absent && rav.answer is .None && rav.volatile
+
+    // read_settled replays the stored digest rather than re-hashing.
+    h.admitted.insert(k_pres, AdmittedInput { value: blood.store_v2.InputValue { bytes: .Some(b_v1.clone()), stability: .Sealed }, digest: planted })
+    let rp = read_settled(h, fence.head, .Input(k_pres)) ?? fail NotFound {}
+    assert rp.seen == .Present(planted) && !rp.volatile
+
+    // Updating through AdmittedInput.of recomputes the digest and tracks HostVolatile.
+    h.admitted.insert(k_pres, AdmittedInput.of(blood.store_v2.InputValue { bytes: .Some(b_v2.clone()), stability: .HostVolatile }))
+    let r2 = read_settled(h, fence.head, .Input(k_pres)) ?? fail NotFound {}
+    assert r2.seen == .Present(d_v2) && r2.volatile && r2.answer is .Some(.Ready(g2)) && g2 == b_v2
+}
+
+test "admit_input bounds wave.memo.inputs at ADMIT_MEMO_LIMIT and delivers overflow to recorder" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-memo-cap", 102, "sdc-cap", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store-memo-cap")?
+            let fence = owner.view().fence()
+            let wave = wave_empty(cutoff_request().domains)
+            wave.admitted_fence = .Some(fence)
+            for i in 0..ADMIT_MEMO_LIMIT - 1 {
+                let k = blood.store_v2.member(blood_core.DefId { hi: 102, lo: i }, .Binding)
+                wave.memo.inputs.insert(k, HotInput { seen: .Absent, bytes: .None })
+            }
+            let rec = WaveRecorder.new(fence.head, member_product(blood_core.DefId { hi: 999, lo: 1 }, .Check))
+
+            // Entry that fills the last slot goes into wave.memo.inputs.
+            let k_fit = blood.store_v2.member(blood_core.DefId { hi: 102, lo: ADMIT_MEMO_LIMIT - 1 }, .Binding)
+            admit_input(mut owner, fence, mut wave, mut rec, k_fit)?
+            assert wave.memo.inputs.len() == ADMIT_MEMO_LIMIT && wave.memo.inputs.contains(k_fit) && !rec.inputs.contains(k_fit)
+
+            // Re-admitting an already-memoized key at the cap updates in place without growing or spilling.
+            admit_input(mut owner, fence, mut wave, mut rec, k_fit)?
+            assert wave.memo.inputs.len() == ADMIT_MEMO_LIMIT && !rec.inputs.contains(k_fit)
+
+            // Overflow .Binding and .Candidates stay out of wave.memo.inputs and land in recorder.inputs.
+            let k_over = blood.store_v2.member(blood_core.DefId { hi: 102, lo: ADMIT_MEMO_LIMIT }, .Binding)
+            let k_cand = blood.store_v2.bucket_key(blood_core.input_digest(b"cap-bucket"))
+            admit_input(mut owner, fence, mut wave, mut rec, k_over)?
+            admit_input(mut owner, fence, mut wave, mut rec, k_cand)?
+            assert wave.memo.inputs.len() == ADMIT_MEMO_LIMIT
+            assert !wave.memo.inputs.contains(k_over) && !wave.memo.inputs.contains(k_cand)
+            assert rec.inputs.contains(k_over) && rec.inputs.contains(k_cand)
+            assert wave.admitted.len() == 0
+
+            // The recorder observes the spilled entry cleanly without retrying.
+            rec.memo = move wave.memo
+            assert blood_core.Reads.observe(mut rec, .Input(k_over))? is .None
+            assert rec.reads == [blood_core.Read { selector: .Input(k_over), seen: .Absent }]
+        }
+    }
+}
+
+test "admit_input clears wave.memo.inputs when the publish fence changes" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-memo-fence", 104, "sdc-fence", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store-memo-fence")?
+            let fence1 = owner.view().fence()
+            let id = blood_core.DefId { hi: 104, lo: 1 }
+            let other = blood_core.DefId { hi: 104, lo: 2 }
+            let k_bind = blood.store_v2.member(id, .Binding)
+            let k_form = blood.store_v2.member(id, .Form)
+            let k_other = blood.store_v2.member(other, .Binding)
+            let wave = wave_empty(cutoff_request().domains)
+            let rec = WaveRecorder.new(fence1.head, member_product(id, .Check))
+
+            // First fence admits a sealed binding into memo.inputs and a form into admitted.
+            admit_input(mut owner, fence1, mut wave, mut rec, k_bind)?
+            admit_input(mut owner, fence1, mut wave, mut rec, k_form)?
+            assert wave.admitted_fence == .Some(fence1)
+            assert wave.memo.inputs.contains(k_bind) && wave.admitted.contains(k_form)
+
+            // Another admission at the same fence keeps both cached tables intact.
+            admit_input(mut owner, fence1, mut wave, mut rec, k_other)?
+            assert wave.admitted_fence == .Some(fence1)
+            assert wave.memo.inputs.contains(k_bind) && wave.memo.inputs.contains(k_other)
+            assert wave.admitted.contains(k_form)
+
+            // A new fence drops both tables and admits fresh under the new fence.
+            owner.checkout(owner.current())?
+            let fence2 = owner.view().fence()
+            assert fence2 != fence1
+            admit_input(mut owner, fence2, mut wave, mut rec, k_bind)?
+            assert wave.admitted_fence == .Some(fence2)
+            assert wave.memo.inputs.len() == 1 && wave.memo.inputs.contains(k_bind) && !wave.memo.inputs.contains(k_other)
+            assert wave.admitted.len() == 0
+
+            // frontier_input also drops memo.inputs when the fence advances.
+            admit_input(mut owner, fence2, mut wave, mut rec, k_other)?
+            admit_input(mut owner, fence2, mut wave, mut rec, k_form)?
+            assert wave.memo.inputs.len() == 2 && wave.admitted.contains(k_form)
+            owner.checkout(owner.current())?
+            let fence3 = owner.view().fence()
+            assert fence3 != fence2
+            frontier_input(mut owner, mut wave, k_form)?
+            assert wave.admitted_fence == .Some(fence3)
+            assert wave.memo.inputs.len() == 0 && wave.admitted.contains(k_form)
+        }
+    }
+}
+
+priv struct FenceCheckStage {
+    id: blood_core.DefId
+    k_bind: blood_core.InputKey
+    k_other: blood_core.InputKey
+    k_form: blood_core.InputKey
+    bucket: CandidateBucket
+}
+
+impl blood_core.Stage<WaveRecorder> for FenceCheckStage {
+    fn produce(stage: Self, mut ctx: WaveRecorder, _product: blood_core.Product) -> Vec<blood_core.Output> fails { blood_core.ReadFault } {
+        assert !ctx.inputs.contains(stage.k_other) && !ctx.inputs.contains(stage.k_form)
+        assert ctx.reads.len() == 0
+        let got_name = FrontReads.binding(mut ctx, stage.id)?
+        assert got_name is .None
+        let got_ids = FrontReads.candidates(mut ctx, stage.bucket.clone())?
+        assert got_ids.len() == 0
+        assert ctx.memo.inputs.get_view(stage.k_bind) is .Some(hit) && hit.seen is .Absent
+        assert !ctx.memo.inputs.contains(stage.k_other)
+        []
+    }
+}
+
+test "attempt_task, admit_close_input, and close_live_binding ignore stale wave.memo.inputs across fences" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store-wave-memo-bypass", 105, "sdc-bypass", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/store-wave-memo-bypass")?
+            let f1 = owner.view().fence()
+            let id = blood_core.DefId { hi: 105, lo: 1 }
+            let other = blood_core.DefId { hi: 105, lo: 2 }
+            let k_bind = blood.store_v2.member(id, .Binding)
+            let k_other = blood.store_v2.member(other, .Binding)
+            let k_form = blood.store_v2.member(id, .Form)
+            let stale_name = blood_core.DefName { pkg: "app", ns: "app", label: "stale" }
+            let stale_bytes = blood_core.packed(stale_name.clone())
+            let stale_digest = blood_core.input_digest(stale_bytes.view_of())
+            let bucket = CandidateBucket.OpenDot { op: "stale_op" }
+            let stale_read = blood_core.Read { selector: .Input(k_other), seen: .Present(stale_digest) }
+            let wave = wave_empty(cutoff_request().domains)
+            let rec = WaveRecorder.new(f1.head, member_product(id, .Check))
+
+            // (0) An unstamped `.None` wave never reuses pre-seeded memo caches, and syncing clears them.
+            wave.memo.inputs.insert(k_bind, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            wave.memo.bindings.insert(id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.memo.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [id] })
+            wave.shared_front.bindings.insert(id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.shared_front.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [id] })
+            assert wave.admitted_fence is .None
+            assert !wave_memo_inputs_fresh(wave, f1)
+            assert close_live_binding_digest(mut owner, f1, wave, id) is .None
+            assert close_live_binding_name(mut owner, f1, wave, id, stale_digest) is .None
+            wave_sync_admitted_fence(mut wave, f1)
+            assert wave.admitted_fence == .Some(f1)
+            assert wave.memo.inputs.len() == 0 && wave.memo.bindings.len() == 0 && wave.memo.buckets.len() == 0
+            assert wave.shared_front.bindings.len() == 0 && wave.shared_front.buckets.len() == 0
+
+            // (a) admit_close_input: a sentinel from an earlier fence is cleared, never returned.
+            admit_close_input(mut owner, f1, mut wave, mut rec, k_bind)?
+            admit_close_input(mut owner, f1, mut wave, mut rec, k_other)?
+            assert wave.admitted_fence == .Some(f1)
+            wave.memo.inputs.insert(k_bind, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            wave.memo.bindings.insert(id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.memo.bindings.insert(other, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.memo.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [id] })
+            wave.shared_front.bindings.insert(id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.shared_front.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [id] })
+            owner.checkout(owner.current())?
+            let f2 = owner.view().fence()
+            assert f2 != f1
+            let _ = rec.inputs.remove(k_bind)
+            admit_close_input(mut owner, f2, mut wave, mut rec, k_bind)?
+            assert wave.admitted_fence == .Some(f2)
+            assert !wave.memo.inputs.contains(k_other)
+            assert wave.memo.bindings.len() == 0 && wave.memo.buckets.len() == 0
+            assert wave.shared_front.bindings.len() == 0 && wave.shared_front.buckets.len() == 0
+            assert wave.memo.inputs.get_view(k_bind) is .Some(hit) && hit.seen is .Absent
+
+            // (b) close_live_binding_*: same-fence memo is used, stale memo across a fence is ignored.
+            wave.memo.inputs.insert(k_bind, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            assert wave.admitted_fence == .Some(f2)
+            assert wave_memo_inputs_fresh(wave, f2)
+            assert close_live_binding_digest(mut owner, f2, wave, id) == .Some(stale_digest)
+            assert close_live_binding_name(mut owner, f2, wave, id, stale_digest) == .Some(stale_name.clone())
+            owner.checkout(owner.current())?
+            let f3 = owner.view().fence()
+            assert f3 != f2
+            assert !wave_memo_inputs_fresh(wave, f3)
+            assert close_live_binding_digest(mut owner, f3, wave, id) is .None
+            assert close_live_binding_name(mut owner, f3, wave, id, stale_digest) is .None
+
+            // (c) attempt_task: a paused recorder across fences drops stale inputs, reads, memo,
+            // and queued demands recorded under the old fence.
+            wave.memo.inputs.insert(k_bind, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            wave.memo.inputs.insert(k_other, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            wave.memo.bindings.insert(id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.memo.bindings.insert(other, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.memo.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [id] })
+            wave.shared_front.bindings.insert(id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            wave.shared_front.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [id] })
+            assert wave.admitted_fence == .Some(f2)
+            let check_p = member_product(id, .Check)
+            let stale_out = output_key(member_product(other, .Check), .Diagnostics)
+            let paused = WaveRecorder.new(f2.head, check_p)
+            // A demand for k_form queued under f2 must not be replayed under f3; the fresh
+            // producer re-demands k_bind and the candidate bucket through the normal loop.
+            paused.demands.push(.Input(k_form))
+            paused.inputs.insert(k_bind, blood.store_v2.InputValue { bytes: .Some(stale_bytes.clone()), stability: .Sealed })
+            paused.inputs.insert(k_other, blood.store_v2.InputValue { bytes: .Some(stale_bytes.clone()), stability: .Sealed })
+            paused.inputs.insert(k_form, blood.store_v2.InputValue { bytes: .Some(b"stale-form".to_vec()), stability: .Sealed })
+            paused.reads.push(stale_read)
+            paused.outputs.insert(stale_out, .Some(.Ready(b"stale-out".to_vec())))
+            paused.gap = .Some(.Unsealed)
+            paused.blocked = .Some(b"stale-blocked".to_vec())
+            paused.invalid = true
+            let cache = Cache { pack_dir: "", pin: CacheStamp { snapshot: owner.current(), fence: f3 }, mode: .Cold }
+            let state = SolveState { paused: .Some(PausedRecorder { recorder: move paused, fence: f2 }) }
+            let probe = blood_core.Probe { domain: wave.domains.check, product: check_p }
+            let active = Set.new<blood_core.Product>()
+            let (r_after, outputs) = attempt_task(mut cache, mut owner, mut wave, FenceCheckStage { id, k_bind, k_other, k_form, bucket: bucket.clone() }, probe, active, mut state)?
+            assert outputs.len() == 0
+            assert r_after.memo.inputs.len() == 0
+            assert cache.stats.retries == 2 && cache.stats.passes[phase_code(check_p.phase)] == 3
+            assert wave.admitted_fence == .Some(f3)
+            assert !wave.admitted.contains(k_form) && !wave.memo.inputs.contains(k_form)
+            assert !wave.memo.inputs.contains(k_other)
+            assert !wave.memo.bindings.contains(other)
+            assert wave.shared_front.bindings.len() == 0 && wave.shared_front.buckets.len() == 0
+            assert !r_after.inputs.contains(k_other) && !r_after.inputs.contains(k_form)
+            assert r_after.at == f3.head
+            assert r_after.outputs.len() == 0
+            assert r_after.gap is .None
+            assert r_after.blocked is .None
+            assert !r_after.invalid
+            assert wave.memo.inputs.get_view(k_bind) is .Some(hit) && hit.seen is .Absent
+
+            // (d) A same-fence wave with a stale recorder `at` and empty demands still clears stale reads/inputs.
+            let stale_snap = blood_core.SnapshotId { root: blood_core.ContentDigest { a: f3.head.root.a ^ 1u64, ..f3.head.root } }
+            assert stale_snap != f3.head
+            let paused2 = WaveRecorder.new(stale_snap, check_p)
+            paused2.inputs.insert(k_other, blood.store_v2.InputValue { bytes: .Some(stale_bytes.clone()), stability: .Sealed })
+            paused2.reads.push(stale_read)
+            let cache2 = Cache { pack_dir: "", pin: CacheStamp { snapshot: owner.current(), fence: f3 }, mode: .Cold }
+            let state2 = SolveState { paused: .Some(PausedRecorder { recorder: move paused2, fence: f3 }) }
+            let active2 = Set.new<blood_core.Product>()
+            let (r_after2, outputs2) = attempt_task(mut cache2, mut owner, mut wave, FenceCheckStage { id, k_bind, k_other, k_form, bucket: bucket.clone() }, probe, active2, mut state2)?
+            assert outputs2.len() == 0
+            assert wave.admitted_fence == .Some(f3)
+            assert r_after2.at == f3.head
+            assert !r_after2.inputs.contains(k_other) && !r_after2.inputs.contains(k_form)
+            let stale_read_present = false
+            for read in r_after2.reads {
+                if read.selector == .Input(k_other) { stale_read_present = true }
+            }
+            assert !stale_read_present
+
+            // (e) An already-synced same-head fence change drops a recorder stamped at the old fence.
+            let paused_outer = WaveRecorder.new(f3.head, check_p)
+            paused_outer.inputs.insert(k_other, blood.store_v2.InputValue { bytes: .Some(stale_bytes.clone()), stability: .Sealed })
+            paused_outer.reads.push(stale_read)
+            paused_outer.outputs.insert(stale_out, .Some(.Ready(b"stale-out".to_vec())))
+            paused_outer.gap = .Some(.Unsealed)
+            paused_outer.blocked = .Some(b"outer-blocked".to_vec())
+            paused_outer.invalid = true
+            let state_outer = SolveState { paused: .Some(PausedRecorder { recorder: move paused_outer, fence: f3 }) }
+            let paused_inner = WaveRecorder.new(f3.head, check_p)
+            let state_inner = SolveState { paused: .Some(PausedRecorder { recorder: move paused_inner, fence: f3 }) }
+            owner.checkout(owner.current())?
+            let f4 = owner.view().fence()
+            assert f4 != f3 && f4.head == f3.head
+            let cache_inner = Cache { pack_dir: "", pin: CacheStamp { snapshot: owner.current(), fence: f4 }, mode: .Cold }
+            let active_inner = Set.new<blood_core.Product>()
+            let (r_inner, outputs_inner) = attempt_task(mut cache_inner, mut owner, mut wave, FenceCheckStage { id, k_bind, k_other, k_form, bucket: bucket.clone() }, probe, active_inner, mut state_inner)?
+            assert outputs_inner.len() == 0
+            assert r_inner.outputs.len() == 0
+            assert wave.admitted_fence == .Some(f4)
+            let cache_outer = Cache { pack_dir: "", pin: CacheStamp { snapshot: owner.current(), fence: f4 }, mode: .Cold }
+            let active_outer = Set.new<blood_core.Product>()
+            let (r_outer, outputs_outer) = attempt_task(mut cache_outer, mut owner, mut wave, FenceCheckStage { id, k_bind, k_other, k_form, bucket: bucket.clone() }, probe, active_outer, mut state_outer)?
+            assert outputs_outer.len() == 0
+            assert r_outer.at == f4.head
+            assert !r_outer.inputs.contains(k_other)
+            assert r_outer.outputs.len() == 0
+            assert r_outer.gap is .None
+            assert r_outer.blocked is .None
+            assert !r_outer.invalid
+            let outer_other_read = false
+            for read in r_outer.reads {
+                if read.selector == .Input(k_other) { outer_other_read = true }
+            }
+            assert !outer_other_read
+
+            // (f) A paused recorder kept on the exact same fence preserves its buffered outputs.
+            let paused_keep = WaveRecorder.new(f4.head, check_p)
+            paused_keep.outputs.insert(stale_out, .Some(.Ready(b"stale-out".to_vec())))
+            let state_keep = SolveState { paused: .Some(PausedRecorder { recorder: move paused_keep, fence: f4 }) }
+            let cache_keep = Cache { pack_dir: "", pin: CacheStamp { snapshot: owner.current(), fence: f4 }, mode: .Cold }
+            let active_keep = Set.new<blood_core.Product>()
+            let (r_keep, outputs_keep) = attempt_task(mut cache_keep, mut owner, mut wave, FenceCheckStage { id, k_bind, k_other, k_form, bucket: bucket.clone() }, probe, active_keep, mut state_keep)?
+            assert outputs_keep.len() == 0
+            assert r_keep.outputs.contains(stale_out)
+            assert cache_keep.stats.retries == 0 && cache_keep.stats.passes[phase_code(check_p.phase)] == 1
+        }
+    }
+}
+
+test "close_link_cached and QuerySession.binding ignore stale wave caches across fences" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            std.sys.Fs.make_dir_all("/cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/store", IMAGE_WRITER, IMAGE_BRANCH, mut cuts)?
+            let main_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 2 }
+            let root = member_product(main_id, .Link)
+            let request = image_request(main_id, .Link)
+            let src = "struct Pair { a: u64, b: u64 }\npub fn main() -> u64 { sum(Pair { a: 3, b: 4 }) }\nfn sum(p: Pair) -> u64 { p.a + p.b }"
+            let cs = real_check(src, request)?
+            defer cs.close()
+            assert cs.is_clean() && cs.complete_selection()
+            let link = cs.selected_link(root)?
+            let f1 = cs.result.evaluated.fence
+            assert cs.reader.wave.admitted_fence == .Some(f1)
+            assert cs.cache_dir == "/cache" && cs.close_cache_writable
+            let _ = cs.closed(root)?
+
+            let ghost_id = blood_core.DefId { hi: IMAGE_WRITER, lo: 99 }
+            let k_ghost = blood.store_v2.member(ghost_id, .Binding)
+            let stale_name = blood_core.DefName { pkg: "app", ns: "app", label: "stale" }
+            let stale_bytes = blood_core.packed(stale_name.clone())
+            let stale_digest = blood_core.input_digest(stale_bytes.view_of())
+            let stale_read = blood_core.Read { selector: .Input(k_ghost), seen: .Present(stale_digest) }
+            let bucket = CandidateBucket.OpenDot { op: "close_stale" }
+
+            // Same-fence QuerySession.binding serves memo.bindings and memo.inputs.
+            cs.reader.wave.memo.bindings.insert(ghost_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            assert cs.binding(ghost_id) == .Some(stale_name.clone())
+            let _ = cs.reader.wave.memo.bindings.remove(ghost_id)
+            cs.reader.wave.memo.inputs.insert(k_ghost, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            assert cs.binding(ghost_id) == .Some(stale_name.clone())
+
+            // A fence change clears memo caches before QuerySession.binding reads them.
+            let at2 = cs.reader.owner.current()
+            cs.reader.owner.checkout(at2)?
+            let f2 = cs.reader.owner.view().fence()
+            assert f2 != f1
+            cs.result.evaluated.fence = f2
+            cs.reader.cache.pin = cs.result.evaluated
+            cs.reader.wave.memo.bindings.insert(ghost_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.memo.bindings.insert(main_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.memo.inputs.insert(k_ghost, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            cs.reader.wave.memo.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [ghost_id] })
+            let got_main = cs.binding(main_id)
+            assert got_main is .Some(nm) && nm.label == "main"
+            assert cs.reader.wave.admitted_fence == .Some(f2)
+            assert !cs.reader.wave.memo.bindings.contains(ghost_id)
+            assert !cs.reader.wave.memo.inputs.contains(k_ghost)
+            assert !cs.reader.wave.memo.buckets.contains(bucket)
+
+            // An unstamped `.None` wave is ignored and stamped to f2.
+            cs.reader.wave.admitted_fence = .None
+            cs.reader.wave.memo.bindings.insert(ghost_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.memo.inputs.insert(k_ghost, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            assert cs.binding(ghost_id) is .None
+            assert cs.reader.wave.admitted_fence == .Some(f2)
+            assert !cs.reader.wave.memo.bindings.contains(ghost_id)
+            assert !cs.reader.wave.memo.inputs.contains(k_ghost)
+
+            // close_link_cached drops stale memo caches when its pin advances, and a same-snapshot
+            // delta close snapshot hits before open_layout_closure ever runs its close loop.
+            let at3 = cs.reader.owner.current()
+            cs.reader.owner.checkout(at3)?
+            let f3 = cs.reader.owner.view().fence()
+            assert f3 != f2
+            cs.result.evaluated.fence = f3
+            cs.reader.cache.pin = cs.result.evaluated
+            cs.reader.wave.memo.bindings.insert(main_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.memo.bindings.insert(ghost_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.memo.inputs.insert(k_ghost, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            cs.reader.wave.memo.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [ghost_id] })
+            cs.reader.wave.shared_front.bindings.insert(ghost_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.shared_front.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [ghost_id] })
+            assert cs.reader.wave.admitted_fence == .Some(f2)
+            let passes_before = cs.reader.cache.stats.work.close_passes
+            let reads_before = cs.reader.cache.stats.work.close_reads
+            let retries_before = cs.reader.cache.stats.work.close_retries
+            let (bundle, pending) = close_link_cached(mut cs.reader.owner, mut cs.reader.cache, f3, mut cs.reader.wave, root, link.clone(), "/cache", true, cs.index_kind, .None)?
+            assert pending is .Some(write) && write.is_delta
+            assert cs.reader.cache.stats.work.close_passes == passes_before + 1
+            assert cs.reader.cache.stats.work.close_reads == reads_before
+            assert cs.reader.cache.stats.work.close_retries == retries_before
+            assert cs.reader.wave.admitted_fence == .Some(f3)
+            assert !cs.reader.wave.memo.bindings.contains(ghost_id)
+            assert !cs.reader.wave.memo.bindings.contains(main_id)
+            assert !cs.reader.wave.memo.inputs.contains(k_ghost)
+            assert !cs.reader.wave.memo.buckets.contains(bucket)
+            assert cs.reader.wave.shared_front.bindings.len() == 0 && cs.reader.wave.shared_front.buckets.len() == 0
+            assert bundle.units.len() > 0
+            assert bundle.entry is BundleEntry.Main { name, .. } && name == "app.main"
+
+            // A full close on a later fence stamps its own pass, drops the same stale caches, and
+            // memoizes a fresh main binding name rather than the stale seed.
+            let at4 = cs.reader.owner.current()
+            cs.reader.owner.checkout(at4)?
+            let f4 = cs.reader.owner.view().fence()
+            assert f4 != f3
+            cs.result.evaluated.fence = f4
+            cs.reader.cache.pin = cs.result.evaluated
+            cs.reader.wave.memo.bindings.insert(main_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.memo.bindings.insert(ghost_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.memo.inputs.insert(k_ghost, HotInput { seen: .Present(stale_digest), bytes: .Some(stale_bytes.clone()) })
+            cs.reader.wave.memo.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [ghost_id] })
+            cs.reader.wave.shared_front.bindings.insert(ghost_id, HotBinding { read: stale_read, name: .Some(stale_name.clone()) })
+            cs.reader.wave.shared_front.buckets.insert(bucket.clone(), HotCandidates { read: stale_read, ids: [ghost_id] })
+            assert cs.reader.wave.admitted_fence == .Some(f3)
+            let full_passes_before = cs.reader.cache.stats.work.close_passes
+            let (full_bundle, full_pending) = close_link_cached(mut cs.reader.owner, mut cs.reader.cache, f4, mut cs.reader.wave, root, link, "", false, cs.index_kind, .None)?
+            assert full_pending is .None
+            assert cs.reader.cache.stats.work.close_passes == full_passes_before + 1
+            assert cs.reader.wave.admitted_fence == .Some(f4)
+            assert !cs.reader.wave.memo.bindings.contains(ghost_id)
+            assert !cs.reader.wave.memo.inputs.contains(k_ghost)
+            assert !cs.reader.wave.memo.buckets.contains(bucket)
+            assert cs.reader.wave.shared_front.bindings.len() == 0 && cs.reader.wave.shared_front.buckets.len() == 0
+            assert full_bundle.units.len() > 0
+            assert full_bundle.entry is BundleEntry.Main { name, .. } && name == "app.main"
+            assert cs.reader.wave.memo.bindings.get_view(main_id) is .Some(hit) && hit.name is .Some(nm) && nm.label == "main"
+        }
+    }
+}
+
+test "borrowed horizon decode and horizon_layout match read_settled and ObsTables reuses caller facets" {
+    let (fence, _) = spine_probe()
+    let id_ok = blood_core.DefId { hi: 103, lo: 1 }
+    let id_fn = blood_core.DefId { hi: 103, lo: 2 }
+    let id_blk = blood_core.DefId { hi: 103, lo: 3 }
+    let id_abs = blood_core.DefId { hi: 103, lo: 4 }
+    let id_dig = blood_core.DefId { hi: 103, lo: 5 }
+    let id_loan = blood_core.DefId { hi: 103, lo: 6 }
+    let id_pass = blood_core.DefId { hi: 103, lo: 7 }
+    let id_sv_miss = blood_core.DefId { hi: 103, lo: 8 }
+    let id_sv_abs = blood_core.DefId { hi: 103, lo: 9 }
+    let id_vol = blood_core.DefId { hi: 103, lo: 10 }
+    let id_vol_abs = blood_core.DefId { hi: 103, lo: 11 }
+    let id_sealed = blood_core.DefId { hi: 103, lo: 12 }
+    let id_miss = blood_core.DefId { hi: 103, lo: 13 }
+
+    let h = Horizon { store: blood.store_v2.Store.new(7, "sdc-borr"), parameters: Map.new(), computed: Map.new(), digests: Map.new() }
+
+    // Present struct outputs (computed).
+    let p_ok = member_product(id_ok, .Contract)
+    let outs_ok = sdc_outputs(sdc_struct_row(id_ok, 1, "zeta", []))
+    let sig_ok_key = output_key(p_ok, .Signature)
+    let fld_ok_key = output_key(p_ok, .Fields)
+    for out in outs_ok { h.digests.insert(output_key(p_ok, out.facet), blood_core.projection(out).digest) }
+    h.computed.insert(p_ok, move outs_ok)
+    let want_sig_ok = read_settled(h, fence.head, .Output(sig_ok_key)) ?? fail NotFound {}
+    let want_fld_ok = read_settled(h, fence.head, .Output(fld_ok_key)) ?? fail NotFound {}
+
+    // Non-nominal inline row (facts: .None).
+    let p_fn = member_product(id_fn, .Contract)
+    let fn_row = spine_row(as_lineage(id_fn), .Test { params: [] })
+    let fn_shell = SigShellRow { row: fn_row.clone(), facts: .None }
+    let fn_out = blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(fn_shell.clone())) }
+    let fn_key = output_key(p_fn, .Signature)
+    h.digests.insert(fn_key, blood_core.projection(fn_out).digest)
+    h.computed.insert(p_fn, [move fn_out])
+    let want_fn = read_settled(h, fence.head, .Output(fn_key)) ?? fail NotFound {}
+
+    // Refused sibling AFTER matching Signature facet must still block.
+    let p_blk = member_product(id_blk, .Contract)
+    let blk_key = output_key(p_blk, .Signature)
+    let blk_sig = blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(SigShellRow { row: spine_row(as_lineage(id_blk), .Test { params: [] }), facts: .None })) }
+    let blk_err = blood_core.Output { facet: .Diagnostics, answer: .Rejected(b"boom") }
+    h.computed.insert(p_blk, [move blk_sig, move blk_err])
+    let want_blk = read_settled(h, fence.head, .Output(blk_key)) ?? fail NotFound {}
+    assert want_blk.blocked == .Some(b"boom")
+
+    // Settled absence vs digest-only (missing) vs non-ready (.Passed).
+    let p_abs = member_product(id_abs, .Contract)
+    let abs_key = output_key(p_abs, .Signature)
+    h.computed.insert(p_abs, [])
+    let p_dig = member_product(id_dig, .Contract)
+    let dig_key = output_key(p_dig, .Signature)
+    h.computed.insert(p_dig, [])
+    h.digests.insert(dig_key, blood_core.digest("test.sdc.borr", b"digest-only"))
+    assert read_settled(h, fence.head, .Output(dig_key)) is .None
+
+    let p_pass = member_product(id_pass, .Access)
+    let pass_key = output_key(p_pass, .ControlFlowLoan)
+    let pass_out = blood_core.Output { facet: .ControlFlowLoan, answer: .Passed([1u8]) }
+    h.digests.insert(pass_key, blood_core.projection(pass_out).digest)
+    h.computed.insert(p_pass, [move pass_out])
+    let want_pass = read_settled(h, fence.head, .Output(pass_key)) ?? fail NotFound {}
+
+    // Saved output: ready with digest, ready without digest (missing), and settled absence.
+    let loan_facts = sdc_loan_facts(3u32)
+    let loan_key = output_key(member_product(id_loan, .Access), .ControlFlowLoan)
+    let loan_ans = blood_core.Answer.Ready(blood_core.packed(loan_facts))
+    let loan_dig = blood_core.projection(blood_core.Output { facet: .ControlFlowLoan, answer: loan_ans.clone() }).digest
+    h.saved.insert(loan_key, .Some(move loan_ans))
+    h.digests.insert(loan_key, loan_dig)
+    let want_loan = read_settled(h, fence.head, .Output(loan_key)) ?? fail NotFound {}
+    let sv_miss_key = output_key(member_product(id_sv_miss, .Contract), .Signature)
+    h.saved.insert(sv_miss_key, .Some(.Ready(blood_core.packed(fn_shell.clone()))))
+    assert read_settled(h, fence.head, .Output(sv_miss_key)) is .None
+    let sv_abs_key = output_key(member_product(id_sv_abs, .Contract), .Signature)
+    h.saved.insert(sv_abs_key, .None)
+
+    // Inputs: HostVolatile present/absent, Sealed present, Candidates, and pinned pkg_meta.
+    let nm_vol = blood.store_v2.named("app", "app", "Vol")
+    let nm_sealed = blood.store_v2.named("app", "app", "Sealed")
+    let k_vol = blood.store_v2.member(id_vol, .Binding)
+    let k_vol_abs = blood.store_v2.member(id_vol_abs, .Binding)
+    let k_sealed = blood.store_v2.member(id_sealed, .Binding)
+    let k_miss = blood.store_v2.member(id_miss, .Binding)
+    h.admitted.insert(k_vol, AdmittedInput.of(blood.store_v2.InputValue { bytes: .Some(blood_core.packed(nm_vol.clone())), stability: .HostVolatile }))
+    h.admitted.insert(k_vol_abs, AdmittedInput.of(blood.store_v2.InputValue { bytes: .None, stability: .HostVolatile }))
+    h.admitted.insert(k_sealed, AdmittedInput.of(blood.store_v2.InputValue { bytes: .Some(blood_core.packed(nm_sealed.clone())), stability: .Sealed }))
+    let bucket = CandidateBucket.OpenDot { op: "borr_op" }
+    let k_cand = bucket.key()
+    let want_ids: Vec<blood_core.DefId> = [id_ok, id_fn]
+    h.admitted.insert(k_cand, AdmittedInput.of(blood.store_v2.InputValue { bytes: .Some(blood_core.packed(want_ids.clone())), stability: .Sealed }))
+    let k_meta = pkg_meta_key("borr")
+    let meta_bytes = sdc_app_meta()
+    let meta_dig = blood_core.input_digest(meta_bytes)
+    h.parameters.insert(k_meta, move meta_bytes)
+    h.param_digests.insert(k_meta, meta_dig)
+
+    let want_vol = read_settled(h, fence.head, .Input(k_vol)) ?? fail NotFound {}
+    let want_sealed = read_settled(h, fence.head, .Input(k_sealed)) ?? fail NotFound {}
+    let want_cand = read_settled(h, fence.head, .Input(k_cand)) ?? fail NotFound {}
+
+    // Direct settled_output_with / settled_input_with parity checks.
+    let d_blk = settled_output_with(h, fence.head, blk_key, |b: [u8]| -> Option<SigShellRow> { (try signature_row_bytes(id_blk, b)).ok() })
+    assert d_blk.kind is .Blocked && d_blk.blocked == .Some(b"boom")
+    let d_abs = settled_output_with(h, fence.head, abs_key, |b: [u8]| -> Option<SigShellRow> { (try signature_row_bytes(id_abs, b)).ok() })
+    assert d_abs.kind is .Absent && !d_abs.volatile
+    assert settled_output_with(h, fence.head, dig_key, |b: [u8]| -> Option<SigShellRow> { (try signature_row_bytes(id_dig, b)).ok() }).kind is .Missing
+    assert settled_output_with(h, fence.head, sv_miss_key, |b: [u8]| -> Option<SigShellRow> { (try signature_row_bytes(id_sv_miss, b)).ok() }).kind is .Missing
+    let d_sv_abs = settled_output_with(h, fence.head, sv_abs_key, |b: [u8]| -> Option<SigShellRow> { (try signature_row_bytes(id_sv_abs, b)).ok() })
+    assert d_sv_abs.kind is .Absent && !d_sv_abs.volatile
+    let d_vol = settled_input_with(h, fence.head, k_vol, |b: [u8]| -> Option<blood_core.DefName> { (try decode_answer<blood_core.DefName>(b)).ok() })
+    assert d_vol.kind is .Ready && d_vol.volatile && d_vol.seen == want_vol.seen && d_vol.value == .Some(nm_vol.clone())
+    let d_vol_abs = settled_input_with(h, fence.head, k_vol_abs, |b: [u8]| -> Option<blood_core.DefName> { (try decode_answer<blood_core.DefName>(b)).ok() })
+    assert d_vol_abs.kind is .Absent && d_vol_abs.volatile
+    assert read_settled(h, fence.head, .Input(k_miss)) is .Some(mr) && mr.seen is .Absent && mr.answer is .None
+    let d_gen_abs = settled_input_with(h, fence.head, k_miss, |b: [u8]| -> Option<blood_core.DefName> { (try decode_answer<blood_core.DefName>(b)).ok() })
+    assert d_gen_abs.kind is .Absent && !d_gen_abs.volatile
+    let other_head = blood_core.SnapshotId { root: blood_core.input_digest(b"stale-head") }
+    assert read_settled(h, other_head, .Input(k_miss)) is .None
+    assert settled_input_with(h, other_head, k_miss, |b: [u8]| -> Option<blood_core.DefName> { (try decode_answer<blood_core.DefName>(b)).ok() }).kind is .Missing
+
+    // Populate shared_front for horizon_layout (inline + header-only nominal).
+    let ok_shell = SigShellRow { row: sdc_struct_row(id_ok, 1, "zeta", []), facts: .Some(blood.NominalShellFacts { flags: blood.SHELL_NEEDS_FIELDS, param_roles: [] }) }
+    h.shared_front.signatures.insert(id_ok, (blood_core.Read { selector: .Output(sig_ok_key), seen: want_sig_ok.seen }, move ok_shell))
+    h.shared_front.signatures.insert(id_fn, (blood_core.Read { selector: .Output(fn_key), seen: want_fn.seen }, move fn_shell))
+
+    let sh = std.sync.Shared.new<Horizon>(move h)
+    let raw = std.rt.shared_raw_ptr<Horizon>(sh)
+    let caller = member_product(blood_core.DefId { hi: 103, lo: 99 }, .Check)
+    let worker_res: std.Result<(), blood_core.ReadFault> = try {
+        // layout via shared_front: nominal loads Fields via Header; non-nominal returns Inline.
+        let rl = WaveRecorder { horizon: raw, at: fence.head, product: caller }
+        let lay_ok = FrontReads.layout(mut rl, id_ok)? ?? fail blood_core.ReadFault.Inconsistent
+        assert sdc_field_name(lay_ok) == "zeta"
+        assert rl.reads == [
+            blood_core.Read { selector: .Output(sig_ok_key), seen: want_sig_ok.seen }
+            blood_core.Read { selector: .Output(fld_ok_key), seen: want_fld_ok.seen }
+        ]
+        let lay_fn = FrontReads.layout(mut rl, id_fn)? ?? fail blood_core.ReadFault.Inconsistent
+        assert lay_fn.def_hash == fn_row.def_hash
+
+        // signature, loan, non-ready loan, absence, digest-only demand, blocked, candidates, binding, pkg_meta.
+        let rw = WaveRecorder { horizon: raw, at: fence.head, product: caller }
+        assert FrontReads.signature(mut rw, id_abs)? is .None
+        assert (try FrontReads.signature(mut rw, id_dig)) is .Err(.Need(p)) && p == p_dig
+        assert rw.demands == [.Output(dig_key)] && !rw.invalid
+        assert FrontReads.loan(mut rw, id_loan)? is .Ready(ls) && sdc_loan_hash(ls) == sdc_loan_hash(loan_facts.sig)
+        assert FrontReads.loan(mut rw, id_pass)? is .Refused
+        assert FrontReads.candidates(mut rw, bucket.clone())? == want_ids && rw.memo.buckets.contains(bucket)
+        assert FrontReads.binding(mut rw, id_sealed)? == .Some(nm_sealed) && rw.memo.bindings.contains(id_sealed)
+        assert FrontReads.pkg_meta(mut rw, "borr")? is .Some(pm) && pm.root == "app"
+        assert rw.reads == [
+            blood_core.Read { selector: .Output(abs_key), seen: .Absent }
+            blood_core.Read { selector: .Output(loan_key), seen: want_loan.seen }
+            blood_core.Read { selector: .Output(pass_key), seen: want_pass.seen }
+            blood_core.Read { selector: .Input(k_cand), seen: want_cand.seen }
+            blood_core.Read { selector: .Input(k_sealed), seen: want_sealed.seen }
+            blood_core.Read { selector: .Input(k_meta), seen: .Present(meta_dig) }
+        ]
+        assert !rw.invalid && rw.gap is .None && rw.blocked is .None
+
+        // Blocked output records blocked payload without pushing a read or poisoning invalid.
+        let rb = WaveRecorder { horizon: raw, at: fence.head, product: caller }
+        assert (try FrontReads.signature(mut rb, id_blk)) is .Err(.Unavailable)
+        assert rb.blocked == .Some(b"boom") && rb.reads.len() == 0 && !rb.invalid
+
+        // HostVolatile input sets gap = .Unsealed and is not cached in r.memo.bindings.
+        let rv = WaveRecorder { horizon: raw, at: fence.head, product: caller }
+        assert FrontReads.binding(mut rv, id_vol)? == .Some(nm_vol)
+        assert rv.gap is .Some(.Unsealed) && !rv.memo.bindings.contains(id_vol)
+        assert rv.reads == [blood_core.Read { selector: .Input(k_vol), seen: want_vol.seen }]
+    }
+    std.sync.Shared.release<Horizon>(move sh)
+    if worker_res is .Err(fault) { fail fault }
+
+    // ObsTables.evict reuses caller-supplied facets without allocating obs.facets.
+    let obs = ObsTables { on: true }
+    obs.outs.insert(OutObs { key: sig_ok_key, foreign: true }, ObsHit { seen: want_sig_ok.seen, id: 7u32 })
+    let facets = WireValues_for_task_facets()
+    obs.evict(p_ok, facets.view_of())
+    assert obs.outs.len() == 0 && obs.epoch == 1 && obs.facets.len() == 0
+}
+
+test "borrowed std.front span, ready facet digest parity, frontier_unsummarized, and layout horizon miss" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            // Seed a tiny genesis-backed store so `owner.swap_table` installs `std.front`.
+            let key = blood_core.digest("test.sdc.front", b"v1")
+            std.sys.Fs.make_dir_all("/sdc-std-cache")?
+            let cuts = blood.store_v2.Cuts {}
+            blood.store_v2.initialize("/sdc-std-src", 11u64, "std", mut cuts)?
+            let src = blood.store_v2.recover_tip("/sdc-std-src")?
+            let draft = blood_core.DraftId { index: 0u32 }
+            let lib_edit = blood_core.EditOp.CreateDef {
+                birth: .Fresh(draft)
+                name: blood.store_v2.named("std", "std", "Item")
+                body: blood_core.DefDraft { form: [blood.realm_byte(.Std)], slots: [] }
+            }
+            let shared: Set<blood_core.DraftId> = [draft]
+            let .Ok(tree) = src.prepare_layers([lib_edit], shared, LIBRARY_WRITER)? else { fail QueryFault.Invalid }
+            src.save_genesis("/sdc-std-cache", key, LIBRARY_WRITER, tree.id().root)?
+            blood.store_v2.initialize("/sdc-app", K2_WRITER, "main", mut cuts)?
+            let owner = blood.store_v2.recover_tip("/sdc-app")?
+            let g = blood.store_v2.StdGenesis.open("/sdc-std-cache", key, LIBRARY_WRITER) ?? fail QueryFault.Invalid
+            let .Ok(_) = owner.prepare_genesis(move g, [])? else { fail QueryFault.Invalid }
+            let at = owner.view().fence().head
+
+            let id1 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 1u64 }
+            let id2 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 2u64 }
+            let id3 = blood_core.DefId { hi: LIBRARY_WRITER, lo: 3u64 }
+            let id_zero = blood_core.DefId { hi: LIBRARY_WRITER, lo: 0u64 }
+            let id_oob = blood_core.DefId { hi: LIBRARY_WRITER, lo: 4u64 }
+            let id_user = blood_core.DefId { hi: 204u64, lo: 1u64 }
+
+            let p1_c = member_product(id1, .Contract)
+            let p1_a = member_product(id1, .Access)
+            let p2_c = member_product(id2, .Contract)
+            let p2_a = member_product(id2, .Access)
+            let p3_c = member_product(id3, .Contract)
+            let p1_k = member_product(id1, .Check)
+            let pu_c = member_product(id_user, .Contract)
+
+            let w = wave_empty(cutoff_request().domains)
+            w.computed.insert(p1_c, sdc_outputs(sdc_struct_row(id1, 1u64, "alpha", [])))
+            let loan_facts = sdc_loan_facts(5u32)
+            w.computed.insert(p1_a, [blood_core.Output { facet: .ControlFlowLoan, answer: .Ready(blood_core.packed(loan_facts)) }])
+            // Empty Access settlement records the `EmbeddedBody` absence sentinel (`pos == 1, col == 4`).
+            w.computed.insert(p2_a, [])
+            let table = summary_table(w, 3u64)
+
+            // Corrupt two unused slots on id3: pos < 8 and end > table.len.
+            let bad_pos_slot = 8u64 + (2u64 * FRONT_COLUMNS + 0u64) * 8u64
+            std.bytes.store_u32_le(mut table.items, bad_pos_slot, 5u32)
+            std.bytes.store_u32_le(mut table.items, bad_pos_slot + 4u64, 1u32)
+            let bad_end_slot = 8u64 + (2u64 * FRONT_COLUMNS + 1u64) * 8u64
+            std.bytes.store_u32_le(mut table.items, bad_end_slot, 8u32)
+            std.bytes.store_u32_le(mut table.items, bad_end_slot + 4u64, (table.len() + 1u64).to_u32())
+
+            let k_sig1 = output_key(p1_c, .Signature)
+            let k_fld1 = output_key(p1_c, .Fields)
+            let k_loan1 = output_key(p1_a, .ControlFlowLoan)
+            let k_emb2 = output_key(p2_a, .EmbeddedBody)
+            let k_sig2 = output_key(p2_c, .Signature)
+            let k_bad_pos = output_key(p3_c, .Signature)
+            let k_bad_end = output_key(p3_c, .Effects)
+            let k_spec = output_key(blood_core.Product { specialization: .Some(blood_core.input_digest(b"sp")), ..p1_c }, .Signature)
+            let k_zero = output_key(member_product(id_zero, .Contract), .Signature)
+            let k_oob = output_key(member_product(id_oob, .Contract), .Signature)
+            let k_user = output_key(pu_c, .Signature)
+
+            let tv = table.view_of()
+            let want_sig1 = std_summary(tv, k_sig1) ?? fail NotFound {}
+            let want_fld1 = std_summary(tv, k_fld1) ?? fail NotFound {}
+            let want_loan1 = std_summary(tv, k_loan1) ?? fail NotFound {}
+            let .Present(d_sig1) = want_sig1.seen else { fail QueryFault.Invalid }
+            let .Present(d_fld1) = want_fld1.seen else { fail QueryFault.Invalid }
+            let .Present(d_loan1) = want_loan1.seen else { fail QueryFault.Invalid }
+            assert std_summary_span(tv, k_sig1) is .Some(.Some((s0, s1))) && want_sig1.answer == .Some(.Ready(tv[s0..s1].to_vec()))
+            assert std_summary_span(tv, k_emb2) is .Some(.None) && std_summary(tv, k_emb2) is .Some(ea) && ea.seen is .Absent
+            assert std_summary_span(tv, k_sig2) is .None && std_summary(tv, k_sig2) is .None
+            assert std_summary_span(tv, k_bad_pos) is .None && std_summary(tv, k_bad_pos) is .None
+            assert std_summary_span(tv, k_bad_end) is .None && std_summary(tv, k_bad_end) is .None
+            assert std_summary_span(tv, k_spec) is .None && std_summary_span(tv, k_zero) is .None
+            assert std_summary_span(tv, k_oob) is .None && std_summary_span(tv, k_user) is .None
+            assert std_summary_span([1u8, 2u8, 3u8], k_sig1) is .None
+
+            // `frontier_unsummarized` matches `std_summary` without copying or hashing.
+            let short_hints: Vec<blood_core.Product> = [p1_c, p1_a]
+            assert frontier_unsummarized([0u8, 0u8], move short_hints) == [p1_c, p1_a]
+            let hints: Vec<blood_core.Product> = [p1_c, p1_a, p2_c, p2_a, p3_c, p1_k, pu_c]
+            assert frontier_unsummarized(tv, move hints) == [p2_c, p2_a, p3_c, p1_k, pu_c]
+
+            // `local_output_matches` covers `r.memo.front` and `r.outputs` across all facet tags & varint lengths.
+            let rl = WaveRecorder.new(at, p1_k)
+            rl.memo.front = table.clone()
+            let wrong = blood_core.digest("test.sdc.front", b"wrong")
+            assert local_output_matches(rl, k_sig1, d_sig1) && !local_output_matches(rl, k_sig1, wrong)
+            assert local_output_matches(rl, k_loan1, d_loan1) && !local_output_matches(rl, k_emb2, wrong)
+            rl.memo.front = []
+            let facets = WireValues_for_task_facets()
+            for f in facets {
+                let fk = output_key(pu_c, f)
+                let want = blood_core.projection(blood_core.Output { facet: f, answer: .Ready([1u8, 2u8, 3u8]) }).digest
+                rl.outputs.insert(fk, .Some(.Ready([1u8, 2u8, 3u8])))
+                assert local_output_matches(rl, fk, want) && !local_output_matches(rl, fk, wrong)
+            }
+            let lens: Vec<u64> = [0u64, 127u64, 128u64, 16_384u64]
+            for n in lens {
+                let lk = output_key(pu_c, .Signature)
+                let want = blood_core.projection(blood_core.Output { facet: .Signature, answer: .Ready(Vec.filled(n, 0x5Au8)) }).digest
+                rl.outputs.insert(lk, .Some(.Ready(Vec.filled(n, 0x5Au8))))
+                assert local_output_matches(rl, lk, want) && !local_output_matches(rl, lk, wrong)
+            }
+            rl.outputs.insert(k_user, .Some(.Passed([9u8])))
+            assert !local_output_matches(rl, k_user, wrong)
+
+            // Masking invalidates `std_summary_span`, `frontier_unsummarized`, and `local_output_matches`.
+            let masked_tbl = table.clone()
+            let aff: Set<blood_core.Product> = [p1_c]
+            mask_std_front(mut masked_tbl, aff)
+            assert std_summary_span(masked_tbl.view_of(), k_sig1) is .None && std_summary_span(masked_tbl.view_of(), k_fld1) is .None
+            assert std_summary_span(masked_tbl.view_of(), k_loan1) is .Some(.Some(_))
+            assert frontier_unsummarized(masked_tbl.view_of(), [p1_c, p1_a]) == [p1_c]
+
+            // Install `std.front` on `Horizon.store` and check `settled_output_digest`, `settled_output_with`,
+            // and `FrontReads.layout` worker-horizon miss (nominal moves shell without clone; inline + absent + non-ready).
+            let _ = owner.swap_table(move table)
+            assert owner.view().genesis_table(at).len() > 0u64
+            let store = owner.swap_view(blood.store_v2.Store.new(0u64, ""))
+            let h = Horizon { store, parameters: Map.new(), computed: Map.new(), digests: Map.new() }
+            let id_fn = blood_core.DefId { hi: 204u64, lo: 2u64 }
+            let id_abs = blood_core.DefId { hi: 204u64, lo: 3u64 }
+            let id_nr = blood_core.DefId { hi: 204u64, lo: 4u64 }
+            let p_fn = member_product(id_fn, .Contract)
+            let fn_row = spine_row(as_lineage(id_fn), .Test { params: [] })
+            let fn_out = blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(SigShellRow { row: fn_row.clone(), facts: .None })) }
+            let d_fn = blood_core.projection(fn_out).digest
+            h.digests.insert(output_key(p_fn, .Signature), d_fn)
+            h.computed.insert(p_fn, [move fn_out])
+            h.computed.insert(member_product(id_abs, .Contract), [])
+            let p_nr = member_product(id_nr, .Contract)
+            let nr_out = blood_core.Output { facet: .Signature, answer: .Passed([1u8]) }
+            h.digests.insert(output_key(p_nr, .Signature), blood_core.projection(nr_out).digest)
+            h.computed.insert(p_nr, [move nr_out])
+
+            assert settled_output_digest(h, at, k_sig1) == .Some(d_sig1)
+            assert settled_output_digest(h, at, k_loan1) == .Some(d_loan1)
+            assert settled_output_digest(h, at, k_emb2) is .None && settled_output_digest(h, at, k_sig2) is .None
+            let dec_emb = settled_output_with(h, at, k_emb2, |_b: [u8]| -> Option<u8> { .Some(0u8) })
+            assert dec_emb.kind is .Absent && !dec_emb.volatile
+            let dec_loan = settled_output_with(h, at, k_loan1, |b: [u8]| -> Option<BodyFactsSig> { (try decode_answer<BodyFactsSig>(b)).ok() })
+            assert dec_loan.kind is .Ready && dec_loan.seen == .Present(d_loan1)
+
+            let sh = std.sync.Shared.new<Horizon>(move h)
+            let raw = std.rt.shared_raw_ptr<Horizon>(sh)
+            let res: std.Result<(), blood_core.ReadFault> = try {
+                let rw = WaveRecorder { horizon: raw, at, product: p1_k }
+                let got_nom = FrontReads.layout(mut rw, id1)? ?? fail blood_core.ReadFault.Inconsistent
+                assert sdc_field_name(got_nom) == "alpha" && rw.memo.signatures.contains(id1) && rw.memo.fields.contains(id1)
+                let got_fn = FrontReads.layout(mut rw, id_fn)? ?? fail blood_core.ReadFault.Inconsistent
+                assert got_fn.def_hash == fn_row.def_hash && rw.memo.signatures.contains(id_fn)
+                assert FrontReads.layout(mut rw, id_abs)? is .None
+                assert !rw.invalid && rw.reads == [
+                    blood_core.Read { selector: .Output(k_sig1), seen: .Present(d_sig1) }
+                    blood_core.Read { selector: .Output(k_fld1), seen: .Present(d_fld1) }
+                    blood_core.Read { selector: .Output(output_key(p_fn, .Signature)), seen: .Present(d_fn) }
+                    blood_core.Read { selector: .Output(output_key(member_product(id_abs, .Contract), .Signature)), seen: .Absent }
+                ]
+                let rn = WaveRecorder { horizon: raw, at, product: p1_k }
+                assert (try FrontReads.layout(mut rn, id_nr)) is .Err(.Inconsistent) && rn.invalid
+            }
+            std.sync.Shared.release<Horizon>(move sh)
+            if res is .Err(fault) { fail fault }
+        }
+    }
+}
+
+test "WaveRecorder.layout poisons invalid on shell-vs-fields header mismatch" {
+    let (fence, _) = spine_probe()
+    let at = fence.head
+    let id_bad = blood_core.DefId { hi: 106u64, lo: 1u64 }
+    let id_good = blood_core.DefId { hi: 106u64, lo: 2u64 }
+    let id_miss = blood_core.DefId { hi: 106u64, lo: 3u64 }
+    let p_bad = member_product(id_bad, .Contract)
+    let p_good = member_product(id_good, .Contract)
+    let p_miss = member_product(id_miss, .Contract)
+    let caller = member_product(blood_core.DefId { hi: 106u64, lo: 99u64 }, .Check)
+
+    // A nominal shell whose separate Fields row is decodable on its own, but disagrees in def_hash.
+    let bad_shell = sdc_struct_row(id_bad, 1u64, "bad", [])
+    let bad_fields = sdc_struct_row(id_bad, 1u64, "bad", [])
+    bad_fields.def_hash = blood.Hash { a: 999_999u64, b: 0u64, c: 0u64, d: 0u64 }
+    assert bad_fields.def_hash != bad_shell.def_hash
+    let bad_facts = blood.NominalShellFacts { flags: blood.SHELL_NEEDS_FIELDS, param_roles: Vec.filled(bad_shell.sig.generics.len(), 0u8) }
+    let bad_sig_key = output_key(p_bad, .Signature)
+    let bad_fld_key = output_key(p_bad, .Fields)
+    let bad_sig_out = blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(SigShellRow { row: bad_shell.clone(), facts: .Some(bad_facts.clone()) })) }
+    let bad_fld_out = blood_core.Output { facet: .Fields, answer: .Ready(blood_core.packed(bad_fields.clone())) }
+    let bad_sig_dig = blood_core.projection(bad_sig_out).digest
+    let bad_fld_dig = blood_core.projection(bad_fld_out).digest
+    let bad_sig_read = blood_core.Read { selector: .Output(bad_sig_key), seen: .Present(bad_sig_dig) }
+    let bad_fld_read = blood_core.Read { selector: .Output(bad_fld_key), seen: .Present(bad_fld_dig) }
+
+    let good_outs = sdc_outputs(sdc_struct_row(id_good, 2u64, "good", []))
+    let miss_shell = sdc_struct_row(id_miss, 3u64, "miss", [])
+    let miss_facts = blood.NominalShellFacts { flags: blood.SHELL_NEEDS_FIELDS, param_roles: Vec.filled(miss_shell.sig.generics.len(), 0u8) }
+    let miss_sig_key = output_key(p_miss, .Signature)
+    let miss_fld_key = output_key(p_miss, .Fields)
+    let miss_sig_out = blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(SigShellRow { row: miss_shell.clone(), facts: .Some(move miss_facts) })) }
+
+    let h = Horizon { store: blood.store_v2.Store.new(12u64, "sdc-poison"), parameters: Map.new(), computed: Map.new(), digests: Map.new() }
+    h.digests.insert(bad_sig_key, bad_sig_dig)
+    h.digests.insert(bad_fld_key, bad_fld_dig)
+    h.computed.insert(p_bad, [move bad_sig_out, move bad_fld_out])
+    for out in good_outs { h.digests.insert(output_key(p_good, out.facet), blood_core.projection(out).digest) }
+    h.computed.insert(p_good, move good_outs)
+    h.digests.insert(miss_sig_key, blood_core.projection(miss_sig_out).digest)
+    // A digest with no settled Fields row makes the fields read a Need demand, not a settled absence.
+    h.digests.insert(miss_fld_key, blood_core.digest("test.sdc.poison", b"fields-missing"))
+    h.computed.insert(p_miss, [move miss_sig_out])
+
+    let sh = std.sync.Shared.new<Horizon>(move h)
+    let raw = std.rt.shared_raw_ptr<Horizon>(sh)
+    // Cold lane: observe_horizon_signature inserts the shelled row, then header.load rejects Fields.
+    let ra = WaveRecorder { horizon: raw, at, product: caller }
+    assert (try FrontReads.layout(mut ra, id_bad)) is .Err(.Inconsistent) && ra.invalid
+    assert ra.memo.fields.contains(id_bad)
+    assert ra.reads == [bad_sig_read, bad_fld_read]
+    let reads_after_bad = ra.reads.clone()
+    // Once poisoned, a later valid layout fails before reading anything.
+    assert (try FrontReads.layout(mut ra, id_good)) is .Err(.Inconsistent)
+    assert ra.reads == reads_after_bad
+
+    // Fresh memo hit on the cached shelled signature poisons the same way.
+    let rb = WaveRecorder { horizon: raw, at, product: caller }
+    rb.memo.signatures.insert(id_bad, HotSignature {
+        read: bad_sig_read
+        row: SigShellRow { row: bad_shell.clone(), facts: .Some(bad_facts.clone()) }
+        verified: rb.memo.epoch
+    })
+    assert (try FrontReads.layout(mut rb, id_bad)) is .Err(.Inconsistent) && rb.invalid
+    assert rb.reads == [bad_sig_read, bad_fld_read]
+
+    // Unsettled Fields leaves r unpoisoned and demands the missing output.
+    let rn = WaveRecorder { horizon: raw, at, product: caller }
+    assert (try FrontReads.layout(mut rn, id_miss)) is .Err(.Need(need_p)) && need_p == p_miss
+    assert !rn.invalid && rn.demands == [.Output(miss_fld_key)]
+    std.sync.Shared.release<Horizon>(move sh)
+
+    // Horizon shared_front hit (horizon_layout) also poisons on the same mismatch.
+    let h_shared = Horizon { store: blood.store_v2.Store.new(13u64, "sdc-poison-shared"), parameters: Map.new(), computed: Map.new(), digests: Map.new() }
+    h_shared.digests.insert(bad_sig_key, bad_sig_dig)
+    h_shared.digests.insert(bad_fld_key, bad_fld_dig)
+    h_shared.computed.insert(p_bad, [
+        blood_core.Output { facet: .Signature, answer: .Ready(blood_core.packed(SigShellRow { row: bad_shell.clone(), facts: .Some(bad_facts.clone()) })) }
+        blood_core.Output { facet: .Fields, answer: .Ready(blood_core.packed(bad_fields.clone())) }
+    ])
+    h_shared.shared_front.signatures.insert(id_bad, (bad_sig_read, SigShellRow { row: bad_shell.clone(), facts: .Some(bad_facts.clone()) }))
+
+    let sh_shared = std.sync.Shared.new<Horizon>(move h_shared)
+    let raw_shared = std.rt.shared_raw_ptr<Horizon>(sh_shared)
+    let rc = WaveRecorder { horizon: raw_shared, at, product: caller }
+    assert (try FrontReads.layout(mut rc, id_bad)) is .Err(.Inconsistent) && rc.invalid
+    assert rc.reads == [bad_sig_read, bad_fld_read]
+    assert !rc.memo.signatures.contains(id_bad)
+    std.sync.Shared.release<Horizon>(move sh_shared)
+}

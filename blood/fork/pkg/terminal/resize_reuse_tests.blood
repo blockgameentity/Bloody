@@ -1,0 +1,474 @@
+/// Tests for `Grid` cell-buffer reuse, contiguous row copying, wide-glyph repair, shrink bounds,
+/// and exact resize contract semantics.
+namespace terminal
+
+/// True when every `front` cell is `(INVALID_CELL_A, BLANK_B)`, every `front_hashes` entry is `0`,
+/// and every row is marked damaged with valid grid invariants.
+priv fn resize_front_invalidated(g: Grid) -> bool {
+    let total: u64 = g.cols * g.rows
+    let lanes_ok: bool = g.front_a.len() == total
+        && g.front_b.len() == total
+        && g.next_a.len() == total
+        && g.next_b.len() == total
+        && loop (i: u64 = 0u64) {
+            if i >= total {
+                break true
+            } else if g.front_a.get(i) != INVALID_CELL_A || g.front_b.get(i) != BLANK_B {
+                break false
+            } else {
+                continue(i + 1u64)
+            }
+        }
+    let hashes_ok: bool = g.front_hashes.len() == g.rows
+        && loop (r: u64 = 0u64) {
+            if r >= g.rows {
+                break true
+            } else if g.front_hashes.get(r) != 0u64 || !is_row_damaged(g, r) {
+                break false
+            } else {
+                continue(r + 1u64)
+            }
+        }
+    lanes_ok && hashes_ok && damaged_row_count(g) == g.rows && verify_invariants(g)
+}
+
+/// True when every `front` cell equals its corresponding `next` cell.
+priv fn resize_front_matches_next(g: Grid) -> bool {
+    let total: u64 = g.cols * g.rows
+    loop (i: u64 = 0u64) {
+        if i >= total {
+            break true
+        } else if g.front_a.get(i) != g.next_a.get(i) || g.front_b.get(i) != g.next_b.get(i) {
+            break false
+        } else {
+            continue(i + 1u64)
+        }
+    }
+}
+
+/// Distinct ASCII glyph + style for coordinate `(col, row)` with `seed`, catching stride/offset
+/// bugs and any stale-cell bleed from recycled `front` buffers.
+priv fn resize_pattern_style(col: u64, row: u64, seed: u64) -> Style {
+    let fg: Color = rgb(((col * 17u64 + seed * 31u64) % 251u64).to_u8(), ((row * 29u64 + 13u64) % 251u64).to_u8(), ((col + row * 7u64 + seed) % 251u64).to_u8())
+    let bg: Color = rgb(((row * 19u64 + seed * 11u64) % 241u64).to_u8(), ((col * 23u64 + 5u64) % 241u64).to_u8(), ((row + seed * 3u64) % 241u64).to_u8())
+    let attr: Attr = if ((col + row + seed) & 1u64) == 0u64 { ATTR_BOLD } else { ATTR_UNDERLINE }
+    style_full(fg, bg, attr)
+}
+
+priv fn resize_pattern_char(col: u64, row: u64, seed: u64) -> u32 {
+    (33u64 + ((col * 13u64 + row * 41u64 + seed * 7u64) % 90u64)).to_u32()
+}
+
+/// Fills `g` with `seed`'s pattern in `front` (via `commit`) and `seed + 1` in `next` so both
+/// double-buffer lanes carry distinct non-blank data before a resize.
+priv fn resize_paint_pair(mut g: Grid, seed: u64) {
+    for r in 0..g.rows {
+        for c in 0..g.cols {
+            put_char(mut g, c, r, std.text.Char(resize_pattern_char(c, r, seed)), resize_pattern_style(c, r, seed))
+        }
+    }
+    commit(mut g)
+    for r in 0..g.rows {
+        for c in 0..g.cols {
+            put_char(mut g, c, r, std.text.Char(resize_pattern_char(c, r, seed + 1u64)), resize_pattern_style(c, r, seed + 1u64))
+        }
+    }
+}
+
+/// True when `g` equals the exact `seed` pattern inside `0..old_cols x 0..old_rows` and plain
+/// blanks `(BLANK_A, BLANK_B)` everywhere outside it, plus fully invalidated `front`.
+priv fn resize_matches_crop(g: Grid, old_cols: u64, old_rows: u64, seed: u64) -> bool {
+    let keep_c: u64 = std.num.min<u64>(old_cols, g.cols)
+    let keep_r: u64 = std.num.min<u64>(old_rows, g.rows)
+    let cells_ok: bool = loop (r: u64 = 0u64) {
+        if r >= g.rows {
+            break true
+        } else {
+            let row_ok: bool = loop (c: u64 = 0u64) {
+                if c >= g.cols {
+                    break true
+                } else {
+                    let got: Cell = cell(g, c, r)
+                    let ok: bool = if r < keep_r && c < keep_c {
+                        let st: Style = resize_pattern_style(c, r, seed)
+                        got.a == pack_cell_a(resize_pattern_char(c, r, seed), st.attr, 1u8)
+                            && got.b == pack_cell_b(st.fg, st.bg)
+                    } else {
+                        got.a == BLANK_A && got.b == BLANK_B
+                    }
+                    if ok { continue(c + 1u64) } else { break false }
+                }
+            }
+            if row_ok { continue(r + 1u64) } else { break false }
+        }
+    }
+    cells_ok && resize_front_invalidated(g)
+}
+
+/// True when every element of `b[0..want_len]` equals `want_val`.
+priv fn resize_buf_all_eq(b: buf<u64>, want_len: u64, want_val: u64) -> bool {
+    b.len() == want_len && loop (i: u64 = 0u64) {
+        if i >= want_len {
+            break true
+        } else if b.get(i) != want_val {
+            break false
+        } else {
+            continue(i + 1u64)
+        }
+    }
+}
+
+/// Exercises shrink, regrow (including `1`, `2`, `3`, and odd sizes), same-size, and full-capacity
+/// reuse of `tg_reuse_u64_buf` with strictly zero heap allocations.
+@budget(max_heap_allocs: 0)
+priv fn reuse_u64_zero_alloc_cycle(mut b: buf<u64>, cap: u64) -> bool {
+    let c1: u64 = tg_reuse_u64_buf(mut b, cap, 400u64, 0x11u64)
+    let ok1: bool = c1 == cap && b.len() == 400u64 && b.get(0u64) == 0x11u64 && b.get(399u64) == 0x11u64
+    let c2: u64 = tg_reuse_u64_buf(mut b, c1, 999u64, 0x22u64)
+    let ok2: bool = c2 == cap && b.len() == 999u64 && b.get(0u64) == 0x22u64 && b.get(511u64) == 0x22u64 && b.get(998u64) == 0x22u64
+    let c3: u64 = tg_reuse_u64_buf(mut b, c2, 999u64, 0x33u64)
+    let ok3: bool = c3 == cap && b.len() == 999u64 && b.get(0u64) == 0x33u64 && b.get(998u64) == 0x33u64
+    let c4: u64 = tg_reuse_u64_buf(mut b, c3, 1u64, 0x44u64)
+    let ok4: bool = c4 == cap && b.len() == 1u64 && b.get(0u64) == 0x44u64
+    let c5: u64 = tg_reuse_u64_buf(mut b, c4, 2u64, 0x55u64)
+    let ok5: bool = c5 == cap && b.len() == 2u64 && b.get(0u64) == 0x55u64 && b.get(1u64) == 0x55u64
+    let c6: u64 = tg_reuse_u64_buf(mut b, c5, 3u64, 0x66u64)
+    let ok6: bool = c6 == cap && b.len() == 3u64 && b.get(0u64) == 0x66u64 && b.get(1u64) == 0x66u64 && b.get(2u64) == 0x66u64
+    let c7: u64 = tg_reuse_u64_buf(mut b, c6, cap, 0x77u64)
+    let ok7: bool = c7 == cap && b.len() == cap && b.get(0u64) == 0x77u64 && b.get(cap - 1u64) == 0x77u64
+    ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
+}
+
+/// Checks `tg_reuse_u64_buf` at the exact `TG_CELL_SHRINK_MIN` (8192) boundary stays zero-alloc.
+@budget(max_heap_allocs: 0)
+priv fn reuse_u64_at_threshold(mut b: buf<u64>) -> bool {
+    let c1: u64 = tg_reuse_u64_buf(mut b, TG_CELL_SHRINK_MIN, 1u64, 0xaau64)
+    let c2: u64 = tg_reuse_u64_buf(mut b, c1, TG_CELL_SHRINK_MIN, 0xbbu64)
+    c1 == TG_CELL_SHRINK_MIN && c2 == TG_CELL_SHRINK_MIN && b.len() == TG_CELL_SHRINK_MIN
+        && b.get(0u64) == 0xbbu64 && b.get(TG_CELL_SHRINK_MIN - 1u64) == 0xbbu64
+}
+
+test "reuses and releases cell buffers across 0x0 and degenerate dimensions" {
+    let g: Grid = new_grid(0u64, 0u64)
+    assert g.cell_cap == 0u64 && resize_front_invalidated(g)
+    // Repeated 0x0 stays empty with zero cell capacity.
+    resize(mut g, 0u64, 0u64)
+    assert g.cell_cap == 0u64 && resize_front_invalidated(g)
+
+    // Grow from 0x0, taint cells, then collapse through 0x5 and 7x0 back to 0x0.
+    resize(mut g, 5u64, 3u64)
+    assert g.cols == 5u64 && g.rows == 3u64 && g.cell_cap == 15u64 && resize_front_invalidated(g)
+    let all_blank: bool = loop (i: u64 = 0u64) {
+        if i >= 15u64 { break true }
+        else if g.next_a.get(i) != BLANK_A || g.next_b.get(i) != BLANK_B { break false }
+        else { continue(i + 1u64) }
+    }
+    assert all_blank
+    resize_paint_pair(mut g, 3u64)
+
+    resize(mut g, 0u64, 5u64)
+    assert g.cols == 0u64 && g.rows == 5u64 && g.cell_cap == 0u64 && resize_front_invalidated(g)
+
+    resize(mut g, 7u64, 2u64)
+    assert g.cols == 7u64 && g.rows == 2u64 && g.cell_cap == 14u64 && resize_matches_crop(g, 0u64, 5u64, 0u64)
+    resize_paint_pair(mut g, 5u64)
+
+    resize(mut g, 7u64, 0u64)
+    assert g.cols == 7u64 && g.rows == 0u64 && g.cell_cap == 0u64 && resize_front_invalidated(g)
+
+    resize(mut g, 0u64, 0u64)
+    assert g.cols == 0u64 && g.rows == 0u64 && g.cell_cap == 0u64 && resize_front_invalidated(g)
+
+    resize(mut g, 4u64, 2u64)
+    assert g.cols == 4u64 && g.rows == 2u64 && g.cell_cap == 8u64 && resize_matches_crop(g, 0u64, 0u64, 0u64)
+}
+
+test "same-size resize still invalidates front, damages all rows, resets clip, clamps cursor, and compacts pool" {
+    let g: Grid = new_grid(8u64, 4u64)
+    let st: Style = style_fg_bg(rgb(120u8, 200u8, 80u8), palette(42u8))
+    let _p0: u64 = put_str(mut g, 0u64, 0u64, "keep", st)
+    let _p1: u64 = put_str(mut g, 0u64, 1u64, "e\u{0301}", st)
+    commit(mut g)
+    // Put a dead pooled cluster in front/pool (overwritten by plain text in next) and an extra unreferenced entry.
+    let _p2: u64 = put_str(mut g, 0u64, 2u64, "a\u{0301}", st)
+    commit(mut g)
+    put_char(mut g, 0u64, 2u64, std.text.Char(88u32), st)
+    let _dead: u32 = pool_intern(mut g.pool, "o\u{0308}")
+    assert pool_len(g.pool) == 3u64
+    commit(mut g)
+    assert !has_damage(g)
+
+    push_clip(mut g, rect(1u64, 1u64, 2u64, 2u64))
+    push_clip(mut g, rect(1u64, 1u64, 1u64, 1u64))
+    set_cursor(mut g, 25u64, 19u64, true)
+    assert g.clip_depth == 2u64
+
+    // Inject a dangling width-2 cell at column `nc - 1` directly to verify same-size repair still runs.
+    g.next_a.set(3u64 * 8u64 + 7u64, pack_cell_a(0x6771u32, ATTR_NONE, 2u8))
+
+    resize(mut g, 8u64, 4u64)
+    assert g.cols == 8u64 && g.rows == 4u64 && g.cell_cap == 32u64
+    assert resize_front_invalidated(g)
+    assert g.clip_depth == 0u64 && clip_rect(g) == rect(0u64, 0u64, 8u64, 4u64)
+    assert g.cursor_col == 7u64 && g.cursor_row == 3u64 && g.cursor_visible
+    assert cell_text(g, 0u64, 0u64) == "k" && cell_text(g, 3u64, 0u64) == "p" && cell_style(g, 0u64, 0u64) == st
+    assert cell_text(g, 0u64, 1u64) == "e\u{0301}"
+    assert cell_text(g, 0u64, 2u64) == "X"
+    assert cell_text(g, 7u64, 3u64) == " " && cell_width(g, 7u64, 3u64) == 1u8
+    assert pool_len(g.pool) == 1u64
+}
+
+test "row-only, width-only, and simultaneous grow or shrink preserve exact cells and blank exposed slots" {
+    let g: Grid = new_grid(6u64, 4u64)
+    // Row-only grow (6x4 -> 6x7) and row-only shrink (6x7 -> 6x2).
+    resize_paint_pair(mut g, 1u64)
+    resize(mut g, 6u64, 7u64)
+    assert resize_matches_crop(g, 6u64, 4u64, 2u64)
+    resize_paint_pair(mut g, 3u64)
+    resize(mut g, 6u64, 2u64)
+    assert resize_matches_crop(g, 6u64, 7u64, 4u64)
+
+    // Width-only grow (6x2 -> 11x2) and width-only shrink (11x2 -> 4x2).
+    resize_paint_pair(mut g, 5u64)
+    resize(mut g, 11u64, 2u64)
+    assert resize_matches_crop(g, 6u64, 2u64, 6u64)
+    resize_paint_pair(mut g, 7u64)
+    resize(mut g, 4u64, 2u64)
+    assert resize_matches_crop(g, 11u64, 2u64, 8u64)
+
+    // Wider + shorter (4x6 -> 9x3).
+    resize(mut g, 4u64, 6u64)
+    resize_paint_pair(mut g, 9u64)
+    resize(mut g, 9u64, 3u64)
+    assert resize_matches_crop(g, 4u64, 6u64, 10u64)
+
+    // Narrower + taller (9x3 -> 5x8).
+    resize_paint_pair(mut g, 11u64)
+    resize(mut g, 5u64, 8u64)
+    assert resize_matches_crop(g, 9u64, 3u64, 12u64)
+
+    // Wider + taller (5x8 -> 12x10).
+    resize_paint_pair(mut g, 13u64)
+    resize(mut g, 12u64, 10u64)
+    assert resize_matches_crop(g, 5u64, 8u64, 14u64)
+
+    // Narrower + shorter (12x10 -> 7x5).
+    resize_paint_pair(mut g, 15u64)
+    resize(mut g, 7u64, 5u64)
+    assert resize_matches_crop(g, 12u64, 10u64, 16u64)
+}
+
+test "narrow widths 1, 2, 3 and GRID_MAX_DIM clamping resize cleanly without overflow" {
+    let g: Grid = new_grid(5u64, 3u64)
+    let _p0: u64 = put_str(mut g, 0u64, 0u64, "ABCDE", default_style())
+    let _p1: u64 = put_str(mut g, 0u64, 1u64, "12345", default_style())
+    let _p2: u64 = put_str(mut g, 0u64, 2u64, "vwxyz", default_style())
+    commit(mut g)
+
+    resize(mut g, 3u64, 2u64)
+    assert resize_front_invalidated(g) && cell_text(g, 2u64, 0u64) == "C" && cell_text(g, 2u64, 1u64) == "3"
+    resize(mut g, 2u64, 4u64)
+    assert resize_front_invalidated(g) && cell_text(g, 1u64, 0u64) == "B" && cell_text(g, 1u64, 1u64) == "2"
+        && cell(g, 0u64, 2u64).a == BLANK_A && cell(g, 1u64, 3u64).a == BLANK_A
+    resize(mut g, 1u64, 3u64)
+    assert resize_front_invalidated(g) && cell_text(g, 0u64, 0u64) == "A" && cell_text(g, 0u64, 1u64) == "1"
+        && cell(g, 0u64, 2u64).a == BLANK_A
+    resize(mut g, 1u64, 1u64)
+    assert resize_front_invalidated(g) && cell_text(g, 0u64, 0u64) == "A"
+    resize(mut g, 2u64, 1u64)
+    assert resize_front_invalidated(g) && cell_text(g, 0u64, 0u64) == "A" && cell(g, 1u64, 0u64).a == BLANK_A
+    resize(mut g, 3u64, 1u64)
+    assert resize_front_invalidated(g) && cell_text(g, 0u64, 0u64) == "A"
+        && cell(g, 1u64, 0u64).a == BLANK_A && cell(g, 2u64, 0u64).a == BLANK_A
+
+    // Clamping at GRID_MAX_DIM (65535) with one-axis zero or 1 to stay tiny in memory.
+    let gc: Grid = new_grid(2u64, 2u64)
+    resize(mut gc, 0u64, 70000u64)
+    assert gc.cols == 0u64 && gc.rows == GRID_MAX_DIM && gc.cell_cap == 0u64
+        && damaged_row_count(gc) == GRID_MAX_DIM && verify_invariants(gc)
+    resize(mut gc, 70000u64, 0u64)
+    assert gc.cols == GRID_MAX_DIM && gc.rows == 0u64 && gc.cell_cap == 0u64 && verify_invariants(gc)
+    resize(mut gc, 1u64, 70000u64)
+    assert gc.cols == 1u64 && gc.rows == GRID_MAX_DIM && gc.cell_cap == GRID_MAX_DIM
+        && gc.next_a.len() == GRID_MAX_DIM && gc.front_a.get(GRID_MAX_DIM - 1u64) == INVALID_CELL_A
+        && verify_invariants(gc)
+    put_char(mut gc, 0u64, GRID_MAX_DIM - 1u64, std.text.Char(89u32), default_style())
+    assert cell_text(gc, 0u64, GRID_MAX_DIM - 1u64) == "Y"
+    resize(mut gc, 70000u64, 1u64)
+    assert gc.cols == GRID_MAX_DIM && gc.rows == 1u64 && gc.cell_cap == GRID_MAX_DIM
+        && gc.front_a.get(GRID_MAX_DIM - 1u64) == INVALID_CELL_A && verify_invariants(gc)
+    put_char(mut gc, GRID_MAX_DIM - 1u64, 0u64, std.text.Char(90u32), default_style())
+    assert cell_text(gc, GRID_MAX_DIM - 1u64, 0u64) == "Z"
+    // Shrinking back releases the 65535-cell backing.
+    resize(mut gc, 4u64, 2u64)
+    assert gc.cols == 4u64 && gc.rows == 2u64 && gc.cell_cap == 8u64 && resize_front_invalidated(gc)
+}
+
+test "split wide glyphs, width-3 clusters, and pooled wide graphemes repair and compact cleanly" {
+    let g: Grid = new_grid(6u64, 4u64)
+    let st: Style = style_fg(rgb(250u8, 180u8, 40u8))
+    // Row 0: "a東bc" -> cols 0='a', 1..2='東', 3='b', 4='c'.
+    let _r0: u64 = put_str(mut g, 0u64, 0u64, "a東bc", st)
+    // Row 1: pooled width-2 at cols 0..1 ("👍🏽") and another pooled width-2 at cols 3..4 ("👨‍👩‍👧").
+    let _r1a: u64 = put_str(mut g, 0u64, 1u64, "👍🏽", st)
+    put_char(mut g, 2u64, 1u64, std.text.Char(45u32), st)
+    let _r1b: u64 = put_str(mut g, 3u64, 1u64, "👨‍👩‍👧", st)
+    // Row 2: width-3 Devanagari cluster at cols 0..2, plus 'X' at col 3.
+    let w3: u64 = put_str(mut g, 0u64, 2u64, "\u{0915}\u{094D}\u{0924}\u{094D}\u{0924}X", st)
+    assert w3 == 4u64
+    // Row 3: pooled width-2 at cols 2..3 ("👍🏽").
+    let _r3: u64 = put_str(mut g, 2u64, 3u64, "👍🏽", st)
+    commit(mut g)
+
+    // Cut to width 4: splits "👨‍👩‍👧" on row 1 (col 3 leader, col 4 continuation), keeps "a東b" and "👍🏽".
+    resize(mut g, 4u64, 4u64)
+    assert resize_front_invalidated(g)
+    assert cell_text(g, 0u64, 0u64) == "a" && cell_text(g, 1u64, 0u64) == "東" && cell_width(g, 2u64, 0u64) == 0u8 && cell_text(g, 3u64, 0u64) == "b"
+    assert cell_text(g, 0u64, 1u64) == "👍🏽" && cell_text(g, 2u64, 1u64) == "-" && cell_text(g, 3u64, 1u64) == " " && cell_width(g, 3u64, 1u64) == 1u8
+    assert cell_text(g, 2u64, 3u64) == "👍🏽" && cell_width(g, 3u64, 3u64) == 0u8
+
+    // Cut to width 2: splits '東' on row 0 (col 1 leader, col 2 continuation), blanks width-3 cluster
+    // on row 2 (cols 0 and 1), keeps "👍🏽" on row 1 (cols 0..1), drops "👍🏽" on row 3.
+    resize(mut g, 2u64, 4u64)
+    assert resize_front_invalidated(g)
+    assert cell_text(g, 0u64, 0u64) == "a" && cell_text(g, 1u64, 0u64) == " " && cell_width(g, 1u64, 0u64) == 1u8
+        && cell(g, 1u64, 0u64).a == BLANK_A && cell(g, 1u64, 0u64).b == BLANK_B
+    assert cell_text(g, 0u64, 1u64) == "👍🏽" && cell_width(g, 0u64, 1u64) == 2u8 && cell_width(g, 1u64, 1u64) == 0u8
+    assert cell_text(g, 0u64, 2u64) == " " && cell_text(g, 1u64, 2u64) == " "
+        && cell_width(g, 0u64, 2u64) == 1u8 && cell_width(g, 1u64, 2u64) == 1u8
+    // Only "👍🏽" remains live in the pool after compaction.
+    assert pool_len(g.pool) == 1u64
+
+    // Cut to width 1: splits the surviving "👍🏽" and compacts the pool to empty.
+    resize(mut g, 1u64, 4u64)
+    assert resize_front_invalidated(g)
+    assert cell_text(g, 0u64, 0u64) == "a"
+    assert cell(g, 0u64, 1u64).a == BLANK_A && cell(g, 0u64, 1u64).b == BLANK_B
+    assert pool_len(g.pool) == 0u64
+}
+
+test "next two diff frames after grow, shrink, and reuse replay accurately into TdtVt" {
+    let g: Grid = new_grid(12u64, 4u64)
+    let st: Style = style_full(rgb(100u8, 220u8, 160u8), palette(236u8), ATTR_BOLD)
+    let _p0: u64 = put_str(mut g, 0u64, 0u64, "hello 東京", st)
+    let _p1: u64 = put_str(mut g, 1u64, 2u64, "👍🏽 ok!", default_style())
+    set_cursor(mut g, 10u64, 3u64, true)
+    let e: Encoder = new_encoder(true)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame_capacity(16u64, 6u64))
+    let _init: u64 = diff(mut g, mut e, mut out)
+
+    // Grow: 12x4 -> 16x6, then diff frame 1 (full repaint) and frame 2 (incremental edit).
+    resize(mut g, 16u64, 6u64)
+    encoder_forget(mut e)
+    let vt1: TdtVt = tdt_vt(16u64, 6u64)
+    out.clear()
+    let f1: u64 = diff(mut g, mut e, mut out)
+    assert f1 > 0u64 && tdt_apply(mut vt1, g, out, 0u64) && tdt_matches(vt1, g) && !has_damage(g) && resize_front_matches_next(g)
+    // Frame 2: edit in newly exposed area + retained area.
+    let _e1: u64 = put_str(mut g, 12u64, 5u64, "tail", st)
+    put_char(mut g, 0u64, 0u64, std.text.Char(72u32), st)
+    out.clear()
+    let f2: u64 = diff(mut g, mut e, mut out)
+    assert f2 > 0u64 && tdt_apply(mut vt1, g, out, 0u64) && tdt_matches(vt1, g) && !has_damage(g) && resize_front_matches_next(g)
+    // Idle frame emits zero bytes.
+    out.clear()
+    assert diff(mut g, mut e, mut out) == 0u64
+
+    // Shrink within retained cap (16x6 -> 7x3, splitting '東' at col 6..7), then check next two frames.
+    resize(mut g, 7u64, 3u64)
+    assert g.cell_cap == 96u64 && resize_front_invalidated(g)
+    encoder_forget(mut e)
+    let vt2: TdtVt = tdt_vt(7u64, 3u64)
+    out.clear()
+    let f3: u64 = diff(mut g, mut e, mut out)
+    assert f3 > 0u64 && tdt_apply(mut vt2, g, out, 0u64) && tdt_matches(vt2, g) && !has_damage(g) && resize_front_matches_next(g)
+    // Second frame with no edits emits 0 bytes.
+    out.clear()
+    assert diff(mut g, mut e, mut out) == 0u64
+    // Third frame updates cursor and a cell.
+    set_cursor(mut g, 2u64, 1u64, false)
+    put_char(mut g, 6u64, 0u64, std.text.Char(33u32), default_style())
+    out.clear()
+    let f4: u64 = diff(mut g, mut e, mut out)
+    assert f4 > 0u64 && tdt_apply(mut vt2, g, out, 0u64) && tdt_matches(vt2, g) && !has_damage(g)
+
+    // Regrow back within retained cap (7x3 -> 14x5), then verify next two diff frames.
+    resize(mut g, 14u64, 5u64)
+    assert g.cell_cap == 96u64 && resize_front_invalidated(g)
+    encoder_forget(mut e)
+    let vt3: TdtVt = tdt_vt(14u64, 5u64)
+    out.clear()
+    let f5: u64 = diff(mut g, mut e, mut out)
+    assert f5 > 0u64 && tdt_apply(mut vt3, g, out, 0u64) && tdt_matches(vt3, g) && !has_damage(g)
+    let _e2: u64 = put_str(mut g, 8u64, 4u64, "grown", default_style())
+    out.clear()
+    let f6: u64 = diff(mut g, mut e, mut out)
+    assert f6 > 0u64 && tdt_apply(mut vt3, g, out, 0u64) && tdt_matches(vt3, g) && !has_damage(g)
+}
+
+test "reuses cell buffers with zero cell allocations within capacity and shrinks over-retained buffers" {
+    // 1. Direct helper budget gate: shrink, regrow, same-size, and 1/2/3 lengths do zero heap allocs.
+    let b: buf<u64> = std.buf.filled<u64>(1000u64, 0u64)
+    assert reuse_u64_zero_alloc_cycle(mut b, 1000u64)
+    assert resize_buf_all_eq(b, 1000u64, 0x77u64)
+
+    // 2. Threshold boundary: cap == 8192 retains without allocating; cap == 8193 retains at 2049
+    //    (2049 * 4 = 8196 >= 8193) and shrinks at 2048 (2048 * 4 = 8192 < 8193).
+    let bt: buf<u64> = std.buf.filled<u64>(TG_CELL_SHRINK_MIN, 1u64)
+    assert reuse_u64_at_threshold(mut bt)
+
+    let over_cap: u64 = TG_CELL_SHRINK_MIN + 1u64
+    let bo: buf<u64> = std.buf.filled<u64>(over_cap, 2u64)
+    let a_keep0: u64 = std.perf.heap_allocs()
+    let kept: u64 = tg_reuse_u64_buf(mut bo, over_cap, 2049u64, 0x99u64)
+    assert kept == over_cap && std.perf.heap_allocs() == a_keep0 && resize_buf_all_eq(bo, 2049u64, 0x99u64)
+    let shrunk: u64 = tg_reuse_u64_buf(mut bo, kept, 2048u64, 0xccu64)
+    assert shrunk == 2048u64 && resize_buf_all_eq(bo, 2048u64, 0xccu64)
+    let zeroed: u64 = tg_reuse_u64_buf(mut bo, shrunk, 0u64, 0u64)
+    assert zeroed == 0u64 && bo.len() == 0u64
+
+    // 3. Repeated Grid grow/shrink cycles inside retained capacity (5000 cells): 0 cell allocations
+    //    (only the <= 8 small row-scratch buffers), 0 buffer copies, exact cell parity.
+    let g: Grid = new_grid(100u64, 50u64)
+    assert g.cell_cap == 5000u64
+    let cycles_ok: bool = true
+    let dims: [(u64, u64); 6] = [(80u64, 40u64), (60u64, 30u64), (90u64, 45u64), (100u64, 50u64), (50u64, 100u64), (100u64, 50u64)]
+    for round in 0..4u64 {
+        for idx in 0..6u64 {
+            let oc: u64 = g.cols
+            let or: u64 = g.rows
+            let seed: u64 = round * 10u64 + idx + 1u64
+            let (nc, nr): (u64, u64) = dims[idx]
+            // Spot-paint the retained corner so parity is verified on every iteration without scanning 5000 cells.
+            put_char(mut g, 0u64, 0u64, std.text.Char((65u64 + (seed % 26u64)).to_u32()), resize_pattern_style(0u64, 0u64, seed))
+            put_char(mut g, oc - 1u64, or - 1u64, std.text.Char((97u64 + (seed % 26u64)).to_u32()), default_style())
+            let a0: u64 = std.perf.heap_allocs()
+            let cp0: u64 = std.perf.buffer_copies()
+            resize(mut g, nc, nr)
+            let da: u64 = std.perf.heap_allocs() - a0
+            let dcp: u64 = std.perf.buffer_copies() - cp0
+            let corner_ok: bool = cell_text(g, 0u64, 0u64) == std.text.from_scalar((65u64 + (seed % 26u64)).to_u32())
+                && cell_style(g, 0u64, 0u64) == resize_pattern_style(0u64, 0u64, seed)
+            let exposed_ok: bool = (nc <= oc || (cell(g, nc - 1u64, 0u64).a == BLANK_A && cell(g, nc - 1u64, 0u64).b == BLANK_B))
+                && (nr <= or || (cell(g, 0u64, nr - 1u64).a == BLANK_A && cell(g, 0u64, nr - 1u64).b == BLANK_B))
+            if g.cell_cap != 5000u64 || da > 8u64 || dcp != 0u64 || !corner_ok || !exposed_ok || !resize_front_invalidated(g) {
+                cycles_ok = false
+            }
+        }
+    }
+    assert cycles_ok
+
+    // 4. Huge transient Grid (200x100 = 20000) keeps capacity at 100x50 (5000 * 4 == 20000),
+    //    then shrinks backing cleanly when resized down to 20x10 (200 * 4 < 20000).
+    let big: Grid = new_grid(200u64, 100u64)
+    assert big.cell_cap == 20000u64
+    let _pb: u64 = put_str(mut big, 3u64, 2u64, "retained", default_style())
+    let ab0: u64 = std.perf.heap_allocs()
+    resize(mut big, 100u64, 50u64)
+    assert big.cell_cap == 20000u64 && std.perf.heap_allocs() - ab0 <= 8u64 && cell_text(big, 3u64, 2u64) == "r"
+    resize(mut big, 20u64, 10u64)
+    assert big.cell_cap == 200u64 && cell_text(big, 3u64, 2u64) == "r" && cell_text(big, 10u64, 2u64) == "d"
+        && resize_front_invalidated(big)
+    resize(mut big, 0u64, 0u64)
+    assert big.cell_cap == 0u64 && resize_front_invalidated(big)
+}

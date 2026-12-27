@@ -1,0 +1,198 @@
+/// `bare-match-variant` pass: drops empty `{ .. }` and `{}` from leading-dot variant patterns in
+/// `match`, `is`, and `let ... else` positions. Skips `catch`, irrefutable `let`/`for`,
+/// `let assert`, `quote`, expressions, comments, non-leading-dot patterns (which may name a struct
+/// without type info), and any `is` pattern where dropping braces could let the parser absorb a
+/// following `{` block.
+namespace blood.rewrite
+
+priv fn empty_brace_open_index(toks: [blood.LexToken], tlo: u64, thi: u64) -> Option<u64> {
+    if thi < tlo + 2 || !(toks[thi - 1].kind is .Punct { p: .RBrace }) { return .None }
+    let i = thi - 2
+    if toks[i].kind is .Punct { p: .Comma } {
+        if i <= tlo || !(toks[i - 1].kind is .Punct { p: .Range }) { return .None }
+        i -= 1
+    }
+    if toks[i].kind is .Punct { p: .Range } {
+        if i <= tlo { return .None }
+        i -= 1
+    }
+    if i > tlo && toks[i].kind is .Punct { p: .LBrace } { .Some(i) } else { .None }
+}
+
+priv fn next_code_byte(text: str, at: u64) -> Option<(u64, u8)> {
+    let i = at
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0b' || b == '\x0c' {
+            i += 1
+        } else if b == '/' && i + 1 < text.len() && text.byte(i + 1) == '/' {
+            i += 2
+            while i < text.len() && text.byte(i) != '\n' && text.byte(i) != '\r' { i += 1 }
+        } else {
+            return .Some((i, b))
+        }
+    }
+    .None
+}
+
+priv fn token_at_or_after(toks: [blood.LexToken], byte: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = toks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if toks[mid].span.lo.to_u64() < byte { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Mark patterns sitting at the rightmost tail of an `if`/`while` condition (where `parse_pat_mode`
+/// runs with `braces == false`). Parenthesized whole `is` expressions like `if (x is .A { .. })`
+/// are never followed directly by `{`, so we do not skip on a leading `(` (which also starts
+/// `if (x) is .A { .. } { ... }`).
+priv fn mark_cond_tail_pats(
+    tree: blood.Surface,
+    root: blood.SurfaceExprId,
+    mut in_cond: Vec<bool>,
+) {
+    let cur = root
+    for _ in 0..tree.exprs.len() {
+        let idx = cur.index()
+        if idx >= tree.exprs.len() { return }
+        match tree.exprs[idx].kind {
+            .Is { pat, .. } => {
+                let stack: Vec<blood.SurfacePatId> = [pat]
+                while stack.len() > 0 {
+                    let pid = stack.pop() ?? break
+                    let pidx = pid.index()
+                    if pidx >= in_cond.len() || in_cond[pidx] { continue }
+                    in_cond[pidx] = true
+                    if tree.pats[pidx].kind is .Or { alts } {
+                        for alt in alts { stack.push(alt) }
+                    }
+                }
+                return
+            }
+            .Binary { rhs, .. } => cur = rhs
+            .Default { fallback, .. } => cur = fallback
+            .Assign { value, .. } => cur = value
+            .Unary { operand, .. } | .TryResult { operand } => cur = operand
+            _ => return
+        }
+    }
+}
+
+priv fn push_pat_root(
+    pat_id: blood.SurfacePatId,
+    mut seen: Vec<bool>,
+    mut stack: Vec<blood.SurfacePatId>,
+) {
+    let idx = pat_id.index()
+    if idx < seen.len() && !seen[idx] {
+        seen[idx] = true
+        stack.push(pat_id)
+    }
+}
+
+priv fn strip_bare_match_variants(
+    text: str,
+    tree: blood.Surface,
+) -> Vec<SpanEdit> fails { Error } {
+    let quotes = collect_quote_spans(tree)
+    let seen: Vec<bool> = []
+    let in_cond: Vec<bool> = []
+    for _ in 0..tree.pats.len() {
+        seen.push(false)
+        in_cond.push(false)
+    }
+    let stack: Vec<blood.SurfacePatId> = []
+    for e in tree.exprs {
+        if span_in_ranges(e.span, quotes.view_of()) { continue }
+        match e.kind {
+            .Match { arms, .. } => {
+                for arm in arms { push_pat_root(arm.pat, mut seen, mut stack) }
+            }
+            .Is { pat, .. } => push_pat_root(pat, mut seen, mut stack)
+            .LetPat { pat, otherwise: .Some(other), .. } => {
+                // `let assert` synthesizes `.Some(.Assert)`; written `else` yields `.Block`.
+                if other.index() < tree.exprs.len() && tree.exprs[other.index()].kind is .Block {
+                    push_pat_root(pat, mut seen, mut stack)
+                }
+            }
+            .If { cond, .. } | .While { cond, .. } => {
+                mark_cond_tail_pats(tree, cond, mut in_cond)
+            }
+            _ => ()
+        }
+    }
+    // `pat_fields_follow` is monotonic in `if_cond_direct_pat` and `if_cond_prefer_fields`, so
+    // `depth: 2, if_cond_depth: 1, if_cond_prefer_fields: true` gives its conservative upper bound.
+    let cursor = blood.ParseCursor {
+        tokens: [],
+        pos: 0,
+        depth: 2,
+        if_cond_depth: 1,
+        if_cond_prefer_fields: true,
+    }
+    let edits: Vec<SpanEdit> = []
+    while stack.len() > 0 {
+        let pid = stack.pop() ?? break
+        let pidx = pid.index()
+        let pat = tree.pats[pidx]
+        match pat.kind {
+            .Or { alts } => {
+                for alt in alts { push_pat_root(alt, mut seen, mut stack) }
+            }
+            .Tuple { items } => {
+                for item in items { push_pat_root(item, mut seen, mut stack) }
+            }
+            .Variant { path, fields, braced, .. } => {
+                for f in fields { push_pat_root(f.pat, mut seen, mut stack) }
+                if fields.len() != 0 || !braced || !path.starts_with(".") { continue }
+                if span_in_ranges(pat.span, quotes.view_of()) { continue }
+                let lo = pat.span.lo.to_u64()
+                let hi = pat.span.hi.to_u64()
+                if lo >= hi || hi > text.len() { continue }
+                let toks = lex_slice(text, lo, hi)?
+                let (tlo, thi, _) = peel_outer_parens(toks.view_of())
+                let .Some(lbrace) = empty_brace_open_index(toks.view_of(), tlo, thi) else {
+                    continue
+                }
+                let cut_lo = lo + toks[lbrace - 1].span.hi.to_u64()
+                let cut_hi = lo + toks[thi - 1].span.hi.to_u64()
+                if trivia_has_comment(text, cut_lo, cut_hi) { continue }
+                match next_code_byte(text, cut_hi) {
+                    .Some((_, '(')) => continue
+                    .Some((brace_at, '{')) => {
+                        if !in_cond[pidx] { continue }
+                        if cursor.tokens.len() == 0 {
+                            cursor.tokens = try { blood.parse_lex_for_parse(text)? } catch {
+                                blood.Rejected { .. } => fail syntax_error()
+                            }
+                        }
+                        // Require an exact byte match: `parse_lex_for_parse` keeps interpolated
+                        // strings as one `Tok.Quoted`, so skip holes conservatively.
+                        let next_i = token_at_or_after(cursor.tokens.view_of(), brace_at)
+                        if next_i >= cursor.tokens.len()
+                            || cursor.tokens[next_i].span.lo.to_u64() != brace_at
+                            || !(cursor.tokens[next_i].kind is .Punct { p: .LBrace })
+                        {
+                            continue
+                        }
+                        cursor.pos = next_i
+                        if blood.pat_fields_follow(mut cursor) { continue }
+                    }
+                    _ => ()
+                }
+                // A touching `.` would merge into a dotted pattern path (e.g. `y is .B{..}.C =>`).
+                let after = if cut_hi < text.len() && text.byte(cut_hi) == '.' {
+                    " "
+                } else {
+                    space_if_word(text, cut_hi)
+                }
+                edits.push(SpanEdit { lo: cut_lo, hi: cut_hi, after })
+            }
+            _ => ()
+        }
+    }
+    edits
+}

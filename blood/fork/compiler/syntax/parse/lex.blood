@@ -1,0 +1,734 @@
+namespace blood;
+/// Preceding non-trivia token affecting numeric lexing: `-` admits the extra signed-minimum
+/// magnitude, and `.` starts a tuple index that never absorbs a fractional part.
+@derive(Copy)
+priv enum NumberContext { Plain, AfterMinus, AfterDot }
+/// Whether a leading `#!` at byte 0 starts a script shebang (forbidden inside string holes).
+@derive(Copy)
+priv enum ShebangMode { Allow, Forbid }
+
+/// 128-bit ASCII identifier-byte lookup mask: `0-9` (bits 48..57) and `A-Z`, `_`, `a-z` (bits 65..90, 95, 97..122).
+priv const WORD_LO_MASK: u64 = 0x03ff_0000_0000_0000u64
+priv const WORD_HI_MASK: u64 = 0x07ff_fffe_87ff_fffeu64
+
+/// 8 ASCII spaces (`"        "`) for SWAR indentation skipping.
+priv const SPACES_8: u64 = 0x2020_2020_2020_2020u64
+/// Lowercase letters (`a`..`z`, bit `c - 'a'`) that start at least one fixed word terminal.
+priv const KW_LOWER_MASK: u64 = 0x007f_b93fu64
+
+@inline
+@overflow(wrap)
+priv fn is_ascii_word(c: u8) -> bool {
+    if c < 64u8 { ((WORD_LO_MASK >> c.to_u64()) & 1u64) != 0u64 }
+    else if c < 128u8 { ((WORD_HI_MASK >> (c - 64u8).to_u64()) & 1u64) != 0u64 }
+    else { false }
+}
+
+/// Skip whitespace and `//` line comments up to the next token. A comment runs to its line's end, so
+/// the break after it still separates statements (`let x = 1 // note` then `let y = 2`). `///`
+/// (and `////`) is never a comment: the lexer reads it as a doc.
+@inline
+@overflow(wrap)
+priv fn lex_skip(bytes: [u8], prev: u64) -> (u64, bool) {
+    let end = bytes.len
+    if prev >= end { return (end, false) }
+    let b0 = bytes[prev]
+    if b0 > 32u8 && b0 != '/' { return (prev, false) }
+    let newline: bool = false
+    let i: u64 = prev
+    while i < end {
+        let b = bytes[i]
+        if b == ' ' {
+            i = i + 1u64
+            while i + 8u64 <= end && std.bytes.load_u64_le(bytes, i) == SPACES_8 { i = i + 8u64 }
+        } else if b == '\n' || b == '\r' {
+            newline = true
+            i = i + 1u64
+        } else if b >= '\t' && b <= 12u8 {
+            i = i + 1u64
+        } else if b == '/' && i + 1u64 < end && bytes[i + 1u64] == '/' && !(i + 2u64 < end && bytes[i + 2u64] == '/') {
+            i = std.bytes.find_byte2(bytes, i + 2u64, end, 10u8, 13u8)
+        } else {
+            break
+        }
+    }
+    (i, newline)
+}
+
+/// Whether only lexer trivia (ASCII whitespace and `//` line comments; stops at `///` doc
+/// comments and does not skip `/*`) follows byte offset `at` before the next line break or EOF.
+pub fn lex_trivia_ends_line(bytes: [u8], at: u64) -> bool {
+    let (next, newline) = lex_skip(bytes, at)
+    newline || next >= bytes.len()
+}
+
+/// Whether a `//` line comment starts at `i`: two slashes not followed by a third.
+@inline
+@overflow(wrap)
+pub fn lex_line_comment_at(bytes: [u8], i: u64, end: u64) -> bool {
+    end <= bytes.len && i < end && end - i >= 2u64 && bytes[i] == '/' && bytes[i + 1u64] == '/' && !(end - i >= 3u64 && bytes[i + 2u64] == '/')
+}
+
+/// Skip whitespace and `//` or `///` comment lines starting at `from`.
+@inline
+@overflow(wrap)
+priv fn lex_skip_manifest_trivia(bytes: [u8], from: u64) -> u64 {
+    let end = bytes.len()
+    let i = from
+    while i < end {
+        let (next, _) = lex_skip(bytes, i)
+        i = next
+        if i + 1 < end && bytes[i] == '/' && bytes[i + 1] == '/' {
+            i = std.bytes.find_byte2(bytes, i + 2, end, 10, 13)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Whether `src` is NUL-free and opens with a `Workspace {` or `.Workspace {` manifest
+/// constructor (after optional UTF-8 BOM, `#!` shebang, ASCII whitespace including VT/FF, and
+/// `//` or `///` comment lines). Shared as the single canonical classifier across upward root
+/// discovery, downward package walks, and whole-repo parser tests so valid and malformed
+/// `Workspace { ... }` manifests are always distinguished from Blood source modules (including
+/// empty, comment-only, or syntactically incomplete source files named `workspace.blood`).
+pub fn is_workspace_manifest_text(src: str) -> bool {
+    let bytes: [u8] = src
+    let end = bytes.len()
+    if std.bytes.find_byte2(bytes, 0, end, 0, 0) < end { return false }
+    let start = lex_script_start(bytes)
+    let i = lex_skip_manifest_trivia(bytes, start)
+    if i < end && bytes[i] == '.' {
+        i = lex_skip_manifest_trivia(bytes, i + 1)
+    }
+    if end - i < 9 || !std.bytes.eq(bytes[i..i + 9], b"Workspace") { return false }
+    let after = i + 9
+    if after < end && is_ascii_word(bytes[after]) { return false }
+    let brace = lex_skip_manifest_trivia(bytes, after)
+    brace < end && bytes[brace] == '{'
+}
+
+/// Whether `b` is horizontal whitespace skipped by [[lex_skip]] (space, HT, VT, FF).
+@inline
+priv fn is_lex_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == 11u8 || b == 12u8
+}
+
+/// Conservative, zero-allocation prefilter for whether `src` may contain an attribute whose
+/// leading identifier segment satisfies `want` (`@name` or `@r#name`, allowing ASCII whitespace
+/// including VT/FF, CR/LF, and `//` or `///` lines between `@` and the name, since
+/// [[lex_for_parse_docs]] routes `///` lines out of the token stream).
+///
+/// Scans every `@` byte in `O(n)` time without tracking string literals or comments, so it may
+/// return `true` for `@` inside strings or comments, for non-ASCII-suffixed words (because ASCII
+/// word scanning stops at bytes `>= 128`), or for a malformed UTF-8 boundary immediately after an
+/// ASCII word; it never returns `false` for a real `@name` or `@r#name` token pair.
+pub fn lex_has_attr_head(src: str, want: view str -> bool) -> bool {
+    let bytes: [u8] = src
+    let end = bytes.len()
+    let pos: u64 = 0
+    // Post-trivia offset of the latest full `lex_skip_manifest_trivia` scan that did not match.
+    // Every line break inside a skipped span reaches that same `checked_to`, so a later `@` inside
+    // a skipped `//` span (for example after `"@ // "` in a string literal) still checks any token
+    // immediately following it on the same line, while exiting in O(1) when it hits EOL or `//`.
+    let checked_to: u64 = 0
+    while pos < end {
+        let at = std.bytes.find_byte(bytes, pos, end, '@')
+        if at >= end { return false }
+        pos = at + 1
+        let j: u64 = pos
+        if at < checked_to {
+            let k = pos
+            while k < checked_to && is_lex_hspace(bytes[k]) { k = k + 1 }
+            if k >= checked_to { continue }
+            let b = bytes[k]
+            if b == '\n' || b == '\r' || (b == '/' && k + 1 < end && bytes[k + 1] == '/') {
+                continue
+            }
+            j = k
+        } else {
+            j = lex_skip_manifest_trivia(bytes, pos)
+            checked_to = j
+        }
+        let w = if end - j >= 2 && bytes[j] == 'r' && bytes[j + 1] == '#' { j + 2 } else { j }
+        let wend = w
+        while wend < end && is_ascii_word(bytes[wend]) { wend = wend + 1 }
+        if wend == w { continue }
+        let .Some(word) = std.text.get_view(src, w, wend) else { return true }
+        if want(word) { return true }
+    }
+    false
+}
+
+/// Skip an optional leading UTF-8 byte order mark (`0xEF 0xBB 0xBF` at byte 0) and an optional
+/// `#!` shebang line at the top of the file, keeping every byte offset the file's own so a
+/// diagnostic still names the real line. A BOM or `#!` anywhere else stays a lex refusal.
+@overflow(wrap)
+priv fn lex_script_start(bytes: [u8]) -> u64 {
+    let start: u64 = if has_utf8_bom(bytes, 0u64) { 3u64 } else { 0u64 }
+    if bytes.len - start < 2u64 || bytes[start] != '#' || bytes[start + 1u64] != '!' { return start }
+    std.bytes.find_byte2(bytes, start + 2u64, bytes.len, 10u8, 13u8)
+}
+
+priv fn lex_doc_push(src: str, lo: u64, hi: u64, sp: TextSpan, newline: bool, first_tok: bool, keep_doc_text: bool, mut docs: Vec<SurfaceDoc>) fails { Rejected } {
+    if !first_tok && !newline { fail parse_gap(sp.lo, "doc must start on its own line") }
+    docs.push(SurfaceDoc { text: if keep_doc_text { src[lo..hi].clone() } else { "" }, span: sp, target: 0u32 })
+}
+
+@overflow(wrap)
+priv fn lex_doc_bind(mut docs: Vec<SurfaceDoc>, pending_start: u64, target: u32) -> u64 {
+    let end = docs.len()
+    let k = pending_start
+    while k < end {
+        docs[k].target = target
+        k = k + 1u64
+    }
+    end
+}
+
+/// Core lexer loop shared by `parse_lex`, `parse_lex_for_parse`, and `lex_for_parse_docs`.
+/// Keeping a single call site for `lex_one` guarantees LLVM inlines it into the token loop.
+@overflow(wrap)
+priv fn lex_stream_into(src: str, keep_punct: bool, route_docs: bool, keep_doc_text: bool, shebang: ShebangMode, mut docs: Vec<SurfaceDoc>, mut out: Vec<LexToken>) fails { Rejected } {
+    out.clear()
+    if src.len > std.u32.MAX.to_u64() { fail parse_gap(0u32, "source exceeds byte span limit") }
+    let bytes: [u8] = src
+    try { std.bytes.validate_utf8(bytes)? } catch { std.Malformed { at } => fail parse_gap(at.to_u32(), "invalid UTF-8 byte sequence") }
+    let n = bytes.len
+    let need: u64 = n / 3u64 + 16u64
+    if out.cap() < need { out.reserve(need) }
+    let prev: u64 = match shebang { ShebangMode.Allow => lex_script_start(bytes), ShebangMode.Forbid => 0u64 }
+    let num_ctx: NumberContext = .Plain
+    let first_tok: bool = true
+    let has_pending: bool = false
+    let pending_start: u64 = docs.len()
+    loop {
+        let (lo, newline) = lex_skip(bytes, prev)
+        if lo == n {
+            if has_pending { fail parse_gap(docs[pending_start].span.lo, "doc has no target") }
+            out.push(LexToken { text: "", kind: Tok.End, newline, span: TextSpan { lo: n.to_u32(), hi: n.to_u32() } })
+            break
+        }
+        let (kind, hi): (Tok, u64) = lex_one(src, bytes, lo, num_ctx)?
+        let sp = TextSpan { lo: lo.to_u32(), hi: hi.to_u32() }
+        let text: str = match kind {
+            Tok.Word | Tok.Number | Tok.Quoted | Tok.Bytes | Tok.CStr | Tok.Char | Tok.Pin => src[lo..hi].clone(),
+            Tok.Doc => if route_docs {
+                lex_doc_push(src, lo, hi, sp, newline, first_tok, keep_doc_text, mut docs)?
+                has_pending = true
+                num_ctx = .Plain
+                first_tok = false
+                prev = hi
+                continue
+            } else { src[lo..hi].clone() },
+            _ => if keep_punct { tok_kind_text(kind) } else { "" },
+        }
+        if has_pending {
+            pending_start = lex_doc_bind(mut docs, pending_start, sp.lo)
+            has_pending = false
+        }
+        out.push(LexToken { text, kind, newline, span: sp })
+        num_ctx = match kind {
+            .Punct { p: .Minus } => .AfterMinus
+            .Punct { p: .Dot } => .AfterDot
+            _ => .Plain
+        }
+        first_tok = false
+        prev = hi
+    }
+}
+
+priv fn lex_stream(src: str, keep_punct: bool, route_docs: bool, shebang: ShebangMode, mut docs: Vec<SurfaceDoc>) -> Vec<LexToken> fails { Rejected } {
+    let out: Vec<LexToken> = Vec.new()
+    lex_stream_into(src, keep_punct, route_docs, true, shebang, mut docs, mut out)?
+    out
+}
+
+/// Lex the full source while preserving fixed-token spellings in `LexToken.text`.
+pub fn parse_lex(src: str) -> Vec<LexToken> fails { Rejected } {
+    let unused: Vec<SurfaceDoc> = Vec.new()
+    lex_stream(src, true, false, ShebangMode.Allow, mut unused)?
+}
+
+/// Lex for parsing: fixed-token kinds carry their own spelling, so `text` stays empty.
+pub fn parse_lex_for_parse(src: str) -> Vec<LexToken> fails { Rejected } {
+    let unused: Vec<SurfaceDoc> = Vec.new()
+    lex_stream(src, false, false, ShebangMode.Allow, mut unused)?
+}
+
+/// Lex a string interpolation hole: `#!` is only a shebang at byte 0 of a file.
+pub fn parse_lex_hole(src: str) -> Vec<LexToken> fails { Rejected } {
+    let unused: Vec<SurfaceDoc> = Vec.new()
+    lex_stream(src, false, false, ShebangMode.Forbid, mut unused)?
+}
+
+/// Lex for parsing while routing `///` doc lines directly into `docs`, avoiding a second
+/// full-stream copy and reverse on the >90% of files that carry doc comments.
+pub fn lex_for_parse_docs(src: str, mut docs: Vec<SurfaceDoc>) -> Vec<LexToken> fails { Rejected } {
+    lex_stream(src, false, true, ShebangMode.Allow, mut docs)?
+}
+
+/// Like [[lex_for_parse_docs]], reusing the caller-owned `out` token buffer across files.
+/// When `keep_doc_text` is false, each routed [[SurfaceDoc]] keeps its exact `span` and `target`
+/// (so attachment and placement checks stay identical) with `text = ""`.
+pub fn lex_for_parse_docs_into(src: str, keep_doc_text: bool, mut docs: Vec<SurfaceDoc>, mut out: Vec<LexToken>) fails { Rejected } {
+    lex_stream_into(src, false, true, keep_doc_text, ShebangMode.Allow, mut docs, mut out)?
+}
+
+/// End of one digit group in a decimal mantissa or exponent; underscores separate digits.
+@inline
+@overflow(wrap)
+priv fn lex_decimal_end(bytes: [u8], lo: u64) -> u64 {
+    let end = bytes.len
+    let i: u64 = lo
+    while i < end {
+        let b = bytes[i]
+        if (b < '0' || b > '9') && b != '_' { break }
+        i = i + 1u64
+    }
+    i
+}
+
+/// A sign belongs to the number only immediately after the exponent marker, and `_` separates
+/// digits: before a marker or opening an exponent it has no digit to separate, so `1_e3`, `1e_3`,
+/// `1e+_3` and `1e-_3` are refused where the gap is instead of reaching the resolver as a spelling
+/// no number has. The marker's own gap refuses at the number's start, the byte a reader resumes
+/// at for `1e-`. One `_` rule covers every float: it may separate digits from a suffix, so
+/// `1.2_f64` and `1e3_f64` read the way `1_f32` does, and an unsuffixed spelling that trails one
+/// is [[lex_decimal]]'s to refuse, at that same byte.
+@overflow(wrap)
+priv fn lex_fraction(bytes: [u8], lo: u64, point_end: u64) -> u64 fails { Rejected } {
+    let n = bytes.len
+    if point_end < n && (bytes[point_end] == 'e' || bytes[point_end] == 'E') {
+        if bytes[point_end - 1u64] == '_' { fail parse_gap((point_end - 1u64).to_u32(), "expected a digit after `_`") }
+        let start = point_end + 1u64
+        let digits = if start < n && (bytes[start] == '+' || bytes[start] == '-') { start + 1u64 } else { start }
+        if digits < n && bytes[digits] == '_' { fail parse_gap(digits.to_u32(), "expected exponent digits") }
+        if !(digits < n && bytes[digits] >= '0' && bytes[digits] <= '9') {
+            if has_utf8_bom(bytes, digits) { fail reject_non_ascii(bytes, digits) }
+            fail parse_gap(lo.to_u32(), "expected exponent digits")
+        }
+        lex_decimal_end(bytes, digits + 1u64)
+    } else { point_end }
+}
+
+/// Keep the exact lexical spelling; values and IEEE rounding belong to resolve.
+@overflow(wrap)
+priv fn lex_number(src: str, bytes: [u8], lo: u64, sign: NumberContext) -> u64 fails { Rejected } {
+    if lo + 1u64 < bytes.len && bytes[lo] == '0' {
+        let radix = blood.codec.integer_radix(bytes[lo + 1u64])
+        if radix != 0u8 {
+            let hi = lex_word_end(bytes, lo + 2u64)
+            lex_radix(src, bytes, lo, hi, radix, sign)?
+            return hi
+        }
+    }
+    lex_decimal(src, bytes, lo, sign)?
+}
+
+/// Integer magnitude bounds shared by token admission and resolved literals: `blood.codec` owns
+/// the one suffix table and limit, so this stage cannot admit a suffix or bound the resolver refuses.
+pub fn integer_magnitude_limit(suffix: str, negative: bool) -> Option<u64> {
+    blood.codec.integer_magnitude_limit(suffix, negative)
+}
+
+/// A minus token can be unary or binary. Admit the extra signed-minimum magnitude here;
+/// expr_primary rechecks a binary RHS without that allowance. Unsuffixed and unsigned maxima
+/// are not reduced by a preceding subtraction.
+priv fn lex_suffix_limit(
+    src: str, bytes: [u8], lo: u64, split: u64, hi: u64, sign: NumberContext,
+) -> u64 fails { Rejected } {
+    if split == hi { return std.u64.MAX }
+    if !std.text.is_char_boundary(src, split) || !std.text.is_char_boundary(src, hi) { fail parse_gap(split.to_u32(), "invalid UTF-8 byte sequence") }
+    let suffix = src[split..hi]
+    let positive = match integer_magnitude_limit(suffix, false) {
+        Option.Some(limit) => limit,
+        Option.None => {
+            reject_suffix_bom(bytes, split, hi)?
+            fail parse_gap(lo.to_u32(), "expected decimal integer with optional integer suffix")
+        }
+    }
+    let negative = match sign {
+        .AfterMinus => integer_magnitude_limit(suffix, true) ?? positive
+        .Plain | .AfterDot => positive
+    }
+    if negative > positive { negative } else { positive }
+}
+
+/// One digit of a magnitude scan. Refuses the step that would overflow the word before the
+/// suffix's limit can see it; the threshold is the radix's, never a written-out decimal.
+priv fn lex_magnitude_step(n: u64, d: u64, radix: u64, at: u32, msg: str) -> u64 fails { Rejected } {
+    if n > (std.u64.MAX - d) / radix { fail parse_gap(at, msg) }
+    n * radix + d
+}
+
+/// `0x`/`0o`/`0b` (or uppercase prefix) then radix digits, an optional integer suffix, and a
+/// value its type holds. `radix` is `2`, `8`, or `16` from `blood.codec.integer_radix`.
+@overflow(wrap)
+priv fn lex_radix(
+    src: str, bytes: [u8], lo: u64, hi: u64, radix: u8, sign: NumberContext,
+) fails { Rejected } {
+    let start = lo + 2u64
+    let split: u64 = start
+    while split < hi {
+        let b = bytes[split]
+        if !(std.num.digit_value(b) < radix || (b == '_' && split > start)) { break }
+        split = split + 1u64
+    }
+    if split == start {
+        reject_suffix_bom(bytes, split, hi)?
+        let msg: str = if radix == 16u8 { "expected hex digits" } else if radix == 8u8 { "expected octal digits" } else { "expected binary digits" }
+        fail parse_gap(lo.to_u32(), msg)
+    }
+    let limit = lex_suffix_limit(src, bytes, lo, split, hi, sign)?
+    if bytes[split - 1u64] == '_' {
+        let msg: str = if radix == 16u8 { "expected hex digit after `_`" } else if radix == 8u8 { "expected octal digit after `_`" } else { "expected binary digit after `_`" }
+        fail parse_gap((split - 1u64).to_u32(), msg)
+    }
+    let fast_max: u64 = if radix == 16u8 { 16u64 } else if radix == 8u8 { 21u64 } else { 64u64 }
+    let n: u64 = 0u64
+    if split - start <= fast_max {
+        let shift: u64 = if radix == 16u8 { 4u64 } else if radix == 8u8 { 3u64 } else { 1u64 }
+        let i = start
+        while i < split {
+            let b = bytes[i]
+            if b != '_' { n = (n << shift) | std.num.digit_value(b).to_u64() }
+            i = i + 1u64
+        }
+    } else {
+        let base = radix.to_u64()
+        let i = start
+        while i < split {
+            let b = bytes[i]
+            if b != '_' {
+                n = lex_magnitude_step(n, std.num.digit_value(b).to_u64(), base, lo.to_u32(), "integer magnitude exceeds suffix range")?
+            }
+            i = i + 1u64
+        }
+    }
+    if n > limit { fail parse_gap(lo.to_u32(), "integer magnitude exceeds suffix range") }
+}
+
+@overflow(wrap)
+priv fn lex_decimal(
+    src: str, bytes: [u8], lo: u64, sign: NumberContext,
+) -> u64 fails { Rejected } {
+    let n = bytes.len
+    if lo >= n || bytes[lo] < '0' || bytes[lo] > '9' { fail parse_gap(lo.to_u32(), "expected decimal integer") }
+    let integral = lex_decimal_end(bytes, lo)
+    let has_frac = integral + 1 < n && bytes[integral] == '.'
+        && bytes[integral + 1] >= '0' && bytes[integral + 1] <= '9'
+        && !(sign is .AfterDot)
+    let point_end = if has_frac {
+        lex_decimal_end(bytes, integral + 1u64)
+    } else { integral }
+    if point_end > integral && bytes[integral - 1u64] == '_' { fail parse_gap((integral - 1u64).to_u32(), "expected a digit after `_`") }
+    let split = lex_fraction(bytes, lo, point_end)?
+    let hi = if split < n && lex_word_byte(bytes[split]) { lex_word_end(bytes, split + 1u64) } else { split }
+    if split == hi {
+        if bytes[split - 1u64] == '_' { fail parse_gap((split - 1u64).to_u32(), "expected a digit after `_`") }
+        if split == integral && split - lo > 19u64 {
+            lex_integer_digits(bytes, lo, split, std.u64.MAX)?
+        }
+        return hi
+    }
+    let float_suffix = blood.codec.numeric_suffix_bytes(bytes, split, hi, false) is Option.Some(std.meta.Scalar.F32 | std.meta.Scalar.F64)
+    if !float_suffix {
+        if split != integral {
+            reject_suffix_bom(bytes, split, hi)?
+            fail parse_gap(split.to_u32(), "expected `f32` or `f64` after a floating literal")
+        }
+        if bytes[split - 1u64] == '_' {
+            reject_suffix_bom(bytes, split, hi)?
+            fail parse_gap((split - 1u64).to_u32(), "expected a digit after `_`")
+        }
+        lex_integer_digits(bytes, lo, split, lex_suffix_limit(src, bytes, lo, split, hi, sign)?)?
+    }
+    hi
+}
+
+/// Check integer range only for integer suffixes. Float spellings are retained for the next stage.
+@overflow(wrap)
+priv fn lex_integer_digits(bytes: [u8], lo: u64, split: u64, limit: u64) fails { Rejected } {
+    let n: u64 = 0u64
+    if split - lo <= 19u64 {
+        let i: u64 = lo
+        while i < split {
+            let b = bytes[i]
+            if b != '_' { n = n * 10u64 + (b - '0').to_u64() }
+            i = i + 1u64
+        }
+    } else {
+        let i: u64 = lo
+        while i < split {
+            let b = bytes[i]
+            if b != '_' {
+                n = lex_magnitude_step(n, (b - '0').to_u64(), 10u64, lo.to_u32(), "decimal magnitude out of range")?
+            }
+            i = i + 1u64
+        }
+    }
+    if n > limit { fail parse_gap(lo.to_u32(), "integer magnitude exceeds suffix range") }
+}
+
+/// One integer token's spelling, read once: decimal or `0x`/`0o`/`0b` digits (uppercase prefix
+/// also accepted), an optional `SCALARS` suffix, no fraction. The suffix comes back with the value
+/// so a caller that restricts the spellings (a written type size) reads the suffix table instead
+/// of re-splitting the text.
+pub fn lex_integer(text: str, at: u32) -> (u64, str) fails { Rejected } {
+    let pref = if text.len >= 2u64 && text.byte(0u64) == '0' { blood.codec.integer_radix(text.byte(1u64)) } else { 0u8 }
+    let radix: u8 = if pref != 0u8 { pref } else { 10u8 }
+    let start: u64 = if pref != 0u8 { 2u64 } else { 0u64 }
+    let split: u64 = for i in start..text.len {
+        let b = text.byte(i)
+        if b == '_' || std.num.digit_value(b) < radix { continue } else { break i }
+    } else { text.len }
+    if split == start || text.byte(start) == '_' || text.byte(split - 1u64) == '_' { fail parse_gap(at, "expected integer literal") }
+    if !std.text.is_char_boundary(text, split) { fail parse_gap(at, "invalid UTF-8 byte sequence") }
+    let suffix = text[split..text.len].clone()
+    let limit: u64 = if suffix.len == 0u64 {
+        std.u64.MAX
+    } else {
+        integer_magnitude_limit(suffix, false) ?? fail parse_gap(at, "expected integer literal")
+    }
+    let n: u64 = 0
+    for i in start..split {
+        let b = text.byte(i)
+        if b == '_' { continue }
+        n = lex_magnitude_step(n, std.num.digit_value(b).to_u64(), radix.to_u64(), at, "integer magnitude exceeds suffix range")?
+    }
+    if n > limit { fail parse_gap(at, "integer magnitude exceeds suffix range") }
+    (n, suffix)
+}
+
+/// Recheck a numeric literal without signed-minimum allowance (binary subtraction RHS).
+pub fn lex_number_unsigned_ok(s: str) -> bool {
+    let bytes: [u8] = s
+    try {
+        let hi = lex_number(s, bytes, 0, .Plain)?
+        hi == bytes.len()
+    } catch { Rejected {} => false }
+}
+
+/// The replacement a Rust `#[attr]` deserves in the fix hint: the attribute's own text behind an
+/// `@` (`#[derive(Copy)]` -> `@derive(Copy)`), read to its closing `]` or the end of its line.
+/// `@name` stands in when the brackets carry no name, so the hint always names a shape.
+priv fn rust_attr_fix(src: str, lo: u64) -> str {
+    let bytes: [u8] = src
+    let n = bytes.len
+    let start = lo + 2u64
+    let i = start
+    while i < n && bytes[i] != ']' && bytes[i] != '\n' && bytes[i] != '\r' { i = i + 1u64 }
+    if i == start { return "@name" }
+    let out: str = "@"
+    out.push(src[start..i]); out
+}
+
+/// Reject noncanonical prefixes and scan variable-length hash pins before
+/// looking for fixed punctuation in the lexical schema.
+@inline
+@overflow(wrap)
+priv fn lex_mark(src: str, bytes: [u8], lo: u64, b: u8) -> (Tok, u64) fails { Rejected } {
+    let n = bytes.len
+    let next: u8 = if lo + 1u64 < n { bytes[lo + 1u64] } else { 0u8 }
+    match b {
+        '%' => (Tok.Punct { p: Punct.Percent }, lo + 1u64),
+        '^' => (Tok.Punct { p: Punct.Caret }, lo + 1u64),
+        '~' => (Tok.Punct { p: Punct.Tilde }, lo + 1u64),
+        '$' => (Tok.Punct { p: Punct.Dollar }, lo + 1u64),
+        '.' => if next == '.' {
+            if lo + 2u64 < n && bytes[lo + 2u64] == '.' { (Tok.Punct { p: Punct.Ellipsis }, lo + 3u64) }
+            else { (Tok.Punct { p: Punct.Range }, lo + 2u64) }
+        } else { (Tok.Punct { p: Punct.Dot }, lo + 1u64) },
+        ':' => if next == ':' && !(lo + 2u64 < n && bytes[lo + 2u64] == '<') {
+            fail parse_gap(lo.to_u32(), "expected canonical dot path separator")
+        } else { (Tok.Punct { p: Punct.Colon }, lo + 1u64) },
+        '=' => if next == '=' { (Tok.Punct { p: Punct.Eq }, lo + 2u64) }
+            else if next == '>' { (Tok.Punct { p: Punct.FatArrow }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Assign }, lo + 1u64) },
+        '-' => if next == '>' { (Tok.Punct { p: Punct.Arrow }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Minus }, lo + 1u64) },
+        '<' => if next == '=' { (Tok.Punct { p: Punct.Le }, lo + 2u64) }
+            else if next == '<' { (Tok.Punct { p: Punct.Shl }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Lt }, lo + 1u64) },
+        '>' => if next == '=' { (Tok.Punct { p: Punct.Ge }, lo + 2u64) }
+            else if next == '>' { (Tok.Punct { p: Punct.Shr }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Gt }, lo + 1u64) },
+        '&' => if next == '&' { (Tok.Punct { p: Punct.And }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Amp }, lo + 1u64) },
+        '|' => if next == '|' { (Tok.Punct { p: Punct.Or }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Pipe }, lo + 1u64) },
+        '!' => if next == '=' { (Tok.Punct { p: Punct.Ne }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Bang }, lo + 1u64) },
+        '?' => if next == '?' { (Tok.Punct { p: Punct.Coalesce }, lo + 2u64) }
+            else { (Tok.Punct { p: Punct.Question }, lo + 1u64) },
+        '/' => if next == '*' {
+            fail parse_gap(lo.to_u32(), "Blood has no `/*` block comments; write each line as a `//` comment")
+        } else { (Tok.Punct { p: Punct.Slash }, lo + 1u64) },
+        '#' => if next == '[' {
+            fail parse_gap(lo.to_u32(), "Blood uses `@...` attributes, not `#[...]` — write `${rust_attr_fix(src, lo)}`")
+        } else {
+            fail parse_gap(lo.to_u32(), "`#` starts no Blood token; attributes are written `@name(k: v)`")
+        },
+        '@' => if next == '#' {
+            let end: u64 = lo + 2u64
+            while end < n {
+                let c = bytes[end]
+                if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { break }
+                end = end + 1u64
+            }
+            if end == lo + 2u64 { fail parse_gap(lo.to_u32(), "expected hash digits after `@#`") }
+            (Tok.Pin, end)
+        } else { (Tok.Punct { p: Punct.At }, lo + 1u64) },
+        _ => fail parse_gap(lo.to_u32(), "unrecognized or unsupported token"),
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn has_utf8_bom(bytes: [u8], at: u64) -> bool {
+    at <= bytes.len && bytes.len - at >= 3u64
+        && bytes[at] == 0xEFu8 && bytes[at + 1u64] == 0xBBu8 && bytes[at + 2u64] == 0xBFu8
+}
+
+/// Refuse a non-ASCII byte outside strings and comments, giving a targeted hint for a UTF-8 BOM
+/// (`EF BB BF`, U+FEFF) instead of the generic `expected ASCII identifier` message.
+@cold
+priv fn reject_non_ascii(bytes: [u8], at: u64) -> Rejected {
+    if has_utf8_bom(bytes, at) {
+        return parse_gap_span(
+            TextSpan { lo: at.to_u32(), hi: (at + 3u64).to_u32() },
+            Code.Syntax,
+            "unexpected UTF-8 BOM (U+FEFF); save the file as UTF-8 without a BOM",
+        )
+    }
+    parse_gap(at.to_u32(), "expected ASCII identifier")
+}
+
+/// On a rejected numeric suffix/tail, report an embedded UTF-8 BOM with its 3-byte span
+/// instead of swallowing it into a generic numeric suffix error.
+@cold
+priv fn reject_suffix_bom(bytes: [u8], lo: u64, hi: u64) fails { Rejected } {
+    let end = if hi < bytes.len { hi } else { bytes.len }
+    let i = lo
+    while i <= end && end - i >= 3u64 {
+        if has_utf8_bom(bytes, i) { fail reject_non_ascii(bytes, i) }
+        i = i + 1u64
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn lex_ascii_word_end(bytes: [u8], start: u64) -> u64 fails { Rejected } {
+    let end = bytes.len
+    let i: u64 = start
+    while i < end && is_ascii_word(bytes[i]) { i = i + 1u64 }
+    if i < end && bytes[i] >= 128u8 { fail reject_non_ascii(bytes, i) }
+    i
+}
+
+@overflow(wrap)
+priv fn lex_one_special(
+    src: str, bytes: [u8], lo: u64, b: u8, sign: NumberContext,
+) -> (Tok, u64) fails { Rejected } {
+    let n = bytes.len
+    if b >= '0' && b <= '9' {
+        (Tok.Number, lex_number(src, bytes, lo, sign)?)
+    } else if b == '"' {
+        (Tok.Quoted, string_token_end(src, lo, b)?)
+    } else if b == '\'' {
+        (Tok.Char, string_token_end(src, lo, b)?)
+    } else if b == '/' && lo + 2u64 < n && bytes[lo + 1u64] == '/' && bytes[lo + 2u64] == '/' {
+        (Tok.Doc, std.bytes.find_byte2(bytes, lo + 3u64, n, 10u8, 13u8))
+    } else if b >= 128u8 {
+        fail reject_non_ascii(bytes, lo)
+    } else {
+        lex_mark(src, bytes, lo, b)?
+    }
+}
+
+@inline @overflow(wrap)
+priv fn lex_one(
+    src: str, bytes: [u8], lo: u64, sign: NumberContext,
+) -> (Tok, u64) fails { Rejected } {
+    let n = bytes.len
+    let b = bytes[lo]
+    if b >= 'a' && b <= 'z' {
+        if b == 'r' && lo + 1u64 < n {
+            let c1 = bytes[lo + 1u64]
+            if c1 == '"' {
+                return (Tok.Quoted, raw_string_scan_end(bytes, lo)?)
+            } else if c1 == '#' {
+                if lo + 2u64 < n {
+                    let c2 = bytes[lo + 2u64]
+                    if (is_ascii_word(c2) && (c2 < '0' || c2 > '9')) || c2 >= 128u8 {
+                        let hi = lex_ascii_word_end(bytes, lo + 2u64)?
+                        return (Tok.Word, hi)
+                    }
+                }
+                if raw_string_quote(bytes, lo) != 0u64 {
+                    return (Tok.Quoted, raw_string_scan_end(bytes, lo)?)
+                }
+            }
+        } else if b == 'b' && lo + 1u64 < n && bytes[lo + 1u64] == '"' {
+            return (Tok.Bytes, bytes_scan_end(bytes, lo)?)
+        } else if b == 'c' && lo + 1u64 < n && bytes[lo + 1u64] == '"' {
+            return (Tok.CStr, cstr_scan_end(bytes, lo)?)
+        }
+        let hi = lex_ascii_word_end(bytes, lo + 1u64)?
+        let wlen = hi - lo
+        let kind = if wlen >= 2u64 && (wlen <= 9u64 || wlen == 12u64) && ((KW_LOWER_MASK >> (b - 'a').to_u64()) & 1u64) != 0u64 {
+            token_word_kind(bytes, lo, wlen)
+        } else { Tok.Word }
+        (kind, hi)
+    } else if b >= 'A' && b <= 'Z' {
+        let hi = lex_ascii_word_end(bytes, lo + 1u64)?
+        let wlen = hi - lo
+        let kind = if b == 'S' && (wlen == 4u64 || wlen == 6u64 || wlen == 9u64) { token_word_kind(bytes, lo, wlen) } else { Tok.Word }
+        (kind, hi)
+    } else if b == '_' {
+        let hi = lex_ascii_word_end(bytes, lo + 1u64)?
+        (if hi == lo + 1u64 { Tok.Keyword { k: Keyword.Wild } } else { Tok.Word }, hi)
+    } else {
+        match b {
+            '(' => (Tok.Punct { p: Punct.LParen }, lo + 1u64),
+            ')' => (Tok.Punct { p: Punct.RParen }, lo + 1u64),
+            ',' => (Tok.Punct { p: Punct.Comma }, lo + 1u64),
+            '{' => (Tok.Punct { p: Punct.LBrace }, lo + 1u64),
+            '}' => (Tok.Punct { p: Punct.RBrace }, lo + 1u64),
+            ';' => (Tok.Punct { p: Punct.Semi }, lo + 1u64),
+            '[' => (Tok.Punct { p: Punct.LBracket }, lo + 1u64),
+            ']' => (Tok.Punct { p: Punct.RBracket }, lo + 1u64),
+            '+' => (Tok.Punct { p: Punct.Plus }, lo + 1u64),
+            '*' => (Tok.Punct { p: Punct.Star }, lo + 1u64),
+            '.' => if lo + 1u64 < n && bytes[lo + 1u64] == '.' { lex_one_special(src, bytes, lo, b, sign)? } else { (Tok.Punct { p: Punct.Dot }, lo + 1u64) },
+            ':' => if lo + 1u64 < n && bytes[lo + 1u64] == ':' { lex_one_special(src, bytes, lo, b, sign)? } else { (Tok.Punct { p: Punct.Colon }, lo + 1u64) },
+            '=' => if lo + 1u64 < n && (bytes[lo + 1u64] == '=' || bytes[lo + 1u64] == '>') { lex_one_special(src, bytes, lo, b, sign)? } else { (Tok.Punct { p: Punct.Assign }, lo + 1u64) },
+            _ => lex_one_special(src, bytes, lo, b, sign)?,
+        }
+    }
+}
+
+/// Reserved and unsupported syntax words must not fall through as identifiers.
+@inline
+pub fn parse_ident(mut c: ParseCursor) -> str fails { Rejected } {
+    parse_word_name(mut c, WordPosition.Name)?
+}
+
+/// Identifier bytes include UTF-8 bytes; keyword recognition checks the whole word.
+@inline
+@overflow(wrap)
+pub fn lex_word_byte(c: u8) -> bool {
+    if c < 64u8 { ((WORD_LO_MASK >> c.to_u64()) & 1u64) != 0u64 }
+    else if c < 128u8 { ((WORD_HI_MASK >> (c - 64u8).to_u64()) & 1u64) != 0u64 }
+    else { true }
+}
+
+@overflow(wrap)
+priv fn lex_word_end(src: [u8], at: u64) -> u64 {
+    let end = src.len
+    let i: u64 = at
+    while i < end && lex_word_byte(src[i]) { i = i + 1u64 }
+    i
+}

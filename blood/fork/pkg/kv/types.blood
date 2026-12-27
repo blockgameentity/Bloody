@@ -1,0 +1,403 @@
+/// Core types, constants, MVCC key trailers, and byte-comparison helpers for `kv`.
+namespace kv;
+
+/// 8-byte footer magic `"B2SST01\0"` stored little-endian.
+priv const SST_MAGIC: u64 = 0x0031_3054_5353_3242u64
+priv const SST_VERSION: u32 = 3u32
+priv const SST_SEAL_LEN: u64 = 32u64
+priv const SST_SEAL_DOMAIN: str = "blood.kv.sst.v1"
+priv const SST_BLOCK_DOMAIN: str = "blood.kv.blk.v1"
+
+/// The one `SstFooter` byte layout: `sst_footer_encode_body_into` and `sst_footer_decode` both place every
+/// field at these offsets, so the writer cannot drift from the reader. The footer is
+/// `[fields 0..64][u64 f_crc][32-byte seal]`; `SST_FOOTER_CRC_SPAN` names the bytes `f_crc` covers.
+priv const SST_FOOTER_MAGIC_AT: u64 = 0u64
+priv const SST_FOOTER_VERSION_AT: u64 = 8u64
+pub const kv.internal.SST_FOOTER_FLAGS_AT: u64 = 12u64
+priv const SST_FOOTER_FLAGS_AT: u64 = kv.internal.SST_FOOTER_FLAGS_AT
+priv const SST_FOOTER_FILTER_OFF_AT: u64 = 16u64
+priv const SST_FOOTER_ENTRIES_AT: u64 = 24u64
+priv const SST_FOOTER_MIN_SEQ_AT: u64 = 32u64
+priv const SST_FOOTER_MAX_SEQ_AT: u64 = 40u64
+priv const SST_FOOTER_FILTER_BLOCKS_AT: u64 = 48u64
+priv const SST_FOOTER_BLOCK_COUNT_AT: u64 = 52u64
+priv const SST_FOOTER_META_CRC_AT: u64 = 56u64
+pub const kv.internal.SST_FOOTER_CRC_AT: u64 = 64u64
+priv const SST_FOOTER_CRC_AT: u64 = kv.internal.SST_FOOTER_CRC_AT
+priv const SST_FOOTER_SEAL_AT: u64 = 72u64
+pub const kv.internal.SST_FOOTER_CRC_SPAN: u64 = kv.internal.SST_FOOTER_CRC_AT
+priv const SST_FOOTER_CRC_SPAN: u64 = kv.internal.SST_FOOTER_CRC_SPAN
+pub const kv.internal.SST_FOOTER_LEN: u64 = SST_FOOTER_SEAL_AT + SST_SEAL_LEN
+priv const SST_FOOTER_LEN: u64 = kv.internal.SST_FOOTER_LEN
+
+pub const DEFAULT_BLOCK_SIZE: u64 = 4096u64
+pub const DEFAULT_BITS_PER_KEY: u32 = 10u32
+pub const MAX_KEY_LEN: u64 = 65535u64
+/// The longest value any write accepts. Every length the engine records is a `u32` (a WAL op's
+/// value length, a block entry's, a `BlobPtr`'s, a block frame's), so the cap leaves 128 KiB of
+/// headroom under `0xffff_ffff` for the largest key plus entry, restart and frame overhead.
+priv const MAX_VAL_LEN: u64 = 0xffff_ffffu64 - 0x0002_0000u64
+pub const MAX_SEQ: u64 = 0x00ff_ffff_ffff_ffffu64
+priv const BLOB_PTR_LEN: u64 = 16u64
+priv const BLOCK_INDEX_ROW_LEN: u64 = 24u64
+priv const FANOUT_LEN: u64 = 256u64
+priv const FANOUT_BYTES: u64 = 1024u64
+priv const BLOCK_TRAILER_LEN: u64 = 9u64
+priv const MAX_DECOMPRESS_BYTES: u64 = 16_777_216u64
+
+priv const FLAG_CHECKSUM_BLAKE3: u32 = 1u32
+priv const FLAG_COMP_ZSTD: u32 = 2u32
+pub const kv.internal.FLAG_SPLIT_KEY: u32 = 4u32
+priv const FLAG_SPLIT_KEY: u32 = kv.internal.FLAG_SPLIT_KEY
+priv const FLAGS_KNOWN_MASK: u32 = 7u32
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ChecksumKind { Xxh64, Blake3 }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum CompressionKind { None, Zstd }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ValueKind { Put, Delete, BlobRef }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum VerifyMode { Fast, Full }
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Error {
+    Corrupt,
+    Io,
+    /// A WAL append failed and its rollback truncation or `Stable` sync also failed, so the frame
+    /// may remain on disk and reappear after reopen or power loss. The handle is poisoned until
+    /// reopened to reconcile.
+    CommitUnknown,
+    KeyOutOfOrder,
+    KeyTooLarge,
+    InvalidOption,
+    Locked,
+    Poisoned,
+    Exhausted,
+    NotFound,
+    Usage,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct BlobPtr {
+    pub file_id: u32,
+    pub len: u32,
+    pub off: u64,
+}
+
+@derive(Copy)
+priv struct BlockIndexRow {
+    pub first_prefix_be: u64,
+    pub block_off: u64,
+    pub block_len: u32,
+    pub fence_off: u32,
+}
+
+@derive(Copy)
+pub struct TableMeta {
+    pub entries: u64,
+    pub min_seq: u64,
+    pub max_seq: u64,
+    pub block_count: u32,
+    pub filter_blocks: u32,
+    pub filter_off: u64,
+    pub index_off: u64,
+    pub file_len: u64,
+    pub checksum: ChecksumKind,
+    pub compression: CompressionKind,
+    pub has_split_key: bool,
+    pub meta_crc: u64,
+    pub seal: [u8; 32],
+}
+
+/// The 64-byte `SstFooter` body a table's last `SST_FOOTER_LEN` bytes carry ahead of its `f_crc`
+/// and seal. Field placement is owned by the `SST_FOOTER_*_AT` offsets, not by declaration order.
+@derive(Copy)
+priv struct SstFooter {
+    priv magic: u64,
+    priv version: u32,
+    priv flags: u32,
+    priv filter_off: u64,
+    priv entries: u64,
+    priv min_seq: u64,
+    priv max_seq: u64,
+    priv filter_blocks: u32,
+    priv block_count: u32,
+    priv meta_crc: u64,
+}
+
+/// Appends the 64-byte footer body at the `SST_FOOTER_*_AT` offsets `sst_footer_decode` reads.
+/// Writing straight into a warm output buffer avoids a heap copy per sealed table.
+priv fn sst_footer_encode_body_into(f: SstFooter, mut out: std.bytes.Bytes) {
+    let start: u64 = out.len()
+    out.resize(start + SST_FOOTER_CRC_SPAN, 0u8)
+    let dst: [u8] = out.slice_mut(start, start + SST_FOOTER_CRC_SPAN)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_MAGIC_AT, f.magic)
+    std.bytes.store_u32_le_slice(mut dst, SST_FOOTER_VERSION_AT, f.version)
+    std.bytes.store_u32_le_slice(mut dst, SST_FOOTER_FLAGS_AT, f.flags)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_FILTER_OFF_AT, f.filter_off)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_ENTRIES_AT, f.entries)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_MIN_SEQ_AT, f.min_seq)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_MAX_SEQ_AT, f.max_seq)
+    std.bytes.store_u32_le_slice(mut dst, SST_FOOTER_FILTER_BLOCKS_AT, f.filter_blocks)
+    std.bytes.store_u32_le_slice(mut dst, SST_FOOTER_BLOCK_COUNT_AT, f.block_count)
+    std.bytes.store_u64_le_slice(mut dst, SST_FOOTER_META_CRC_AT, f.meta_crc)
+}
+
+/// Decodes a whole `SST_FOOTER_LEN` footer at the same offsets `sst_footer_encode_body_into` writes.
+priv fn sst_footer_decode(src: [u8]) -> SstFooter fails { Error } {
+    if src.len != SST_FOOTER_LEN { fail Error.Corrupt }
+    SstFooter {
+        magic: std.bytes.load_u64_le(src, SST_FOOTER_MAGIC_AT),
+        version: std.bytes.load_u32_le(src, SST_FOOTER_VERSION_AT),
+        flags: std.bytes.load_u32_le(src, SST_FOOTER_FLAGS_AT),
+        filter_off: std.bytes.load_u64_le(src, SST_FOOTER_FILTER_OFF_AT),
+        entries: std.bytes.load_u64_le(src, SST_FOOTER_ENTRIES_AT),
+        min_seq: std.bytes.load_u64_le(src, SST_FOOTER_MIN_SEQ_AT),
+        max_seq: std.bytes.load_u64_le(src, SST_FOOTER_MAX_SEQ_AT),
+        filter_blocks: std.bytes.load_u32_le(src, SST_FOOTER_FILTER_BLOCKS_AT),
+        block_count: std.bytes.load_u32_le(src, SST_FOOTER_BLOCK_COUNT_AT),
+        meta_crc: std.bytes.load_u64_le(src, SST_FOOTER_META_CRC_AT),
+    }
+}
+
+/// The 32-byte whole-file seal stored at `SST_FOOTER_SEAL_AT`.
+priv fn sst_footer_seal(src: [u8]) -> [u8; 32] requires src.len == SST_FOOTER_LEN {
+    let seal: [u8; 32] = [0u8; 32]
+    for i in 0u64..SST_SEAL_LEN { seal[i] = src[SST_FOOTER_SEAL_AT + i] }
+    seal
+}
+
+@derive(Copy)
+pub struct SstOptions {
+    pub block_size: u64 = DEFAULT_BLOCK_SIZE,
+    pub bits_per_key: u32 = DEFAULT_BITS_PER_KEY,
+    pub checksum: ChecksumKind = ChecksumKind.Xxh64,
+    pub compression: CompressionKind = CompressionKind.None,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum LookupHit {
+    Missing,
+    Deleted { seq: u64 },
+    Put { seq: u64 },
+    BlobRef { seq: u64, ptr: BlobPtr },
+}
+
+@inline(always)
+priv fn value_kind_to_byte(k: ValueKind) -> u8 {
+    match k {
+        ValueKind.Put => 1u8
+        ValueKind.Delete => 2u8
+        ValueKind.BlobRef => 3u8
+    }
+}
+
+@inline(always)
+priv fn value_kind_from_byte(b: u8) -> ValueKind fails { Error } {
+    if b == 1u8 { ValueKind.Put }
+    else if b == 2u8 { ValueKind.Delete }
+    else if b == 3u8 { ValueKind.BlobRef }
+    else { fail Error.Corrupt }
+}
+
+/// Appends the 16-byte little-endian representation of `p` to `dst`.
+pub fn BlobPtr.encode_into(p: BlobPtr, mut dst: std.bytes.Bytes) {
+    dst.push_u32_le(p.file_id)
+    dst.push_u32_le(p.len)
+    dst.push_u64_le(p.off)
+}
+
+/// Decodes a 16-byte little-endian `BlobPtr` or fails `Error.Corrupt`.
+pub fn BlobPtr.decode(src: [u8]) -> BlobPtr fails { Error } {
+    if src.len != BLOB_PTR_LEN { fail Error.Corrupt }
+    BlobPtr {
+        file_id: std.bytes.load_u32_le(src, 0u64),
+        len: std.bytes.load_u32_le(src, 4u64),
+        off: std.bytes.load_u64_le(src, 8u64),
+    }
+}
+
+/// Inverted MVCC trailer `((~seq) << 8) | kind_u8`: ascending unsigned order puts newest `seq` first.
+@inline(always)
+priv fn pack_trailer(seq: u64, kind: ValueKind) -> u64 requires seq <= MAX_SEQ {
+    ((seq ^ MAX_SEQ) << 8u64) | value_kind_to_byte(kind).to_u64()
+}
+
+@inline(always)
+priv fn unpack_seq(trailer: u64) -> u64 {
+    (trailer >> 8u64) ^ MAX_SEQ
+}
+
+@inline(always)
+priv fn unpack_kind(trailer: u64) -> ValueKind fails { Error } {
+    value_kind_from_byte((trailer & 255u64).to_u8())?
+}
+
+/// Overflow-safe bounds check: whether `n` bytes fit in `[at .. end)`.
+@inline(always)
+priv fn fits_to(end: u64, at: u64, n: u64) -> bool {
+    at <= end && n <= end - at
+}
+
+/// Saturating unsigned addition so corrupt metadata sizes never trap on overflow.
+@inline
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+/// First `rem < 8` bytes of `s` starting at `off` as big-endian `u64` (zero-padded right).
+/// Unrolled so LLVM does not emit a spurious AVX2 vector loop and `vzeroupper` in hot callers.
+@inline(always)
+@overflow(wrap)
+priv fn kv_prefix_be_short_at(s: [u8], off: u64, rem: u64) -> u64 {
+    let w: u64 = 0u64
+    let p: u64 = off
+    let r: u64 = rem
+    let shift: u64 = 56u64
+    if r >= 4u64 {
+        w = std.bytes.load_u32_le(s, p).swap_bytes().to_u64() << 32u64
+        p = p + 4u64
+        r = r - 4u64
+        shift = 24u64
+    }
+    if r >= 1u64 { w = w | (s[p].to_u64() << shift) }
+    if r >= 2u64 { w = w | (s[p + 1u64].to_u64() << (shift - 8u64)) }
+    if r >= 3u64 { w = w | (s[p + 2u64].to_u64() << (shift - 16u64)) }
+    w
+}
+
+/// First up-to-8 bytes big-endian (zero-padded on the right); strict `<` / `>` matches byte order.
+@overflow(wrap)
+priv fn key_prefix_be_short(key: [u8]) -> u64 {
+    kv_prefix_be_short_at(key, 0u64, key.len)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn key_prefix_be(key: [u8]) -> u64 {
+    if key.len >= 8u64 { return std.bytes.load_u64_le(key, 0u64).swap_bytes() }
+    key_prefix_be_short(key)
+}
+
+@inline(always)
+priv fn first_byte(key: [u8]) -> u64 {
+    if key.len == 0u64 { 0u64 } else { key[0u64].to_u64() }
+}
+
+@inline
+priv fn align64(n: u64) -> u64 {
+    (n + 63u64) & (0u64.wrapping_sub(64u64))
+}
+
+/// Allocates an owned `Vec<u8>` from a byte slice.
+priv fn owned_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len)
+    if src.len > 0u64 { out.push_bytes(src) }
+    out
+}
+
+/// Ensures `b` has capacity for at least `want` bytes without shrinking or allocating when warm.
+@inline
+priv fn ensure_cap(mut b: std.bytes.Bytes, want: u64) {
+    if b.cap() < want { b.reserve(want - b.len()) }
+}
+
+/// Copies `src` into `dst`, replacing its contents and reusing existing capacity when warm.
+@inline(always)
+priv fn assign_bytes(mut dst: std.bytes.Bytes, src: [u8]) {
+    if src.len == 0u64 {
+        dst.clear()
+        return
+    }
+    if dst.len() >= src.len {
+        if src.len <= 32u64 {
+            kv_copy_bytes(mut dst.slice_mut(0u64, src.len), src)
+        } else {
+            dst.copy_from_slice(0u64, src, 0u64, src.len)
+        }
+        if dst.len() != src.len { dst.truncate(src.len) }
+    } else {
+        dst.clear()
+        dst.push_bytes(src)
+    }
+}
+
+/// Equal-length-friendly fast byte equality (`0..=32` bytes inline with overlapping word loads;
+/// longer slices delegate to `std.bytes.eq`). Uses scalar `u64` loads to stay `ymm`-free.
+@inline(always)
+@overflow(wrap)
+priv fn kv_bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len
+    if n != b.len { return false }
+    if n == 0u64 { return true }
+    if n >= 8u64 {
+        if n <= 16u64 {
+            let tail: u64 = n - 8u64
+            return std.bytes.load_u64_le(a, 0u64) == std.bytes.load_u64_le(b, 0u64)
+                && std.bytes.load_u64_le(a, tail) == std.bytes.load_u64_le(b, tail)
+        }
+        if n <= 32u64 {
+            let tail: u64 = n - 16u64
+            return std.bytes.load_u64_le(a, 0u64) == std.bytes.load_u64_le(b, 0u64)
+                && std.bytes.load_u64_le(a, 8u64) == std.bytes.load_u64_le(b, 8u64)
+                && std.bytes.load_u64_le(a, tail) == std.bytes.load_u64_le(b, tail)
+                && std.bytes.load_u64_le(a, tail + 8u64) == std.bytes.load_u64_le(b, tail + 8u64)
+        }
+        return std.bytes.eq(a, b)
+    }
+    if n >= 4u64 {
+        let tail: u64 = n - 4u64
+        return std.bytes.load_u32_le(a, 0u64) == std.bytes.load_u32_le(b, 0u64)
+            && std.bytes.load_u32_le(a, tail) == std.bytes.load_u32_le(b, tail)
+    }
+    let mid: u64 = n >> 1u64
+    a[0u64] == b[0u64] && a[mid] == b[mid] && a[n - 1u64] == b[n - 1u64]
+}
+
+/// Fast small-slice copy (`dst.len >= src.len`, `0..=32` bytes inline with overlapping word or
+/// 128-bit vector loads/stores; longer slices delegate to `std.slice.copy_bytes`). Loads before stores.
+@inline(always)
+@overflow(wrap)
+priv fn kv_copy_bytes(mut dst: [u8], src: [u8]) {
+    let n: u64 = src.len
+    if n == 0u64 { return }
+    if n >= 8u64 {
+        if n <= 16u64 {
+            let w0: u64 = std.bytes.load_u64_le(src, 0u64)
+            let tail: u64 = n - 8u64
+            let w1: u64 = std.bytes.load_u64_le(src, tail)
+            std.bytes.store_u64_le_slice(mut dst, 0u64, w0)
+            std.bytes.store_u64_le_slice(mut dst, tail, w1)
+            return
+        }
+        if n <= 32u64 {
+            let tail: u64 = n - 16u64
+            let v0: simd<u8, 16> = std.simd.u8x16.load(src, 0u64)
+            let v1: simd<u8, 16> = std.simd.u8x16.load(src, tail)
+            std.simd.u8x16.store(v0, mut dst, 0u64)
+            std.simd.u8x16.store(v1, mut dst, tail)
+            return
+        }
+        let _ = std.slice.copy_bytes(mut dst, src)
+        return
+    }
+    if n >= 4u64 {
+        let w0: u32 = std.bytes.load_u32_le(src, 0u64)
+        let tail: u64 = n - 4u64
+        let w1: u32 = std.bytes.load_u32_le(src, tail)
+        std.bytes.store_u32_le_slice(mut dst, 0u64, w0)
+        std.bytes.store_u32_le_slice(mut dst, tail, w1)
+        return
+    }
+    let b0: u8 = src[0u64]
+    let mid: u64 = n >> 1u64
+    let bm: u8 = src[mid]
+    let bl: u8 = src[n - 1u64]
+    dst[0u64] = b0
+    dst[mid] = bm
+    dst[n - 1u64] = bl
+}

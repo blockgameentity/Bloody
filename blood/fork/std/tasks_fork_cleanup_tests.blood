@@ -1,0 +1,1155 @@
+/// Behavioral fork-cleanup contract tests.
+///
+/// Covers plain, owned, linear (`Zst`/`Small`/`Wide`/`Owned`, `Option`, `Result`), generic
+/// (`?Discard`, exercising the `BoxDrop.DropAt` path), and failing outcomes across join, cancel
+/// (finished-first, cancel-first, and concurrent races), trap (self, owner, sibling), custom
+/// `Tasks` layers, `TLS_EXPORT_DEPTH` pending-box publish/restore, and `TASK_BOX_INTERRUPTED`
+/// payloadless retirement. Tests assert observable values, TLS restoration, and trap behavior
+/// rather than internal `own_cd_*` or BIR shapes, so they remain valid across PRs 2-6.
+///
+/// The three `(det)` tests use only `Tasks.Deterministic` / `FcCustomTasks` (matching
+/// `std/tasks_det_tests.blood`, without `task_tls_read`, `PoolTasks`, `WaitFlag`, `TrapChild`, or
+/// raw `cell_alloc`) so they run on the BIR VM (and natively under `--engine native`). The five
+/// `(native)` tests cover native TLS, `PoolTasks`/`OffPoolTasks`, `TrapChild` + `scope_unwind`,
+/// and raw `TASK_BOX_INTERRUPTED` boxes.
+///
+/// End-to-end `fork` worker interrupt execution is gated on the pending interrupt-raise intrinsic;
+/// until it lands, the interrupt tests below exercise `TASK_BOX_INTERRUPTED` boxes
+/// directly with poisoned payloads via `Task.cancel`, `Task.join`, and `task_free_interrupted_box`.
+namespace std.tasks;
+
+priv linear struct FcZstLin {}
+
+priv linear struct FcSmallLin { id: u64 }
+
+priv linear struct FcWideLin { id: u64, tag: u64, label: str }
+
+priv linear struct FcOwnedLin { id: u64, data: Vec<u8>, note: str }
+
+@derive(Copy)
+priv struct FcPlainErr { code: u64 }
+
+priv struct FcHeapErr { code: u64, msg: str }
+
+/// Bounded handshake timeout for native worker synchronization (well below `TrapChild.alarm(5)`).
+priv const FC_WAIT_NS: u64 = 1_500_000_000u64
+
+priv fn fc_trap(ok: bool) requires ok {}
+
+/// Assertion helper with a distinct trap site from `fc_trap` (so failures inside
+/// `expect_trap_msg("std.tasks.fc_trap", ...)` fail instead of matching) and usable inside `fork`
+/// closures without capturing non-shareable `std.test.Asserts`.
+priv fn fc_assert(ok: bool) requires ok {}
+
+/// Triggers `std.rt.scope_unwind(0u64)` after lowering `TLS_EXPORT_DEPTH` to `0` (matching
+/// `@__blood_export_unwind` at a recoverable `@export` boundary in `RtMode.Library`, since
+/// `blood test` links `RtMode.Program` where traps skip unwind and call `_exit(101)`), and checks
+/// that `TLS_UNWIND_BOX_HEAD`, `TLS_PENDING_BOX`, and `TLS_PENDING_DROP` are drained. Callers
+/// must trap immediately after checking post-unwind invariants so normal scope-exit cleanup cannot
+/// run a second time.
+priv fn fc_export_unwind(expect_box_node: bool) {
+    if expect_box_node {
+        fc_assert(std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) != 0u64)
+    }
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0u64)
+    std.rt.scope_unwind(0u64)
+    fc_assert(std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == 0u64)
+    fc_assert(std.rt.task_tls_read(std.rt.TLS_PENDING_BOX) == 0u64)
+    fc_assert(std.rt.task_tls_read(std.rt.TLS_PENDING_DROP) == 0u64)
+}
+
+priv fn fc_take_zst(move z: FcZstLin) -> u64 {
+    let FcZstLin {} = move z
+    1u64
+}
+
+priv fn fc_take_small(move s: FcSmallLin) -> u64 {
+    let FcSmallLin { id } = move s
+    id
+}
+
+priv fn fc_take_wide(move w: FcWideLin) -> u64 {
+    let FcWideLin { id, tag, label } = move w
+    if label == "fc-wide-linear-payload-past-inline-sso-boundary" { id * 100u64 + tag } else { 0u64 }
+}
+
+priv fn fc_take_owned(move o: FcOwnedLin) -> u64 {
+    let FcOwnedLin { id, data, note } = move o
+    if data.len() > 0u64 && note == "fc-owned-linear-note-past-inline-sso-boundary" {
+        id + data[0u64].to_u64() + data[data.len() - 1u64].to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn fc_heap_str(tag: u64) -> str {
+    "fc-heap-string-payload-past-sso-boundary-${tag}-end"
+}
+
+priv fn fc_big_str() -> str {
+    let out = ""
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let reps: u64 = if std.rt.fibers_active() { 4u64 } else { 128u64 }
+    for _i: u64 in 0u64..reps { out.push(chunk) }
+    out
+}
+
+priv fn fc_big_vec() -> Vec<u8> {
+    let n: u64 = if std.rt.fibers_active() { 256u64 } else { 16384u64 }
+    Vec.filled<u8>(n, 0x5Au8)
+}
+
+priv fn fc_mk_wide(id: u64) -> FcWideLin {
+    FcWideLin { id, tag: 77u64, label: "fc-wide-linear-payload-past-inline-sso-boundary" }
+}
+
+priv fn fc_mk_owned(id: u64) -> FcOwnedLin {
+    FcOwnedLin {
+        id,
+        data: fc_big_vec(),
+        note: "fc-owned-linear-note-past-inline-sso-boundary",
+    }
+}
+
+priv fn fc_mk_u64() -> u64 { 91u64 }
+priv fn fc_mk_unit() -> () { () }
+priv fn fc_mk_zst() -> FcZstLin { FcZstLin {} }
+priv fn fc_mk_small() -> FcSmallLin { FcSmallLin { id: 55u64 } }
+priv fn fc_mk_wide_gen() -> FcWideLin { fc_mk_wide(6u64) }
+priv fn fc_mk_owned_gen() -> FcOwnedLin { fc_mk_owned(7u64) }
+priv fn fc_mk_owned_trap() -> FcOwnedLin { fc_trap(false); fc_mk_owned(2u64) }
+
+priv fn fc_may_fail_u64(n: u64) -> u64 fails { FcPlainErr } {
+    if n == 0u64 { fail FcPlainErr { code: 17u64 } }
+    n + 3u64
+}
+
+priv fn fc_may_fail_str(tag: u64, bad: bool) -> str fails { FcHeapErr } {
+    if bad { fail FcHeapErr { code: tag + 100u64, msg: fc_heap_str(tag) } }
+    fc_heap_str(tag)
+}
+
+priv fn fc_may_fail_small(ok: bool) -> FcSmallLin fails { FcPlainErr } {
+    if !ok { fail FcPlainErr { code: 23u64 } }
+    FcSmallLin { id: 41u64 }
+}
+
+priv fn fc_may_fail_owned(ok: bool) -> FcOwnedLin fails { FcHeapErr } {
+    if !ok { fail FcHeapErr { code: 31u64, msg: fc_big_str() } }
+    fc_mk_owned(19u64)
+}
+
+priv fn fc_res_owned(ok: bool) -> std.Result<FcOwnedLin, FcHeapErr> {
+    if ok { .Ok(fc_mk_owned(19u64)) } else { .Err(FcHeapErr { code: 31u64, msg: fc_big_str() }) }
+}
+
+priv fn fc_res_big_str(ok: bool) -> std.Result<str, FcHeapErr> {
+    if ok { .Ok(fc_big_str()) } else { .Err(FcHeapErr { code: 37u64, msg: fc_big_str() }) }
+}
+
+priv fn fc_res_big_vec(ok: bool) -> std.Result<Vec<u8>, FcHeapErr> {
+    if ok { .Ok(fc_big_vec()) } else { .Err(FcHeapErr { code: 43u64, msg: fc_big_str() }) }
+}
+
+priv fn fc_fork_join_ok<T: ?Discard + std.Portable>(make: fn() -> T) -> T needs { Tasks } {
+    scope {
+        let t = fork { make() }
+        Task.join_ok(move t)
+    }
+}
+
+priv fn fc_fork_join_fail<T: ?Discard + std.Portable>(
+    ok: bool,
+    make: fn(bool) -> std.Result<T, FcHeapErr>,
+) -> std.Result<T, FcHeapErr> needs { Tasks } {
+    scope {
+        let t = fork { match make(ok) { .Ok(v) => v, .Err(e) => fail e } }
+        Task.join(move t)
+    }
+}
+
+/// Generic `?Discard` fork whose handle is passed to `consume`, forcing the `BoxDrop.DropAt`
+/// (`cell_drop_at` / `TaskBoxDrop`) path even when instantiated with discardable heap types.
+priv fn fc_fork_cb<T: ?Discard + std.Portable>(
+    delay_ns: u64,
+    make: fn() -> T,
+    consume: |move Task<T, NoError>| -> (),
+) needs { Tasks } {
+    scope {
+        let t = fork {
+            if delay_ns != 0u64 { fiber_sleep(delay_ns) }
+            make()
+        }
+        consume(move t)
+    }
+}
+
+priv fn fc_fork_fail_cb<T: ?Discard + std.Portable>(
+    delay_ns: u64,
+    ok: bool,
+    make: fn(bool) -> std.Result<T, FcHeapErr>,
+    consume: |move Task<T, FcHeapErr>| -> (),
+) needs { Tasks } {
+    scope {
+        let t = fork {
+            if delay_ns != 0u64 { fiber_sleep(delay_ns) }
+            match make(ok) { .Ok(v) => v, .Err(e) => fail e }
+        }
+        consume(move t)
+    }
+}
+
+/// Handshake barrier for `cancel-first` fork tests: holds an off-thread worker until the parent
+/// cancels its task, records a release-wait timeout, and skips waiting only on inline scheduler
+/// fallback (`task_tid() == parent_tid`).
+priv struct CancelGate {
+    priv parent_tid: u64,
+    priv started: std.sync.WaitFlag,
+    priv release: std.sync.WaitFlag,
+    priv ran_inline: std.sync.Atomic<u64>,
+    priv release_ok: std.sync.Atomic<u64>,
+}
+
+priv fn CancelGate.new() -> CancelGate {
+    CancelGate {
+        parent_tid: task_tid(),
+        started: std.sync.WaitFlag.new(),
+        release: std.sync.WaitFlag.new(),
+        ran_inline: std.sync.Atomic.new(0),
+        release_ok: std.sync.Atomic.new(1),
+    }
+}
+
+priv fn CancelGate.arrive(gate: CancelGate) {
+    if task_tid() == gate.parent_tid {
+        gate.ran_inline.store(1, .Release)
+        gate.started.notify_all()
+    } else {
+        gate.started.notify_all()
+        if !gate.release.wait_timeout(FC_WAIT_NS) {
+            gate.release_ok.store(0, .Release)
+        }
+    }
+}
+
+priv fn CancelGate.wait_started(gate: CancelGate) -> bool {
+    gate.ran_inline.load(.Acquire) != 0 || gate.started.wait_timeout(FC_WAIT_NS)
+}
+
+priv fn CancelGate.release_worker(gate: CancelGate) {
+    gate.release.notify_all()
+}
+
+priv fn CancelGate.assert_released(gate: CancelGate) {
+    assert gate.release_ok.load(.Acquire) == 1
+}
+
+/// Native gated generic `?Discard` forks exercising `BoxDrop.DropAt` under `cancel-first` (worker
+/// drops the payload when dispatched off-thread).
+priv fn fc_cancel_first_nodiscard<T: ?Discard + std.Portable>(
+    make: fn() -> T,
+    cancel: |move Task<T, NoError>| -> (),
+) needs { Tasks } {
+    let gate = CancelGate.new()
+    scope {
+        let t = fork {
+            gate.arrive()
+            make()
+        }
+        let started_ok = gate.wait_started()
+        cancel(move t)
+        gate.release_worker()
+        assert started_ok
+    }
+    gate.assert_released()
+}
+
+priv fn fc_cancel_first_fail_nodiscard<T: ?Discard + std.Portable>(
+    ok: bool,
+    make: fn(bool) -> std.Result<T, FcHeapErr>,
+    cancel: |move Task<T, FcHeapErr>| -> (),
+) needs { Tasks } {
+    let gate = CancelGate.new()
+    scope {
+        let t = fork {
+            gate.arrive()
+            match make(ok) { .Ok(v) => v, .Err(e) => fail e }
+        }
+        let started_ok = gate.wait_started()
+        cancel(move t)
+        gate.release_worker()
+        assert started_ok
+    }
+    gate.assert_released()
+}
+
+/// Concrete `cancel-first` helpers exercising `BoxDrop.DiscardThunk` (non-generic discardable `fork`).
+priv fn fc_cancel_first_str() needs { Tasks } {
+    let gate = CancelGate.new()
+    scope {
+        let t = fork {
+            gate.arrive()
+            fc_big_str()
+        }
+        let started_ok = gate.wait_started()
+        Task.cancel(move t)
+        gate.release_worker()
+        assert started_ok
+    }
+    gate.assert_released()
+}
+
+priv fn fc_cancel_first_fail_vec(fail_it: bool) needs { Tasks } {
+    let gate = CancelGate.new()
+    scope {
+        let t = fork {
+            gate.arrive()
+            if fail_it { fail FcHeapErr { code: 59u64, msg: fc_big_str() } }
+            fc_big_vec()
+        }
+        let started_ok = gate.wait_started()
+        Task.cancel(move t)
+        gate.release_worker()
+        assert started_ok
+    }
+    gate.assert_released()
+}
+
+/// Forces `done-first` (parent drops payload) via `max_concurrency = 1` and a sentinel join
+/// (the runtime finishes publishing `TASK_BOX_DONE` before decrementing `live` to admit `sentinel`).
+priv fn fc_fork_done_first_cb<T: ?Discard + std.Portable>(
+    make: fn() -> T,
+    consume: |move Task<T, NoError>| -> (),
+) needs { Tasks } {
+    scope(max_concurrency = 1) {
+        let t = fork { make() }
+        let sentinel = fork { 0u64 }
+        let _ = Task.join_ok(move sentinel)
+        consume(move t)
+    }
+}
+
+priv fn fc_fork_done_first_fail_cb<T: ?Discard + std.Portable>(
+    ok: bool,
+    make: fn(bool) -> std.Result<T, FcHeapErr>,
+    consume: |move Task<T, FcHeapErr>| -> (),
+) needs { Tasks } {
+    scope(max_concurrency = 1) {
+        let t = fork { match make(ok) { .Ok(v) => v, .Err(e) => fail e } }
+        let sentinel = fork { 0u64 }
+        let _ = Task.join_ok(move sentinel)
+        consume(move t)
+    }
+}
+
+/// Generic `?Discard` owner `trap-first` helper under `TLS_EXPORT_DEPTH = 1`: parks the child on
+/// `CancelToken.wait_timeout` without releasing beforehand, runs `fc_export_unwind(false)` so
+/// `scope_unwind` cancels and quiesces the running child, asserts the child observed cancellation
+/// and finished (when dispatched off-thread), then traps with `fc_trap`.
+priv fn fc_owner_trap_first_fail<T: ?Discard + std.Portable>(
+    ok: bool,
+    make: fn(bool) -> std.Result<T, FcHeapErr>,
+) -> std.Result<T, FcHeapErr> needs { Tasks } {
+    let parent_tid = task_tid()
+    let started = std.sync.WaitFlag.new()
+    let ran_inline = std.sync.Atomic.new<u64>(0u64)
+    let saw_cancel = std.sync.Atomic.new<u64>(0u64)
+    let child_done = std.sync.Atomic.new<u64>(0u64)
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    scope {
+        let tok = scope_token()
+        let t = fork {
+            if task_tid() == parent_tid {
+                ran_inline.store(1u64, std.sync.Ordering.Release)
+                started.notify_all()
+            } else {
+                started.notify_all()
+                if tok.wait_timeout(FC_WAIT_NS) {
+                    saw_cancel.store(1u64, std.sync.Ordering.Release)
+                }
+            }
+            child_done.store(1u64, std.sync.Ordering.Release)
+            match make(ok) { .Ok(v) => v, .Err(e) => fail e }
+        }
+        let was_inline = ran_inline.load(std.sync.Ordering.Acquire) != 0u64
+        if !was_inline { fc_assert(started.wait_timeout(FC_WAIT_NS)) }
+        fc_export_unwind(false)
+        fc_assert(child_done.load(std.sync.Ordering.Acquire) == 1u64)
+        if !was_inline { fc_assert(saw_cancel.load(std.sync.Ordering.Acquire) == 1u64) }
+        fc_trap(false)
+        Task.join(move t)
+    }
+}
+
+priv fn fc_tls_snapshot() -> (u64, u64, u64) {
+    (
+        std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD),
+        std.rt.task_tls_read(std.rt.TLS_PENDING_BOX),
+        std.rt.task_tls_read(std.rt.TLS_PENDING_DROP),
+    )
+}
+
+priv fn fc_tls_eq(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+}
+
+/// Custom user-defined `Tasks` layer mirroring deterministic scheduling while checking that `fork`
+/// never passes synthetic bit-63 tokens through `scope_context`.
+priv layer FcCustomTasks: Tasks {
+    fn scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>) -> ScopeFrame {
+        det_scope_enter(parent, max_concurrency, 0x517cc1b727220a95u64)
+    }
+    fn scope_exit(frame: ScopeFrame) { det_scope_exit(frame) }
+    fn scope_context(next: Option<CancelToken>) -> CancelToken {
+        if next is .Some(tok) { assert (tok.cancel_addr & 0x8000_0000_0000_0000u64) == 0u64 }
+        std.rt.exchange_scope(next)
+    }
+    fn token(frame: ScopeFrame) -> CancelToken { ScopeFrame.token(frame) }
+    fn fork(frame: ScopeFrame, job: || -> ()) -> Task<(), NoError> {
+        det_task_done(scope_task_cancel_key(frame), det_fork_id(frame, job))
+    }
+    fn join(task_id: u64, _cell: TaskCell) { fiber_join(task_id) }
+    fn join_raw(move task: Task<(), NoError>) { det_join_raw(move task) }
+    fn cancel(token: CancelToken) { det_cancel(token) }
+    fn is_cancelled(token: CancelToken) -> bool { det_is_cancelled(token) }
+    fn yield_now(frame: ScopeFrame) -> u64 { det_yield(frame) }
+    fn width() -> u64 { 1u64 }
+    fn carrier_limit() -> u64 { 1u64 }
+}
+
+priv fn fc_join_plain() needs { Tasks } {
+    // Plain values.
+    let plain_ok = scope {
+        let tu = fork { 42u64 }
+        let tv = fork { () }
+        let tb = fork { true }
+        let tp = fork { (7u64, false) }
+        let vu = Task.join_ok(move tu)
+        Task.join_ok(move tv)
+        let vb = Task.join_ok(move tb)
+        let (a, b) = Task.join_ok(move tp)
+        vu == 42u64 && vb && a == 7u64 && !b
+    }
+    assert plain_ok
+}
+
+priv fn fc_join_owned() needs { Tasks } {
+    // Owned heap values, Option, and Result.
+    let owned_ok = scope {
+        let ts = fork { fc_heap_str(1u64) }
+        let tvec = fork { fc_big_vec() }
+        let to_some = fork { std.Option<str>.Some { value: fc_heap_str(2u64) } }
+        let to_none = fork { std.Option<str>.None }
+        let tr_ok = fork { std.Result<Vec<u8>, FcHeapErr>.Ok { value: fc_big_vec() } }
+        let tr_err = fork { std.Result<Vec<u8>, FcHeapErr>.Err { error: FcHeapErr { code: 9u64, msg: fc_heap_str(3u64) } } }
+        let ok1 = Task.join_ok(move ts) == fc_heap_str(1u64)
+        let v = Task.join_ok(move tvec)
+        let ok2 = v.len() > 0u64 && v[0u64] == 0x5Au8
+        let ok3 = match Task.join_ok(move to_some) { .Some(s) => s == fc_heap_str(2u64), .None => false }
+        let ok4 = Task.join_ok(move to_none) is .None
+        let ok5 = match Task.join_ok(move tr_ok) { .Ok(xs) => xs.len() > 0u64, .Err(_) => false }
+        let ok6 = match Task.join_ok(move tr_err) { .Err(e) => e.code == 9u64 && e.msg == fc_heap_str(3u64), .Ok(_) => false }
+        ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+    }
+    assert owned_ok
+}
+
+priv fn fc_join_linear() needs { Tasks } {
+    // Linear values (ZST, small, wide, owned heap fields, Option, Result).
+    let lin_ok = scope {
+        let tz = fork { FcZstLin {} }
+        let ts = fork { FcSmallLin { id: 12u64 } }
+        let tw = fork { fc_mk_wide(5u64) }
+        let to = fork { fc_mk_owned(8u64) }
+        let opt_s = fork { std.Option<FcSmallLin>.Some { value: FcSmallLin { id: 33u64 } } }
+        let opt_n = fork { std.Option<FcSmallLin>.None }
+        let res_o = fork { std.Result<FcOwnedLin, FcHeapErr>.Ok { value: fc_mk_owned(4u64) } }
+        let res_e = fork { std.Result<FcOwnedLin, FcHeapErr>.Err { error: FcHeapErr { code: 5u64, msg: fc_heap_str(5u64) } } }
+        let ok1 = fc_take_zst(Task.join_ok(move tz)) == 1u64
+        let ok2 = fc_take_small(Task.join_ok(move ts)) == 12u64
+        let ok3 = fc_take_wide(Task.join_ok(move tw)) == 577u64
+        let ok4 = fc_take_owned(Task.join_ok(move to)) == 8u64 + 0x5Au64 * 2u64
+        let ok5 = match Task.join_ok(move opt_s) { .Some(x) => fc_take_small(move x) == 33u64, .None => false }
+        let ok6 = match Task.join_ok(move opt_n) { .None => true, .Some(x) => { let _ = fc_take_small(move x); false } }
+        let ok7 = match Task.join_ok(move res_o) { .Ok(x) => fc_take_owned(move x) == 4u64 + 0x5Au64 * 2u64, .Err(_) => false }
+        let ok8 = match Task.join_ok(move res_e) { .Err(e) => e.code == 5u64 && e.msg == fc_heap_str(5u64), .Ok(x) => { let _ = fc_take_owned(move x); false } }
+        ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
+    }
+    assert lin_ok
+}
+
+priv fn fc_join_failing() needs { Tasks } {
+    // Failing forks (plain, owned, linear) on both Ok and Err, including `?` propagation.
+    let fail_ok = scope {
+        let p_ok = fork { fc_may_fail_u64(10u64)? }
+        let p_err = fork { fc_may_fail_u64(0u64)? }
+        let s_ok = fork { fc_may_fail_str(11u64, false)? }
+        let s_err = fork { fc_may_fail_str(12u64, true)? }
+        let l_ok = fork { fc_may_fail_small(true)? }
+        let l_err = fork { fc_may_fail_small(false)? }
+        let o_ok = fork { fc_may_fail_owned(true)? }
+        let o_err = fork { fc_may_fail_owned(false)? }
+        let ok1 = match Task.join(move p_ok) { .Ok(v) => v == 13u64, .Err(_) => false }
+        let ok2 = (try { let _ = Task.join(move p_err)?; 0u64 } catch { FcPlainErr { code } => code + 1000u64 }) == 1017u64
+        let ok3 = match Task.join(move s_ok) { .Ok(v) => v == fc_heap_str(11u64), .Err(_) => false }
+        let ok4 = match Task.join(move s_err) { .Err(e) => e.code == 112u64 && e.msg == fc_heap_str(12u64), .Ok(_) => false }
+        let ok5 = match Task.join(move l_ok) { .Ok(x) => fc_take_small(move x) == 41u64, .Err(_) => false }
+        let ok6 = match Task.join(move l_err) { .Err(e) => e.code == 23u64, .Ok(x) => { let _ = fc_take_small(move x); false } }
+        let ok7 = match Task.join(move o_ok) { .Ok(x) => fc_take_owned(move x) == 19u64 + 0x5Au64 * 2u64, .Err(_) => false }
+        let ok8 = match Task.join(move o_err) { .Err(e) => e.code == 31u64 && e.msg.len() > 0u64, .Ok(x) => { let _ = fc_take_owned(move x); false } }
+        ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
+    }
+    assert fail_ok
+}
+
+priv fn fc_join_generic() needs { Tasks } {
+    // Generic `?Discard` joins (plain, owned, linear, failing).
+    assert fc_fork_join_ok<u64>(fc_mk_u64) == 91u64
+    fc_fork_join_ok<()>(fc_mk_unit)
+    assert fc_fork_join_ok<str>(fc_big_str).len() > 0u64
+    assert fc_fork_join_ok<Vec<u8>>(fc_big_vec).len() > 0u64
+    assert fc_take_zst(fc_fork_join_ok<FcZstLin>(fc_mk_zst)) == 1u64
+    assert fc_take_small(fc_fork_join_ok<FcSmallLin>(fc_mk_small)) == 55u64
+    assert fc_take_wide(fc_fork_join_ok<FcWideLin>(fc_mk_wide_gen)) == 677u64
+    assert fc_take_owned(fc_fork_join_ok<FcOwnedLin>(fc_mk_owned_gen)) == 7u64 + 0x5Au64 * 2u64
+    assert match fc_fork_join_fail<FcOwnedLin>(true, fc_res_owned) { .Ok(x) => fc_take_owned(move x) == 19u64 + 0x5Au64 * 2u64, .Err(_) => false }
+    assert match fc_fork_join_fail<FcOwnedLin>(false, fc_res_owned) { .Err(e) => e.code == 31u64 && e.msg.len() > 0u64, .Ok(x) => { let _ = fc_take_owned(move x); false } }
+}
+
+priv fn fc_join_loops() needs { Tasks } {
+    // Repeated loop forks + max_concurrency caps (exercises publish/restore per iteration).
+    let want: u64 = 8u64 * (0x5Au64 * 2u64) + 28u64 + 60u64
+    let s1: u64 = 0u64
+    let s2: u64 = 0u64
+    let s4: u64 = 0u64
+    for i: u64 in 0u64..8u64 {
+        s1 += scope(max_concurrency = 1) {
+            let a = fork { fc_mk_owned(i) }
+            let b = fork { fc_heap_str(i) }
+            let c = fork { fc_may_fail_u64(i + 1u64)? }
+            let _ = Task.join_ok(move b)
+            let cv = match Task.join(move c) { .Ok(v) => v, .Err(_) => 0u64 }
+            fc_take_owned(Task.join_ok(move a)) + cv
+        }
+        s2 += scope(max_concurrency = 2) {
+            let a = fork { fc_mk_owned(i) }
+            let b = fork { fc_heap_str(i) }
+            let c = fork { fc_may_fail_u64(i + 1u64)? }
+            let _ = Task.join_ok(move b)
+            let cv = match Task.join(move c) { .Ok(v) => v, .Err(_) => 0u64 }
+            fc_take_owned(Task.join_ok(move a)) + cv
+        }
+        s4 += scope(max_concurrency = 4) {
+            let a = fork { fc_mk_owned(i) }
+            let b = fork { fc_heap_str(i) }
+            let c = fork { fc_may_fail_u64(i + 1u64)? }
+            let _ = Task.join_ok(move b)
+            let cv = match Task.join(move c) { .Ok(v) => v, .Err(_) => 0u64 }
+            fc_take_owned(Task.join_ok(move a)) + cv
+        }
+    }
+    assert s1 == want && s2 == want && s4 == want
+}
+
+priv fn fc_run_join_matrix() needs { Tasks } {
+    fc_join_plain()
+    fc_join_owned()
+    fc_join_linear()
+    fc_join_failing()
+    fc_join_generic()
+    fc_join_loops()
+}
+
+/// Allocates a task box in `state` with a poisoned `Result<T, E>` payload (precondition: non-enum
+/// `T`/`E` payloads holding `str`/`Vec` or plain data). Uses `0x0000_5DDD_DDDD_DDDD` (positive
+/// `i64`, strictly below `std.rt.BUF_CAP_LIMIT` = `1 << 48` and `STR_NICHE_FIRST`, and misaligned
+/// `ptr & 7 != 0`) so an accidental `task_box_drop` traps in `str_free_val` or `buf_free_sized`
+/// instead of skipping `cap <= 0` or treating a 64-bit niche-encoded `Result` as its other arm.
+/// When `Result<T, E>` is tagged (`size > max(size_of<T>(), size_of<E>())`), writes `tag` (`0` =
+/// `Ok`, `1` = `Err`) at byte 0 because tagged-enum drop glue defaults unknown tags (like `0xDD`)
+/// to `done`; on a niche-encoded `Result`, leaves word 0 misaligned so the niche-bearing arm's
+/// `ptr` traps (ignoring `tag`).
+priv fn fc_make_poisoned_interrupted<T: ?Discard, E>(state: u64, tag: u64 = 0u64) -> Task<T, E> {
+    let size = std.mem.size_of<std.Result<T, E>>()
+    let st = std.mem.size_of<T>()
+    let se = std.mem.size_of<E>()
+    let tagged = size > (if st > se { st } else { se })
+    let total = ((TASK_BOX_PAYLOAD + size + 7u64) / 8u64) * 8u64
+    let cell = std.rt.cell_alloc(total)
+    assert cell != 0u64
+    std.rt.atomic_store_at<u64>(cell, state, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(cell + 8u64, 0u64, std.sync.Ordering.Relaxed)
+    let poison: u64 = 0x0000_5DDD_DDDD_DDDDu64
+    for off: u64 in 0u64..((total - TASK_BOX_PAYLOAD) / 8u64) {
+        let word: u64 = if tagged && off == 0u64 { 0x0000_5DDD_DDDD_DD00u64 | (tag & 0xFFu64) } else { poison }
+        std.rt.atomic_store_at<u64>(cell + TASK_BOX_PAYLOAD + off * 8u64, word, std.sync.Ordering.Relaxed)
+    }
+    Task<T, E> {
+        inner: TaskInner<T, E> {
+            cancel_addr: 0u64,
+            task_id: 0u64,
+            cell,
+            outcome: std.Option<std.Result<T, E>>.None,
+        },
+    }
+}
+
+priv fn fc_link_tls_box_node(cell: u64, drop_code: u64) -> u64 {
+    let node = std.rt.cell_alloc(std.rt.BNODE_BYTES)
+    assert node != 0u64
+    let prev = std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD)
+    std.rt.atomic_store_at<u64>(node + std.rt.BNODE_PREV, 0u64, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(node + std.rt.BNODE_NEXT, prev, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(node + 16u64, 0u64, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(node + std.rt.BNODE_CELL, cell, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(node + std.rt.BNODE_DROP, drop_code, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(node + std.rt.BNODE_DEPTH, 1u64, std.sync.Ordering.Relaxed)
+    std.rt.atomic_store_at<u64>(node + std.rt.BNODE_CANCEL, 0u64, std.sync.Ordering.Relaxed)
+    if prev != 0u64 {
+        std.rt.atomic_store_at<u64>(prev + std.rt.BNODE_PREV, node, std.sync.Ordering.Relaxed)
+    }
+    std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, node)
+    std.rt.atomic_store_at<u64>(cell + 8u64, node | 1u64, std.sync.Ordering.Release)
+    node
+}
+
+priv fn fc_cancel_interrupted_gen<T, E>() needs { Tasks } {
+    for tag: u64 in [0u64, 1u64] {
+        let t = fc_make_poisoned_interrupted<T, E>(TASK_BOX_INTERRUPTED, tag)
+        let allocs_before = std.perf.heap_allocs()
+        Task.cancel<T, E>(move t)
+        assert std.perf.heap_allocs() == allocs_before
+    }
+}
+
+priv fn fc_cancel_interrupted_linked<T, E>() needs { Tasks, std.test.Asserts } {
+    for tag: u64 in [0u64, 1u64] {
+        let t = fc_make_poisoned_interrupted<T, E>(TASK_BOX_INTERRUPTED, tag)
+        let node = fc_link_tls_box_node(t.inner.cell, 0xDEAD_BEEF_0000_9ABCu64)
+        assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == node
+        let allocs_before = std.perf.heap_allocs()
+        Task.cancel<T, E>(move t)
+        assert std.perf.heap_allocs() == allocs_before
+        assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == 0u64
+    }
+}
+
+priv fn fc_run_det_cancel_matrix() {
+    let delays: [u64; 2] = [0u64, 3_600_000_000_000u64]
+    for seed: u64 in 1u64..9u64 {
+        fiber_seed(seed)
+        provide { Tasks = Tasks.Deterministic } {
+            scope(max_concurrency = 4) {
+                let c_u64 = fork { 7u64 }
+                let c_unit = fork { () }
+                let c_str_done = fork { fc_heap_str(seed) }
+                let c_vec_done = fork { fc_big_vec() }
+                let c_ok_done = fork { fc_may_fail_str(seed, false)? }
+                let c_err_done = fork { fc_may_fail_str(seed + 100u64, true)? }
+                let c_str_run = fork { fiber_sleep(3_600_000_000_000u64); fc_heap_str(seed + 200u64) }
+                let c_err_run = fork { fiber_sleep(7_200_000_000_000u64); fc_may_fail_str(seed + 300u64, true)? }
+                let keep_lin = fork { fc_mk_owned(seed) }
+                let keep_ok = fork { fc_may_fail_str(seed + 400u64, false)? }
+                Task.cancel(move c_u64)
+                Task.cancel(move c_unit)
+                Task.cancel(move c_str_done)
+                Task.cancel(move c_vec_done)
+                Task.cancel(move c_ok_done)
+                Task.cancel(move c_err_done)
+                Task.cancel(move c_str_run)
+                Task.cancel(move c_err_run)
+                let ok_lin = fc_take_owned(Task.join_ok(move keep_lin)) == seed + 0x5Au64 * 2u64
+                let ok_str = match Task.join(move keep_ok) { .Ok(s) => s == fc_heap_str(seed + 400u64), .Err(_) => false }
+                assert ok_lin && ok_str
+            }
+            for d in delays {
+                fc_fork_cb<u64>(d, fc_mk_u64, |move t| { Task.cancel(move t) })
+                fc_fork_cb<()>(d, fc_mk_unit, |move t| { Task.cancel(move t) })
+                fc_fork_cb<str>(d, fc_big_str, |move t| { Task.cancel(move t) })
+                fc_fork_cb<Vec<u8>>(d, fc_big_vec, |move t| { Task.cancel(move t) })
+                fc_fork_fail_cb<str>(d, true, fc_res_big_str, |move t| { Task.cancel(move t) })
+                fc_fork_fail_cb<str>(d, false, fc_res_big_str, |move t| { Task.cancel(move t) })
+                fc_fork_fail_cb<Vec<u8>>(d, false, fc_res_big_vec, |move t| { Task.cancel(move t) })
+            }
+        }
+    }
+}
+
+test "fork cleanup (det): join matrix for plain, owned, linear, generic, and failing results" {
+    provide { Tasks = Tasks.Deterministic } {
+        fc_run_join_matrix()
+    }
+}
+
+/// On the BIR VM, `fiber_sleep` exercises sleeping/running-fork cancellation; natively
+/// `Tasks.Deterministic` runs inline (`fiber_sleep` is a no-op), and concurrent running-fork
+/// cancellation is covered by the `PoolTasks`/`OffPoolTasks` cancel-first test below.
+test "fork cleanup (det): cancel finished and VM-sleeping forks across plain, owned, generic, and failing results" {
+    fc_run_det_cancel_matrix()
+}
+
+test "fork cleanup (det): custom Tasks layer runs join and cancel without synthetic scope_context tokens" {
+    provide { Tasks = FcCustomTasks } {
+        fc_run_join_matrix()
+        fc_fork_cb<str>(0u64, fc_big_str, |move t| { Task.cancel(move t) })
+        fc_fork_fail_cb<str>(0u64, false, fc_res_big_str, |move t| { Task.cancel(move t) })
+    }
+}
+
+test "fork cleanup (native): custom Tasks layer, deterministic cancel, and TLS_EXPORT_DEPTH preserve caller TLS sentinels" {
+    if std.os.target() is .Wasm || std.perf.steps() != 0u64 { return () }
+    // Force native test routing (matching `std/tasks_tests.blood`): `TLS_EXPORT_DEPTH = 1`
+    // links boxes via raw runtime memory, which the compile-time BIR VM refuses.
+    provide { Tasks = std.tasks.PoolTasks } {
+        let _ = scope { 0u64 }
+    }
+    let saved_depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    let saved_ubh = std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD)
+    let saved_pb = std.rt.task_tls_read(std.rt.TLS_PENDING_BOX)
+    let saved_pd = std.rt.task_tls_read(std.rt.TLS_PENDING_DROP)
+    defer {
+        std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, saved_pd)
+        std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, saved_pb)
+        std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, saved_ubh)
+        std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+    }
+
+    let sent_pb: u64 = 0x1110u64
+    let sent_pd: u64 = 0x2220u64
+    // Exported (depth = 1): publish/restore must save and restore outer pending-box slots and leave
+    // custom `scope_context` free of synthetic bit-63 tokens.
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, sent_pb)
+    std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, sent_pd)
+    provide { Tasks = FcCustomTasks } {
+        fc_run_join_matrix()
+        fc_fork_cb<str>(0u64, fc_big_str, |move t| { Task.cancel(move t) })
+        fc_fork_cb<Vec<u8>>(3_600_000_000_000u64, fc_big_vec, |move t| { Task.cancel(move t) })
+        fc_fork_fail_cb<str>(0u64, false, fc_res_big_str, |move t| { Task.cancel(move t) })
+    }
+    assert fc_tls_eq(fc_tls_snapshot(), (saved_ubh, sent_pb, sent_pd))
+
+    // Non-exported (depth = 0): deterministic cancel matrix and forks leave pre-existing TLS words untouched.
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0u64)
+    fc_run_det_cancel_matrix()
+    provide { Tasks = Tasks.Deterministic } {
+        scope {
+            let t1 = fork { fc_mk_owned(3u64) }
+            let t2 = fork { fc_heap_str(9u64) }
+            Task.cancel(move t2)
+            assert fc_take_owned(Task.join_ok(move t1)) == 3u64 + 0x5Au64 * 2u64
+        }
+    }
+    assert fc_tls_eq(fc_tls_snapshot(), (saved_ubh, sent_pb, sent_pd))
+}
+
+test "fork cleanup (native): TASK_BOX_INTERRUPTED retires payloadlessly across plain, owned, and generic boxes" {
+    let saved_depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    let saved_ubh = std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD)
+    let saved_pb = std.rt.task_tls_read(std.rt.TLS_PENDING_BOX)
+    let saved_pd = std.rt.task_tls_read(std.rt.TLS_PENDING_DROP)
+    defer {
+        std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, saved_pd)
+        std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, saved_pb)
+        std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, saved_ubh)
+        std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+    }
+    let sent_pb: u64 = 0x3330u64
+    let sent_pd: u64 = 0x4440u64
+    std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, 0u64)
+    std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, sent_pb)
+    std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, sent_pd)
+
+    // Untracked (depth = 0): retires poisoned Ok/Err boxes without dropping payloads or touching TLS.
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 0u64)
+    provide { Tasks = Tasks.Deterministic } {
+        fc_cancel_interrupted_gen<(), NoError>()
+        fc_cancel_interrupted_gen<u64, FcPlainErr>()
+        fc_cancel_interrupted_gen<str, FcHeapErr>()
+        fc_cancel_interrupted_gen<Vec<u8>, FcHeapErr>()
+    }
+    assert fc_tls_eq(fc_tls_snapshot(), (0u64, sent_pb, sent_pd))
+
+    // Tracked (depth = 1): each cancel must enter the terminal-retirement branch and unlink its
+    // TLS tracking node without invoking the poisoned drop_code or dropping the poisoned payload.
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    provide { Tasks = Tasks.Deterministic } {
+        fc_cancel_interrupted_linked<(), NoError>()
+        fc_cancel_interrupted_linked<u64, FcPlainErr>()
+        fc_cancel_interrupted_linked<str, FcHeapErr>()
+        fc_cancel_interrupted_linked<Vec<u8>, FcHeapErr>()
+    }
+    assert fc_tls_eq(fc_tls_snapshot(), (0u64, sent_pb, sent_pd))
+}
+
+test "fork cleanup (native): concurrent join, done-first/cancel-first, and races on PoolTasks and OffPoolTasks" {
+    if std.os.target() is .Wasm || std.rt.fibers_active() { return () }
+    provide { Tasks = std.tasks.PoolTasks } {
+        fc_run_join_matrix()
+
+        // Explicit cancel-first (worker runs drop + free) on generic `?Discard` (`BoxDrop.DropAt`).
+        fc_cancel_first_nodiscard<u64>(fc_mk_u64, |move t| { Task.cancel(move t) })
+        fc_cancel_first_nodiscard<()>(fc_mk_unit, |move t| { Task.cancel(move t) })
+        fc_cancel_first_nodiscard<str>(fc_big_str, |move t| { Task.cancel(move t) })
+        fc_cancel_first_nodiscard<Vec<u8>>(fc_big_vec, |move t| { Task.cancel(move t) })
+        fc_cancel_first_fail_nodiscard<str>(true, fc_res_big_str, |move t| { Task.cancel(move t) })
+        fc_cancel_first_fail_nodiscard<str>(false, fc_res_big_str, |move t| { Task.cancel(move t) })
+        fc_cancel_first_fail_nodiscard<Vec<u8>>(false, fc_res_big_vec, |move t| { Task.cancel(move t) })
+        // Explicit cancel-first on concrete discardable forks (`BoxDrop.DiscardThunk`).
+        fc_cancel_first_str()
+        fc_cancel_first_fail_vec(false)
+        fc_cancel_first_fail_vec(true)
+
+        // Explicit done-first (parent runs drop + free) on generic `?Discard` and concrete forks.
+        fc_fork_done_first_cb<str>(fc_big_str, |move t| { Task.cancel(move t) })
+        fc_fork_done_first_cb<Vec<u8>>(fc_big_vec, |move t| { Task.cancel(move t) })
+        fc_fork_done_first_fail_cb<str>(true, fc_res_big_str, |move t| { Task.cancel(move t) })
+        fc_fork_done_first_fail_cb<str>(false, fc_res_big_str, |move t| { Task.cancel(move t) })
+        scope(max_concurrency = 1) {
+            let cs = fork { fc_big_str() }
+            let cv = fork { fc_may_fail_str(77u64, true)? }
+            let sent = fork { 0u64 }
+            let _ = Task.join_ok(move sent)
+            Task.cancel(move cs)
+            Task.cancel(move cv)
+        }
+
+        // Concurrent cancel-vs-completion stress race with joined linear sibling.
+        for round: u64 in 0u64..64u64 {
+            scope {
+                let t_ok = fork {
+                    for k: u64 in 0u64..(round & 31u64) * 16u64 { let _ = std.u64.black_box(k) }
+                    fc_may_fail_str(round, false)?
+                }
+                let t_err = fork {
+                    for k: u64 in 0u64..(round & 15u64) * 32u64 { let _ = std.u64.black_box(k) }
+                    fc_may_fail_str(round + 1000u64, true)?
+                }
+                let t_lin = fork { fc_mk_owned(round) }
+                let ok_race = if (round & 1u64) == 0u64 {
+                    Task.cancel(move t_ok)
+                    match Task.join(move t_err) { .Err(e) => e.code == round + 1100u64, .Ok(_) => false }
+                } else {
+                    Task.cancel(move t_err)
+                    match Task.join(move t_ok) { .Ok(s) => s == fc_heap_str(round), .Err(_) => false }
+                }
+                let ok_lin = fc_take_owned(Task.join_ok(move t_lin)) == round + 0x5Au64 * 2u64
+                assert ok_race && ok_lin
+            }
+        }
+    }
+
+    provide { Tasks = std.rt.OffPoolTasks } {
+        fc_cancel_first_nodiscard<str>(fc_big_str, |move t| { Task.cancel(move t) })
+        fc_cancel_first_nodiscard<Vec<u8>>(fc_big_vec, |move t| { Task.cancel(move t) })
+        fc_cancel_first_fail_vec(true)
+        fc_fork_done_first_fail_cb<Vec<u8>>(false, fc_res_big_vec, |move t| { Task.cancel(move t) })
+        scope(max_concurrency = 1) {
+            let cs = fork { fc_big_str() }
+            let sent = fork { 0u64 }
+            let _ = Task.join_ok(move sent)
+            Task.cancel(move cs)
+        }
+        for round: u64 in 0u64..24u64 {
+            scope {
+                let t_race = fork {
+                    for k: u64 in 0u64..(round & 15u64) * 64u64 { let _ = std.u64.black_box(k) }
+                    fc_may_fail_str(round + 2000u64, (round & 1u64) == 1u64)?
+                }
+                let t_lin = fork { fc_mk_wide(round + 1u64) }
+                Task.cancel(move t_race)
+                assert fc_take_wide(Task.join_ok(move t_lin)) == (round + 1u64) * 100u64 + 77u64
+            }
+        }
+    }
+
+    // Exported-depth TLS preservation across both native PoolTasks and OffPoolTasks with non-zero
+    // outer sentinels (so zeroing the slots instead of restoring them fails).
+    let saved_depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+    let saved_ubh = std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD)
+    let saved_pb = std.rt.task_tls_read(std.rt.TLS_PENDING_BOX)
+    let saved_pd = std.rt.task_tls_read(std.rt.TLS_PENDING_DROP)
+    defer {
+        std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, saved_pd)
+        std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, saved_pb)
+        std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, saved_ubh)
+        std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+    }
+    let sent_pb: u64 = 0x3330u64
+    let sent_pd: u64 = 0x4440u64
+    std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, sent_pb)
+    std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, sent_pd)
+    std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+    provide { Tasks = std.tasks.PoolTasks } {
+        scope {
+            let t1 = fork { fc_mk_owned(21u64) }
+            let t2 = fork { fc_big_str() }
+            Task.cancel(move t2)
+            assert fc_take_owned(Task.join_ok(move t1)) == 21u64 + 0x5Au64 * 2u64
+        }
+        fc_cancel_interrupted_gen<Vec<u8>, FcHeapErr>()
+    }
+    assert fc_tls_eq(fc_tls_snapshot(), (saved_ubh, sent_pb, sent_pd))
+    provide { Tasks = std.rt.OffPoolTasks } {
+        scope {
+            let t1 = fork { fc_mk_owned(22u64) }
+            let t2 = fork { fc_big_str() }
+            Task.cancel(move t2)
+            assert fc_take_owned(Task.join_ok(move t1)) == 22u64 + 0x5Au64 * 2u64
+        }
+        fc_cancel_interrupted_gen<Vec<u8>, FcHeapErr>()
+    }
+    assert fc_tls_eq(fc_tls_snapshot(), (saved_ubh, sent_pb, sent_pd))
+}
+
+test "fork cleanup (native): owner export unwind drains boxes and cancels workers; worker traps report fc_trap" {
+    if std.os.target() is .Wasm || std.rt.fibers_active() { return () }
+    provide { std.os.Libc, std.test.TrapChild } {
+        // 1. Worker self-traps in RtMode.Program (asserts fatal trap reporting; recoverable
+        //    worker-trap firewall unwind requires RtMode.Library / --cdylib, tested separately in
+        //    `compiler/drive/build_tests.blood`).
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            provide { Tasks = Tasks.Deterministic } {
+                scope {
+                    let t = fork { fc_trap(false); fc_mk_owned(1u64) }
+                    let _ = fc_take_owned(Task.join_ok(move t))
+                }
+            }
+        })
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            provide { Tasks = std.tasks.PoolTasks } {
+                scope {
+                    let t = fork { fc_trap(false); fc_may_fail_owned(true)? }
+                    let _ = match Task.join(move t) { .Ok(x) => fc_take_owned(move x), .Err(_) => 0u64 }
+                }
+            }
+        })
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            provide { Tasks = std.rt.OffPoolTasks } {
+                let _ = fc_take_owned(fc_fork_join_ok<FcOwnedLin>(fc_mk_owned_trap))
+            }
+        })
+
+        // 2. Owner export-unwind while unjoined children are already finished (done-first).
+        //    Calls `fc_export_unwind` (matching `@__blood_export_unwind`) before trapping so
+        //    `scope_meta_cancel_boxes`, `scope_meta_finish_at`, `unwind_tls_boxes`, and drop
+        //    thunks actually run instead of exiting immediately via `_exit(101)`.
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+            provide { Tasks = std.tasks.PoolTasks } {
+                scope(max_concurrency = 1) {
+                    let t_lin = fork { fc_mk_owned(3u64) }
+                    let t_err = fork { fc_may_fail_owned(false)? }
+                    let t_str = fork { fc_big_str() }
+                    let sent = fork { 0u64 }
+                    let _ = Task.join_ok(move sent)
+                    fc_export_unwind(false)
+                    fc_trap(false)
+                    let _ = fc_take_owned(Task.join_ok(move t_lin))
+                    let _ = match Task.join(move t_err) { .Ok(x) => fc_take_owned(move x), .Err(_) => 0u64 }
+                    let _ = Task.join_ok(move t_str)
+                }
+            }
+        })
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+            provide { Tasks = std.tasks.PoolTasks } {
+                fc_fork_done_first_cb<Vec<u8>>(fc_big_vec, |move t| {
+                    fc_export_unwind(false)
+                    fc_trap(false)
+                    let _ = Task.join_ok(move t)
+                })
+            }
+        })
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+            provide { Tasks = FcCustomTasks } {
+                scope {
+                    let t_lin = fork { fc_mk_owned(6u64) }
+                    let t_str = fork { fc_big_str() }
+                    fc_export_unwind(true)
+                    fc_trap(false)
+                    let _ = fc_take_owned(Task.join_ok(move t_lin))
+                    let _ = Task.join_ok(move t_str)
+                }
+            }
+        })
+
+        // 3. Owner export-unwind while unjoined child is still running (trap-first).
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            provide { Tasks = std.tasks.PoolTasks } {
+                let parent_tid = task_tid()
+                let started = std.sync.WaitFlag.new()
+                let ran_inline = std.sync.Atomic.new<u64>(0u64)
+                let saw_cancel = std.sync.Atomic.new<u64>(0u64)
+                let child_done = std.sync.Atomic.new<u64>(0u64)
+                std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+                scope {
+                    let tok = scope_token()
+                    let t = fork {
+                        if task_tid() == parent_tid {
+                            ran_inline.store(1u64, std.sync.Ordering.Release)
+                            started.notify_all()
+                        } else {
+                            started.notify_all()
+                            if tok.wait_timeout(FC_WAIT_NS) {
+                                saw_cancel.store(1u64, std.sync.Ordering.Release)
+                            }
+                        }
+                        child_done.store(1u64, std.sync.Ordering.Release)
+                        fc_mk_owned(4u64)
+                    }
+                    let was_inline = ran_inline.load(std.sync.Ordering.Acquire) != 0u64
+                    if !was_inline { fc_assert(started.wait_timeout(FC_WAIT_NS)) }
+                    fc_export_unwind(false)
+                    fc_assert(child_done.load(std.sync.Ordering.Acquire) == 1u64)
+                    if !was_inline { fc_assert(saw_cancel.load(std.sync.Ordering.Acquire) == 1u64) }
+                    fc_trap(false)
+                    let _ = fc_take_owned(Task.join_ok(move t))
+                }
+            }
+        })
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            provide { Tasks = std.rt.OffPoolTasks } {
+                let _ = fc_owner_trap_first_fail<Vec<u8>>(false, fc_res_big_vec)
+            }
+        })
+
+        // 4. Sibling worker traps in RtMode.Program (fatal trap reporting; join trapping peer `t2`
+        //    first so completed/running peer `t1` stays outstanding when `t2` traps).
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            provide { Tasks = std.tasks.PoolTasks } {
+                scope(max_concurrency = 1) {
+                    let t1 = fork { fc_mk_owned(5u64) }
+                    let sent = fork { 0u64 }
+                    let _ = Task.join_ok(move sent)
+                    let t2 = fork { fc_trap(false); 0u64 }
+                    let _ = Task.join_ok(move t2)
+                    let _ = fc_take_owned(Task.join_ok(move t1))
+                }
+            }
+        })
+        std.test.expect_trap_msg("std.tasks.fc_trap", || -> () {
+            provide { Tasks = std.tasks.PoolTasks } {
+                let parent_tid = task_tid()
+                let started = std.sync.WaitFlag.new()
+                let ran_inline = std.sync.Atomic.new<u64>(0u64)
+                scope {
+                    let tok = scope_token()
+                    let t1 = fork {
+                        if task_tid() == parent_tid {
+                            ran_inline.store(1u64, std.sync.Ordering.Release)
+                            started.notify_all()
+                        } else {
+                            started.notify_all()
+                            let _ = tok.wait_timeout(FC_WAIT_NS)
+                        }
+                        fc_may_fail_owned(false)?
+                    }
+                    let t2 = fork {
+                        if ran_inline.load(std.sync.Ordering.Acquire) == 0u64 {
+                            fc_assert(started.wait_timeout(FC_WAIT_NS))
+                        }
+                        fc_trap(false)
+                        0u64
+                    }
+                    let _ = Task.join_ok(move t2)
+                    let _ = match Task.join(move t1) { .Ok(x) => fc_take_owned(move x), .Err(_) => 0u64 }
+                }
+            }
+        })
+    }
+}
+
+test "fork cleanup (native): TASK_BOX_INTERRUPTED unlinks TLS node and traps on Task.join for linear and owned tasks" {
+    if std.os.target() is .Wasm || std.rt.fibers_active() { return () }
+    let saved_ubh = std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD)
+    defer { std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, saved_ubh) }
+    std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, 0u64)
+
+    // Linked linear box with non-canonical poisoned drop_code and payload: unlinks and frees
+    // without calling drop_code or reading the payload.
+    let t_lin = fc_make_poisoned_interrupted<FcOwnedLin, FcHeapErr>(TASK_BOX_INTERRUPTED)
+    let TaskInner { cell: c_lin, outcome: out_lin, .. } = task_unwrap<FcOwnedLin, FcHeapErr>(move t_lin)
+    match move out_lin { .None => (), .Some(.Ok(x)) => { let _ = fc_take_owned(move x) }, .Some(.Err(_)) => () }
+    let _ = fc_link_tls_box_node(c_lin, 0xDEAD_BEEF_0000_1234u64)
+    assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) != 0u64
+    task_free_interrupted_box(c_lin)
+    assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == 0u64
+
+    // Linked ZST-payload linear box (`FcZstLin` is zero-sized; `Result<FcZstLin, NoError>` adds
+    // a 1-byte discriminant so `size_of == 1` and `total == 24` after 8-byte rounding).
+    let t_zst = fc_make_poisoned_interrupted<FcZstLin, NoError>(TASK_BOX_INTERRUPTED)
+    let TaskInner { cell: c_zst, outcome: out_zst, .. } = task_unwrap<FcZstLin, NoError>(move t_zst)
+    match move out_zst { .None => (), .Some(.Ok(x)) => { let _ = fc_take_zst(move x) }, .Some(.Err(_)) => () }
+    let _ = fc_link_tls_box_node(c_zst, 0xDEAD_BEEF_0000_5678u64)
+    task_free_interrupted_box(c_zst)
+    assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == 0u64
+
+    // Linked owned box cancelled under TLS_EXPORT_DEPTH = 1 (scoped so depth is restored before
+    // the `TrapChild` block below, and restored last before `saved_ubh`).
+    {
+        let saved_depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
+        let saved_pb = std.rt.task_tls_read(std.rt.TLS_PENDING_BOX)
+        let saved_pd = std.rt.task_tls_read(std.rt.TLS_PENDING_DROP)
+        defer {
+            std.rt.task_tls_write(std.rt.TLS_PENDING_DROP, saved_pd)
+            std.rt.task_tls_write(std.rt.TLS_PENDING_BOX, saved_pb)
+            std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, 0u64)
+            std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, saved_depth)
+        }
+        std.rt.task_tls_write(std.sync.TLS_EXPORT_DEPTH, 1u64)
+        provide { Tasks = std.tasks.PoolTasks } {
+            fc_cancel_interrupted_linked<Vec<u8>, FcHeapErr>()
+        }
+        assert std.rt.task_tls_read(std.rt.TLS_UNWIND_BOX_HEAD) == 0u64
+    }
+
+    provide { std.os.Libc, std.test.TrapChild } {
+        std.test.expect_trap_msg("std.tasks.task_box_check", || -> () {
+            std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, 0u64)
+            provide { Tasks = Tasks.Deterministic } {
+                let t = fc_make_poisoned_interrupted<FcOwnedLin, FcHeapErr>(TASK_BOX_INTERRUPTED)
+                let _ = fc_link_tls_box_node(t.inner.cell, 0xDEAD_BEEF_0000_1234u64)
+                let _ = match Task.join(move t) { .Ok(x) => fc_take_owned(move x), .Err(_) => 0u64 }
+            }
+        })
+        std.test.expect_trap_msg("std.tasks.task_box_check", || -> () {
+            std.rt.task_tls_write(std.rt.TLS_UNWIND_BOX_HEAD, 0u64)
+            provide { Tasks = std.tasks.PoolTasks } {
+                let t = fc_make_poisoned_interrupted<FcOwnedLin, FcHeapErr>(TASK_BOX_INTERRUPTED)
+                let _ = fc_link_tls_box_node(t.inner.cell, 0xDEAD_BEEF_0000_1234u64)
+                let _ = match Task.join(move t) { .Ok(x) => fc_take_owned(move x), .Err(_) => 0u64 }
+            }
+        })
+        // Positive control: the same poisoned payload MUST trap `double_free` when dropped on a
+        // `TASK_BOX_DONE` box (both tagged `Ok`/`Err` arms and niche-encoded `Result`s), proving
+        // the `TASK_BOX_INTERRUPTED` cancel checks above are not vacuous.
+        for tag: u64 in [0u64, 1u64] {
+            std.test.expect_trap_msg("double_free", || -> () {
+                provide { Tasks = Tasks.Deterministic } {
+                    let t = fc_make_poisoned_interrupted<str, FcHeapErr>(TASK_BOX_DONE, tag)
+                    Task.cancel<str, FcHeapErr>(move t)
+                }
+            })
+            std.test.expect_trap_msg("double_free", || -> () {
+                provide { Tasks = Tasks.Deterministic } {
+                    let t = fc_make_poisoned_interrupted<Vec<u8>, FcHeapErr>(TASK_BOX_DONE, tag)
+                    Task.cancel<Vec<u8>, FcHeapErr>(move t)
+                }
+            })
+        }
+        std.test.expect_trap_msg("double_free", || -> () {
+            provide { Tasks = Tasks.Deterministic } {
+                let t = fc_make_poisoned_interrupted<str, FcPlainErr>(TASK_BOX_DONE)
+                Task.cancel<str, FcPlainErr>(move t)
+            }
+        })
+        std.test.expect_trap_msg("double_free", || -> () {
+            provide { Tasks = Tasks.Deterministic } {
+                let t = fc_make_poisoned_interrupted<Vec<u8>, FcPlainErr>(TASK_BOX_DONE)
+                Task.cancel<Vec<u8>, FcPlainErr>(move t)
+            }
+        })
+    }
+}

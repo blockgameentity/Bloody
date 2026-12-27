@@ -1,0 +1,271 @@
+/// MVCC-aware forward `TableIter` reusing a single `4 KiB` block buffer with zero-copy `val_view`.
+/// Supports both collapsed live-view mode and raw internal-entry mode (for compaction & k-way scan).
+namespace kv
+
+@derive(std.Eq, Copy)
+priv enum DupState { Unknown, Distinct, Same }
+
+priv fn empty_block_view() -> BlockView {
+    BlockView {
+        count: 0u64, flags: 0u64, common_len: 0u64, fixed_krem: 0u64, fixed_tail: 0u64,
+        fixed_vlen: 0u64, fixed_stride: 0u64, tags_off: 0u64, ends_off: 0u64,
+        recs_off: 0u64, recs_len: 0u64,
+    }
+}
+
+pub struct TableIter {
+    priv block_buf: std.bytes.Bytes,
+    priv scratch: std.bytes.Bytes,
+    priv decode_scratch: std.compress.zstd.DecompressScratch,
+    priv decode_out: Vec<u8>,
+    priv payload_len: u64,
+    priv bv: BlockView,
+    priv entry_idx: u64,
+    priv block_idx: u32,
+    priv block_count: u32,
+    priv cur_key: std.bytes.Bytes,
+    priv val_off: u64,
+    priv val_len: u64,
+    priv prev_block_key: std.bytes.Bytes,
+    priv has_prev_block: bool,
+    priv has_cur: bool,
+    priv last_raw_seen: bool,
+    priv cur_dup: DupState,
+    priv cur_seq: u64,
+    priv cur_kind: ValueKind,
+    priv cur_prefix_be: u64,
+    priv valid: bool,
+    priv snap_seq: u64,
+    priv raw: bool,
+}
+
+priv fn make_iter(snap_seq: u64, raw: bool) -> TableIter {
+    let seen_cap: u64 = if raw { 0u64 } else { 128u64 }
+    TableIter {
+        block_buf: std.bytes.Bytes.with_capacity(DEFAULT_BLOCK_SIZE + 256u64),
+        scratch: std.bytes.Bytes.new(),
+        decode_scratch: std.compress.zstd.DecompressScratch.new(),
+        decode_out: Vec.new<u8>(),
+        payload_len: 0u64,
+        bv: empty_block_view(),
+        entry_idx: 0u64,
+        block_idx: 0u32,
+        block_count: 0u32,
+        cur_key: std.bytes.Bytes.with_capacity(64u64),
+        val_off: 0u64,
+        val_len: 0u64,
+        prev_block_key: if seen_cap > 0u64 { std.bytes.Bytes.with_capacity(seen_cap) } else { std.bytes.Bytes.new() },
+        has_prev_block: false,
+        has_cur: false,
+        last_raw_seen: false,
+        cur_dup: DupState.Unknown,
+        cur_seq: 0u64,
+        cur_kind: ValueKind.Put,
+        cur_prefix_be: 0u64,
+        valid: false,
+        snap_seq,
+        raw,
+    }
+}
+
+pub fn TableIter.new(snap_seq: u64) -> TableIter { make_iter(snap_seq, false) }
+
+/// Creates an iterator that yields every internal entry (`Put`, `Delete`, `BlobRef`) uncollapsed.
+pub fn TableIter.new_raw() -> TableIter { make_iter(MAX_SEQ, true) }
+
+@inline
+pub fn TableIter.valid(it: TableIter) -> bool { it.valid }
+
+@inline
+pub fn TableIter.key_view(it: TableIter) -> [u8] { it.cur_key.view_of() }
+
+@inline
+pub fn TableIter.val_view(it: TableIter) -> [u8] {
+    it.block_buf.view_range(it.val_off, it.val_off + it.val_len)
+}
+
+@inline
+pub fn TableIter.seq(it: TableIter) -> u64 { it.cur_seq }
+
+@inline
+pub fn TableIter.kind(it: TableIter) -> ValueKind { it.cur_kind }
+
+@inline
+pub fn TableIter.prefix_be(it: TableIter) -> u64 { it.cur_prefix_be }
+
+pub fn TableIter.blob_ptr(it: TableIter) -> BlobPtr fails { Error } {
+    if !(it.cur_kind is ValueKind.BlobRef) { fail Error.InvalidOption }
+    BlobPtr.decode(it.val_view())?
+}
+
+priv fn iter_load_block(mut it: TableIter, b: TableBacking, meta: TableMeta, idx: u32) -> bool needs { std.sys.Fs } fails { Error } {
+    if idx >= it.block_count {
+        it.valid = false
+        return false
+    }
+    let plen: u64 = sst_load_block_parts(b, meta, idx, mut it.block_buf, mut it.decode_scratch, mut it.decode_out)?
+    let bv: BlockView = block_parse(it.block_buf.view_range(0u64, plen))?
+    it.block_idx = idx
+    it.payload_len = plen
+    it.bv = bv
+    it.entry_idx = 0u64
+    if !it.raw && it.has_cur {
+        assign_bytes(mut it.prev_block_key, it.cur_key.view_of())
+        it.has_prev_block = true
+    } else {
+        it.has_prev_block = false
+    }
+    it.has_cur = false
+    it.cur_key.clear()
+    if bv.common_len > 0u64 {
+        it.cur_key.push_bytes(it.block_buf.view_range(BLK_HDR_LEN, BLK_HDR_LEN + bv.common_len))
+    }
+    it.val_off = 0u64
+    it.val_len = 0u64
+    true
+}
+
+priv fn iter_step_raw(mut it: TableIter, b: TableBacking, meta: TableMeta) -> bool needs { std.sys.Fs } fails { Error } {
+    while it.entry_idx >= it.bv.count {
+        if !iter_load_block(mut it, b, meta, it.block_idx + 1u32)? { return false }
+    }
+    let idx: u64 = it.entry_idx
+    let (tag, e, dup) = {
+        let payload: [u8] = it.block_buf.view_range(0u64, it.payload_len)
+        let t: u32 = std.bytes.load_u32_le(payload, it.bv.tags_off + (idx << 2u64))
+        let ent: BlockEntry = block_entry_at(payload, it.bv, idx)?
+        let d: DupState = if !it.has_cur {
+            DupState.Unknown
+        } else if (it.bv.flags & BLK_FLAG_NO_DUP) != 0u64 {
+            DupState.Distinct
+        } else if block_same_entry_key(payload, it.bv, idx - 1u64, idx)? {
+            DupState.Same
+        } else {
+            DupState.Distinct
+        }
+        (t, ent, d)
+    }
+    let first_in_block: bool = !it.has_cur
+    it.cur_dup = dup
+    it.has_cur = true
+    block_write_suffix(mut it.cur_key, it.block_buf.view_range(0u64, it.payload_len), it.bv.common_len, tag, e.krem, e.tail_off, e.tail_len)
+    if first_in_block || it.bv.common_len < 8u64 {
+        it.cur_prefix_be = key_prefix_be(it.cur_key.view_of())
+    }
+    it.cur_seq = unpack_seq(e.trailer)
+    it.cur_kind = unpack_kind(e.trailer)?
+    it.val_off = e.val_off
+    it.val_len = e.vlen
+    it.entry_idx = idx + 1u64
+    true
+}
+
+@inline
+priv fn iter_accept(mut it: TableIter) -> bool {
+    if it.raw { return true }
+    if it.cur_seq > it.snap_seq {
+        it.last_raw_seen = false
+        return false
+    }
+    let same: bool = match it.cur_dup {
+        DupState.Distinct => false
+        DupState.Same => it.last_raw_seen
+        DupState.Unknown => {
+            it.last_raw_seen && it.has_prev_block
+                && std.bytes.eq(it.cur_key.view_of(), it.prev_block_key.view_of())
+        }
+    }
+    if same { it.last_raw_seen = true; return false }
+    it.last_raw_seen = true
+    match it.cur_kind {
+        ValueKind.Delete => false
+        ValueKind.Put | ValueKind.BlobRef => true
+    }
+}
+
+priv fn iter_advance(mut it: TableIter, b: TableBacking, meta: TableMeta) needs { std.sys.Fs } fails { Error } {
+    if it.raw {
+        it.valid = iter_step_raw(mut it, b, meta)?
+        return
+    }
+    loop {
+        if !iter_step_raw(mut it, b, meta)? {
+            it.valid = false
+            return
+        }
+        if iter_accept(mut it) {
+            it.valid = true
+            return
+        }
+    }
+}
+
+priv fn table_iter_seek_first_parts(mut it: TableIter, b: TableBacking, meta: TableMeta) needs { std.sys.Fs } fails { Error } {
+    it.valid = false
+    it.block_count = meta.block_count
+    it.has_cur = false
+    it.has_prev_block = false
+    it.last_raw_seen = false
+    it.cur_key.clear()
+    if it.block_count == 0u32 {
+        it.valid = false
+        return
+    }
+    if !iter_load_block(mut it, b, meta, 0u32)? { return }
+    iter_advance(mut it, b, meta)?
+}
+
+priv fn table_iter_seek_parts(mut it: TableIter, b: TableBacking, meta: TableMeta, target: [u8]) needs { std.sys.Fs } fails { Error } {
+    it.valid = false
+    it.block_count = meta.block_count
+    it.has_cur = false
+    it.has_prev_block = false
+    it.last_raw_seen = false
+    it.cur_key.clear()
+    if it.block_count == 0u32 {
+        it.valid = false
+        return
+    }
+    let target_be: u64 = key_prefix_be(target)
+    let (p, p_eq) = sst_find_block_lower_eq(b, meta, target, target_be, mut it.scratch)?
+    let start_b: u32 = lower_start_block((p, p_eq), meta)
+    if !iter_load_block(mut it, b, meta, start_b)? { return }
+    it.entry_idx = if p_eq && !meta.has_split_key {
+        0u64
+    } else {
+        block_lower_bound(it.block_buf.view_range(0u64, it.payload_len), it.bv, target)?
+    }
+    loop {
+        if !iter_step_raw(mut it, b, meta)? {
+            it.valid = false
+            return
+        }
+        let ord: std.Ordering = std.bytes.cmp(it.cur_key.view_of(), target)
+        if ord is std.Ordering.Less { continue }
+        if iter_accept(mut it) {
+            it.valid = true
+            return
+        }
+    }
+}
+
+priv fn table_iter_next_parts(mut it: TableIter, b: TableBacking, meta: TableMeta) needs { std.sys.Fs } fails { Error } {
+    if !it.valid { return }
+    it.valid = false
+    iter_advance(mut it, b, meta)?
+}
+
+/// Positions the iterator at the first entry visible at `snap_seq`.
+pub fn TableIter.seek_first(mut it: TableIter, r: SstReader) needs { std.sys.Fs } fails { Error } {
+    sst_reader_seek_first(r, mut it)?
+}
+
+/// Positions the iterator at the first entry `>= target` visible at `snap_seq`.
+pub fn TableIter.seek(mut it: TableIter, r: SstReader, target: [u8]) needs { std.sys.Fs } fails { Error } {
+    sst_reader_seek(r, mut it, target)?
+}
+
+/// Advances to the next entry visible at `snap_seq`.
+pub fn TableIter.next(mut it: TableIter, r: SstReader) needs { std.sys.Fs } fails { Error } {
+    sst_reader_next(r, mut it)?
+}

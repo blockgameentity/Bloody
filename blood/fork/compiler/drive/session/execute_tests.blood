@@ -1,0 +1,296 @@
+/// Regression tests for bounded superseded-head retry in `qv2_run_with_warnings`.
+namespace blood.drive
+
+priv fn write_retry_app(root: str, val: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/lib.blood", std.bytes.of_str("namespace app\npub fn one() -> u64 { $val }\n"))?
+}
+
+priv fn check_retry_inv(db: str, fmt: blood.diag.RenderFormat) -> CliInvocation {
+    CliInvocation {
+        db: db.clone(),
+        branch: "main",
+        verb: "check",
+        format: fmt,
+        cmd: .Check { names: [] },
+    }
+}
+
+test "qv2_render_check_fault classifies typed retryable faults and staged commit uncertainty" {
+    for fault in [
+        blood.query.QueryFault.Source(.Superseded),
+        .Disk(.Superseded),
+        .Cache(.Stale),
+    ] {
+        let flag = Qv2RetryFault.Absent
+        let _ = qv2_render_check_fault(fault, .Compact, mut flag)
+        assert flag is .Retryable
+    }
+    for fault in [
+        blood.query.QueryFault.Source(.Corrupt),
+        .Disk(.Corrupt),
+        .Disk(.Interrupted),
+        .Disk(.Limit),
+        .Disk(.Unavailable),
+        .Unavailable,
+        .Invalid,
+    ] {
+        let flag = Qv2RetryFault.Absent
+        let _ = qv2_render_check_fault(fault, .Json, mut flag)
+        assert flag is .Absent
+    }
+    assert !admit_staged_commit_uncertain(.None)
+    assert !admit_staged_commit_uncertain(.Some(qv2_query_fault_text(.Source(.Superseded))))
+    assert admit_staged_commit_uncertain(.Some(qv2_query_fault_text(.Source(.Corrupt))))
+    assert admit_staged_commit_uncertain(.Some("I/O error"))
+}
+
+test "qv2_run check retries forward HEAD advances, bounds retries, and skips backing reset" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let saved = bp_save_env([
+            "BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY", "BLOOD_QUERY_V2_COLD",
+            "BLOOD_NO_VERDICT_CACHE", "BLOOD_WS_TEST_DB",
+            "BLOOD_CACHE_DIR", "XDG_CACHE_HOME", "LOCALAPPDATA",
+        ])
+        defer bp_restore_env(saved)
+        for k in [
+            "BLOOD_STD_SNAPSHOT", "BLOOD_VERIFY", "BLOOD_QUERY_V2_COLD",
+            "BLOOD_NO_VERDICT_CACHE", "BLOOD_WS_TEST_DB", "BLOOD_CACHE_DIR",
+        ] { bp_unsetenv(k) }
+
+        let raw_dir = std.os.temp_dir(sse_tmp(), "blood-check-retry")?
+        let dir = std.sys.Fs.resolve(raw_dir)?
+        let host_cache = "$dir/host-cache"
+        std.sys.Fs.make_dir_all(host_cache)?
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", host_cache)
+        blood.drive_core.host_setenv("LOCALAPPDATA", host_cache)
+        defer {
+            k2_test_thaw("$dir/sys1")
+            k2_test_thaw("$dir/sys2")
+            std.os.remove_all(dir) ?? ()
+        }
+
+        let root = "$dir/app"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        let id = blood.emit.BinaryIdentity.from_hash(blood.digest("test", "check-retry"), "")?
+        let prof = blood.drive_core.RunProfile.off()
+
+        // 1. Forward HEAD advance (gen 1 -> 2) mid-check retries in both Compact and Json formats,
+        //    preserves caller-seeded warnings, and commits gen 3 on top of the rival's gen 2.
+        for (tag, fmt) in [("compact", blood.diag.RenderFormat.Compact), ("json", .Json)] {
+            let db = "$dir/db-$tag"
+            let db_next = "$dir/db-$tag-next"
+            write_retry_app(root, 1)?
+            let lib0 = QueryStd {}
+            assert qv2_run(check_retry_inv(db, .Compact), root, mut lib0, id, mut prof)?.code == 0u8
+            copy_k2_store_files("$db/k2", "$db_next/k2")?
+            write_retry_app(root, 2)?
+            let lib_n = QueryStd {}
+            assert qv2_run(check_retry_inv(db_next, .Compact), root, mut lib_n, id, mut prof)?.code == 0u8
+            write_retry_app(root, 3)?
+            provide { TestHeadGateStore } {
+                TestHeadGate.arm(HeadGateArm {
+                    target_head: "$db/k2/HEAD",
+                    trip_at: 2,
+                    action: .AdvanceRealHead,
+                    live_store_dir: "$db/k2",
+                    next_store_dir: "$db_next/k2",
+                    retired_store_dir: "$dir/db-$tag-ret",
+                })
+                let no_daemon: Option<DaemonState> = .None
+                let warnings: Vec<str> = ["seeded-warning"]
+                let cc: Option<ObservedBuildCc> = .None
+                let lib_r = QueryStd {}
+                let out = provide { TestHeadGateFs } {
+                    qv2_run_with_warnings(
+                        mut no_daemon, check_retry_inv(db, fmt), root, mut lib_r, id,
+                        mut prof, Qv2RunOpts {}, mut warnings, mut cc,
+                    )?
+                }
+                assert out.code == 0u8
+                assert TestHeadGate.swaps() == 1u64
+                assert warnings == ["seeded-warning"]
+                assert blood.store_v2.disk_anchor("$db/k2")?.fence.generation.value == 3u64
+            }
+        }
+
+        // 2. Non-forward same-generation HEAD replacement (gen 1 -> gen 1') fails closed (0 retries).
+        let db_fix = "$dir/db-fix"
+        let db_same = "$dir/db-same"
+        write_retry_app(root, 1)?
+        let lib_f0 = QueryStd {}
+        assert qv2_run(check_retry_inv(db_fix, .Compact), root, mut lib_f0, id, mut prof)?.code == 0u8
+        write_retry_app(root, 2)?
+        let lib_fs = QueryStd {}
+        assert qv2_run(check_retry_inv(db_same, .Compact), root, mut lib_fs, id, mut prof)?.code == 0u8
+        write_retry_app(root, 3)?
+        provide { TestHeadGateStore } {
+            // Opens: #1 store open, #2 pending-catalog probe (swaps in gen 1', skips staging),
+            // #3 publish_once (Superseded), #4 reanchor_if_same_fence_with (false),
+            // #5 k2_external_head_advanced (false, no retry).
+            TestHeadGate.arm(HeadGateArm {
+                target_head: "$db_fix/k2/HEAD",
+                trip_at: 2,
+                action: .AdvanceRealHead,
+                live_store_dir: "$db_fix/k2",
+                next_store_dir: "$db_same/k2",
+                retired_store_dir: "$dir/db-fix-ret",
+            })
+            let lib_fr = QueryStd {}
+            let refused = provide { TestHeadGateFs } {
+                qv2_run(check_retry_inv(db_fix, .Compact), root, mut lib_fr, id, mut prof)?
+            }
+            assert refused.code == 2u8
+            assert refused.text.contains(SUPERSEDED_MSG)
+            assert TestHeadGate.swaps() == 1u64
+            assert TestHeadGate.opens() == 5u64
+        }
+
+        // 3. Monotonic retry-limit exhaustion: supply 6 strictly increasing generations (gen 2..=7)
+        //    so stopping at K2_TEST_SUPERSEDED_MAX_RETRIES + 1 (5) proves the cap, not an empty queue.
+        let db_mono = "$dir/db-mono"
+        let db_work = "$dir/db-mono-work"
+        write_retry_app(root, 1)?
+        let lib_m0 = QueryStd {}
+        assert qv2_run(check_retry_inv(db_mono, .Compact), root, mut lib_m0, id, mut prof)?.code == 0u8
+        copy_k2_store_files("$db_mono/k2", "$db_work/k2")?
+        let snaps: Vec<str> = []
+        for step in 1u64..(K2_TEST_SUPERSEDED_MAX_RETRIES + 3u64) {
+            write_retry_app(root, 10u64 + step)?
+            let lib_ms = QueryStd {}
+            assert qv2_run(check_retry_inv(db_work, .Compact), root, mut lib_ms, id, mut prof)?.code == 0u8
+            let snap = "$dir/db-mono-g$step"
+            copy_k2_store_files("$db_work/k2", snap)?
+            snaps.push(snap)
+        }
+        write_retry_app(root, 99)?
+        provide { TestHeadGateStore } {
+            // Each retried attempt opens HEAD 5 times: #1 open, #2 pending probe (swaps next gen,
+            // skips staging), #3 publish_once, #4 reanchor_if_same_fence_with, #5 advance check.
+            TestHeadGate.arm(HeadGateArm {
+                target_head: "$db_mono/k2/HEAD",
+                trip_at: 2,
+                repeat_stride: 5,
+                action: .AdvanceQueueHead,
+                live_store_dir: "$db_mono/k2",
+                retired_store_dir: "$dir/db-mono-ret",
+                queue_dirs: snaps,
+            })
+            let lib_mr = QueryStd {}
+            let capped = provide { TestHeadGateFs } {
+                qv2_run(check_retry_inv(db_mono, .Compact), root, mut lib_mr, id, mut prof)?
+            }
+            assert capped.code == 2u8
+            assert capped.text.contains(SUPERSEDED_MSG)
+            assert TestHeadGate.swaps() == K2_TEST_SUPERSEDED_MAX_RETRIES + 1u64
+            assert TestHeadGate.opens() == K2_TEST_SUPERSEDED_MAX_RETRIES * 5u64 + 4u64
+        }
+
+        // 4. Cold scoped check tracks its own staged commit in `observed_anchor`, and clears it to
+        //    `.None` when staged publication hits a non-Superseded fault (post-rename sync_dir EIO).
+        for (tag, fail_sync) in [("ok", false), ("eio", true)] {
+            let db_sc = "$dir/db-sc-$tag"
+            let sc_inv = CliInvocation {
+                db: db_sc.clone(),
+                branch: "main",
+                verb: "check",
+                format: .Compact,
+                cmd: .Check { names: ["lib.blood"] },
+            }
+            let no_daemon: Option<DaemonState> = .None
+            let active = k2_store_dir(db_sc)
+            let warnings: Vec<str> = []
+            let cc: Option<ObservedBuildCc> = .None
+            let obs: Option<blood.store_v2.Anchor> = .None
+            let rf = Qv2RetryFault.Absent
+            let lib_sc = QueryStd {}
+            provide { TestHeadGateStore } {
+                TestHeadGate.arm(HeadGateArm {
+                    target_head: "$db_sc/k2/HEAD",
+                    trip_at: 0,
+                    action: .Pass,
+                    fail_sync_dir: if fail_sync { "$db_sc/k2" } else { "" },
+                })
+                let _ = provide { TestHeadGateFs } {
+                    qv2_run_in_resident_body(
+                        mut no_daemon, sc_inv, root, mut lib_sc, id, mut prof, Qv2RunOpts {},
+                        mut active, mut warnings, mut cc, .Allow, mut obs, mut rf,
+                    )?
+                }
+                if fail_sync {
+                    assert TestHeadGate.sync_fails() >= 1u64
+                    assert obs is .None
+                } else {
+                    assert obs is .Some(a) && a.fence.generation.value == 1u64
+                    assert !k2_external_head_advanced("$db_sc/k2", obs)
+                }
+            }
+        }
+
+        // 5. Competing stale-backing rotation: both commit-time `Source(.Superseded)` (HEAD open)
+        //    and retired-incarnation `Disk(.Superseded)` (objects open before `ingest_mounted`)
+        //    retry with `BackingResetPolicy.Skip` and do not ping-pong `format` a second time.
+        let src1 = "$dir/src1"
+        let src2 = "$dir/src2"
+        k2_test_seed(src1)?
+        k2_test_seed(src2)?
+        std.sys.Fs.write("$src1/std/lib.blood", std.bytes.of_str("namespace std\npub fn std.rt.buf_flush() {}\npub fn helper(x: u64) -> u64 { x + 1 }\n"))?
+        std.sys.Fs.write("$src2/std/lib.blood", std.bytes.of_str("namespace std\npub fn aaa_first() -> u64 { 0 }\npub fn std.rt.buf_flush() {}\npub fn helper(x: u64) -> u64 { x + 2 }\n"))?
+        let disk = blood.drive_core.system_disk()
+        let id1 = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 81, b: 1, c: 1, d: 1 }, "")?
+        let id2 = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 82, b: 2, c: 2, d: 2 }, "")?
+        assert build_query_std_in(mut disk, src1, "$dir/sys1", CliEnv { branch: "main", fmt: .Compact, identity: id1.clone() })?.code == 0u8
+        assert build_query_std_in(mut disk, src2, "$dir/sys2", CliEnv { branch: "main", fmt: .Compact, identity: id2.clone() })?.code == 0u8
+        let lib1 = query_std(mut disk, "$dir/sys1", id1.image)?
+        let lib2 = query_std(mut disk, "$dir/sys2", id2.image)?
+        // `objects` opens: #1 session_at, #2-#3 checkout_edit candidate/form, #4 prepare_counted.
+        // A competing sealed `sys2` rotation refuses with `STALE_BACKING_MESSAGE` without
+        // ping-ponging `format`; a self-contained private `backing` copy still finishes with 0.
+        let b2_pack = "${std_bundle(lib2.dir, lib2.key)}/backing.pack"
+        for (tag, leaf, trip, priv_pin) in [
+            ("head", "HEAD", 2u64, false),
+            ("objects", "objects", 4u64, false),
+            ("head-priv", "HEAD", 2u64, true),
+            ("objects-priv", "objects", 4u64, true),
+        ] {
+            let db_pp = "$dir/db-pp-$tag"
+            let db_rot = "$dir/db-pp-$tag-rot"
+            write_retry_app(root, 1)?
+            let l1a = lib1.clone()
+            assert qv2_run(check_retry_inv(db_pp, .Compact), root, mut l1a, id1, mut prof)?.code == 0u8
+            copy_k2_store_files("$db_pp/k2", "$db_rot/k2")?
+            let l2 = lib2.clone()
+            assert qv2_run(check_retry_inv(db_rot, .Compact), root, mut l2, id2, mut prof)?.code == 0u8
+            if priv_pin {
+                std.sys.Fs.write("$db_rot/k2/backing", std.sys.Fs.read(b2_pack)?)?
+                std.sys.Fs.remove("$db_rot/k2/backing.seal")?
+            }
+            let rot_fmt = blood.store_v2.disk_anchor("$db_rot/k2")?.format
+            assert rot_fmt == blood.store_v2.BASE_FORMAT + 1u64
+            assert !(std.sys.Fs.exists("$db_rot/k2/objects") ?? false)
+            write_retry_app(root, 2)?
+            provide { TestHeadGateStore } {
+                TestHeadGate.arm(HeadGateArm {
+                    target_head: "$db_pp/k2/$leaf",
+                    trip_at: trip,
+                    action: .AdvanceRealHead,
+                    live_store_dir: "$db_pp/k2",
+                    next_store_dir: "$db_rot/k2",
+                    retired_store_dir: "$dir/db-pp-$tag-ret",
+                })
+                let l1b = lib1.clone()
+                let out_pp = provide { TestHeadGateFs } {
+                    qv2_run(check_retry_inv(db_pp, .Compact), root, mut l1b, id1, mut prof)?
+                }
+                assert TestHeadGate.swaps() == 1u64
+                if priv_pin {
+                    assert out_pp.code == 0u8
+                } else {
+                    assert out_pp.code == 2u8 && out_pp.text.contains(STALE_BACKING_MESSAGE)
+                }
+                assert blood.store_v2.disk_anchor("$db_pp/k2")?.format == rot_fmt
+            }
+        }
+    }
+}

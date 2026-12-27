@@ -1,0 +1,2311 @@
+/// Zero-copy streaming navigation over JSON text: Kind, Cursor, Field, Pull, and KeyNeedle.
+///
+/// Pick `Cursor` to extract a few fields or validate a complete document without allocating
+/// (bounded child cursors, first-key-wins `field` / `get_field` / `opt_field`, `next_doc` for
+/// streams); pick `Pull` (or `Cursor.to_pull`) to walk a value once in place without rescanning
+/// children; pick `std.json.Doc` for repeated lookups into one parsed document (last-key-wins),
+/// `std.json.Value` for an owned tree, `std.json.decode<T>` for typed `@derive(std.Json)` values,
+/// or `std.json.Framer` to split chunked input into complete documents.
+///
+/// String naming convention across `std.json`: `*_str` returns an owned, unescaped `str`
+/// (inline up to 23 bytes; longer strings allocate), `*_str_view` borrows a `view str`,
+/// `*_str_bytes` borrows decoded UTF-8 `[u8]`, and `*_str_raw` borrows unquoted raw JSON
+/// source `[u8]` that may still contain backslash escapes.
+namespace std;
+
+
+/// The RFC 8259 value kind shared by `Value`, `Doc`, `Cursor`, and `Pull`.
+@derive(std.Eq, std.Show, Copy)
+pub enum std.json.Kind {
+    Null,
+    Bool,
+    Number,
+    Str,
+    Array,
+    Object,
+}
+
+@derive(Copy)
+priv enum CursorState {
+    Value,
+    InArray,
+    InObject,
+    Done,
+}
+
+/// Zero-allocation, zero-copy streaming JSON scanner and navigator over a borrowed `[u8]` slice.
+///
+/// Every navigation, lookup, skipping, and primitive decoding operation strictly validates
+/// RFC 8259 (UTF-8, escapes, number grammar, container nesting up to `std.json.MAX_DEPTH`)
+/// and performs zero heap allocations. Like `std.json.decode` (`std.json.Surrogates.Replace`),
+/// `Cursor` accepts unpaired UTF-16 surrogate escapes (`\uD800`..`\uDFFF`), and
+/// [[std.json.Cursor.as_str]] decodes them to `U+FFFD`; use [[std.json.Pull.with_surrogates]]
+/// with `.Reject` to refuse them.
+///
+/// ### Value boundary contract (`depth == 0` vs `depth > 0`)
+/// All `Cursor` operations (`kind`, `skip_value`, `raw`, `as_null`, `as_bool`, `as_i64`, `as_u64`,
+/// `as_f64`, `as_str`, `as_str_raw`, `field`, `get_field`, `opt_field`, `opt_*`, `*_or`, `index`,
+/// `next_elem`, `next_field`, and `next_doc`) enforce one shared delimiter rule determined by
+/// `depth`:
+/// - **Top level (`depth == 0`):** supports single RFC 8259 documents, NDJSON, and concatenated
+///   JSON streams. Self-delimiting values (`{...}`, `[...]`, `"..."`) end at their closing
+///   delimiter; non-self-delimiting scalars (`null`, `true`, `false`, numbers) must be followed
+///   by EOF, RFC 8259 whitespace, or the opening byte of a self-delimiting value (`{`, `[`, `"`).
+///   Container delimiters (`,`, `]`, `}`, `:`) and fused scalars (`123true`, `null0`) are rejected.
+/// - **Inside containers (`depth > 0`):** non-self-delimiting scalars must be followed by EOF,
+///   RFC 8259 whitespace, or a container delimiter (`,`, `]`, `}`); adjacent `{`, `[`, `"`
+///   without a comma separator are rejected.
+@derive(Copy)
+pub struct std.json.Cursor {
+    priv src: [u8],
+    priv at: u64,
+    priv depth: u64,
+    priv state: CursorState,
+    /// When true, `src` is one strictly validated RFC 8259 value with no leading or trailing
+    /// whitespace, respecting `std.json.MAX_DEPTH` from `depth`.
+    priv valid: bool,
+}
+
+/// One object member yielded by `std.json.Cursor.next_field`: its raw unquoted JSON key slice
+/// and a `Cursor` positioned at its value. Zero heap allocations.
+@derive(Copy)
+pub struct std.json.Field {
+    pub key_raw: [u8],
+    pub value: std.json.Cursor,
+}
+
+@inline @overflow(wrap)
+priv fn json_slices_eq(a: [u8], a_from: u64, b: [u8], b_from: u64, len: u64) -> bool {
+    let i: u64 = 0
+    while len >= 8 && i <= len - 8 {
+        if std.bytes.load_u64_le(a, a_from + i) != std.bytes.load_u64_le(b, b_from + i) { return false }
+        i += 8
+    }
+    while i < len {
+        if a[a_from + i] != b[b_from + i] { return false }
+        i += 1
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn json_raw_key_eq_long(raw: [u8], want: [u8]) -> bool {
+    let n: u64 = want.len
+    let i: u64 = 0
+    while i + 8 < n {
+        let a: u64 = std.bytes.load_u64_le(raw, i)
+        let b: u64 = std.bytes.load_u64_le(want, i)
+        if a != b || swar_esc(b) != 0u64 { return false }
+        i += 8
+    }
+    let off: u64 = n - 8
+    let a: u64 = std.bytes.load_u64_le(raw, off)
+    let b: u64 = std.bytes.load_u64_le(want, off)
+    a == b && swar_esc(b) == 0u64
+}
+
+@cold @overflow(wrap)
+priv fn json_raw_key_eq_escaped(raw: [u8], want: [u8]) -> bool {
+    let n: u64 = raw.len
+    let wn: u64 = want.len
+    let first_esc: u64 = 0
+    while first_esc < wn {
+        let r: u8 = raw[first_esc]
+        if r == '\\' { break }
+        if r != want[first_esc] || needs_json_escape(r) { return false }
+        first_esc += 1
+    }
+    if first_esc >= wn { return false }
+    let i: u64 = first_esc
+    let j: u64 = first_esc
+    let buf4: [u8; 4] = [0; 4]
+    while i < n {
+        while i < n && raw[i] == '\\' {
+            let cp: u32 = decode_escape(raw, mut i, n)
+            if cp == UNESCAPE_BAD { return false }
+            let m: u64 = put_utf8_scalar(mut buf4, 0, cp)
+            if wn - j < m { return false }
+            let k: u64 = 0
+            while k < m {
+                if buf4[k] != want[j + k] { return false }
+                k += 1
+            }
+            j += m
+        }
+        if i >= n { break }
+        let next_esc: u64 = std.json.find_escape(raw, i)
+        if next_esc < n && raw[next_esc] != '\\' { return false }
+        let seg_len: u64 = next_esc - i
+        if wn - j < seg_len || !json_slices_eq(raw, i, want, j, seg_len) { return false }
+        i = next_esc
+        j += seg_len
+    }
+    j == wn
+}
+
+/// Zero-allocation comparison between a validated raw JSON string body `raw` (without quotes,
+/// possibly containing `\` escapes) and an unescaped `want` byte slice.
+@inline(always) @overflow(wrap)
+priv fn json_raw_key_eq(raw: [u8], want: [u8]) -> bool {
+    let n: u64 = raw.len
+    let wn: u64 = want.len
+    if n != wn {
+        if n > wn && wn > 0 && (raw[0] == want[0] || raw[0] == '\\') {
+            return json_raw_key_eq_escaped(raw, want)
+        }
+        return false
+    }
+    if wn < 4 {
+        if wn == 0 { return true }
+        let b0: u8 = want[0]
+        if raw[0] != b0 || needs_json_escape(b0) { return false }
+        if wn == 1 { return true }
+        let b1: u8 = want[1]
+        if raw[1] != b1 || needs_json_escape(b1) { return false }
+        if wn == 2 { return true }
+        let b2: u8 = want[2]
+        return raw[2] == b2 && !needs_json_escape(b2)
+    }
+    if wn < 8 {
+        let a0: u32 = std.bytes.load_u32_le(raw, 0)
+        let b0: u32 = std.bytes.load_u32_le(want, 0)
+        if a0 != b0 || swar_esc32(b0) != 0u32 { return false }
+        if wn == 4 { return true }
+        let off: u64 = wn - 4
+        let a1: u32 = std.bytes.load_u32_le(raw, off)
+        let b1: u32 = std.bytes.load_u32_le(want, off)
+        return a1 == b1 && swar_esc32(b1) == 0u32
+    }
+    if wn <= 16 {
+        let a0: u64 = std.bytes.load_u64_le(raw, 0)
+        let b0: u64 = std.bytes.load_u64_le(want, 0)
+        if a0 != b0 || swar_esc(b0) != 0u64 { return false }
+        if wn == 8 { return true }
+        let off: u64 = wn - 8
+        let a1: u64 = std.bytes.load_u64_le(raw, off)
+        let b1: u64 = std.bytes.load_u64_le(want, off)
+        return a1 == b1 && swar_esc(b1) == 0u64
+    }
+    json_raw_key_eq_long(raw, want)
+}
+
+/// Unescapes a raw JSON string body `raw` (without surrounding quotes) into an owned `str`:
+/// [[unescape_str_body]] with the body as its own document, so `Bad.at` is a raw offset.
+priv fn unescape_raw_body(raw: [u8]) -> str fails { std.json.Bad } {
+    let first_esc: u64 = std.json.find_escape(raw, 0)
+    if first_esc < raw.len && raw[first_esc] != '\\' {
+        fail std.json.Bad { at: first_esc, field: .None, expected: "str", found: .Other }
+    }
+    unescape_str_body(raw, 0u64, 0u64, first_esc)?
+}
+
+/// Zero-allocation comparison between a raw unquoted JSON key slice (handling any RFC 8259
+/// escapes, as yielded by [[std.json.Pull.next_field_key]] or `Field.key_raw`) and `want`.
+/// Returns `false` on malformed escapes or unescaped quote/control bytes. For repeated lookups
+/// of the same key, prefer [[std.json.KeyNeedle]].
+@inline(always)
+pub fn std.json.key_eq(raw: [u8], want: str) -> bool {
+    let wb: [u8] = want
+    json_raw_key_eq(raw, wb)
+}
+
+/// Decodes and unescapes a raw unquoted JSON key slice (as yielded by
+/// [[std.json.Pull.next_field_key]] or `Field.key_raw`) into an owned `str`. Rejects malformed
+/// escapes, invalid UTF-8, and unescaped quote or control bytes with [[std.json.Bad]].
+pub fn std.json.key_str(raw: [u8]) -> str fails { std.json.Bad } {
+    unescape_raw_body(raw)?
+}
+
+/// Zero-allocation comparison between `f.key_raw` (handling any RFC 8259 escapes) and `want`.
+@inline(always)
+pub fn std.json.Field.key_eq(f: std.json.Field, want: str) -> bool {
+    std.json.key_eq(f.key_raw, want)
+}
+
+/// Decodes and unescapes `f.key_raw` into an owned `str`.
+pub fn std.json.Field.key_str(f: std.json.Field) -> str fails { std.json.Bad } {
+    std.json.key_str(f.key_raw)?
+}
+
+@cold
+priv fn cursor_not_value_err(at: u64) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: "a JSON value", found: .Other }
+}
+
+@inline(always)
+priv fn std.json.Cursor.scalar_delim(c: std.json.Cursor) -> ScalarDelim {
+    delim_for_depth(c.depth)
+}
+
+@cold @overflow(wrap)
+priv fn skip_valid_str_end_slow(src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = from
+    while i < n {
+        let j: u64 = std.bytes.find_byte2(src, i, n, '"', '\\')
+        if j >= n { return n }
+        if src[j] == '"' { return j + 1 }
+        i = j + 2
+    }
+    n
+}
+
+@inline(always) @overflow(wrap)
+priv fn skip_valid_container_short(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = start + 1
+    while n >= 8 && i <= n - 8 && i <= start + 9 {
+        let w: u64 = std.bytes.load_u64_le(src, i)
+        let q: u64 = w ^ 0x2222_2222_2222_2222
+        let b: u64 = w & 0xdfdf_dfdf_dfdf_dfdf
+        let o: u64 = b ^ 0x5b5b_5b5b_5b5b_5b5b
+        let cl: u64 = b ^ 0x5d5d_5d5d_5d5d_5d5d
+        let hits: u64 = ((q - 0x0101_0101_0101_0101) & ~q
+            | (o - 0x0101_0101_0101_0101) & ~o
+            | (cl - 0x0101_0101_0101_0101) & ~cl) & 0x8080_8080_8080_8080
+        if hits != 0u64 {
+            let j: u64 = i + (hits.trailing_zeros() >> 3)
+            let ch: u8 = src[j]
+            return if ch == ']' || ch == '}' { j + 1 } else { skip_valid_container_end(src, start) }
+        }
+        i += 8
+    }
+    if n >= 8 && i <= n - 8 { return skip_valid_container_end(src, start) }
+    while i < n {
+        let ch: u8 = src[i]
+        if ch == ']' || ch == '}' { return i + 1 }
+        if ch == '"' || ch == '[' || ch == '{' { return skip_valid_container_end(src, start) }
+        i += 1
+    }
+    n
+}
+
+@inline(always) @overflow(wrap)
+priv fn skip_valid_num_tail(src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = from
+    while n >= 8u64 && i <= n - 8u64 {
+        let w: u64 = std.bytes.load_u64_le(src, i)
+        let cm: u64 = w ^ 0x2c2c_2c2c_2c2c_2c2cu64
+        let cl: u64 = (w & 0xdfdf_dfdf_dfdf_dfdfu64) ^ 0x5d5d_5d5d_5d5d_5d5du64
+        let hits: u64 = ((w - 0x2121_2121_2121_2121u64) & ~w
+            | (cm - 0x0101_0101_0101_0101u64) & ~cm
+            | (cl - 0x0101_0101_0101_0101u64) & ~cl) & 0x8080_8080_8080_8080u64
+        if hits != 0u64 { return i + (hits.trailing_zeros() >> 3u64) }
+        i += 8u64
+    }
+    while i < n {
+        let b: u8 = src[i]
+        if b == ',' || b == ']' || b == '}' || b <= ' ' { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Offset past the closing `"` of a pre-validated JSON string starting at `start`.
+/// Peels one 8-byte SWAR load inline (no SIMD bitmask transfer) before delegating longer, escaped,
+/// or non-ASCII strings, and handles `< 8`-byte tails inline.
+@inline(always) @overflow(wrap)
+priv fn skip_valid_str_end(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = start + 1
+    if n >= 8 && i <= n - 8 {
+        let m: u64 = swar_stop(std.bytes.load_u64_le(src, i))
+        if m != 0u64 {
+            let j: u64 = i + (m.trailing_zeros() >> 3)
+            if src[j] == '"' { return j + 1 }
+            return skip_valid_str_end_slow(src, if src[j] == '\\' { j + 2 } else { j + 1 })
+        }
+        return skip_valid_str_end_slow(src, i + 8)
+    }
+    while i < n {
+        let b: u8 = src[i]
+        if b == '"' { return i + 1 }
+        if b == '\\' { i += 2 } else { i += 1 }
+    }
+    n
+}
+
+/// Offset past the matching `}` or `]` of a pre-validated JSON container at `start`.
+/// Kept out of [[skip_valid_value_end]] so scalar skips stay free of 256-bit `vzeroupper` and frame setup.
+@cold @overflow(wrap)
+priv fn skip_valid_container_end(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len
+    let depth: u64 = 1
+    let i: u64 = start + 1
+    if n >= 32 {
+        let lim32: u64 = n - 32
+        let vq: simd<u8, 32> = std.simd.u8x32.splat(34u8)
+        let vlo: simd<u8, 32> = std.simd.u8x32.splat(91u8)
+        let vlc: simd<u8, 32> = std.simd.u8x32.splat(93u8)
+        let vbo: simd<u8, 32> = std.simd.u8x32.splat(123u8)
+        let vbc: simd<u8, 32> = std.simd.u8x32.splat(125u8)
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(src, i)
+            let pm: u32 = ((v == vq) | (v == vlo) | (v == vlc) | (v == vbo) | (v == vbc)).bitmask()
+            let base: u64 = i
+            let jumped: bool = false
+            while pm != 0u32 {
+                let j: u64 = base + pm.trailing_zeros().to_u64()
+                let b: u8 = src[j]
+                if b == '"' { i = skip_valid_str_end(src, j); jumped = true; break }
+                if b == '{' || b == '[' { depth += 1 }
+                else { depth -= 1; if depth == 0 { return j + 1 } }
+                pm = pm & (pm - 1u32)
+            }
+            if !jumped { i = base + 32 }
+        }
+    }
+    while i < n {
+        let j: u64 = struct_stop_at(src, i)
+        if j >= n { return n }
+        let b: u8 = src[j]
+        if b == '"' { i = skip_valid_str_end(src, j) }
+        else if b == '{' || b == '[' { depth += 1; i = j + 1 }
+        else { depth -= 1; if depth == 0 { return j + 1 }; i = j + 1 }
+    }
+    n
+}
+
+/// Offset past one pre-validated JSON value starting at `start` (no leading whitespace).
+@inline(always) @overflow(wrap)
+priv fn skip_valid_value_end(src: [u8], start: u64) -> u64 {
+    let n: u64 = src.len
+    if start >= n { return n }
+    let c: u8 = src[start]
+    if c == '"' { return skip_valid_str_end(src, start) }
+    if c == 't' || c == 'n' { return if n - start >= 4 { start + 4 } else { n } }
+    if c == 'f' { return if n - start >= 5 { start + 5 } else { n } }
+    if c == '{' || c == '[' { return skip_valid_container_short(src, start) }
+    let i: u64 = start + 1
+    if n >= 8 && i <= n - 8 {
+        let w: u64 = std.bytes.load_u64_le(src, i)
+        let cm: u64 = w ^ 0x2c2c_2c2c_2c2c_2c2c
+        let cl: u64 = (w & 0xdfdf_dfdf_dfdf_dfdf) ^ 0x5d5d_5d5d_5d5d_5d5d
+        let hits: u64 = (((w - 0x2121_2121_2121_2121) & ~w)
+            | ((cm - 0x0101_0101_0101_0101) & ~cm)
+            | ((cl - 0x0101_0101_0101_0101) & ~cl)) & 0x8080_8080_8080_8080
+        if hits != 0u64 { return i + (hits.trailing_zeros() >> 3) }
+        i += 8
+    }
+    skip_valid_num_tail(src, i)
+}
+
+@cold @overflow(wrap)
+priv fn scan_plain_str_far(src: [u8], from: u64) -> u64 {
+    let j: u64 = std.json.stop_at(src, from)
+    if j < src.len && src[j] == '"' { j + 1 } else { 0 }
+}
+
+@inline(always) @overflow(wrap)
+priv fn compact_plain_str_end(src: [u8], at: u64) -> u64 {
+    let m: u64 = swar_stop(std.bytes.load_u64_le(src, at + 1))
+    if m != 0u64 {
+        let s: u64 = at + 1 + (m.trailing_zeros() >> 3)
+        if src[s] != '"' { return 0 }
+        return s + 1
+    }
+    scan_plain_str_far(src, at + 9)
+}
+
+/// Single-pass strict RFC 8259 validator for compact, plain-ASCII JSON containers starting at
+/// `src[start]` (`{` or `[`) with `base_depth < 63`. Returns `end > start` only when the entire
+/// container is strictly valid with total depth `< 128`, or `0` to fall back to [[skip_value_ok]]
+/// on whitespace, escapes, non-ASCII, exponents, `>= 9`-digit runs, nesting `>= 63`, EOF slack
+/// `< 24`, or any syntax error.
+@overflow(wrap)
+priv fn validate_compact_container(src: [u8], start: u64, base_depth: u64) -> u64 {
+    let n: u64 = src.len
+    if base_depth >= 63 || n < 24 { return 0 }
+    let lim: u64 = n - 24
+    if start > lim { return 0 }
+    let in_obj: bool = src[start] == '{'
+    let i: u64 = start + 1
+    if src[i] == (if in_obj { '}' } else { ']' }) { return i + 1 }
+    let mask: u64 = 0u64
+    let rel: u64 = 0u64
+    loop {
+        if i > lim { return 0 }
+        if in_obj {
+            if src[i] != '"' { return 0 }
+            i = compact_plain_str_end(src, i)
+            if i == 0 || i > lim { return 0 }
+            if src[i] != ':' { return 0 }
+            i += 1
+            if i > lim { return 0 }
+        }
+        let c: u8 = src[i]
+        if c == '"' {
+            i = compact_plain_str_end(src, i)
+            if i == 0 { return 0 }
+        } else if is_ascii_digit_fast(c) || c == '-' {
+            if c == '-' { i += 1; c = src[i] }
+            if c == '0' {
+                i += 1
+            } else if is_ascii_digit_fast(c) {
+                let bad: u64 = swar_non_digits(std.bytes.load_u64_le(src, i + 1))
+                if bad == 0u64 { return 0 }
+                i = i + 1 + (bad.trailing_zeros() >> 3)
+            } else {
+                return 0
+            }
+            if src[i] == '.' {
+                let bad: u64 = swar_non_digits(std.bytes.load_u64_le(src, i + 1))
+                if bad == 0u64 || (bad & 0x80u64) != 0u64 { return 0 }
+                i = i + 1 + (bad.trailing_zeros() >> 3)
+            }
+        } else if c == 't' {
+            if std.bytes.load_u32_le(src, i) != 0x6575_7274u32 { return 0 }
+            i += 4
+        } else if c == 'f' {
+            if std.bytes.load_u32_le(src, i + 1) != 0x6573_6c61u32 { return 0 }
+            i += 5
+        } else if c == 'n' {
+            if std.bytes.load_u32_le(src, i) != 0x6c6c_756eu32 { return 0 }
+            i += 4
+        } else if c == '{' || c == '[' {
+            let child_obj: bool = c == '{'
+            if src[i + 1] == (if child_obj { '}' } else { ']' }) {
+                i += 2
+            } else {
+                if rel >= 63 { return 0 }
+                let bit: u64 = 1u64 << rel
+                mask = if in_obj { mask | bit } else { mask & ~bit }
+                rel += 1
+                in_obj = child_obj
+                i += 1
+                continue
+            }
+        } else {
+            return 0
+        }
+        loop {
+            if i >= n { return 0 }
+            let d: u8 = src[i]
+            if d == ',' { i += 1; break }
+            if d != (if in_obj { '}' } else { ']' }) { return 0 }
+            i += 1
+            if rel == 0 { return i }
+            rel -= 1
+            in_obj = ((mask >> rel) & 1u64) != 0u64
+        }
+    }
+}
+
+@cold
+priv fn cursor_key_err(src: [u8], ks: u64, surrogates: std.json.Surrogates) -> std.json.Bad {
+    json_bad_str_at(src, ks, "str", surrogates)
+}
+
+@cold
+priv fn cursor_val_err(src: [u8], vs: u64, child_depth: u64) fails { std.json.Bad } {
+    let end: u64 = vs
+    skip_value_err(src, mut end, child_depth, .InContainer)?
+}
+
+@inline(always)
+priv fn cursor_key_end_ok(c: std.json.Cursor, ks: u64) -> u64 {
+    if c.valid { return skip_valid_str_end(c.src, ks) }
+    let kend: u64 = lex_str_end(c.src, ks)
+    if kend == ks { 0 } else { kend }
+}
+
+@inline(always)
+priv fn cursor_val_end_ok(c: std.json.Cursor, vs: u64, child_depth: u64) -> u64 {
+    if c.valid { return skip_valid_value_end(c.src, vs) }
+    if vs < c.src.len {
+        let ch: u8 = c.src[vs]
+        if ch == '{' || ch == '[' {
+            let end: u64 = validate_compact_container(c.src, vs, child_depth)
+            if end != 0 { return end }
+        }
+    }
+    skip_value_ok(c.src, vs, child_depth, .InContainer)
+}
+
+@overflow(wrap)
+priv fn cursor_peek_kind(src: [u8], pos: u64, delim: ScalarDelim) -> std.json.Kind fails { std.json.Bad } {
+    if pos >= src.len {
+        fail std.json.Bad { at: pos, field: .None, expected: "a JSON value", found: .End }
+    }
+    let c: u8 = src[pos]
+    if c == '{' { .Object }
+    else if c == '[' { .Array }
+    else if c == '"' { .Str }
+    else if c == '-' || is_ascii_digit_fast(c) {
+        let end: u64 = scan_number_end(src, pos)
+        if end != 0 && json_at_scalar_end(src, end, delim) { .Number }
+        else { let tmp: u64 = pos; fail json_bad_at_delim(src, mut tmp, pos, "a JSON value", delim) }
+    } else if c == 't' && match_true_raw(src, pos) && json_at_scalar_end(src, pos + 4, delim) { .Bool }
+    else if c == 'f' && match_false_raw(src, pos) && json_at_scalar_end(src, pos + 5, delim) { .Bool }
+    else if c == 'n' && match_null_raw(src, pos) && json_at_scalar_end(src, pos + 4, delim) { .Null }
+    else {
+        let tmp: u64 = pos
+        fail json_bad_at_delim(src, mut tmp, pos, "a JSON value", delim)
+    }
+}
+
+/// Creates a zero-allocation cursor positioned at byte 0 of `src`.
+@inline
+pub fn std.json.Cursor.new(src: [u8]) -> std.json.Cursor {
+    std.json.Cursor { src: src, at: 0, depth: 0, state: .Value, valid: false }
+}
+
+/// Current byte offset within the cursor's slice.
+@inline
+pub fn std.json.Cursor.offset(c: std.json.Cursor) -> u64 {
+    c.at
+}
+
+/// True iff only RFC 8259 whitespace (or nothing) remains from the cursor's current offset.
+@inline
+pub fn std.json.Cursor.at_end(c: std.json.Cursor) -> bool {
+    std.json.skip_ws(c.src, c.at) >= c.src.len
+}
+
+/// Peeks the RFC 8259 value kind at `c` without advancing `c` (validating the full scalar token
+/// and delimiter for `Null`, `Bool`, and `Number`, and peeking the opening `{`, `[`, or `"` for
+/// containers and strings). Zero heap allocations.
+@inline
+pub fn std.json.Cursor.kind(c: std.json.Cursor) -> std.json.Kind fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.valid && c.at == 0 && c.src.len > 0 {
+        let ch: u8 = c.src[0]
+        if ch == '{' { return .Object }
+        if ch == '[' { return .Array }
+        if ch == '"' { return .Str }
+        if ch == 't' || ch == 'f' { return .Bool }
+        if ch == 'n' { return .Null }
+        return .Number
+    }
+    cursor_peek_kind(c.src, std.json.skip_ws(c.src, c.at), c.scalar_delim())?
+}
+
+/// Advances `c` past one complete, strictly validated RFC 8259 value (enforcing `MAX_DEPTH` and
+/// `c`'s depth-dependent scalar boundary contract), leaving `c` unchanged on failure.
+/// Zero heap allocations.
+@inline
+pub fn std.json.Cursor.skip_value(mut c: std.json.Cursor) fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.valid && c.at == 0 && c.src.len > 0 { c.at = c.src.len; return }
+    let end: u64 = c.at
+    skip_value_core(c.src, mut end, c.depth, c.scalar_delim())?
+    c.at = end
+}
+
+@inline
+priv fn json_decode_bounded<T: std.Json>(src: [u8], start: u64, end: u64, depth: u64, delim: ScalarDelim) -> T fails { std.json.Bad } {
+    let span: [u8] = src[start..end]
+    let pos: u64 = 0u64
+    let v: T = try {
+        std.Json.from_json_at(span, mut pos, depth)?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail std.json.Bad { at: start + at, field: field, expected: expected, found: found }
+        }
+    }
+    let tail: u64 = std.json.skip_ws(span, pos)
+    if tail != span.len {
+        let abs_tail: u64 = start + tail
+        let tmp: u64 = abs_tail
+        fail json_bad_punct_at_delim(src, mut tmp, abs_tail, "the end of the value", delim)
+    }
+    v
+}
+
+/// Validates and returns the exact zero-copy raw JSON byte slice of the value at `c` without
+/// advancing `c`. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.raw(c: std.json.Cursor) -> [u8] fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.valid && c.at == 0 && c.src.len > 0 { return c.src }
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    let end: u64 = start
+    skip_value_core(c.src, mut end, c.depth, c.scalar_delim())?
+    c.src[start..end]
+}
+
+/// Decodes the complete JSON value at `c` using `T`'s [[std.Json]] implementation (for example
+/// `c.decode<std.json.Value>()` or a derived record) without advancing `c`, enforcing
+/// `std.json.MAX_DEPTH` from `c`'s depth. Bounds the value with [[std.json.Cursor.raw]]'s
+/// concatenation/delimiter contract first and requires `T` to consume the entire bounded value
+/// (call [[std.json.decode_bytes]] to reject subsequent documents).
+@inline
+pub fn std.json.Cursor.decode<T: std.Json>(c: std.json.Cursor) -> T fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    let delim: ScalarDelim = c.scalar_delim()
+    // Cursor.valid guarantees c.src is one validated RFC 8259 value with no leading or trailing ws.
+    if c.valid && c.at == 0 && c.src.len > 0 {
+        return json_decode_bounded<T>(c.src, 0u64, c.src.len, c.depth, delim)?
+    }
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    let end: u64 = start
+    skip_value_core(c.src, mut end, c.depth, delim)?
+    json_decode_bounded<T>(c.src, start, end, c.depth, delim)?
+}
+
+/// Converts a value-positioned `Cursor` into an in-place [[std.json.Pull]] without allocating.
+/// Every `valid` `Cursor` in this module is already narrowed to one validated value at offset 0,
+/// so `c.valid && c.at == 0` and top-level cursors (`depth == 0`) are `O(1)`. An unvalidated
+/// nested cursor (`depth > 0`, as returned by `field` or `index`) is bounded and depth-checked
+/// via [[std.json.Cursor.raw]] first. The returned `Pull` starts at depth 0 over that bounded,
+/// already depth-checked subtree so `at_end` and `std.json.MAX_DEPTH` hold.
+@inline
+pub fn std.json.Cursor.to_pull(c: std.json.Cursor) -> std.json.Pull fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    let slice: [u8] = if (c.valid && c.at == 0) || c.depth == 0 { c.src[c.at..] } else { c.raw()? }
+    std.json.Pull.new(slice)
+}
+
+/// Validates that the value at `c` is JSON `null`. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.as_null(c: std.json.Cursor) fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.valid && c.at == 0 && c.src.len > 0 && c.src[0] == 'n' { return }
+    let delim: ScalarDelim = c.scalar_delim()
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    if start < c.src.len && c.src[start] == 'n' && match_null_raw(c.src, start) && json_at_scalar_end(c.src, start + 4, delim) {
+        return
+    }
+    let tmp: u64 = start
+    fail json_bad_at_delim(c.src, mut tmp, start, "null", delim)
+}
+
+@cold
+priv fn cursor_as_bool_slow(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    let delim: ScalarDelim = c.scalar_delim()
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    if start < c.src.len {
+        let ch: u8 = c.src[start]
+        if ch == 't' && match_true_raw(c.src, start) && json_at_scalar_end(c.src, start + 4, delim) {
+            return true
+        }
+        if ch == 'f' && match_false_raw(c.src, start) && json_at_scalar_end(c.src, start + 5, delim) {
+            return false
+        }
+    }
+    let tmp: u64 = start
+    fail json_bad_at_delim(c.src, mut tmp, start, "bool", delim)
+}
+
+/// Decodes the JSON boolean at `c`. Zero heap allocations.
+@inline(always)
+pub fn std.json.Cursor.as_bool(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if c.valid && (c.state is .Value) && c.at == 0 && c.src.len > 0 {
+        let ch: u8 = c.src[0]
+        if ch == 't' { return true }
+        if ch == 'f' { return false }
+    }
+    cursor_as_bool_slow(c)?
+}
+
+@cold
+priv fn cursor_as_i64_slow(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    let at: u64 = c.at
+    json_get_signed_delim(
+        c.src, mut at, "i64", std.i64.MIN, std.i64.MAX, c.scalar_delim(), .Replace,
+    )?
+}
+
+@cold
+priv fn cursor_as_u64_slow(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    let at: u64 = c.at
+    json_get_uint_delim(c.src, mut at, "u64", std.u64.MAX, c.scalar_delim(), .Replace)?
+}
+
+/// Decodes the RFC 8259 signed 64-bit integer at `c`. Zero heap allocations.
+pub fn std.json.Cursor.as_i64(c: std.json.Cursor) -> i64 fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.depth > 0 {
+        let start: u64 = std.json.skip_ws(c.src, c.at)
+        let out: i64 = 0
+        if try_parse_signed_in(c.src, start, std.i64.MIN, std.i64.MAX, mut out) != 0 { return out }
+    }
+    cursor_as_i64_slow(c)?
+}
+
+@cold
+priv fn cursor_as_u64_unvalid(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.depth > 0 {
+        let start: u64 = std.json.skip_ws(c.src, c.at)
+        let out: u64 = 0
+        if try_parse_uint_in(c.src, start, std.u64.MAX, mut out) != 0 { return out }
+    }
+    cursor_as_u64_slow(c)?
+}
+
+@cold
+priv fn cursor_as_f64_slow(c: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    let at: u64 = c.at
+    json_get_f64_delim(c.src, mut at, "f64", c.scalar_delim(), .Replace)?
+}
+
+@cold
+priv fn cursor_as_str_slow(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    if start >= c.src.len || c.src[start] != '"' {
+        let tmp: u64 = start
+        fail json_bad_at_delim(c.src, mut tmp, start, "str", c.scalar_delim())
+    }
+    let at: u64 = start
+    std.json.get_str(c.src, mut at)?
+}
+
+@inline(always) @overflow(wrap)
+priv fn parse_valid_u64_short(src: [u8], mut out: u64) -> bool {
+    let n: u64 = src.len
+    if n == 0 || n > 19 { return false }
+    let d0: u8 = src[0] - '0'
+    if d0 > 9u8 { return false }
+    let v: u64 = d0.to_u64()
+    let i: u64 = 1
+    while i < n {
+        let d: u8 = src[i] - '0'
+        if d > 9u8 { return false }
+        v = v * 10 + d.to_u64()
+        i += 1
+    }
+    out = v
+    true
+}
+
+@inline(always) @overflow(wrap)
+priv fn valid_str_has_backslash(src: [u8], end: u64) -> bool {
+    if end >= 33 { return std.bytes.find_byte(src, 1, end, '\\') != end }
+    let i: u64 = 1
+    while end - i >= 8 {
+        let w: u64 = std.bytes.load_u64_le(src, i) ^ 0x5c5c_5c5c_5c5c_5c5c
+        if ((w - 0x0101_0101_0101_0101) & ~w & 0x8080_8080_8080_8080) != 0u64 { return true }
+        i += 8
+    }
+    while i < end {
+        if src[i] == '\\' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Decodes the RFC 8259 unsigned 64-bit integer at `c` (rejecting negative numbers and `-0`).
+/// Zero heap allocations.
+@inline(always) @overflow(wrap)
+pub fn std.json.Cursor.as_u64(c: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if c.valid && (c.state is .Value) && c.at == 0 {
+        let v: u64 = 0
+        if parse_valid_u64_short(c.src, mut v) { return v }
+    }
+    cursor_as_u64_unvalid(c)?
+}
+
+/// Decodes the RFC 8259 number at `c` as an IEEE-754 `f64`. Zero heap allocations.
+@inline(always)
+pub fn std.json.Cursor.as_f64(c: std.json.Cursor) -> f64 fails { std.json.Bad } {
+    if c.valid && (c.state is .Value) && c.at == 0 && c.src.len > 0 {
+        let ch: u8 = c.src[0]
+        if ch == '-' || is_ascii_digit_fast(ch) {
+            let v: f64 = std.num.parse_f64_bytes(c.src) ?? (1.0 / 0.0)
+            if std.f64.is_finite(v) { return v }
+        }
+    }
+    cursor_as_f64_slow(c)?
+}
+
+/// Strictly validates the JSON string at `c` (UTF-8, escapes, no raw controls) and returns its
+/// zero-copy unquoted raw byte slice. Unpaired UTF-16 surrogate escapes are accepted as-is
+/// (`std.json.Surrogates.Replace`); [[std.json.Cursor.as_str]] decodes them to `U+FFFD`, and
+/// [[std.json.Pull.with_surrogates]] with `.Reject` refuses them. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.as_str_raw(c: std.json.Cursor) -> [u8] fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.valid && c.at == 0 && c.src.len > 0 && c.src[0] == '"' { return c.src[1..c.src.len - 1] }
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    if start >= c.src.len || c.src[start] != '"' {
+        let tmp: u64 = start
+        fail json_bad_at_delim(c.src, mut tmp, start, "str", c.scalar_delim())
+    }
+    let end: u64 = lex_str_end(c.src, start)
+    if end == start {
+        fail json_bad_str_at(c.src, start, "str", .Replace)
+    }
+    c.src[start + 1 .. end - 1]
+}
+
+/// Decodes and unescapes the JSON string at `c` into an owned `str`. Unpaired UTF-16 surrogate
+/// escapes decode to `U+FFFD` (`std.json.Surrogates.Replace`); use
+/// [[std.json.Pull.with_surrogates]] with `.Reject` to refuse them.
+@inline(always) @overflow(wrap)
+pub fn std.json.Cursor.as_str(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.valid && (c.state is .Value) && c.at == 0 && c.src.len >= 2 && c.src[0] == '"' {
+        let end: u64 = c.src.len - 1
+        if end == 1 { return "" }
+        if !valid_str_has_backslash(c.src, end) { return json_raw_str(c.src[1..end]) }
+    }
+    cursor_as_str_slow(c)?
+}
+
+/// Shared object-member scan for `field` and `get_field`. On miss, records the closing `}` offset
+/// in `miss_at` and returns `.None` without allocating `Bad.field`.
+@overflow(wrap)
+priv fn std.json.Cursor.find_field(c: std.json.Cursor, key: str, mut miss_at: u64) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    let n: u64 = c.src.len
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    if start >= n || c.src[start] != '{' {
+        let tmp: u64 = start
+        fail json_bad_at_delim(c.src, mut tmp, start, "an object", c.scalar_delim())
+    }
+    if c.depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, true) }
+    let child_depth: u64 = c.depth + 1
+    let p: u64 = std.json.skip_ws(c.src, start + 1)
+    if p < n && c.src[p] == '}' {
+        miss_at = p
+        return .None
+    }
+    loop {
+        if p >= n || c.src[p] != '"' {
+            let tmp: u64 = p
+            fail json_bad_punct_at(c.src, mut tmp, p, "str")
+        }
+        let kend: u64 = cursor_key_end_ok(c, p)
+        if kend == 0 { fail cursor_key_err(c.src, p, .Replace) }
+        let cs: u64 = std.json.skip_ws(c.src, kend)
+        if cs >= n || c.src[cs] != ':' {
+            let tmp: u64 = cs
+            fail json_bad_punct_at(c.src, mut tmp, cs, "`:`")
+        }
+        let vs: u64 = std.json.skip_ws(c.src, cs + 1)
+        let kb: [u8] = key
+        if json_raw_key_eq(c.src[p + 1 .. kend - 1], kb) {
+            if !c.valid { let _ = cursor_peek_kind(c.src, vs, .InContainer)? }
+            return .Some(std.json.Cursor { src: c.src, at: vs, depth: child_depth, state: .Value, valid: false })
+        }
+        let next_p: u64 = cursor_val_end_ok(c, vs, child_depth)
+        if next_p == 0 { cursor_val_err(c.src, vs, child_depth)? }
+        p = next_p
+        p = std.json.skip_ws(c.src, p)
+        if p < n && c.src[p] == ',' {
+            p = std.json.skip_ws(c.src, p + 1)
+            continue
+        }
+        if p < n && c.src[p] == '}' {
+            miss_at = p
+            return .None
+        }
+        let tmp: u64 = p
+        fail json_bad_punct_at(c.src, mut tmp, p, "`,` or `}`")
+    }
+}
+
+/// Looks up the first member of the JSON object at `c` whose unescaped key equals `key`,
+/// returning a child `Cursor` positioned at its value. Validates all preceding keys, values, and
+/// punctuation strictly per RFC 8259 with zero heap allocations. Fails `Bad { found: .Missing }`
+/// if no member matches.
+@inline
+pub fn std.json.Cursor.field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { std.json.Bad } {
+    let miss_at: u64 = 0
+    match c.find_field(key, mut miss_at)? {
+        .Some(v) => v,
+        .None => fail std.json.Bad { at: miss_at, field: .Some(key.clone()), expected: "field", found: .Missing },
+    }
+}
+
+/// Looks up the first member of the JSON object at `c` whose unescaped key equals `key`,
+/// returning `.None` only when no member matches (JSON `null` returns `.Some` positioned at
+/// `null`). For duplicate keys, the first entry wins and later members are not scanned or
+/// validated (matching `Value.get_first_view`; unlike `Value.get`, `Value.get_view`, and
+/// `DocNode.get`, which return the last entry). Validates all preceding keys, values, and
+/// punctuation strictly per RFC 8259 with zero heap allocations, and fails `Bad` if `c` is not
+/// in value state, is not an object, exceeds `std.json.MAX_DEPTH`, or the JSON is malformed.
+@inline
+pub fn std.json.Cursor.get_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let miss_at: u64 = 0
+    c.find_field(key, mut miss_at)?
+}
+
+/// Like `get_field`, returning `.None` when `key` is absent or its first matching value is JSON
+/// `null`. Fails `Bad` if `c` is not in value state, is not an object, exceeds
+/// `std.json.MAX_DEPTH`, or the JSON is malformed. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    match c.get_field(key)? {
+        .None => .None,
+        .Some(v) => if v.kind()? is .Null { .None } else { .Some(v) },
+    }
+}
+
+/// Decodes the optional JSON string field `key` into an owned, unescaped `str`, returning `.None`
+/// when `key` is absent or `null`. Fails `Bad` on wrong type or malformed JSON.
+@inline
+pub fn std.json.Cursor.opt_str(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => .None,
+        .Some(v) => .Some(v.as_str()?),
+    }
+}
+
+/// Strictly validates and returns the optional JSON string field `key` as a zero-copy unquoted
+/// raw byte slice, returning `.None` when `key` is absent or `null`. Fails `Bad` on wrong type
+/// or malformed JSON. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.opt_str_raw(c: std.json.Cursor, key: str) -> Option<[u8]> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => .None,
+        .Some(v) => .Some(v.as_str_raw()?),
+    }
+}
+
+/// Decodes the optional JSON boolean field `key`, returning `.None` when `key` is absent or
+/// `null`. Fails `Bad` on wrong type or malformed JSON. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.opt_bool(c: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => .None,
+        .Some(v) => .Some(v.as_bool()?),
+    }
+}
+
+/// Decodes the optional RFC 8259 signed 64-bit integer field `key`, returning `.None` when `key`
+/// is absent or `null`. Fails `Bad` on wrong type, overflow, or malformed JSON. Zero heap
+/// allocations.
+@inline
+pub fn std.json.Cursor.opt_i64(c: std.json.Cursor, key: str) -> Option<i64> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => .None,
+        .Some(v) => .Some(v.as_i64()?),
+    }
+}
+
+/// Decodes the optional RFC 8259 unsigned 64-bit integer field `key` (rejecting negative numbers
+/// and `-0`), returning `.None` when `key` is absent or `null`. Fails `Bad` on wrong type,
+/// overflow, or malformed JSON. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.opt_u64(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => .None,
+        .Some(v) => .Some(v.as_u64()?),
+    }
+}
+
+/// Decodes the optional RFC 8259 number field `key` as an IEEE-754 `f64`, returning `.None` when
+/// `key` is absent or `null`. Fails `Bad` on wrong type or malformed JSON. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.opt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .None => .None,
+        .Some(v) => .Some(v.as_f64()?),
+    }
+}
+
+/// Decodes string field `key` via `opt_str`, returning `fallback.clone()` when absent or `null`.
+/// Fails `Bad` on wrong type or malformed JSON.
+@inline
+pub fn std.json.Cursor.str_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    match c.opt_str(key)? {
+        .Some(v) => v,
+        .None => fallback.clone(),
+    }
+}
+
+/// Decodes boolean field `key` via `opt_bool`, returning `fallback` when absent or `null`.
+/// Fails `Bad` on wrong type or malformed JSON. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.bool_or(c: std.json.Cursor, key: str, fallback: bool) -> bool fails { std.json.Bad } {
+    match c.opt_bool(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Decodes signed 64-bit integer field `key` via `opt_i64`, returning `fallback` when absent or
+/// `null`. Fails `Bad` on wrong type, overflow, or malformed JSON. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.i64_or(c: std.json.Cursor, key: str, fallback: i64) -> i64 fails { std.json.Bad } {
+    match c.opt_i64(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Decodes unsigned 64-bit integer field `key` via `opt_u64`, returning `fallback` when absent or
+/// `null`. Fails `Bad` on wrong type, negative numbers, `-0`, overflow, or malformed JSON. Zero
+/// heap allocations.
+@inline
+pub fn std.json.Cursor.u64_or(c: std.json.Cursor, key: str, fallback: u64) -> u64 fails { std.json.Bad } {
+    match c.opt_u64(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Decodes IEEE-754 `f64` field `key` via `opt_f64`, returning `fallback` when absent or `null`.
+/// Fails `Bad` on wrong type or malformed JSON. Zero heap allocations.
+@inline
+pub fn std.json.Cursor.f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 fails { std.json.Bad } {
+    match c.opt_f64(key)? {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+/// Looks up element `i` (0-based) of the JSON array at `c`, returning a child `Cursor`
+/// positioned at that element. Validates all preceding elements strictly per RFC 8259 with zero
+/// heap allocations. Fails `Bad { found: .Missing }` when `i` is out of bounds.
+@overflow(wrap)
+pub fn std.json.Cursor.index(c: std.json.Cursor, i: u64) -> std.json.Cursor fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    let n: u64 = c.src.len
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    if start >= n || c.src[start] != '[' {
+        let tmp: u64 = start
+        fail json_bad_at_delim(c.src, mut tmp, start, "an array", c.scalar_delim())
+    }
+    if c.depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, false) }
+    let child_depth: u64 = c.depth + 1
+    let p: u64 = std.json.skip_ws(c.src, start + 1)
+    if p < n && c.src[p] == ']' {
+        fail std.json.Bad { at: p, field: .None, expected: "an element", found: .Missing }
+    }
+    let cur: u64 = 0
+    loop {
+        if cur == i {
+            if !c.valid { let _ = cursor_peek_kind(c.src, p, .InContainer)? }
+            return std.json.Cursor { src: c.src, at: p, depth: child_depth, state: .Value, valid: false }
+        }
+        let next_p: u64 = cursor_val_end_ok(c, p, child_depth)
+        if next_p == 0 { cursor_val_err(c.src, p, child_depth)? }
+        p = next_p
+        p = std.json.skip_ws(c.src, p)
+        if p < n && c.src[p] == ',' {
+            p = std.json.skip_ws(c.src, p + 1)
+            cur += 1
+            continue
+        }
+        if p < n && c.src[p] == ']' {
+            fail std.json.Bad { at: p, field: .None, expected: "an element", found: .Missing }
+        }
+        let tmp: u64 = p
+        fail json_bad_punct_at(c.src, mut tmp, p, "`,` or `]`")
+    }
+}
+
+@overflow(wrap)
+priv fn std.json.Cursor.next_elem_unvalid(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let n: u64 = c.src.len
+    match c.state {
+        .Done => .None,
+        .InObject => fail std.json.Bad { at: c.at, field: .None, expected: "an array", found: .Other },
+        .Value => {
+            let start: u64 = std.json.skip_ws(c.src, c.at)
+            if start >= n || c.src[start] != '[' {
+                let tmp: u64 = start
+                fail json_bad_at_delim(c.src, mut tmp, start, "an array", c.scalar_delim())
+            }
+            if c.depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, false) }
+            let p: u64 = std.json.skip_ws(c.src, start + 1)
+            if p < n && c.src[p] == ']' {
+                c.at = p + 1
+                c.state = .Done
+                return .None
+            }
+            let end: u64 = cursor_val_end_ok(c, p, c.depth + 1)
+            if end == 0 { cursor_val_err(c.src, p, c.depth + 1)? }
+            c.at = end
+            c.state = .InArray
+            .Some(std.json.Cursor { src: c.src[p..end], at: 0, depth: c.depth + 1, state: .Value, valid: true })
+        },
+        .InArray => {
+            let p: u64 = std.json.skip_ws(c.src, c.at)
+            if p < n && c.src[p] == ']' {
+                c.at = p + 1
+                c.state = .Done
+                return .None
+            }
+            if p < n && c.src[p] == ',' {
+                let vs: u64 = std.json.skip_ws(c.src, p + 1)
+                let end: u64 = cursor_val_end_ok(c, vs, c.depth + 1)
+                if end == 0 { cursor_val_err(c.src, vs, c.depth + 1)? }
+                c.at = end
+                return .Some(std.json.Cursor { src: c.src[vs..end], at: 0, depth: c.depth + 1, state: .Value, valid: true })
+            }
+            let tmp: u64 = p
+            fail json_bad_punct_at(c.src, mut tmp, p, "`,` or `]`")
+        },
+    }
+}
+
+/// Yields the next element of the JSON array at `c` as a bounded child `Cursor`, advancing `c`
+/// past it. Returns `Option.None` once the closing `]` is consumed (and on subsequent calls).
+/// Zero heap allocations.
+@inline(always) @overflow(wrap)
+pub fn std.json.Cursor.next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if c.valid {
+        let n: u64 = c.src.len
+        if c.state is .InArray {
+            let p: u64 = std.json.skip_ws(c.src, c.at)
+            if p < n && c.src[p] == ',' {
+                let vs: u64 = std.json.skip_ws(c.src, p + 1)
+                let end: u64 = skip_valid_value_end(c.src, vs)
+                c.at = end
+                return .Some(std.json.Cursor { src: c.src[vs..end], at: 0, depth: c.depth + 1, state: .Value, valid: true })
+            }
+            c.at = if p < n { p + 1 } else { n }
+            c.state = .Done
+            return .None
+        }
+        if (c.state is .Value) && c.at == 0 && n >= 2 && c.src[0] == '[' {
+            let p: u64 = std.json.skip_ws(c.src, 1)
+            if p < n && c.src[p] == ']' {
+                c.at = p + 1
+                c.state = .Done
+                return .None
+            }
+            let end: u64 = skip_valid_value_end(c.src, p)
+            c.at = end
+            c.state = .InArray
+            return .Some(std.json.Cursor { src: c.src[p..end], at: 0, depth: c.depth + 1, state: .Value, valid: true })
+        }
+        if c.state is .Done { return .None }
+    }
+    c.next_elem_unvalid()?
+}
+
+@inline(always) @overflow(wrap)
+priv fn std.json.Cursor.read_valid_member(mut c: std.json.Cursor, ks: u64) -> std.json.Field {
+    let kend: u64 = skip_valid_str_end(c.src, ks)
+    let cs: u64 = std.json.skip_ws(c.src, kend)
+    let vs: u64 = std.json.skip_ws(c.src, cs + 1)
+    let end: u64 = skip_valid_value_end(c.src, vs)
+    c.at = end
+    c.state = .InObject
+    std.json.Field {
+        key_raw: c.src[ks + 1 .. kend - 1],
+        value: std.json.Cursor { src: c.src[vs..end], at: 0, depth: c.depth + 1, state: .Value, valid: true },
+    }
+}
+
+/// Helper reading one `"key" : value` member starting at `ks` for `next_field`.
+@overflow(wrap)
+priv fn std.json.Cursor.read_member(mut c: std.json.Cursor, ks: u64) -> std.json.Field fails { std.json.Bad } {
+    let n: u64 = c.src.len
+    if ks >= n || c.src[ks] != '"' {
+        let tmp: u64 = ks
+        fail json_bad_punct_at(c.src, mut tmp, ks, "str")
+    }
+    let kend: u64 = cursor_key_end_ok(c, ks)
+    if kend == 0 { fail cursor_key_err(c.src, ks, .Replace) }
+    let cs: u64 = std.json.skip_ws(c.src, kend)
+    if cs >= n || c.src[cs] != ':' {
+        let tmp: u64 = cs
+        fail json_bad_punct_at(c.src, mut tmp, cs, "`:`")
+    }
+    let vs: u64 = std.json.skip_ws(c.src, cs + 1)
+    let end: u64 = cursor_val_end_ok(c, vs, c.depth + 1)
+    if end == 0 { cursor_val_err(c.src, vs, c.depth + 1)? }
+    c.at = end
+    c.state = .InObject
+    std.json.Field {
+        key_raw: c.src[ks + 1 .. kend - 1],
+        value: std.json.Cursor { src: c.src[vs..end], at: 0, depth: c.depth + 1, state: .Value, valid: true },
+    }
+}
+
+@overflow(wrap)
+priv fn std.json.Cursor.next_field_unvalid(mut c: std.json.Cursor) -> Option<std.json.Field> fails { std.json.Bad } {
+    let n: u64 = c.src.len
+    match c.state {
+        .Done => .None,
+        .InArray => fail std.json.Bad { at: c.at, field: .None, expected: "an object", found: .Other },
+        .Value => {
+            let start: u64 = std.json.skip_ws(c.src, c.at)
+            if start >= n || c.src[start] != '{' {
+                let tmp: u64 = start
+                fail json_bad_at_delim(c.src, mut tmp, start, "an object", c.scalar_delim())
+            }
+            if c.depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, true) }
+            let p: u64 = std.json.skip_ws(c.src, start + 1)
+            if p < n && c.src[p] == '}' {
+                c.at = p + 1
+                c.state = .Done
+                return .None
+            }
+            .Some(c.read_member(p)?)
+        },
+        .InObject => {
+            let p: u64 = std.json.skip_ws(c.src, c.at)
+            if p < n && c.src[p] == '}' {
+                c.at = p + 1
+                c.state = .Done
+                return .None
+            }
+            if p < n && c.src[p] == ',' {
+                let ks: u64 = std.json.skip_ws(c.src, p + 1)
+                return .Some(c.read_member(ks)?)
+            }
+            let tmp: u64 = p
+            fail json_bad_punct_at(c.src, mut tmp, p, "`,` or `}`")
+        },
+    }
+}
+
+/// Yields the next member of the JSON object at `c` as a `std.json.Field` (raw unquoted key slice
+/// + bounded value `Cursor`), advancing `c` past it. Returns `Option.None` once the closing `}`
+/// is consumed (and on subsequent calls). Zero heap allocations.
+@inline(always) @overflow(wrap)
+pub fn std.json.Cursor.next_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { std.json.Bad } {
+    if c.valid {
+        let n: u64 = c.src.len
+        if c.state is .InObject {
+            let p: u64 = std.json.skip_ws(c.src, c.at)
+            if p < n && c.src[p] == ',' {
+                return .Some(c.read_valid_member(std.json.skip_ws(c.src, p + 1)))
+            }
+            c.at = if p < n { p + 1 } else { n }
+            c.state = .Done
+            return .None
+        }
+        if (c.state is .Value) && c.at == 0 && n >= 2 && c.src[0] == '{' {
+            let p: u64 = std.json.skip_ws(c.src, 1)
+            if p < n && c.src[p] == '}' {
+                c.at = p + 1
+                c.state = .Done
+                return .None
+            }
+            if p < n { return .Some(c.read_valid_member(p)) }
+        }
+        if c.state is .Done { return .None }
+    }
+    c.next_field_unvalid()?
+}
+
+/// Streams the next top-level JSON document from an NDJSON or concatenated-JSON stream, returning
+/// a bounded child `Cursor` over that document and advancing `c` past it. Returns `Option.None`
+/// once only RFC 8259 whitespace remains. Strictly validates RFC 8259 and `MAX_DEPTH` with zero
+/// heap allocations.
+@overflow(wrap)
+pub fn std.json.Cursor.next_doc(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if !(c.state is .Value) { fail cursor_not_value_err(c.at) }
+    if c.valid && c.at == 0 && c.src.len > 0 { c.at = c.src.len; return .Some(std.json.Cursor { src: c.src, at: 0, depth: c.depth, state: .Value, valid: true }) }
+    let start: u64 = std.json.skip_ws(c.src, c.at)
+    if start >= c.src.len {
+        c.at = start
+        return .None
+    }
+    let end: u64 = start
+    skip_value_core(c.src, mut end, c.depth, c.scalar_delim())?
+    c.at = end
+    .Some(std.json.Cursor { src: c.src[start..end], at: 0, depth: c.depth, state: .Value, valid: true })
+}
+
+@derive(Copy, Eq)
+@repr(u8)
+priv enum PullState {
+    TopStart,
+    TopValue,
+    Done,
+    ArrStart,
+    ArrValue,
+    ArrAfter,
+    ObjStart,
+    ObjValue,
+    ObjAfter,
+}
+
+priv const PULL_KIND_NULL: u8 = 0u8;
+priv const PULL_KIND_BOOL: u8 = 1u8;
+priv const PULL_KIND_NUMBER: u8 = 2u8;
+priv const PULL_KIND_STR: u8 = 3u8;
+priv const PULL_KIND_ARRAY: u8 = 4u8;
+priv const PULL_KIND_OBJECT: u8 = 5u8;
+priv const PULL_KIND_NONE: u8 = 6u8;
+
+/// Builds the 256-byte LUT mapping each RFC 8259 value-starting byte to a `PULL_KIND_*` code
+/// (`PULL_KIND_NONE` for all other bytes). Indexed by `u8.to_u64()` so lookups stay bounds-free.
+priv fn build_pull_kind_lut() -> [u8; 256] {
+    let t: [u8; 256] = [PULL_KIND_NONE; 256]
+    for i in 0..256 {
+        let b: u8 = i.to_u8()
+        if b == 'n' { t[i] = PULL_KIND_NULL }
+        else if b == 't' || b == 'f' { t[i] = PULL_KIND_BOOL }
+        else if b == '-' || (b >= '0' && b <= '9') { t[i] = PULL_KIND_NUMBER }
+        else if b == '"' { t[i] = PULL_KIND_STR }
+        else if b == '[' { t[i] = PULL_KIND_ARRAY }
+        else if b == '{' { t[i] = PULL_KIND_OBJECT }
+    }
+    t
+}
+
+priv const PULL_KIND_LUT: [u8; 256] = build_pull_kind_lut();
+
+@overflow(wrap)
+priv fn pull_skip_ws_ws(src: [u8], pos: u64) -> u64 {
+    std.json.skip_ws(src, pos)
+}
+
+@cold @overflow(wrap)
+priv fn pull_skip_ws_cold(src: [u8], pos: u64) -> u64 {
+    std.json.skip_ws(src, pos)
+}
+
+/// Fast-path whitespace skip: returns immediately when `src[pos] > ' '` (0x20) without entering
+/// the multi-byte/newline scanner, keeping `Pull` entry points compact enough to inline.
+@inline(always) @overflow(wrap)
+priv fn pull_skip_ws(src: [u8], pos: u64) -> u64 {
+    if pos < src.len && src[pos] > ' ' { return pos }
+    pull_skip_ws_ws(src, pos)
+}
+
+/// Fast-path whitespace skip for bytes after `:`: handles adjacent values and single-space
+/// pretty formatting inline, deferring multi-byte or newline runs to [[pull_skip_ws_cold]].
+@inline(always) @overflow(wrap)
+priv fn pull_skip_ws_colon(src: [u8], pos: u64) -> u64 {
+    let n: u64 = src.len
+    if pos < n {
+        let c: u8 = src[pos]
+        if c > ' ' { return pos }
+        if c == ' ' && pos + 1u64 < n && src[pos + 1u64] > ' ' { return pos + 1u64 }
+    }
+    pull_skip_ws_cold(src, pos)
+}
+
+/// In-place, single-pass pull parser over a borrowed JSON byte slice.
+///
+/// Unlike [[std.json.Cursor]], which bounds each child with a copied `Cursor` and rescans the
+/// value before yielding it, `Pull` holds one mutable byte offset and peeks one byte at a time:
+/// `next_elem_kind` and `next_field_key` position the parser at the next value, and the matching
+/// `read_*`, `enter_*`, or [[std.json.Pull.skip_value]] consumes it exactly once while strictly
+/// validating RFC 8259, UTF-8, escapes/surrogates (`std.json.Surrogates.Replace` by default; pass
+/// `.Reject` via [[std.json.Pull.with_surrogates]] to refuse lone UTF-16 surrogates), and
+/// `std.json.MAX_DEPTH`. Object members are yielded in source order (use [[std.json.key_eq]],
+/// [[std.json.key_str]], or [[std.json.KeyNeedle]] on the raw key slice).
+///
+/// [[std.json.Pull.read_str_bytes]] and [[std.json.Pull.next_field_key_bytes]] borrow
+/// plain UTF-8 from the input. Escapes can grow the caller's scratch buffer; reuse it
+/// to avoid further allocations once it has enough capacity. Owned results from
+/// [[std.json.Pull.read_str]] (inline up to 23 bytes), [[std.json.Pull.decode]], and
+/// [[std.json.key_str]] can allocate. The remaining operations are allocation-free.
+///
+/// Invariant for `kind`: `kind < PULL_KIND_NONE` iff `state` is `.TopValue`, `.ArrValue`, or
+/// `.ObjValue`, `at < src.len`, and `PULL_KIND_LUT[src[at]] == kind` (so `at` already sits on a
+/// valid non-whitespace value starter). `kind` and `surrogates` fit in the trailing padding after `state`.
+@derive(Copy)
+pub struct std.json.Pull {
+    priv src: [u8],
+    priv at: u64,
+    priv depth: u64,
+    priv obj_lo: u64,
+    priv obj_hi: u64,
+    priv state: PullState,
+    priv kind: u8,
+    priv surrogates: std.json.Surrogates,
+}
+
+/// A prepared object-key matcher holding the key length, first and last 8-byte words, and the
+/// owned key bytes for escaped or long-key fallback. Keys up to 23 bytes stay inline.
+pub struct std.json.KeyNeedle {
+    priv len: u64,
+    priv head: u64,
+    priv tail: u64,
+    priv plain: bool,
+    priv key: str,
+}
+
+@inline(always) @overflow(wrap)
+priv fn std.json.Pull.is_obj_level(p: std.json.Pull, level: u64) -> bool {
+    if level < 64u64 {
+        ((p.obj_lo >> level) & 1u64) != 0u64
+    } else {
+        ((p.obj_hi >> (level - 64u64)) & 1u64) != 0u64
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn std.json.Pull.set_level(mut p: std.json.Pull, level: u64, is_obj: bool) {
+    if level < 64u64 {
+        let bit: u64 = 1u64 << level
+        if is_obj { p.obj_lo |= bit } else { p.obj_lo &= ~bit }
+    } else {
+        let bit: u64 = 1u64 << (level - 64u64)
+        if is_obj { p.obj_hi |= bit } else { p.obj_hi &= ~bit }
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn std.json.Pull.after_close(mut p: std.json.Pull) {
+    p.depth -= 1u64
+    p.kind = PULL_KIND_NONE
+    if p.depth == 0u64 {
+        p.state = .Done
+    } else if p.is_obj_level(p.depth - 1u64) {
+        p.state = .ObjAfter
+    } else {
+        p.state = .ArrAfter
+    }
+}
+
+@inline(always)
+priv fn std.json.Pull.at_value(p: std.json.Pull) -> bool {
+    (p.state is .TopStart) || (p.state is .TopValue) || (p.state is .ArrValue) || (p.state is .ObjValue)
+}
+
+@inline(always)
+priv fn std.json.Pull.value_start(p: std.json.Pull) -> u64 {
+    if p.state is .TopStart { pull_skip_ws(p.src, p.at) } else { p.at }
+}
+
+@inline(always)
+priv fn std.json.Pull.after_value(mut p: std.json.Pull) {
+    p.kind = PULL_KIND_NONE
+    if p.state is .ArrValue {
+        p.state = .ArrAfter
+    } else if p.state is .ObjValue {
+        p.state = .ObjAfter
+    } else {
+        p.state = .Done
+    }
+}
+
+@inline(always)
+priv fn pull_kind_from_code(code: u8) -> std.json.Kind {
+    match code {
+        0u8 => .Null,
+        1u8 => .Bool,
+        2u8 => .Number,
+        3u8 => .Str,
+        4u8 => .Array,
+        _ => .Object,
+    }
+}
+
+@cold
+priv fn pull_bad_value_at(src: [u8], pos: u64) -> std.json.Bad {
+    if pos >= src.len {
+        return std.json.Bad { at: pos, field: .None, expected: "a JSON value", found: .End }
+    }
+    let tmp: u64 = pos
+    json_bad_at_delim(src, mut tmp, pos, "a JSON value", .InContainer)
+}
+
+@inline(always)
+priv fn pull_peek_kind_code(src: [u8], pos: u64) -> u8 fails { std.json.Bad } {
+    if pos < src.len {
+        let code: u8 = PULL_KIND_LUT[src[pos].to_u64()]
+        if code < PULL_KIND_NONE { return code }
+    }
+    fail pull_bad_value_at(src, pos)
+}
+
+/// Creates an in-place pull parser at byte 0 of `src` with the default `Surrogates.Replace`
+/// policy (unpaired UTF-16 surrogate escapes decode to `U+FFFD`). Zero heap allocations.
+@inline
+pub fn std.json.Pull.new(src: [u8]) -> std.json.Pull {
+    std.json.Pull.with_surrogates(src, .Replace)
+}
+
+/// Creates an in-place pull parser at byte 0 of `src` honoring `surrogates` across every string,
+/// key, raw-value, decode, and skip method (matching [[std.json.Doc.parse_with]] and
+/// [[std.json.Framer.with_options]]). Zero heap allocations.
+@inline
+pub fn std.json.Pull.with_surrogates(src: [u8], surrogates: std.json.Surrogates) -> std.json.Pull {
+    std.json.Pull {
+        src: src,
+        at: 0u64,
+        depth: 0u64,
+        obj_lo: 0u64,
+        obj_hi: 0u64,
+        state: .TopStart,
+        kind: PULL_KIND_NONE,
+        surrogates: surrogates,
+    }
+}
+
+/// Current byte offset within the parser's slice.
+@inline
+pub fn std.json.Pull.offset(p: std.json.Pull) -> u64 {
+    p.at
+}
+
+/// True iff the top-level JSON value has been completely consumed (`depth == 0`, no unread
+/// value remaining) and only RFC 8259 whitespace (or nothing) follows. Call after a root
+/// container yields `.None` to reject trailing non-whitespace bytes; returns `false` on
+/// empty input (including after `next_doc` returns `.None` without ever reading a value),
+/// while a `next_doc`-positioned document is unread, or inside an unclosed container.
+@inline
+pub fn std.json.Pull.at_end(p: std.json.Pull) -> bool {
+    (p.state is .Done) && std.json.skip_ws(p.src, p.at) >= p.src.len
+}
+
+@cold
+priv fn std.json.Pull.enter_slow(mut p: std.json.Pull, open: u8, expected: str, is_obj: bool) fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let start: u64 = p.value_start()
+    if start >= p.src.len || p.src[start] != open {
+        let tmp: u64 = start
+        let delim = delim_for_depth(p.depth)
+        fail json_bad_at_delim_with(p.src, mut tmp, start, expected, delim, p.surrogates)
+    }
+    if p.depth >= std.json.MAX_DEPTH { fail json_bad_depth(start, is_obj) }
+    p.set_level(p.depth, is_obj)
+    p.depth += 1u64
+    p.at = start + 1u64
+    p.state = if is_obj { .ObjStart } else { .ArrStart }
+    p.kind = PULL_KIND_NONE
+}
+
+/// Enters a JSON array at a value position, consuming its opening `[` and enforcing
+/// `std.json.MAX_DEPTH`. Zero heap allocations.
+@inline @overflow(wrap)
+pub fn std.json.Pull.enter_array(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.kind != PULL_KIND_ARRAY {
+        p.enter_slow('[', "an array", false)?
+        return
+    }
+    if p.depth >= std.json.MAX_DEPTH { fail json_bad_depth(p.at, false) }
+    p.set_level(p.depth, false)
+    p.depth += 1u64
+    p.at += 1u64
+    p.state = .ArrStart
+    p.kind = PULL_KIND_NONE
+}
+
+/// Enters a JSON object at a value position, consuming its opening `{` and enforcing
+/// `std.json.MAX_DEPTH`. Zero heap allocations.
+@inline @overflow(wrap)
+pub fn std.json.Pull.enter_object(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.kind != PULL_KIND_OBJECT {
+        p.enter_slow('{', "an object", true)?
+        return
+    }
+    if p.depth >= std.json.MAX_DEPTH { fail json_bad_depth(p.at, true) }
+    p.set_level(p.depth, true)
+    p.depth += 1u64
+    p.at += 1u64
+    p.state = .ObjStart
+    p.kind = PULL_KIND_NONE
+}
+
+/// Peeks the next array element kind, consuming the separator (`,` or closing `]`) first and
+/// leaving the parser positioned at the unread value. Returns `.None` once the closing `]` is
+/// consumed (matching [[std.json.Pull.next_field_key]]). Zero heap allocations.
+@inline(always) @overflow(wrap)
+pub fn std.json.Pull.next_elem_kind(mut p: std.json.Pull) -> Option<std.json.Kind> fails { std.json.Bad } {
+    let n: u64 = p.src.len
+    if p.state is .ArrAfter {
+        let pos: u64 = pull_skip_ws(p.src, p.at)
+        if pos < n {
+            let c: u8 = p.src[pos]
+            if c == ',' {
+                let vs: u64 = pull_skip_ws(p.src, pos + 1u64)
+                let code: u8 = pull_peek_kind_code(p.src, vs)?
+                p.at = vs
+                p.state = .ArrValue
+                p.kind = code
+                return .Some(pull_kind_from_code(code))
+            }
+            if c == ']' {
+                p.at = pos + 1u64
+                p.after_close()
+                return .None
+            }
+        }
+        let tmp: u64 = pos
+        fail json_bad_punct_at(p.src, mut tmp, pos, "`,` or `]`")
+    }
+    if p.state is .ArrStart {
+        let pos: u64 = pull_skip_ws(p.src, p.at)
+        if pos < n && p.src[pos] == ']' {
+            p.at = pos + 1u64
+            p.after_close()
+            return .None
+        }
+        let code: u8 = pull_peek_kind_code(p.src, pos)?
+        p.at = pos
+        p.state = .ArrValue
+        p.kind = code
+        return .Some(pull_kind_from_code(code))
+    }
+    fail cursor_not_value_err(p.at)
+}
+
+/// Advances a top-level pull parser (before the first value or after a completed one) past
+/// RFC 8259 whitespace to the next document in an NDJSON or concatenated-JSON stream, returning
+/// its kind (or `.None` once only whitespace remains, leaving `at_end() == false` if no document
+/// was ever read). Unlike [[std.json.Cursor.next_doc]], this does not rescan the document up
+/// front: consume the positioned value before calling `next_doc` again (calling twice without
+/// consuming fails `Bad`, matching `next_elem_kind` and `next_field_key`).
+@inline
+pub fn std.json.Pull.next_doc(mut p: std.json.Pull) -> Option<std.json.Kind> fails { std.json.Bad } {
+    if !(p.state is .TopStart) && !(p.state is .Done) { fail cursor_not_value_err(p.at) }
+    let pos: u64 = std.json.skip_ws(p.src, p.at)
+    if pos >= p.src.len {
+        p.at = pos
+        p.kind = PULL_KIND_NONE
+        return .None
+    }
+    let code: u8 = pull_peek_kind_code(p.src, pos)?
+    p.at = pos
+    p.state = .TopValue
+    p.kind = code
+    .Some(pull_kind_from_code(code))
+}
+
+/// Positions the parser at the next object member's value, returning its raw unquoted key slice.
+/// Returns `.None` once the closing `}` is consumed. Zero heap allocations.
+@inline(always) @overflow(wrap)
+pub fn std.json.Pull.next_field_key(mut p: std.json.Pull) -> Option<[u8]> fails { std.json.Bad } {
+    let .Some((start, known_end)) = p.next_key_start()? else { return .None }
+    let end = if known_end > 0 { known_end } else { pull_str_end(p.src, start, p.surrogates) }
+    p.after_key(start, end)?
+    .Some(p.src[start + 1..end - 1])
+}
+
+/// Advances like [[std.json.Pull.next_field_key]] and borrows the decoded UTF-8 key.
+/// Plain keys borrow the input. Escaped keys decode into `scratch`, replacing its
+/// contents. Lone surrogate escapes follow the parser's `Surrogates` policy. On error the offset stays put
+/// and `scratch` may contain a partial result.
+// Keep this key-start scan in sync with `Pull.next_key_start`: even though `next_key_start` is
+// `@inline(always)`, calling it here left ~3–6% extra instructions on streaming `Pull` workloads
+// in non-LTO release builds, so the body stays manually inlined. Every `+ 1` below is guarded by
+// `pos < n` or `start < n` (`n = p.src.len()`), and `span.end >= start + 2` after `after_key`.
+@inline(always) @overflow(wrap)
+pub fn std.json.Pull.next_field_key_bytes(
+    mut p: std.json.Pull, mut scratch: std.bytes.Bytes,
+) -> Option<[u8]> from { p, scratch } fails { std.json.Bad } {
+    let n = p.src.len()
+    let scan = p.at
+    let opening = p.state is .ObjStart
+    if p.state is .ObjAfter {
+        let pos: u64 = pull_skip_ws(p.src, p.at)
+        if pos < n && p.src[pos] == ',' {
+            scan = pos + 1
+        } else if pos < n && p.src[pos] == '}' {
+            p.at = pos + 1u64
+            p.after_close()
+            return .None
+        } else {
+            let tmp: u64 = pos
+            fail json_bad_punct_at(p.src, mut tmp, pos, "`,` or `}`")
+        }
+    } else if !opening {
+        fail cursor_not_value_err(p.at)
+    }
+    let (start, known_end) = pull_key_start(p.src, scan)
+    if opening && start < n && p.src[start] == '}' {
+        p.at = start + 1
+        p.after_close()
+        return .None
+    }
+    if start >= n || p.src[start] != '"' {
+        let tmp: u64 = start
+        fail json_bad_punct_at(p.src, mut tmp, start, "str")
+    }
+    let span = if known_end > 0 {
+        std.json.StringSpan { end: known_end, has_escape: false }
+    } else {
+        pull_decode_string(p.src, start, p.surrogates, mut scratch)
+    }
+    p.after_key(start, span.end)?
+    if span.has_escape { return .Some(scratch.view_of()) }
+    .Some(p.src[start + 1..span.end - 1])
+}
+
+// Keep in sync with the manually inlined copy in `Pull.next_field_key_bytes` above.
+@inline(always) @overflow(wrap)
+priv fn std.json.Pull.next_key_start(mut p: std.json.Pull) -> Option<(u64, u64)> fails { std.json.Bad } {
+    let n = p.src.len()
+    let scan = p.at
+    let opening = p.state is .ObjStart
+    if p.state is .ObjAfter {
+        let pos: u64 = pull_skip_ws(p.src, p.at)
+        if pos < n {
+            let c: u8 = p.src[pos]
+            if c == ',' {
+                scan = pos + 1
+            } else if c == '}' {
+                p.at = pos + 1u64
+                p.after_close()
+                return .None
+            } else {
+                let tmp: u64 = pos
+                fail json_bad_punct_at(p.src, mut tmp, pos, "`,` or `}`")
+            }
+        } else {
+            let tmp: u64 = pos
+            fail json_bad_punct_at(p.src, mut tmp, pos, "`,` or `}`")
+        }
+    } else if !opening {
+        fail cursor_not_value_err(p.at)
+    }
+    let (ks, end) = pull_key_start(p.src, scan)
+    if opening && ks < n && p.src[ks] == '}' {
+        p.at = ks + 1
+        p.after_close()
+        return .None
+    }
+    if ks >= n || p.src[ks] != '"' {
+        let tmp: u64 = ks
+        fail json_bad_punct_at(p.src, mut tmp, ks, "str")
+    }
+    .Some((ks, end))
+}
+
+@inline(always) @overflow(wrap)
+priv fn std.json.Pull.after_key(mut p: std.json.Pull, ks: u64, kend: u64) fails { std.json.Bad } {
+    let n = p.src.len()
+    if kend == ks { fail cursor_key_err(p.src, ks, p.surrogates) }
+    let cs: u64 = if kend < n && p.src[kend] > ' ' { kend } else { pull_skip_ws_cold(p.src, kend) }
+    if cs >= n || p.src[cs] != ':' {
+        let tmp: u64 = cs
+        fail json_bad_punct_at(p.src, mut tmp, cs, "`:`")
+    }
+    let vs: u64 = pull_skip_ws_colon(p.src, cs + 1u64)
+    p.at = vs
+    p.state = .ObjValue
+    p.kind = if vs < n { PULL_KIND_LUT[p.src[vs].to_u64()] } else { PULL_KIND_NONE }
+}
+
+@cold
+priv fn std.json.Pull.peek_kind_slow(p: std.json.Pull) -> std.json.Kind fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let code: u8 = pull_peek_kind_code(p.src, p.value_start())?
+    pull_kind_from_code(code)
+}
+
+/// Peeks the kind of the unread value at the parser's value position without consuming it.
+/// Validates only the first byte; the matching `read_*`, `enter_*`, or `skip_value` validates the
+/// token. Zero heap allocations.
+@inline(always)
+pub fn std.json.Pull.peek_kind(p: std.json.Pull) -> std.json.Kind fails { std.json.Bad } {
+    if p.kind < PULL_KIND_NONE { return pull_kind_from_code(p.kind) }
+    p.peek_kind_slow()?
+}
+
+@cold
+priv fn std.json.Pull.read_null_slow(mut p: std.json.Pull) fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let start: u64 = p.value_start()
+    let delim: ScalarDelim = delim_for_depth(p.depth)
+    if start < p.src.len && p.src[start] == 'n' && match_null_raw(p.src, start) && json_at_scalar_end(p.src, start + 4u64, delim) {
+        p.at = start + 4u64
+        p.after_value()
+        return
+    }
+    let tmp: u64 = start
+    fail json_bad_at_delim_with(p.src, mut tmp, start, "null", delim, p.surrogates)
+}
+
+/// Validates and consumes JSON `null` at the parser's value position. Zero heap allocations.
+@inline
+pub fn std.json.Pull.read_null(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.kind == PULL_KIND_NULL {
+        let start: u64 = p.at
+        if match_null_raw(p.src, start) && json_at_scalar_end(p.src, start + 4u64, delim_for_depth(p.depth)) {
+            p.at = start + 4u64
+            p.after_value()
+            return
+        }
+    }
+    p.read_null_slow()?
+}
+
+@cold
+priv fn std.json.Pull.read_bool_slow(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let start: u64 = p.value_start()
+    let delim: ScalarDelim = delim_for_depth(p.depth)
+    if start < p.src.len {
+        let c: u8 = p.src[start]
+        if c == 't' && match_true_raw(p.src, start) && json_at_scalar_end(p.src, start + 4u64, delim) {
+            p.at = start + 4u64
+            p.after_value()
+            return true
+        }
+        if c == 'f' && match_false_raw(p.src, start) && json_at_scalar_end(p.src, start + 5u64, delim) {
+            p.at = start + 5u64
+            p.after_value()
+            return false
+        }
+    }
+    let tmp: u64 = start
+    fail json_bad_at_delim_with(p.src, mut tmp, start, "bool", delim, p.surrogates)
+}
+
+/// Validates and consumes a JSON boolean at the parser's value position. Zero heap allocations.
+@inline
+pub fn std.json.Pull.read_bool(mut p: std.json.Pull) -> bool fails { std.json.Bad } {
+    if p.kind == PULL_KIND_BOOL {
+        let start: u64 = p.at
+        let delim: ScalarDelim = delim_for_depth(p.depth)
+        if p.src[start] == 't' {
+            if match_true_raw(p.src, start) && json_at_scalar_end(p.src, start + 4u64, delim) {
+                p.at = start + 4u64
+                p.after_value()
+                return true
+            }
+        } else if match_false_raw(p.src, start) && json_at_scalar_end(p.src, start + 5u64, delim) {
+            p.at = start + 5u64
+            p.after_value()
+            return false
+        }
+    }
+    p.read_bool_slow()?
+}
+
+@cold
+priv fn std.json.Pull.read_u64_slow(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let at: u64 = p.value_start()
+    let delim = delim_for_depth(p.depth)
+    let v = json_get_uint_delim(p.src, mut at, "u64", std.u64.MAX, delim, p.surrogates)?
+    p.at = at
+    p.after_value()
+    v
+}
+
+/// Validates and consumes an unsigned RFC 8259 integer at the parser's value position (rejecting
+/// negative numbers, `-0`, fractions, exponents, and overflow). Zero heap allocations.
+@inline(always)
+pub fn std.json.Pull.read_u64(mut p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    if p.kind == PULL_KIND_NUMBER && p.depth > 0u64 {
+        let out: u64 = 0u64
+        let next: u64 = try_parse_uint_in(p.src, p.at, std.u64.MAX, mut out)
+        if next != 0u64 {
+            p.at = next
+            p.after_value()
+            return out
+        }
+    }
+    p.read_u64_slow()?
+}
+
+@cold
+priv fn std.json.Pull.read_i64_slow(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let at: u64 = p.value_start()
+    let delim = delim_for_depth(p.depth)
+    let v = json_get_signed_delim(
+        p.src, mut at, "i64", std.i64.MIN, std.i64.MAX, delim, p.surrogates,
+    )?
+    p.at = at
+    p.after_value()
+    v
+}
+
+/// Validates and consumes a signed RFC 8259 integer at the parser's value position. Zero heap
+/// allocations.
+@inline(always)
+pub fn std.json.Pull.read_i64(mut p: std.json.Pull) -> i64 fails { std.json.Bad } {
+    if p.kind == PULL_KIND_NUMBER && p.depth > 0u64 {
+        let out: i64 = 0i64
+        let next: u64 = try_parse_signed_in(p.src, p.at, std.i64.MIN, std.i64.MAX, mut out)
+        if next != 0u64 {
+            p.at = next
+            p.after_value()
+            return out
+        }
+    }
+    p.read_i64_slow()?
+}
+
+@cold
+priv fn std.json.Pull.read_f64_slow(mut p: std.json.Pull) -> f64 fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let at: u64 = p.value_start()
+    let v = json_get_f64_delim(p.src, mut at, "f64", delim_for_depth(p.depth), p.surrogates)?
+    p.at = at
+    p.after_value()
+    v
+}
+
+/// Validates and consumes a finite RFC 8259 number as IEEE-754 `f64` at the parser's value
+/// position. Zero heap allocations.
+@inline(always)
+pub fn std.json.Pull.read_f64(mut p: std.json.Pull) -> f64 fails { std.json.Bad } {
+    if p.kind == PULL_KIND_NUMBER {
+        let v: f64 = 0.0
+        let next: u64 = try_parse_f64_in(p.src, p.at, delim_for_depth(p.depth), mut v)
+        if next != 0u64 {
+            p.at = next
+            p.after_value()
+            return v
+        }
+    }
+    p.read_f64_slow()?
+}
+
+@cold
+priv fn pull_bad_str_end(p: std.json.Pull, end: u64) -> std.json.Bad {
+    let tmp: u64 = end
+    let exp: str = if p.is_obj_level(p.depth - 1u64) { "`,` or `}`" } else { "`,` or `]`" }
+    json_bad_punct_at(p.src, mut tmp, end, exp)
+}
+
+@cold
+priv fn std.json.Pull.string_start_slow(p: std.json.Pull) -> u64 fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let start = p.value_start()
+    if start >= p.src.len() || p.src[start] != '"' {
+        let tmp = start
+        fail json_bad_at_delim(p.src, mut tmp, start, "str", delim_for_depth(p.depth))
+    }
+    start
+}
+
+@inline(always)
+priv fn std.json.Pull.after_string(mut p: std.json.Pull, start: u64, end: u64) fails { std.json.Bad } {
+    if end == start { fail json_bad_str_at(p.src, start, "str", p.surrogates) }
+    if p.depth > 0 && !json_at_value_end(p.src, end) {
+        fail pull_bad_str_end(p, end)
+    }
+    p.at = end
+    p.after_value()
+}
+
+/// Validates and consumes a JSON string, returning its zero-copy unquoted raw byte slice.
+/// Rejects raw controls, bad escapes, invalid UTF-8, and unpaired surrogates under `Surrogates.Reject`.
+/// Zero heap allocations.
+@inline(always) @overflow(wrap)
+pub fn std.json.Pull.read_str_raw(mut p: std.json.Pull) -> [u8] fails { std.json.Bad } {
+    let start = if p.kind == PULL_KIND_STR { p.at } else { p.string_start_slow()? }
+    let end = pull_str_end(p.src, start, p.surrogates)
+    p.after_string(start, end)?
+    p.src[start + 1..end - 1]
+}
+
+/// Validates and consumes a string, borrowing its decoded UTF-8 bytes. Plain strings
+/// borrow the input. Escaped strings reuse `scratch`, replacing its contents. Lone
+/// surrogate escapes follow the parser's `Surrogates` policy, as in [[std.json.Pull.read_str]]. On error
+/// the parser keeps its offset and `scratch` may contain a partial result.
+@inline(always) @overflow(wrap)
+pub fn std.json.Pull.read_str_bytes(
+    mut p: std.json.Pull, mut scratch: std.bytes.Bytes,
+) -> [u8] from { p, scratch } fails { std.json.Bad } {
+    let start = if p.kind == PULL_KIND_STR { p.at } else { p.string_start_slow()? }
+    let span = pull_decode_string(p.src, start, p.surrogates, mut scratch)
+    p.after_string(start, span.end)?
+    if span.has_escape { return scratch.view_of() }
+    p.src[start + 1..span.end - 1]
+}
+
+@inline(always) @overflow(wrap)
+priv fn pull_decode_string(src: [u8], start: u64, surrogates: std.json.Surrogates, mut scratch: std.bytes.Bytes) -> std.json.StringSpan {
+    let stop = pull_str_stop(src, start + 1)
+    if stop < src.len() && src[stop] == '"' {
+        return std.json.StringSpan { end: stop + 1, has_escape: false }
+    }
+    pull_decode_tail(src, start, stop, surrogates, mut scratch)
+}
+
+/// Resume after the plain ASCII prefix. Keep borrowing until the first escape,
+/// then copy each plain run once and write each decoded scalar straight to scratch.
+@cold
+priv fn pull_decode_tail(src: [u8], start: u64, stop: u64, surrogates: std.json.Surrogates, mut scratch: std.bytes.Bytes) -> std.json.StringSpan {
+    let invalid = std.json.StringSpan { end: start, has_escape: false }
+    let n = src.len()
+    let run = start + 1
+    let i = stop
+    let escaped = false
+    while i < n {
+        if src[i] >= 128 {
+            let next = std.json.find_escape(src, i)
+            if next >= n || !json_is_valid_utf8(src[i..next]) { return invalid }
+            i = next
+        }
+        if src[i] == '"' {
+            if escaped && run < i { scratch.push_bytes(src[run..i]) }
+            return std.json.StringSpan { end: i + 1, has_escape: escaped }
+        }
+        if src[i] != '\\' { return invalid }
+        if !escaped {
+            scratch.clear()
+            escaped = true
+        }
+        if run < i { scratch.push_bytes(src[run..i]) }
+        while i < n && src[i] == '\\' {
+            let cp = decode_escape_with(src, mut i, n, surrogates)
+            if cp == UNESCAPE_BAD { return invalid }
+            let _ = scratch.push_scalar(cp)
+        }
+        run = i
+        i = pull_str_stop(src, i)
+    }
+    invalid
+}
+
+@cold @overflow(wrap)
+priv fn std.json.Pull.read_str_from(mut p: std.json.Pull, start: u64, stop: u64) -> str fails { std.json.Bad } {
+    let at: u64 = p.at
+    let s: str = get_str_from_with(p.src, mut at, start, stop, p.surrogates)?
+    if p.depth > 0u64 && !json_at_value_end(p.src, at) {
+        fail pull_bad_str_end(p, at)
+    }
+    p.at = at
+    p.after_value()
+    s
+}
+
+@cold @overflow(wrap)
+priv fn std.json.Pull.read_str_slow(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if !p.at_value() { fail cursor_not_value_err(p.at) }
+    let n: u64 = p.src.len
+    let start: u64 = p.value_start()
+    if start < n && p.src[start] == '"' {
+        let stop: u64 = pull_str_stop(p.src, start + 1u64)
+        if stop < n && p.src[stop] == '"' {
+            let fend: u64 = stop + 1u64
+            if p.depth > 0u64 && !json_at_value_end(p.src, fend) {
+                fail pull_bad_str_end(p, fend)
+            }
+            p.at = fend
+            p.after_value()
+            if stop == start + 1u64 { return "" }
+            return json_raw_str(p.src[start + 1u64 .. stop])
+        }
+        return p.read_str_from(start, stop)?
+    }
+    let tmp: u64 = start
+    fail json_bad_at(p.src, mut tmp, start, "str")
+}
+
+/// Validates, consumes, and unescapes a JSON string (honoring the parser's `Surrogates` policy) at the
+/// parser's value position into an owned `str` (inline up to 23 bytes; longer strings allocate,
+/// matching [[std.json.Cursor.as_str]]). Use [[std.json.Pull.read_str_raw]] for a zero-copy raw
+/// byte slice.
+@inline(always) @overflow(wrap)
+pub fn std.json.Pull.read_str(mut p: std.json.Pull) -> str fails { std.json.Bad } {
+    if p.kind != PULL_KIND_STR { return p.read_str_slow()? }
+    let start: u64 = p.at
+    let stop: u64 = pull_str_stop(p.src, start + 1u64)
+    if stop >= p.src.len || p.src[stop] != '"' {
+        return p.read_str_from(start, stop)?
+    }
+    let fend: u64 = stop + 1u64
+    if p.depth > 0u64 && !json_at_value_end(p.src, fend) {
+        fail pull_bad_str_end(p, fend)
+    }
+    p.at = fend
+    p.after_value()
+    if stop == start + 1u64 { return "" }
+    json_raw_str(p.src[start + 1u64 .. stop])
+}
+
+/// Validates and consumes one complete JSON value at the parser's value position, returning
+/// its trimmed raw RFC 8259 byte slice (matching [[std.json.Cursor.raw]]). Useful for handing a
+/// subtree straight to [[std.json.Value.parse_bytes]], [[std.json.Cursor.new]], or
+/// [[std.json.decode_bytes]]. Zero heap allocations.
+@inline
+pub fn std.json.Pull.read_raw(mut p: std.json.Pull) -> [u8] fails { std.json.Bad } {
+    if p.kind >= PULL_KIND_NONE && !p.at_value() { fail cursor_not_value_err(p.at) }
+    let start: u64 = if p.kind < PULL_KIND_NONE { p.at } else { p.value_start() }
+    let end: u64 = start
+    skip_value_core_with(p.src, mut end, p.depth, delim_for_depth(p.depth), p.surrogates)?
+    if p.depth > 0u64 && !json_at_value_end(p.src, end) { fail pull_bad_str_end(p, end) }
+    p.at = end
+    p.after_value()
+    p.src[start..end]
+}
+
+/// Decodes and consumes one complete JSON value at the parser's value position using `T`'s
+/// [[std.Json]] implementation (for example `p.decode<std.json.Value>()` or a derived record),
+/// enforcing `std.json.MAX_DEPTH` from the parser's current depth. Bounds the value with
+/// [[std.json.Pull.read_raw]]'s concatenation/delimiter contract first and requires `T` to
+/// consume the entire bounded value. On failure the parser is unchanged.
+@inline
+pub fn std.json.Pull.decode<T: std.Json>(mut p: std.json.Pull) -> T fails { std.json.Bad } {
+    if p.kind >= PULL_KIND_NONE && !p.at_value() { fail cursor_not_value_err(p.at) }
+    let delim: ScalarDelim = delim_for_depth(p.depth)
+    let start: u64 = if p.kind < PULL_KIND_NONE { p.at } else { p.value_start() }
+    let end: u64 = start
+    skip_value_core_with(p.src, mut end, p.depth, delim, p.surrogates)?
+    if p.depth > 0u64 && !json_at_value_end(p.src, end) { fail pull_bad_str_end(p, end) }
+    let v: T = json_decode_bounded<T>(p.src, start, end, p.depth, delim)?
+    p.at = end
+    p.after_value()
+    v
+}
+
+priv fn std.json.Pull.skip_value_other(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.kind >= PULL_KIND_NONE && !p.at_value() { fail cursor_not_value_err(p.at) }
+    let start: u64 = if p.kind < PULL_KIND_NONE { p.at } else { p.value_start() }
+    if start < p.src.len && p.src[start] == '"' {
+        let end: u64 = pull_str_end(p.src, start, p.surrogates)
+        if end == start {
+            fail json_bad_str_at(p.src, start, "a JSON value", p.surrogates)
+        }
+        if p.depth > 0u64 && !json_at_value_end(p.src, end) { fail pull_bad_str_end(p, end) }
+        p.at = end
+        p.after_value()
+        return
+    }
+    let end: u64 = start
+    skip_value_core_with(p.src, mut end, p.depth, delim_for_depth(p.depth), p.surrogates)?
+    if p.depth > 0u64 && !json_at_value_end(p.src, end) { fail pull_bad_str_end(p, end) }
+    p.at = end
+    p.after_value()
+}
+
+/// Skips one complete unread JSON value at the parser's value position, strictly validating
+/// RFC 8259, UTF-8, escapes (honoring `Surrogates`), and `std.json.MAX_DEPTH`. Zero heap allocations.
+@inline(always) @overflow(wrap)
+pub fn std.json.Pull.skip_value(mut p: std.json.Pull) fails { std.json.Bad } {
+    if p.kind == PULL_KIND_STR {
+        let start: u64 = p.at
+        let end: u64 = pull_str_end(p.src, start, p.surrogates)
+        if end == start {
+            fail json_bad_str_at(p.src, start, "a JSON value", p.surrogates)
+        }
+        if p.depth > 0u64 && !json_at_value_end(p.src, end) { fail pull_bad_str_end(p, end) }
+        p.at = end
+        p.after_value()
+        return
+    }
+    p.skip_value_other()?
+}
+
+/// 8-byte SWAR and scalar tail for [[pull_str_stop]] when fewer than 32 bytes remain before EOF.
+@cold @overflow(wrap)
+priv fn pull_str_stop_tail(src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = from
+    while n >= 8u64 && i <= n - 8u64 {
+        let m: u64 = swar_stop(std.bytes.load_u64_le(src, i))
+        if m != 0u64 { return i + (m.trailing_zeros() >> 3u64) }
+        i += 8u64
+    }
+    while i < n {
+        let c: u8 = src[i]
+        if c == '"' || c == '\\' || c < ' ' || c >= 0x80u8 { return i }
+        i += 1u64
+    }
+    n
+}
+
+/// Plain string runs end on a quote, a backslash, a control byte or a high byte.
+/// The high bit of `x - 32` catches every control byte that wraps below zero.
+@inline(always) @overflow(wrap)
+priv fn pull_stop_mask(x: simd<u8, 32>) -> u32 {
+    let space = std.simd.u8x32.splat(32)
+    let high = std.simd.u8x32.splat(128)
+    let quote = std.simd.u8x32.splat('"')
+    let slash = std.simd.u8x32.splat('\\')
+    ((((x - space) | x) >= high) | (x == quote) | (x == slash)).bitmask()
+}
+
+/// After a line break, one load often covers both the indentation and the key.
+/// The first non-space must be the opening quote. Discard that stop; if the next
+/// stop is also a quote the whole key is plain ASCII. Otherwise resume the usual
+/// string scanner at the opening quote. An end of zero means "not scanned".
+@inline(always) @overflow(wrap)
+priv fn pull_key_start(src: [u8], pos: u64) -> (u64, u64) {
+    if src.len() > 32 && pos < src.len() - 32 && src[pos] == '\n' {
+        let from = pos + 1
+        let x = std.simd.u8x32.load(src, from)
+        let nonspace = (x != std.simd.u8x32.splat(32)).bitmask()
+        if nonspace != 0 {
+            let start = from + nonspace.trailing_zeros().to_u64()
+            if src[start] == '"' {
+                let stops = pull_stop_mask(x)
+                let tail = stops & (stops - 1)
+                if tail != 0 {
+                    let end = from + tail.trailing_zeros().to_u64()
+                    if src[end] == '"' { return (start, end + 1) }
+                }
+                return (start, 0)
+            }
+        }
+    }
+    (pull_skip_ws(src, pos), 0)
+}
+
+/// Single-pass `u8x32` scanner returning the offset of the first byte at or after `from` that
+/// ends a plain ASCII JSON string run (`"`, `\`, `< 0x20`, or `>= 0x80`), or `src.len` if none.
+@inline(always) @overflow(wrap)
+priv fn pull_str_stop(src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len
+    let i: u64 = from
+    if n >= 32u64 {
+        let lim32: u64 = n - 32u64
+        if i <= lim32 {
+            while i <= lim32 {
+                let x: simd<u8, 32> = std.simd.u8x32.load(src, i)
+                let mask = pull_stop_mask(x)
+                if mask != 0u32 { return i + mask.trailing_zeros().to_u64() }
+                i += 32u64
+            }
+        }
+    }
+    pull_str_stop_tail(src, i)
+}
+
+@cold @overflow(wrap)
+priv fn pull_str_end_slow(src: [u8], start: u64, stop: u64, surrogates: std.json.Surrogates) -> u64 {
+    let has_escape: bool = false
+    valid_string_end_from(src, start, stop, surrogates, mut has_escape)
+}
+
+/// Offset past the closing `"` of a validated RFC 8259 JSON string starting at `start`, or
+/// `start` when unclosed or invalid. Plain ASCII runs finish in a single `u8x32` pass; escapes,
+/// control bytes, and UTF-8 bytes `>= 0x80` resume validation at the first hit without rescanning.
+@inline(always) @overflow(wrap)
+priv fn pull_str_end(src: [u8], start: u64, surrogates: std.json.Surrogates) -> u64 {
+    let stop: u64 = pull_str_stop(src, start + 1u64)
+    if stop < src.len && src[stop] == '"' { return stop + 1u64 }
+    pull_str_end_slow(src, start, stop, surrogates)
+}
+
+/// Prepares a key matcher for `want`. Zero heap allocations for keys up to 23 bytes.
+@inline
+pub fn std.json.KeyNeedle.new(want: str) -> std.json.KeyNeedle {
+    let kb: [u8] = want
+    let n: u64 = kb.len
+    let head: u64 = if n >= 8u64 { std.bytes.load_u64_le(kb, 0)
+        } else if n >= 4u64 { std.bytes.load_u32_le(kb, 0).to_u64()
+        } else {
+            let h: u64 = 0u64
+            let hi: u64 = 0u64
+            while hi < n {
+                h |= kb[hi].to_u64() << (hi * 8u64)
+                hi += 1u64
+            }
+            h
+        }
+    let tail: u64 = if n >= 8u64 { std.bytes.load_u64_le(kb, n - 8u64)
+        } else if n >= 4u64 { std.bytes.load_u32_le(kb, n - 4u64).to_u64()
+        } else { head }
+    let plain: bool = std.json.find_escape(kb, 0u64) == n
+    std.json.KeyNeedle { len: n, head: head, tail: tail, plain: plain, key: want.clone() }
+}
+
+/// Whether a validated raw JSON key body `raw` equals the prepared needle's unescaped key,
+/// handling arbitrary RFC 8259 escapes and all key lengths. Zero heap allocations.
+@inline(always)
+pub fn std.json.KeyNeedle.eq_raw(n: std.json.KeyNeedle, raw: [u8]) -> bool {
+    if !n.plain { return json_raw_key_eq(raw, n.key) }
+    let len: u64 = n.len
+    let rn: u64 = raw.len
+    if rn != len {
+        if rn > len && len > 0u64 && (raw[0] == (n.head & 0xffu64).to_u8() || raw[0] == '\\') {
+            return json_raw_key_eq_escaped(raw, n.key)
+        }
+        return false
+    }
+    if len == 0u64 { return true }
+    if len >= 8u64 {
+        if std.bytes.load_u64_le(raw, 0) != n.head { return false }
+        if len == 8u64 { return true }
+        if len <= 16u64 { return std.bytes.load_u64_le(raw, len - 8u64) == n.tail }
+        if std.bytes.load_u64_le(raw, len - 8u64) != n.tail { return false }
+        return json_slices_eq(raw, 0, n.key, 0, len)
+    }
+    if len < 4u64 {
+        let mid: u64 = len >> 1
+        let last: u64 = len - 1u64
+        return raw[0] == (n.head & 0xffu64).to_u8()
+            && raw[mid] == ((n.head >> (mid * 8u64)) & 0xffu64).to_u8()
+            && raw[last] == ((n.head >> (last * 8u64)) & 0xffu64).to_u8()
+    }
+    std.bytes.load_u32_le(raw, 0).to_u64() == (n.head & 0xffff_ffffu64)
+        && std.bytes.load_u32_le(raw, len - 4u64).to_u64() == (n.tail & 0xffff_ffffu64)
+}

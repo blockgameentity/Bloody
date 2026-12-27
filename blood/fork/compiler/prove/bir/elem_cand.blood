@@ -1,0 +1,576 @@
+/// Local integer-element container candidate discovery and shared-init pruning for two-pass proof.
+namespace blood.prove;
+
+@inline priv fn vb_elem_cand_at(cands: Vec<ElemCand>, slot: u32) -> ElemCand {
+    let si = slot.to_u64()
+    if si < cands.len() { cands[si] } else { ElemCand.None }
+}
+
+@inline priv fn vb_elem_cand_scalar(c: ElemCand) -> Option<compiler.BirScalar> {
+    match c {
+        ElemCand.Array { scalar } | ElemCand.Buf { scalar } | ElemCand.WrapBuf { scalar } => Option.Some { value: scalar }
+        ElemCand.None => Option.None
+    }
+}
+
+@inline priv fn vb_proj_is_field0(projs: Vec<compiler.BirProj>, at: u64) -> bool {
+    at < projs.len() && projs[at] is compiler.BirProj.Field { field_idx: 0u64, .. }
+}
+
+@inline priv fn vb_proj_is_index(projs: Vec<compiler.BirProj>, at: u64) -> bool {
+    at < projs.len() && projs[at] is compiler.BirProj.Index
+}
+
+priv fn vb_elem_is_buf_place(c: ElemCand, place: compiler.BirPlace) -> bool {
+    match c {
+        ElemCand.Buf { .. } => place.projections.len() == 0u64
+        ElemCand.WrapBuf { .. } => place.projections.len() == 1u64 && vb_proj_is_field0(place.projections, 0u64)
+        ElemCand.Array { .. } | ElemCand.None => false
+    }
+}
+
+priv fn vb_elem_is_whole_place(c: ElemCand, place: compiler.BirPlace) -> bool {
+    match c {
+        ElemCand.Array { .. } | ElemCand.Buf { .. } => place.projections.len() == 0u64
+        ElemCand.WrapBuf { .. } => place.projections.len() == 0u64 || (place.projections.len() == 1u64 && vb_proj_is_field0(place.projections, 0u64))
+        ElemCand.None => false
+    }
+}
+
+priv fn vb_elem_is_index_place(c: ElemCand, place: compiler.BirPlace) -> bool {
+    match c {
+        ElemCand.Array { .. } | ElemCand.Buf { .. } => place.projections.len() == 1u64 && vb_proj_is_index(place.projections, 0u64)
+        ElemCand.WrapBuf { .. } => place.projections.len() == 2u64 && vb_proj_is_field0(place.projections, 0u64) && vb_proj_is_index(place.projections, 1u64)
+        ElemCand.None => false
+    }
+}
+
+@inline priv fn vb_elem_mark_bad(cands: Vec<ElemCand>, mut bad: Vec<bool>, ns: u64, slot: u32) {
+    let si = slot.to_u64()
+    if si < cands.len() && !(cands[si] is ElemCand.None) { vb_mark_exp(mut bad, ns, si) }
+}
+
+priv fn vb_elem_int_scalar(types: Vec<compiler.BirTypeNode>, ty: u32) -> Option<compiler.BirScalar> {
+    let tu = ty.to_u64()
+    if tu < types.len() && types[tu] is compiler.BirTypeNode.Scalar { scalar } && compiler.is_int(scalar) {
+        Option.Some { value: scalar }
+    } else { Option.None }
+}
+
+priv fn vb_elem_slot_cand(m: compiler.BirModule, mut om: OwnMemo, sl: compiler.BirSlot) -> ElemCand {
+    if sl.guarded || !(sl.kind is compiler.BirSlotKind.Local || sl.kind is compiler.BirSlotKind.Temp) { return ElemCand.None }
+    let tu = sl.ty.to_u64()
+    if tu >= m.types.len() { return ElemCand.None }
+    let raw = match m.types[tu] {
+        compiler.BirTypeNode.Array { elem, .. } => match vb_elem_int_scalar(m.types, elem) {
+            Option.Some { value: scalar } => ElemCand.Array { scalar }
+            Option.None => ElemCand.None
+        }
+        compiler.BirTypeNode.Buf { elem } => match vb_elem_int_scalar(m.types, elem) {
+            Option.Some { value: scalar } => ElemCand.Buf { scalar }
+            Option.None => ElemCand.None
+        }
+        compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(om.abi, def) {
+            Option.Some { value: row } if row.to_u64() < m.structs.len() => {
+                let st = m.structs[row.to_u64()]
+                if !(st.repr is compiler.BirRepr.Union) && !st.interior_mut && st.fields.len() == 1u64 {
+                    let f0 = st.fields[0].ty.to_u64()
+                    if f0 < m.types.len() && m.types[f0] is compiler.BirTypeNode.Buf { elem } {
+                        match vb_elem_int_scalar(m.types, elem) {
+                            Option.Some { value: scalar } => ElemCand.WrapBuf { scalar }
+                            Option.None => ElemCand.None
+                        }
+                    } else { ElemCand.None }
+                } else { ElemCand.None }
+            }
+            _ => ElemCand.None
+        }
+        _ => ElemCand.None
+    }
+    if raw is ElemCand.None || compiler.interior_mut(m, mut om.abi, sl.ty) { ElemCand.None } else { raw }
+}
+
+@inline priv fn vb_sat_inc_u8(mut xs: Vec<u8>, idx: u32) {
+    let i = idx.to_u64()
+    if i < xs.len() && xs[i] < 2u8 { xs[i] = xs[i] + 1u8 }
+}
+
+priv const ELEM_EXPECT_ARRAY: u8 = 1u8
+priv const ELEM_EXPECT_BUF: u8 = 2u8
+priv const ELEM_EXPECT_WRAP: u8 = 3u8
+priv const ELEM_INIT_MAX_DEPTH: u32 = 4u32
+
+@derive(Copy)
+priv enum ElemInitStep {
+    Forward { src: u32, next_expect: u8 }
+    Leaf
+    Opaque
+}
+
+@inline priv fn vb_elem_place_expect(cand: ElemCand, place: compiler.BirPlace) -> u8 {
+    match cand {
+        ElemCand.Array { .. } => ELEM_EXPECT_ARRAY
+        ElemCand.Buf { .. } => ELEM_EXPECT_BUF
+        ElemCand.WrapBuf { .. } => if place.projections.len() == 0u64 { ELEM_EXPECT_WRAP } else { ELEM_EXPECT_BUF }
+        ElemCand.None => 0u8
+    }
+}
+
+priv const RESERVED_BUF_TOUCH_OP: u8 = 1
+priv const RESERVED_BUF_TOUCH_OWN: u8 = 2
+priv const RESERVED_BUF_TOUCH_DROP: u8 = 4
+
+/// Per-slot phase computed in one forward pass over `f.blocks` for `vb_reserved_buf_init_src`.
+@derive(Copy)
+priv enum ReservedBufSlot {
+    Empty { last_drop_bb: Option<u64> }
+    Init { block: u64, src: u32, saw_grow_u8: bool }
+    Taken { block: u64, ii: u64, reg: u32, src: u32, saw_grow_u8: bool }
+    Bad
+}
+
+@inline priv fn ReservedBufSlot.slot_eligible(sl: compiler.BirSlot) -> bool {
+    !sl.guarded && sl.kind is .Local | .Temp
+}
+
+priv fn ReservedBufSlot.take_info(inst: compiler.BirInst) -> Option<(u32, u32)> {
+    let (sb, dst) = match inst.op {
+        .TakeSlot { dst, slot } => (slot, dst)
+        .LoadPlace { dst, place } if place.projections.len() == 0 => (place.root, dst)
+        _ => return .None
+    }
+    let own_ok = match inst.ownership {
+        .None => true
+        .Some(.Take { dst: od, access: .Root(at) } | .Copy { dst: od, access: .Root(at) }) =>
+            od == dst && at.root == sb && at.projections.len() == 0
+        _ => false
+    }
+    if own_ok { .Some((sb, dst)) } else { .None }
+}
+
+priv fn ReservedBufSlot.store_own_ok(ownership: Option<compiler.OwnershipOp>, sb: u32, src: u32) -> bool {
+    match ownership {
+        .None => true
+        .Some(.Fill { access: .Root(at), src: osrc } | .Replace { access: .Root(at), src: osrc }) =>
+            at.root == sb && at.projections.len() == 0 && compiler.operand_reg(osrc) == src
+        _ => false
+    }
+}
+
+@inline priv fn ReservedBufSlot.mark_touch(slot: u32, bit: u8, mut flags: Vec<u8>, mut touched: Vec<u32>) {
+    let su = slot.to_u64()
+    if su < flags.len() {
+        if flags[su] == 0 { touched.push(slot) }
+        flags[su] = flags[su] | bit
+    }
+}
+
+priv fn ReservedBufSlot.build_index(f: compiler.BirFunction) -> Vec<ReservedBufSlot> {
+    let ns = f.slots.len()
+    let slots: Vec<ReservedBufSlot> = Vec.with_capacity(ns)
+    for sl in f.slots {
+        slots.push(if ReservedBufSlot.slot_eligible(sl) { .Empty { last_drop_bb: .None } } else { .Bad })
+    }
+    let flags: Vec<u8> = Vec.filled(ns, 0)
+    let touched: Vec<u32> = []
+    for bi in 0..f.blocks.len() {
+        let insts = f.blocks[bi].insts
+        for ii in 0..insts.len() {
+            let inst = insts[ii]
+            let _ = compiler.any_op_bare_slot(inst.op, { s =>
+                ReservedBufSlot.mark_touch(s, RESERVED_BUF_TOUCH_OP, mut flags, mut touched)
+                false
+            })
+            compiler.for_each_op_place(inst.op, { p, _ =>
+                ReservedBufSlot.mark_touch(p.root, RESERVED_BUF_TOUCH_OP, mut flags, mut touched)
+            })
+            match inst.ownership {
+                .Some(.Drop { access, .. }) =>
+                    ReservedBufSlot.mark_touch(vb_mem_root(access), RESERVED_BUF_TOUCH_OWN | RESERVED_BUF_TOUCH_DROP, mut flags, mut touched)
+                .Some(.Read { access, .. } | .Copy { access, .. } | .Take { access, .. } | .Lend { access, .. }
+                    | .Fill { access, .. } | .Replace { access, .. } | .BeginEdit { access, .. }
+                    | .CommitEdit { access, .. }) =>
+                    ReservedBufSlot.mark_touch(vb_mem_root(access), RESERVED_BUF_TOUCH_OWN, mut flags, mut touched)
+                .Some(.ScopeEnd(_) | .CopyReg { .. } | .LendValue { .. } | .End(_) | .DropValue(_)) | .None => ()
+            }
+            for sb in touched {
+                let su = sb.to_u64()
+                let fl = flags[su]
+                flags[su] = 0
+                let cur = slots[su]
+                if cur is .Bad { continue }
+                let touches_own = (fl & RESERVED_BUF_TOUCH_OWN) != 0
+                let is_own_drop = (fl & RESERVED_BUF_TOUCH_DROP) != 0
+                let is_drop = (inst.op is .DropSlot(slot) && slot == sb && (!touches_own || is_own_drop))
+                    || (inst.op is .ContractEnd && is_own_drop)
+                slots[su] = match cur {
+                    .Empty { last_drop_bb } =>
+                        if is_drop {
+                            .Empty { last_drop_bb: .Some(bi) }
+                        } else if inst.op is .StorePlace { place, src }
+                            && place.root == sb
+                            && place.projections.len() == 0
+                            && !(last_drop_bb is .Some(db) && db == bi)
+                            && ReservedBufSlot.store_own_ok(inst.ownership, sb, src)
+                        {
+                            .Init { block: bi, src, saw_grow_u8: false }
+                        } else {
+                            .Bad
+                        }
+                    .Init { block, src, saw_grow_u8 } =>
+                        if block != bi {
+                            .Bad
+                        } else if inst.op is .BufGrowU8 { place, .. }
+                            && place.root == sb
+                            && place.projections.len() == 0
+                            && !touches_own
+                        {
+                            .Init { block, src, saw_grow_u8: true }
+                        } else if inst.op is .BufTruncate { place, .. }
+                            && place.root == sb
+                            && place.projections.len() == 0
+                            && !touches_own
+                        {
+                            cur
+                        } else if ReservedBufSlot.take_info(inst) is .Some((tsb, dst)) && tsb == sb {
+                            .Taken { block: bi, ii, reg: dst, src, saw_grow_u8 }
+                        } else {
+                            .Bad
+                        }
+                    .Taken { .. } => if is_drop { cur } else { .Bad }
+                    .Bad => .Bad
+                }
+            }
+            touched.clear()
+        }
+    }
+    slots
+}
+
+/// When `reg` at `(dbi, dii)` moves a fresh `Local`/`Temp` buffer slot `sb` initialized earlier in
+/// `dbi` by one whole-slot `StorePlace(sb, init_src)` followed only by `BufTruncate` (and, when
+/// `cand_sc` is not `U8`, `BufGrowU8`) reserves, with no other touches in `f` except qualifying
+/// `DropSlot` / `ContractEnd` drops in strictly earlier blocks or after `(dbi, dii)`, returns
+/// `init_src`. Populates `cache` lazily on the first eligible take so repeated lookups are `O(1)`.
+priv fn vb_reserved_buf_init_src(f: compiler.BirFunction, cand_sc: compiler.BirScalar, dbi: u64, dii: u64, reg: u32, mut cache: Option<Vec<ReservedBufSlot>>) -> Option<u32> {
+    if dbi >= f.blocks.len() || dii >= f.blocks[dbi].insts.len() { return .None }
+    let .Some((sb, dst)) = ReservedBufSlot.take_info(f.blocks[dbi].insts[dii]) else { return .None }
+    let su = sb.to_u64()
+    if dst != reg || su >= f.slots.len() || !ReservedBufSlot.slot_eligible(f.slots[su]) { return .None }
+    if cache is .None { cache = .Some(ReservedBufSlot.build_index(f)) }
+    let .Some(slots) = cache else { return .None }
+    match slots[su] {
+        .Taken { block, ii, reg: treg, src, saw_grow_u8 }
+            if block == dbi && ii == dii && treg == reg && (!saw_grow_u8 || !(cand_sc is .U8)) => .Some(src)
+        _ => .None
+    }
+}
+
+/// Single-step classification of `op` defining `reg` along the C25 container-initializer chain,
+/// shared by `vb_elem_prune_shared_inits` (fail-closed on `Opaque`) and `vb_reg_elem_acc`.
+priv fn vb_elem_init_step(f: compiler.BirFunction, cand_sc: compiler.BirScalar, dbi: u64, dii: u64, reg: u32, expect: u8, mut cache: Option<Vec<ReservedBufSlot>>) -> ElemInitStep {
+    let reg_types = f.reg_types
+    let op = f.blocks[dbi].insts[dii].op
+    match op {
+        compiler.BirOp.Copy { dst, src } => {
+            let ru = reg.to_u64(); let su = src.to_u64()
+            if dst == reg && ru < reg_types.len() && su < reg_types.len() && reg_types[ru] == reg_types[su] {
+                ElemInitStep.Forward { src, next_expect: expect }
+            } else { ElemInitStep.Opaque }
+        }
+        compiler.BirOp.MakeStruct { dst, fields, .. } => {
+            if dst == reg && expect == ELEM_EXPECT_WRAP && fields.len() == 1u64 {
+                ElemInitStep.Forward { src: fields[0], next_expect: ELEM_EXPECT_BUF }
+            } else { ElemInitStep.Opaque }
+        }
+        .TakeSlot { .. } | .LoadPlace { .. } if expect == ELEM_EXPECT_BUF => {
+            match vb_reserved_buf_init_src(f, cand_sc, dbi, dii, reg, mut cache) {
+                .Some(src) => .Forward { src, next_expect: ELEM_EXPECT_BUF }
+                .None => .Opaque
+            }
+        }
+        compiler.BirOp.BufNew { .. } | compiler.BirOp.BufFilled { .. } =>
+            if expect == ELEM_EXPECT_BUF { ElemInitStep.Leaf } else { ElemInitStep.Opaque }
+        compiler.BirOp.MakeArrayRepeat { .. } | compiler.BirOp.MakeTuple { .. } =>
+            if expect == ELEM_EXPECT_ARRAY { ElemInitStep.Leaf } else { ElemInitStep.Opaque }
+        _ => ElemInitStep.Opaque
+    }
+}
+
+/// Disqualify surviving candidate slots whose whole-place `StorePlace` initializer cannot be
+/// followed through the shared `vb_elem_init_step` contract: `Opaque` ops, more than
+/// `ELEM_INIT_MAX_DEPTH` hops, a mismatched expected kind/type, non-unique defs
+/// (`cfg_single_def`), extra uses, or ownership rows outside the matching op. Reuses `BirCfg`
+/// defs and reads (also closing pre-store `ByValue(..., Read)` escapes and duplicate
+/// `StorePlace` / `Fill(Consume)` aliasing).
+priv fn vb_elem_prune_shared_inits(f: compiler.BirFunction, cfg: BirCfg, dead_loads: Vec<(u32, u32)>, mut cands: Vec<ElemCand>) -> bool {
+    let nr = f.reg_types.len()
+    let uses = Vec.filled(nr, 0u8)
+    let has_reads = cfg.read_off.len() != 0u64
+    if has_reads {
+        let n_reads = cfg.read_off.get(cfg.read_off.len() - 1u64).to_u64()
+        for ri: u64 in 0..n_reads { vb_sat_inc_u8(mut uses, cfg.read_regs.get(ri)) }
+    }
+    let reads: Vec<u32> = []
+    for bi: u64 in 0..f.blocks.len() {
+        let blk = f.blocks[bi]
+        for inst in blk.insts {
+            if !has_reads {
+                reads.clear()
+                compiler.op_push_reads(inst.op, mut reads)
+                if inst.ownership is Option.Some { value: own } { vb_own_push_reads(own, mut reads) }
+                for r in reads { vb_sat_inc_u8(mut uses, r) }
+            }
+            if inst.ownership is Option.Some { value: own } {
+                match own {
+                    compiler.OwnershipOp.LendValue { src, .. } => {
+                        let i = src.to_u64()
+                        if i < nr { uses[i] = 2u8 }
+                    }
+                    compiler.OwnershipOp.CommitEdit { src, .. } => {
+                        let i = compiler.operand_reg(src).to_u64()
+                        if i < nr { uses[i] = 2u8 }
+                    }
+                    compiler.OwnershipOp.CopyReg { dst, src } => {
+                        let sr = compiler.operand_reg(src)
+                        if !(inst.op is compiler.BirOp.Copy { dst: cd, src: cs } && cd == dst && cs == sr) {
+                            let i = sr.to_u64()
+                            if i < nr { uses[i] = 2u8 }
+                        }
+                    }
+                    compiler.OwnershipOp.Fill { src, .. } | compiler.OwnershipOp.Replace { src, .. } => {
+                        let sr = compiler.operand_reg(src)
+                        if !(inst.op is compiler.BirOp.StorePlace { src: ss, .. } && ss == sr) {
+                            let i = sr.to_u64()
+                            if i < nr { uses[i] = 2u8 }
+                        }
+                    }
+                    // DropValue.src is already counted via vb_own_push_reads in both read branches.
+                    compiler.OwnershipOp.Read | compiler.OwnershipOp.Take | compiler.OwnershipOp.Copy
+                    | compiler.OwnershipOp.Lend | compiler.OwnershipOp.End | compiler.OwnershipOp.Drop
+                    | compiler.OwnershipOp.ScopeEnd | compiler.OwnershipOp.BeginEdit | compiler.OwnershipOp.DropValue => ()
+                }
+            }
+        }
+        match blk.term {
+            compiler.BirTerminator.Branch { cond: r, .. }
+            | compiler.BirTerminator.Switch { discr: r, .. }
+            | compiler.BirTerminator.Return { value: r, .. } => vb_sat_inc_u8(mut uses, r)
+            compiler.BirTerminator.Jump | compiler.BirTerminator.Trap | compiler.BirTerminator.Interrupt => ()
+        }
+    }
+    for (slot, dst) in dead_loads {
+        let si = slot.to_u64(); let du = dst.to_u64()
+        if si < cands.len() && (du >= nr || uses[du] != 0u8) {
+            cands[si] = ElemCand.None
+        }
+    }
+    let reserved_bufs: Option<Vec<ReservedBufSlot>> = .None
+    for blk in f.blocks {
+        for inst in blk.insts {
+            let compiler.BirOp.StorePlace { place, src } = inst.op else { continue }
+            let si = place.root.to_u64()
+            if si >= cands.len() || cands[si] is ElemCand.None { continue }
+            if !vb_elem_is_whole_place(cands[si], place) { continue }
+            let Option.Some { value: cand_sc } = vb_elem_cand_scalar(cands[si]) else { cands[si] = ElemCand.None; continue }
+            let cur = src
+            let expect = vb_elem_place_expect(cands[si], place)
+            let ok = false
+            for _: u32 in 0..(ELEM_INIT_MAX_DEPTH + 1u32) {
+                let ru = cur.to_u64()
+                if ru >= nr || !cfg_single_def(cfg, cur) || uses[ru] != 1u8 { break }
+                let dbi = cfg.def_block.get(ru).to_u64()
+                let dii = cfg.def_inst.get(ru).to_u64()
+                if dbi >= f.blocks.len() || dii >= f.blocks[dbi].insts.len() { break }
+                match vb_elem_init_step(f, cand_sc, dbi, dii, cur, expect, mut reserved_bufs) {
+                    ElemInitStep.Forward { src: prev, next_expect } => { cur = prev; expect = next_expect }
+                    ElemInitStep.Leaf => { ok = true; break }
+                    ElemInitStep.Opaque => break
+                }
+            }
+            if !ok { cands[si] = ElemCand.None }
+        }
+    }
+    for c in cands {
+        if !(c is ElemCand.None) { return true }
+    }
+    false
+}
+
+/// Unexposed `Local`/`Temp` integer `Array`, `Buf`, or single-field `Buf`-wrapper slots whose every
+/// use fits the strict C25 allow-list in a body free of raw-memory, host-IO, or non-marker C calls.
+priv fn vb_compute_slot_elem_cand_with_cfg(m: compiler.BirModule, f: compiler.BirFunction, cfg: BirCfg, mut om: OwnMemo) -> Vec<ElemCand> {
+    let ns = f.slots.len()
+    if ns == 0u64 { return [] }
+    let cands: Vec<ElemCand> = []
+    let any_cand = false
+    for si: u64 in 0..ns {
+        let c = vb_elem_slot_cand(m, mut om, f.slots[si])
+        if !(c is ElemCand.None) {
+            if !any_cand { cands = Vec.filled(ns, ElemCand.None); any_cand = true }
+            cands[si] = c
+        }
+    }
+    if !any_cand { return [] }
+    let bad: Vec<bool> = []
+    let dead_loads: Vec<(u32, u32)> = []
+    let has_read = Vec.filled(ns, false)
+    for b in f.blocks {
+        for inst in b.insts {
+            if vb_op_bails_slot_isolation(inst.op) { return [] }
+            match inst.op {
+                compiler.BirOp.AtomicAddr => return []
+                compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, take, .. } => {
+                    let c = vb_elem_cand_at(cands, place.root)
+                    if !take && vb_elem_is_buf_place(c, place) { has_read[place.root.to_u64()] = true }
+                    else { vb_elem_mark_bad(cands, mut bad, ns, place.root) }
+                }
+                compiler.BirOp.BufGet { source: compiler.BirBufRead.Const { .. }, .. } => ()
+                compiler.BirOp.BufLen { source: compiler.BirBufRead.Place { place }, .. } => {
+                    if !vb_elem_is_buf_place(vb_elem_cand_at(cands, place.root), place) { vb_elem_mark_bad(cands, mut bad, ns, place.root) }
+                }
+                compiler.BirOp.BufLen { source: compiler.BirBufRead.Const { .. }, .. } => ()
+                compiler.BirOp.BufSlice { place, .. } | compiler.BirOp.BufStrView { place, .. } => {
+                    // Disqualify read-only slices/views until BIR enforces slice write authority (`b1835`).
+                    vb_elem_mark_bad(cands, mut bad, ns, place.root)
+                }
+                compiler.BirOp.SliceLen { place, .. } | compiler.BirOp.CheckBounds { place, .. } => {
+                    let c = vb_elem_cand_at(cands, place.root)
+                    if !(vb_elem_is_whole_place(c, place) || vb_elem_is_buf_place(c, place)) { vb_elem_mark_bad(cands, mut bad, ns, place.root) }
+                }
+                compiler.BirOp.LendPlace { place, .. } => {
+                    vb_elem_mark_bad(cands, mut bad, ns, place.root)
+                }
+                compiler.BirOp.Call { args, .. } | compiler.BirOp.CallFn { args, .. }
+                | compiler.BirOp.CCall { args, .. } | compiler.BirOp.MakeStackFn { captures: args, .. } => {
+                    for a in args {
+                        if a is compiler.BirCallArg.ByPlace { place, .. } {
+                            vb_elem_mark_bad(cands, mut bad, ns, place.root)
+                        }
+                    }
+                }
+                compiler.BirOp.LoadPlace { dst, place } => {
+                    let c = vb_elem_cand_at(cands, place.root)
+                    if vb_elem_is_index_place(c, place) {
+                        has_read[place.root.to_u64()] = true
+                    } else {
+                        let dead_borrow = vb_elem_is_whole_place(c, place) && match inst.ownership {
+                            Option.Some { value: compiler.OwnershipOp.Read { dst: od, access: compiler.BirMem.Root { at }, .. } } =>
+                                od == dst && at.root == place.root && vb_elem_is_whole_place(c, at)
+                            Option.Some { value: compiler.OwnershipOp.End { .. } } => true
+                            _ => false
+                        }
+                        if dead_borrow { dead_loads.push((place.root, dst)) }
+                        else { vb_elem_mark_bad(cands, mut bad, ns, place.root) }
+                    }
+                }
+                compiler.BirOp.StorePlace { place, .. } => {
+                    let c = vb_elem_cand_at(cands, place.root)
+                    if !(vb_elem_is_whole_place(c, place) || vb_elem_is_index_place(c, place)) { vb_elem_mark_bad(cands, mut bad, ns, place.root) }
+                }
+                compiler.BirOp.BufSet { place, .. } | compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. } => {
+                    if !vb_elem_is_buf_place(vb_elem_cand_at(cands, place.root), place) { vb_elem_mark_bad(cands, mut bad, ns, place.root) }
+                }
+                compiler.BirOp.DropSlot => ()
+                compiler.BirOp.TakeSlot { slot, .. } => {
+                    // Disqualify until `b1835` restores `ByPlace(_, Read)` so `own_sink` keeps `Infer`/`Check` parity.
+                    vb_elem_mark_bad(cands, mut bad, ns, slot)
+                }
+                compiler.BirOp.TakeRec { owner: slot, .. } => {
+                    vb_elem_mark_bad(cands, mut bad, ns, slot)
+                }
+                compiler.BirOp.BufTruncate { place, .. } => {
+                    if !vb_elem_is_buf_place(vb_elem_cand_at(cands, place.root), place) {
+                        vb_elem_mark_bad(cands, mut bad, ns, place.root)
+                    }
+                }
+                compiler.BirOp.BufGrowU8 { place, .. } => {
+                    let c = vb_elem_cand_at(cands, place.root)
+                    let ok = vb_elem_is_buf_place(c, place) && match vb_elem_cand_scalar(c) {
+                        Option.Some { value: sc } => !(sc is compiler.BirScalar.U8)
+                        Option.None => false
+                    }
+                    if !ok { vb_elem_mark_bad(cands, mut bad, ns, place.root) }
+                }
+                compiler.BirOp.ReadRecTag { place, .. } | compiler.BirOp.StrPush { place, .. } | compiler.BirOp.StoreLe { place, .. }
+                | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufDropFrom { place, .. }
+                | compiler.BirOp.BufCopyBytes { place, .. }
+                | compiler.BirOp.VolatileZero { place } | compiler.BirOp.RtBindBorrow { place, .. }
+                | compiler.BirOp.CryptoSha256Blocks { state: place, .. } | compiler.BirOp.CryptoAesCtrXor { dst: place, .. }
+                | compiler.BirOp.CryptoGhashBlocks { tag: place, .. } | compiler.BirOp.CryptoSha512Blocks { state: place, .. }
+                | compiler.BirOp.CryptoSha1Blocks { state: place, .. }
+                | compiler.BirOp.AtomicLoad { target: compiler.AtomTarget.Place { place }, .. }
+                | compiler.BirOp.AtomicStore { target: compiler.AtomTarget.Place { place }, .. }
+                | compiler.BirOp.AtomicRmw { target: compiler.AtomTarget.Place { place }, .. }
+                | compiler.BirOp.AtomicCmpXchg { target: compiler.AtomTarget.Place { place }, .. } => {
+                    vb_elem_mark_bad(cands, mut bad, ns, place.root)
+                }
+                compiler.BirOp.SwapPlaces { a, b } => {
+                    let ca = vb_elem_cand_at(cands, a.root)
+                    if !(a.root == b.root && vb_elem_is_index_place(ca, a) && vb_elem_is_index_place(ca, b)) {
+                        vb_elem_mark_bad(cands, mut bad, ns, a.root)
+                        vb_elem_mark_bad(cands, mut bad, ns, b.root)
+                    }
+                }
+                compiler.BirOp.LaneOp { place: Option.Some { value: place }, .. } => vb_elem_mark_bad(cands, mut bad, ns, place.root)
+                compiler.BirOp.LaneOp { place: Option.None, .. } => ()
+                compiler.BirOp.Const | compiler.BirOp.LoadConstDef | compiler.BirOp.QuoteDef | compiler.BirOp.Copy
+                | compiler.BirOp.Unary | compiler.BirOp.Binary | compiler.BirOp.Cast | compiler.BirOp.MathUnary
+                | compiler.BirOp.BlackBox | compiler.BirOp.LaneBinary | compiler.BirOp.LaneSplat | compiler.BirOp.LaneGet
+                | compiler.BirOp.ContractBegin | compiler.BirOp.ContractEnd | compiler.BirOp.UnwindBegin | compiler.BirOp.InterruptTake | compiler.BirOp.CpuHas | compiler.BirOp.UnwindEnd
+                | compiler.BirOp.TraceFail | compiler.BirOp.MonotonicNs | compiler.BirOp.WallNs | compiler.BirOp.PerfCounter
+                | compiler.BirOp.TestCheck | compiler.BirOp.TargetLinux | compiler.BirOp.SiteHere | compiler.BirOp.MakeStruct
+                | compiler.BirOp.MakeTuple | compiler.BirOp.MakeArrayRepeat | compiler.BirOp.ExtractField | compiler.BirOp.MakeEnum
+                | compiler.BirOp.ExtractEnumTag | compiler.BirOp.ExtractEnumField | compiler.BirOp.ConstructRec
+                | compiler.BirOp.StrConst | compiler.BirOp.StrLen | compiler.BirOp.StrSlice | compiler.BirOp.StrEq
+                | compiler.BirOp.StrByte | compiler.BirOp.StrConcat | compiler.BirOp.StrFromChar | compiler.BirOp.StrFromUtf8Unchecked
+                | compiler.BirOp.LoadLe | compiler.BirOp.SliceSub | compiler.BirOp.BufNew | compiler.BirOp.BufFilled
+                | compiler.BirOp.ArenaSave | compiler.BirOp.ArenaRestore | compiler.BirOp.ArenaAllocSlice | compiler.BirOp.ArenaEmptySlice
+                | compiler.BirOp.MakeFn | compiler.BirOp.RtLoadU8 | compiler.BirOp.RtLoadU64 | compiler.BirOp.RtMemcmp
+                | compiler.BirOp.RtAlloc | compiler.BirOp.RtStateGet
+                | compiler.BirOp.RtTrap | compiler.BirOp.AtomicFence
+                | compiler.BirOp.BufIntoStr
+                | compiler.BirOp.TypeSize | compiler.BirOp.CurrentTid | compiler.BirOp.TargetOs | compiler.BirOp.Crc32Ieee
+                | compiler.BirOp.CarryArith => ()
+                // Reachable only for ops already returned above by vb_op_bails_slot_isolation (or a future non-bail op omitted here); fail closed.
+                _ => return []
+            }
+            if inst.ownership is Option.Some { value: own } {
+                match own {
+                    compiler.OwnershipOp.Lend { access, .. }
+                    | compiler.OwnershipOp.BeginEdit { access, .. }
+                    | compiler.OwnershipOp.CommitEdit { access, .. }
+                    | compiler.OwnershipOp.Take { access, .. } => vb_elem_mark_bad(cands, mut bad, ns, vb_mem_root(access))
+                    compiler.OwnershipOp.Fill { access, src } | compiler.OwnershipOp.Replace { access, src } => {
+                        let r = vb_mem_root(access)
+                        let c = vb_elem_cand_at(cands, r)
+                        if !(c is ElemCand.None) {
+                            let ok = false
+                            if access is compiler.BirMem.Root { at } {
+                                if inst.op is compiler.BirOp.StorePlace { place, src: s_src } {
+                                    ok = at.root == place.root && at.projections.len() == place.projections.len()
+                                        && compiler.operand_reg(src) == s_src
+                                        && ((vb_elem_is_whole_place(c, at) && vb_elem_is_whole_place(c, place))
+                                            || (vb_elem_is_index_place(c, at) && vb_elem_is_index_place(c, place)))
+                                }
+                            }
+                            if !ok { vb_mark_exp(mut bad, ns, r.to_u64()) }
+                        }
+                    }
+                    compiler.OwnershipOp.Read | compiler.OwnershipOp.Copy | compiler.OwnershipOp.CopyReg
+                    | compiler.OwnershipOp.LendValue
+                    | compiler.OwnershipOp.End | compiler.OwnershipOp.Drop | compiler.OwnershipOp.DropValue
+                    | compiler.OwnershipOp.ScopeEnd => ()
+                }
+            }
+            vb_note_exposed(m.types, f, ns, inst, mut bad)
+        }
+    }
+    let any = false
+    for si: u64 in 0..ns {
+        if !(cands[si] is ElemCand.None) && has_read[si] && !(si < bad.len() && bad[si]) { any = true }
+        else { cands[si] = ElemCand.None }
+    }
+    if !any { return [] }
+    if vb_elem_prune_shared_inits(f, cfg, dead_loads, mut cands) { cands } else { [] }
+}

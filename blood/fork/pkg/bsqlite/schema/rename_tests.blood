@@ -1,0 +1,175 @@
+namespace bsqlite
+
+test "rename preserves the spelling of unrelated references, comments, aliases and literals" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(id INTEGER PRIMARY KEY,k TEXT COLLATE NOCASE UNIQUE,v INT CHECK(v>=0));
+            INSERT INTO t VALUES(1,'a',8),(4,'b',7);
+            CREATE VIEW mask(a,b) AS SELECT id,v FROM t;
+            ALTER TABLE t ADD COLUMN x TEXT NOT NULL DEFAULT 'z';
+            ALTER TABLE t RENAME COLUMN v TO val;
+            ALTER TABLE t RENAME TO items")?
+        assert write_test_script("SELECT a,b FROM mask ORDER BY a;SELECT id,val,x FROM items ORDER BY id")? == "1\t8\n4\t7\n1\t8\tz\n4\t7\tz\n"
+        assert write_test_script("SELECT type,name,tbl_name,rootpage=0,sql FROM sqlite_schema ORDER BY type,name")? ==
+            "index\tsqlite_autoindex_items_1\titems\t0\t\ntable\titems\titems\t0\tCREATE TABLE \"items\"(id INTEGER PRIMARY KEY,k TEXT COLLATE NOCASE UNIQUE,val INT CHECK(val>=0), x TEXT NOT NULL DEFAULT 'z')\nview\tmask\tmask\t1\tCREATE VIEW mask(a,b) AS SELECT id,val FROM \"items\"\n"
+        assert write_test_script("ALTER TABLE items DROP COLUMN x;SELECT sql FROM sqlite_schema WHERE name='items';DROP VIEW mask;SELECT count(*) FROM sqlite_schema WHERE type='view'")? ==
+            "CREATE TABLE \"items\"(id INTEGER PRIMARY KEY,k TEXT COLLATE NOCASE UNIQUE,val INT CHECK(val>=0))\n0\n"
+        assert (try write_test_script("INSERT INTO items VALUES(5,'c',-1)")) is .Err(.Constraint)
+    }
+}
+
+test "rename updates quoted primary and secondary terms without rebuilding clustered trees" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t([a] TEXT,b INT UNIQUE,PRIMARY KEY((a) COLLATE nocase,b),constraint a CHECK(t.a<>'a')) WITHOUT ROWID;
+            CREATE INDEX a ON t(/*a*/ `a`, b);INSERT INTO t VALUES('zz',9);
+            CREATE VIEW v(a,b) AS SELECT [t].a AS a,t.b FROM t ORDER BY a;
+            ALTER TABLE t RENAME a TO [a\"b];ALTER TABLE t RENAME TO [select]")?
+        assert write_test_script("SELECT name,sql FROM sqlite_schema ORDER BY rowid")? ==
+            "select\tCREATE TABLE \"select\"(\"a\"\"b\" TEXT,b INT UNIQUE,PRIMARY KEY((\"a\"\"b\") COLLATE nocase,b),constraint a CHECK(\"select\".\"a\"\"b\"<>'a')) WITHOUT ROWID\nsqlite_autoindex_select_1\t\na\tCREATE INDEX a ON \"select\"(/*a*/ \"a\"\"b\", b)\nv\tCREATE VIEW v(a,b) AS SELECT \"select\".\"a\"\"b\" AS a,\"select\".b FROM \"select\" ORDER BY a\n"
+        assert write_test_script("SELECT * FROM v;SELECT * FROM [select] indexed by a")? == "zz\t9\nzz\t9\n"
+    }
+}
+
+test "view rename binds nested tables, CTE shadowing, compound order and outer references" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a INT,b INT); CREATE TABLE u(a INT,b INT);
+            INSERT INTO t VALUES(1,3); INSERT INTO u VALUES(1,4);
+            CREATE VIEW v AS SELECT t.a,(SELECT u.b FROM u WHERE u.a=t.a) AS a FROM main.t;
+            CREATE VIEW w AS WITH t AS (SELECT a FROM u) SELECT a FROM t;
+            CREATE VIEW x AS SELECT t.a FROM t AS t WHERE t.a IN (SELECT t.a FROM u t);
+            CREATE VIEW z AS SELECT a FROM t UNION ALL SELECT a FROM u ORDER BY a;
+            ALTER TABLE t RENAME COLUMN a TO aa; ALTER TABLE t RENAME TO tt")?
+        assert write_test_script("SELECT sql FROM sqlite_schema WHERE type='view' ORDER BY name")? ==
+            "CREATE VIEW v AS SELECT \"tt\".aa,(SELECT u.b FROM u WHERE u.a=\"tt\".aa) AS a FROM main.\"tt\"\nCREATE VIEW w AS WITH t AS (SELECT a FROM u) SELECT a FROM t\nCREATE VIEW x AS SELECT t.aa FROM \"tt\" AS t WHERE t.aa IN (SELECT t.a FROM u t)\nCREATE VIEW z AS SELECT aa FROM \"tt\" UNION ALL SELECT a FROM u ORDER BY aa\n"
+        assert write_test_script("SELECT * FROM v;SELECT * FROM w;SELECT * FROM x;SELECT * FROM z")? == "1\t4\n1\n1\n1\n1\n"
+    }
+}
+
+test "ambiguous, joined, unresolved and colliding renames leave the entire catalog intact" {
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("CREATE TABLE t(a INT,b INT);CREATE TABLE u(z);
+            CREATE INDEX i ON t(a); CREATE VIEW w AS SELECT b FROM t JOIN u ON t.a=u.z;
+            CREATE VIEW v AS SELECT * FROM t JOIN t AS x USING(a)")?
+        let old = std.sys.Fs.read("/db")?
+        for part in ["to i", "TO w", "to U", "to T", "to main.z", "to sqlite_bad", "b to z", "b to a", "a to y", "b to OID"] {
+            assert (try write_test_script("ALTER TABLE t RENAME $part")) is .Err
+            let current = std.sys.Fs.read("/db")?
+            assert std.slice.eq(old.view_of(), current.view_of())
+        }
+        let _ = write_test_script("DROP VIEW v;CREATE VIEW missing AS SELECT * FROM absent")?
+        assert (try write_test_script("ALTER TABLE t RENAME TO q")) is .Err
+        assert write_test_script("DROP VIEW missing;BEGIN; ALTER TABLE t RENAME TO u2")? == ""
+        assert write_test_script("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")? == "t\nu\n"
+    }
+}
+
+test "prepared renames rebind on a new dependency and restore old query bindings on rollback" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT); INSERT INTO t VALUES(1);BEGIN;UPDATE t SET a=9;SAVEPOINT m")?
+        let st = db.prepare("SELECT a FROM t WHERE a=?1")?
+        let run = try {
+            st.bind(1, .Int(9))?
+            let edit = db.prepare("ALTER TABLE t RENAME a TO z")?
+            let change = try {
+                let _ = db.exec("CREATE VIEW v AS SELECT a FROM t")?
+                assert edit.step(mut db)? == .Done
+                assert connection_int(mut db, "SELECT z FROM v")? == 9
+                assert (try st.step(mut db)) is .Err(.NotFound)
+                assert (try st.reset(mut db)) is .Err(.NotFound)
+            }
+            checked_finish(move edit, mut db)?
+            if change is .Err(e) { fail e }
+            let _ = db.exec("ROLLBACK TO m; RELEASE m; COMMIT")?
+            assert st.step(mut db)? == .Row && test_integer(st, 0)? == 9
+            st.reset(mut db)?
+            assert connection_int(mut db, "SELECT count(*) FROM sqlite_schema WHERE name='v'")? == 0
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+    }
+}
+
+test "dependent_object_names charges MAX_RETAINED and fails closed on empty views" {
+    assert std.mem.size_of<(u32, Option<std.NonMaxU32>)>() == 8
+    assert std.mem.size_of<(str, u32)>() == 32
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/db-dep-budget", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(a INT); CREATE TABLE o(a INT);")?
+        fresh_catalog(mut db.session)?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let full = MAX_RETAINED
+            assert (try dependent_object_names(cat.schema, "t", mut full)) is .Err(.ResourceLimit)
+        }
+        let _ = db.exec("CREATE VIRTUAL TABLE ft USING fts5(a, content='t');")?
+        fresh_catalog(mut db.session)?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let fts_need = 0u64
+            let fts_deps = dependent_object_names(cat.schema, "t", mut fts_need)?
+            assert dependent_contains(fts_deps, "FT")
+            let exact = MAX_RETAINED - fts_need
+            assert (try dependent_object_names(cat.schema, "t", mut exact)) is .Ok
+            let short = MAX_RETAINED - fts_need + 1
+            assert (try dependent_object_names(cat.schema, "t", mut short)) is .Err(.ResourceLimit)
+        }
+        let _ = db.exec("CREATE VIEW v AS SELECT a FROM t;")?
+        fresh_catalog(mut db.session)?
+        {
+            let .Some(cat) = db.session.catalog else { fail Error.Corrupt }
+            let view_need = 0u64
+            let deps = dependent_object_names(cat.schema, "t", mut view_need)?
+            assert dependent_contains(deps, "v")
+            assert dependent_contains(deps, "ft")
+            let short = MAX_RETAINED - view_need + 1
+            assert (try dependent_object_names(cat.schema, "t", mut short)) is .Err(.ResourceLimit)
+        }
+    }
+    // Scratch (ReadSourceMode.OverBudget) and edge growth are both charged.
+    let ids: Vec<(str, u32)> = [("t", 0), ("v", 1)]
+    let head: Vec<Option<std.NonMaxU32>> = [.None, .None]
+    let edges: Vec<(u32, Option<std.NonMaxU32>)> = []
+    let full = MAX_RETAINED
+    assert (try push_reverse_edge(0, 1, mut head, mut edges, mut full)) is .Err(.ResourceLimit)
+    let over = MAX_RETAINED
+    let over_res = try collect_reverse_edges(
+        "SELECT a FROM t", 1, ids.view_of(), mut head, mut edges, mut over,
+    )
+    assert over_res is .Err(.ResourceLimit)
+    let .Some(slot_bytes) = vec_grow_delta_bytes(0, 0, 1, std.mem.size_of<str>()) else {
+        fail Error.Corrupt
+    }
+    let .Some(name_bytes) = vec_grow_delta_bytes(0, 0, 1, 1) else { fail Error.Corrupt }
+    let no_edge_room = MAX_RETAINED - slot_bytes - name_bytes
+    let edge_res = try collect_reverse_edges(
+        "SELECT a FROM t", 1, ids.view_of(), mut head, mut edges, mut no_edge_room,
+    )
+    assert edge_res is .Err(.ResourceLimit)
+    assert edges.len() == 0
+    // Independent string-block bounds: short uppercase "T" (32 B slab) and 4097 B (8192 + 8 B).
+    let short_str = MAX_RETAINED - 31
+    assert (try charge_str_heap(mut short_str, "T")) is .Err(.ResourceLimit)
+    let big = std.text.with_capacity(4097)
+    for _ in 0..4097 { big.push("A") }
+    let big_str = MAX_RETAINED - 8199
+    assert (try charge_str_heap(mut big_str, big)) is .Err(.ResourceLimit)
+    let empty_schema = Schema {
+        tables: [], indexes: [], views: [], hash_key: default_hash_key(),
+    }
+    let big_dep = MAX_RETAINED - 8199
+    assert (try dependent_object_names(empty_schema, big, mut big_dep)) is .Err(.ResourceLimit)
+    // Empty views fail closed, including a duplicate folded name after an unrelated one.
+    let s = Schema {
+        tables: [], indexes: [],
+        views: [
+            CommonTable { name: "empty_v", columns: [], sql: "SELECT 1 FROM o" },
+            CommonTable { name: "EMPTY_V", columns: [], sql: "" },
+        ],
+        hash_key: default_hash_key(),
+    }
+    let b = 0u64
+    let empty_deps = dependent_object_names(s, "t", mut b)?
+    assert dependent_contains(empty_deps, "empty_v")
+}

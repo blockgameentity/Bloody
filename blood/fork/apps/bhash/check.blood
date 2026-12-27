@@ -1,0 +1,479 @@
+/// `bhash -c`: streaming line-by-line GNU (`<hex>  <path>` / `<hex> *<path>`) and BSD tag
+/// (`ALG (path) = <hex>`) verification with strict hex validation, exact raw OS filename bytes,
+/// bounded per-line memory, GNU backslash-escaped names, and buffered verdicts.
+namespace bhash
+
+pub const CHECK_CHUNK: u64 = 65536
+/// Hard per-line memory ceiling (1 MiB) so pathological newline-free lists stay flat in RSS.
+pub const MAX_CHECK_LINE: u64 = 1048576
+
+/// One parsed checksum line with exact raw OS path bytes and decoded 32-byte digest.
+pub struct CheckLine {
+    want: [u8; 32],
+    path: std.bytes.Bytes,
+    alg: Option<Alg>,
+}
+
+@derive(Copy)
+priv struct ParsedRef { priv want: [u8; 32], priv path_start: u64, priv path_end: u64, priv escaped: bool, priv alg: Option<Alg> }
+
+/// Parses 64 ASCII hex digits starting at `at` into a raw 32-byte digest, or `None`. The digit
+/// values are `std.enc.HEX_VALUES`, the one hex table (either case), and `255` rejects a byte.
+priv fn hex_digest_at(text: [u8], at: u64) -> Option<[u8; 32]> {
+    let out: [u8; 32] = [0u8; 32]
+    let bad: u8 = 0u8
+    for i in 0..32u64 {
+        let hi: u8 = std.enc.HEX_VALUES[text[at + i * 2u64].to_u64()]
+        let lo: u8 = std.enc.HEX_VALUES[text[at + i * 2u64 + 1u64].to_u64()]
+        bad = bad | hi | lo
+        out[i] = (hi << 4u8) | lo
+    }
+    if (bad & 0xf0u8) != 0u8 { return .None }
+    Option.Some(out)
+}
+
+/// `line[base..line.len]` as a GNU record: 64 hex digits, a space, a text/binary flag (space or
+/// `*`), and a non-empty raw path.
+priv fn parse_gnu_ref(line: [u8], base: u64, escaped: bool) -> Option<ParsedRef> {
+    let blen: u64 = line.len - base
+    if blen < 67u64 { return .None }
+    if line[base + 64u64] != 32u8 { return .None }
+    let flag: u8 = line[base + 65u64]
+    if flag != 32u8 && flag != 42u8 { return .None }
+    match hex_digest_at(line, base) {
+        .None => Option.None,
+        .Some(want) => Option.Some { value: ParsedRef { want, path_start: base + 66u64, path_end: line.len, escaped, alg: Option.None } },
+    }
+}
+
+/// `bhash --tag`'s own record: `BLAKE3 (path) = <hex>` or `SHA256 (path) = <hex>`.
+priv fn parse_tag_ref(line: [u8], base: u64, escaped: bool) -> Option<ParsedRef> {
+    let blen: u64 = line.len - base
+    if blen < 8u64 + 1u64 + 4u64 + 64u64 { return .None }
+    let body: [u8] = line[base..line.len]
+    let alg: Alg = if std.bytes.starts_with(body, b"BLAKE3 (") {
+        Alg.Blake3
+    } else if std.bytes.starts_with(body, b"SHA256 (") {
+        Alg.Sha256
+    } else {
+        return .None
+    }
+    let hex_at: u64 = line.len - 64u64
+    if line[hex_at - 4u64] != 41u8 || line[hex_at - 3u64] != 32u8 || line[hex_at - 2u64] != 61u8 || line[hex_at - 1u64] != 32u8 {
+        return .None
+    }
+    match hex_digest_at(line, hex_at) {
+        .None => Option.None,
+        .Some(want) => Option.Some { value: ParsedRef { want, path_start: base + 8u64, path_end: hex_at - 4u64, escaped, alg: Option.Some(alg) } },
+    }
+}
+
+priv fn parse_line_ref(line: [u8], has_nul_checked: bool) -> Option<ParsedRef> {
+    if !has_nul_checked && std.bytes.find_byte(line, 0u64, line.len, 0u8) < line.len { return .None }
+    let start: u64 = 0u64
+    while start < line.len && (line[start] == ' ' || line[start] == '\t') { start += 1u64 }
+    let escaped: bool = start < line.len && line[start] == 92u8
+    let base: u64 = if escaped { start + 1u64 } else { start }
+    match parse_gnu_ref(line, base, escaped) {
+        .Some(rec) => Option.Some(rec),
+        .None => parse_tag_ref(line, base, escaped),
+    }
+}
+
+/// Parses one raw checksum line (accepting GNU leading spaces/tabs before the record marker,
+/// rejecting embedded NUL bytes).
+priv fn parse_line_bytes(line: [u8]) -> Option<CheckLine> {
+    match parse_line_ref(line, false) {
+        .None => Option.None,
+        .Some(rec) => {
+            let raw: [u8] = line[rec.path_start..rec.path_end]
+            let path: std.bytes.Bytes = if rec.escaped {
+                match unescape_bytes(raw) {
+                    .Some(p) => p,
+                    .None => return Option.None,
+                }
+            } else {
+                bytes_from_slice(raw)
+            }
+            Option.Some { value: CheckLine { want: rec.want, path, alg: rec.alg } }
+        },
+    }
+}
+
+pub fn digests_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    std.crypto.ed_key_equal(a, b)
+}
+
+pub fn format_verdict_into(mut out: std.bytes.Bytes, path: [u8], status: str) {
+    push_display_path_bytes(mut out, path)
+    out.push_str(": ")
+    out.push_str(status)
+    out.push_byte(10u8)
+}
+
+/// Buffered stdout for `-c` verdicts: once a write hits `EPIPE`, further verdicts and flushes are
+/// skipped so checking finishes and preserves its exit status; other write errors still fail.
+pub struct VerdictOut {
+    buf: std.io.StdoutWriter,
+    silenced: bool,
+}
+
+pub fn new_verdict_out() -> VerdictOut needs { std.sys.Stdio } {
+    VerdictOut { buf: new_out(), silenced: false }
+}
+
+priv fn flush_verdicts(mut out: VerdictOut) needs { std.sys.Stdio } fails { Fault } {
+    if out.silenced { return }
+    let open: bool = try {
+        out.buf.flush()?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { false } else { fail Fault.StdoutIo { kind } },
+    }
+    if !open { out.silenced = true }
+}
+
+priv fn push_verdict_bytes(mut out: VerdictOut, path: [u8], status: str) needs { std.sys.Stdio } fails { Fault } {
+    if out.silenced { return }
+    let open: bool = try {
+        out.buf.write_with(|mut b: std.bytes.Bytes| { format_verdict_into(mut b, path, status) })?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .BrokenPipe { false } else { fail Fault.StdoutIo { kind } },
+    }
+    if !open { out.silenced = true }
+}
+
+priv fn report_list_msg(list: [u8], number: u64, text: str) needs { std.sys.Stdio, std.os.Libc } {
+    let msg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(list.len + text.len + 32u64)
+    msg.push_str("bhash: ")
+    push_display_path_bytes(mut msg, list)
+    msg.push_str(": ")
+    if number > 0u64 {
+        msg.push_u64(number)
+        msg.push_str(": ")
+    }
+    msg.push_str(text)
+    emit_stderr_line(mut msg)
+}
+
+@derive(Copy)
+pub enum LineSkip {
+    None,
+    Malformed,
+    Comment,
+}
+
+@derive(Copy)
+pub struct CheckStats {
+    good: u64,
+    failed: u64,
+    malformed: u64,
+    number: u64,
+    skip: LineSkip,
+}
+
+priv const PAR_CHECK_MIN: u64 = 32u64
+priv const CHECK_BATCH_CHUNK: u64 = 262144u64
+
+@derive(Copy)
+priv struct BatchJob { priv want: [u8; 32], priv path_start: u64, priv path_end: u64, priv alg: Alg }
+
+@derive(Copy)
+priv enum CheckOutcome { Ok, Mismatch, IoErr { kind: std.sys.IoKind }, NonReg }
+
+priv fn record_verdict(
+    quiet: bool, path: [u8], res: CheckOutcome, mut st: CheckStats, mut out: VerdictOut,
+) needs { std.sys.Stdio, std.os.Libc } fails { Fault } {
+    match res {
+        CheckOutcome.Ok => { st.good += 1u64; if !quiet { push_verdict_bytes(mut out, path, "OK")? } },
+        CheckOutcome.Mismatch => { st.failed += 1u64; push_verdict_bytes(mut out, path, "FAILED")? },
+        CheckOutcome.IoErr { kind } => { flush_verdicts(mut out)?; report_io_err(path, kind); st.failed += 1u64; push_verdict_bytes(mut out, path, "FAILED open or read")? },
+        CheckOutcome.NonReg => (),
+    }
+}
+
+priv fn verify_raw_path(base: std.os.DirFd, path: [u8], want: [u8; 32], alg: Alg, cfg: RunCfg, mut hash_buf: std.bytes.Bytes) -> CheckOutcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    try {
+        let got: [u8; 32] = if std.bytes.eq(path, b"-") { digest_stdin_fast(alg, mut hash_buf, cfg)? } else { digest_file_fast(base, path, alg, mut hash_buf, true, cfg)? }
+        if digests_equal(want, got) { CheckOutcome.Ok } else { CheckOutcome.Mismatch }
+    } catch { std.sys.IoError { kind, .. } => CheckOutcome.IoErr { kind } }
+}
+
+priv fn report_malformed(list: [u8], mut st: CheckStats, mut out: VerdictOut, msg: str) needs { std.sys.Stdio, std.os.Libc } fails { Fault } {
+    st.malformed += 1u64; flush_verdicts(mut out)?; report_list_msg(list, st.number, msg)
+}
+
+priv fn verify_parsed_path(
+    base: std.os.DirFd, o: Options, list: [u8], from_stdin: bool, cfg: RunCfg,
+    path: [u8], want: [u8; 32], rec_alg: Option<Alg>,
+    mut st: CheckStats, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    if o.alg_explicit && rec_alg is .Some(ta) && ta != o.alg {
+        report_malformed(list, mut st, mut out, "improperly formatted checksum line (expected ${alg_name(o.alg)}, got ${alg_name(ta)})")?; return
+    }
+    if from_stdin && std.bytes.eq(path, b"-") { report_malformed(list, mut st, mut out, "improperly formatted checksum line")?; return }
+    if !out.buf.is_empty() && (std.bytes.eq(path, b"-") || (par_cpus(cfg) >= 2u64 && !is_par_reg_file(base, path))) { flush_verdicts(mut out)? }
+    let alg: Alg = match rec_alg { .Some(a) => a, .None => o.alg }
+    record_verdict(o.quiet, path, verify_raw_path(base, path, want, alg, cfg, mut hash_buf), mut st, mut out)?
+}
+
+priv fn process_check_line(
+    base: std.os.DirFd, o: Options, list: [u8], from_stdin: bool, cfg: RunCfg,
+    line: [u8], nul_free: bool, mut path_scratch: std.bytes.Bytes,
+    mut st: CheckStats, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    st.number += 1u64
+    if line.len == 0u64 || line[0u64] == 35u8 { return }
+    let .Some(rec) = parse_line_ref(line, nul_free) else { report_malformed(list, mut st, mut out, "improperly formatted checksum line")?; return }
+    let raw: [u8] = line[rec.path_start..rec.path_end]
+    if rec.escaped {
+        if !unescape_into(raw, mut path_scratch) { report_malformed(list, mut st, mut out, "improperly formatted checksum line")?; return }
+        verify_parsed_path(base, o, list, from_stdin, cfg, path_scratch.view_of(), rec.want, rec.alg, mut st, mut hash_buf, mut out)?
+    } else {
+        verify_parsed_path(base, o, list, from_stdin, cfg, raw, rec.want, rec.alg, mut st, mut hash_buf, mut out)?
+    }
+}
+
+priv fn flush_check_batch(
+    base: std.os.DirFd, o: Options, cfg: RunCfg, cpus: u64, chunk: [u8], mut jobs: Vec<BatchJob>,
+    mut st: CheckStats, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let n: u64 = jobs.len()
+    if n == 0u64 { return }
+    let tail: u64 = 0u64
+    if n >= PAR_CHECK_MIN && cpus >= 2u64 {
+        let raw_dir: i32 = base.borrow_dir().raw_fd()
+        let seq: RunCfg = RunCfg { native_stdin: false, parallel: false }
+        let reg: Vec<u8> = Vec.filled<u8>(n, 0u8)
+        let probed: bool = false
+        let probed_from: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            while i < n {
+                let job: BatchJob = jobs[i]
+                let pv: [u8] = chunk[job.path_start..job.path_end]
+                if (if probed { reg[i - probed_from] != 0u8 } else { is_par_reg_file(base, pv) }) { break }
+                flush_verdicts(mut out)?; record_verdict(o.quiet, pv, verify_raw_path(base, pv, job.want, job.alg, cfg, mut hash_buf), mut st, mut out)?; i += 1u64
+            }
+            let rem: u64 = n - i; if rem < PAR_CHECK_MIN { break }
+            let base_i: u64 = i
+            if !probed {
+                reg.truncate(rem)
+                let c_len: u64 = std.num.max(1u64, (rem + cpus - 1u64) / cpus)
+                {
+                    let jv0: [BatchJob] = jobs.view_of()
+                    std.tasks.par_for_chunks_mut<u8>(mut reg.view_of_mut(), c_len, |ci: u64, mut slot: [u8]| -> () {
+                        let dfd: std.os.DirFd = std.os.DirFd.from_raw(raw_dir)
+                        defer { let _ = std.os.DirFd.into_raw(move dfd); () }
+                        for k in 0..slot.len { let job: BatchJob = jv0[base_i + ci * c_len + k]; slot[k] = if is_par_reg_file(dfd, chunk[job.path_start..job.path_end]) { 1u8 } else { 0u8 } }
+                    })
+                }
+                probed = true
+                probed_from = base_i
+            }
+            let rel: u64 = base_i - probed_from
+            let off: u64 = 0u64; while off < rem && reg[rel + off] != 0u8 { off += 1u64 }
+            let run: u64 = base_i + off
+            if off >= PAR_CHECK_MIN {
+                let chunk_len: u64 = std.num.max(1u64, (off + cpus - 1u64) / cpus)
+                let results: Vec<CheckOutcome> = Vec.filled<CheckOutcome>(off, CheckOutcome.Mismatch)
+                let jv: [BatchJob] = jobs.view_of()
+                std.tasks.par_for_chunks_mut<CheckOutcome>(mut results.view_of_mut(), chunk_len, |ci: u64, mut slot: [CheckOutcome]| -> () {
+                    let start: u64 = base_i + ci * chunk_len
+                    let wbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+                    let dfd: std.os.DirFd = std.os.DirFd.from_raw(raw_dir)
+                    defer { let _ = std.os.DirFd.into_raw(move dfd); () }
+                    for k in 0..slot.len {
+                        let job: BatchJob = jv[start + k]
+                        slot[k] = try { match digest_posix_reg_only(dfd, chunk[job.path_start..job.path_end], job.alg, mut wbuf, seq)? { .Some(got) => if digests_equal(job.want, got) { CheckOutcome.Ok } else { CheckOutcome.Mismatch }, .None => CheckOutcome.NonReg } } catch { std.sys.IoError { kind, .. } => CheckOutcome.IoErr { kind } }
+                    }
+                })
+                for k in 0..off { let job: BatchJob = jobs[base_i + k]; let pv: [u8] = chunk[job.path_start..job.path_end]; let r: CheckOutcome = if results[k] is CheckOutcome.NonReg { flush_verdicts(mut out)?; verify_raw_path(base, pv, job.want, job.alg, cfg, mut hash_buf) } else { results[k] }; record_verdict(o.quiet, pv, r, mut st, mut out)? }
+            } else {
+                for j in base_i..run { let job: BatchJob = jobs[j]; let pv: [u8] = chunk[job.path_start..job.path_end]; record_verdict(o.quiet, pv, verify_raw_path(base, pv, job.want, job.alg, cfg, mut hash_buf), mut st, mut out)? }
+            }
+            if off < rem { flush_verdicts(mut out)?; let job: BatchJob = jobs[run]; let pv: [u8] = chunk[job.path_start..job.path_end]; record_verdict(o.quiet, pv, verify_raw_path(base, pv, job.want, job.alg, cfg, mut hash_buf), mut st, mut out)?; i = run + 1u64 } else { i = run }
+        }
+        tail = i
+    }
+    for i in tail..n {
+        let job: BatchJob = jobs[i]
+        let pv: [u8] = chunk[job.path_start..job.path_end]
+        if cpus >= 2u64 && !out.buf.is_empty() && !is_par_reg_file(base, pv) { flush_verdicts(mut out)? }
+        record_verdict(o.quiet, pv, verify_raw_path(base, pv, job.want, job.alg, cfg, mut hash_buf), mut st, mut out)?
+    }
+    jobs.clear()
+}
+
+priv fn strip_cr(line: [u8]) -> [u8] {
+    if line.len > 0u64 && line[line.len - 1u64] == '\r' { line[0u64..line.len - 1u64] } else { line }
+}
+
+priv fn end_skipped_line(list: [u8], mut st: CheckStats, mut out: VerdictOut) needs { std.sys.Stdio, std.os.Libc } fails { Fault } {
+    st.number += 1u64
+    if st.skip is LineSkip.Malformed {
+        st.malformed += 1u64
+        flush_verdicts(mut out)?
+        report_list_msg(list, st.number, "improperly formatted checksum line")
+    }
+    st.skip = LineSkip.None
+}
+
+priv fn feed_check_chunk_with(
+    base: std.os.DirFd, o: Options, list: [u8], from_stdin: bool, cfg: RunCfg, cpus: u64,
+    chunk: [u8], mut pending: std.bytes.Bytes, mut path_scratch: std.bytes.Bytes,
+    mut jobs: Vec<BatchJob>, mut st: CheckStats, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let nul_free: bool = std.bytes.find_byte(chunk, 0u64, chunk.len, 0u8) == chunk.len
+    let pos: u64 = 0u64
+    while pos < chunk.len {
+        let nl: u64 = std.bytes.find_byte(chunk, pos, chunk.len, 10u8)
+        if nl < chunk.len {
+            if !(st.skip is LineSkip.None) {
+                if jobs.len() > 0u64 { flush_check_batch(base, o, cfg, cpus, chunk, mut jobs, mut st, mut hash_buf, mut out)? }
+                end_skipped_line(list, mut st, mut out)?
+            } else if pending.len() == 0u64 {
+                let line: [u8] = strip_cr(chunk[pos..nl])
+                if cpus >= 2u64 && line.len > 0u64 && line[0u64] != 35u8 {
+                    if parse_line_ref(line, nul_free) is .Some(rec) && !rec.escaped {
+                        let alg_ok: bool = !(o.alg_explicit && rec.alg is .Some(ta) && ta != o.alg)
+                        if alg_ok && !std.bytes.eq(line[rec.path_start..rec.path_end], b"-") {
+                            let alg: Alg = match rec.alg { .Some(a) => a, .None => o.alg }
+                            st.number += 1u64
+                            jobs.push(BatchJob { want: rec.want, path_start: pos + rec.path_start, path_end: pos + rec.path_end, alg })
+                            pos = nl + 1u64; continue
+                        }
+                    }
+                    if jobs.len() > 0u64 { flush_check_batch(base, o, cfg, cpus, chunk, mut jobs, mut st, mut hash_buf, mut out)?; flush_verdicts(mut out)? }
+                } else if jobs.len() > 0u64 && (line.len == 0u64 || line[0u64] == 35u8) {
+                    st.number += 1u64; pos = nl + 1u64; continue
+                }
+                process_check_line(base, o, list, from_stdin, cfg, line, nul_free, mut path_scratch, mut st, mut hash_buf, mut out)?
+            } else {
+                let seg: [u8] = chunk[pos..nl]
+                if pending.len() + seg.len > MAX_CHECK_LINE {
+                    st.skip = if pending.byte(0u64) == 35u8 { LineSkip.Comment } else { LineSkip.Malformed }
+                    pending.clear(); end_skipped_line(list, mut st, mut out)?
+                } else {
+                    pending.push_bytes(seg)
+                    process_check_line(base, o, list, from_stdin, cfg, strip_cr(pending.view_of()), false, mut path_scratch, mut st, mut hash_buf, mut out)?
+                    pending.clear()
+                }
+            }
+            pos = nl + 1u64
+        } else {
+            if st.skip is LineSkip.None {
+                let seg: [u8] = chunk[pos..chunk.len]
+                if pending.len() + seg.len > MAX_CHECK_LINE {
+                    let is_c: bool = if pending.len() > 0u64 { pending.byte(0u64) == 35u8 } else { seg.len > 0u64 && seg[0u64] == 35u8 }
+                    pending.clear(); st.skip = if is_c { LineSkip.Comment } else { LineSkip.Malformed }
+                } else { pending.push_bytes(seg) }
+            }
+            pos = chunk.len
+        }
+    }
+    if jobs.len() > 0u64 { flush_check_batch(base, o, cfg, cpus, chunk, mut jobs, mut st, mut hash_buf, mut out)? }
+}
+
+priv fn feed_check_chunk(
+    base: std.os.DirFd, o: Options, list: [u8], from_stdin: bool, chunk: [u8],
+    mut pending: std.bytes.Bytes, mut st: CheckStats, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Fault } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        let jobs: Vec<BatchJob> = Vec.new()
+        feed_check_chunk_with(base, o, list, from_stdin, RunCfg { native_stdin: false, parallel: false }, 1u64, chunk, mut pending, mut scratch, mut jobs, mut st, mut hash_buf, mut out)?
+    }
+}
+
+priv fn finish_check_stream_with(
+    base: std.os.DirFd, o: Options, list: [u8], from_stdin: bool, cfg: RunCfg,
+    mut pending: std.bytes.Bytes, mut path_scratch: std.bytes.Bytes,
+    mut st: CheckStats, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    if !(st.skip is LineSkip.None) { end_skipped_line(list, mut st, mut out)? }
+    else if pending.len() > 0u64 {
+        process_check_line(base, o, list, from_stdin, cfg, strip_cr(pending.view_of()), false, mut path_scratch, mut st, mut hash_buf, mut out)?
+        pending.clear()
+    }
+    if st.good + st.failed + st.malformed == 0u64 {
+        flush_verdicts(mut out)?; report_list_msg(list, 0u64, "no properly formatted checksum lines found"); return 1u8
+    }
+    if st.failed > 0u64 || st.malformed > 0u64 { 1u8 } else { 0u8 }
+}
+
+priv fn finish_check_stream(
+    base: std.os.DirFd, o: Options, list: [u8], from_stdin: bool,
+    mut pending: std.bytes.Bytes, mut st: CheckStats, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { Fault } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        finish_check_stream_with(base, o, list, from_stdin, RunCfg { native_stdin: false, parallel: false }, mut pending, mut scratch, mut st, mut hash_buf, mut out)?
+    }
+}
+
+priv fn check_stream(
+    base: std.os.DirFd, o: Options, reader: Reader, list: [u8], from_stdin: bool,
+    cfg: RunCfg, raw_read: bool, cpus: u64, rlimit: u64,
+    mut rbuf: std.bytes.Bytes, mut pending: std.bytes.Bytes, mut path_scratch: std.bytes.Bytes,
+    mut jobs: Vec<BatchJob>, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let st: CheckStats = CheckStats { good: 0u64, failed: 0u64, malformed: 0u64, number: 0u64, skip: LineSkip.None }
+    loop {
+        rbuf.clear()
+        let got: u64 = try {
+            if raw_read { read_raw_fd_once(match reader { Reader.Fd { raw } => raw, Reader.Stdin => 0i32 }, mut rbuf, rlimit, "")? }
+            else { reader.read(mut rbuf)? }
+        } catch { std.sys.IoError { kind, .. } => { flush_verdicts(mut out)?; report_io_err(list, kind); return 2u8 } }
+        if got == 0u64 { break }
+        feed_check_chunk_with(base, o, list, from_stdin, cfg, cpus, rbuf.view_of(), mut pending, mut path_scratch, mut jobs, mut st, mut hash_buf, mut out)?
+    }
+    finish_check_stream_with(base, o, list, from_stdin, cfg, mut pending, mut path_scratch, mut st, mut hash_buf, mut out)?
+}
+
+priv fn check_one(
+    base: std.os.DirFd, o: Options, src: Source, cfg: RunCfg, cpus: u64, rlimit: u64,
+    mut rbuf: std.bytes.Bytes, mut pending: std.bytes.Bytes, mut path_scratch: std.bytes.Bytes,
+    mut jobs: Vec<BatchJob>, mut hash_buf: std.bytes.Bytes, mut out: VerdictOut,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    pending.clear()
+    let posix: bool = is_posix_fast()
+    match src {
+        Source.Stdin => check_stream(base, o, Reader.Stdin, b"-", true, cfg, cfg.native_stdin && posix, cpus, rlimit, mut rbuf, mut pending, mut path_scratch, mut jobs, mut hash_buf, mut out)?,
+        Source.File { path } => {
+            let pv: [u8] = path.view_of()
+            let fd: std.os.Fd = try {
+                if posix { try { base.open_at_bytes(pv, std.os.O_RDONLY, 0u32)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") } }
+                else { open_raw_ro(base, pv)? }
+            } catch { std.sys.IoError { kind, .. } => { flush_verdicts(mut out)?; report_io_err(pv, kind); return 2u8 } }
+            defer { if posix { let _ = try std.os.close(move fd); () } else { let _ = try std.sys.Fs.close(move fd); () } }
+            check_stream(base, o, Reader.Fd { raw: fd.borrow().raw_fd() }, pv, false, cfg, posix, if posix { cpus } else { 1u64 }, if posix { rlimit } else { CHECK_CHUNK }, mut rbuf, mut pending, mut path_scratch, mut jobs, mut hash_buf, mut out)?
+        },
+    }
+}
+
+/// Every list named on the command line (standard input when none): all of them are checked;
+/// an unreadable list (2) takes precedence over a verification failure (1). A broken pipe on
+/// stdout silences further verdicts without stopping verification or hiding that exit code.
+priv fn check_lists(base: std.os.DirFd, o: Options, cfg: RunCfg) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Fault } {
+    let cpus: u64 = par_cpus(cfg)
+    let rlimit: u64 = if cpus >= 2u64 { CHECK_BATCH_CHUNK } else { CHECK_CHUNK }
+    let hash_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let rbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rlimit)
+    let pending: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let path_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let jobs: Vec<BatchJob> = if cpus >= 2u64 { Vec.with_capacity(1024u64) } else { Vec.new() }
+    let out: VerdictOut = new_verdict_out()
+    if o.files.len() == 0 {
+        let rc: u8 = check_one(base, o, Source.Stdin, cfg, cpus, rlimit, mut rbuf, mut pending, mut path_scratch, mut jobs, mut hash_buf, mut out)?
+        flush_verdicts(mut out)?; return rc
+    }
+    let code: u8 = 0u8
+    for i in 0..o.files.len() {
+        let rc: u8 = check_one(base, o, o.files[i], cfg, cpus, rlimit, mut rbuf, mut pending, mut path_scratch, mut jobs, mut hash_buf, mut out)?
+        if rc > code { code = rc }
+    }
+    flush_verdicts(mut out)?
+    code
+}

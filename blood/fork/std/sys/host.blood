@@ -1,0 +1,1136 @@
+/// The machine's environment, standard streams and terminal as services (`std.sys.Env`,
+/// `std.sys.Stdio`, `std.sys.Tty`) with their machine layers, and `std.sys.Host`, the one
+/// bundle of every machine layer std has. Each layer calls through `std.os.Libc` and the
+/// `extern service`s beside it.
+namespace std;
+
+/// The process's environment variables and command-line arguments.
+/// `Env.Snapshot` serves it from one immutable `environ` snapshot, ready for `shareable service`.
+pub service std.sys.Env default std.sys.SystemEnv {
+    /// The strict UTF-8 value of environment variable `name`, or `None` when it is unset, `name`
+    /// is invalid (empty, `=`, or NUL), or the value is not valid UTF-8. Never produces `U+FFFD`.
+    fn var(name: str) -> std.Option<str>;
+    /// Lossless raw OS bytes of environment variable `name`, or `None` only when it is unset or
+    /// `name` is invalid. On Windows unpaired UTF-16 surrogates use WTF-8 (matching `arg_bytes`).
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes>;
+    /// All environment entries as raw `(key, value)` byte pairs split once at the first `=`, in
+    /// layer order. Entries without `=` or with an empty key (such as Windows hidden per-drive
+    /// entries `=C:=...`) are omitted.
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes>;
+    /// The `i`th argument after the program's name (`argv[i + 1]`; under `blood run`, the
+    /// `i`th after the entry), or `None` past the last. The program's own path is
+    /// `std.sys.Process.self_path`. Bytes that aren't UTF-8 become `U+FFFD`; `arg_bytes` returns
+    /// them unchanged.
+    fn arg(i: u64) -> std.Option<str>;
+    /// Raw OS bytes of the program's own name (`argv[0]`), or `None` when the active layer
+    /// provides no argument table. Layers that omit this method default to `None`.
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> { std.Option.None }
+    /// Raw OS bytes of the `i`th argument after the program's name (`argv[i + 1]`), or `None`
+    /// past the last, without lossy `U+FFFD` decoding.
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes>;
+    /// The machine's network name, `uname`'s `nodename`.
+    fn hostname() -> str fails { std.sys.IoError };
+}
+
+/// The value of a tuning knob named `BLOOD_<suffix>` (for example `BLOOD_VERIFY` or
+/// `BLOOD_DB`), or `None` when it is unset or empty.
+pub fn std.sys.env_knob(suffix: str) -> std.Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(std.text.concat("BLOOD_", suffix))
+}
+
+/// Process-global UTF-8 `getenv` extern service (unused by `std.sys.SystemEnv`; on POSIX,
+/// `os_env_raw`, `os_env_bytes_raw`, and `std.sys.SystemEnv` call private `EnvRawSys` in
+/// `std/os.blood` so non-UTF-8 values do not trap at the FFI boundary).
+/// Not `shareable`: reading the process environment races a foreign `setenv`, so anything that
+/// reaches this service stays on one thread.
+@target(os = "linux", os = "macos", os = "wasm")
+pub extern service std.sys.EnvSys {
+    fn getenv(name: str) -> std.Option<str> = "getenv";
+    fn getenv_cstr(name: std.ffi.CStr) -> std.Option<str> = "getenv";
+}
+
+/// The `nodename` `uname(2)` wrote into `name`: its second field, at byte 65 on Linux (six
+/// 65-byte fields) and byte 256 on Darwin (five 256-byte ones), up to its first NUL. Not UTF-8
+/// fails `Malformed`.
+pub fn std.sys.uts_nodename(name: std.os.UtsName) -> str fails { std.Malformed } {
+    let width: u64 = if std.os.linux() { 65 } else { 256 };
+    let n: u64 = for i: u64 in 0..width {
+        if name.bytes[width + i] == 0 { break i }
+    } else {
+        width
+    };
+    provide { Arena } {
+        let buf: [u8] = std.slice.new<u8>(n, 0);
+        for i: u64 in 0..n {
+            buf[i] = name.bytes[width + i]
+        };
+        std.bytes.to_str(buf)?
+    }
+}
+
+/// The machine's environment: `getenv`, `uname` and the runtime's argument table
+/// (`std.os.Argv`).
+pub layer std.sys.SystemEnv: std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        if std.os.target() is .Windows {
+            try {
+                std.Option.Some { value: win_env_var(name)? }
+            } catch {
+                std.NotFound {} => std.Option.None,
+            }
+        } else {
+            try {
+                std.Option.Some { value: os_env_raw(name)? }
+            } catch {
+                std.NotFound {} => std.Option.None,
+            }
+        }
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        if std.os.target() is .Windows {
+            std.rt.env_live_var_bytes(name)
+        } else {
+            os_env_bytes_raw(name)
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        std.rt.env_live_entries_bytes()
+    }
+    fn arg(i: u64) -> std.Option<str> {
+        provide { std.os.Argv } { std.os.Argv.get(i) }
+    }
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> {
+        std.rt.arg0_bytes()
+    }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> {
+        std.rt.arg_bytes_at(i)
+    }
+    fn hostname() -> str fails { std.sys.IoError } {
+        sys_hostname()?
+    }
+}
+
+/// The machine's environment read from one immutable snapshot, the way Go's `syscall.Getenv`
+/// reads the copy the runtime took at startup: on every host `var`, `var_bytes`, and `vars_bytes`
+/// read the snapshot the first lookup published ([[std.rt.env_snapshot_var]],
+/// [[std.rt.env_snapshot_var_bytes]], [[std.rt.env_snapshot_entries_bytes]]) — `environ` on
+/// POSIX, `GetEnvironmentStringsW` decoded as WTF-8 with ASCII case-folding on Windows — so it
+/// never calls libc `getenv` or `GetEnvironmentVariableW` after capture, a later `setenv` neither
+/// races nor shows in a lookup, and a forked child sees its parent's copy. Arguments and
+/// `hostname` are `SystemEnv`'s. `SystemEnv` stays live until in-process `host_setenv` callers are
+/// removed.
+pub layer std.sys.Env.Snapshot: std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        std.rt.env_snapshot_var(name)
+    }
+    fn var_bytes(name: str) -> std.Option<std.bytes.Bytes> {
+        std.rt.env_snapshot_var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        std.rt.env_snapshot_entries_bytes()
+    }
+    fn arg(i: u64) -> std.Option<str> {
+        provide { std.os.Argv } { std.os.Argv.get(i) }
+    }
+    fn arg0_bytes() -> std.Option<std.bytes.Bytes> {
+        std.rt.arg0_bytes()
+    }
+    fn arg_bytes(i: u64) -> std.Option<std.bytes.Bytes> {
+        std.rt.arg_bytes_at(i)
+    }
+    fn hostname() -> str fails { std.sys.IoError } {
+        sys_hostname()?
+    }
+}
+
+/// The machine's network name: `GetComputerNameExW` on Windows, `ENOSYS` on WebAssembly, and
+/// `uname`'s `nodename` on POSIX.
+priv fn sys_hostname() -> str fails { std.sys.IoError } {
+    if std.os.target() is .Windows {
+        win_hostname()?
+    } else if std.os.target() is .Wasm {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    } else {
+        let name: std.os.UtsName = std.os.UtsName { bytes: [0; 1536] };
+        let rc: i32 = provide { std.os.UnameSys } { std.os.UnameSys.uname(mut name) };
+        if rc != 0 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "")
+        };
+        try {
+            std.sys.uts_nodename(name)?
+        } catch {
+            std.Malformed { at: _ } => fail std.sys.io(std.sys.IoKind.Invalid, ""),
+        }
+    }
+}
+
+/// The process's standard streams: input read in chunks, output written whole, and an error line
+/// that cannot fail. A test provides its own layer to feed input or keep what was written.
+pub shareable service std.sys.Stdio default std.sys.SystemStdio {
+    /// Reads once from standard input onto the end of `into`: how many bytes landed, `0` at end
+    /// of input. A failure names `"<stdin>"`.
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+    /// Writes all of `bytes` to standard output. A failure names `"<stdout>"`.
+    fn write_out(bytes: [u8]) fails { std.sys.IoError };
+    /// Receives a zero cursor and records the accepted prefix even on failure. The default
+    /// can only record a successful whole write.
+    priv fn write_out_progress(bytes: [u8], mut written: u64) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+        written = bytes.len()
+    }
+    /// Writes all of `bytes` to standard error. A failure names `"<stderr>"`.
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError };
+    /// Writes `s` and a newline to standard error in one write; a failed write is dropped.
+    fn eprintln(s: str);
+    /// Whether descriptor `fd` (`0` stdin, `1` stdout, `2` stderr) refers to a terminal (`isatty(3)`).
+    fn is_tty(fd: i32) -> bool;
+    /// Reads once from standard input onto the end of `into`, appending at most `max_bytes` bytes
+    /// even when `into` holds more spare capacity. When `max_bytes == 0`, returns `0` immediately
+    /// without reserving capacity or issuing a read (pass `max_bytes > 0` to distinguish a zero cap
+    /// from end of input). On [[std.sys.SystemStdio]] for POSIX/WASM, the single read requests
+    /// `min(max_bytes, max(spare, std.sys.READ_SPARE), std.os.IO_MAX)` bytes (never reserving an
+    /// unbounded `max_bytes` upfront and never consuming more than `max_bytes` from a non-seekable
+    /// stream), reuses existing spare capacity without allocating when it already covers the
+    /// request, retries `EINTR`, and leaves `into`'s length and existing bytes unchanged on EOF or
+    /// error (capacity may have grown). On Windows, redirected handles request at most
+    /// `min(max_bytes, std.sys.READ_SPARE)` bytes (delivering partial bytes on `ERROR_MORE_DATA`
+    /// and avoiding zero-filling large spare tails); interactive consoles decode UTF-16 via
+    /// `ReadConsoleW` under a dedicated console lock, fetching at most `(max_bytes - 1) / 3` code
+    /// units (plus 1 trailing low surrogate when needed) for `max_bytes >= 4` and reading at the
+    /// granularity of one Unicode scalar for `1 <= max_bytes <= 3` while buffering the remaining
+    /// `0..=3` UTF-8 bytes in a per-process spill slot keyed by the console handle so subsequent
+    /// `read_in` or `read_in_max` calls never lose bytes or exceed `max_bytes`. A failure names
+    /// `"<stdin>"`. Layers that do not override this op fail `std.os.ENOTSUP` naming `"<stdin>"`
+    /// (even when `max_bytes == 0`) rather than calling [[std.sys.Stdio.read_in]] and truncating,
+    /// which would discard unread bytes from a non-seekable stream.
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io_of(std.os.ENOTSUP, "<stdin>")
+    }
+    /// Writes all of `bytes` to standard output without letting a closed stdout pipe kill the
+    /// process via `SIGPIPE` when `SIGPIPE` is at `SIG_DFL` (Blood's startup default).
+    ///
+    /// On [[std.sys.SystemStdio]], empty `bytes` returns immediately without calling into the OS,
+    /// and any failure names `"<stdout>"`. Linux blocks `SIGPIPE` on only the calling thread via
+    /// `pthread_sigmask` around the write to descriptor `1`, drains a resulting broken-pipe signal
+    /// via zero-timeout `sigtimedwait` (preserving a `SIGPIPE` that was already blocked and
+    /// pending on entry), and unblocks `SIGPIPE` only if it started unblocked and draining
+    /// succeeded; macOS acquires a process-wide refcounted `F_SETNOSIGPIPE` guard on stdout's
+    /// open file description (fd `1`) under `SIG_TBL_LOCK` (`RtRoot[ROOT_SIGNALS_TABLE]`),
+    /// releasing the lock before writing and restoring `0` when the last concurrent caller exits
+    /// if the `0 -> 1` caller observed it clear, propagating any `fcntl` error before writing;
+    /// Windows and WebAssembly have no `SIGPIPE` and write directly. Because macOS tracks fd `1`
+    /// and fd `2` in separate refcount slots, this assumes fd `1` is not concurrently swapped via
+    /// `dup2` and does not share an open file description with fd `2` (such as `2>&1`), where the
+    /// first owning slot to exit can restore `0` while a concurrent write on the other descriptor
+    /// is still in flight.
+    ///
+    /// Layers inheriting the default body (neither overriding this op nor forwarding it with `..`)
+    /// delegate directly to [[std.sys.Stdio.write_out]]: the default body performs no descriptor
+    /// `1` or signal-mask operations of its own and propagates any `IoError` from `write_out`
+    /// unchanged. Forwarding wrappers using `..` without overriding this op forward it to the
+    /// captured `Stdio` provider, bypassing any `write_out` override on the wrapper.
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out(bytes)?
+    }
+    /// Writes all of `bytes` to standard error without letting a closed stderr pipe kill the
+    /// process via `SIGPIPE` when `SIGPIPE` is at `SIG_DFL` (Blood's startup default).
+    ///
+    /// On [[std.sys.SystemStdio]], empty `bytes` returns immediately without calling into the OS;
+    /// Linux blocks `SIGPIPE` on only the calling thread via `pthread_sigmask` around the write
+    /// to descriptor `2`, drains a resulting broken-pipe signal via zero-timeout `sigtimedwait`
+    /// (preserving a `SIGPIPE` that was already blocked and pending on entry), and unblocks
+    /// `SIGPIPE` only if it started unblocked and draining succeeded; macOS acquires a
+    /// process-wide refcounted `F_SETNOSIGPIPE` guard on stderr's
+    /// open file description (fd `2`) under `SIG_TBL_LOCK` (`RtRoot[ROOT_SIGNALS_TABLE]`),
+    /// releasing the lock before writing and restoring `0` when the last concurrent caller exits
+    /// if the `0 -> 1` caller observed it clear, propagating any `fcntl` error before writing;
+    /// Windows and WebAssembly have no `SIGPIPE` and write directly. Because macOS tracks fd `1`
+    /// and fd `2` in separate refcount slots, this assumes fd `2` is not concurrently swapped via
+    /// `dup2` and does not share an open file description with fd `1` (such as `2>&1`), where the
+    /// first owning slot to exit can restore `0` while a concurrent write on the other descriptor
+    /// is still in flight.
+    ///
+    /// Layers that do not override this op delegate to [[std.sys.Stdio.write_err_bytes]] without
+    /// touching descriptor `2` or the thread's signal mask. A failure names `"<stderr>"`.
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    }
+}
+
+priv fn stdio_read_cap(into: std.bytes.Bytes, max_bytes: u64) -> u64 {
+    let spare: u64 = into.cap() - into.len();
+    let budget: u64 = if spare > std.sys.READ_SPARE { spare } else { std.sys.READ_SPARE };
+    if max_bytes < budget { max_bytes } else { budget }
+}
+
+priv fn stdio_enter_blocking() -> std.rt.BlockToken {
+    if std.os.target() is .Wasm {
+        std.rt.block_token_none()
+    } else {
+        std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+    }
+}
+
+priv fn sys_read_stdin_fd_max(raw_fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+    if max_bytes == 0u64 { return 0u64 };
+    let tok = stdio_enter_blocking();
+    defer std.rt.exit_blocking(tok);
+    let want: u64 = stdio_read_cap(into, max_bytes);
+    let fd: std.os.Fd = std.os.from_raw(raw_fd);
+    let got: std.os.Attempt<u64> = try {
+        std.os.Attempt.Done { value: provide { std.os.Libc } { into.read_from_fd_upto(fd, want)? } }
+    } catch {
+        std.os.Errno { code } => std.os.Attempt.Err { code },
+    };
+    let _ = std.os.into_raw(move fd);
+    match got {
+        std.os.Attempt.Done { value } => value,
+        std.os.Attempt.Again => 0u64,
+        std.os.Attempt.Err { code } => fail std.sys.io_of(code, "<stdin>"),
+    }
+}
+
+priv fn write_stdio(
+    output: StdioOutput,
+    bytes: [u8],
+    mut written: u64,
+) fails { std.sys.IoError } requires written == 0 {
+    if bytes.len() == 0 { return }
+    let tok = stdio_enter_blocking()
+    defer std.rt.exit_blocking(tok)
+    try {
+        write_std_raw(stdio_output_fd(output), bytes, mut written)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, stdio_output_label(output)),
+    }
+}
+
+priv fn sys_write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+    let written: u64 = 0
+    write_stdio(.Stderr, bytes, mut written)?
+}
+
+priv fn write_stdio_no_sigpipe(output: StdioOutput, bytes: [u8]) fails { std.sys.IoError } {
+    if bytes.len() == 0 { return }
+    if std.os.target() is .MacOs {
+        try {
+            darwin_stdio_nosigpipe_enter(output, DARWIN_F_GETNOSIGPIPE, DARWIN_F_SETNOSIGPIPE)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, stdio_output_label(output)),
+        }
+        defer darwin_stdio_nosigpipe_exit(output, DARWIN_F_SETNOSIGPIPE)
+        let written: u64 = 0
+        write_stdio(output, bytes, mut written)?
+        return
+    }
+    if std.os.target() is .Linux {
+        linux_write_fd_no_sigpipe(stdio_output_fd(output), stdio_output_label(output), bytes)?
+        return
+    }
+    let written: u64 = 0
+    write_stdio(output, bytes, mut written)?
+}
+
+/// Terminal-query call `std.sys.SystemStdio.is_tty` makes (`isatty(3)`).
+@target(os = "linux", os = "macos", os = "wasm")
+priv shareable extern service std.sys.StdioSys {
+    fn isatty(fd: i32) -> i32 = "isatty";
+}
+
+/// The machine's standard streams: Win32 `ReadFile`/`WriteFile`/`GetConsoleMode` on Windows,
+/// and descriptors `0`, `1` and `2` retrying `EINTR` on POSIX. Blocking reads and writes
+/// bracket their host call with `std.rt.enter_blocking(.Syscall)` on non-WASM targets, skipping
+/// `is_tty` and zero-length calls.
+pub layer std.sys.SystemStdio: std.sys.Stdio {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let tok = stdio_enter_blocking();
+        defer std.rt.exit_blocking(tok);
+        if std.os.target() is .Windows {
+            try {
+                win_read_stdin(mut into)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+        } else {
+            let stdin: std.os.Fd = std.os.from_raw(0);
+            let got: std.os.Attempt<u64> = try {
+                std.os.Attempt.Done { value: provide { std.os.Libc } { into.read_from_fd(stdin, std.sys.READ_SPARE)? } }
+            } catch {
+                std.os.Errno { code } => std.os.Attempt.Err { code },
+            };
+            let _ = std.os.into_raw(move stdin);
+            match got {
+                std.os.Attempt.Done { value } => value,
+                std.os.Attempt.Again => 0,
+                std.os.Attempt.Err { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+        }
+    }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        let written: u64 = 0
+        write_stdio(.Stdout, bytes, mut written)?
+    }
+    fn write_out_progress(bytes: [u8], mut written: u64) fails { std.sys.IoError } {
+        write_stdio(.Stdout, bytes, mut written)?
+    }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        sys_write_err_bytes(bytes)?
+    }
+    fn eprintln(s: str) {
+        let line = s.clone()
+        line.push("\n")
+        let _ = try sys_write_err_bytes(line)
+    }
+    fn is_tty(fd: i32) -> bool {
+        if fd < 0 {
+            false
+        } else if std.os.target() is .Windows {
+            win_is_tty(fd)
+        } else {
+            provide { std.sys.StdioSys } { std.sys.StdioSys.isatty(fd) != 0 }
+        }
+    }
+    fn read_in_max(mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if max_bytes == 0u64 { return 0u64 };
+        if std.os.target() is .Windows {
+            let tok = stdio_enter_blocking();
+            defer std.rt.exit_blocking(tok);
+            let want: u64 = if max_bytes > std.sys.READ_SPARE { std.sys.READ_SPARE } else { max_bytes };
+            try {
+                win_read_stdin_max(mut into, want)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, "<stdin>"),
+            }
+        } else {
+            sys_read_stdin_fd_max(0i32, mut into, max_bytes)?
+        }
+    }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        write_stdio_no_sigpipe(.Stdout, bytes)?
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        write_stdio_no_sigpipe(.Stderr, bytes)?
+    }
+}
+
+/// `e` labelled with `label` when it names no path yet, so a stream or file the caller asked
+/// about is named at the boundary while an error that already says where it failed keeps its
+/// path.
+pub fn std.sys.IoError.with_path(e: std.sys.IoError, label: str) -> std.sys.IoError {
+    std.sys.IoError {
+        kind: e.kind,
+        path: if e.path.len > 0 { e.path.clone() } else { label.clone() },
+    }
+}
+
+/// True when `kind` is an interrupted system call (`IoKind.Other { code: std.os.EINTR }`).
+@inline
+pub fn std.sys.IoKind.is_interrupted(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.Other { code } => code == std.os.EINTR,
+        _ => false,
+    }
+}
+
+/// True when `e` failed with an interrupted system call (`IoKind.Other { code: std.os.EINTR }`).
+@inline
+pub fn std.sys.IoError.is_interrupted(e: std.sys.IoError) -> bool {
+    e.kind.is_interrupted()
+}
+
+/// Reads standard input to its end into one `Bytes`, failing `Invalid` naming `"<stdin>"` once
+/// more than `cap` bytes are available.
+///
+/// Calls [[std.sys.Stdio.read_in_max]] so both storage growth and bytes consumed before refusal
+/// stay bounded: the returned buffer starts at `min(cap, std.sys.READ_SPARE)` bytes and grows
+/// geometrically without exceeding `cap` in retained capacity (allocating a fresh `cap`-byte
+/// buffer on the final clamped step when doubling would exceed `cap`, so retained capacity is at
+/// most `cap` plus the separate 1-byte probe buffer, while the transient peak during that final
+/// copy briefly holds both the old buffer and the new `cap`-byte buffer — approaching `2 * cap`
+/// bytes before allocator rounding, as on a copying `realloc`). Once `cap` bytes have been read a
+/// separate 1-byte probe reads at most 1 additional byte to distinguish exact-cap EOF from
+/// overflow, leaving every byte past `cap + 1` unread on the stream. `cap == 0` probes 1 byte and
+/// returns an empty zero-capacity `Bytes` on EOF; `std.u64.MAX` reads to EOF without overflow or
+/// huge upfront allocation. Layers that do not override `read_in_max` fail `std.os.ENOTSUP`
+/// naming `"<stdin>"`.
+pub fn std.sys.Stdio.read_all_bytes(cap: u64) -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let init_cap: u64 = if cap < std.sys.READ_SPARE { cap } else { std.sys.READ_SPARE }
+    let bytes: std.bytes.Bytes = if init_cap == 0u64 {
+        std.bytes.Bytes.new()
+    } else {
+        std.bytes.Bytes.with_capacity(init_cap)
+    }
+    loop {
+        let len: u64 = bytes.len()
+        if len > cap { fail std.sys.io(std.sys.IoKind.Invalid, "<stdin>") }
+        if len == cap {
+            let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+            let extra: u64 = std.sys.Stdio.read_in_max(mut probe, 1u64)?
+            if extra > 0u64 || probe.len() > 0u64 {
+                fail std.sys.io(std.sys.IoKind.Invalid, "<stdin>")
+            }
+            break
+        }
+        let rem: u64 = cap - len
+        let cur: u64 = bytes.cap()
+        let spare_now: u64 = cur - len
+        let min_step: u64 = if rem < 4u64 { rem } else { 4u64 }
+        if spare_now == 0u64 || (spare_now < min_step && cur < cap) {
+            let doubled: u64 = if cur >= 9_223_372_036_854_775_808u64 {
+                std.u64.MAX
+            } else if cur == 0u64 {
+                std.sys.READ_SPARE
+            } else {
+                cur * 2u64
+            }
+            if doubled > cap {
+                let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+                next.push_bytes(bytes.view_of())
+                bytes = next
+            } else {
+                bytes.reserve(doubled - len)
+            }
+        }
+        let spare: u64 = bytes.cap() - len
+        let want: u64 = if rem < spare { rem } else { spare }
+        let n: u64 = std.sys.Stdio.read_in_max(mut bytes, want)?
+        if bytes.len() > cap { fail std.sys.io(std.sys.IoKind.Invalid, "<stdin>") }
+        if n == 0u64 { break }
+    }
+    bytes
+}
+
+/// Writes `bytes` to standard output, returning `false` only for `std.sys.IoKind.BrokenPipe`
+/// (how the system layer reports `EPIPE`); any other `IoError` propagates with its kind and path.
+///
+/// Unlike [[std.sys.Stdio.write_out_no_sigpipe]] and [[std.sys.Stdio.write_err_bytes_no_sigpipe]],
+/// `write_out` on `SystemStdio` does not suppress `SIGPIPE`, and Blood does not alter its
+/// inherited disposition at startup (defaulting to `SIG_DFL` unless inherited as `SIG_IGN`). On
+/// POSIX, when `SIGPIPE` has its default disposition, call `std.sys.Process.ignore_sigpipe()`
+/// (on the native `std.sys.SystemProcess` layer) or hold `std.sys.ignore_sigpipe_scoped()` before
+/// writing to a pipe so a closed reader yields `EPIPE` (`false`) instead of terminating the
+/// process, or call [[std.sys.Stdio.write_out_no_sigpipe]] directly and handle
+/// `std.sys.IoKind.BrokenPipe`.
+pub fn std.sys.Stdio.write_out_or_broken_pipe(bytes: [u8]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .BrokenPipe { false } else { fail std.sys.IoError { kind, path } }
+        },
+    }
+}
+
+/// Metadata for standard input (descriptor `0`) via `std.sys.Fs.stat_fd`, without taking
+/// ownership of or closing descriptor `0`. Returns `None` when `stat_fd` fails (for example on a
+/// closed stdin or a fake `Fs` layer without descriptor `0`).
+pub fn std.sys.stdin_stat() -> std.Option<std.sys.Stat> needs { std.sys.Fs } {
+    let fd0: std.os.Fd = std.os.from_raw(0);
+    let got: std.Option<std.sys.Stat> = (try std.sys.Fs.stat_fd(fd0)).ok();
+    let _ = std.os.into_raw(move fd0);
+    got
+}
+
+/// Inspect descriptor 0 through the active Fs layer, leaving stdin open.
+pub fn std.sys.Stdio.stdin_stat() -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    std.sys.stdin_stat()
+}
+
+/// Byte length of standard input when descriptor `0` refers to a regular file, or `0` for pipes,
+/// sockets, terminals, or when `std.sys.stdin_stat` returns `None`.
+pub fn std.sys.stdin_size() -> u64 needs { std.sys.Fs } {
+    match std.sys.stdin_stat() {
+        std.Option.Some(st) => if st.kind is std.sys.FileKind.File { st.len } else { 0 },
+        std.Option.None => 0,
+    }
+}
+/// A terminal's size in character cells and pixels, as `TIOCGWINSZ` answers it.
+@derive(std.Eq, std.Show, Copy)
+pub struct std.sys.Winsize {
+    rows: u16,
+    cols: u16,
+    x_pixels: u16,
+    y_pixels: u16,
+}
+
+/// A terminal's line discipline or console mode saved by `std.sys.Tty.raw_mode` and passed back
+/// to `std.sys.Tty.restore`: 72 bytes (`[u64; 9]`), sized for Darwin's 72-byte `struct termios`
+/// and large enough for Linux's 60-byte `struct termios` (36-byte kernel `TCGETS` payload) and
+/// Windows's 4-byte `GetConsoleMode` mask (stored in `words[0]`). Only `std.sys.Tty.Live` reads
+/// the words.
+@derive(Copy)
+@repr(C)
+pub struct std.sys.TtyMode {
+    words: [u64; 9],
+}
+
+/// The terminal calls `std.sys.Tty.Live` makes on macOS past `std.os.Libc`. Linux uses
+/// `std.os.Libc.ioctl` (`TCGETS`/`TCSETSF`) so it keeps Darwin's `termios` layout out of the
+/// Linux path, and Windows uses Win32 `GetConsoleMode`/`SetConsoleMode`. `@target(os = "macos")`
+/// plus the `std.os.target() is .MacOs` guards ensure Linux, Windows, and Wasm builds prune
+/// every call site.
+@target(os = "macos")
+priv extern service std.sys.TtySys {
+    fn tcgetattr(fd: i32, mut mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcgetattr";
+    fn tcsetattr(fd: i32, action: i32, mode: std.sys.TtyMode) -> i32 fails { std.os.Errno } = "tcsetattr";
+    fn cfmakeraw(mut mode: std.sys.TtyMode) = "cfmakeraw";
+}
+
+/// `TIOCGWINSZ`: Darwin's `_IOR('t', 104, struct winsize)`, Linux's `0x5413`.
+pub const std.os.TIOCGWINSZ: u64 = if std.os.linux() { 0x5413 } else { 0x40087468 };
+/// `tcsetattr`'s timing selectors, identical on Linux and Darwin.
+pub const std.os.TCSANOW: i32 = 0;
+pub const std.os.TCSADRAIN: i32 = 1;
+/// `tcsetattr`'s "after the output drains, dropping unread input", the same on both.
+pub const std.os.TCSAFLUSH: i32 = 2;
+
+/// Linux `ioctl(2)` terminal line-discipline requests and `struct termios` offsets/flags
+/// (`<asm-generic/ioctls.h>` and `<termios.h>`, identical on `x86_64` and `aarch64`), pinned by
+/// `_Static_assert` rows in `std/os/sys_abi_tests.blood`.
+priv const LINUX_TCGETS: u64 = 0x5401u64;
+priv const LINUX_TCSETSF: u64 = 0x5404u64;
+priv const LINUX_TIOCGPTN: u64 = 0x8004_5430u64;
+priv const LINUX_TERMIOS_SIZE: u64 = 60u64;
+priv const LINUX_TERMIOS_IFLAG_OFF: u64 = 0u64;
+priv const LINUX_TERMIOS_OFLAG_OFF: u64 = 4u64;
+priv const LINUX_TERMIOS_CFLAG_OFF: u64 = 8u64;
+priv const LINUX_TERMIOS_LFLAG_OFF: u64 = 12u64;
+priv const LINUX_TERMIOS_LINE_OFF: u64 = 16u64;
+priv const LINUX_TERMIOS_CC_OFF: u64 = 17u64;
+priv const LINUX_TERMIOS_ISPEED_OFF: u64 = 52u64;
+priv const LINUX_TERMIOS_OSPEED_OFF: u64 = 56u64;
+priv const LINUX_TERMIOS_NCCS: u64 = 32u64;
+priv const LINUX_VTIME: u64 = 5u64;
+priv const LINUX_VMIN: u64 = 6u64;
+priv const LINUX_IGNBRK: u32 = 0x0001u32;
+priv const LINUX_BRKINT: u32 = 0x0002u32;
+priv const LINUX_PARMRK: u32 = 0x0008u32;
+priv const LINUX_ISTRIP: u32 = 0x0020u32;
+priv const LINUX_INLCR: u32 = 0x0040u32;
+priv const LINUX_IGNCR: u32 = 0x0080u32;
+priv const LINUX_ICRNL: u32 = 0x0100u32;
+priv const LINUX_IXON: u32 = 0x0400u32;
+priv const LINUX_OPOST: u32 = 0x0001u32;
+priv const LINUX_CSIZE: u32 = 0x0030u32;
+priv const LINUX_CS8: u32 = 0x0030u32;
+priv const LINUX_PARENB: u32 = 0x0100u32;
+priv const LINUX_ISIG: u32 = 0x0001u32;
+priv const LINUX_ICANON: u32 = 0x0002u32;
+priv const LINUX_ECHO: u32 = 0x0008u32;
+priv const LINUX_ECHONL: u32 = 0x0040u32;
+priv const LINUX_PENDIN: u32 = 0x4000u32;
+priv const LINUX_IEXTEN: u32 = 0x8000u32;
+priv const LINUX_RAW_IFLAG_CLEAR: u32 = LINUX_IGNBRK | LINUX_BRKINT | LINUX_PARMRK
+    | LINUX_ISTRIP | LINUX_INLCR | LINUX_IGNCR | LINUX_ICRNL | LINUX_IXON;
+priv const LINUX_RAW_LFLAG_CLEAR: u32 = LINUX_ECHO | LINUX_ECHONL | LINUX_ICANON
+    | LINUX_ISIG | LINUX_IEXTEN;
+
+/// Darwin `struct termios` offsets, `NCCS`, and `PENDIN` (`<sys/termios.h>`, identical on
+/// `arm64` and `x86_64`), pinned by `_Static_assert` rows in `std/os/sys_abi_tests.blood`.
+priv const DARWIN_TERMIOS_SIZE: u64 = 72u64;
+priv const DARWIN_TERMIOS_IFLAG_OFF: u64 = 0u64;
+priv const DARWIN_TERMIOS_OFLAG_OFF: u64 = 8u64;
+priv const DARWIN_TERMIOS_CFLAG_OFF: u64 = 16u64;
+priv const DARWIN_TERMIOS_LFLAG_OFF: u64 = 24u64;
+priv const DARWIN_TERMIOS_CC_OFF: u64 = 32u64;
+priv const DARWIN_TERMIOS_ISPEED_OFF: u64 = 56u64;
+priv const DARWIN_TERMIOS_OSPEED_OFF: u64 = 64u64;
+priv const DARWIN_TERMIOS_NCCS: u64 = 20u64;
+priv const DARWIN_PENDIN: u64 = 0x2000_0000u64;
+
+/// The terminal open as a descriptor: its size, and raw mode in and out. A descriptor that is
+/// no terminal fails `Other` with `ENOTTY` (or `ENODEV` for `/dev/null` on Darwin); negative
+/// descriptors fail `EBADF`, and WebAssembly fails `ENOSYS`.
+pub service std.sys.Tty default std.sys.Tty.Live {
+    /// Returns the terminal's visible size in cells (and pixels when available; `0` on Windows).
+    /// Uses `TIOCGWINSZ` on POSIX and Win32 `GetConsoleScreenBufferInfo` (`srWindow`) on
+    /// Windows (console output handles are queried directly; validated console input handles
+    /// query `CONOUT$`; console handles without read access fail `IoKind.Denied`, translated from
+    /// `EACCES` by `io_of`); fails `Other` with `ENOSYS` on Wasm.
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError };
+    /// Puts `fd` in raw mode: bytes arrive one at a time, unechoed and unedited. Uses
+    /// `TCGETS`/`TCSETSF` (`cfmakeraw` bits) on Linux, `cfmakeraw` + `tcsetattr(TCSAFLUSH)` on
+    /// macOS, and Win32 `GetConsoleMode`/`SetConsoleMode` on Windows (input console handles only;
+    /// console output handles fail `ENOTTY`, and write-only console handles without read access
+    /// fail `IoKind.Denied`, translated from `EACCES` via `win_tty_console_mode`), clearing
+    /// `ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT` and setting
+    /// `ENABLE_VIRTUAL_TERMINAL_INPUT` (retrying without `ENABLE_VIRTUAL_TERMINAL_INPUT` if
+    /// `SetConsoleMode` returns `ERROR_INVALID_PARAMETER` on a legacy console, and best-effort
+    /// restoring the prior mode on failure); fails `Other` with `ENOSYS` on Wasm. Returns the mode
+    /// it replaced, for `restore`.
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError };
+    /// Puts back a mode `raw_mode` returned. On Windows, write-only console handles without read
+    /// access fail `IoKind.Denied` (translated from `EACCES` via `win_tty_console_mode`).
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError };
+}
+
+/// Applies glibc/musl/POSIX `cfmakeraw` bitmask semantics to a Linux kernel `struct termios`
+/// buffer stored at offset `0` of `buf`.
+priv fn linux_termios_make_raw(mut buf: std.os.SockValue) {
+    let iflag: u32 = std.os.SockValue.load_u32_le(buf, LINUX_TERMIOS_IFLAG_OFF)
+    let oflag: u32 = std.os.SockValue.load_u32_le(buf, LINUX_TERMIOS_OFLAG_OFF)
+    let cflag: u32 = std.os.SockValue.load_u32_le(buf, LINUX_TERMIOS_CFLAG_OFF)
+    let lflag: u32 = std.os.SockValue.load_u32_le(buf, LINUX_TERMIOS_LFLAG_OFF)
+    std.os.SockValue.put_u32_le(mut buf, LINUX_TERMIOS_IFLAG_OFF, iflag & ~LINUX_RAW_IFLAG_CLEAR)
+    std.os.SockValue.put_u32_le(mut buf, LINUX_TERMIOS_OFLAG_OFF, oflag & ~LINUX_OPOST)
+    std.os.SockValue.put_u32_le(mut buf, LINUX_TERMIOS_CFLAG_OFF, (cflag & ~(LINUX_CSIZE | LINUX_PARENB)) | LINUX_CS8)
+    std.os.SockValue.put_u32_le(mut buf, LINUX_TERMIOS_LFLAG_OFF, lflag & ~LINUX_RAW_LFLAG_CLEAR)
+    buf.bytes[LINUX_TERMIOS_CC_OFF + LINUX_VMIN] = 1u8
+    buf.bytes[LINUX_TERMIOS_CC_OFF + LINUX_VTIME] = 0u8
+}
+
+/// Packs the first 72 bytes of `v` into an opaque `TtyMode` (little-endian words).
+priv fn sock_value_to_tty_mode(v: std.os.SockValue) -> std.sys.TtyMode {
+    let out: std.sys.TtyMode = std.sys.TtyMode { words: [0u64; 9] }
+    for i: u64 in 0u64..9u64 {
+        out.words[i] = std.os.SockValue.load_u64_le(v, i * 8u64)
+    }
+    out
+}
+
+/// Unpacks `m` into the first 72 bytes of a zero-initialized `SockValue` (little-endian words).
+priv fn tty_mode_to_sock_value(m: std.sys.TtyMode) -> std.os.SockValue {
+    let out: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    for i: u64 in 0u64..9u64 {
+        std.os.SockValue.put_u64_le(mut out, i * 8u64, m.words[i])
+    }
+    out
+}
+
+/// Runs `std.os.Libc.ioctl` for `req` on `raw` with `buf`, retrying `EINTR`.
+priv fn linux_tty_ioctl(raw: i32, req: u64, mut buf: std.os.SockValue) fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    if raw < 0i32 {
+        fail std.sys.io_of(std.os.EBADF, "")
+    }
+    loop {
+        let got: std.os.Attempt<()> = try {
+            provide { std.os.Libc } { let _ = std.os.Libc.ioctl(raw, req, mut buf)? }
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        match got {
+            std.os.Attempt.Done { .. } => break,
+            std.os.Attempt.Again => continue,
+            std.os.Attempt.Err { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+}
+
+/// Enters raw mode on Linux descriptor `raw` via `TCGETS` + `linux_termios_make_raw` + `TCSETSF`.
+priv fn linux_tty_raw_mode(raw: i32) -> std.sys.TtyMode fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    let saved: std.os.SockValue = std.os.SockValue { bytes: [0u8; 128] }
+    linux_tty_ioctl(raw, LINUX_TCGETS, mut saved)?
+    let next: std.os.SockValue = saved
+    linux_termios_make_raw(mut next)
+    linux_tty_ioctl(raw, LINUX_TCSETSF, mut next)?
+    sock_value_to_tty_mode(saved)
+}
+
+/// Restores a Linux `TtyMode` saved by `linux_tty_raw_mode` via `TCSETSF`.
+priv fn linux_tty_restore(raw: i32, mode: std.sys.TtyMode) fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    let buf: std.os.SockValue = tty_mode_to_sock_value(mode)
+    linux_tty_ioctl(raw, LINUX_TCSETSF, mut buf)?
+}
+
+/// Linux thread-local `SIGPIPE` blocking and draining for `std.sys.Tty.prompt_no_echo`, avoiding
+/// process-global `signal`/`sigaction` mutations while stdin is held in raw mode.
+@target(os = "linux")
+priv shareable extern service TtyPipeSys {
+    fn pthread_sigmask(how: i32, set: std.sys.SigSet, mut old: std.sys.SigSet) -> i32 = "pthread_sigmask";
+    fn sigpending(mut set: std.sys.SigSet) -> i32 fails { std.os.Errno } = "sigpending";
+    fn sigtimedwait(set: std.sys.SigSet, info: u64, timeout: std.os.Timespec) -> i32 fails { std.os.Errno } = "sigtimedwait";
+}
+
+priv const TTY_SIGPIPE_BIT: u64 = 1u64 << 12u64;
+/// Darwin `fcntl(2)` commands (`<sys/fcntl.h>`) to toggle `F_NOSIGPIPE` on a descriptor's open
+/// file description, pinned by `_Static_assert` in `std/os/sys_abi_tests.blood`.
+priv const DARWIN_F_SETNOSIGPIPE: i32 = 73i32;
+priv const DARWIN_F_GETNOSIGPIPE: i32 = 74i32;
+
+priv fn tty_sigpipe_set() -> std.sys.SigSet {
+    let set: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    set.words[0] = TTY_SIGPIPE_BIT
+    set
+}
+
+priv fn tty_sigpipe_pending() -> bool fails { std.os.Errno } {
+    if !(std.os.target() is .Linux) { return false }
+    let pend: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    provide { TtyPipeSys } { let _ = TtyPipeSys.sigpending(mut pend)? }
+    (pend.words[0] & TTY_SIGPIPE_BIT) != 0u64
+}
+
+/// Writes `bytes` to `fd` on Linux while blocking `SIGPIPE` on only the calling thread via
+/// `pthread_sigmask` and draining any broken-pipe signal via zero-timeout `sigtimedwait` before
+/// unblocking (Blood leaves `SIGPIPE` at `SIG_DFL` at startup). Any failure names `label`.
+priv fn linux_write_fd_no_sigpipe(fd: i32, label: str, bytes: [u8]) fails { std.sys.IoError } {
+    if bytes.len == 0u64 { return }
+    if !(std.os.target() is .Linux) {
+        fail std.sys.io_of(std.os.ENOSYS, label)
+    }
+    // Enter blocking before masking SIGPIPE so any carrier or rescue thread spawned via pool_block_hint does not inherit a blocked mask.
+    let tok: std.rt.BlockToken = stdio_enter_blocking()
+    defer std.rt.exit_blocking(tok)
+    let set: std.sys.SigSet = tty_sigpipe_set()
+    let old: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+    let brc: i32 = provide { TtyPipeSys } { TtyPipeSys.pthread_sigmask(std.sys.SIG_BLOCK, set, mut old) }
+    if brc != 0i32 {
+        fail std.sys.io_of(brc, label)
+    }
+    let was_blocked: bool = (old.words[0] & TTY_SIGPIPE_BIT) != 0u64
+    let had_pending: bool = if was_blocked {
+        try {
+            tty_sigpipe_pending()?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, label),
+        }
+    } else {
+        false
+    }
+    let res: Result<(), std.sys.IoError> = try {
+        provide { std.os.Libc } { std.os.write_raw_all(fd, bytes)? }
+        .Ok(())
+    } catch {
+        std.os.Errno { code } => .Err(std.sys.io_of(code, label)),
+    }
+    let may_have_sigpipe: bool = match res {
+        Result.Err(e) => e.kind == std.sys.IoKind.BrokenPipe,
+        Result.Ok(()) => false,
+    }
+    let drained_ok: bool = true
+    if !had_pending && may_have_sigpipe {
+        let zero: std.os.Timespec = std.os.Timespec { sec: 0i64, nsec: 0i64 }
+        loop {
+            let step: std.os.Attempt<()> = try {
+                provide { TtyPipeSys } { let _ = TtyPipeSys.sigtimedwait(set, 0u64, zero)? }
+                std.os.Attempt.Done { value: () }
+            } catch {
+                std.os.Errno { code } => if code == std.os.EINTR {
+                    std.os.Attempt.Again
+                } else if code == std.os.EAGAIN {
+                    std.os.Attempt.Done { value: () }
+                } else {
+                    std.os.Attempt.Err { code }
+                },
+            }
+            match step {
+                std.os.Attempt.Done { .. } => break,
+                std.os.Attempt.Again => continue,
+                std.os.Attempt.Err { .. } => { drained_ok = false; break },
+            }
+        }
+    }
+    if !was_blocked && drained_ok {
+        let unused: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] }
+        let _ = provide { TtyPipeSys } { TtyPipeSys.pthread_sigmask(std.os.SIG_UNBLOCK, set, mut unused) }
+    }
+    match res {
+        Result.Ok(()) => (),
+        Result.Err(e) => fail e,
+    }
+}
+
+/// Writes `bytes` to standard error through [[std.sys.Stdio.write_err_bytes_no_sigpipe]] so a
+/// closed stderr pipe cannot kill the process via `SIGPIPE` while stdin is held in raw mode.
+/// Returns immediately on empty `bytes`; non-system `Stdio` layers inherit the default delegation
+/// to `write_err_bytes` without touching descriptor `2` or the thread's signal mask.
+priv fn tty_write_err_no_sigpipe(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if bytes.len == 0u64 { return }
+    std.sys.Stdio.write_err_bytes_no_sigpipe(bytes)?
+}
+
+/// Grows `out` up to `max_bytes` by allocating a fresh buffer, copying live bytes, and
+/// volatile-zeroing the old buffer before replacing it so secret bytes are never freed unwiped.
+priv fn bytes_grow_zeroize(mut out: std.bytes.Bytes, max_bytes: u64) {
+    let cur_cap: u64 = out.cap()
+    if cur_cap >= max_bytes { return }
+    let doubled: u64 = if cur_cap == 0u64 {
+        64u64
+    } else if cur_cap > (std.u64.MAX / 2u64) {
+        std.u64.MAX
+    } else {
+        cur_cap * 2u64
+    }
+    let next_cap: u64 = if doubled > max_bytes { max_bytes } else { doubled }
+    let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(next_cap)
+    next.push_bytes(out.view_of())
+    out.zeroize()
+    out = move next
+}
+
+/// Steps `cur` backward by one valid UTF-8 scalar value, or by a single byte when the trailing
+/// bytes do not form a valid UTF-8 scalar (so stray continuation bytes, overlong encodings, and
+/// surrogates never erase the preceding valid character).
+priv fn utf8_prev_boundary(bytes: [u8], cur: u64) -> u64 {
+    if cur == 0u64 { return 0u64 }
+    let i: u64 = cur - 1u64
+    let cont: u64 = 0u64
+    while i > 0u64 && cont < 3u64 && (bytes[i] & 0xC0u8) == 0x80u8 {
+        i = i - 1u64
+        cont = cont + 1u64
+    }
+    let span: u64 = cur - i
+    if span == 1u64 {
+        return i
+    }
+    let b0: u8 = bytes[i]
+    let b1: u8 = bytes[i + 1u64]
+    let valid: bool = if span == 2u64 {
+        b0 >= 0xC2u8 && b0 <= 0xDFu8
+    } else if span == 3u64 {
+        (b0 == 0xE0u8 && b1 >= 0xA0u8)
+            || (b0 >= 0xE1u8 && b0 <= 0xECu8)
+            || (b0 == 0xEDu8 && b1 <= 0x9Fu8)
+            || (b0 >= 0xEEu8 && b0 <= 0xEFu8)
+    } else if span == 4u64 {
+        (b0 == 0xF0u8 && b1 >= 0x90u8)
+            || (b0 >= 0xF1u8 && b0 <= 0xF3u8)
+            || (b0 == 0xF4u8 && b1 <= 0x8Fu8)
+    } else {
+        false
+    }
+    if valid { i } else { cur - 1u64 }
+}
+
+/// Reads one bounded, unechoed line from `Stdio` while holding `fd` in raw mode via `Tty`.
+priv fn prompt_no_echo_on(
+    fd: std.os.Fd,
+    prompt: str,
+    max_bytes: u64,
+    label: str,
+) -> std.bytes.Bytes needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let saved: std.sys.TtyMode = try {
+        std.sys.Tty.raw_mode(fd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path).with_path(label),
+    }
+    let restored: bool = false
+    let emit_newline: bool = false
+    defer {
+        let restore_ok: bool = if !restored {
+            (try std.sys.Tty.restore(fd, saved)).is_ok()
+        } else {
+            true
+        }
+        if emit_newline && restore_ok {
+            let _ = try tty_write_err_no_sigpipe("\n")
+        }
+    }
+    if prompt.len > 0u64 {
+        tty_write_err_no_sigpipe(prompt)?
+    }
+    emit_newline = true
+    let init_cap: u64 = if max_bytes > 256u64 { 256u64 } else { max_bytes }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
+    errdefer out.zeroize()
+    // Pre-size once to `READ_SPARE` so `SystemStdio.read_in` does not reallocate while holding bytes;
+    // `chunk.zeroize()` wipes the full block and resets `len = 0` without shrinking `cap`.
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.sys.READ_SPARE)
+    defer chunk.zeroize()
+    let done: bool = false
+    let over: bool = false
+    while !done {
+        chunk.clear()
+        let n: u64 = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0u64 {
+            fail std.sys.io(std.sys.IoKind.UnexpectedEof, label)
+        }
+        let view: [u8] = chunk.view_of()
+        let i: u64 = 0u64
+        while i < view.len {
+            let b: u8 = view[i]
+            i = i + 1u64
+            if b == 10u8 || b == 13u8 {
+                done = true
+                break
+            } else if b == 3u8 {
+                fail std.sys.io_of(std.os.EINTR, label)
+            } else if b == 4u8 {
+                fail std.sys.io(std.sys.IoKind.UnexpectedEof, label)
+            } else if b == 127u8 || b == 8u8 {
+                if !over {
+                    let cur: u64 = out.len()
+                    if cur > 0u64 {
+                        let prev: u64 = utf8_prev_boundary(out.view_of(), cur)
+                        out.truncate_zeroize(prev)
+                    }
+                }
+            } else if !over {
+                if out.len() >= max_bytes {
+                    // Stay in raw mode and discard the remainder of the line until \r/\n so echo
+                    // does not turn back on mid-password while the user finishes typing.
+                    over = true
+                    out.zeroize()
+                } else {
+                    if out.len() >= out.cap() {
+                        bytes_grow_zeroize(mut out, max_bytes)
+                    }
+                    out.push_byte(b)
+                }
+            }
+        }
+        chunk.zeroize()
+    }
+    if over {
+        fail std.sys.io(std.sys.IoKind.Invalid, label)
+    }
+    restored = true
+    try {
+        std.sys.Tty.restore(fd, saved)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            emit_newline = false
+            fail std.sys.io(kind, path).with_path(label)
+        },
+    }
+    emit_newline = false
+    tty_write_err_no_sigpipe("\n")?
+    out
+}
+
+/// Switches standard input (descriptor `0`) into raw mode via `std.sys.Tty`, writes non-empty
+/// `prompt` to standard error, and reads one unechoed line of at most `max_bytes` bytes (excluding
+/// the terminating `\r`, `\n`, or `\r\n`). Keep `prompt` single-line (or use explicit `\r\n`), as
+/// raw mode disables `OPOST` on POSIX.
+///
+/// Always restores the previous terminal mode before returning (including on error, EOF, Ctrl-C,
+/// Ctrl-D, or over-length input) and writes a trailing `\n` to standard error only after cooked
+/// mode is restored. Stderr writes go through [[std.sys.Stdio.write_err_bytes_no_sigpipe]] so
+/// [[std.sys.SystemStdio]] prevents a closed stderr pipe from killing the process while stdin is
+/// raw (blocking `SIGPIPE` on the calling thread on Linux, and acquiring the process-wide
+/// refcounted `F_SETNOSIGPIPE` guard on fd `2` on macOS, assuming fd `2` is not concurrently
+/// swapped via `dup2`), while non-system `Stdio` layers such as `Stdio.Capture` write directly
+/// via `write_err_bytes` without touching descriptor `2` or the thread's signal mask. Fails with `raw_mode`'s error
+/// (typically `ENOTTY`, leaving stderr untouched) when
+/// stdin is not a terminal; `IoKind.Other { code: EINTR }` on Ctrl-C (`0x03`);
+/// `IoKind.UnexpectedEof` on Ctrl-D (`0x04`) or EOF; and `IoKind.Invalid` if input exceeds
+/// `max_bytes` (staying in raw mode to discard remaining bytes until `\r` or `\n` before restoring
+/// so trailing characters are never echoed). Backspace (`0x7f`/`0x08`) deletes one UTF-8 scalar
+/// value (no-op when empty or after overflow). Any input already buffered in the same read past the
+/// first `\r` or `\n` is discarded; POSIX `TCSETSF`/`TCSAFLUSH` also flushes queued unread
+/// type-ahead on `raw_mode` and `restore`, whereas Windows `SetConsoleMode` does not flush unread
+/// console input (so a `\r\n` split across two reads on Windows may leave a leading `\n` for a
+/// subsequent prompt). Scratch buffers, replaced growth buffers, erased bytes, and aborted results
+/// are zeroized; the caller should zeroize the returned `Bytes` after use.
+pub fn std.sys.Tty.prompt_no_echo(
+    prompt: str,
+    max_bytes: u64,
+) -> std.bytes.Bytes needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let stdin: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin) }
+    prompt_no_echo_on(stdin, prompt, max_bytes, "<stdin>")?
+}
+
+/// The machine's terminal: `ioctl` (`TIOCGWINSZ`, plus Linux `TCGETS`/`TCSETSF`) through
+/// `std.os.Libc`, Darwin `termios` through `std.sys.TtySys` (each retrying `EINTR`), and Win32
+/// `GetConsoleMode`/`SetConsoleMode`/`GetConsoleScreenBufferInfo` on Windows.
+pub layer std.sys.Tty.Live: std.sys.Tty {
+    fn winsize(fd: std.os.Fd) -> std.sys.Winsize fails { std.sys.IoError } {
+        try {
+            provide { std.os.Libc } { std.os.term_winsize(fd.raw)? }
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, "")
+        }
+    }
+    fn raw_mode(fd: std.os.Fd) -> std.sys.TtyMode fails { std.sys.IoError } {
+        if std.os.target() is .Windows {
+            try {
+                return win_tty_raw_mode(fd.raw)?
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        if std.os.target() is .Linux {
+            return linux_tty_raw_mode(fd.raw)?
+        }
+        if std.os.target() is .MacOs {
+            if provide { std.sys.SystemEnv } { std.sys.host_is_windows() } {
+                fail std.sys.io_of(std.os.ENOSYS, "")
+            }
+            if fd.raw < 0i32 {
+                fail std.sys.io_of(std.os.EBADF, "")
+            }
+            let was: std.sys.TtyMode = std.sys.TtyMode { words: [0u64; 9] }
+            loop {
+                let got: std.os.Attempt<()> = try {
+                    provide { std.sys.TtySys } { let _ = std.sys.TtySys.tcgetattr(fd.raw, mut was)? }
+                    std.os.Attempt.Done { value: () }
+                } catch {
+                    std.os.Errno { code } => std.os.interrupted(code),
+                }
+                match got {
+                    std.os.Attempt.Done { .. } => break,
+                    std.os.Attempt.Again => continue,
+                    std.os.Attempt.Err { code } => fail std.sys.io_of(code, ""),
+                }
+            }
+            let raw: std.sys.TtyMode = std.sys.TtyMode { words: was.words }
+            provide { std.sys.TtySys } { std.sys.TtySys.cfmakeraw(mut raw) }
+            set_mode(fd.raw, raw)?
+            return was
+        }
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    fn restore(fd: std.os.Fd, mode: std.sys.TtyMode) fails { std.sys.IoError } {
+        if std.os.target() is .Windows {
+            try {
+                win_tty_restore(fd.raw, mode)?
+                return
+            } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            }
+        }
+        if std.os.target() is .Linux {
+            linux_tty_restore(fd.raw, mode)?
+            return
+        }
+        if std.os.target() is .MacOs {
+            if provide { std.sys.SystemEnv } { std.sys.host_is_windows() } {
+                fail std.sys.io_of(std.os.ENOSYS, "")
+            }
+            if fd.raw < 0i32 {
+                fail std.sys.io_of(std.os.EBADF, "")
+            }
+            set_mode(fd.raw, mode)?
+            return
+        }
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+}
+
+/// `tcsetattr(TCSAFLUSH)` on macOS descriptor `raw`, retrying `EINTR`.
+priv fn set_mode(raw: i32, mode: std.sys.TtyMode) fails { std.sys.IoError } {
+    if !(std.os.target() is .MacOs) {
+        fail std.sys.io_of(std.os.ENOSYS, "")
+    }
+    loop {
+        let got: std.os.Attempt<()> = try {
+            provide { std.sys.TtySys } { let _ = std.sys.TtySys.tcsetattr(raw, std.os.TCSAFLUSH, mode)? }
+            std.os.Attempt.Done { value: () }
+        } catch {
+            std.os.Errno { code } => std.os.interrupted(code),
+        }
+        match got {
+            std.os.Attempt.Done { .. } => break,
+            std.os.Attempt.Again => continue,
+            std.os.Attempt.Err { code } => fail std.sys.io_of(code, ""),
+        }
+    }
+}
+
+/// Every machine layer std has, as one provider: what a `main`, a test or a driver entry
+/// provides so the code under it may name any of `Fs`, `Clock`, `Process`, `Net`, `Unix`,
+/// `Dns`, `Poll`, `Signals`, `Env`, `Stdio`, `Tty`, `Random` and `TlsRoots`. Name a new host
+/// layer `Service.Live`; the four `System*` names are older.
+pub layer std.sys.Host = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live }

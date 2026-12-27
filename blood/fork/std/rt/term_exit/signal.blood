@@ -1,0 +1,901 @@
+/// std.rt: POSIX terminal exit signal handlers (`on_signal`, `on_sigcont`), `SIGTSTP`/`SIGCONT`
+/// suspend-resume state machine, `begin`/`end` transaction locking, `scope`/`unscope`, and the
+/// POSIX halves of `blood_restore_abnormal_exit{,_async}`.
+///
+/// All functions reachable from `te_on_signal`, `te_on_sigcont`, and
+/// `te_restore_abnormal_exit_async` are `@overflow(wrap)` and strictly async-signal-safe (zero
+/// allocations, zero `provide`, zero mutex parks/wakes, zero TLS beyond `__errno_location` /
+/// `__error`, zero dynamic array indexing, zero implicit traps).
+namespace std.rt;
+
+@overflow(wrap)
+priv fn te_terminate_with_restore(st: u64, signo: i32, need_restore: bool) needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return }
+    let all: std.sys.SigSet = te_sigset_fill()
+    let prev: std.sys.SigSet = te_sigset_empty()
+    let dummy: std.sys.SigSet = te_sigset_empty()
+    let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_BLOCK, all, mut prev)
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_SETMASK, prev, mut dummy)
+        return
+    }
+    if need_restore {
+        let s: u64 = te_ld_u64(st, TE_OFF_PUBLISHED, std.sync.Ordering.Acquire)
+        let _ = te_restore(st, s, true)
+    }
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
+        te_unpublish_snap(st)
+    }
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_SETMASK, prev, mut dummy)
+        return
+    }
+    let _ = te_sigaction_set(signo, std.os.SIG_DFL, 0i32, te_sigset_empty())
+    let one: std.sys.SigSet = te_sigset_single(signo)
+    let _ = TermExitSigSys.pthread_sigmask(std.os.SIG_UNBLOCK, one, mut dummy)
+    let _ = TermExitSigSys.raise(signo)
+    TermExitSigSys.exit_now(128i32 + signo)
+}
+
+@inline
+@overflow(wrap)
+priv fn te_terminate(st: u64, signo: i32) needs { TermExitSigSys } {
+    te_terminate_with_restore(st, signo, true)
+}
+
+@inline
+@overflow(wrap)
+priv fn te_ignore_sigtstp() needs { TermExitSigSys } {
+    let _ = te_sigaction_set(std.os.SIGTSTP, std.os.SIG_IGN, 0i32, te_sigset_empty())
+}
+
+@overflow(wrap)
+priv fn te_disarm_sigtstp(st: u64) needs { TermExitSigSys } {
+    te_ignore_sigtstp()
+    te_st_u32(st, TE_OFF_TSTP_DISARMED, 1u32, std.sync.Ordering.SeqCst)
+    te_ignore_sigtstp()
+    if te_ld_u32(st, TE_OFF_TSTP_INSTALLING, std.sync.Ordering.SeqCst) != 0u32 {
+        let saved: i32 = te_get_errno()
+        te_wait_atomic_flag_ms(st + TE_OFF_TSTP_INSTALLING, 0u32, 5i32)
+        te_set_errno(saved)
+        te_ignore_sigtstp()
+    }
+}
+
+@overflow(wrap)
+priv fn te_install_sigtstp_guarded(st: u64, handler: u64, flags: i32, mask: std.sys.SigSet) -> bool needs { TermExitSigSys } {
+    let _ = std.rt.atomic_fetch_add_at<u32>(st + TE_OFF_TSTP_INSTALLING, 1u32, std.sync.Ordering.SeqCst)
+    let installed: bool = false
+    if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) == 0u32
+        && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32
+    {
+        if te_sigaction_set(std.os.SIGTSTP, handler, flags, mask) == 0i32 {
+            installed = true
+        }
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u32>(st + TE_OFF_TSTP_INSTALLING, 1u32, std.sync.Ordering.SeqCst)
+    if installed
+        && (te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32
+            || te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32)
+    {
+        te_ignore_sigtstp()
+        return false
+    }
+    installed
+}
+
+/// Normal-context guarded restore of `previous[SIGTSTP]` during `te_unscope`.
+@overflow(wrap)
+priv fn te_restore_sigtstp_guarded(st: u64, src_addr: u64) needs { TermExitSigSys } {
+    let _ = std.rt.atomic_fetch_add_at<u32>(st + TE_OFF_TSTP_INSTALLING, 1u32, std.sync.Ordering.SeqCst)
+    let installed: bool = false
+    if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) == 0u32
+        && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32
+    {
+        if te_sigaction_restore(std.os.SIGTSTP, src_addr) == 0i32 {
+            installed = true
+        }
+    }
+    let _ = std.rt.atomic_fetch_sub_at<u32>(st + TE_OFF_TSTP_INSTALLING, 1u32, std.sync.Ordering.SeqCst)
+    if installed
+        && (te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32
+            || te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32)
+    {
+        te_ignore_sigtstp()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_drain_atomic_pending_fatal(st: u64) -> i32 {
+    te_xchg_i32(st, TE_OFF_PENDING_FATAL, 0i32, std.sync.Ordering.SeqCst)
+}
+
+@overflow(wrap)
+priv fn te_drain_pending_fatal(st: u64, has_orig: bool, orig_lo: u64) -> i32 needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return 0i32 }
+    let fatal: i32 = te_drain_atomic_pending_fatal(st)
+    if fatal != 0i32 { return fatal }
+    let pend: std.sys.SigSet = te_sigset_empty()
+    if TermExitSigSys.sigpending(mut pend) != 0i32 { return 0i32 }
+    let pend_lo: u64 = te_sigset_lo(pend)
+    let i: u64 = 0u64
+    while i < TE_NSIGNALS {
+        let sig: i32 = te_signal_at(i)
+        if sig != std.os.SIGTSTP
+            && te_ld_u32(st, TE_OFF_CHANGED + (i * 4u64), std.sync.Ordering.Acquire) != 0u32
+            && (!has_orig || !te_mask_lo_has(orig_lo, sig))
+            && te_mask_lo_has(pend_lo, sig)
+        {
+            return sig
+        }
+        i = i + 1u64
+    }
+    0i32
+}
+
+@overflow(wrap)
+priv fn te_sigpipe_pending_unblocked(has_orig: bool, orig_lo: u64) -> bool needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return false }
+    if has_orig && te_mask_lo_has(orig_lo, std.os.SIGPIPE) { return false }
+    let (ok, handler, flags): (bool, u64, i32) = te_sigaction_query(std.os.SIGPIPE)
+    if ok && (flags & TE_SA_SIGINFO) == 0i32 && handler == std.os.SIG_IGN { return false }
+    let pend: std.sys.SigSet = te_sigset_empty()
+    TermExitSigSys.sigpending(mut pend) == 0i32 && te_sigset_has(pend, std.os.SIGPIPE)
+}
+
+@overflow(wrap)
+priv fn te_restore_incomplete(st: u64, s: u64) -> bool {
+    if s == 0u64 { return false }
+    if te_get_fd(s, TE_CL_TTY_ENC) >= 0i32 && te_ld_u32(st, TE_OFF_COOKED_RESTORED, std.sync.Ordering.Acquire) == 0u32 {
+        return true
+    }
+    if te_ld_u32(st, TE_OFF_VT_RESTORED, std.sync.Ordering.Acquire) == 0u32 { return true }
+    te_ld_u32(st, TE_OFF_FLAGS_RESTORED, std.sync.Ordering.Acquire) == 0u32
+}
+
+@overflow(wrap)
+priv fn te_finish_phase_fatal(st: u64, from_phase: i32, signo: i32, need_restore: bool) needs { TermExitSigSys } {
+    let (_, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, from_phase, TE_TERMINATING)
+    if won {
+        te_terminate_with_restore(st, signo, need_restore)
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_suspend_done_no_winch(st: u64, tstp_dfl: bool, prev_mask: std.sys.SigSet, saved_errno: i32) needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return }
+    if tstp_dfl
+        && (te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32
+            || te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32
+            || te_ld_i32(st, TE_OFF_PHASE, std.sync.Ordering.SeqCst) == TE_TERMINATING)
+    {
+        te_ignore_sigtstp()
+    }
+    let dummy: std.sys.SigSet = te_sigset_empty()
+    let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_SETMASK, prev_mask, mut dummy)
+    te_set_errno(saved_errno)
+}
+
+@derive(Copy)
+priv enum TeReinstallAction {
+    /// A crash or fatal disarm owns teardown; return without releasing `TE_IDLE`.
+    Stop,
+    /// `sigaction` failed; abort resume and fall through to the `TE_IDLE` epilogue.
+    Abort,
+    /// Same as `Abort`, keeping `s` published because the stop restore was incomplete.
+    AbortKeepSnap,
+}
+
+/// Handles a failed `SIGTSTP` handler reinstall after resume in `te_suspend_self`.
+/// Keeps `TE_STOPPED` only when `te_disarm_sigtstp` is handing off to a fatal or crash exit;
+/// a `sigaction` error records a sticky `TE_OFF_RESUME_ERR` so the caller falls through to the
+/// `TE_SUSPENDING -> TE_IDLE` epilogue instead of stranding `te_begin`.
+@overflow(wrap)
+priv fn te_on_reinstall_fail(st: u64, s: u64, install_errno: i32, susp_err: i32, orig_lo: u64) -> TeReinstallAction needs { TermExitSigSys } {
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        return .Stop
+    }
+    let need_restore = susp_err != 0i32 || te_restore_incomplete(st, s)
+    if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32 {
+        let (_, back_stop) = te_cas_i32(st, TE_OFF_PHASE, TE_SUSPENDING, TE_STOPPED)
+        if back_stop {
+            let f_back = te_drain_pending_fatal(st, true, orig_lo)
+            if f_back != 0i32 { te_finish_phase_fatal(st, TE_STOPPED, f_back, need_restore) }
+        }
+        return .Stop
+    }
+    let err = if install_errno != 0i32 { install_errno } else { std.os.EIO }
+    te_st_u32(st, TE_OFF_RESUMED, 0u32, std.sync.Ordering.Release)
+    if te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32 {
+        te_st_i32(st, TE_OFF_RESUME_ERR, err, std.sync.Ordering.Release)
+    }
+    if need_restore {
+        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
+            te_publish_snap(st, s)
+        }
+        return .AbortKeepSnap
+    }
+    .Abort
+}
+
+@overflow(wrap)
+priv fn te_suspend_self(st: u64, has_orig_in: bool, orig_lo_in: u64) needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return }
+    let saved_errno: i32 = te_get_errno()
+    let tstp_dfl: bool = false
+    let all: std.sys.SigSet = te_sigset_fill_except(std.os.SIGCONT)
+    let prev_mask: std.sys.SigSet = te_sigset_empty()
+    let dummy: std.sys.SigSet = te_sigset_empty()
+    let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_BLOCK, all, mut prev_mask)
+    let orig_lo: u64 = if has_orig_in { orig_lo_in } else { te_sigset_lo(prev_mask) }
+    let s: u64 = te_ld_u64(st, TE_OFF_PUBLISHED, std.sync.Ordering.Acquire)
+    let already_failed: bool = te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) != 0i32
+    let cur_raw: std.sys.TtyMode = te_zero_termios()
+    let had_raw: bool = false
+    let raw_cap_err: i32 = 0i32
+    if s != 0u64 && !already_failed {
+        let tty: i32 = te_get_fd(s, TE_CL_TTY_ENC)
+        if tty >= 0i32 {
+            let rc: i32 = loop {
+                let r: i32 = TermExitSigSys.tcgetattr(tty, mut cur_raw)
+                if r >= 0i32 || te_get_errno() != std.os.EINTR { break r }
+            }
+            if rc == 0i32 {
+                had_raw = true
+            } else {
+                let e: i32 = te_get_errno()
+                raw_cap_err = if e != 0i32 { e } else { std.os.EIO }
+            }
+        }
+    }
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let susp_err: i32 = te_restore(st, s, true)
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let need_stop_restore: bool = susp_err != 0i32 || te_restore_incomplete(st, s)
+    if !need_stop_restore {
+        te_unpublish_snap(st)
+    } else if s != 0u64
+        && te_load_crash_idx(st, std.sync.Ordering.SeqCst) < 0i32
+        && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32
+    {
+        te_publish_snap(st, s)
+    }
+    let f1: i32 = te_drain_pending_fatal(st, true, orig_lo)
+    if f1 != 0i32 {
+        te_finish_phase_fatal(st, TE_SUSPENDING, f1, need_stop_restore)
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let cont0: u32 = te_ld_u32(st, TE_OFF_CONT_GEN, std.sync.Ordering.SeqCst)
+    tstp_dfl = te_install_sigtstp_guarded(st, std.os.SIG_DFL, 0i32, te_sigset_empty())
+    if !tstp_dfl && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let (_, to_stopped): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, TE_SUSPENDING, TE_STOPPED)
+    if !to_stopped || te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let f2: i32 = te_drain_pending_fatal(st, true, orig_lo)
+    if f2 != 0i32 {
+        if tstp_dfl { te_disarm_sigtstp(st) }
+        te_finish_phase_fatal(st, TE_STOPPED, f2, need_stop_restore)
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let tstp_set: std.sys.SigSet = te_sigset_single(std.os.SIGTSTP)
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32
+        || te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) != 0u32
+        || te_ld_i32(st, TE_OFF_PHASE, std.sync.Ordering.SeqCst) != TE_STOPPED
+    {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    if te_ld_u32(st, TE_OFF_CONT_GEN, std.sync.Ordering.SeqCst) == cont0 {
+        let _ = TermExitSigSys.raise(std.os.SIGTSTP)
+        let _ = TermExitSigSys.pthread_sigmask(std.os.SIG_UNBLOCK, tstp_set, mut dummy)
+    }
+    let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_BLOCK, tstp_set, mut dummy)
+    let (_, to_susp): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, TE_STOPPED, TE_SUSPENDING)
+    if !to_susp || te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let f3: i32 = te_drain_pending_fatal(st, true, orig_lo)
+    if f3 != 0i32 {
+        if tstp_dfl { te_disarm_sigtstp(st) }
+        te_finish_phase_fatal(st, TE_SUSPENDING, f3, need_stop_restore)
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let reentered: bool = false
+    let pipe_abort: bool = false
+    let replay_err: i32 = 0i32
+    if s != 0u64 {
+        let sig_addr: u64 = rt_load_u64(st, TE_OFF_ON_SIGNAL_ADDR)
+        let reinstalled = te_install_sigtstp_guarded(st, sig_addr, TE_SA_SIGINFO, all)
+        let install_errno = if reinstalled { 0i32 } else { te_get_errno() }
+        if !reinstalled && tstp_dfl {
+            te_ignore_sigtstp()
+        }
+        tstp_dfl = false
+        if !reinstalled {
+            let action = te_on_reinstall_fail(st, s, install_errno, susp_err, orig_lo)
+            if action is .Stop {
+                te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+                return
+            }
+            reentered = action is .AbortKeepSnap
+        } else if already_failed {
+            if need_stop_restore || te_restore_incomplete(st, s) {
+                if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
+                    te_publish_snap(st, s)
+                }
+                reentered = true
+            }
+        } else if te_sigpipe_pending_unblocked(true, orig_lo) {
+            pipe_abort = true
+            te_st_u32(st, TE_OFF_RESUMED, 0u32, std.sync.Ordering.Release)
+            if te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32 {
+                te_st_i32(st, TE_OFF_RESUME_ERR, std.os.EPIPE, std.sync.Ordering.Release)
+            }
+            if need_stop_restore || te_restore_incomplete(st, s) {
+                if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
+                    te_publish_snap(st, s)
+                }
+                reentered = true
+            }
+        } else {
+            let prev_vt_restored: u32 = te_ld_u32(st, TE_OFF_VT_RESTORED, std.sync.Ordering.Acquire)
+            te_publish_snap(st, s)
+            if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+                te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+                return
+            }
+            let f4: i32 = te_drain_pending_fatal(st, true, orig_lo)
+            if f4 != 0i32 {
+                te_finish_phase_fatal(st, TE_SUSPENDING, f4, need_stop_restore)
+                te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+                return
+            }
+            let tc_err: i32 = 0i32
+            let tty: i32 = te_get_fd(s, TE_CL_TTY_ENC)
+            if tty >= 0i32 {
+                if !had_raw {
+                    tc_err = if raw_cap_err != 0i32 { raw_cap_err } else { std.os.EIO }
+                } else {
+                    let rc: i32 = -1i32
+                    loop {
+                        let op: i32 = te_tty_op_enter(st)
+                        if te_write_aborted(st, TE_WRITE_RESUME) {
+                            te_tty_op_leave(st, op)
+                            tc_err = std.os.EINTR
+                            break ()
+                        }
+                        te_st_u32(st, TE_OFF_COOKED_RESTORED, 0u32, std.sync.Ordering.Release)
+                        te_st_u32(st, TE_OFF_FLAGS_RESTORED, 0u32, std.sync.Ordering.Release)
+                        rc = TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, cur_raw)
+                        let tc_errno: i32 = te_get_errno()
+                        if rc == 0i32 {
+                            let got_raw: std.sys.TtyMode = te_zero_termios()
+                            let grc: i32 = loop {
+                                let r: i32 = TermExitSigSys.tcgetattr(tty, mut got_raw)
+                                if r >= 0i32 || te_get_errno() != std.os.EINTR || te_write_aborted(st, TE_WRITE_RESUME) {
+                                    break r
+                                }
+                            }
+                            let got_errno: i32 = te_get_errno()
+                            te_tty_op_leave(st, op)
+                            if grc < 0i32 {
+                                tc_err = if got_errno == std.os.EINTR && te_write_aborted(st, TE_WRITE_RESUME) {
+                                    std.os.EINTR
+                                } else if got_errno != 0i32 {
+                                    got_errno
+                                } else {
+                                    std.os.EIO
+                                }
+                            } else if !te_termios_eq(got_raw, cur_raw) {
+                                tc_err = std.os.EIO
+                            }
+                            break ()
+                        }
+                        te_tty_op_leave(st, op)
+                        if tc_errno != std.os.EINTR {
+                            tc_err = if tc_errno != 0i32 { tc_errno } else { std.os.EIO }
+                            break ()
+                        }
+                    }
+                    if rc == 0i32 && tc_err == 0i32 { reentered = true }
+                }
+            }
+            let tty_needs_cooked: bool = reentered || (tty >= 0i32 && tc_err != 0i32)
+            if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+                if tty_needs_cooked { te_cooked_force(s) }
+                te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+                return
+            }
+            let f5: i32 = te_drain_pending_fatal(st, true, orig_lo)
+            if f5 != 0i32 {
+                let need_fatal_restore: bool = tty_needs_cooked || need_stop_restore
+                if !need_fatal_restore {
+                    let _ = te_restore_blocking_flags(st, tty, te_ld_i32(s, TE_CL_TTY_FLAGS, std.sync.Ordering.Relaxed), false)
+                    let _ = te_restore_blocking_flags(st, te_get_fd(s, TE_CL_OUT_ENC), te_ld_i32(s, TE_CL_OUT_FLAGS, std.sync.Ordering.Relaxed), false)
+                }
+                te_finish_phase_fatal(st, TE_SUSPENDING, f5, need_fatal_restore)
+                te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+                return
+            }
+            let replay_wrote: bool = false
+            if tc_err != 0i32 {
+                replay_err = tc_err
+            } else {
+                te_set_vt_restored(st, 0u32)
+                te_st_u32(st, TE_OFF_FLAGS_RESTORED, 0u32, std.sync.Ordering.Release)
+                let (re, rw): (i32, bool) = te_replay_resume_bytes(st, s, TE_WRITE_RESUME)
+                replay_err = re
+                replay_wrote = rw
+                if replay_err != 0i32 && !replay_wrote { te_set_vt_restored(st, prev_vt_restored) }
+                if replay_wrote { reentered = true }
+            }
+            let replay_failed: bool = replay_err != 0i32 && !(replay_err == std.os.EINTR && te_write_aborted(st, TE_WRITE_RESUME))
+            if replay_failed {
+                te_st_u32(st, TE_OFF_RESUMED, 0u32, std.sync.Ordering.Release)
+                te_st_i32(st, TE_OFF_RESUME_ERR, replay_err, std.sync.Ordering.Release)
+            }
+            if te_sigpipe_pending_unblocked(true, orig_lo) {
+                pipe_abort = true
+                te_st_u32(st, TE_OFF_RESUMED, 0u32, std.sync.Ordering.Release)
+                if te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32 {
+                    te_st_i32(st, TE_OFF_RESUME_ERR, std.os.EPIPE, std.sync.Ordering.Release)
+                }
+            }
+            if replay_failed || pipe_abort {
+                if !replay_wrote { te_set_vt_restored(st, prev_vt_restored) }
+                let rb_incomplete: bool = false
+                if reentered || (tty >= 0i32 && tc_err != 0i32)
+                    || te_ld_u32(st, TE_OFF_COOKED_RESTORED, std.sync.Ordering.Acquire) == 0u32
+                {
+                    if te_cooked(st, s) == 0i32 && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
+                        te_st_u32(st, TE_OFF_COOKED_RESTORED, 1u32, std.sync.Ordering.Release)
+                    } else {
+                        rb_incomplete = true
+                    }
+                    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+                        te_cooked_force(s)
+                    }
+                }
+                if te_ld_u32(st, TE_OFF_VT_RESTORED, std.sync.Ordering.Acquire) == 0u32
+                    && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32
+                {
+                    let (rb_err, se, ss): (i32, bool, bool) = te_restore_abnormal_tail(st, s, 0u64)
+                    if rb_err == 0i32 && !se && !ss {
+                        te_set_vt_restored(st, 1u32)
+                    } else {
+                        rb_incomplete = true
+                    }
+                }
+                let (pfe, flags_done): (i32, bool) = te_restore_pair_flags(st, s, false)
+                if pfe != 0i32 || !flags_done { rb_incomplete = true }
+                reentered = rb_incomplete
+                if !rb_incomplete && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32 {
+                    te_unpublish_snap(st)
+                }
+            } else if (tty >= 0i32 && tc_err != 0i32) || need_stop_restore || te_restore_incomplete(st, s) {
+                reentered = true
+            }
+        }
+    }
+    let f6: i32 = te_drain_pending_fatal(st, true, orig_lo)
+    if f6 != 0i32 {
+        if s != 0u64 && !reentered {
+            let _ = te_restore_blocking_flags(st, te_get_fd(s, TE_CL_TTY_ENC), te_ld_i32(s, TE_CL_TTY_FLAGS, std.sync.Ordering.Relaxed), false)
+            let _ = te_restore_blocking_flags(st, te_get_fd(s, TE_CL_OUT_ENC), te_ld_i32(s, TE_CL_OUT_FLAGS, std.sync.Ordering.Relaxed), false)
+        }
+        te_finish_phase_fatal(st, TE_SUSPENDING, f6, reentered)
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    if !pipe_abort && replay_err == 0i32 && te_ld_i32(st, TE_OFF_RESUME_ERR, std.sync.Ordering.Acquire) == 0i32 {
+        te_st_u32(st, TE_OFF_RESUMED, 1u32, std.sync.Ordering.Release)
+    }
+    let (_, to_idle): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, TE_SUSPENDING, TE_IDLE)
+    if !to_idle || te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    // Only touch atomic pending_fatal after releasing IDLE: another thread may immediately call
+    // scope()/unscope() and mutate changed[].
+    let f7: i32 = te_drain_atomic_pending_fatal(st)
+    if f7 != 0i32 {
+        te_dispatch_signal(st, f7, false, 0u64)
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    if pipe_abort {
+        te_suspend_done_no_winch(st, tstp_dfl, prev_mask, saved_errno)
+        return
+    }
+    let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_SETMASK, prev_mask, mut dummy)
+    let _ = TermExitSigSys.kill(TermExitSigSys.getpid(), std.os.SIGWINCH)
+    te_set_errno(saved_errno)
+}
+
+@overflow(wrap)
+priv fn te_dispatch_signal(st: u64, signo: i32, has_orig: bool, orig_lo: u64) needs { TermExitSigSys } {
+    let saved_errno: i32 = te_get_errno()
+    let expected: i32 = TE_IDLE
+    loop {
+        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 { break () }
+        if expected == TE_IDLE {
+            let next: i32 = if signo == std.os.SIGTSTP { TE_SUSPENDING } else { TE_TERMINATING }
+            let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, expected, next)
+            if won {
+                if next == TE_SUSPENDING {
+                    te_suspend_self(st, has_orig, orig_lo)
+                } else {
+                    te_terminate(st, signo)
+                }
+                break ()
+            }
+            expected = prev
+        } else if expected == TE_WRITING {
+            let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, expected, signo)
+            if won { break () }
+            expected = prev
+        } else if expected == std.os.SIGTSTP && signo != std.os.SIGTSTP {
+            let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, expected, signo)
+            if won { break () }
+            expected = prev
+        } else if expected == TE_SUSPENDING && signo != std.os.SIGTSTP {
+            let (_, _): (i32, bool) = te_cas_i32(st, TE_OFF_PENDING_FATAL, 0i32, signo)
+            expected = te_ld_i32(st, TE_OFF_PHASE, std.sync.Ordering.SeqCst)
+            if expected == TE_SUSPENDING { break () }
+        } else if expected == TE_STOPPED && signo != std.os.SIGTSTP {
+            te_disarm_sigtstp(st)
+            let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, expected, TE_TERMINATING)
+            if won {
+                let need: bool = te_load_crash_idx(st, std.sync.Ordering.SeqCst) >= 0i32
+                    || te_restore_incomplete(st, te_ld_u64(st, TE_OFF_PUBLISHED, std.sync.Ordering.Acquire))
+                te_terminate_with_restore(st, signo, need)
+                break ()
+            }
+            expected = prev
+        } else {
+            break ()
+        }
+    }
+    te_set_errno(saved_errno)
+}
+
+/// Async-signal-safe `SA_SIGINFO` handler for `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM`, `SIGTSTP`.
+@target(os: "linux", os: "macos")
+@c_fn("blood_term_on_signal", signal_safe: true)
+@overflow(wrap)
+priv fn te_on_signal(signo: i32, _info: u64, uctx: u64) needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return }
+    let st: u64 = te_get_state()
+    if st == 0u64 { return }
+    let has_orig: bool = uctx != 0u64
+    let orig_lo: u64 = 0u64
+    if has_orig {
+        let off: u64 = te_ld_u32(st, TE_OFF_UC_MASK_OFF, std.sync.Ordering.Relaxed).to_u64()
+        let sz: u32 = te_ld_u32(st, TE_OFF_UC_MASK_SZ, std.sync.Ordering.Relaxed)
+        if sz == 4u32 {
+            orig_lo = std.rt.atomic_load_at<u32>(uctx + off, std.sync.Ordering.Relaxed).to_u64()
+        } else {
+            orig_lo = rt_load_u64(uctx, off)
+        }
+    }
+    te_dispatch_signal(st, signo, has_orig, orig_lo)
+}
+
+/// Async-signal-safe `SIGCONT` handler bumping `g_cont_gen` for double-stop prevention.
+@target(os: "linux", os: "macos")
+@c_fn("blood_term_on_sigcont", signal_safe: true)
+@overflow(wrap)
+priv fn te_on_sigcont(_signo: i32) {
+    if std.os.target_os() >= 2u8 { return }
+    let st: u64 = te_get_state()
+    if st == 0u64 { return }
+    let _ = std.rt.atomic_fetch_add_at<u32>(st + TE_OFF_CONT_GEN, 1u32, std.sync.Ordering.SeqCst)
+}
+
+// ---- Transaction locking (`begin` / `end`) and `scope` / `unscope` (normal context) ----
+
+@overflow(wrap)
+priv fn te_begin(st: u64) -> bool needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return false }
+    te_lock(st)
+    loop {
+        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+            te_unlock(st)
+            return false
+        }
+        let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, TE_IDLE, TE_WRITING)
+        if won {
+            if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+                te_st_i32(st, TE_OFF_PHASE, TE_TERMINATING, std.sync.Ordering.SeqCst)
+                te_unlock(st)
+                return false
+            }
+            return true
+        }
+        if prev == TE_TERMINATING || prev > 0i32 {
+            te_unlock(st)
+            return false
+        }
+        let _ = TermExitSigSys.sched_yield()
+    }
+}
+
+@overflow(wrap)
+priv fn te_end_with_mask(st: u64, has_orig: bool, orig_lo: u64) needs { TermExitSigSys } {
+    let expected: i32 = TE_WRITING
+    loop {
+        if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+            te_st_i32(st, TE_OFF_PHASE, TE_TERMINATING, std.sync.Ordering.SeqCst)
+            te_unlock(st)
+            return
+        }
+        if expected == TE_WRITING {
+            let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, expected, TE_IDLE)
+            if won {
+                te_unlock(st)
+                return
+            }
+            expected = prev
+        } else if expected == std.os.SIGTSTP {
+            let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, expected, TE_SUSPENDING)
+            if won {
+                te_suspend_self(st, has_orig, orig_lo)
+                te_unlock(st)
+                return
+            }
+            expected = prev
+        } else if expected > 0i32 {
+            let signo: i32 = expected
+            let (prev, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, expected, TE_TERMINATING)
+            if won {
+                te_terminate(st, signo)
+                te_unlock(st)
+                return
+            }
+            expected = prev
+        } else {
+            te_unlock(st)
+            return
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn te_end(st: u64) needs { TermExitSigSys } {
+    te_end_with_mask(st, false, 0u64)
+}
+
+@overflow(wrap)
+priv fn te_unscope(st: u64) needs { TermExitSigSys } {
+    let i: u64 = 0u64
+    while i < TE_NSIGNALS {
+        if te_ld_u32(st, TE_OFF_CHANGED + (i * 4u64), std.sync.Ordering.Acquire) != 0u32 {
+            let sig: i32 = te_signal_at(i)
+            let src_addr: u64 = st + TE_OFF_PREVIOUS + (i * TE_SIGACTION_STRIDE)
+            if sig == std.os.SIGTSTP {
+                te_restore_sigtstp_guarded(st, src_addr)
+            } else {
+                let _ = te_sigaction_restore(sig, src_addr)
+            }
+            te_st_u32(st, TE_OFF_CHANGED + (i * 4u64), 0u32, std.sync.Ordering.Release)
+        }
+        i = i + 1u64
+    }
+    let cont_addr: u64 = rt_load_u64(st, TE_OFF_ON_SIGCONT_ADDR)
+    let (ok, handler, flags): (bool, u64, i32) = te_sigaction_query(std.os.SIGCONT)
+    if ok && (flags & TE_SA_SIGINFO) == 0i32 && handler == cont_addr {
+        let _ = te_sigaction_set(std.os.SIGCONT, std.os.SIG_DFL, 0i32, te_sigset_empty())
+    }
+}
+
+@overflow(wrap)
+priv fn te_scope(st: u64) -> i32 needs { TermExitSigSys } {
+    let sig_addr: u64 = rt_load_u64(st, TE_OFF_ON_SIGNAL_ADDR)
+    let cont_addr: u64 = rt_load_u64(st, TE_OFF_ON_SIGCONT_ADDR)
+    let mask: std.sys.SigSet = te_sigset_fill_except(std.os.SIGCONT)
+    let i: u64 = 0u64
+    while i < TE_NSIGNALS {
+        let sig: i32 = te_signal_at(i)
+        let dst_addr: u64 = st + TE_OFF_PREVIOUS + (i * TE_SIGACTION_STRIDE)
+        let (ok, prev_h, prev_fl): (bool, u64, i32) = te_sigaction_save(sig, dst_addr)
+        if !ok {
+            let saved: i32 = te_get_errno()
+            te_unscope(st)
+            return if saved != 0i32 { saved } else { std.os.EIO }
+        }
+        if (prev_fl & TE_SA_SIGINFO) == 0i32 && prev_h == std.os.SIG_DFL {
+            if sig == std.os.SIGTSTP {
+                if !te_install_sigtstp_guarded(st, sig_addr, TE_SA_SIGINFO, mask) {
+                    if te_ld_u32(st, TE_OFF_TSTP_DISARMED, std.sync.Ordering.SeqCst) == 0u32
+                        && te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) == 0u32
+                    {
+                        let saved: i32 = te_get_errno()
+                        te_unscope(st)
+                        return if saved != 0i32 { saved } else { std.os.EIO }
+                    }
+                } else {
+                    te_st_u32(st, TE_OFF_CHANGED + (i * 4u64), 1u32, std.sync.Ordering.Release)
+                }
+            } else {
+                if te_sigaction_set(sig, sig_addr, TE_SA_SIGINFO, mask) < 0i32 {
+                    let saved: i32 = te_get_errno()
+                    te_unscope(st)
+                    return if saved != 0i32 { saved } else { std.os.EIO }
+                }
+                te_st_u32(st, TE_OFF_CHANGED + (i * 4u64), 1u32, std.sync.Ordering.Release)
+            }
+        }
+        i = i + 1u64
+    }
+    let (cok, ch, cfl): (bool, u64, i32) = te_sigaction_query(std.os.SIGCONT)
+    if cok && (cfl & TE_SA_SIGINFO) == 0i32 && ch == std.os.SIG_DFL {
+        let _ = te_sigaction_set(std.os.SIGCONT, cont_addr, TH_SA_RESTART, te_sigset_empty())
+    }
+    0i32
+}
+
+// ---- Crash-only async restore & synchronous abnormal-exit restore ----
+
+@overflow(wrap)
+priv fn te_quiesce_tty_ops(st: u64, me: u64) -> bool needs { TermExitSigSys } {
+    let i: i32 = 0i32
+    while i < 200i32 {
+        if !te_has_peer_tty_ops(st, me) { return true }
+        te_sleep_us(100i32)
+        i = i + 1i32
+    }
+    !te_has_peer_tty_ops(st, me)
+}
+
+@overflow(wrap)
+priv fn te_wait_crash_done(st: u64) needs { TermExitSigSys } {
+    if te_ld_u32(st, TE_OFF_CRASH_DONE, std.sync.Ordering.Acquire) != 0u32 { return }
+    let saved: i32 = te_get_errno()
+    te_wait_atomic_flag_ms(st + TE_OFF_CRASH_DONE, 1u32, 50i32)
+    te_set_errno(saved)
+}
+
+/// Async-signal-safe POSIX half of `blood_restore_abnormal_exit_async`.
+@overflow(wrap)
+priv fn te_restore_abnormal_exit_async() needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return }
+    let st: u64 = te_get_state()
+    if st == 0u64 { return }
+    let saved_errno: i32 = te_get_errno()
+    te_disarm_sigtstp(st)
+    if std.rt.atomic_swap_at<u32>(st + TE_OFF_CRASH_CLAIMED, 1u32, std.sync.Ordering.SeqCst) != 0u32 {
+        te_wait_crash_done(st)
+        te_set_errno(saved_errno)
+        return
+    }
+    let prev_phase: i32 = te_xchg_i32(st, TE_OFF_PHASE, TE_TERMINATING, std.sync.Ordering.SeqCst)
+    if prev_phase == TE_STOPPED || prev_phase == TE_SUSPENDING {
+        te_ignore_sigtstp()
+    }
+    let idx: i32 = te_load_crash_idx(st, std.sync.Ordering.SeqCst)
+    if idx == 0i32 || idx == 1i32 {
+        let snap: u64 = te_snap_at(st, idx)
+        let pipe_sig: std.sys.SigSet = te_sigset_single(std.os.SIGPIPE)
+        let dummy: std.sys.SigSet = te_sigset_empty()
+        let _ = TermExitSigSys.pthread_sigmask(std.sys.SIG_BLOCK, pipe_sig, mut dummy)
+        let me: u64 = te_current_tty_op_tid()
+        let drained: bool = te_quiesce_tty_ops(st, me)
+        if !drained && !te_has_peer_tty_ops(st, me) { drained = true }
+        let tty: i32 = te_get_fd(snap, TE_SNAP_TTY_ENC)
+        if tty >= 0i32 {
+            let attrs: std.sys.TtyMode = te_load_termios(snap, TE_SNAP_ATTRS)
+            let tries: i32 = 0i32
+            while tries < 16i32 {
+                if TermExitSigSys.tcsetattr(tty, std.os.TCSANOW, attrs) == 0i32 || te_get_errno() != std.os.EINTR {
+                    break ()
+                }
+                tries = tries + 1i32
+            }
+            let _ = TermExitSigSys.tcflush(tty, TH_TCIFLUSH)
+        }
+        let out_fd: i32 = te_get_fd(snap, TE_SNAP_OUT_ENC)
+        if drained && te_ld_u32(snap, TE_SNAP_VT_RESTORED, std.sync.Ordering.Acquire) == 0u32 {
+            let flags: i32 = TermExitSigSys.fcntl(out_fd, std.os.F_GETFL, 0i32)
+            if flags >= 0i32
+                && ((flags & std.os.O_NONBLOCK) != 0i32
+                    || TermExitSigSys.fcntl(out_fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK) == 0i32)
+            {
+                if te_ld_u32(snap, TE_SNAP_RAW_HOST, std.sync.Ordering.Relaxed) != 0u32 {
+                    te_write_all_async(out_fd, st + TE_OFF_OSC8_CLOSE, TE_OSC8_LEN)
+                }
+                let data: u64 = rt_load_u64(snap, TE_SNAP_DATA)
+                let slen: u64 = rt_load_u64(snap, TE_SNAP_LEN)
+                if data != 0u64 && slen > 0u64 {
+                    te_write_all_async(out_fd, data, slen)
+                }
+            }
+        }
+        te_restore_temp_nb_async(st)
+        if tty >= 0i32 {
+            let _ = TermExitSigSys.fcntl(tty, std.os.F_SETFL, te_ld_i32(snap, TE_SNAP_TTY_FLAGS, std.sync.Ordering.Relaxed))
+        }
+        let _ = TermExitSigSys.fcntl(out_fd, std.os.F_SETFL, te_ld_i32(snap, TE_SNAP_OUT_FLAGS, std.sync.Ordering.Relaxed))
+    } else {
+        let _ = te_quiesce_tty_ops(st, te_current_tty_op_tid())
+        te_restore_temp_nb_async(st)
+    }
+    te_st_u32(st, TE_OFF_CRASH_DONE, 1u32, std.sync.Ordering.Release)
+    te_set_errno(saved_errno)
+}
+
+/// Synchronous POSIX half of `blood_restore_abnormal_exit` (called on the way to `_exit`).
+/// Falls back to the lock-free async path if the mutex is busy or `phase != IDLE`.
+@overflow(wrap)
+priv fn te_restore_abnormal_exit() needs { TermExitSigSys } {
+    if std.os.target_os() >= 2u8 { return }
+    let st: u64 = te_get_state()
+    if st == 0u64 { return }
+    if !te_trylock(st) {
+        te_restore_abnormal_exit_async()
+        return
+    }
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_unlock(st)
+        te_wait_crash_done(st)
+        return
+    }
+    let (_, won): (i32, bool) = te_cas_i32(st, TE_OFF_PHASE, TE_IDLE, TE_WRITING)
+    if !won {
+        te_unlock(st)
+        te_restore_abnormal_exit_async()
+        return
+    }
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_st_i32(st, TE_OFF_PHASE, TE_TERMINATING, std.sync.Ordering.SeqCst)
+        te_unlock(st)
+        te_wait_crash_done(st)
+        return
+    }
+    provide { TermExitAuxSys } {
+        let _ = te_finish_locked(st, 2i32)
+    }
+    te_end(st)
+    if te_ld_u32(st, TE_OFF_CRASH_CLAIMED, std.sync.Ordering.SeqCst) != 0u32 {
+        te_wait_crash_done(st)
+    }
+}
+
+/// Keeps the two POSIX signal `@c_fn` callbacks and the two runtime-called abnormal-exit hooks
+/// rooted for `close.blood` (both `@c_symbol` address-of targets and `rt.ll`'s invisible calls).
+priv fn te_root_hooks() {
+    if std.os.target_os() >= 2u8 { return }
+    if false {
+        provide { WinKernelSys, std.rt.WinRtSys, WinTermSym, TermExitSigSys } {
+            te_on_signal(0i32, 0u64, 0u64)
+            te_on_sigcont(0i32)
+            twx_restore_abnormal_exit()
+            twx_restore_abnormal_exit_async()
+        }
+    }
+}

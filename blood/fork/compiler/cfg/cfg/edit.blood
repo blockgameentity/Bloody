@@ -1,0 +1,387 @@
+/// Open-graph editing helpers for `cfg.blood`: `PlaceIndex`, `Cfg.intern_siblings`, `CfgTyIndex`
+/// type importing, restore insertion (`Cfg.restore_at`, `Cfg.op_before_restore`), trap settling,
+/// and row/op mutation (`cfg_set_row`, `cfg_append_op`).
+namespace blood.cfg;
+
+// ---- editing an open graph: shared by the checker's builder (blood.check.CfgBuilder) and expand_cfg ----
+
+@derive(Eq, std.Hash, Copy)
+pub struct PathKey { up: PathId, step: blood.PathStep }
+@derive(Eq, std.Hash, Copy)
+pub struct PlaceKey { up: PlaceId, step: Step }
+
+/// Interns a graph's paths and places: each root and each (parent, step) once, parent first, so
+/// covering and overlapping stay lookups. The rows live in the graph; this is only their index.
+pub struct PlaceIndex {
+    path_roots: Map<Root, PathId> = Map.new<Root, PathId>()
+    path_steps: Map<PathKey, PathId> = Map.new<PathKey, PathId>()
+    place_roots: Map<Root, PlaceId> = Map.new<Root, PlaceId>()
+    place_steps: Map<PlaceKey, PlaceId> = Map.new<PlaceKey, PlaceId>()
+}
+
+/// The index of rows `g` already holds.
+pub fn PlaceIndex.of(g: Cfg) -> PlaceIndex {
+    let ix = PlaceIndex {}
+    for i in 0..g.paths.rows.len() {
+        let id: PathId = blood.Ordinal.of(i)
+        match g.paths.rows[i].up {
+            Option.Some(up) => {
+                let n = g.paths.rows[i].steps.len()
+                if n != 0 { ix.path_steps.insert(PathKey { up, step: g.paths.rows[i].steps[n - 1] }, id) }
+            }
+            Option.None => {
+                let r = g.paths.rows[i].root
+                if ix.path_roots.lookup(r) is Option.None { ix.path_roots.insert(r, id) }
+            }
+        }
+    }
+    for i in 0..g.places.rows.len() {
+        let id: PlaceId = blood.Ordinal.of(i)
+        match g.places.rows[i].up {
+            Option.Some(up) => {
+                let n = g.places.rows[i].steps.len()
+                if n != 0 { ix.place_steps.insert(PlaceKey { up, step: g.places.rows[i].steps[n - 1] }, id) }
+            }
+            Option.None => {
+                let r = g.places.rows[i].root
+                if ix.place_roots.lookup(r) is Option.None { ix.place_roots.insert(r, id) }
+            }
+        }
+    }
+    ix
+}
+
+pub fn PlaceIndex.path_root(mut ix: PlaceIndex, mut g: Cfg, root: Root) -> PathId {
+    match ix.path_roots.lookup(root) {
+        Option.Some(value) => value
+        Option.None => {
+            let id = blood.push_id(mut g.paths, Path { root, steps: [], up: Option.None })
+            ix.path_roots.insert(root, id)
+            id
+        }
+    }
+}
+
+/// Path `up` extended by `step`.
+pub fn PlaceIndex.path_step(mut ix: PlaceIndex, mut g: Cfg, up: PathId, step: blood.PathStep) -> PathId {
+    let k = PathKey { up, step }
+    match ix.path_steps.lookup(k) {
+        Option.Some(value) => value
+        Option.None => {
+            let ui = blood.Ordinal.index(up)
+            let root = g.paths.rows[ui].root
+            let pn = g.paths.rows[ui].steps.len()
+            let steps: Vec<blood.PathStep> = Vec.with_capacity(pn + 1)
+            for j in 0..pn { steps.push(g.paths.rows[ui].steps[j]) }
+            steps.push(step)
+            let id = blood.push_id(mut g.paths, Path { root, steps, up: Option<PathId>.Some(up) })
+            ix.path_steps.insert(k, id)
+            id
+        }
+    }
+}
+
+/// A whole root as a place, with its path. `ty` is stored only when the row is first interned;
+/// cache hits return the existing row unchanged without checking `ty`.
+pub fn PlaceIndex.root(mut ix: PlaceIndex, mut g: Cfg, root: Root, ty: blood.TyId) -> PlaceId {
+    match ix.place_roots.lookup(root) {
+        Option.Some(value) => value
+        Option.None => {
+            let path = ix.path_root(mut g, root)
+            let id = blood.push_id(mut g.places, Place { root, steps: [], ty, path, up: Option.None })
+            ix.place_roots.insert(root, id)
+            id
+        }
+    }
+}
+
+/// Place `up` extended by `step` (an Element step's path forgets the index). `ty` is stored only
+/// when the row is first interned; cache hits return the existing row unchanged without checking `ty`.
+pub fn PlaceIndex.step(mut ix: PlaceIndex, mut g: Cfg, up: PlaceId, step: Step, ty: blood.TyId) -> PlaceId {
+    let k = PlaceKey { up, step }
+    match ix.place_steps.lookup(k) {
+        Option.Some(value) => value
+        Option.None => {
+            let ui = blood.Ordinal.index(up)
+            let root = g.places.rows[ui].root
+            let ppath = g.places.rows[ui].path
+            let erased = place_step(step)
+            let path = ix.path_step(mut g, ppath, erased)
+            let pn = g.places.rows[ui].steps.len()
+            let steps: Vec<Step> = Vec.with_capacity(pn + 1)
+            for j in 0..pn { steps.push(g.places.rows[ui].steps[j]) }
+            steps.push(step)
+            let id = blood.push_id(mut g.places, Place { root, steps, ty, path, up: Option<PlaceId>.Some(up) })
+            ix.place_steps.insert(k, id)
+            id
+        }
+    }
+}
+
+/// Extend `place` with one interned `Step.Deref` per element type in `elems`.
+priv fn cfg_apply_derefs(mut ix: PlaceIndex, mut g: Cfg, place: PlaceId, elems: [blood.TyId]) -> PlaceId {
+    let cur = place
+    for ety in elems { cur = ix.step(mut g, cur, .Deref, ety) }
+    cur
+}
+
+/// Interns the one-level siblings of every projected local place's ancestors: a tuple's items,
+/// or a non-linear, non-union single-hop struct's or variant's fields (a linear nominal is never
+/// split), so ownership sees every part a projection leaves behind. Silently skips ancestors with
+/// 32 or more projection steps (`steps.len() >= 32`), any non-field/non-variant-field step, or
+/// field types `cfg_import_ty` cannot import (including beyond type nesting depth 32).
+pub fn Cfg.intern_siblings(mut g: Cfg, mut ix: PlaceIndex, env: blood.Sigs) {
+    let initial = g.places.rows.len()
+    let has_proj = false
+    for pi in 0..initial {
+        if g.places.rows[pi].root is Root.Local && g.places.rows[pi].steps.len() != 0 { has_proj = true; break }
+    }
+    if !has_proj { return }
+    let seen = Vec.filled(initial, false)
+    let tx = CfgTyIndex {}
+    for pi in 0..initial {
+        if !(g.places.rows[pi].root is Root.Local) || g.places.rows[pi].steps.len() == 0 { continue }
+        let anc = g.places.rows[pi].up
+        loop {
+            let Option.Some(up) = anc else { break () }
+            let ui = blood.Ordinal.index(up)
+            anc = g.places.rows[ui].up
+            if ui < initial && !seen[ui] {
+                seen[ui] = true
+                cfg_intern_children(mut g, mut ix, mut tx, env, up)
+            }
+        }
+    }
+}
+
+priv fn cfg_intern_children(mut g: Cfg, mut ix: PlaceIndex, mut tx: CfgTyIndex, env: blood.Sigs, parent: PlaceId) {
+    let pi = blood.Ordinal.index(parent)
+    let sn = g.places.rows[pi].steps.len()
+    if sn >= 32 { return }
+    for si in 0..sn {
+        let s = g.places.rows[pi].steps[si]
+        if !(s is Step.Field || s is Step.VariantField) { return }
+    }
+    let ti = blood.Ordinal.index(g.places.rows[pi].ty)
+    if ti >= g.types.nodes.len() { return }
+    match g.types.nodes[ti].clone() {
+        blood.TyNode.Tuple { items } => for i in 0..items.len() { let _ = ix.step(mut g, parent, Step.Field { index: i.to_u32() }, items[i]) }
+        blood.TyNode.Named { slot, args } => {
+            let Option.Some(row) = cfg_single_row(env, slot) else { return }
+            let sig = env.sig_view(row)
+            if sig.node is blood.SigNode.Struct { fields, ownership, repr } && !ownership.is_linear() && !(repr is blood.StructRepr.Union) {
+                let Option.Some(tys) = cfg_field_tys(mut g, mut tx, env, row, fields, slot.slots[0], args) else { return }
+                for i in 0..fields.len() { let _ = ix.step(mut g, parent, Step.Field { index: i.to_u32() }, tys[i]) }
+            }
+        }
+        blood.TyNode.Variant { slot, variant } => {
+            let Option.Some(row) = cfg_single_row(env, slot) else { return }
+            let enum_sig = env.sig_view(row)
+            if enum_sig.node is blood.SigNode.Enum { variants, ownership } && !ownership.is_linear() && variant.to_u64() < variants.len() {
+                // A variant type names no arguments, so only a field that needs none can be said here.
+                let fields = variants[variant.to_u64()].fields
+                let Option.Some(tys) = cfg_field_tys(mut g, mut tx, env, row, fields, slot.slots[0], []) else { return }
+                for i in 0..fields.len() { let _ = ix.step(mut g, parent, Step.VariantField { variant, index: i.to_u32() }, tys[i]) }
+            }
+        }
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int
+        | blood.TyNode.Float | blood.TyNode.Str | blood.TyNode.Param | blood.TyNode.Slice
+        | blood.TyNode.Array | blood.TyNode.Simd | blood.TyNode.Buf | blood.TyNode.Fn
+        | blood.TyNode.Closure | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Infer => ()
+    }
+}
+
+/// Each field's own type, as `g` names it: nominal `row`, reached by slot `owner` at `args`.
+/// None when one cannot be said here; its siblings are then all left unsplit.
+priv fn cfg_field_tys(mut g: Cfg, mut tx: CfgTyIndex, env: blood.Sigs, row: u64, fields: Vec<blood.SigField>, owner: u16, args: Vec<blood.TyId>) -> Option<Vec<blood.TyId>> {
+    let sig = env.sig_view(row)
+    let src = sig.types
+    let out: Vec<blood.TyId> = []
+    for f in fields { out.push(cfg_import_ty(mut g, mut tx, env, src, f.ty, owner, args, 0) ?? return Option.None) }
+    Option.Some(out)
+}
+
+/// CFG-pass handle to the canonical IR `blood.TypeInterner`. Scans linearly below the IR threshold,
+/// promotes lazily, and stays in step as the pass appends; the first of two equal nodes keeps the key.
+priv struct CfgTyIndex { inner: blood.TypeInterner = blood.TypeInterner.new() }
+
+/// Type `node` in `types`: the one it holds already, else appended.
+priv fn cfg_intern_ty_into(mut types: blood.Types, mut tx: CfgTyIndex, move node: blood.TyNode) -> blood.TyId {
+    tx.inner.intern(mut types, move node)
+}
+
+/// Type `t` of a nominal's own table `src`, interned into `g`: a generic parameter becomes the
+/// owner's argument and a slot path the owner's slot followed by it (the direct slot when `env`
+/// has one, as the checker names it). None past depth 32 or for a parameter with no argument.
+priv fn cfg_import_ty(mut g: Cfg, mut tx: CfgTyIndex, env: blood.Sigs, src: blood.Types, t: blood.TyId, owner: u16, args: Vec<blood.TyId>, depth: u32) -> Option<blood.TyId> {
+    let ti = blood.Ordinal.index(t)
+    if depth > 32 || ti >= src.nodes.len() { return Option.None }
+    let d = depth + 1
+    let node: blood.TyNode = match src.nodes[ti].clone() {
+        blood.TyNode.Param { index } => return if index.to_u64() < args.len() { Option.Some(args[index.to_u64()]) } else { Option.None }
+        blood.TyNode.Named { slot, args: inner } => {
+            let items: Vec<blood.TyId> = []
+            for a in inner { items.push(cfg_import_ty(mut g, mut tx, env, src, a, owner, args, d) ?? return Option.None) }
+            blood.TyNode.Named { slot: cfg_import_slot(env, slot, owner) ?? return Option.None, args: items }
+        }
+        blood.TyNode.Variant { slot, variant } => blood.TyNode.Variant { slot: cfg_import_slot(env, slot, owner) ?? return Option.None, variant }
+        blood.TyNode.Slice { elem } => blood.TyNode.Slice { elem: cfg_import_ty(mut g, mut tx, env, src, elem, owner, args, d) ?? return Option.None }
+        blood.TyNode.Array { len, elem } => blood.TyNode.Array { len, elem: cfg_import_ty(mut g, mut tx, env, src, elem, owner, args, d) ?? return Option.None }
+        blood.TyNode.Buf { elem } => blood.TyNode.Buf { elem: cfg_import_ty(mut g, mut tx, env, src, elem, owner, args, d) ?? return Option.None }
+        blood.TyNode.View { elem } => blood.TyNode.View { elem: cfg_import_ty(mut g, mut tx, env, src, elem, owner, args, d) ?? return Option.None }
+        blood.TyNode.Mut { elem } => blood.TyNode.Mut { elem: cfg_import_ty(mut g, mut tx, env, src, elem, owner, args, d) ?? return Option.None }
+        blood.TyNode.Simd { lane, width } => blood.TyNode.Simd { lane: cfg_import_ty(mut g, mut tx, env, src, lane, owner, args, d) ?? return Option.None, width }
+        blood.TyNode.Tuple { items } => {
+            let out: Vec<blood.TyId> = []
+            for i in items { out.push(cfg_import_ty(mut g, mut tx, env, src, i, owner, args, d) ?? return Option.None) }
+            blood.TyNode.Tuple { items: out }
+        }
+        blood.TyNode.Fn { params, ret } => blood.TyNode.Fn { params: cfg_import_params(mut g, mut tx, env, src, params, owner, args, d) ?? return Option.None, ret: cfg_import_ty(mut g, mut tx, env, src, ret, owner, args, d) ?? return Option.None }
+        blood.TyNode.Closure { params, ret, forwards_fails } => blood.TyNode.Closure { params: cfg_import_params(mut g, mut tx, env, src, params, owner, args, d) ?? return Option.None, ret: cfg_import_ty(mut g, mut tx, env, src, ret, owner, args, d) ?? return Option.None, forwards_fails }
+        // A signature never holds a checker variable; one here is not this graph's to name.
+        blood.TyNode.Infer => return Option.None
+        blood.TyNode.Unit => blood.TyNode.Unit
+        blood.TyNode.Never => blood.TyNode.Never
+        blood.TyNode.Bool => blood.TyNode.Bool
+        blood.TyNode.Int { signed, bits } => blood.TyNode.Int { signed, bits }
+        blood.TyNode.Float { bits } => blood.TyNode.Float { bits }
+        blood.TyNode.Str => blood.TyNode.Str
+    }
+    Option.Some(cfg_intern_ty_into(mut g.types, mut tx, move node))
+}
+
+priv fn cfg_import_params(mut g: Cfg, mut tx: CfgTyIndex, env: blood.Sigs, src: blood.Types, params: Vec<blood.SigParam>, owner: u16, args: Vec<blood.TyId>, depth: u32) -> Option<Vec<blood.SigParam>> {
+    let out: Vec<blood.SigParam> = []
+    for p in params { out.push(blood.SigParam { binder: p.binder, ty: cfg_import_ty(mut g, mut tx, env, src, p.ty, owner, args, depth) ?? return Option.None }) }
+    Option.Some(out)
+}
+
+/// A slot path of a nominal's own table, from the graph's side: through `owner`, or the graph's
+/// own direct slot for the same row.
+priv fn cfg_import_slot(env: blood.Sigs, slot: blood.SlotPath, owner: u16) -> Option<blood.SlotPath> {
+    if slot.forwarded { return Option.None }
+    let through = blood.SlotPath { slots: [owner] }
+    through.slots.append_cloned(slot.slots)
+    let row = blood.row_at(env, through) ?? return Option.None
+    match env.slot_of(row.to_u64(), env.slot.len()) {
+        Option.Some(i) => Option.Some(blood.SlotPath { slots: [i.to_u16()] })
+        Option.None => Option.Some(through)
+    }
+}
+
+priv fn cfg_single_row(env: blood.Sigs, slot: blood.SlotPath) -> Option<u64> {
+    if slot.slots.len() != 1 || slot.slots[0].to_u64() >= env.slot.len() { return Option.None }
+    let row = env.slot[slot.slots[0].to_u64()].to_u64()
+    if row < env.sig_count() { Option.Some(row) } else { Option.None }
+}
+
+/// Where `ops`' closing restore starts: its first trailing Leave. A value an edge carries out of
+/// the block is written ahead of it, never out of a restored arena.
+pub fn Cfg.restore_at(g: Cfg, ops: Vec<OpId>) -> u64 {
+    let keep = ops.len()
+    while keep > 0 && (g.op_view(ops[keep - 1]) is Op.Leave) { keep -= 1 }
+    keep
+}
+
+/// `op` added to block `bb` of an open graph ahead of its closing restore (Cfg.restore_at).
+pub fn Cfg.op_before_restore(mut g: Cfg, mut blocks: Vec<Block>, bb: BlockId, span: Option<u32>, move op: Op) -> OpId {
+    let bi = blood.Ordinal.index(bb)
+    let id = blood.push_id(mut g.ops, move op)
+    blood.Column.append(mut g.spans, span)
+    let n = blocks[bi].ops.len()
+    let keep = g.restore_at(blocks[bi].ops)
+    blocks[bi].ops.push(id)
+    if keep < n {
+        let i = n
+        while i > keep {
+            let prev = blocks[bi].ops[i - 1]
+            blocks[bi].ops[i] = prev
+            i -= 1
+        }
+        blocks[bi].ops[keep] = id
+    }
+    id
+}
+
+/// Whether `t` is an Int (or a Simd vector with an Int lane), and its signedness.
+priv fn int_signed(types: blood.Types, t: blood.TyId) -> Option<bool> {
+    let i = blood.Ordinal.index(t)
+    if i >= types.nodes.len() { return Option.None }
+    match types.nodes[i] {
+        blood.TyNode.Int { signed } => Option.Some(signed)
+        blood.TyNode.Simd { lane, .. } => {
+            let li = blood.Ordinal.index(lane)
+            if li < types.nodes.len() && types.nodes[li] is blood.TyNode.Int { signed } { Option.Some(signed) } else { Option.None }
+        }
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Float
+        | blood.TyNode.Str | blood.TyNode.Named | blood.TyNode.Param | blood.TyNode.Slice
+        | blood.TyNode.Array | blood.TyNode.Tuple | blood.TyNode.Buf | blood.TyNode.Fn
+        | blood.TyNode.Closure | blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Variant
+        | blood.TyNode.Infer => Option.None
+    }
+}
+
+/// Whether a Pure op traps: Div and Rem on any Int always (a zero divisor); Add, Sub, Mul, the
+/// shifts and a signed Neg unless the graph wraps (a wrap shift masks its amount below the width).
+/// Read from its first operand's type, or the result's when it has none or the operand is a
+/// refined value read as its base (its temp keeps the refined name; the arithmetic's result is
+/// the base Int).
+pub fn pure_traps(types: blood.Types, overflow: std.meta.OverflowMode, scalar: Scalar, operand: blood.TyId, result: blood.TyId) -> bool {
+    let Option.Some(signed) = match int_signed(types, operand) { Option.None => int_signed(types, result), s => s } else { return false }
+    let checked = !(overflow is std.meta.OverflowMode.Wrap)
+    match scalar {
+        Scalar.Binary { op } => match op {
+            std.meta.BinOp.Div | std.meta.BinOp.Rem => true
+            std.meta.BinOp.Shl | std.meta.BinOp.Shr | std.meta.BinOp.Add | std.meta.BinOp.Sub | std.meta.BinOp.Mul => checked
+            std.meta.BinOp.BitAnd | std.meta.BinOp.BitOr | std.meta.BinOp.BitXor | std.meta.BinOp.And
+            | std.meta.BinOp.Or | std.meta.BinOp.Eq | std.meta.BinOp.Ne | std.meta.BinOp.Lt
+            | std.meta.BinOp.Le | std.meta.BinOp.Gt | std.meta.BinOp.Ge => false
+        }
+        Scalar.Unary { op } => match op {
+            std.meta.UnOp.Neg => signed && checked
+            std.meta.UnOp.Not | std.meta.UnOp.BitNot => false
+        }
+        Scalar.QuoteDef | Scalar.Lit | Scalar.Text | Scalar.Const => false
+    }
+}
+
+/// Settle one Pure op's trap bit under `mode` when `id` names a Pure op.
+pub fn Cfg.settle_op_trap(mut g: Cfg, id: OpId, mode: std.meta.OverflowMode) {
+    let i = blood.Ordinal.index(id)
+    if i >= g.ops.rows.len() { return }
+    let Op.Pure { dst, scalar, args, traps } = g.ops.rows[i] else { return }
+    let operand = if args.len() == 0 { g.temp_ty(dst) } else { match args[0] {
+        Arg.Temp { temp } => g.temp_ty(temp)
+        Arg.Site { site } => g.place_view(g.use_site(site).place).ty
+    } }
+    let now = pure_traps(g.types, mode, scalar, operand, g.temp_ty(dst))
+    if now != traps { let _ = try blood.put(mut g.ops, id, Op.Pure { dst, scalar: scalar.clone(), args: args.clone(), traps: now }) }
+}
+
+/// Every Pure op's trap bit from its operand's type now: a graph whose types changed after its ops
+/// were made (an open value's type settling, a generic body spliced at a type argument). Ops
+/// already marked `traps: true` (such as contract clauses inside `@overflow(wrap)`) stay checked.
+pub fn Cfg.settle_traps(mut g: Cfg) {
+    for i in 0..g.ops.rows.len() {
+        let Op.Pure { traps, .. } = g.ops.rows[i] else { continue }
+        let mode = if traps { std.meta.OverflowMode.Trap } else { g.header.overflow }
+        g.settle_op_trap(blood.Ordinal.of<OpId>(i), mode)
+    }
+}
+
+/// The temp op `op` writes, if any.
+pub fn op_defines(op: Op) -> Option<TempId> { op.defined_temp() }
+
+/// Overwrite an existing row in `c`, trapping via bounds indexing if `id` is out of range.
+pub fn cfg_set_row<I: blood.Ordinal, V>(mut c: blood.Column<I, V>, id: I, move x: V) {
+    let rows = blood.Column.take_rows(mut c)
+    rows[blood.Ordinal.index(id)] = move x
+    c = blood.Column.from_rows(move rows)
+}
+
+/// Append `op` to `g.ops`, recording `span` only when `g.spans` is already length-aligned with `g.ops`.
+pub fn cfg_append_op(mut g: Cfg, move op: Op, span: Option<u32>) -> OpId {
+    let id: OpId = blood.push_id(mut g.ops, op)
+    if g.spans.rows.len() + 1 == g.ops.rows.len() { let _ = blood.push_id(mut g.spans, span) }
+    id
+}

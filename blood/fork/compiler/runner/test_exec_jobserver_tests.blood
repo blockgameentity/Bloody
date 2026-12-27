@@ -1,0 +1,196 @@
+namespace blood.runner;
+
+priv fn js_probe_cmd(bin: str, slot_dir: str, serial: str) -> std.sys.Command {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, slot_dir)
+    if serial != "" { std.sys.arg(mut cmd, serial) }
+    cmd
+}
+
+priv fn js_free_slots(pool: blood.drive_core.JobPool) -> u64 needs { std.os.Libc } {
+    let lease = blood.drive_core.jobserver_acquire(pool, 3u64)
+    let n = lease.fds.len()
+    blood.drive_core.jobserver_release(mut lease)
+    n
+}
+
+priv fn js_run_pair(bin: str, slot_dir: str, serial: str) -> Vec<std.sys.Output> needs { std.os.Libc } {
+    let cmds: Vec<std.sys.Command> = [js_probe_cmd(bin, slot_dir, serial), js_probe_cmd(bin, slot_dir, serial)]
+    let plans: Vec<NativeSpecExecPlan> = [.Single { cmd_idx: 0u64 }, .Single { cmd_idx: 1u64 }]
+    let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+    let batch_dir = ""
+    defer { if batch_dir != "" { std.os.remove_all(batch_dir) ?? () } }
+    let rows = native_window_req(["a", "b"], plans, cmds, 4u64, .None, false, TEST_JOBSERVER_GIB_PER_WORKER, cwd, mut batch_dir) ?? []
+    [c.output.clone() for c in rows]
+}
+
+priv fn js_assert_pair(bin: str, slot_dir: str, serial: str, want_slots: u64) needs { std.os.Libc, std.test.Asserts } {
+    let want = "$want_slots"
+    let outs = js_run_pair(bin, slot_dir, serial)
+    assert outs.len() == 2u64
+    assert outs[0].status is std.sys.Exit.Code { code: 0 } && outs[0].stdout.trim() == want
+    assert outs[1].status is std.sys.Exit.Code { code: 0 } && outs[1].stdout.trim() == want
+}
+
+test "runner jobserver: test_clamped_width handles zero, clamping, and self-slot floor" {
+    assert test_clamped_width(0u64, 0u64) == 0u64
+    assert test_clamped_width(0u64, 8u64) == 0u64
+    assert test_clamped_width(1u64, 0u64) == 1u64
+    assert test_clamped_width(5u64, 0u64) == 1u64
+    assert test_clamped_width(1u64, 8u64) == 1u64
+    assert test_clamped_width(3u64, 8u64) == 3u64
+    assert test_clamped_width(8u64, 3u64) == 3u64
+    assert test_clamped_width(4u64, 4u64) == 4u64
+    assert test_clamped_width(100u64, 100u64) == 100u64
+}
+
+priv fn js_acquire_then_early_return(pool: blood.drive_core.JobPool, wanted: u64, early: bool) -> (u64, u64) needs { std.os.Libc } {
+    let held = test_acquire_pool_lease(pool, wanted)
+    defer test_lease_release(mut held)
+    let free_inside = js_free_slots(pool)
+    if early { return (held.width, free_inside) }
+    (held.width, free_inside)
+}
+
+test "runner jobserver: test_acquire_pool_lease enforces cap, fail-open, self-slot, and defer release" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc } {
+        // Inactive pool fails open to exact requested width without touching any descriptor.
+        let inactive = blood.drive_core.JobPool { dir_fd: -1i32, cap: 1u64, active: false }
+        let in5 = test_acquire_pool_lease(inactive, 5u64)
+        assert in5.width == 5u64 && in5.lease.fds.len() == 0u64 && !in5.owns_pool
+        test_lease_release(mut in5)
+        let in0 = test_acquire_pool_lease(inactive, 0u64)
+        assert in0.width == 0u64 && in0.lease.fds.len() == 0u64
+        test_lease_release(mut in0)
+
+        let base = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-runner-js")?
+        defer { let _ = try std.os.remove_all(base) }
+        let sep = if std.os.target() is .Windows { "\\" } else { "/" }
+        let dir = "${base}${sep}slots"
+        let pool = blood.drive_core.jobserver_open_in(dir, 3u64)
+        defer blood.drive_core.jobserver_close(pool)
+        assert pool.active && pool.cap == 3u64
+
+        // wanted == 0 yields width 0 and acquires zero slots.
+        assert js_acquire_then_early_return(pool, 0u64, false) == (0u64, 3u64)
+
+        // wanted > cap leases all 3 slots, exposes width 3, and releases all 3 via defer.
+        assert js_acquire_then_early_return(pool, 5u64, false) == (3u64, 0u64)
+        assert js_free_slots(pool) == 3u64
+
+        // Early return releases every leased slot via defer.
+        assert js_acquire_then_early_return(pool, 2u64, true) == (2u64, 1u64)
+
+        // Partial contention: 1 pre-held leaves 2 for the lease; pre-held slot survives release.
+        {
+            let held1 = blood.drive_core.jobserver_acquire(pool, 1u64)
+            defer blood.drive_core.jobserver_release(mut held1)
+            assert held1.fds.len() == 1u64
+            assert js_acquire_then_early_return(pool, 5u64, false) == (2u64, 0u64)
+            let held2 = blood.drive_core.jobserver_acquire(pool, 3u64)
+            defer blood.drive_core.jobserver_release(mut held2)
+            assert held2.fds.len() == 2u64
+
+            // Full contention (0 free slots): keeps 1 implicit self-slot without deadlocking.
+            assert js_acquire_then_early_return(pool, 5u64, false) == (1u64, 0u64)
+            assert blood.drive_core.jobserver_try_acquire_fd(pool) is .Busy
+        }
+
+        // All-unusable slots (directories) degrade fail-open to requested width.
+        let bad_dir = "${base}${sep}bad"
+        std.os.mkdir(bad_dir, 448u32)?
+        for i in 0..3 { std.os.mkdir("${bad_dir}${sep}slot.${i}", 448u32)? }
+        let bpool = blood.drive_core.jobserver_open_in(bad_dir, 3u64)
+        defer blood.drive_core.jobserver_close(bpool)
+        assert bpool.active
+        assert js_acquire_then_early_return(bpool, 5u64, false) == (5u64, 0u64)
+
+        // test_acquire_jobserver_lease(0) never opens or creates BLOOD_JOBSERVER; release is idempotent.
+        let untouched = "${base}${sep}never-created"
+        let prev_js = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBSERVER") } ?? ""
+        defer blood.drive_core.host_setenv("BLOOD_JOBSERVER", prev_js)
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER", untouched)
+        let zero_held = test_acquire_jobserver_lease(0u64)
+        assert zero_held.width == 0u64 && !zero_held.owns_pool
+        test_lease_release(mut zero_held)
+        test_lease_release(mut zero_held)
+        assert (try std.os.lstat_bytes(untouched)).is_err()
+    }
+}
+
+test "runner jobserver: native_window_req and test_run_capture_leased lease, serialize, and release" {
+    if std.os.target() is .Wasm || std.os.target() is .Windows { return }
+    provide { std.os.Libc } {
+        let base = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-runner-js-e2e")?
+        defer { let _ = try std.os.remove_all(base) }
+        let cc = blood.drive_core.cc_program()
+        let src = "#include <errno.h>\n#include <fcntl.h>\n#include <stdio.h>\n#include <sys/file.h>\n#include <unistd.h>\nint main(int argc, char **argv) {\n  if (argc < 2) return 2;\n  int sfd = -1;\n  if (argc >= 3 && argv[2][0] != '\\0') {\n    sfd = open(argv[2], O_RDWR | O_CREAT, 0600);\n    if (sfd < 0) return 3;\n    if (flock(sfd, LOCK_EX | LOCK_NB) != 0) { close(sfd); return 42; }\n  }\n  int n = 0;\n  for (int i = 0; i < 3; i++) {\n    char p[1024];\n    snprintf(p, sizeof(p), \"%s/slot.%d\", argv[1], i);\n    int fd = open(p, O_RDONLY);\n    if (fd < 0) continue;\n    if (flock(fd, LOCK_SH | LOCK_NB) == 0) {\n      flock(fd, LOCK_UN);\n    } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EACCES) {\n      n++;\n    } else {\n      close(fd); if (sfd >= 0) close(sfd); return 4;\n    }\n    close(fd);\n  }\n  if (sfd >= 0) { usleep(40000); close(sfd); }\n  printf(\"%d\\n\", n);\n  return 0;\n}\n"
+        let cpath = "$base/probe.c"
+        let bin = "$base/probe"
+        let fd = std.os.open(cpath, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC, 384u32)?
+        let sbytes = std.bytes.of_str(src)
+        let werr: Option<std.os.Errno> = try { std.os.write_all(fd, sbytes.view_of())?; .None } catch { e => .Some(e) }
+        let cerr: Option<std.os.Errno> = try { std.os.close(move fd)?; .None } catch { e => .Some(e) }
+        if werr is .Some(e) { fail e }
+        if cerr is .Some(e) { fail e }
+        let build = std.sys.command(cc)
+        for a in ["-O1", cpath, "-o", bin.clone()] { std.sys.arg(mut build, a) }
+        let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+        assert built.status is std.sys.Exit.Code { code: 0 }
+
+        let dir = "$base/slots"
+        let serial = "$base/serial.lock"
+        let prev_js = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBSERVER") } ?? ""
+        let prev_slots = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBSERVER_SLOTS") } ?? ""
+        let prev_jobs = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_JOBS") } ?? ""
+        defer {
+            blood.drive_core.host_setenv("BLOOD_JOBSERVER", prev_js)
+            blood.drive_core.host_setenv("BLOOD_JOBSERVER_SLOTS", prev_slots)
+            blood.drive_core.host_setenv("BLOOD_JOBS", prev_jobs)
+        }
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER", dir)
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER_SLOTS", "3")
+        blood.drive_core.host_setenv("BLOOD_JOBS", "")
+
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+        let batch_dir = ""
+        defer { if batch_dir != "" { std.os.remove_all(batch_dir) ?? () } }
+        // Empty batches and pre-dispatch early exit (require=true, jit=None) do not open the pool or scratch.
+        assert native_window_req([], [], [], 4, .None, false, 1, cwd, mut batch_dir)?.len() == 0
+        assert test_run_capture_leased([], 4, 1)?.len() == 0
+        let req_probe: Vec<std.sys.Command> = [js_probe_cmd(bin, dir, "")]
+        let req_plan: Vec<NativeSpecExecPlan> = [.Single { cmd_idx: 0 }]
+        assert (try native_window_req(["a"], req_plan, req_probe, 4, .None, true, 1, cwd, mut batch_dir)) is .Err(.Incomplete)
+        assert batch_dir == "" && (try std.os.lstat_bytes(dir)).is_err()
+
+        // Single-command window with jobs=4 and cap=3 holds strictly 1 slot, then releases it.
+        let one = native_window_req(
+            ["a"], [.Single { cmd_idx: 0 }], [js_probe_cmd(bin, dir, "")], 4, .None, false, 1, cwd, mut batch_dir,
+        )?
+        assert one.len() == 1u64 && one[0].output.status is std.sys.Exit.Code { code: 0 } && one[0].output.stdout.trim() == "1"
+
+        let pool = blood.drive_core.jobserver_open_in(dir, 3u64)
+        defer blood.drive_core.jobserver_close(pool)
+        assert js_free_slots(pool) == 3u64
+
+        // Two-command window with jobs=4 and cap=3 holds strictly 2 slots, then releases them.
+        js_assert_pair(bin, dir, "", 2u64)
+
+        // Spawn failure early-exit still releases all leased slots.
+        let missing_bin = "$base/no-such-binary"
+        assert js_run_pair(missing_bin, dir, "").len() == 0u64
+
+        // All 3 slots held: native_window_req executes serially on the 1 implicit self-slot.
+        {
+            let full = blood.drive_core.jobserver_acquire(pool, 3u64)
+            defer blood.drive_core.jobserver_release(mut full)
+            assert full.fds.len() == 3u64
+            js_assert_pair(bin, dir, serial, 3u64)
+        }
+
+        // Disabled jobserver (BLOOD_JOBSERVER=off) fails open without locking any slot.
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER", "off")
+        js_assert_pair(bin, dir, "", 0u64)
+    }
+}

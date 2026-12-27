@@ -1,0 +1,984 @@
+/// The profiler machinery K2's `blood profile` (`query_v2_profile`) runs on: extended inherited
+/// PMU counters, multi-run Release timing, BIR + 3-tier cross-shard `UnitLeaf` + runtime-helper
+/// eviction, ELF64/Mach-O64 `.o` + `llvm-objdump` SIMD hazard scan, Clang `.opt.yaml` `!Missed`
+/// remarks, roofline regime hints, and the `.blood/profile/<TAG>.jsonl` judge.
+namespace blood.drive;
+
+pub const PROFILE_SCHEMA_V1: str = "blood.profile.v1"
+pub const PROFILE_RECEIPT_SCHEMA_V2: str = "blood.profile.receipt.v2"
+pub const PROFILE_MAX_TEXT_LINES: u64 = 35u64
+/// Byte cap for profile text reads (`/proc/cpuinfo`, child stdout captures).
+pub const PROFILE_TEXT_MAX_BYTES: u64 = 16_777_216u64
+/// Byte cap for profile artifact and input reads (`--sums`, `.opt.yaml`, `.o` objects, linked binaries).
+pub const PROFILE_FILE_MAX_BYTES: u64 = 536_870_912u64
+/// Fewest paired ABBA runs a duel may use; [[std.perf.stats.analyze]] needs six pairs.
+pub const PROFILE_DUEL_MIN_RUNS: u64 = 6u64
+/// Default duel run count: even, balanced ABBA order, and at [[PROFILE_DUEL_MIN_RUNS]].
+pub const PROFILE_DUEL_DEFAULT_RUNS: u64 = 6u64
+/// Provenance tag stored on [[ProfileReceipt]] when allocation counters come from whole-process
+/// runtime `blood.profile.stats.v1` stats over `BLOOD_PROFILE_STATS_FD` (as opposed to legacy
+/// pre-PR-8 stdout-scraped counts, which have `alloc_source: None`).
+pub const PROFILE_ALLOC_SOURCE_STATS_V1: str = "blood.profile.stats.v1"
+/// Inherited POSIX descriptor carrying the child's exit-flushed `blood.profile.stats.v1` record.
+pub const PROFILE_STATS_FD: i32 = 3i32
+pub const PROFILE_STATS_MAX_BYTES: u64 = 65_536u64
+pub const PROFILE_STATS_MAX_SITES: u64 = 512u64
+/// Byte cap read from a failed rival's stderr capture file.
+priv const PROFILE_STDERR_READ_BYTES: u64 = 4096
+/// Maximum rendered lines and bytes kept in a failed rival's stderr snippet.
+priv const PROFILE_STDERR_MAX_LINES: u64 = 4
+priv const PROFILE_STDERR_MAX_BYTES: u64 = 512
+
+/// Exclusive operational mode of `blood profile`. Replaces the 12 overlapping mode flags so
+/// cross-mode combinations are unrepresentable in `ProfileRequest`.
+pub enum ProfileMode {
+    /// Build and execute `entry` (timed runs, optional `--against` duel or `--threads` sweep).
+    Run,
+    /// Non-executing BIR/object scan, remarks, and static binary census (`--static`).
+    Static,
+    /// Non-executing disassembly of functions matching `filter` (`--asm`), with optional
+    /// `--mca` throughput modeling and `--diff-asm PATH[:SYM]`.
+    Asm { mca: bool = false, diff_asm: Option<str> = Option.None },
+    /// Pure-BIR proof-site inspection (`--prove`), optionally weighted by `--profdata PATH`.
+    Prove { targets: Vec<str> = [], profdata: Option<str> = Option.None },
+    /// Timed execution plus CPU sampling (`--sample`, `--lines`, or `--callers SUBSTR`).
+    Sample { lines: bool = false, callers: Option<str> = Option.None, sampler: Option<str> = Option.None, folded: Option<str> = Option.None },
+    /// Record one run under `samply` (`--samply`).
+    Samply,
+    /// Inspect-only `.profdata` / `.profraw` summary (`--profdata PATH`).
+    Profdata { path: str },
+}
+
+/// Which default-carrying CLI flags were explicitly supplied, so passing a flag equal to its
+/// default (e.g. `--samply --runs 6`) is still rejected in modes that forbid that flag.
+@derive(Copy)
+struct ProfileExplicit {
+    runs: bool = false,
+    warmup: bool = false,
+    bytes: bool = false,
+    limit: bool = false,
+    allow_exit: bool = false,
+    fn_filter: bool = false,
+}
+
+pub struct ProfileRequest { entry: str, bin: Option<str> = Option.None, cdylib: bool = false, mode: ProfileMode = ProfileMode.Run, filter: str = "", limit: u64 = 15, limit_explicit: bool = false, target: str = "", release_only: bool = false, runs: u64 = 6, warmup: u64 = 1, bytes: u64 = 0, sums: Option<str> = Option.None, save: Option<str> = Option.None, compare: Option<str> = Option.None, vs_cmd: Option<str> = Option.None, alloc: bool = false, heap_live: bool = false, threads: Vec<u64> = [], allow_exit: Vec<u8> = [], no_checksum: bool = false, args: Vec<str> = [] }
+/// Validates `--bin PATH` path syntax and mutually exclusive build/inspect flags.
+/// Shared by `cli_parse` and `profile_bin_standalone` so programmatic callers get identical rules.
+pub fn profile_bin_path_error(raw: str) -> Option<str> {
+    if raw == "" || raw.trim_view() == "" {
+        return .Some("a non-empty --bin path")
+    }
+    if profdata_has_ctrl_byte(raw) {
+        return .Some("a --bin path without NUL or control characters")
+    }
+    Option<str>.None
+}
+
+pub fn profile_validate_bin_req(req: ProfileRequest) -> Option<(str, str)> {
+    let .Some(raw) = req.bin else { return Option.None }
+    if profile_bin_path_error(raw) is .Some(want) {
+        return .Some(("--bin", "invalid --bin: expected $want"))
+    }
+    match req.mode {
+        ProfileMode.Static | ProfileMode.Asm { .. } | ProfileMode.Prove { .. } | ProfileMode.Profdata { .. } => {
+            return .Some(("--bin", "--bin runs a prebuilt binary and cannot be combined with --static/--asm/--diff-asm/--mca/--prove/--profdata"))
+        }
+        _ => {}
+    }
+    if req.release_only {
+        return .Some(("--release", "--bin runs an already-built binary and cannot be combined with --release"))
+    }
+    if req.target != "" {
+        return .Some(("--target", "--bin runs an already-built binary on the host and cannot be combined with --target"))
+    }
+    if req.cdylib {
+        return .Some(("--cdylib", "--cdylib cannot be combined with --bin (build with --cdylib and profile your host driver with --bin)"))
+    }
+    Option.None
+}
+
+/// Validates `--cdylib` flag rules. Shared by `cli_parse` and `exec_profile_v2`.
+pub fn profile_validate_cdylib_req(req: ProfileRequest) -> Option<(str, str)> {
+    if !req.cdylib { return Option.None }
+    if req.bin is Option.Some {
+        return .Some(("--cdylib", "--cdylib cannot be combined with --bin (build with --cdylib and profile your host driver with --bin)"))
+    }
+    if !(req.mode is ProfileMode.Static || req.mode is ProfileMode.Asm { .. }) {
+        return .Some(("--cdylib", "--cdylib profiles a shared library's @export closure and requires --static or --asm (--prove already accepts package/directory targets directly)"))
+    }
+    Option.None
+}
+
+/// Validates `--heap-live` flag rules. Shared by `cli_parse`, `dispatch_profile_v2`,
+/// `profile_bin_standalone`, and `exec_profile_v2`.
+pub fn profile_validate_heap_live_req(req: ProfileRequest) -> Option<(str, str)> {
+    if !req.heap_live { return Option.None }
+    if req.cdylib {
+        return .Some(("--heap-live", "--heap-live requires executing a binary and cannot be combined with --cdylib"))
+    }
+    match req.mode {
+        ProfileMode.Run | ProfileMode.Sample { .. } => Option.None
+        _ => .Some(("--heap-live", "--heap-live requires executing a binary and cannot be combined with --static/--asm/--prove/--profdata/--samply"))
+    }
+}
+/// One timed child, in execution order. No code and no signal means an unknown wait status.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct ProfileRun { exit_code: Option<u8>, signal: Option<u8>, checksum: Option<u64> }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileFailure { verdict: str, reason: str }
+
+/// Fields that identify comparable work. Source, compiler hashes and sample counts may change.
+pub struct ProfileBaselineKey { entry: str, cpu: str, triple: str, build_mode: str, args: Vec<str>, bytes: u64, tag: str = "" }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileDuelSide { run_results: Vec<ProfileRun>, wall_ns: u64, wall_ms: f64, rss_bytes: Option<u64>, minor_faults: u64, stripped_bytes: Option<u64>, checksum: Option<u64>, insns: Option<u64>, cycles: Option<u64>, ipc: Option<f64>, branch_misses: Option<u64>, l1d_misses: Option<u64>, dtlb_misses: Option<u64>, fe_stall_pct: Option<f64>, be_stall_pct: Option<f64>, stlf: Option<u64>, user_ns: u64 = 0u64, sys_ns: u64 = 0u64, wall_samples: Vec<u64> = [], mad_pct: Option<f64> = Option.None, iqr_pct: Option<f64> = Option.None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileDuel { rival_cmd: str, runs: u64, schedule: str, verdict: str, checksum_status: str, checksum_ok: bool, blood_wins: u64, rival_wins: u64, ties: u64, wall_ratio: f64, insns_ratio: Option<f64>, cycles_ratio: Option<f64>, rss_ratio: Option<f64>, size_ratio: Option<f64>, blood: ProfileDuelSide, rival: ProfileDuelSide, ci_lo: f64 = 1.0, ci_hi: f64 = 1.0, reason: str = "", warmup: u64 = 0u64, loadavg_1m: Option<f64> = Option.None, cpu_count: Option<u32> = Option.None, load_elevated: bool = false }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileMca { fn_name: str, mcpu: str, tool: str, insns: u64, iterations: u64, total_uops: u64, uops_per_iter: f64, total_cycles: u64, ipc: f64, block_rthroughput: f64, bottleneck_port: str, bottleneck_pressure: f64 }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAsmCandidate { fn_name: str, sym: str, file: str = "", size_bytes: u64 = 0 }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAsmFn { fn_name: str, sym: str, file: str = "", size_bytes: u64 = 0, text: str }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAsm { filter: str, tool: str = "", has_source: bool = false, total_matches: u64 = 0, truncated: u64 = 0, ambiguous: bool = false, candidates: Vec<ProfileAsmCandidate> = [], fns: Vec<ProfileAsmFn> = [], diff: Option<ProfileAsmDiff> = Option.None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAllocSite { fn_name: str, file: str, alloc_relocs: u64, copy_relocs: u64, top_reloc: str }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileRuntimeAllocSite { fn_name: str, loc: str, elem_size: u64, count: u64, bytes: u64, caller: Option<str> = Option.None, first_non_std: Option<str> = Option.None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileAllocReport {
+    heap_allocs: Option<u64>,
+    heap_bytes: Option<u64>,
+    buffer_copies: Option<u64>,
+    bytes_per_alloc: Option<f64>,
+    sites: Vec<ProfileAllocSite>,
+    runtime_sites: Option<Vec<ProfileRuntimeAllocSite>> = Option.None,
+    overflow_count: Option<u64> = Option.None,
+    overflow_bytes: Option<u64> = Option.None,
+    incomplete: Option<bool> = Option.None,
+}
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileHeapLiveReport {
+    live_count: u64,
+    live_bytes: u64,
+    peak_bytes: u64,
+    dropped: u64,
+    sites: Vec<ProfileRuntimeAllocSite>,
+    overflow_count: Option<u64> = Option.None,
+    overflow_bytes: Option<u64> = Option.None,
+    incomplete: Option<bool> = Option.None,
+}
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct ProfileRetention {
+    slab_mapped_bytes: u64,
+    slab_kept_bytes: u64,
+    arena_heap_live_bytes: u64,
+    arena_heap_peak_bytes: u64,
+    arena_region_live_bytes: u64,
+    arena_region_peak_bytes: u64,
+}
+@derive(std.Eq, std.Show)
+pub struct ProfParsedStats {
+    heap_allocs: u64,
+    heap_bytes: u64,
+    buffer_copies: u64,
+    sites: Vec<ProfileRuntimeAllocSite>,
+    overflow_count: u64,
+    overflow_bytes: u64,
+    incomplete: bool = false,
+    pmu_insns: Option<u64> = Option.None,
+    pmu_cycles: Option<u64> = Option.None,
+    retention: Option<ProfileRetention> = Option.None,
+    load_base: u64 = 0u64,
+    site_pcs: Vec<Vec<u64>> = [],
+    live_total: Option<(u64, u64, u64, u64)> = Option.None,
+    live_sites: Vec<ProfileRuntimeAllocSite> = [],
+    live_overflow_count: u64 = 0u64,
+    live_overflow_bytes: u64 = 0u64,
+}
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileThreadRow { run_results: Vec<ProfileRun>, threads: u64, wall_ns: u64, wall_ms: f64, speedup: f64, efficiency_pct: f64, rss_bytes: Option<u64>, insns: Option<u64>, cycles: Option<u64> }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileThreadSweep { runs: u64, base_threads: u64, rows: Vec<ProfileThreadRow> }
+@derive(Eq, Ord)
+priv struct ProfAllocOrder { inv_total: u64, name: str }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileHotLine { fn_name: str, file: str, line: u32, col: u32, inlined_into: Option<str> = Option.None, samples: u64, self_pct: f64 }
+/// One immediate caller in a sampled function's self-sample caller histogram.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileSampleCaller { fn_name: str, loc: str = "", count: u64, pct: f64 }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileSampledFn { fn_name: str, file: str, line: u32, samples: u64, incl_samples: u64, self_pct: f64, incl_pct: f64, est_insns: Option<u64> = Option.None, top_caller: Option<str> = Option.None, callers: Vec<ProfileSampleCaller> = [] }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileSamples { event: str, freq_hz: u64, total_samples: u64, mapped_samples: u64, lost: u64, symbolizer: str, hot_fns: Vec<ProfileSampledFn>, hot_lines: Vec<ProfileHotLine>, backend: Option<str> = Option.None, folded: Option<str> = Option.None, callers_filter: Option<str> = Option.None }
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum ProfileKind { StdStoreDrift, ViewCloneInLoop, EvictedLeafInLoop, LoopTrap, SimdHazardInLoop, SpillFrame, MissedOpt }
+@derive(Copy)
+pub enum ProfileBuildMode { Static, Hybrid, Release }
+@derive(Copy)
+pub enum SpillRemark { Absent, Present }
+@derive(Copy)
+pub enum ProfArch { X86_64, Aarch64, Other }
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct ProfBinSizes { binary_bytes: u64, text_bytes: u64, stripped_bytes: u64 }
+@derive(std.Eq, std.Show, Copy)
+pub struct ProfLeafInfo { wops: u64 = 0, blocks: u64 = 0, always_inline: bool = false, inline_hint: bool = false, array_leaf: bool = false, cold: bool = false, inline_never: bool = false, target_features: u16 = 0u16 }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileFinding { kind: ProfileKind, fn_name: str, file: str, line: u32, count: u64, cause: str, fix: str }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileHotFn { fn_name: str, file: str, size_bytes: u64, vec_bytes: u8, frame_bytes: u64, spills: u64, traps: u64, avx2_ops: u64, zmm_ops: u64, vmovmskps_ops: u64 }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileTarget { entry: str, def_hash: str, head: str, cpu: str, triple: str, emit_hash: str, cc_digest: str, std_store: str, std_store_ok: bool, build_mode: str, objects_scanned: u64, objdump: Option<str>, checksum: Option<u64> }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileSummary { runs: u64, run_results: Vec<ProfileRun>, bytes: u64, wall_ns: u64, wall_ms: f64, rss_bytes: Option<u64>, binary_bytes: u64, stripped_bytes: u64, text_bytes: u64, insns: Option<u64>, cycles: Option<u64>, ipc: Option<f64>, branch_misses: Option<u64>, cache_misses: Option<u64>, l1d_misses: Option<u64>, dtlb_misses: Option<u64>, llc_misses: Option<u64>, fe_stall_pct: Option<f64>, be_stall_pct: Option<f64>, stlf: Option<u64>, minor_faults: u64, major_faults: u64, voluntary_csw: u64, involuntary_csw: u64, heap_allocs: Option<u64>, heap_bytes: Option<u64>, buffer_copies: Option<u64>, regime: str, mb_per_s: Option<f64>, bw_gbs: Option<f64>, insns_per_byte: Option<f64>, cycles_per_byte: Option<f64>, warmup: u64 = 0u64, wall_samples: Vec<u64> = [], user_ns: u64 = 0u64, sys_ns: u64 = 0u64, mad_pct: Option<f64> = Option.None, iqr_pct: Option<f64> = Option.None, loadavg_1m: Option<f64> = Option.None, cpu_count: Option<u32> = Option.None, load_elevated: bool = false, retention: Option<ProfileRetention> = Option.None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileCompare { base_tag: str, verdict: str, note: str, d_insns_pct: Option<f64>, d_cycles_pct: Option<f64>, d_ipc: Option<f64>, d_branch_misses_pct: Option<f64>, d_wall_pct: Option<f64>, d_wall_ms: f64, d_size_bytes: i64, d_heap_allocs: Option<i64>, checksum_status: str, checksum_ok: bool, ratio_ci_lo: Option<f64> = Option.None, ratio_ci_hi: Option<f64> = Option.None, base_mad_pct: Option<f64> = Option.None, cur_mad_pct: Option<f64> = Option.None, base_iqr_pct: Option<f64> = Option.None, cur_iqr_pct: Option<f64> = Option.None, loadavg_1m: Option<f64> = Option.None, cpu_count: Option<u32> = Option.None, load_elevated: bool = false, hint: Option<str> = Option.None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileReport { schema: str, ok: bool, failure: Option<ProfileFailure> = Option.None, exit_code: u8, target: ProfileTarget, summary: Option<ProfileSummary>, hot: Vec<ProfileHotFn>, findings: Vec<ProfileFinding>, saved: Option<str>, compare: Option<ProfileCompare>, samples: Option<ProfileSamples> = Option.None, duel: Option<ProfileDuel> = Option.None, mca: Option<ProfileMca> = Option.None, alloc: Option<ProfileAllocReport> = Option.None, heap_live: Option<ProfileHeapLiveReport> = Option.None, threads: Option<ProfileThreadSweep> = Option.None, note: Option<str> = Option.None, static_census: Option<ProfileStaticCensus> = Option.None, asm: Option<ProfileAsm> = Option.None, profdata: Option<ProfileProfdata> = Option.None, samply_path: Option<str> = Option.None }
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProfileReceipt {
+    schema: str, tag: str, build_mode: str, args: Vec<str>, unit: str,
+    run_results: Vec<ProfileRun>, rival_run_results: Vec<ProfileRun>, threads: Option<ProfileThreadSweep>,
+    failure: Option<ProfileFailure>,
+    entry: str, def_hash: str, head: str, cpu: str, triple: str, emit_hash: str, checksum: Option<u64>, runs: u64, bytes: u64, wall_ns: u64, rss_bytes: Option<u64>, size_bytes: u64, text_bytes: u64, insns: Option<u64>, cycles: Option<u64>, ipc: Option<f64>, branch_misses: Option<u64>, l1d_misses: Option<u64>, dtlb_misses: Option<u64>, llc_misses: Option<u64>, fe_stall_pct: Option<f64>, be_stall_pct: Option<f64>, stlf: Option<u64>, heap_allocs: Option<u64>, heap_bytes: Option<u64>, buffer_copies: Option<u64>,
+    wall_samples: Vec<u64> = [], mad_pct: Option<f64> = Option.None, iqr_pct: Option<f64> = Option.None,
+    loadavg_1m: Option<f64> = Option.None, cpu_count: Option<u32> = Option.None, warmup: u64 = 0u64,
+    user_ns: u64 = 0u64, sys_ns: u64 = 0u64, no_checksum: bool = false, allow_exit: Vec<u8> = [],
+    alloc_source: Option<str> = Option.None }
+pub struct ProfObjFn { sym: str, arch: ProfArch, code_off: u64, code_len: u64, relocs: Vec<str> }
+pub struct ProfBirFacts { name: str, file: str = "", line: u32 = 0, has_loop: bool = false, view_clone_ops: u64 = 0, loop_trap_ops: u64 = 0, loop_callees: Vec<str> = [], leaf: ProfLeafInfo = ProfLeafInfo {} }
+@derive(std.Eq, std.Show, Copy)
+pub struct ProfChildMeta { checksum: Option<u64>, heap_allocs: Option<u64>, heap_bytes: Option<u64>, buffer_copies: Option<u64> }
+@derive(Copy)
+priv struct ElfShInfo { arch: ProfArch, shoff: u64, shent: u64, shnum: u64, shstr_o: u64, shstr_e: u64 }
+@derive(Eq, Ord)
+priv struct ProfOrder { kind_rank: u8, inv_count: u64, name: str, cause: str }
+@derive(Eq, Ord)
+priv struct ProfHotOrder { inv_traps: u64, inv_size: u64, name: str }
+
+priv fn prof_span_ok(off: u64, len: u64, cap: u64) -> bool { off <= cap && len <= cap - off }
+priv fn prof_span_end(off: u64, len: u64, cap: u64) -> u64 { if off >= cap { cap } else if len > cap - off { cap } else { off + len } }
+priv fn prof_cstr_at(b: [u8], base: u64, delta: u64, limit: u64) -> str { if prof_span_ok(base, delta, limit) { prof_cstr(b, base + delta, limit) } else { "" } }
+priv fn prof_u16(b: [u8], at: u64) -> u64 { if prof_span_ok(at, 2, b.len()) { b[at].to_u64() | (b[at + 1].to_u64() << 8) } else { 0 } }
+priv fn prof_u32(b: [u8], at: u64) -> u64 { if prof_span_ok(at, 4, b.len()) { std.bytes.load_u32_le(b, at).to_u64() } else { 0 } }
+priv fn prof_u64(b: [u8], at: u64) -> u64 { if prof_span_ok(at, 8, b.len()) { std.bytes.load_u64_le(b, at) } else { 0 } }
+priv fn prof_is_elf64(b: [u8]) -> bool { b.len() >= 64 && b[0] == 0x7Fu8 && b[1] == 0x45u8 && b[2] == 0x4Cu8 && b[3] == 0x46u8 && b[4] == 2u8 && b[5] == 1u8 }
+/// True for raw LLVM bitcode (`BC\xC0\xDE`) or the Darwin bitcode wrapper (`0xDE 0xC0 0x17 0x0B`).
+pub fn prof_is_llvm_bitcode(b: [u8]) -> bool {
+    b.len() >= 4 && ((b[0] == 0x42u8 && b[1] == 0x43u8 && b[2] == 0xC0u8 && b[3] == 0xDEu8) || (b[0] == 0xDEu8 && b[1] == 0xC0u8 && b[2] == 0x17u8 && b[3] == 0x0Bu8))
+}
+priv fn prof_is_macho64(b: [u8]) -> bool { b.len() >= 32 && prof_u32(b, 0) == 0xFEEDFACFu64 }
+priv fn prof_short_hex(h: blood.Hash) -> str { let x = blood.Hash.hex(h); if x.len >= 8 { x[0..8].clone() } else { x } }
+/// True for Blood runtime symbols, including ELF/COFF section-symbol spellings of local stubs
+/// and Mach-O's leading-underscore and `L` local-label forms.
+priv fn prof_is_rt_stub(name: str) -> bool {
+    if name == ".text" || name == ".text.unlikely" || name == ".text.hot" || name == ".text.startup" || name == ".text.exit"
+        || name == "unlikely" || name == "hot" || name == "startup" || name == "exit" {
+        return true
+    }
+    let prefixes = [".text.unlikely.", "unlikely.", ".text.startup.", "startup.", ".text.hot.", "hot.", ".text.exit.", "exit.", ".text."]
+    let sym: view str = name
+    for prefix in prefixes {
+        if name.starts_with(prefix) {
+            sym = name[prefix.len()..name.len()]
+            break
+        }
+    }
+    sym.starts_with("__blood_") || sym.starts_with("___blood_")
+        || sym.starts_with(".L__blood_") || sym.starts_with(".L___blood_")
+        || sym.starts_with("L__blood_") || sym.starts_with("L___blood_")
+}
+priv fn prof_strip_under(sym: str) -> str { if sym.starts_with("_blood$$") || sym.starts_with("___blood_") { sym[1..sym.len].clone() } else { sym.clone() } }
+priv fn prof_in_spans(spans: Vec<(u64, u64)>, at: u64) -> bool { for (s, e) in spans { if at >= s && at < e { return true } }; false }
+priv fn prof_sym_hex(sym: str) -> str { let s = prof_strip_under(sym); if !s.starts_with("blood$$") { return "" }; match (try std.text.rfind(s, "$$")).ok() { Option.Some(p) => s[(p + 1)..s.len()].clone(), Option.None => "" } }
+/// Display label and sorted distinct same-layout alias names for one type-glue tag.
+struct ProfGlueLabel {
+    label: str
+    aliases: Vec<str> = []
+}
+
+priv fn prof_is_lower_hex(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn prof_is_ascii_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// True when `stem` is a bare 32/64 lowercase-hex tag or a `<Label>_<32hex>` labeled tag.
+priv fn profile_glue_stem_ok(stem: str) -> bool {
+    let n = stem.len()
+    ((n == 32 || n == 64) && prof_is_lower_hex(stem))
+        || (n > 33 && stem.byte(n - 33) == '_' && prof_is_lower_hex(stem[(n - 32)..n]))
+}
+
+/// Split a `__blood_*_t_` glue symbol (after stripping an optional Mach-O leading `_`) into
+/// `(family, full_tag, label_or_short_hash, suffix)`. Checks longer prefixes first across all 7
+/// families and handles `t_<Label>_<32hex>`, empty-label `t_<32hex>`, and legacy `t_<64hex>`,
+/// plus `_buf` on `drop`, `_<variant>` on `dispose_cell`, and `_cell_<variant>` on `retain`.
+priv fn prof_split_glue_sym(s: str) -> Option<(str, str, str, str)> {
+    let Option.Some((fam, rest)) = profile_strip_glue_prefix(s) else { return Option<(str, str, str, str)>.None }
+    let core = rest.clone()
+    let suffix = ""
+    if fam == "drop" && rest.len() >= 36 && rest.ends_with("_buf") {
+        let stem = rest[0..(rest.len() - 4)].clone()
+        if profile_glue_stem_ok(stem) { core = stem; suffix = " [buf]" }
+    } else if fam == "dispose_cell" {
+        if (try std.text.rfind(rest, "_")).ok() is Option.Some(us) && us + 1 < rest.len() && prof_is_ascii_digits(rest[(us + 1)..rest.len()]) {
+            let stem = rest[0..us].clone()
+            if profile_glue_stem_ok(stem) { core = stem; suffix = "#${rest[(us + 1)..rest.len()]}" }
+        }
+    } else if fam == "retain" {
+        if (try std.text.rfind(rest, "_")).ok() is Option.Some(us) && us + 1 < rest.len() && rest[0..us].ends_with("_cell") && prof_is_ascii_digits(rest[(us + 1)..rest.len()]) {
+            let stem = rest[0..(us - 5)].clone()
+            if profile_glue_stem_ok(stem) { core = stem; suffix = " [cell #${rest[(us + 1)..rest.len()]}]" }
+        }
+    }
+    let body: str = if (core.len() == 64 || core.len() == 32) && prof_is_lower_hex(core) {
+        "t_${core[0..12]}"
+    } else if core.len() > 33 && core.byte(core.len() - 33) == '_' && prof_is_lower_hex(core[(core.len() - 32)..core.len()]) {
+        core[0..(core.len() - 33)].clone()
+    } else {
+        return Option<(str, str, str, str)>.None
+    }
+    Option<(str, str, str, str)>.Some((fam, "t_${core}", body, suffix))
+}
+
+priv fn prof_format_glue(fam: str, body: str, suffix: str, aliases: Vec<str>) -> str {
+    if aliases.len() == 0 { return "${fam}<${body}>${suffix}" }
+    "${fam}<${body}>${suffix} (+${aliases.len()} same-layout: ${std.text.join(aliases, ", ")})"
+}
+
+priv fn prof_demangle(sym: str) -> str {
+    let s = prof_strip_under(sym)
+    if s.starts_with("__blood_") {
+        if prof_split_glue_sym(s) is Option.Some((fam, _, body, suffix)) {
+            return prof_format_glue(fam, body, suffix, [])
+        }
+        return s
+    }
+    if !s.starts_with("blood$$") { return s }
+    match (try std.text.rfind(s, "$$")).ok() {
+        Option.Some(p) => if p > 6 { s[6..p].clone() } else { s[6..s.len()].clone() }
+        Option.None => s
+    }
+}
+
+/// Demangle `sym`, enriching `__blood_*_t_` glue symbols with same-layout collision aliases
+/// (and legacy `t_<64hex>` names) from `glue_labels`.
+fn prof_demangle_with(sym: str, glue_labels: Map<str, ProfGlueLabel>) -> str {
+    let s = prof_strip_under(sym)
+    if s.starts_with("__blood_") && glue_labels.len() > 0 {
+        if prof_split_glue_sym(s) is Option.Some((fam, tag, _, suffix)) {
+            if glue_labels.lookup(tag) is Option.Some(gl) {
+                return prof_format_glue(fam, gl.label, suffix, gl.aliases)
+            }
+        }
+    }
+    prof_demangle(sym)
+}
+fn prof_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    let c = if (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF { 0xFFFD } else { cp }
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        out.push_byte((0xC0 | (c >> 6)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else if c < 0x10000 {
+        out.push_byte((0xE0 | (c >> 12)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (c >> 18)).to_u8())
+        out.push_byte((0x80 | ((c >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((c >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (c & 0x3F)).to_u8())
+    }
+}
+
+fn prof_yaml_trailing_ok(s: str, pos: u64) -> bool {
+    let i = pos
+    while i < s.len() && pstat_is_ws(s.byte(i)) { i += 1 }
+    i == s.len() || (i > pos && s.byte(i) == '#')
+}
+
+fn prof_yaml_decode_hex_esc(t: str, start: u64, digits: u64, mut out: std.bytes.Bytes) -> bool {
+    if digits == 0 || digits > 8 || !prof_span_ok(start, digits, t.len()) { return false }
+    let cp: u32 = 0
+    for k in 0..digits {
+        let b = t.byte(start + k)
+        let nib: u8 = if b >= '0' && b <= '9' {
+            b - '0'
+        } else if b >= 'A' && b <= 'F' {
+            b - 'A' + 10
+        } else if b >= 'a' && b <= 'f' {
+            b - 'a' + 10
+        } else {
+            return false
+        }
+        cp = (cp << 4) | nib.to_u32()
+    }
+    prof_push_utf8(mut out, cp)
+    true
+}
+
+/// Decodes a YAML scalar (single-quoted with `''`, double-quoted with YAML escapes, or plain),
+/// returning `None` only when a quoted scalar is not closed on this line.
+fn prof_yaml_unquote_opt(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.len() == 0 { return Option.Some("") }
+    let first = t.byte(0)
+    if first == '\'' {
+        let out = std.bytes.Bytes.with_capacity(t.len())
+        let i: u64 = 1
+        while i < t.len() {
+            let b = t.byte(i)
+            if b == '\'' {
+                if i + 1 < t.len() && t.byte(i + 1) == '\'' {
+                    out.push_byte('\'')
+                    i += 2
+                    continue
+                }
+                if !prof_yaml_trailing_ok(t, i + 1) { return Option.Some(t) }
+                return Option.Some((try out.to_str()).ok() ?? t)
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        return Option.None
+    }
+    if first == '"' {
+        let out = std.bytes.Bytes.with_capacity(t.len())
+        let i: u64 = 1
+        while i < t.len() {
+            let b = t.byte(i)
+            if b == '"' {
+                if !prof_yaml_trailing_ok(t, i + 1) { return Option.Some(t) }
+                return Option.Some((try out.to_str()).ok() ?? t)
+            }
+            if b == '\\' {
+                if i + 1 >= t.len() { return Option.None }
+                let esc = t.byte(i + 1)
+                if esc == 'x' && prof_yaml_decode_hex_esc(t, i + 2, 2, mut out) { i += 4; continue }
+                if esc == 'u' && prof_yaml_decode_hex_esc(t, i + 2, 4, mut out) { i += 6; continue }
+                if esc == 'U' && prof_yaml_decode_hex_esc(t, i + 2, 8, mut out) { i += 10; continue }
+                if esc == 'N' { prof_push_utf8(mut out, 0x85); i += 2; continue }
+                if esc == '_' { prof_push_utf8(mut out, 0xA0); i += 2; continue }
+                if esc == 'L' { prof_push_utf8(mut out, 0x2028); i += 2; continue }
+                if esc == 'P' { prof_push_utf8(mut out, 0x2029); i += 2; continue }
+                let mapped: Option<u8> = match esc {
+                    '\\' => Option.Some('\\')
+                    '"' => Option.Some('"')
+                    '\'' => Option.Some('\'')
+                    '/' => Option.Some('/')
+                    ' ' => Option.Some(' ')
+                    '0' => Option.Some(0)
+                    'a' => Option.Some(7)
+                    'b' => Option.Some(8)
+                    't' => Option.Some('\t')
+                    'n' => Option.Some('\n')
+                    'v' => Option.Some(11)
+                    'f' => Option.Some(12)
+                    'r' => Option.Some('\r')
+                    'e' => Option.Some(27)
+                    _ => Option.None
+                }
+                match mapped {
+                    Option.Some(m) => out.push_byte(m)
+                    Option.None => { out.push_byte('\\'); out.push_byte(esc) }
+                }
+                i += 2
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+        }
+        return Option.None
+    }
+    if first == '#' { return Option.Some("") }
+    let end = t.len()
+    for i in 1..t.len() {
+        if t.byte(i) == '#' && pstat_is_ws(t.byte(i - 1)) { end = i; break }
+    }
+    Option.Some(t[0..end].trim())
+}
+
+priv fn prof_unquote(raw: str) -> str { prof_yaml_unquote_opt(raw) ?? raw.trim() }
+priv fn prof_kv_inline(line: str, key: str) -> str { match (try std.text.find(line, key)).ok() { Option.Some(at) => { let rest = line[(at + key.len())..line.len()].trim(); let e: u64 = 0; while e < rest.len() && rest.byte(e) != ',' && rest.byte(e) != '}' { e += 1 }; prof_unquote(rest[0..e]) }, Option.None => "" } }
+fn prof_read_file_bounded(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    try {
+        let buf = provide { std.sys.SystemFs } { std.sys.Fs.read_regular_bounded(path, max_bytes)? }
+        Option<std.bytes.Bytes>.Some(buf)
+    } catch {
+        std.sys.IoError { .. } => Option<std.bytes.Bytes>.None
+    }
+}
+priv fn prof_read_file(path: str) -> Option<std.bytes.Bytes> needs { std.os.Libc } { prof_read_file_bounded(path, PROFILE_FILE_MAX_BYTES) }
+priv fn prof_kind_info(k: ProfileKind) -> (u8, str) { match k { ProfileKind.StdStoreDrift => (0u8, "StdStoreDrift"), ProfileKind.LoopTrap => (1u8, "LoopTrap"), ProfileKind.EvictedLeafInLoop => (2u8, "EvictedLeafInLoop"), ProfileKind.ViewCloneInLoop => (3u8, "ViewCloneInLoop"), ProfileKind.SimdHazardInLoop => (4u8, "SimdHazardInLoop"), ProfileKind.SpillFrame => (5u8, "SpillFrame"), ProfileKind.MissedOpt => (6u8, "MissedOpt") } }
+priv fn prof_cstr(b: [u8], off: u64, limit: u64) -> str {
+    let cap = if limit < b.len() { limit } else { b.len() }; if off >= cap { return "" }
+    let e = off; while e < cap && b[e] != 0u8 { e += 1 }
+    let out = std.bytes.Bytes.with_capacity(e - off); for i in off..e { out.push_byte(b[i]) }; (try (out).to_str()).ok() ?? ""
+}
+priv fn prof_hex_u64(v: u64) -> str {
+    if v == 0 { return "0x0" }
+    let digits = "0123456789abcdef"; let rev: Vec<u8> = []; let x = v
+    while x > 0 { rev.push(digits.byte(x & 15u64)); x = x >> 4u64 }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + 2); out.push_str("0x")
+    for i in 0..rev.len() { out.push_byte(rev[rev.len() - 1 - i]) }; (try (out).to_str()).ok() ?? "0x0"
+}
+priv fn prof_parse_u64_auto(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.starts_with("0x") || t.starts_with("0X") { let r: Option<u64> = try std.num.parse_u64_radix(t[2..t.len()], 16u8); r } else { let r: Option<u64> = try std.num.parse_u64(t); r }
+}
+@overflow(wrap)
+priv fn prof_fnv1a(s: str) -> u64 { let h: u64 = 14695981039346656037u64; for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }; h }
+priv fn prof_diff_i64(cur: u64, prev: u64) -> i64 { let lim: u64 = 9223372036854775807u64; if cur >= prev { let d = cur - prev; if d > lim { lim.to_i64() } else { d.to_i64() } } else { let d = prev - cur; if d > lim { -(lim.to_i64()) } else { -(d.to_i64()) } } }
+priv fn prof_pct_opt(cur: Option<u64>, prev: Option<u64>) -> Option<f64> { match (cur, prev) { (Option.Some(c), Option.Some(p)) if p > 0 => Option.Some((c.to_f64() - p.to_f64()) * 100.0 / p.to_f64()), _ => Option.None } }
+priv fn prof_median_u64(xs: Vec<u64>) -> Option<u64> { if xs.len() == 0 { Option.None } else { let ord = blood.sort_order<u64>(xs); Option.Some(xs[ord[ord.len() / 2]]) } }
+priv fn prof_fmt_f64(x: f64, dec: u8) -> str { let out = ""; std.text.push_f64(mut out, x, dec); out }
+priv fn prof_fmt_count(v: u64) -> str { if v >= 1_000_000_000 { "${prof_fmt_f64(v.to_f64() / 1_000_000_000.0, 3u8)}B" } else if v >= 1_000_000 { "${prof_fmt_f64(v.to_f64() / 1_000_000.0, 2u8)}M" } else if v >= 1_000 { "${prof_fmt_f64(v.to_f64() / 1_000.0, 1u8)}K" } else { "$v" } }
+priv fn prof_fmt_opt_count(v: Option<u64>) -> str { match v { Option.Some(value) => prof_fmt_count(value), Option.None => "n/a" } }
+priv fn prof_fmt_opt_pct(v: Option<f64>) -> str { match v { Option.Some(value) => "${prof_fmt_f64(value, 1u8)}%", Option.None => "n/a" } }
+priv fn prof_fmt_delta_pct(v: Option<f64>) -> str { match v { Option.Some(value) => "${if value >= 0.0 { "+" } else { "" }}${prof_fmt_f64(value, 2u8)}%", Option.None => "n/a" } }
+priv fn prof_fmt_kib(v: u64) -> str { if v >= 1_048_576 { "${prof_fmt_f64(v.to_f64() / 1_048_576.0, 1u8)}MiB" } else if v >= 1024 { "${prof_fmt_f64(v.to_f64() / 1024.0, 1u8)}KiB" } else { "${v}B" } }
+priv fn prof_elf_sh(b: [u8]) -> Option<ElfShInfo> {
+    if !prof_is_elf64(b) { return Option.None }
+    let em = prof_u16(b, 18); let arch = if em == 62 { ProfArch.X86_64 } else if em == 183 { ProfArch.Aarch64 } else { ProfArch.Other }
+    let shoff = prof_u64(b, 40); let shent = prof_u16(b, 58); let shnum = prof_u16(b, 60); let shstr = prof_u16(b, 62)
+    if shent < 64 || shoff >= b.len() { return Option.None }
+    if shnum == 0 && b.len() - shoff >= 64 { shnum = prof_u64(b, shoff + 32) }; if shstr == 0xFFFF && b.len() - shoff >= 64 { shstr = prof_u32(b, shoff + 40) }
+    if shnum == 0 || shstr >= shnum || shnum > (b.len() - shoff) / shent { return Option.None }
+    let sh_h = shoff + shstr * shent; let shstr_o = prof_u64(b, sh_h + 24)
+    Option.Some(ElfShInfo { arch, shoff, shent, shnum, shstr_o, shstr_e: prof_span_end(shstr_o, prof_u64(b, sh_h + 32), b.len()) })
+}
+
+/// Resolves `--save` / `--compare`: bare `<TAG>` maps to `.blood/profile/<TAG>.jsonl`.
+pub fn profile_resolve_receipt_path(raw: str) -> str { if raw.contains("/") || raw.contains("\\") || raw.ends_with(".jsonl") || raw.ends_with(".json") { raw.clone() } else { ".blood/profile/$raw.jsonl" } }
+
+/// Classifies cross-shard `UnitLeaf` inline eligibility: Tier 0 (`<=14`), fixed-array (`<=128`), Tier 1 (`<=40`), Tier 2 (`<=96`).
+/// A `@cold`, `@inline(never)`, or `@target_feature` body is never a leaf
+/// (`compiler.leaf_body_eligible`), so it has no tier and a hot loop calling it is never told to inline it.
+pub fn profile_leaf_tier(info: ProfLeafInfo) -> Option<str> {
+    if info.cold || info.inline_never || info.target_features != 0u16 { Option.None }
+    else if info.always_inline { Option.Some("alwaysinline") }
+    else if info.inline_hint { Option.Some("inlinehint") }
+    else if info.wops <= compiler.LEAF_TIER0_MAX_WOPS && info.blocks <= compiler.LEAF_TIER0_MAX_BLOCKS { Option.Some("tier0<=14") }
+    else if info.array_leaf && info.wops <= compiler.ARRAY_PLACE_INLINE_LINE { Option.Some("array<=128") }
+    else if info.wops <= compiler.INLINE_LEAF_MAX { Option.Some("tier1<=40") }
+    else if info.wops <= compiler.LEAF_TIER2_MAX_WOPS { Option.Some("tier2<=96") }
+    else { Option.None }
+}
+
+/// Natural loop membership for `f`'s blocks (DFS backedges + explicit `loop_origin`).
+pub fn prof_loop_blocks(f: compiler.BirFunction) -> Vec<bool> {
+    let nb = f.blocks.len(); if nb == 0 { return [] }
+    let in_loop: Vec<bool> = Vec.filled(nb, false); let by_id = Map.new<u32, u64>(); for i in 0..nb { by_id.insert(f.blocks[i].id, i) }
+    let succs: Vec<Vec<u64>> = [[] for _ in 0..nb]; let preds: Vec<Vec<u64>> = [[] for _ in 0..nb]
+    for i in 0..nb {
+        if f.blocks[i].loop_origin is Option.Some { in_loop[i] = true }
+        let ts: Vec<u32> = match f.blocks[i].term { compiler.BirTerminator.Jump { target } => [target], compiler.BirTerminator.Branch { then_bb, else_bb, .. } => [then_bb, else_bb], compiler.BirTerminator.Switch { cases, default_bb, .. } => { let v = [c.block for c in cases]; v.push(default_bb); v }, _ => [] }
+        for tid in ts { if by_id.lookup(tid) is Option.Some(to) { succs[i].push(to); preds[to].push(i) } }
+    }
+    let color: Vec<u8> = Vec.filled(nb, 0u8); let ni: Vec<u64> = Vec.filled(nb, 0u64); let stk: Vec<u64> = [0u64]; let backs: Vec<(u64, u64)> = []; color[0] = 1u8
+    while stk.len() > 0 { let u = stk[stk.len() - 1]; if ni[u] == succs[u].len() { color[u] = 2u8; let _ = stk.pop() ?? break } else { let s = succs[u][ni[u]]; ni[u] += 1; if color[s] == 1u8 { backs.push((s, u)) } else if color[s] == 0u8 { color[s] = 1u8; stk.push(s) } } }
+    for (hdr, latch) in backs {
+        in_loop[hdr] = true
+        if !in_loop[latch] { let work: Vec<u64> = [latch]; let seen: Vec<bool> = Vec.filled(nb, false); seen[hdr] = true; seen[latch] = true; while work.len() > 0 { let b = work.pop() ?? break; in_loop[b] = true; for p in preds[b] { if !seen[p] { seen[p] = true; work.push(p) } } } }
+    }
+    in_loop
+}
+
+/// Collects per-function BIR loop, `ParamBorrow` copy/drop, checked-trap, callee, and leaf tier facts.
+pub fn profile_bir_facts(name: str, file: str, f: compiler.BirFunction, types: Vec<compiler.BirTypeNode>, callee_hexes: Vec<str>) -> ProfBirFacts {
+    let in_loop = prof_loop_blocks(f); let has_loop = for fl in in_loop { if fl { break true } } else { false }
+    let bslots = Set.new<u32>(); let bregs = Set.new<u32>(); for sl in f.slots { if sl.kind is compiler.BirSlotKind.ParamBorrow { let _ = bslots.insert(sl.id) } }
+    let vc: u64 = 0; let traps: u64 = 0; let any_call = false; let seen_c = Set.new<str>(); let callees: Vec<str> = []
+    for bi in 0..f.blocks.len() {
+        let lp = in_loop[bi]
+        for inst in f.blocks[bi].insts {
+            if inst.op is compiler.BirOp.Call { any_call = true }
+            if inst.ownership is Option.Some { value: compiler.OwnershipOp.Read { dst, access, .. } } && bslots.contains(match access { compiler.BirMem.Root { at } => at.root, compiler.BirMem.Through { at, .. } => at.root }) { let _ = bregs.insert(dst) }
+            match inst.op {
+                compiler.BirOp.LoadPlace { dst, place } | compiler.BirOp.LendPlace { dst, place } | compiler.BirOp.BufSlice { dst, place, .. } | compiler.BirOp.BufStrView { dst, place, .. } | compiler.BirOp.RtSliceFromParts { dst, place, .. } => if bslots.contains(place.root) { let _ = bregs.insert(dst) }
+                compiler.BirOp.RtBindBorrow { dst, place, src } => if bslots.contains(place.root) || bregs.contains(src) { let _ = bregs.insert(dst) }
+                compiler.BirOp.Copy { dst, src } | compiler.BirOp.StrSlice { dst, src, .. } | compiler.BirOp.SliceSub { dst, src, .. } => if bregs.contains(src) { let _ = bregs.insert(dst) }
+                compiler.BirOp.ExtractField { dst, base, .. } => if bregs.contains(base) { let _ = bregs.insert(dst) }
+                _ => ()
+            }
+            if !lp { continue }
+            if match inst.op {
+                compiler.BirOp.CheckBounds { .. } | compiler.BirOp.RtTrap { .. } => true
+                compiler.BirOp.StrSlice { bounds, .. } | compiler.BirOp.StrByte { bounds, .. } | compiler.BirOp.LoadLe { bounds, .. } | compiler.BirOp.StoreLe { bounds, .. } | compiler.BirOp.SliceSub { bounds, .. } | compiler.BirOp.BufGet { bounds, .. } | compiler.BirOp.BufSet { bounds, .. } | compiler.BirOp.BufPop { bounds, .. } | compiler.BirOp.BufCopyBytes { bounds, .. } | compiler.BirOp.BufGrowU8 { bounds, .. } | compiler.BirOp.BufSlice { bounds, .. } | compiler.BirOp.BufStrView { bounds, .. } | compiler.BirOp.BufIntoStr { bounds, .. } | compiler.BirOp.LaneGet { bounds, .. } | compiler.BirOp.LaneOp { bounds, .. } | compiler.BirOp.CryptoSha256Blocks { bounds, .. } | compiler.BirOp.CryptoAesCtrXor { bounds, .. } | compiler.BirOp.CryptoGhashBlocks { bounds, .. } | compiler.BirOp.CryptoSha512Blocks { bounds, .. } | compiler.BirOp.CryptoSha1Blocks { bounds, .. } => bounds is compiler.Bounds.Checked
+                compiler.BirOp.Binary { op: bo, .. } => match bo { compiler.BirBinOp.IntAddChecked | compiler.BirBinOp.IntSubChecked | compiler.BirBinOp.IntMulChecked | compiler.BirBinOp.IntDivChecked | compiler.BirBinOp.IntRemChecked | compiler.BirBinOp.ShlChecked | compiler.BirBinOp.ShrChecked => true, _ => false }
+                _ => false
+            } { traps += 1 }
+            if inst.op is compiler.BirOp.Call { callee, .. } { let ci = callee.to_u64(); if ci < callee_hexes.len() && callee_hexes[ci] != "" && seen_c.insert(callee_hexes[ci].clone()) { callees.push(callee_hexes[ci].clone()) } }
+            if inst.ownership is Option.Some(own) && match own {
+                compiler.OwnershipOp.Copy { access, .. } | compiler.OwnershipOp.Drop { access, .. } => bslots.contains(match access { compiler.BirMem.Root { at } => at.root, compiler.BirMem.Through { at, .. } => at.root })
+                compiler.OwnershipOp.CopyReg { src, .. } => match src { compiler.BirValueUse.Acquire { .. } => true, compiler.BirValueUse.Inspect { reg } | compiler.BirValueUse.Consume { reg } => bregs.contains(reg) }
+                compiler.OwnershipOp.DropValue { src } | compiler.OwnershipOp.Fill { src, .. } | compiler.OwnershipOp.Replace { src, .. } | compiler.OwnershipOp.CommitEdit { src, .. } => src is compiler.BirValueUse.Acquire { reg } && bregs.contains(reg)
+                _ => false
+            } { vc += 1 }
+            match inst.op {
+                compiler.BirOp.StrSlice { dst, src, .. } if bregs.contains(src) && dst.to_u64() < f.reg_types.len() => { let ti = f.reg_types[dst.to_u64()].to_u64(); if ti < types.len() && types[ti] is compiler.BirTypeNode.Str { vc += 1 } }
+                compiler.BirOp.BufSlice { dst, place, .. } if bslots.contains(place.root) && dst.to_u64() < f.reg_types.len() => { let ti = f.reg_types[dst.to_u64()].to_u64(); if ti < types.len() && types[ti] is compiler.BirTypeNode.Buf { vc += 1 } }
+                _ => ()
+            }
+        }
+    }
+    let has_arr = false
+    if !any_call && f.budget is Option.None { for p in f.params { let ti = p.ty.to_u64(); if ti < types.len() && types[ti] is compiler.BirTypeNode.Array { has_arr = true; break } } }
+    ProfBirFacts { name: name.clone(), file: file.clone(), has_loop, view_clone_ops: vc, loop_trap_ops: traps, loop_callees: callees, leaf: ProfLeafInfo { wops: compiler.leaf_weight(f), blocks: f.blocks.len(), always_inline: f.always_inline, inline_hint: f.inline_hint, array_leaf: has_arr, cold: f.cold, inline_never: f.inline_never, target_features: f.target_features } }
+}
+
+/// Ordered target list for a `--prove` request (falling back to `req.entry` for direct callers).
+pub fn profile_prove_targets(req: ProfileRequest) -> Vec<str> {
+    if req.mode is ProfileMode.Prove { targets, .. } && targets.len() > 0u64 {
+        return targets.clone()
+    }
+    if req.entry != "" { [req.entry.clone()] } else { [] }
+}
+
+/// One `--prove` site: a bounds or overflow op whose proof state the cached `plan_unit` BIR records.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProveSite {
+    file: str
+    line: u64
+    col: u64
+    what: str
+    proved: bool
+    looped: bool
+    located: bool
+    fn_name: str = ""
+    hot_count: Option<u64> = Option.None
+}
+
+/// One definition a `--prove` run looked at, as `--json` reports it: its counts and per-site details.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProveDef { name: str, file: str, proved: u64, checked: u64, sites: Vec<ProveSite> = [] }
+
+/// `blood profile --prove`'s answer, in `--json` as in text: `cold` counts the definitions with no
+/// checked function body, and `skipped_fns` counts non-closed functions skipped before linking.
+/// To compare two revisions, add up only the functions both reports list, and only while
+/// [[prove_sites_for]] collects the same kinds of op.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ProveReport {
+    schema_version: u64 = 1u64
+    ok: bool
+    entry: str
+    targets: Vec<str> = []
+    proved: u64
+    checked: u64
+    loop_proved: u64
+    loop_checked: u64
+    cold: u64
+    skipped_fns: u64 = 0u64
+    profdata_source: Option<str> = Option.None
+    profdata_matched: Option<u64> = Option.None
+    profdata_total: Option<u64> = Option.None
+    defs: Vec<ProveDef>
+    ranked_checked: Vec<ProveSite> = []
+}
+
+@derive(Eq, Ord)
+priv struct ProveRankOrder {
+    /// 0 when matched in profdata (`Some`), 1 when unmatched (`None`).
+    unmatched: u8
+    inv_hot: u64
+    /// 0 when looped, 1 otherwise (looped descending).
+    not_looped: u8
+    file: str
+    line: u64
+    col: u64
+    what: str
+    fn_name: str
+}
+
+priv fn prove_count_add(mut counts: Map<str, u64>, key: str, delta: u64) {
+    let prev = counts.lookup(key) ?? 0u64
+    counts.insert(key.clone(), profile_sat_add_u64(prev, delta))
+}
+
+/// Attaches function-level `max_block_count` weights from `pd` (summing across monomorphic
+/// instantiations sharing a name/file) onto `defs`, and returns `(matched, total, ranked_checked)`
+/// where `matched`/`total` count functions with at least one surviving `CHECKED` site and
+/// `ranked_checked` is sorted by `(hot_count desc, looped desc, file asc, line asc, col asc)`
+/// with unmatched sites last (capped to `limit` when `Some`).
+pub fn prove_apply_profdata(mut defs: Vec<ProveDef>, pd: ProfileProfdata, limit: Option<u64>) -> (u64, u64, Vec<ProveSite>) {
+    let by_name_file = Map.new<str, u64>()
+    let by_name_unscoped = Map.new<str, u64>()
+    for row in pd.top.view_of() {
+        if row.file != "" {
+            prove_count_add(mut by_name_file, "${row.file}\0${row.fn_name}", row.count)
+        } else {
+            prove_count_add(mut by_name_unscoped, row.fn_name, row.count)
+        }
+    }
+    let matched = 0u64
+    let total = 0u64
+    let checked_sites: Vec<ProveSite> = []
+    for di in 0u64..defs.len() {
+        let dname = defs[di].name.clone()
+        let dfile = defs[di].file.clone()
+        let scoped: Option<u64> = if dfile != "" {
+            by_name_file.lookup("$dfile\0$dname")
+        } else {
+            Option<u64>.None
+        }
+        let hot: Option<u64> = match scoped {
+            Option.Some(v) => Option.Some(v)
+            Option.None => by_name_unscoped.lookup(dname)
+        }
+        if defs[di].checked > 0u64 {
+            total += 1u64
+            if hot is Option.Some { matched += 1u64 }
+        }
+        for si in 0u64..defs[di].sites.len() {
+            if defs[di].sites[si].fn_name == "" {
+                defs[di].sites[si].fn_name = dname.clone()
+            }
+            defs[di].sites[si].hot_count = hot
+            if !defs[di].sites[si].proved {
+                checked_sites.push(defs[di].sites[si].clone())
+            }
+        }
+    }
+    let keys: Vec<ProveRankOrder> = [
+        ProveRankOrder {
+            unmatched: if s.hot_count is Option.Some { 0u8 } else { 1u8 },
+            inv_hot: match s.hot_count { Option.Some(c) => std.u64.MAX - c, Option.None => std.u64.MAX },
+            not_looped: if s.looped { 0u8 } else { 1u8 },
+            file: s.file.clone(),
+            line: s.line,
+            col: s.col,
+            what: s.what.clone(),
+            fn_name: s.fn_name.clone(),
+        }
+        for s in checked_sites.view_of()
+    ]
+    let ord = blood.sort_order<ProveRankOrder>(keys)
+    let cap: u64 = match limit {
+        Option.Some(lim) => if lim < ord.len() { lim } else { ord.len() }
+        Option.None => ord.len()
+    }
+    let ranked: Vec<ProveSite> = [checked_sites[ord[i]].clone() for i in 0u64..cap]
+    (matched, total, ranked)
+}
+
+priv fn prove_push_loc(mut text: str, site: ProveSite) {
+    text.push(site.file)
+    if site.located {
+        text.push(":"); text.push_u64(site.line); text.push(":"); text.push_u64(site.col)
+    }
+}
+
+/// Renders a `ProveReport` as JSON (`schema_version: 1`) or text, honoring ranked `--profdata`
+/// output and optional explicit `--limit` truncation.
+pub fn render_prove_report(rep: ProveReport, total_defs: u64, limit: Option<u64>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    if !rep.ok {
+        if fmt is blood.diag.RenderFormat.Json { return blood.diag.Rendered.json(rep, 1u8) }
+        return blood.diag.Rendered { text: "prove: ${rep.cold} of $total_defs definitions have no checked function body to prove\n", code: 1u8 }
+    }
+    if fmt is blood.diag.RenderFormat.Json { return blood.diag.Rendered.json(rep, 0u8) }
+    let hdr = if rep.targets.len() > 0u64 { std.text.join(rep.targets, " ") } else { rep.entry.clone() }
+    let text = "prove $hdr\n"
+    if rep.profdata_source is Option.Some(src) {
+        let matched = rep.profdata_matched ?? 0u64
+        let total = rep.profdata_total ?? 0u64
+        text.push("weighted by $src (matched $matched/$total checked functions; max block count, function-level)\n")
+        text.push(PROFILE_PROFDATA_WARNING); text.push("\n")
+        if rep.ranked_checked.len() == 0u64 {
+            text.push("\nno checked sites\n")
+        } else {
+            let saw_matched = false
+            let saw_unmatched = false
+            for site in rep.ranked_checked.view_of() {
+                if site.hot_count is Option.Some(c) {
+                    if !saw_matched { text.push("\n"); saw_matched = true }
+                    let tag = if site.looped { "[LOOP] CHECKED" } else { "CHECKED" }
+                    let hot_s = if c >= 1000u64 { "hot=${prof_fmt_count(c)} [$c]" } else { "hot=$c" }
+                    text.push("$tag  $hot_s  ${site.fn_name}  ${site.what}  ")
+                    prove_push_loc(mut text, site)
+                    text.push("\n")
+                } else {
+                    if !saw_unmatched {
+                        text.push("\nunmatched (no profdata match):\n")
+                        saw_unmatched = true
+                    }
+                    let tag = if site.looped { "[LOOP] CHECKED" } else { "CHECKED" }
+                    text.push("$tag  hot=unmatched (0)  ${site.fn_name}  ${site.what}  ")
+                    prove_push_loc(mut text, site)
+                    text.push("\n")
+                }
+            }
+            if rep.checked > rep.ranked_checked.len() {
+                let more = rep.checked - rep.ranked_checked.len()
+                text.push("... (+$more more checked sites; omit --limit for all)\n")
+            }
+        }
+    } else {
+        let shown_checked = 0u64
+        let omitted_checked = 0u64
+        for d in rep.defs.view_of() {
+            if d.sites.len() == 0u64 { continue }
+            let header_written = false
+            for site in d.sites.view_of() {
+                if !site.proved {
+                    if limit is Option.Some(lim) && shown_checked >= lim {
+                        omitted_checked += 1u64
+                        continue
+                    }
+                    shown_checked += 1u64
+                }
+                if !header_written {
+                    text.push("\ndef ${d.name} (${d.file})\n")
+                    header_written = true
+                }
+                let tag: str = if site.looped {
+                    if site.proved { "[LOOP] PROVED" } else { "[LOOP] CHECKED" }
+                } else if site.proved { "PROVED" } else { "CHECKED" }
+                text.push(tag); text.push("  "); text.push(site.what); text.push("  ")
+                prove_push_loc(mut text, site)
+                text.push("\n")
+            }
+        }
+        if omitted_checked > 0u64 {
+            text.push("... (+$omitted_checked more checked sites; omit --limit for all)\n")
+        }
+    }
+    let loops = rep.loop_proved + rep.loop_checked
+    let pct = if loops > 0u64 { rep.loop_proved.to_f64() * 100.0 / loops.to_f64() } else { 0.0 }
+    text.push("\n${rep.proved} proved, ${rep.checked} checked (${prof_fmt_f64(pct, 1u8)}% loop-proved)\n")
+    if rep.skipped_fns > 0u64 {
+        let noun = if rep.skipped_fns == 1u64 { "function" } else { "functions" }
+        text.push("skipped ${rep.skipped_fns} non-closed $noun (generic, intrinsic, forwarded-failure, or requiring unprovided services); they are not in these counts\n")
+    }
+    if rep.cold > 0u64 {
+        text.push("no checked function body for ${rep.cold} of $total_defs definitions; they are not in these counts\n")
+    }
+    blood.diag.Rendered { text, code: 0u8 }
+}
+
+/// The `--prove` label and proof state of an integer binary op: a checked form traps, its proved form cannot.
+priv fn prove_binary_site(op: compiler.BirBinOp) -> Option<(str, bool)> {
+    match op {
+        compiler.BirBinOp.IntAddChecked => Option.Some(("int_add", false)),
+        compiler.BirBinOp.IntSubChecked => Option.Some(("int_sub", false)),
+        compiler.BirBinOp.IntMulChecked => Option.Some(("int_mul", false)),
+        compiler.BirBinOp.IntDivChecked => Option.Some(("int_div", false)),
+        compiler.BirBinOp.IntRemChecked => Option.Some(("int_rem", false)),
+        compiler.BirBinOp.ShlChecked => Option.Some(("shl", false)),
+        compiler.BirBinOp.ShrChecked => Option.Some(("shr", false)),
+        compiler.BirBinOp.IntAddNoWrap => Option.Some(("int_add", true)),
+        compiler.BirBinOp.IntSubNoWrap => Option.Some(("int_sub", true)),
+        compiler.BirBinOp.IntMulNoWrap => Option.Some(("int_mul", true)),
+        compiler.BirBinOp.IntDivNonZero => Option.Some(("int_div", true)),
+        compiler.BirBinOp.IntRemNonZero => Option.Some(("int_rem", true)),
+        compiler.BirBinOp.ShlInRange => Option.Some(("shl", true)),
+        compiler.BirBinOp.ShrInRange => Option.Some(("shr", true)),
+        _ => Option.None,
+    }
+}
+
+/// The `--prove` label of a memory-shaped lane op (`simd_load`/`simd_store`), or `None` for the rest.
+priv fn prove_lane_site(kind: compiler.LaneOpKind) -> Option<str> {
+    match kind {
+        compiler.LaneOpKind.Load | compiler.LaneOpKind.LoadSlice => Option.Some("simd_load"),
+        compiler.LaneOpKind.Store | compiler.LaneOpKind.StoreSlice => Option.Some("simd_store"),
+        _ => Option.None,
+    }
+}
+
+priv fn prove_bounds_proved(b: compiler.Bounds) -> bool {
+    match b { compiler.Bounds.Checked => false, compiler.Bounds.Proved | compiler.Bounds.IndexMax => true }
+}
+
+/// `site` resolved to `file:line:col` from the definition's sourcemap, or its file and `located: false`.
+priv fn prove_site_loc(file: str, site: Option<u32>, ctx: Option<blood.diag.StoreSpanContext>) -> (str, u64, u64, bool) {
+    match site {
+        Option.Some(id) => match ctx {
+            Option.Some(c) => match blood.diag.resolve_store_site(c, blood.Site.Expr { id }) {
+                Option.Some(r) => (r.span.path.clone(), r.loc.line, r.loc.col, true),
+                Option.None => (file.clone(), 0u64, 0u64, false),
+            },
+            Option.None => (file.clone(), 0u64, 0u64, false),
+        },
+        Option.None => (file.clone(), 0u64, 0u64, false),
+    }
+}
+
+priv fn prove_push(mut out: Vec<ProveSite>, file: str, origin: Option<u32>, what: str, proved: bool, looped: bool, ctx: Option<blood.diag.StoreSpanContext>) {
+    let (path, line, col, located) = prove_site_loc(file, origin, ctx)
+    out.push(ProveSite { file: path, line, col, what: what.clone(), proved, looped, located })
+}
+
+/// Every `Index` projection on `place`, each with the instruction's origin.
+priv fn prove_place_sites(file: str, place: compiler.BirPlace, origin: Option<u32>, looped: bool, ctx: Option<blood.diag.StoreSpanContext>, mut out: Vec<ProveSite>) {
+    for p in place.projections {
+        if p is compiler.BirProj.Index { bounds } {
+            prove_push(mut out, file, origin, "Index", prove_bounds_proved(bounds), looped, ctx)
+        }
+    }
+}
+
+priv fn prove_bounds_op(file: str, place: compiler.BirPlace, origin: Option<u32>, what: str, bounds: compiler.Bounds, looped: bool, ctx: Option<blood.diag.StoreSpanContext>, mut out: Vec<ProveSite>) {
+    prove_place_sites(file, place, origin, looped, ctx, mut out)
+    prove_push(mut out, file, origin, what, prove_bounds_proved(bounds), looped, ctx)
+}
+
+/// Collects bounds and integer-overflow proof sites (`simd_load`, `simd_store`, `LaneGet`,
+/// `Index`, `SliceSub`, `StrSlice`, `StrByte`, `LoadLe`, `StoreLe`, `Buf*` and `Int*`) from one
+/// cached unit. A scalar wrapping `+`, `-` or `*` that `Mode.Infer` turned into `NoWrap` counts as
+/// proved, and one it couldn't isn't a site, so watch the `checked` count, not only the percentage.
+/// Unary `-` and the run-time guard of an unproved `requires` aren't sites either.
+priv fn prove_sites_for(file: str, f: compiler.BirFunction, ctx: Option<blood.diag.StoreSpanContext>, mut out: Vec<ProveSite>) {
+    let in_loop = prof_loop_blocks(f)
+    for bi in 0..f.blocks.len() {
+        let lp = in_loop[bi]
+        for inst in f.blocks[bi].insts {
+            let origin = inst.origin
+            match inst.op {
+                compiler.BirOp.LaneOp { kind, place, bounds, .. } => {
+                    if place is Option.Some(p) { prove_place_sites(file, p, origin, lp, ctx, mut out) }
+                    if prove_lane_site(kind) is Option.Some(what) { prove_push(mut out, file, origin, what, prove_bounds_proved(bounds), lp, ctx) }
+                },
+                compiler.BirOp.Binary { op, .. } => if prove_binary_site(op) is Option.Some((what, proved)) {
+                    prove_push(mut out, file, origin, what, proved, lp, ctx)
+                },
+                compiler.BirOp.SliceSub { bounds, .. } => prove_push(mut out, file, origin, "SliceSub", prove_bounds_proved(bounds), lp, ctx),
+                compiler.BirOp.StrSlice { bounds, .. } => prove_push(mut out, file, origin, "StrSlice", prove_bounds_proved(bounds), lp, ctx),
+                compiler.BirOp.StrByte { bounds, .. } => prove_push(mut out, file, origin, "StrByte", prove_bounds_proved(bounds), lp, ctx),
+                compiler.BirOp.LoadLe { bounds, .. } => prove_push(mut out, file, origin, "LoadLe", prove_bounds_proved(bounds), lp, ctx),
+                compiler.BirOp.BufIntoStr { bounds, .. } => prove_push(mut out, file, origin, "BufIntoStr", prove_bounds_proved(bounds), lp, ctx),
+                compiler.BirOp.LaneGet { bounds, .. } => prove_push(mut out, file, origin, "LaneGet", prove_bounds_proved(bounds), lp, ctx),
+                compiler.BirOp.StoreLe { place, bounds, .. } => prove_bounds_op(file, place, origin, "StoreLe", bounds, lp, ctx, mut out),
+                compiler.BirOp.BufSet { place, bounds, .. } => prove_bounds_op(file, place, origin, "BufSet", bounds, lp, ctx, mut out),
+                compiler.BirOp.BufSlice { place, bounds, .. } => prove_bounds_op(file, place, origin, "BufSlice", bounds, lp, ctx, mut out),
+                compiler.BirOp.BufStrView { place, bounds, .. } => prove_bounds_op(file, place, origin, "BufStrView", bounds, lp, ctx, mut out),
+                compiler.BirOp.BufCopyBytes { place, bounds, .. } => prove_bounds_op(file, place, origin, "BufCopyBytes", bounds, lp, ctx, mut out),
+                compiler.BirOp.BufGrowU8 { place, bounds, .. } => prove_bounds_op(file, place, origin, "BufGrowU8", bounds, lp, ctx, mut out),
+                compiler.BirOp.BufPop { place, bounds, .. } => prove_bounds_op(file, place, origin, "BufPop", bounds, lp, ctx, mut out),
+                compiler.BirOp.BufGet { source, bounds, .. } => {
+                    if source is compiler.BirBufRead.Place { place } { prove_place_sites(file, place, origin, lp, ctx, mut out) }
+                    prove_push(mut out, file, origin, "BufGet", prove_bounds_proved(bounds), lp, ctx)
+                },
+                compiler.BirOp.LoadPlace { place, .. } | compiler.BirOp.StorePlace { place, .. } | compiler.BirOp.CheckBounds { place, .. }
+                | compiler.BirOp.BufDropFrom { place, .. } | compiler.BirOp.BufTruncate { place, .. } | compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. }
+                | compiler.BirOp.LendPlace { place, .. } | compiler.BirOp.VolatileZero { place, .. } => prove_place_sites(file, place, origin, lp, ctx, mut out),
+                _ => (),
+            }
+        }
+    }
+}

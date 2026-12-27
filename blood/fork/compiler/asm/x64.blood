@@ -1,0 +1,813 @@
+/// x86-64 machine code, encoded by hand: typed registers, memory operands, labels with
+/// backpatched `rel32` branches, and the instruction set the direct native backend emits
+/// (integer arithmetic, control flow, SysV and Win64 frames, scalar SSE2).
+///
+/// One [[compiler.X64Asm]] is the whole image under construction. A label is bound exactly once;
+/// every jump, call or `RIP`-relative operand names either a label, which resolves inside this
+/// image and is patched at [[compiler.x64_finish_status]], or an external symbol, which stays a
+/// relocation the object writers turn into `R_X86_64_PLT32` / `X86_64_RELOC_BRANCH`. Test-only
+/// encoder helpers and wrappers live in `x64_tests.blood`.
+namespace compiler
+
+/// One of the sixteen general-purpose 64-bit registers.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum Reg64 { Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15 }
+
+/// The encoding number of `r`: its index in the ModRM/REX tables.
+pub fn Reg64.code(r: Reg64) -> u8 {
+    match r {
+        Reg64.Rax => 0,
+        Reg64.Rcx => 1,
+        Reg64.Rdx => 2,
+        Reg64.Rbx => 3,
+        Reg64.Rsp => 4,
+        Reg64.Rbp => 5,
+        Reg64.Rsi => 6,
+        Reg64.Rdi => 7,
+        Reg64.R8 => 8,
+        Reg64.R9 => 9,
+        Reg64.R10 => 10,
+        Reg64.R11 => 11,
+        Reg64.R12 => 12,
+        Reg64.R13 => 13,
+        Reg64.R14 => 14,
+        Reg64.R15 => 15,
+    }
+}
+
+/// One of the sixteen SSE2 registers.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum Xmm { Xmm0, Xmm1, Xmm2, Xmm3, Xmm4, Xmm5, Xmm6, Xmm7, Xmm8, Xmm9, Xmm10, Xmm11, Xmm12, Xmm13, Xmm14, Xmm15 }
+
+/// The encoding number of an `xmm` register.
+pub fn Xmm.code(x: Xmm) -> u8 {
+    match x {
+        Xmm.Xmm0 => 0,
+        Xmm.Xmm1 => 1,
+        Xmm.Xmm2 => 2,
+        Xmm.Xmm3 => 3,
+        Xmm.Xmm4 => 4,
+        Xmm.Xmm5 => 5,
+        Xmm.Xmm6 => 6,
+        Xmm.Xmm7 => 7,
+        Xmm.Xmm8 => 8,
+        Xmm.Xmm9 => 9,
+        Xmm.Xmm10 => 10,
+        Xmm.Xmm11 => 11,
+        Xmm.Xmm12 => 12,
+        Xmm.Xmm13 => 13,
+        Xmm.Xmm14 => 14,
+        Xmm.Xmm15 => 15,
+    }
+}
+
+/// A memory operand: a base register plus a signed byte-or-dword displacement, `[base + disp]`.
+@derive(Copy)
+pub struct Mem {
+    base: Reg64
+    disp: i32
+}
+
+/// `[base + disp]`.
+priv fn mem_operand(base: Reg64, disp: i32) -> Mem { Mem { base: base, disp: disp } }
+
+/// A condition code shared by `jcc`, `setcc` and `cmovcc`.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum Cond { O, No, B, Ae, E, Ne, Be, A, S, Ns, P, Np, L, Ge, Le, G }
+
+/// The four-bit condition field of `c`.
+priv fn Cond.code(c: Cond) -> u8 {
+    match c {
+        Cond.O => 0,
+        Cond.No => 1,
+        Cond.B => 2,
+        Cond.Ae => 3,
+        Cond.E => 4,
+        Cond.Ne => 5,
+        Cond.Be => 6,
+        Cond.A => 7,
+        Cond.S => 8,
+        Cond.Ns => 9,
+        Cond.P => 10,
+        Cond.Np => 11,
+        Cond.L => 12,
+        Cond.Ge => 13,
+        Cond.Le => 14,
+        Cond.G => 15,
+    }
+}
+
+/// One unresolved `rel32` field: the byte offset of its first byte and the label it awaits.
+@derive(Copy)
+pub struct Fixup {
+    at: u64
+    label: Label
+}
+
+/// A mandatory legacy prefix, written before REX.
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum Pfx { None, Opsize, Rep, Repne }
+
+/// The prefix byte of `p`, or none.
+priv fn Pfx.byte(p: Pfx) -> Option<u8> {
+    match p {
+        Pfx.None => .None,
+        Pfx.Opsize => .Some(0x66),
+        Pfx.Rep => .Some(0xF3),
+        Pfx.Repne => .Some(0xF2),
+    }
+}
+
+/// The integer ALU operations that share one opcode ladder and one immediate extension field.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum Alu { Add, Or, And, Sub, Xor, Cmp, Test }
+
+/// The `r/m, r` opcode of `op` (`Alu.Test` has its own single opcode).
+priv fn alu_rr_op(op: Alu) -> u8 {
+    match op {
+        Alu.Add => 0x01,
+        Alu.Or => 0x09,
+        Alu.And => 0x21,
+        Alu.Sub => 0x29,
+        Alu.Xor => 0x31,
+        Alu.Cmp => 0x39,
+        Alu.Test => 0x85,
+    }
+}
+
+/// The ModRM `/digit` the immediate form of `op` uses.
+priv fn Alu.imm_ext(op: Alu) -> u8 {
+    match op {
+        Alu.Add => 0,
+        Alu.Or => 1,
+        Alu.And => 4,
+        Alu.Sub => 5,
+        Alu.Xor => 6,
+        Alu.Cmp => 7,
+        Alu.Test => 0,
+    }
+}
+
+/// The shift forms that share one opcode ladder.
+@derive(std.Eq, std.Hash, std.Show, bind.Pack, Copy)
+pub enum Shift { Shl, Shr, Sar }
+
+/// The ModRM `/digit` of a shift.
+priv fn shift_ext(s: Shift) -> u8 {
+    match s {
+        Shift.Shl => 4,
+        Shift.Shr => 5,
+        Shift.Sar => 7,
+    }
+}
+
+/// One code image under construction: text bytes, a constant pool, labels, local fixups and the
+/// symbol references the object writers turn into relocations.
+pub struct X64Asm {
+    bytes: binfmt.ByteSink
+    consts: binfmt.ByteSink
+    labels: Vec<Option<u64>>
+    fixups: Vec<Fixup>
+    relocs: Vec<RelocSite>
+}
+
+/// An empty image.
+priv fn x64_new() -> X64Asm {
+    X64Asm {
+        bytes: binfmt.ByteSink.new()
+        consts: binfmt.ByteSink.new()
+        labels: []
+        fixups: []
+        relocs: []
+    }
+}
+
+/// A fresh label, not yet bound.
+priv fn x64_label(mut a: X64Asm) -> Label {
+    let id: u64 = a.labels.len()
+    a.labels.push(.None)
+    Label { raw: id.to_u32() }
+}
+
+/// Binds `l` to the current text offset. Binding twice keeps the first binding.
+priv fn x64_bind(mut a: X64Asm, l: Label) -> bool {
+    let at: u64 = l.raw.to_u64()
+    if at >= a.labels.len() { return false }
+    let slot: Option<u64> = a.labels[at]
+    if slot is .Some { return false }
+    a.labels[at] = .Some(a.bytes.len())
+    true
+}
+
+/// Appends `s` and its NUL terminator to the constant pool and answers the offset of `s`.
+priv fn x64_const_cstr(mut a: X64Asm, s: str) -> u64 {
+    let at: u64 = a.consts.len()
+    a.consts.push_bytes(std.bytes.of_str(s))
+    a.consts.push_u8(0)
+    at
+}
+
+/// Pads the constant pool to an 8-byte boundary.
+priv fn x64_seal_rodata(mut a: X64Asm) {
+    let pad: u64 = (8 - (a.consts.len() & 7)) & 7
+    a.consts.zeros(pad)
+}
+
+// ---------------------------------------------------------------------------
+// Raw encoders
+// ---------------------------------------------------------------------------
+
+/// Appends a little-endian `u32`.
+priv fn put_u32(mut a: X64Asm, v: u32) {
+    a.bytes.push_u8(v.to_u8())
+    a.bytes.push_u8((v >> 8).to_u8())
+    a.bytes.push_u8((v >> 16).to_u8())
+    a.bytes.push_u8((v >> 24).to_u8())
+}
+
+/// Appends a little-endian `u64`.
+priv fn put_u64(mut a: X64Asm, v: u64) {
+    put_u32(mut a, v.to_u32())
+    put_u32(mut a, (v >> 32).to_u32())
+}
+
+/// The REX byte for a shape: `0x40` when no bit is needed.
+priv fn rex_byte(w: bool, reg: u8, base: u8) -> u8 {
+    let b: u8 = 0x40
+    if w { b = b | 0x08 }
+    if reg >= 8 { b = b | 0x04 }
+    if base >= 8 { b = b | 0x01 }
+    b
+}
+
+/// The REX byte a `reg`/`rm` shape needs, or none.
+priv fn put_rex(mut a: X64Asm, w: bool, reg: u8, base: u8) {
+    let b: u8 = rex_byte(w, reg, base)
+    if b != 0x40 { a.bytes.push_u8(b) }
+}
+
+/// A mandatory prefix, REX, an optional `0F` escape and `op`, then a register-direct ModRM.
+priv fn begin_rr(mut a: X64Asm, p: Pfx, w: bool, esc: bool, op: u8, reg: u8, rm: u8) {
+    match p.byte() {
+        Option.Some(b) => a.bytes.push_u8(b),
+        .None => (),
+    }
+    put_rex(mut a, w, reg, rm)
+    if esc { a.bytes.push_u8(0x0F) }
+    a.bytes.push_u8(op)
+    a.bytes.push_u8(0xC0 | ((reg & 7) << 3) | (rm & 7))
+}
+
+/// The REX byte a byte-register form needs, or none. `reg`/`base` shape the byte; `byte_reg` is
+/// the operand in the ModRM `reg` or `rm` slot (per the caller), whose encoding numbers 4..7 name
+/// `spl`/`bpl`/`sil`/`dil` only with a prefix and `ah`/`ch`/`dh`/`bh` without one.
+priv fn put_rex8(mut a: X64Asm, reg: u8, base: u8, byte_reg: u8) {
+    let b: u8 = rex_byte(false, reg, base)
+    if b != 0x40 || (byte_reg >= 4 && byte_reg <= 7) { a.bytes.push_u8(b) }
+}
+
+/// The ModRM, SIB and displacement bytes of `[m.base + m.disp]` for register field `reg`,
+/// promoting `[rbp + 0]` to a zero `disp8` because `mod = 00, rm = 101` is RIP-relative.
+priv fn put_mem_operand(mut a: X64Asm, reg: u8, m: Mem) {
+    let base: u8 = m.base.code()
+    let disp: i32 = m.disp
+    let sib: bool = base == 4 || base == 12
+    let rip_like: bool = base == 5 || base == 13
+    let mode: u8 = 2
+    if disp == 0 && !rip_like {
+        mode = 0
+    } else if disp >= 0 - 128 && disp <= 127 {
+        mode = 1
+    }
+    let rm: u8 = base & 7
+    if sib { rm = 4 }
+    a.bytes.push_u8((mode << 6) | ((reg & 7) << 3) | rm)
+    if sib { a.bytes.push_u8(0x24) }
+    if mode == 1 { a.bytes.push_u8(disp.to_u8()) }
+    if mode == 2 { put_u32(mut a, disp.to_u32()) }
+}
+
+/// A mandatory prefix, REX, an optional `0F` escape and `op`, then a memory ModRM.
+priv fn begin_mem(mut a: X64Asm, p: Pfx, w: bool, esc: bool, op: u8, reg: u8, m: Mem) {
+    match p.byte() {
+        Option.Some(b) => a.bytes.push_u8(b),
+        .None => (),
+    }
+    put_rex(mut a, w, reg, m.base.code())
+    if esc { a.bytes.push_u8(0x0F) }
+    a.bytes.push_u8(op)
+    put_mem_operand(mut a, reg, m)
+}
+
+/// A ModRM `/digit` register-direct form (an extension field, no real register).
+priv fn put_modrm_ext(mut a: X64Asm, ext: u8, rm: u8) {
+    a.bytes.push_u8(0xC0 | ((ext & 7) << 3) | (rm & 7))
+}
+
+/// Reserves a `rel32` field and records the label it awaits.
+priv fn put_rel32(mut a: X64Asm, l: Label) {
+    let at: u64 = a.bytes.len()
+    put_u32(mut a, 0)
+    a.fixups.push(Fixup { at: at, label: l })
+}
+
+/// Reserves a 4-byte symbol-relative field: `kind` decides how a writer fills it.
+priv fn put_sym32(mut a: X64Asm, move symbol: str, kind: RelocKind, addend: i64) {
+    let at: u64 = a.bytes.len()
+    put_u32(mut a, 0)
+    a.relocs.push(RelocSite { section: ObjSection.Text, at: at, symbol: symbol, kind: kind, addend: addend })
+}
+
+// ---------------------------------------------------------------------------
+// Integer moves
+// ---------------------------------------------------------------------------
+
+/// `mov dst, src` (64-bit).
+priv fn mov_rr(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, false, 0x89, src.code(), dst.code())
+}
+
+/// `mov dst, [mem]` (64-bit).
+priv fn mov_r_mem(mut a: X64Asm, dst: Reg64, m: Mem) {
+    begin_mem(mut a, Pfx.None, true, false, 0x8B, dst.code(), m)
+}
+
+/// `mov [mem], src` (64-bit).
+priv fn mov_mem_r(mut a: X64Asm, m: Mem, src: Reg64) {
+    begin_mem(mut a, Pfx.None, true, false, 0x89, src.code(), m)
+}
+
+/// `mov [mem], src8`: the byte form always carries its REX byte ([[compiler.put_rex8]]), because
+/// encoding numbers 4..7 name `spl`/`bpl`/`sil`/`dil` only with a prefix.
+priv fn mov_mem_r8(mut a: X64Asm, m: Mem, src: Reg64) {
+    put_rex8(mut a, src.code(), m.base.code(), src.code())
+    a.bytes.push_u8(0x88)
+    put_mem_operand(mut a, src.code(), m)
+}
+
+/// `mov dst, imm32`, sign-extended to 64 bits.
+priv fn mov_ri(mut a: X64Asm, dst: Reg64, imm: i32) {
+    begin_rr(mut a, Pfx.None, true, false, 0xC7, 0, dst.code())
+    put_u32(mut a, imm.to_u32())
+}
+
+/// `mov dst, imm64`: the full ten-byte form for any bit pattern.
+priv fn mov_ri64(mut a: X64Asm, dst: Reg64, imm: u64) {
+    let b: u8 = rex_byte(true, 0, dst.code())
+    a.bytes.push_u8(b)
+    a.bytes.push_u8(0xB8 | (dst.code() & 7))
+    put_u64(mut a, imm)
+}
+
+/// `lea dst, [mem]`.
+priv fn lea(mut a: X64Asm, dst: Reg64, m: Mem) {
+    begin_mem(mut a, Pfx.None, true, false, 0x8D, dst.code(), m)
+}
+
+/// `lea dst, [rip + symbol]`: a `PC32` relocation the writer resolves. The ModRM byte is the
+/// RIP-relative form `mod = 00, rm = 101`; the register-direct form would decode as `#UD`.
+priv fn lea_sym(mut a: X64Asm, dst: Reg64, move symbol: str) {
+    put_rex(mut a, true, dst.code(), 0)
+    a.bytes.push_u8(0x8D)
+    a.bytes.push_u8(((dst.code() & 7) << 3) | 5)
+    put_sym32(mut a, move symbol, RelocKind.Pc32, 0 - 4)
+}
+
+/// `movzx dst, src8`.
+priv fn movzx8(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, true, 0xB6, dst.code(), src.code())
+}
+
+/// `movsx dst, src8`.
+priv fn movsx8(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, true, 0xBE, dst.code(), src.code())
+}
+
+/// `movsx dst, src16`.
+priv fn movsx16(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, true, 0xBF, dst.code(), src.code())
+}
+
+/// `movsxd dst, src32`.
+priv fn movsxd(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, false, 0x63, dst.code(), src.code())
+}
+
+// ---------------------------------------------------------------------------
+// Integer arithmetic
+// ---------------------------------------------------------------------------
+
+/// `op dst, src`.
+priv fn alu_rr(mut a: X64Asm, op: Alu, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, false, alu_rr_op(op), src.code(), dst.code())
+}
+
+/// `op dst, imm`: the one-byte immediate form when it fits, else the dword form.
+priv fn alu_ri(mut a: X64Asm, op: Alu, dst: Reg64, imm: i32) {
+    // `test` has no 0x83/0x81 ladder: those spell `add`. Its only immediate form is `0xF7 /0`.
+    if op is Alu.Test {
+        begin_rr(mut a, Pfx.None, true, false, 0xF7, 0, dst.code())
+        put_u32(mut a, imm.to_u32())
+        return
+    }
+    if imm >= 0 - 128 && imm <= 127 {
+        begin_rr(mut a, Pfx.None, true, false, 0x83, op.imm_ext(), dst.code())
+        a.bytes.push_u8(imm.to_u8())
+    } else {
+        begin_rr(mut a, Pfx.None, true, false, 0x81, op.imm_ext(), dst.code())
+        put_u32(mut a, imm.to_u32())
+    }
+}
+
+/// `add dst, src`.
+priv fn add_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, Alu.Add, dst, src) }
+/// `sub dst, src`.
+priv fn sub_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, Alu.Sub, dst, src) }
+/// `and dst, src`.
+priv fn and_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, Alu.And, dst, src) }
+/// `or dst, src`.
+priv fn or_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, Alu.Or, dst, src) }
+/// `xor dst, src`.
+priv fn xor_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, Alu.Xor, dst, src) }
+/// `cmp dst, src`.
+priv fn cmp_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, Alu.Cmp, dst, src) }
+/// `test dst, src`.
+priv fn test_rr(mut a: X64Asm, dst: Reg64, src: Reg64) { alu_rr(mut a, Alu.Test, dst, src) }
+
+/// `add dst, imm`.
+priv fn add_ri(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri(mut a, Alu.Add, dst, imm) }
+/// `sub dst, imm`.
+priv fn sub_ri(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri(mut a, Alu.Sub, dst, imm) }
+/// `and dst, imm`.
+priv fn and_ri(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri(mut a, Alu.And, dst, imm) }
+/// `cmp dst, imm`.
+priv fn cmp_ri(mut a: X64Asm, dst: Reg64, imm: i32) { alu_ri(mut a, Alu.Cmp, dst, imm) }
+
+/// `imul dst, src` (two-operand, low half).
+priv fn imul_rr(mut a: X64Asm, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, true, 0xAF, dst.code(), src.code())
+}
+
+/// `idiv r`: signed divide of `rdx:rax` by `r`.
+priv fn idiv(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, true, 0, r.code())
+    a.bytes.push_u8(0xF7)
+    put_modrm_ext(mut a, 7, r.code())
+}
+
+/// `div r`: unsigned divide of `rdx:rax` by `r`.
+priv fn div(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, true, 0, r.code())
+    a.bytes.push_u8(0xF7)
+    put_modrm_ext(mut a, 6, r.code())
+}
+
+/// `cqo`: sign-extend `rax` into `rdx:rax`.
+priv fn cqo(mut a: X64Asm) {
+    a.bytes.push_u8(0x48)
+    a.bytes.push_u8(0x99)
+}
+
+/// `shl|shr|sar dst, imm8`.
+priv fn shift_imm(mut a: X64Asm, s: Shift, dst: Reg64, imm: u8) {
+    begin_rr(mut a, Pfx.None, true, false, 0xC1, shift_ext(s), dst.code())
+    a.bytes.push_u8(imm)
+}
+
+priv fn x64_ror32(mut a: X64Asm, dst: Reg64, imm: u8) {
+    begin_rr(mut a, .None, false, false, 0xc1, 1, dst.code())
+    a.bytes.push_u8(imm)
+}
+
+/// `shl|shr|sar dst, cl`.
+priv fn shift_cl(mut a: X64Asm, s: Shift, dst: Reg64) {
+    put_rex(mut a, true, 0, dst.code())
+    a.bytes.push_u8(0xD3)
+    put_modrm_ext(mut a, shift_ext(s), dst.code())
+}
+
+/// `mul r`: unsigned `rdx:rax = rax * r`; `CF` is set when the high half is not zero.
+priv fn mul_r(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, true, 0, r.code())
+    a.bytes.push_u8(0xF7)
+    put_modrm_ext(mut a, 4, r.code())
+}
+
+/// `neg r`: `REX.W F7 /3`.
+priv fn neg(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, true, 0, r.code())
+    a.bytes.push_u8(0xF7)
+    put_modrm_ext(mut a, 3, r.code())
+}
+
+/// `not r`: `REX.W F7 /2`.
+priv fn bit_not(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, true, 0, r.code())
+    a.bytes.push_u8(0xF7)
+    put_modrm_ext(mut a, 2, r.code())
+}
+
+/// `bswap r`: `REX.W 0F C8+rd`.
+priv fn bswap(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, true, 0, r.code())
+    a.bytes.push_u8(0x0F)
+    a.bytes.push_u8(0xC8 | (r.code() & 7))
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------------
+
+/// `setcc dst8`.
+priv fn setcc(mut a: X64Asm, c: Cond, dst: Reg64) {
+    put_rex8(mut a, 0, dst.code(), dst.code())
+    a.bytes.push_u8(0x0F)
+    a.bytes.push_u8(0x90 + c.code())
+    a.bytes.push_u8(0xC0 | (dst.code() & 7))
+}
+
+/// `cmovcc dst, src`.
+priv fn cmovcc(mut a: X64Asm, c: Cond, dst: Reg64, src: Reg64) {
+    begin_rr(mut a, Pfx.None, true, true, 0x40 + c.code(), dst.code(), src.code())
+}
+
+/// Appends one opcode byte and a fixup-aware `rel32` for a branch.
+priv fn jmp(mut a: X64Asm, l: Label) {
+    a.bytes.push_u8(0xE9)
+    put_rel32(mut a, l)
+}
+
+/// `jcc label`.
+priv fn jcc(mut a: X64Asm, c: Cond, l: Label) {
+    a.bytes.push_u8(0x0F)
+    a.bytes.push_u8(0x80 + c.code())
+    put_rel32(mut a, l)
+}
+
+/// `call symbol`: an external or defined function by name.
+priv fn call_sym(mut a: X64Asm, move symbol: str) {
+    a.bytes.push_u8(0xE8)
+    put_sym32(mut a, move symbol, RelocKind.Plt32, 0 - 4)
+}
+
+/// `call r`.
+priv fn call_r(mut a: X64Asm, r: Reg64) {
+    put_rex(mut a, false, 0, r.code())
+    a.bytes.push_u8(0xFF)
+    put_modrm_ext(mut a, 2, r.code())
+}
+
+/// `push r`.
+priv fn push(mut a: X64Asm, r: Reg64) {
+    let b: u8 = rex_byte(false, 0, r.code())
+    if b != 0x40 { a.bytes.push_u8(b) }
+    a.bytes.push_u8(0x50 | (r.code() & 7))
+}
+
+/// `pop r`.
+priv fn pop(mut a: X64Asm, r: Reg64) {
+    let b: u8 = rex_byte(false, 0, r.code())
+    if b != 0x40 { a.bytes.push_u8(b) }
+    a.bytes.push_u8(0x58 | (r.code() & 7))
+}
+
+/// `ret`.
+priv fn ret(mut a: X64Asm) { a.bytes.push_u8(0xC3) }
+
+/// `ud2`: the instruction Blood's `trap` lowers to.
+priv fn ud2(mut a: X64Asm) {
+    a.bytes.push_u8(0x0F)
+    a.bytes.push_u8(0x0B)
+}
+
+// ---------------------------------------------------------------------------
+// Frames
+// ---------------------------------------------------------------------------
+
+/// Finite entry shapes: each saves only RBP; no SysV red zone. Keep
+/// the prologue policy explicit for a future Win64 unwind table.
+@derive(Copy)
+priv enum X64Prologue { SysVFrame, Win64WithShadow }
+
+/// Both ABIs align the frame to 16 bytes. Probe even an exact page: the next call
+/// pushes another eight bytes and could otherwise skip the guard.
+priv fn x64_prologue(mut a: X64Asm, frame: u64, shape: X64Prologue) {
+    let shadow: u64 = match shape { .SysVFrame => 0, .Win64WithShadow => 32 }
+    // Trap rather than wrap the shadow space or alignment into a smaller frame.
+    let aligned_max: u64 = 0xFFFF_FFFF_FFFF_FFF0u64
+    if frame > aligned_max - shadow {
+        ud2(mut a)
+        return
+    }
+    push(mut a, Reg64.Rbp)
+    mov_rr(mut a, Reg64.Rbp, Reg64.Rsp)
+    let padded: u64 = (frame + shadow + 15) & aligned_max
+    x64_reserve(mut a, padded)
+}
+
+/// Pre-rounded to 16. Also probe transient outgoing arguments: a large
+/// call must never be able to skip a guard page between frames.
+priv fn x64_reserve(mut a: X64Asm, padded: u64) {
+    let page: u64 = 4096u64
+    if padded < page {
+        if padded != 0 { sub_ri(mut a, Reg64.Rsp, padded.to_i32()) }
+        return
+    }
+
+    // R11 is volatile and carries no arguments on either ABI. Counting bytes rather
+    // than comparing addresses also works when the frame exceeds the initial rsp.
+    let tail = padded % page
+    let full = padded - tail
+    if full <= 0x7FFF_FFFFu64 {
+        mov_ri(mut a, Reg64.R11, full.to_i32())
+    } else {
+        mov_ri64(mut a, Reg64.R11, full)
+    }
+    let probe = x64_label(mut a)
+    x64_bind(mut a, probe)
+    sub_ri(mut a, Reg64.Rsp, page.to_i32())
+    mov_mem_r(mut a, mem_operand(Reg64.Rsp, 0), Reg64.R11)
+    sub_ri(mut a, Reg64.R11, page.to_i32())
+    jcc(mut a, Cond.Ne, probe)
+    if tail != 0 {
+        sub_ri(mut a, Reg64.Rsp, tail.to_i32())
+        mov_mem_r(mut a, mem_operand(Reg64.Rsp, 0), Reg64.R11)
+    }
+}
+
+/// SysV64 needs no shadow space.
+priv fn prologue_sysv(mut a: X64Asm, frame: u64) { x64_prologue(mut a, frame, .SysVFrame) }
+
+/// The matching SysV64 epilogue.
+priv fn epilogue_sysv(mut a: X64Asm) {
+    mov_rr(mut a, Reg64.Rsp, Reg64.Rbp)
+    pop(mut a, Reg64.Rbp)
+    ret(mut a, )
+}
+
+// ---------------------------------------------------------------------------
+// Scalar SSE2
+// ---------------------------------------------------------------------------
+
+/// `movsd dst, src`.
+priv fn movsd_rr(mut a: X64Asm, dst: Xmm, src: Xmm) {
+    begin_rr(mut a, Pfx.Repne, false, true, 0x10, dst.code(), src.code())
+}
+
+/// `movsd dst, [mem]`.
+priv fn movsd_r_mem(mut a: X64Asm, dst: Xmm, m: Mem) {
+    begin_mem(mut a, Pfx.Repne, false, true, 0x10, dst.code(), m)
+}
+
+/// `movsd [mem], src`.
+priv fn movsd_mem_r(mut a: X64Asm, m: Mem, src: Xmm) {
+    begin_mem(mut a, Pfx.Repne, false, true, 0x11, src.code(), m)
+}
+
+/// `op dst, src` for the four scalar double operations.
+priv fn ss_binop(mut a: X64Asm, op: u8, dst: Xmm, src: Xmm) {
+    begin_rr(mut a, Pfx.Repne, false, true, op, dst.code(), src.code())
+}
+
+/// `subsd dst, src`.
+priv fn subsd(mut a: X64Asm, dst: Xmm, src: Xmm) { ss_binop(mut a, 0x5C, dst, src) }
+
+/// `ucomisd dst, src`.
+priv fn ucomisd(mut a: X64Asm, dst: Xmm, src: Xmm) {
+    begin_rr(mut a, Pfx.Opsize, false, true, 0x2E, dst.code(), src.code())
+}
+
+/// `cvtsi2sd dst, src` (64-bit integer source).
+priv fn cvtsi2sd(mut a: X64Asm, dst: Xmm, src: Reg64) {
+    begin_rr(mut a, Pfx.Repne, true, true, 0x2A, dst.code(), src.code())
+}
+
+/// `cvttsd2si dst, src` (64-bit integer destination).
+priv fn cvttsd2si(mut a: X64Asm, dst: Reg64, src: Xmm) {
+    begin_rr(mut a, Pfx.Repne, true, true, 0x2C, dst.code(), src.code())
+}
+
+// ---------------------------------------------------------------------------
+// Finishing
+// ---------------------------------------------------------------------------
+
+/// Append `jmp qword ptr [rip+0]; .quad address` to `code`.
+pub fn x64_push_far_stub(mut code: std.bytes.Bytes, address: u64) {
+    code.push_u16_le(0x25ffu16)
+    code.push_u32_le(0u32)
+    code.push_u64_le(address)
+}
+
+/// Patches every local `rel32` and reports whether each label was bound and in range.
+/// Every fixup is visited in emission order: valid fixups are still patched and invalid ones are
+/// left unpatched, and the first error encountered is returned (first-error-wins).
+priv fn x64_finish_status(mut a: X64Asm) -> AsmFinish {
+    let i: u64 = 0
+    let n: u64 = a.fixups.len()
+    let status: AsmFinish = .Ok
+    while i < n {
+        let f: Fixup = a.fixups[i]
+        let at: u64 = f.label.raw.to_u64()
+        if at >= a.labels.len() {
+            status = asm_finish_record(status, .UnboundLabel)
+            i += 1
+            continue
+        }
+        match a.labels[at] {
+            Option.Some(t) => {
+                if f.at > a.bytes.len() || a.bytes.len() - f.at < 4u64 {
+                    status = asm_finish_record(status, .BranchOutOfRange)
+                } else {
+                    let end: u64 = f.at + 4u64
+                    // A `rel32` field is signed 32-bit; anything wider is a refused image, not a wrap.
+                    let delta: Option<u32> = reloc_rel32(t, end)
+                    match delta {
+                        Option.Some(word) => {
+                            if !a.bytes.patch_u32_le(f.at, word) {
+                                status = asm_finish_record(status, .BranchOutOfRange)
+                            }
+                        }
+                        Option.None => { status = asm_finish_record(status, .BranchOutOfRange) }
+                    }
+                }
+            }
+            Option.None => { status = asm_finish_record(status, .UnboundLabel) }
+        }
+        i += 1
+    }
+    status
+}
+
+/// call qword ptr [rip + disp32]. It neither modifies the variadic AL
+/// count nor needs an address scratch register.
+priv fn x64_call_got(mut a: X64Asm, move symbol: str) {
+    a.bytes.push_u8(0xff)
+    a.bytes.push_u8(0x15)
+    put_sym32(mut a, move symbol, .GotPcRel, -4)
+}
+
+/// `mov dst, qword ptr [rip + disp32]` through the GOT (`GotPcRel`, addend `-4`),
+/// matching `lea_sym` with opcode `0x8B` so `.text` stays free of `Abs64` fixups.
+priv fn x64_mov_got(mut a: X64Asm, dst: Reg64, move symbol: str) {
+    put_rex(mut a, true, dst.code(), 0)
+    a.bytes.push_u8(0x8B)
+    a.bytes.push_u8(((dst.code() & 7) << 3) | 5)
+    put_sym32(mut a, move symbol, .GotPcRel, -4)
+}
+
+priv fn x64_movq_gpr(mut a: X64Asm, dst: Reg64, src: Xmm) {
+    begin_rr(mut a, .Opsize, true, true, 0x7e, src.code(), dst.code())
+}
+
+/// The three read/modify/write encodings share r/m at [r11] and a
+/// fixed data register rdx. XCHG with memory is already locked. LOCK
+/// precedes the operand-size prefix and REX, never the 0F escape.
+@derive(Copy)
+priv enum X64Locked { Exchange, Add, Compare }
+
+priv fn x64_locked(mut a: X64Asm, kind: X64Locked, n: u64) {
+    let pair: u8 = match kind { .Exchange => 0x86, .Add => 0xc0, .Compare => 0xb0 }
+    let opcode: u8 = if n == 1 { pair } else { pair + 1 }
+    let lock = !(kind is .Exchange)
+    if lock { a.bytes.push_u8(0xf0) }
+    let prefix: Pfx = if n == 2 { .Opsize } else { .None }
+    begin_mem(mut a, prefix, n == 8, lock, opcode, Reg64.Rdx.code(), mem_operand(.R11, 0))
+}
+
+priv fn x64_mfence(mut a: X64Asm) {
+    a.bytes.push_u8(0x0f)
+    a.bytes.push_u8(0xae)
+    a.bytes.push_u8(0xf0)
+}
+
+priv fn x64_pause(mut a: X64Asm) {
+    a.bytes.push_u8(0xf3)
+    a.bytes.push_u8(0x90)
+}
+
+// --- Sized and masked forms the direct lowerer shares with every writer ---
+
+/// `and r32, imm32`: the 32-bit form, whose zero-extension past bit 31 is what makes it the right
+/// mask for `u8`, `u16` and `u32` (the 64-bit form sign-extends its immediate).
+priv fn x64_and32_imm(mut a: X64Asm, r: Reg64, imm: u32) {
+    begin_rr(mut a, Pfx.None, false, false, 0x81, 4, r.code())
+    put_u32(mut a, imm)
+}
+
+/// `movq xmm, r64`: the bit pattern of a GPR into an SSE register.
+priv fn x64_movq_xmm(mut a: X64Asm, dst: Xmm, src: Reg64) {
+    begin_rr(mut a, Pfx.Opsize, true, true, 0x6E, dst.code(), src.code())
+}
+
+/// `mov [base+disp], src` at exactly `size` bytes: 1, 2, 4 or 8. Any other width is a contract
+/// violation, never an eight-byte store that would clobber the neighboring cell.
+priv fn x64_store_sized(mut a: X64Asm, base: Reg64, disp: i32, src: Reg64, size: u64) requires size == 1 || size == 2 || size == 4 || size == 8 {
+    let m: Mem = mem_operand(base, disp)
+    match size {
+        8 => mov_mem_r(mut a, m, src),
+        4 => begin_mem(mut a, Pfx.None, false, false, 0x89, src.code(), m),
+        2 => begin_mem(mut a, Pfx.Opsize, false, false, 0x89, src.code(), m),
+        1 => mov_mem_r8(mut a, m, src),
+        _ => (), // unreachable: the contract above rejects every other width
+    }
+}

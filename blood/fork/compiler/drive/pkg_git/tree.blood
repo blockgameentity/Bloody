@@ -1,0 +1,483 @@
+/// Git tree and entry validation, promisor detection and batched blob prefetch, staged
+/// read-tree/checkout, `ls-tree` record parsing, byte-scan helpers, and manifest blob extraction.
+namespace blood.drive;
+
+priv fn pkg_git_tree_rel_check(rel: str) fails { PkgFault } {
+    if rel == "" || rel.starts_with("/") || rel.contains("\\") {
+        fail PkgFault { why: "refusing unsafe path in Git tree: $rel" }
+    }
+    for seg in rel.split("/") {
+        if blood.drive_core.ascii_eq_ignore_case(seg, ".git") {
+            fail PkgFault { why: "refusing .git segment in Git tree: $rel" }
+        }
+        if seg == "" || seg == "." || seg == ".." {
+            fail PkgFault { why: "refusing unsafe path in Git tree: $rel" }
+        }
+    }
+}
+
+priv fn pkg_git_record_tree_path(rel: str, mut seen_files: Set<str>, mut seen_dirs: Set<str>) fails { PkgFault } {
+    let lower = blood.drive_core.ascii_lower(rel)
+    if seen_files.contains_str(lower) {
+        fail PkgFault { why: "refusing duplicate or case-colliding path in Git tree: $rel" }
+    }
+    if seen_dirs.contains_str(lower) {
+        fail PkgFault { why: "refusing file/directory path collision in Git tree: $rel" }
+    }
+    let scan: u64 = 0
+    while scan < lower.len() {
+        let slash = std.text.find_byte_in(lower, scan, lower.len(), '/')
+        if slash >= lower.len() { break }
+        let prefix = lower[0..slash]
+        if seen_files.contains_str(prefix) {
+            fail PkgFault { why: "refusing file/directory path collision in Git tree: $rel" }
+        }
+        if !seen_dirs.contains_str(prefix) {
+            let _ = seen_dirs.insert(prefix.clone())
+        }
+        scan = slash + 1
+    }
+    let _ = seen_files.insert(move lower)
+}
+
+/// Validate `git ls-tree -r -z` output: only regular files (`100644` and `100755`) are permitted;
+/// symlinks (`120000`), submodules (`160000`), `.git` segments (case-insensitive), escaping
+/// paths, exact duplicates, ASCII case collisions, and file-vs-directory collisions fail closed.
+priv fn pkg_git_validate_tree_entries(raw: str) fails { PkgFault } {
+    let seen_files = Set.new<str>()
+    let seen_dirs = Set.new<str>()
+    let count: u64 = 0
+    let pos: u64 = 0
+    let total = raw.len()
+    while pos < total {
+        let end = std.text.find_byte_in(raw, pos, total, 0u8)
+        let rec = raw[pos..end]
+        pos = if end < total { end + 1 } else { total }
+        if rec == "" { continue }
+        count += 1
+        if count > PKG_GIT_MAX_EXPORT_ENTRIES {
+            fail PkgFault { why: "Git tree exceeds maximum entry count ($PKG_GIT_MAX_EXPORT_ENTRIES)" }
+        }
+        let sp = std.text.find_byte_in(rec, 0, rec.len(), ' ')
+        let tab = std.text.find_byte_in(rec, 0, rec.len(), '\t')
+        if sp >= rec.len() || tab >= rec.len() || sp >= tab {
+            fail PkgFault { why: "malformed Git tree listing entry" }
+        }
+        let mode = rec[0..sp]
+        let rel = rec[tab + 1..rec.len()]
+        if mode == "120000" {
+            fail PkgFault { why: "refusing to export symbolic link from Git tree: $rel" }
+        }
+        if mode == "160000" {
+            fail PkgFault { why: "refusing to export submodule from Git tree: $rel" }
+        }
+        if mode != "100644" && mode != "100755" {
+            fail PkgFault { why: "refusing to export unsupported Git entry mode $mode: $rel" }
+        }
+        pkg_git_tree_rel_check(rel)?
+        pkg_git_record_tree_path(rel, mut seen_files, mut seen_dirs)?
+    }
+}
+
+priv fn pkg_git_export_proto(mirror: str, offline: bool, local: PkgGitLocal) -> PkgGitProto needs { std.os.Libc } fails { PkgFault } {
+    if offline || !pkg_git_is_promisor(mirror)? {
+        return PkgGitProto.None
+    }
+    let origin = pkg_cache_git(["--git-dir", mirror.clone(), "config", "--get", "--", "remote.origin.url"], PkgGitProto.None)?
+    let proto = pkg_git_url_proto(origin, local)?
+    if proto is PkgGitProto.Https {
+        pkg_git_check_no_redirect_override(mirror, origin)?
+    }
+    proto
+}
+
+priv enum PkgWsMemberPattern {
+    Exact { dir: str },
+    Glob { parent: str, recursive: bool },
+}
+
+priv fn pkg_git_is_locale_env(entry: str, is_win: bool) -> bool {
+    pkg_git_env_key_prefix(entry, "LC_ALL=", is_win)
+        || pkg_git_env_key_prefix(entry, "LC_MESSAGES=", is_win)
+        || pkg_git_env_key_prefix(entry, "LANG=", is_win)
+        || pkg_git_env_key_prefix(entry, "LANGUAGE=", is_win)
+}
+
+/// Parse NUL-terminated records from `git config --null` output. Empty output fails closed;
+/// an unterminated final record (no trailing NUL) also fails closed.
+priv fn pkg_git_parse_nul_records(raw: str, label: str) -> Vec<str> fails { PkgFault } {
+    let total = raw.len()
+    if total == 0u64 {
+        fail PkgFault { why: "empty output from Git config probe ($label)" }
+    }
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < total {
+        let end = std.text.find_byte_in(raw, pos, total, 0u8)
+        if end >= total {
+            fail PkgFault { why: "unterminated output from Git config probe ($label)" }
+        }
+        out.push(raw[pos..end].clone())
+        pos = end + 1u64
+    }
+    out
+}
+
+priv fn pkg_git_config_c_opt(args: Vec<str>) -> Option<str> needs { std.os.Libc } fails { PkgFault } {
+    let exe = pkg_git_exe()?
+    let cmd = pkg_cache_git_command(exe, args, PkgGitProto.None, .None)?
+    let is_win = blood.drive_core.host_path_style() is blood.drive_core.PathStyle.Windows
+    let orig_env = match cmd.env {
+        .Some(e) => e,
+        .None => fail PkgFault { why: "internal error: git command missing isolated environment" },
+    }
+    let env: Vec<str> = Vec.with_capacity(orig_env.len() + 1u64)
+    for entry in orig_env {
+        if !pkg_git_is_locale_env(entry, is_win) {
+            env.push(entry.clone())
+        }
+    }
+    env.push("LC_ALL=C")
+    cmd.env = .Some(env)
+    let out = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run_status(cmd)? } catch {
+            std.sys.IoError { .. } => fail PkgFault { why: "$exe failed" }
+        }
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => Option.Some(out.stdout),
+        std.sys.Exit.Code { code: 1 } => Option.None,
+        _ => fail pkg_git_nonzero_fault(exe, out.stderr, PkgGitProto.None),
+    }
+}
+
+/// Decide whether the three `--null` Git config probe outputs describe a partial/promisor
+/// clone. Every `extensions.partialclone` entry must be exactly `origin` (no whitespace or
+/// trailing \r/\n), every `remote.*.promisor` entry must carry a non-empty remote name and a
+/// boolean spelling with only `remote.origin` allowed as `true`, and every
+/// `remote.*.partialclonefilter` entry must be `remote.origin.partialclonefilter` and have an
+/// explicit `\n`-separated value (a valueless `partialclonefilter` fails closed).
+priv fn pkg_git_check_promisor_outputs(partial_raw: Option<str>, promisor_raw: Option<str>, filter_raw: Option<str>) -> bool fails { PkgFault } {
+    let origin_promisor = false
+    if partial_raw is Option.Some { value } {
+        for rec in pkg_git_parse_nul_records(value, "extensions.partialclone")? {
+            if rec.trim().len() == 0u64 {
+                fail PkgFault { why: "invalid empty extensions.partialclone in Git mirror" }
+            }
+            if rec != "origin" {
+                fail PkgFault { why: "unsupported non-origin promisor remote in extensions.partialclone" }
+            }
+            origin_promisor = true
+        }
+    }
+    if promisor_raw is Option.Some { value } {
+        for rec in pkg_git_parse_nul_records(value, "remote.*.promisor")? {
+            let nl = std.text.find_byte_in(rec, 0u64, rec.len(), '\n')
+            if nl >= rec.len() {
+                fail PkgFault { why: "unexpected remote.*.promisor entry in Git mirror" }
+            }
+            let key = rec[0u64..nl]
+            let val = rec[nl + 1u64..rec.len()]
+            if !(key.starts_with("remote.") && key.ends_with(".promisor") && key.len() > 16u64) {
+                fail PkgFault { why: "unexpected remote.*.promisor entry in Git mirror" }
+            }
+            if val == "true" {
+                if key == "remote.origin.promisor" {
+                    origin_promisor = true
+                } else {
+                    fail PkgFault { why: "unsupported non-origin promisor remote in Git mirror: $key" }
+                }
+            } else if val != "false" {
+                fail PkgFault { why: "unexpected remote.*.promisor entry in Git mirror" }
+            }
+        }
+    }
+    if filter_raw is Option.Some { value } {
+        for rec in pkg_git_parse_nul_records(value, "remote.*.partialclonefilter")? {
+            let nl = std.text.find_byte_in(rec, 0u64, rec.len(), '\n')
+            if nl >= rec.len() {
+                fail PkgFault { why: "missing value for remote.*.partialclonefilter in Git mirror" }
+            }
+            let key = rec[0u64..nl]
+            if key == "remote.origin.partialclonefilter" {
+                origin_promisor = true
+            } else if key.starts_with("remote.") && key.ends_with(".partialclonefilter") && key.len() > 26u64 {
+                fail PkgFault { why: "unsupported non-origin partialclonefilter remote in Git mirror: $key" }
+            } else {
+                fail PkgFault { why: "unexpected remote.*.partialclonefilter entry in Git mirror" }
+            }
+        }
+    }
+    origin_promisor
+}
+
+/// Returns true when the cached single-`origin` mirror is a partial/promisor clone
+/// (`extensions.partialclone = origin`, `remote.origin.promisor = true`, or
+/// `remote.origin.partialclonefilter`). All three probes run unconditionally with
+/// `git config --null` framing and are decoded by `pkg_git_check_promisor_outputs`. Fails closed
+/// on malformed Git config, unexpected exit codes (anything other than 0 or 1), empty/whitespace
+/// `extensions.partialclone`, rejection of any non-`origin` or empty-remote promisor /
+/// partialclonefilter entry, and valueless `partialclonefilter` entries.
+priv fn pkg_git_is_promisor(mirror: str) -> bool needs { std.os.Libc } fails { PkgFault } {
+    let partial_raw = pkg_git_config_c_opt(["--git-dir", mirror.clone(), "config", "--null", "--get-all", "--", "extensions.partialclone"])?
+    let promisor_raw = pkg_git_config_c_opt(["--git-dir", mirror.clone(), "config", "--null", "--get-regexp", "--bool", "--", "^remote\\..*\\.promisor$"])?
+    let filter_raw = pkg_git_config_c_opt(["--git-dir", mirror.clone(), "config", "--null", "--get-regexp", "--", "^remote\\..*\\.partialclonefilter$"])?
+    pkg_git_check_promisor_outputs(partial_raw, promisor_raw, filter_raw)?
+}
+
+priv fn pkg_git_collect_missing_oids(raw: str, mut seen: Set<str>, mut out: Vec<str>) {
+    for raw_line in raw.split("\n") {
+        let line = raw_line.trim()
+        if line.len() != 41u64 || line.byte(0) != '?' { continue }
+        let oid = line[1u64..41u64]
+        if pkg_git_is_commit_sha(oid) && seen.insert_str_view(oid) {
+            out.push(oid.clone())
+        }
+    }
+}
+
+/// On an `origin` partial-clone/promisor mirror (`remote.origin.promisor = true`,
+/// `remote.origin.partialclonefilter`, or `extensions.partialclone = origin`; non-`origin`
+/// promisors fail closed in `pkg_git_is_promisor`), find all missing blob OIDs under `tree_spec`
+/// (optionally limited to literal `paths`) using `rev-list --missing=print` with
+/// `GIT_NO_LAZY_FETCH=1` and fetch them in
+/// batches (up to `PKG_GIT_PREFETCH_CHUNK` OIDs per `git fetch --stdin` call) so `checkout-index`
+/// never spawns one fetch subprocess per file.
+priv fn pkg_git_prefetch_missing_blobs(mirror: str, tree_spec: str, paths: Option<Vec<str>>, proto: PkgGitProto) needs { std.os.Libc } fails { PkgFault } {
+    if proto is PkgGitProto.None || !pkg_git_is_promisor(mirror)? { return }
+    let seen = Set.new<str>()
+    let missing: Vec<str> = []
+    match paths {
+        .None => {
+            let raw = pkg_cache_git_raw(
+                ["--git-dir", mirror.clone(), "rev-list", "--objects", "--missing=print", "--no-object-names", "--end-of-options", tree_spec.clone()],
+                PkgGitProto.None,
+                .None,
+            )?
+            pkg_git_collect_missing_oids(raw, mut seen, mut missing)
+        }
+        .Some(ps) => {
+            if ps.len() == 0u64 { return }
+            let args: Vec<str> = ["--literal-pathspecs", "--git-dir", mirror.clone(), "rev-list", "--objects", "--missing=print", "--no-object-names", tree_spec.clone(), "--"]
+            let header_len = args.len()
+            let max_args = header_len + 256u64
+            for p in ps {
+                args.push(p.clone())
+                if args.len() >= max_args {
+                    let raw = pkg_cache_git_raw(args, PkgGitProto.None, .None)?
+                    pkg_git_collect_missing_oids(raw, mut seen, mut missing)
+                    args.truncate(header_len)
+                }
+            }
+            if args.len() > header_len {
+                let raw = pkg_cache_git_raw(args, PkgGitProto.None, .None)?
+                pkg_git_collect_missing_oids(raw, mut seen, mut missing)
+            }
+        }
+    }
+    if missing.len() == 0u64 { return }
+    let fetch_args: Vec<str> = [
+        "-c", "fetch.negotiationAlgorithm=noop",
+        "--git-dir", mirror.clone(),
+        "fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
+        "--refmap=", "--filter=blob:none", "--stdin", "--", "origin",
+    ]
+    let pos: u64 = 0u64
+    while pos < missing.len() {
+        let end = if pos + PKG_GIT_PREFETCH_CHUNK < missing.len() { pos + PKG_GIT_PREFETCH_CHUNK } else { missing.len() }
+        let payload = ""
+        for i in pos..end {
+            payload.push(missing[i])
+            payload.push("\n")
+        }
+        let _ = pkg_cache_git_stdin_bytes(fetch_args, proto, .None, payload)?
+        pos = end
+    }
+}
+
+priv fn pkg_git_read_tree_staged(mirror: str, tree_spec: str, idx: str) needs { std.os.Libc } fails { PkgFault } {
+    let _ = pkg_cache_git_raw(["--git-dir", mirror.clone(), "read-tree", "--end-of-options", tree_spec.clone()], PkgGitProto.None, .Some(idx.clone()))?
+}
+
+priv fn pkg_git_checkout_into_staged(mirror: str, tree_spec: str, wt: str, idx: str, proto: PkgGitProto) needs { std.os.Libc } fails { PkgFault } {
+    pkg_git_prefetch_missing_blobs(mirror, tree_spec, .None, proto)?
+    pkg_git_read_tree_staged(mirror, tree_spec, idx)?
+    // All required blobs were prefetched above when online, so keep lazy fetch off here.
+    let _ = pkg_cache_git_raw(["--git-dir", mirror.clone(), "--work-tree", wt.clone(), "checkout-index", "-a", "-f"], PkgGitProto.None, .Some(idx.clone()))?
+}
+
+priv struct PkgGitManifestEntry {
+    rel: str,
+    mode: str,
+    oid: str,
+}
+
+priv fn pkg_git_parse_ls_tree_entry(rec: str) -> (str, str, str, str) fails { PkgFault } {
+    let sp1 = std.text.find_byte_in(rec, 0, rec.len(), ' ')
+    let tab = std.text.find_byte_in(rec, 0, rec.len(), '\t')
+    if sp1 >= rec.len() || tab >= rec.len() || sp1 >= tab {
+        fail PkgFault { why: "malformed Git tree listing entry" }
+    }
+    let sp2 = std.text.find_byte_in(rec, sp1 + 1, tab, ' ')
+    if sp2 >= tab {
+        fail PkgFault { why: "malformed Git tree listing entry" }
+    }
+    (rec[0..sp1].clone(), rec[sp1 + 1..sp2].clone(), rec[sp2 + 1..tab].clone(), rec[tab + 1..rec.len()].clone())
+}
+
+priv fn pkg_git_bytes_find(raw: Vec<u8>, start: u64, end: u64, needle: u8) -> u64 {
+    let i = start
+    while i < end {
+        if raw[i] == needle { return i }
+        i = i + 1u64
+    }
+    end
+}
+
+priv fn pkg_git_bytes_eq_str(raw: Vec<u8>, start: u64, end: u64, want: str) -> bool {
+    if end - start != want.len() { return false }
+    for i in 0u64..want.len() {
+        if raw[start + i] != want.byte(i) { return false }
+    }
+    true
+}
+
+priv fn pkg_git_parse_u64_ascii(raw: Vec<u8>, start: u64, end: u64) -> Option<u64> {
+    if start >= end { return .None }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b = raw[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn pkg_git_write_manifest_file(dest_path: str, mode: str, body: [u8]) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    let parent = blood.drive_core.path_parent_dir(dest_path)
+    if parent != "" {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create manifest directory $path: $kind" }
+        }
+    }
+    let fd = try { std.sys.Fs.open(dest_path, .CreateNew)? } catch {
+        std.sys.IoError { kind, path } => fail PkgFault { why: "cannot create manifest file $path: $kind" }
+    }
+    let write_err: Option<std.sys.IoError> = if body.len > 0u64 {
+        try {
+            std.sys.Fs.write_all(fd, body)?
+            .None
+        } catch { e => .Some(e) }
+    } else {
+        .None
+    }
+    if write_err is .None && mode == "100755" && !std.os.windows() {
+        let _ = try std.os.fchmod(fd.borrow().raw_fd(), 493u32)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if write_err is .Some(e) {
+        fail PkgFault { why: "cannot write manifest file ${e.path}: ${e.kind}" }
+    }
+}
+
+/// Extract validated manifest blobs directly via `git cat-file --batch --buffer` with
+/// `GIT_NO_LAZY_FETCH=1` (avoiding `checkout-index` reading unmaterialized tracked `.gitattributes`
+/// or applying smudge/EOL filters on blobless mirrors).
+priv fn pkg_git_extract_manifest_blobs(mirror: str, wt: str, entries: Vec<PkgGitManifestEntry>) needs { std.os.Libc, std.sys.Fs } fails { PkgFault } {
+    if entries.len() == 0u64 { return }
+    let chunk: u64 = 256u64
+    let base: u64 = 0u64
+    while base < entries.len() {
+        let limit = if base + chunk < entries.len() { base + chunk } else { entries.len() }
+        let payload = ""
+        for i in base..limit {
+            let e = entries[i]
+            pkg_git_check_manifest_entry_mode(e.mode, e.rel)?
+            pkg_git_tree_rel_check(e.rel)?
+            if !pkg_git_is_commit_sha(e.oid) {
+                fail PkgFault { why: "malformed Git blob object id for ${e.rel}" }
+            }
+            payload.push(e.oid)
+            payload.push("\n")
+        }
+        let raw = pkg_cache_git_stdin_bytes(
+            ["--git-dir", mirror.clone(), "cat-file", "--batch", "--buffer"],
+            PkgGitProto.None,
+            .None,
+            payload,
+        )?
+        let total = raw.len()
+        let pos: u64 = 0u64
+        for i in base..limit {
+            let e = entries[i]
+            let nl = pkg_git_bytes_find(raw, pos, total, '\n')
+            if nl >= total {
+                fail PkgFault { why: "truncated Git cat-file header for ${e.rel}" }
+            }
+            let sp1 = pkg_git_bytes_find(raw, pos, nl, ' ')
+            if sp1 >= nl || !pkg_git_bytes_eq_str(raw, pos, sp1, e.oid) {
+                fail PkgFault { why: "malformed Git cat-file header for ${e.rel}" }
+            }
+            let sp2 = pkg_git_bytes_find(raw, sp1 + 1u64, nl, ' ')
+            if sp2 >= nl || !pkg_git_bytes_eq_str(raw, sp1 + 1u64, sp2, "blob") {
+                fail PkgFault { why: "Git manifest blob missing from mirror: ${e.rel}" }
+            }
+            let .Some(size) = pkg_git_parse_u64_ascii(raw, sp2 + 1u64, nl) else {
+                fail PkgFault { why: "malformed Git cat-file size for ${e.rel}" }
+            }
+            if size > blood.drive_core.PKG_MANIFEST_MAX_BYTES {
+                fail PkgFault { why: "Git manifest exceeds maximum size (${blood.drive_core.PKG_MANIFEST_MAX_BYTES} bytes): ${e.rel}" }
+            }
+            let body_start = nl + 1u64
+            if body_start > total || size >= total - body_start || raw[body_start + size] != '\n' {
+                fail PkgFault { why: "truncated Git cat-file payload for ${e.rel}" }
+            }
+            let body = raw.view_of()[body_start..body_start + size]
+            pkg_git_write_manifest_file("$wt/${e.rel}", e.mode, body)?
+            pos = body_start + size + 1u64
+        }
+        if pos != total {
+            fail PkgFault { why: "unexpected trailing bytes in Git cat-file output" }
+        }
+        base = limit
+    }
+}
+
+priv fn pkg_git_check_manifest_entry_mode(mode: str, rel: str) fails { PkgFault } {
+    if mode == "120000" {
+        fail PkgFault { why: "refusing to export symbolic link from Git tree: $rel" }
+    }
+    if mode == "160000" {
+        fail PkgFault { why: "refusing to export submodule from Git tree: $rel" }
+    }
+    if mode != "100644" && mode != "100755" {
+        fail PkgFault { why: "refusing to export unsupported Git entry mode $mode: $rel" }
+    }
+}
+
+priv fn pkg_git_collect_root_manifest_entries(raw: str, mut seen_files: Set<str>, mut seen_dirs: Set<str>) -> (Vec<PkgGitManifestEntry>, bool) fails { PkgFault } {
+    let out: Vec<PkgGitManifestEntry> = []
+    let has_ws = false
+    let pos: u64 = 0
+    let total = raw.len()
+    while pos < total {
+        let end = std.text.find_byte_in(raw, pos, total, 0u8)
+        let rec = raw[pos..end]
+        pos = if end < total { end + 1 } else { total }
+        if rec == "" { continue }
+        let (mode, kind, oid, rel) = pkg_git_parse_ls_tree_entry(rec)?
+        if rel != "workspace.blood" && rel != "package.blood" { continue }
+        if mode == "040000" { continue }
+        pkg_git_check_manifest_entry_mode(mode, rel)?
+        if kind != "blob" || !pkg_git_is_commit_sha(oid) {
+            fail PkgFault { why: "malformed Git tree listing entry" }
+        }
+        pkg_git_tree_rel_check(rel)?
+        pkg_git_record_tree_path(rel, mut seen_files, mut seen_dirs)?
+        if rel == "workspace.blood" { has_ws = true }
+        out.push(PkgGitManifestEntry { rel, mode, oid })
+    }
+    (out, has_ws)
+}

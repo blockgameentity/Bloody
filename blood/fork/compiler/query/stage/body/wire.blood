@@ -1,0 +1,952 @@
+/// Shared body analysis types and helpers used by both the K2 query stages
+/// (`stage_body`, `stage_inst`, `session`, `scc`) and the V1 conductor (`body`,
+/// `body_cb`, `check_cone`, `close`, `inst_close`, `leaf_patch`, `types`).
+namespace blood.query;
+
+@derive(bind.Pack)
+pub struct BodyFactsSig {
+    sig: Option<blood.FactsSig> = Option.None
+    is_deferred: bool = false
+    deferred_for_caller: bool = false
+    handoff_target: Option<blood.ingest.Lineage> = Option.None
+}
+
+@derive(bind.Pack)
+pub enum BodyMemberKind {
+    Header { sig_hash: blood.Hash }
+    Intrinsic { sig_hash: blood.Hash, op: str }
+    /// One dense table per impl, layer, service, or trait. Inherited methods live only in the
+    /// declaring service's or trait's table. Each op's `Cfg` is packed on its own in ascending
+    /// trait/service-op order, so the instance stage decodes only the method a request names, never
+    /// its siblings. `written_ops` is `.None` when `ops` matches the contract's full dense table
+    /// (0..ops.len()), and `.Some(wops)` (including `.Some([])` when all ops are inherited defaults)
+    /// for a partial derived impl whose expanded op set `wops` maps trait ordinals via
+    /// `blood.impl_dense_op`. The owner has no standalone graph of its own to seal.
+    ImplOps {
+        ops: Vec<Vec<u8>>
+        slot_lineages: Vec<Option<blood.ingest.Lineage>>
+        written_ops: Option<Vec<u32>> = .None
+    }
+    /// An open body sealed as its checked graph and slots. Its `FactsSig` travels in
+    /// `BodyMemberSealed.facts_sig` and the `.ControlFlowLoan` facet; the instance stage
+    /// re-proves each specialization, so the full `blood.Facts` is never packed here.
+    /// It keeps no `slot_hashes` either: `inst_env` reads each slot's row by its lineage;
+    /// neither does any other sealed kind. Only a pending proof needs to read TypedCore again.
+    Template {
+        cfg: blood.cfg.Cfg
+        slot_lineages: Vec<Option<blood.ingest.Lineage>>
+        has_contract_bounds: bool
+    }
+    /// A generic body whose callback formal defers its proof to each specialization. Callers
+    /// read the deferral from `BodyFactsSig.is_deferred`, not from this member.
+    Deferred {
+        cfg: blood.cfg.Cfg
+        slot_lineages: Vec<Option<blood.ingest.Lineage>>
+        has_contract_bounds: bool
+    }
+    /// A closed body and its planned unit. `cfg` is the whole graph only when a closure or
+    /// elided layer state needs it respecialized (`body_unit_cfg`).
+    Concrete {
+        cfg: blood.cfg.Cfg
+        slot_lineages: Vec<Option<blood.ingest.Lineage>>
+        unit: blood.Unit
+    }
+}
+
+@derive(bind.Pack)
+pub struct BodyMemberSealed {
+    lin: blood.ingest.Lineage
+    def_hash: blood.Hash
+    kind: BodyMemberKind
+    facts_sig: BodyFactsSig
+}
+
+/// A plain concrete body is read by its unit alone, so its receipt keeps only the cfg's hash;
+/// a body with closures keeps the whole cfg for the instances that respecialize it. A patch
+/// seals the same bytes, or its receipt conflicts with the one a full close sealed.
+pub fn body_unit_cfg(move cfg: blood.cfg.Cfg, has_cl: bool) -> blood.cfg.Cfg {
+    if has_cl { return cfg }
+    let h = cfg.header
+    blood.cfg.Cfg { header: blood.cfg.FnHeader { hash: h.hash, param_count: h.param_count, overflow: h.overflow, always_inline: h.always_inline, inline_hint: h.inline_hint, cold: h.cold, inline_never: h.inline_never, target_features: h.target_features }, entry: blood.Ordinal.of(0) }
+}
+
+pub fn body_is_template(own_sig: blood.Sig, cfg: blood.cfg.Cfg, env: blood.Sigs, own_row: Option<u32>) -> bool {
+    let bneeds = own_row is Option.Some { value: r } && (try blood.link.blood_needs(env, r.to_u64())).ok() is Option.Some { value } && value != 0
+    own_sig.generics.len() != 0 || blood.drive_core.has_open_evidence(cfg) || bneeds
+}
+
+/// The owner's methods publish their joined slot bounds, folded determinism, and any unshared
+/// extern they reach. An inheriting layer reads its service's summary too, and always publishing
+/// `Some` for `Impl`, `Layer`, and `Service` lets callers fail closed on missing summaries.
+/// Note: `deterministic` here summarizes op bodies and `unshared` only; rejected trailing
+/// `@interior_mut`/uncopyable layer state is checked per call site and specialization.
+pub fn body_layer_facts(kind: FrontBodyKind, unshared: Option<blood.NominalOrigin>, bounds: Vec<blood.SlotBound>, deterministic: bool, host_reach: u32, move op_host_reach: Vec<u32>, may_interrupt: bool = false, move op_may_interrupt: Vec<bool> = []) -> BodyFactsSig {
+    if !has_method_graphs(kind) { return BodyFactsSig {} }
+    let s = blood.own.empty_sig(0u32)
+    s.deterministic = deterministic && !may_interrupt && unshared is Option.None
+    s.unshared_extern = unshared
+    s.host_reach = host_reach
+    s.may_interrupt = may_interrupt
+    if (kind is .Impl || kind is .Service || kind is .Trait) && host_reach != 0u32 && op_host_reach.len() != 0 {
+        s.op_host_reach = move op_host_reach
+    }
+    if (kind is .Impl || kind is .Service || kind is .Trait) && may_interrupt && op_may_interrupt.len() != 0 {
+        s.op_may_interrupt = move op_may_interrupt
+    }
+    s.slot_bounds = body_sorted_bounds(bounds)
+    s.hash = blood.own.sig_hash(s)
+    BodyFactsSig { sig: Option.Some { value: s } }
+}
+
+/// Whether a body or one of its ops writes a closure or block literal.
+pub fn body_has_closures(g: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>) -> bool {
+    g.closures.rows.len() != 0 || (for op in ops { if op.closures.rows.len() != 0 { break true } } else { false })
+}
+
+@derive(Copy)
+pub enum SpliceCall {
+    Function { slot: u16 }
+    Method { slot: u16, op: u32, root: blood.EvidenceId }
+}
+
+/// Calls passed a literal closure. Keep the evidence root until the worker
+/// can consult the signature and read the selected method's actual body.
+pub fn body_splice_calls(g: blood.cfg.Cfg) -> Vec<SpliceCall> {
+    let out: Vec<SpliceCall> = []
+    if g.closures.rows.len() == 0 { return out }
+    body_splice_calls_in(g, mut out)
+    for cl in g.closures.rows { body_splice_calls_in(cl.body, mut out) }
+    out
+}
+
+priv fn body_splice_calls_in(h: blood.cfg.Cfg, mut out: Vec<SpliceCall>) {
+    let made = Set.new<blood.cfg.TempId>()
+    for op in h.ops.rows { if op is blood.cfg.Op.Closure { dst, .. } { made.insert(dst); () } }
+    if made.len() == 0 { return }
+    for op in h.ops.rows {
+        let blood.cfg.Op.Call { callee, args, evidence, .. } = op else { continue }
+        if !(for a in args { if a is blood.cfg.Arg.Temp { temp } && made.contains(temp) { break true } } else { false }) { continue }
+        match callee {
+            blood.Callee.Slot { slot } => out.push(.Function { slot })
+            blood.Callee.Op { slot, op } if evidence.len() != 0 => out.push(.Method { slot, op, root: evidence[0] })
+            _ => ()
+        }
+    }
+}
+
+/// Before the worker has a signature environment its slab must cover the
+/// possible receivers. Only the chosen bodies become actual receipt reads.
+/// `out` gets the slots a receiver names directly; `paths` gets the receivers
+/// a bundle supplies: a path whose first slot names the bundle and whose later
+/// hops walk its signature edges to the layer it selects.
+pub fn body_splice_receivers(g: blood.cfg.Cfg, mut out: Vec<u64>, mut paths: Vec<blood.SlotPath>) {
+    let work: Vec<blood.EvidenceId> = []
+    for call in body_splice_calls(g) {
+        match call {
+            .Function { slot } => out.push(slot.to_u64())
+            .Method { root, .. } => work.push(root)
+        }
+    }
+    let seen: Set<blood.EvidenceId> = []
+    while work.len() != 0 {
+        let id = work.pop() ?? break
+        let i = blood.Ordinal.index(id)
+        if !seen.insert(id) || i >= g.evidence.len() { continue }
+        if g.evidence[i] is .Impl { slot, inner, .. } {
+            if slot.slots.len() == 1 { out.push(slot.slots[0].to_u64()) } else if slot.slots.len() > 1 && !slot.forwarded { paths.push(slot.clone()) }
+            work.append_copy(inner)
+        }
+    }
+}
+
+/// Decide one built body with the one-model checker. A lone body is a group of one, so a body
+/// that calls itself (`self_row`) reaches the same fixed point a recursion group does.
+pub fn body_solve_one(one: Vec<blood.own.SccMemberInput>) -> std.Result<blood.own.CheckedBody, ConductFault> {
+    let solved = try { blood.own.solve_scc_sigs(one)? } catch {
+        blood.own.SccRejected { diags, .. } => return std.Result.Err { error: ConductFault.Rejected { stage: FaultStage.Access, diags } }
+        blood.own.SccGap { gap, .. } => return std.Result.Err { error: ConductFault.Unsupported { stage: FaultStage.Access, gap } }
+        blood.Unsupported { feature, site, rule } => return std.Result.Err { error: ConductFault.Unsupported { stage: FaultStage.Access, gap: blood.Unsupported { feature, site, rule } } }
+    }
+    let s = solved.pop() ?? return std.Result.Err { error: ConductFault.Missing { stage: FaultStage.Access, what: "own solve empty" } }
+    std.Result.Ok { value: move s }
+}
+
+/// A body's own root expression, the position a lower refusal names when it has none of its own:
+/// the expression its last written op came from (the body's value is written last).
+pub fn body_root_site(g: blood.cfg.Cfg) -> blood.Site {
+    loop (i: u64 = g.spans.rows.len()) {
+        if i == 0 { break blood.Site.Whole }
+        if g.spans.rows[i - 1] is Option.Some { value: id } { break blood.Site.Expr { id } }
+        continue(i - 1)
+    }
+}
+
+/// `site` when it names a position, else the body's own root expression.
+pub fn body_or_site(g: blood.cfg.Cfg, site: blood.Site) -> blood.Site {
+    if site is blood.Site.Whole { body_root_site(g) } else { site }
+}
+
+/// Plan one decided body. `root` is the body's root expression (`body_root_site`), taken while its
+/// graph was at hand: a lower refusal with no position of its own names it. The result keeps the
+/// BIR function the unit's body packs, for a caller that reads it before the bytes are stored.
+pub fn body_plan_unit(root: blood.Site, checked: blood.own.CheckedBody, args: Vec<blood.TyTree>, env: blood.Sigs, timed: bool = false) -> std.Result<blood.link.PlanUnitResult, ConductFault> {
+    try {
+        std.Result.Ok { value: blood.link.plan_unit(checked, args, env, timed)? }
+    } catch {
+        blood.Unsupported { feature, site, rule } => std.Result.Err { error: body_lower_gap(root, blood.Unsupported { feature, site, rule }) }
+        std.Malformed { at } => std.Result.Err { error: ConductFault.Malformed { stage: FaultStage.Lower, at } }
+        compiler.InvalidBir { rule } => std.Result.Err { error: ConductFault.Unsupported { stage: FaultStage.Lower, gap: blood.Unsupported { feature: blood.Feature.Construct { what: blood.Construct.InvalidBir }, site: root, rule: compiler.rule_code(rule).to_u32() } } }
+    }
+}
+
+priv fn body_op_exit_site(g: blood.cfg.Cfg) -> blood.Site {
+    let exit = blood.Site.Whole
+    for b: u64 in 0..g.blocks.rows.len() {
+        let s = blood.cfg.block_term_site(g, blood.Ordinal.of(b))
+        if s is blood.Site.Whole { continue }
+        if g.blocks.rows[b].term is blood.cfg.Term.Return { return s }
+        if (g.blocks.rows[b].term is blood.cfg.Term.Raise | blood.cfg.Term.Interrupt) && exit is blood.Site.Whole { exit = s }
+    }
+    body_or_site(g, exit)
+}
+priv fn body_view_escapes(site: blood.Site, text: str) -> Option<ConductFault> {
+    Option.Some { value: ConductFault.Rejected { stage: FaultStage.Access, diags: [blood.Diag { code: blood.Code.ViewEscapes, site, args: [blood.DiagArg.Word { text: text.clone() }] }] } }
+}
+
+/// Whether an op's `from` names a lender: a `Result` row with an origin, or a `Param` row. An
+/// elided (or written) `from {}` names none — it states that the result borrows nothing, which
+/// constrains no closure and needs no proof from an intrinsic.
+priv fn body_from_names(rows: Vec<blood.SigFromRow>) -> bool {
+    for row in rows {
+        if row.origins.len() != 0 { return true }
+        if row.root is blood.SigEscaping.Param { .. } { return true }
+    }
+    false
+}
+
+/// A published signature's slots belong to its own row, even when the checked body
+/// reordered them. Only an uninstalled signature uses the active slot table.
+priv fn body_op_row(env: blood.Sigs, own_row: Option<u32>, path: blood.SlotPath) -> Option<u64> {
+    if path.forwarded || path.slots.len() == 0 { return .None }
+    let row = match own_row {
+        .Some(r) => (try blood.link.path_from(env, r.to_u64(), path)).ok()
+        .None => (try blood.link.inst_path(env, path)).ok()
+    }
+    let .Some(r) = row else { return .None }
+    if r < env.sig_count() { .Some(r) } else { .None }
+}
+
+/// Prove each impl (or layer) op body's lenders against the rows its trait declares. A trait op
+/// with no `from` row borrows nothing, so a body that lends a parameter is refused against an empty
+/// allowed set exactly as one naming a parameter the trait leaves out is: the rows are the contract,
+/// and their absence is the strictest row of all.
+/// `unshared` turns true when an op's summary reaches an `extern service` not marked
+/// `shareable`, or one of its impl evidence rows names a layer that does.
+pub fn body_verify_impl_ops(own_sig: blood.Sig, mut ops: Vec<blood.cfg.Cfg>, move env: blood.Sigs, move callees: Vec<Option<blood.FactsSig>>, own_row: Option<u32>, mut unshared: Option<blood.NominalOrigin>, mut bounds: Vec<blood.SlotBound>, mut deterministic: bool, mut host_reach: u32, mut op_host_reach: Vec<u32>, mut may_interrupt: bool, mut op_may_interrupt: Vec<bool>, target_os_mask: u8) -> Option<ConductFault> {
+    let trait_row: Option<u64> = Option.None
+    let trait_ops_map: Vec<u64> = []
+    let inherited_ops: Vec<bool> = []
+    let inherited_reach: Vec<u32> = []
+    let inherited_irq: Vec<bool> = []
+    let has_inherited = false
+    let all_bodied = true
+    // The service contract of each written graph, in graph order: (signature row, declared op).
+    let contracts: Vec<(u64, u64)> = []
+    let malformed = ConductFault.Malformed { stage: FaultStage.Access, at: 0 }
+    if own_sig.node is .Impl { target, args: impl_trait_args, self_ty: impl_self_ty, ops: written_ops, .. } {
+        if body_op_row(env, own_row, target) is .Some(r) {
+            let impl_trait_sig = env.sig_view(r)
+            if impl_trait_sig.node is .Trait { ops: declared, defaults, .. } {
+                let trait_arity = impl_trait_sig.generics.len()
+                trait_row = Option.Some(r)
+                inherited_ops = Vec.filled<bool>(declared.len(), false)
+                inherited_reach = Vec.filled<u32>(declared.len(), 0u32)
+                inherited_irq = Vec.filled<bool>(declared.len(), false)
+                let trait_slot = blood.Sigs.slot_of(env, r, env.slot.len())
+                for k in 0..declared.len() {
+                    if written_ops.contains(k.to_u32()) {
+                        trait_ops_map.push(k)
+                    } else {
+                        let di: u64 = for idx in 0..defaults.len() {
+                            if defaults[idx].to_u64() == k { break idx }
+                        } else { return .Some(malformed) }
+                        has_inherited = true
+                        inherited_ops[k] = true
+                        if trait_slot is .Some(slot) && slot < callees.len() && callees[slot] is .Some(facts) {
+                            let ir = if facts.op_host_reach.len() == defaults.len() { facts.op_host_reach[di] } else { facts.host_reach }
+                            host_reach = host_reach | ir
+                            inherited_reach[k] = ir
+                            let ii = if facts.op_may_interrupt.len() == defaults.len() { facts.op_may_interrupt[di] } else { facts.may_interrupt }
+                            may_interrupt = may_interrupt || ii
+                            inherited_irq[k] = ii
+                        } else {
+                            deterministic = false
+                            all_bodied = false
+                        }
+                    }
+                }
+                if trait_ops_map.len() != ops.len() { return .Some(malformed) }
+                if has_inherited && trait_slot is .Some(slot) && slot < callees.len() && callees[slot] is .Some(facts) {
+                    unshared = blood.own.unshared_join(unshared, facts.unshared_extern)
+                    if !facts.deterministic { deterministic = false }
+                    if facts.slot_bounds.len() != 0 {
+                        let diag = try {
+                            blood.own.remap_impl_trait_bounds(own_sig, own_row, env, trait_arity, impl_trait_args, impl_self_ty, facts.slot_bounds, mut bounds)?
+                        } catch {
+                            blood.Unsupported { feature, site, rule } => return .Some(
+                                if feature is blood.Feature.Construct { what: blood.Construct.Malformed } { malformed }
+                                else { ConductFault.Unsupported { stage: FaultStage.Access, gap: blood.Unsupported { feature, site, rule } } }
+                            )
+                        }
+                        if diag is .Some(d) {
+                            return .Some(ConductFault.Rejected { stage: FaultStage.Access, diags: [d] })
+                        }
+                    }
+                }
+            } else { return .Some(ConductFault.Missing { stage: .Access, what: "impl trait signature" }) }
+        } else { return .Some(ConductFault.Missing { stage: .Access, what: "impl trait signature" }) }
+    } else if own_sig.node is .Layer { services, routes, .. } {
+        let flat: u64 = 0
+        for t in 0..services.len() {
+            let svc = services[t]
+            let r = body_op_row(env, own_row, svc) ?? return .Some(ConductFault.Missing { stage: .Access, what: "layer service signature" })
+            let svc_sig = env.sig_view(r)
+            let blood.SigNode.Service { ops: declared, defaults, .. } = svc_sig.node else { return .Some(ConductFault.Missing { stage: .Access, what: "layer service signature" }) }
+            for k in 0..declared.len() {
+                if flat >= routes.len() { return .Some(malformed) }
+                match routes[flat] {
+                    .Written { body, .. } => {
+                        if blood.Ordinal.index(body) != contracts.len() { return .Some(malformed) }
+                        contracts.push((r, k))
+                    }
+                    .Inherited { target, body } => {
+                        // The inherited body was proved once with its service; its summary still
+                        // travels with every layer that selects it.
+                        let index = blood.Ordinal.index(body)
+                        if target.to_u64() != t || index >= defaults.len() || defaults[index].to_u64() != k || svc.slots.len() != 1 { return .Some(malformed) }
+                        if blood.Sigs.slot_of(env, r, env.slot.len()) is .Some(slot) && slot < callees.len() && callees[slot] is .Some(facts) {
+                            unshared = blood.own.unshared_join(unshared, facts.unshared_extern)
+                            let inherited_reach = if facts.op_host_reach.len() == defaults.len() { facts.op_host_reach[index] } else { facts.host_reach }
+                            host_reach = host_reach | inherited_reach
+                            if !facts.deterministic { deterministic = false }
+                            let ii = if facts.op_may_interrupt.len() == defaults.len() { facts.op_may_interrupt[index] } else { facts.may_interrupt }
+                            may_interrupt = may_interrupt || ii
+                            for b in facts.slot_bounds {
+                                if b.kind.is_callback() { return .Some(malformed) }
+                                let out = if b.kind.is_service() {
+                                    blood.SlotBound { slot: blood.INHERITED_SELF_SLOT, kind: b.kind }
+                                } else { b }
+                                blood.own.note_slot_bound(mut bounds, out)
+                            }
+                        } else {
+                            deterministic = false
+                        }
+                    }
+                    .Forward { .. } => ()
+                    .Required => return .Some(malformed)
+                }
+                flat += 1
+            }
+        }
+        if flat != routes.len() || contracts.len() != ops.len() { return .Some(malformed) }
+    } else if own_sig.node is .Service { ops: declared, defaults, .. } {
+        let r = (own_row ?? return .Some(malformed)).to_u64()
+        if r >= env.sig_count() || env.sig_view(r).hash != own_sig.hash || defaults.len() != ops.len() { return .Some(malformed) }
+        if blood.own.check_header_op_from(env, r.to_u32()) is Option.Some(diag) {
+            return .Some(ConductFault.Rejected { stage: FaultStage.Access, diags: [diag] })
+        }
+        for op in defaults {
+            if op.to_u64() >= declared.len() { return .Some(malformed) }
+            contracts.push((r, op.to_u64()))
+        }
+    } else if own_sig.node is .Trait { ops: declared, defaults, .. } {
+        let r = (own_row ?? return .Some(malformed)).to_u64()
+        if r >= env.sig_count() || env.sig_view(r).hash != own_sig.hash || defaults.len() != ops.len() { return .Some(malformed) }
+        if blood.own.check_header_op_from(env, r.to_u32()) is Option.Some(diag) {
+            return .Some(ConductFault.Rejected { stage: FaultStage.Access, diags: [diag] })
+        }
+        trait_row = Option.Some(r)
+        for op in defaults {
+            if op.to_u64() >= declared.len() { return .Some(malformed) }
+            trait_ops_map.push(op.to_u64())
+        }
+    }
+    let has_body = false
+    for k: u64 in 0..ops.len() {
+        if ops[k].blocks.rows.len() != 0 { has_body = true } else { deterministic = false; all_bodied = false }
+    }
+    if !has_body && !has_inherited { return Option.None }
+    let per_op: Vec<u32> = if own_sig.node is .Impl && all_bodied {
+        move inherited_reach
+    } else if (own_sig.node is .Service || own_sig.node is .Trait) && all_bodied {
+        Vec.filled<u32>(ops.len(), 0u32)
+    } else { [] }
+    let per_op_irq: Vec<bool> = if own_sig.node is .Impl && all_bodied {
+        move inherited_irq
+    } else if (own_sig.node is .Service || own_sig.node is .Trait) && all_bodied {
+        Vec.filled<bool>(ops.len(), false)
+    } else { [] }
+    if own_sig.node is .Layer && own_row is .Some(r) {
+        if blood.own.check_layer_provider_cycle(own_sig, ops.view_of(), env, r) is .Some(diag) {
+            return .Some(ConductFault.Rejected { stage: .Access, diags: [diag] })
+        }
+    }
+    let one: Vec<blood.own.SccMemberInput> = [blood.own.SccMemberInput { cfg: blood.cfg.Cfg { entry: blood.Ordinal.of(0) }, env, base_callees: callees, slot_to_member: [], self_row: own_row, target_os_mask }]
+    let found: Option<ConductFault> = Option.None
+    for i: u64 in 0..ops.len() {
+        if found is Option.Some { break }
+        if ops[i].blocks.rows.len() != 0 {
+            one[0].cfg = std.mem.replace<blood.cfg.Cfg>(mut ops[i], blood.cfg.Cfg { entry: blood.Ordinal.of(0) })
+            let decided = body_solve_one(one)
+            ops[i] = std.mem.replace<blood.cfg.Cfg>(mut one[0].cfg, blood.cfg.Cfg { entry: blood.Ordinal.of(0) })
+            match decided {
+                std.Result.Err { error } => { found = Option.Some { value: error } }
+                std.Result.Ok { value: checked } => {
+                    let facts = checked.facts
+                    if !facts.sig.deterministic { deterministic = false }
+                    unshared = blood.own.unshared_join(unshared, facts.sig.unshared_extern)
+                    unshared = blood.own.unshared_join(unshared, body_evidence_unshared(ops[i], one[0].env, one[0].base_callees))
+                    // `summarize_body` already folds reachable calls, closures, spliced calls, and
+                    // call-site evidence with per-method `Callee.Op` selection into `facts.sig.host_reach`.
+                    let op_reach = facts.sig.host_reach
+                    host_reach = host_reach | op_reach
+                    if own_sig.node is .Impl {
+                        if i < trait_ops_map.len() && trait_ops_map[i] < per_op.len() { per_op[trait_ops_map[i]] = op_reach }
+                    } else if i < per_op.len() { per_op[i] = op_reach }
+                    let op_irq = facts.sig.may_interrupt
+                    may_interrupt = may_interrupt || op_irq
+                    if own_sig.node is .Impl {
+                        if i < trait_ops_map.len() && trait_ops_map[i] < per_op_irq.len() { per_op_irq[trait_ops_map[i]] = op_irq }
+                    } else if i < per_op_irq.len() { per_op_irq[i] = op_irq }
+                    let op_site = body_or_site(ops[i], body_op_exit_site(checked.cfg))
+                    // An op's inferred bounds travel with its summary. Callback bounds
+                    // (`CallbackShareable` and `CallbackDetached`) cannot be stated on a trait or
+                    // service op (a `Callee.Op` summary is the declared op's rows), so an op that
+                    // runs a callable formal on worker or dedicated threads is refused here rather
+                    // than published and dropped.
+                    for b in facts.sig.slot_bounds {
+                        if b.kind.is_callback() {
+                            if found is .None { found = body_impl_worker_formal(op_site, b.slot) }
+                        } else { blood.own.note_slot_bound(mut bounds, b) }
+                    }
+                    if trait_row is Option.Some(tr) {
+                        let trait_sig = one[0].env.sig_view(tr)
+                        let decl_i = if i < trait_ops_map.len() { trait_ops_map[i] } else { i }
+                        if trait_sig.node is .Trait { ops: declared, .. } && decl_i < declared.len() {
+                            let p = declared[decl_i]
+                            let trait_types = trait_sig.types
+                            let eff_from = match blood.own.effective_op_from(one[0].env, tr.to_u32(), p) {
+                                blood.own.EffectiveFrom.Rows { rows } => rows
+                                blood.own.EffectiveFrom.Ambiguous { .. } => Vec.new<blood.SigFromRow>()
+                            }
+                            if (p.from.len() != 0 || body_from_names(eff_from)) && ops[i].closures.rows.len() != 0 {
+                                found = Option.Some { value: ConductFault.Unsupported { stage: FaultStage.Access, gap: blood.Unsupported { feature: blood.Feature.Closure, site: body_root_site(ops[i].closures.rows[0].body) } } }
+                            } else if blood.own.impl_op_unlisted_borrow_rows(eff_from, facts.sig) is Option.Some { value: leak } {
+                                found = body_view_escapes(op_site, "${p.name} ${blood.own.sig_leak_text(leak)}")
+                            } else if blood.own.impl_op_unlisted_escape(p, facts.sig) is Option.Some { value: param } {
+                                found = body_view_escapes(op_site, "${p.name} keeps a borrow in param ${param}")
+                            } else if blood.own.impl_op_kept_transient(p, trait_types, facts.sig) is Option.Some { value: param } {
+                                found = body_view_escapes(op_site, "${p.name} keeps param ${param}, which its callers lend: append its bytes to the sink instead")
+                            }
+                        }
+                    }
+                    if found is Option.None && i < contracts.len() {
+                        let (r, k) = contracts[i]
+                        let contract_sig = one[0].env.sig_view(r)
+                        let blood.SigNode.Service { ops: declared, .. } = contract_sig.node else { return .Some(malformed) }
+                        let sop = declared[k]
+                        let stys = contract_sig.types
+                        let eff_from = match blood.own.effective_op_from(one[0].env, r.to_u32(), sop) {
+                            blood.own.EffectiveFrom.Rows { rows } => rows
+                            blood.own.EffectiveFrom.Ambiguous { .. } => Vec.new<blood.SigFromRow>()
+                        }
+                        let is_str = blood.Ordinal.index(sop.ret) < stys.nodes.len() && stys.nodes[blood.Ordinal.index(sop.ret)] is blood.TyNode.Str
+                        if blood.own.impl_op_unlisted_escape(sop, facts.sig) is Option.Some { value: param } {
+                            found = body_view_escapes(op_site, "layer op ${sop.name} keeps a borrow in param ${param}")
+                        } else if blood.own.layer_op_state_borrow(sop, facts.sig) is Option.Some { value: state } {
+                            found = body_view_escapes(op_site, "layer op ${sop.name} returns a borrow of its state (param ${state}), which `provide` drops")
+                        } else if ops[i].closures.rows.len() != 0 && (body_from_names(eff_from) || is_str) {
+                            found = Option.Some { value: ConductFault.Unsupported { stage: FaultStage.Access, gap: blood.Unsupported { feature: blood.Feature.Closure, site: body_root_site(ops[i].closures.rows[0].body) } } }
+                        } else if blood.own.impl_op_arena_return(facts.sig) {
+                            found = body_view_escapes(op_site, "${sop.name} returns arena storage its trait or service op cannot name")
+                        } else if blood.own.impl_op_unlisted_borrow_rows(eff_from, facts.sig) is Option.Some { value: leak } {
+                            found = body_view_escapes(op_site, "${sop.name} ${blood.own.sig_leak_text(leak)}")
+                        } else if is_str && facts.sig.origins.len() != 0 {
+                            for sl in facts.sig.origins[0] {
+                                for path in sl {
+                                    if found is Option.None { found = body_view_escapes(op_site, "layer op ${sop.name} borrows param ${path.input}") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if i < contracts.len() {
+            let (r, k) = contracts[i]
+            let layer_sig = one[0].env.sig_view(r)
+            let blood.SigNode.Service { ops: declared, .. } = layer_sig.node else { return .Some(malformed) }
+            let lsop = declared[k]
+            let eff_from = match blood.own.effective_op_from(one[0].env, r.to_u32(), lsop) {
+                blood.own.EffectiveFrom.Rows { rows } => rows
+                blood.own.EffectiveFrom.Ambiguous { .. } => Vec.new<blood.SigFromRow>()
+            }
+            if body_from_names(eff_from) {
+                found = Option.Some { value: ConductFault.Rejected { stage: FaultStage.Access, diags: [blood.Diag { code: blood.Code.OwnershipUncertified, site: blood.Site.Whole, args: [blood.DiagArg.Word { text: "layer op ${lsop.name} is an intrinsic and cannot prove from" }] }] } }
+            }
+        }
+    }
+    if found is Option.None && ((host_reach != 0u32 && per_op.len() != 0) || (may_interrupt && per_op_irq.len() != 0)) {
+        if own_sig.node is .Impl {
+            if own_row is Option.Some(self_r) && trait_row is Option.Some(tr) {
+                body_impl_op_reach_fixpoint(ops, trait_ops_map, inherited_ops, one[0].env, self_r, tr, host_reach, mut per_op, may_interrupt, mut per_op_irq)
+            } else {
+                per_op = []
+                per_op_irq = []
+            }
+        }
+        if host_reach != 0u32 && per_op.len() != 0 { op_host_reach = per_op }
+        if may_interrupt && per_op_irq.len() != 0 { op_may_interrupt = per_op_irq }
+    }
+    found
+}
+
+priv fn body_impl_self_recv_op(env: blood.Sigs, trait_row: u64, n_ops: u64, callee: blood.Callee) -> Option<u64> {
+    let blood.Callee.Op { slot, op } = callee else { return Option<u64>.None }
+    let Option.Some { value: row } = blood.row_at(env, blood.SlotPath { slots: [slot] }) else { return Option<u64>.None }
+    if row.to_u64() != trait_row || op.to_u64() >= n_ops { return Option<u64>.None }
+    Option<u64>.Some { value: op.to_u64() }
+}
+
+priv fn body_impl_self_ev(ev_table: Vec<blood.Evidence>, env: blood.Sigs, self_r: u32, n_ops: u64, ev: blood.EvidenceId, depth: u32, op_opt: Option<u64>, mut targets: Vec<u64>, mut all: bool) {
+    if all { return }
+    let i = blood.Ordinal.index(ev)
+    if depth > 64 || i >= ev_table.len() { all = true; return }
+    let blood.Evidence.Impl { slot, inner, .. } = ev_table[i] else { return }
+    let is_self = (!slot.forwarded && slot.slots.len() == 0) || (blood.row_from(env, std.u32.MAX, slot) is Option.Some { value: r } && r == self_r)
+    if is_self {
+        match op_opt {
+            Option.Some { value: op } if op < n_ops => {
+                if !targets.contains(op) { targets.push(op) }
+            }
+            _ => { all = true; return }
+        }
+    }
+    for child in inner {
+        body_impl_self_ev(ev_table, env, self_r, n_ops, child, depth + 1, Option<u64>.None, mut targets, mut all)
+        if all { return }
+    }
+}
+
+priv fn body_impl_self_call(ev_table: Vec<blood.Evidence>, env: blood.Sigs, self_r: u32, trait_row: u64, n_ops: u64, callee: blood.Callee, evidence: Vec<blood.EvidenceId>, mut targets: Vec<u64>, mut all: bool) {
+    if callee is blood.Callee.Slot { slot } && blood.row_at(env, blood.SlotPath { slots: [slot] }) is Option.Some { value: r } && r == self_r {
+        all = true
+        return
+    }
+    let recv_op = body_impl_self_recv_op(env, trait_row, n_ops, callee)
+    for ei: u64 in 0..evidence.len() {
+        let op_opt = if ei == 0 { recv_op } else { Option<u64>.None }
+        body_impl_self_ev(ev_table, env, self_r, n_ops, evidence[ei], 0, op_opt, mut targets, mut all)
+        if all { return }
+    }
+}
+
+priv fn body_impl_self_edges_in(g: blood.cfg.Cfg, env: blood.Sigs, self_r: u32, trait_row: u64, n_ops: u64, fuel: u64, mut targets: Vec<u64>, mut all: bool) {
+    if all { return }
+    for op in g.ops.rows {
+        if op is blood.cfg.Op.Call { callee, evidence, .. } {
+            body_impl_self_call(g.evidence, env, self_r, trait_row, n_ops, callee, evidence, mut targets, mut all)
+            if all { return }
+        }
+    }
+    for sc in g.spliced_calls {
+        body_impl_self_call(g.evidence, env, self_r, trait_row, n_ops, sc.callee, sc.evidence, mut targets, mut all)
+        if all { return }
+    }
+    if g.closures.rows.len() == 0 && g.capture_facts.len() == 0 { return }
+    if fuel == 0u64 { all = true; return }
+    for cl in g.closures.rows {
+        body_impl_self_edges_in(cl.body, env, self_r, trait_row, n_ops, fuel - 1u64, mut targets, mut all)
+        if all { return }
+    }
+    for cf in g.capture_facts {
+        body_impl_self_edges_in(cf.body, env, self_r, trait_row, n_ops, fuel - 1u64, mut targets, mut all)
+        if all { return }
+    }
+}
+
+/// Closes per-method impl `host_reach` and `may_interrupt` over sibling-method calls and
+/// whole-impl self-evidence (such as passing `Self` to a generic function), because
+/// `stage_body` skips the impl's own loan while solving each op independently. Unknown or
+/// out-of-range targets fail closed to `full_reach` / `full_irq`.
+priv fn body_impl_op_reach_fixpoint(ops: Vec<blood.cfg.Cfg>, trait_ops_map: Vec<u64>, inherited_ops: Vec<bool>, env: blood.Sigs, self_r: u32, trait_row: u64, full_reach: u32, mut per_op: Vec<u32>, full_irq: bool, mut per_op_irq: Vec<bool>) {
+    let n = if per_op.len() != 0 { per_op.len() } else { per_op_irq.len() }
+    let edges: Vec<Vec<u64>> = [Vec.new<u64>() for _ in 0..n]
+    let calls_all: Vec<bool> = [k < inherited_ops.len() && inherited_ops[k] for k in 0..n]
+    for i: u64 in 0..ops.len() {
+        let k = if i < trait_ops_map.len() { trait_ops_map[i] } else { i }
+        if k >= n { continue }
+        let targets: Vec<u64> = []
+        let all = false
+        body_impl_self_edges_in(ops[i], env, self_r, trait_row, n, 64u64, mut targets, mut all)
+        edges[k] = move targets
+        calls_all[k] = all
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i: u64 in 0..n {
+            if i < per_op.len() {
+                let before = per_op[i]
+                let next = before
+                if calls_all[i] {
+                    next = next | full_reach
+                } else {
+                    for j in edges[i] {
+                        if j < per_op.len() { next = next | per_op[j] }
+                    }
+                }
+                if next != before {
+                    per_op[i] = next
+                    changed = true
+                }
+            }
+            if i < per_op_irq.len() {
+                let before = per_op_irq[i]
+                let next = before
+                if calls_all[i] {
+                    next = next || full_irq
+                } else {
+                    for j in edges[i] {
+                        if j < per_op_irq.len() { next = next || per_op_irq[j] }
+                    }
+                }
+                if next != before {
+                    per_op_irq[i] = next
+                    changed = true
+                }
+            }
+        }
+    }
+}
+
+/// A refusal for an impl or layer op that runs one of its own callable formals on worker threads:
+/// the trait op a caller sees carries no such bound, so the caller could pass a closure that
+/// mutates state the workers share.
+pub fn body_impl_worker_formal(site: blood.Site, slot: u32) -> Option<ConductFault> {
+    let d = blood.Diag { code: blood.Code.OwnershipUncertified, site, args: [blood.DiagArg.Word { text: "an impl or layer op runs param ${slot} on worker threads, which its trait op cannot state to callers" }] }
+    Option.Some { value: ConductFault.Rejected { stage: FaultStage.Access, diags: [d] } }
+}
+
+/// First unshared `extern service` origin named by an impl evidence row of `g` (or of a closure
+/// in it) whose slot's published summary reaches one: the direct slot for one hop, or the slot a
+/// bundled layer's path resolves to through `env` (`blood.own.impl_evidence_slot`).
+priv fn body_evidence_unshared(g: blood.cfg.Cfg, env: blood.Sigs, callees: Vec<Option<blood.FactsSig>>) -> Option<blood.NominalOrigin> {
+    body_evidence_unshared_depth(g, env, callees, 64u64)
+}
+
+priv fn body_evidence_unshared_depth(g: blood.cfg.Cfg, env: blood.Sigs, callees: Vec<Option<blood.FactsSig>>, fuel: u64) -> Option<blood.NominalOrigin> {
+    let found = body_evidence_rows_unshared(g.evidence, env, callees)
+    if fuel == 0u64 { return found }
+    for cl in g.closures.rows { found = blood.own.unshared_join(found, body_evidence_unshared_depth(cl.body, env, callees, fuel - 1u64)) }
+    found
+}
+
+priv fn body_evidence_rows_unshared(evidence: Vec<blood.Evidence>, env: blood.Sigs, callees: Vec<Option<blood.FactsSig>>) -> Option<blood.NominalOrigin> {
+    let found: Option<blood.NominalOrigin> = Option.None
+    for e in evidence {
+        if e is blood.Evidence.Impl { slot, .. } && slot.slots.len() != 0 && blood.own.impl_evidence_slot(env, slot) is Option.Some { value: si } && si < callees.len() && callees[si] is Option.Some { value: cs } {
+            found = blood.own.unshared_join(found, cs.unshared_extern)
+        }
+    }
+    found
+}
+
+/// Whether parameter `i` is a borrowed callback formal: a `View` closure or function parameter.
+pub fn body_callback_formal(g: blood.cfg.Cfg, i: u64) -> bool {
+    if i >= g.header.param_count.to_u64() || i >= g.locals.rows.len() { return false }
+    let l = g.locals.rows[i]
+    l.binder is blood.Binder.View && g.type_node(l.ty) is Option.Some { value: blood.TyNode.Closure | blood.TyNode.Fn }
+}
+
+/// Generic HOF calling a callback formal whose open type parameters prevent proving a closed
+/// result or writeback-safe `mut` parameter until concrete monomorphization in `Key.Inst`.
+pub fn body_is_deferred_callback(sig: blood.Sig, c: blood.cfg.Cfg, formals: Vec<bool>, gap: blood.Unsupported) -> bool {
+    if sig.generics.len() == 0 || !(gap.feature is blood.Feature.Closure) { return false }
+    let blood.Site.Expr { id } = gap.site else { return false }
+    if body_deferred_callback_in(c, formals, id) { return true }
+    for cl in c.closures.rows {
+        if body_deferred_callback_in(cl.body, formals, id) { return true }
+    }
+    false
+}
+
+priv fn body_deferred_callback_in(h: blood.cfg.Cfg, formals: Vec<bool>, id: u32) -> bool {
+    for i: u64 in 0..h.ops.rows.len() {
+        if i < h.spans.rows.len() && h.spans.rows[i] is Option.Some { value: at } && at == id && h.ops.rows[i] is blood.cfg.Op.Call { callee: blood.Callee.Local { local }, .. } && local.to_u64() < formals.len() && formals[local.to_u64()] {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a graph or one of its ops holds a block its checker typed for splicing. Such a block
+/// reaches ownership only through expansion, even when no receiver's body was found.
+pub fn body_has_inline_block(g: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>) -> bool {
+    for cl in g.closures.rows { if cl.inline is Option.Some { return true } }
+    for op in ops {
+        for cl in op.closures.rows { if cl.inline is Option.Some { return true } }
+    }
+    false
+}
+
+/// `bounds` merged one per (domain, slot) and ordered by domain then slot, the order
+/// `FactsSig.slot_bounds` is kept in.
+pub fn body_sorted_bounds(bounds: Vec<blood.SlotBound>) -> Vec<blood.SlotBound> {
+    let out: Vec<blood.SlotBound> = []
+    for b in bounds { blood.own.note_slot_bound(mut out, b) }
+    for i: u64 in 1..out.len() {
+        let cur = out[i]
+        let cd = blood.SlotBoundKind.domain(cur.kind)
+        let j = i
+        while j > 0u64 {
+            let prev = out[j - 1u64]
+            let pd = blood.SlotBoundKind.domain(prev.kind)
+            if pd < cd || (pd == cd && prev.slot <= cur.slot) { break }
+            out[j] = prev
+            j = j - 1u64
+        }
+        out[j] = cur
+    }
+    out
+}
+
+/// A provider also calls each service whose default bodies it inherits, even without a single
+/// written graph; a complete override has no such read. Because this wrapper passes an empty
+/// `env`, only `body_called_methods_in` with a populated `env` marks inherited trait defaults.
+pub fn body_called_methods(own: blood.Sig, cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, mut called: Vec<bool>) {
+    body_called_methods_in(own, cfg, ops, blood.Sigs.empty(), .None, mut called)
+}
+
+/// `body_called_methods` over the body's own row space `env`, which also marks the slot
+/// `body_impl_target_slots` gave each layer a bundle supplies (its calls' evidence reads that
+/// layer's summary) and resolves a trait impl's target via `own_row` so a derived impl whose
+/// expanded slots were reordered still marks its declaring trait when inheriting defaults.
+/// An empty `env` resolves no bundled or own-row path (the types stage's walk).
+pub fn body_called_methods_in(
+    own: blood.Sig,
+    cfg: blood.cfg.Cfg,
+    ops: Vec<blood.cfg.Cfg>,
+    env: blood.Sigs,
+    own_row: Option<u32>,
+    mut called: Vec<bool>,
+) {
+    body_called_slots_in(cfg, env, mut called)
+    for op in ops { body_called_slots_in(op, env, mut called) }
+    if own.node is blood.SigNode.Layer { services, routes, .. } {
+        for route in routes {
+            if route is .Inherited { target, .. } && target.to_u64() < services.len() {
+                let path = services[target.to_u64()].slots
+                if path.len() == 1 && path[0].to_u64() < called.len() { called[path[0].to_u64()] = true }
+            }
+        }
+    } else if own.node is blood.SigNode.Impl { target, ops: written_ops, .. } {
+        if body_op_row(env, own_row, target) is .Some(row) {
+            if env.sig_view(row).node is .Trait { ops: declared, defaults, .. } && defaults.len() != 0 && written_ops.len() < declared.len() {
+                if blood.Sigs.slot_of(env, row, env.slot.len()) is .Some(s) && s < called.len() {
+                    called[s] = true
+                }
+            }
+        }
+    }
+}
+
+/// Marks each slot a body calls, directly or through the impl evidence its calls use. A closure's
+/// calls name rows of its own evidence table.
+pub fn body_called_slots(cfg: blood.cfg.Cfg, mut called: Vec<bool>) {
+    body_called_slots_depth(cfg, blood.Sigs.empty(), mut called, 64u64)
+}
+
+/// `body_called_slots` resolving each bundled impl path through `env` (`body_called_methods_in`).
+pub fn body_called_slots_in(cfg: blood.cfg.Cfg, env: blood.Sigs, mut called: Vec<bool>) {
+    body_called_slots_depth(cfg, env, mut called, 64u64)
+}
+
+priv fn body_called_slots_depth(cfg: blood.cfg.Cfg, env: blood.Sigs, mut called: Vec<bool>, fuel: u64) {
+    body_called_slots_of(cfg.evidence, cfg.ops.rows, cfg.spliced_calls, env, mut called)
+    if fuel == 0u64 { return }
+    for cl in cfg.closures.rows { body_called_slots_depth(cl.body, env, mut called, fuel - 1u64) }
+    // `check_spliced_capture_rows` summarizes each retained `capture_facts` snapshot (and its
+    // flat nested closures), so slots called only inside an uncalled spliced callback need their
+    // summaries fetched too.
+    for cf in cfg.capture_facts { body_called_slots_depth(cf.body, env, mut called, fuel - 1u64) }
+}
+
+priv fn body_called_slots_of(evidence: Vec<blood.Evidence>, ops: Vec<blood.cfg.Op>, spliced: Vec<blood.cfg.SplicedCallSite>, env: blood.Sigs, mut called: Vec<bool>) {
+    let used = Vec.filled<bool>(evidence.len(), false)
+    body_called_ops(ops, mut called, mut used)
+    // A spliced call leaves no op to name its callee, and the caller still reads that callee's
+    // facts row: its field-granular rows judge the call's arguments (`check_spliced_rows`), and a
+    // `move` handle write its summary names is otherwise never seen. Its evidence is used too: the
+    // worker check reads the summary of its receiver's impl row (`body_evidence_unshared`), which
+    // an `@inline` op of a layer, bundled or not, leaves behind without the call that named it.
+    for sc in spliced {
+        body_called_slot(sc.callee, mut called)
+        for id in sc.evidence { if blood.Ordinal.index(id) < used.len() { used[blood.Ordinal.index(id)] = true } }
+    }
+    for offset: u64 in 0..used.len() {
+        let i = used.len() - offset - 1
+        if used[i] && evidence[i] is blood.Evidence.Impl { slot, inner, .. } {
+            if slot.slots.len() != 0 && slot.slots[0].to_u64() < called.len() { called[slot.slots[0].to_u64()] = true }
+            if slot.slots.len() > 1 && blood.own.impl_evidence_slot(env, slot) is Option.Some { value: si } && si < called.len() { called[si] = true }
+            for id in inner { if blood.Ordinal.index(id) < i { used[blood.Ordinal.index(id)] = true } }
+        }
+    }
+}
+
+/// Marks the slot one callee names, if this body's evidence table has one for it.
+priv fn body_called_slot(callee: blood.Callee, mut called: Vec<bool>) {
+    if callee is blood.Callee.Slot { slot } && slot.to_u64() < called.len() { called[slot.to_u64()] = true }
+    if callee is blood.Callee.Op { slot, .. } && slot.to_u64() < called.len() { called[slot.to_u64()] = true }
+}
+
+priv fn body_called_ops(ops: Vec<blood.cfg.Op>, mut called: Vec<bool>, mut used: Vec<bool>) {
+    for op in ops {
+        if op is blood.cfg.Op.Call { callee, evidence, .. } {
+            body_called_slot(callee, mut called)
+            for id in evidence { if blood.Ordinal.index(id) < used.len() { used[blood.Ordinal.index(id)] = true } }
+        }
+    }
+}
+
+/// Append missing bundled-impl target rows to `env.slot` so every target has a summary slot.
+pub fn body_impl_target_slots(cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, mut env: blood.Sigs) -> Option<ConductFault> {
+    if body_impl_target_slots_depth(cfg, mut env, 64u64) is Option.Some { value } { return Option.Some { value } }
+    for op in ops { if body_impl_target_slots_depth(op, mut env, 64u64) is Option.Some { value } { break Option.Some { value } } } else { Option.None }
+}
+
+/// Ensure a multi-hop bundled impl/layer `SlotPath` has a direct slot in `env.slot` for loan lookup.
+pub fn body_impl_path_slot(slot: blood.SlotPath, mut env: blood.Sigs) -> Option<ConductFault> {
+    if slot.slots.len() < 2 || slot.forwarded { return Option.None }
+    let Option.Some { value: row } = blood.row_from(env, std.u32.MAX, slot) else { return Option.None }
+    let r = row.to_u64()
+    if blood.Sigs.slot_of(env, r, env.slot.len()) is Option.Some { return Option.None }
+    if !blood.slot_rows_ok(env.slot.len() + 1) { return Option.Some { value: ConductFault.Missing { stage: FaultStage.Access, what: "too many slots for a bundled layer's summary" } } }
+    let k = env.slot.len()
+    env.slot.push(row)
+    if env.slot_index.len() == env.defs.len() && r < env.slot_index.len() && env.slot_index[r] == 0u32 { env.slot_index[r] = (k + 1).to_u32() }
+    Option.None
+}
+
+priv fn body_impl_target_slots_depth(cfg: blood.cfg.Cfg, mut env: blood.Sigs, fuel: u64) -> Option<ConductFault> {
+    for e in cfg.evidence {
+        let blood.Evidence.Impl { slot, .. } = e else { continue }
+        if body_impl_path_slot(slot, mut env) is Option.Some { value } { return Option.Some { value } }
+    }
+    if fuel == 0u64 { return Option.None }
+    for cl in cfg.closures.rows { if body_impl_target_slots_depth(cl.body, mut env, fuel - 1u64) is Option.Some { value } { break Option.Some { value } } } else { Option.None }
+}
+
+/// The definitions a body's graph names directly (each slot it calls or reads as a constant, by
+/// lineage), and whether it calls through impl evidence, whose chosen impls it then needs too.
+pub fn body_direct_callees(g: blood.cfg.Cfg, slots: Vec<Option<blood.ingest.Lineage>>) -> (Vec<blood.ingest.Lineage>, bool) {
+    let out: Vec<blood.ingest.Lineage> = []
+    let through_impls = false
+    body_direct_callees_in(g.ops.rows, slots, mut out, mut through_impls)
+    for cl in g.closures.rows {
+        body_direct_callees_in(cl.body.ops.rows, slots, mut out, mut through_impls)
+    }
+    (out, through_impls)
+}
+
+priv fn body_direct_callees_in(ops: Vec<blood.cfg.Op>, slots: Vec<Option<blood.ingest.Lineage>>, mut out: Vec<blood.ingest.Lineage>, mut through_impls: bool) {
+    for op in ops {
+        let named: Option<u16> = match op {
+            blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target: blood.Callee.Slot { slot } }, .. } => Option.Some { value: slot }
+            blood.cfg.Op.Call { callee, evidence, .. } => {
+                if callee is blood.Callee.Op || evidence.len() > 0 { through_impls = true }
+                if callee is blood.Callee.Slot { slot } { Option.Some { value: slot } } else { Option.None }
+            }
+            _ => Option.None
+        }
+        if named is Option.Some { value: slot } && slot.to_u64() < slots.len() && slots[slot.to_u64()] is Option.Some { value } { out.push(value) }
+    }
+}
+
+pub fn body_solve_own_input(move cfg: blood.cfg.Cfg, move env: blood.Sigs, move callees: Vec<Option<blood.FactsSig>>, self_row: Option<u32>) -> std.Result<blood.own.CheckedBody, ConductFault> {
+    body_solve_one([blood.own.SccMemberInput { cfg, env, base_callees: callees, slot_to_member: [], self_row }])
+}
+
+/// A lower refusal as the driver's fault: one with no position of its own names `root`.
+pub fn body_lower_gap(root: blood.Site, gap: blood.Unsupported) -> ConductFault {
+    ConductFault.Unsupported { stage: FaultStage.Lower, gap: blood.Unsupported { feature: gap.feature, site: if gap.site is blood.Site.Whole { root } else { gap.site }, rule: gap.rule } }
+}
+
+priv fn dr_collect_called_slots(c: blood.cfg.Cfg, lin: blood.ingest.Lineage, slot_lineages: Vec<Option<blood.ingest.Lineage>>, mut called: Set<blood.ingest.Lineage>, mut out: Vec<blood.ingest.Lineage>) {
+    dr_collect_called_ops(c.ops.rows, lin, slot_lineages, mut called, mut out)
+    for cl in c.closures.rows {
+        dr_collect_called_ops(cl.body.ops.rows, lin, slot_lineages, mut called, mut out)
+    }
+}
+
+priv fn dr_collect_called_ops(ops: Vec<blood.cfg.Op>, lin: blood.ingest.Lineage, slot_lineages: Vec<Option<blood.ingest.Lineage>>, mut called: Set<blood.ingest.Lineage>, mut out: Vec<blood.ingest.Lineage>) {
+    for op in ops {
+        // A read of another constant depends on it exactly as a call depends on its callee: the
+        // constant's initializer has to stand, or this body has nothing to read.
+        let slot: Option<u16> = match op {
+            blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } => .Some(slot),
+            blood.cfg.Op.Pure { scalar: blood.cfg.Scalar.Const { target: blood.Callee.Slot { slot } }, .. } => .Some(slot),
+            _ => .None,
+        }
+        if slot is .Some(s) && s.to_u64() < slot_lineages.len() {
+            if slot_lineages[s.to_u64()] is .Some(dl) && dl != lin && called.insert(dl) { out.push(dl) }
+        }
+    }
+}
+
+/// Slots whose access summaries contribute to this definition, ascending.
+priv fn types_called_of(own: blood.Sig, cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, n_slots: u64) -> Vec<u32> {
+    let flags = Vec.filled<bool>(n_slots, false)
+    body_called_methods(own, cfg, ops, mut flags)
+    [i.to_u32() for i in 0..n_slots if flags[i]]
+}
+
+/// What `cfg` and then each of `ops` demand: each graph's direct callees, then, when it calls
+/// through impls, each impl evidence path it holds.
+priv fn types_demand_of(cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, slots: Vec<Option<blood.ingest.Lineage>>) -> Vec<TypesDemand> {
+    let out: Vec<TypesDemand> = []
+    types_demand_in(cfg, slots, mut out)
+    for op in ops { types_demand_in(op, slots, mut out) }
+    out
+}
+priv fn types_demand_in(c: blood.cfg.Cfg, slots: Vec<Option<blood.ingest.Lineage>>, mut out: Vec<TypesDemand>) {
+    let (direct, needs_impl) = body_direct_callees(c, slots)
+    for dl in direct { out.push(TypesDemand.Callee { lin: dl }) }
+    if needs_impl { for ev in c.evidence { if ev is blood.Evidence.Impl { slot, .. } { out.push(TypesDemand.Impl { path: slot.clone() }) } } }
+}
+
+/// The lineages the slot calls of `cfg` and `ops` name, first call first, without `lin`.
+priv fn types_calls_of(lin: blood.ingest.Lineage, cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, slots: Vec<Option<blood.ingest.Lineage>>) -> Vec<blood.ingest.Lineage> {
+    let seen = Set.new<blood.ingest.Lineage>(); let out: Vec<blood.ingest.Lineage> = []
+    dr_collect_called_slots(cfg, lin, slots, mut seen, mut out)
+    for op in ops { dr_collect_called_slots(op, lin, slots, mut seen, mut out) }
+    out
+}
+
+/// A full answer and its lazy receipt carry the same declaration and graph walk.
+pub fn types_walk_of(lin: blood.ingest.Lineage, own: blood.Sig, env: blood.Sigs, cfg: blood.cfg.Cfg, ops: Vec<blood.cfg.Cfg>, slots: Vec<Option<blood.ingest.Lineage>>) -> TypesWalk {
+    let spliced = cfg.callback_params().len() != 0 || (for op in ops { if op.header.always_inline || op.header.inline_hint { break true } } else { false })
+    let walk = TypesWalk { called: types_called_of(own, cfg, ops, slots.len()), calls: types_calls_of(lin, cfg, ops, slots), demand: types_demand_of(cfg, ops, slots), has_closures: body_has_closures(cfg, ops), spliced }
+    // Even a complete override demands the declaring service. Its own
+    // receiver slot is not a recursive dependency.
+    for i in 0..env.slot.len() {
+        let row = env.slot[i].to_u64()
+        if row >= env.sig_count() || i >= slots.len() { continue }
+        let .Some(owner) = slots[i] else { continue }
+        if owner == lin { continue }
+        let sig = env.sig_view(row)
+        if !((sig.node is blood.SigNode.Service { defaults, .. } && defaults.len() != 0) || (sig.node is blood.SigNode.Trait { defaults, .. } && defaults.len() != 0)) { continue }
+        walk.demand.push(.Callee { lin: owner })
+        if !walk.calls.contains(owner) { walk.calls.push(owner) }
+    }
+    walk
+}

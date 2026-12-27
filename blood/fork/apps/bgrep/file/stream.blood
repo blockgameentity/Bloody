@@ -1,0 +1,945 @@
+/// Whole-file slice scanning and the streaming cursor behind every file path:
+/// StreamState, block scanning, NUL finishes, and 64/128 KiB streaming.
+namespace bgrep
+
+/// Whether `search_slice` still needs to scan the full slice for a NUL byte.
+@derive(Copy)
+pub enum BinaryCheck {
+    Needed,
+    Checked,
+}
+
+/// Returns the byte offset immediately after `n` records starting at `from` (or `data.len`).
+priv fn skip_n_terms(data: [u8], from: u64, n: u64, term: u8) -> u64 {
+    let at: u64 = from
+    let left: u64 = n
+    while left > 0 && at < data.len {
+        let end: u64 = std.bytes.find_byte(data, at, data.len, term)
+        at = if end < data.len { end + 1 } else { data.len }
+        left = left - 1
+    }
+    at
+}
+
+/// Returns the byte offset immediately after `n` lines starting at `from` ([[skip_n_terms]] at `\n`).
+priv fn skip_n_lines(data: [u8], from: u64, n: u64) -> u64 {
+    skip_n_terms(data, from, n, NL)
+}
+
+/// Records in `data` under `term` (an empty slice has 0; a trailing unterminated record counts 1).
+@inline
+priv fn count_terms(data: [u8], term: u8) -> u64 {
+    if data.len == 0 { return 0 }
+    let n: u64 = count_byte_avx2(data, term)
+    if data[data.len - 1] == term { n } else { n + 1 }
+}
+
+/// Non-matching record count (`total - hits`) capped to the remaining `-m` budget.
+@inline
+priv fn inverted_count_capped(total: u64, hits: u64, limit: Option<u64>) -> u64 {
+    let inv: u64 = if total > hits { total - hits } else { 0 }
+    clamp_limit(inv, limit)
+}
+
+/// [[needs_spans]] for [[positive_opts]] without copying it: the spans `-o`, `-r`, `--json`,
+/// `--vimgrep`, `--stats`, colour and `--count-matches` ask for, read across `-v`.
+@inline
+priv fn positive_spans(opts: Options, color: bool) -> bool {
+    opts.json
+        || opts.only_matching
+        || opts.vimgrep
+        || opts.stats
+        || color
+        || opts.column
+        || (opts.replace is Option.Some)
+        || (opts.mode is Mode.CountMatches)
+}
+
+/// Classify each line on its own, but find printable spans at its real file offset.
+/// A tail starting at chunk offset zero follows the previous chunk's terminator.
+priv fn scan_after_tail(data: [u8], lo: u64, hi: u64, opts: Options, e: Engine, spans: bool) -> Scan fails { std.os.Errno } {
+    // Without -U, ordinary ^ and $ are record boundaries; only explicit text
+    // anchors need the surrounding file. Literals already have exact local spans.
+    let locate: bool = spans && !opts.invert && ((e is .Regex) || (e is .Pcre))
+        && (opts.multiline || opts.multiline_requested || (opts.null_data && has_text_anchor(opts)))
+    let tail: Scan = scan_part(data[lo..hi], opts, e, .None, spans && !locate)?
+    if !locate || tail.lines.len() == 0 { return tail }
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    if lo == 0 {
+        prefix.push_byte(record_term(opts))
+        prefix.push_bytes(data)
+    }
+    let hay: [u8] = if lo == 0 { prefix.view_of() } else { data }
+    let base: u64 = if lo == 0 { 1 } else { lo }
+    // The default engine sees the NUL record's end but keeps the file prefix
+    // for start anchors. PCRE2 and newline searches see the full buffer.
+    let record_end: bool = opts.null_data && line_extends_after_matches(opts)
+    for line in mut tail.lines {
+        let te: u64 = base + line.text_end
+        let subject: [u8] = if record_end { hay[0..te] } else { hay }
+        line.matches = tail_line_spans(subject, base + line.start, te, hay.len, e)?
+    }
+    tail
+}
+
+/// Scans the trailing `after` lines inside `data` after a `-m` budget was reached so subsequent
+/// matches inside the after-context window are labelled `:` (match) rather than `-` (context),
+/// without extending the after-context window itself.
+priv fn extend_after_matches(data: [u8], mut found: Scan, opts: Options, e: Engine, spans: bool, after: u64) fails { std.os.Errno } {
+    let n: u64 = found.lines.len()
+    if n == 0 || after == 0 { return }
+    let term: u8 = record_term(opts)
+    let base_line: u64 = found.lines[n - 1].number
+    let tail_start: u64 = found.lines[n - 1].full_end
+    if tail_start >= data.len { return }
+    let tail_end: u64 = skip_n_terms(data, tail_start, after, term)
+    if tail_end <= tail_start { return }
+    let extra: Scan = scan_after_tail(data, tail_start, tail_end, opts, e, spans)?
+    for i in 0..extra.lines.len() {
+        let em: LineMatch = extra.lines[i]
+        let subs: Vec<Submatch> = Vec.with_capacity(extra.lines[i].matches.len())
+        for k in 0..extra.lines[i].matches.len() {
+            subs.push(extra.lines[i].matches[k])
+        }
+        found.lines.push(LineMatch {
+            number: base_line + em.number,
+            start: tail_start + em.start,
+            text_end: tail_start + em.text_end,
+            full_end: tail_start + em.full_end,
+            matches: subs,
+        })
+    }
+}
+
+/// Searches a whole-file byte slice, giving `--null-data` its NUL-terminated record semantics.
+pub fn search_slice(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape) -> FileHit fails { std.os.Errno, NotFound } {
+    if opts.null_data {
+        // `--null-data` splits records on NUL, so `-E`/BOM transcoding runs first and the decoded
+        // UTF-8 is what NUL-splitting sees (rg's ordering): a UTF-16LE file's NULs vanish into its
+        // own text and the records are the text's.
+        let (tc, skip) = Transcoder.sniff(opts.encoding, data)
+        let decoded: std.bytes.Bytes = std.bytes.Bytes.new()
+        let body: [u8] = if tc.needs_decode() {
+            if data.len > skip { tc.decode_chunk(data[skip..data.len], true, mut decoded) }
+            decoded.view_of()
+        } else if tc.bom is BomKind.Utf8 {
+            data[skip..data.len]
+        } else {
+            data
+        }
+        return search_slice_null_data(path, opts, e, color, body, mut sink, mut ctx, paint, shape)?
+    }
+    search_slice_direct(path, opts, e, color, data, check, mut sink, mut ctx, paint, shape)?
+}
+
+/// `--null-data`: records end at NUL and may hold newlines. Every record is searched as its own
+/// haystack ([scan_records]), so a record's inner newlines are real bytes the pattern may cross
+/// (`foo\nbar`, `foo\s+bar`) while `.` still refuses them and `^`/`$` see them; printed bytes are
+/// the record's own bytes plus one NUL, and `-0`'s filename NULs are never touched.
+priv fn emit_scanned_slice(
+    path: [u8], opts: Options, e: Engine, color: bool, data: [u8], mut found: Scan,
+    limit: Option<u64>, passthru_on: bool, pos: bool, spans: bool, track_stats: bool,
+    start_ns: u64, null_data: bool, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape,
+) -> FileHit fails { std.os.Errno, NotFound } {
+    let budget_hit: bool = found.lines.len() > 0 && reached_limit(found.lines.len(), limit)
+    let win_end: u64 = if shape is Shape.Context { window_end(found, limit, opts.after) } else { 0 }
+    let has_after_ctx: bool = (shape is Shape.Context) || (is_count_mode(opts) && !opts.passthru)
+    let context_end: u64 = 0
+    if has_after_ctx && budget_hit && opts.after > 0 {
+        if opts_extends_after_matches(opts) {
+            extend_after_matches(data, mut found, opts, e, spans, opts.after)?
+        } else if track_stats {
+            context_end = skip_n_terms(data, found.lines[found.lines.len() - 1].full_end, opts.after, record_term(opts))
+        }
+    }
+    let lines: u64 = found.lines.len()
+    let matches: u64 = if spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
+    if pos {
+        lines = if shape is Shape.Quiet {
+            inverted_count_capped(count_terms(data, record_term(opts)), found.lines.len(), limit)
+        } else {
+            0
+        }
+        matches = 0
+    }
+    let searched: u64 = if context_end > 0 { context_end }
+        else if !passthru_on && !opts.invert && lines > 0 && budget_hit { found.lines[lines - 1].full_end }
+        else { data.len }
+    let matched: bool = lines > 0
+    let bytes_printed: u64 = 0
+    let elapsed_ns: u64 = 0
+    if !(shape is Shape.Quiet) {
+        if passthru_on {
+            let stop_at: u64 = if budget_spent(opts.limit) { 0 } else { data.len }
+            let j_before: u64 = if track_stats { sink.len() } else { 0 }
+            let pst: PassthruState = PassthruState { started: false, printed_any: ctx.printed_any, remaining: limit, matched_lines: 0 }
+            render_passthru_block(mut sink, path, data, found, 1, 0, opts, e, fmt_for(opts, color), stop_at, mut pst)
+            ctx.printed_any = pst.printed_any
+            if pos {
+                lines = pst.matched_lines
+                matched = lines > 0
+            }
+            if track_stats {
+                bytes_printed = stats_visible_len(sink.view_of()[j_before..sink.len()], color && !opts.json)
+                elapsed_ns = elapsed_since(start_ns)
+                if opts.json && pst.started {
+                    let jpath_5: std.bytes.Bytes = json_path(path, opts)
+                    json_end_stats(mut sink, jpath_5.view_of(), searched, lines, matches, .None, bytes_printed, elapsed_ns)
+                }
+            }
+        } else if shape is Shape.Context {
+            let j_before: u64 = if track_stats { sink.len() } else { 0 }
+            if lines > 0 {
+                if null_data {
+                    feed_records(mut ctx, mut sink, paint, e, data, found, 1, 0, win_end)?
+                } else {
+                    feed_lines(mut ctx, mut sink, paint, e, data, found, 1, 0, win_end)?
+                }
+            }
+            Ctx.finish_with(mut ctx, mut sink, paint, e)?
+            if track_stats {
+                bytes_printed = stats_visible_len(sink.view_of()[j_before..sink.len()], color && !opts.json)
+                elapsed_ns = elapsed_since(start_ns)
+                if opts.json && ctx.started {
+                    let jpath_6: std.bytes.Bytes = json_path(path, opts)
+                    json_end_stats(mut sink, jpath_6.view_of(), searched, ctx.matched_lines, ctx.matches, .None, bytes_printed, elapsed_ns)
+                }
+            }
+        } else if opts.json {
+            elapsed_ns = elapsed_since(start_ns)
+            if lines > 0 {
+                let j_before: u64 = sink.len()
+                let jpath_7: std.bytes.Bytes = json_path(path, opts)
+                json_begin(mut sink, jpath_7.view_of())
+                render_scan_block(mut sink, path, data, found, 1, 0, opts, e, color)
+                bytes_printed = sink.len() - j_before
+                elapsed_ns = elapsed_since(start_ns)
+                let jpath_8: std.bytes.Bytes = json_path(path, opts)
+                json_end_stats(mut sink, jpath_8.view_of(), searched, lines, matches, .None, bytes_printed, elapsed_ns)
+            }
+        } else if is_count_mode(opts) || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch) {
+            matched = emit_summary_mode(mut sink, path, opts, shape, lines, matches, color)
+            if opts.stats { elapsed_ns = elapsed_since(start_ns) }
+        } else if lines > 0 {
+            let b_before: u64 = if opts.stats { sink.len() } else { 0 }
+            if use_heading(opts) {
+                let shown: std.bytes.Bytes = shown_path_bytes(path, opts.path_separator)
+                push_heading(mut sink, shown.view_of(), fmt_for(opts, color), opts.with_filename, heading_gap(ctx.printed_any))
+                ctx.printed_any = true
+            }
+            render_scan_block(mut sink, path, data, found, 1, 0, opts, e, color)
+            if opts.stats {
+                bytes_printed = stats_visible_len(sink.view_of()[b_before..sink.len()], color)
+                elapsed_ns = elapsed_since(start_ns)
+            }
+        } else if opts.stats {
+            elapsed_ns = elapsed_since(start_ns)
+        }
+    } else if opts.mode is Mode.FilesWithoutMatch {
+        matched = lines == 0 && !budget_spent(opts.limit)
+        if track_stats { elapsed_ns = elapsed_since(start_ns) }
+    } else if track_stats {
+        elapsed_ns = elapsed_since(start_ns)
+    }
+    FileHit { matched, matched_lines: lines, matches, searched, bytes_printed, elapsed_ns }
+}
+
+pub fn search_slice_null_data(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape) -> FileHit fails { std.os.Errno, NotFound } {
+    // A record's NUL is a terminator, never a binary marker; `\r` and `-U` mean nothing across records.
+    let o: Options = copy_options(opts)
+    o.crlf = false
+    o.text = true
+    let limit: Option<u64> = file_limit(o)
+    if is_count_only(o) {
+        let found: Scan = scan_records(data, o, e, limit, false)?
+        let lines: u64 = found.lines.len()
+        let matched: bool = emit_summary_mode(mut sink, path, o, shape, lines, 0, color)
+        return FileHit { matched, matched_lines: lines, matches: 0, searched: data.len }
+    }
+    let track_stats: bool = o.json || o.stats
+    let start_ns: u64 = if track_stats { std.perf.now_ns() } else { 0 }
+    let passthru_on: bool = o.passthru && ((o.mode is Mode.Lines) || o.json)
+    // `--passthru -v` scans for the pattern's own records so each one keeps its `-o`/`-r` spans.
+    let pos: bool = passthru_on && o.invert
+    let spans: bool = if pos { positive_spans(o, color) } else { needs_spans(o, color) }
+    let found: Scan = if pos {
+        scan_records_positive(data, o, e, Option.None, spans)?
+    } else {
+        scan_records(data, o, e, limit, spans)?
+    }
+    emit_scanned_slice(path, o, e, color, data, mut found, limit, passthru_on, pos, spans, track_stats, start_ns, true, mut sink, mut ctx, paint, shape)?
+}
+
+/// Searches a whole-file byte slice (`BinaryCheck.Checked` skips the redundant NUL scan).
+pub fn search_slice_direct(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape) -> FileHit fails { std.os.Errno, NotFound } {
+    if opts.multiline {
+        return search_multiline_slice(path, opts, e, color, data, check, mut sink, mut ctx, paint, shape)?
+    }
+    let limit: Option<u64> = file_limit(opts)
+    if is_count_only(opts) {
+        if !opts.text && (check is BinaryCheck.Needed) && is_binary(data) { return skipped_binary_hit(opts) }
+        let lines: u64 = count_block(data, opts, e, limit)?
+        let matched: bool = emit_summary_mode(mut sink, path, opts, shape, lines, 0, color)
+        return FileHit { matched, matched_lines: lines, matches: 0, searched: data.len }
+    }
+    if is_direct_human(opts, color, shape) || is_direct_only_match(opts, color, shape, e) {
+        if !opts.text && (check is BinaryCheck.Needed) && is_binary(data) { return no_hit() }
+        let path_buf: std.bytes.Bytes = display_path(path, opts.with_filename)
+        let hh: HumanHit = scan_human_block_reuse(data, mut path_buf, 1, opts, e, limit, mut sink)?
+        let searched: u64 = if hh.matched_lines > 0 && reached_limit(hh.matched_lines, limit) { hh.last_full_end } else { data.len }
+        return FileHit { matched: hh.matched_lines > 0, matched_lines: hh.matched_lines, matches: hh.matches, searched }
+    }
+    let track_stats: bool = opts.json || opts.stats
+    let start_ns: u64 = if track_stats { std.perf.now_ns() } else { 0 }
+    let passthru_on: bool = opts.passthru && ((opts.mode is Mode.Lines) || opts.json)
+    // `--passthru -v` scans for the pattern's own matches so each line keeps its `-o`/`-r` spans;
+    // the renderer prints the scanned lines as context and other lines as matches while budget lasts.
+    let pos: bool = passthru_on && opts.invert
+    let spans: bool = if pos { positive_spans(opts, color) } else { needs_spans(opts, color) }
+    let found: Scan = if pos {
+        if !(check is BinaryCheck.Checked) && !opts.text && is_binary(data) {
+            Scan { lines: Vec.new(), binary: true }
+        } else {
+            scan_block_positive(data, opts, e, Option.None, spans)?
+        }
+    } else if check is BinaryCheck.Checked {
+        scan_block(data, opts, e, limit, spans)?
+    } else {
+        scan_whole(data, opts, e, limit, spans)?
+    }
+    if found.binary { return skipped_binary_hit(opts) }
+    emit_scanned_slice(path, opts, e, color, data, mut found, limit, passthru_on, pos, spans, track_stats, start_ns, false, mut sink, mut ctx, paint, shape)?
+}
+
+/// [[search_slice]] for the file paths that flush `sink` as it grows: `--json` and `--vimgrep`
+/// stream one row at a time, so a line with 32k matches costs O(chunk) RAM instead of
+/// O(line * matches). Every other shape keeps the whole-slice renderer unchanged.
+pub fn search_slice_live(path: [u8], opts: Options, e: Engine, color: bool, data: [u8], check: BinaryCheck, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let live: bool = !(sink_mode is SinkMode.Buffer) && (opts.json || opts.vimgrep)
+        && !opts.multiline && !opts.passthru
+        && !(shape is Shape.Context) && !(shape is Shape.Quiet)
+        && !is_count_mode(opts) && !(opts.mode is Mode.List) && !(opts.mode is Mode.FilesWithoutMatch)
+    if !live {
+        let hit: FileHit = search_slice(path, opts, e, color, data, check, mut sink, mut ctx, paint, shape)?
+        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+        return hit
+    }
+    let decoded: std.bytes.Bytes = std.bytes.Bytes.new()
+    let slice_data: [u8] = if opts.null_data {
+        let (tc, skip) = Transcoder.sniff(opts.encoding, data)
+        if tc.needs_decode() {
+            if data.len > skip { tc.decode_chunk(data[skip..data.len], true, mut decoded) }
+            decoded.view_of()
+        } else if tc.bom is BomKind.Utf8 {
+            data[skip..data.len]
+        } else {
+            data
+        }
+    } else {
+        data
+    }
+    let o: Options = if opts.null_data {
+        let n_o: Options = copy_options(opts)
+        n_o.crlf = false
+        n_o.text = true
+        n_o
+    } else {
+        opts
+    }
+    let limit: Option<u64> = file_limit(o)
+    let start_ns: u64 = std.perf.now_ns()
+    let spans: bool = needs_spans(o, color)
+    let found: Scan = if o.null_data {
+        scan_records(slice_data, o, e, limit, spans)?
+    } else if check is BinaryCheck.Checked {
+        scan_block(slice_data, o, e, limit, spans)?
+    } else {
+        scan_whole(slice_data, o, e, limit, spans)?
+    }
+    if found.binary { return skipped_binary_hit(o) }
+    let budget_hit: bool = found.lines.len() > 0 && reached_limit(found.lines.len(), limit)
+    let lines: u64 = found.lines.len()
+    let matches: u64 = if spans { submatch_total_for(found, suppress_zero_span_floor(o)) } else { 0 }
+    let searched: u64 = if !o.invert && lines > 0 && budget_hit { found.lines[lines - 1].full_end } else { slice_data.len }
+    let bytes_printed: u64 = 0
+    let elapsed_ns: u64 = 0
+    if o.json {
+        if lines > 0 {
+            let jb: u64 = sink.len()
+            let jpath_9: std.bytes.Bytes = json_path(path, o)
+            json_begin(mut sink, jpath_9.view_of())
+            let head: u64 = sink.len() - jb
+            let body: u64 = render_scan_block_live(mut sink, path, slice_data, found, 1, 0, o, e, color, sink_mode)?
+            bytes_printed = head + body
+            elapsed_ns = elapsed_since(start_ns)
+            let jpath_10: std.bytes.Bytes = json_path(path, o)
+            json_end_stats(mut sink, jpath_10.view_of(), searched, lines, matches, .None, bytes_printed, elapsed_ns)
+        } else {
+            elapsed_ns = elapsed_since(start_ns)
+        }
+    } else if lines > 0 {
+        let emitted: u64 = render_scan_block_live(mut sink, path, slice_data, found, 1, 0, o, e, color, sink_mode)?
+        if o.stats {
+            bytes_printed = emitted
+            elapsed_ns = elapsed_since(start_ns)
+        }
+    } else if o.stats {
+        elapsed_ns = elapsed_since(start_ns)
+    }
+    if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+    FileHit { matched: lines > 0, matched_lines: lines, matches, searched, bytes_printed, elapsed_ns }
+}
+
+/// The streaming cursor: where the carry sits in the file, which line starts it, and the budget
+/// and counters that outlive one block.
+@derive(Copy)
+pub struct StreamState {
+    base: u64,
+    line_no: u64,
+    remaining: Option<u64>,
+    matched_lines: u64,
+    matches: u64,
+    started: bool,
+    stopped: Option<u64>,
+    /// The last line a spent budget still owes as `-A` context, or 0 when it owes none.
+    stop_line: u64,
+    done: bool,
+    /// First NUL byte offset seen during streaming when `!opts.text`, or `None`.
+    binary_offset: Option<u64>,
+    /// Cumulative JSON bytes emitted for `begin`/`match`/`context` records of this file.
+    bytes_printed: u64 = 0,
+    /// Monotonic start timestamp in nanoseconds when `opts.json` is enabled (else 0).
+    start_ns: u64 = 0,
+    /// File offset right after the last matching line seen by [[stream_part]] (for mapped
+    /// context-NUL `bytes_searched` in [[mapped_quit_searched]]; 0 when none matched yet).
+    priv last_match_end: u64 = 0,
+    /// Latched [[summary_keeps_after_context]] from the original `opts` before [[step_mapped_chunk]]
+    /// passes its `text.text = true` copy into [[stream_part]].
+    priv keep_summary_after: bool = false,
+}
+
+/// Decrements `st.remaining` by `n`, recording `stopped` offset and `stop_line`/`done` when the
+/// `-m` budget is exhausted.
+priv fn spend_budget(mut st: StreamState, n: u64, record_stop: bool, stop_off: u64, stop_line: u64) {
+    if n == 0 { return }
+    if st.remaining is Option.Some(left) {
+        let now: u64 = if left > n { left - n } else { 0 }
+        st.remaining = Option.Some(now)
+        if now == 0 {
+            if record_stop { st.stopped = Option.Some(stop_off) }
+            if stop_line > 0 {
+                st.stop_line = stop_line
+            } else {
+                st.done = true
+            }
+        }
+    }
+}
+
+/// Scans and prints one block of a streamed file: `part` is whole lines (whole records under
+/// `--null-data`), `st.base` their first byte and `st.line_no` their first line number.
+pub fn stream_part(path: [u8], opts: Options, e: Engine, mut st: StreamState, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, part: [u8]) fails { std.os.Errno, NotFound } {
+    let term: u8 = record_term(opts)
+    let keep_summary_after: bool = st.keep_summary_after || summary_keeps_after_context(opts, shape)
+    if is_count_only(opts) && !keep_summary_after {
+        let n: u64 = count_part(part, opts, e, st.remaining)?
+        st.matched_lines = st.matched_lines + n
+        spend_budget(mut st, n, false, 0, 0)
+        st.base = st.base + part.len
+        return
+    }
+    if is_direct_human(opts, paint.fmt.color, shape) || is_direct_only_match(opts, paint.fmt.color, shape, e) {
+        let path_buf: std.bytes.Bytes = display_path(path, opts.with_filename)
+        let hh: HumanHit = scan_human_block_reuse(part, mut path_buf, st.line_no, opts, e, st.remaining, mut sink)?
+        let n: u64 = hh.matched_lines
+        st.matched_lines = st.matched_lines + n; st.matches += hh.matches
+        spend_budget(mut st, n, true, st.base + hh.last_full_end, 0)
+        st.base = st.base + part.len
+        if opts.line_number && !st.done {
+            st.line_no = hh.number + count_byte_avx2(part[hh.counted_at..part.len], NL)
+        }
+        return
+    }
+    let passthru_on: bool = opts.passthru && ((opts.mode is Mode.Lines) || opts.json)
+    // `--passthru -v` scans for the pattern's own matches so each line keeps its `-o`/`-r` spans.
+    let pos: bool = passthru_on && opts.invert
+    let spans: bool = if pos { positive_spans(opts, paint.fmt.color) } else { needs_spans(opts, paint.fmt.color) }
+    let track_stats: bool = opts.json || opts.stats
+    let extend_after: bool = opts.after > 0 && !opts.passthru && (opts.limit is .Some) && opts_extends_after_matches(opts)
+    // Even context-only rows contribute to bytes searched under `--stats`.
+    let has_after_ctx: bool = (shape is Shape.Context)
+        || ((extend_after || track_stats) && is_count_mode(opts) && !opts.passthru)
+        || keep_summary_after
+    let in_after_tail: bool = has_after_ctx && st.stop_line > 0
+    if in_after_tail {
+        if st.line_no <= st.stop_line {
+            let tail_end: u64 = if st.stop_line == std.u64.MAX {
+                part.len()
+            } else {
+                skip_n_terms(part, 0, st.stop_line - st.line_no + 1, term)
+            }
+            let sub: [u8] = part[0..tail_end]
+            let found: Scan = if extend_after { scan_after_tail(part, 0, tail_end, opts, e, spans)? }
+                else { Scan { lines: [], binary: false } }
+            let n: u64 = found.lines.len()
+            let matches: u64 = if spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
+            if shape is Shape.Context {
+                let jb: u64 = if opts.json || opts.stats { sink.len() } else { 0 }
+                if opts.null_data {
+                    feed_records(mut ctx, mut sink, paint, e, sub, found, st.line_no, st.base, st.stop_line)?
+                } else {
+                    feed_lines(mut ctx, mut sink, paint, e, sub, found, st.line_no, st.base, st.stop_line)?
+                }
+                if opts.json || opts.stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], paint.fmt.color && !opts.json) }
+            }
+            st.matched_lines = st.matched_lines + n
+            st.matches = st.matches + matches
+            if n > 0 { st.last_match_end = st.base + found.lines[n - 1].full_end }
+            if !extend_after { st.stopped = .Some(st.base + tail_end) }
+            else if n > 0 { st.stopped = .Some(st.base + found.lines[n - 1].full_end) }
+        }
+        st.base = st.base + part.len
+        st.line_no = st.line_no + count_byte_avx2(part, term)
+        if st.line_no > st.stop_line { st.done = true }
+        return
+    }
+    let found: Scan = if pos {
+        scan_part_positive(part, opts, e, Option.None, spans)?
+    } else {
+        scan_part(part, opts, e, st.remaining, spans)?
+    }
+    let raw_n: u64 = found.lines.len()
+    let stop: u64 = st.stop_line
+    let hit_now: bool = false
+    let keep_passthru: bool = keep_summary_after && opts.passthru
+    if has_after_ctx && (opts.after > 0 || keep_passthru) {
+        if st.remaining is .Some(left) {
+            if left > 0 && left <= raw_n {
+                stop = if keep_passthru {
+                    std.u64.MAX
+                } else {
+                    sat_add(st.line_no - 1, window_end(found, .Some(left), opts.after))
+                }
+                hit_now = true
+            }
+        }
+    }
+    if hit_now && extend_after {
+        extend_after_matches(part, mut found, opts, e, spans, opts.after)?
+    }
+    let n: u64 = found.lines.len()
+    let matches: u64 = if spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
+    let need_line_no: bool = opts.line_number || opts.json || passthru_on || (shape is Shape.Context) || (has_after_ctx && opts.after > 0)
+    let term_bytes: u64 = if need_line_no || (pos && (shape is Shape.Quiet)) { count_byte_avx2(part, term) } else { 0u64 }
+    if pos {
+        n = if shape is Shape.Quiet {
+            let total: u64 = if part.len == 0 { 0 } else if part[part.len - 1] == term { term_bytes } else { term_bytes + 1 }
+            inverted_count_capped(total, raw_n, st.remaining)
+        } else {
+            0
+        }
+        matches = 0
+    }
+    let line_no_done: bool = false
+    if !(shape is Shape.Quiet) {
+        if passthru_on {
+            let stop_at: u64 = if budget_spent(opts.limit) { 0 } else { part.len }
+            let jb: u64 = if track_stats { sink.len() } else { 0 }
+            let pst: PassthruState = PassthruState { started: st.started, printed_any: ctx.printed_any, remaining: st.remaining, matched_lines: 0 }
+            render_passthru_block(mut sink, path, part, found, st.line_no, st.base, opts, e, paint.fmt, stop_at, mut pst)
+            st.started = pst.started
+            ctx.printed_any = pst.printed_any
+            if pos {
+                st.remaining = pst.remaining
+                n = pst.matched_lines
+            }
+            if track_stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], paint.fmt.color && !opts.json) }
+        } else if shape is Shape.Context {
+            if n == 0 && stop == 0 && (opts.limit is Option.None) && !opts.null_data {
+                let exact_ln: bool = opts.line_number || opts.json
+                let next_ln: u64 = st.line_no
+                if skip_zero_hit_context(mut ctx, part, mut next_ln, st.base, exact_ln) {
+                    st.line_no = next_ln
+                    line_no_done = true
+                }
+            }
+            if !line_no_done {
+                let jb: u64 = if track_stats { sink.len() } else { 0 }
+                // A record's own newlines stay inside one printed unit.
+                if opts.null_data {
+                    feed_records(mut ctx, mut sink, paint, e, part, found, st.line_no, st.base, stop)?
+                } else {
+                    feed_lines(mut ctx, mut sink, paint, e, part, found, st.line_no, st.base, stop)?
+                }
+                if track_stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], paint.fmt.color && !opts.json) }
+            }
+        } else if opts.json {
+            if n > 0 {
+                let jb: u64 = sink.len()
+                if !st.started {
+                    let jpath_11: std.bytes.Bytes = json_path(path, opts)
+                    json_begin(mut sink, jpath_11.view_of())
+                    st.started = true
+                }
+                render_scan_block(mut sink, path, part, found, st.line_no, st.base, opts, e, paint.fmt.color)
+                st.bytes_printed += sink.len() - jb
+            }
+        } else if is_count_mode(opts) || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch) {
+            ()
+        } else if n > 0 {
+            let jb: u64 = if opts.stats { sink.len() } else { 0 }
+            if use_heading(opts) && !st.started {
+                let shown: std.bytes.Bytes = shown_path_bytes(path, opts.path_separator)
+                push_heading(mut sink, shown.view_of(), paint.fmt, paint.with_filename, heading_gap(ctx.printed_any))
+                st.started = true
+                ctx.printed_any = true
+            }
+            render_scan_block(mut sink, path, part, found, st.line_no, st.base, opts, e, paint.fmt.color)
+            if opts.stats { st.bytes_printed += stats_visible_len(sink.view_of()[jb..sink.len()], paint.fmt.color) }
+        }
+    }
+    st.matched_lines = st.matched_lines + n
+    st.matches = st.matches + matches
+    if n > 0 {
+        if passthru_on {
+            // Rendered `--passthru -v` blocks already debited `st.remaining` inside `render_passthru_block`.
+            if !pos || (shape is Shape.Quiet) {
+                let spent: u64 = if pos { n } else { raw_n }
+                if st.remaining is Option.Some(left) {
+                    st.remaining = Option.Some(if left > spent { left - spent } else { 0 })
+                }
+            }
+        } else {
+            let end: u64 = found.lines[n - 1].full_end
+            st.last_match_end = st.base + end
+            if hit_now && !extend_after && track_stats {
+                end = if keep_passthru { part.len() } else { skip_n_terms(part, end, opts.after, term) }
+            }
+            spend_budget(mut st, raw_n, true, st.base + end, stop)
+        }
+    }
+    st.base = st.base + part.len
+    if !line_no_done && need_line_no {
+        st.line_no = st.line_no + term_bytes
+    }
+    if st.stop_line > 0 && st.line_no > st.stop_line { st.done = true }
+}
+
+/// [[stream_part]] for the file paths that flush `sink` as it grows: `--json` and `--vimgrep`
+/// stream one row at a time, so a huge line with 32k matches costs O(chunk) RAM instead of
+/// O(line * matches). Every other shape streams through [[stream_part]] unchanged.
+pub fn stream_part_live(path: [u8], opts: Options, e: Engine, mut st: StreamState, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, part: [u8], sink_mode: SinkMode) needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let live: bool = !(sink_mode is SinkMode.Buffer) && (opts.json || opts.vimgrep)
+        && !opts.multiline && !opts.passthru
+        && !(shape is Shape.Context) && !(shape is Shape.Quiet)
+        && !is_count_mode(opts) && !(opts.mode is Mode.List) && !(opts.mode is Mode.FilesWithoutMatch)
+    if !live {
+        stream_part(path, opts, e, mut st, mut sink, mut ctx, paint, shape, part)?
+        return
+    }
+    let spans: bool = needs_spans(opts, paint.fmt.color)
+    let found: Scan = scan_part(part, opts, e, st.remaining, spans)?
+    let n: u64 = found.lines.len()
+    let matches: u64 = if spans { submatch_total_for(found, suppress_zero_span_floor(opts)) } else { 0 }
+    if opts.json {
+        if n > 0 {
+            let head: u64 = 0
+            if !st.started {
+                let jb: u64 = sink.len()
+                let jpath_12: std.bytes.Bytes = json_path(path, opts)
+                json_begin(mut sink, jpath_12.view_of())
+                head = sink.len() - jb
+                st.started = true
+            }
+            let body: u64 = render_scan_block_live(mut sink, path, part, found, st.line_no, st.base, opts, e, paint.fmt.color, sink_mode)?
+            st.bytes_printed += head + body
+        }
+    } else if n > 0 {
+        let emitted: u64 = render_scan_block_live(mut sink, path, part, found, st.line_no, st.base, opts, e, paint.fmt.color, sink_mode)?
+        if opts.stats { st.bytes_printed += emitted }
+    }
+    st.matched_lines = st.matched_lines + n
+    st.matches = st.matches + matches
+    let stop: u64 = st.stop_line
+    if n > 0 {
+        spend_budget(mut st, n, true, st.base + found.lines[n - 1].full_end, stop)
+    }
+    st.base = st.base + part.len
+    if opts.line_number || opts.json {
+        st.line_no = st.line_no + count_byte_avx2(part, record_term(opts))
+    }
+    if st.stop_line > 0 && st.line_no > st.stop_line { st.done = true }
+}
+
+/// Finalizes a non-binary streamed search (context drain, JSON `end`, or summary mode output).
+pub fn finish_stream_ok(path: [u8], opts: Options, e: Engine, st: StreamState, size: u64, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let searched: u64 = hit_search(st, size)
+    let matched: bool = st.matched_lines > 0
+    let bp: u64 = st.bytes_printed
+    let elapsed_ns: u64 = 0
+    let track_stats: bool = opts.json || opts.stats
+    if !(shape is Shape.Quiet) {
+        if shape is Shape.Context {
+            let jb: u64 = if track_stats { sink.len() } else { 0 }
+            Ctx.finish_with(mut ctx, mut sink, paint, e)?
+            if track_stats {
+                bp += stats_visible_len(sink.view_of()[jb..sink.len()], paint.fmt.color && !opts.json)
+                elapsed_ns = elapsed_since(st.start_ns)
+                if opts.json && ctx.started {
+                    let jpath_13: std.bytes.Bytes = json_path(path, opts)
+                    json_end_stats(mut sink, jpath_13.view_of(), searched, ctx.matched_lines, ctx.matches, st.binary_offset, bp, elapsed_ns)
+                }
+            }
+        } else if opts.json {
+            elapsed_ns = elapsed_since(st.start_ns)
+            if st.started {
+                let jpath_14: std.bytes.Bytes = json_path(path, opts)
+                json_end_stats(mut sink, jpath_14.view_of(), searched, st.matched_lines, st.matches, st.binary_offset, bp, elapsed_ns)
+            }
+        } else if is_count_mode(opts) || (opts.mode is Mode.List) || (opts.mode is Mode.FilesWithoutMatch) {
+            matched = emit_summary_mode(mut sink, path, opts, shape, st.matched_lines, st.matches, paint.fmt.color)
+            if opts.stats { elapsed_ns = elapsed_since(st.start_ns) }
+        } else if opts.stats {
+            elapsed_ns = elapsed_since(st.start_ns)
+        }
+    } else if opts.mode is Mode.FilesWithoutMatch {
+        matched = st.matched_lines == 0 && !budget_spent(opts.limit)
+        if track_stats { elapsed_ns = elapsed_since(st.start_ns) }
+    } else if track_stats {
+        elapsed_ns = elapsed_since(st.start_ns)
+    }
+    if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+    FileHit { matched, matched_lines: st.matched_lines, matches: st.matches, searched, bytes_printed: bp, elapsed_ns }
+}
+
+/// Finalizes streaming output when a NUL byte stopped the scan at `nul_abs`.
+pub fn finish_stream_binary(path: [u8], opts: Options, e: Engine, origin: PathOrigin, nul_abs: u64, mut tc: Transcoder, mut st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let explicit: bool = treat_as_binary(opts, origin)
+    if !explicit && ((opts.mode is .FilesWithoutMatch) || ((opts.mode is .List) && opts.invert)) {
+        carry.clear()
+        return walked_binary_quit_hit(opts, st, st.base)
+    }
+    // Earlier clean 64 KiB blocks were already drained by the streaming loop (or [[finish_huge_nul]]),
+    // so `carry` holds the buffer that received the NUL. Only a walked file's complete lines inside
+    // its unstripped `BOM_PEEK` read precede that buffer and still print as text; an explicit stream
+    // treats the entire NUL-bearing buffer as binary and emits only the notice on a match.
+    let drain_prefix: bool = !(origin is .Explicit) && reports_walked_binary_prefix(opts, nul_abs, tc.peek_len)
+    if drain_prefix && nul_abs > st.base && !st.done {
+        let nul_rel: u64 = nul_abs - st.base
+        let stop: u64 = std.num.min(nul_rel, std.u64.saturating_sub(tc.peek_len, st.base))
+        let lim: u64 = if stop <= carry.len() { stop } else { carry.len() }
+        let pre_cut: u64 = last_line_end(carry.view_of()[0..lim], 0)
+        if pre_cut > 0 {
+            {
+                let part: [u8] = carry.view_of()
+                stream_part(path, opts, e, mut st, mut sink, mut ctx, paint, shape, part[0..pre_cut])?
+            }
+            if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+            carry.consume(pre_cut)
+        }
+        if st.remaining is .Some(left) {
+            let passthru_on: bool = opts.passthru && ((opts.mode is Mode.Lines) || opts.json)
+            if left == 0 && st.stop_line == 0 && (!passthru_on || budget_spent(opts.limit)) { st.done = true }
+        }
+        if st.done {
+            carry.clear()
+            st.binary_offset = .None
+            return finish_stream_ok(path, opts, e, st, st.base, mut sink, mut ctx, paint, shape, sink_mode)?
+        }
+    }
+    if st.matched_lines > 0 {
+        if opts.mode is Mode.FilesWithoutMatch {
+            carry.clear()
+            return FileHit { matched: false, matched_lines: st.matched_lines, matches: st.matches, searched: st.base }
+        }
+        // On a walked binary quit, count modes (and `-l`/`-q` when `--stats` disables early exit)
+        // suppress summary output and clear `matched` while retaining collected `--stats` counts.
+        if !explicit && walked_summary_quits(opts, shape) {
+            carry.clear()
+            return walked_binary_quit_hit(opts, st, st.base)
+        }
+        carry.clear()
+        let bp: u64 = st.bytes_printed
+        let elapsed_ns: u64 = 0
+        if !(shape is Shape.Quiet) {
+            if shape is Shape.Context {
+                let jb: u64 = if opts.json { sink.len() } else { 0 }
+                Ctx.finish_with(mut ctx, mut sink, paint, e)?
+                if opts.json {
+                    bp += sink.len() - jb
+                    elapsed_ns = elapsed_since(st.start_ns)
+                    if ctx.started {
+                        let jpath_15: std.bytes.Bytes = json_path(path, opts)
+                        json_end_stats(mut sink, jpath_15.view_of(), st.base, ctx.matched_lines, ctx.matches, st.binary_offset, bp, elapsed_ns)
+                    }
+                }
+            } else if opts.json {
+                elapsed_ns = elapsed_since(st.start_ns)
+                if st.started {
+                    let jpath_16: std.bytes.Bytes = json_path(path, opts)
+                    json_end_stats(mut sink, jpath_16.view_of(), st.base, st.matched_lines, st.matches, st.binary_offset, bp, elapsed_ns)
+                }
+            } else if is_count_mode(opts) {
+                push_count(mut sink, path, count_value_for(opts, st.matched_lines, st.matches), opts, paint.fmt.color)
+            } else if opts.mode is Mode.List {
+                push_path(mut sink, path, opts, paint.fmt.color)
+            }
+            if !opts.json && (opts.mode is Mode.Lines) {
+                let nb0: u64 = if opts.stats { sink.len() } else { 0 }
+                let fmt: Format = fmt_for(opts, paint.fmt.color)
+                fmt.show_path = opts.with_filename
+                let notice: BinaryNotice = if explicit { BinaryNotice.Matches } else { BinaryNotice.StoppedAfterMatch }
+                let shown: std.bytes.Bytes = shown_path_bytes(path, opts.path_separator)
+                push_binary_notice(mut sink, shown.view_of(), fmt, notice, nul_abs)
+                if opts.stats {
+                    bp += stats_visible_len(sink.view_of()[nb0..sink.len()], paint.fmt.color)
+                    elapsed_ns = elapsed_since(st.start_ns)
+                }
+            } else if opts.stats && !opts.json {
+                elapsed_ns = elapsed_since(st.start_ns)
+            }
+        } else if opts.json || opts.stats {
+            elapsed_ns = elapsed_since(st.start_ns)
+        }
+        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+        return FileHit { matched: true, matched_lines: st.matched_lines, matches: st.matches, searched: st.base, bytes_printed: bp, elapsed_ns }
+    }
+    if !explicit || budget_spent(opts.limit) {
+        carry.clear()
+        let elapsed_ns: u64 = if opts.json || opts.stats { elapsed_since(st.start_ns) } else { 0 }
+        // Ripgrep counts the pre-NUL prefix it did search, even for a walked file it abandons here.
+        return FileHit { matched: false, matched_lines: 0, matches: 0, searched: st.base, bytes_printed: 0, elapsed_ns }
+    }
+    if !opts.quiet && (opts.mode is Mode.Lines) && (opts.before > 0 || opts.passthru) {
+        let lim: u64 = if nul_abs <= st.base {
+            0
+        } else if nul_abs - st.base < carry.len() {
+            nul_abs - st.base
+        } else {
+            carry.len()
+        }
+        let hit: bool = binary_first_line_matches(carry.view_of(), st.base, .Buffered { nul_lim: lim }, opts, e)?
+        let searched: u64 = st.base + lim
+        carry.clear()
+        let out_hit: FileHit = if hit {
+            emit_explicit_binary_hit(path, opts, paint.fmt.color, shape, nul_abs, searched, mut sink)
+        } else {
+            emit_explicit_binary_miss(path, opts, paint.fmt.color, shape, searched, mut sink)
+        }
+        if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+        return out_hit
+    }
+    let res: (bool, u64) = fd_has_match_tc(opts, e, fd, mut tc, mut carry)?
+    let hit: FileHit = if res.0 {
+        emit_explicit_binary_hit(path, opts, paint.fmt.color, shape, nul_abs, nul_abs, mut sink)
+    } else {
+        emit_explicit_binary_miss(path, opts, paint.fmt.color, shape, nul_abs, mut sink)
+    }
+    if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+    hit
+}
+
+/// Drains complete 64 KiB (`READ_BLOCK`) blocks strictly preceding the 64 KiB block holding
+/// `nul_abs` before stopping on binary NUL, matching `rg 15.2.0`'s 64 KiB streaming cutoff.
+pub fn finish_huge_nul(path: [u8], opts: Options, e: Engine, origin: PathOrigin, nul_abs: u64, from_in: u64, mut st: StreamState, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, fd: std.os.Fd, size: u64, sink_mode: SinkMode) -> FileHit needs { std.os.Libc } fails { std.os.Errno, NotFound } {
+    let from: u64 = from_in
+    let clean_abs: u64 = (nul_abs / READ_BLOCK) * READ_BLOCK
+    let blk_abs: u64 = ((st.base / READ_BLOCK) + 1) * READ_BLOCK
+    while !st.done && blk_abs <= clean_abs {
+        let blk_end: u64 = blk_abs - st.base
+        let bcut: u64 = last_line_end(carry.view_of()[0..blk_end], from)
+        if bcut > 0 {
+            {
+                let part: [u8] = carry.view_of()
+                stream_part(path, opts, e, mut st, mut sink, mut ctx, paint, shape, part[0..bcut])?
+            }
+            if should_flush(sink_mode, sink.len()) { flush(mut sink)? }
+            carry.consume(bcut)
+        }
+        from = blk_abs - st.base
+        blk_abs += READ_BLOCK
+    }
+    if st.remaining is .Some(left) {
+        if left == 0 && st.stop_line == 0 { st.done = true }
+    }
+    if st.done {
+        return finish_stream_ok(path, opts, e, st, size, mut sink, mut ctx, paint, shape, sink_mode)?
+    }
+    st.binary_offset = .Some(nul_abs)
+    let tc: Transcoder = Transcoder.passthrough()
+    finish_stream_binary(path, opts, e, origin, nul_abs, mut tc, mut st, mut carry, mut sink, mut ctx, paint, shape, fd, sink_mode)?
+}
+
+/// Searches a file over `HUGE`, reading `CHUNK` at a time or fanning out across parallel `pread`
+/// workers when `-j > 1`. Always closes `fd` on return or failure.
+pub fn search_huge(path: [u8], opts: Options, e: Engine, move fd: std.os.Fd, size: u64, origin: PathOrigin, mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint, shape: Shape, sink_mode: SinkMode) -> FileHit needs { std.os.Libc, std.tasks.Tasks } fails { std.os.Errno, NotFound } {
+    let raw_fd: i32 = std.os.into_raw(move fd)
+    let owned_fd: std.os.Fd = std.os.from_raw(raw_fd)
+    defer std.os.close_quiet(move owned_fd)
+    let step: u64 = if size == 0 { READ_BLOCK } else { CHUNK }
+    huge_search_step(path, opts, e, mut carry, mut sink, mut ctx, paint, shape, owned_fd, raw_fd, size, origin, step, sink_mode)?
+}
+
+/// Maximum regular-file size (64 MiB) eligible for the zero-copy `read_map` single-huge-line path.
+priv const MMAP_LONGLINE_MAX: u64 = 67108864
+
+/// Direct zero-copy human line streaming for a mapped buffer containing huge (`>= OUT_CHUNK`)
+/// lines: emits prefixes through `sink` and writes long lines straight from `data` to fd 1.
+priv fn stream_human_mapped(path: [u8], opts: Options, e: Engine, data: [u8], limit: Option<u64>, mut sink: std.bytes.Bytes) -> FileHit needs { std.os.Libc } fails { std.os.Errno } {
+    let found: Scan = scan_block(data, opts, e, limit, false)?
+    let n: u64 = found.lines.len()
+    let fmt: Format = fmt_for(opts, false)
+    for i in 0..n {
+        let lm: LineMatch = found.lines[i]
+        let line: [u8] = data[lm.start..lm.full_end]
+        if fmt.trim {
+            let body_end: u64 = if line.len > 0 && line[line.len - 1] == NL { line.len - 1 } else { line.len }
+            let start: u64 = 0
+            while start < body_end && is_trim_ws(line[start]) { start += 1 }
+            line = line[start..line.len]
+        }
+        let fsep: [u8] = field_sep_bytes(opts)
+        if line.len >= OUT_CHUNK {
+            if fmt.show_path {
+                std.bytes.Bytes.push_bytes(mut sink, path)
+                std.bytes.Bytes.push_bytes(mut sink, fsep)
+            }
+            if fmt.show_line {
+                std.bytes.Bytes.push_u64(mut sink, lm.number)
+                std.bytes.Bytes.push_bytes(mut sink, fsep)
+            }
+            flush(mut sink)?
+            std.os.write_raw_all(1, line)?
+            if line[line.len - 1] != NL {
+                std.bytes.Bytes.push_byte(mut sink, NL)
+            }
+        } else {
+            emit_human_line(mut sink, path, fsep, fmt.show_path, fmt.show_line, lm.number, line, fmt.trim)
+            if sink.len() >= OUT_CHUNK { flush(mut sink)? }
+        }
+    }
+    let budget_hit: bool = n > 0 && reached_limit(n, limit)
+    let searched: u64 = if budget_hit { found.lines[n - 1].full_end } else { data.len }
+    FileHit { matched: n > 0, matched_lines: n, matches: 0, searched }
+}
+
+/// Whether `e` is a literal/alternation whose needles contain no NUL byte (so NULs in an explicit
+/// file cannot create or destroy boolean match existence under `-l`/`-q`/`--files-without-match`).
+priv fn engine_literal_no_nul(e: Engine) -> bool {
+    match e {
+        Engine.Literal { needle, .. } => needle.len() > 0 && find_nul_range(needle.view_of(), 0, needle.len()) == needle.len(),
+        Engine.Literals { plan, has_empty, .. } => !has_empty && for i in 0..plan.needles.len() {
+            let n: [u8] = plan.needles[i].view_of()
+            if n.len == 0 || find_nul_range(n, 0, n.len) < n.len { break false }
+        } else { true },
+        Engine.Regex { .. } | Engine.Pcre { .. } => false,
+    }
+}
+
+/// Opens a read-only `std.ReadMap` for `path`.
+priv fn open_read_map(path: [u8]) -> std.ReadMap needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = open_read_bytes(path)?
+    defer std.os.close_quiet(move fd)
+    std.os.mmap_ro_fd(fd.borrow(), std.os.regular_file_size(fd))?
+}
+

@@ -1,0 +1,109 @@
+/// Productive parallelism, sampled at the boundary of a batch or ingress queue. Never change
+/// the pool's worker slots, join helpers or the ability to fork an already owed child.
+namespace ingress
+
+@derive(Copy, Eq)
+pub struct CpuQuota { quota_us: u64, period_us: u64 }
+
+@derive(Copy, Eq)
+pub struct PoolBudget {
+    slots: u64, target: u64, quota: Option<CpuQuota>, runnable: u64,
+}
+
+priv fn cpu_limit(text: str) -> Option<CpuQuota> {
+    let words = text.split_whitespace()
+    if words.len() != 2 { return .None }
+    let q = words[0].parse_u64() ?? 0
+    let p = words[1].parse_u64() ?? 0
+    // Kernel cpu.max period is at most one second. The bound also makes the products of
+    // remainders below safe even for an arbitrarily large quota.
+    if q == 0 || p == 0 || p > 1_000_000 { return .None }
+    .Some(CpuQuota { quota_us: q, period_us: p })
+}
+
+fn CpuQuota.tighter(a: CpuQuota, b: CpuQuota) -> bool {
+    let x = a.quota_us / a.period_us
+    let y = b.quota_us / b.period_us
+    if x != y { return x < y }
+    (a.quota_us % a.period_us) * b.period_us < (b.quota_us % b.period_us) * a.period_us
+}
+
+priv fn budget_path_ok(path: str) -> bool {
+    if !path.starts_with("/") || path.contains("//") || (path != "/" && path.ends_with("/")) { return false }
+    !path.contains("/../") && !path.contains("/./") && !path.ends_with("/..") && !path.ends_with("/.")
+}
+
+priv fn mount_path(field: str) -> str {
+    field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\")
+}
+
+/// Map the membership into a visible cgroup2 mount, including bind-mounted subtrees.
+priv fn budget_walk(root: str, mount: str, member: str, mut best: Option<CpuQuota>) needs { std.sys.Fs } {
+    if !budget_path_ok(root) || !budget_path_ok(mount) { return }
+    let path = if member == root { mount.clone() }
+        else if root == "/" { std.path.join(mount, member[1..member.len()].clone()) }
+        else if member.starts_with("$root/") { std.path.join(mount, member[root.len() + 1..member.len()].clone()) }
+        else { return }
+    loop {
+        let text = std.sys.Fs.read_text(std.path.join(path, "cpu.max")) ?? ""
+        if cpu_limit(text) is .Some(q) {
+            if best is .Some(prev) {
+                if q.tighter(prev) { best = .Some(q) }
+            } else { best = .Some(q) }
+        }
+        if path == mount { break }
+        path = std.path.parent(path) ?? break
+    }
+}
+
+priv fn visible_limit() -> Option<CpuQuota> needs { std.sys.Fs } {
+    let groups = std.sys.Fs.read_text("/proc/self/cgroup") ?? ""
+    let member = for line in groups.lines() {
+        if line.starts_with("0::") { break line[3..line.len()].clone() }
+    } else { return .None }
+    if !budget_path_ok(member) { return .None }
+    let mounts = std.sys.Fs.read_text("/proc/self/mountinfo") ?? ""
+    let found = false
+    let best: Option<CpuQuota> = .None
+    for line in mounts.lines() {
+        if !line.contains(" - cgroup2 ") { continue }
+        let fields = line.split_whitespace()
+        if fields.len() < 6 { continue }
+        found = true
+        budget_walk(mount_path(fields[3]), mount_path(fields[4]), member, mut best)
+    }
+    if !found { budget_walk("/", "/sys/fs/cgroup", member, mut best) }
+    best
+}
+
+priv fn budget_running() -> u64 needs { std.sys.Fs } {
+    let words = (std.sys.Fs.read_text("/proc/loadavg") ?? "").split_whitespace()
+    if words.len() < 4 { return 0 }
+    let .Some(pair) = (try words[3].split_once("/")).ok() else { return 0 }
+    pair.before.parse_u64() ?? 0
+}
+
+/// Intersect scheduler slots with finite quotas; give back one lane on a busy host. The pool's
+/// width already reflects the CPU mask it started under (`std.rt` is sealed outside `std`).
+pub fn PoolBudget.sample() -> PoolBudget needs { std.tasks.Tasks, std.sys.Fs } {
+    pool_budget(std.tasks.Tasks.width(), std.os.linux(), 0)
+}
+
+priv fn pool_budget(width: u64, linux: bool, affinity: u64) -> PoolBudget needs { std.sys.Fs } {
+    let slots = std.num.max(width, 1)
+    let quota: Option<CpuQuota> = if linux { visible_limit() } else { .None }
+    let runnable: u64 = if linux { budget_running() } else { 0 }
+    let available = if linux && affinity > 0 { std.num.min(slots, affinity) } else { slots }
+    let target = available
+    if quota is .Some(q) {
+        target = std.num.min(available, 1 + (q.quota_us - 1) / q.period_us)
+    }
+    if runnable > available && target > 1 { target -= 1 }
+    PoolBudget { slots, target, quota, runnable }
+}
+
+/// One productive lane per budgeted runner, even when more pool workers are free to help joins.
+pub fn PoolBudget.run_workers(b: PoolBudget, body: |u64| -> () from {}) needs { std.tasks.Tasks } {
+    let lanes: Vec<u64> = [i for i in 0..b.target]
+    std.tasks.par_for<u64>(lanes.view_of(), body)
+}

@@ -1,0 +1,765 @@
+/// Harness `std.Tape` op dispatch, clone detachment, binding, draw interception, and write-back.
+namespace blood.eval
+
+@inline
+pub fn tape_is_op(fib: Fibers, func: u32) -> bool {
+    (fib.pick is .Some(p) && p == func)
+        || (fib.uint_span is .Some(u) && u == func)
+        || (fib.int_span is .Some(s) && s == func)
+        || (fib.pick_any is .Some(a) && a == func)
+        || (fib.reject is .Some(r) && r == func)
+        || (fib.mark is .Some(mk) && mk == func)
+}
+
+/// Scans `m` for `std.Tape.uint_span`, `std.Tape.int_span`, `pick_any`, `reject`, and `mark` when
+/// `cap.tape` is live (since `ByteCode` caches only `tape_pick`).
+priv fn tape_scan_extra(m: compiler.BirModule, mut fib: Fibers) {
+    for i in 0..m.functions.len() {
+        let def = m.functions[i].def.to_u64()
+        if def < m.refs.len() && m.refs[def] is .Callee(sym) {
+            if tape_op_for_sym(sym) is .Some(op) {
+                if !(op is .Pick && fib.pick is .Some) { tape_record_op(mut fib, op, i.to_u32()) }
+            }
+        }
+    }
+}
+
+/// Whether `func` is a seeded test receiving a trailing harness-supplied `std.Tape` parameter.
+pub fn tape_fn_has_harness_tape(m: compiler.BirModule, func: u32) -> bool {
+    if func.to_u64() >= m.functions.len() { return false }
+    let ps = m.functions[func.to_u64()].function.params
+    let n = ps.len()
+    n >= 2
+        && ps[0].convention is .Read
+        && tape_ty_is_u64(m, ps[0].ty)
+        && (ps[n - 1].convention is .Inout | .Read)
+        && tape_struct_def(m, ps[n - 1].ty) is .Some
+}
+
+priv fn tape_record_rng_id(m: compiler.BirModule, sdef: u32, id: CellId, h: Heap) -> Option<CellId> {
+    let .Some(k) = compiler.struct_at(m, sdef) else { return .None }
+    let .Some(rng_i) = tape_struct_field(m.structs[k.to_u64()].fields, .Rng) else { return .None }
+    let .Some(.Record(fields)) = (try heap_try_get(h, id)).ok() else { return .None }
+    if rng_i < fields.len() && fields[rng_i] is .Cell(rid) { .Some(rid) } else { .None }
+}
+
+priv fn tape_record_of(h: Heap, v: Val, want_fields: u64) -> Option<CellId> {
+    let .Cell(id) = v else { return .None }
+    match (try heap_try_get(h, id)).ok() {
+        .Some(.Record(fields)) if fields.len() == want_fields => .Some(id)
+        _ => .None
+    }
+}
+
+/// One explicit/structural acquiring clone step: detach every cell reachable from `v` that is the
+/// harness `std.Tape` or its nested `rng` cell (matched by both the original id and its newest
+/// `Diff` target), rebuilding only nodes on a path to one of them with fresh cells billed through
+/// `heap_reserve` (host bytes only, zero native allocs). Unchanged siblings (and a value with no
+/// reachable harness cell) return unchanged with zero VM heap allocations. Rejects cyclic graphs and
+/// over-limit diff/view/node chains with Gap, rolls back the heap and clock on any Trap/Gap, leaves
+/// borrowed `View` cells untouched, and preserves an owned buffer's `heap_cap` on rebuild.
+pub fn tape_detach_clone(harness_tape: Option<CellId>, harness_rng: Option<CellId>, move v: Val, mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if harness_tape is .None && harness_rng is .None { return v }
+    let .Cell(root_id) = v else { return v }
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+    errdefer {
+        heap_rollback(mut h, hmk)
+        eval_clock_restore(mut clk, move cmk)
+    }
+    let answer = {
+        let memo: Map<u64, CellId> = Map.new()
+        let states: Map<u64, TapeVisit> = Map.new()
+        let stack: Vec<TapeDetachFrame> = [.Enter(root_id)]
+        let seen_nodes: u64 = 0
+        let seen_edges: u64 = 0
+        while stack.len() > 0 {
+            let fr = stack.pop() ?? break
+            match move fr {
+                .Enter(id) => {
+                    let k = id.raw.to_u64()
+                    if k >= h.cells.len() { continue }
+                    let st = states.get_cloned(k) ?? .Unseen
+                    if st is .Active { fail Gap { what: "cyclic cell graph while detaching harness std.Tape clone" } }
+                    if st is .Done { continue }
+                    seen_nodes += 1
+                    if seen_nodes > SEQ_MAX_ITEMS { fail Gap { what: "tape detach node limit exceeded" } }
+                    states.insert(k, .Active)
+                    let (cur, _hops) = heap_newest_checked(h, id)?
+                    if h.cells[cur.raw.to_u64()] is .View {
+                        states.insert(k, .Done)
+                        continue
+                    }
+                    let target = tape_detach_is_target(harness_tape, harness_rng, id, cur)
+                    let di = stack.len()
+                    stack.push(.Exit { id, target, child_ids: [] })
+                    let child_ids = tape_detach_discover(h, id, mut seen_edges)?
+                    for cid in child_ids {
+                        let ck = cid.raw.to_u64()
+                        if ck < h.cells.len() {
+                            let cst = states.get_cloned(ck) ?? .Unseen
+                            if cst is .Active { fail Gap { what: "cyclic cell graph while detaching harness std.Tape clone" } }
+                            if cst is .Unseen { stack.push(.Enter(cid)) }
+                        }
+                    }
+                    stack[di] = .Exit { id, target, child_ids }
+                }
+                .Exit { id, target, child_ids } => {
+                    let k = id.raw.to_u64()
+                    let changed = target
+                    if !changed {
+                        for cid in child_ids {
+                            let ck = cid.raw.to_u64()
+                            if ck < h.cells.len() && memo.contains(ck) {
+                                changed = true
+                                break
+                            }
+                        }
+                    }
+                    if changed {
+                        if tape_detach_rebuild(mut h, id, memo, mut clk, f)? is .Some(.Cell(fresh)) {
+                            memo.insert(k, fresh)
+                        }
+                    }
+                    states.insert(k, .Done)
+                }
+            }
+        }
+        .Cell(memo.get_cloned(root_id.raw.to_u64()) ?? root_id)
+    }
+    answer
+}
+
+@derive(Copy, Eq)
+priv enum TapeVisit { Unseen, Active, Done }
+
+priv enum TapeDetachFrame {
+    Enter { id: CellId },
+    Exit { id: CellId, target: bool, child_ids: Vec<CellId> },
+}
+
+@inline
+priv fn tape_detach_is_target(harness_tape: Option<CellId>, harness_rng: Option<CellId>, id: CellId, cur: CellId) -> bool {
+    (harness_tape is .Some(t) && (id.raw == t.raw || cur.raw == t.raw))
+        || (harness_rng is .Some(r) && (id.raw == r.raw || cur.raw == r.raw))
+}
+
+/// Visible slot count of a non-`Diff` cell without cloning its children, checking `id` and any
+/// `Prefix` bank bounds; a `Diff` reaches this only past its chain walk and fails closed.
+priv fn tape_detach_base_len(h: Heap, id: CellId) -> u64 fails { Gap } {
+    let k = heap_check_id(h, id)?.raw.to_u64()
+    match h.cells[k] {
+        .Plain(cell) => match cell {
+            .Record(fields) => fields.len()
+            .Enum { fields, .. } => fields.len()
+            .Buf(items) => items.len()
+            .Closure { captures, .. } => captures.len()
+            .Bytes | .StackClosure => 0
+        }
+        .Prefix { bank, kind } => {
+            let (_, n) = heap_prefix_checked_len(h, bank, kind)?
+            n
+        }
+        .View | .Bytes => 0
+        .Diff => fail Gap { what: "tape detach diff/view chain limit exceeded" }
+    }
+}
+
+/// Exact visible `Diff` slot holders for `id` with visible length `start_len`, validating the
+/// chain (10_000-hop cap) and the newest cell before allocating `holders`; fails when the visible
+/// length exceeds `max_edges` so edge budgets are enforced before materialization.
+priv fn tape_detach_diff_holders(h: Heap, id: CellId, start_len: u64, max_edges: u64) -> Vec<CellId> fails { Gap } {
+    let diffs: Vec<CellId> = []
+    let newest = loop (at = id, hops: u64 = 0) {
+        let cid = heap_check_id(h, at)?
+        if hops > 10_000 { fail Gap { what: "tape detach diff/view chain limit exceeded" } }
+        match h.cells[cid.raw.to_u64()] {
+            .Diff { next, index, .. } => {
+                if index != std.u64.MAX { diffs.push(cid) }
+                continue(next, hops + 1)
+            }
+            _ => break cid,
+        }
+    }
+    let base_len = tape_detach_base_len(h, newest)?
+    let init_len = if base_len > start_len { start_len } else { base_len }
+    let n = diffs.len()
+    let final_len = init_len
+    for r in 0..n {
+        if final_len == start_len { break }
+        if h.cells[diffs[n - 1 - r].raw.to_u64()] is .Diff { index: i, .. } {
+            if i == final_len { final_len += 1 }
+        }
+    }
+    if final_len > max_edges { fail Gap { what: "tape detach child limit exceeded" } }
+    let holders: Vec<CellId> = Vec.filled(final_len, newest)
+    let cur_len = init_len
+    for r in 0..n {
+        let d = diffs[n - 1 - r]
+        if h.cells[d.raw.to_u64()] is .Diff { index: i, .. } {
+            if i == cur_len && i < final_len {
+                holders[i] = d
+                cur_len += 1
+            } else if i < cur_len {
+                holders[i] = d
+            }
+        }
+    }
+    holders
+}
+
+/// `CellId` of visible slot `i` in `holder` without cloning any `Val`: `Enum` fields and
+/// `Closure` captures directly, every other holder via `heap_holder_cell_id`, and `None` for
+/// non-cell slots and non-container holders.
+priv fn tape_detach_slot_cell(h: Heap, holder: CellId, i: u64) -> Option<CellId> {
+    match h.cells[holder.raw.to_u64()] {
+        .Plain(.Enum { fields, .. }) => heap_val_cell_id(fields[i])
+        .Plain(.Closure { captures, .. }) => heap_val_cell_id(captures[i])
+        _ => heap_holder_cell_id(h, holder, i)
+    }
+}
+
+/// Cloned `Val` of visible slot `i` in `holder`, cloning only that one slot; non-container holders
+/// yield `.Unit`.
+priv fn tape_detach_slot_val(h: Heap, holder: CellId, i: u64) -> Val {
+    match h.cells[holder.raw.to_u64()] {
+        .Diff { old, .. } => old.clone()
+        .Plain(cell) => match cell {
+            .Record(fields) => fields[i].clone()
+            .Enum { fields, .. } => fields[i].clone()
+            .Buf(items) => items[i].clone()
+            .Closure { captures, .. } => captures[i].clone()
+            .Bytes | .StackClosure => .Unit
+        }
+        .Prefix { bank, .. } => h.banks[bank.raw.to_u64()][i].clone()
+        .View | .Bytes => .Unit
+    }
+}
+
+/// Host string bytes of visible slot `i` in `holder` without cloning any `Val`, with
+/// non-container holders yielding `0`.
+priv fn tape_detach_slot_str_bytes(h: Heap, holder: CellId, i: u64) -> u64 {
+    match h.cells[holder.raw.to_u64()] {
+        .Diff { old, .. } => val_host_str_bytes(old),
+        .Plain(cell) => match cell {
+            .Record(fields) => val_host_str_bytes(fields[i]),
+            .Enum { fields, .. } => val_host_str_bytes(fields[i]),
+            .Buf(items) => val_host_str_bytes(items[i]),
+            .Closure { captures, .. } => val_host_str_bytes(captures[i]),
+            .Bytes | .StackClosure => 0,
+        },
+        .Prefix { bank, .. } => val_host_str_bytes(h.banks[bank.raw.to_u64()][i]),
+        .View | .Bytes => 0,
+    }
+}
+
+/// Direct visible child `CellId`s of `id`, advancing `seen_edges` only after the remaining
+/// `SEQ_MAX_ITEMS` edge budget is checked (zero `Val` cloning). Fails closed on invalid source
+/// IDs, dangling `Diff` links, cyclic or over-limit `Diff` chains, and missing `Prefix` banks;
+/// out-of-range `.Cell` child references inside a valid container are returned and skipped by the
+/// DFS.
+priv fn tape_detach_discover(h: Heap, id: CellId, mut seen_edges: u64) -> Vec<CellId> fails { Gap } {
+    let k = heap_check_id(h, id)?.raw.to_u64()
+    let rem = std.u64.saturating_sub(SEQ_MAX_ITEMS, seen_edges)
+    let child_ids: Vec<CellId> = []
+    if h.cells[k] is .Diff { len, .. } {
+        let holders = tape_detach_diff_holders(h, id, len, rem)?
+        seen_edges += holders.len()
+        for i in 0..holders.len() {
+            if tape_detach_slot_cell(h, holders[i], i) is .Some(cid) { child_ids.push(cid) }
+        }
+    } else {
+        let len = tape_detach_base_len(h, id)?
+        if len > rem { fail Gap { what: "tape detach child limit exceeded" } }
+        seen_edges += len
+        for i in 0..len {
+            if tape_detach_slot_cell(h, id, i) is .Some(cid) { child_ids.push(cid) }
+        }
+    }
+    child_ids
+}
+
+/// Visible child `Val` of slot `i` in `holder`: a cell slot reuses its fresh memoized `CellId`
+/// when present (zero `Val` cloning), otherwise keeps `.Cell(cid)`; non-cell slots clone only the
+/// single visible slot.
+priv fn tape_detach_materialize_slot(h: Heap, holder: CellId, i: u64, memo: Map<u64, CellId>) -> Val {
+    if tape_detach_slot_cell(h, holder, i) is .Some(cid) {
+        let ck = cid.raw.to_u64()
+        .Cell(if ck < h.cells.len() { memo.get_cloned(ck) ?? cid } else { cid })
+    } else {
+        tape_detach_slot_val(h, holder, i)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TapeRebuildShape { Record, Enum { variant: u32 }, Buf, Closure { func: u32 } }
+
+/// Rebuild a changed cell `id` from its visible slots, estimating host string bytes without
+/// cloning any `Val` and billing `Budget.max_bytes` through `heap_reserve` (zero native allocs)
+/// before allocating `children` or cloning any `Val` slot or byte payload. Borrowed `View` and
+/// `StackClosure` cells return `.None` immediately, and `.Plain(.Bytes)` and `.Bytes` cells are
+/// handled before slot resolution: `.Bytes` validates `heap_byte_tables_ok` and
+/// `heap_bytes_checked_len` before reserving `64 + bytes_len` and copying the bytes in bulk. A
+/// `Diff` checks the 10_000-hop cap, `min(base_len, len) <= SEQ_MAX_ITEMS`, and the
+/// `64 + min_len * 32` byte lower bound, then resolves `tape_detach_diff_holders` once (allocating
+/// `diffs` bounded by 10_000 hops and `holders` bounded by `SEQ_MAX_ITEMS` without cloning any
+/// `Val`). The rebuilt slots check `64 + n * 32` before summing borrowed `Val.Str` bytes, then
+/// call `heap_reserve` once before allocating `children` or cloning any non-cell `Val` slot, and a
+/// fresh Buf/Prefix/Diff becomes an independent fixed buffer of the same visible items, keeping its
+/// owned `heap_cap` when the source cell carried one (never looking static).
+priv fn tape_detach_rebuild(mut h: Heap, id: CellId, memo: Map<u64, CellId>, mut clk: EvalClock, f: EvalFrame) -> Option<Val> fails { Trap, Gap } {
+    let k = id.raw.to_u64()
+    if k >= h.cells.len() { return .None }
+    let (tip, hops) = heap_newest_checked(h, id)?
+    let tk = tip.raw.to_u64()
+    let kind: TapeRebuildShape = match h.cells[tk] {
+        .Plain(.Record) => .Record,
+        .Plain(.Enum { variant, .. }) => .Enum(variant),
+        .Plain(.Buf) | .Prefix | .Diff => .Buf,
+        .Plain(.Closure { func, .. }) => .Closure(func),
+        .Plain(.StackClosure) | .View => return .None,
+        .Plain(.Bytes(bs)) => {
+            let bytes_est = std.u64.saturating_add(64, bs.len())
+            heap_reserve(mut clk, f, Spend { host_bytes: bytes_est, native_allocs: 0 })?
+            let copy = bs.clone()
+            return .Some(heap_own_billed(mut h, move .Bytes(copy), bytes_est))
+        }
+        .Bytes { bank, len } => {
+            let b = bank.to_u64()
+            if !heap_byte_tables_ok(h, b) { fail Gap { what: "missing byte bank" } }
+            let (_, bytes_len) = heap_bytes_checked_len(h, bank, len)?
+            let bytes_est = std.u64.saturating_add(64, bytes_len)
+            heap_reserve(mut clk, f, Spend { host_bytes: bytes_est, native_allocs: 0 })?
+            let copy: Vec<u8> = Vec.with_capacity(bytes_len)
+            copy.push_bytes(h.bytes[b].view_of()[0..bytes_len])
+            return .Some(heap_own_billed(mut h, move .Bytes(copy), bytes_est))
+        }
+    }
+    let owned_cap: Option<u64> = if kind is .Buf { heap_cap(h, .Cell(id))? } else { .None }
+    let (holders, n): (Vec<CellId>, u64) = if h.cells[k] is .Diff { len, .. } {
+        if hops > 10_000 { fail Gap { what: "tape detach diff/view chain limit exceeded" } }
+        let base_len = tape_detach_base_len(h, tip)?
+        let min_len = if base_len > len { len } else { base_len }
+        if min_len > SEQ_MAX_ITEMS { fail Gap { what: "tape detach child limit exceeded" } }
+        heap_check_bytes(clk, f.lent_bytes, std.u64.saturating_add(64, std.u64.saturating_mul(min_len, 32)))?
+        let hs = tape_detach_diff_holders(h, id, len, SEQ_MAX_ITEMS)?
+        let hn = hs.len()
+        (hs, hn)
+    } else {
+        let len = tape_detach_base_len(h, id)?
+        if len > SEQ_MAX_ITEMS { fail Gap { what: "tape detach child limit exceeded" } }
+        ([], len)
+    }
+    let est = std.u64.saturating_add(64, std.u64.saturating_mul(n, 32))
+    heap_check_bytes(clk, f.lent_bytes, est)?
+    for i in 0..n {
+        let holder = if holders.len() > 0 { holders[i] } else { id }
+        est = std.u64.saturating_add(est, tape_detach_slot_str_bytes(h, holder, i))
+    }
+    heap_reserve(mut clk, f, Spend { host_bytes: est, native_allocs: 0 })?
+    let children: Vec<Val> = Vec.with_capacity(n)
+    for i in 0..n {
+        let holder = if holders.len() > 0 { holders[i] } else { id }
+        children.push(tape_detach_materialize_slot(h, holder, i, memo))
+    }
+    match kind {
+        .Record => .Some(heap_own_billed(mut h, move .Record(children), est)),
+        .Enum(variant) => .Some(heap_own_billed(mut h, move .Enum { variant, fields: children }, est)),
+        .Buf => {
+            let out = heap_own_billed(mut h, move .Buf(children), est)
+            if out is .Cell(new_id) {
+                let nb = h.banks.len() - 1
+                if nb < h.caps.len() {
+                    if h.cells[new_id.raw.to_u64()] is .Prefix { bank, .. } {
+                        if bank.raw.to_u64() == nb {
+                            h.caps[nb] = match owned_cap {
+                                .Some(c) => if c > 0 {
+                                    if c >= n { .Some(c) } else { .Some(std.rt.buf_cap(n)) }
+                                } else { .None }
+                                .None => .None
+                            }
+                        }
+                    }
+                }
+            }
+            .Some(out)
+        }
+        .Closure(func) => .Some(heap_own_billed(mut h, move .Closure { func, captures: children }, est)),
+    }
+}
+
+/// Prepares `fib` for a taped run and binds/materializes any harness-passed `std.Tape` parameter on
+/// `entry`, returning `Some((param_idx, materialized_val))` only when a placeholder slot must be
+/// replaced. Runs with `cap_tape == None` pay nothing and allocate zero copies.
+pub fn tape_bind_entry(m: compiler.BirModule, entry: u32, args: Vec<Val>, cap_tape: Option<std.Tape>, mut fib: Fibers, mut h: Heap) -> Option<(u64, Val)> {
+    fib.draws_sync = .None
+    let .Some(t) = cap_tape else { return .None }
+    tape_scan_extra(m, mut fib)
+    if entry.to_u64() >= m.functions.len() { return .None }
+    let ps = m.functions[entry.to_u64()].function.params
+    for k in 0..ps.len() {
+        if k >= args.len() { break }
+        if tape_struct_def(m, ps[k].ty) is .Some(sdef) {
+            let .Some(sk) = compiler.struct_at(m, sdef) else { continue }
+            if tape_record_of(h, args[k], m.structs[sk.to_u64()].fields.len()) is .Some(id) {
+                fib.harness_tape = .Some(id)
+                fib.harness_rng = tape_record_rng_id(m, sdef, id, h)
+                return .None
+            }
+            let .Some((tv, rid)) = tape_materialize(m, sdef, t, mut h) else { return .None }
+            if tv is .Cell(id) { fib.harness_tape = .Some(id) }
+            fib.harness_rng = rid
+            return .Some((k, tv))
+        }
+    }
+    .None
+}
+
+/// Binds and materializes the trailing harness `std.Tape` parameter on the target test frame
+/// `func` when entered from the `(idx, w0..)` batch dispatch wrapper (`stack.len() == 0`).
+/// Replaces only the dispatcher's placeholder slot value, never hijacking a real guest `std.Tape`.
+pub fn tape_bind_frame(m: compiler.BirModule, func: u32, cap_tape: Option<std.Tape>, mut fib: Fibers, mut child: EvalFrame, mut h: Heap) {
+    if fib.harness_tape is .Some { return }
+    let .Some(t) = cap_tape else { return }
+    if func.to_u64() >= m.functions.len() { return }
+    let ps = m.functions[func.to_u64()].function.params
+    let n = ps.len()
+    if n < 2 { return }
+    let k = n - 1
+    let .Some(sdef) = tape_struct_def(m, ps[k].ty) else { return }
+    let .Some(sk) = compiler.struct_at(m, sdef) else { return }
+    let at = ps[k].slot.to_u64()
+    if at >= child.slots.len() { return }
+    if tape_record_of(h, child.slots[at], m.structs[sk.to_u64()].fields.len()) is .Some { return }
+    let .Some((tv, rid)) = tape_materialize(m, sdef, t, mut h) else { return }
+    if tv is .Cell(id) { fib.harness_tape = .Some(id) }
+    fib.harness_rng = rid
+    fib.draws_sync = .None
+    child.slots[at] = tv
+    if child.lent_bytes != 0 { eval_slot_lent_set(mut child, at, 0) }
+}
+
+/// True ONLY when `guest` identifies the harness-owned tape cell (matching `fib.harness_tape` or
+/// its nested `rng` cell across copy-on-write field updates). Independent guest `std.tape.fresh(s)`
+/// tapes always return false and run untouched in both `Explore` and `StrictReplay` modes.
+priv fn tape_matches_harness(m: compiler.BirModule, func: u32, guest: Val, h: Heap, mut fib: Fibers) -> bool {
+    let .Cell(id) = guest else { return false }
+    if fib.harness_tape is .Some(hid) && hid.raw == id.raw { return true }
+    if fib.harness_rng is .Some(hrid) {
+        let .Some(sdef) = tape_param_struct_def(m, func) else { return false }
+        if tape_record_rng_id(m, sdef, id, h) is .Some(grid) && grid.raw == hrid.raw {
+            fib.harness_tape = .Some(id)
+            return true
+        }
+    }
+    false
+}
+
+/// `std.Tape.pick(t, n)`, `std.Tape.uint_span(t, lo, hi)`, `std.Tape.int_span(t, lo, hi)`,
+/// `pick_any(t)`, `std.Tape.reject(t)`, and `std.Tape.mark(t, len_slot, start)` answered from
+/// `cap.tape` ONLY for the harness-owned tape cell — recording fresh draws in `Explore` mode and
+/// replaying a `bt1_` witness strictly in `StrictReplay` mode. None leaves the call to the guest: no
+/// active tape, any independent guest `std.tape.fresh(s)`, or an invalid precondition (`n == 0` /
+/// `lo > hi`, which the guest's own `requires` refuses).
+/// Paired calls with `tape_write_back` on one `Fibers` must share one `Heap` and one append-only `cap.tape`.
+pub fn tape_pick(m: compiler.BirModule, h: Heap, mut fib: Fibers, func: u32, vals: Vec<Val>, mut cap: TraceCapture) -> Option<u64> fails { Trap, Gap } {
+    // Mirror `std.Tape.reject(t)` into host `cap.tape.rejected` for the harness-owned tape, then
+    // return `None` so the guest call still runs and sets `t.rejected = true` in guest memory.
+    if fib.reject is .Some(rj) && rj == func {
+        let already_rejected = if cap.tape is .Some(tp) { tp.rejected } else { true }
+        if !already_rejected && vals.len() == 1 && tape_matches_harness(m, func, vals[0], h, mut fib) {
+            if std.mem.replace(mut cap.tape, .None) is .Some(rt) {
+                rt.rejected = true
+                cap.tape = .Some(rt)
+            }
+        }
+        return .None
+    }
+    // Mirror `std.Tape.mark(t, len_slot, start)` into host `cap.tape.spans` for the harness-owned
+    // tape (no `requires` preconditions), then return `None` so the guest call still runs and
+    // appends to guest `t.spans`. Shares `tape_matches_harness` with `pick`/`uint_span`/`int_span`/
+    // `pick_any`/`reject`. `std.Tape` is not `Copy`, and a structural `.clone()` is detached from
+    // the harness tape by `tape_detach_clone`.
+    if fib.mark is .Some(mk) {
+        if mk == func {
+            if vals.len() == 3 {
+                if cap.tape is .Some {
+                    if tape_matches_harness(m, func, vals[0], h, mut fib) {
+                        let len_slot = eval_bits(vals[1])?
+                        let start = eval_bits(vals[2])?
+                        let .Some(mt) = std.mem.replace(mut cap.tape, .None) else { return .None }
+                        mt.mark(len_slot, start)
+                        cap.tape = .Some(mt)
+                    }
+                }
+            }
+            return .None
+        }
+    }
+    // Keep `uint_span` / `int_span` intercepted: opt-in `bias_edges` (`fresh_biased`) mutates
+    // `t.rng` and `t.draws` directly before delegating to `pick` / `pick_any`, so leaving them to
+    // guest code would desync host `cap.tape` on a fresh_biased harness tape.
+    let is_pick = fib.pick is .Some(p) && p == func
+    let is_uint_span = fib.uint_span is .Some(u) && u == func
+    let is_int_span = fib.int_span is .Some(s) && s == func
+    let is_pick_any = fib.pick_any is .Some(a) && a == func
+    if !is_pick && !is_uint_span && !is_int_span && !is_pick_any { return .None }
+    let need_arity = if is_pick { 2 } else if is_uint_span || is_int_span { 3 } else { 1 }
+    if vals.len() != need_arity { return .None }
+    if cap.tape is .None { return .None }
+    if !tape_matches_harness(m, func, vals[0], h, mut fib) { return .None }
+    let arg1 = if need_arity >= 2 { eval_bits(vals[1])? } else { 0 }
+    let arg2 = if need_arity == 3 { eval_bits(vals[2])? } else { 0 }
+    if is_pick {
+        if arg1 == 0 { return .None }
+    } else if is_uint_span {
+        if arg1 > arg2 { return .None }
+    } else if is_int_span {
+        if arg1.to_i64() > arg2.to_i64() { return .None }
+    }
+    let .Some(t) = std.mem.replace(mut cap.tape, .None) else { return .None }
+    let prev_len = t.draws.len()
+    let v = if is_pick {
+        t.pick(arg1)
+    } else if is_uint_span {
+        t.uint_span(arg1, arg2)
+    } else if is_int_span {
+        t.int_span(arg1.to_i64(), arg2.to_i64()).to_u64()
+    } else {
+        // `pick_any` stays 100% uniform even on a `fresh_biased` tape, so bypass `uint_span`'s bias.
+        let saved_bias = t.bias_edges
+        t.bias_edges = false
+        let raw = t.uint_span(0, std.u64.MAX)
+        t.bias_edges = saved_bias
+        raw
+    }
+    let next_len = t.draws.len()
+    cap.tape = .Some(t)
+    fib.draws_sync = if h.layout_epoch == std.u64.MAX {
+        .None
+    } else if fib.draws_sync is .Some(.Synced { bid, bank, len, epoch })
+        && len == prev_len
+        && next_len >= prev_len
+        && epoch == h.layout_epoch
+        && !heap_bank_is_aliased(h, bank)
+    {
+        .Some(.Armed { bid, bank, len, next_len, epoch })
+    } else {
+        .Some(.Seed { next_len, epoch: h.layout_epoch })
+    }
+    .Some(v)
+}
+
+priv fn tape_param_struct_def(m: compiler.BirModule, func: u32) -> Option<u32> {
+    if func.to_u64() >= m.functions.len() { return .None }
+    let ps = m.functions[func.to_u64()].function.params
+    if ps.len() == 0 || ps[0].ty.to_u64() >= m.types.len() { return .None }
+    let .Struct(def) = m.types[ps[0].ty.to_u64()] else { return .None }
+    .Some(def)
+}
+
+/// Paired `tape_pick` / `tape_write_back` prefix-sync state for the harness `draws` buffer.
+/// Relies on `std.Tape` draw ops being append-only on `cap.tape.draws` across paired calls on
+/// the same `Fibers`, and on `h.layout_epoch` (bumped on rollback and GC) plus
+/// `heap_bank_is_aliased` (no `.Arena`/`.Writable` alias on `bank`, so writes to `0..len`
+/// always turn `bid` into `.Diff` or copy out). Direct `tape_write_back` calls without an
+/// immediately preceding `tape_pick` always scan in full and clear the state.
+@derive(Copy)
+priv enum TapeDrawsSync {
+    Seed { next_len: u64, epoch: u64 },
+    Synced { bid: CellId, bank: BufBank, len: u64, epoch: u64 },
+    Armed { bid: CellId, bank: BufBank, len: u64, next_len: u64, epoch: u64 },
+}
+
+@derive(Copy)
+priv enum TapeDrawsWrap { Bare, VecStruct }
+
+priv enum TapeDrawsReuse { Unchanged(CellId), Append { buf: Val, from: u64 }, Rebuild }
+
+priv enum TapeRngPlan { Scalar, Update { cell: CellId, state_i: u64 }, Fresh(Vec<Val>) }
+
+/// Checks whether the guest tape's existing `draws` buffer already matches `draws` (or a prefix
+/// of it that `heap_buf_push` can append to), without allocating.
+priv fn tape_draws_reuse(h: Heap, rec_id: CellId, draws_i: u64, wrap: TapeDrawsWrap, draws: Vec<u64>, sync: Option<TapeDrawsSync>) -> TapeDrawsReuse {
+    let rk = rec_id.raw.to_u64()
+    if rk >= h.cells.len() { return .Rebuild }
+    let .Plain(.Record(rfs)) = h.cells[rk] else { return .Rebuild }
+    if draws_i >= rfs.len() { return .Rebuild }
+    let .Cell(raw_id) = rfs[draws_i] else { return .Rebuild }
+    let bid = match wrap {
+        .Bare => raw_id
+        .VecStruct => {
+            let vk = raw_id.raw.to_u64()
+            if vk >= h.cells.len() { return .Rebuild }
+            let .Plain(.Record(vfs)) = h.cells[vk] else { return .Rebuild }
+            if vfs.len() != 1 { return .Rebuild }
+            let .Cell(inner) = vfs[0] else { return .Rebuild }
+            inner
+        }
+    }
+    let ck = bid.raw.to_u64()
+    if ck >= h.cells.len() { return .Rebuild }
+    let .Prefix { bank, kind: .Fixed(old_len) } = h.cells[ck] else { return .Rebuild }
+    let bk = bank.raw.to_u64()
+    if !heap_bank_tables_ok(h, bk) || old_len > h.banks[bk].len() || old_len > draws.len() { return .Rebuild }
+    if draws.len() - old_len > 2 { return .Rebuild }
+    let synced = sync is .Some(.Armed { bid: sbid, bank: sbank, len: slen, next_len, epoch })
+        && next_len == draws.len()
+        && sbid.raw == bid.raw
+        && sbank.raw == bank.raw
+        && slen == old_len
+        && epoch == h.layout_epoch
+        && h.layout_epoch < std.u64.MAX
+        && !heap_bank_is_aliased(h, bank)
+    if !synced {
+        for i in 0..old_len {
+            if !(h.banks[bk][i] is .Bits(b) && b == draws[i]) { return .Rebuild }
+        }
+    }
+    if old_len == draws.len() { return .Unchanged(bid) }
+    .Append { buf: .Cell(bid), from: old_len }
+}
+
+priv fn tape_bill_abort(mut h: Heap, hmk: HeapMark, clk: EvalClock, bill: TapeBill) fails { Gap } {
+    heap_rollback(mut h, hmk)
+    if bill is .Exhausted { fail Gap { what: heap_byte_cap_msg(clk.bytes_max) } }
+}
+
+/// Writes the harness tape `cap.tape` back into the caller's `mut t` slot, so the guest sees every
+/// field updated by the draw (`draws`, `at`, `rng`, and `bad` for `std.tape.check_exact(t)`), and
+/// advances `fib.harness_tape` / `fib.harness_rng` to the newly allocated cells.
+/// Paired calls with `tape_pick` on one `Fibers` must share one `Heap` and one append-only `tape` (matching `cap.tape`).
+pub fn tape_write_back(m: compiler.BirModule, func: u32, args: Vec<compiler.BirCallArg>, tape: Option<std.Tape>, mut fib: Fibers, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let prev_sync = std.mem.replace(mut fib.draws_sync, .None)
+    let .Some(t) = tape else { return }
+    if args.len() == 0 { return }
+    let .ByPlace { place, convention } = args[0] else { return }
+    if !(convention is .Inout) { return }
+    let .Some(sdef) = tape_param_struct_def(m, func) else { return }
+    let .Some(sk) = compiler.struct_at(m, sdef) else { return }
+    let fs = m.structs[sk.to_u64()].fields
+    let .Some(at_i) = tape_struct_field(fs, .At) else { return }
+    let .Some(draws_i) = tape_struct_field(fs, .Draws) else { return }
+    let cur = eval_load(place, f, h)?
+    let .Cell(id) = cur else { return }
+    if !heap_is_record(h, id) { return }
+    let old_rng = tape_record_rng_id(m, sdef, id, h)
+    let hmk = heap_mark(h)
+    let cmk = eval_clock_mark(clk)
+    let used0 = heap_used_bytes(clk, f.lent_bytes)
+    let bill: TapeBill = .Billed { used: 0, limit: if used0 <= clk.bytes_max { clk.bytes_max - used0 } else { 0 } }
+    let rem = TAPE_DEFAULT_MAX_NODES
+    let memo = Map.new()
+    let rng_plan: Option<(u64, TapeRngPlan)> = .None
+    if tape_struct_field(fs, .Rng) is .Some(rng_i) {
+        let rng_ty = fs[rng_i].ty
+        let plan: TapeRngPlan = if rng_ty.to_u64() < m.types.len() && m.types[rng_ty.to_u64()] is .Struct(rdef) {
+            if old_rng is .Some(erid) && compiler.struct_at(m, rdef) is .Some(rk) && heap_is_record(h, erid) {
+                let .Some(si) = tape_struct_field(m.structs[rk.to_u64()].fields, .State) else {
+                    heap_rollback(mut h, hmk)
+                    return
+                }
+                .Update { cell: erid, state_i: si }
+            } else {
+                let .Some(rfields) = tape_rng_fields(m, rng_ty, t.rng.state, mut rem, mut memo, mut h, mut bill) else {
+                    tape_bill_abort(mut h, hmk, clk, bill)?
+                    return
+                }
+                .Fresh(rfields)
+            }
+        } else {
+            .Scalar
+        }
+        rng_plan = .Some((rng_i, plan))
+    }
+    let bad_plan: Option<(u64, u32, Option<Vec<Val>>)> = .None
+    if tape_struct_field(fs, .Bad) is .Some(bad_i) {
+        let bad_ty = fs[bad_i].ty
+        let .Some((tag, drift)) = tape_bad_parts(m, bad_ty, t.bad, mut rem, mut memo, mut h, mut bill) else {
+            tape_bill_abort(mut h, hmk, clk, bill)?
+            return
+        }
+        bad_plan = .Some((bad_i, tag, drift))
+    }
+    let wrap: TapeDrawsWrap = if tape_ty_is_struct(m, fs[draws_i].ty) { .VecStruct } else { .Bare }
+    let reuse = tape_draws_reuse(h, id, draws_i, wrap, t.draws, prev_sync)
+    let push_snap: Option<TryPushSnap> = if reuse is .Append { buf, .. } { seq_try_push_snap(h, buf, hmk.cells) } else { .None }
+    errdefer {
+        seq_try_push_restore(mut h, move push_snap)
+        heap_rollback(mut h, hmk)
+        eval_clock_restore(mut clk, move cmk)
+    }
+    if bill is .Billed { used, .. } && used > 0 {
+        heap_reserve(mut clk, f, Spend { host_bytes: used, native_allocs: 0 })?
+    }
+    let next_draws: Option<CellId> = .None
+    let out = match move reuse {
+        .Unchanged(bid) => {
+            next_draws = .Some(bid)
+            cur
+        }
+        .Append { buf, from } => {
+            let db = buf
+            for i in from..t.draws.len() {
+                db = heap_buf_push(mut h, db, .Bits(t.draws[i]), mut clk, f)?
+            }
+            if db is .Cell(dbid) { next_draws = .Some(dbid) }
+            let dv = match wrap {
+                .VecStruct => heap_own(mut h, move .Record([db]), mut clk, f)?
+                .Bare => db
+            }
+            place_replace(cur, draws_i, dv, mut h, mut clk, f)?
+        }
+        .Rebuild => {
+            heap_check_reserve(clk, f, heap_buf_spend(t.draws.len()))?
+            let db = heap_own(mut h, move .Buf([.Bits(d) for d in t.draws]), mut clk, f)?
+            if db is .Cell(dbid) { next_draws = .Some(dbid) }
+            let dv = match wrap {
+                .VecStruct => heap_own(mut h, move .Record([db]), mut clk, f)?
+                .Bare => db
+            }
+            place_replace(cur, draws_i, dv, mut h, mut clk, f)?
+        }
+    }
+    out = place_replace(out, at_i, .Bits(t.at), mut h, mut clk, f)?
+    let next_rng: Option<CellId> = .None
+    match move rng_plan {
+        .Some((rng_i, rplan)) => {
+            let rv: Val = match move rplan {
+                .Scalar => .Bits(t.rng.state)
+                .Update { cell, state_i } => place_replace(.Cell(cell), state_i, .Bits(t.rng.state), mut h, mut clk, f)?
+                .Fresh(rfields) => heap_own(mut h, move .Record(rfields), mut clk, f)?
+            }
+            if rv is .Cell(rid) { next_rng = .Some(rid) }
+            out = place_replace(out, rng_i, rv, mut h, mut clk, f)?
+        }
+        .None => ()
+    }
+    match move bad_plan {
+        .Some((bad_i, tag, drift)) => {
+            let bv: Val = match move drift {
+                .None => heap_own(mut h, move .Enum { variant: tag, fields: [] }, mut clk, f)?
+                .Some(dfields) => {
+                    let dr = heap_own(mut h, move .Record(dfields), mut clk, f)?
+                    heap_own(mut h, move .Enum { variant: tag, fields: [dr] }, mut clk, f)?
+                }
+            }
+            out = place_replace(out, bad_i, bv, mut h, mut clk, f)?
+        }
+        .None => ()
+    }
+    let next_id: Option<CellId> = if out is .Cell(nid) { .Some(nid) } else { .None }
+    eval_store(place, out, mut f, mut h, mut clk)?
+    if next_rng is .Some(rid) { fib.harness_rng = .Some(rid) }
+    if next_id is .Some(nid) { fib.harness_tape = .Some(nid) }
+    let paired = match prev_sync {
+        .Some(.Seed { next_len, epoch }) | .Some(.Armed { next_len, epoch, .. }) => next_len == t.draws.len() && epoch == h.layout_epoch
+        .Some(.Synced { .. }) | .None => false
+    }
+    if paired && next_draws is .Some(dbid) && h.layout_epoch < std.u64.MAX {
+        let dk = dbid.raw.to_u64()
+        if dk < h.cells.len() && h.cells[dk] is .Prefix { bank, kind: .Fixed(dlen) } && dlen == t.draws.len() && !heap_bank_is_aliased(h, bank) {
+            fib.draws_sync = .Some(.Synced { bid: dbid, bank, len: dlen, epoch: h.layout_epoch })
+        }
+    }
+}

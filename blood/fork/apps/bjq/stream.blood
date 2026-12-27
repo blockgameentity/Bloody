@@ -1,0 +1,1215 @@
+namespace bjq;
+
+/// How much input to read at a time.
+priv const IN_CHUNK: u64 = 65536
+
+/// RFC 8259 JSON whitespace: space, tab, LF, CR (not vertical tab or form feed).
+@inline(always)
+priv fn is_json_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn skip_json_space(data: [u8], at: u64) -> u64 {
+    std.json.skip_ws(data, at)
+}
+
+/// Staging chunk buffer and incremental `std.json.Framer` for one stream.
+/// `pump` drains `buf` completely and clears it on every call so streaming stays O(1) memory;
+/// `framer` carries only the active in-flight value across chunk boundaries.
+pub struct Cursor {
+    rows: ArrayPhase = .Outside,
+    bom: u64 = 0,
+    buf: std.bytes.Bytes,
+    framer: std.json.Framer,
+    fallback: Fallback,
+    /// How many bytes at the front of `buf` are a leading UTF-8 BOM `pump` must not frame.
+    skip: u64,
+    /// The line and column of the chunk's first byte, counted like jq: lines from 1, columns in
+    /// bytes from 1. The framer's own [[std.json.Framer.stream_offset]] turns an error
+    /// offset into a place in the input.
+    line: u64 = 1u64,
+    col: u64 = 1u64,
+}
+
+/// A cursor with the ordinary JSON reader depth limit.
+pub fn Cursor.new() -> Cursor {
+    Cursor.with_depth(MAX_DOCUMENT_DEPTH)
+}
+
+/// jq limits parser stack slots: an array takes one, and an object can
+/// have a pending key above it. The last opening delimiter is checked
+/// before its key is pushed. Up to this many containers always fit;
+/// past that point the incremental reader counts the actual slots.
+priv fn strict_container_limit(cap: u64) -> u64 {
+    (std.num.min(cap, MAX_DOCUMENT_DEPTH) + 1) / 2
+}
+
+priv fn document_framer(cap: u64) -> std.json.Framer {
+    std.json.Framer.with_options(std.json.FramerOptions { max_depth: strict_container_limit(cap) })
+}
+
+/// A streaming cursor with a parser slot budget of `depth_cap`.
+pub fn Cursor.with_depth(depth_cap: u64) -> Cursor {
+    Cursor {
+        buf: std.bytes.Bytes.with_capacity(IN_CHUNK),
+        fallback: Fallback { reader: json_reader(.Values, false, depth_cap) },
+        framer: document_framer(depth_cap),
+        skip: 0u64,
+        line: 1u64,
+        col: 1u64,
+    }
+}
+
+/// The UTF-8 byte-order mark jq strips once, at the very start of the input.
+priv const BOM_BYTES: [u8; 3] = [239u8, 187u8, 191u8]
+
+/// `c.bom`: how many BOM bytes matched (0..3), [[BOM_DONE]] once the question is settled,
+/// or [[BOM_BAD]] for a BOM prefix that the rest of the input did not complete.
+priv const BOM_DONE: u64 = 3u64
+priv const BOM_BAD: u64 = 4u64
+
+/// Advances jq's leading UTF-8 BOM state (`0..3` matched prefix bytes, [[BOM_DONE]] once settled,
+/// or [[BOM_BAD]] after a broken prefix) across `data[at..]`. Returns `false` while still waiting
+/// for more bytes; a bare prefix ending at `eof` settles as empty, matching jq.
+priv fn bom_step(data: [u8], mut at: u64, mut state: u64, eof: bool) -> bool fails { Fault } {
+    if state == BOM_DONE { return true }
+    if state == BOM_BAD { fail parse_fault("Malformed BOM") }
+    let i: u64 = at
+    while i < data.len && state < BOM_DONE {
+        if data[i] == BOM_BYTES[state] {
+            state = state + 1u64
+            i = i + 1u64
+        } else {
+            state = if state == 0u64 { BOM_DONE } else { BOM_BAD }
+        }
+    }
+    at = i
+    if state == BOM_BAD { fail parse_fault("Malformed BOM") }
+    if state == BOM_DONE { return true }
+    // End of input on a bare prefix ("\xef" or "\xef\xbb") is just an empty document, as in jq.
+    if eof { state = BOM_DONE; return true }
+    false
+}
+
+/// Copies jq's BOM rule: one UTF-8 BOM at the very start of each file is
+/// skipped, and a BOM prefix that is followed by anything else is a parse error. Answers whether
+/// the buffer is ready to frame; `false` means "read more" and the bytes stay in `c.buf`.
+priv fn bom_gate(mut c: Cursor, eof: bool) -> bool fails { Fault } {
+    bom_step(c.buf.view_of(), mut c.skip, mut c.bom, eof)?
+}
+@derive(Copy)
+priv enum ArrayPhase { Outside, First, Next, Scalar, Nested, Separator }
+
+/// How `-s` (slurp) folds incoming documents without changing jq semantics; every document is
+/// validated against RFC 8259 before stdout is flushed (invalid JSON aborts with exit 5).
+priv enum SlurpPlan {
+    Hold,
+    Collect,
+    Best { arg: Option<NodeId>, which: End, rule: OrderRule, tail: Vec<NodeId> },
+    Groups { key: NodeId, project: Option<Summary>, tail: Vec<NodeId> },
+    Reduce { id: NodeId, tail: Vec<NodeId> },
+    Count { validate: Option<NodeId>, tail: Vec<NodeId> },
+    Nth { index: u64, tail: Vec<NodeId> },
+    Last { tail: Vec<NodeId> },
+    MapInto { map_steps: Vec<NodeId>, tail: Vec<NodeId> },
+    MapCount { map_steps: Vec<NodeId>, tail: Vec<NodeId> },
+}
+
+priv fn copy_prefix_nodes(steps: Vec<NodeId>, count: u64) -> Vec<NodeId> {
+    let out: Vec<NodeId> = Vec.with_capacity(count)
+    for i in 0..count { out.push(steps[i]) }
+    out
+}
+
+/// Compiles a streaming fold plan for `-s` when the outer pipe begins with `length`, `.[k]`,
+/// `first`/`last`, `map(f)`, or `[.[] | f...]`; returns `SlurpPlan.Hold` otherwise.
+priv fn slurp_plan_of(ast: Ast, root: NodeId) -> SlurpPlan {
+    // A parse failure anywhere in the array must precede side effects.
+    if ast.effects { return .Hold }
+    let steps: Vec<NodeId> = flatten_pipe(ast, root)
+    if steps.len() == 0u64 { return SlurpPlan.Hold }
+    let top: u64 = steps.len() - 1u64
+    if is_length_call(ast, steps[top]) {
+        return SlurpPlan.Count { validate: .None, tail: copy_prefix_nodes(steps, top) }
+    }
+    match ast.nodes[steps[top].raw] {
+        .Call { op, arg } => {
+            if op is .Sort | .SortBy | .GroupBy | .UniqueBy | .Min | .Max | .MinBy | .MaxBy {
+                return order_plan(ast, steps, top, op, arg)
+            }
+            if op is .First && arg is .None { return .Nth { index: 0, tail: copy_prefix_nodes(steps, top) } }
+            if op is .Last && arg is .None { return .Last { tail: copy_prefix_nodes(steps, top) } }
+        },
+        Node.Reduce { expr, init, .. } => {
+            if just_iterate(ast, expr) && literal_initial(ast, init) {
+                return .Reduce { id: steps[top], tail: copy_prefix_nodes(steps, top) }
+            }
+        },
+        Node.Index { index, .. } => if index >= 0i64 {
+            return SlurpPlan.Nth { index: index.to_u64(), tail: copy_prefix_nodes(steps, top) }
+        } else if index == -1i64 {
+            return SlurpPlan.Last { tail: copy_prefix_nodes(steps, top) }
+        },
+        _ => (),
+    }
+    let mapped: Option<Vec<NodeId>> = match ast.nodes[steps[top].raw] {
+        Node.Call { op: .Map, arg: .Some(f) } => .Some(flatten_pipe(ast, f)),
+        Node.Array { body } => match body {
+            .Some(b) => {
+                let inner: Vec<NodeId> = flatten_pipe(ast, b)
+                if inner.len() > 0u64 && (ast.nodes[inner[inner.len() - 1u64].raw] is Node.Iterate) {
+                    if inner.len() == 1u64 {
+                        if top >= 1u64 && is_length_call(ast, steps[top - 1u64]) {
+                            return SlurpPlan.Count { validate: .None, tail: copy_prefix_nodes(steps, top - 1u64) }
+                        }
+                        return SlurpPlan.Hold
+                    }
+                    Option.Some { value: copy_prefix_nodes(inner, inner.len() - 1u64) }
+                } else {
+                    Option.None
+                }
+            },
+            .None => Option.None,
+        },
+        _ => Option.None,
+    }
+    match mapped {
+        .Some(map_steps) => {
+            if top >= 1u64 && is_length_call(ast, steps[top - 1u64]) {
+                let tail: Vec<NodeId> = copy_prefix_nodes(steps, top - 1u64)
+                if map_steps.len() == 0u64 { SlurpPlan.Count { validate: .None, tail } } else { SlurpPlan.MapCount { map_steps, tail } }
+            } else {
+                SlurpPlan.MapInto { map_steps, tail: copy_prefix_nodes(steps, top) }
+            }
+        },
+        .None => SlurpPlan.Hold,
+    }
+}
+
+priv fn just_iterate(ast: Ast, id: NodeId) -> bool {
+    let parts = flatten_pipe(ast, id)
+    parts.len() == 1 && ast.nodes[parts[0].raw] is .Iterate
+}
+
+/// Only a self-contained initializer may run before the enclosing array is complete.
+priv fn literal_initial(ast: Ast, id: NodeId) -> bool {
+    match ast.nodes[id.raw] {
+        .Literal { .. } | .Var { .. } | .Array { body: .None } => true,
+        .Object { entries } => entries.len() == 0,
+        _ => false,
+    }
+}
+
+priv fn ensure_fold(mut ast: Ast, id: NodeId) -> u64 needs { QueryHost } fails { Fault } {
+    if ast.folds.len() > 0 { return 0 }
+    let .Reduce { init, .. } = ast.nodes[id.raw] else { fail runtime("Invalid reduce") }
+    let initial = std.buf.new<Value>()
+    eval_into(mut ast, init, Value.Null, mut initial)?
+    begin_fold(mut ast, initial.pop())?
+}
+
+/// What one run of the program carries while it reads, evaluates and writes.
+priv struct Ctx {
+    ast: Ast,
+    direct: DirectPlan,
+    fmt: Format,
+    style: EmitStyle,
+    slurp: bool,
+    slurp_plan: SlurpPlan,
+    ordered: Ordered,
+    row_fast: Option<FastPlan>,
+    slurp_count: u64,
+    slurp_max_depth: u64 = 0,
+    slurp_all_shallow: bool = true,
+    slurp_err: Option<Fault>,
+    unbuffered: bool,
+    /// How deep one document may nest before its reader would outrun this process's stack.
+    depth_cap: u64,
+    slots: Vec<Span>,
+    dup: DupScratch,
+    sel_seen: u64 = 0,
+    sel_hits: u64 = 0,
+    produced: bool,
+    last_truthy: bool,
+    last_failed: bool,
+    held: Vec<Value>,
+    last_doc: std.bytes.Bytes,
+    out: std.bytes.Bytes,
+}
+
+priv fn slurp_fast_plan(ast: Ast, plan: SlurpPlan) -> Option<FastPlan> {
+    match plan {
+        SlurpPlan.MapInto { map_steps, .. } => {
+            let fp = fast_plan_of_rev(ast, map_steps.view_of(), Format { compact: false, sorted: false }, EmitStyle.Json, .None)?
+            if (fp.emit is EmitKind.SingleField | EmitKind.WholeObject) || (fp.pred_root is .Some) { .Some(fp) } else { .None }
+        },
+        SlurpPlan.MapCount { map_steps, .. } =>
+            fast_plan_of_rev(ast, map_steps.view_of(), Format { compact: false, sorted: false }, EmitStyle.Json, .None),
+        SlurpPlan.Groups { key, project, .. } => {
+            if project is .Some(p) && needs_last(p) { return .None }
+            let fp = fast_plan_of(ast, key, Format { compact: false, sorted: false }, EmitStyle.Json)?
+            if (fp.pred_root is .None) && (fp.emit is EmitKind.SingleField) { .Some(fp) } else { .None }
+        },
+        _ => Option.None,
+    }
+}
+
+/// Output and input-framing modes for one run.
+@derive(Copy)
+priv struct RunOptions {
+    fmt: Format,
+    style: EmitStyle,
+    slurp: bool,
+    unbuffered: bool = false,
+    depth_cap: u64 = MAX_DOCUMENT_DEPTH,
+}
+
+/// A document gets at most one direct byte plan. These plans write the
+/// final layout; row projections instead produce values for a later fold.
+priv enum DirectPlan {
+    General,
+    Identity { obj_only: bool },
+    Fields { plan: FastPlan },
+    Array { plan: ArrayFastPlan },
+    Document { plan: DocFast },
+    EditPath { plan: EditPathPlan },
+    ByKey { plan: FastPlan, mode: ByMode },
+}
+
+priv fn direct_plan(ast: Ast, opts: RunOptions) -> DirectPlan {
+    let fmt = opts.fmt
+    if opts.slurp || fmt.zero || fmt.ascii || fmt.color || fmt.seq || fmt.tab || fmt.indent != 2 {
+        return .General
+    }
+    let root = ast.root
+    if is_identity_plan(ast, root) { return .Identity { obj_only: false } }
+    if is_entries_roundtrip(ast, root) { return .Identity { obj_only: true } }
+    if fast_plan_of(ast, root, fmt, opts.style) is .Some(plan) { return .Fields { plan } }
+    if array_fast_plan_of(ast, root, fmt, opts.style) is .Some(plan) {
+        if opts.unbuffered && plan.agg is .Stream { return .General }
+        return .Array { plan }
+    }
+    if doc_fast_of(ast, root, fmt) is .Some(plan) {
+        if opts.unbuffered && (plan is .RecurseKind || plan is .MapNum { wrap: false, .. }) { return .General }
+        return .Document { plan }
+    }
+    if by_key_plan_of(ast, root, fmt) is .Some((plan, mode)) { return .ByKey { plan, mode } }
+    if edit_path_plan_of(ast, root, fmt) is .Some(plan) { return .EditPath { plan } }
+    .General
+}
+
+priv fn make_ctx(move ast: Ast, opts: RunOptions) -> Ctx {
+    let slurp_plan = slurp_plan_of(ast, ast.root)
+    let row_fast = slurp_fast_plan(ast, slurp_plan)
+    let direct = direct_plan(ast, opts)
+    let slots = match direct {
+        .Fields { plan } | .ByKey { plan, .. } => plan.slot_count,
+        .Array { plan } => if plan.elem is .Some(f) { f.slot_count } else { 0u64 },
+        _ => 0u64,
+    }
+    if row_fast is .Some(fp) && fp.slot_count > slots { slots = fp.slot_count }
+    Ctx {
+        ast,
+        direct,
+        fmt: opts.fmt,
+        style: opts.style,
+        slurp: opts.slurp,
+        slurp_plan,
+        ordered: ordered_new(),
+        row_fast,
+        slurp_count: 0u64,
+        slurp_err: Option.None,
+        unbuffered: opts.unbuffered,
+        depth_cap: opts.depth_cap,
+        slots: make_slots(slots),
+        dup: make_dup_scratch(),
+        produced: false,
+        last_truthy: false,
+        last_failed: false,
+        held: Vec.new(),
+        last_doc: std.bytes.Bytes.new(),
+        out: std.bytes.Bytes.with_capacity(std.io.STDOUT_BUFFER_BYTES),
+    }
+}
+
+
+priv fn flush(mut ctx: Ctx) needs { std.sys.Stdio } fails { Fault } {
+    if ctx.out.len() > 0u64 {
+        write_stdout(ctx.out.view_of())?
+        ctx.out.clear()
+    }
+}
+
+/// All document writers commit here, after validating the complete value.
+@inline
+priv fn output_ready(mut ctx: Ctx, is_true: bool) needs { std.sys.Stdio } fails { Fault } {
+    ctx.produced = true
+    ctx.last_truthy = is_true
+    if ctx.unbuffered || ctx.out.len() >= std.io.STDOUT_BUFFER_BYTES { flush(mut ctx)? }
+}
+
+priv fn emit(mut ctx: Ctx, v: Value) needs { std.sys.Stdio } fails { Fault } {
+    write_result(mut ctx.out, v, ctx.fmt, ctx.style)?
+    output_ready(mut ctx, truthy(v))?
+}
+
+priv fn has_effects(nodes: Vec<Node>) -> bool {
+    for node in nodes {
+        if node is .Call { op: .Debug | .Stderr | .Halt | .HaltError | .Now | .Input | .Inputs, .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Streams a query's values straight through `ctx.out` to stdout as the walker produces them:
+/// flushes every `std.io.STDOUT_BUFFER_BYTES` bytes so `EPIPE` stops `range(100000000) | head -n 1` at
+/// once, and keeps every value produced before a mid-stream fault in `ctx.out`.
+priv fn emit_pipeline(mut ctx: Ctx, root: NodeId, input: Value, conts: Vec<Cont>) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let out_buf: std.bytes.Bytes = move ctx.out
+    ctx.out = std.bytes.Bytes.new()
+    let sink: EvalSink = EvalSink {
+        mode: .Stdout,
+        items: std.buf.new<Value>(),
+        fmt: ctx.fmt,
+        style: ctx.style,
+        unbuffered: ctx.unbuffered,
+        produced: ctx.produced,
+        last_truthy: ctx.last_truthy,
+        count: 0u64,
+        out: move out_buf,
+    }
+    let failed: Option<Fault> = try {
+        eval_stage_limited(mut ctx.ast, root, conts, 0, input, .None, mut sink)?
+        Option.None
+    } catch {
+        Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg, path } },
+    }
+    ctx.produced = sink.produced
+    ctx.last_truthy = sink.last_truthy
+    ctx.out = move sink.out
+    if failed is .Some(err) { fail err }
+}
+
+/// A mapped array and `-s map(...)` select rows with the same plan,
+/// regardless of the output format used *after* the fold.
+priv fn slurp_map_at(mut ctx: Ctx, data: [u8], at: u64) -> Option<u64> {
+    if ctx.slurp_err is .Some(_) || data[at] != '{' { return .None }
+    let .Some(plan) = ctx.row_fast else { return .None }
+    if ctx.slurp_plan is SlurpPlan.Groups {
+        return fast_group_at(data, at, plan, mut ctx.slots, mut ctx.dup, mut ctx.ordered)
+    }
+    fast_slurp_at(data, at, plan, mut ctx.slots, mut ctx.dup,
+        ctx.slurp_plan is .MapCount, mut ctx.slurp_count, mut ctx.held.items, mut ctx.slurp_all_shallow)
+}
+
+/// std.json replaces isolated UTF-16 escapes. jq 1.8 only replaces a lone *low* half and rejects
+/// any valid high surrogate (`\uD800..\uDBFF`) not immediately followed by a valid `\uDC00..\uDFFF`.
+/// Check all four hex digits of both escapes so malformed `\uD80Z` stays a hex-character error
+/// while `\uD800\uDC0Z` is flagged as an incomplete surrogate pair.
+@inline
+priv fn is_high_surrogate(cp: u32) -> bool { cp >= 0xd800u32 && cp <= 0xdbffu32 }
+
+@inline
+priv fn is_low_surrogate(cp: u32) -> bool { cp >= 0xdc00u32 && cp <= 0xdfffu32 }
+
+@inline
+priv fn is_surrogate(cp: u32) -> bool { cp >= 0xd800u32 && cp <= 0xdfffu32 }
+
+/// Decodes a trailing `\uDC00..\uDFFF` escape at `data[at]` and combines it with high surrogate
+/// `hi` into its supplementary scalar, or returns `None` when absent, truncated, non-hex, or not
+/// a low surrogate.
+@inline
+priv fn decode_surrogate_pair(hi: u32, data: [u8], at: u64) -> Option<u32> {
+    if at > data.len || data.len - at < 6 || data[at] != '\\' || data[at + 1] != 'u' {
+        return .None
+    }
+    let .Some(lo) = std.json.decode_hex4(data, at + 2) else { return .None }
+    if !is_low_surrogate(lo) { return .None }
+    .Some(0x10000u32 + ((hi - 0xd800u32) << 10u32) + (lo - 0xdc00u32))
+}
+
+priv fn bad_pair(data: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i < data.len {
+        i = std.bytes.find_byte(data, i, data.len, '\\')
+        if i + 6 > data.len { break }
+        if data[i + 1] == 'u' && std.json.decode_hex4(data, i + 2) is .Some(hi) && is_high_surrogate(hi) {
+            let next = i + 6
+            if decode_surrogate_pair(hi, data, next) is .None { return .Some(next) }
+            i = next + 6
+            continue
+        }
+        i += 2
+    }
+    .None
+}
+
+priv const PAIR_ERROR: str = "Invalid \\uXXXX\\uXXXX surrogate pair escape"
+
+priv fn decode_document_strict(doc: [u8], cap: u64) -> (Value, bool) fails { Fault } {
+    try { decode_value_bytes_strict_depth(doc, strict_container_limit(cap))? } catch {
+        std.json.Bad { .. } => (loose_single(doc, cap)?, false),
+    }
+}
+
+priv fn decode_document(doc: [u8], cap: u64) -> Value fails { Fault } {
+    if bad_pair(doc).is_some() { return loose_single(doc, cap)? }
+    let (v, _) = decode_document_strict(doc, cap)?; move v
+}
+
+/// All sources use the same delivery rule. Generators write through the live sink once:
+/// faults retain the prefix, and neither a diagnostic nor a read can happen twice on retry.
+/// A single-result query can consume its input and edit its containers in place.
+priv fn run_value(mut ctx: Ctx, move input: Value) needs { std.sys.Stdio, QueryHost } fails { Fault } { run_value_checked(mut ctx, move input, false)? }
+
+priv fn run_value_checked(mut ctx: Ctx, move input: Value, shallow: bool) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let root = ctx.ast.root
+    let decoded = if shallow { move input } else { check_owned_depth_tracked(mut ctx.ast, move input, MAX_TREE_DEPTH)? }
+    if multiple(ctx.ast.flow, root) {
+        emit_pipeline(mut ctx, root, decoded, [])?
+    } else {
+        let results = std.buf.new<Value>()
+        eval_owned_into(mut ctx.ast, root, move decoded, mut results)?
+        for i in 0..results.len() { emit(mut ctx, results.get(i))? }
+    }
+}
+
+/// Evaluates one document and writes what the query makes of it, or holds it for `-s`.
+priv fn document(mut ctx: Ctx, doc: [u8], try_fast: bool) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let bad_surr: bool = doc.len != 0 && bad_pair(doc).is_some()
+    if try_fast && doc.len != 0 && !bad_surr && std.bytes.find_byte(doc, 0, doc.len, 127) == doc.len {
+        if ctx.slurp {
+            if slurp_map_at(mut ctx, doc, 0) is .Some(end) {
+                if skip_json_space(doc, end) == doc.len { return }
+                fail parse_fault("invalid JSON")
+            }
+        } else if direct_at(mut ctx, doc, 0, .Document)? is .Some(_) {
+            return
+        }
+    }
+    let (value, shallow) = if bad_surr { (loose_single(doc, ctx.depth_cap)?, false) } else { decode_document_strict(doc, ctx.depth_cap)? }
+    if ctx.slurp {
+        slurp_feed_checked(mut ctx, move value, shallow)
+        return
+    }
+    run_value_checked(mut ctx, move value, shallow)?
+}
+
+priv fn null_input(mut ctx: Ctx) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    run_value(mut ctx, Value.Null)?
+}
+
+/// Latch the first evaluation failure until the input closes. A later syntax
+/// error invalidates the entire array, just as it would before a buffered fold.
+priv fn slurp_feed(mut ctx: Ctx, move value: Value) needs { QueryHost } {
+    slurp_feed_checked(mut ctx, move value, false)
+}
+
+priv fn slurp_feed_checked(mut ctx: Ctx, move value: Value, shallow: bool) needs { QueryHost } {
+    if ctx.slurp_err is .Some(_) { drop_value_iter(move value); return }
+    if !shallow {
+        ctx.slurp_all_shallow = false
+        observe_value_depth(mut ctx.ast, value)
+    }
+    try {
+        match ctx.slurp_plan {
+            .Hold | .Collect => ctx.held.push(move value),
+            .Best { arg, which, rule, .. } => best_row(mut ctx.ast, arg, which, rule, move value, mut ctx.ordered)?,
+            .Groups { key, project, .. } => group_row(mut ctx.ast, key, project, move value, mut ctx.ordered)?,
+            .Reduce { id, .. } => {
+                let slot = ensure_fold(mut ctx.ast, id)?
+                reduce_row(mut ctx.ast, id, slot, move value)?
+            },
+            .Count { validate, .. } => {
+                if validate is .Some(id) { let _ = eval_count_unwrapped(mut ctx.ast, id, value)? }
+                ctx.slurp_count += 1
+            },
+            .Last { .. } => {
+                // A relaxed row is already decoded. A strict row only keeps
+                // bytes and replaces this slot without parsing the row twice.
+                ctx.last_doc.clear()
+                truncate_vec_values_iter(mut ctx.held, 0)
+                ctx.held.push(move value)
+                ctx.slurp_count += 1
+            },
+            .Nth { index, .. } => {
+                if ctx.slurp_count == index { ctx.held.push(move value) }
+                ctx.slurp_count += 1
+            },
+            .MapInto { map_steps, .. } => {
+                ctx.slurp_all_shallow = false
+                eval_pipe_steps_owned_into(mut ctx.ast, map_steps.view_of(), move value, mut ctx.held.items)?
+            },
+            .MapCount { map_steps, .. } => {
+                let (c, d) = eval_pipe_steps_count_depth(mut ctx.ast, map_steps.view_of(), value)?
+                ctx.slurp_count = checked_count_add(ctx.slurp_count, c)?
+                if c > 0 && d > ctx.slurp_max_depth { ctx.slurp_max_depth = d }
+            },
+        }
+    } catch {
+        err => {
+            truncate_vec_values_iter(mut ctx.held, 0)
+            ctx.ordered = ordered_new()
+            ctx.ast.folds.truncate(0)
+            ctx.slurp_err = .Some(err)
+        },
+    }
+}
+
+priv fn finish_slurp(mut ctx: Ctx) -> Value needs { QueryHost } fails { Fault } {
+    match ctx.slurp_plan {
+        .Hold | .Collect | .MapInto { .. } => {
+            let items = move ctx.held.items
+            ctx.held.items = std.buf.new<Value>()
+            if ctx.slurp_all_shallow { return list_of(move items) }
+            for i in 0..items.len() { observe_value_depth(mut ctx.ast, items.get(i)) }
+            guard_container_depth(mut ctx.ast, list_of(move items), 1)?
+        },
+        .Best { .. } => {
+            if ctx.ordered.buckets.len() == 0 { return Value.Null }
+            let best = ctx.ordered.buckets.items.pop()
+            move best.first
+        },
+        .Groups { project, .. } => ordered_groups(ctx.ordered, project)?,
+        .Reduce { id, .. } => {
+            let slot = ensure_fold(mut ctx.ast, id)?
+            let value = end_fold(mut ctx.ast, slot)?
+            ctx.ast.folds.truncate(slot)
+            move value
+        },
+        .Nth { .. } => ctx.held.pop() ?? Value.Null,
+        .Last { .. } => if ctx.slurp_count == 0 {
+            Value.Null
+        } else {
+            ctx.held.pop() ?? decode_document(ctx.last_doc.view_of(), ctx.depth_cap)?
+        },
+        .Count { .. } => number_of(ctx.slurp_count.to_f64()),
+        .MapCount { .. } => {
+            let _ = finish_virtual_array_depth(mut ctx.ast, ctx.slurp_count, ctx.slurp_max_depth)?
+            if ctx.slurp_count <= EXACT_INT_MAX.to_u64() { number_of(ctx.slurp_count.to_f64()) } else { Value.Number { value: std.json.Number { text: u64_text(ctx.slurp_count) } } }
+        },
+    }
+}
+
+priv fn slurped(mut ctx: Ctx) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let pending = move ctx.slurp_err
+    ctx.slurp_err = .None
+    if pending is .Some(err) { fail err }
+    let all_shallow = ctx.slurp_all_shallow && (ctx.slurp_plan is .Hold | .Collect | .MapInto { .. } | .Count { .. } | .MapCount { .. })
+    let value = finish_slurp(mut ctx)?
+    let rest = match ctx.slurp_plan {
+        .Hold | .Collect => {
+            run_value_checked(mut ctx, move value, all_shallow)?
+            return
+        },
+        .Reduce { tail, .. } | .Best { tail, .. } | .Groups { tail, .. }
+        | .Count { tail, .. } | .Last { tail } | .Nth { tail, .. }
+        | .MapInto { tail, .. } | .MapCount { tail, .. } => tail.clone(),
+    }
+    if rest.len() == 0 { emit(mut ctx, value)?; return }
+    let decoded = if all_shallow { move value } else { check_owned_depth_tracked(mut ctx.ast, move value, MAX_TREE_DEPTH)? }
+    // A generator after the fold can be unbounded, or fail after some output.
+    // Start it only once, using the same live sink as an ordinary document.
+    if multiple(ctx.ast.flow, ctx.ast.root) {
+        let start = rest.items.pop()
+        rest.reverse()
+        let conts = conts_of(ctx.ast, rest)
+        emit_pipeline(mut ctx, start, decoded, conts)?
+    } else {
+        let out = std.buf.new<Value>()
+        eval_pipe_steps_owned_into(mut ctx.ast, rest.view_of(), move decoded, mut out)?
+        for i in 0..out.len() { emit(mut ctx, out.get(i))? }
+    }
+}
+
+/// Commit one top-level array only after its closing bracket. An evaluation
+/// error is local to that document; syntax errors win over any pending result.
+priv fn finish_rows(mut ctx: Ctx) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let prior = output_status(ctx)
+    try {
+        slurped(mut ctx)?
+        ctx.last_failed = false
+    } catch {
+        err => {
+            if !(err.kind is .Runtime) { fail err }
+            report_runtime(mut ctx, err, prior)?
+        },
+    }
+    ctx.slurp_count = 0
+    ctx.slurp_max_depth = 0
+    ctx.slurp_all_shallow = true
+    ctx.last_doc.clear()
+    ctx.held.items = std.buf.new<Value>()
+    ctx.ordered = ordered_new()
+    ctx.ast.folds.truncate(0)
+}
+
+/// jq reports the number of newline-terminated lines already read, including
+/// the rest of the current line. Advance only for documents reaching the
+/// evaluator. Reuse the newline for adjacent documents on one long line.
+@derive(Copy)
+priv struct ReadLines { through: u64, total: u64 }
+
+priv fn document_line(mut lines: ReadLines, data: [u8], pos: u64) -> u64 {
+    if pos > lines.through {
+        lines.total += count_nl_fast(data[lines.through..pos])
+        let end = std.bytes.find_byte(data, pos, data.len, '\n')
+        lines.through = end
+        if end < data.len {
+            lines.total += 1
+            lines.through += 1
+        }
+    }
+    lines.total
+}
+
+/// Splits the buffered input chunk into documents via `std.json.Framer` (with single-pass
+/// zero-DOM fast paths when idle) and clears `c.buf` so streaming stays O(1) memory.
+priv fn pump(mut c: Cursor, eof: bool, mut ctx: Ctx) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let data: [u8] = c.buf.view_of()
+    let spec_at: u64 = std.bytes.find_byte2(data, 0u64, data.len, '\\', 127u8)
+    let bad_escape: bool = spec_at < data.len && bad_pair(data[spec_at..data.len]).is_some()
+    let chunk_has_del: bool = bad_escape || (spec_at < data.len && (data[spec_at] == 127u8 || std.bytes.find_byte(data, spec_at + 1u64, data.len, 127u8) < data.len))
+    let from: u64 = c.skip
+    let pos: u64 = from
+    let lines = ReadLines { through: from, total: c.line - 1 }
+    let pos_at: u64 = from
+    let pos_line: u64 = c.line
+    let pos_col: u64 = c.col
+    c.skip = 0u64
+    loop {
+        let was_idle = !c.fallback.active && c.framer.is_idle()
+        let at_doc_start: bool = pos == from
+        if was_idle {
+            let at: u64 = skip_json_space(data, pos)
+            pos = at
+            if at >= data.len { break }
+            // When a complete root array matches a zero-DOM `ArrayFastPlan` (such as
+            // `map(select(...))` or `[.[] | {...}]`), try it before entering row-by-row
+            // streaming; on fallback it leaves `ctx.out` untouched and falls through cleanly.
+            if eof && at_doc_start && !chunk_has_del && !ctx.slurp && (c.rows is .Outside) && (ctx.direct is .Array | .Document | .ByKey | .EditPath) && data[at] == '[' {
+                if direct_at(mut ctx, data, at, .Document)? is .Some(end) {
+                    ctx.last_failed = false
+                    pos = end
+                    continue
+                }
+            }
+            // A root array is a stream of the same rows as -s. Keep its separator
+            // state here and let the shared framer validate each complete element.
+            if !ctx.slurp && !(ctx.slurp_plan is .Hold) {
+                if c.rows is .Outside {
+                    if data[at] == '[' && ctx.depth_cap > 1 {
+                        c.rows = .First
+                        c.framer = document_framer(ctx.depth_cap - 1)
+                        pos += 1
+                        continue
+                    }
+                } else {
+                    if (data[at] == ']' && c.rows is .Next) || (data[at] == ',' && !(c.rows is .Separator)) {
+                        let (ln, col) = advance_pos(data[pos_at..at], pos_line, pos_col)
+                        let what = if data[at] == ']' { "Expected another array element" } else { "Expected value before ','" }
+                        fail parse_fault("${what} at line ${ln}, column ${col}")
+                    }
+                    if data[at] == ']' {
+                        pos += 1
+                        c.rows = .Outside
+                        c.framer = document_framer(ctx.depth_cap)
+                        ctx.ast.site.line = document_line(mut lines, data, pos)
+                        finish_rows(mut ctx)?
+                        continue
+                    }
+                    if c.rows is .Separator {
+                        if data[at] != ',' {
+                            // Give the malformed suffix to the ordinary token
+                            // reader, carrying only the fact that a value was
+                            // already seen. A split token can span more chunks.
+                            let (ln, col) = advance_pos(data[pos_at..at], pos_line, pos_col)
+                            let reader = json_reader(.Values, false, ctx.depth_cap)
+                            reader.line = ln
+                            reader.col = col - 1
+                            reader_open(mut reader, true)?
+                            reader.pending = .Some(.Null)
+                            c.fallback.reader = move reader
+                            c.fallback.active = true
+                            continue
+                        }
+                        c.rows = .Next
+                        pos += 1
+                        continue
+                    }
+                    c.rows = if data[at] == '{' || data[at] == '[' || data[at] == '"' { .Nested } else { .Scalar }
+                }
+            }
+            if !bad_escape && !chunk_has_del && (ctx.slurp_err is .None) && (ctx.slurp_plan is SlurpPlan.Count { validate: .None, .. }) && ctx.depth_cap >= 256u64 {
+                if !(c.rows is .Outside) {
+                    let cur: u64 = at
+                    let added: u64 = 0u64
+                    let saw_sep: bool = false
+                    loop {
+                        let ch: u8 = data[cur]; let dummy: bool = true
+                        let .Some(end) = (if ch == '"' || ch == '{' || ch == '[' { skip_val_iter(data, cur, 1u64) } else { skip_scalar_fast(data, cur, CleanTrack.Ignore, false, mut dummy) }) else { break }
+                        added += 1u64
+                        let p1: u64 = skip_ws_fast(data, end)
+                        if p1 >= data.len || data[p1] != ',' { cur = p1; saw_sep = true; break }
+                        cur = skip_ws_fast(data, p1 + 1u64)
+                        if cur >= data.len || data[cur] == ']' || data[cur] == ',' { break }
+                    }
+                    if added > 0u64 {
+                        ctx.slurp_count += added; c.rows = if saw_sep { ArrayPhase.Separator } else { ArrayPhase.Next }
+                        ctx.last_failed = false; pos = cur; continue
+                    }
+                } else if ctx.slurp && (data[at] == '{' || data[at] == '[' || data[at] == '"') {
+                    let cur: u64 = at
+                    let added: u64 = 0u64
+                    loop {
+                        let ch: u8 = data[cur]
+                        let st: WalkState = WalkState { present: 0u64, plain: 0u64, clean: true, dup_ok: true }
+                        let r: Option<u64> = if ch == '{' { skip_object_val(data, cur, 0u64, CleanTrack.Ignore, mut st, mut ctx.dup) } else { skip_val_iter(data, cur, 0u64) }
+                        let .Some(end) = r else { break }
+                        added += 1u64
+                        cur = skip_ws_fast(data, end)
+                        if cur >= data.len || (data[cur] != '{' && data[cur] != '[' && data[cur] != '"') { break }
+                    }
+                    if added > 0u64 { ctx.slurp_count += added; ctx.last_failed = false; pos = cur; continue }
+                }
+            }
+            let jumped: Option<u64> = if bad_escape || (data[at] != '[' && data[at] != '{' && data[at] != '"') {
+                .None
+            } else if ctx.slurp || !(c.rows is .Outside) {
+                slurp_map_at(mut ctx, data, at)
+            } else if chunk_has_del {
+                Option.None
+            } else {
+                let boundary: Boundary = if eof && at_doc_start && (ctx.direct is .Array) { Boundary.Document } else { Boundary.Chunk }
+                let direct_res: Option<u64> = direct_at(mut ctx, data, at, boundary)?
+                if direct_res is .None && eof && at_doc_start && from == 0u64 && (ctx.direct is .Identity { obj_only }) && !ctx.fmt.compact && !ctx.fmt.sorted && (!obj_only || data[at] == '{') {
+                    if fast_identity_pretty_doc(mut ctx, data)? { .Some(data.len) } else { .None }
+                } else {
+                    direct_res
+                }
+            }
+            // A fast-path hit is a document that succeeded (even with no output), so it clears
+            // the failure the document before it may have recorded: the last document decides.
+            if jumped is .Some(end) {
+                if !(c.rows is .Outside) { c.rows = .Separator }
+                ctx.last_failed = false
+                pos = end
+                continue
+            }
+        } else if pos >= data.len && !eof {
+            break
+        }
+        // The top-level framer requires whitespace after a scalar. Inside
+        // an array the comma or close ends it, including across a chunk split.
+        let boundary = if c.rows is .Scalar {
+            let end = std.bytes.find_byte2(data, pos, data.len, ',', ']')
+            if pos < end { std.bytes.find_byte2(data, pos + 1, end, ':', '}') } else { end }
+        } else { data.len }
+        let tail: [u8] = data[pos..boundary]
+        // The framer's stream offset is the absolute position of `tail`'s first byte, so an
+        // error's offset minus this is its index in `tail` — even when a fast path skipped
+        // bytes or `pump` skipped whitespace before feeding it.
+        let fed_before: u64 = c.framer.stream_offset()
+        let cap = if c.rows is .Outside { ctx.depth_cap } else { ctx.depth_cap - 1 }
+        let outcome = read_frame(mut c.framer, mut c.fallback, tail, eof, boundary < data.len,
+            data[pos_at..pos], pos_line, pos_col, cap)?
+        match outcome {
+            .Relaxed { consumed } => {
+                if was_idle {
+                    pos_line = c.fallback.line
+                    pos_col = c.fallback.col
+                    pos_at = pos
+                }
+                let value = c.fallback.reader.ready.pop()
+                pos += consumed
+                if ctx.slurp || !(c.rows is .Outside) {
+                    if !(c.rows is .Outside) { c.rows = .Separator }
+                    slurp_feed(mut ctx, move value)
+                } else {
+                    ctx.ast.site.line = document_line(mut lines, data, pos)
+                    deliver(mut ctx, move value)?
+                }
+            },
+            .Value { span, consumed } => {
+                let doc: [u8] = c.framer.value(tail, span)
+                let start = pos
+                pos = pos + consumed
+                if (bad_escape || span is .Buffered) && bad_pair(doc).is_some() {
+                    let (ln, col) = if was_idle { advance_pos(data[pos_at..start], pos_line, pos_col) }
+                        else { (c.fallback.line, c.fallback.col) }
+                    let r = json_reader(.Values, false, cap)
+                    r.line = ln
+                    r.col = col - 1
+                    let at = 0u64
+                    let _ = read_json(mut r, doc, mut at, true)?
+                    fail syntax(r, PAIR_ERROR)
+                }
+                if ctx.slurp || !(c.rows is .Outside) {
+                    if !(c.rows is .Outside) { c.rows = .Separator }
+                    if !(ctx.slurp_err is .None) { continue }
+                    match ctx.slurp_plan {
+                        SlurpPlan.Count { validate: .None, .. } => { ctx.slurp_count += 1; continue },
+                        SlurpPlan.Last { .. } => {
+                            ctx.last_doc.clear()
+                            truncate_vec_values_iter(mut ctx.held, 0)
+                            ctx.last_doc.push_bytes(doc)
+                            ctx.slurp_count = ctx.slurp_count + 1u64
+                            continue
+                        },
+                        SlurpPlan.Nth { index, .. } => if ctx.slurp_count != index {
+                            ctx.slurp_count = ctx.slurp_count + 1u64
+                            continue
+                        },
+                        _ => (),
+                    }
+                }
+                if !(c.rows is .Outside) {
+                    let (value, shallow) = if bad_escape || span is .Buffered {
+                        (decode_document(doc, ctx.depth_cap - 1)?, false)
+                    } else {
+                        decode_document_strict(doc, ctx.depth_cap - 1)?
+                    }
+                    slurp_feed_checked(mut ctx, move value, shallow)
+                    continue
+                }
+                let try_fast: bool = match span {
+                    .Chunk { .. } => {
+                        // Array projections and pretty identity need a complete span.
+                        let framed = (ctx.direct is .Array) || ((ctx.direct is .Identity) && !ctx.fmt.compact);
+                        !chunk_has_del && (!was_idle || framed)
+                    },
+                    .Buffered { .. } => true,
+                }
+                // jq reports a runtime error per input document and keeps going; the last
+                // document's outcome then decides the exit code. Parse and I/O faults still
+                // end the run.
+                let prior = output_status(ctx)
+                try {
+                    document(mut ctx, doc, try_fast)?
+                    ctx.last_failed = false
+                } catch {
+                    Fault { kind: .Runtime, msg, path } => {
+                        ctx.ast.site.line = document_line(mut lines, data, pos)
+                        report_runtime(mut ctx, Fault { kind: .Runtime, msg, path }, prior)?
+                    },
+                    other => fail other,
+                }
+            },
+            .NeedMore => {
+                if was_idle { pos_at = pos; pos_line = c.fallback.line; pos_col = c.fallback.col }
+                break
+            },
+            .Eof => break,
+            .TooLarge { at } => fail parse_fault(parse_at("invalid JSON", data, pos_at, pos, fed_before, pos_line, pos_col, at)),
+        }
+    }
+    if eof && !ctx.slurp && (c.rows is .Outside) && c.framer.is_idle() && !c.fallback.active {
+        c.buf.clear()
+        return
+    }
+    // Every byte of the chunk is either framed or carried into the next chunk, so the position
+    // the next chunk starts at is this chunk's end.
+    let (line, col) = advance_pos(data[pos_at..data.len], pos_line, pos_col)
+    if eof && !(c.rows is .Outside) {
+        fail parse_fault("Unfinished JSON term at EOF at line ${line}, column ${col - 1}")
+    }
+    if ctx.slurp { ctx.ast.site.line = line - 1 }
+    c.line = line
+    c.col = col
+    c.buf.clear()
+}
+
+/// jq counts bytes, including the trailing byte of a multibyte character.
+/// Count newlines in bulk; on a single-line array never walk back to its start.
+priv fn advance_pos(data: [u8], line: u64, column: u64) -> (u64, u64) {
+    let lines = count_nl_fast(data)
+    if lines == 0 { return (line, column + data.len) }
+    let start = data.len
+    while start > 0 && data[start - 1] != '\n' { start -= 1 }
+    (line + lines, 1 + data.len - start)
+}
+
+/// `label at line L, column C`: the location jq names beside a parse error. `at` is the framer's
+/// offset in the stream, `base` (`stream_offset` before the feed) where the fed chunk began in
+/// it, and `pos`/`line`/`column` place `data[from..]` inside the input.
+priv fn parse_at(label: str, data: [u8], from: u64, pos: u64, base: u64, line: u64, column: u64, at: u64) -> str {
+    let delta: u64 = if at > base { at - base } else { 0u64 }
+    let stop: u64 = if pos + delta < data.len { pos + delta } else { data.len }
+    let (ln, col) = advance_pos(data[from..stop], line, column)
+    "${label} at line ${ln}, column ${col}"
+}
+
+priv fn close_opt_fd(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(handle) => { let _ = try std.sys.Fs.close(move handle) },
+        .None => (),
+    }
+}
+
+priv fn stat_opt_fd(fd: Option<std.os.Fd>) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match fd {
+        .Some(handle) => try { .Some(std.sys.Fs.stat_fd(handle)?) } catch { std.sys.IoError { .. } => .None },
+        .None => .None,
+    }
+}
+
+priv fn read_stream_chunk(fd: Option<std.os.Fd>, mut buf: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match fd {
+        .None => std.sys.Stdio.read_in(mut buf)?,
+        .Some(handle) => std.sys.Fs.read_some(handle, mut buf)?,
+    }
+}
+
+/// Shared JSON chunk loop for stdin (`fd = None`, `flush_short = true`) and open files.
+/// When `whole` is true, accumulates up to `hint_cap` bytes before pumping so `direct_at` runs in
+/// one pass, pumping any buffered prefix before propagating a read error.
+priv fn read_json_loop(
+    fd: Option<std.os.Fd>,
+    flush_short: bool,
+    whole: bool,
+    hint_cap: u64,
+    probe_len: u64,
+    probe_cap: u64,
+    mut c: Cursor,
+    mut ctx: Ctx,
+) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { std.sys.IoError, Fault } {
+    let buffer_whole: bool = whole
+    let cap: u64 = hint_cap
+    let pending_probe: u64 = probe_len
+    let out_tty: bool = flush_short && !ctx.slurp && std.sys.Stdio.is_tty(1)
+    loop {
+        let read_res: Result<u64, std.sys.IoError> = try {
+            .Ok(read_stream_chunk(fd, mut c.buf)?)
+        } catch {
+            err => .Err(err),
+        }
+        let got: u64 = match read_res {
+            .Ok(value) => value,
+            .Err(err) => {
+                if buffer_whole && c.buf.len() > 0u64 && bom_gate(mut c, false)? {
+                    pump(mut c, false, mut ctx)?
+                }
+                fail err
+            },
+        }
+        if got == 0u64 { break }
+        if buffer_whole {
+            if c.buf.len() <= cap { continue }
+            buffer_whole = false
+        }
+        if !bom_gate(mut c, false)? { continue }
+        if pending_probe > 0u64 {
+            let v: [u8] = c.buf.view_of()
+            let at: u64 = skip_json_space(v, c.skip)
+            if at < v.len {
+                let want_len: u64 = pending_probe
+                pending_probe = 0u64
+                if (v[at] == '{' || v[at] == '[') && skip_val_iter(v, at, 0u64) is .None {
+                    let need: u64 = want_len + std.sys.READ_SPARE
+                    if need > c.buf.cap() { c.buf.reserve(need - c.buf.len()) }
+                    buffer_whole = true
+                    cap = probe_cap
+                    continue
+                }
+            }
+        }
+        pump(mut c, false, mut ctx)?
+        if flush_short && !ctx.slurp && (got < IN_CHUNK || out_tty) { flush(mut ctx)? }
+    }
+    if bom_gate(mut c, true)? { pump(mut c, true, mut ctx)? }
+}
+
+/// Reads standard input to its end, one chunk at a time.
+priv fn read_stdin(mut c: Cursor, mut ctx: Ctx) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { Fault } {
+    let none: Option<std.os.Fd> = .None
+    defer { close_opt_fd(move none) }
+    try {
+        read_json_loop(none, true, false, 0u64, 0u64, 0u64, mut c, mut ctx)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io("<stdin>", kind.message()),
+        _ => ?,
+    }
+}
+
+/// Reads one file (or FIFO/pipe) to its end, one chunk at a time; the descriptor closes on
+/// every path via `defer`.
+priv const READ_WHOLE_HINT_MAX: u64 = 16_777_216u64;
+priv const ADAPTIVE_WHOLE_MAX: u64 = 134_217_728u64;
+
+priv fn read_file(path: std.path.OsPath, mut c: Cursor, mut ctx: Ctx) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { Fault } {
+    read_file_with_caps(path, mut c, mut ctx, READ_WHOLE_HINT_MAX, ADAPTIVE_WHOLE_MAX)?
+}
+
+/// Reads one file to EOF. For eligible direct plans on regular files with `stat_fd` size
+/// `<= hint_cap`, allocates exact hinted capacity plus EOF headroom and buffers until EOF
+/// (or `c.buf.len() > hint_cap` if the file grows) so `direct_at` runs in one pass without
+/// `std.json.Framer` copying. Any valid buffered prefix is pumped before propagating a read error.
+priv fn read_file_with_hint_cap(path: std.path.OsPath, mut c: Cursor, mut ctx: Ctx, hint_cap: u64) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { Fault } {
+    read_file_with_caps(path, mut c, mut ctx, hint_cap, 0u64)?
+}
+
+priv fn read_file_with_caps(path: std.path.OsPath, mut c: Cursor, mut ctx: Ctx, hint_cap: u64, adaptive_cap: u64) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { Fault } {
+    try {
+        let opt_fd: Option<std.os.Fd> = .Some(std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?)
+        defer { close_opt_fd(move opt_fd) }
+        let buffer_whole: bool = false
+        let probe_len: u64 = 0u64
+        if !ctx.unbuffered && c.buf.len() == 0u64 && !(ctx.direct is .General) {
+            let st_opt: Option<std.sys.Stat> = stat_opt_fd(opt_fd)
+            if st_opt is .Some(st) && (st.kind is std.sys.FileKind.File) && st.len > 0u64 {
+                if hint_cap > 0u64 && st.len <= hint_cap {
+                    // Include READ_SPARE headroom so the confirming EOF read_some does not reallocate.
+                    let need: u64 = st.len + std.sys.READ_SPARE
+                    if need > c.buf.cap() { c.buf = std.bytes.Bytes.with_capacity(need) }
+                    buffer_whole = true
+                } else if adaptive_cap > hint_cap && st.len <= adaptive_cap && (ctx.direct is .Identity | .Array | .Document | .EditPath) && (ctx.slurp_plan is .Hold | .MapInto | .MapCount) {
+                    // Single large document probe: after the first chunk, only buffer whole if doc 0 exceeds the chunk.
+                    probe_len = st.len
+                }
+            }
+        }
+        read_json_loop(opt_fd, false, buffer_whole, hint_cap, probe_len, adaptive_cap, mut c, mut ctx)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io(path.display_safe(), kind.message()),
+        _ => ?,
+    }
+}
+
+/// `-R`: each line of input is a string. A trailing newline does not make a final empty line,
+/// a line split across chunks is joined before it is emitted, and invalid UTF-8 becomes U+FFFD.
+priv fn take_line(mut rest: std.bytes.Bytes, tail: [u8]) -> Value {
+    if rest.len() == 0u64 {
+        return Value.Str { value: jq_text(tail) }
+    }
+    rest.push_bytes(tail)
+    let view: [u8] = rest.view_of()
+    let line: str = jq_text(view)
+    rest.clear()
+    Value.Str { value: line }
+}
+
+/// Runs the query once on one raw line and writes every value it makes. A runtime error is
+/// reported per line and the next line still runs, the same recovery JSON documents get.
+priv fn deliver(mut ctx: Ctx, move v: Value) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    deliver_checked(mut ctx, move v, false)?
+}
+
+/// Committed `-e` exit-status state after the last input that finished without failing.
+@derive(Copy)
+priv enum OutputStatus { Empty, Falsy, Truthy }
+
+priv fn output_status(ctx: Ctx) -> OutputStatus {
+    if !ctx.produced { .Empty } else if ctx.last_truthy { .Truthy } else { .Falsy }
+}
+
+priv fn deliver_checked(mut ctx: Ctx, move v: Value, shallow: bool) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let prior = output_status(ctx)
+    try {
+        run_value_checked(mut ctx, move v, shallow)?
+        ctx.last_failed = false
+    } catch {
+        err => {
+            if !(err.kind is .Runtime) { fail err }
+            report_runtime(mut ctx, err, prior)?
+        },
+    }
+}
+
+priv fn report_runtime(
+    mut ctx: Ctx, err: Fault, prior: OutputStatus,
+) needs { std.sys.Stdio } fails { Fault } {
+    flush(mut ctx)?
+    let site = ctx.ast.site
+    let at = if site.name.len == 0 { "<unknown>" } else { "${site.name}:${site.line}" }
+    let n = ctx.ast.error_values.len()
+    let note = if n == 0 || ctx.ast.error_values[n - 1] is .Str { "" } else { " (not a string)" }
+    let end = std.bytes.find_byte(err.msg, 0, err.msg.len, 0)
+    let text = err.msg[0..end]
+    std.sys.Stdio.eprintln("jq: error (at ${at})${note}: ${text}")
+    clear_error_values(mut ctx.ast)
+    // Preserve `-e` status from the last completed input; partial output from this failing input
+    // does not count, matching jq.
+    ctx.produced = !(prior is .Empty)
+    ctx.last_truthy = prior is .Truthy
+    ctx.last_failed = true
+}
+
+/// Feeds one chunk of raw input: complete lines run now, and the unfinished tail waits in `rest`.
+/// With `-s` the bytes collect in `whole` instead, the whole input becoming one string.
+priv fn raw_chunk(mut ctx: Ctx, data: [u8], mut rest: std.bytes.Bytes, mut whole: std.bytes.Bytes) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if ctx.slurp {
+        ctx.ast.site.line += count_nl_fast(data)
+        whole.push_bytes(data)
+        return
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < data.len {
+        if data[i] == 10u8 {
+            ctx.ast.site.line += 1
+            let line: Value = take_line(mut rest, data[start..i])
+            deliver(mut ctx, move line)?
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < data.len { rest.push_bytes(data[start..data.len]) }
+}
+
+/// Ends raw input: the last unterminated line, or the whole text under `-s`.
+priv fn raw_end(mut ctx: Ctx, mut rest: std.bytes.Bytes, whole: std.bytes.Bytes) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if ctx.slurp {
+        let view: [u8] = whole.view_of()
+        deliver(mut ctx, Value.Str { value: jq_text(view) })?
+        return
+    }
+    if rest.len() > 0u64 {
+        let view: [u8] = rest.view_of()
+        deliver(mut ctx, Value.Str { value: jq_text(view) })?
+    }
+}
+
+/// Shared raw-text (`-R`) chunk loop for stdin (`fd = None`) and open files.
+priv fn raw_stream_loop(
+    fd: Option<std.os.Fd>,
+    mut ctx: Ctx,
+    mut rest: std.bytes.Bytes,
+    mut whole: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { std.sys.IoError, Fault } {
+    // Raw text is never framed, so its buffer carries no depth bound.
+    let c: Cursor = Cursor.new()
+    loop {
+        let got: u64 = read_stream_chunk(fd, mut c.buf)?
+        if got == 0u64 { break }
+        raw_chunk(mut ctx, c.buf.view_of(), mut rest, mut whole)?
+        c.buf.clear()
+    }
+}
+
+/// Reads standard input as raw text (`-R`) into the run's line buffer `rest` and whole-text
+/// buffer `whole`, one chunk at a time.
+priv fn raw_stream_stdin(mut ctx: Ctx, mut rest: std.bytes.Bytes, mut whole: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { Fault } {
+    let none: Option<std.os.Fd> = .None
+    defer { close_opt_fd(move none) }
+    try {
+        raw_stream_loop(none, mut ctx, mut rest, mut whole)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io("<stdin>", kind.message()),
+        _ => ?,
+    }
+}
+
+/// Reads one file as raw text (`-R`) into `rest`/`whole`; the descriptor closes on every path.
+priv fn raw_stream_file(path: std.path.OsPath, mut ctx: Ctx, mut rest: std.bytes.Bytes, mut whole: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio, QueryHost } fails { Fault } {
+    try {
+        let opt_fd: Option<std.os.Fd> = .Some(std.sys.Fs.open_os(path, std.sys.OpenHow.Read)?)
+        defer { close_opt_fd(move opt_fd) }
+        raw_stream_loop(opt_fd, mut ctx, mut rest, mut whole)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io(path.display_safe(), kind.message()),
+        _ => ?,
+    }
+}

@@ -1,0 +1,845 @@
+/// Private-fold tracking, owner-type lineage lookup, and owner-home recomputation.
+namespace blood.ingest;
+
+/// File-scoped visibility context shared while resolving companion-owner types.
+priv struct FoldSite { file: str, pkg: blood.PackageId, trust: Option<blood.PackageTrust> }
+
+priv fn sv3_fold_site_path(pkgs: Vec<blood.PkgMeta>, file: str) -> FoldSite {
+    FoldSite { file: file.clone(), pkg: pkg_id_of_path(pkgs, file), trust: sv3_owner_trust(pkgs, file) }
+}
+
+priv fn sv3_fold_site(pkgs: Vec<blood.PkgMeta>, origin: UnitOrigin) -> FoldSite {
+    let file = UnitOrigin.path(origin)
+    FoldSite { pkg: pkg_id_of_path(pkgs, file), trust: sv3_owner_trust(pkgs, file), file }
+}
+
+priv fn sv3_is_nominal_out(kind: blood.OutKind) -> bool { kind is blood.OutKind.Struct || kind is blood.OutKind.Enum }
+
+priv fn sv3_decl_lineage(lins: Vec<Lineage>, item_idx: u32) -> Lineage {
+    let pos = item_idx.to_u64()
+    if pos < lins.len() { lins[pos] } else { zero_lineage() }
+}
+
+/// Inline `@derive` primaries (direct and 1-hop expanded) and optional `source_lin -> item_lin` links.
+priv struct InlineClaimIndex { primaries: Set<Lineage> = Set.new(), source_parent: Map<Lineage, Lineage> = Map.new() }
+
+/// Collect direct `ClaimOwner.Inline` claims and 1-hop `synth.expanded` stubs whose `source_lin`
+/// is inline, filtered to `want_primaries` (a pure query-domain filter so callers skip unrelated
+/// inline derives). When `need_source_parent` is set, also records `source_lin -> lins[item]` when
+/// `item` is in bounds (an out-of-bounds `item` still marks `source_lin` inline across all callers).
+priv fn sv3_collect_inline_claims(infos: Vec<M1FileInfo>, own_lins: Vec<Vec<Lineage>>, synth: SynthPlan, want_primaries: Set<Lineage>, need_source_parent: bool) -> InlineClaimIndex {
+    let out = InlineClaimIndex {}
+    let expanded_sources: Set<Lineage> = Set.new()
+    for ex in synth.expanded {
+        if need_source_parent || want_primaries.contains(ex.lineage) {
+            let _ = expanded_sources.insert(ex.source_lin)
+        }
+    }
+    if want_primaries.len() == 0 && expanded_sources.len() == 0 { return out }
+    let inline_sources: Set<Lineage> = Set.new()
+    for i in 0..infos.len() {
+        let lins = own_lins[i]
+        if infos[i].claims.len() == 0 { continue }
+        for d in infos[i].decls {
+            let .Some(ci) = d.claim else { continue }
+            let ClaimHead { owner: ClaimOwner.Inline { item }, .. } = infos[i].claims[ci.to_u64()] else { continue }
+            let lin = sv3_decl_lineage(lins, d.item_idx)
+            if lin == zero_lineage() { continue }
+            if want_primaries.contains(lin) { let _ = out.primaries.insert(lin) }
+            if expanded_sources.contains(lin) {
+                let _ = inline_sources.insert(lin)
+                if need_source_parent && item.to_u64() < lins.len() {
+                    out.source_parent.insert(lin, lins[item.to_u64()])
+                }
+            }
+        }
+    }
+    if inline_sources.len() > 0 && want_primaries.len() > 0 {
+        for ex in synth.expanded {
+            if want_primaries.contains(ex.lineage) && inline_sources.contains(ex.source_lin) {
+                let _ = out.primaries.insert(ex.lineage)
+            }
+        }
+    }
+    out
+}
+
+/// Whether `owner_lin` belongs to the same inline claim as a companion targeting `parent_lin`
+/// under `primary_lin`: either `owner_lin` equals an eligible `parent_lin`, or `owner_lin` is a
+/// synthetic companion emitted by the same `primary_lin`.
+///
+/// Callers supply `parent_lin` and `owner_primary` already scoped to their bind-namespace context
+/// (`sv3_recompute_all_owner_homes` folds from immutable `ix.entries` namespaces, while
+/// `sv3_inline_owner_matches_bind` rebases in place and masks entries whose recorded bind namespace
+/// no longer matches `proj_ns`).
+priv fn sv3_same_inline_claim(
+    owner_lin: Lineage,
+    parent_lin: Option<Lineage>,
+    primary_lin: Lineage,
+    owner_primary: Option<Lineage>,
+) -> bool {
+    (parent_lin is .Some(pl) && owner_lin == pl)
+        || (owner_primary is .Some(op) && op == primary_lin)
+}
+
+/// Lineage of `(owner_ns, owner_leaf)` when it resolves to a live companion-owner type in `site.pkg`
+/// visible to a declaration in `(site.file, lexical, site.trust)`: public in the same package,
+/// private in the same file, or a namespace-sibling private in `lexical` on the same side of the
+/// realm bridge.
+priv fn sv3_owner_type_lineage(
+    ix: NameIndex,
+    pkgs: Vec<blood.PkgMeta>,
+    site: FoldSite,
+    lexical: str,
+    owner_ns: str,
+    owner_leaf: str,
+) -> Option<Lineage> {
+    if ix.type_owners.len() == 0 || owner_leaf == "" { return Option<Lineage>.None }
+    let pub_key = BindKey.Item { scope: VisScope.Public, ns: owner_ns.clone(), name: owner_leaf.clone() }
+    if ix.entries.get_view(pub_key) is .Some(entry) {
+        if pkg_id_of_path(pkgs, UnitOrigin.path(entry.owner)) == site.pkg && ix.type_owners.contains(entry.lineage) {
+            return Option<Lineage>.Some(entry.lineage)
+        }
+    }
+    let priv_key = BindKey.Item { scope: VisScope.Private { unit_path: site.file.clone() }, ns: owner_ns.clone(), name: owner_leaf.clone() }
+    if ix.entries.get_view(priv_key) is .Some(entry) && ix.type_owners.contains(entry.lineage) {
+        return Option<Lineage>.Some(entry.lineage)
+    }
+    if owner_ns == lexical && ix.privs.len() > 0 {
+        let pk = NsShortKey { pkg: site.pkg, ns: owner_ns.clone(), short: owner_leaf.clone() }
+        if ix.privs.get_view(pk) is .Some(po) && ix.type_owners.contains(po.lineage) {
+            if (!po.file_only || po.file == site.file) && ix_probe_priv_owner(po.file, po.lineage, po.trust, site.file, owner_ns, owner_leaf, site.trust) is .Hit {
+                return Option<Lineage>.Some(po.lineage)
+            }
+        }
+    }
+    Option<Lineage>.None
+}
+
+priv fn sv3_dot_count(s: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.len {
+        if s.byte(i) == '.' { n += 1u64 }
+    }
+    n
+}
+
+priv fn sv3_has_priv_fold_track(ix: NameIndex) -> bool {
+    ix.priv_fold_lex.len() > 0 || ix.priv_fold_deps.len() > 0
+}
+
+priv fn sv3_clear_priv_fold_track(mut ix: NameIndex, key: BindKey) {
+    if ix.priv_fold_lex.len() > 0 { let _ = ix.priv_fold_lex.remove(key) }
+    if ix.priv_fold_deps.len() > 0 { let _ = ix.priv_fold_deps.remove(key) }
+}
+
+/// Record `key`'s lexical namespace in `priv_fold_lex`, clearing any `priv_fold_deps` entry so a
+/// key never occupies both tracking maps at once.
+priv fn sv3_set_priv_fold_lex(mut ix: NameIndex, key: BindKey, lexical: str) {
+    if ix.priv_fold_deps.len() > 0 { let _ = ix.priv_fold_deps.remove(key) }
+    ix.priv_fold_lex.insert(key.clone(), lexical.clone())
+}
+
+/// Record `key`'s synthetic dependency in `priv_fold_deps`, clearing any `priv_fold_lex` entry so
+/// a key never occupies both tracking maps at once.
+priv fn sv3_set_priv_fold_deps(mut ix: NameIndex, key: BindKey, move dep: PrivFoldDep) {
+    if ix.priv_fold_lex.len() > 0 { let _ = ix.priv_fold_lex.remove(key) }
+    ix.priv_fold_deps.insert(key.clone(), move dep)
+}
+
+priv fn sv3_priv_key_file_only(ix: NameIndex, pkgs: Vec<blood.PkgMeta>, key: BindKey) -> bool {
+    match key {
+        BindKey.Item { scope: VisScope.Private { unit_path }, ns, name } => {
+            let pk = NsShortKey { pkg: pkg_id_of_path(pkgs, unit_path), ns: ns.clone(), short: name.clone() }
+            ix.privs.get_view(pk) is .Some(owner) && owner.file == unit_path && owner.file_only
+        }
+        _ => false
+    }
+}
+
+priv fn sv3_priv_parent_file_only(
+    ix: NameIndex,
+    pkgs: Vec<blood.PkgMeta>,
+    parent_key: Option<BindKey>,
+    parent_lin: Lineage,
+    ns: str,
+) -> bool {
+    match parent_key {
+        .Some(pk) => sv3_priv_key_file_only(ix, pkgs, pk)
+        .None => ix.owner_homes.get_view(parent_lin) is .Some(h) && sv3_is_strict_ns_prefix(h, ns)
+    }
+}
+
+priv const SV3_ENTRY_LIN_LINEAR_LIMIT: u64 = 16u64
+priv const SV3_ENTRY_LIN_INDEX_MISSES: u64 = 4u64
+priv const SV3_DET_STRATUM_LINEAR_LIMIT: u64 = 16u64
+
+/// Lazy `Lineage -> first entry index` table over an immutable `NameIndex.entries`, preserving
+/// first-wins scan order without cloning keys up front.
+priv struct EntryLineageIndex {
+    built: bool = false
+    misses: u64 = 0u64
+    by_lin: Map<Lineage, u64> = Map.new<Lineage, u64>()
+}
+
+priv fn sv3_find_parent_key(
+    ix: NameIndex,
+    parent_keys: Map<Lineage, BindKey>,
+    mut entry_index: EntryLineageIndex,
+    parent_lin: Lineage,
+) -> Option<BindKey> {
+    if parent_keys.get_cloned(parent_lin) is .Some(k) { return .Some(k) }
+    let n = ix.entries.len()
+    if n == 0u64 { return .None }
+    if !entry_index.built {
+        if n <= SV3_ENTRY_LIN_LINEAR_LIMIT || entry_index.misses < SV3_ENTRY_LIN_INDEX_MISSES {
+            if n > SV3_ENTRY_LIN_LINEAR_LIMIT { entry_index.misses += 1u64 }
+            for ei in 0..n {
+                if ix.entries.values.get(ei).lineage == parent_lin {
+                    return .Some(ix.entries.keys.get(ei).clone())
+                }
+            }
+            return .None
+        }
+        entry_index.built = true
+        entry_index.by_lin.reserve(n)
+        for ei in 0..n {
+            let _ = entry_index.by_lin.ensure(ix.entries.values.get(ei).lineage, ei)
+        }
+    }
+    if entry_index.by_lin.get_cloned(parent_lin) is .Some(ei) {
+        .Some(ix.entries.keys.get(ei).clone())
+    } else { .None }
+}
+
+priv fn sv3_eval_priv_fold_lex(
+    ix: NameIndex,
+    pkgs: Vec<blood.PkgMeta>,
+    has_owners: bool,
+    file: str,
+    ns: str,
+    lexical: str,
+) -> bool {
+    if !has_owners || ns == "" || ns == lexical { return false }
+    sv3_fold_one_hop(ix, pkgs, sv3_fold_site_path(pkgs, file), ns, lexical) is .Some
+}
+
+/// `ix_priv_set_file_only`, toggling the key in `flipped` on each real change. `file_only` is a
+/// bool, so however often a refresh's fixed point flips a key, `flipped` ends holding exactly the
+/// keys whose value differs from before the first call.
+priv fn sv3_set_priv_file_only(mut ix: NameIndex, mut flipped: Set<BindKey>, pkgs: Vec<blood.PkgMeta>, file: str, ns: str, name: str, file_only: bool) -> bool {
+    if !ix_priv_set_file_only(mut ix, pkg_id_of_path(pkgs, file), file, ns, name, file_only) { return false }
+    let key = BindKey.Item { scope: VisScope.Private { unit_path: file.clone() }, ns: ns.clone(), name: name.clone() }
+    if !flipped.insert(key.clone()) { let _ = flipped.remove(key) }
+    true
+}
+
+/// Record each live key in `flipped` in `diff.changed` once: its text may be unchanged, but
+/// which files can see it did change. A key pruned from `ix.entries` is already recorded.
+/// Returns the keys this call added: no staged edit recorded them, so only their visibility changed.
+priv fn sv3_record_file_only_flips(ix: NameIndex, mut diff: IndexDiff, flipped: Set<BindKey>) -> Set<BindKey> {
+    if flipped.len() == 0 { return Set.new<BindKey>() }
+    let added = Set.with_capacity<BindKey>(flipped.len())
+    let pending: Vec<BindKey> = Vec.with_capacity<BindKey>(flipped.len())
+    for k in flipped.items_view() {
+        if ix.entries.contains(k) {
+            pending.push(k.clone())
+            let _ = added.insert(k.clone())
+        }
+    }
+    sv3_append_new_changes(mut diff, move pending, mut added)
+    added
+}
+
+/// Staged private keys whose `PrivOwner.file_only` is set before M1 re-seeds them as `false`.
+priv fn sv3_staged_priv_file_only(ix: NameIndex, infos: Vec<M1FileInfo>, pkgs: Vec<blood.PkgMeta>) -> Set<BindKey> {
+    let out = Set.new<BindKey>()
+    for info in infos {
+        for d in info.decls {
+            if sv3_priv_key_file_only(ix, pkgs, d.key) { let _ = out.insert(d.key.clone()) }
+        }
+    }
+    out
+}
+
+/// Seed `flipped` with each staged key whose `file_only` M1 left different from `prior`, so the
+/// refresh's toggles end on exactly the keys whose visibility net-changed: a `true` key M1 reset
+/// and the refresh set back cancels out, and one the refresh leaves `false` stays flipped.
+priv fn sv3_seed_staged_file_only_flips(ix: NameIndex, infos: Vec<M1FileInfo>, pkgs: Vec<blood.PkgMeta>, prior: Set<BindKey>, mut flipped: Set<BindKey>) {
+    for info in infos {
+        for d in info.decls {
+            if prior.contains(d.key) != sv3_priv_key_file_only(ix, pkgs, d.key) { let _ = flipped.insert(d.key.clone()) }
+        }
+    }
+}
+
+/// Record `file_only`, `priv_fold_lex`, and `priv_fold_deps` across `synth.companions`,
+/// `synth.expanded`, and `synth.forwards` so `PrivOwner.file_only` matches `projection.ns != key.ns`
+/// after `sv3_fold_synth_projections` and `sv3_rebase_synth_projections`, and stays updated across
+/// incremental `stage_mounted` edits when a parent or enclosing owner flips visibility.
+priv fn sv3_mark_synth_priv_file_only(
+    mut ix: NameIndex,
+    infos: Vec<M1FileInfo>,
+    own_lins: Vec<Vec<Lineage>>,
+    synth: SynthPlan,
+    pkgs: Vec<blood.PkgMeta>,
+    mut flipped: Set<BindKey>,
+) {
+    if synth.companions.len() == 0 && synth.expanded.len() == 0 && synth.forwards.len() == 0 { return }
+    let need_priv_refresh = false
+    let has_priv_synth = false
+    let want_primaries: Set<Lineage> = Set.new()
+    for comp in synth.companions {
+        if sv3_is_nominal_out(comp.kind) { need_priv_refresh = true }
+        if comp.key is BindKey.Item { scope: VisScope.Private { .. }, .. } {
+            has_priv_synth = true
+            let _ = want_primaries.insert(comp.primary_lin)
+        }
+    }
+    has_priv_synth = has_priv_synth || for ex in synth.expanded {
+        if ex.key is BindKey.Item { scope: VisScope.Private { .. }, .. } { break true }
+    } else { false }
+    has_priv_synth = has_priv_synth || for fwd in synth.forwards {
+        if fwd.key is BindKey.Item { scope: VisScope.Private { .. }, .. } { break true }
+    } else { false }
+    if has_priv_synth {
+        let inline_claims = sv3_collect_inline_claims(infos, own_lins, synth, want_primaries, true)
+        let local_comp_lins: Set<Lineage> = Set.new()
+        let parent_keys: Map<Lineage, BindKey> = Map.new()
+        for i in 0..infos.len() {
+            let lins = own_lins[i]
+            for d in infos[i].decls {
+                let lin = sv3_decl_lineage(lins, d.item_idx)
+                if lin == zero_lineage() { continue }
+                if d.claim is .None && d.key is BindKey.Item { scope: VisScope.Private { .. }, .. } {
+                    parent_keys.insert(lin, d.key.clone())
+                }
+                if d.key is BindKey.Item { ns, .. } && d.projection is .Some(proj) && proj.ns != ns {
+                    let _ = local_comp_lins.insert(lin)
+                }
+            }
+        }
+        let want_comp_keys = synth.forwards.len() > 0
+        let comp_keys: Map<Lineage, BindKey> = Map.new()
+        let entry_index = EntryLineageIndex {}
+        for comp in synth.companions {
+            let BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } = comp.key else { continue }
+            if want_comp_keys && sv3_is_nominal_out(comp.kind) {
+                comp_keys.insert(comp.lineage, comp.key.clone())
+            }
+            if comp.projection.ns != ns {
+                sv3_clear_priv_fold_track(mut ix, comp.key)
+                if sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, true) { need_priv_refresh = true }
+            } else if comp.fold_companion {
+                sv3_set_priv_fold_lex(mut ix, comp.key, comp.projection.lexical)
+                need_priv_refresh = true
+            } else if ns != "" && ns != comp.projection.lexical {
+                if inline_claims.primaries.contains(comp.primary_lin) {
+                    if local_comp_lins.contains(comp.parent_lin) {
+                        sv3_clear_priv_fold_track(mut ix, comp.key)
+                        if sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, true) { need_priv_refresh = true }
+                    } else {
+                        sv3_set_priv_fold_lex(mut ix, comp.key, comp.projection.lexical)
+                        need_priv_refresh = true
+                    }
+                } else {
+                    let derive_file = if comp.unit_idx < infos.len() {
+                        UnitOrigin.path(infos[comp.unit_idx].origin)
+                    } else { pf.clone() }
+                    let pkey = sv3_find_parent_key(ix, parent_keys, mut entry_index, comp.parent_lin)
+                    sv3_set_priv_fold_deps(mut ix, comp.key, move PrivFoldDep.Detached {
+                        parent_key: pkey,
+                        parent_lin: comp.parent_lin,
+                        file: derive_file,
+                        lexical: comp.projection.lexical.clone(),
+                    })
+                    need_priv_refresh = true
+                }
+            } else {
+                sv3_clear_priv_fold_track(mut ix, comp.key)
+                if sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, false) { need_priv_refresh = true }
+            }
+        }
+        for ex in synth.expanded {
+            let BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } = ex.key else { continue }
+            if ex.projection.ns != ns {
+                sv3_clear_priv_fold_track(mut ix, ex.key)
+                let _ = sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, true)
+            } else if ns != "" && ns != ex.projection.lexical && inline_claims.source_parent.get_cloned(ex.source_lin) is .Some(plin) {
+                match parent_keys.get_cloned(plin) {
+                    .Some(pk) if pk is BindKey.Item { ns: pns, .. } && pns == ns => {
+                        sv3_set_priv_fold_deps(mut ix, ex.key, move PrivFoldDep.Mirror { target_key: pk })
+                        need_priv_refresh = true
+                    }
+                    _ => {
+                        sv3_clear_priv_fold_track(mut ix, ex.key)
+                        let _ = sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, false)
+                    }
+                }
+            } else {
+                sv3_clear_priv_fold_track(mut ix, ex.key)
+                let _ = sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, false)
+            }
+        }
+        for fwd in synth.forwards {
+            let BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } = fwd.key else { continue }
+            if fwd.projection.ns != ns {
+                sv3_clear_priv_fold_track(mut ix, fwd.key)
+                let _ = sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, true)
+            } else if ns != "" && ns != fwd.lex && comp_keys.get_cloned(fwd.comp_lin) is .Some(ck)
+                && ck is BindKey.Item { ns: cns, .. } && cns == ns
+            {
+                sv3_set_priv_fold_deps(mut ix, fwd.key, move PrivFoldDep.Mirror { target_key: ck })
+                need_priv_refresh = true
+            } else {
+                sv3_clear_priv_fold_track(mut ix, fwd.key)
+                let _ = sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, false)
+            }
+        }
+    }
+    if need_priv_refresh && sv3_has_priv_fold_track(ix) {
+        sv3_refresh_priv_file_only(mut ix, pkgs, mut flipped)
+    }
+}
+
+/// Recompute `PrivOwner.file_only` for one `priv_fold_lex` row. Visibility is checked from the
+/// binding entry's owner path (the derive file for cross-file detached derives, falling back to
+/// `unit_path`), matching `sv3_fold_synth_projections`, while `PrivOwner` stays keyed under
+/// `VisScope.Private.unit_path`.
+priv fn sv3_refresh_priv_fold_lex_row(mut ix: NameIndex, pkgs: Vec<blood.PkgMeta>, has_owners: bool, idx: u64, mut flipped: Set<BindKey>) {
+    let lookup_opt: Option<str> = match ix.entries.get_view(ix.priv_fold_lex.keys.get(idx)) {
+        .Some(entry) => .Some(UnitOrigin.path(entry.owner))
+        .None => .None
+    }
+    let BindKey.Item { scope: VisScope.Private { unit_path: file }, ns, name } = ix.priv_fold_lex.keys.get(idx).clone() else { return }
+    let is_comp = match lookup_opt {
+        .Some(path) => sv3_eval_priv_fold_lex(ix, pkgs, has_owners, path, ns, ix.priv_fold_lex.values.get(idx))
+        .None => sv3_eval_priv_fold_lex(ix, pkgs, has_owners, file, ns, ix.priv_fold_lex.values.get(idx))
+    }
+    let _ = sv3_set_priv_file_only(mut ix, mut flipped, pkgs, file, ns, name, is_comp)
+}
+
+priv fn sv3_refresh_detached_row(
+    mut ix: NameIndex,
+    pkgs: Vec<blood.PkgMeta>,
+    has_owners: bool,
+    idx: u64,
+    mut flipped: Set<BindKey>,
+) -> bool {
+    let BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } = ix.priv_fold_deps.keys.get(idx).clone() else { return false }
+    let PrivFoldDep.Detached { parent_key, parent_lin, file: derive_file, lexical } = ix.priv_fold_deps.values.get(idx) else { return false }
+    let is_comp = sv3_priv_parent_file_only(ix, pkgs, parent_key, parent_lin, ns)
+        && sv3_eval_priv_fold_lex(ix, pkgs, has_owners, derive_file, ns, lexical)
+    sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, is_comp)
+}
+
+/// Resolve one same-depth `Detached` stratum `det_rows[di..d_end]` to the same bounded fixed point
+/// as iterating `d_len` full scans in row order. Small strata and already-converged strata stay
+/// allocation-free; larger strata with in-stratum `parent_key` edges resolve acyclic components
+/// rooted outside the stratum in topological order (`O(d_len)`) and finish any remaining cyclic
+/// components in row order for the remaining `d_len - 1` passes.
+priv fn sv3_refresh_detached_stratum(
+    mut ix: NameIndex,
+    pkgs: Vec<blood.PkgMeta>,
+    has_owners: bool,
+    depth: u64,
+    det_rows: Vec<(u64, u64)>,
+    di: u64,
+    d_end: u64,
+    mut flipped: Set<BindKey>,
+) {
+    let d_len = d_end - di
+    if d_len <= SV3_DET_STRATUM_LINEAR_LIMIT {
+        for _ in 0..d_len {
+            let changed = false
+            for p in di..d_end {
+                if sv3_refresh_detached_row(mut ix, pkgs, has_owners, det_rows[p].1, mut flipped) { changed = true }
+            }
+            if d_len == 1u64 || !changed { break }
+        }
+        return
+    }
+    let changed0 = false
+    let has_parent_key = false
+    let has_root_ns = false
+    for p in di..d_end {
+        let idx = det_rows[p].1
+        if depth == 0u64 && !has_root_ns && ix.priv_fold_deps.keys.get(idx) is BindKey.Item { ns, .. } && ns == "" {
+            has_root_ns = true
+        }
+        if !has_parent_key && ix.priv_fold_deps.values.get(idx) is PrivFoldDep.Detached { parent_key, .. } && parent_key is .Some {
+            has_parent_key = true
+        }
+        if sv3_refresh_detached_row(mut ix, pkgs, has_owners, idx, mut flipped) { changed0 = true }
+    }
+    if !changed0 || (!has_parent_key && !has_root_ns) { return }
+    // At depth 0, a root-namespace (`""`) row shares the stratum with single-segment rows whose
+    // `ing_split_qualified` owner namespace is `""`, so `sv3_eval_priv_fold_lex` can flip after pass 0.
+    if has_root_ns {
+        for _ in 1..d_len {
+            let changed = false
+            for p in di..d_end {
+                if sv3_refresh_detached_row(mut ix, pkgs, has_owners, det_rows[p].1, mut flipped) { changed = true }
+            }
+            if !changed { break }
+        }
+        return
+    }
+    let row_by_key: Map<BindKey, u64> = Map.with_capacity<BindKey, u64>(d_len)
+    for k in 0..d_len {
+        row_by_key.insert(ix.priv_fold_deps.keys.get(det_rows[di + k].1).clone(), k)
+    }
+    let dep_head: Vec<u64> = Vec.filled<u64>(d_len, d_len)
+    let dep_next: Vec<u64> = Vec.filled<u64>(d_len, d_len)
+    let queue: Vec<u64> = Vec.with_capacity<u64>(d_len)
+    for k in 0..d_len {
+        let parent_opt: Option<u64> = match ix.priv_fold_deps.values.get(det_rows[di + k].1) {
+            PrivFoldDep.Detached { parent_key, .. } => match parent_key {
+                .Some(pk) => row_by_key.get_cloned(pk)
+                .None => .None
+            }
+            PrivFoldDep.Mirror { .. } => .None
+        }
+        match parent_opt {
+            .Some(parent_k) => {
+                dep_next[k] = dep_head[parent_k]
+                dep_head[parent_k] = k
+            }
+            .None => queue.push(k)
+        }
+    }
+    let root_count = queue.len()
+    if root_count == d_len { return }
+    let q_head: u64 = 0u64
+    while q_head < queue.len() {
+        let u = queue[q_head]
+        let is_root = q_head < root_count
+        q_head += 1u64
+        if !is_root {
+            let _ = sv3_refresh_detached_row(mut ix, pkgs, has_owners, det_rows[di + u].1, mut flipped)
+        }
+        let child = dep_head[u]
+        while child < d_len {
+            queue.push(child)
+            child = dep_next[child]
+        }
+    }
+    if queue.len() == d_len { return }
+    let visited: Vec<bool> = Vec.filled<bool>(d_len, false)
+    for u in queue { visited[u] = true }
+    let cyc_idxs: Vec<u64> = Vec.with_capacity<u64>(d_len - queue.len())
+    for k in 0..d_len {
+        if !visited[k] { cyc_idxs.push(det_rows[di + k].1) }
+    }
+    for _ in 1..d_len {
+        let changed = false
+        for idx in cyc_idxs {
+            if sv3_refresh_detached_row(mut ix, pkgs, has_owners, idx, mut flipped) { changed = true }
+        }
+        if !changed { break }
+    }
+}
+
+/// Recompute `PrivOwner.file_only` for every tracked `priv_fold_lex` and `priv_fold_deps` entry,
+/// stratified shallowest-first by `dot_count(ns)`. Within each depth stratum: `priv_fold_lex` rows
+/// depend only on strictly shallower owners, `Detached` rows iterate to a bounded fixed point over
+/// same-depth parent links plus strictly shallower owners, and `Mirror` rows copy their same-depth
+/// target's resolved `file_only`.
+priv fn sv3_refresh_priv_file_only(mut ix: NameIndex, pkgs: Vec<blood.PkgMeta>, mut flipped: Set<BindKey>) {
+    let n = ix.priv_fold_lex.len()
+    let m = ix.priv_fold_deps.len()
+    if n == 0 && m == 0 { return }
+    let lex_rows: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0..n {
+        if ix.priv_fold_lex.keys.get(i) is BindKey.Item { scope: VisScope.Private { .. }, ns, .. } {
+            lex_rows.push((sv3_dot_count(ns), i))
+        }
+    }
+    lex_rows.sort_unstable()
+    let has_owners = ix.type_owners.len() > 0
+    if m == 0 {
+        for entry in lex_rows {
+            sv3_refresh_priv_fold_lex_row(mut ix, pkgs, has_owners, entry.1, mut flipped)
+        }
+        return
+    }
+    let det_rows: Vec<(u64, u64)> = []
+    let mir_rows: Vec<(u64, u64)> = []
+    for i in 0..m {
+        let BindKey.Item { scope: VisScope.Private { .. }, ns, .. } = ix.priv_fold_deps.keys.get(i) else { continue }
+        let depth = sv3_dot_count(ns)
+        match ix.priv_fold_deps.values.get(i) {
+            PrivFoldDep.Detached { .. } => det_rows.push((depth, i))
+            PrivFoldDep.Mirror { .. } => mir_rows.push((depth, i))
+        }
+    }
+    det_rows.sort_unstable()
+    mir_rows.sort_unstable()
+    let li: u64 = 0u64
+    let di: u64 = 0u64
+    let mi: u64 = 0u64
+    while li < lex_rows.len() || di < det_rows.len() || mi < mir_rows.len() {
+        let d = std.u64.MAX
+        if li < lex_rows.len() && lex_rows[li].0 < d { d = lex_rows[li].0 }
+        if di < det_rows.len() && det_rows[di].0 < d { d = det_rows[di].0 }
+        if mi < mir_rows.len() && mir_rows[mi].0 < d { d = mir_rows[mi].0 }
+        while li < lex_rows.len() && lex_rows[li].0 == d {
+            sv3_refresh_priv_fold_lex_row(mut ix, pkgs, has_owners, lex_rows[li].1, mut flipped)
+            li += 1u64
+        }
+        let d_end = di
+        while d_end < det_rows.len() && det_rows[d_end].0 == d { d_end += 1u64 }
+        if d_end > di {
+            sv3_refresh_detached_stratum(mut ix, pkgs, has_owners, d, det_rows, di, d_end, mut flipped)
+            di = d_end
+        }
+        while mi < mir_rows.len() && mir_rows[mi].0 == d {
+            let idx = mir_rows[mi].1
+            mi += 1u64
+            let BindKey.Item { scope: VisScope.Private { unit_path: pf }, ns, name } = ix.priv_fold_deps.keys.get(idx).clone() else { continue }
+            let PrivFoldDep.Mirror { target_key } = ix.priv_fold_deps.values.get(idx) else { continue }
+            let is_comp = sv3_priv_key_file_only(ix, pkgs, target_key)
+            let _ = sv3_set_priv_file_only(mut ix, mut flipped, pkgs, pf, ns, name, is_comp)
+        }
+    }
+}
+
+priv struct OwnerFoldRow {
+    lin: Lineage
+    ns: str
+    name: str
+    site: FoldSite
+    lexical: str
+    inline_parent: Option<Lineage> = .None
+    inline_primary: Option<Lineage> = .None
+}
+
+priv struct OwnerSynthRow {
+    lin: Lineage
+    ns: str
+    name: str
+    site: FoldSite
+    parent_lin: Lineage
+    lexical: str
+    is_inline: bool
+}
+
+priv fn sv3_set_home(mut homes: Map<Lineage, str>, lin: Lineage, move next_home: str) -> bool {
+    if homes.get_view(lin) is .Some(prev) && prev == next_home { return false }
+    homes.insert(lin, move next_home)
+    true
+}
+
+priv fn sv3_record_prior_owner(
+    base_ix: NameIndex,
+    key: BindKey,
+    mut out: Map<Lineage, (BindKey, str, OwnerSeed, bool)>,
+) {
+    let .Some(entry) = base_ix.entries.get_view(key) else { return }
+    if out.get_view(entry.lineage) is .Some { return }
+    let .Some(seed) = base_ix.owner_seeds.get_cloned(entry.lineage) else { return }
+    let is_owner = base_ix.type_owners.contains(entry.lineage)
+    out.insert(entry.lineage, (key.clone(), UnitOrigin.path(entry.owner), seed, is_owner))
+}
+
+priv fn sv3_collect_prior_owners(
+    base_ix: NameIndex,
+    ops: Vec<DeltaOp>,
+    infos: Vec<M1FileInfo>,
+) -> Map<Lineage, (BindKey, str, OwnerSeed, bool)> {
+    let out: Map<Lineage, (BindKey, str, OwnerSeed, bool)> = Map.new()
+    for op in ops {
+        match op {
+            DeltaOp.RemoveKey { key } => sv3_record_prior_owner(base_ix, key, mut out)
+            DeltaOp.RemoveFile { path } if path != "" => {
+                if base_ix.by_file.lookup(path) is Option.Some(keys) {
+                    for k in keys { sv3_record_prior_owner(base_ix, k, mut out) }
+                }
+            }
+            _ => ()
+        }
+    }
+    for info in infos {
+        let file = UnitOrigin.path(info.origin)
+        if file == "" { continue }
+        if base_ix.by_file.lookup(file) is Option.Some(keys) {
+            for k in keys { sv3_record_prior_owner(base_ix, k, mut out) }
+        }
+    }
+    out
+}
+
+priv fn sv3_collect_staged_owner_seeds(
+    infos: Vec<M1FileInfo>,
+    own_lins: Vec<Vec<Lineage>>,
+    synth: SynthPlan,
+    ix: NameIndex,
+) -> Vec<(Lineage, BindKey, str, OwnerSeed)> {
+    if ix.type_owners.len() == 0 { return [] }
+    let out: Vec<(Lineage, BindKey, str, OwnerSeed)> = []
+    let synth_nom_parents: Set<Lineage> = Set.new()
+    let synth_nom_primaries: Set<Lineage> = Set.new()
+    for comp in synth.companions {
+        if sv3_is_nominal_out(comp.kind) {
+            let _ = synth_nom_parents.insert(comp.parent_lin)
+            let _ = synth_nom_primaries.insert(comp.primary_lin)
+        }
+    }
+    let has_synth_nom = synth_nom_parents.len() > 0
+    for i in 0..infos.len() {
+        let file = UnitOrigin.path(infos[i].origin)
+        let lins = own_lins[i]
+        for d in infos[i].decls {
+            let lin = sv3_decl_lineage(lins, d.item_idx)
+            if lin == zero_lineage() { continue }
+            let is_owner = d.type_owner && ix.type_owners.contains(lin)
+            if !is_owner && !(has_synth_nom && synth_nom_parents.contains(lin)) { continue }
+            let .Some(proj) = d.projection else { continue }
+            let seed = if d.fold_companion {
+                OwnerSeed.Fold { lexical: proj.lexical.clone() }
+            } else {
+                OwnerSeed.Fixed { home: proj.ns.clone() }
+            }
+            out.push((lin, d.key.clone(), file.clone(), seed))
+        }
+    }
+    if has_synth_nom {
+        let inline_claims = sv3_collect_inline_claims(infos, own_lins, synth, synth_nom_primaries, false)
+        for comp in synth.companions {
+            if !sv3_is_nominal_out(comp.kind) { continue }
+            if !ix.type_owners.contains(comp.lineage) || comp.unit_idx >= infos.len() { continue }
+            let file = UnitOrigin.path(infos[comp.unit_idx].origin)
+            let is_inline = inline_claims.primaries.contains(comp.primary_lin)
+            let seed = if comp.fold_companion {
+                OwnerSeed.SynthFold {
+                    parent_lin: comp.parent_lin,
+                    primary_lin: comp.primary_lin,
+                    lexical: comp.projection.lexical.clone(),
+                    is_inline,
+                }
+            } else {
+                OwnerSeed.Synth {
+                    parent_lin: comp.parent_lin,
+                    primary_lin: comp.primary_lin,
+                    lexical: comp.projection.lexical.clone(),
+                    is_inline,
+                }
+            }
+            out.push((comp.lineage, comp.key.clone(), file.clone(), seed))
+        }
+    }
+    out
+}
+
+priv fn sv3_owners_changed(
+    prior: Map<Lineage, (BindKey, str, OwnerSeed, bool)>,
+    staged: Vec<(Lineage, BindKey, str, OwnerSeed)>,
+    type_owners: Set<Lineage>,
+) -> bool {
+    if prior.len() != staged.len() { return true }
+    for s in staged {
+        let .Some(p) = prior.get_view(s.0) else { return true }
+        if !(p.0 == s.1) || p.1 != s.2 || !(p.2 == s.3) || p.3 != type_owners.contains(s.0) { return true }
+    }
+    false
+}
+
+/// Recompute `ix.owner_homes` from scratch to a fixed point over all live `ix.type_owners` and
+/// `ix.owner_seeds`, guaranteeing `stage_mounted` matches cold staging across visibility flips,
+/// deeper or shallower transitions, removals, and same-batch replacements.
+priv fn sv3_recompute_all_owner_homes(mut ix: NameIndex, pkgs: Vec<blood.PkgMeta>) {
+    ix.owner_homes = Map.new<Lineage, str>()
+    if ix.type_owners.len() == 0 || ix.owner_seeds.len() == 0 { return }
+    let homes: Map<Lineage, str> = Map.new()
+    let synth_primary: Map<Lineage, Lineage> = Map.new()
+    let fold_rows: Vec<OwnerFoldRow> = []
+    let synth_rows: Vec<OwnerSynthRow> = []
+    for ei in 0..ix.entries.len() {
+        let lin = ix.entries.values.get(ei).lineage
+        let .Some(seed) = ix.owner_seeds.get_cloned(lin) else { continue }
+        let BindKey.Item { ns, name, .. } = ix.entries.keys.get(ei).clone() else { continue }
+        match seed {
+            OwnerSeed.Fixed { home } => { homes.insert(lin, home) }
+            OwnerSeed.Fold { lexical } => fold_rows.push(OwnerFoldRow {
+                lin, ns, name, site: sv3_fold_site(pkgs, ix.entries.values.get(ei).owner), lexical,
+            })
+            OwnerSeed.SynthFold { parent_lin, primary_lin, lexical, is_inline } => {
+                let (inline_parent, inline_primary): (Option<Lineage>, Option<Lineage>) = if is_inline {
+                    synth_primary.insert(lin, primary_lin)
+                    (.Some(parent_lin), .Some(primary_lin))
+                } else { (.None, .None) }
+                fold_rows.push(OwnerFoldRow {
+                    lin, ns, name, site: sv3_fold_site(pkgs, ix.entries.values.get(ei).owner), lexical, inline_parent, inline_primary,
+                })
+            }
+            OwnerSeed.Synth { parent_lin, primary_lin, lexical, is_inline } => {
+                if is_inline { synth_primary.insert(lin, primary_lin) }
+                synth_rows.push(OwnerSynthRow {
+                    lin, ns, name, site: sv3_fold_site(pkgs, ix.entries.values.get(ei).owner), parent_lin, lexical, is_inline,
+                })
+            }
+        }
+    }
+    if fold_rows.len() > 1 {
+        fold_rows.sort_unstable_by(|a: OwnerFoldRow, b: OwnerFoldRow| -> Ordering {
+            let da = sv3_dot_count(a.ns)
+            let db = sv3_dot_count(b.ns)
+            if da != db { da.cmp(db) } else { a.ns.cmp(b.ns) }
+        })
+    }
+    while fold_rows.len() > 0 || synth_rows.len() > 0 {
+        let changed = false
+        for r in fold_rows {
+            let next_home: str = match (r.inline_parent, r.inline_primary) {
+                (.Some(plin), .Some(prlin)) => match sv3_fold_one_hop(ix, pkgs, r.site, r.ns, r.lexical) {
+                    .Some((cur_ns, owner_leaf, owner_lin)) => match sv3_lookup_owner_home(homes, ix, owner_lin) {
+                        .Some(sh) => {
+                            let same_inline = sv3_same_inline_claim(owner_lin, .Some(plin), prlin, synth_primary.get_cloned(owner_lin))
+                            let start_label = if same_inline { "" } else { "${owner_leaf}.${r.name}" }
+                            let adv = {
+                                let ctx = FoldCtx { ix, pkgs, owner_homes: homes }
+                                let step = FoldStep { site: r.site, start_ns: cur_ns, start_label }
+                                sv3_plan_companion_advance(ctx, cur_ns, r.lexical, sh, same_inline, .Some(step))
+                            }
+                            match adv {
+                                .Keep => cur_ns
+                                .Direct => sh
+                                .Stepped { ns, .. } => ns
+                            }
+                        }
+                        .None => cur_ns
+                    }
+                    .None => r.ns.clone()
+                }
+                _ => {
+                    let proj = ItemProjection { ns: r.ns.clone(), label: r.name.clone(), lexical: r.lexical.clone() }
+                    match sv3_fold_companion_with_homes(ix, pkgs, r.site, proj, homes) {
+                        .Some((h, _)) => h
+                        .None => r.ns.clone()
+                    }
+                }
+            }
+            if sv3_set_home(mut homes, r.lin, move next_home) { changed = true }
+        }
+        for r in synth_rows {
+            let next_home: str = match sv3_lookup_owner_home(homes, ix, r.parent_lin) {
+                .Some(ph) => {
+                    let adv = {
+                        let ctx = FoldCtx { ix, pkgs, owner_homes: homes }
+                        let step = FoldStep { site: r.site, start_ns: r.ns, start_label: r.name }
+                        sv3_plan_companion_advance(ctx, r.ns, r.lexical, ph, r.is_inline, .Some(step))
+                    }
+                    match adv {
+                        .Keep => r.ns.clone()
+                        .Direct => ph
+                        .Stepped { ns, .. } => ns
+                    }
+                }
+                .None => r.ns.clone()
+            }
+            if sv3_set_home(mut homes, r.lin, move next_home) { changed = true }
+        }
+        if !changed { break }
+    }
+    ix.owner_homes = move homes
+}

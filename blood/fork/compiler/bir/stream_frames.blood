@@ -1,0 +1,215 @@
+/// Streaming `BirFrames` decode behind `read_function`: walks a packed function's frames with the
+/// framing, depth and work charges `@derive(bind.Pack)` uses, applies `validate_frames_bounds`'
+/// checks as it goes, and copies slot ownership into the function without keeping the frames.
+namespace compiler;
+
+/// Inline record costs `@derive(bind.Pack)` charges on entering each record walked by hand here
+/// (a `Vec` field costs 5, an `Option<T>` 1 + T, a scalar 1); the streaming budget parity test
+/// in `views_wire_tests.blood` pins them against the derived decode.
+/// `BirPackedFunction`: `1 + BIR_FN_COST + Option<BirFrames> (1 + FRAMES_COST)`.
+priv const PACKED_FN_COST: u64 = 1 + BIR_FN_COST + (1 + FRAMES_COST)
+/// `BirFrames`: `1 + 4 * 5 (Vec) + 3 * 1 (u32)`.
+priv const FRAMES_COST: u64 = 24
+/// `BirBlockEffects`: `1 + 2 * 5 (Vec) + 3 (Option<BirValueUse>)`.
+priv const BLOCK_EFFECTS_COST: u64 = 14
+/// `BirInstEffects`: `1 + 2 * 5 (Vec)`.
+priv const INST_EFFECTS_COST: u64 = 11
+
+/// A function streamed off a packed frame. `frames_ok` is false when any frame check failed; the
+/// caller reports it only after the whole frame decodes, so a truncation still wins as in `unpack_at`.
+priv struct StreamedFunction { priv function: BirFunction, priv limits: Option<FrameLimits>, priv frames_ok: bool }
+
+/// The bounds `ghost_effects` checks a streamed effect list against.
+@derive(Copy)
+priv struct GhostCx { priv nt: u32, priv ns: u64, priv nreg: u64, priv loans: u32, priv start: u64 }
+
+/// Owned-register bits for the `Return` check: the first 64 inline, the rest only past 64 registers.
+priv struct OwnedRegs { priv lo: u64, priv hi: Vec<u64> }
+
+@inline
+@overflow(wrap)
+priv fn owned_regs_set(mut o: OwnedRegs, i: u64) {
+    if i < 64 { o.lo = o.lo | (1u64 << i); return }
+    let w = i / 64 - 1
+    o.hi[w] = o.hi[w] | (1u64 << (i % 64))
+}
+
+@inline
+@overflow(wrap)
+priv fn owned_regs_has(o: OwnedRegs, i: u64) -> bool {
+    if i < 64 { return ((o.lo >> i) & 1u64) != 0u64 }
+    ((o.hi[i / 64 - 1] >> (i % 64)) & 1u64) != 0u64
+}
+
+/// Stream one packed `Vec<OwnershipOp>` and check it with `ghost_effects`, reusing `scratch`; an
+/// empty list (nearly every one) reads its single count byte and nothing else.
+@overflow(wrap)
+priv fn stream_ghost_list(bytes: [u8], mut r: bind.Reader, cx: GhostCx, mut scratch: Vec<OwnershipOp>) -> bool fails { std.Malformed } {
+    scratch.truncate(0)
+    let n = bind.open_vec_header<OwnershipOp>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n == 0 { return true }
+    for _ in 0..n {
+        let s0 = r.at
+        let b0 = bind.remaining_budget(r)
+        let op: OwnershipOp = bind.Pack.unpack(bytes, mut r)?
+        bind.charge_empty_item(mut r, s0, b0)?
+        scratch.push(op)
+    }
+    try { ghost_effects(scratch, cx.nt, cx.ns, cx.nreg, cx.loans, cx.start)?; true } catch { std.Malformed { .. } => false }
+}
+
+/// The `Return` result pairing `validate_frames_bounds` checks, on a streamed block result.
+@inline
+priv fn stream_result_ok(term: BirTerminator, result: Option<BirValueUse>, nreg: u64, owned: OwnedRegs) -> bool {
+    let BirTerminator.Return { value, .. } = term else { return result is Option.None }
+    let Option.Some(u) = result else { return false }
+    if u is BirValueUse.Acquire || operand_reg(u) != value || value.to_u64() >= nreg { return false }
+    owned_regs_has(owned, value.to_u64()) == (u is BirValueUse.Consume)
+}
+
+@overflow(wrap)
+priv fn stream_inst_effects(bytes: [u8], mut r: bind.Reader, cx: GhostCx, mut scratch: Vec<OwnershipOp>) -> bool fails { std.Malformed } {
+    bind.enter_record(mut r, INST_EFFECTS_COST)?
+    defer bind.leave(mut r)
+    let before_ok = stream_ghost_list(bytes, mut r, cx, mut scratch)?
+    let after_ok = stream_ghost_list(bytes, mut r, cx, mut scratch)?
+    before_ok && after_ok
+}
+
+@overflow(wrap)
+priv fn stream_block_insts(bytes: [u8], mut r: bind.Reader, want: Option<u64>, cx: GhostCx, mut scratch: Vec<OwnershipOp>) -> bool fails { std.Malformed } {
+    let n_insts = bind.open_vec_header<BirInstEffects>(bytes, mut r)?
+    defer bind.leave(mut r)
+    let ok = match want { .Some(w) => n_insts == w, .None => false }
+    for _ in 0..n_insts {
+        let s0 = r.at
+        let b0 = bind.remaining_budget(r)
+        let inst_ok = stream_inst_effects(bytes, mut r, cx, mut scratch)?
+        bind.charge_empty_item(mut r, s0, b0)?
+        ok = ok && inst_ok
+    }
+    ok
+}
+
+@overflow(wrap)
+priv fn stream_block_edges(bytes: [u8], mut r: bind.Reader, f: BirFunction, bi: u64, result: Option<BirValueUse>, cx: GhostCx, owned: OwnedRegs, mut scratch: Vec<OwnershipOp>, prev_ok: bool) -> bool fails { std.Malformed } {
+    let n_edges = bind.open_vec_header<Vec<OwnershipOp>>(bytes, mut r)?
+    defer bind.leave(mut r)
+    let ok = prev_ok && n_edges == frame_edge_count(f.blocks[bi].term) && stream_result_ok(f.blocks[bi].term, result, cx.nreg, owned)
+    for _ in 0..n_edges {
+        let s0 = r.at
+        let b0 = bind.remaining_budget(r)
+        let edge_ok = stream_ghost_list(bytes, mut r, cx, mut scratch)?
+        bind.charge_empty_item(mut r, s0, b0)?
+        ok = ok && edge_ok
+    }
+    ok
+}
+
+/// Stream one packed `BirBlockEffects` and check it against body block `bi`.
+@overflow(wrap)
+priv fn stream_block_effects(bytes: [u8], mut r: bind.Reader, f: BirFunction, bi: u64, cx: GhostCx, owned: OwnedRegs, mut scratch: Vec<OwnershipOp>) -> bool fails { std.Malformed } {
+    bind.enter_record(mut r, BLOCK_EFFECTS_COST)?
+    defer bind.leave(mut r)
+    let want: Option<u64> = if bi < f.blocks.len() { .Some(f.blocks[bi].insts.len()) } else { .None }
+    let ok = stream_block_insts(bytes, mut r, want, cx, mut scratch)?
+    let result: Option<BirValueUse> = bind.Pack.unpack(bytes, mut r)?
+    stream_block_edges(bytes, mut r, f, bi, result, cx, owned, mut scratch, ok)?
+}
+
+@overflow(wrap)
+priv fn stream_slots(bytes: [u8], mut r: bind.Reader, mut f: BirFunction, ns: u64, mut need: u64, mut ok: bool) fails { std.Malformed } {
+    let n_slots = bind.open_vec_header<BirSlotOwn>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n_slots != ns { ok = false }
+    for i in 0..n_slots {
+        let s0 = r.at
+        let b0 = bind.remaining_budget(r)
+        let so: BirSlotOwn = bind.Pack.unpack(bytes, mut r)?
+        bind.charge_empty_item(mut r, s0, b0)?
+        if so is BirSlotOwn.LendingTemp { loan } && loan.to_u64() >= need { need = loan.to_u64() + 1 }
+        if i < ns { f.slots[i].ownership = so }
+    }
+}
+
+@overflow(wrap)
+priv fn stream_regs(bytes: [u8], mut r: bind.Reader, nreg: u64, mut need: u64, mut ok: bool) -> OwnedRegs fails { std.Malformed } {
+    let owned = OwnedRegs { lo: 0, hi: if nreg > 64 { Vec.filled((nreg - 1) / 64, 0u64) } else { Vec.new<u64>() } }
+    let n_regs = bind.open_vec_header<BirRegOwn>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n_regs != nreg { ok = false }
+    for i in 0..n_regs {
+        let s0 = r.at
+        let b0 = bind.remaining_budget(r)
+        let ro: BirRegOwn = bind.Pack.unpack(bytes, mut r)?
+        bind.charge_empty_item(mut r, s0, b0)?
+        if ro is BirRegOwn.Borrowed { loan } && loan.to_u64() >= need { need = loan.to_u64() + 1 }
+        if ro is BirRegOwn.Owned && i < nreg { owned_regs_set(mut owned, i) }
+    }
+    owned
+}
+
+@overflow(wrap)
+priv fn stream_flags(bytes: [u8], mut r: bind.Reader, nt: u32, ns: u64, nreg: u64, mut ok: bool) -> u64 fails { std.Malformed } {
+    let nfl = bind.open_vec_header<BirPlace>(bytes, mut r)?
+    defer bind.leave(mut r)
+    for _ in 0..nfl {
+        let s0 = r.at
+        let b0 = bind.remaining_budget(r)
+        let pl: BirPlace = bind.Pack.unpack(bytes, mut r)?
+        bind.charge_empty_item(mut r, s0, b0)?
+        if !ghost_place_ok(pl, nt, ns, nreg) { ok = false }
+    }
+    nfl
+}
+
+@overflow(wrap)
+priv fn stream_blocks(bytes: [u8], mut r: bind.Reader, f: BirFunction, nb: u64, cx: GhostCx, owned: OwnedRegs, mut ok: bool) fails { std.Malformed } {
+    let scratch: Vec<OwnershipOp> = []
+    let n_blocks = bind.open_vec_header<BirBlockEffects>(bytes, mut r)?
+    defer bind.leave(mut r)
+    if n_blocks != nb { ok = false }
+    for bi in 0..n_blocks {
+        let s0 = r.at
+        let b0 = bind.remaining_budget(r)
+        let block_ok = stream_block_effects(bytes, mut r, f, bi, cx, owned, mut scratch)?
+        bind.charge_empty_item(mut r, s0, b0)?
+        if !block_ok { ok = false }
+    }
+}
+
+/// Stream packed `BirFrames` for `f`: copy slot ownership into `f.slots`, clear `ok` on any check
+/// `validate_frames_bounds` fails, and return the frame limits for the body walk.
+@overflow(wrap)
+priv fn stream_frames(bytes: [u8], mut r: bind.Reader, mut f: BirFunction, nt: u32, start: u64, mut ok: bool) -> FrameLimits fails { std.Malformed } {
+    bind.enter_record(mut r, FRAMES_COST)?
+    defer bind.leave(mut r)
+    let ns = f.slots.len(); let nreg = f.reg_types.len(); let nb = f.blocks.len()
+    // One past the largest loan a slot or register holds.
+    let need: u64 = 0
+    stream_slots(bytes, mut r, mut f, ns, mut need, mut ok)?
+    let owned = stream_regs(bytes, mut r, nreg, mut need, mut ok)?
+    let loans: u32 = bind.Pack.unpack(bytes, mut r)?
+    if need > loans.to_u64() { ok = false }
+    let nfl = stream_flags(bytes, mut r, nt, ns, nreg, mut ok)?
+    let pairs: u32 = bind.Pack.unpack(bytes, mut r)?
+    let tokens: u32 = bind.Pack.unpack(bytes, mut r)?
+    let cx = GhostCx { nt, ns, nreg, loans, start }
+    stream_blocks(bytes, mut r, f, nb, cx, owned, mut ok)?
+    FrameLimits { loans, flags: nfl, pairs, tokens }
+}
+
+/// Decode one `BirPackedFunction` (after its tag byte) with the framing, depth and work charges of
+/// its derived `unpack`, streaming `BirFrames` instead of materializing them.
+priv fn stream_packed_function(bytes: [u8], mut r: bind.Reader, nt: u32, solved: bool, start: u64) -> StreamedFunction fails { std.Malformed } {
+    bind.enter_record(mut r, PACKED_FN_COST)?
+    defer bind.leave(mut r)
+    let f: BirFunction = bind.Pack.unpack(bytes, mut r)?
+    let tag = bind.open_tagged(bytes, mut r)?
+    defer bind.leave(mut r)
+    if tag == 0 { return StreamedFunction { function: f, limits: .None, frames_ok: true } }
+    let frames_ok = solved
+    let limits = stream_frames(bytes, mut r, mut f, nt, start, mut frames_ok)?
+    StreamedFunction { function: f, limits: .Some(limits), frames_ok }
+}

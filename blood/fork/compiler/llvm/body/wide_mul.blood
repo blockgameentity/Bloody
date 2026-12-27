@@ -1,0 +1,357 @@
+/// Unsigned wide-multiply pairing, planning, and emission helpers.
+namespace compiler;
+
+/// Maximum unpaired multiply records kept live inside one basic block segment between memory
+/// clobbers so pathological straight-line blocks stay linear-time.
+priv const WIDE_MUL_MAX_PENDING: u64 = 256
+
+/// How one instruction in a same-block unsigned `IntMulHigh` / `IntMulWrap` pair emits so both
+/// halves share one double-width `mul nuw` instead of keeping a separate narrow `mul iN` alongside
+/// `mul i{2N}`. On x86-64, LLVM's `ConstantHoisting` otherwise hoists a 64-bit immediate in
+/// `mul i64` into an opaque `bitcast i64` when the constant has another `i64` use (such as a loop
+/// or an accompanying `xor`), while leaving the `i128` immediate inline, stopping `SelectionDAG`
+/// from fusing the pair into a single `mulxq` (or `mulq`).
+@derive(Copy, Eq, Ord)
+pub enum WideMulRole {
+    /// Emit `%mw_p_<pair>` and extract its high half (`IntMulHigh` emitted before `IntMulWrap`).
+    HiFirst { pair: u32 }
+    /// Truncate `%mw_p_<pair>` for the low half (`IntMulWrap` emitted after `IntMulHigh`).
+    LoFromPair { pair: u32 }
+    /// Emit `%mw_p_<pair>` and truncate its low half (`IntMulWrap` emitted before `IntMulHigh`).
+    LoFirst { pair: u32 }
+    /// Extract the high half of `%mw_p_<pair>` (`IntMulHigh` emitted after `IntMulWrap`).
+    HiFromPair { pair: u32 }
+}
+
+/// One flat-op site participating in a paired unsigned wide multiply, sorted by `flat`.
+@derive(Copy, Eq, Ord)
+pub struct WideMulSite { flat: u64, role: WideMulRole }
+
+@derive(Copy, Eq, Ord)
+priv enum WideMulVal {
+    Const { bits: u64 }
+    Slot { slot: u32, epoch: u64, version: u64 }
+    Reg { reg: u32, version: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum WideMulHalf { Hi, Lo }
+
+@derive(Copy)
+priv enum WideMulPending {
+    Waiting { flat: u64, half: WideMulHalf }
+    Paired
+}
+
+priv struct WideMulEntry { priv bw: u64, priv a: WideMulVal, priv b: WideMulVal, priv state: WideMulPending }
+
+priv struct WideMulState {
+    priv epoch: u64 = 1
+    priv next_ver: u64 = 1
+    priv next_pair: u32 = 0
+    priv block_stamp: u64 = 0
+    priv slot_epoch: buf<u64>
+    priv slot_ver: buf<u64>
+    priv reg_stamp: buf<u64>
+    priv reg_val: Vec<WideMulVal>
+    priv entries: Vec<WideMulEntry> = []
+    priv sites: Vec<WideMulSite> = []
+}
+
+priv fn wide_mul_ty_uint_bw(m: BirModule, ty: u32) -> Option<u64> {
+    let ti = ty.to_u64()
+    if ti >= m.types.len() { return .None }
+    match m.types[ti] {
+        BirTypeNode.Scalar { scalar } if is_int(scalar) && !is_signed_int(scalar) => .Some(bit_width(scalar))
+        _ => .None
+    }
+}
+
+priv fn wide_mul_ty_plain(m: BirModule, ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < m.types.len() && m.types[ti] is BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. }
+}
+
+priv fn wide_mul_reg_uint_bw(m: BirModule, reg_types: Vec<u32>, reg: u32) -> Option<u64> {
+    let ri = reg.to_u64()
+    if ri >= reg_types.len() { return .None }
+    wide_mul_ty_uint_bw(m, reg_types[ri])
+}
+
+priv fn wide_mul_reg_plain(m: BirModule, reg_types: Vec<u32>, reg: u32) -> bool {
+    let ri = reg.to_u64()
+    ri < reg_types.len() && wide_mul_ty_plain(m, reg_types[ri])
+}
+
+priv fn wide_mul_slot_readable(m: BirModule, slots: Vec<BirSlot>, storage: Vec<SlotStorage>, homes: Vec<SlotHome>, slot: u32, bw: u64) -> bool {
+    let si = slot.to_u64()
+    if si >= slots.len() || si >= storage.len() || si >= homes.len() { return false }
+    let s = slots[si]
+    s.id == slot && !s.guarded && homes[si] is SlotHome.Own && storage[si] is SlotStorage.Ptr && wide_mul_ty_uint_bw(m, s.ty) == .Some(bw)
+}
+
+priv fn wide_mul_slot_local_plain(m: BirModule, slots: Vec<BirSlot>, storage: Vec<SlotStorage>, homes: Vec<SlotHome>, slot: u32) -> bool {
+    let si = slot.to_u64()
+    if si >= slots.len() || si >= storage.len() || si >= homes.len() { return false }
+    let s = slots[si]
+    s.id == slot && !s.guarded && homes[si] is SlotHome.Own && storage[si] is SlotStorage.Ptr
+        && s.kind is BirSlotKind.Local | BirSlotKind.Temp | BirSlotKind.ParamValue | BirSlotKind.ParamSink
+        && wide_mul_ty_plain(m, s.ty)
+}
+
+priv fn wide_mul_use_reg(u: BirValueUse) -> u32 {
+    match u { .Inspect { reg } | .Consume { reg } | .Acquire { reg } => reg }
+}
+
+priv fn wide_mul_clobber(mut st: WideMulState) {
+    st.epoch += 1
+    st.entries.clear()
+}
+
+priv fn wide_mul_write_slot(mut st: WideMulState, slot: u32) {
+    let si = slot.to_u64()
+    if si < st.slot_epoch.len() {
+        st.next_ver += 1
+        st.slot_epoch.set(si, st.epoch)
+        st.slot_ver.set(si, st.next_ver)
+    }
+}
+
+priv fn wide_mul_slot_val(st: WideMulState, slot: u32) -> WideMulVal {
+    let si = slot.to_u64()
+    let version: u64 = if si < st.slot_epoch.len() && st.slot_epoch.get(si) == st.epoch { st.slot_ver.get(si) } else { 0 }
+    WideMulVal.Slot { slot, epoch: st.epoch, version }
+}
+
+priv fn wide_mul_set_reg(mut st: WideMulState, reg: u32, val: WideMulVal) {
+    let ri = reg.to_u64()
+    if ri < st.reg_stamp.len() {
+        st.reg_stamp.set(ri, st.block_stamp)
+        st.reg_val[ri] = val
+    }
+}
+
+priv fn wide_mul_kill_reg(mut st: WideMulState, reg: u32) {
+    let ri = reg.to_u64()
+    if ri < st.reg_stamp.len() {
+        st.next_ver += 1
+        st.reg_stamp.set(ri, st.block_stamp)
+        st.reg_val[ri] = WideMulVal.Reg { reg, version: st.next_ver }
+    }
+}
+
+priv fn wide_mul_lookup(st: WideMulState, frame: ValueFrame, reg: u32, bw: u64) -> WideMulVal {
+    let ri = reg.to_u64()
+    if ri < frame.consts.len() {
+        if frame.consts[ri] is .Some(BirLiteral.Scalar { scalar, bits }) && is_int(scalar) && !is_signed_int(scalar) && bit_width(scalar) == bw {
+            let mask: u64 = if bw == 64 { std.u64.MAX } else { (1u64 << bw) - 1 }
+            return WideMulVal.Const { bits: bits & mask }
+        }
+    }
+    if ri < st.reg_stamp.len() && st.reg_stamp.get(ri) == st.block_stamp {
+        return st.reg_val[ri]
+    }
+    WideMulVal.Reg { reg, version: 0 }
+}
+
+priv fn wide_mul_record(mut st: WideMulState, flat: u64, bw: u64, half: WideMulHalf, k1: WideMulVal, k2: WideMulVal) {
+    let (a, b) = if k1 <= k2 { (k1, k2) } else { (k2, k1) }
+    for entry in mut st.entries {
+        if entry.bw != bw || entry.a != a || entry.b != b { continue }
+        let .Waiting { flat: prev, half: prev_half } = entry.state else { continue }
+        if prev_half == half { continue }
+        let pair = st.next_pair
+        st.next_pair += 1
+        entry.state = .Paired
+        match half {
+            .Lo => {
+                st.sites.push(WideMulSite { flat: prev, role: .HiFirst { pair } })
+                st.sites.push(WideMulSite { flat, role: .LoFromPair { pair } })
+            }
+            .Hi => {
+                st.sites.push(WideMulSite { flat: prev, role: .LoFirst { pair } })
+                st.sites.push(WideMulSite { flat, role: .HiFromPair { pair } })
+            }
+        }
+        return
+    }
+    if st.entries.len() < WIDE_MUL_MAX_PENDING {
+        st.entries.push(WideMulEntry { bw, a, b, state: .Waiting { flat, half } })
+    }
+}
+
+priv fn wide_mul_op_preserves_mem(op: BirOp) -> bool {
+    op is BirOp.Const | BirOp.LoadConstDef | BirOp.StrConst | BirOp.Unary | BirOp.Binary
+        | BirOp.MathUnary | BirOp.CarryArith | BirOp.Cast | BirOp.ExtractField | BirOp.ExtractEnumTag
+        | BirOp.ExtractEnumField | BirOp.MakeStruct | BirOp.MakeTuple | BirOp.MakeEnum
+        | BirOp.MakeArrayRepeat | BirOp.SliceLen | BirOp.CheckBounds | BirOp.LoadLe
+        | BirOp.LaneSplat | BirOp.LaneBinary | BirOp.LaneGet
+        | BirOp.TypeSize | BirOp.TargetLinux | BirOp.TargetOs | BirOp.SiteHere
+        | BirOp.ContractBegin | BirOp.ContractEnd
+        | BirOp.ReadRecTag
+}
+
+priv fn wide_mul_step_owned(mut st: WideMulState, f: BirFunction, m: BirModule, frame: ValueFrame, homes: Vec<SlotHome>, own: OwnershipOp) {
+    match own {
+        .Read { dst, access, .. } | .Copy { dst, access } => {
+            if access is .Root { at } && at.projections.len() == 0 {
+                if wide_mul_reg_uint_bw(m, f.reg_types, dst) is .Some(bw) && wide_mul_slot_readable(m, f.slots, frame.slots, homes, at.root, bw) {
+                    wide_mul_set_reg(mut st, dst, wide_mul_slot_val(st, at.root))
+                    return
+                }
+            }
+            wide_mul_kill_reg(mut st, dst)
+        }
+        .CopyReg { dst, src } => {
+            if wide_mul_reg_uint_bw(m, f.reg_types, dst) is .Some(bw) {
+                wide_mul_set_reg(mut st, dst, wide_mul_lookup(st, frame, wide_mul_use_reg(src), bw))
+            } else {
+                wide_mul_kill_reg(mut st, dst)
+                if !wide_mul_reg_plain(m, f.reg_types, dst) { wide_mul_clobber(mut st) }
+            }
+        }
+        .End { .. } => ()
+        .Fill { access, .. } | .Replace { access, .. } => {
+            if access is .Root { at } && at.projections.len() == 0 && wide_mul_slot_local_plain(m, f.slots, frame.slots, homes, at.root) {
+                wide_mul_write_slot(mut st, at.root)
+            } else {
+                wide_mul_clobber(mut st)
+            }
+        }
+        .Take { dst, .. } | .BeginEdit { dst, .. } => {
+            wide_mul_kill_reg(mut st, dst)
+            wide_mul_clobber(mut st)
+        }
+        .Lend { .. } | .LendValue { .. } | .Drop { .. } | .DropValue { .. } | .ScopeEnd { .. } | .CommitEdit { .. } => {
+            wide_mul_clobber(mut st)
+        }
+    }
+}
+
+priv fn wide_mul_step_plain(mut st: WideMulState, f: BirFunction, m: BirModule, frame: ValueFrame, homes: Vec<SlotHome>, flat: u64, op: BirOp) {
+    match op {
+        .LoadPlace { dst, place } => {
+            if place.projections.len() == 0 {
+                if wide_mul_reg_uint_bw(m, f.reg_types, dst) is .Some(bw) && wide_mul_slot_readable(m, f.slots, frame.slots, homes, place.root, bw) {
+                    wide_mul_set_reg(mut st, dst, wide_mul_slot_val(st, place.root))
+                    return
+                }
+            }
+            wide_mul_kill_reg(mut st, dst)
+        }
+        .Copy { dst, src } => {
+            if wide_mul_reg_uint_bw(m, f.reg_types, dst) is .Some(bw) {
+                wide_mul_set_reg(mut st, dst, wide_mul_lookup(st, frame, src, bw))
+            } else {
+                wide_mul_kill_reg(mut st, dst)
+                if !wide_mul_reg_plain(m, f.reg_types, dst) { wide_mul_clobber(mut st) }
+            }
+        }
+        .StorePlace { place, .. } => {
+            if place.projections.len() == 0 && wide_mul_slot_local_plain(m, f.slots, frame.slots, homes, place.root) {
+                wide_mul_write_slot(mut st, place.root)
+            } else {
+                wide_mul_clobber(mut st)
+            }
+        }
+        .Binary { dst, operand_ty, op: bin, lhs, rhs } if bin is .IntMulHigh | .IntMulWrap => {
+            if wide_mul_ty_uint_bw(m, operand_ty) is .Some(bw) {
+                let half: WideMulHalf = if bin is .IntMulHigh { .Hi } else { .Lo }
+                let k1 = wide_mul_lookup(st, frame, lhs, bw)
+                let k2 = wide_mul_lookup(st, frame, rhs, bw)
+                wide_mul_record(mut st, flat, bw, half, k1, k2)
+            }
+            wide_mul_kill_reg(mut st, dst)
+        }
+        _ => {
+            let (d0, d1) = op_defs(op)
+            if d0 is .Some(r) { wide_mul_kill_reg(mut st, r) }
+            if d1 is .Some(r) { wide_mul_kill_reg(mut st, r) }
+            if !wide_mul_op_preserves_mem(op) { wide_mul_clobber(mut st) }
+        }
+    }
+}
+
+/// Pair same-block unsigned `IntMulHigh` and `IntMulWrap` operations on identical operands (in
+/// either instruction order and either operand order) so they emit one shared double-width
+/// `mul nuw`. Returns an empty list with no allocation when `ops` contains no `IntMulHigh`.
+pub fn plan_wide_muls(f: BirFunction, m: BirModule, ownership: FnOwnership, ops: Vec<BirOp>, frame: ValueFrame, homes: Vec<SlotHome>) -> Vec<WideMulSite> {
+    let any: bool = for i in 0..ops.len() {
+        if ops[i] is BirOp.Binary { op: BirBinOp.IntMulHigh, .. } { break true }
+    } else { false }
+    if !any { return [] }
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    let st = WideMulState {
+        slot_epoch: std.buf.filled<u64>(ns, 0),
+        slot_ver: std.buf.filled<u64>(ns, 0),
+        reg_stamp: std.buf.filled<u64>(nr, 0),
+        reg_val: Vec.filled(nr, WideMulVal.Reg { reg: 0, version: 0 }),
+    }
+    let flat: u64 = 0
+    for b in 0..f.blocks.len() {
+        let len = f.blocks[b].insts.len()
+        let has_hi: bool = for j in 0..len {
+            let idx = flat + j
+            if idx < ops.len() && ops[idx] is BirOp.Binary { op: BirBinOp.IntMulHigh, .. } { break true }
+        } else { false }
+        if !has_hi { flat += len; continue }
+        st.block_stamp = b + 1
+        wide_mul_clobber(mut st)
+        for j in 0..len {
+            let idx = flat + j
+            if idx >= ops.len() { break }
+            match f.blocks[b].insts[j].ownership {
+                .Some(own) => wide_mul_step_owned(mut st, f, m, frame, homes, own)
+                .None => wide_mul_step_plain(mut st, f, m, frame, homes, idx, ops[idx])
+            }
+            if b < ownership.blocks.len() && j < ownership.blocks[b].insts.len() {
+                let oi = ownership.blocks[b].insts[j]
+                let non_plain_kill = for r in oi.dead_uses { if !wide_mul_reg_plain(m, f.reg_types, r) { break true } } else { false }
+                if !non_plain_kill {
+                    if oi.unused_def is .Some(r) && !wide_mul_reg_plain(m, f.reg_types, r) { non_plain_kill = true }
+                }
+                if non_plain_kill { wide_mul_clobber(mut st) }
+            }
+        }
+        flat += len
+    }
+    if st.sites.len() > 1 { st.sites.sort() }
+    st.sites
+}
+
+pub fn wide_mul_role(sites: Vec<WideMulSite>, flat: u64) -> Option<WideMulRole> {
+    let lo: u64 = 0
+    let hi: u64 = sites.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        if sites[mid].flat < flat { lo = mid + 1 }
+        else if sites[mid].flat > flat { hi = mid }
+        else { return .Some(sites[mid].role) }
+    }
+    .None
+}
+
+pub fn emit_wide_mul(mut out: str, fe: FnEmitter, ty: str, bw: u64, l: str, r: str, d: str, role: WideMulRole) {
+    let wide: str = "i${bw * 2}"
+    match role {
+        .HiFirst { pair } => {
+            let n = pair.to_u64()
+            emit_ir3(mut out, fe, "  %mw_l_~n = zext ~0 ~1 to ~2\n", n, ty, l, wide)
+            emit_ir3(mut out, fe, "  %mw_r_~n = zext ~0 ~1 to ~2\n", n, ty, r, wide)
+            emit_ir4(mut out, fe, "  %mw_p_~n = mul nuw ~0 %mw_l_~n, %mw_r_~n\n  %mw_h_~n = lshr ~0 %mw_p_~n, ~1\n  ~2 = trunc ~0 %mw_h_~n to ~3\n", n, wide, "${bw}", d, ty)
+        }
+        .LoFromPair { pair } => {
+            emit_ir3(mut out, fe, "  ~0 = trunc ~1 %mw_p_~n to ~2\n", pair.to_u64(), d, wide, ty)
+        }
+        .LoFirst { pair } => {
+            let n = pair.to_u64()
+            emit_ir3(mut out, fe, "  %mw_l_~n = zext ~0 ~1 to ~2\n", n, ty, l, wide)
+            emit_ir3(mut out, fe, "  %mw_r_~n = zext ~0 ~1 to ~2\n", n, ty, r, wide)
+            emit_ir3(mut out, fe, "  %mw_p_~n = mul nuw ~0 %mw_l_~n, %mw_r_~n\n  ~1 = trunc ~0 %mw_p_~n to ~2\n", n, wide, d, ty)
+        }
+        .HiFromPair { pair } => {
+            emit_ir4(mut out, fe, "  %mw_h_~n = lshr ~0 %mw_p_~n, ~1\n  ~2 = trunc ~0 %mw_h_~n to ~3\n", pair.to_u64(), wide, "${bw}", d, ty)
+        }
+    }
+}

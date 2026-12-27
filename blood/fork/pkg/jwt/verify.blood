@@ -1,0 +1,1165 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Defensive JWT / JWS parsing, signature verification, and claims validation
+/// (RFC 7515, RFC 7519, RFC 8037, RFC 8725).
+namespace jwt;
+
+// Canonical base64url(JSON) encodings for standard `{"typ":"JWT","alg":"..."}` headers
+// (opposite field order from `HDR_B64_*` in `encode.blood`).
+priv const HDR_B64_TYP_HS256: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9"
+priv const HDR_B64_TYP_HS384: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzM4NCJ9"
+priv const HDR_B64_TYP_HS512: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9"
+priv const HDR_B64_TYP_EDDSA: str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9"
+
+@derive(Copy)
+priv struct CompactSpans {
+    priv dot1: u64
+    priv dot2: u64
+}
+
+/// Exact decoded byte length for a valid unpadded base64url segment (`None` iff `len % 4 == 1`).
+@inline
+priv fn b64_decoded_len_strict(enc_len: u64) -> Option<u64> {
+    let rem = enc_len & 3
+    if rem == 1 { return .None }
+    let extra = if rem == 0 { 0 } else { rem - 1 }
+    .Some((enc_len >> 2) * 3 + extra)
+}
+
+/// Pure upper bound on decoded bytes for `enc_len` base64url characters, without rejecting
+/// `enc_len % 4 == 1` prior to signature verification.
+@inline
+priv fn b64_decoded_len_upper(enc_len: u64) -> u64 {
+    let rem = enc_len & 3
+    let extra = if rem > 0 { rem - 1 } else { 0 }
+    (enc_len >> 2) * 3 + extra
+}
+
+/// Splits a compact JWS token into its exact three non-empty segments and enforces [[Limits]]
+/// before any decoding or allocation. Payload base64url validity is deferred until after
+/// signature verification.
+@inline
+priv fn split_compact(token: [u8], limits: Limits) -> CompactSpans fails { Error } {
+    let n = token.len()
+    if n > limits.max_token_bytes {
+        fail .TokenTooLarge { max: limits.max_token_bytes, actual: n }
+    }
+    let .Some(dot1) = token.find_byte_opt('.') else { fail .MalformedToken }
+    if dot1 == 0 || dot1 + 1 >= n { fail .MalformedToken }
+    let tail1 = token[dot1 + 1..n]
+    let .Some(rel2) = tail1.find_byte_opt('.') else { fail .MalformedToken }
+    if rel2 == 0 { fail .MalformedToken }
+    let dot2 = dot1 + 1 + rel2
+    if dot2 + 1 >= n { fail .MalformedToken }
+    // Reject 4+ segments (e.g., 5-part JWE tokens).
+    if token[dot2 + 1..n].find_byte_opt('.') is .Some(_) { fail .MalformedToken }
+
+    let .Some(hdr_dec_len) = b64_decoded_len_strict(dot1) else {
+        fail .InvalidBase64 { segment: .Header }
+    }
+    if hdr_dec_len > limits.max_header_bytes {
+        fail .TokenTooLarge { max: limits.max_header_bytes, actual: hdr_dec_len }
+    }
+    let pay_enc_len = dot2 - (dot1 + 1)
+    let pay_dec_upper = b64_decoded_len_upper(pay_enc_len)
+    if pay_dec_upper > limits.max_payload_bytes {
+        fail .TokenTooLarge { max: limits.max_payload_bytes, actual: pay_dec_upper }
+    }
+    CompactSpans { dot1, dot2 }
+}
+
+/// Zero-copy duplicate-key tracker storing up to 16 unescaped key spans directly as
+/// `(off, len)` offsets into `raw`, spilling to `Set<str>` only on >16 custom keys or
+/// backslash-escaped keys.
+priv struct KeyTracker {
+    priv offs: [u32; 16]
+    priv lens: [u16; 16]
+    priv count: u64
+    priv spilled: bool
+    priv spill: Set<str>
+}
+
+@inline
+priv fn KeyTracker.new() -> KeyTracker {
+    KeyTracker {
+        offs: [0u32; 16],
+        lens: [0u16; 16],
+        count: 0,
+        spilled: false,
+        spill: Set.new(),
+    }
+}
+
+@cold
+priv fn KeyTracker.spill_existing(mut t: KeyTracker, raw: [u8], segment: Segment) fails { Error } {
+    if t.spilled { return }
+    t.spilled = true
+    for i in 0..t.count {
+        let off = t.offs[i].to_u64()
+        let len = t.lens[i].to_u64()
+        let s = try { std.bytes.to_str(raw[off..off + len])? } catch {
+            std.Malformed { at } => fail .InvalidJson { segment, at }
+        }
+        let _ = t.spill.insert(move s)
+    }
+}
+
+/// Inserts an owned decoded key string (used on the cold escaped-key or spilled path).
+@cold
+priv fn KeyTracker.insert_owned(
+    mut t: KeyTracker,
+    raw: [u8],
+    move s: str,
+    segment: Segment,
+) -> bool fails { Error } {
+    t.spill_existing(raw, segment)?
+    if t.spill.contains_str(s) { return false }
+    let _ = t.spill.insert(move s)
+    true
+}
+
+/// Inserts an unescaped key slice `raw[key_off..key_off + klen]`, returning `false` on duplicate.
+@inline
+priv fn KeyTracker.insert_span(
+    mut t: KeyTracker,
+    raw: [u8],
+    key_off: u64,
+    klen: u64,
+    segment: Segment,
+) -> bool fails { Error } {
+    if t.spilled {
+        let s = try { std.bytes.to_str(raw[key_off..key_off + klen])? } catch {
+            std.Malformed { at } => fail .InvalidJson { segment, at }
+        }
+        if t.spill.contains_str(s) { return false }
+        let _ = t.spill.insert(move s)
+        return true
+    }
+    let key = raw[key_off..key_off + klen]
+    let c = t.count
+    for i in 0..c {
+        if t.lens[i].to_u64() == klen {
+            let off = t.offs[i].to_u64()
+            if raw[off..off + klen].eq(key) { return false }
+        }
+    }
+    if c < 16 && key_off <= 4_294_967_295 && klen <= 65_535 {
+        t.offs[c] = key_off.to_u32()
+        t.lens[c] = klen.to_u16()
+        t.count = c + 1
+        return true
+    }
+    let s = try { std.bytes.to_str(key)? } catch {
+        std.Malformed { at } => fail .InvalidJson { segment, at }
+    }
+    t.insert_owned(raw, move s, segment)?
+}
+
+/// Locates the start byte of the key just returned by `Pull.next_field_key`, given `before`
+/// (the parser offset immediately prior to `next_field_key`).
+@inline
+priv fn key_start_after(raw: [u8], before: u64) -> u64 {
+    let i = before
+    while i < raw.len() && raw[i] != '"' { i += 1 }
+    if i < raw.len() { i + 1 } else { raw.len() }
+}
+
+/// Validates that `raw` is a single strict RFC 8259 JSON object with no duplicate top-level keys.
+priv fn validate_raw_json_object(raw: [u8], segment: Segment, max_fields: u64) fails { Error } {
+    try { validate_raw_json_object_inner(raw, segment, max_fields)? } catch {
+        std.json.Bad { at, .. } => fail .InvalidJson { segment, at }
+        _ => ?
+    }
+}
+
+priv fn validate_raw_json_object_inner(
+    raw: [u8],
+    segment: Segment,
+    max_fields: u64,
+) fails { Error, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    let root_kind = p.peek_kind()?
+    if !(root_kind is .Object) {
+        p.skip_value()?
+        if !p.at_end() {
+            fail .InvalidJson { segment, at: p.offset() }
+        }
+        fail .PayloadNotObject
+    }
+    p.enter_object()?
+    let tracker = KeyTracker.new()
+    let fields: u64 = 0
+    while true {
+        let before = p.offset()
+        let .Some(raw_key) = p.next_field_key()? else { break }
+        fields += 1
+        if fields > max_fields {
+            fail .TokenTooLarge { max: max_fields, actual: fields }
+        }
+        if raw_key.find_byte_opt('\\') is .Some(_) {
+            let decoded = std.json.key_str(raw_key)?
+            if !tracker.insert_owned(raw, move decoded, segment)? { fail .DuplicateKey { segment } }
+        } else {
+            let koff = key_start_after(raw, before)
+            if !tracker.insert_span(raw, koff, raw_key.len(), segment)? { fail .DuplicateKey { segment } }
+        }
+        p.skip_value()?
+    }
+    if !p.at_end() {
+        fail .InvalidJson { segment, at: p.offset() }
+    }
+}
+
+@inline
+priv fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a[i]
+        let cb = b[i]
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+/// Strips a leading RFC 7519 §5.1 ASCII-case-insensitive `"application/"` prefix iff the
+/// remainder is non-empty and contains no `'/'`.
+@inline
+priv fn normalize_media_type(s: [u8]) -> [u8] {
+    if s.len() > 12 {
+        let prefix: [u8] = "application/"
+        if ascii_eq_ignore_case(s[0..12], prefix) {
+            let rest = s[12..s.len()]
+            if rest.find_byte_opt('/') is .None {
+                return rest
+            }
+        }
+    }
+    s
+}
+
+/// RFC 7519 §5.1 / RFC 8725 §3.11 media-type equality for header `"typ"`: treats values without
+/// `'/'` as having an implicit `"application/"` prefix and compares ASCII-case-insensitively.
+@inline
+priv fn media_type_eq(actual: [u8], want: [u8]) -> bool {
+    ascii_eq_ignore_case(normalize_media_type(actual), normalize_media_type(want))
+}
+
+/// Exact bijection check for the 8 canonical 36-byte unpadded base64url encodings of
+/// `{"alg":"<ALG>","typ":"JWT"}` and `{"typ":"JWT","alg":"<ALG>"}`.
+///
+/// Only fires when `limits` allow a 27-byte / 2-field header; any other byte sequence falls
+/// straight through to full strict base64url + JSON parsing.
+@inline
+priv fn match_canonical_header_b64(hdr_b64: [u8], limits: Limits) -> Option<Algorithm> {
+    if hdr_b64.len() != 36 || limits.max_header_bytes < 27 || limits.max_header_fields < 2 {
+        return .None
+    }
+    if hdr_b64[3] == 'h' {
+        let b256: [u8] = HDR_B64_HS256
+        if hdr_b64.eq(b256) { return .Some(.HS256) }
+        let b512: [u8] = HDR_B64_HS512
+        if hdr_b64.eq(b512) { return .Some(.HS512) }
+        let b384: [u8] = HDR_B64_HS384
+        if hdr_b64.eq(b384) { return .Some(.HS384) }
+        let bed: [u8] = HDR_B64_EDDSA
+        if hdr_b64.eq(bed) { return .Some(.EdDSA) }
+    } else if hdr_b64[3] == '0' {
+        let t256: [u8] = HDR_B64_TYP_HS256
+        if hdr_b64.eq(t256) { return .Some(.HS256) }
+        let t512: [u8] = HDR_B64_TYP_HS512
+        if hdr_b64.eq(t512) { return .Some(.HS512) }
+        let t384: [u8] = HDR_B64_TYP_HS384
+        if hdr_b64.eq(t384) { return .Some(.HS384) }
+        let ted: [u8] = HDR_B64_TYP_EDDSA
+        if hdr_b64.eq(ted) { return .Some(.EdDSA) }
+    }
+    .None
+}
+
+/// Classifies a decoded header key into known-bit (`1=alg`, `2=typ`, `4=cty`, `8=kid`),
+/// `255` for unsupported critical/extension headers (`crit`, `b64`, `zip`, `enc`), or `0` for
+/// unknown non-critical headers.
+@inline
+priv fn classify_header_key(k: [u8]) -> u8 {
+    let klen = k.len()
+    if klen == 3 {
+        let b0 = k[0]
+        let b1 = k[1]
+        let b2 = k[2]
+        if b0 == 'a' && b1 == 'l' && b2 == 'g' { return 1u8 }
+        if b0 == 't' && b1 == 'y' && b2 == 'p' { return 2u8 }
+        if b0 == 'k' && b1 == 'i' && b2 == 'd' { return 8u8 }
+        if b0 == 'c' && b1 == 't' && b2 == 'y' { return 4u8 }
+        if (b0 == 'b' && b1 == '6' && b2 == '4')
+            || (b0 == 'z' && b1 == 'i' && b2 == 'p')
+            || (b0 == 'e' && b1 == 'n' && b2 == 'c')
+        {
+            return 255u8
+        }
+    } else if klen == 4 && k[0] == 'c' && k[1] == 'r' && k[2] == 'i' && k[3] == 't' {
+        return 255u8
+    }
+    0u8
+}
+
+priv fn read_header_str_field(mut p: std.json.Pull) -> str fails { Error, std.json.Bad } {
+    let kind = p.peek_kind()?
+    if !(kind is .Str) { fail .InvalidHeader }
+    p.read_str()?
+}
+
+@inline
+priv fn is_none_algorithm(b: [u8]) -> bool {
+    let none_b: [u8] = "none"
+    ascii_eq_ignore_case(b, none_b)
+}
+
+/// Parses a decoded protected JOSE header JSON byte slice strictly (RFC 7515 §4, RFC 8725).
+/// When `strict_alg` is `true`, `alg` is validated eagerly against [[Algorithm]] before converting
+/// to `str` or reading subsequent fields.
+priv fn parse_raw_header_json(raw: [u8], limits: Limits, strict_alg: bool) -> RawHeader fails { Error } {
+    try { parse_raw_header_json_inner(raw, limits, strict_alg)? } catch {
+        std.json.Bad { at, .. } => fail .InvalidJson { segment: .Header, at }
+        _ => ?
+    }
+}
+
+priv fn parse_raw_header_json_inner(
+    raw: [u8],
+    limits: Limits,
+    strict_alg: bool,
+) -> RawHeader fails { Error, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let val_scratch = std.bytes.Bytes.new()
+    let tracker = KeyTracker.new()
+    // Bitmask for known header keys: 0=alg, 1=typ, 2=cty, 3=kid
+    let seen_known: u8 = 0u8
+    let alg: Option<str> = .None
+    let typ: Option<str> = .None
+    let cty: Option<str> = .None
+    let kid: Option<str> = .None
+    let fields: u64 = 0
+
+    while true {
+        let before = p.offset()
+        let .Some(raw_key) = p.next_field_key()? else { break }
+        fields += 1
+        if fields > limits.max_header_fields {
+            fail .TokenTooLarge { max: limits.max_header_fields, actual: fields }
+        }
+        let hcode = classify_header_key(raw_key)
+        if hcode == 0u8 {
+            if raw_key.find_byte_opt('\\') is .Some(_) {
+                let decoded = std.json.key_str(raw_key)?
+                let dec_b: [u8] = decoded
+                hcode = classify_header_key(dec_b)
+                if hcode == 0u8 {
+                    if !tracker.insert_owned(raw, move decoded, .Header)? {
+                        fail .DuplicateKey { segment: .Header }
+                    }
+                    p.skip_value()?
+                    continue
+                }
+            } else {
+                let koff = key_start_after(raw, before)
+                if !tracker.insert_span(raw, koff, raw_key.len(), .Header)? {
+                    fail .DuplicateKey { segment: .Header }
+                }
+                p.skip_value()?
+                continue
+            }
+        }
+        if hcode == 255u8 { fail .UnsupportedHeaderParam }
+        if (seen_known & hcode) != 0u8 { fail .DuplicateKey { segment: .Header } }
+        seen_known |= hcode
+        if hcode == 1u8 {
+            if !(p.peek_kind()? is .Str) { fail .InvalidHeader }
+            let alg_bytes = p.read_str_bytes(mut val_scratch)?
+            if alg_bytes.is_empty() || is_none_algorithm(alg_bytes) {
+                fail .UnsupportedAlgorithm
+            }
+            if strict_alg {
+                let _ = parse_algorithm_bytes(alg_bytes)?
+            }
+            let alg_str = try { std.bytes.to_str(alg_bytes)? } catch {
+                std.Malformed { at } => fail .InvalidJson { segment: .Header, at }
+            }
+            alg = .Some(move alg_str)
+        } else if hcode == 2u8 {
+            typ = .Some(read_header_str_field(mut p)?)
+        } else if hcode == 8u8 {
+            kid = .Some(read_header_str_field(mut p)?)
+        } else {
+            cty = .Some(read_header_str_field(mut p)?)
+        }
+    }
+    if !p.at_end() {
+        fail .InvalidJson { segment: .Header, at: p.offset() }
+    }
+    let .Some(parsed_alg) = alg else { fail .InvalidHeader }
+    RawHeader { alg: parsed_alg, typ, cty, kid }
+}
+
+priv fn decode_and_parse_raw_header_slow(
+    hdr_b64: [u8],
+    limits: Limits,
+    strict_alg: bool,
+) -> RawHeader fails { Error } {
+    let .Some(dec_len) = b64_decoded_len_strict(hdr_b64.len()) else {
+        fail .InvalidBase64 { segment: .Header }
+    }
+    if dec_len > limits.max_header_bytes {
+        fail .TokenTooLarge { max: limits.max_header_bytes, actual: dec_len }
+    }
+    if dec_len <= 128 {
+        let buf: [u8; 128] = [0u8; 128]
+        let n = try { std.enc.base64_decode_into(hdr_b64, .UrlNoPad, mut buf)? } catch {
+            std.Malformed { .. } => fail .InvalidBase64 { segment: .Header }
+        }
+        return parse_raw_header_json(buf[0..n], limits, strict_alg)?
+    }
+    let heap: buf<u8> = std.buf.new<u8>()
+    let n = try { std.enc.base64_decode(hdr_b64, .UrlNoPad, mut heap)? } catch {
+        std.Malformed { .. } => fail .InvalidBase64 { segment: .Header }
+    }
+    parse_raw_header_json(heap.slice_u8(0, n), limits, strict_alg)?
+}
+
+priv fn decode_and_parse_header_slow(hdr_b64: [u8], limits: Limits) -> UnverifiedHeader fails { Error } {
+    let raw = decode_and_parse_raw_header_slow(hdr_b64, limits, true)?
+    let alg = Algorithm.parse(raw.alg)?
+    UnverifiedHeader { alg, typ: raw.typ, cty: raw.cty, kid: raw.kid }
+}
+
+/// Decodes and parses the protected header segment, using the exact 36-byte canonical header
+/// bijection first and falling back to strict base64url + JSON parsing otherwise.
+@inline
+priv fn decode_and_parse_header(hdr_b64: [u8], limits: Limits) -> UnverifiedHeader fails { Error } {
+    if match_canonical_header_b64(hdr_b64, limits) is .Some(alg) {
+        return UnverifiedHeader { alg, typ: .Some("JWT"), cty: .None, kid: .None }
+    }
+    decode_and_parse_header_slow(hdr_b64, limits)?
+}
+
+@inline
+priv fn decode_and_parse_raw_header(hdr_b64: [u8], limits: Limits) -> RawHeader fails { Error } {
+    if match_canonical_header_b64(hdr_b64, limits) is .Some(alg) {
+        return RawHeader { alg: alg.as_str(), typ: .Some("JWT"), cty: .None, kid: .None }
+    }
+    decode_and_parse_raw_header_slow(hdr_b64, limits, false)?
+}
+
+/// Parses the unverified protected header of a compact JWS token using default [[Limits]].
+///
+/// Use this only to read routing hints such as `kid` before choosing a [[VerifyingKey]];
+/// never trust its contents until [[verify]], [[verify_claims]], or [[verify_typed]] succeeds.
+pub fn peek_header(token: str) -> UnverifiedHeader fails { Error } {
+    peek_header_with(token, Limits.default())?
+}
+
+/// Parses the unverified protected header of a compact JWS token using custom `limits`.
+pub fn peek_header_with(token: str, limits: Limits) -> UnverifiedHeader fails { Error } {
+    let bytes: [u8] = token
+    let spans = split_compact(bytes, limits)?
+    decode_and_parse_header(bytes[0..spans.dot1], limits)?
+}
+
+/// Parses the unverified protected header of a compact JWS token using `limits`, retaining `alg`
+/// as a raw `str` for algorithms outside [[Algorithm]] (such as `RS256` or `ES256`).
+///
+/// Enforces compact framing, applicable pre-decode [[Limits]] (`max_token_bytes`,
+/// `max_header_bytes`, `max_header_fields`, and `max_payload_bytes`), strict unpadded base64url
+/// header decoding, UTF-8/surrogate rejection, top-level duplicate-key rejection (including
+/// Unicode escapes), and `crit`/`b64`/`zip`/`enc` rejection. Payload and signature segments are
+/// not decoded. When `alg` is evaluated, empty or `"none"` (ASCII case-insensitive) values are
+/// rejected with [[Error.UnsupportedAlgorithm]] (an unsecured token with an empty signature fails
+/// [[Error.MalformedToken]] during compact framing). Never trust the returned fields until
+/// [[verify_with]] succeeds.
+pub fn peek_raw_header_with(
+    token: str,
+    limits: Limits = Limits.default(),
+) -> RawHeader fails { Error } {
+    let bytes: [u8] = token
+    let spans = split_compact(bytes, limits)?
+    decode_and_parse_raw_header(bytes[0..spans.dot1], limits)?
+}
+
+/// Overflow-safe RFC 7519 §4.1.4 expiration check: valid iff `now < exp + leeway`.
+@inline
+priv fn is_not_expired(exp: i64, now: i64, leeway: u64) -> bool {
+    if now < exp { return true }
+    let diff = now.wrapping_sub(exp).to_u64()
+    diff < leeway
+}
+
+/// Overflow-safe RFC 7519 §4.1.5 not-before / future-`iat` check: valid iff `ts <= now + leeway`.
+@inline
+priv fn is_at_or_before_now(ts: i64, now: i64, leeway: u64) -> bool {
+    if now >= ts { return true }
+    let diff = ts.wrapping_sub(now).to_u64()
+    diff <= leeway
+}
+
+@cold
+priv fn read_numeric_date_float_slow(
+    mut p: std.json.Pull,
+    raw_start: u64,
+    claim: ClaimName,
+    round_up: bool,
+) -> i64 fails { Error, std.json.Bad } {
+    if p.offset() != raw_start { fail .InvalidClaimType { claim } }
+    let parsed_f64: Option<f64> = try { .Some(p.read_f64()?) } catch { std.json.Bad { .. } => .None }
+    let .Some(fv) = parsed_f64 else {
+        // Distinguish malformed RFC 8259 JSON number syntax from a valid out-of-range JSON number
+        // (e.g., `1e400`): `skip_value` validates strict RFC 8259 syntax without f64 range limits.
+        p.skip_value()?
+        fail .InvalidClaimType { claim }
+    }
+    if !fv.is_finite() || fv < -9007199254740991.0 || fv > 9007199254740991.0 {
+        fail .InvalidClaimType { claim }
+    }
+    let adjusted = if round_up { fv.ceil() } else { fv.floor() }
+    adjusted.to_i64()
+}
+
+/// Reads an RFC 7519 §2 `NumericDate` from `p` (integer `i64` fast path, with outlined cold
+/// floating-point fallback using `round_up = false` (`floor`) for `exp` and `round_up = true`
+/// (`ceil`) for `nbf`/`iat` so fractional timestamps never weaken temporal bounds).
+priv fn read_numeric_date(
+    mut p: std.json.Pull,
+    claim: ClaimName,
+    round_up: bool,
+) -> i64 fails { Error, std.json.Bad } {
+    if !(p.peek_kind()? is .Number) { fail .InvalidClaimType { claim } }
+    let raw_start = p.offset()
+    let parsed_i64: Option<i64> = try { .Some(p.read_i64()?) } catch { std.json.Bad { .. } => .None }
+    if parsed_i64 is .Some(v) { return v }
+    read_numeric_date_float_slow(mut p, raw_start, claim, round_up)?
+}
+
+@inline
+priv fn read_claim_str(mut p: std.json.Pull, claim: ClaimName) -> str fails { Error, std.json.Bad } {
+    if !(p.peek_kind()? is .Str) { fail .InvalidClaimType { claim } }
+    p.read_str()?
+}
+
+priv fn parse_aud_claim(mut p: std.json.Pull, max_entries: u64) -> Audience fails { Error, std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => .Single(p.read_str()?),
+        .Array => {
+            p.enter_array()?
+            let xs: Vec<str> = []
+            while true {
+                let .Some(ek) = p.next_elem_kind()? else { break }
+                if !(ek is .Str) { fail .InvalidClaimType { claim: .Aud } }
+                if xs.len() >= max_entries {
+                    fail .TokenTooLarge { max: max_entries, actual: xs.len() + 1 }
+                }
+                xs.push(p.read_str()?)
+            }
+            .Many(move xs)
+        }
+        .Null | .Bool | .Number | .Object => fail .InvalidClaimType { claim: .Aud },
+    }
+}
+
+/// Classifies a 3-byte decoded key into a registered claim bit (`1..64`), or `0` if not registered.
+@inline
+priv fn classify_reg_claim_3(k: [u8]) -> u8 {
+    if k.len() != 3 { return 0u8 }
+    let b0 = k[0]
+    let b1 = k[1]
+    let b2 = k[2]
+    if b0 == 'e' && b1 == 'x' && b2 == 'p' { return 8u8 }
+    if b0 == 'i' {
+        if b1 == 's' && b2 == 's' { return 1u8 }
+        if b1 == 'a' && b2 == 't' { return 32u8 }
+        return 0u8
+    }
+    if b0 == 's' && b1 == 'u' && b2 == 'b' { return 2u8 }
+    if b0 == 'a' && b1 == 'u' && b2 == 'd' { return 4u8 }
+    if b0 == 'n' && b1 == 'b' && b2 == 'f' { return 16u8 }
+    if b0 == 'j' && b1 == 't' && b2 == 'i' { return 64u8 }
+    0u8
+}
+
+/// Parses payload JSON strictly into registered [[Claims]], rejecting duplicate keys, invalid
+/// types, and excess fields/audience entries.
+priv fn parse_claims_json(raw: [u8], limits: Limits) -> Claims fails { Error } {
+    try { parse_claims_json_inner(raw, limits)? } catch {
+        std.json.Bad { at, .. } => fail .InvalidJson { segment: .Payload, at }
+        _ => ?
+    }
+}
+
+priv fn parse_claims_json_inner(raw: [u8], limits: Limits) -> Claims fails { Error, std.json.Bad } {
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let tracker = KeyTracker.new()
+    // Bitmask for registered claims: 1=iss, 2=sub, 4=aud, 8=exp, 16=nbf, 32=iat, 64=jti
+    let seen_reg: u8 = 0u8
+    let claims = Claims.empty()
+    let fields: u64 = 0
+
+    while true {
+        let before = p.offset()
+        let .Some(raw_key) = p.next_field_key()? else { break }
+        fields += 1
+        if fields > limits.max_payload_fields {
+            fail .TokenTooLarge { max: limits.max_payload_fields, actual: fields }
+        }
+        let reg_bit = classify_reg_claim_3(raw_key)
+        if reg_bit == 0u8 {
+            if raw_key.find_byte_opt('\\') is .Some(_) {
+                let decoded = std.json.key_str(raw_key)?
+                let dec_b: [u8] = decoded
+                reg_bit = classify_reg_claim_3(dec_b)
+                if reg_bit == 0u8 {
+                    if !tracker.insert_owned(raw, move decoded, .Payload)? {
+                        fail .DuplicateKey { segment: .Payload }
+                    }
+                    p.skip_value()?
+                    continue
+                }
+            } else {
+                let koff = key_start_after(raw, before)
+                if !tracker.insert_span(raw, koff, raw_key.len(), .Payload)? {
+                    fail .DuplicateKey { segment: .Payload }
+                }
+                p.skip_value()?
+                continue
+            }
+        }
+        if (seen_reg & reg_bit) != 0u8 { fail .DuplicateKey { segment: .Payload } }
+        seen_reg |= reg_bit
+        if reg_bit == 8u8 {
+            claims.exp = .Some(read_numeric_date(mut p, .Exp, false)?)
+        } else if reg_bit == 1u8 {
+            claims.iss = .Some(read_claim_str(mut p, .Iss)?)
+        } else if reg_bit == 2u8 {
+            claims.sub = .Some(read_claim_str(mut p, .Sub)?)
+        } else if reg_bit == 4u8 {
+            claims.aud = .Some(parse_aud_claim(mut p, limits.max_audience_entries)?)
+        } else if reg_bit == 16u8 {
+            claims.nbf = .Some(read_numeric_date(mut p, .Nbf, true)?)
+        } else if reg_bit == 32u8 {
+            claims.iat = .Some(read_numeric_date(mut p, .Iat, true)?)
+        } else {
+            claims.jti = .Some(read_claim_str(mut p, .Jti)?)
+        }
+    }
+    if !p.at_end() {
+        fail .InvalidJson { segment: .Payload, at: p.offset() }
+    }
+    claims
+}
+
+@inline
+priv fn validate_str_claim_eq(
+    mut p: std.json.Pull,
+    mut val_scratch: std.bytes.Bytes,
+    claim: ClaimName,
+    want_opt: Option<str>,
+) -> bool fails { Error, std.json.Bad } {
+    if !(p.peek_kind()? is .Str) { fail .InvalidClaimType { claim } }
+    let sb = p.read_str_bytes(mut val_scratch)?
+    if want_opt is .Some(want) {
+        let wb: [u8] = want
+        return sb.eq(wb)
+    }
+    false
+}
+
+/// Returns `(matched_want, non_empty)` for the `aud` claim without allocating.
+priv fn validate_aud_in_place(
+    mut p: std.json.Pull,
+    mut val_scratch: std.bytes.Bytes,
+    want_opt: Option<str>,
+    max_entries: u64,
+) -> (bool, bool) fails { Error, std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => {
+            let sb = p.read_str_bytes(mut val_scratch)?
+            if want_opt is .Some(want) {
+                let wb: [u8] = want
+                return (sb.eq(wb), true)
+            }
+            (false, true)
+        }
+        .Array => {
+            p.enter_array()?
+            let n_aud: u64 = 0
+            let matched = false
+            while true {
+                let .Some(ek) = p.next_elem_kind()? else { break }
+                if !(ek is .Str) { fail .InvalidClaimType { claim: .Aud } }
+                n_aud += 1
+                if n_aud > max_entries {
+                    fail .TokenTooLarge { max: max_entries, actual: n_aud }
+                }
+                let sb = p.read_str_bytes(mut val_scratch)?
+                if !matched {
+                    if want_opt is .Some(want) {
+                        let wb: [u8] = want
+                        if sb.eq(wb) { matched = true }
+                    }
+                }
+            }
+            (matched, n_aud > 0)
+        }
+        .Null | .Bool | .Number | .Object => fail .InvalidClaimType { claim: .Aud },
+    }
+}
+
+/// Zero-allocation registered-claims validation pass over `raw` JSON bytes (used by [[verify_typed]]
+/// so string claims are checked against `validation` without allocating a duplicate [[Claims]]).
+priv fn validate_payload_json_in_place(raw: [u8], validation: Validation) fails { Error } {
+    try { validate_payload_json_in_place_inner(raw, validation)? } catch {
+        std.json.Bad { at, .. } => fail .InvalidJson { segment: .Payload, at }
+        _ => ?
+    }
+}
+
+priv fn validate_payload_json_in_place_inner(
+    raw: [u8],
+    validation: Validation,
+) fails { Error, std.json.Bad } {
+    let limits = validation.limits
+    let p = std.json.Pull.with_surrogates(raw, .Reject)
+    p.enter_object()?
+    let val_scratch = std.bytes.Bytes.new()
+    let tracker = KeyTracker.new()
+    let seen_reg: u8 = 0u8
+    let exp_val: Option<i64> = .None
+    let nbf_val: Option<i64> = .None
+    let iat_val: Option<i64> = .None
+    let iss_ok = false
+    let sub_ok = false
+    let aud_ok = false
+    let aud_non_empty = false
+    let fields: u64 = 0
+
+    while true {
+        let before = p.offset()
+        let .Some(raw_key) = p.next_field_key()? else { break }
+        fields += 1
+        if fields > limits.max_payload_fields {
+            fail .TokenTooLarge { max: limits.max_payload_fields, actual: fields }
+        }
+        let reg_bit = classify_reg_claim_3(raw_key)
+        if reg_bit == 0u8 {
+            if raw_key.find_byte_opt('\\') is .Some(_) {
+                let decoded = std.json.key_str(raw_key)?
+                let dec_b: [u8] = decoded
+                reg_bit = classify_reg_claim_3(dec_b)
+                if reg_bit == 0u8 {
+                    if !tracker.insert_owned(raw, move decoded, .Payload)? {
+                        fail .DuplicateKey { segment: .Payload }
+                    }
+                    p.skip_value()?
+                    continue
+                }
+            } else {
+                let koff = key_start_after(raw, before)
+                if !tracker.insert_span(raw, koff, raw_key.len(), .Payload)? {
+                    fail .DuplicateKey { segment: .Payload }
+                }
+                p.skip_value()?
+                continue
+            }
+        }
+        if (seen_reg & reg_bit) != 0u8 { fail .DuplicateKey { segment: .Payload } }
+        seen_reg |= reg_bit
+        if reg_bit == 8u8 {
+            exp_val = .Some(read_numeric_date(mut p, .Exp, false)?)
+        } else if reg_bit == 1u8 {
+            iss_ok = validate_str_claim_eq(mut p, mut val_scratch, .Iss, validation.issuer)?
+        } else if reg_bit == 2u8 {
+            sub_ok = validate_str_claim_eq(mut p, mut val_scratch, .Sub, validation.subject)?
+        } else if reg_bit == 4u8 {
+            let (m, ne) = validate_aud_in_place(mut p, mut val_scratch, validation.audience, limits.max_audience_entries)?
+            aud_ok = m
+            aud_non_empty = ne
+        } else if reg_bit == 16u8 {
+            nbf_val = .Some(read_numeric_date(mut p, .Nbf, true)?)
+        } else if reg_bit == 32u8 {
+            iat_val = .Some(read_numeric_date(mut p, .Iat, true)?)
+        } else {
+            let _ = validate_str_claim_eq(mut p, mut val_scratch, .Jti, .None)?
+        }
+    }
+    if !p.at_end() {
+        fail .InvalidJson { segment: .Payload, at: p.offset() }
+    }
+
+    // Apply validation checks in exact deterministic order matching `validate_claims`.
+    match exp_val {
+        .Some(exp) => {
+            if !is_not_expired(exp, validation.now, validation.leeway) {
+                fail .Expired { exp, now: validation.now }
+            }
+        }
+        .None => if validation.require_exp { fail .MissingClaim { claim: .Exp } },
+    }
+    match nbf_val {
+        .Some(nbf) => {
+            if !is_at_or_before_now(nbf, validation.now, validation.leeway) {
+                fail .NotYetValid { nbf, now: validation.now }
+            }
+        }
+        .None => if validation.require_nbf { fail .MissingClaim { claim: .Nbf } },
+    }
+    match iat_val {
+        .Some(iat) => {
+            if validation.reject_future_iat && !is_at_or_before_now(iat, validation.now, validation.leeway) {
+                fail .IssuedInFuture { iat, now: validation.now }
+            }
+        }
+        .None => if validation.require_iat { fail .MissingClaim { claim: .Iat } },
+    }
+    if validation.issuer is .Some(_) {
+        if (seen_reg & 1u8) == 0u8 { fail .MissingClaim { claim: .Iss } }
+        if !iss_ok { fail .InvalidIssuer }
+    } else if validation.require_iss && (seen_reg & 1u8) == 0u8 {
+        fail .MissingClaim { claim: .Iss }
+    }
+    if validation.audience is .Some(_) {
+        if (seen_reg & 4u8) == 0u8 { fail .MissingClaim { claim: .Aud } }
+        if !aud_ok { fail .InvalidAudience }
+    } else if validation.require_aud {
+        if (seen_reg & 4u8) == 0u8 { fail .MissingClaim { claim: .Aud } }
+        if !aud_non_empty { fail .InvalidAudience }
+    }
+    if validation.subject is .Some(_) {
+        if (seen_reg & 2u8) == 0u8 { fail .MissingClaim { claim: .Sub } }
+        if !sub_ok { fail .InvalidSubject }
+    } else if validation.require_sub && (seen_reg & 2u8) == 0u8 {
+        fail .MissingClaim { claim: .Sub }
+    }
+    if validation.require_jti && (seen_reg & 64u8) == 0u8 {
+        fail .MissingClaim { claim: .Jti }
+    }
+}
+
+/// Validates registered `claims` against `validation` using the supplied `validation.now`
+/// timestamp and `validation.leeway` (overflow-safe).
+pub fn validate_claims(claims: Claims, validation: Validation) fails { Error } {
+    match claims.exp {
+        .Some(exp) => {
+            if !is_not_expired(exp, validation.now, validation.leeway) {
+                fail .Expired { exp, now: validation.now }
+            }
+        }
+        .None => if validation.require_exp { fail .MissingClaim { claim: .Exp } },
+    }
+    match claims.nbf {
+        .Some(nbf) => {
+            if !is_at_or_before_now(nbf, validation.now, validation.leeway) {
+                fail .NotYetValid { nbf, now: validation.now }
+            }
+        }
+        .None => if validation.require_nbf { fail .MissingClaim { claim: .Nbf } },
+    }
+    match claims.iat {
+        .Some(iat) => {
+            if validation.reject_future_iat && !is_at_or_before_now(iat, validation.now, validation.leeway) {
+                fail .IssuedInFuture { iat, now: validation.now }
+            }
+        }
+        .None => if validation.require_iat { fail .MissingClaim { claim: .Iat } },
+    }
+    if validation.issuer is .Some(want) {
+        let .Some(actual) = claims.iss else { fail .MissingClaim { claim: .Iss } }
+        if actual != want { fail .InvalidIssuer }
+    } else if validation.require_iss && claims.iss is .None {
+        fail .MissingClaim { claim: .Iss }
+    }
+    if validation.audience is .Some(want) {
+        let .Some(actual) = claims.aud else { fail .MissingClaim { claim: .Aud } }
+        if !actual.contains(want) { fail .InvalidAudience }
+    } else if validation.require_aud {
+        let .Some(actual) = claims.aud else { fail .MissingClaim { claim: .Aud } }
+        if actual.is_empty() { fail .InvalidAudience }
+    }
+    if validation.subject is .Some(want) {
+        let .Some(actual) = claims.sub else { fail .MissingClaim { claim: .Sub } }
+        if actual != want { fail .InvalidSubject }
+    } else if validation.require_sub && claims.sub is .None {
+        fail .MissingClaim { claim: .Sub }
+    }
+    if validation.require_jti && claims.jti is .None {
+        fail .MissingClaim { claim: .Jti }
+    }
+}
+
+@inline
+priv fn check_required_typ(actual: Option<str>, required: Option<str>) fails { Error } {
+    if required is .Some(want_typ) {
+        let .Some(actual_typ) = actual else { fail .InvalidType }
+        let want_b: [u8] = want_typ
+        let actual_b: [u8] = actual_typ
+        if !media_type_eq(actual_b, want_b) { fail .InvalidType }
+    }
+}
+
+/// Runs steps 1-9 of defensive verification: policy checks, framing/limits, header parse,
+/// algorithm & typ checks, and cryptographic signature verification BEFORE payload decoding.
+priv fn verify_header_and_signature(
+    bytes: [u8],
+    key: VerifyingKey,
+    validation: Validation,
+) -> (Header, CompactSpans) fails { Error } {
+    if validation.allowed_algorithms.is_empty() { fail .EmptyAlgorithmPolicy }
+    if key.is_wiped() { fail .KeyWiped }
+    let spans = split_compact(bytes, validation.limits)?
+    let unverified = decode_and_parse_header(bytes[0..spans.dot1], validation.limits)?
+
+    if !validation.allowed_algorithms.contains(unverified.alg) {
+        fail .AlgorithmNotAllowed { actual: unverified.alg }
+    }
+    if key.algorithm() != unverified.alg {
+        fail .KeyAlgorithmMismatch { key: key.algorithm(), token: unverified.alg }
+    }
+    check_required_typ(unverified.typ, validation.required_typ)?
+
+    let sig_b64 = bytes[spans.dot2 + 1..bytes.len()]
+    if sig_b64.len() != algorithm_sig_b64_len(unverified.alg) {
+        fail .InvalidSignature
+    }
+    let sig_buf: [u8; 64] = [0u8; 64]
+    let sig_len = try { std.enc.base64_decode_into(sig_b64, .UrlNoPad, mut sig_buf)? } catch {
+        std.Malformed { .. } => fail .InvalidBase64 { segment: .Signature }
+    }
+    key_verify_bytes(key, bytes[0..spans.dot2], sig_buf[0..sig_len])?
+
+    let header = Header {
+        alg: unverified.alg,
+        typ: unverified.typ,
+        cty: unverified.cty,
+        kid: unverified.kid,
+    };
+    (header, spans)
+}
+
+@cold
+priv fn verify_claims_large(
+    pay_b64: [u8],
+    dec_len: u64,
+    limits: Limits,
+) -> Claims fails { Error } {
+    if dec_len <= 2048 {
+        let buf: [u8; 2048] = [0u8; 2048]
+        let n = try { std.enc.base64_decode_into(pay_b64, .UrlNoPad, mut buf)? } catch {
+            std.Malformed { .. } => fail .InvalidBase64 { segment: .Payload }
+        }
+        return parse_claims_json(buf[0..n], limits)?
+    }
+    let heap: buf<u8> = std.buf.new<u8>()
+    let n = try { std.enc.base64_decode(pay_b64, .UrlNoPad, mut heap)? } catch {
+        std.Malformed { .. } => fail .InvalidBase64 { segment: .Payload }
+    }
+    parse_claims_json(heap.slice_u8(0, n), limits)?
+}
+
+/// Verifies a compact JWT's signature and registered claims, returning the verified header and
+/// registered [[Claims]] without allocating a copy of the raw payload JSON.
+pub fn verify_claims(
+    token: str,
+    key: VerifyingKey,
+    validation: Validation,
+) -> VerifiedClaims fails { Error } {
+    let bytes: [u8] = token
+    let (header, spans) = verify_header_and_signature(bytes, key, validation)?
+    let pay_b64 = bytes[spans.dot1 + 1..spans.dot2]
+    let .Some(dec_len) = b64_decoded_len_strict(pay_b64.len()) else {
+        fail .InvalidBase64 { segment: .Payload }
+    }
+    let claims = if dec_len <= 512 {
+        let buf: [u8; 512] = [0u8; 512]
+        let n = try { std.enc.base64_decode_into(pay_b64, .UrlNoPad, mut buf)? } catch {
+            std.Malformed { .. } => fail .InvalidBase64 { segment: .Payload }
+        }
+        parse_claims_json(buf[0..n], validation.limits)?
+    } else {
+        verify_claims_large(pay_b64, dec_len, validation.limits)?
+    }
+    validate_claims(claims, validation)?
+    VerifiedClaims { header, claims }
+}
+
+/// Decodes, strictly parses (RFC 8259 JSON, UTF-8/surrogates, duplicate keys, [[Limits]]), and
+/// validates registered claims for a verified token's base64url payload segment.
+priv fn decode_and_validate_payload(
+    pay_b64: [u8],
+    validation: Validation,
+) -> (Claims, str) fails { Error } {
+    let .Some(_) = b64_decoded_len_strict(pay_b64.len()) else {
+        fail .InvalidBase64 { segment: .Payload }
+    }
+    let heap_buf: buf<u8> = std.buf.new<u8>()
+    let n = try { std.enc.base64_decode(pay_b64, .UrlNoPad, mut heap_buf)? } catch {
+        std.Malformed { .. } => fail .InvalidBase64 { segment: .Payload }
+    }
+    let heap = std.bytes.Bytes.from_vec(Vec { items: move heap_buf })
+    heap.truncate(n)
+    let claims = parse_claims_json(heap.view_of(), validation.limits)?
+    validate_claims(claims, validation)?
+    let payload_json = try { heap.into_str()? } catch {
+        std.Malformed { at } => fail .InvalidJson { segment: .Payload, at }
+    };
+    (claims, payload_json)
+}
+
+/// Verifies a compact JWT's signature and registered claims, returning the verified header,
+/// registered [[Claims]], and strict-JSON `payload_json`.
+pub fn verify(token: str, key: VerifyingKey, validation: Validation) -> Token fails { Error } {
+    let bytes: [u8] = token
+    let (header, spans) = verify_header_and_signature(bytes, key, validation)?
+    let (claims, payload_json) = decode_and_validate_payload(bytes[spans.dot1 + 1..spans.dot2], validation)?
+    Token { header, claims, payload_json }
+}
+
+/// Verifies a compact JWT using a caller-supplied signature callback for external algorithms
+/// (such as `RS256`, `ES256`, or `PS384`), keeping `pkg/jwt` at `caps: []` with zero dependencies.
+///
+/// Enforces RFC 8725 defenses before invoking `verify_sig`:
+/// - `allowed_algs` must be non-empty (else [[Error.EmptyAlgorithmPolicy]]) and must not contain
+///   empty strings or `"none"` in any ASCII case (else [[Error.UnsupportedAlgorithm]]).
+///   `validation.allowed_algorithms` is ignored (never unioned with `allowed_algs`); pass
+///   [[AlgorithmSet.empty]].
+/// - `1 <= max_sig_bytes <= MAX_EXTERNAL_SIG_BYTES` (1024; stack-allocated buffer covering
+///   RSA-8192). `0` fails [[Error.InvalidSignature]]; values above [[MAX_EXTERNAL_SIG_BYTES]]
+///   fail [[Error.TokenTooLarge]].
+/// - Compact framing, [[Limits]], strict unpadded base64url header/signature decoding, UTF-8 and
+///   surrogate rejection, duplicate-key rejection (including Unicode escapes),
+///   `crit`/`b64`/`zip`/`enc` rejection, exact (case-sensitive) `header.alg` membership in
+///   `allowed_algs`, `validation.required_typ`, and decoded signature length `<= max_sig_bytes`
+///   (else [[Error.InvalidSignature]]).
+/// - Calls `verify_sig(header, signing_input, sig_bytes)` over `header_b64.payload_b64` **before**
+///   decoding the payload or running [[validate_claims]]; returning `false` fails
+///   [[Error.InvalidSignature]] without decoding, parsing, or validating payload contents.
+///
+/// The `verify_sig` callback must treat every field of `RawHeader` as untrusted until
+/// verification succeeds, bind the selected key to the exact permitted algorithm, enforce
+/// algorithm-specific signature length and format (`max_sig_bytes` is only an upper bound),
+/// verify over the unchanged `signing_input`, and return `false` on missing keys, malformed
+/// signatures, or verification failure.
+pub fn verify_with(
+    token: str,
+    allowed_algs: [str],
+    validation: Validation,
+    max_sig_bytes: u64,
+    verify_sig: (RawHeader, [u8], [u8]) -> bool,
+) -> RawToken fails { Error } {
+    if allowed_algs.is_empty() { fail .EmptyAlgorithmPolicy }
+    for i in 0..allowed_algs.len() {
+        let alg_b: [u8] = allowed_algs[i]
+        if alg_b.is_empty() || is_none_algorithm(alg_b) {
+            fail .UnsupportedAlgorithm
+        }
+    }
+    if max_sig_bytes == 0 { fail .InvalidSignature }
+    if max_sig_bytes > MAX_EXTERNAL_SIG_BYTES {
+        fail .TokenTooLarge { max: MAX_EXTERNAL_SIG_BYTES, actual: max_sig_bytes }
+    }
+
+    let bytes: [u8] = token
+    let spans = split_compact(bytes, validation.limits)?
+    let header = decode_and_parse_raw_header(bytes[0..spans.dot1], validation.limits)?
+
+    let hdr_alg_b: [u8] = header.alg
+    if hdr_alg_b.is_empty() || is_none_algorithm(hdr_alg_b) {
+        fail .UnsupportedAlgorithm
+    }
+    let alg_allowed = for i in 0..allowed_algs.len() {
+        if allowed_algs[i] == header.alg { break true }
+    } else {
+        false
+    }
+    if !alg_allowed { fail .UnsupportedAlgorithm }
+
+    check_required_typ(header.typ, validation.required_typ)?
+
+    let sig_b64 = bytes[spans.dot2 + 1..bytes.len()]
+    let .Some(sig_dec_len) = b64_decoded_len_strict(sig_b64.len()) else {
+        fail .InvalidBase64 { segment: .Signature }
+    }
+    if sig_dec_len == 0 || sig_dec_len > max_sig_bytes {
+        fail .InvalidSignature
+    }
+    let sig_buf: [u8; 1024] = [0u8; 1024]
+    let sig_len = try { std.enc.base64_decode_into(sig_b64, .UrlNoPad, mut sig_buf)? } catch {
+        std.Malformed { .. } => fail .InvalidBase64 { segment: .Signature }
+    }
+    if sig_len == 0 || sig_len > max_sig_bytes {
+        fail .InvalidSignature
+    }
+
+    if !verify_sig(header, bytes[0..spans.dot2], sig_buf[0..sig_len]) {
+        fail .InvalidSignature
+    }
+
+    let (claims, payload_json) = decode_and_validate_payload(bytes[spans.dot1 + 1..spans.dot2], validation)?
+    RawToken { header, claims, payload_json }
+}
+
+@cold
+priv fn verify_typed_large<T: std.Json>(
+    pay_b64: [u8],
+    dec_len: u64,
+    validation: Validation,
+) -> T fails { Error } {
+    if dec_len <= 2048 {
+        let buf: [u8; 2048] = [0u8; 2048]
+        let n = try { std.enc.base64_decode_into(pay_b64, .UrlNoPad, mut buf)? } catch {
+            std.Malformed { .. } => fail .InvalidBase64 { segment: .Payload }
+        }
+        let pay = buf[0..n]
+        validate_payload_json_in_place(pay, validation)?
+        return try { std.json.decode_bytes<T>(pay)? } catch {
+            std.json.Bad { at, .. } => fail .InvalidJson { segment: .Payload, at }
+        }
+    }
+    let heap: buf<u8> = std.buf.new<u8>()
+    let n = try { std.enc.base64_decode(pay_b64, .UrlNoPad, mut heap)? } catch {
+        std.Malformed { .. } => fail .InvalidBase64 { segment: .Payload }
+    }
+    let pay = heap.slice_u8(0, n)
+    validate_payload_json_in_place(pay, validation)?
+    try { std.json.decode_bytes<T>(pay)? } catch {
+        std.json.Bad { at, .. } => fail .InvalidJson { segment: .Payload, at }
+    }
+}
+
+/// Verifies a compact JWT's signature and registered claims, then decodes the verified payload
+/// JSON into `T: std.Json`.
+pub fn verify_typed<T: std.Json>(
+    token: str,
+    key: VerifyingKey,
+    validation: Validation,
+) -> TypedToken<T> fails { Error } {
+    let bytes: [u8] = token
+    let (header, spans) = verify_header_and_signature(bytes, key, validation)?
+    let pay_b64 = bytes[spans.dot1 + 1..spans.dot2]
+    let .Some(dec_len) = b64_decoded_len_strict(pay_b64.len()) else {
+        fail .InvalidBase64 { segment: .Payload }
+    }
+    if dec_len <= 512 {
+        let buf: [u8; 512] = [0u8; 512]
+        let n = try { std.enc.base64_decode_into(pay_b64, .UrlNoPad, mut buf)? } catch {
+            std.Malformed { .. } => fail .InvalidBase64 { segment: .Payload }
+        }
+        let pay = buf[0..n]
+        validate_payload_json_in_place(pay, validation)?
+        let payload = try { std.json.decode_bytes<T>(pay)? } catch {
+            std.json.Bad { at, .. } => fail .InvalidJson { segment: .Payload, at }
+        }
+        return TypedToken { header, payload }
+    }
+    let payload = verify_typed_large<T>(pay_b64, dec_len, validation)?
+    TypedToken { header, payload }
+}

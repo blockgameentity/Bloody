@@ -1,0 +1,786 @@
+namespace blood.check;
+
+/// `let`, blocks and `if`. Single-pass bidirectional elaboration over `InferTable`.
+pub struct LetParts { written: std.meta.Ty, value: std.meta.Expr, name: str, body: std.meta.Expr }
+
+/// A `let` whose initializer checked: the local its binding makes and the value bound to it.
+@derive(Copy)
+priv struct LetBound { local: u32, value: u32 }
+
+pub fn flow(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    match env.d.exprs[r.expr.id] {
+        std.meta.ExprNode.Let { ty: written, value, name, body } => flow_let(env, mut s, r, LetParts { written, value, name: name.clone(), body })?
+        std.meta.ExprNode.Block { stmts, has_tail, tail } => {
+            let dead = flow_block_stmts(env, mut s, r, stmts)?
+            if has_tail {
+                let n = expr(env, mut s, child_as_mode(r, tail, r.ctx.elab))?
+                flow_block_tail(env, mut s, r.expr, n, dead)?
+            } else {
+                let unit = ty(mut s, blood.TyNode.Unit, site(r.expr))?
+                if dead {
+                    let never = ty(mut s, blood.TyNode.Never, site(r.expr))?
+                    v_dead(mut s, never, r.expr)
+                } else { v_unit(mut s, unit, r.expr)? }
+            }
+        }
+        std.meta.ExprNode.If { cond, then_branch, else_branch } => condition_if(env, mut s, r, cond, then_branch, else_branch)?
+        _ => fail missing(site(r.expr), blood.Construct.Malformed)
+    }
+}
+
+/// Check a block's statements in order, collecting each refused statement's diagnostics into
+/// `s.recovered_diags` and returning whether any statement diverges.
+pub fn flow_block_stmts(env: Env, mut s: State, r: Request, stmts: Vec<std.meta.Expr>) -> bool fails { blood.Unsupported } {
+    let dead: bool = false
+    if stmts.len() != 0 {
+        let req = statement(r, stmts[0])
+        for stmt in stmts {
+            req.expr = stmt
+            let (stmt_dead, refused) = block_stmt(env, mut s, req)?
+            push_recovered_diags(mut s, move refused)
+            if stmt_dead { dead = true }
+        }
+    }
+    dead
+}
+
+/// A block's checked tail `n`: a dead block stays dead, otherwise its value is materialized as
+/// the block's own temp at `origin`.
+pub fn flow_block_tail(env: Env, mut s: State, origin: std.meta.Expr, n: u32, dead: bool) -> u32 fails { blood.Unsupported } {
+    let tail_ty = node_ty(mut s, n)?
+    if dead {
+        let never = ty(mut s, blood.TyNode.Never, site(origin))?
+        return v_dead(mut s, never, origin)
+    }
+    flow_value(env, mut s, n, tail_ty, origin)?
+}
+
+/// How a `let`'s body reaches its own local `name` at tail position: `None` if it does not (or is
+/// shadowed, out of range, or cyclic), `Direct` through `Block` tails only, or `Nested` after
+/// crossing at least one non-shadowing `Let` or `Destructure`.
+@derive(Copy)
+pub enum TailLocal { None, Direct, Nested }
+
+/// How a `let`'s body ends by handing back the `let`'s own local (`let out = ..; ..; out`).
+/// Walks iteratively up to `env.d.exprs.len()` steps so out-of-range or cyclic `Block.tail`,
+/// `Let.body`, or `Destructure.body` links return `.None` and let `visit_expr` report
+/// `Code.InternalError`.
+pub fn flow_tail_is_local(env: Env, body: std.meta.Expr, name: str) -> TailLocal {
+    let n = env.d.exprs.len()
+    loop (cur: std.meta.Expr = body, left: u64 = n, crossed: bool = false) {
+        if left == 0 || cur.id >= n { break .None }
+        match env.d.exprs[cur.id] {
+            .Local { name: got } => {
+                break if got != name { .None } else if crossed { .Nested } else { .Direct }
+            }
+            .Block { has_tail, tail, .. } => {
+                if has_tail { continue(tail, left - 1, crossed) } else { break .None }
+            }
+            .Let { name: inner, body: next_body, .. } => {
+                if inner == name { break .None }
+                continue(next_body, left - 1, true)
+            }
+            .Destructure { pattern, body: next_body, .. } => {
+                if blood.pat_binds_name(env.d.pats, pattern, name) is .Some(false) {
+                    continue(next_body, left - 1, true)
+                }
+                break .None
+            }
+            _ => break .None
+        }
+    }
+}
+
+/// One `let` in a chained `Let.body` chain walked iteratively by `flow_let` (b1770).
+@derive(Copy)
+pub struct LetFrame { expr: std.meta.Expr, scope: u64, dead: bool, value_ty: Option<blood.TyId> }
+
+priv struct LetModes {
+    priv open: bool
+    priv reach: TailLocal
+    priv value: Mode
+    priv body: Mode
+}
+
+priv struct LetStep {
+    priv frame: LetFrame
+    priv body_elab: Mode
+    priv finish_elab: Mode
+}
+
+priv fn flow_ty_is_vec(
+    env: Env,
+    mut s: State,
+    t: blood.TyId,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let head = elab_head(mut s, t)
+    blood.Ordinal.index(head) < s.b.g.types.nodes.len() && std_vec(env, s, head, at)? is .Some(_)
+}
+
+priv fn flow_view_vec_inner(
+    env: Env,
+    mut s: State,
+    head: blood.TyId,
+    elem: blood.TyId,
+    at: blood.Site,
+) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let inner = elab_head(mut s, below(head, elem, at)?)
+    if flow_ty_is_vec(env, mut s, inner, at)? { .Some(inner) } else { .None }
+}
+
+priv fn flow_mode_borrows_vec(
+    env: Env,
+    mut s: State,
+    mode: Mode,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let .Check { expected, .. } = mode else { return false }
+    let head = elab_head(mut s, expected)
+    let idx = blood.Ordinal.index(head)
+    if idx >= s.b.g.types.nodes.len() { return false }
+    match s.b.g.types.nodes[idx] {
+        .Slice { .. } => true
+        .View { elem } => flow_view_vec_inner(env, mut s, head, elem, at)? is .Some(_)
+        _ => false
+    }
+}
+
+priv fn flow_mode_is_vec(
+    env: Env,
+    mut s: State,
+    mode: Mode,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let .Check { expected, .. } = mode else { return false }
+    flow_ty_is_vec(env, mut s, expected, at)?
+}
+
+/// Peel `Block`, `Destructure`, and tail-local open `Let` wrappers around `value` (such as a
+/// desugared list comprehension) to locate its underlying `Call`, stopping on closed `Let`s,
+/// non-call initializers, out-of-range indices, or cycles.
+priv fn flow_tail_init_call(env: Env, value: std.meta.Expr) -> Option<std.meta.Expr> {
+    let n = env.d.exprs.len()
+    loop (cur: std.meta.Expr = value, left: u64 = n) {
+        if left == 0 || cur.id >= n { break .None }
+        match env.d.exprs[cur.id] {
+            .Call { .. } => break .Some(cur)
+            .Block { has_tail, tail, .. } => {
+                if has_tail { continue(tail, left - 1) } else { break .None }
+            }
+            .Let { name, value: init, body, .. } => {
+                if flow_tail_is_local(env, body, name) is .Direct | .Nested {
+                    if open_let(env.open, cur.id.to_u32()) {
+                        continue(init, left - 1)
+                    } else {
+                        break .None
+                    }
+                }
+                continue(body, left - 1)
+            }
+            .Destructure { body, .. } => continue(body, left - 1)
+            _ => break .None
+        }
+    }
+}
+
+/// Choose the initializer mode for an open `let v = value; ...; v` (including desugared list
+/// comprehensions) whose enclosing expression expects `expected`. When `value` is (or peels to) a
+/// resolved call returning `std.Vec<R>`, `view std.Vec<E>` unwraps to `std.Vec<E>` and `[E]`
+/// becomes `std.Vec<E>` whenever `R` matches `E`, so the local moves out before its scope ends
+/// and the outer `coerce_view` borrows the temporary. Non-`Vec` or non-call initializers keep
+/// `expected` on `.Direct` (`Block`-only) tails (preserving coercion and inference on direct
+/// tails such as `let xs = b.data; xs`, `let v = [300, 400]; v`, and `let v = mk(); v`), and
+/// synthesize (`.Synth`) on `.Nested` tails so intervening bindings only forward expectations into
+/// resolved `std.Vec`-returning calls. Unrelated expectations on a `std.Vec` call also fall back to
+/// `.Synth` so the outer site reports the mismatch instead of cascading into `Vec.push`.
+priv fn flow_open_tail_mode(
+    env: Env,
+    mut s: State,
+    value: std.meta.Expr,
+    expected: blood.TyId,
+    origin: ExpectOrigin,
+    reach: TailLocal,
+    at: blood.Site,
+) -> Mode fails { blood.Unsupported } {
+    let keep = Mode.Check { expected, origin }
+    let fallback: Mode = match reach {
+        .Direct => keep
+        .Nested | .None => .Synth
+    }
+    let .Some(call_expr) = flow_tail_init_call(env, value) else { return fallback }
+    let .Call { callee, has_member, type_args, .. } = env.d.exprs[call_expr.id] else {
+        return fallback
+    }
+    if has_member || open_dot(env.open, call_expr.id.to_u32()) is .Some(_) { return fallback }
+    if callee.id >= env.d.refs.len() || env.d.refs[callee.id] is .Open { return fallback }
+    let path = target_path_only(env, callee, at)?
+    let sig = nominal_sig_view(env, path, at)?
+    let .Fn { ret, .. } = sig.node else { return fallback }
+    let .Some(vec_ret) = std_vec_ret_in(env, sig, path, ret, at)? else { return fallback }
+    let head = elab_head(mut s, expected)
+    let hidx = blood.Ordinal.index(head)
+    if hidx >= s.b.g.types.nodes.len() { return keep }
+    if std_vec(env, s, head, at)? is .Some(_) { return keep }
+    if s.b.g.types.nodes[hidx] is .Infer { .. } { return fallback }
+    if s.b.g.types.nodes[hidx] is .View { elem } {
+        return match flow_view_vec_inner(env, mut s, head, elem, at)? {
+            .Some(inner) => .Check { expected: inner, origin }
+            .None => .Synth
+        }
+    }
+    let .Slice { elem } = s.b.g.types.nodes[hidx] else { return .Synth }
+    if type_args.len() != 0 || sig.generics.len() == 0 { return .Synth }
+    let .Some(slice_elem) = elab_try_zonk(mut s, below(head, elem, at)?)? else { return .Synth }
+    let st = MatchState { binds: Vec.filled(sig.generics.len(), Option<blood.TyId>.None), self_ty: .None }
+    let mctx = MatchContext { self_mode: .Closed, rel: .Exact, at }
+    if !match_sig_type(env, s.b.g.types, sig.types, path, mctx, vec_ret.elem, slice_elem, mut st)? { return .Synth }
+    let vec_ty = ty(mut s, .Named { slot: vec_ret.slot, args: [slice_elem] }, at)?
+    .Check { expected: vec_ty, origin }
+}
+
+priv fn flow_let_modes(
+    env: Env,
+    mut s: State,
+    cur_expr: std.meta.Expr,
+    cur_ctx: Context,
+    p: LetParts,
+) -> LetModes fails { blood.Rejected, blood.Unsupported } {
+    let at = site(cur_expr)
+    let open = open_let(env.open, cur_expr.id.to_u32())
+    if !open {
+        let val_mode = Mode.Check {
+            expected: annotation(env, mut s, p.written, at)?,
+            origin: .Binding { site: site(p.value) },
+        }
+        let body_elab = if flow_mode_borrows_vec(env, mut s, cur_ctx.elab, at)?
+            && flow_mode_is_vec(env, mut s, val_mode, at)?
+            && flow_tail_is_local(env, p.body, p.name) is .Direct | .Nested
+        {
+            val_mode
+        } else {
+            cur_ctx.elab
+        }
+        return LetModes { open, reach: .None, value: val_mode, body: body_elab }
+    }
+    if cur_ctx.elab is .Check { expected, origin } {
+        let reach = flow_tail_is_local(env, p.body, p.name)
+        if reach is .None { return LetModes { open, reach, value: .Synth, body: cur_ctx.elab } }
+        let val_mode = flow_open_tail_mode(env, mut s, p.value, expected, origin, reach, at)?
+        let body = if reach is .Direct || val_mode is .Check { .. } {
+            val_mode
+        } else {
+            cur_ctx.elab
+        }
+        return LetModes { open, reach, value: val_mode, body }
+    }
+    LetModes { open, reach: .None, value: .Synth, body: cur_ctx.elab }
+}
+
+pub fn flow_let(env: Env, mut s: State, r: Request, move p: LetParts) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let saved_depth = s.elab.depth
+    let body_req = child_as_mode(r, p.body, r.ctx.elab)
+    let (id0, dead0, value_ty0, body_elab0) =
+        flow_let_bind(env, mut s, r.expr, r.ctx, p, mut body_req)?
+    let body_mode: FailureMode = if r.ctx.mode is .Cover
+        && blood.immediate_field_call(env.d, r.expr) is .Some
+    {
+        .Cover
+    } else {
+        .Plain
+    }
+    let body_ctx = Context { mode: body_mode, value: r.ctx.value, elab: body_elab0 }
+    body_req.scope.push(Binding { name: p.name.clone(), local: id0 })
+    // The binding's storage dies where its body ends: the ownership pass refuses a view of it
+    // still held past that point (`blood.cfg.Op.ScopeEnd`).
+    let scope0 = s.b.open_scope([blood.Ordinal.of(id0.to_u64())])
+    let f0 = LetFrame { expr: r.expr, scope: scope0, dead: dead0, value_ty: value_ty0 }
+    let next = p.body
+    let extra: Vec<LetStep> = []
+    let b = try {
+        let can_iter = saved_depth > 0 || s.elab.managed
+        let max_exprs = env.d.exprs.len()
+        while can_iter && next.id < max_exprs && extra.len() < max_exprs {
+            match env.d.exprs[next.id] {
+                std.meta.ExprNode.Let { ty: written, value, name, body } => {
+                    let cur_expr = next
+                    let cur_p = LetParts { written, value, name: name.clone(), body }
+                    let finish_elab = body_ctx.elab
+                    s.elab.depth = s.elab.depth + 1
+                    visit_expr(mut s, cur_expr)?
+                    let (id, dead, value_ty, body_elab) =
+                        flow_let_bind(env, mut s, cur_expr, body_ctx, cur_p, mut body_req)?
+                    body_ctx.elab = body_elab
+                    body_req.scope.push(Binding { name: name.clone(), local: id })
+                    let sc = s.b.open_scope([blood.Ordinal.of(id.to_u64())])
+                    let frame = LetFrame { expr: cur_expr, scope: sc, dead, value_ty }
+                    extra.push(LetStep { frame, body_elab, finish_elab })
+                    next = body
+                }
+                _ => break
+            }
+        }
+        if can_iter && max_exprs > 0 && extra.len() == max_exprs {
+            fail reject(site(if next.id < max_exprs { next } else { r.expr }), blood.Code.InternalError, [blood.DiagArg.Word { text: "expression visited twice" }])
+        }
+        body_req.expr = next
+        body_req.ctx = body_ctx
+        let out = expr(env, mut s, body_req)?
+        let k = extra.len()
+        while k > 0 {
+            k -= 1
+            let fr = extra[k].frame
+            let fr_ctx = Context { mode: .Plain, value: r.ctx.value, elab: extra[k].body_elab }
+            out = flow_let_finish(env, mut s, fr_ctx, fr, out)?
+            out = expr_finish_step(env, mut s, extra[k].finish_elab, fr.expr, out)?
+            s.elab.depth = s.elab.depth - 1
+            check_view_diags(mut s)?
+        }
+        out
+    } catch {
+        blood.Rejected { diags } => {
+            s.elab.depth = saved_depth
+            s.b.unwinds.truncate(f0.scope)
+            fail blood.Rejected { diags }
+        }
+        blood.Unsupported { feature, site: blame, rule } => {
+            s.elab.depth = saved_depth
+            s.b.unwinds.truncate(f0.scope)
+            fail blood.Unsupported { feature, site: blame, rule }
+        }
+    }
+    let f0_ctx = Context { mode: r.ctx.mode, value: r.ctx.value, elab: body_elab0 }
+    flow_let_finish(env, mut s, f0_ctx, f0, b)?
+}
+
+/// Checks one `let`'s initializer and binds its local, keeping `req`'s scope for the body and
+/// returning the elaboration mode to check the body under.
+pub fn flow_let_bind(
+    env: Env,
+    mut s: State,
+    cur_expr: std.meta.Expr,
+    cur_ctx: Context,
+    p: LetParts,
+    mut req: Request,
+) -> (u32, bool, Option<blood.TyId>, Mode) fails { blood.Rejected, blood.Unsupported } {
+    let modes = flow_let_modes(env, mut s, cur_expr, cur_ctx, p)?
+    let open = modes.open
+    let val_mode = modes.value
+    let inferred = val_mode is .Synth
+    req.expr = p.value
+    req.ctx = Context { mode: FailureMode.Plain, elab: val_mode }
+    let cp = reject_checkpoint(mut s)
+    let held = cp.held
+    let saved_open_let = cp.in_open_let
+    let pres = env.pres_locals.expr_at(cur_expr.id)
+    if inferred { s.elab.in_open_let = s.elab.in_open_let + 1 }
+    // An annotated `let` whose initializer is refused still makes its binding, so the body after
+    // it is checked: a second bad `let` in the same body is diagnosed in the same pass. An
+    // unannotated `let` whose type is unknown rethrows directly without draining outer recovered
+    // diagnostics (preserving single-diag callers like `call_arg_range`).
+    let init_err: Vec<blood.Diag> = []
+    let checked = try {
+        let bound = flow_let_check(env, mut s, req, p, val_mode, pres)?
+        commit_checkpoint(mut s, cp)
+        Option.Some(bound)
+    } catch {
+        blood.Rejected { diags } => {
+            recover_after_reject(mut s, cp)?
+            init_err = diags
+            Option<LetBound>.None
+        }
+        blood.Unsupported { feature, site: blame, rule } => {
+            // This one leaves the let entirely, so the count comes back here.
+            commit_checkpoint(mut s, cp)
+            if inferred { s.elab.in_open_let = saved_open_let }
+            fail blood.Unsupported { feature, site: blame, rule }
+        }
+    }
+    if inferred { s.elab.in_open_let = saved_open_let }
+    let (id, dead, value_ty) = match checked {
+        Option.Some(bound) => {
+            if open { seal_patch(mut s, SealPatch.LetLocal { expr: cur_expr.id.to_u32(), local: bound.local }) }
+            let dead = flow_dead(s, bound.value) || !v_bind_open(env, mut s, bound.local, bound.value)?
+            // The value is bound: a scope inside it that ended on a tail still unread has been read now.
+            s.b.settle_scopes(held)?
+            (bound.local, dead, closed_ty(s, bound.value))
+        }
+        Option.None => {
+            let Option.Some(want) = Mode.closed(mut s, val_mode)? else { fail blood.Rejected { diags: init_err } }
+            push_recovered_diags(mut s, move init_err)
+            let id = new_user_view_local(mut s, want, pres)
+            if open { seal_patch(mut s, SealPatch.LetLocal { expr: cur_expr.id.to_u32(), local: id }) }
+            (id, false, Option<blood.TyId>.None)
+        }
+    }
+    let body_elab = modes.body
+    if modes.open && modes.reach is .Direct | .Nested {
+        let at = site(cur_expr)
+        let bound_ty = s.b.g.locals.rows[id.to_u64()].ty
+        if flow_mode_borrows_vec(env, mut s, cur_ctx.elab, at)? {
+            let is_vec = flow_ty_is_vec(env, mut s, bound_ty, at)?
+            let is_empty = !is_vec && !(infer_ty_empty(mut s.elab.inf, s.b.g.types, bound_ty) is .Free)
+            if is_vec && modes.reach is .Nested && modes.value is .Synth {
+                body_elab = .Synth
+            }
+            // Link an open `std.Vec<?>` or deferred `[]` tail local to a non-parameter
+            // `view std.Vec<E>` (including an open `E` that closes inside the body) so
+            // `flow_let_finish` moves
+            // it into a temp and closes its scope before `expr_finish_step` borrows it,
+            // matching `flow_let_modes` on sealed re-check instead of lending the dying local.
+            // Keep `body_elab = .Synth` because the tail is `Local(p.name)`, which also avoids
+            // repeated `flow_tail_is_local` suffix walks on intervening unannotated `let`s.
+            if (is_vec || is_empty)
+                && !dead
+                && ty_open(mut s, bound_ty)
+                && cur_ctx.elab is .Check { expected, origin }
+                && !(origin is .Param { .. })
+            {
+                let head = elab_head(mut s, expected)
+                if v_view_elem(s, head) is .Some(elem)
+                    && flow_view_vec_inner(env, mut s, head, elem, at)? is .Some(inner)
+                    && (try elab_unify(env, mut s, inner, bound_ty, .Exact)).ok() is .Some
+                {
+                    let _ = local_ty(mut s, id)?
+                    body_elab = .Synth
+                }
+            }
+        }
+    }
+    (id, dead, value_ty, body_elab)
+}
+
+/// Finishes one `let` frame: a dead body keeps the dead node, a live one settles and ends or holds
+/// the binding's scope.
+pub fn flow_let_finish(env: Env, mut s: State, ctx: Context, fr: LetFrame, b: u32) -> u32 fails { blood.Unsupported } {
+    if fr.dead {
+        let t = match fr.value_ty { Option.Some(value) => value, Option.None => ty(mut s, blood.TyNode.Never, site(fr.expr))? }
+        s.b.unwinds.truncate(fr.scope)
+        return v_dead(mut s, t, fr.expr)
+    }
+    let out_ty = node_ty(mut s, b)?
+    let out = flow_tail_value(env, mut s, ctx, b, out_ty, fr.expr)?
+    // An open-typed tail stays a place until its type closes: the local it reads must outlive
+    // that read, so the scope's end waits for the statement around this let (`hold_scope`).
+    if s.vals[out.to_u64()].shape is VShape.Temp | VShape.Dead { s.b.close_scope(fr.scope)? } else { s.b.hold_scope(fr.scope) }
+    out
+}
+
+/// `let`'s initializer checked and its binding's local made: `p.value` settled, held to the
+/// annotated type when there is one, and a local of that type bound.
+priv fn flow_let_check(env: Env, mut s: State, r: Request, p: LetParts, val_mode: Mode, pres: Option<u32>) -> LetBound fails { blood.Rejected, blood.Unsupported } {
+    let v = expr(env, mut s, r)?
+    let v_ty = node_ty(mut s, v)?
+    let id = match Mode.closed(mut s, val_mode)? {
+        Option.Some(want) => {
+            // `expr_finish_step` skips `coerce_view` for `origin: .Param`, so an unannotated
+            // direct-tail `let` whose initializer closed an open `view T` param hint to `T` stays
+            // bound at `T` for `call_arg_checked_at` to borrow (matching sealed recheck).
+            if val_mode is .Check { origin: .Param, .. }
+                && !ty_open(mut s, v_ty)
+                && v_view_elem(s, v_ty) is .None
+                && v_view_elem(s, want) is .Some(elem)
+                && ty_same(env, s.b.g.types, elem, v_ty, blood.ViewRule.Exact, site(p.value))?
+            {
+                new_user_view_local(mut s, v_ty, pres)
+            } else {
+                if !ty_open(mut s, v_ty) { v = refine_read_known(env, mut s, v, want, blood.Binder.View, p.value, r.scope)? }
+                let _ = elab_expect(env, mut s, v, want, Rel.Write, ExpectOrigin.Binding { site: site(p.value) }, blood.Code.TypeMismatch)?
+                new_user_view_local(mut s, want, pres)
+            }
+        }
+        Option.None => new_user_view_local_ty(mut s, v_ty, pres)
+    }
+    LetBound { local: id, value: v }
+}
+
+/// A block's or let's value: its tail settled into a temp of its own, so nothing reads it back as
+/// the place it may have named. An open tail stays as it is until its type closes.
+pub fn flow_value(env: Env, mut s: State, n: u32, t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    if ty_open(mut s, t) || s.vals[n.to_u64()].shape is VShape.Temp | VShape.Dead { return n }
+    match v_value(env, mut s, n)? {
+        Option.Some(temp) => v_temp(mut s, temp, t, origin)
+        Option.None => v_dead(mut s, v_ty(s, n), origin)
+    }
+}
+
+/// Like `flow_value`, also materializing an open place when `ctx` is a discarded or wildcard
+/// `Mode.Synth` tail so `let`/`destructure` emits its `ScopeEnd` inside the enclosing branch right
+/// after the read (matching the sealed pass) instead of holding the scope across an `if`/`match` join.
+pub fn flow_tail_value(env: Env, mut s: State, ctx: Context, n: u32, t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    if ctx.value is ValueUse.Discard | ValueUse.Wildcard && ctx.elab is Mode.Synth && ty_open(mut s, t) && !(s.vals[n.to_u64()].shape is VShape.Temp | VShape.Dead) {
+        if ty_open(mut s, v_ty(s, n)) { s.elab.open_vals.push(n) }
+        return match v_value(env, mut s, n)? {
+            Option.Some(temp) => { let out = v_temp(mut s, temp, t, origin); v_typed(mut s, out, t) }
+            Option.None => v_dead(mut s, v_ty(s, n), origin)
+        }
+    }
+    flow_value(env, mut s, n, t, origin)?
+}
+
+/// Local `local` bound to value `v` as a let binds it: false when `v` never arrives.
+pub fn v_bind_open(env: Env, mut s: State, local: u32, v: u32) -> bool fails { blood.Unsupported } { v_bind(env, mut s, local, v)? }
+
+/// Whether expression `n` never finishes; one still open is no `Never`.
+pub fn flow_dead(s: State, n: u32) -> bool {
+    match closed_ty(s, n) {
+        Option.Some(t) => ty_is_never(s.b.g.types, t)
+        Option.None => false
+    }
+}
+
+pub fn flow_operand(env: Env, mut s: State, r: Request, e: std.meta.Expr, expected: blood.TyId) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let n = expr(env, mut s, child_check(r, e, expected, ExpectOrigin.Slot { site: site(e) }))?
+    if !node_open(mut s, n)? { n = refine_read_known(env, mut s, n, expected, blood.Binder.View, e, r.scope)? }
+    let _ = elab_expect(env, mut s, n, expected, Rel.Write, ExpectOrigin.Slot { site: site(e) }, blood.Code.TypeMismatch)?
+    n
+}
+
+/// Whether `t` is `bool` or a `SigNode.Refined` chain whose unwrapped base is `bool`.
+/// `refine_unwrap` stops at `TyNode.View`, so `view bool` stays false.
+priv fn is_bool_or_refined(
+    env: Env,
+    mut s: State,
+    t: blood.TyId,
+    at: blood.Site,
+) -> bool fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(t)
+    if i >= s.b.g.types.nodes.len() { return false }
+    if s.b.g.types.nodes[i] is .Bool { return true }
+    if !(s.b.g.types.nodes[i] is .Named) { return false }
+    let cut = ty_cut(s)
+    defer { ty_cut_back(mut s, cut) }
+    let base = refine_unwrap(env, mut s, t, at)?
+    let bi = blood.Ordinal.index(base)
+    bi < s.b.g.types.nodes.len() && s.b.g.types.nodes[bi] is .Bool
+}
+
+/// Peel leading `view` layers and unwrap a refined `bool` on a closed condition node.
+/// Non-`bool` and still-open types stay unchanged so `expect_node` reports the written type.
+priv fn peel_bool_condition(
+    env: Env,
+    mut s: State,
+    n: u32,
+    boolean: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Unsupported } {
+    let at = site(origin)
+    let t = node_ty(mut s, n)?
+    if ty_open(mut s, t) { return n }
+    let .Some((inner, depth)) = ty_peel_views(s.b.g.types, t, at)? else { return n }
+    if !is_bool_or_refined(env, mut s, inner, at)? { return n }
+    // Deref to `inner` first so each `Step.Deref` matches its `view` element type, then retag.
+    let read = if depth == 0 {
+        n
+    } else {
+        let peeled = peel_index_view_layers(env, mut s, n, depth, inner, origin)?
+        if v_is_dead(s, peeled) { return v_dead(mut s, boolean, origin) }
+        peeled
+    }
+    if s.b.g.types.nodes[blood.Ordinal.index(inner)] is .Bool {
+        read
+    } else {
+        refine_project(mut s, read, boolean, origin)?
+    }
+}
+
+/// Check an elaborated boolean condition as a value read (`Rel.Read`), peeling leading `view`
+/// layers (including `view ?T` once settled) and unwrapping refined `bool` so `Term.Branch` and
+/// `Op.Assert` receive a plain `bool` value (or `Never` when diverging).
+priv fn expect_bool_condition(
+    env: Env,
+    mut s: State,
+    n: u32,
+    boolean: blood.TyId,
+    origin: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let peeled = peel_bool_condition(env, mut s, n, boolean, origin)?
+    let _ = expect_node(env, mut s, peeled, boolean, site(origin), .TypeMismatch)?
+    peel_bool_condition(env, mut s, peeled, boolean, origin)?
+}
+
+/// Elaborate and check a boolean condition expression through `expect_bool_condition`.
+priv fn flow_bool_operand(
+    env: Env,
+    mut s: State,
+    r: Request,
+    e: std.meta.Expr,
+) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let boolean = ty(mut s, .Bool, site(e))?
+    let n = expr(env, mut s, child(r, e, .Some(boolean)))?
+    expect_bool_condition(env, mut s, n, boolean, e)?
+}
+
+pub fn return_expr(env: Env, mut s: State, r: Request, value: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if s.in_defer {
+        fail reject(site(r.expr), blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text: "`return` cannot leave a `defer` action" }])
+    }
+    if s.in_conc_arm { fail reject(site(r.expr), blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text: "`return` cannot leave a concurrent arm: it runs as its own task" }]) }
+    let ret = s.ret
+    let n = flow_operand(env, mut s, r, value, ret)?
+    stage_result_owned(env, mut s, n, site(value))?
+    let never = ty(mut s, blood.TyNode.Never, site(r.expr))?
+    s.returns = s.returns + 1
+    flow_return(env, mut s, n, r.expr)?
+    check_view_diags(mut s)?
+    v_dead(mut s, never, r.expr)
+}
+
+/// Leaves the function with value `n` from here: from a block literal's body or a defer's action,
+/// by a Nonlocal return its stub or each copy takes.
+pub fn flow_return(env: Env, mut s: State, n: u32, origin: std.meta.Expr) fails { blood.Unsupported } {
+    let Option.Some(temp) = v_value_as(env, mut s, n, s.ret)? else { return }
+    v_at(mut s, origin.id.to_u32())
+    v_leave(env, mut s, temp)?
+}
+
+/// Leaves the function with `temp` from here: into the `ensures` checks when the definition's own
+/// body has them, else as the builder leaves (a return, or a Nonlocal one from a detached body).
+pub fn v_leave(env: Env, mut s: State, temp: blood.cfg.TempId) fails { blood.Unsupported } {
+    s.b.leave_with(env.sigs, v_return_scope(s), temp)?
+}
+
+/// Where a `return` written in the current body lands before leaving: the definition's return
+/// scope (its `ensures`), in its own body only.
+pub fn v_return_scope(s: State) -> Option<ReturnScope> { if s.cur == 0 { s.ret_scope } else { Option.None } }
+
+/// Whether a cleanup action's check sets the active `in_errdefer` flag while running (the outer value is saved and restored on exit).
+@derive(Copy)
+priv enum DeferErrMode { Keep, MarkOnFail }
+
+/// The state a cleanup action's check saves while its defer scope is open.
+priv struct DeferActionSave {
+    loops: Vec<LoopFrame>
+    in_defer: bool
+    in_errdefer: bool
+    try_depth: u64
+    scope: DeferScope
+}
+
+/// Saves the loop stack and cleanup flags, opens a defer scope for an action's check, and pushes
+/// the try frame its failures are collected in.
+priv fn defer_action_enter(mut s: State, kind: blood.DeferKind, err_mode: DeferErrMode) -> DeferActionSave {
+    let saved_loops = std.mem.take(mut s.loops)
+    let saved_defer = s.in_defer
+    let saved_errdefer = s.in_errdefer
+    let try_depth = s.tries.len()
+    s.in_defer = true
+    if err_mode is DeferErrMode.MarkOnFail && kind is blood.DeferKind.OnFail { s.in_errdefer = true }
+    s.tries.push(TryFrame { raised: [] })
+    let scope = s.b.begin_defer()
+    DeferActionSave { loops: saved_loops, in_defer: saved_defer, in_errdefer: saved_errdefer, try_depth, scope }
+}
+
+/// Aborts a cleanup action's defer scope and restores the state saved when it opened.
+priv fn defer_action_abort(mut s: State, move save: DeferActionSave) {
+    let DeferActionSave { loops, in_defer, in_errdefer, try_depth, scope } = move save
+    s.b.abort_defer(move scope)
+    s.loops = loops
+    s.in_defer = in_defer
+    s.in_errdefer = in_errdefer
+    s.tries.truncate(try_depth)
+}
+
+/// Ends a cleanup action's defer scope and restores the state saved when it opened, returning the
+/// cleanup's id and the failures its action raised.
+priv fn defer_action_finish(mut s: State, move save: DeferActionSave, kind: blood.DeferKind, at: blood.Site) -> (DeferId, Vec<blood.SlotPath>) fails { blood.Rejected, blood.Unsupported } {
+    let DeferActionSave { loops, in_defer, in_errdefer, try_depth, scope } = move save
+    s.loops = loops
+    s.in_defer = in_defer
+    s.in_errdefer = in_errdefer
+    if s.tries.len() != try_depth + 1 {
+        s.tries.truncate(try_depth)
+        s.b.abort_defer(move scope)
+        fail missing(at, blood.Construct.Malformed)
+    }
+    let frame = s.tries.pop() ?? {
+        s.b.abort_defer(move scope)
+        fail missing(at, blood.Construct.Malformed)
+    }
+    if frame.raised.len() != 0 {
+        try { defer_may_fail(kind, in_defer, frame.raised, at)? } catch {
+            blood.Rejected { diags } => {
+                s.b.abort_defer(move scope)
+                fail blood.Rejected { diags }
+            }
+        }
+    }
+    let id = s.b.end_cleanup(move scope, kind, frame.raised.len() != 0)?
+    (id, frame.raised)
+}
+
+/// `defer action` (kind Always) and `errdefer action` (OnFail) over `body`. A `defer`'s action
+/// may fail: where the scope ends, returns, breaks or continues, its failure cancels that exit
+/// and is the failure of the frame around the `defer` (the `try` it sits in, or the function);
+/// where a failure is already leaving, the action still runs and its own failure is dropped. So
+/// its failures are raised here only when some exit other than a failure runs it.
+pub fn flow_defer(env: Env, mut s: State, r: Request, kind: blood.DeferKind, action: std.meta.Expr, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let depth = s.b.unwinds.len()
+    let save = defer_action_enter(mut s, kind, DeferErrMode.MarkOnFail)
+    let sub_req = statement(r, action)
+    let _ = try { let a = expr(env, mut s, sub_req)?; v_value(env, mut s, a)? } catch {
+        blood.Rejected { diags } => {
+            defer_action_abort(mut s, move save)
+            fail blood.Rejected { diags }
+        }
+        blood.Unsupported { feature, site: blame, rule } => {
+            defer_action_abort(mut s, move save)
+            fail blood.Unsupported { feature, site: blame, rule }
+        }
+    }
+    let (id, raised) = defer_action_finish(mut s, move save, kind, site(action))?
+    sub_req.expr = body
+    sub_req.ctx = Context { mode: FailureMode.Plain, value: r.ctx.value, elab: r.ctx.elab }
+    let b = expr(env, mut s, sub_req)?
+    flow_cleanup_leave(env, mut s, depth, id, raised, b, r.expr, site(action))?
+}
+
+/// The end of the scope cleanup `id` was registered in: `b` is what the scope made, taken before
+/// the cleanup runs on the way out. Where some exit other than a failure runs an action that
+/// raises `raised`, those failures are this frame's, raised at `at`.
+pub fn flow_cleanup_leave(env: Env, mut s: State, depth: u64, id: DeferId, raised: Vec<blood.SlotPath>, b: u32, origin: std.meta.Expr, at: blood.Site) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let out_ty = node_ty(mut s, b)?
+    let out = flow_value(env, mut s, b, out_ty, origin)?
+    let open = ty_open(mut s, out_ty)
+    if open && !s.b.is_dead() && !(s.vals[out.to_u64()].shape is VShape.Temp | VShape.Dead) {
+        out = elab_defer_coerce(mut s, out, out_ty, .View, .Plain, origin)?
+    }
+    let locals_before = s.b.g.locals.rows.len()
+    let held: Vec<blood.cfg.TempId> = if raised.len() != 0 && v_value(env, mut s, out)? is Option.Some(temp) { [temp] } else { [] }
+    s.b.pop_scope_holding(depth, held)?
+    if raised.len() != 0 && s.b.defer_runs_normal(id) {
+        for p in raised { raise_path(env, mut s, p, at)? }
+        s.b.settle_defer(env.sigs, id)?
+        if open {
+            for li in locals_before..s.b.g.locals.rows.len() { s.elab.open_locals.push(li.to_u32()) }
+        }
+    }
+    if s.b.is_dead() && !v_is_dead(s, out) { return v_dead(mut s, v_ty(s, out), origin) }
+    out
+}
+
+/// A `return` written in a call that settled after the block of a `defer` it leaves through had
+/// ended, when that defer can fail: flow_defer made the landings of the defer's failure as its
+/// block ended, so this exit has none and is rejected rather than written wrong.
+/// Likewise an exit through a `defer` whose action's failure was written only after the defer's
+/// block ended (a call inside the action whose type settled later): its run got no landing.
+pub fn defer_late_check(b: CfgBuilder) fails { blood.Rejected } {
+    for at in b.late {
+        let blame: blood.Site = match at { Option.Some(id) => blood.Site.Expr { id }, Option.None => blood.Site.Whole }
+        fail reject(blame, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "this leaves through a `defer` that can fail, from a call whose type was settled only after the `defer`'s block ended: annotate the type the call waits on, or bind this value before the call" }])
+    }
+    if b.unsettled_run() is Option.Some(at) {
+        let blame: blood.Site = match at { Option.Some(id) => blood.Site.Expr { id }, Option.None => blood.Site.Whole }
+        fail reject(blame, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "this leaves through a `defer` whose action can fail by a call whose type was settled only after the `defer`'s block ended: annotate the type that call waits on" }])
+    }
+}
+
+/// Whether a cleanup whose action raises `raised` is one that may: a `defer` written outside any
+/// other cleanup's action. An `errdefer` runs only while a failure is leaving, and a `defer`
+/// inside an action would run on either kind of exit of a scope the outer run copies.
+priv fn defer_may_fail(kind: blood.DeferKind, nested: bool, _raised: Vec<blood.SlotPath>, at: blood.Site) fails { blood.Rejected } {
+    let why: Option<str> = if kind is blood.DeferKind.OnFail { Option.Some("an `errdefer` action cannot fail: it runs while a failure is already leaving; handle errors with `try ... catch` inside it") }
+        else if nested { Option.Some("a `defer` inside a `defer` action cannot fail; handle errors with `try ... catch` inside it") }
+        else { Option.None }
+    if why is Option.Some(text) { fail reject(at, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text }]) }
+}

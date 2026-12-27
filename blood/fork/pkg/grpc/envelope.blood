@@ -1,0 +1,401 @@
+/// Bounded gRPC 5-byte message envelope framing and incremental deframing.
+namespace grpc;
+
+@derive(Copy, Eq, Show)
+pub struct EnvelopeLimits {
+    pub max_recv_message_bytes: u64 = 4_194_304,
+    pub max_send_message_bytes: u64 = 4_194_304,
+}
+
+/// Decompressed bytes one [[Deframer.feed]] call may produce, unless a single message may be larger.
+priv const FEED_MAX_INFLATED_BYTES: u64 = 67_108_864
+
+pub fn EnvelopeLimits.default() -> EnvelopeLimits { EnvelopeLimits {} }
+
+@inline
+priv fn envelope_wire(body: [u8], flag: u8) -> Vec<u8> fails { Status } {
+    if body.len > 0xffff_ffffu64 { fail Status.resource_exhausted("framed message exceeds 32-bit length") }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + 5u64)
+    out.push_byte(flag)
+    out.push_u32_be(body.len.to_u32())
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Frames one payload into the 5-byte gRPC envelope: flag, big-endian u32 length, bytes.
+/// Gzip compresses the payload and sets the compressed flag; identity leaves it raw.
+pub fn frame_message(payload: [u8], encoding: Compression, limits: EnvelopeLimits) -> Vec<u8> fails { Status } {
+    if payload.len > limits.max_send_message_bytes { fail Status.resource_exhausted("message exceeds send limit") }
+    if encoding is .Gzip {
+        let zipped: Vec<u8> = std.compress.gzip.compress(payload)
+        return envelope_wire(zipped.view_of(), 1)?
+    }
+    envelope_wire(payload, 0)?
+}
+
+/// Incremental, bounded decoder of concatenated gRPC message envelopes. Uncompressed frames are
+/// bounded strictly by `max_recv_message_bytes`. Compressed frames enforce two separate limits:
+/// a compressed wire-length ceiling (`gzip_envelope_ceiling`) checked before buffering the body,
+/// and `max_recv_message_bytes` as the cumulative decoded output bound passed to
+/// `std.compress.gzip.decompress` (which accepts concatenated gzip members). Valid gzip streams
+/// with large optional metadata, tiny blocks, or extra member framing whose decoded output fits
+/// `max_recv_message_bytes` are still rejected with `Status.resource_exhausted` if they exceed
+/// the wire ceiling. Any bad frame poisons the decoder.
+pub struct Deframer {
+    priv encoding: Compression,
+    priv limits: EnvelopeLimits,
+    priv header: [u8; 5],
+    priv header_len: u64,
+    priv flag: u8,
+    priv length: u64,
+    priv body: std.bytes.Bytes,
+    priv poisoned: bool,
+}
+
+pub fn Deframer.new(encoding: Compression, limits: EnvelopeLimits) -> Deframer {
+    Deframer {
+        encoding,
+        limits,
+        header: [0u8; 5],
+        header_len: 0,
+        flag: 0,
+        length: 0,
+        body: std.bytes.Bytes.new(),
+        poisoned: false,
+    }
+}
+
+@inline
+priv fn deframer_with_body(encoding: Compression, limits: EnvelopeLimits, move body: std.bytes.Bytes) -> Deframer {
+    Deframer {
+        encoding,
+        limits,
+        header: [0u8; 5],
+        header_len: 0,
+        flag: 0,
+        length: 0,
+        body: move body,
+        poisoned: false,
+    }
+}
+
+/// True when a prefix or body of a message is buffered.
+@inline(always)
+pub fn Deframer.is_pending(d: Deframer) -> bool {
+    d.header_len != 0 || d.length != 0
+}
+
+/// Fails if a partial envelope remains or the decoder was poisoned.
+pub fn Deframer.finish(d: Deframer) -> () fails { Status } {
+    if d.poisoned { fail Status.internal("grpc deframer is poisoned") }
+    if d.is_pending() { fail Status.internal("truncated gRPC message") }
+}
+
+/// Separate compressed wire-body ceiling for a gzip frame targeting at most `limit` decoded bytes.
+/// Covers Blood's 32 KiB blocks, zlib's default 16,383-byte stored blocks, and Go's 16,384-token
+/// blocks plus final empty block (18-byte gzip header/trailer + 5 bytes per 16,383-byte block
+/// plus 2 framing blocks); all arithmetic saturates. This caps the framed wire size independently
+/// of the decoded output bound: `deframer_complete` passes `limit` to
+/// `std.compress.gzip.decompress`, which decodes single or concatenated gzip members under one
+/// cumulative decoded-output limit. Valid streams with large optional gzip metadata, tiny blocks,
+/// or extra concatenated-member framing whose inflated output fits `limit` are still rejected if
+/// their wire length exceeds this ceiling.
+priv fn gzip_envelope_ceiling(limit: u64) -> u64 {
+    let blocks: u64 = if limit > std.u64.MAX - 16_382u64 {
+        std.u64.MAX
+    } else {
+        (limit + 16_382u64) / 16_383u64
+    }
+    let padded: u64 = blocks.saturating_add(2u64)
+    limit.saturating_add(18u64).saturating_add(5u64.saturating_mul(padded))
+}
+
+@cold
+priv fn deframer_fail(mut d: Deframer, move status: Status) fails { Status } {
+    d.poisoned = true
+    fail status
+}
+
+@cold
+priv fn deframer_fail_header(mut d: Deframer, move status: Status) fails { Status } {
+    // Preserve is_pending() == true after rejecting a 5-byte header, matching split-header feeds.
+    d.header_len = 5u64
+    d.poisoned = true
+    fail status
+}
+
+@cold
+priv fn deframer_fail_queue(mut d: Deframer, mut queue_exceeded: bool, set_header_full: bool) fails { Status } {
+    d.body = std.bytes.Bytes.new()
+    if set_header_full { d.header_len = 5u64 }
+    d.poisoned = true
+    queue_exceeded = true
+    fail Status.resource_exhausted("per-call receive queue limit exceeded")
+}
+
+@cold
+priv fn deframer_decompress(mut d: Deframer, raw: [u8], max_recv: u64, bounded: bool, rem_bytes: u64, mut queue_exceeded: bool) -> Vec<u8> fails { Status } {
+    let clamped: bool = bounded && rem_bytes < max_recv
+    let limit: u64 = if clamped { rem_bytes } else { max_recv }
+    try {
+        std.compress.gzip.decompress(raw, limit)?
+    } catch {
+        err => {
+            let status: Status = match err {
+                .OutputTooLarge => if clamped {
+                    queue_exceeded = true
+                    Status.resource_exhausted("per-call receive queue limit exceeded")
+                } else {
+                    Status.resource_exhausted("decompressed message exceeds limit")
+                },
+                .BadMagic | .Corrupt | .Truncated | .ChecksumMismatch => Status.internal("corrupt gzip message"),
+            }
+            deframer_fail(mut d, move status)?
+            []
+        }
+    }
+}
+
+priv fn deframer_complete(mut d: Deframer, mut out: Vec<Vec<u8>>, bounded: bool, mut rem_msgs: u64, mut rem_bytes: u64, mut queue_exceeded: bool) fails { Status } {
+    let flag: u8 = d.flag
+    let body: std.bytes.Bytes = move d.body
+    let max_recv: u64 = d.limits.max_recv_message_bytes
+    d.body = std.bytes.Bytes.new()
+    d.header_len = 0u64
+    d.length = 0u64
+    d.flag = 0u8
+    if bounded && rem_msgs == 0u64 {
+        deframer_fail_queue(mut d, mut queue_exceeded, false)?
+    }
+    let payload: Vec<u8> = if flag == 0u8 {
+        if bounded && body.len() > rem_bytes {
+            deframer_fail_queue(mut d, mut queue_exceeded, false)?
+        }
+        body.into_vec()
+    } else {
+        deframer_decompress(mut d, body.view_of(), max_recv, bounded, rem_bytes, mut queue_exceeded)?
+    }
+    if bounded {
+        rem_msgs -= 1u64
+        rem_bytes -= payload.len()
+    }
+    out.push(move payload)
+}
+
+@inline
+priv fn deframer_begin_body(mut d: Deframer, flag: u8, len: u64) {
+    d.header_len = 5u64
+    d.flag = flag
+    d.length = len
+    let hint: u64 = if len > 65_536u64 { 65_536u64 } else { len }
+    if d.body.cap() < hint { d.body.reserve(hint) }
+}
+
+priv fn deframer_feed_fresh(mut d: Deframer, src: [u8], mut out: Vec<Vec<u8>>) fails { Status } {
+    let src_len: u64 = src.len
+    let max_recv: u64 = d.limits.max_recv_message_bytes
+    let at: u64 = 0u64
+    while src_len - at >= 5u64 && src[at] == 0u8 {
+        let len: u64 = std.bytes.load_u32_be(src, at + 1u64).to_u64()
+        if len > max_recv { deframer_fail_header(mut d, Status.resource_exhausted("received message exceeds limit"))? }
+        let body_start: u64 = at + 5u64
+        let avail: u64 = src_len - body_start
+        if avail < len {
+            deframer_begin_body(mut d, 0u8, len)
+            if avail > 0u64 { d.body.push_bytes(src[body_start..src_len]) }
+            return
+        }
+        out.push(metadata_vec_copy(src[body_start..body_start + len]))
+        at = body_start + len
+    }
+    if at == src_len { return }
+    deframer_feed_inflate_bounded(mut d, src[at..src_len], mut out)?
+}
+
+/// Runs the core decoder with the per-feed inflation budget. Input and buffered body bytes are added
+/// to the budget so uncompressed messages, already bounded by the input, never exhaust it.
+priv fn deframer_feed_inflate_bounded(mut d: Deframer, src: [u8], mut out: Vec<Vec<u8>>) fails { Status } {
+    let max_recv: u64 = d.limits.max_recv_message_bytes
+    let inflated: u64 = if max_recv > FEED_MAX_INFLATED_BYTES { max_recv } else { FEED_MAX_INFLATED_BYTES }
+    let budget: u64 = inflated.saturating_add(src.len).saturating_add(d.body.len())
+    let ignored: bool = false
+    let _ = deframer_feed_core(mut d, src, mut out, true, std.u64.MAX, budget, std.u64.MAX, budget, true, mut ignored)?
+}
+
+/// Feeds an arbitrary input fragment, including a partial header/body or many coalesced
+/// messages, and appends every complete decoded payload to `out` in order. Any framing,
+/// flag, limit or gzip error poisons the decoder and raises `Status`. Coalesced gzip messages that
+/// together inflate past 64 MiB (or `max_recv_message_bytes`, when larger) in one call fail with
+/// `ResourceExhausted`.
+pub fn Deframer.feed(mut d: Deframer, src: [u8], mut out: Vec<Vec<u8>>) fails { Status } {
+    if d.header_len == 0u64 && !d.poisoned && d.body.cap() == 0u64 && src.len >= 5u64 && src[0] == 0u8 {
+        deframer_feed_fresh(mut d, src, mut out)?
+        return
+    }
+    deframer_feed_inflate_bounded(mut d, src, mut out)?
+}
+
+@inline
+priv fn deframer_feed_bounded(
+    mut d: Deframer, src: [u8], mut out: Vec<Vec<u8>>, bounded: bool,
+    init_rem_msgs: u64, init_rem_bytes: u64, total_max_msgs: u64, total_max_bytes: u64, allow_partial_when_full: bool, mut queue_exceeded: bool,
+) fails { Status } {
+    let _ = deframer_feed_core(mut d, src, mut out, bounded, init_rem_msgs, init_rem_bytes, total_max_msgs, total_max_bytes, allow_partial_when_full, mut queue_exceeded)?
+}
+
+/// Like [[Deframer.feed]], while optionally enforcing a per-call receive queue budget
+/// (`init_rem_msgs`/`init_rem_bytes` currently free, `total_max_msgs`/`total_max_bytes` overall cap).
+/// Header framing rules (`flag`, `encoding`, `max_recv_message_bytes`) run first to preserve
+/// exact error precedence. Incomplete frames that can never fit (`total_max_msgs == 0`, or
+/// uncompressed `len > total_max_bytes`, or compressed `len > gzip_envelope_ceiling(total_max_bytes)`) fail immediately at the 5-byte header before buffering.
+/// When `allow_partial_when_full` is `true` (draining callers), a single partial frame that still
+/// fits the overall cap may wait in `d.body` across DATA boundaries so a caller can drain earlier
+/// messages before it completes; when `false` (non-draining callers), incomplete frames also fail
+/// immediately at the 5-byte header (and continuation fragments of an already-started frame fail
+/// before buffering) once `rem_msgs == 0`. Complete frames fail
+/// before copying or decompressing when message slots are exhausted or an uncompressed payload
+/// exceeds `rem_bytes`; compressed frames clamp `gzip.decompress` to
+/// `min(max_recv_message_bytes, rem_bytes)` (so oversized decoded output fails during
+/// decompression). Returns the decoded payload bytes charged against the budget (`init_rem_bytes - rem_bytes`, or `0` when `!bounded`).
+priv fn deframer_feed_core(
+    mut d: Deframer,
+    src: [u8],
+    mut out: Vec<Vec<u8>>,
+    bounded: bool,
+    init_rem_msgs: u64,
+    init_rem_bytes: u64,
+    total_max_msgs: u64,
+    total_max_bytes: u64,
+    allow_partial_when_full: bool,
+    mut queue_exceeded: bool,
+) -> u64 fails { Status } {
+    if d.poisoned { fail Status.internal("grpc deframer is poisoned") }
+    let src_len: u64 = src.len
+    if src_len == 0u64 { return 0u64 }
+    let rem_msgs: u64 = init_rem_msgs
+    let rem_bytes: u64 = init_rem_bytes
+    let at: u64 = 0u64
+    let hlen: u64 = d.header_len
+    if hlen == 5u64 {
+        let remain: u64 = d.length - d.body.len()
+        if src_len < remain {
+            if bounded && (total_max_msgs == 0u64 || (!allow_partial_when_full && rem_msgs == 0u64)) {
+                deframer_fail_queue(mut d, mut queue_exceeded, false)?
+            }
+            d.body.push_bytes(src)
+            return init_rem_bytes - rem_bytes
+        }
+        if bounded && (rem_msgs == 0u64 || (d.flag == 0u8 && d.length > rem_bytes)) {
+            deframer_fail_queue(mut d, mut queue_exceeded, false)?
+        }
+        d.body.push_bytes(src[0u64..remain])
+        at = remain
+        deframer_complete(mut d, mut out, bounded, mut rem_msgs, mut rem_bytes, mut queue_exceeded)?
+        hlen = 0u64
+        if at == src_len { return init_rem_bytes - rem_bytes }
+    }
+
+    // Unified header + frame loop; `hlen != 0` finishes a split 1..=4 byte header on entry.
+    let max_recv: u64 = d.limits.max_recv_message_bytes
+    let body_cap: u64 = d.body.cap()
+    while hlen != 0u64 || src_len - at >= 5u64 {
+        let flag: u8 = 0u8
+        let len: u64 = 0u64
+        let body_start: u64 = 0u64
+        if hlen != 0u64 {
+            let need: u64 = 5u64 - hlen
+            let take: u64 = if src_len - at < need { src_len - at } else { need }
+            for i in 0..take {
+                d.header[hlen + i] = src[at + i]
+            }
+            hlen += take
+            d.header_len = hlen
+            if hlen < 5u64 { return init_rem_bytes - rem_bytes }
+            body_start = at + take
+            flag = d.header[0]
+            len = std.bytes.load_u32_be(d.header, 1u64).to_u64()
+            hlen = 0u64
+        } else {
+            flag = src[at]
+            len = std.bytes.load_u32_be(src, at + 1u64).to_u64()
+            body_start = at + 5u64
+        }
+        let avail: u64 = src_len - body_start
+        let msg_cap_hit: bool = total_max_msgs == 0u64 || (!allow_partial_when_full && rem_msgs == 0u64)
+        if flag == 0u8 {
+            if len > max_recv { deframer_fail_header(mut d, Status.resource_exhausted("received message exceeds limit"))? }
+            if bounded && (msg_cap_hit || len > total_max_bytes) {
+                deframer_fail_queue(mut d, mut queue_exceeded, true)?
+            }
+            if avail >= len {
+                if bounded && (rem_msgs == 0u64 || len > rem_bytes) {
+                    deframer_fail_queue(mut d, mut queue_exceeded, true)?
+                }
+                if d.header_len != 0u64 {
+                    d.header_len = 0u64
+                    d.length = 0u64
+                    d.flag = 0u8
+                }
+                if len == 0u64 {
+                    out.push([])
+                } else if body_cap >= len {
+                    let body: std.bytes.Bytes = move d.body
+                    d.body = std.bytes.Bytes.new()
+                    body_cap = 0u64
+                    body.push_bytes(src[body_start..body_start + len])
+                    out.push(body.into_vec())
+                } else {
+                    out.push(metadata_vec_copy(src[body_start..body_start + len]))
+                }
+                if bounded {
+                    rem_msgs -= 1u64
+                    rem_bytes -= len
+                }
+                at = body_start + len
+                continue
+            }
+            deframer_begin_body(mut d, 0u8, len)
+            if avail > 0u64 { d.body.push_bytes(src[body_start..src_len]) }
+            return init_rem_bytes - rem_bytes
+        }
+        if flag == 1u8 {
+            if d.encoding is .Identity { deframer_fail_header(mut d, Status.internal("compressed message without gzip encoding"))? }
+            if len > gzip_envelope_ceiling(max_recv) { deframer_fail_header(mut d, Status.resource_exhausted("received message exceeds limit"))? }
+            if bounded && (msg_cap_hit || len > gzip_envelope_ceiling(total_max_bytes)) {
+                deframer_fail_queue(mut d, mut queue_exceeded, true)?
+            }
+            if avail >= len {
+                if bounded && rem_msgs == 0u64 {
+                    deframer_fail_queue(mut d, mut queue_exceeded, true)?
+                }
+                if d.header_len != 0u64 {
+                    d.header_len = 0u64
+                    d.length = 0u64
+                    d.flag = 0u8
+                }
+                let payload: Vec<u8> = deframer_decompress(mut d, src[body_start..body_start + len], max_recv, bounded, rem_bytes, mut queue_exceeded)?
+                if bounded {
+                    rem_msgs -= 1u64
+                    rem_bytes -= payload.len()
+                }
+                out.push(move payload)
+                at = body_start + len
+                continue
+            }
+            deframer_begin_body(mut d, 1u8, len)
+            if avail > 0u64 { d.body.push_bytes(src[body_start..src_len]) }
+            return init_rem_bytes - rem_bytes
+        }
+        deframer_fail_header(mut d, Status.internal("invalid gRPC compressed flag"))?
+    }
+
+    // Trailing 1..=4 bytes of a partial header.
+    let tail: u64 = src_len - at
+    if tail > 0u64 {
+        for i in 0..tail {
+            d.header[i] = src[at + i]
+        }
+        d.header_len = tail
+    }
+    init_rem_bytes - rem_bytes
+}

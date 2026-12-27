@@ -1,0 +1,386 @@
+/// The `bconform` command line: which process manifests, differential suites, and universal CLI
+/// contract suites to run, the report it writes, and its exit status (0 when at least one case
+/// passes and none diff, 1 for any `DIFF`, 2 for usage/setup errors, zero matches, all-SKIP, or
+/// missing binaries under `--require-all`).
+namespace bconform;
+
+pub const USAGE: str = "usage: tools/bconform/check [--diff|--suite process|diff|contract|all] <tool>|--all [--case ID] [--filter SUBSTR] [--tool PATH] [--counterpart PATH] [--require-all] [--update] [--json PATH]"
+
+/// Which runners a command line asks for.
+@derive(Copy, Eq, cli.Value)
+pub enum Suites {
+    Process,
+    Diff,
+    Contract,
+    All,
+}
+
+@derive(cli.Command)
+priv struct BconformArgs {
+    @cli.Command(help: "Run differential suites instead of process manifests")
+    priv diff: bool,
+    @cli.Command(help: "Record updated manifest expectations in place")
+    priv update: bool,
+    @cli.Command(help: "Fail closed (exit 2) when any requested tool or counterpart binary is missing")
+    priv require_all: bool,
+    @cli.Command(last_wins: true, value_name: "SUITE", help: "Runner suite (process, diff, contract, or all)")
+    priv suite: Option<Suites>,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Write the JSON report to PATH")
+    priv json: Option<str>,
+    @cli.Command(long: "case", last_wins: true, value_name: "ID", help: "Run only the matching case ID")
+    priv selected: Option<str>,
+    @cli.Command(last_wins: true, value_name: "SUBSTR", help: "Run only cases whose ID contains SUBSTR")
+    priv filter: Option<str>,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Override the tool binary path")
+    priv tool: Option<str>,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "Override the counterpart binary path")
+    priv counterpart: Option<str>,
+    @cli.Command(help: "Run every process manifest or diff suite")
+    priv all: bool,
+    @cli.Command(positional: true, allow_hyphen_values: true, value_name: "TOOL", help: "Tool name to run")
+    priv targets: Vec<str>,
+}
+
+/// A parsed command line.
+pub struct CliOptions {
+    help: bool = false
+    suite: Suites = .Process
+    suite_explicit: bool = false
+    all: bool = false
+    target: str = ""
+    update: bool = false
+    require_all: bool = false
+    report_path: str
+    selected: Option<str> = .None
+    filter: Option<str> = .None
+    tool: Option<str> = .None
+    counterpart: Option<str> = .None
+}
+
+/// Rejects a standalone `--` token that is not consumed as the value of a value-taking flag.
+priv fn reject_double_dash(args: [str]) fails { Fatal } {
+    let skip_next: bool = false
+    for arg in args {
+        if skip_next {
+            skip_next = false
+        } else if arg == "--" {
+            fail Fatal { msg: "unknown option: --" }
+        } else if arg == "--suite" || arg == "--json" || arg == "--case"
+            || arg == "--filter" || arg == "--tool" || arg == "--counterpart"
+        {
+            skip_next = true
+        }
+    }
+}
+
+priv fn non_empty_flag(matched: cli.Matches, field: str, flag: str, value: Option<str>) -> Option<str> fails { Fatal } {
+    for v in cli.texts(matched, cli.ROOT_CMD, field) {
+        if v.len() == 0 { fail Fatal { msg: "$flag requires a value" } }
+    }
+    value.clone()
+}
+
+priv fn format_cli_error(err: cli.ParseError, fallback: str) -> str {
+    match err {
+        cli.ParseError.UnknownFlag { flag, .. } => "unknown option: $flag",
+        cli.ParseError.UnexpectedValue { flag, value, .. } => "unknown option: $flag=$value",
+        cli.ParseError.MissingValue { flag, .. } => "$flag requires a value",
+        cli.ParseError.InvalidValue { flag, raw, .. } => {
+            if raw.len() == 0 {
+                "$flag requires a value"
+            } else if flag == "--suite" {
+                "invalid --suite value: $raw (expected process, diff, contract, or all)"
+            } else {
+                fallback.trim_end()
+            }
+        },
+        _ => fallback.trim_end(),
+    }
+}
+
+/// Parses `args` (without the program name); the report goes to `default_report` unless
+/// `--json` says otherwise.
+pub fn parse_args(args: Vec<str>, default_report: str) -> CliOptions fails { Fatal } {
+    let spec: cli.Spec = cli.with_error_style(
+        cli.describe<BconformArgs>("bconform"),
+        cli.ErrorStyle.Compact { prefix: "" },
+    )
+    let matched: cli.Matches = try {
+        cli.matches(move spec, args)?
+    } catch {
+        cli.Usage { kind, message, .. } => match kind {
+            cli.UsageKind.Help { .. } => return CliOptions { help: true, report_path: default_report.clone() },
+            cli.UsageKind.Completion { .. } => fail Fatal { msg: "unknown option: --completions" },
+            cli.UsageKind.Version => fail Fatal { msg: "unknown option: --version" },
+            cli.UsageKind.Error { err } => fail Fatal { msg: format_cli_error(err, message) },
+        },
+    }
+    reject_double_dash(args.view_of())?
+    for v in cli.texts(matched, cli.ROOT_CMD, "suite") {
+        if v.len() == 0 { fail Fatal { msg: "--suite requires a value" } }
+        try { let _ = Suites.parse(v)? } catch {
+            cli.ValueError { .. } => fail Fatal { msg: "invalid --suite value: $v (expected process, diff, contract, or all)" },
+        }
+    }
+    let all_hits: u64 = cli.count_hits(matched, cli.ROOT_CMD, "all")
+    let last_suite: Option<str> = cli.last_of(matched, cli.ROOT_CMD, ["diff", "suite"])
+    let raw: BconformArgs = try {
+        cli.Command.decode<BconformArgs>(matched, cli.ROOT_CMD)?
+    } catch {
+        cli.Usage { kind, message, .. } => match kind {
+            cli.UsageKind.Error { err } => fail Fatal { msg: format_cli_error(err, message) },
+            _ => fail Fatal { msg: message.trim_end() },
+        },
+    }
+    if all_hits + raw.targets.len() != 1 { fail Fatal { msg: USAGE } }
+    let (suite, suite_explicit): (Suites, bool) = match last_suite {
+        .Some("diff") => (.Diff, true),
+        .Some("suite") => (raw.suite ?? .Process, true),
+        _ => (.Process, false),
+    }
+    let report_path: str = non_empty_flag(matched, "json", "--json", raw.json)? ?? default_report.clone()
+    let selected: Option<str> = non_empty_flag(matched, "selected", "--case", raw.selected)?
+    let filter: Option<str> = non_empty_flag(matched, "filter", "--filter", raw.filter)?
+    let tool: Option<str> = non_empty_flag(matched, "tool", "--tool", raw.tool)?
+    let counterpart: Option<str> = non_empty_flag(matched, "counterpart", "--counterpart", raw.counterpart)?
+    let is_all: bool = all_hits == 1
+    let target: str = if is_all { "--all" } else { raw.targets[0].clone() }
+    if raw.update && suite != .Process { fail Fatal { msg: "--update is only supported for process manifests" } }
+    if raw.update && selected is .Some(_) { fail Fatal { msg: "--case cannot be combined with --update" } }
+    if raw.update && filter is .Some(_) { fail Fatal { msg: "--filter cannot be combined with --update" } }
+    if suite == .Contract && counterpart is .Some(_) {
+        fail Fatal { msg: "--counterpart cannot be combined with --suite contract" }
+    }
+    if is_all && (tool is .Some(_) || counterpart is .Some(_)) {
+        fail Fatal { msg: "--tool and --counterpart cannot be combined with --all" }
+    }
+    CliOptions {
+        help: false,
+        suite,
+        suite_explicit,
+        all: is_all,
+        target,
+        update: raw.update,
+        require_all: raw.require_all,
+        report_path,
+        selected,
+        filter,
+        tool,
+        counterpart,
+    }
+}
+
+/// The `bconform` package directory: `$BCONFORM_ROOT`, else `tools/bconform` under the working
+/// directory when its manifests are there, else the working directory.
+pub fn package_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BCONFORM_ROOT") is .Some(r) && r.len() > 0 { return absolute(r) }
+    if path_exists("tools/bconform/manifests") { return absolute("tools/bconform") }
+    absolute(".")
+}
+
+/// The process manifest names under `root/manifests`, sorted.
+pub fn manifest_names(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fatal } {
+    let dir: str = std.path.join(root, "manifests")
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail Fatal { msg: "cannot list manifests in ${dir}: ${kind}" },
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") { names.push(e.name[0..e.name.len() - 5].clone()) }
+    }
+    names.sort()
+    names
+}
+
+/// Writes `line` and a newline to stdout; a failed write is fatal.
+priv fn out(line: str) needs { std.sys.Stdio } fails { Fatal } {
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    bytes.push('\n')
+    try { std.sys.Stdio.write_out(bytes)? } catch { std.sys.IoError { .. } => fail Fatal { msg: "cannot write stdout" } }
+}
+
+/// Reads, narrows and runs manifest `name`, writing recorded expectations back under `--update`.
+priv fn execute_manifest(root: str, name: str, o: CliOptions, deadline_ns: u64, allow_missing: bool) -> ToolReport needs { PosixProc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fatal } {
+    let path: str = std.path.join(root, "manifests/$name.json")
+    let text: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Fatal { msg: "cannot read $path" } }
+    let (m, doc) = read_manifest(text)?
+    let kept: Vec<CaseEntry> = []
+    for e in m.cases {
+        let id: str = case_id(e)
+        let short: str = e.id.clone() ?? e.kind.clone()
+        let picked: bool = match o.selected {
+            .Some(s) => id == s || short == s,
+            .None => true,
+        }
+        let filtered: bool = match o.filter {
+            .Some(f) => id.contains(f),
+            .None => true,
+        }
+        if picked && filtered { kept.push(e.clone()) }
+    }
+    if o.selected is .Some(s) && kept.len() == 0 && !allow_missing {
+        let any: bool = for e in m.cases {
+            let id: str = case_id(e)
+            let short: str = e.id.clone() ?? e.kind.clone()
+            if id == s || short == s { break true }
+        } else {
+            false
+        }
+        if !any { fail Fatal { msg: "$name: case not found: $s" } }
+    }
+    let narrowed: Manifest = Manifest { cases: kept, ..m }
+    let run: ManifestRun = run_manifest(narrowed, o.update, deadline_ns, o.tool, o.counterpart)?
+    if o.update && run.records.len() > 0 {
+        let updated: Vec<u8> = std.bytes.of_str(manifest_text(doc, run.records)?)
+        if !updated.eq(text) { replace_file(path, updated)? }
+    }
+    run.report
+}
+
+priv fn execute_diff(s: SuiteId, o: CliOptions, allow_missing: bool) -> ToolReport needs { PosixProc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fatal } {
+    run_diff_suite(s, DiffOptions { tool: o.tool.clone(), counterpart: o.counterpart.clone(), filter: o.filter.clone(), selected: o.selected.clone(), allow_missing })?
+}
+
+priv fn execute_contract(name: str, o: CliOptions, allow_missing: bool) -> ToolReport needs { PosixProc, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fatal } {
+    run_contract_suite(name, DiffOptions { tool: o.tool.clone(), filter: o.filter.clone(), selected: o.selected.clone(), allow_missing })?
+}
+
+/// Runs the command line `args`: the exit status, 2 after printing any error.
+pub fn run_cli(args: Vec<str>) -> u8 needs { PosixProc, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    try { dispatch_cli(args)? } catch {
+        Fatal { msg } => {
+            std.sys.Stdio.eprintln(msg)
+            2u8
+        },
+    }
+}
+
+priv fn dispatch_cli(args: Vec<str>) -> u8 needs { PosixProc, std.sys.ProcSys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fatal } {
+    let root: str = package_root()
+    let o: CliOptions = parse_args(args, std.path.join(root, "report.json"))?
+    if o.help {
+        let manifests: Vec<str> = try { manifest_names(root)? } catch { Fatal { .. } => [] }
+        out("$USAGE\nprocess manifests: ${std.text.join(manifests, ", ")}\ndiff suites: ${std.text.join(suite_names(), ", ")}\ncontract apps: ${std.text.join(contract_app_names(), ", ")}")?
+        return 0
+    }
+    let want_process: bool = o.suite == .Process || o.suite == .All
+    let want_diff: bool = o.suite == .Diff || o.suite == .All
+    let want_contract: bool = o.suite == .Contract || o.suite == .All
+    let manifests: Vec<str> = if want_process { manifest_names(root)? } else { [] }
+    let reports: Vec<ToolReport> = []
+    let multi_scope: bool = o.all
+    if o.all {
+        if want_process {
+            if manifests.len() == 0 { fail Fatal { msg: "no process manifests found under ${std.path.join(root, "manifests")}" } }
+            let deadline: u64 = std.sys.Clock.now() + 55000000000
+            for name in manifests { reports.push(execute_manifest(root, name, o, deadline, true)?) }
+        }
+        if want_diff {
+            for s in SUITES { reports.push(execute_diff(s, o, true)?) }
+        }
+        if want_contract {
+            for app in CONTRACT_APPS { reports.push(execute_contract(app, o, true)?) }
+        }
+    } else {
+        let name: str = o.target.clone()
+        let has_manifest: bool = manifests.contains(name)
+        let suite: Option<SuiteId> = suite_named(name)
+        if !o.suite_explicit && !has_manifest && suite is .Some(s) {
+            reports.push(execute_diff(s, o, false)?)
+        } else {
+            let has_contract: bool = want_contract && (is_contract_app(name) || (o.suite == .Contract && o.tool is .Some(_)))
+            let suite_count: u64 = (if want_process && has_manifest { 1 } else { 0 })
+                + (if want_diff && suite is .Some(_) { 1 } else { 0 })
+                + (if has_contract { 1 } else { 0 })
+            let allow_missing: bool = suite_count > 1
+            if allow_missing { multi_scope = true }
+            if want_process {
+                if has_manifest {
+                    reports.push(execute_manifest(root, name, o, std.sys.Clock.now() + 55000000000, allow_missing)?)
+                } else if o.suite == .Process {
+                    fail Fatal { msg: "unknown process manifest: $name (available: ${std.text.join(manifests, ", ")})" }
+                }
+            }
+            if want_diff {
+                match suite {
+                    .Some(s) => reports.push(execute_diff(s, o, allow_missing)?),
+                    .None => if o.suite == .Diff {
+                        fail Fatal { msg: "unknown diff suite: $name (available: ${std.text.join(suite_names(), ", ")})" }
+                    },
+                }
+            }
+            if want_contract {
+                if has_contract {
+                    reports.push(execute_contract(name, o, allow_missing)?)
+                } else if o.suite == .Contract {
+                    fail Fatal { msg: "unknown contract tool: $name (pass --tool PATH for binaries outside the 24 workspace apps)" }
+                }
+            }
+            if reports.len() == 0 { fail Fatal { msg: "unknown tool: $name" } }
+        }
+    }
+    let passes: u64 = total(reports, .Pass)
+    let diffs: u64 = total(reports, .Diff)
+    let skips: u64 = total(reports, .Skip)
+    if passes + diffs + skips == 0 {
+        if multi_scope && o.selected is .Some(s) && o.filter is .None {
+            fail Fatal { msg: "case not found: $s" }
+        }
+        if o.filter is .Some(f) { fail Fatal { msg: "no cases matched --filter: $f" } }
+        fail Fatal { msg: "no cases matched" }
+    }
+    for r in reports {
+        for c in r.cases {
+            for line in result_lines(c) { out(line)? }
+        }
+        out(summary_line(r))?
+    }
+    let generated: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns })
+    replace_file(o.report_path, std.bytes.of_str(report_text(generated, reports)?))?
+    out("TOTAL $passes PASS $diffs DIFF $skips SKIP")?
+    out("JSON ${o.report_path}")?
+    if diffs > 0 { return 1 }
+    let missing_bins: u64 = total_missing_binaries(reports)
+    if o.require_all && missing_bins > 0 {
+        fail Fatal { msg: "missing required binaries ($missing_bins cases skipped)" }
+    }
+    if passes == 0 { fail Fatal { msg: "no cases ran ($skips skipped)" } }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemFs, std.sys.ProcSys, PosixProc } {
+        std.sys.Process.ignore_sigpipe()
+        run_cli(std.os.args())
+    }
+}
+
+test "parse_args rejects standalone --, preserves -- as a flag value, and checks repeated flags" {
+    let cases: Vec<(Vec<str>, str)> = [
+        (["--update", "--", "--all"], "unknown option: --"),
+        (["--", "--all"], "unknown option: --"),
+        (["--", "bgrep"], "unknown option: --"),
+        (["--", "--help"], "unknown option: --"),
+        (["bgrep", "--"], "unknown option: --"),
+        (["bgrep", "--filter", "--", "--"], "unknown option: --"),
+        (["bgrep", "--filter", "--help", "--"], "unknown option: --"),
+        (["bgrep", "--json=", "--json", "r"], "--json requires a value"),
+        (["bgrep", "--filter=", "--filter", "x"], "--filter requires a value"),
+        (["bgrep", "--suite=", "--suite=process"], "--suite requires a value"),
+        (["bgrep", "--suite=bogus", "--suite=process"], "invalid --suite value: bogus (expected process, diff, contract, or all)"),
+    ]
+    for (argv, want) in cases {
+        let got: str = try {
+            let _ = parse_args(argv, "r")?
+            ""
+        } catch {
+            Fatal { msg } => msg,
+        }
+        assert got == want
+    }
+    let as_val: CliOptions = parse_args(["bgrep", "--filter", "--"], "r")?
+    assert as_val.target == "bgrep" && !as_val.all && as_val.filter == .Some("--")
+    let all: CliOptions = parse_args(["--all"], "r")?
+    assert all.all && all.target == "--all"
+    assert parse_args(["--help", "--"], "r")?.help
+}

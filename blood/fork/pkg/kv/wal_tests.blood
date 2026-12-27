@@ -1,0 +1,1515 @@
+/// WAL tail-scan guards: a crafted tail of forged headers must not turn `KvDb.open` into O(n^2)
+/// hashing, and a genuinely torn append must still be truncatable.
+namespace kv
+
+priv fn wal_scan_and_check(phys: [u8], min_seq: u64) -> WalScan fails { Error } {
+    let (scan, _frames, _body) = wal_scan_and_collect(phys, min_seq)?
+    scan
+}
+
+/// A 32-byte frame header the forged tail repeats: valid magic, current version, checksum kind XXH64,
+/// `body_len` payload bytes, base_seq 1, one op, and a correct header CRC, which is what makes a
+/// naive resync hash the rest of the file for every candidate.
+priv fn wt_forged_header(body_len: u64) -> std.bytes.Bytes {
+    let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    h.push_u32_le(0x3257_3242u32)
+    h.push_u16_le(WAL_VERSION)
+    h.push_u16_le(0u16)
+    h.push_u64_le(body_len)
+    h.push_u64_le(1u64)
+    h.push_u32_le(1u32)
+    let crc: u32 = (xxh64(h.view_of()) & 0xffff_ffffu64).to_u32()
+    h.push_u32_le(crc)
+    h
+}
+
+/// One valid frame carrying `k` = `v`, the chain's real start.
+priv fn wt_first_frame() -> std.bytes.Bytes {
+    let batch: WriteBatch = WriteBatch.new()
+    batch.put(b"k", b"v")
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    wal_encode_frame_into(batch.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut frame)
+    frame
+}
+
+/// `log` (frame bytes) laid out as a `wal-<id>.log` holds them after its segment header, sector
+/// marks included: what `wal_scan_and_check` reads.
+priv fn wt_phys(log: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_mark_into(log, 0u64, mut out)
+    Vec<u8> { items: std.bytes.Bytes.into_buf(move out) }
+}
+
+/// `start` followed by `count` forged headers, each declaring a body that reaches the end of the
+/// buffer with one tag's worth of room, so every candidate passes the header CRC and hashes the
+/// whole remaining tail.
+priv fn wt_forged_tail_seq(start: std.bytes.Bytes, count: u64, base_seq: u64) -> Vec<u8> {
+    let total: u64 = start.len() + count * 32u64 + 64u64
+    let out: Vec<u8> = Vec.with_capacity(total)
+    out.push_bytes(start.view_of())
+    for i in 0..count {
+        let at: u64 = start.len() + i * 32u64
+        let body_len: u64 = total - at - 32u64 - 8u64
+        let h: std.bytes.Bytes = if base_seq == 1u64 {
+            wt_forged_header(body_len)
+        } else {
+            wt_crc_header(0u8, 0u8, body_len, base_seq, 1u32)
+        }
+        out.push_bytes(h.view_of())
+    }
+    while out.len() < total { out.push(0u8) }
+    out
+}
+
+priv fn wt_forged_tail(start: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    wt_forged_tail_seq(start, count, 1u64)
+}
+
+test "a crafted 8 MiB tail of forged headers is refused with bounded linear work" {
+    let start: std.bytes.Bytes = wt_first_frame()
+    let tail_b: Vec<u8> = wt_forged_tail(start, 262_144u64)
+    let forged: Vec<u8> = wt_phys(tail_b.view_of())
+    assert forged.len() >= 8_388_608u64
+    let work: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
+    let res = try wal_scan_and_collect_counted(forged.view_of(), 0u64, mut work)
+    assert res is Result.Err { error: Error.Corrupt }
+    // One valid frame, one failed tail frame, and one tail-head check: the remaining 262,143
+    // forged headers are never probed, and frame hashing stays within a single pass of the input.
+    assert work.header_probes == 3u64
+    assert work.bytes_hashed > 0u64 && work.bytes_hashed <= forged.len()
+    assert work.tail_steps <= forged.len()
+    // Even when forged headers match the expected next sequence (base_seq = 2), tail classification
+    // still inspects only the first bad header and rejects in bounded linear work.
+    let tail_match: Vec<u8> = wt_forged_tail_seq(start, 1024u64, 2u64)
+    let forged_match: Vec<u8> = wt_phys(tail_match.view_of())
+    let work2: WalScanWork = WalScanWork { header_probes: 0u64, bytes_hashed: 0u64, tail_steps: 0u64 }
+    let res2 = try wal_scan_and_collect_counted(forged_match.view_of(), 0u64, mut work2)
+    assert res2 is Result.Err { error: Error.Corrupt }
+    assert work2.header_probes == 3u64
+    assert work2.bytes_hashed > 0u64 && work2.bytes_hashed <= forged_match.len()
+    assert work2.tail_steps <= forged_match.len()
+}
+
+test "a 6-15 byte truncated header at the tail is a torn append, never a read past the end" {
+    // The tail walk tests magic and version (6 bytes) before it reads `body_len` at +8, so a
+    // header that starts inside the last 6..15 bytes used to read 8 bytes past the buffer. A
+    // trailing `B2W2\x03\x00` is exactly what a process killed mid-append leaves behind; the same
+    // bytes after a stray non-zero byte are not, and are refused.
+    let start: std.bytes.Bytes = wt_first_frame()
+    let torn: Vec<u8> = []
+    for skip in 0u64..2u64 {
+        for tail_len in 6u64..16u64 {
+            torn.clear()
+            torn.push_bytes(start.view_of())
+            for _j in 0u64..skip { torn.push(35u8) }
+            torn.push(66u8); torn.push(50u8); torn.push(87u8); torn.push(50u8); torn.push(WAL_VERSION.to_u8()); torn.push(0u8)
+            while torn.len() < start.len() + skip + tail_len { torn.push(0u8) }
+            if skip == 0u64 {
+                let scan: WalScan = wal_scan_and_check(torn.view_of(), 0u64)?
+                assert scan.frame_count == 1u64 && scan.had_torn_tail
+                assert scan.valid_end == start.len()
+            } else {
+                assert (try { let _ = wal_scan_and_check(torn.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+            }
+        }
+    }
+}
+
+/// `start` followed by every proper prefix of the next real frame (base_seq 2) is a torn append;
+/// the whole frame with any one byte flipped is damage, since a crash never flips a bit.
+test "only a cut-short or sector-lost append is torn; a flipped bit in a whole last frame is refused" {
+    let start: std.bytes.Bytes = wt_first_frame()
+    let batch: WriteBatch = WriteBatch.new()
+    batch.put(b"a", b"ok")
+    batch.delete(b"b")
+    let next: std.bytes.Bytes = std.bytes.Bytes.new()
+    let log: Vec<u8> = []
+    for kind in [ChecksumKind.Xxh64, ChecksumKind.Blake3] {
+        wal_encode_frame_into(batch.view_of(), batch.len(), 2u64, kind, mut next)
+        for cut in 0u64..next.len() {
+            log.clear()
+            log.push_bytes(start.view_of())
+            log.push_bytes(next.view_range(0u64, cut))
+            let scan: WalScan = wal_scan_and_check(log.view_of(), 0u64)?
+            assert scan.frame_count == 1u64 && scan.valid_end == start.len()
+            assert scan.had_torn_tail == (cut != 0u64)
+        }
+        log.clear()
+        log.push_bytes(start.view_of())
+        log.push_bytes(next.view_of())
+        assert wal_scan_and_check(log.view_of(), 0u64)?.last_seq == 3u64
+        for at in start.len()..log.len() {
+            let bad: Vec<u8> = owned_vec(log.view_of())
+            bad[at] = bad[at] ^ 1u8
+            assert (try { let _ = wal_scan_and_check(bad.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+        }
+    }
+    // A wrong base_seq in an otherwise plausible cut-short header is not this log's next append.
+    wal_encode_frame_into(batch.view_of(), batch.len(), 9u64, ChecksumKind.Xxh64, mut next)
+    log.clear()
+    log.push_bytes(start.view_of())
+    log.push_bytes(next.view_range(0u64, 30u64))
+    assert (try { let _ = wal_scan_and_check(log.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+}
+
+/// Encodes a 32-byte frame header with an arbitrary shape and a valid 32-bit header CRC.
+priv fn wt_crc_header(csum: u8, flags: u8, body_len: u64, base_seq: u64, op_count: u32) -> std.bytes.Bytes {
+    let h: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_HEADER_LEN)
+    h.push_u32_le(0x3257_3242u32)
+    h.push_u16_le(WAL_VERSION)
+    h.push_byte(csum)
+    h.push_byte(flags)
+    h.push_u64_le(body_len)
+    h.push_u64_le(base_seq)
+    h.push_u32_le(op_count)
+    let crc: u32 = (xxh64(h.view_of()) & 0xffff_ffffu64).to_u32()
+    h.push_u32_le(crc)
+    h
+}
+
+test "a trailing lost sector to EOF is torn, while an interior zero sector or any bytes after a lost sector fail Corrupt and preserve file bytes" {
+    let start: std.bytes.Bytes = wt_first_frame()
+    let big: Vec<u8> = Vec.filled<u8>(3000u64, 0x5au8)
+    let batch: WriteBatch = WriteBatch.new()
+    batch.put(b"big", big.view_of())
+    let next: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(batch.view_of(), batch.len(), 2u64, ChecksumKind.Xxh64, mut next)
+    let log: Vec<u8> = []
+    log.push_bytes(start.view_of())
+    log.push_bytes(next.view_of())
+    let phys: Vec<u8> = wt_phys(log.view_of())
+    // Slice offset 0 is file offset 32: the third sector of the file is slice 992..1504, its first
+    // byte the sector mark, and it lies inside the big frame.
+    assert phys[992u64] == WAL_SECTOR_MARK && phys[480u64] == WAL_SECTOR_MARK
+    // Losing from sector 992 all the way to EOF leaves zero non-zero bytes after the first lost sector: torn.
+    let trailing_lost: Vec<u8> = owned_vec(phys.view_of())
+    for i in 992u64..trailing_lost.len() { trailing_lost[i] = 0u8 }
+    let scan: WalScan = wal_scan_and_check(trailing_lost.view_of(), 0u64)?
+    assert scan.frame_count == 1u64 && scan.had_torn_tail && scan.valid_end == start.len()
+    // An interior zero sector (992..1504 zeroed while 1504..phys.len() holds non-zero bytes) is damage.
+    let interior_lost: Vec<u8> = owned_vec(phys.view_of())
+    for i in 992u64..1504u64 { interior_lost[i] = 0u8 }
+    assert (try { let _ = wal_scan_and_check(interior_lost.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    // Zeros that leave the sector's mark standing are data, not a lost write.
+    let partial: Vec<u8> = owned_vec(phys.view_of())
+    for i in 993u64..1504u64 { partial[i] = 0u8 }
+    assert (try { let _ = wal_scan_and_check(partial.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    let flipped: Vec<u8> = owned_vec(phys.view_of())
+    flipped[1200u64] = flipped[1200u64] ^ 0x10u8
+    assert (try { let _ = wal_scan_and_check(flipped.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    // Any frame (unsynced Async or synced Stable) after a lost sector means non-zero bytes follow
+    // the lost sector: always refused as Corrupt, never silently truncated.
+    let small: WriteBatch = WriteBatch.new()
+    small.put(b"z", b"9")
+    for synced in 0u64..2u64 {
+        let after: std.bytes.Bytes = std.bytes.Bytes.new()
+        wal_encode_frame_dur(small.view_of(), small.len(), 3u64, ChecksumKind.Xxh64,
+            if synced == 0u64 { Durability.Async } else { Durability.Stable }, mut after)
+        let longer: Vec<u8> = owned_vec(log.view_of())
+        longer.push_bytes(after.view_of())
+        let lost_more: Vec<u8> = wt_phys(longer.view_of())
+        for i in 992u64..1504u64 { lost_more[i] = 0u8 }
+        assert (try { let _ = wal_scan_and_check(lost_more.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+        let flipped_more: Vec<u8> = wt_phys(longer.view_of())
+        flipped_more[1200u64] = flipped_more[1200u64] ^ 0x10u8
+        assert (try { let _ = wal_scan_and_check(flipped_more.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    }
+    // End-to-end KvDb.open on an interior zero sector (with or without a later Async frame) fails
+    // Corrupt and preserves the on-disk WAL bytes untouched instead of truncating.
+    provide { std.sys.MemFs } {
+        for with_after in 0u64..2u64 {
+            let dir: str = "/wt_hole_${with_after}"
+            let opts: Config = Config { durability: Durability.Async, auto_compact: false }
+            let db: KvDb = KvDb.open_with(dir, opts)?
+            let wp: str = db.active_wal_path()
+            let err: Option<Error> = try {
+                db.put(b"a", b"1")?
+                db.put(b"big", big.view_of())?
+                if with_after == 1u64 { db.put(b"z", b"9")? }
+                Option<Error>.None
+            } catch { e => Option<Error>.Some { value: e } }
+            db.close()?
+            if err is Option.Some(e) { fail e }
+            let damaged: Vec<u8> = std.sys.Fs.read(wp)?
+            for i in (2u64 * WAL_SECTOR)..(3u64 * WAL_SECTOR) { damaged[i] = 0u8 }
+            std.sys.Fs.write(wp, damaged)?
+            let refused: bool = match (try KvDb.open_with(dir, opts)) {
+                Result.Ok { value: d } => { d.close_quiet(); false }
+                Result.Err { error } => error is Error.Corrupt
+            }
+            assert refused
+            let on_disk: Vec<u8> = std.sys.Fs.read(wp)?
+            assert std.bytes.eq(on_disk.view_of(), damaged.view_of())
+            assert !std.sys.Fs.exists("${wp}.torn-2")?
+        }
+    }
+}
+
+test "a synced frame with trailing lost sectors is torn only at EOF; an interior hole or any frame after it is Corrupt" {
+    let start: std.bytes.Bytes = wt_first_frame()
+    let big: Vec<u8> = Vec.filled<u8>(3000u64, 0x5au8)
+    let batch: WriteBatch = WriteBatch.new()
+    batch.put(b"big", big.view_of())
+    let stable: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_dur(batch.view_of(), batch.len(), 2u64, ChecksumKind.Xxh64, Durability.Stable, mut stable)
+    let log: Vec<u8> = []
+    log.push_bytes(start.view_of())
+    log.push_bytes(stable.view_of())
+    // Alone at the end with trailing sectors lost to EOF: its sync never returned, so it is torn.
+    let alone_eof: Vec<u8> = wt_phys(log.view_of())
+    for i in 992u64..alone_eof.len() { alone_eof[i] = 0u8 }
+    let cut: WalScan = wal_scan_and_check(alone_eof.view_of(), 0u64)?
+    assert cut.frame_count == 1u64 && cut.had_torn_tail && cut.valid_end == start.len()
+    // An interior zero sector with non-zero bytes after it in the same synced frame is damage.
+    let alone_hole: Vec<u8> = wt_phys(log.view_of())
+    for i in 992u64..1504u64 { alone_hole[i] = 0u8 }
+    assert (try { let _ = wal_scan_and_check(alone_hole.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    // An append after it, synced or not, began only once that sync finished: damage.
+    let small: WriteBatch = WriteBatch.new()
+    small.put(b"z", b"9")
+    let after: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(small.view_of(), small.len(), 3u64, ChecksumKind.Xxh64, mut after)
+    log.push_bytes(after.view_of())
+    let followed: Vec<u8> = wt_phys(log.view_of())
+    for i in 992u64..1504u64 { followed[i] = 0u8 }
+    assert (try { let _ = wal_scan_and_check(followed.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+}
+
+test "a frame is whole only if every sector it spans carries its mark, whatever its checksum says" {
+    let start: std.bytes.Bytes = wt_first_frame()
+    // A mark flipped to zero in a sector of written data: the checksum (taken without marks)
+    // still holds, but the sector is neither written nor lost. Damage.
+    let data: Vec<u8> = Vec.filled<u8>(2048u64, 0x5au8)
+    let wb: WriteBatch = WriteBatch.new()
+    wb.put(b"data", data.view_of())
+    let df: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(wb.view_of(), wb.len(), 2u64, ChecksumKind.Xxh64, mut df)
+    let dlog: Vec<u8> = []
+    dlog.push_bytes(start.view_of())
+    dlog.push_bytes(df.view_of())
+    let marked: Vec<u8> = wt_phys(dlog.view_of())
+    assert wal_scan_and_check(marked.view_of(), 0u64)?.frame_count == 2u64
+    let unmarked: Vec<u8> = owned_vec(marked.view_of())
+    unmarked[480u64] = 0u8
+    assert (try { let _ = wal_scan_and_check(unmarked.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    // Inside a zero-filled value the unmarked checksum still holds when a sector reads zero: an
+    // interior zero sector (with later marked sectors and tag present) fails Corrupt, while
+    // trailing sectors lost all the way to EOF cut as a torn tail.
+    let zeros: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
+    let zb: WriteBatch = WriteBatch.new()
+    zb.put(b"zeros", zeros.view_of())
+    let zf: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(zb.view_of(), zb.len(), 2u64, ChecksumKind.Xxh64, mut zf)
+    let zlog: Vec<u8> = []
+    zlog.push_bytes(start.view_of())
+    zlog.push_bytes(zf.view_of())
+    let zphys: Vec<u8> = wt_phys(zlog.view_of())
+    assert wal_scan_and_check(zphys.view_of(), 0u64)?.frame_count == 2u64
+    let interior: Vec<u8> = owned_vec(zphys.view_of())
+    for i in 480u64..992u64 { interior[i] = 0u8 }
+    assert (try { let _ = wal_scan_and_check(interior.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    let trailing: Vec<u8> = wt_phys(zlog.view_of())
+    for i in 480u64..trailing.len() { trailing[i] = 0u8 }
+    let scan: WalScan = wal_scan_and_check(trailing.view_of(), 0u64)?
+    assert scan.frame_count == 1u64 && scan.had_torn_tail && scan.valid_end == start.len() && scan.last_seq == 1u64
+}
+
+test "checksum-valid impossible or inconsistent WAL frame headers fail Corrupt and never truncate" {
+    let start: std.bytes.Bytes = wt_first_frame()
+    let max_one_op: u64 = WAL_OP_HDR_LEN + MAX_KEY_LEN + MAX_VAL_LEN
+    // 1. Header-CRC-valid impossible body lengths (u64::MAX, 1 byte past single-op max, below op_count * 9, op_count == 0).
+    let bad_headers: Vec<std.bytes.Bytes> = [
+        wt_crc_header(0u8, 0u8, 0xffff_ffff_ffff_ffffu64, 2u64, 1u32),
+        wt_crc_header(0u8, 0u8, max_one_op + 1u64, 2u64, 1u32),
+        wt_crc_header(0u8, 0u8, 20u64, 2u64, 3u32),
+        wt_crc_header(0u8, 0u8, 32u64, 2u64, 0u32),
+        wt_crc_header(1u8, 1u8, max_one_op + 100u64, 2u64, 1u32),
+    ]
+    for i in 0u64..bad_headers.len() {
+        let log_bare: Vec<u8> = owned_vec(start.view_of())
+        log_bare.push_bytes(bad_headers[i].view_of())
+        let phys_bare: Vec<u8> = wt_phys(log_bare.view_of())
+        assert (try { let _ = wal_scan_and_check(phys_bare.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+        let log_with_body: Vec<u8> = owned_vec(log_bare.view_of())
+        log_with_body.push_bytes(b"\x01\x01\x00\x00\x00\x01\x00\x00\x00ab")
+        let phys_body: Vec<u8> = wt_phys(log_with_body.view_of())
+        assert (try { let _ = wal_scan_and_check(phys_body.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    }
+    // 2. Header-CRC-valid sequence range overflowing MAX_SEQ on a truncated tail frame.
+    let seq_ovf: std.bytes.Bytes = wt_crc_header(0u8, 0u8, 40u64, MAX_SEQ, 2u32)
+    let ovf_phys: Vec<u8> = wt_phys(seq_ovf.view_of())
+    assert (try { let _ = wal_scan_and_check(ovf_phys.view_of(), MAX_SEQ - 1u64)?; false } catch { e => e is Error.Corrupt })
+    // 3. Plausible CRC-valid header (op_count = 1, body_len = 120) with inconsistent written op header in body prefix.
+    let plausible_hdr: std.bytes.Bytes = wt_crc_header(0u8, 0u8, 120u64, 2u64, 1u32)
+    for case_id in 0u64..4u64 {
+        let bad_op: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_op.push_bytes(start.view_of())
+        bad_op.push_bytes(plausible_hdr.view_of())
+        if case_id == 0u64 {
+            // Final op declares 9 + 2 + 3 = 14 bytes != declared body_len 120.
+            bad_op.push_byte(1u8)
+            bad_op.push_u32_le(2u32)
+            bad_op.push_u32_le(3u32)
+            bad_op.push_bytes(b"kv123")
+        } else if case_id == 1u64 {
+            // Key length exceeds MAX_KEY_LEN.
+            bad_op.push_byte(1u8)
+            bad_op.push_u32_le((MAX_KEY_LEN + 1u64).to_u32())
+            bad_op.push_u32_le(1u32)
+            bad_op.push_byte(7u8)
+        } else if case_id == 2u64 {
+            // Delete op declares non-zero value length.
+            bad_op.push_byte(2u8)
+            bad_op.push_u32_le(3u32)
+            bad_op.push_u32_le(5u32)
+            bad_op.push_bytes(b"key")
+        } else {
+            // Unknown op tag 9.
+            bad_op.push_byte(9u8)
+            bad_op.push_u32_le(1u32)
+            bad_op.push_u32_le(1u32)
+            bad_op.push_bytes(b"xy")
+        }
+        let phys_op: Vec<u8> = wt_phys(bad_op.view_of())
+        assert (try { let _ = wal_scan_and_check(phys_op.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    }
+    // 4. Full-frame-checksum-valid (both header CRC and XXH64/BLAKE3 tag valid) frames whose op_count disagrees with body
+    //    (both under-length 1-op body claiming 2 ops, and plausible-length 3-op body claiming 2 ops).
+    let one_op: WriteBatch = WriteBatch.new()
+    one_op.put(b"a", b"1")
+    let three_ops: WriteBatch = WriteBatch.new()
+    three_ops.put(b"a", b"1")
+    three_ops.put(b"b", b"2")
+    three_ops.put(b"c", b"3")
+    for kind in [ChecksumKind.Xxh64, ChecksumKind.Blake3] {
+        let bad_short: std.bytes.Bytes = std.bytes.Bytes.new()
+        wal_encode_frame_into(one_op.view_of(), 2u32, 2u64, kind, mut bad_short)
+        let short_log: Vec<u8> = owned_vec(start.view_of())
+        short_log.push_bytes(bad_short.view_of())
+        let short_phys: Vec<u8> = wt_phys(short_log.view_of())
+        assert (try { let _ = wal_scan_and_check(short_phys.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+        let bad_long: std.bytes.Bytes = std.bytes.Bytes.new()
+        wal_encode_frame_into(three_ops.view_of(), 2u32, 2u64, kind, mut bad_long)
+        let long_log: Vec<u8> = owned_vec(start.view_of())
+        long_log.push_bytes(bad_long.view_of())
+        let long_phys: Vec<u8> = wt_phys(long_log.view_of())
+        assert (try { let _ = wal_scan_and_check(long_phys.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    }
+    // 5. KvDb.open on a CRC-valid impossible-length tail fails Corrupt and leaves the WAL file untouched.
+    provide { std.sys.MemFs } {
+        let opts: Config = Config { auto_compact: false }
+        let db: KvDb = KvDb.open_with("/wt_imp_hdr", opts)?
+        let wp: str = db.active_wal_path()
+        let err: Option<Error> = try { db.put(b"k", b"v")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        db.close()?
+        if err is Option.Some(e) { fail e }
+        let raw: Vec<u8> = std.sys.Fs.read(wp)?
+        let imp: std.bytes.Bytes = wt_crc_header(0u8, 0u8, max_one_op + 4096u64, 2u64, 1u32)
+        raw.push_bytes(imp.view_of())
+        std.sys.Fs.write(wp, raw)?
+        let refused: bool = match (try KvDb.open_with("/wt_imp_hdr", opts)) {
+            Result.Ok { value: d } => { d.close_quiet(); false }
+            Result.Err { error } => error is Error.Corrupt
+        }
+        assert refused
+        let after: Vec<u8> = std.sys.Fs.read(wp)?
+        assert std.bytes.eq(after.view_of(), raw.view_of())
+        assert !std.sys.Fs.exists("${wp}.torn-2")?
+    }
+}
+
+test "short-body and short-tag tails with an interior lost sector fail Corrupt, while contiguous zero suffixes stay torn" {
+    let start: std.bytes.Bytes = wt_first_frame()
+    let big: Vec<u8> = Vec.filled<u8>(3000u64, 0x5au8)
+    let batch: WriteBatch = WriteBatch.new()
+    batch.put(b"big", big.view_of())
+    let next: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(batch.view_of(), batch.len(), 2u64, ChecksumKind.Xxh64, mut next)
+    let log: Vec<u8> = []
+    log.push_bytes(start.view_of())
+    log.push_bytes(next.view_of())
+    let phys: Vec<u8> = wt_phys(log.view_of())
+    assert phys[480u64] == WAL_SECTOR_MARK && phys[992u64] == WAL_SECTOR_MARK && phys[1504u64] == WAL_SECTOR_MARK
+    // Short body: intact marks are torn; an interior lost sector (480..992) before later non-zero
+    // bytes is Corrupt; a contiguous zero suffix from 480 to EOF is torn; a lone trailing mark is Corrupt.
+    let short_body: Vec<u8> = owned_vec(phys.view_of()[0u64..1600u64])
+    let sb_ok: WalScan = wal_scan_and_check(short_body.view_of(), 0u64)?
+    assert sb_ok.frame_count == 1u64 && sb_ok.had_torn_tail && sb_ok.valid_end == start.len()
+    let sb_hole: Vec<u8> = owned_vec(short_body.view_of())
+    for i in 480u64..992u64 { sb_hole[i] = 0u8 }
+    assert (try { let _ = wal_scan_and_check(sb_hole.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    let sb_suffix: Vec<u8> = owned_vec(short_body.view_of())
+    for i in 480u64..sb_suffix.len() { sb_suffix[i] = 0u8 }
+    let sb_cut: WalScan = wal_scan_and_check(sb_suffix.view_of(), 0u64)?
+    assert sb_cut.frame_count == 1u64 && sb_cut.had_torn_tail && sb_cut.valid_end == start.len()
+    let lone_mark: Vec<u8> = owned_vec(phys.view_of()[0u64..993u64])
+    for i in 480u64..992u64 { lone_mark[i] = 0u8 }
+    assert lone_mark[992u64] == WAL_SECTOR_MARK
+    assert (try { let _ = wal_scan_and_check(lone_mark.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    // Short tag (cut mid-XXH64 tag): intact marks are torn; an interior lost sector (992..1504)
+    // is Corrupt; a contiguous zero suffix from 992 to EOF is torn.
+    let short_tag: Vec<u8> = owned_vec(phys.view_of()[0u64..phys.len() - 4u64])
+    let st_ok: WalScan = wal_scan_and_check(short_tag.view_of(), 0u64)?
+    assert st_ok.frame_count == 1u64 && st_ok.had_torn_tail && st_ok.valid_end == start.len()
+    let st_hole: Vec<u8> = owned_vec(short_tag.view_of())
+    for i in 992u64..1504u64 { st_hole[i] = 0u8 }
+    assert (try { let _ = wal_scan_and_check(st_hole.view_of(), 0u64)?; false } catch { e => e is Error.Corrupt })
+    let st_suffix: Vec<u8> = owned_vec(short_tag.view_of())
+    for i in 992u64..st_suffix.len() { st_suffix[i] = 0u8 }
+    let st_cut: WalScan = wal_scan_and_check(st_suffix.view_of(), 0u64)?
+    assert st_cut.frame_count == 1u64 && st_cut.had_torn_tail && st_cut.valid_end == start.len()
+}
+
+test "WalWriter.take_over discards outgoing staged Async bytes and keeps the larger WAL scratch buffers" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.write("/to_w1", wal_encode_seg_header(1u32, 1u64))?
+        std.sys.Fs.write("/to_w2", wal_encode_seg_header(2u32, 1u64))?
+        let w1: WalWriter = kv.internal.wal_open("/to_w1", 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+        let big: Vec<u8> = Vec.filled<u8>(70_000u64, 0x5au8)
+        let work: Result<(), Error> = try {
+            wal_append_one(mut w1, ValueKind.Put, b"big", big.view_of(), 1u64, Durability.Stable)?
+            wal_append_one(mut w1, ValueKind.Put, b"staged", b"x", 2u64, Durability.Async)?
+            assert w1.pending_buf.len() > 0u64
+            let frame_cap: u64 = w1.frame_buf.cap()
+            let mark_cap: u64 = w1.mark_buf.cap()
+            let pending_cap: u64 = w1.pending_buf.cap()
+            assert frame_cap > 1024u64 && mark_cap > 0u64 && pending_cap > 0u64
+            let w2: WalWriter = kv.internal.wal_open("/to_w2", 2u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            w1.take_over(move w2)
+            assert w1.pending_buf.len() == 0u64 && w1.frame_buf.len() == 0u64 && w1.mark_buf.len() == 0u64
+            assert w1.frame_buf.cap() >= frame_cap && w1.mark_buf.cap() >= mark_cap && w1.pending_buf.cap() >= pending_cap
+            wal_append_one(mut w1, ValueKind.Put, b"after", b"ok", 1u64, Durability.Stable)?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        let closed: Result<(), Error> = try { w1.close()?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+        if work is Result.Err { error: e } { fail e }
+        if closed is Result.Err { error: e } { fail e }
+        let bytes: Vec<u8> = std.sys.Fs.read("/to_w2")?
+        assert bytes.len() > WAL_SEG_HEADER_LEN
+        let scan: WalScan = wal_scan_and_check(bytes.view_of()[WAL_SEG_HEADER_LEN..bytes.len()], 0u64)?
+        assert scan.frame_count == 1u64
+    }
+}
+
+test "WalWriter.take_over preserves incoming staged Async frames across sync_stable and recovery" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.write("/to_keep_w1", wal_encode_seg_header(1u32, 1u64))?
+        std.sys.Fs.write("/to_keep_w2", wal_encode_seg_header(2u32, 1u64))?
+        let w1: WalWriter = kv.internal.wal_open("/to_keep_w1", 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+        let old_val: Vec<u8> = Vec.filled<u8>(4096u64, 0x33u8)
+        let work: Result<(), Error> = try {
+            wal_append_one(mut w1, ValueKind.Put, b"drop", old_val.view_of(), 1u64, Durability.Async)?
+            let w2: WalWriter = kv.internal.wal_open("/to_keep_w2", 2u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            let staged: Result<(), Error> = try {
+                wal_append_one(mut w2, ValueKind.Put, b"k1", b"v1", 1u64, Durability.Async)?
+                wal_append_one(mut w2, ValueKind.Put, b"k2", b"v2", 2u64, Durability.Async)?
+                Result.Ok { value: () }
+            } catch { e => Result.Err { error: e } }
+            if staged is Result.Err { error: e } {
+                let _ = (try w2.close()).ok()
+                fail e
+            }
+            let want_pending: u64 = w2.pending_buf.len()
+            assert want_pending > 0u64 && w1.pending_buf.cap() > w2.pending_buf.cap()
+            w1.take_over(move w2)
+            assert w1.pending_buf.len() == want_pending && w1.needs_stable_sync()
+            w1.sync_stable()?
+            assert w1.pending_buf.len() == 0u64 && !w1.needs_stable_sync()
+            wal_append_one(mut w1, ValueKind.Put, b"k3", b"v3", 3u64, Durability.Stable)?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        let closed: Result<(), Error> = try { w1.close()?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+        if work is Result.Err { error: e } { fail e }
+        if closed is Result.Err { error: e } { fail e }
+
+        let old_bytes: Vec<u8> = std.sys.Fs.read("/to_keep_w1")?
+        assert old_bytes.len() == WAL_SEG_HEADER_LEN
+        let new_bytes: Vec<u8> = std.sys.Fs.read("/to_keep_w2")?
+        let (scan, frames, body) = wal_scan_and_collect(new_bytes.view_of()[WAL_SEG_HEADER_LEN..new_bytes.len()], 0u64)?
+        assert scan.frame_count == 3u64 && scan.last_seq == 3u64 && !scan.had_torn_tail
+        let mem: MemTable = MemTable.new()
+        let bslice: [u8] = body.view_of()
+        for i: u64 in 0u64..frames.len() {
+            let f: WalFrame = frames[i]
+            mem_apply_wal_body(mut mem, bslice[f.body_off..f.body_off + f.body_len], f.op_count, f.base_seq, 0u64)?
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert mem.get_into(b"k1", MAX_SEQ, mut out)? == LookupHit.Put { seq: 1u64 } && std.bytes.eq(out.view_of(), b"v1")
+        assert mem.get_into(b"k2", MAX_SEQ, mut out)? == LookupHit.Put { seq: 2u64 } && std.bytes.eq(out.view_of(), b"v2")
+        assert mem.get_into(b"k3", MAX_SEQ, mut out)? == LookupHit.Put { seq: 3u64 } && std.bytes.eq(out.view_of(), b"v3")
+        assert mem.get_into(b"drop", MAX_SEQ, mut out)? is LookupHit.Missing
+    }
+}
+
+priv fn wt_stage_one(mut w: WalWriter, key: [u8], val: [u8], seq: u64, dur: Durability) -> Result<(), Error> needs { std.sys.Fs } {
+    try {
+        wal_append_one(mut w, ValueKind.Put, key, val, seq, dur)?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+}
+
+test "WalWriter.take_over drops scratch buffers past WAL_SCRATCH_RETAIN_CAP" {
+    // Exact boundary check on retain_wal_scratch (covers pending_buf and exact cap equality).
+    let at_cap: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SCRATCH_RETAIN_CAP)
+    let small: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let over: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SCRATCH_RETAIN_CAP + 1u64)
+    let at_cap_n: u64 = at_cap.cap()
+    assert at_cap_n == WAL_SCRATCH_RETAIN_CAP && over.cap() > WAL_SCRATCH_RETAIN_CAP
+    retain_wal_scratch(mut small, move at_cap)
+    assert small.cap() == at_cap_n
+    retain_wal_scratch(mut small, move over)
+    assert small.cap() == at_cap_n
+    let over_a: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SCRATCH_RETAIN_CAP + 1u64)
+    let over_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_SCRATCH_RETAIN_CAP + 1u64)
+    retain_wal_scratch(mut over_a, move over_b)
+    assert over_a.cap() == 0u64
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.write("/to_cap_1", wal_encode_seg_header(1u32, 1u64))?
+        std.sys.Fs.write("/to_cap_2", wal_encode_seg_header(2u32, 1u64))?
+        std.sys.Fs.write("/to_cap_3", wal_encode_seg_header(3u32, 1u64))?
+        std.sys.Fs.write("/to_cap_4", wal_encode_seg_header(4u32, 1u64))?
+        let w1: WalWriter = kv.internal.wal_open("/to_cap_1", 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+        let huge: Vec<u8> = Vec.filled<u8>(WAL_SCRATCH_RETAIN_CAP + 1024u64, 0x77u8)
+        let med: Vec<u8> = Vec.filled<u8>(4096u64, 0x22u8)
+        let work: Result<(), Error> = try {
+            // Outgoing oversized buffers are dropped in favor of incoming within-cap buffers.
+            wal_append_one(mut w1, ValueKind.Put, b"huge", huge.view_of(), 1u64, Durability.Stable)?
+            assert w1.frame_buf.cap() > WAL_SCRATCH_RETAIN_CAP && w1.mark_buf.cap() > WAL_SCRATCH_RETAIN_CAP
+            let w2: WalWriter = kv.internal.wal_open("/to_cap_2", 2u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            if wt_stage_one(mut w2, b"med", med.view_of(), 1u64, Durability.Stable) is Result.Err { error: e } {
+                let _ = (try w2.close()).ok(); fail e
+            }
+            let w2_fc: u64 = w2.frame_buf.cap()
+            let w2_mc: u64 = w2.mark_buf.cap()
+            assert w2_fc > 1024u64 && w2_fc <= WAL_SCRATCH_RETAIN_CAP && w2_mc > 0u64 && w2_mc <= WAL_SCRATCH_RETAIN_CAP
+            w1.take_over(move w2)
+            assert w1.frame_buf.cap() == w2_fc && w1.mark_buf.cap() == w2_mc
+
+            // Incoming oversized buffers are dropped while outgoing within-cap buffers are kept.
+            let w3: WalWriter = kv.internal.wal_open("/to_cap_3", 3u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            if wt_stage_one(mut w3, b"huge", huge.view_of(), 1u64, Durability.Stable) is Result.Err { error: e } {
+                let _ = (try w3.close()).ok(); fail e
+            }
+            assert w3.frame_buf.cap() > WAL_SCRATCH_RETAIN_CAP && w3.mark_buf.cap() > WAL_SCRATCH_RETAIN_CAP
+            w1.take_over(move w3)
+            assert w1.frame_buf.cap() == w2_fc && w1.mark_buf.cap() == w2_mc
+
+            // Both oversized buffers are replaced with fresh empty buffers and remain writable.
+            wal_append_one(mut w1, ValueKind.Put, b"huge2", huge.view_of(), 2u64, Durability.Stable)?
+            let w4: WalWriter = kv.internal.wal_open("/to_cap_4", 4u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            if wt_stage_one(mut w4, b"huge", huge.view_of(), 1u64, Durability.Stable) is Result.Err { error: e } {
+                let _ = (try w4.close()).ok(); fail e
+            }
+            assert w1.frame_buf.cap() > WAL_SCRATCH_RETAIN_CAP && w4.frame_buf.cap() > WAL_SCRATCH_RETAIN_CAP
+            w1.take_over(move w4)
+            assert w1.frame_buf.cap() == 0u64 && w1.mark_buf.cap() == 0u64
+            wal_append_one(mut w1, ValueKind.Put, b"ok", b"v", 2u64, Durability.Stable)?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        let closed: Result<(), Error> = try { w1.close()?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+        if work is Result.Err { error: e } { fail e }
+        if closed is Result.Err { error: e } { fail e }
+        let bytes: Vec<u8> = std.sys.Fs.read("/to_cap_4")?
+        let scan: WalScan = wal_scan_and_check(bytes.view_of()[WAL_SEG_HEADER_LEN..bytes.len()], 0u64)?
+        assert scan.frame_count == 2u64 && scan.last_seq == 2u64
+    }
+}
+test "WalWriter retains pending_buf on sync EIO and marks durability_uncertain for unretained writes" {
+    // 1. Only staged pending_buf bytes: sync EIO drops dirty pages, keeps pending_buf, and retry recovers.
+    let small_sync_hits: u64 = 0u64
+    for cut: u64 in 1u64..16u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let p: str = "/wal_drop_small"
+            std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+            let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            let work: Result<(), Error> = try {
+                wal_append_one(mut w, ValueKind.Put, b"k", b"v", 1u64, Durability.Async)?
+                let staged: u64 = w.pending_buf.len()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
+                let failed: bool = (try w.sync_stable()).is_err()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+                if failed {
+                    small_sync_hits = small_sync_hits + 1u64
+                    assert w.is_poisoned() && !wal_is_durability_uncertain(w)
+                    assert w.pending_buf.len() == staged
+                    w.flush_pending_and_sync()?
+                }
+                assert w.pending_buf.len() == 0u64 && !w.needs_stable_sync()
+                Result.Ok { value: () }
+            } catch { e => Result.Err { error: e } }
+            let closed: Result<(), Error> = try { w.close()?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+            if work is Result.Err { error: e } { fail e }
+            if closed is Result.Err { error: e } { fail e }
+            let tape: std.Tape = std.Tape.replaying(Vec.filled<u64>(64u64, 0u64))
+            std.sim.Disk.crash_from(mut tape)
+            let bytes: Vec<u8> = std.sys.Fs.read(p)?
+            let scan: WalScan = wal_scan_and_check(bytes.view_of()[WAL_SEG_HEADER_LEN..bytes.len()], 0u64)?
+            assert scan.frame_count == 1u64 && scan.last_seq == 1u64
+        }
+    }
+    assert small_sync_hits >= 2u64
+
+    // 2. Unretained write + staged frame: sync EIO marks durability_uncertain, rejects retry sync,
+    // and close fails without writing the staged frame past the dropped gap.
+    let big_val: Vec<u8> = Vec.filled<u8>(70_000u64, 0x5au8)
+    let big_sync_hits: u64 = 0u64
+    for cut: u64 in 1u64..16u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let p: str = "/wal_drop_big"
+            std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+            let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            let hit_uncertain: bool = false
+            let work: Result<(), Error> = try {
+                wal_append_one(mut w, ValueKind.Put, b"big", big_val.view_of(), 1u64, Durability.Async)?
+                wal_append_one(mut w, ValueKind.Put, b"tail", b"t", 2u64, Durability.Async)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0u64, drop_dirty_on_sync_eio: true })
+                let failed: bool = (try w.sync_stable()).is_err()
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, drop_dirty_on_sync_eio: true })
+                if failed && wal_is_durability_uncertain(w) {
+                    hit_uncertain = true
+                    big_sync_hits = big_sync_hits + 1u64
+                    assert (try w.flush_pending_and_sync()) is Result.Err { error: Error.Io }
+                }
+                Result.Ok { value: () }
+            } catch { e => Result.Err { error: e } }
+            let closed: Result<(), Error> = try { w.close()?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+            if work is Result.Err { error: e } { fail e }
+            if hit_uncertain {
+                assert closed is Result.Err { error: Error.Io }
+                assert std.sys.Fs.read(p)?.len() == WAL_SEG_HEADER_LEN
+            } else {
+                assert closed is Result.Ok
+            }
+        }
+    }
+    assert big_sync_hits == 1u64
+}
+
+test "WalWriter.append_body and wal_append_one reject invalid headers, bodies, tags, and bounds without poisoning" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let p: str = "/wal_h2c_validate.log"
+        std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+        let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+        let valid_batch: WriteBatch = WriteBatch.new()
+        valid_batch.put(b"k1", b"v1")
+        let two_batch: WriteBatch = WriteBatch.new()
+        two_batch.put(b"a", b"1")
+        two_batch.put(b"b", b"2")
+        let blob_body: std.bytes.Bytes = std.bytes.Bytes.new()
+        blob_body.push_byte(3u8)
+        blob_body.push_u32_le(1u32)
+        blob_body.push_u32_le(BLOB_PTR_LEN.to_u32())
+        blob_body.push_bytes(b"k")
+        for _i: u64 in 0u64..BLOB_PTR_LEN { blob_body.push_byte(0u8) }
+        let del_with_val: std.bytes.Bytes = std.bytes.Bytes.new()
+        del_with_val.push_byte(2u8)
+        del_with_val.push_u32_le(1u32)
+        del_with_val.push_u32_le(1u32)
+        del_with_val.push_bytes(b"kx")
+        let bad_tag: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_tag.push_byte(9u8)
+        bad_tag.push_u32_le(1u32)
+        bad_tag.push_u32_le(0u32)
+        bad_tag.push_bytes(b"k")
+        let trailing: std.bytes.Bytes = std.bytes.Bytes.new()
+        trailing.push_bytes(valid_batch.view_of())
+        trailing.push_byte(0u8)
+        let big_key: Vec<u8> = Vec.filled<u8>(MAX_KEY_LEN + 1u64, 0x41u8)
+        let work: Result<(), Error> = try {
+            assert (try w.append_body(valid_batch.view_of(), 1u32, 0u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(valid_batch.view_of(), 1u32, MAX_SEQ + 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(b"", 0u32, 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(two_batch.view_of(), 2u32, MAX_SEQ, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(valid_batch.view_of(), 2u32, 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(b"short", 1u32, 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(trailing.view_of(), 1u32, 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(blob_body.view_of(), 1u32, 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(del_with_val.view_of(), 1u32, 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try w.append_body(bad_tag.view_of(), 1u32, 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try wal_append_one(mut w, ValueKind.Put, big_key.view_of(), b"v", 1u64, Durability.Stable)) is .Err(Error.KeyTooLarge)
+            assert (try wal_append_one(mut w, ValueKind.Put, b"k", b"v", 0u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try wal_append_one(mut w, ValueKind.Put, b"k", b"v", MAX_SEQ + 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try wal_append_one(mut w, ValueKind.Delete, b"k", b"v", 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert (try wal_append_one(mut w, ValueKind.BlobRef, b"k", b"0123456789abcdef", 1u64, Durability.Stable)) is .Err(Error.InvalidOption)
+            assert !w.is_poisoned()
+            assert (try { std.sys.Fs.stat(p)?.len } catch { _ => fail Error.Io }) == WAL_SEG_HEADER_LEN
+            // Valid writes still succeed after rejections and scan cleanly.
+            w.append_body(valid_batch.view_of(), 1u32, 1u64, Durability.Stable)?
+            wal_append_one(mut w, ValueKind.Delete, b"k1", b"", 2u64, Durability.Stable)?
+            Result.Ok { value: () }
+        } catch { err => Result.Err { error: err } }
+        let closed: Result<(), Error> = try { w.close()?; Result.Ok { value: () } } catch { err => Result.Err { error: err } }
+        if work is .Err(err) { fail err }
+        if closed is .Err(err) { fail err }
+        let raw: Vec<u8> = std.sys.Fs.read(p)?
+        let scan: WalScan = wal_scan_and_check(raw.view_of()[WAL_SEG_HEADER_LEN..raw.len()], 0u64)?
+        assert scan.frame_count == 2u64 && scan.last_seq == 2u64
+    }
+}
+
+priv fn wt_make_wal_file(wal_id: u32, start_seq: u64, log_bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = wal_encode_seg_header(wal_id, start_seq)
+    let phys: Vec<u8> = wt_phys(log_bytes)
+    out.push_bytes(phys.view_of())
+    out
+}
+
+priv fn wt_make_wal_raw_phys(wal_id: u32, start_seq: u64, phys: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = wal_encode_seg_header(wal_id, start_seq)
+    out.push_bytes(phys)
+    out
+}
+
+priv fn wt_manifest_for(wal_id: u32, flushed_seq: u64, next_seq: u64) -> ManifestState {
+    let st: ManifestState = ManifestState.empty()
+    st.version_id = 1u32
+    st.wal_id = wal_id
+    st.flushed_seq = flushed_seq
+    st.next_seq = next_seq
+    st.next_file_id = wal_id + 1u32
+    st
+}
+
+priv fn wt_append_blob_op(mut out: std.bytes.Bytes, key: [u8], tag_byte: u8) {
+    out.push_byte(3u8)
+    out.push_u32_le(key.len.to_u32())
+    out.push_u32_le(BLOB_PTR_LEN.to_u32())
+    out.push_bytes(key)
+    for i: u64 in 0u64..BLOB_PTR_LEN { out.push_byte((tag_byte.to_u64() + i).to_u8()) }
+}
+
+priv fn wt_mem_eq_ref(a: MemTable, b: MemTable, keys: Vec<Vec<u8>>) -> bool fails { Error } {
+    if a.entry_count() != b.entry_count() { return false }
+    let va: std.bytes.Bytes = std.bytes.Bytes.new()
+    let vb: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i: u64 in 0u64..keys.len() {
+        let k: [u8] = keys[i].view_of()
+        let ha: LookupHit = a.get_into(k, MAX_SEQ, mut va)?
+        let hb: LookupHit = b.get_into(k, MAX_SEQ, mut vb)?
+        if ha != hb { return false }
+        if !std.bytes.eq(va.view_of(), vb.view_of()) { return false }
+    }
+    true
+}
+
+/// Sorted entry names currently present in `dir`.
+priv fn wt_sorted_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    let names: Vec<str> = [e.name.clone() for e in entries]
+    names.sort()
+    names
+}
+
+/// Checks `wal_stream_verify_with_chunk` and `replay_active_wal_with_chunk` against `wal_scan_for`
+/// on `raw` for a single `(chunk_size, frame_buf_cap)` pair, verifying `.torn-<seq>` and in-place
+/// truncation when torn, and untouched disk state when `Corrupt`.
+priv fn wt_assert_stream_parity(
+    dir: str, wal_id: u32, flushed_seq: u64, next_seq: u64,
+    raw: [u8], chunk_size: u64, frame_buf_cap: u64, keys: Vec<Vec<u8>>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let st_ref: ManifestState = wt_manifest_for(wal_id, flushed_seq, next_seq)
+    let wp: str = wal_file_path(dir, wal_id)
+    std.sys.Fs.make_dir_all(dir)?
+    let ref_r: Result<(WalScan, Vec<WalFrame>, Vec<u8>), Error> = try {
+        Result.Ok { value: wal_scan_for(raw, st_ref)? }
+    } catch { e => Result.Err { error: e } }
+    match ref_r {
+        Result.Err { error: want_err } => {
+            assert want_err is Error.Corrupt
+            std.sys.Fs.write(wp, owned_vec(raw))?
+            let before_entries: Vec<str> = wt_sorted_dir_names(dir)?
+            let st_v: ManifestState = wt_manifest_for(wal_id, flushed_seq, next_seq)
+            let vr: Result<WalScan, Error> = try { Result.Ok { value: wal_stream_verify_with_chunk(wp, st_v, chunk_size)? } } catch { e => Result.Err { error: e } }
+            assert vr is Result.Err { error: Error.Corrupt }
+            let st_p: ManifestState = wt_manifest_for(wal_id, flushed_seq, next_seq)
+            let pr: Result<WalReplay, Error> = try { Result.Ok { value: replay_active_wal_with_chunk(dir, mut st_p, chunk_size, frame_buf_cap)? } } catch { e => Result.Err { error: e } }
+            assert pr is Result.Err { error: Error.Corrupt }
+            let after: Vec<u8> = try { std.sys.Fs.read(wp)? } catch { _ => fail Error.Io }
+            assert std.bytes.eq(after.view_of(), raw)
+            let after_entries: Vec<str> = wt_sorted_dir_names(dir)?
+            assert after_entries == before_entries
+            for name in after_entries { assert !name.contains(".torn-") }
+        }
+        Result.Ok { value: (want_scan, want_frames, want_body) } => {
+            let want_mem: MemTable = MemTable.new()
+            {
+                let bs: [u8] = want_body.view_of()
+                for i: u64 in 0u64..want_frames.len() {
+                    let f: WalFrame = want_frames[i]
+                    mem_apply_wal_body(mut want_mem, bs[f.body_off..f.body_off + f.body_len], f.op_count, f.base_seq, flushed_seq)?
+                }
+            }
+            let want_end: u64 = WAL_SEG_HEADER_LEN + want_scan.valid_end
+            let want_torn: u64 = raw.len - want_end
+            let want_next: u64 = if want_scan.last_seq >= next_seq { want_scan.last_seq + 1u64 } else { next_seq }
+            let kept_path: str = "${wp}.torn-${want_scan.last_seq + 1u64}"
+
+            std.sys.Fs.write(wp, owned_vec(raw))?
+            fs_remove_quiet(kept_path)
+            let st_v: ManifestState = wt_manifest_for(wal_id, flushed_seq, next_seq)
+            let got_scan: WalScan = wal_stream_verify_with_chunk(wp, st_v, chunk_size)?
+            assert got_scan.valid_end == want_scan.valid_end
+            assert got_scan.last_seq == want_scan.last_seq
+            assert got_scan.frame_count == want_scan.frame_count
+            assert got_scan.had_torn_tail == want_scan.had_torn_tail
+            // Verify-only never creates `.torn-*` or truncates `wal-*.log`.
+            assert !(try { std.sys.Fs.exists(kept_path)? } catch { _ => fail Error.Io })
+            let v_after: Vec<u8> = try { std.sys.Fs.read(wp)? } catch { _ => fail Error.Io }
+            assert std.bytes.eq(v_after.view_of(), raw)
+
+            let st_p: ManifestState = wt_manifest_for(wal_id, flushed_seq, next_seq)
+            let rep: WalReplay = replay_active_wal_with_chunk(dir, mut st_p, chunk_size, frame_buf_cap)?
+            assert rep.wal_len == want_end
+            assert rep.torn_bytes == want_torn
+            assert st_p.next_seq == want_next
+            assert wt_mem_eq_ref(rep.mem, want_mem, keys)?
+            let p_after: Vec<u8> = try { std.sys.Fs.read(wp)? } catch { _ => fail Error.Io }
+            assert std.bytes.eq(p_after.view_of(), raw[0u64..want_end])
+            if want_scan.had_torn_tail {
+                let kept: Vec<u8> = try { std.sys.Fs.read(kept_path)? } catch { _ => fail Error.Io }
+                assert std.bytes.eq(kept.view_of(), raw[want_end..raw.len])
+                fs_remove_quiet(kept_path)
+            } else {
+                assert !(try { std.sys.Fs.exists(kept_path)? } catch { _ => fail Error.Io })
+            }
+        }
+    }
+}
+
+test "streaming WAL replay and verify match whole-file scan across tiny chunk sizes, checksums, and sectors" {
+    let f1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b1: WriteBatch = WriteBatch.new()
+    b1.put(b"alpha", b"one")
+    b1.delete(b"gone")
+    wal_encode_frame_into(b1.view_of(), b1.len(), 1u64, ChecksumKind.Xxh64, mut f1)
+
+    // Frame 2: BLAKE3 multi-op batch with Put, BlobRef, and Delete crossing the 512-byte sector mark.
+    let f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b2_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pad_v: Vec<u8> = Vec.filled<u8>(430u64, 0x42u8)
+    let b2: WriteBatch = WriteBatch.new()
+    b2.put(b"beta", pad_v.view_of())
+    b2_raw.push_bytes(b2.view_of())
+    wt_append_blob_op(mut b2_raw, b"blobk", 0x10u8)
+    let b2d: WriteBatch = WriteBatch.new()
+    b2d.delete(b"alpha")
+    b2_raw.push_bytes(b2d.view_of())
+    wal_encode_frame_into(b2_raw.view_of(), 3u32, 3u64, ChecksumKind.Blake3, mut f2)
+
+    // Frame 3: multi-chunk single record spanning multiple sectors (and larger than tiny chunk/cap).
+    let f3: std.bytes.Bytes = std.bytes.Bytes.new()
+    let big_v: Vec<u8> = Vec.with_capacity<u8>(2600u64)
+    for i: u64 in 0u64..2600u64 { big_v.push(((i * 131u64 + 17u64) & 0xffu64).to_u8()) }
+    let b3: WriteBatch = WriteBatch.new()
+    b3.put(b"gamma", big_v.view_of())
+    wal_encode_frame_into(b3.view_of(), b3.len(), 6u64, ChecksumKind.Blake3, mut f3)
+
+    // Frame 4: small XXH64 frame right after the large record.
+    let f4: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b4: WriteBatch = WriteBatch.new()
+    b4.put(b"delta", b"tail-ok")
+    wal_encode_frame_into(b4.view_of(), b4.len(), 7u64, ChecksumKind.Xxh64, mut f4)
+
+    let log: Vec<u8> = []
+    log.push_bytes(f1.view_of())
+    log.push_bytes(f2.view_of())
+    log.push_bytes(f3.view_of())
+    log.push_bytes(f4.view_of())
+    let raw: Vec<u8> = wt_make_wal_file(1u32, 1u64, log.view_of())
+    let keys: Vec<Vec<u8>> = [owned_vec(b"alpha"), owned_vec(b"beta"), owned_vec(b"blobk"), owned_vec(b"gamma"), owned_vec(b"delta"), owned_vec(b"gone")]
+
+    // Also craft a WAL whose first frame ends exactly on physical offset 480 (the first sector mark),
+    // followed by a second frame starting at the sector mark.
+    let exact_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    let exact_v_len: u64 = WAL_HEAD_BYTES - WAL_HEADER_LEN - WAL_TAG_XXH64 - WAL_OP_HDR_LEN - 1u64
+    let exact_b1: WriteBatch = WriteBatch.new()
+    exact_b1.put(b"e", Vec.filled<u8>(exact_v_len, 0x37u8).view_of())
+    wal_encode_frame_into(exact_b1.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut exact_hdr)
+    assert exact_hdr.len() == WAL_HEAD_BYTES
+    let exact_f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let exact_b2: WriteBatch = WriteBatch.new()
+    exact_b2.put(b"f", b"after-mark")
+    wal_encode_frame_into(exact_b2.view_of(), 1u32, 2u64, ChecksumKind.Xxh64, mut exact_f2)
+    let exact_log: Vec<u8> = []
+    exact_log.push_bytes(exact_hdr.view_of())
+    exact_log.push_bytes(exact_f2.view_of())
+    let exact_raw: Vec<u8> = wt_make_wal_file(2u32, 1u64, exact_log.view_of())
+    let exact_one_raw: Vec<u8> = wt_make_wal_file(2u32, 1u64, exact_hdr.view_of())
+    let exact_keys: Vec<Vec<u8>> = [owned_vec(b"e"), owned_vec(b"f")]
+
+    // Exact chunk-boundary termination: chunk size equals seg_hdr + 1 frame length (102 bytes).
+    let cb_log: Vec<u8> = owned_vec(f1.view_of())
+    let cb_raw: Vec<u8> = wt_make_wal_file(3u32, 1u64, cb_log.view_of())
+    let cb_chunk: u64 = cb_raw.len()
+    let cb_two_log: Vec<u8> = owned_vec(f1.view_of())
+    let cb_f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cb_b2: WriteBatch = WriteBatch.new()
+    cb_b2.put(b"z", b"2")
+    wal_encode_frame_into(cb_b2.view_of(), 1u32, 3u64, ChecksumKind.Xxh64, mut cb_f2)
+    cb_two_log.push_bytes(cb_f2.view_of())
+    let cb_two_raw: Vec<u8> = wt_make_wal_file(3u32, 1u64, cb_two_log.view_of())
+    let cb_keys: Vec<Vec<u8>> = [owned_vec(b"alpha"), owned_vec(b"gone"), owned_vec(b"z")]
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        for cs: u64 in [0u64, 1u64, 3u64, 7u64, 16u64, 31u64, 32u64, 33u64, 64u64, 512u64, WAL_STREAM_CHUNK] {
+            wt_assert_stream_parity("/ws_main", 1u32, 0u64, 1u64, raw.view_of(), cs, WAL_FRAME_BUF_CAP, keys)?
+            wt_assert_stream_parity("/ws_main_2p", 1u32, 0u64, 1u64, raw.view_of(), cs, 64u64, keys)?
+            wt_assert_stream_parity("/ws_exact", 2u32, 0u64, 1u64, exact_raw.view_of(), cs, 64u64, exact_keys)?
+            wt_assert_stream_parity("/ws_exact1", 2u32, 0u64, 1u64, exact_one_raw.view_of(), cs, WAL_FRAME_BUF_CAP, exact_keys)?
+        }
+        // Force two-pass on every single frame (`frame_buf_cap = 0`) and exact chunk-boundary end.
+        wt_assert_stream_parity("/ws_zero_cap", 1u32, 0u64, 1u64, raw.view_of(), 7u64, 0u64, keys)?
+        wt_assert_stream_parity("/ws_cb1", 3u32, 0u64, 1u64, cb_raw.view_of(), cb_chunk, WAL_FRAME_BUF_CAP, cb_keys)?
+        wt_assert_stream_parity("/ws_cb2", 3u32, 0u64, 1u64, cb_two_raw.view_of(), cb_chunk, WAL_FRAME_BUF_CAP, cb_keys)?
+
+        // Short reads (1, 3, 5, 17 bytes per `read_at`) are never mistaken for EOF.
+        provide { SvCountCtrlMem, SvCountFs } {
+            for sc: u64 in [1u64, 3u64, 5u64, 17u64] {
+                SvCountCtrl.reset()
+                SvCountCtrl.set_short_cap(sc)
+                let st_s: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+                let rep: WalReplay = replay_active_wal_with_chunk("/ws_main", mut st_s, WAL_STREAM_CHUNK, 256u64)?
+                assert rep.wal_len == raw.len() && rep.torn_bytes == 0u64 && st_s.next_seq == 8u64
+                assert SvCountCtrl.stats().calls > raw.len() / sc
+            }
+        }
+    }
+}
+
+test "streaming WAL replay handles empty, truncated, zero-suffix, and corrupt tails across chunk sizes and reopens" {
+    let f1: std.bytes.Bytes = wt_first_frame()
+    let b2: WriteBatch = WriteBatch.new()
+    b2.put(b"k2", Vec.filled<u8>(600u64, 0x61u8).view_of())
+    b2.delete(b"k")
+    let f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(b2.view_of(), b2.len(), 2u64, ChecksumKind.Xxh64, mut f2)
+    let f2_b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(b2.view_of(), b2.len(), 2u64, ChecksumKind.Blake3, mut f2_b3)
+    let b3: WriteBatch = WriteBatch.new()
+    b3.put(b"k3", b"v3")
+    let f3: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(b3.view_of(), b3.len(), 4u64, ChecksumKind.Xxh64, mut f3)
+    let keys: Vec<Vec<u8>> = [owned_vec(b"k"), owned_vec(b"k2"), owned_vec(b"k3")]
+
+    let two_log: Vec<u8> = []
+    two_log.push_bytes(f1.view_of())
+    two_log.push_bytes(f2.view_of())
+    let two_phys: Vec<u8> = wt_phys(two_log.view_of())
+
+    let two_b3_log: Vec<u8> = []
+    two_b3_log.push_bytes(f1.view_of())
+    two_b3_log.push_bytes(f2_b3.view_of())
+    let two_b3_phys: Vec<u8> = wt_phys(two_b3_log.view_of())
+
+    let three_log: Vec<u8> = owned_vec(two_log.view_of())
+    three_log.push_bytes(f3.view_of())
+    let three_phys: Vec<u8> = wt_phys(three_log.view_of())
+
+    // Frame ending right at physical offset 480 for lone trailing sector-mark checks.
+    let exact_v_len: u64 = WAL_HEAD_BYTES - WAL_HEADER_LEN - WAL_TAG_XXH64 - WAL_OP_HDR_LEN - 1u64
+    let eb: WriteBatch = WriteBatch.new()
+    eb.put(b"k", Vec.filled<u8>(exact_v_len, 0x37u8).view_of())
+    let ef: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(eb.view_of(), 1u32, 1u64, ChecksumKind.Xxh64, mut ef)
+    let lone_mark_ok: Vec<u8> = owned_vec(ef.view_of())
+    lone_mark_ok.push(WAL_SECTOR_MARK)
+    let lone_zero_mark: Vec<u8> = owned_vec(ef.view_of())
+    lone_zero_mark.push(0u8)
+    let bad_mark_byte: Vec<u8> = owned_vec(ef.view_of())
+    bad_mark_byte.push(0x42u8)
+    let zero_mark_then_nz: Vec<u8> = owned_vec(ef.view_of())
+    zero_mark_then_nz.push(0u8)
+    zero_mark_then_nz.push(0x01u8)
+
+    // Truncated BlobRef op header (zeroed trailing bytes) vs complete zero-vlen BlobRef.
+    let blob_hdr: std.bytes.Bytes = wt_crc_header(0u8, 0u8, WAL_OP_HDR_LEN + 1u64 + BLOB_PTR_LEN, 2u64, 1u32)
+    let blob_trunc_log: Vec<u8> = owned_vec(f1.view_of())
+    blob_trunc_log.push_bytes(blob_hdr.view_of())
+    blob_trunc_log.push(3u8); blob_trunc_log.push(1u8); blob_trunc_log.push(0u8); blob_trunc_log.push(0u8); blob_trunc_log.push(0u8)
+    blob_trunc_log.push(0u8); blob_trunc_log.push(0u8); blob_trunc_log.push(0u8); blob_trunc_log.push(0u8)
+    let blob_full_zero_log: Vec<u8> = owned_vec(blob_trunc_log.view_of())
+    blob_full_zero_log.push(b"k"[0u64])
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // Missing WAL fails Corrupt.
+        std.sys.Fs.make_dir_all("/wt_miss")?
+        let st_m: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+        assert (try replay_active_wal("/wt_miss", mut st_m)) is .Err(Error.Corrupt)
+
+        let hdr_only: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+        for cs: u64 in [1u64, 3u64, 7u64, 16u64, 64u64] {
+            // Empty 0-byte WAL and truncated segment headers.
+            wt_assert_stream_parity("/wt_e", 1u32, 0u64, 1u64, b"", cs, 64u64, keys)?
+            for n: u64 in [1u64, 15u64, 31u64] {
+                wt_assert_stream_parity("/wt_sh", 1u32, 0u64, 1u64, hdr_only.view_of()[0u64..n], cs, 64u64, keys)?
+            }
+            // Header-only WAL: ok when next_seq == 1, Corrupt when next_seq == 2.
+            wt_assert_stream_parity("/wt_ho", 1u32, 0u64, 1u64, hdr_only.view_of(), cs, 64u64, keys)?
+            wt_assert_stream_parity("/wt_ho", 1u32, 0u64, 2u64, hdr_only.view_of(), cs, 64u64, keys)?
+
+            // Truncated header tail, op-header tail, body tail, and tag tail (XXH64 + BLAKE3).
+            let base_end: u64 = f1.len()
+            for delta: u64 in [1u64, 4u64, 6u64, 15u64, 16u64, 17u64, 27u64, 28u64, 31u64, 32u64, 33u64, 37u64, 41u64, 120u64] {
+                let raw_t: Vec<u8> = wt_make_wal_raw_phys(1u32, 1u64, two_phys.view_of()[0u64..base_end + delta])
+                wt_assert_stream_parity("/wt_tr", 1u32, 0u64, 1u64, raw_t.view_of(), cs, 64u64, keys)?
+            }
+            let raw_t_mark: Vec<u8> = wt_make_wal_raw_phys(1u32, 1u64, two_phys.view_of()[0u64..481u64])
+            wt_assert_stream_parity("/wt_tr", 1u32, 0u64, 1u64, raw_t_mark.view_of(), cs, 64u64, keys)?
+            let raw_t_tag: Vec<u8> = wt_make_wal_raw_phys(1u32, 1u64, two_phys.view_of()[0u64..two_phys.len() - 4u64])
+            wt_assert_stream_parity("/wt_tr", 1u32, 0u64, 1u64, raw_t_tag.view_of(), cs, 64u64, keys)?
+            let raw_t_b3: Vec<u8> = wt_make_wal_raw_phys(1u32, 1u64, two_b3_phys.view_of()[0u64..two_b3_phys.len() - 16u64])
+            wt_assert_stream_parity("/wt_tr", 1u32, 0u64, 1u64, raw_t_b3.view_of(), cs, 64u64, keys)?
+
+            // Trailing zero suffix (including across sector boundary) and sector-mark edge cases.
+            for zlen: u64 in [1u64, 32u64, 600u64] {
+                let zp: Vec<u8> = owned_vec(f1.view_of())
+                zp.push_bytes(Vec.filled<u8>(zlen, 0u8).view_of())
+                wt_assert_stream_parity("/wt_z", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, zp.view_of()).view_of(), cs, 64u64, keys)?
+            }
+            wt_assert_stream_parity("/wt_lm", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, lone_mark_ok.view_of()).view_of(), cs, 64u64, keys)?
+            wt_assert_stream_parity("/wt_lm", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, lone_zero_mark.view_of()).view_of(), cs, 64u64, keys)?
+            wt_assert_stream_parity("/wt_lm", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, bad_mark_byte.view_of()).view_of(), cs, 64u64, keys)?
+            wt_assert_stream_parity("/wt_lm", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, zero_mark_then_nz.view_of()).view_of(), cs, 64u64, keys)?
+
+            // Bad CRC in last frame (body & tag, XXH64 & BLAKE3) and middle frame.
+            let bad_last: Vec<u8> = owned_vec(two_phys.view_of())
+            bad_last[bad_last.len() - 2u64] = bad_last[bad_last.len() - 2u64] ^ 1u8
+            wt_assert_stream_parity("/wt_bl", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, bad_last.view_of()).view_of(), cs, 64u64, keys)?
+            let bad_b3: Vec<u8> = owned_vec(two_b3_phys.view_of())
+            bad_b3[base_end + 45u64] = bad_b3[base_end + 45u64] ^ 0x80u8
+            wt_assert_stream_parity("/wt_bl", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, bad_b3.view_of()).view_of(), cs, 64u64, keys)?
+            let bad_mid: Vec<u8> = owned_vec(three_phys.view_of())
+            bad_mid[base_end + 50u64] = bad_mid[base_end + 50u64] ^ 1u8
+            wt_assert_stream_parity("/wt_bm", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, bad_mid.view_of()).view_of(), cs, 64u64, keys)?
+
+            // Interior lost sector (zeroed mark at 480 with non-zero bytes after it).
+            let hole: Vec<u8> = owned_vec(two_phys.view_of())
+            hole[480u64] = 0u8
+            wt_assert_stream_parity("/wt_hole", 1u32, 0u64, 1u64, wt_make_wal_raw_phys(1u32, 1u64, hole.view_of()).view_of(), cs, 64u64, keys)?
+
+            // Sequence gap (frame 1 then frame 3 skipping seq 2..3).
+            let gap_log: Vec<u8> = owned_vec(f1.view_of())
+            gap_log.push_bytes(f3.view_of())
+            wt_assert_stream_parity("/wt_gap", 1u32, 0u64, 1u64, wt_make_wal_file(1u32, 1u64, gap_log.view_of()).view_of(), cs, 64u64, keys)?
+
+            // BlobRef op-header zero-suffix threshold parity.
+            wt_assert_stream_parity("/wt_bp", 1u32, 0u64, 1u64, wt_make_wal_file(1u32, 1u64, blob_trunc_log.view_of()).view_of(), cs, 64u64, keys)?
+            wt_assert_stream_parity("/wt_bp", 1u32, 0u64, 1u64, wt_make_wal_file(1u32, 1u64, blob_full_zero_log.view_of()).view_of(), cs, 64u64, keys)?
+        }
+
+        // Invalid/oversized length headers (u64::MAX, WAL_MAX_BODY_LEN + 1, max_one_op + 1) fail without OOM,
+        // and a CRC-valid 1 GiB truncated header on a tiny file is torn with bounded reads/buffers.
+        let max_one_op: u64 = WAL_OP_HDR_LEN + MAX_KEY_LEN + MAX_VAL_LEN
+        for bad_len: u64 in [std.u64.MAX, WAL_MAX_BODY_LEN + 1u64, max_one_op + 1u64] {
+            let ov_log: Vec<u8> = owned_vec(f1.view_of())
+            ov_log.push_bytes(wt_crc_header(0u8, 0u8, bad_len, 2u64, 1u32).view_of())
+            wt_assert_stream_parity("/wt_ov", 1u32, 0u64, 1u64, wt_make_wal_file(1u32, 1u64, ov_log.view_of()).view_of(), 7u64, 64u64, keys)?
+        }
+        let huge_trunc_log: Vec<u8> = owned_vec(f1.view_of())
+        huge_trunc_log.push_bytes(wt_crc_header(0u8, 0u8, 1_073_741_824u64, 2u64, 1u32).view_of())
+        let huge_trunc_raw: Vec<u8> = wt_make_wal_file(1u32, 1u64, huge_trunc_log.view_of())
+        std.sys.Fs.make_dir_all("/wt_huge_t")?
+        let hwp: str = wal_file_path("/wt_huge_t", 1u32)
+        std.sys.Fs.write(hwp, huge_trunc_raw)?
+        provide { SvCountCtrlMem, SvCountFs } {
+            SvCountCtrl.reset()
+            let st_h: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let rep_h: WalReplay = replay_active_wal_with_chunk("/wt_huge_t", mut st_h, 16u64, WAL_FRAME_BUF_CAP)?
+            assert rep_h.wal_len == WAL_SEG_HEADER_LEN + f1.len() && rep_h.torn_bytes == WAL_HEADER_LEN
+            let hs: SvReadStats = SvCountCtrl.stats()
+            // `std.bytes.Bytes.grow` rounds non-empty initial capacity up to at least 64 bytes.
+            assert hs.max_len <= 16u64 && hs.max_cap <= 64u64
+        }
+
+        // Torn tail replay + repair_current (leaves file untouched) + KvDb reopen + append using
+        // short-read streaming copy of `.torn-*`.
+        let rdir: str = "/wt_reopen"
+        let opts: Config = Config { auto_compact: false }
+        let db: KvDb = KvDb.open_with(rdir, opts)?
+        let rwp: str = db.active_wal_path()
+        let e1: Option<Error> = try { db.put(b"a", b"1")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        db.close()?
+        if e1 is .Some(e) { fail e }
+        let good_raw: Vec<u8> = std.sys.Fs.read(rwp)?
+        let torn_part: Vec<u8> = owned_vec(two_phys.view_of()[f1.len()..f1.len() + 200u64])
+        let appended: Vec<u8> = owned_vec(good_raw.view_of())
+        appended.push_bytes(torn_part.view_of())
+        std.sys.Fs.write(rwp, appended)?
+        std.sys.Fs.remove(current_file_path(rdir))?
+        let _rep_id: u32 = repair_current(rdir)?
+        assert !std.sys.Fs.exists("${rwp}.torn-2")?
+        assert std.bytes.eq(std.sys.Fs.read(rwp)?.view_of(), appended.view_of())
+        provide { SvCountCtrlMem, SvCountFs } {
+            SvCountCtrl.reset()
+            SvCountCtrl.set_short_cap(5u64)
+            let .Some(st_r) = manifest_load(rdir)? else { fail Error.Corrupt }
+            let rep_r: WalReplay = replay_active_wal_with_chunk(rdir, mut st_r, 16u64, 64u64)?
+            assert rep_r.wal_len == good_raw.len() && rep_r.torn_bytes == 200u64
+        }
+        let kept_r: Vec<u8> = std.sys.Fs.read("${rwp}.torn-2")?
+        assert std.bytes.eq(kept_r.view_of(), torn_part.view_of())
+        let db2: KvDb = KvDb.open_with(rdir, opts)?
+        let e2: Option<Error> = try { db2.put(b"b", b"2")?; Option<Error>.None } catch { e => Option<Error>.Some { value: e } }
+        db2.close()?
+        if e2 is .Some(e) { fail e }
+        let db3: KvDb = KvDb.open_with(rdir, opts)?
+        let has_both_r: Result<bool, Error> = try { Result.Ok { value: db3.contains(b"a")? && db3.contains(b"b")? } } catch { e => Result.Err { error: e } }
+        db3.close()?
+        assert has_both_r is Result.Ok { value: true }
+    }
+}
+
+test "streaming WAL replay bounds read buffer, verifies Pass-2 TOCTOU, and propagates EIO" {
+    // 200 frames of ~1 KiB each (> 3x WAL_STREAM_CHUNK = 64 KiB).
+    let log: Vec<u8> = []
+    let val: Vec<u8> = Vec.filled<u8>(1000u64, 0x55u8)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i: u64 in 1u64..201u64 {
+        let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+        kb.push_u64_le(i)
+        let batch: WriteBatch = WriteBatch.new()
+        batch.put(kb.view_of(), val.view_of())
+        wal_encode_frame_into(batch.view_of(), 1u32, i, ChecksumKind.Xxh64, mut tmp)
+        log.push_bytes(tmp.view_of())
+    }
+    let big_raw: Vec<u8> = wt_make_wal_file(1u32, 1u64, log.view_of())
+    assert big_raw.len() > WAL_STREAM_CHUNK * 3u64
+
+    // Single multi-op frame (~4 KiB) to test two-pass TOCTOU detection under a small frame_buf_cap.
+    let mb: WriteBatch = WriteBatch.new()
+    let mval: Vec<u8> = Vec.filled<u8>(100u64, 0x7au8)
+    for i: u64 in 1u64..35u64 {
+        let kb: std.bytes.Bytes = std.bytes.Bytes.new()
+        kb.push_u64_le(i)
+        mb.put(kb.view_of(), mval.view_of())
+    }
+    let mf: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(mb.view_of(), mb.len(), 1u64, ChecksumKind.Blake3, mut mf)
+    let mf_raw: Vec<u8> = wt_make_wal_file(1u32, 1u64, mf.view_of())
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/wb_big")?
+        let bwp: str = wal_file_path("/wb_big", 1u32)
+        std.sys.Fs.write(bwp, big_raw)?
+        std.sys.Fs.make_dir_all("/wb_2p")?
+        let mwp: str = wal_file_path("/wb_2p", 1u32)
+        std.sys.Fs.write(mwp, mf_raw)?
+
+        provide { SvCountCtrlMem, SvCountFs } {
+            // Replay: exact 1x read, every read_at <= WAL_STREAM_CHUNK, buffer cap bounded.
+            SvCountCtrl.reset()
+            let st1: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let rep: WalReplay = replay_active_wal("/wb_big", mut st1)?
+            assert rep.wal_len == big_raw.len() && rep.torn_bytes == 0u64 && rep.mem.entry_count() == 200u64 && st1.next_seq == 201u64
+            let s1: SvReadStats = SvCountCtrl.stats()
+            assert s1.max_len <= WAL_STREAM_CHUNK && s1.max_cap <= WAL_STREAM_CHUNK
+            assert s1.bytes == big_raw.len() && s1.calls >= 4u64
+
+            // Verify-only: exact 1x read, bounded buffer even on a frame exceeding frame_buf_cap.
+            SvCountCtrl.reset()
+            let st2: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let vscan: WalScan = wal_stream_verify_with_chunk(bwp, st2, WAL_STREAM_CHUNK)?
+            assert vscan.frame_count == 200u64 && vscan.last_seq == 200u64 && !vscan.had_torn_tail
+            let s2: SvReadStats = SvCountCtrl.stats()
+            assert s2.max_len <= WAL_STREAM_CHUNK && s2.max_cap <= WAL_STREAM_CHUNK
+            assert s2.bytes == big_raw.len()
+
+            // Pass-2 TOCTOU: mutating a body byte between Pass 1 and Pass 2 fails Corrupt.
+            SvCountCtrl.reset()
+            SvCountCtrl.set_corrupt_u32(mf_raw.len(), 120u64, 0xdead_beefu32)
+            let st3: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let toctou_r: Result<WalReplay, Error> = try {
+                Result.Ok { value: replay_active_wal_with_chunk("/wb_2p", mut st3, 64u64, 256u64)? }
+            } catch { e => Result.Err { error: e } }
+            assert toctou_r is Result.Err { error: Error.Corrupt }
+            assert SvCountCtrl.stats().corrupt_hits >= 1u64
+
+            // EIO during streaming replay and verify surfaces Error.Io (not Corrupt).
+            SvCountCtrl.reset()
+            SvCountCtrl.set_eio_at(2u64)
+            let st4: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let eio_r: Result<WalReplay, Error> = try { Result.Ok { value: replay_active_wal("/wb_big", mut st4)? } } catch { e => Result.Err { error: e } }
+            assert eio_r is Result.Err { error: Error.Io }
+            SvCountCtrl.reset()
+            SvCountCtrl.set_eio_at(2u64)
+            let st5: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let eio_v: Result<WalScan, Error> = try { Result.Ok { value: wal_stream_verify_for(bwp, st5)? } } catch { e => Result.Err { error: e } }
+            assert eio_v is Result.Err { error: Error.Io }
+        }
+
+        // `stat_fd` reporting > MAX_FILE_LEN fails Corrupt before any read_at on verify-only too;
+        // `stat_fd` reporting a smaller length than actual bytes on disk still reads to EOF.
+        provide { SvCountCtrlMem, SvCountFs } {
+            SvCountCtrl.reset()
+            let st_big: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let over_r: Result<WalScan, Error> = provide { WtFakeStatLenFs(std.sys.MAX_FILE_LEN + 1u64) } {
+                try { Result.Ok { value: wal_stream_verify_for(mwp, st_big)? } } catch { e => Result.Err { error: e } }
+            }
+            assert over_r is Result.Err { error: Error.Corrupt }
+            assert SvCountCtrl.stats().calls == 0u64
+
+            SvCountCtrl.reset()
+            let st_grow: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let grow_rep: WalReplay = provide { WtFakeStatLenFs(WAL_SEG_HEADER_LEN) } {
+                replay_active_wal("/wb_2p", mut st_grow)?
+            }
+            assert grow_rep.wal_len == mf_raw.len() && grow_rep.torn_bytes == 0u64 && st_grow.next_seq == 35u64
+        }
+    }
+}
+
+test "streaming WAL replay rejects tail and backup mutations on reread" {
+    let seg: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+    let junk_raw: Vec<u8> = owned_vec(seg.view_of())
+    junk_raw.push_bytes(b"JUNK")
+    let torn_raw: Vec<u8> = owned_vec(seg.view_of())
+    torn_raw.push_bytes(b"B2W2")
+
+    // Multi-chunk genuine torn tail (50 bytes of a real frame starting at offset 32) for chunk_size = 7.
+    let f1: std.bytes.Bytes = wt_first_frame()
+    let b2: WriteBatch = WriteBatch.new()
+    b2.put(b"mc", Vec.filled<u8>(80u64, 0x33u8).view_of())
+    let f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    wal_encode_frame_into(b2.view_of(), b2.len(), 2u64, ChecksumKind.Xxh64, mut f2)
+    let mc_raw: Vec<u8> = owned_vec(seg.view_of())
+    mc_raw.push_bytes(f1.view_of())
+    let mc_tail: [u8] = f2.view_range(0u64, 50u64)
+    let mc_raw_full: Vec<u8> = owned_vec(mc_raw.view_of())
+    mc_raw_full.push_bytes(mc_tail)
+
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        // (a) `JUNK` rewritten to zeros on the tail reread must fail Corrupt (never truncated as torn).
+        std.sys.Fs.make_dir_all("/wt_toctou_junk")?
+        let jwp: str = wal_file_path("/wt_toctou_junk", 1u32)
+        std.sys.Fs.write(jwp, junk_raw)?
+        provide { SvCountCtrlMem, SvCountFs } {
+            SvCountCtrl.reset()
+            SvCountCtrl.set_corrupt_u32(36u64, 32u64, 0u32)
+            let st_j: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let jr: Result<WalReplay, Error> = try { Result.Ok { value: replay_active_wal("/wt_toctou_junk", mut st_j)? } } catch { e => Result.Err { error: e } }
+            assert jr is Result.Err { error: Error.Corrupt }
+            assert SvCountCtrl.stats().corrupt_hits >= 1u64
+        }
+        assert !std.sys.Fs.exists("${jwp}.torn-1")?
+        assert std.bytes.eq(std.sys.Fs.read(jwp)?.view_of(), junk_raw.view_of())
+
+        // (b) Valid torn-tail prefix `B2W2` mutated on the backup-copy reread fails Corrupt, aborts
+        // the backup before commit, and leaves the original WAL untouched.
+        std.sys.Fs.make_dir_all("/wt_toctou_bak")?
+        let bwp: str = wal_file_path("/wt_toctou_bak", 1u32)
+        std.sys.Fs.write(bwp, torn_raw)?
+        provide { SvCountCtrlMem, SvCountFs } {
+            SvCountCtrl.reset()
+            SvCountCtrl.set_corrupt_u32(40u64, 32u64, 0xdead_beefu32)
+            let st_b: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let br: Result<WalReplay, Error> = try { Result.Ok { value: replay_active_wal("/wt_toctou_bak", mut st_b)? } } catch { e => Result.Err { error: e } }
+            assert br is Result.Err { error: Error.Corrupt }
+            assert SvCountCtrl.stats().corrupt_hits >= 1u64
+        }
+        assert !std.sys.Fs.exists("${bwp}.torn-1")?
+        assert std.sys.Fs.list("/wt_toctou_bak")?.len() == 1u64
+        assert std.bytes.eq(std.sys.Fs.read(bwp)?.view_of(), torn_raw.view_of())
+
+        // (c) Multi-chunk pass1_len crossing chunk_size = 7: unchanged genuine torn tail succeeds,
+        // while mutating bytes inside pass1_len on the tail reread fails Corrupt without truncating.
+        std.sys.Fs.make_dir_all("/wt_toctou_mc_ok")?
+        let mok: str = wal_file_path("/wt_toctou_mc_ok", 1u32)
+        std.sys.Fs.write(mok, mc_raw_full)?
+        let st_ok: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+        let rep_ok: WalReplay = replay_active_wal_with_chunk("/wt_toctou_mc_ok", mut st_ok, 7u64, WAL_FRAME_BUF_CAP)?
+        assert rep_ok.wal_len == WAL_SEG_HEADER_LEN + f1.len() && rep_ok.torn_bytes == 50u64
+        assert std.bytes.eq(std.sys.Fs.read("${mok}.torn-2")?.view_of(), mc_tail)
+
+        std.sys.Fs.make_dir_all("/wt_toctou_mc_bad")?
+        let mbad: str = wal_file_path("/wt_toctou_mc_bad", 1u32)
+        std.sys.Fs.write(mbad, mc_raw_full)?
+        // On tail reread starting at `ps_off = WAL_SEG_HEADER_LEN + f1.len()` in 7-byte chunks,
+        // `[ps_off + 42 .. ps_off + 49)` is a full 7-byte read strictly inside the op key/value
+        // payload (skipped by `wal_body_prefix_ok`), so only the Pass-1 digest check catches it.
+        let ps_off: u64 = WAL_SEG_HEADER_LEN + f1.len()
+        provide { SvCountCtrlMem, SvCountFs } {
+            SvCountCtrl.reset()
+            SvCountCtrl.set_corrupt_u32(mc_raw_full.len(), ps_off + 42u64, 0u32)
+            let st_mb: ManifestState = wt_manifest_for(1u32, 0u64, 1u64)
+            let mr: Result<WalReplay, Error> = try { Result.Ok { value: replay_active_wal_with_chunk("/wt_toctou_mc_bad", mut st_mb, 7u64, WAL_FRAME_BUF_CAP)? } } catch { e => Result.Err { error: e } }
+            assert mr is Result.Err { error: Error.Corrupt }
+            assert SvCountCtrl.stats().corrupt_hits >= 1u64
+        }
+        assert !std.sys.Fs.exists("${mbad}.torn-2")?
+        assert std.bytes.eq(std.sys.Fs.read(mbad)?.view_of(), mc_raw_full.view_of())
+    }
+}
+
+priv layer WtFakeStatLenFs(fake_len: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+        std.sys.Stat { len: fake_len, ..st }
+    }
+    ..
+}
+test "WalWriter keeps untruncated_tail until Stable sync succeeds" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let p: str = "/wt_sync_tail.log"
+        std.sys.Fs.write_durable(p, wal_encode_seg_header(1u32, 1u64).view_of(), std.os.SyncMode.Stable)?
+        let w: WalWriter = kv.internal.wal_open(p, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+        // Append a durable rejected trailing byte and flag it as an untruncated tail.
+        let appended: bool = match w.fd {
+            .Some(fd) => (try {
+                let _ = std.sys.Fs.write_at(fd, WAL_SEG_HEADER_LEN, b"X")?
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                true
+            }).is_ok()
+            .None => false
+        }
+        w.untruncated_tail = true
+        let len_after_append: u64 = match (try std.sys.Fs.stat(p)) {
+            .Ok(st) => st.len
+            .Err(_) => 0u64
+        }
+        // Truncate succeeds under WtSyncFailFs while the Stable sync fails. The tail cut
+        // is confirmed only after a successful Stable sync, so untruncated_tail must stay set and
+        // durability_uncertain must stay false (written_bytes == synced_bytes).
+        let first: Result<(), Error> = provide { WtSyncFailFs } {
+            try { Result.Ok { value: w.flush_pending_and_sync()? } } catch { e => Result.Err { error: e } }
+        }
+        let kept_after_fail: bool = w.untruncated_tail && !wal_is_durability_uncertain(w)
+        let len_after_fail: u64 = match (try std.sys.Fs.stat(p)) {
+            .Ok(st) => st.len
+            .Err(_) => 0u64
+        }
+        // Clearing the sync fault lets the retry truncate and Stable-sync, then clear the flag.
+        let retry_counts: std.sync.Shared<std.sync.Mutex<WtSyncModeState>> = std.sync.Shared.new_mutex<WtSyncModeState>(WtSyncModeState {})
+        defer std.sync.Shared.release_mutex<WtSyncModeState>(move retry_counts)
+        let retry: Result<(), Error> = provide { WtCountSyncFs(retry_counts) } {
+            try {
+                w.flush_pending_and_sync()?
+                Result.Ok { value: () }
+            } catch { e => Result.Err { error: e } }
+        }
+        let rsnap: WtSyncModeState = std.sync.Shared.with_mutex<WtSyncModeState, WtSyncModeState>(retry_counts, |mut st: WtSyncModeState| -> WtSyncModeState { st })
+        let cleared_after_retry: bool = !w.untruncated_tail && !wal_is_durability_uncertain(w)
+        let len_after_retry: u64 = match (try std.sys.Fs.stat(p)) {
+            .Ok(st) => st.len
+            .Err(_) => 0u64
+        }
+        let w_closed: Result<(), Error> = try {
+            w.close()?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+
+        if w_closed is Result.Err { error: e } { fail e }
+        if retry is Result.Err { error: e } { fail e }
+        assert appended && len_after_append == WAL_SEG_HEADER_LEN + 1u64
+        assert first is Result.Err { error: Error.Io }
+        assert kept_after_fail
+        assert len_after_fail == WAL_SEG_HEADER_LEN
+        assert cleared_after_retry && rsnap.stable == 1u64 && rsnap.ordered == 0u64
+        assert len_after_retry == WAL_SEG_HEADER_LEN
+
+        // Direct close() immediately after a failed flush_pending_and_sync(), for both empty
+        // and non-empty pending_buf: fails Io while Stable sync is faulted, and succeeds with
+        // a Stable sync whose cut (and staged bytes) survive crash once the fault is cleared.
+        let cases: [(str, bool, bool, u64)] = [
+            ("/wt_close_empty_fail.log", false, true, 0u64),
+            ("/wt_close_pend_fail.log", true, true, 0u64),
+            ("/wt_close_empty_ok.log", false, false, 0x1111u64),
+            ("/wt_close_pend_ok.log", true, false, 0x2222u64),
+        ]
+        for (cpath, stage_pending, fail_close, crash_seed) in cases {
+            let hdr: Vec<u8> = wal_encode_seg_header(1u32, 1u64)
+            std.sys.Fs.write_durable(cpath, hdr.view_of(), std.os.SyncMode.Stable)?
+            let wc: WalWriter = kv.internal.wal_open(cpath, 1u32, ChecksumKind.Xxh64, WAL_SEG_HEADER_LEN)?
+            // Make the rejected trailing byte durable first so crash verification proves the truncate survived.
+            let tail_ok: bool = match wc.fd {
+                .Some(fd) => (try {
+                    let _ = std.sys.Fs.write_at(fd, WAL_SEG_HEADER_LEN, b"X")?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    true
+                }).is_ok()
+                .None => false
+            }
+            let pending_n: u64 = 0u64
+            let expected: Vec<u8> = Vec.with_capacity<u8>(WAL_SEG_HEADER_LEN + 128u64)
+            for b in hdr.view_of() { expected.push_byte(b) }
+            let staged_ok: bool = true
+            if stage_pending {
+                let st_res: Result<(), Error> = try {
+                    wal_append_one(mut wc, ValueKind.Put, b"pk", b"pv", 1u64, Durability.Async)?
+                    Result.Ok { value: () }
+                } catch { e => Result.Err { error: e } }
+                staged_ok = st_res is Result.Ok
+                pending_n = wc.pending_buf.len()
+                for b in wc.pending_buf.view_of() { expected.push_byte(b) }
+            }
+            wc.untruncated_tail = true
+            // First flush truncates (and writes staged bytes if any), then fails on Stable sync.
+            let cfirst: Result<(), Error> = provide { WtSyncFailFs } {
+                try { Result.Ok { value: wc.flush_pending_and_sync()? } } catch { e => Result.Err { error: e } }
+            }
+            let kept: bool = wc.untruncated_tail && !wal_is_durability_uncertain(wc) && wc.pending_buf.len() == pending_n
+            let len_after_first: u64 = match (try std.sys.Fs.stat(cpath)) {
+                .Ok(st) => st.len
+                .Err(_) => 0u64
+            }
+            if fail_close {
+                // Calling close directly after the failed flush must still fail on Stable sync
+                // (both for empty and non-empty pending_buf); clearing untruncated_tail early would return Ok.
+                let closed: Result<(), Error> = provide { WtSyncFailFs } {
+                    try { wc.close()?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+                }
+                assert tail_ok && staged_ok && (!stage_pending || pending_n > 0u64)
+                assert cfirst is Result.Err { error: Error.Io } && kept
+                assert len_after_first == WAL_SEG_HEADER_LEN + pending_n
+                assert closed is Result.Err { error: Error.Io }
+            } else {
+                let sync_state: std.sync.Shared<std.sync.Mutex<WtSyncModeState>> = std.sync.Shared.new_mutex<WtSyncModeState>(WtSyncModeState {})
+                defer std.sync.Shared.release_mutex<WtSyncModeState>(move sync_state)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true })
+                defer std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                let closed: Result<(), Error> = provide { WtCountSyncFs(sync_state) } {
+                    try { wc.close()?; Result.Ok { value: () } } catch { e => Result.Err { error: e } }
+                }
+                let counts: WtSyncModeState = std.sync.Shared.with_mutex<WtSyncModeState, WtSyncModeState>(sync_state, |mut st: WtSyncModeState| -> WtSyncModeState { st })
+                std.sim.Disk.crash(crash_seed)
+                let after_crash: Vec<u8> = std.sys.Fs.read(cpath)?
+                assert tail_ok && staged_ok && (!stage_pending || pending_n > 0u64)
+                assert cfirst is Result.Err { error: Error.Io } && kept
+                assert len_after_first == WAL_SEG_HEADER_LEN + pending_n
+                assert closed is Result.Ok && counts.stable >= 1u64 && counts.ordered == 0u64
+                assert std.bytes.eq(after_crash.view_of(), expected.view_of())
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct WtSyncModeState {
+    stable: u64 = 0u64,
+    ordered: u64 = 0u64,
+}
+
+priv layer WtCountSyncFs(state: std.sync.Shared<std.sync.Mutex<WtSyncModeState>>): std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<WtSyncModeState, ()>(state, |mut st: WtSyncModeState| {
+            match how {
+                std.os.SyncMode.Stable => { st.stable += 1u64 }
+                std.os.SyncMode.Ordered => { st.ordered += 1u64 }
+            }
+        })
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv layer WtSyncFailFs: std.sys.Fs needs { std.sys.Fs } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        if how is std.os.SyncMode.Stable {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, "wt sync")
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}

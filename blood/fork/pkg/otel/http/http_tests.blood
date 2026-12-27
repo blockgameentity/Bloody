@@ -1,0 +1,736 @@
+/// OTLP/HTTP `Exporter` tests: protobuf, JSON, gzip, retries, `Retry-After`, backoff saturation,
+/// partial success, batch/shared-batch flushing, and loopback TCP delivery.
+namespace otel.http
+
+priv fn sample_rich_span(scope_name: str, span_name: str) -> otel.SpanData fails { NotFound } {
+    let ts: otel.TraceState = otel.TraceState.empty()
+    ts.insert("congo", "t61rcWkgMzE") ?? ()
+    let ctx: otel.TraceContext = otel.TraceContext {
+        span: std.log.SpanContext {
+            trace_id: std.log.TraceId.from_u64s(0x4bf9_2f35_77b3_4da6, 0xa3ce_929d_0e0e_4736).get()?,
+            span_id: std.log.SpanId.from_u64(0x00f0_67aa_0ba9_02b7).get()?,
+            flags: otel.TRACE_FLAG_SAMPLED | otel.TRACE_FLAG_RANDOM,
+            is_remote: false,
+        },
+        trace_state: move ts,
+    }
+    let link_ctx: otel.TraceContext = otel.TraceContext {
+        span: std.log.SpanContext {
+            trace_id: std.log.TraceId.from_u64s(0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10).get()?,
+            span_id: std.log.SpanId.from_u64(0x1122_3344_5566_7788).get()?,
+            flags: otel.TRACE_FLAG_SAMPLED,
+            is_remote: true,
+        },
+    }
+    otel.SpanData {
+        context: move ctx,
+        parent_span_id: std.log.SpanId.from_u64(0xfedc_ba98_7654_3210),
+        parent_is_remote: true,
+        name: span_name.clone(),
+        kind: .Server,
+        start_time_unix_nano: 1_700_000_000_000_000_000u64,
+        end_time_unix_nano: 1_700_000_000_001_500_000u64,
+        attributes: [
+            otel.Attribute.str("http.method", "POST"),
+            otel.Attribute.str("empty.str", ""),
+            otel.Attribute.bool("flag.false", false),
+            otel.Attribute.bool("flag.true", true),
+            otel.Attribute.int("zero.int", 0i64),
+            otel.Attribute.int("neg.int", -42i64),
+            otel.Attribute.float("zero.float", 0.0),
+            otel.Attribute.float("pi.float", 3.14159),
+            otel.Attribute.bytes("raw.bytes", [1u8, 2u8, 3u8, 255u8]),
+            otel.Attribute.bool_array("arr.bool", [true, false]),
+            otel.Attribute.int_array("arr.int", [0i64, -1i64, 99i64]),
+            otel.Attribute.float_array("arr.float", [1.5, -2.5]),
+            otel.Attribute.str_array("arr.str", ["alpha", ""]),
+        ],
+        dropped_attributes_count: 2u32,
+        events: [
+            otel.Event {
+                name: "exception",
+                time_unix_nano: 1_700_000_000_000_500_000u64,
+                attributes: [otel.Attribute.str("exception.type", "Timeout")],
+                dropped_attributes_count: 1u32,
+            },
+        ],
+        dropped_events_count: 1u32,
+        links: [
+            otel.Link {
+                context: move link_ctx,
+                attributes: [otel.Attribute.int("link.weight", 7i64)],
+                dropped_attributes_count: 3u32,
+            },
+        ],
+        dropped_links_count: 1u32,
+        status: otel.SpanStatus.error("downstream failed"),
+        scope: otel.Scope.new(scope_name, "1.2.3", "https://opentelemetry.io/schemas/1.26.0"),
+    }
+}
+
+priv fn export_spans_http_err(
+    mut exp: Exporter,
+    res: otel.Resource,
+    spans: [otel.SpanData],
+) -> Option<Error> needs { http.Client, std.sys.Clock } fails { otel.Error } {
+    try {
+        let _ = exp.export_spans(res, spans)?
+        .None
+    } catch {
+        Error.Transport { status, retryable, message } => .Some(.Transport { status, retryable, message }),
+        Error.InvalidEndpoint { endpoint } => .Some(.InvalidEndpoint { endpoint }),
+        Error.UserinfoNotAllowed => .Some(.UserinfoNotAllowed),
+        Error.InvalidHeader { name } => .Some(.InvalidHeader { name }),
+        Error.InvalidDuration { field } => .Some(.InvalidDuration { field }),
+        Error.UnsupportedProtocol => .Some(.UnsupportedProtocol),
+        Error.InvalidQueueCapacity => .Some(.InvalidQueueCapacity),
+        Error.InvalidBatchSize => .Some(.InvalidBatchSize),
+        _ => ?,
+    }
+}
+
+test "otlp http exporter sends protobuf json gzip handles partial success and retries" {
+    let res: otel.Resource = otel.Resource.with_service_name("stub-svc")
+    let s1: otel.SpanData = sample_rich_span("svc", "work")?
+
+    let rw: proto.Writer = proto.Writer.new()
+    let sub: proto.Writer = proto.Writer.new()
+    sub.int64(1u32, 1i64)
+    sub.string(2u32, "rate limited")
+    rw.message(1u32, sub.view_of())
+    let partial_body: Vec<u8> = rw.finish()
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(
+            .Post,
+            .Exact { path: "/v1/traces" },
+            200u16,
+            http.ClientHeaders.new(),
+            move partial_body,
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/bad" },
+            400u16,
+            "bad request",
+        ))
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/retry" },
+            503u16,
+            "unavailable",
+        ))
+
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_cfg) } {
+        // Empty export_traces and export_spans short-circuit with zero HTTP requests.
+        let exp: Exporter = Exporter.new(Config {
+            endpoint: .Base("http://collector.local:4318"),
+            protocol: .Protobuf,
+            compression: .Gzip,
+            headers: [hdr("X-Api-Key", "secret")],
+        })
+        let empty_req: otel.ExportTraceResponse = exp.export_traces(otel.ExportTraceRequest { resource_spans: [] })?
+        assert empty_req.partial_success is .None
+        let empty_spans: otel.ExportTraceResponse = exp.export_spans(res, [])?
+        assert empty_spans.partial_success is .None
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Protobuf + gzip export through BatchProcessor
+        let bp: otel.BatchProcessor = otel.BatchProcessor.new(res.clone(), otel.BatchConfig.default())
+        assert bp.on_end(s1.clone())
+        assert bp.on_end(s1.clone())
+
+        let resp: otel.ExportTraceResponse = exp.flush_batch(mut bp)?
+        assert resp.partial_success == .Some(otel.TracePartialSuccess {
+            rejected_spans: 1i64,
+            error_message: "rate limited",
+        })
+        let st: otel.BatchStats = bp.stats()
+        assert st.exported == 1u64
+        assert st.rejected == 1u64
+
+        // flush_all drains remaining batches and returns updated stats
+        assert bp.on_end(s1.clone())
+        let st_all: otel.BatchStats = exp.flush_all(mut bp)?
+        assert bp.is_empty()
+        assert st_all.exported == 1u64
+        assert st_all.rejected == 2u64
+
+        // Non-retryable 400 fails immediately and records export error on flush_batch
+        let exp_bad: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/bad"),
+            max_retries: 2u32,
+        })
+        let err400: Option<Error> = export_spans_http_err(mut exp_bad, res, [s1.clone()])?
+        assert err400 is .Some(.Transport { status: .Some(400u16), retryable: false, .. })
+
+        let bp_err: otel.BatchProcessor = otel.BatchProcessor.new(res.clone(), otel.BatchConfig.default())
+        assert bp_err.on_end(s1.clone())
+        let flush_failed: bool = try {
+            let _ = exp_bad.flush_batch(mut bp_err)?
+            false
+        } catch {
+            Error.Transport { status: .Some(400u16), retryable: false, .. } => true,
+            _ => ?,
+        }
+        assert flush_failed
+        assert bp_err.stats().export_errors == 1u64
+        assert bp_err.stats().dropped == 1u64
+
+        // Retryable 503 exhausts retries and reports retryable: true
+        let exp_503: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/retry"),
+            max_retries: 2u32,
+            initial_backoff: std.time.millis(1),
+            max_backoff: std.time.millis(2),
+        })
+        let err503: Option<Error> = export_spans_http_err(mut exp_503, res, [s1])?
+        assert err503 is .Some(.Transport { status: .Some(503u16), retryable: true, .. })
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+priv struct LoopbackState {
+    priv received_proto: Vec<u8> = [],
+    priv received_json: Vec<u8> = [],
+    priv content_encoding: str = "",
+}
+
+priv layer OtlpLoopbackExchange(
+    handle: http.ServerHandle,
+    state: std.sync.Shared<std.sync.Mutex<LoopbackState>>,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/v1/traces", 1u32)?
+        b.add(http.Method.Post, "/v1/traces/json", 2u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let id: u32 = req.route_id()
+        let raw: Vec<u8> = match body {
+            .Buffered => {
+                let bytes: [u8] = req.body_bytes()
+                let v: Vec<u8> = Vec.with_capacity_u8(bytes.len())
+                v.push_bytes(bytes)
+                v
+            },
+            .Empty | .Spooled => [],
+        }
+        let ce: str = req.header("content-encoding") ?? ""
+        std.sync.Shared.with_mutex<LoopbackState, ()>(state) { mut st =>
+            if id == 1u32 {
+                st.received_proto = move raw
+                st.content_encoding = ce.clone()
+            } else if id == 2u32 {
+                st.received_json = move raw
+                handle.shutdown()
+            }
+        }
+        http.Outcome.Reply(http.Response.text(200u16, ""))
+    }
+}
+
+test "otlp http exporter delivers real protobuf gzip and json payloads over loopback tcp" {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.SseHub.None,
+        http.Ticker.None,
+    } {
+        let state: std.sync.Shared<std.sync.Mutex<LoopbackState>> =
+            std.sync.Shared.new_mutex<LoopbackState>(LoopbackState {})
+        defer std.sync.Shared.release_mutex<LoopbackState>(move state)
+
+        let res: otel.Resource = otel.Resource.with_service_name("loopback-svc")
+        let s1: otel.SpanData = sample_rich_span("loopback", "GET /ping")?
+
+        let (srv, handle): (http.BoundServer, http.ServerHandle) =
+            http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port: u16 = srv.port()
+        let h_srv: http.ServerHandle = handle.share()
+        defer h_srv.release()
+        let s_srv: std.sync.Shared<std.sync.Mutex<LoopbackState>> =
+            std.sync.Shared.share<std.sync.Mutex<LoopbackState>>(state)
+        defer std.sync.Shared.release_mutex<LoopbackState>(move s_srv)
+
+        let (srv_ok, cli_ok): (bool, bool) = scope {
+            let t_cli = fork {
+                defer handle.shutdown()
+                provide { http.ClientFetch((Config { endpoint: .Base("http://127.0.0.1:$port") }).client_fetch_config()) } {
+                    let exp_proto: Exporter = Exporter.new(Config {
+                        endpoint: .Base("http://127.0.0.1:$port"),
+                        protocol: .Protobuf,
+                        compression: .Gzip,
+                        timeout: std.time.millis(2000),
+                        max_retries: 0u32,
+                    })
+                    let r1: Option<otel.ExportTraceResponse> = try { exp_proto.export_spans(res, [s1.clone()])? }
+                    let exp_json: Exporter = Exporter.new(Config {
+                        endpoint: .Exact("http://127.0.0.1:$port/v1/traces/json"),
+                        protocol: .Json,
+                        compression: .Identity,
+                        timeout: std.time.millis(2000),
+                        max_retries: 0u32,
+                    })
+                    let r2: Option<otel.ExportTraceResponse> = try { exp_json.export_spans(res, [s1.clone()])? }
+                    r1 is .Some && r2 is .Some
+                }
+            }
+            let run_ok: bool = provide { OtlpLoopbackExchange(h_srv, s_srv) } {
+                let opt: Option<()> = try { srv.run()? }
+                opt is .Some
+            }
+            let c_ok: bool = t_cli.join_ok()
+            (run_ok, c_ok)
+        }
+        assert srv_ok
+        assert cli_ok
+
+        let (proto_gz, json_bytes, ce): (Vec<u8>, Vec<u8>, str) =
+            std.sync.Shared.with_mutex<LoopbackState, (Vec<u8>, Vec<u8>, str)>(state) { mut st =>
+                let p: Vec<u8> = std.mem.take<Vec<u8>>(mut st.received_proto)
+                let j: Vec<u8> = std.mem.take<Vec<u8>>(mut st.received_json)
+                (move p, move j, st.content_encoding.clone())
+            }
+        assert ce == "gzip"
+        assert proto_gz.len() > 0u64
+        let dec: std.compress.gzip.Decoder = std.compress.gzip.Decoder.new()
+        let raw_proto: Vec<u8> = []
+        let _ = dec.push_bounded(proto_gz.view_of(), 65_536u64, mut raw_proto)?
+        let _ = dec.finish(mut raw_proto)?
+        let req: otel.ExportTraceRequest = otel.decode_export_trace_request(raw_proto.view_of())?
+        assert req.resource_spans.len() == 1u64
+        assert req.resource_spans[0u64].scope_spans[0u64].spans[0u64] == s1
+
+        let json_str: str = std.text.from_utf8_slice(json_bytes.view_of())?
+        let doc: std.json.Doc = std.json.Doc.parse(json_str)?
+        let _ = doc.root()
+        assert json_str.contains("\"name\":\"GET /ping\"")
+    }
+}
+
+test "otlp http retries transient POST transport errors and refuses permanent TLS errors" {
+    let res: otel.Resource = otel.Resource.with_service_name("retry-svc")
+    let s1: otel.SpanData = sample_rich_span("svc", "op")?
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.err(
+            .Post,
+            .Exact { path: "/v1/transport-err" },
+            http.RequestError.Transport { detail: "reset by peer" },
+        ))
+        .with_route(http.StubRoute.err(
+            .Post,
+            .Exact { path: "/v1/timeout-err" },
+            http.RequestError.Timeout { phase: .Header },
+        ))
+        .with_route(http.StubRoute.err(
+            .Post,
+            .Exact { path: "/v1/tls-err" },
+            http.RequestError.Tls { kind: .BadCert, detail: "expired" },
+        ))
+
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_cfg) } {
+        http.ClientStubCtrl.clear_requests()
+        let exp_tr: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/transport-err"),
+            max_retries: 2u32,
+            initial_backoff: std.time.millis(1),
+            max_backoff: std.time.millis(2),
+        })
+        let r_tr: Option<Error> = export_spans_http_err(mut exp_tr, res, [s1.clone()])?
+        assert r_tr is .Some(.Transport { status: .None, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 3u64
+
+        http.ClientStubCtrl.clear_requests()
+        let exp_to: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/timeout-err"),
+            max_retries: 1u32,
+            initial_backoff: std.time.millis(1),
+            max_backoff: std.time.millis(2),
+        })
+        let r_to: Option<Error> = export_spans_http_err(mut exp_to, res, [s1.clone()])?
+        assert r_to is .Some(.Transport { status: .None, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        http.ClientStubCtrl.clear_requests()
+        let exp_tls: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/tls-err"),
+            max_retries: 3u32,
+        })
+        let r_tls: Option<Error> = export_spans_http_err(mut exp_tls, res, [s1])?
+        assert r_tls is .Some(.Transport { status: .None, retryable: false, .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+priv struct CountingClientState {
+    priv calls: u64 = 0u64,
+    priv status: u16 = 200u16,
+    priv body: Vec<u8> = [],
+    priv enqueue_on_call: bool = false,
+    priv drain_on_call: bool = false,
+    priv next_seq: u64 = 100u64,
+}
+
+priv layer CountingOtlpClient(
+    state: std.sync.Shared<std.sync.Mutex<CountingClientState>>,
+    shared: otel.SharedBatchProcessor,
+): http.Client {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let _ = req
+        let (st_code, do_enq, do_drain, seq): (u16, bool, bool, u64) =
+            std.sync.Shared.with_mutex<CountingClientState, (u16, bool, bool, u64)>(state) { mut s =>
+                s.calls += 1u64
+                let seq_val: u64 = s.next_seq
+                s.next_seq += 1u64
+                (s.status, s.enqueue_on_call, s.drain_on_call, seq_val)
+            }
+        if do_enq {
+            let tr: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig { sampler: otel.Sampler.always_on() }, seq)
+            let sp: otel.Span = tr.start_root("arrived-mid-flush-$seq", seq)
+            let _ = shared.end_span(move sp, seq + 10u64)
+        }
+        if do_drain {
+            let _ = shared.drain_all()
+        }
+        let handle: http.BodyHandle = http.BodyHandle.mint(cap, 0u32, 1u32)
+        http.OpenedResponse.new(st_code, http.ClientHeaders.new(), move handle)
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        assert max_bytes <= http.CLIENT_READ_CHUNK_BYTES
+        let _ = http.BodyHandle.parts(cap, handle)
+        let data: Vec<u8> = std.sync.Shared.with_mutex<CountingClientState, Vec<u8>>(state) { mut s =>
+            let out: Vec<u8> = Vec.with_capacity_u8(s.body.len())
+            out.push_bytes(s.body.view_of())
+            out
+        }
+        http.ClientBodyChunk { data: move data, done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = reqs
+        let _ = max_in_flight
+        []
+    }
+}
+
+test "flush_shared_all is bounded to pending spans at entry across empty queue new arrivals and concurrent shrink" {
+    let shared: otel.SharedBatchProcessor = otel.SharedBatchProcessor.new(
+        otel.Resource.with_service_name("bounded-shared"),
+        otel.BatchConfig { max_queue_size: 32u64, max_export_batch_size: 2u64 },
+    )
+    defer shared.release()
+
+    let state: std.sync.Shared<std.sync.Mutex<CountingClientState>> =
+        std.sync.Shared.new_mutex<CountingClientState>(CountingClientState {
+            status: 200u16,
+            body: [],
+            enqueue_on_call: true,
+        })
+    defer std.sync.Shared.release_mutex<CountingClientState>(move state)
+
+    let s_cli: otel.SharedBatchProcessor = shared.share()
+    defer s_cli.release()
+    let st_cli: std.sync.Shared<std.sync.Mutex<CountingClientState>> =
+        std.sync.Shared.share<std.sync.Mutex<CountingClientState>>(state)
+    defer std.sync.Shared.release_mutex<CountingClientState>(move st_cli)
+
+    provide { std.sys.Clock.Fixed, CountingOtlpClient(st_cli, s_cli) } {
+        let exp: Exporter = Exporter.new(Config {
+            endpoint: .Base("http://collector.local:4318"),
+            protocol: .Protobuf,
+            max_retries: 0u32,
+        })
+
+        // 1. Empty queue at entry: 0 HTTP calls, immediate return
+        let empty_stats: otel.BatchStats = exp.flush_shared_all(shared)?
+        assert empty_stats.enqueued == 0u64 && empty_stats.exported == 0u64
+        let calls0: u64 = std.sync.Shared.with_mutex<CountingClientState, u64>(state) { mut s => s.calls }
+        assert calls0 == 0u64
+
+        // 2. Sustained new arrivals during export: 3 spans queued at entry (batch size 2).
+        let tr: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig { sampler: otel.Sampler.always_on() }, 77u64)
+        for i in 0..3u64 {
+            let sp: otel.Span = tr.start_root("initial-$i", 10u64 + i)
+            assert shared.end_span(move sp, 20u64 + i)
+        }
+        let mid_stats: otel.BatchStats = exp.flush_shared_all(shared)?
+        let calls1: u64 = std.sync.Shared.with_mutex<CountingClientState, u64>(state) { mut s => s.calls }
+        assert calls1 == 2u64
+        assert mid_stats.exported == 3u64
+        assert mid_stats.enqueued == 5u64
+        assert mid_stats.queued == 2u64
+        assert shared.len() == 2u64
+
+        // 3. Concurrent consumer shrinks queue to empty mid-flush: stops early after 1 batch.
+        std.sync.Shared.with_mutex<CountingClientState, ()>(state) { mut s =>
+            s.calls = 0u64
+            s.enqueue_on_call = false
+            s.drain_on_call = true
+        }
+        for i in 0..2u64 {
+            let sp: otel.Span = tr.start_root("extra-$i", 50u64 + i)
+            assert shared.end_span(move sp, 60u64 + i)
+        }
+        assert shared.len() == 4u64
+        let shrink_stats: otel.BatchStats = exp.flush_shared_all(shared)?
+        let calls2: u64 = std.sync.Shared.with_mutex<CountingClientState, u64>(state) { mut s => s.calls }
+        assert calls2 == 1u64
+        assert shrink_stats.queued == 0u64
+        assert shared.is_empty()
+    }
+}
+
+test "shared batch processor flushes via exporter and accounts json partial success" {
+    let shared: otel.SharedBatchProcessor = otel.SharedBatchProcessor.new(
+        otel.Resource.with_service_name("shared-export"),
+        otel.BatchConfig { max_queue_size: 16u64, max_export_batch_size: 2u64, scheduled_delay_ms: 500u64 },
+    )
+    defer shared.release()
+
+    let tr: otel.Tracer = otel.Tracer.seeded(otel.TracerConfig { sampler: otel.Sampler.always_on() }, 55u64)
+    for i in 0..3u64 {
+        let s: otel.Span = tr.start_root("sh-$i", 100u64 + i)
+        assert shared.end_span(move s, 200u64 + i)
+    }
+    assert shared.len() == 3u64
+    assert !shared.is_empty()
+    assert shared.should_flush(0u64)
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/traces" },
+            200u16,
+            "{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"errorMessage\":\"one bad\"}}",
+        ))
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub_cfg) } {
+        let exp: Exporter = Exporter.new(Config {
+            endpoint: .Base("http://collector.local:4318"),
+            protocol: .Json,
+        })
+        let final_stats: otel.BatchStats = exp.flush_shared_all(shared)?
+        assert shared.is_empty()
+        assert final_stats.enqueued == 3u64
+        assert final_stats.exported == 1u64
+        assert final_stats.rejected == 2u64
+        assert final_stats.export_errors == 0u64
+    }
+}
+
+test "otlp http partial success is terminal and never retried for protobuf or json while 503 retries" {
+    let shared: otel.SharedBatchProcessor = otel.SharedBatchProcessor.new(
+        otel.Resource.with_service_name("noop"),
+        otel.BatchConfig.default(),
+    )
+    defer shared.release()
+
+    let rw: proto.Writer = proto.Writer.new()
+    let sub: proto.Writer = proto.Writer.new()
+    sub.int64(1u32, 2i64)
+    sub.string(2u32, "partial drop")
+    rw.message(1u32, sub.view_of())
+    let pb_partial: Vec<u8> = rw.finish()
+
+    let state: std.sync.Shared<std.sync.Mutex<CountingClientState>> =
+        std.sync.Shared.new_mutex<CountingClientState>(CountingClientState {
+            status: 200u16,
+            body: move pb_partial,
+        })
+    defer std.sync.Shared.release_mutex<CountingClientState>(move state)
+
+    let s_cli: otel.SharedBatchProcessor = shared.share()
+    defer s_cli.release()
+    let st_cli: std.sync.Shared<std.sync.Mutex<CountingClientState>> =
+        std.sync.Shared.share<std.sync.Mutex<CountingClientState>>(state)
+    defer std.sync.Shared.release_mutex<CountingClientState>(move st_cli)
+
+    let res: otel.Resource = otel.Resource.with_service_name("partial-no-retry")
+    let s1: otel.SpanData = sample_rich_span("svc", "op")?
+
+    provide { std.sys.Clock.Fixed, CountingOtlpClient(st_cli, s_cli) } {
+        let exp_pb: Exporter = Exporter.new(Config {
+            endpoint: .Base("http://collector.local:4318"),
+            protocol: .Protobuf,
+            max_retries: 3u32,
+            initial_backoff: std.time.millis(1),
+            max_backoff: std.time.millis(2),
+        })
+        let r_pb: otel.ExportTraceResponse = exp_pb.export_spans(res, [s1.clone()])?
+        assert r_pb.partial_success == .Some(otel.TracePartialSuccess { rejected_spans: 2i64, error_message: "partial drop" })
+        let pb_calls: u64 = std.sync.Shared.with_mutex<CountingClientState, u64>(state) { mut s => s.calls }
+        assert pb_calls == 1u64
+
+        std.sync.Shared.with_mutex<CountingClientState, ()>(state) { mut s =>
+            s.calls = 0u64
+            s.status = 200u16
+            s.body = std.bytes.of_str("{\"partialSuccess\":{\"rejectedSpans\":\"1\",\"errorMessage\":\"json partial\"}}")
+        }
+        let exp_json: Exporter = Exporter.new(Config {
+            endpoint: .Base("http://collector.local:4318"),
+            protocol: .Json,
+            max_retries: 3u32,
+            initial_backoff: std.time.millis(1),
+            max_backoff: std.time.millis(2),
+        })
+        let r_js: otel.ExportTraceResponse = exp_json.export_spans(res, [s1.clone()])?
+        assert r_js.partial_success == .Some(otel.TracePartialSuccess { rejected_spans: 1i64, error_message: "json partial" })
+        let js_calls: u64 = std.sync.Shared.with_mutex<CountingClientState, u64>(state) { mut s => s.calls }
+        assert js_calls == 1u64
+
+        std.sync.Shared.with_mutex<CountingClientState, ()>(state) { mut s =>
+            s.calls = 0u64
+            s.status = 503u16
+            s.body = []
+        }
+        let r_503: Option<Error> = export_spans_http_err(mut exp_pb, res, [s1])?
+        assert r_503 is .Some(.Transport { status: .Some(503u16), retryable: true, .. })
+        let retry_calls: u64 = std.sync.Shared.with_mutex<CountingClientState, u64>(state) { mut s => s.calls }
+        assert retry_calls == 4u64
+    }
+}
+
+priv layer RecordingSleepClock(
+    sleeps: std.sync.Shared<std.sync.Mutex<Vec<i64>>>,
+): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0i64 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries =>
+            entries.push(d.ns)
+        }
+    }
+}
+
+test "otlp http validates backoff bounds honors Retry-After and saturates sleep duration without overflow" {
+    let sleeps: std.sync.Shared<std.sync.Mutex<Vec<i64>>> =
+        std.sync.Shared.new_mutex<Vec<i64>>([])
+    defer std.sync.Shared.release_mutex<Vec<i64>>(move sleeps)
+
+    let ra_hdrs: http.ClientHeaders = http.ClientHeaders.new()
+    ra_hdrs.set("Retry-After", "10")?
+
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.text(
+            .Post,
+            .Exact { path: "/v1/retry-503" },
+            503u16,
+            "unavailable",
+        ))
+        .with_route(http.StubRoute.ok(
+            .Post,
+            .Exact { path: "/v1/retry-after" },
+            503u16,
+            move ra_hdrs,
+            [],
+        ))
+        .with_route(http.StubRoute.err(
+            .Post,
+            .Exact { path: "/v1/retry-err" },
+            http.RequestError.Transport { detail: "boom" },
+        ))
+
+    let res: otel.Resource = otel.Resource.with_service_name("retry-clock-svc")
+    let s1: otel.SpanData = sample_rich_span("svc", "op")?
+
+    provide { RecordingSleepClock(sleeps), http.Client.Stub(move stub_cfg) } {
+        // max_backoff < initial_backoff is rejected before sending any request.
+        http.ClientStubCtrl.clear_requests()
+        let exp_inv: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
+            initial_backoff: std.time.millis(500),
+            max_backoff: std.time.millis(50),
+            max_retries: 1u32,
+        })
+        let r_inv: Option<Error> = export_spans_http_err(mut exp_inv, res, [s1.clone()])?
+        assert r_inv == .Some(.InvalidDuration { field: "max_backoff" })
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Equal initial and max backoff sleeps exactly that delay on retry.
+        http.ClientStubCtrl.clear_requests()
+        let exp_eq: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
+            initial_backoff: std.time.millis(50),
+            max_backoff: std.time.millis(50),
+            max_retries: 1u32,
+        })
+        let r_eq: Option<Error> = export_spans_http_err(mut exp_eq, res, [s1.clone()])?
+        assert r_eq is .Some(.Transport { status: .Some(503u16), retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let slept_eq: Vec<i64> = std.sync.Shared.with_mutex<Vec<i64>, Vec<i64>>(sleeps) { mut entries => entries.clone() }
+        assert slept_eq.len() == 1u64 && slept_eq[0u64] == 50_000_000i64
+
+        // Zero initial and max backoff suppresses sleeping entirely.
+        std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
+        http.ClientStubCtrl.clear_requests()
+        let exp_zero: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
+            initial_backoff: std.time.millis(0),
+            max_backoff: std.time.millis(0),
+            max_retries: 1u32,
+        })
+        let r_zero: Option<Error> = export_spans_http_err(mut exp_zero, res, [s1.clone()])?
+        assert r_zero is .Some(.Transport { status: .Some(503u16), retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let slept_zero: Vec<i64> = std.sync.Shared.with_mutex<Vec<i64>, Vec<i64>>(sleeps) { mut entries => entries.clone() }
+        assert slept_zero.len() == 0u64
+
+        // Retry-After is capped at max_backoff.
+        std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
+        http.ClientStubCtrl.clear_requests()
+        let exp_ra: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/retry-after"),
+            initial_backoff: std.time.millis(50),
+            max_backoff: std.time.millis(2000),
+            max_retries: 1u32,
+        })
+        let r_ra: Option<Error> = export_spans_http_err(mut exp_ra, res, [s1.clone()])?
+        assert r_ra is .Some(.Transport { status: .Some(503u16), retryable: true, .. })
+        let slept_ra: Vec<i64> = std.sync.Shared.with_mutex<Vec<i64>, Vec<i64>>(sleeps) { mut entries => entries.clone() }
+        assert slept_ra.len() == 1u64 && slept_ra[0u64] == 2_000_000_000i64
+
+        // Large first backoff remains exact and the doubled second backoff saturates in a single sleep.
+        std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
+        http.ClientStubCtrl.clear_requests()
+        let exp_sat: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/retry-503"),
+            initial_backoff: std.time.millis(9_223_372_036_854),
+            max_backoff: std.time.Duration { ns: std.i64.MAX },
+            max_retries: 2u32,
+        })
+        let r_sat: Option<Error> = export_spans_http_err(mut exp_sat, res, [s1.clone()])?
+        assert r_sat is .Some(.Transport { status: .Some(503u16), retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 3u64
+        let slept_sat: Vec<i64> = std.sync.Shared.with_mutex<Vec<i64>, Vec<i64>>(sleeps) { mut entries => entries.clone() }
+        assert slept_sat.len() == 2u64
+        assert slept_sat[0u64] == 9_223_372_036_854_000_000i64
+        assert slept_sat[1u64] == std.i64.MAX
+
+        // Transport error retry branch also sleeps once at i64.MAX without slicing.
+        std.sync.Shared.with_mutex<Vec<i64>, ()>(sleeps) { mut entries => entries.clear() }
+        http.ClientStubCtrl.clear_requests()
+        let exp_err: Exporter = Exporter.new(Config {
+            endpoint: .Exact("http://collector.local:4318/v1/retry-err"),
+            initial_backoff: std.time.Duration { ns: std.i64.MAX },
+            max_backoff: std.time.Duration { ns: std.i64.MAX },
+            max_retries: 1u32,
+        })
+        let r_err: Option<Error> = export_spans_http_err(mut exp_err, res, [s1])?
+        assert r_err is .Some(.Transport { status: .None, retryable: true, .. })
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let slept_err: Vec<i64> = std.sync.Shared.with_mutex<Vec<i64>, Vec<i64>>(sleeps) { mut entries => entries.clone() }
+        assert slept_err.len() == 1u64 && slept_err[0u64] == std.i64.MAX
+    }
+}

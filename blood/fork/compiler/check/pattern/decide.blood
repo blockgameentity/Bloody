@@ -1,0 +1,836 @@
+namespace blood.check;
+
+pub struct PatRead { local: u32, place: PatPlace }
+/// A local bound from `path` below the decision's root, or below the switched value in a case.
+pub struct PatBindAt { path: Vec<VStep>, local: u32, borrow: bool = false }
+/// Where a decision leaf goes once its binds run: a block already written (an arm's body, the
+/// failure side of a condition), or through the row's guard.
+pub struct PatLeaf { to: blood.cfg.BlockId, binds: Vec<PatBindAt> = [], reads: Vec<PatRead> = [] }
+/// A row's guard: its PatGuard id, and the views of the row's bindings it reads, bound before it
+/// runs (the leaf's own binds wait until it holds).
+pub struct RowGuard { id: u32, views: PatLeaf }
+pub struct DecisionRow { tests: Vec<PatTest>, leaf: PatLeaf, guard: Option<RowGuard> = Option<RowGuard>.None }
+/// `split`: an earlier test, guard, consuming switch, or switch with fallback or shared rows
+/// already divided the rows, so a row can be reached from another leaf or must not reuse a
+/// nested switch temp's `PatCase`.
+pub struct DecisionEnv { root: u32, origin: std.meta.Expr, columns: Vec<PatColumn> = [], borrow: bool = false, split: bool = false }
+/// The switch case a leaf is reached from directly: the place switched on and the switched value's
+/// place, so a bind below it binds there (Op.Bind), as the old lowering's case binds did.
+pub struct PatCase { place: PatPlace, whole: blood.cfg.PlaceId, stacked: bool = false }
+
+/// A match guard written into its own blocks: a leaf jumps to `entry` once its guard's views are
+/// bound; `tested` is the open block that holds its value `cond` (None when it never finishes).
+/// Each leaf that reaches it records its exit.
+pub struct PatGuard { entry: blood.cfg.BlockId, tested: Option<blood.cfg.BlockId>, cond: Option<blood.cfg.TempId>, exits: Vec<PatGuardExit> = [] }
+/// One leaf's way through a guard: the block it enters it from, the pad a true guard goes to (which
+/// binds the leaf's locals, then enters the arm's body) and where a false one goes on.
+@derive(Copy)
+pub struct PatGuardExit { from: blood.cfg.BlockId, yes: blood.cfg.BlockId, no: blood.cfg.BlockId }
+
+priv fn pat_prefix(prefix: Vec<VStep>, path: Vec<VStep>) -> bool {
+    if prefix.len() > path.len() { false } else {
+        for i in 0..prefix.len() {
+            let eq = match (prefix[i], path[i]) {
+                (VStep.Field { index: x, ty: t }, VStep.Field { index: y, ty: u }) => x == y && blood.Ordinal.index(t) == blood.Ordinal.index(u)
+                (VStep.UnionField { index: x, ty: t }, VStep.UnionField { index: y, ty: u }) => x == y && blood.Ordinal.index(t) == blood.Ordinal.index(u)
+                (VStep.VariantField { variant: a, index: x, ty: t }, VStep.VariantField { variant: b, index: y, ty: u }) => a == b && x == y && blood.Ordinal.index(t) == blood.Ordinal.index(u)
+                _ => false
+            }
+            if !eq { break false }
+        } else { true }
+    }
+}
+
+pub fn pat_read(mut s: State, d: DecisionEnv, path: Vec<VStep>, t: blood.TyId) -> u32 {
+    let root = d.root
+    let steps = path.clone()
+    if d.columns.len() != 0 && path.len() != 0 {
+        if pat_find_col(d.columns, path, false) is .Some(ci) {
+            let col = d.columns[ci]
+            root = col.local
+            steps = []
+            for i in col.path.len()..path.len() { steps.push(path[i]) }
+        }
+    }
+    v_local_read(mut s, root, steps, t, d.origin)
+}
+
+priv fn pat_read_place(mut s: State, d: DecisionEnv, p: PatPlace) -> u32 {
+    match p.local {
+        .Some(root) => pat_read(mut s, DecisionEnv { root, columns: [], ..d }, p.path, p.t)
+        .None => pat_read(mut s, d, p.path, p.t)
+    }
+}
+
+pub fn pat_leaf(plan: PatRow, bindings: Vec<PatBind>, to: blood.cfg.BlockId, at: blood.Site) -> PatLeaf fails { blood.Rejected } {
+    let binds: Vec<PatBindAt> = []
+    let reads: Vec<PatRead> = []
+    for i in 0..bindings.len() {
+        let p = pat_slot(plan.slots, bindings[i].binding.name, at)?.place
+        if p.local is Option.Some { reads.push(PatRead { local: bindings[i].binding.local, place: p }) }
+        else { binds.push(PatBindAt { path: p.path, local: bindings[i].binding.local, borrow: p.borrow }) }
+    }
+    PatLeaf { to, binds, reads }
+}
+
+priv fn pat_same_local(a: Option<u32>, b: Option<u32>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+/// Innermost-first lookup in the active `PatCase` stack: returns the deepest switched value
+/// covering `(local, path)` so nested switches and sibling fields never re-read an emptied root.
+priv fn pat_case_index(cases: Vec<PatCase>, local: Option<u32>, path: Vec<VStep>) -> Option<u64> {
+    let i = cases.len()
+    while i > 0 {
+        i -= 1
+        if pat_same_local(cases[i].place.local, local) && pat_prefix(cases[i].place.path, path) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn pat_rows_have_guard(rows: Vec<DecisionRow>) -> bool {
+    for row in rows {
+        if row.guard is Option.Some { return true }
+    }
+    false
+}
+
+/// Read `p` into a temp through the deepest matching `PatCase` when active, else from `d.root`.
+priv fn pat_read_temp(env: Env, mut s: State, d: DecisionEnv, p: PatPlace, cases: Vec<PatCase>) -> Option<(blood.cfg.TempId, blood.TyId)> fails { blood.Unsupported } {
+    if pat_case_index(cases, p.local, p.path) is .Some(ci) {
+        let c = cases[ci]
+        let rel: Vec<VStep> = [p.path[k] for k in c.place.path.len()..p.path.len()]
+        let .Some(place) = v_path(env, mut s, c.whole, rel)? else { return .None }
+        v_at(mut s, d.origin.id.to_u32())
+        let temp = s.b.read(place, blood.cfg.Use.Value)?
+        return .Some((temp, s.b.g.place(place).ty))
+    }
+    let on = pat_read_place(mut s, d, p)
+    let .Some(temp) = v_value(env, mut s, on)? else { return .None }
+    .Some((temp, v_ty(s, on)))
+}
+
+/// A leaf's binds, written where it is reached: each bind resolves against the deepest matching
+/// switched value in `cases` (Op.Bind), so nested variant payloads bind into the inner switch
+/// while sibling fields still resolve against the outer switch; anything outside `cases` reads
+/// its place from `d.root`, followed by extracted reads.
+priv fn pat_leaf_binds(env: Env, mut s: State, d: DecisionEnv, leaf: PatLeaf, cases: Vec<PatCase>) fails { blood.Rejected, blood.Unsupported } {
+    let outside: Vec<PatBindAt> = []
+    for b in leaf.binds {
+        if s.b.is_dead() { return }
+        match pat_case_index(cases, Option<u32>.None, b.path) {
+            .Some(ci) => {
+                let c = cases[ci]
+                let rel: Vec<VStep> = [b.path[k] for k in c.place.path.len()..b.path.len()]
+                let .Some(place) = v_path(env, mut s, c.whole, rel)? else { return }
+                v_at(mut s, d.origin.id.to_u32())
+                let site = s.b.next_use(place, blood.cfg.Use.View)
+                let _ = s.b.emit(blood.cfg.Op.Bind { local: blood.Ordinal.of(b.local.to_u64()), site })?
+            }
+            .None => outside.push(b.clone())
+        }
+    }
+    for b in outside {
+        let t = known_local_ty(mut s, b.local, site(d.origin))?
+        let value = pat_read(mut s, d, b.path, t)
+        let ok = if (d.borrow || b.borrow) && ref_linear(env, mut s, t, site(d.origin))? { v_bind_view(env, mut s, b.local, value)? } else { v_bind(env, mut s, b.local, value)? }
+        if !ok { return }
+    }
+    for b in leaf.reads {
+        let t = known_local_ty(mut s, b.local, site(d.origin))?
+        let value = pat_read_place(mut s, d, b.place)
+        let ok = if (d.borrow || b.place.borrow) && ref_linear(env, mut s, t, site(d.origin))? { v_bind_view(env, mut s, b.local, value)? } else { v_bind(env, mut s, b.local, value)? }
+        if !ok { return }
+    }
+}
+
+priv fn pat_at_test(row: DecisionRow, probe: PatTest) -> bool {
+    if row.tests.len() == 0 { false } else {
+        let t = row.tests[0]
+        let same_op = match (t.op, probe.op) { (PatTestOp.Tag, PatTestOp.Tag) | (PatTestOp.Bits, PatTestOp.Bits) | (PatTestOp.Text, PatTestOp.Text) => true, _ => false }
+        let same_local = pat_same_local(t.place.local, probe.place.local)
+        same_op && same_local && t.place.path.len() == probe.place.path.len() && pat_prefix(probe.place.path, t.place.path)
+    }
+}
+
+priv fn pat_discr(probe: PatTest) -> Option<u64> {
+    match probe.op {
+        PatTestOp.Tag { tag } => .Some(tag)
+        PatTestOp.Bits { bits, .. } => .Some(bits)
+        PatTestOp.Text => .None
+    }
+}
+
+priv fn pat_drop_head(row: DecisionRow) -> DecisionRow { DecisionRow { tests: [row.tests[i].clone() for i in 1..row.tests.len()], leaf: row.leaf.clone(), guard: row.guard.clone() } }
+
+/// The rows below one probe, read once: per distinct value the probe is tested against, in the
+/// order the arms first name it, the rows that test that value (`members`), and the rows that do
+/// not test the probe at all (`rest`), which every value and the fall-through keep. One pass, so
+/// a match of N literal arms reads its rows once, not once per arm.
+pub struct PatGroups { members: Vec<Vec<u64>> = [], rest: Vec<u64> = [] }
+
+priv fn pat_groups(rows: Vec<DecisionRow>, probe: PatTest) -> PatGroups {
+    let bits: Map<u64, u64> = Map.new()
+    let texts: Map<str, u64> = Map.new()
+    let g = PatGroups {}
+    for i in 0..rows.len() {
+        if !pat_at_test(rows[i], probe) {
+            g.rest.push(i)
+            continue
+        }
+        let fresh = g.members.len()
+        let k: u64 = match rows[i].tests[0].op {
+            PatTestOp.Text { value, .. } => match texts.get_cloned(value) {
+                .Some(k) => k
+                .None => {
+                    texts.insert(value.clone(), fresh)
+                    fresh
+                }
+            }
+            _ => {
+                let v = pat_discr(rows[i].tests[0]) ?? continue
+                match bits.get_cloned(v) {
+                    .Some(k) => k
+                    .None => {
+                        bits.insert(v, fresh)
+                        fresh
+                    }
+                }
+            }
+        }
+        if k == fresh { g.members.push([i]) } else { g.members[k].push(i) }
+    }
+    g
+}
+
+/// The rows value `k` of `g` leaves: the rows testing it, without that test, and every row that
+/// does not test the probe, in arm order.
+priv fn pat_group_rows(rows: Vec<DecisionRow>, g: PatGroups, k: u64) -> Vec<DecisionRow> {
+    let own = g.members[k].len()
+    let out: Vec<DecisionRow> = Vec.with_capacity(own + g.rest.len())
+    loop (a: u64 = 0, b: u64 = 0) {
+        if a < own && (b >= g.rest.len() || g.members[k][a] < g.rest[b]) {
+            out.push(pat_drop_head(rows[g.members[k][a]]))
+            continue(a + 1, b)
+        } else if b < g.rest.len() {
+            out.push(rows[g.rest[b]].clone())
+            continue(a, b + 1)
+        } else { break }
+    }
+    out
+}
+
+/// Where a decision goes on once its probe has failed every value: the rows left, the builder in
+/// the block that reaches them, and the switched values they may still read from.
+pub struct PatGoOn { rows: Vec<DecisionRow>, cases: Vec<PatCase> = [] }
+
+/// The rows that test no value of `g`'s probe: what a failed test of every value goes on to.
+/// Takes the rows and keeps the ones `g.rest` names (ascending, so one pass), copying none.
+priv fn pat_group_rest(move rows: Vec<DecisionRow>, g: PatGroups, move cases: Vec<PatCase>) -> PatGoOn {
+    let kept: Vec<DecisionRow> = Vec.with_capacity(g.rest.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    for row in move rows {
+        if j < g.rest.len() && g.rest[j] == i {
+            kept.push(move row)
+            j += 1
+        }
+        i += 1
+    }
+    PatGoOn { rows: kept, cases }
+}
+/// Branches on `cond`: the yes and no blocks, the builder dead until one is entered. None when the
+/// condition never arrives.
+pub fn v_branch(env: Env, mut s: State, cond: u32, origin: std.meta.Expr) -> Option<(blood.cfg.BlockId, blood.cfg.BlockId)> fails { blood.Unsupported } {
+    let .Some(c) = v_value(env, mut s, cond)? else { return .None }
+    let yes = s.b.new_block()
+    let no = s.b.new_block()
+    v_at(mut s, origin.id.to_u32())
+    s.b.end(blood.cfg.Term.Branch { cond: c, yes, no })?
+    .Some((yes, no))
+}
+
+/// `place` read as `want`, the type its test compares at (pat_scalar_test_ty): through its views
+/// first, then under its refinement's base. A viewed `str` stays a `view str`, which `==` reads
+/// directly, so no arm copies the text.
+priv fn pat_read_as(env: Env, mut s: State, d: DecisionEnv, place: PatPlace, want: blood.TyId) -> u32 fails { blood.Unsupported } {
+    let raw = pat_read_place(mut s, d, place)
+    let peeled = pat_peel_views(s.b.g.types, place.t, site(d.origin))?
+    if blood.Ordinal.index(place.t) == blood.Ordinal.index(peeled) {
+        return if blood.Ordinal.index(peeled) == blood.Ordinal.index(want) { raw } else { refine_project(mut s, raw, want, d.origin)? }
+    }
+    if is_view_str_ty(s.b.g.types, place.t) { return raw }
+    let text = s.b.g.types.nodes[blood.Ordinal.index(peeled)] is blood.TyNode.Str
+    let target = if text { ty(mut s, blood.TyNode.View { elem: peeled }, site(d.origin))? } else { peeled }
+    let .Some(temp) = v_value_as(env, mut s, raw, target)? else { return v_dead(mut s, target, d.origin) }
+    let cur = v_temp(mut s, temp, target, d.origin)
+    if text || blood.Ordinal.index(peeled) == blood.Ordinal.index(want) { cur } else { refine_project(mut s, cur, want, d.origin)? }
+}
+
+priv fn pat_cond(env: Env, mut s: State, d: DecisionEnv, place: PatPlace, cmp: PatCond) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let boolean = ty(mut s, blood.TyNode.Bool, site(d.origin))?
+    let cmp_ty = match cmp { PatCond.Bits { ty: t, .. } | PatCond.Text { ty: t, .. } => t }
+    let lhs = pat_read_as(env, mut s, d, place, cmp_ty)?
+    let rhs = match cmp { PatCond.Bits { bits, .. } => v_lit(mut s, bits, cmp_ty, d.origin)?, PatCond.Text { value, .. } => v_text(mut s, value, cmp_ty, d.origin)? }
+    v_binary(env, mut s, std.meta.BinOp.Eq, lhs, rhs, boolean, d.origin)?
+}
+
+/// A tag always switches. Integer bits switch once two or more values are tested, and only on an
+/// integer place: `bool` is one compare (`br i1`), and a refined place switches on its unwrapped
+/// value, where an arm that binds the whole would take a different type than the switch reads, so
+/// both keep the compare shape. A text always compares.
+priv fn pat_switches(s: State, probe: PatTest, g: PatGroups) -> bool {
+    match probe.op {
+        PatTestOp.Tag => true
+        PatTestOp.Bits => {
+            let place_i = blood.Ordinal.index(probe.place.t)
+            g.members.len() >= 2 && place_i < s.b.g.types.nodes.len() && s.b.g.types.nodes[place_i] is blood.TyNode.Int
+        }
+        PatTestOp.Text => false
+    }
+}
+
+/// Whether any use the match wrote, other than `temp`'s own read, may touch the place `temp` was
+/// read from: an arm body (written before the tree, into blocks made from the first row's body
+/// block on) or a matched arm's subtree, ignoring earlier decision-tree reads emitted in
+/// `tree_op..=si_op`. Such a re-read leaves `temp` only lending, so the default arm must keep
+/// reading the root instead of inheriting a lent switch temp. A use under another root (a stacked
+/// temp) is not seen: missing it can only refuse, never accept, a move.
+priv fn pat_reread_since(
+    s: State,
+    rows: Vec<DecisionRow>,
+    temp: blood.cfg.TempId,
+    tree_op: u64,
+) -> bool {
+    let .Some(site) = s.b.read_site(temp) else { return true }
+    let si = blood.Ordinal.index(site)
+    if si >= s.b.uses.len() { return true }
+    let si_op = blood.Ordinal.index(s.b.uses[si].op)
+    let src = s.b.g.place(s.b.uses[si].place)
+    let first_block = std.u64.MAX
+    for row in rows {
+        let bi = blood.Ordinal.index(row.leaf.to)
+        if bi < first_block { first_block = bi }
+    }
+    // Ops are numbered as written and a use names the op written next, so every use from the
+    // first op in those blocks on is the match's own.
+    let first_op = std.u64.MAX
+    for bi in first_block..s.b.blocks.len() {
+        for op in s.b.blocks[bi].ops {
+            let oi = blood.Ordinal.index(op)
+            if oi < first_op { first_op = oi }
+        }
+    }
+    let i = s.b.uses.len()
+    while i > 0 {
+        i -= 1
+        let oi = blood.Ordinal.index(s.b.uses[i].op)
+        if oi < first_op { break }
+        if oi >= tree_op && oi <= si_op { continue }
+        if i != si && blood.cfg.places_alias(src, s.b.g.place(s.b.uses[i].place)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether two rows are alternatives of one or-pattern arm (they share its body block) that bind
+/// a local: each alternative may bind it from a different place, so no switch temp may own it.
+priv fn pat_rows_share_local(rows: Vec<DecisionRow>) -> bool {
+    for i in 1..rows.len() {
+        let same = blood.Ordinal.index(rows[i - 1].leaf.to) == blood.Ordinal.index(rows[i].leaf.to)
+        if same && (rows[i].leaf.binds.len() > 0 || rows[i].leaf.reads.len() > 0) { return true }
+    }
+    false
+}
+
+/// Whether a non-linear tag switch should bypass `PatCase` register extraction and bind from its
+/// staged slot via `pat_read` + `v_bind` (matching structs, tuples, and guarded arms). Multiple
+/// projections (or a nested projection like `.A(Wrap { x, .. })`) off one `PatCase` register emit
+/// repeated `ExtractEnumField` ops, so every non-final extraction clones the field because the
+/// switch temp stays live until the last one. Single-direct-field, pure-`Copy`, and recursive
+/// cell-bearing enum switches stay on `PatCase`.
+priv fn pat_switch_needs_slot_binds(env: Env, mut s: State, rows: Vec<DecisionRow>, probe: PatTest, on_ty: blood.TyId, at: blood.Site) -> bool fails { blood.Unsupported } {
+    if probe.place.local is Option.Some { return false }
+    let plen = probe.place.path.len()
+    let needed = false
+    for row in rows {
+        let count: u64 = 0
+        let deep = false
+        let has_owning = false
+        for b in row.leaf.binds {
+            if b.path.len() <= plen || !pat_prefix(probe.place.path, b.path) { continue }
+            count += 1
+            if b.path.len() - plen > 1 { deep = true }
+            if !has_owning {
+                let bt = match_step_ty(b.path[b.path.len() - 1])
+                if ty_open(mut s, bt) || !call_type_ok(env, mut s, bt, CallTypeRule.Bits, at)? { has_owning = true }
+            }
+            if has_owning && (count >= 2 || deep) { needed = true; break }
+        }
+        if needed { break }
+    }
+    needed && !blood.own.enum_ty_has_cells(s.b.g.types, env.sigs, on_ty)
+}
+
+/// Consumed-column `PatCase`s that lie in a different split tuple column than `probe`:
+/// switching on a disjoint column never reads their `PatternRoot`, so keeping them prevents a leaf
+/// under `probe` from re-reading an already-switched consumed root while sibling arms still bind
+/// from its switched temp.
+priv fn pat_disjoint_consume_cases(cases: Vec<PatCase>, probe: PatPlace, cols: Vec<PatColumn>, guarded: bool) -> Vec<PatCase> {
+    if guarded || cases.len() == 0 || cols.len() == 0 || probe.local is Option.Some { return [] }
+    let .Some(probe_col) = pat_find_col(cols, probe.path, false) else { return [] }
+    let out: Vec<PatCase> = []
+    for c in cases {
+        if c.stacked && c.place.input is PatInput.Consume && c.place.local is Option.None {
+            if pat_find_col(cols, c.place.path, false) is .Some(ci) && ci != probe_col {
+                out.push(c.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Whether every remaining test in `rest` lies in a different split tuple column than `probe`,
+/// so forwarding `probe`'s `PatCase` into the switch fallback cannot cause a test to re-read its
+/// root.
+priv fn pat_rest_disjoint_col(rows: Vec<DecisionRow>, rest: Vec<u64>, probe: PatPlace, cols: Vec<PatColumn>) -> bool {
+    if cols.len() == 0 || probe.local is Option.Some { return false }
+    let .Some(probe_col) = pat_find_col(cols, probe.path, false) else { return false }
+    for ri in rest {
+        for t in rows[ri].tests {
+            if t.place.local is Option.Some { return false }
+            let .Some(ci) = pat_find_col(cols, t.place.path, false) else { return false }
+            if ci == probe_col { return false }
+        }
+    }
+    true
+}
+
+/// One `Switch` on `probe` (a variant's tag, or an integer's bits) with an arm per value `g`
+/// holds, each taking the rows that value leaves: a table of integer arms is one jump table in
+/// the emitted IR rather than a compare-and-branch per arm. The rows that test no value go on
+/// from the switch's default block; None when no row is left for it.
+priv fn pat_switch(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    tree_op: u64,
+    move rows: Vec<DecisionRow>,
+    g: PatGroups,
+    probe: PatTest,
+    cases: Vec<PatCase>,
+    mut fuel: u64,
+) -> Option<PatGoOn> fails { blood.Rejected, blood.Unsupported } {
+    let tagged = probe.op is PatTestOp.Tag
+    let guarded = pat_rows_have_guard(rows)
+    let probe_borrow = d.borrow || probe.place.borrow
+    let consumes = !probe_borrow && probe.place.input is .Consume
+    // A tag switch with no guard and no borrow reads through the switched values above it, but only
+    // when the match consumes its scrutinee: a consumed root is emptied by the outer switch, so a
+    // nested switch must read the value the outer one took. A viewed root is never emptied, and
+    // its switched value is a borrowed register (an indexed element is read under the element's
+    // loan, held at the value's root): a nested value read through a field of it would not carry
+    // that loan, so the element's window would close under the binding taken from it. It reads
+    // the root again instead.
+    let stacked = tagged && consumes && !guarded
+    let (temp, on_ty): (blood.cfg.TempId, blood.TyId) = if stacked {
+        let .Some(pair) = pat_read_temp(env, mut s, d, probe.place, cases)? else { return .None }
+        pair
+    } else {
+        let on = pat_read_place(mut s, d, probe.place)
+        let .Some(t) = v_value(env, mut s, on)? else { return .None }
+        (t, v_ty(s, on))
+    }
+    let arms: Vec<blood.cfg.Arm> = Vec.with_capacity(g.members.len())
+    for m in g.members {
+        let tag = pat_discr(rows[m[0]].tests[0]) ?? fail missing(site(d.origin), blood.Construct.Malformed)
+        arms.push(blood.cfg.Arm { tag, to: s.b.new_block() })
+    }
+    let fallback: Option<blood.cfg.BlockId> = if g.rest.len() == 0 { .None } else { .Some(s.b.new_block()) }
+    v_at(mut s, d.origin.id.to_u32())
+    s.b.end(blood.cfg.Term.Switch { on: temp, arms: arms.clone(), default: fallback })?
+    let whole = s.b.root(blood.cfg.Root.Temp { temp }, on_ty)
+    // A tag switch that cannot stack reads only its own switched value; a borrow reads none.
+    // Consumed cases from disjoint split tuple columns stay live across an unguarded switch.
+    let lone = tagged && !stacked
+    let slot_bind = tagged && !probe_borrow && !(probe.place.input is PatInput.Consume)
+        && pat_switch_needs_slot_binds(env, mut s, rows, probe, on_ty, site(d.origin))?
+    let disjoint = if probe_borrow || slot_bind || lone { pat_disjoint_consume_cases(cases, probe.place, d.columns, guarded) } else { [] }
+    let arm_cases: Vec<PatCase> = if probe_borrow || slot_bind { disjoint.clone() } else if lone {
+        let next = disjoint.clone()
+        next.push(PatCase { place: probe.place.clone(), whole, stacked })
+        next
+    } else {
+        let next = cases.clone()
+        next.push(PatCase { place: probe.place.clone(), whole, stacked })
+        next
+    }
+    // A clean partition with no fallback rows, no shared or-pattern leaf, and no consuming switch
+    // keeps every row in one arm, so nested non-consuming switches can reuse `PatCase` on an
+    // unguarded catch-all without two leaves binding the same local under different modes.
+    let shared_rows = pat_rows_share_local(rows)
+    let inner = DecisionEnv {
+        split: d.split || g.rest.len() > 0 || shared_rows || consumes,
+        ..d.clone()
+    }
+    for k in 0..arms.len() {
+        s.b.enter(arms[k].to)?
+        let sub_rows = pat_group_rows(rows, g, k)
+        pat_tree_rows_from(env, mut s, inner, tree_op, move sub_rows, arm_cases, mut fuel)?
+        s.b.at = .None
+    }
+    let .Some(bb) = fallback else { return .None }
+    s.b.enter(bb)?
+    // Keep the switch's PatCase on an unguarded catch-all leaf (e.g. `other => ...`) when nothing
+    // else in the match re-reads the switched place, so it binds from `temp` instead of re-reading
+    // the root and forcing `temp` (and every concrete arm's payload binding) to lend (#149). Only
+    // when no earlier split, guard, consuming switch, fallback, or shared or-pattern divided the
+    // rows: a local bound at two leaves must bind from one place there, or one leaf would own what
+    // the other only lends.
+    let rest_disjoint = d.columns.len() != 0 && (probe.place.input is PatInput.Consume)
+        && pat_rest_disjoint_col(rows, g.rest, probe.place, d.columns)
+    let keep = tagged && !probe_borrow && !slot_bind && (!d.split || rest_disjoint)
+        && !guarded && g.rest.len() > 0
+        && (rows[g.rest[0]].tests.len() == 0 || rest_disjoint)
+        && !shared_rows && !pat_reread_since(s, rows, temp, tree_op)
+    let rest_cases: Vec<PatCase> = if keep { move arm_cases } else if probe_borrow || slot_bind || lone { move disjoint } else { cases.clone() }
+    .Some(pat_group_rest(move rows, g, move rest_cases))
+}
+
+/// The compare `op` makes against its place: its bits, or its text.
+priv fn pat_value_cond(op: PatTestOp, at: blood.Site) -> PatCond fails { blood.Unsupported } {
+    match op {
+        PatTestOp.Bits { bits, ty } => PatCond.Bits { bits, ty }
+        PatTestOp.Text { value, ty } => PatCond.Text { value: value.clone(), ty }
+        PatTestOp.Tag => fail missing(at, blood.Construct.Malformed)
+    }
+}
+
+/// A compare per value `g` holds, each written where the one before fails: a value that holds
+/// takes the rows it leaves. The rows that test no value go on from where the last compare
+/// fails; None when no row is left for it, where the last value is all that can reach and needs
+/// no compare.
+priv fn pat_chain(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    tree_op: u64,
+    move rows: Vec<DecisionRow>,
+    g: PatGroups,
+    probe: PatTest,
+    cases: Vec<PatCase>,
+    mut fuel: u64,
+) -> Option<PatGoOn> fails { blood.Rejected, blood.Unsupported } {
+    let inner = DecisionEnv { split: true, ..d.clone() }
+    let disjoint = pat_disjoint_consume_cases(cases, probe.place, d.columns, pat_rows_have_guard(rows))
+    for k in 0..g.members.len() {
+        let yes = pat_group_rows(rows, g, k)
+        if k + 1 == g.members.len() && g.rest.len() == 0 {
+            // Only the first compare still stands where the switched values above it are read.
+            let next_cases = if k == 0 { cases } else { disjoint }
+            pat_tree_rows_from(env, mut s, inner, tree_op, move yes, next_cases, mut fuel)?
+            return .None
+        }
+        let cmp = pat_value_cond(rows[g.members[k][0]].tests[0].op, site(d.origin))?
+        let cond = pat_cond(env, mut s, d, probe.place, cmp)?
+        let .Some((y, n)) = v_branch(env, mut s, cond, d.origin)? else { return .None }
+        s.b.enter(y)?
+        pat_tree_rows_from(env, mut s, inner, tree_op, move yes, disjoint, mut fuel)?
+        s.b.at = .None
+        s.b.enter(n)?
+    }
+    .Some(pat_group_rest(move rows, g, move disjoint))
+}
+
+/// The decision tree over `rows`, written from the builder's block: each test once, each leaf's
+/// binds where it is reached, then a jump to the block it names. Nothing is copied: an arm's body
+/// is one block every leaf that picks it jumps to. Only the side a test takes is a call, as deep
+/// as the patterns nest; the rows a failed test or guard goes on to are the loop's next turn, so a
+/// match of N arms holds one frame and one copy of its rows, not N of each (#122).
+pub fn pat_tree(env: Env, mut s: State, d: DecisionEnv, rows: Vec<DecisionRow>, cases: Vec<PatCase>, mut fuel: u64) fails { blood.Rejected, blood.Unsupported } {
+    pat_tree_rows(env, mut s, d, move rows.clone(), cases, mut fuel)?
+}
+
+/// `pat_tree` over rows it owns: a switch or chain hands each subtree the rows it just built and
+/// the loop the rows its default goes on to, so no row is copied again on the way down.
+priv fn pat_tree_rows(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    move rows: Vec<DecisionRow>,
+    cases: Vec<PatCase>,
+    mut fuel: u64,
+) fails { blood.Rejected, blood.Unsupported } {
+    let tree_op = s.b.g.ops.rows.len()
+    pat_tree_rows_from(env, mut s, d, tree_op, move rows, cases, mut fuel)?
+}
+
+/// Internal `pat_tree_rows` carrying `tree_op`, the first CFG op index of the enclosing tree.
+priv fn pat_tree_rows_from(
+    env: Env,
+    mut s: State,
+    d: DecisionEnv,
+    tree_op: u64,
+    move rows: Vec<DecisionRow>,
+    cases: Vec<PatCase>,
+    mut fuel: u64,
+) fails { blood.Rejected, blood.Unsupported } {
+    let todo: Vec<DecisionRow> = move rows
+    let reads: Vec<PatCase> = cases.clone()
+    let from: u64 = 0
+    // Once a guard or switch has divided the rows here, what goes on is no longer the match's
+    // first decision.
+    let here = d.clone()
+    loop {
+        if fuel == 0 { fail gap(site(d.origin), blood.Feature.Budget) }
+        fuel -= 1
+        if s.b.is_dead() { return }
+        if from >= todo.len() {
+            v_at(mut s, d.origin.id.to_u32())
+            s.b.end(blood.cfg.Term.Unreachable)?
+            return
+        }
+        if todo[from].tests.len() == 0 {
+            // A guard that fails goes on to the rows below it, which read the root again.
+            if !pat_guard_leaf(env, mut s, d, todo[from], reads)? { return }
+            from += 1
+            reads = []
+            here.split = true
+            continue
+        }
+        if from != 0 {
+            let tail: Vec<DecisionRow> = Vec.with_capacity(todo.len() - from)
+            let i: u64 = 0
+            for row in move todo {
+                if i >= from { tail.push(move row) }
+                i += 1
+            }
+            todo = move tail
+            from = 0
+        }
+        let probe = todo[0].tests[0].clone()
+        let g = pat_groups(todo, probe)
+        let next = if pat_switches(s, probe, g) {
+            pat_switch(env, mut s, here, tree_op, move todo, g, probe, reads, mut fuel)?
+        } else {
+            pat_chain(env, mut s, here, tree_op, move todo, g, probe, reads, mut fuel)?
+        }
+        let go = match move next { Option.Some { value } => value, Option.None => return }
+        let PatGoOn { rows: left, cases: carried } = move go
+        todo = move left
+        reads = move carried
+        here.split = true
+    }
+}
+
+/// Pair each guard-view local with the arm-body local bound from the same pattern place so
+/// `cfg_range` carries read-only guard bounds into the arm body (skipping mutated locals).
+priv fn pat_record_guard_aliases(mut s: State, views: PatLeaf, leaf: PatLeaf) {
+    let added = false
+    if views.binds.len() == leaf.binds.len() {
+        for i in 0..views.binds.len() {
+            let vb = views.binds[i]
+            let lb = leaf.binds[i]
+            if vb.local != lb.local && vb.path.len() == lb.path.len()
+                && pat_prefix(vb.path, lb.path)
+            {
+                s.guard_aliases.push(GuardBindAlias { view_local: vb.local, arm_local: lb.local })
+                added = true
+            }
+        }
+    }
+    if views.reads.len() == leaf.reads.len() {
+        for i in 0..views.reads.len() {
+            let vr = views.reads[i]
+            let lr = leaf.reads[i]
+            if vr.local != lr.local && pat_same_local(vr.place.local, lr.place.local)
+                && vr.place.path.len() == lr.place.path.len()
+                && pat_prefix(vr.place.path, lr.place.path)
+            {
+                s.guard_aliases.push(GuardBindAlias { view_local: vr.local, arm_local: lr.local })
+                added = true
+            }
+        }
+    }
+    if added { s.refine_cache = .None }
+}
+
+/// A row's leaf: its binds, then its block, or its guard. True when the guard can fail: the
+/// builder is then where a failed guard goes on to the rows below (pat_tree). The guard reads
+/// views of the row's bindings; the leaf's own binds, which may take what they bind, run only
+/// once it holds, so a failed guard leaves the scrutinee whole. A row below that shares the guard
+/// (another alternative of the same or-pattern) reaches its own copy of it (pat_close_guards), so
+/// the graph stays acyclic.
+pub fn pat_guard_leaf(env: Env, mut s: State, d: DecisionEnv, row: DecisionRow, cases: Vec<PatCase>) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let leaf = row.leaf
+    let .Some(guard) = row.guard else {
+        pat_leaf_binds(env, mut s, d, leaf, cases)?
+        if !s.b.is_dead() {
+            v_at(mut s, d.origin.id.to_u32())
+            s.b.end(blood.cfg.Term.Goto { to: leaf.to })?
+        }
+        return false
+    }
+    pat_leaf_binds(env, mut s, d, guard.views, cases)?
+    if s.b.is_dead() { return false }
+    let gi = guard.id.to_u64()
+    // The first leaf runs the guard as written; each later one runs a copy made once the guard's
+    // code is complete, entered from a pad the close ends.
+    let from = if s.pat_guards[gi].exits.len() == 0 { s.pat_guards[gi].entry } else { s.b.new_block() }
+    v_at(mut s, d.origin.id.to_u32())
+    s.b.end(blood.cfg.Term.Goto { to: from })?
+    let exit = PatGuardExit { from, yes: s.b.new_block(), no: s.b.new_block() }
+    s.pat_guards[gi].exits.push(exit)
+    s.b.enter(exit.yes)?
+    // From the root, not the switched value: the rows a failed guard goes on to read the root
+    // again, so the switched value only lends, and a bind into it could not be moved.
+    pat_leaf_binds(env, mut s, d, leaf, [])?
+    if !s.b.is_dead() {
+        pat_record_guard_aliases(mut s, guard.views, leaf)
+        v_at(mut s, d.origin.id.to_u32())
+        s.b.end(blood.cfg.Term.Goto { to: leaf.to })?
+    }
+    s.b.at = .None
+    s.b.enter(exit.no)?
+    true
+}
+
+/// Ends each guard from `first` on: true goes to the pad that binds its leaf's locals, false to
+/// where the leaf that reached it goes on. The first leaf reaches the guard as written; each later one (another
+/// alternative of an or-pattern) reaches a fresh copy of it, entered from its pad.
+pub fn pat_close_guards(env: Env, mut s: State, first: u64, origin: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let saved = s.b.at
+    let span: Option<u32> = .Some(origin.id.to_u32())
+    for gi in first..s.pat_guards.len() {
+        let g = s.pat_guards[gi].clone()
+        let (.Some(tested), .Some(cond)) = (g.tested, g.cond) else {
+            // A guard that never finishes: every later leaf runs the one as written.
+            for k in 1..g.exits.len() {
+                s.b.at = Option.Some(g.exits[k].from)
+                s.b.span = span
+                s.b.end(blood.cfg.Term.Goto { to: g.entry })?
+            }
+            continue
+        }
+        for k in 1..g.exits.len() {
+            let m = s.b.copy_region(g.entry, tested)? ?? fail missing(site(origin), blood.Construct.Guard)
+            s.b.at = Option.Some(g.exits[k].from)
+            s.b.span = span
+            s.b.end(blood.cfg.Term.Goto { to: m.block(g.entry) })?
+            s.b.at = Option.Some(m.block(tested))
+            s.b.end(blood.cfg.Term.Branch { cond: m.temp(cond), yes: g.exits[k].yes, no: g.exits[k].no })?
+        }
+        // A guard no leaf reaches still ends: both ways go to a block nothing enters.
+        let (yes, no) = if g.exits.len() != 0 { (g.exits[0].yes, g.exits[0].no) } else {
+            let dead = s.b.new_block()
+            s.b.blocks[blood.Ordinal.index(dead)].term = blood.cfg.Term.Unreachable
+            (dead, dead)
+        }
+        s.b.at = Option.Some(tested)
+        s.b.span = span
+        s.b.end(blood.cfg.Term.Branch { cond, yes, no })?
+    }
+    s.b.at = saved
+}
+/// The bindings of a successful pattern and the storage the pattern was taken from.
+pub fn pat_locals(root: u32, bindings: Vec<PatBind>) -> Vec<blood.LocalId> {
+    let locals: Vec<blood.LocalId> = [blood.Ordinal.of(root.to_u64())]
+    for b in bindings { locals.push(blood.Ordinal.of(b.binding.local.to_u64())) }
+    locals
+}
+
+/// An arm can unwind while it is being checked, but its normal exit waits for the
+/// join to read the tail. Keep the locals on the unwind stack only for this arm.
+pub fn pat_arm_expr(env: Env, mut s: State, req: Request, locals: Vec<blood.LocalId>) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    if locals.len() == 0 { return expr(env, mut s, req)? }
+    let depth = s.b.open_scope(locals.clone())
+    let n = try { expr(env, mut s, req)? } catch {
+        other => { s.b.unwinds.truncate(depth); fail other }
+    }
+    s.b.unwinds.truncate(depth)
+    n
+}
+
+/// An arm's or branch's end: the block its value leaves from (None when it never finishes).
+pub struct VArmEnd { at: Option<blood.cfg.BlockId>, n: u32, locals: Vec<blood.LocalId> = [] }
+
+/// Ends the branch being written with value `n`, its join written once the arms' type settles.
+pub fn v_arm_end(mut s: State, n: u32) -> VArmEnd {
+    let at = s.b.at
+    s.b.at = Option.None
+    VArmEnd { at, n }
+}
+
+/// Outer `TyNode.View` depth of `id` (following bound `Infer` links), its peeled head `TyId`, and
+/// whether that peeled head is still an unbound `TyNode.Infer`.
+priv fn open_view_depth(mut s: State, id: blood.TyId, at: blood.Site) -> (u64, blood.TyId, bool) fails { blood.Unsupported } {
+    let cur = elab_head(mut s, id)
+    let depth = 0u64
+    for _ in 0..s.b.g.types.nodes.len() {
+        match ty_view_elem(s.b.g.types, cur, at)? {
+            .Some(elem) => {
+                depth += 1
+                cur = elab_head(mut s, elem)
+            }
+            .None => break
+        }
+    }
+    let idx = blood.Ordinal.index(cur)
+    let is_infer = idx < s.b.g.types.nodes.len() && s.b.g.types.nodes[idx] is blood.TyNode.Infer
+    (depth, cur, is_infer)
+}
+
+/// Like `v_join_ends`, taking the join's `Rel` so open arms (or arms still open after a later arm
+/// closes `t`) that may differ in outer `view` depth defer `v_value_as` (`CoerceKind.Plain`,
+/// matching `v_feed_scoped`) inside each arm's block before `scope_end(e.locals)`.
+priv fn v_join_ends_rel(env: Env, mut s: State, ends: Vec<VArmEnd>, t: blood.TyId, rel: Rel, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    let open = ty_open(mut s, t)
+    let ty: blood.TyId = if open { blood.Ordinal.of(0) } else { t }
+    let at = site(origin)
+    let (t_depth, t_head, t_infer) = open_view_depth(mut s, t, at)?
+    let join = s.b.new_join(ty)
+    for e in ends {
+        s.b.at = e.at
+        if !s.b.is_dead() && !v_is_dead(s, e.n) && !open {
+            elab_settle_place_ty(mut s, e.n)?
+        }
+        if !s.b.is_dead() && !(closed_ty(s, e.n) is .Some(nt) && ty_is_never(s.b.g.types, nt)) {
+            let val = if !v_is_dead(s, e.n) {
+                let arm_ty = node_ty(mut s, e.n)?
+                if open || ty_open(mut s, arm_ty) {
+                    let (a_depth, a_head, a_infer) = open_view_depth(mut s, arm_ty, at)?
+                    let may_differ = a_depth != t_depth
+                        || (rel is Rel.Read && (a_infer || t_infer) && a_head != t_head)
+                    if may_differ {
+                        elab_defer_coerce(mut s, e.n, t, .View, .Plain, v_origin(s, e.n))?
+                    } else {
+                        e.n
+                    }
+                } else {
+                    e.n
+                }
+            } else {
+                e.n
+            }
+            v_feed_scoped(env, mut s, join, val, ty, e.locals)?
+        }
+        s.b.at = Option.None
+    }
+    let out = v_join_val(mut s, join, ty, origin)?
+    if open { elab_set_node_ty(mut s, out, t)? }
+    v_typed(mut s, out, t)
+}
+
+/// The join of `ends`, each value coerced to `t` as it leaves its block: the value, open when `t`
+/// is. Open joins feed arms through a `Unit` placeholder, then give the result temp `t` itself
+/// (retyped to the closed type once it settles).
+pub fn v_join_ends(env: Env, mut s: State, ends: Vec<VArmEnd>, t: blood.TyId, origin: std.meta.Expr) -> u32 fails { blood.Unsupported } {
+    v_join_ends_rel(env, mut s, ends, t, Rel.Write, origin)?
+}

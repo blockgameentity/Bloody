@@ -1,0 +1,516 @@
+/// EBNF/GBNF AST, lexer, escape/char-class decoding, and recursive-descent parser.
+namespace grammar;
+
+// ============================================================================
+// EBNF / GBNF AST & Recursive-Descent Parser + Bytecode Lowering
+// ============================================================================
+
+@derive(Copy)
+priv enum EbnfNodeKind {
+    Empty,
+    Lit { off: u32, len: u32 },
+    Bitmap { bm: [u64; 4], utf8_dot: bool },
+    Ref { rule_idx: u32 },
+    Seq { off: u32, len: u32 },
+    Alt { off: u32, len: u32 },
+    Rep { child: u32, qmin: u32, qmax: u32 },
+}
+
+priv struct EbnfAst {
+    priv rule_names: Vec<str>,
+    priv rule_index: std.Map<str, u32>,
+    priv rule_roots: Vec<i32>,
+    priv nodes: Vec<EbnfNodeKind>,
+    priv child_lists: Vec<u32>,
+    priv lit_bytes: Vec<u8>,
+}
+
+priv struct EbnfLexer {
+    priv src: Vec<u8>,
+    priv pos: u64,
+    priv end: u64,
+}
+
+@inline
+priv fn is_ebnf_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+@inline
+priv fn is_ebnf_ident_cont(b: u8) -> bool {
+    is_ebnf_ident_start(b) || (b >= '0' && b <= '9') || b == '-'
+}
+
+priv fn ebnf_skip_ws_inline(mut lx: EbnfLexer) {
+    while lx.pos < lx.end {
+        let c: u8 = lx.src[lx.pos];
+        if c == ' ' || c == '\t' {
+            lx.pos += 1u64;
+        } else if c == '#' {
+            while lx.pos < lx.end && lx.src[lx.pos] != '\n' {
+                lx.pos += 1u64;
+            };
+        } else {
+            break
+        };
+    };
+}
+
+/// Skip whitespace & comments across newlines ONLY when the next non-blank line does NOT start a new `ident ::=` rule!
+priv fn ebnf_skip_ws_cont(mut lx: EbnfLexer) {
+    loop {
+        ebnf_skip_ws_inline(mut lx);
+        if lx.pos >= lx.end { return };
+        let c: u8 = lx.src[lx.pos];
+        if c != '\n' && c != '\r' { return };
+
+        // Look ahead past blank/comment lines to see if a new `rule ::=` or `rule =` begins
+        let p: u64 = lx.pos;
+        while p < lx.end {
+            let ch: u8 = lx.src[p];
+            if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+                p += 1u64;
+            } else if ch == '#' {
+                while p < lx.end && lx.src[p] != '\n' { p += 1u64; };
+            } else {
+                break
+            };
+        };
+        if p >= lx.end {
+            lx.pos = p;
+            return
+        };
+        if is_ebnf_ident_start(lx.src[p]) {
+            let q: u64 = p + 1u64;
+            while q < lx.end && is_ebnf_ident_cont(lx.src[q]) { q += 1u64; };
+            while q < lx.end && (lx.src[q] == ' ' || lx.src[q] == '\t') { q += 1u64; };
+            if q < lx.end && lx.src[q] == '=' {
+                return // Next line is `rule = ...`, stop before newline!
+            };
+            if q + 2u64 < lx.end && lx.src[q] == ':' && lx.src[q + 1u64] == ':' && lx.src[q + 2u64] == '=' {
+                return // Next line is `rule ::= ...`, stop before newline!
+            };
+        };
+        lx.pos = p;
+    };
+}
+
+priv fn ebnf_find_or_intern_rule(mut ast: EbnfAst, name: str) -> Option<u32> {
+    if ast.rule_index.lookup_str(name) is .Some(idx) {
+        return .Some(idx)
+    };
+    if ast.rule_names.len() >= 4096u64 { return .None };
+    let idx: u32 = ast.rule_names.len().to_u32();
+    ast.rule_names.push(name.clone());
+    ast.rule_roots.push(-1i32);
+    ast.rule_index.insert(name.clone(), idx);
+    .Some(idx)
+}
+
+priv fn ebnf_push_node(mut ast: EbnfAst, kind: EbnfNodeKind) -> Option<u32> {
+    if ast.nodes.len() >= 65536u64 { return .None };
+    let id: u32 = ast.nodes.len().to_u32();
+    ast.nodes.push(kind);
+    .Some(id)
+}
+
+priv fn ebnf_push_utf8_scalar(mut dst: Vec<u8>, cp: u32) -> bool {
+    if (cp >= 0xd800u32 && cp <= 0xdfffu32) || cp > 0x10ffffu32 { return false };
+    if cp < 0x80u32 {
+        dst.push(cp.to_u8());
+    } else if cp < 0x800u32 {
+        dst.push((0xc0u32 | (cp >> 6u32)).to_u8());
+        dst.push((0x80u32 | (cp & 0x3fu32)).to_u8());
+    } else if cp < 0x10000u32 {
+        dst.push((0xe0u32 | (cp >> 12u32)).to_u8());
+        dst.push((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8());
+        dst.push((0x80u32 | (cp & 0x3fu32)).to_u8());
+    } else {
+        dst.push((0xf0u32 | (cp >> 18u32)).to_u8());
+        dst.push((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8());
+        dst.push((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8());
+        dst.push((0x80u32 | (cp & 0x3fu32)).to_u8());
+    };
+    true
+}
+
+priv fn ebnf_parse_escape_bytes(mut lx: EbnfLexer, mut dst: Vec<u8>) -> bool {
+    if lx.pos >= lx.end { return false };
+    let esc: u8 = lx.src[lx.pos];
+    lx.pos += 1u64;
+    if esc == 'n' { dst.push('\n'); return true };
+    if esc == 'r' { dst.push('\r'); return true };
+    if esc == 't' { dst.push('\t'); return true };
+    if esc == '"' { dst.push('"'); return true };
+    if esc == '\'' { dst.push('\''); return true };
+    if esc == '\\' { dst.push('\\'); return true };
+    if esc == ']' { dst.push(']'); return true };
+    if esc == '[' { dst.push('['); return true };
+    if esc == '-' { dst.push('-'); return true };
+    if esc == '0' { dst.push(0u8); return true };
+    if esc == 'x' {
+        if lx.pos + 2u64 > lx.end { return false };
+        let h0: i32 = hex_val(lx.src[lx.pos]);
+        let h1: i32 = hex_val(lx.src[lx.pos + 1u64]);
+        if h0 < 0i32 || h1 < 0i32 { return false };
+        lx.pos += 2u64;
+        dst.push((h0 * 16i32 + h1).to_u8());
+        return true
+    };
+    if esc == 'u' {
+        if lx.pos + 4u64 > lx.end { return false };
+        let cp: u32 = 0u32;
+        for k in 0..4u64 {
+            let hv: i32 = hex_val(lx.src[lx.pos + k]);
+            if hv < 0i32 { return false };
+            cp = (cp << 4u32) | hv.to_u32();
+        };
+        lx.pos += 4u64;
+        return ebnf_push_utf8_scalar(mut dst, cp)
+    };
+    if esc == 'U' {
+        if lx.pos + 8u64 > lx.end { return false };
+        let cp: u32 = 0u32;
+        for k in 0..8u64 {
+            let hv: i32 = hex_val(lx.src[lx.pos + k]);
+            if hv < 0i32 { return false };
+            cp = (cp << 4u32) | hv.to_u32();
+        };
+        lx.pos += 8u64;
+        return ebnf_push_utf8_scalar(mut dst, cp)
+    };
+    // Reject unsupported letter/digit escapes (e.g. \d, \p, \P), controls, and non-ASCII bytes.
+    if (esc >= 'a' && esc <= 'z') || (esc >= 'A' && esc <= 'Z') || (esc >= '1' && esc <= '9')
+        || esc < 0x20u8 || esc >= 0x7fu8 {
+        return false
+    };
+    dst.push(esc);
+    true
+}
+
+priv fn ebnf_push_utf8_seq_node(mut ast: EbnfAst, seq: Utf8ByteSeq) -> Option<u32> {
+    let n: u64 = seq.len.to_u64();
+    if n == 0u64 { return .None };
+    let parts: Vec<u32> = Vec.with_capacity<u32>(n);
+    for i in 0..n {
+        let bm: [u64; 4] = [0u64; 4];
+        bm_set_range_raw(mut bm, seq.lo[i], seq.hi[i]);
+        let .Some(bn) = ebnf_push_node(mut ast, EbnfNodeKind.Bitmap { bm, utf8_dot: false }) else { return .None };
+        parts.push(bn);
+    };
+    if parts.len() == 1u64 { return .Some(parts[0]) };
+    let off: u32 = ast.child_lists.len().to_u32();
+    for i in 0..parts.len() { ast.child_lists.push(parts[i]); };
+    ebnf_push_node(mut ast, EbnfNodeKind.Seq { off, len: parts.len().to_u32() })
+}
+
+priv fn ebnf_parse_class_scalar(mut lx: EbnfLexer) -> Option<u32> {
+    if lx.pos >= lx.end { return .None };
+    let c0: u8 = lx.src[lx.pos];
+    if c0 == '\\' {
+        lx.pos += 1u64;
+        let tmp: Vec<u8> = [];
+        if !ebnf_parse_escape_bytes(mut lx, mut tmp) { return .None };
+        let .Some((cp, blen)) = decode_utf8_scalar_at(tmp.view_of(), 0u64, tmp.len()) else { return .None };
+        if blen != tmp.len() { return .None };
+        return .Some(cp)
+    };
+    let .Some((cp, blen)) = decode_utf8_scalar_at(lx.src.view_of(), lx.pos, lx.end) else { return .None };
+    lx.pos += blen;
+    .Some(cp)
+}
+
+priv fn ebnf_parse_char_class(mut lx: EbnfLexer, mut ast: EbnfAst) -> Option<u32> {
+    let neg: bool = false;
+    if lx.pos < lx.end && lx.src[lx.pos] == '^' {
+        neg = true;
+        lx.pos += 1u64;
+    };
+    if lx.pos >= lx.end { return .None };
+
+    let bm: [u64; 4] = [0u64; 4];
+    let mb_lo: Vec<u32> = [];
+    let mb_hi: Vec<u32> = [];
+    let closed: bool = false;
+    let first_ch: bool = true;
+
+    while lx.pos < lx.end {
+        let c0: u8 = lx.src[lx.pos];
+        if c0 == ']' && !first_ch {
+            closed = true;
+            lx.pos += 1u64;
+            break
+        };
+        first_ch = false;
+        if c0 == '[' && lx.pos + 1u64 < lx.end {
+            let c1: u8 = lx.src[lx.pos + 1u64];
+            if c1 == ':' || c1 == '.' || c1 == '=' { return .None };
+        };
+
+        let .Some(lo_cp) = ebnf_parse_class_scalar(mut lx) else { return .None };
+        let hi_cp: u32 = lo_cp;
+        if lx.pos + 1u64 < lx.end && lx.src[lx.pos] == '-' && lx.src[lx.pos + 1u64] != ']' {
+            lx.pos += 1u64;
+            let .Some(hcp) = ebnf_parse_class_scalar(mut lx) else { return .None };
+            if hcp < lo_cp { return .None };
+            hi_cp = hcp;
+        };
+
+        if lo_cp < 0x80u32 {
+            let asc_hi: u32 = if hi_cp < 0x80u32 { hi_cp } else { 0x7fu32 };
+            bm_set_range_raw(mut bm, lo_cp.to_u8(), asc_hi.to_u8());
+        };
+        if hi_cp >= 0x80u32 {
+            let mlo: u32 = if lo_cp < 0x80u32 { 0x80u32 } else { lo_cp };
+            mb_lo.push(mlo);
+            mb_hi.push(hi_cp);
+        };
+    };
+    if !closed { return .None };
+
+    if neg {
+        let inv_ascii: [u64; 4] = [0u64; 4];
+        for cu in 0u32..128u32 {
+            let cb: u8 = cu.to_u8();
+            if !char_in_bitmap(bm, cb) {
+                bm_set_raw(mut inv_ascii, cb);
+            };
+        };
+        if mb_lo.len() == 0u64 {
+            return ebnf_push_node(mut ast, EbnfNodeKind.Bitmap { bm: inv_ascii, utf8_dot: true })
+        };
+        let alts_n: Vec<u32> = [];
+        if (inv_ascii[0] | inv_ascii[1]) != 0u64 {
+            let .Some(bn) = ebnf_push_node(mut ast, EbnfNodeKind.Bitmap { bm: inv_ascii, utf8_dot: false }) else { return .None };
+            alts_n.push(bn);
+        };
+        let comp_lo: Vec<u32> = [];
+        let comp_hi: Vec<u32> = [];
+        complement_non_ascii_ranges(mb_lo.view_of(), mb_hi.view_of(), mut comp_lo, mut comp_hi);
+        let seqs: Vec<Utf8ByteSeq> = [];
+        for i in 0..comp_lo.len() { push_utf8_scalar_range(comp_lo[i], comp_hi[i], mut seqs); };
+        for si in 0..seqs.len() {
+            let .Some(sn) = ebnf_push_utf8_seq_node(mut ast, seqs[si]) else { return .None };
+            alts_n.push(sn);
+        };
+        if alts_n.len() == 0u64 { return .None };
+        if alts_n.len() == 1u64 { return .Some(alts_n[0]) };
+        let aoff_n: u32 = ast.child_lists.len().to_u32();
+        for i in 0..alts_n.len() { ast.child_lists.push(alts_n[i]); };
+        return ebnf_push_node(mut ast, EbnfNodeKind.Alt { off: aoff_n, len: alts_n.len().to_u32() })
+    };
+
+    let has_bm: bool = (bm[0] | bm[1] | bm[2] | bm[3]) != 0u64;
+    let alts: Vec<u32> = [];
+    if has_bm {
+        let .Some(bnode) = ebnf_push_node(mut ast, EbnfNodeKind.Bitmap { bm, utf8_dot: false }) else { return .None };
+        alts.push(bnode);
+    };
+    if mb_lo.len() > 0u64 {
+        let seqs: Vec<Utf8ByteSeq> = [];
+        for i in 0..mb_lo.len() { push_utf8_scalar_range(mb_lo[i], mb_hi[i], mut seqs); };
+        for si in 0..seqs.len() {
+            let .Some(sn) = ebnf_push_utf8_seq_node(mut ast, seqs[si]) else { return .None };
+            alts.push(sn);
+        };
+    };
+    if alts.len() == 0u64 { return .None };
+    if alts.len() == 1u64 { return .Some(alts[0]) };
+    let aoff: u32 = ast.child_lists.len().to_u32();
+    for ai in 0..alts.len() { ast.child_lists.push(alts[ai]); };
+    ebnf_push_node(mut ast, EbnfNodeKind.Alt { off: aoff, len: alts.len().to_u32() })
+}
+
+priv fn ebnf_parse_alt(mut lx: EbnfLexer, mut ast: EbnfAst, depth: u32) -> Option<u32> {
+    if depth > 64u32 { return .None };
+    let .Some(first) = ebnf_parse_seq(mut lx, mut ast, depth) else { return .None };
+    let branches: Vec<u32> = [first];
+    loop {
+        ebnf_skip_ws_cont(mut lx);
+        if lx.pos >= lx.end || lx.src[lx.pos] != '|' { break };
+        lx.pos += 1u64;
+        ebnf_skip_ws_cont(mut lx);
+        let .Some(nxt) = ebnf_parse_seq(mut lx, mut ast, depth) else { return .None };
+        branches.push(nxt);
+    };
+    if branches.len() == 1u64 { return .Some(branches[0]) };
+    let off: u32 = ast.child_lists.len().to_u32();
+    for i in 0..branches.len() { ast.child_lists.push(branches[i]); };
+    ebnf_push_node(mut ast, EbnfNodeKind.Alt { off, len: branches.len().to_u32() })
+}
+
+priv fn ebnf_parse_seq(mut lx: EbnfLexer, mut ast: EbnfAst, depth: u32) -> Option<u32> {
+    let items: Vec<u32> = [];
+    loop {
+        ebnf_skip_ws_cont(mut lx);
+        if lx.pos >= lx.end { break };
+        let c: u8 = lx.src[lx.pos];
+        if c == '|' || c == ')' || c == ';' || c == '\n' || c == '\r' {
+            break
+        };
+        let .Some(term) = ebnf_parse_term(mut lx, mut ast, depth) else { return .None };
+        items.push(term);
+    };
+    if items.len() == 0u64 {
+        return ebnf_push_node(mut ast, EbnfNodeKind.Empty)
+    };
+    // Fuse adjacent `Lit` items so split literals (`"<tool" "00" ">"`) lower as one literal.
+    let fused: Vec<u32> = Vec.with_capacity<u32>(items.len());
+    let ii: u64 = 0u64;
+    while ii < items.len() {
+        let id0: u32 = items[ii];
+        if ast.nodes[id0.to_u64()] is .Lit { off: o0, len: l0 } {
+            let jj: u64 = ii + 1u64;
+            while jj < items.len() && (ast.nodes[items[jj].to_u64()] is .Lit { .. }) {
+                jj += 1u64;
+            };
+            if jj == ii + 1u64 {
+                fused.push(id0);
+            } else {
+                let noff: u32 = ast.lit_bytes.len().to_u32();
+                let nlen: u32 = 0u32;
+                let kk: u64 = ii;
+                while kk < jj {
+                    if ast.nodes[items[kk].to_u64()] is .Lit { off: ok, len: lk } {
+                        let ks: u64 = ok.to_u64();
+                        let ke: u64 = ks + lk.to_u64();
+                        for bp in ks..ke {
+                            let bch: u8 = ast.lit_bytes[bp];
+                            ast.lit_bytes.push(bch);
+                        };
+                        nlen += lk;
+                    };
+                    kk += 1u64;
+                };
+                let _ = o0; let _ = l0;
+                let .Some(fnid) = ebnf_push_node(mut ast, EbnfNodeKind.Lit { off: noff, len: nlen }) else { return .None };
+                fused.push(fnid);
+            };
+            ii = jj;
+        } else {
+            fused.push(id0);
+            ii += 1u64;
+        };
+    };
+    if fused.len() == 1u64 {
+        return .Some(fused[0])
+    };
+    let off: u32 = ast.child_lists.len().to_u32();
+    for i in 0..fused.len() { ast.child_lists.push(fused[i]); };
+    ebnf_push_node(mut ast, EbnfNodeKind.Seq { off, len: fused.len().to_u32() })
+}
+
+priv fn ebnf_parse_term(mut lx: EbnfLexer, mut ast: EbnfAst, depth: u32) -> Option<u32> {
+    let c: u8 = lx.src[lx.pos];
+    let atom_opt: Option<u32> = if c == '"' || c == '\'' {
+        let qch: u8 = c;
+        lx.pos += 1u64;
+        let off: u32 = ast.lit_bytes.len().to_u32();
+        let closed: bool = false;
+        while lx.pos < lx.end {
+            let ch: u8 = lx.src[lx.pos];
+            if ch == qch {
+                lx.pos += 1u64;
+                closed = true;
+                break
+            };
+            if ch == '\\' {
+                lx.pos += 1u64;
+                if !ebnf_parse_escape_bytes(mut lx, mut ast.lit_bytes) { return .None };
+            } else {
+                ast.lit_bytes.push(ch);
+                lx.pos += 1u64;
+            };
+        };
+        if !closed { return .None };
+        let blen: u32 = ast.lit_bytes.len().to_u32() - off;
+        if blen == 0u32 {
+            ebnf_push_node(mut ast, EbnfNodeKind.Empty)
+        } else {
+            ebnf_push_node(mut ast, EbnfNodeKind.Lit { off, len: blen })
+        }
+    } else if c == '[' {
+        lx.pos += 1u64;
+        ebnf_parse_char_class(mut lx, mut ast)
+    } else if c == '.' {
+        lx.pos += 1u64;
+        let dot_bm: [u64; 4] = [0u64; 4];
+        bm_set_range_raw(mut dot_bm, 0x00u8, 0x7fu8);
+        ebnf_push_node(mut ast, EbnfNodeKind.Bitmap { bm: dot_bm, utf8_dot: true })
+    } else if c == '(' {
+        lx.pos += 1u64;
+        ebnf_skip_ws_cont(mut lx);
+        let .Some(inner) = ebnf_parse_alt(mut lx, mut ast, depth + 1u32) else { return .None };
+        ebnf_skip_ws_cont(mut lx);
+        if lx.pos >= lx.end || lx.src[lx.pos] != ')' { return .None };
+        lx.pos += 1u64;
+        .Some(inner)
+    } else if is_ebnf_ident_start(c) {
+        let s: u64 = lx.pos;
+        lx.pos += 1u64;
+        while lx.pos < lx.end && is_ebnf_ident_cont(lx.src[lx.pos]) {
+            lx.pos += 1u64;
+        };
+        let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lx.pos - s);
+        for k in s..lx.pos { nb.push_byte(lx.src[k]); };
+        let name_opt: Option<str> = try { .Some(nb.to_str()?) } catch { std.Malformed { .. } => .None };
+        let .Some(rname) = name_opt else { return .None };
+        let .Some(ridx) = ebnf_find_or_intern_rule(mut ast, rname) else { return .None };
+        ebnf_push_node(mut ast, EbnfNodeKind.Ref { rule_idx: ridx })
+    } else {
+        return .None
+    };
+
+    let .Some(atom) = atom_opt else { return .None };
+    if lx.pos >= lx.end { return .Some(atom) };
+    let q: u8 = lx.src[lx.pos];
+    if q == '?' {
+        lx.pos += 1u64;
+        return ebnf_push_node(mut ast, EbnfNodeKind.Rep { child: atom, qmin: 0u32, qmax: 1u32 })
+    };
+    if q == '*' {
+        lx.pos += 1u64;
+        return ebnf_push_node(mut ast, EbnfNodeKind.Rep { child: atom, qmin: 0u32, qmax: NO_BOUND })
+    };
+    if q == '+' {
+        lx.pos += 1u64;
+        return ebnf_push_node(mut ast, EbnfNodeKind.Rep { child: atom, qmin: 1u32, qmax: NO_BOUND })
+    };
+    if q == '{' {
+        lx.pos += 1u64;
+        let n1_u64: u64 = 0u64;
+        let has1: bool = false;
+        while lx.pos < lx.end && lx.src[lx.pos] >= '0' && lx.src[lx.pos] <= '9' {
+            n1_u64 = n1_u64 * 10u64 + (lx.src[lx.pos] - '0').to_u64();
+            if n1_u64 > 256u64 { return .None };
+            has1 = true;
+            lx.pos += 1u64;
+        };
+        if !has1 || lx.pos >= lx.end { return .None };
+        let n1: u32 = n1_u64.to_u32();
+        if lx.src[lx.pos] == '}' {
+            lx.pos += 1u64;
+            return ebnf_push_node(mut ast, EbnfNodeKind.Rep { child: atom, qmin: n1, qmax: n1 })
+        };
+        if lx.src[lx.pos] == ',' {
+            lx.pos += 1u64;
+            if lx.pos < lx.end && lx.src[lx.pos] == '}' {
+                lx.pos += 1u64;
+                return ebnf_push_node(mut ast, EbnfNodeKind.Rep { child: atom, qmin: n1, qmax: NO_BOUND })
+            };
+            let n2_u64: u64 = 0u64;
+            let has2: bool = false;
+            while lx.pos < lx.end && lx.src[lx.pos] >= '0' && lx.src[lx.pos] <= '9' {
+                n2_u64 = n2_u64 * 10u64 + (lx.src[lx.pos] - '0').to_u64();
+                if n2_u64 > 256u64 { return .None };
+                has2 = true;
+                lx.pos += 1u64;
+            };
+            if !has2 || lx.pos >= lx.end || lx.src[lx.pos] != '}' || n2_u64 < n1_u64 { return .None };
+            lx.pos += 1u64;
+            return ebnf_push_node(mut ast, EbnfNodeKind.Rep { child: atom, qmin: n1, qmax: n2_u64.to_u32() })
+        };
+        return .None
+    };
+    .Some(atom)
+}

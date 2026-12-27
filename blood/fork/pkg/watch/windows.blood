@@ -1,0 +1,938 @@
+/// Native Windows recursive watcher backend (`ReadDirectoryChangesExW` / `ReadDirectoryChangesW`
+/// over a private IOCP). Zero C files, O(1) root attach (one kernel handle per root, no 50k-dir
+/// initial walk), pinned 64B-aligned `OVERLAPPED` + 63 KiB notify buffer per root, automatic
+/// per-root fallback to basic `ReadDirectoryChangesW`, ancestor-prefix `walk.Ignore` pruning,
+/// parent-directory `MODIFIED` suppression, ADS `:stream` filtering, `STATUS_NOTIFY_ENUM_DIR`
+/// overflow recovery, root deletion and silent root-rename detection, and zero-UAF `CancelIoEx`
+/// drain before closing handles or freeing pinned cells.
+///
+/// The record parsers (`parse_win_extended`, `parse_win_basic`), UTF-16LE decoder, ADS filter,
+/// path joiner, and completion classifier are pure and run on all OSes.
+namespace watch
+
+priv const WIN_ACTION_ADDED: u32 = 1u32
+priv const WIN_ACTION_REMOVED: u32 = 2u32
+priv const WIN_ACTION_MODIFIED: u32 = 3u32
+priv const WIN_ACTION_RENAMED_OLD: u32 = 4u32
+priv const WIN_ACTION_RENAMED_NEW: u32 = 5u32
+
+priv const WIN_ATTR_DIRECTORY: u32 = 0x0000_0010u32
+
+priv const WIN_EXT_HDR_BYTES: u64 = 84u64
+priv const WIN_BASIC_HDR_BYTES: u64 = 12u64
+
+priv const WIN_STATUS_NOTIFY_ENUM_DIR: u32 = 0x0000_010Cu32
+priv const WIN_STATUS_DELETE_PENDING: u32 = 0xC000_0056u32
+priv const WIN_STATUS_ACCESS_DENIED: u32 = 0xC000_0022u32
+priv const WIN_STATUS_INVALID_HANDLE: u32 = 0xC000_0008u32
+priv const WIN_STATUS_CANCELLED: u32 = 0xC000_0120u32
+
+priv const WIN_ERR_INVALID_FUNCTION: u32 = 1u32
+priv const WIN_ERR_ACCESS_DENIED: u32 = 5u32
+priv const WIN_ERR_INVALID_HANDLE: u32 = 6u32
+priv const WIN_ERR_NOT_SUPPORTED: u32 = 50u32
+priv const WIN_ERR_BAD_NETPATH: u32 = 53u32
+priv const WIN_ERR_UNEXP_NET_ERR: u32 = 59u32
+priv const WIN_ERR_NETNAME_DELETED: u32 = 64u32
+priv const WIN_ERR_INVALID_PARAMETER: u32 = 87u32
+priv const WIN_ERR_OPERATION_ABORTED: u32 = 995u32
+priv const WIN_ERR_NOTIFY_ENUM_DIR: u32 = 1022u32
+
+/// One parsed `FILE_NOTIFY_EXTENDED_INFORMATION` or `FILE_NOTIFY_INFORMATION` record.
+@derive(std.Eq, std.Show, Copy)
+priv struct WinNotifyRec {
+    priv action: u32,
+    priv attrs: u32,
+    priv has_attrs: bool,
+    priv name_off: u32,
+    priv name_bytes: u32,
+}
+
+/// Classification of one IOCP completion packet for a live root.
+@derive(std.Eq, std.Show, Copy)
+priv enum WinCompletionClass {
+    Data,
+    Overflow,
+    RootDeleted,
+    Cancelled,
+    Error,
+}
+
+/// Parses every valid `FILE_NOTIFY_EXTENDED_INFORMATION` record in `filled` into `out`.
+/// Guards `off + 84 <= filled.len` (so 1-char leaves `"a"` at 86 bytes are kept), even
+/// `FileNameLength`, in-bounds name slice, and forward 4-byte-aligned `NextEntryOffset`.
+priv fn parse_win_extended(filled: [u8], mut out: Vec<WinNotifyRec>) -> u64 {
+    out.clear()
+    let total: u64 = filled.len
+    let off: u64 = 0u64
+    while off + WIN_EXT_HDR_BYTES <= total {
+        let next_off: u64 = std.bytes.load_u32_le(filled, off).to_u64()
+        let action: u32 = std.bytes.load_u32_le(filled, off + 4u64)
+        let attrs: u32 = std.bytes.load_u32_le(filled, off + 56u64)
+        let name_bytes: u64 = std.bytes.load_u32_le(filled, off + 80u64).to_u64()
+        let name_start: u64 = off + WIN_EXT_HDR_BYTES
+        if (name_bytes & 1u64) != 0u64 || name_bytes > total - name_start {
+            break
+        }
+        out.push(WinNotifyRec {
+            action,
+            attrs,
+            has_attrs: true,
+            name_off: name_start.to_u32(),
+            name_bytes: name_bytes.to_u32(),
+        })
+        if next_off == 0u64 { break }
+        if (next_off & 3u64) != 0u64 || next_off < WIN_EXT_HDR_BYTES || next_off > total - off {
+            break
+        }
+        off += next_off
+    }
+    out.len()
+}
+
+/// Parses every valid basic `FILE_NOTIFY_INFORMATION` record in `filled` into `out`.
+priv fn parse_win_basic(filled: [u8], mut out: Vec<WinNotifyRec>) -> u64 {
+    out.clear()
+    let total: u64 = filled.len
+    let off: u64 = 0u64
+    while off + WIN_BASIC_HDR_BYTES <= total {
+        let next_off: u64 = std.bytes.load_u32_le(filled, off).to_u64()
+        let action: u32 = std.bytes.load_u32_le(filled, off + 4u64)
+        let name_bytes: u64 = std.bytes.load_u32_le(filled, off + 8u64).to_u64()
+        let name_start: u64 = off + WIN_BASIC_HDR_BYTES
+        if (name_bytes & 1u64) != 0u64 || name_bytes > total - name_start {
+            break
+        }
+        out.push(WinNotifyRec {
+            action,
+            attrs: 0u32,
+            has_attrs: false,
+            name_off: name_start.to_u32(),
+            name_bytes: name_bytes.to_u32(),
+        })
+        if next_off == 0u64 { break }
+        if (next_off & 3u64) != 0u64 || next_off < WIN_BASIC_HDR_BYTES || next_off > total - off {
+            break
+        }
+        off += next_off
+    }
+    out.len()
+}
+
+/// Decodes `name_bytes >> 1` UTF-16LE code units from `filled[name_off..]` into:
+/// - `rel_slash`: `'\\'` folded to `'/'` for `walk.Ignore` matching,
+/// - `rel_win`: `'/'` folded to `'\\'` for emitted Windows paths.
+/// Lone surrogates decode to `U+FFFD` so emitted paths are always valid UTF-8.
+priv fn decode_win_rel_utf16(
+    filled: [u8],
+    name_off: u64,
+    name_bytes: u64,
+    mut rel_slash: std.bytes.Bytes,
+    mut rel_win: std.bytes.Bytes,
+) {
+    rel_slash.clear()
+    rel_win.clear()
+    let units: u64 = name_bytes >> 1
+    let i: u64 = 0u64
+    while i < units {
+        let u: u16 = std.bytes.load_u16_le(filled, name_off + i * 2u64)
+        if u < 0x80u16 {
+            let b: u8 = u.to_u8()
+            rel_slash.push_byte(if b == '\\' { '/' } else { b })
+            rel_win.push_byte(if b == '/' { '\\' } else { b })
+            i += 1u64
+        } else if u >= 0xD800u16 && u <= 0xDBFFu16 {
+            if i + 1u64 < units {
+                let lo: u16 = std.bytes.load_u16_le(filled, name_off + (i + 1u64) * 2u64)
+                if lo >= 0xDC00u16 && lo <= 0xDFFFu16 {
+                    let cp: u32 = 0x10000u32
+                        + ((u.to_u32() - 0xD800u32) << 10)
+                        + (lo.to_u32() - 0xDC00u32)
+                    let _ = rel_slash.push_scalar(cp)
+                    let _ = rel_win.push_scalar(cp)
+                    i += 2u64
+                    continue
+                }
+            }
+            let _ = rel_slash.push_scalar(0xFFFDu32)
+            let _ = rel_win.push_scalar(0xFFFDu32)
+            i += 1u64
+        } else if u >= 0xDC00u16 && u <= 0xDFFFu16 {
+            let _ = rel_slash.push_scalar(0xFFFDu32)
+            let _ = rel_win.push_scalar(0xFFFDu32)
+            i += 1u64
+        } else {
+            let _ = rel_slash.push_scalar(u.to_u32())
+            let _ = rel_win.push_scalar(u.to_u32())
+            i += 1u64
+        }
+    }
+}
+
+/// True when the final path component of `rel_slash` contains `':'` (NTFS Alternate Data Stream
+/// such as `file.txt:Zone.Identifier`).
+priv fn win_leaf_has_ads_colon(rel_slash: [u8]) -> bool {
+    let i: u64 = rel_slash.len
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = rel_slash[i]
+        if b == '/' { return false }
+        if b == ':' { return true }
+    }
+    false
+}
+
+/// Stateless Win32 action -> coalescer kind mapping. Drops directory `FILE_ACTION_MODIFIED`
+/// storms (`(FileAttributes & 0x10) != 0`).
+priv fn win_action_kind(action: u32, attrs: u32, has_attrs: bool) -> Option<Kind> {
+    if action == WIN_ACTION_ADDED || action == WIN_ACTION_RENAMED_NEW {
+        .Some(Kind.Create)
+    } else if action == WIN_ACTION_REMOVED || action == WIN_ACTION_RENAMED_OLD {
+        .Some(Kind.Delete)
+    } else if action == WIN_ACTION_MODIFIED {
+        if has_attrs && (attrs & WIN_ATTR_DIRECTORY) != 0u32 {
+            .None
+        } else {
+            .Some(Kind.Update)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Joins a trimmed Windows display root (preserving `C:\` and never leaking `\\?\`) with a
+/// `\`-separated relative path into `out`.
+priv fn win_join_display_path(display_root: str, rel_win: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_str(display_root)
+    if rel_win.len > 0u64 {
+        if display_root.len > 0u64 {
+            let last: u8 = display_root.byte(display_root.len - 1u64)
+            if last != '\\' && last != '/' {
+                out.push_byte('\\')
+            }
+        }
+        out.push_bytes(rel_win)
+    }
+}
+
+priv fn is_win_root_dead_gle(gle: u32) -> bool {
+    gle == WIN_ERR_ACCESS_DENIED
+        || gle == WIN_ERR_INVALID_HANDLE
+        || gle == WIN_ERR_BAD_NETPATH
+        || gle == WIN_ERR_UNEXP_NET_ERR
+        || gle == WIN_ERR_NETNAME_DELETED
+}
+
+priv fn is_win_extended_fallback_gle(gle: u32) -> bool {
+    gle == WIN_ERR_INVALID_FUNCTION
+        || gle == WIN_ERR_NOT_SUPPORTED
+        || gle == WIN_ERR_INVALID_PARAMETER
+}
+
+/// Classifies an IOCP completion packet for a live root handle.
+priv fn classify_win_completion(
+    entry_internal: u64,
+    entry_transferred: u32,
+    ov: std.sys.WinWatchOverlapped,
+) -> WinCompletionClass {
+    let st: u32 = (entry_internal & 0xFFFF_FFFFu64).to_u32()
+    if st == WIN_STATUS_DELETE_PENDING
+        || st == WIN_STATUS_ACCESS_DENIED
+        || st == WIN_STATUS_INVALID_HANDLE
+        || (!ov.ok && is_win_root_dead_gle(ov.gle))
+    {
+        return .RootDeleted
+    }
+    let bytes: u32 = if ov.ok { ov.transferred } else { entry_transferred }
+    if (ov.ok && bytes == 0u32)
+        || (!ov.ok && ov.gle == WIN_ERR_NOTIFY_ENUM_DIR)
+        || st == WIN_STATUS_NOTIFY_ENUM_DIR
+    {
+        return .Overflow
+    }
+    if st == WIN_STATUS_CANCELLED || (!ov.ok && ov.gle == WIN_ERR_OPERATION_ABORTED) {
+        return .Cancelled
+    }
+    if ov.ok && bytes > 0u32 {
+        return .Data
+    }
+    .Error
+}
+
+priv fn win_u16_eq(a: Vec<u16>, b: Vec<u16>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ns_to_win_timeout_ms(ns: u64) -> u32 {
+    let ms: u64 = ns_to_ms_ceil(ns)
+    if ms >= 0xFFFF_FFFEu64 { 0xFFFF_FFFEu32 } else { ms.to_u32() }
+}
+
+/// Owned state for one watched Windows root handle (parallel to `WinWatch.paths`).
+/// Handles are boxed behind `std.Box` so `WinRootMeta` and `WinWatch` stay out of the inline-cell class.
+priv struct WinRootMeta {
+    priv root_id: u32,
+    priv handle: Option<std.Box<std.sys.WinWatchDir>>,
+    priv cell: Option<std.Box<std.sys.WinWatchCell>>,
+    priv buf_len: u32,
+    priv info_class: std.sys.WinWatchInfoClass,
+    priv in_flight: bool,
+    priv stopping: bool,
+    priv live: bool,
+    priv has_final_path: bool,
+}
+
+priv fn WinRootMeta.arm(m: WinRootMeta, buf_len: u32, info_class: std.sys.WinWatchInfoClass) -> Option<std.sys.WinWatchArmResult> needs { std.sys.Fs } {
+    if m.handle is .Some(dir) && m.cell is .Some(c) {
+        .Some(std.sys.pal_watch_win_arm(std.Box.view(dir), std.Box.view(c), buf_len, info_class))
+    } else {
+        .None
+    }
+}
+
+priv fn WinRootMeta.cancel(m: WinRootMeta) needs { std.sys.Fs } {
+    if m.handle is .Some(dir) && m.cell is .Some(c) {
+        let _ = std.sys.pal_watch_win_cancel(std.Box.view(dir), std.Box.view(c))
+    }
+}
+
+priv fn win_port_poll(slot: Option<std.Box<std.sys.WinWatchPort>>, timeout_ms: u32, mut out: Vec<std.sys.WinWatchCompletion>) -> std.sys.WinWatchPollResult needs { std.sys.Fs } {
+    if slot is .Some(v) {
+        std.sys.pal_watch_win_poll(std.Box.view(v), timeout_ms, mut out)
+    } else {
+        std.sys.WinWatchPollResult { ok: false, timed_out: false, count: 0u32, gle: WIN_ERR_INVALID_HANDLE }
+    }
+}
+
+/// Closes `dir` and frees `cell` when they are held (`free_cell` false keeps a cell the kernel
+/// may still write into).
+priv fn win_release(move dir: Option<std.sys.WinWatchDir>, move cell: Option<std.sys.WinWatchCell>, free_cell: bool) needs { std.sys.Fs } {
+    match move dir {
+        .Some(d) => std.sys.pal_watch_win_close_dir(move d),
+        .None => {},
+    }
+    match move cell {
+        .Some(c) => if free_cell { std.sys.pal_watch_win_cell_free(move c) },
+        .None => {},
+    }
+}
+
+/// Immutable display and normalized final path for one watched Windows root.
+priv struct WinRootPaths {
+    priv display_root: str,
+    priv final_path: Vec<u16>,
+}
+
+/// Owned Windows backend state: one private IOCP, attached root slots, and reusable buffers.
+pub struct WinWatch {
+    priv port: Option<std.Box<std.sys.WinWatchPort>>,
+    priv meta: Vec<WinRootMeta>,
+    priv paths: Vec<WinRootPaths>,
+    priv default_buf_len: u32,
+    priv completions: Vec<std.sys.WinWatchCompletion>,
+    priv copy_buf: std.bytes.Bytes,
+    priv recs: Vec<WinNotifyRec>,
+    priv rel_slash: std.bytes.Bytes,
+    priv rel_win: std.bytes.Bytes,
+    priv full_path: std.bytes.Bytes,
+}
+
+priv fn win_watch_with_port(move port: Option<std.sys.WinWatchPort>) -> WinWatch {
+    let slot: Option<std.Box<std.sys.WinWatchPort>> = match move port {
+        .Some(value) => .Some(std.Box.new(move value)),
+        .None => .None,
+    }
+    WinWatch {
+        port: move slot,
+        meta: Vec.with_capacity(4u64),
+        paths: Vec.with_capacity(4u64),
+        default_buf_len: std.sys.PAL_WATCH_WIN_BUF_CAP,
+        completions: Vec.with_capacity(32u64),
+        copy_buf: std.bytes.Bytes.with_capacity(4096u64),
+        recs: Vec.with_capacity(64u64),
+        rel_slash: std.bytes.Bytes.with_capacity(256u64),
+        rel_win: std.bytes.Bytes.with_capacity(256u64),
+        full_path: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+pub fn WinWatch.open() -> WinWatch needs { std.sys.Fs } fails { std.sys.IoError } {
+    win_watch_with_port(.Some(std.sys.pal_watch_win_iocp_create()?))
+}
+
+pub fn WinWatch.count(ww: WinWatch) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        if ww.meta[i].live && ww.meta[i].handle is .Some(_) { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+priv fn WinWatch.find_slot(ww: WinWatch, key: u64, ov_ptr: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        if ww.meta[i].root_id.to_u64() == key {
+            if ww.meta[i].cell is .Some(c) && std.Box.view(c).owns(ov_ptr) { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn WinWatch.arm_slot(mut ww: WinWatch, idx: u64) -> (bool, u32) needs { std.sys.Fs } {
+    if !ww.meta[idx].live || ww.meta[idx].stopping { return (false, WIN_ERR_INVALID_HANDLE) }
+    let info_class: std.sys.WinWatchInfoClass = ww.meta[idx].info_class
+    let res: std.sys.WinWatchArmResult = match ww.meta[idx].arm(ww.meta[idx].buf_len, info_class) {
+        .Some(v) => v,
+        .None => return (false, WIN_ERR_INVALID_HANDLE),
+    }
+    if res.armed {
+        ww.meta[idx].in_flight = true
+        return (true, 0u32)
+    }
+    if info_class is std.sys.WinWatchInfoClass.Extended && is_win_extended_fallback_gle(res.gle) {
+        ww.meta[idx].info_class = std.sys.WinWatchInfoClass.Basic
+        let retry: std.sys.WinWatchArmResult = match ww.meta[idx].arm(ww.meta[idx].buf_len, std.sys.WinWatchInfoClass.Basic) {
+            .Some(v) => v,
+            .None => return (false, WIN_ERR_INVALID_HANDLE),
+        }
+        if retry.armed {
+            ww.meta[idx].in_flight = true
+            return (true, 0u32)
+        }
+        return (false, retry.gle)
+    }
+    (false, res.gle)
+}
+
+pub fn WinWatch.attach(mut ww: WinWatch, mut core: Core, root_arg: str) -> Option<u32> needs { std.sys.Fs } {
+    if ww.port is .None { return .None }
+    let display_root: str = std.path.trim_dir_in(std.path.PathFlavor.Windows, root_arg)
+    if display_root.len == 0u64 { return .None }
+    let h_dir: std.sys.WinWatchDir = match std.sys.pal_watch_win_open_dir(display_root) {
+        .Some(h) => h,
+        .None => {
+            core.watch_errors += 1u64
+            return .None
+        },
+    }
+    let final_opt: Option<Vec<u16>> = std.sys.pal_watch_win_final_path(h_dir)
+    let has_final_path: bool = false
+    let final_path: Vec<u16> = match final_opt {
+        .Some(fp) => {
+            has_final_path = true
+            fp
+        },
+        .None => Vec.with_capacity(0u64),
+    }
+    // Idempotent attach: if this exact normalized directory is already watched live, reuse its id.
+    if has_final_path {
+        let i: u64 = 0u64
+        while i < ww.meta.len() {
+            if ww.meta[i].live && ww.meta[i].has_final_path && win_u16_eq(ww.paths[i].final_path, final_path) {
+                let dup_id: u32 = ww.meta[i].root_id
+                std.sys.pal_watch_win_close_dir(move h_dir)
+                return .Some(dup_id)
+            }
+            i += 1u64
+        }
+    }
+    let cell: std.sys.WinWatchCell = match std.sys.pal_watch_win_cell_alloc() {
+        .Some(c) => c,
+        .None => {
+            std.sys.pal_watch_win_close_dir(move h_dir)
+            core.watch_errors += 1u64
+            return .None
+        },
+    }
+    let root_id: u32 = core.alloc_root_id()
+    let associated: bool = ww.port is .Some(v) && std.sys.pal_watch_win_iocp_associate(h_dir, std.Box.view(v), root_id.to_u64())
+    if !associated {
+        std.sys.pal_watch_win_close_dir(move h_dir)
+        std.sys.pal_watch_win_cell_free(move cell)
+        core.watch_errors += 1u64
+        return .None
+    }
+    let idx: u64 = ww.meta.len()
+    ww.meta.push(WinRootMeta {
+        root_id,
+        handle: .Some(std.Box.new(move h_dir)),
+        cell: .Some(std.Box.new(move cell)),
+        buf_len: ww.default_buf_len,
+        info_class: std.sys.WinWatchInfoClass.Extended,
+        in_flight: false,
+        stopping: false,
+        live: true,
+        has_final_path,
+    })
+    ww.paths.push(WinRootPaths {
+        display_root: display_root.clone(),
+        final_path,
+    })
+    let (armed, _gle): (bool, u32) = ww.arm_slot(idx)
+    if !armed {
+        let h_back: Option<std.sys.WinWatchDir> = watch_box_take(mut ww.meta[idx].handle)
+        let c_back: Option<std.sys.WinWatchCell> = watch_box_take(mut ww.meta[idx].cell)
+        ww.meta.truncate(idx)
+        ww.paths.truncate(idx)
+        win_release(move h_back, move c_back, true)
+        core.watch_errors += 1u64
+        return .None
+    }
+    core.add_root_ignore(root_id, display_root)
+    .Some(root_id)
+}
+
+priv fn win_find_root_id(ww: WinWatch, root_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        if ww.meta[i].root_id == root_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Drops retired slots (`!live && !in_flight && handle is .None && cell is .None`) while
+/// preserving the ascending `root_id` order of the parallel `meta` and `paths` vectors.
+priv fn WinWatch.compact_dead_slots(mut ww: WinWatch) {
+    let n: u64 = ww.meta.len()
+    let kept: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let dead: bool = !ww.meta[i].live && !ww.meta[i].in_flight && ww.meta[i].handle is .None && ww.meta[i].cell is .None
+        if !dead {
+            if kept < i {
+                ww.meta.swap(kept, i)
+                ww.paths.swap(kept, i)
+            }
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    if kept < n {
+        ww.meta.truncate(kept)
+        ww.paths.truncate(kept)
+    }
+}
+
+/// Clears slot `idx`, releases its directory handle and (when `free_cell` is true) pinned cell,
+/// forgets its ignore rules in `core`, and compacts retired slots out of `meta` and `paths`.
+priv fn WinWatch.retire_idle_slot_no_delete(
+    mut ww: WinWatch,
+    mut core: Core,
+    idx: u64,
+    free_cell: bool,
+) needs { std.sys.Fs } {
+    let h: Option<std.sys.WinWatchDir> = watch_box_take(mut ww.meta[idx].handle)
+    let cell: Option<std.sys.WinWatchCell> = watch_box_take(mut ww.meta[idx].cell)
+    let root_id: u32 = ww.meta[idx].root_id
+    ww.meta[idx].in_flight = false
+    ww.meta[idx].stopping = true
+    ww.meta[idx].live = false
+    win_release(move h, move cell, free_cell)
+    core.forget_root(root_id)
+    ww.compact_dead_slots()
+}
+
+/// Clears slot `idx`, releases its directory handle and (when `free_cell` is true) pinned cell,
+/// optionally emits `Kind.Delete` for its display root, forgets its ignore rules in `core`, and
+/// compacts retired slots out of `meta` and `paths`.
+priv fn WinWatch.retire_idle_slot(
+    mut ww: WinWatch,
+    mut core: Core,
+    idx: u64,
+    free_cell: bool,
+    emit_delete: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if emit_delete {
+        let now: u64 = std.sys.Clock.now()
+        core.record(now, ww.paths[idx].display_root, Kind.Delete)
+    }
+    ww.retire_idle_slot_no_delete(mut core, idx, free_cell)
+}
+
+/// Immediately retires a root whose `in_flight` is already `false`, closing `hDir`, freeing
+/// `cell` (never called while an overlapped I/O is still in flight), forgetting its ignore rules,
+/// and compacting the slot.
+priv fn win_kill_idle_root(
+    mut ww: WinWatch,
+    mut core: Core,
+    idx: u64,
+    emit_delete: bool,
+) needs { std.sys.Fs, std.sys.Clock } {
+    ww.retire_idle_slot(mut core, idx, true, emit_delete)
+}
+
+/// Handles a failed `ReadDirectoryChanges*` re-arm for slot `idx`. A dead-root error retires the
+/// slot and emits `Kind.Delete`; any other failure leaves the slot disarmed, so it increments
+/// `watch_errors` and queues `Overflow` so the caller rescans instead of going silently blind.
+priv fn win_on_rearm_fail(
+    mut ww: WinWatch,
+    mut core: Core,
+    idx: u64,
+    gle: u32,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if is_win_root_dead_gle(gle) {
+        win_kill_idle_root(mut ww, mut core, idx, true)
+    } else {
+        core.watch_errors += 1u64
+        core.push_overflow(ww.meta[idx].root_id)
+    }
+}
+
+priv fn WinWatch.ingest_copied(
+    mut ww: WinWatch,
+    mut core: Core,
+    idx: u64,
+    info_class: std.sys.WinWatchInfoClass,
+) needs { std.sys.Clock } {
+    let filled: [u8] = ww.copy_buf.view_of()
+    let count: u64 = match info_class {
+        std.sys.WinWatchInfoClass.Extended => parse_win_extended(filled, mut ww.recs),
+        std.sys.WinWatchInfoClass.Basic => parse_win_basic(filled, mut ww.recs),
+    }
+    if count == 0u64 { return }
+    let root_id: u32 = ww.meta[idx].root_id
+    let now: u64 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < count {
+        let rec: WinNotifyRec = ww.recs[i]
+        i += 1u64
+        let kind: Kind = match win_action_kind(rec.action, rec.attrs, rec.has_attrs) {
+            .Some(k) => k,
+            .None => continue,
+        }
+        decode_win_rel_utf16(
+            filled,
+            rec.name_off.to_u64(),
+            rec.name_bytes.to_u64(),
+            mut ww.rel_slash,
+            mut ww.rel_win,
+        )
+        let rel_s: [u8] = ww.rel_slash.view_of()
+        if rel_s.len == 0u64 { continue }
+        if win_leaf_has_ads_colon(rel_s) { continue }
+        let is_dir: bool = rec.has_attrs && (rec.attrs & WIN_ATTR_DIRECTORY) != 0u32
+        if core.is_ignored_ancestors(root_id, rel_s, is_dir) { continue }
+        win_join_display_path(ww.paths[idx].display_root, ww.rel_win.view_of(), mut ww.full_path)
+        core.record(now, ww.full_path.view_of(), kind)
+    }
+}
+
+priv fn WinWatch.handle_completion(
+    mut ww: WinWatch,
+    mut core: Core,
+    comp: std.sys.WinWatchCompletion,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let idx: u64 = match ww.find_slot(comp.key, comp.ov_ptr) {
+        .Some(i) => i,
+        .None => return,
+    }
+    ww.meta[idx].in_flight = false
+    if ww.meta[idx].stopping || !ww.meta[idx].live { return }
+
+    let ov_opt: Option<std.sys.WinWatchOverlapped> = if ww.meta[idx].handle is .Some(dir) && ww.meta[idx].cell is .Some(c) {
+        .Some(std.sys.pal_watch_win_overlapped_result(std.Box.view(dir), std.Box.view(c)))
+    } else {
+        .None
+    }
+    let ov: std.sys.WinWatchOverlapped = match ov_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let cls: WinCompletionClass = classify_win_completion(comp.internal, comp.transferred, ov)
+    match cls {
+        WinCompletionClass.RootDeleted => {
+            win_kill_idle_root(mut ww, mut core, idx, true)
+        },
+        WinCompletionClass.Overflow => {
+            // Re-arm FIRST: if re-arm fails with a delete-pending/access-denied error, the root
+            // itself was deleted rather than genuinely overflowing.
+            let root_id: u32 = ww.meta[idx].root_id
+            let (armed, gle): (bool, u32) = ww.arm_slot(idx)
+            if !armed {
+                win_on_rearm_fail(mut ww, mut core, idx, gle)
+            } else {
+                core.push_overflow(root_id)
+            }
+        },
+        WinCompletionClass.Cancelled => {
+            let (armed, gle): (bool, u32) = ww.arm_slot(idx)
+            if !armed { win_on_rearm_fail(mut ww, mut core, idx, gle) }
+        },
+        WinCompletionClass.Data => {
+            let bytes: u64 = (if ov.ok && ov.transferred > 0u32 { ov.transferred } else { comp.transferred }).to_u64()
+            let used_class: std.sys.WinWatchInfoClass = ww.meta[idx].info_class
+            if ww.meta[idx].cell is .Some(c) { std.sys.pal_watch_win_cell_copy(std.Box.view(c), bytes, mut ww.copy_buf) }
+            let (armed, gle): (bool, u32) = ww.arm_slot(idx)
+            ww.ingest_copied(mut core, idx, used_class)
+            if !armed { win_on_rearm_fail(mut ww, mut core, idx, gle) }
+        },
+        WinCompletionClass.Error => {
+            core.watch_errors += 1u64
+            let (armed, gle): (bool, u32) = ww.arm_slot(idx)
+            if !armed { win_on_rearm_fail(mut ww, mut core, idx, gle) }
+        },
+    }
+}
+
+/// Cancels and drains one root slot until `in_flight == false` before closing `hDir`, freeing
+/// `cell` (even if `CancelIoEx` returned `ERROR_NOT_FOUND (1168)`), forgetting its ignore rules,
+/// and compacting the slot. Intentionally leaks `cell` only if IOCP itself fails so kernel memory
+/// can never be freed while in flight. Re-resolves the slot by `root_id` across drain iterations
+/// because completions for sibling roots can retire and compact earlier slots.
+priv fn win_detach_slot(mut ww: WinWatch, mut core: Core, idx: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let root_id: u32 = ww.meta[idx].root_id
+    ww.meta[idx].stopping = true
+    ww.meta[idx].live = false
+    let leak_cell: bool = false
+    if ww.meta[idx].in_flight && ww.meta[idx].handle is .Some(_) && ww.meta[idx].cell is .Some(_) {
+        ww.meta[idx].cancel()
+        let drain: Vec<std.sys.WinWatchCompletion> = Vec.with_capacity(16u64)
+        loop {
+            let .Some(cur_idx) = win_find_root_id(ww, root_id) else { break }
+            if !ww.meta[cur_idx].in_flight { break }
+            let pr: std.sys.WinWatchPollResult = win_port_poll(ww.port, std.sys.PAL_WATCH_WIN_INFINITE, mut drain)
+            if !pr.ok {
+                leak_cell = true
+                break
+            }
+            let k: u64 = 0u64
+            while k < drain.len() {
+                ww.handle_completion(mut core, drain[k])
+                k += 1u64
+            }
+        }
+    }
+    if win_find_root_id(ww, root_id) is .Some(cur_idx) {
+        ww.retire_idle_slot(mut core, cur_idx, !leak_cell, false)
+    } else {
+        core.forget_root(root_id)
+    }
+}
+
+/// First index in ascending-`root_id` `meta` with `root_id > detached_id`, given `cur` pointed at
+/// `detached_id` before `detach_slot` removed it (and possibly earlier sibling slots during drain).
+priv fn win_next_check_idx(meta: Vec<WinRootMeta>, cur: u64, detached_id: u32) -> u64 {
+    let i: u64 = if cur > meta.len() { meta.len() } else { cur }
+    while i > 0u64 && meta[i - 1u64].root_id > detached_id {
+        i -= 1u64
+    }
+    i
+}
+
+/// Checks `GetFinalPathNameByHandleW` on every live root once per active batch/poll; a moved
+/// root emits `Overflow` and cleanly cancels/drains/closes its directory handle.
+pub fn WinWatch.check_root_moves(mut ww: WinWatch, mut core: Core) needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        if ww.meta[i].live && !ww.meta[i].stopping && ww.meta[i].has_final_path {
+            let p: view WinRootPaths = ww.paths[i]
+            let moved: bool = ww.meta[i].handle is .Some(dir) && std.sys.pal_watch_win_final_path(std.Box.view(dir)) is .Some(now) && !win_u16_eq(now, p.final_path)
+            if moved {
+                let detached_id: u32 = ww.meta[i].root_id
+                core.push_overflow(detached_id)
+                win_detach_slot(mut ww, mut core, i)
+                i = win_next_check_idx(ww.meta, i, detached_id)
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv const WIN_PUMP_MAX_ROUNDS: u64 = 64u64
+
+pub fn WinWatch.pump(mut ww: WinWatch, mut core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if ww.port is .None { return 0u64 }
+    let got: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < WIN_PUMP_MAX_ROUNDS {
+        let pr: std.sys.WinWatchPollResult = win_port_poll(ww.port, 0u32, mut ww.completions)
+        if !pr.ok {
+            fail std.sys.io_of(std.sys.win32_error_to_errno(pr.gle), "GetQueuedCompletionStatusEx")
+        }
+        if pr.timed_out || ww.completions.len() == 0u64 { break }
+        let i: u64 = 0u64
+        while i < ww.completions.len() {
+            ww.handle_completion(mut core, ww.completions[i])
+            got += 1u64
+            i += 1u64
+        }
+        rounds += 1u64
+    }
+    got
+}
+
+pub fn WinWatch.poll_once(
+    mut ww: WinWatch,
+    mut core: Core,
+    timeout_ns: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if ww.port is .None { return 0u64 }
+    let ms: u32 = ns_to_win_timeout_ms(timeout_ns)
+    let pr: std.sys.WinWatchPollResult = win_port_poll(ww.port, ms, mut ww.completions)
+    if !pr.ok {
+        fail std.sys.io_of(std.sys.win32_error_to_errno(pr.gle), "GetQueuedCompletionStatusEx")
+    }
+    if pr.timed_out || ww.completions.len() == 0u64 {
+        return 0u64
+    }
+    let got: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ww.completions.len() {
+        ww.handle_completion(mut core, ww.completions[i])
+        got += 1u64
+        i += 1u64
+    }
+    // Drain any immediately queued completions without blocking.
+    got += ww.pump(mut core)?
+    got
+}
+
+/// Re-arms every live, non-stopping, disarmed root through `arm` and reports one `Overflow`
+/// per live, non-stopping root. A failed re-arm increments `watch_errors`; a dead-root error also
+/// retires the idle slot without emitting `Kind.Delete` (keeping `overflow` free of
+/// `std.sys.Clock`, matching `LinuxWatch.overflow`) and re-syncs the scan index after compaction,
+/// while a transient failure leaves the root live and disarmed for a later rescan.
+@inline
+priv fn win_overflow_with(
+    mut ww: WinWatch,
+    mut core: Core,
+    arm: (mut WinWatch, u64) -> (bool, u32),
+) needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        if !ww.meta[i].live || ww.meta[i].stopping {
+            i += 1u64
+            continue
+        }
+        let root_id: u32 = ww.meta[i].root_id
+        core.push_overflow(root_id)
+        if !ww.meta[i].in_flight {
+            let (armed, gle): (bool, u32) = arm(mut ww, i)
+            if !armed {
+                core.watch_errors += 1u64
+                if is_win_root_dead_gle(gle) {
+                    ww.retire_idle_slot_no_delete(mut core, i, true)
+                    i = win_next_check_idx(ww.meta, i, root_id)
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn WinWatch.overflow(mut ww: WinWatch, mut core: Core) needs { std.sys.Fs } {
+    win_overflow_with(mut ww, mut core, { (mut state: WinWatch, idx: u64) -> (bool, u32) =>
+        state.arm_slot(idx)
+    })
+}
+
+/// Re-arms every live, non-stopping, disarmed root through `arm`, routing failed arms through
+/// `win_on_rearm_fail` and re-syncing the scan index when a dead root is retired and compacted.
+@inline
+priv fn win_rescan_with(
+    mut ww: WinWatch,
+    mut core: Core,
+    arm: (mut WinWatch, u64) -> (bool, u32),
+) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        if ww.meta[i].live && !ww.meta[i].stopping && !ww.meta[i].in_flight {
+            let (armed, gle): (bool, u32) = arm(mut ww, i)
+            if !armed {
+                let root_id: u32 = ww.meta[i].root_id
+                win_on_rearm_fail(mut ww, mut core, i, gle)
+                if i < ww.meta.len() && ww.meta[i].root_id == root_id {
+                    i += 1u64
+                } else {
+                    i = win_next_check_idx(ww.meta, i, root_id)
+                }
+                continue
+            }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn WinWatch.rescan(mut ww: WinWatch, mut core: Core) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    win_rescan_with(mut ww, mut core, { (mut state: WinWatch, idx: u64) -> (bool, u32) =>
+        state.arm_slot(idx)
+    })
+}
+
+priv fn WinWatch.any_in_flight(ww: WinWatch) -> bool {
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        if ww.meta[i].in_flight { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Zero-UAF teardown: marks every root stopping, cancels every in-flight overlapped request,
+/// drains IOCP with `INFINITE` until every `in_flight` clears (even when `CancelIoEx` returns
+/// `ERROR_NOT_FOUND`), then closes every directory handle, frees every pinned cell, and closes
+/// the IOCP handle. Leaks a pinned cell only if IOCP itself fails to drain.
+pub fn WinWatch.close(mut ww: WinWatch) needs { std.sys.Fs } {
+    let port: std.sys.WinWatchPort = match watch_box_take(mut ww.port) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let i: u64 = 0u64
+    while i < ww.meta.len() {
+        ww.meta[i].stopping = true
+        ww.meta[i].live = false
+        if ww.meta[i].in_flight {
+            ww.meta[i].cancel()
+        }
+        i += 1u64
+    }
+    let drain: Vec<std.sys.WinWatchCompletion> = Vec.with_capacity(32u64)
+    let iocp_failed: bool = false
+    while ww.any_in_flight() {
+        let pr: std.sys.WinWatchPollResult = std.sys.pal_watch_win_poll(
+            port,
+            std.sys.PAL_WATCH_WIN_INFINITE,
+            mut drain,
+        )
+        if !pr.ok {
+            iocp_failed = true
+            break
+        }
+        let k: u64 = 0u64
+        while k < drain.len() {
+            let comp: std.sys.WinWatchCompletion = drain[k]
+            if ww.find_slot(comp.key, comp.ov_ptr) is .Some(idx) {
+                ww.meta[idx].in_flight = false
+            }
+            k += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < ww.meta.len() {
+        let h: Option<std.sys.WinWatchDir> = watch_box_take(mut ww.meta[j].handle)
+        let cell: Option<std.sys.WinWatchCell> = watch_box_take(mut ww.meta[j].cell)
+        let still_flying: bool = ww.meta[j].in_flight
+        ww.meta[j].in_flight = false
+        ww.meta[j].live = false
+        ww.meta[j].stopping = true
+        win_release(move h, move cell, !still_flying && !iocp_failed)
+        j += 1u64
+    }
+    ww.meta.clear()
+    ww.paths.clear()
+    std.sys.pal_watch_win_close_port(move port)
+}

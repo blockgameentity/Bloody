@@ -1,0 +1,1104 @@
+/// Replacing, creating and removing paths at the `std.os` layer: one durable temp-file-and-rename
+/// save (`std.os.replace_file`), `mkdir -p`, depth-bounded descriptor-relative `rm -r`, fresh
+/// temp names, and the symlink reads `std.sys.Fs.resolve` walks.
+namespace std;
+
+/// Replacing a file. One path for every save: a new temp file beside the target, opened
+/// with `O_EXCL` under a name no other process or call shares, then `rename`d over it, so a
+/// reader sees the old bytes or the new ones and never a mix.
+///
+/// How much `std.os.replace_file` does to keep a save across a crash or power loss.
+@derive(Copy)
+pub enum std.os.Durability {
+    /// The default: flush the new file (`std.os.sync`) before the `rename` and its directory
+    /// after it, so a save that returned survives a power loss.
+    Synced,
+    /// Only atomic: a crash can lose a save that returned, or keep an empty or partial file
+    /// on file systems that reorder the `rename` ahead of the data. For benchmarks.
+    RenameOnly,
+}
+
+/// Maximum filename component length (`NAME_MAX`) on Linux/ext4 and macOS/APFS.
+priv const TEMP_NAME_MAX: u64 = 255;
+
+/// Unpredictable 64-bit starting nonce for temp files/dirs: draws 8 bytes from OS entropy
+/// (`BCryptGenRandom` on Windows, `getentropy` on POSIX/WASI), falling back to SplitMix64 over
+/// monotonic time, `pid`, and `hint` bytes if unavailable.
+pub fn std.rt.temp_nonce(pid: i32, hint: str) -> u64 {
+    std.rt.temp_nonce_bytes(pid, hint)
+}
+
+/// Appends `value` in lowercase base36 (`0-9a-z`), keeping a full 64-bit value to at most 13 bytes
+/// and safe on case-insensitive filesystems.
+pub fn std.rt.push_base36_u64(mut out: str, value: u64) {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let buf = [0u8; 13]
+    let rem = value
+    let count = 0
+    while true {
+        buf[count] = (rem % 36).to_u8()
+        count += 1
+        rem = rem / 36
+        if rem == 0 { break }
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        let d = buf[i].to_u64()
+        out.push(digits[d..d + 1])
+    }
+}
+
+/// Formats `.<prefix><suffix>`, trimming `prefix` at a UTF-8 boundary so the leaf stays within
+/// `TEMP_NAME_MAX` (255 bytes) when `suffix` fits (otherwise `prefix` is trimmed to empty).
+pub fn std.rt.temp_leaf(prefix: str, suffix: str) -> str {
+    let max_prefix = if suffix.len() < TEMP_NAME_MAX - 1 { TEMP_NAME_MAX - 1 - suffix.len() } else { 0 }
+    let cut = std.text.floor_char_boundary(prefix, max_prefix)
+    let name = if cut == prefix.len() { ".".concat(prefix) } else { ".".concat(prefix[0..cut]) }
+    name.push(suffix)
+    name
+}
+
+/// The `n`th sibling temp path beside `leaf` in `dir` under `flavor`:
+/// `<dir><sep>.<leaf>.blood-tmp-<pid>-<n>`, trimming `leaf` at a UTF-8 boundary so the entry
+/// never exceeds `NAME_MAX` (255 bytes) and joining with flavor-appropriate separators.
+pub fn std.os.temp_name_in(flavor: std.path.PathFlavor, dir: str, leaf: str, pid: i32, n: u64) -> str {
+    let suffix: str = ".blood-tmp-"
+    suffix.push_i64(pid.to_i64())
+    suffix.push("-")
+    suffix.push_u64(n)
+    std.path.join_in(flavor, dir, std.rt.temp_leaf(leaf, suffix))
+}
+
+/// The `n`th name `std.os.replace_file` tries for its temp file beside `leaf` in `dir`:
+/// `.<leaf>.blood-tmp-<pid>-<n>`, trimming `leaf` at a UTF-8 boundary when needed so the entry
+/// never exceeds `NAME_MAX` (255 bytes).
+pub fn std.os.temp_name(dir: str, leaf: str, pid: i32, n: u64) -> str {
+    std.os.temp_name_in(std.path.host_flavor(), dir, leaf, pid, n)
+}
+
+priv fn replace_preserves_mode_os(os: std.os.Os, durability: std.os.Durability) -> bool {
+    !(os is .Windows && durability is std.os.Durability.RenameOnly)
+}
+
+/// Whether `std.os.replace_file` probes and preserves an existing regular file's POSIX mode bits.
+/// On Windows (`target_os == 2u8`) with `Durability.RenameOnly`, skip the `win_lstat` pre-probe
+/// and `win_fchmod` (Windows has no POSIX mode bits to preserve across rename), saving 3-4 NTFS
+/// minifilter syscalls per temp-file write while preserving POSIX and `Durability.Synced` behavior.
+pub fn std.os.replace_preserves_mode(target_os: u8, durability: std.os.Durability) -> bool {
+    replace_preserves_mode_os(os_from_tag(target_os), durability)
+}
+
+/// Writes `bytes` to staging descriptor `fd`, applies `keep_mode` when present, and flushes
+/// when `synced`. Returns `Some(errno)` on failure so the caller can close and unlink the temp.
+priv fn stage_fd_bytes(
+    fd: std.os.Fd,
+    bytes: [u8],
+    synced: bool,
+    keep_mode: Option<u32>,
+) -> Option<i32> needs { std.os.Libc } {
+    try {
+        std.os.write_all(fd, bytes)?
+        if keep_mode is .Some(mode) {
+            std.os.fchmod(fd.borrow().raw_fd(), mode)?
+        }
+        if synced {
+            std.os.sync(fd)?
+        }
+        Option.None
+    } catch {
+        std.os.Errno { code } => Option.Some(code),
+    }
+}
+
+/// Replaces the file at `path` with `bytes` atomically, with `durability`: writes a new
+/// `.<leaf>.blood-tmp-<pid>-<n>` beside it (`O_EXCL`, mode `0600`, so two writers never share
+/// one and partial writes are never group/world-readable), preserves an existing regular target's
+/// `0o777` permission bits via `fchmod` (leaving new files `0600`), then renames it over `path`.
+/// A failure before the `rename` leaves `path` as it was and no temp file behind; a `Synced`
+/// failure after it (flushing the directory) leaves the new bytes there, not yet safe from a
+/// crash. Two processes saving one path each land whole; the last `rename` wins.
+pub fn std.os.replace_file(path: str, bytes: [u8], durability: std.os.Durability) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.replace_file_bytes(path, bytes, durability)?
+}
+
+/// Replaces the file at `path` with `bytes` so the save survives a crash or power loss once it
+/// returns: `std.os.replace_file` with `Durability.Synced`.
+pub fn std.os.save_atomic(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.replace_file(path, bytes, std.os.Durability.Synced)?
+}
+
+/// An exclusive lock on the regular file at `path` (created when missing), held until the returned
+/// descriptor closes, the process's exit included. Opens with `O_NOFOLLOW` and verifies via
+/// `fstat` that the descriptor is a regular file before taking the lock, rejecting trailing
+/// symlinks (`ELOOP`), directories (`EISDIR`), and other non-regular files such as FIFOs
+/// (`EINVAL`). A second holder, another process or another `lock_file` in this one, fails `EAGAIN`
+/// at once instead of waiting. Lock a file that nothing renames over: a lock follows the file, not
+/// the name.
+pub fn std.os.lock_file(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    lock_file_with(path, std.os.FlockMode.ExclusiveNonBlocking)?
+}
+
+/// Like [[std.os.lock_file]] but waits for an exclusive lock instead of failing `EAGAIN` when
+/// another holder has it: passes `FlockMode.Exclusive`, whose `std.os.flock` retries `EINTR`.
+/// Brackets the blocking `flock` wait with `std.rt.enter_blocking(.Syscall)` on non-WASM targets.
+/// Same regular-file checks (`O_NOFOLLOW`, `fstat`) and descriptor cleanup on failure.
+pub fn std.os.lock_file_blocking(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    lock_file_with(path, std.os.FlockMode.Exclusive)?
+}
+
+/// Shared body of [[std.os.lock_file]] and [[std.os.lock_file_blocking]]: opens `path` without
+/// following symlinks, verifies a regular file, then takes the exclusive lock `mode` names and
+/// closes the descriptor on any failure.
+priv fn lock_file_with(path: str, mode: std.os.FlockMode) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    let flags: i32 = std.os.O_RDONLY | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow()
+    let fd: std.os.Fd = std.os.open(path, flags, 384)?
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let stat_err: i32 = loop {
+        let c: i32 = fstat_code(fd.borrow().raw_fd(), mut st)
+        if c == std.os.EINTR && !(std.os.target() is .Windows) { continue }
+        break c
+    }
+    let err: i32 = if stat_err != 0 {
+        stat_err
+    } else {
+        let kind: std.sys.FileKind = mode_kind(std.sys.stat_mode(st))
+        if !(kind is std.sys.FileKind.File) {
+            if kind is std.sys.FileKind.Dir { std.os.EISDIR } else { std.os.EINVAL }
+        } else {
+            try {
+                let blocks: bool = !(std.os.target() is .Wasm) && fs_flock_blocks(mode)
+                let tok: std.rt.BlockToken = if blocks {
+                    std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+                } else {
+                    std.rt.block_token_none()
+                }
+                defer std.rt.exit_blocking(tok)
+                std.os.flock(fd, mode)?
+                0
+            } catch {
+                std.os.Errno { code } => code,
+            }
+        }
+    }
+    if err != 0 {
+        std.os.close_quiet(move fd)
+        fail std.os.Errno { code: err }
+    } else {
+        fd
+    }
+}
+
+/// Whether anything stands at `path` — file, directory or symlink, a dangling symlink included,
+/// since `lstat` never follows it — without opening or reading it: the presence probe
+/// `std.os.open`-and-read once stood in for. `ENOENT` (or
+/// `ENOTDIR`, a parent that is no directory) answers no; any other errno fails.
+pub fn std.os.exists(path: str) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        return std.rt.win_exists(path)?
+    }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_code(path, mut st)
+    if code == std.os.ENOENT || code == std.os.ENOTDIR {
+        false
+    } else if code != 0 {
+        fail std.os.Errno { code }
+    } else {
+        true
+    }
+}
+
+/// Whether the thing at `path` is a directory or a symlink, by `lstat`: the two kinds that may
+/// already stand where `std.os.mkdir_all` is asked to make a directory.
+priv fn is_dir_or_link(path: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_code(path, mut st)
+    if code != 0 {
+        false
+    } else {
+        let kind: std.sys.FileKind = mode_kind(std.sys.stat_mode(st))
+        kind is std.sys.FileKind.Dir || kind is std.sys.FileKind.Symlink
+    }
+}
+
+/// Probe the trimmed path without cloning it. On POSIX, try creating a missing
+/// leaf directly so the kernel resolves existing parents in one call.
+priv fn mkdir_all_leaf(path: [u8]) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_bytes_code(path, mut st)
+    if code == 0 {
+        let kind: std.sys.FileKind = mode_kind(std.sys.stat_mode(st))
+        return kind is std.sys.FileKind.Dir || kind is std.sys.FileKind.Symlink
+    }
+    // Leave missing parents, racing creators and all errors to the prefix walk.
+    if code != std.os.ENOENT || !(std.os.target() is .Linux | .MacOs) { return false }
+    (try std.os.mkdir_bytes(path, 511)).is_ok()
+}
+
+/// Makes the directory `path` and every missing one above it, like `mkdir -p`. Empty paths
+/// and interior NUL bytes fail `EINVAL`. A directory or a symlink already standing at a step is
+/// fine; anything else in the way fails that step's `EEXIST`, and deeper steps are not made.
+/// The drivers' `make_dir` shapes this by hand.
+pub fn std.os.mkdir_all(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    if path.len() == 0 || std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if std.os.target() is .Windows {
+        let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+        if !std.path.win_prefix_is_complete(path, wp) || win_has_non_verbatim_alias(path, wp) {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let end: u64 = std.path.win_trim_end(path, wp)
+        if end <= wp.root_end {
+            let st: std.sys.CStat = std.sys.zero_stat()
+            let code: i32 = std.os.lstat_bytes_code(path[0u64..end], mut st)
+            if code != 0 { fail std.os.Errno { code } }
+            let kind: std.sys.FileKind = mode_kind(std.sys.stat_mode(st))
+            if !(kind is std.sys.FileKind.Dir || kind is std.sys.FileKind.Symlink) {
+                fail std.os.Errno { code: std.os.EEXIST }
+            }
+            return
+        }
+        // Fast path: an existing directory or symlink already satisfies `mkdir -p`.
+        // Skip when a `..` component could let Win32 fold past a blocking ancestor.
+        if !std.path.win_has_parent_segment(path[0u64..end], wp) && mkdir_all_leaf(path[0u64..end]) { return }
+        let verbatim: bool = std.path.win_kind_seps_literal(wp.kind)
+        let cur: u64 = wp.root_end
+        loop {
+            let step_end: u64 = std.path.win_next_dir_end(path, cur, end, verbatim)
+            if step_end == 0u64 { break }
+            let part: str = path[0u64..step_end].clone()
+            try {
+                std.rt.win_mkdir(part)?
+            } catch {
+                std.os.Errno { code } => {
+                    // `CreateDirectoryW` returns `ERROR_ACCESS_DENIED` (`EACCES`) when a non-verbatim `..`
+                    // step folds back to a drive root (e.g. `C:\tmp\..`) or hits an existing directory under
+                    // a restricted parent ACL; still propagate `EACCES` unless `part` is an existing dir/link.
+                    if (code != std.os.EEXIST && code != std.os.EACCES) || !is_dir_or_link(part) { fail std.os.Errno { code } }
+                }
+            }
+            cur = step_end
+        }
+        return
+    }
+    let end: u64 = std.path.trim_slashes(path)
+    if end > 0u64 && mkdir_all_leaf(path[0..end]) { return }
+    for i in 1..end + 1 {
+        if (i == end || path.byte(i) == 47) && path.byte(i - 1) != 47 {
+            let part: str = path[0..i].clone()
+            try {
+                provide { std.sys.FsSys } { std.sys.FsSys.mkdir(part, 511)?; () }
+            } catch {
+                std.os.Errno { code } => {
+                    if code != std.os.EEXIST || !is_dir_or_link(part) { fail std.os.Errno { code } }
+                }
+            }
+        }
+    }
+}
+
+/// The open root counts toward the path API's descriptor limit. Reopen each deferred
+/// branch beneath it, then revisit its parent once all the children have drained.
+priv fn drain_root_entry(
+    dir: std.os.DirFd,
+    name: [u8],
+    mut scratch: std.bytes.Bytes,
+    move pending: Vec<Vec<Vec<u8>>>,
+    mut failed_rel: Vec<Vec<u8>>,
+)
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let work = move pending
+    // Put the top-level child below all its deferred descendants on the stack.
+    let last = work.len()
+    work.push([std.slice.to_vec(name)])
+    work.swap(0, last)
+    while work.len() > 0 {
+        let anchor = work.pop() ?? break
+        let failed_len: u64 = 0
+        let child = open_dir_chain_bytes(dir, anchor, anchor.len(), mut failed_len) catch {
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT { continue }
+                anchor.truncate(failed_len)
+                failed_rel = move anchor
+                fail std.os.Errno { code }
+            }
+        }
+        let before = work.len()
+        work.push(clone_byte_segs(anchor))
+        let hit_emfile = false
+        let more = try {
+            rm_clear_dir_fd_bytes(move child, 2, mut scratch, mut anchor, mut work, mut hit_emfile)?
+        } catch {
+            std.os.Errno { code } => {
+                failed_rel = move anchor
+                fail std.os.Errno { code }
+            }
+        }
+        if !more {
+            work.truncate(before)
+            try { rmdir_chain_bytes(dir, anchor, mut failed_len)? } catch {
+                std.os.Errno { code } => {
+                    anchor.truncate(failed_len)
+                    failed_rel = move anchor
+                    fail std.os.Errno { code }
+                }
+            }
+        }
+    }
+}
+
+/// Keep the root open while the descriptor-relative walker drains each subtree. A deferred
+/// descent starts from this descriptor even if the supplied path now names another directory.
+/// On failure, `failed_rel` holds the relative path segments of the failing entry.
+priv fn remove_root_entry(
+    dir: std.os.DirFd,
+    name: [u8],
+    kind: std.sys.FileKind,
+    mut scratch: std.bytes.Bytes,
+    mut failed_rel: Vec<Vec<u8>>,
+)
+    needs { std.os.Libc }
+    fails { std.os.Errno }
+{
+    let code = if kind is .Dir { 0i32 } else {
+        let err = try { dir.unlink_at_bytes(name, 0)?; 0i32 } catch { std.os.Errno { code } => code }
+        if err == 0 || err == std.os.ENOENT { return }
+        if err != std.os.EPERM && err != std.os.EISDIR {
+            failed_rel.push(std.slice.to_vec(name))
+            fail std.os.Errno { code: err }
+        }
+        err
+    }
+    let hint = if code == std.os.EPERM { RmDirHint.ProbeDir } else { RmDirHint.KnownDir }
+    let deep: Vec<Vec<Vec<u8>>> = []
+    let hit_emfile = false
+    match rm_dir_entry_at_bytes(
+        dir, name, 1, hint, mut scratch, mut failed_rel, mut deep, mut hit_emfile,
+    )? {
+        .Done => ()
+        .NotDir => {
+            if code != 0 {
+                failed_rel.push(std.slice.to_vec(name))
+                fail std.os.Errno { code }
+            }
+            unlink_at_bytes_ok(dir, name, 0, mut failed_rel)?
+        }
+        .Deferred => drain_root_entry(dir, name, mut scratch, move deep, mut failed_rel)?
+    }
+}
+
+/// Removes every entry inside `dir`, recording the failing entry's relative segments in
+/// `failed_rel` on error (empty when reading `dir` itself fails).
+priv fn clear_tree_root(
+    dir: std.os.DirFd,
+    mut failed_rel: Vec<Vec<u8>>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let entries: Vec<std.sys.DirEntry> = []
+    let unnameable: Vec<Vec<u8>> = []
+    let code = read_dir_bulk_raw(dir.raw_fd(), "", UnknownEntry.Defer, mut entries, mut unnameable)
+    if code != 0 { fail std.os.Errno { code } }
+    let scratch = std.bytes.Bytes.new()
+    for e in entries { remove_root_entry(dir, e.name, e.kind, mut scratch, mut failed_rel)? }
+    for raw in unnameable {
+        remove_root_entry(dir, raw.view_of(), .Other, mut scratch, mut failed_rel)?
+    }
+}
+
+/// Removes every entry inside the already-open directory `dir` via descriptor-relative
+/// `openat(O_NOFOLLOW)` / `unlinkat` without reopening `dir` by path and without following
+/// symlinks. Scans through a fresh handle opened relative to `dir` (`"."`) so `dir`'s own
+/// directory cursor stays untouched and callers can invoke `clear_tree` after `list_dir` or
+/// repeatedly on the same `DirFd`. Leaves `dir` itself open and empty.
+pub fn std.os.DirFd.clear_tree(dir: std.os.DirFd) needs { std.os.Libc } fails { std.os.Errno } {
+    let scan = dir.open_dir_at_nofollow(".")?
+    defer std.os.DirFd.close_quiet(move scan)
+    let failed_rel: Vec<Vec<u8>> = []
+    clear_tree_root(scan, mut failed_rel)?
+}
+
+/// Classification of a removal path without touching disk.
+@derive(Copy, Eq)
+priv enum RemovePathKind {
+    Valid,
+    Empty,
+    Invalid,
+}
+
+/// Whether any non-`.` / non-`..` component of non-verbatim Windows `path` ends in ASCII `'.'`
+/// or `' '`. Starts at byte `4` for `.Device` paths (Win32 strips trailing dots in `\\.\C:.\b`
+/// and `\\.\UNC\srv\sh.\b`) and at `wp.root_end` otherwise (plain UNC `\\srv\sh.\b` preserves
+/// server/share dots). Rejects intermediate trailing dots, spaces, and multi-dot runs uniformly,
+/// even though Win32 itself preserves intermediate trailing spaces and `..`/`...` runs.
+priv fn win_has_trailing_dot_or_space(path: [u8], wp: std.path.WinPrefix) -> bool {
+    let end = std.path.win_trim_end(path, wp)
+    let cur = if wp.kind is .Device { 4 } else { wp.root_end }
+    while cur < end {
+        while cur < end && std.path.is_sep_in(.Windows, path[cur]) {
+            cur += 1
+        }
+        if cur >= end {
+            break
+        }
+        let seg_end = std.path.win_next_dir_end(path, cur, end, false)
+        if seg_end <= cur {
+            break
+        }
+        let last = path[seg_end - 1]
+        if last == '.' || last == ' ' {
+            let seg_len = seg_end - cur
+            let is_dot = seg_len == 1 && last == '.'
+            let is_dotdot = seg_len == 2 && path[cur] == '.' && last == '.'
+            if !is_dot && !is_dotdot {
+                return true
+            }
+        }
+        cur = seg_end
+    }
+    false
+}
+
+/// Whether `path` holds an ASCII `':'` past `wp.root_end` (an NTFS default or alternate data
+/// stream suffix such as `keep.txt::$DATA` or `keep.txt:stream`). Drive, UNC, device, and
+/// verbatim prefixes end at or before `wp.root_end`, so `C:\a`, `C:a`, and `\\.\C:\a` stay valid.
+priv fn win_has_stream_colon(path: [u8], wp: std.path.WinPrefix) -> bool {
+    wp.root_end < path.len()
+        && std.bytes.find_byte(path, wp.root_end, path.len(), ':') < path.len()
+}
+
+/// Whether non-verbatim Windows `path` can be silently redirected by Win32 or NTFS to another
+/// entry or stream: any non-`.` / non-`..` component ending in ASCII `'.'` or `' '`, or any ASCII
+/// `':'` past `wp.root_end`. Strict verbatim `\\?\` paths always return `false`.
+priv fn win_has_non_verbatim_alias(path: [u8], wp: std.path.WinPrefix) -> bool {
+    !std.path.win_kind_seps_literal(wp.kind)
+        && (win_has_trailing_dot_or_space(path, wp) || win_has_stream_colon(path, wp))
+}
+
+/// Rejects embedded NUL bytes (including under `\\?\`, since Win32 truncates at the first NUL) and
+/// non-verbatim Windows paths that Win32 or NTFS would silently redirect to a sibling entry or
+/// data stream with `EINVAL`, without allocating or touching disk. Unlike
+/// [[win_require_remove_path]], allows empty input (so callers keep their `ENOENT` or `false`
+/// contract), roots, exact `.` and `..`, and bare device names such as `\\.\NUL`. Strict verbatim
+/// `\\?\` paths without embedded NULs stay allowed so callers can target literal entries or NTFS
+/// streams (including `::$DATA`) explicitly; sibling-staged writers still reject `':'` leaves even
+/// under `\\?\`.
+priv fn win_require_literal_path(path: [u8]) fails { std.os.Errno } {
+    if path.len() == 0 {
+        return
+    }
+    if std.bytes.find_byte(path, 0, path.len(), 0) < path.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let wp = std.path.parse_win_prefix(path)
+    if win_has_non_verbatim_alias(path, wp) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
+/// Classifies `path` under `flavor` without touching disk: rejects empty paths (`Empty`),
+/// embedded NUL bytes, roots, incomplete Windows prefixes, exact `.`/`..` leaves, and on
+/// non-verbatim Windows paths any non-`.` / non-`..` component (intermediate or final) ending in
+/// ASCII `'.'` or `' '` or any ASCII `':'` past the prefix (`Invalid`). Win32 strips trailing
+/// dots and spaces and NTFS interprets `':'` as a stream separator; strict `\\?\` paths stay
+/// verbatim and exact intermediate `.` and `..` remain allowed.
+priv fn classify_remove_path_in(flavor: std.path.PathFlavor, path: str) -> RemovePathKind {
+    if path.len() == 0 {
+        return .Empty
+    }
+    if std.text.find_byte_in(path, 0, path.len(), 0) < path.len() {
+        return .Invalid
+    }
+    if std.path.file_name_view_in(flavor, path) is .None {
+        return .Invalid
+    }
+    if flavor is .Windows {
+        let wp = std.path.parse_win_prefix(path)
+        if !std.path.win_prefix_is_complete(path, wp) {
+            return .Invalid
+        }
+        if win_has_non_verbatim_alias(path, wp) {
+            return .Invalid
+        }
+    }
+    .Valid
+}
+
+/// Rejects unsafe Windows removal paths without touching disk: fails `ENOENT` on empty input and
+/// `EINVAL` on embedded NULs, roots, incomplete prefixes, exact `.`/`..` leaves, or non-verbatim
+/// paths with any non-`.` / non-`..` component ending in ASCII `'.'` or `' '` or `':'` past the
+/// prefix.
+priv fn win_require_remove_path(path: str) fails { std.os.Errno } {
+    match classify_remove_path_in(.Windows, path) {
+        .Valid => (),
+        .Empty => fail std.os.Errno { code: std.os.ENOENT },
+        .Invalid => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+/// Validate `path` for `flavor` without resolving anything (including a symlink before "..").
+/// Never pass trailing separators to O_NOFOLLOW: the kernel would first follow a final link. On
+/// Windows, incomplete prefixes and non-verbatim paths with non-'.' / non-'..' components ending
+/// in ASCII '.' or ' ' or with ':' past the prefix also fail EINVAL.
+fn remove_tree_target_in(flavor: std.path.PathFlavor, path: str) -> str fails { std.os.Errno } {
+    match classify_remove_path_in(flavor, path) {
+        .Valid => std.path.trim_dir_in(flavor, path),
+        .Empty | .Invalid => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
+fn remove_tree_target(path: str) -> str fails { std.os.Errno } {
+    remove_tree_target_in(std.path.host_flavor(), path)?
+}
+
+/// Removes the file, link or whole directory tree at `path`, like `rm -r`: directories are
+/// opened `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and emptied via descriptor-relative `openat` /
+/// `unlinkat`, so symlinks — at `path` or inside it — are unlinked and never followed. Holds at
+/// most `RM_TREE_MAX_OPEN_DIRS` (64) open descriptors at once, unwinding and re-descending on deep
+/// trees or `EMFILE`. A `path` that is already gone is the answer, not a failure.
+/// Roots and final "." or ".." components fail EINVAL. On Windows, incomplete prefixes and
+/// non-verbatim paths with non-'.' / non-'..' components ending in ASCII '.' or ' ' or with ':'
+/// past the prefix also fail EINVAL (pass a strict "\\?\" path to target a literal entry). A
+/// trailing separator requires a directory, except that a final symlink is still unlinked without
+/// touching its target.
+pub fn std.os.remove_all(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let failed_rel: Vec<Vec<u8>> = []
+    remove_all_tracking(path, mut failed_rel)?
+}
+
+/// Formats the failing path for `std.sys.Fs.remove_tree` under `flavor`, keeping `path` verbatim
+/// when the failure occurred at the root and joining recorded child segments via `display_safe`.
+priv fn remove_tree_error_path_in(
+    flavor: std.path.PathFlavor,
+    path: str,
+    failed_rel: [Vec<u8>],
+) -> str {
+    if failed_rel.is_empty() { return path.clone() }
+    let out = std.path.OsPath.from_str(std.path.trim_dir_in(flavor, path))
+    for seg in failed_rel {
+        out.push_in(flavor, seg.view_of())
+    }
+    out.display_safe()
+}
+
+/// Shared body of [[std.os.remove_all]] and `std.sys.SystemFs.remove_tree`. Leaves `failed_rel`
+/// empty on success or root-level failure, and populated with the failing child's segments on a
+/// nested failure.
+priv fn remove_all_tracking(
+    path: str,
+    mut failed_rel: Vec<Vec<u8>>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let target = remove_tree_target(path)?
+    // POSIX permits removing an empty directory without permission to read its entries.
+    if !std.os.windows() {
+        let fast = try { std.os.rmdir_bytes(target)?; 0i32 } catch { std.os.Errno { code } => code }
+        if fast == 0 || fast == std.os.ENOENT { return }
+    }
+    let opened = false
+    let err = try {
+        let dir = std.os.DirFd.open_dir_nofollow(target)?
+        defer std.os.DirFd.close_quiet(move dir)
+        opened = true
+        clear_tree_root(dir, mut failed_rel)?
+        0i32
+    } catch { std.os.Errno { code } => code }
+    if err == 0 {
+        let rerr = try { std.os.rmdir(target)?; 0i32 } catch { std.os.Errno { code } => code }
+        if rerr != 0 && rerr != std.os.ENOENT { fail std.os.Errno { code: rerr } }
+    } else if !opened && err == std.os.ENOENT {
+        ()
+    } else if !opened && (err == std.os.ENOTDIR || err == std.os.ELOOP) {
+        if target.len() < path.len() {
+            let st = std.sys.zero_stat()
+            let code = std.os.lstat_code(target, mut st)
+            if code == std.os.ENOENT { return }
+            if code != 0 { fail std.os.Errno { code } }
+            if !(mode_kind(std.sys.stat_mode(st)) is .Symlink) {
+                fail std.os.Errno { code: std.os.ENOTDIR }
+            }
+        }
+        let uerr: i32 = try { std.os.unlink(target)?; 0 } catch { std.os.Errno { code } => code }
+        if uerr != 0 && uerr != std.os.ENOENT { fail std.os.Errno { code: uerr } }
+    } else {
+        fail std.os.Errno { code: err }
+    }
+}
+
+/// Resolves the effective parent directory for [[std.os.temp_dir]] under `flavor`: on Windows,
+/// redirects the POSIX sentinel `"/tmp"` to `TEMP` or `TMP` via [[std.path.temp_base_of_in]].
+pub fn std.os.temp_dir_base_in(flavor: std.path.PathFlavor, dir: str, win_temp: str, win_tmp: str) -> str {
+    if flavor is std.path.PathFlavor.Windows && dir == "/tmp" {
+        let raw: str = if win_temp.len > 0u64 { win_temp } else { win_tmp }
+        if raw.len > 0u64 {
+            return std.path.temp_base_of_in(std.path.PathFlavor.Windows, raw)
+        }
+    }
+    dir.clone()
+}
+
+priv fn temp_env_nonempty(name: str) -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.SystemEnv } { std.sys.Env.var_non_empty(name) }
+}
+
+/// Resolves the effective parent directory for [[std.os.temp_dir]] under `flavor`: on Windows,
+/// redirects the POSIX sentinel `"/tmp"` to the first non-empty `WIN_TEMP_VARS` value
+/// (`win_temp_var`) via [[std.path.temp_base_of_in]], else `%SystemRoot%\Temp` (`SystemRoot`, then
+/// `SYSTEMROOT`, requiring [[std.path.is_fully_qualified_win]], defaulting to `C:\Windows`),
+/// matching `std/fs_ops.blood` and [[std.sys.temp_dir_for]].
+priv fn temp_dir_parent_in(
+    flavor: std.path.PathFlavor,
+    dir: str,
+    win_temp_var: Option<str>,
+    sysroot: Option<str>,
+    sysroot_upper: Option<str>,
+) -> str {
+    if !(flavor is std.path.PathFlavor.Windows) || dir != "/tmp" {
+        return dir.clone()
+    }
+    if win_temp_var is .Some(value) && value.len() > 0 {
+        return std.path.temp_base_of_in(std.path.PathFlavor.Windows, value)
+    }
+    let root: str = match sysroot {
+        .Some(value) if value.len() > 0 =>
+            if std.path.is_fully_qualified_win(value) { value } else { "C:\\Windows" },
+        _ => match sysroot_upper {
+            .Some(value) if value.len() > 0 =>
+                if std.path.is_fully_qualified_win(value) { value } else { "C:\\Windows" },
+            _ => "C:\\Windows",
+        },
+    }
+    std.path.join_in(
+        std.path.PathFlavor.Windows,
+        std.path.trim_dir_in(std.path.PathFlavor.Windows, root),
+        "Temp",
+    )
+}
+
+/// A fresh empty directory for scratch work: `<dir>/.<what>.blood-tmp-<pid>-<n>`, the first
+/// of those names nothing holds. The folder is the caller's to take back — `std.os.remove_all` —
+/// on every path that continues past it; one that fails leaves it, as a failed process leaves
+/// anything. For scoped cleanup, pair with `defer` or use `std/test/temp_dir.blood`.
+/// On Windows, `"/tmp"` redirects to `TEMP`, `TMP`, `TMPDIR`, or `%SystemRoot%\Temp` (defaulting
+/// `SystemRoot` to `C:\Windows`). The parent `dir` must already exist; the 64th name in use fails
+/// `EEXIST`.
+pub fn std.os.temp_dir(dir: str, what: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    for i in 0..what.len {
+        let b: u8 = what.byte(i)
+        if std.path.is_sep_in(flavor, b) || b == 0u8 { fail std.os.Errno { code: std.os.EINVAL } }
+    }
+    let base_dir: str = if (std.os.target() is .Windows) && dir == "/tmp" {
+        let win_var: Option<str> = for k in std.path.WIN_TEMP_VARS {
+            if temp_env_nonempty(k) is .Some(value) { break .Some(value) }
+        } else {
+            .None
+        }
+        let sysroot: Option<str> = if win_var is .Some(_) { .None } else { temp_env_nonempty("SystemRoot") }
+        let sysroot_upper: Option<str> = if win_var is .Some(_) || sysroot is .Some(_) {
+            .None
+        } else {
+            temp_env_nonempty("SYSTEMROOT")
+        }
+        temp_dir_parent_in(flavor, dir, win_var, sysroot, sysroot_upper)
+    } else {
+        dir.clone()
+    }
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce(pid, what)
+    for attempt in 0..64 {
+        let name: str = std.os.temp_name(base_dir, what, pid, std.u64.wrapping_add(seed, attempt))
+        let fresh: bool = try {
+            std.os.mkdir(name, 448u32)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else { fail std.os.Errno { code } },
+        }
+        if fresh { break name }
+    } else {
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+}
+
+/// Reads the whole file at `path` into `into`: `0`, or the `errno` it failed with.
+priv fn read_code(path: str, mut into: std.bytes.Bytes) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.read_file(path, mut into)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Replaces the file at `path` with `bytes` through `std.os.save_atomic`, durable once it
+/// returns: `0`, or the `errno` it failed with; a failure leaves `path` as it was and no temp
+/// file behind.
+priv fn write_atomic(path: str, bytes: Vec<u8>) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.save_atomic(path, bytes.view_of())?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Removes the file, link or empty directory at `path`: `0`, or the `errno` it failed with.
+/// `unlink` refuses a directory (`EPERM` on Darwin, `EISDIR` on Linux), so that falls back to
+/// `rmdir`.
+priv fn remove_code(path: str) -> i32 needs { std.os.Libc } {
+    let unlink_err: i32 = try {
+        std.os.unlink(path)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if unlink_err == std.os.EPERM || unlink_err == std.os.EISDIR {
+        let rmdir_err: i32 = try {
+            if std.os.target() is .Windows {
+                std.rt.win_rmdir(path)?
+            } else {
+                provide { std.sys.FsSys } { std.sys.FsSys.rmdir(path)?; () }
+            }
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if rmdir_err == std.os.ENOTDIR { unlink_err } else { rmdir_err }
+    } else {
+        unlink_err
+    }
+}
+
+/// Byte-slice counterpart of [[std.rt.temp_nonce]].
+@overflow(wrap)
+pub fn std.rt.temp_nonce_bytes(pid: i32, hint: [u8]) -> u64 {
+    let drawn: Option<u64> = if std.os.target() is .Windows {
+        try {
+            Option<u64>.Some(win_random_u64()?)
+        } catch {
+            std.os.Errno { code: _ } => Option<u64>.None,
+        }
+    } else {
+        try {
+            provide { std.os.RandomSys } {
+                let raw = [0u8; 8]
+                std.os.RandomSys.getentropy(mut raw)?
+                .Some(std.bytes.load_u64_be(raw, 0))
+            }
+        } catch {
+            std.os.Errno { code: _ } => Option<u64>.None,
+        }
+    }
+    match drawn {
+        .Some(value) => value,
+        .None => {
+            let h: u64 = std.rt.monotonic_ns() ^ pid.to_i64().to_u64()
+            for i in 0..hint.len {
+                h = (h * 1099511628211u64) ^ hint[i].to_u64()
+            }
+            std.rand.splitmix_mix(h)
+        },
+    }
+}
+
+/// Trims raw `leaf` to at most `max_bytes`, avoiding mid-codepoint cuts when `leaf` is UTF-8
+/// while keeping raw non-UTF-8 prefixes intact.
+priv fn raw_leaf_prefix_len(leaf: [u8], max_bytes: u64) -> u64 {
+    if leaf.len <= max_bytes { return leaf.len }
+    if max_bytes == 0 { return 0 }
+    if std.bytes.is_valid_utf8(leaf) {
+        let cut: u64 = max_bytes
+        while cut > 0 && (leaf[cut] & 192u8) == 128u8 {
+            cut = cut - 1
+        }
+        return cut
+    }
+    max_bytes
+}
+
+/// The `n`th sibling temp path beside raw `leaf` in `dir` under `flavor`:
+/// `<dir><sep>.<leaf>.blood-tmp-<pid>-<n>`, bounded to `NAME_MAX` (255 bytes).
+pub fn std.os.temp_name_bytes_in(
+    flavor: std.path.PathFlavor,
+    dir: [u8],
+    leaf: [u8],
+    pid: i32,
+    n: u64,
+) -> std.path.OsPath {
+    let suffix: str = ".blood-tmp-"
+    suffix.push_i64(pid.to_i64())
+    suffix.push("-")
+    suffix.push_u64(n)
+    let max_leaf: u64 = if suffix.len + 1 < TEMP_NAME_MAX { TEMP_NAME_MAX - 1 - suffix.len } else { 0 }
+    let cut: u64 = raw_leaf_prefix_len(leaf, max_leaf)
+    let name: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + cut + suffix.len)
+    name.push_byte('.')
+    name.push_bytes(leaf[0..cut])
+    name.push_str(suffix)
+    std.path.OsPath.from_bytes(dir).join_in(flavor, name.view_of())
+}
+
+/// Mode-probe seam for `replace_file_bytes_with_probe`, returning `0` on success or an `errno`.
+priv service ReplaceModeProbe {
+    fn lstat_code(path: [u8], mut st: std.sys.CStat) -> i32;
+}
+
+priv layer HostReplaceModeProbe: ReplaceModeProbe needs { std.os.Libc } {
+    fn lstat_code(path: [u8], mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_bytes_code(path, mut st)
+    }
+}
+
+priv fn existing_file_mode_bytes(path: [u8]) -> Option<u32> needs { ReplaceModeProbe } fails { std.os.Errno } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = ReplaceModeProbe.lstat_code(path, mut st)
+    if code == std.os.ENOENT { return .None }
+    if code != 0 { fail std.os.Errno { code } }
+    let raw: u16 = std.sys.stat_mode(st)
+    if mode_kind(raw) is std.sys.FileKind.File {
+        Option.Some((raw & 511u16).to_u32())
+    } else {
+        Option.None
+    }
+}
+
+priv fn slash_write_bytes_code(path: [u8]) -> i32 needs { std.os.Libc } {
+    try {
+        let fd: std.os.Fd = std.os.open_bytes(path, std.os.O_RDONLY, 0)?
+        std.os.close_quiet(move fd)
+        std.os.EISDIR
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+priv fn fill_and_replace_bytes(
+    move fd: std.os.Fd,
+    tmp: [u8],
+    path: [u8],
+    dir: [u8],
+    bytes: [u8],
+    synced: bool,
+    keep_mode: Option<u32>,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    let write_err: Option<i32> = stage_fd_bytes(fd, bytes, synced, keep_mode)
+    match write_err {
+        .Some(code) => {
+            std.os.close_quiet(move fd)
+            std.os.unlink_bytes_quiet(tmp)
+            fail std.os.Errno { code }
+        },
+        .None => {
+            try {
+                std.os.close(move fd)?
+                std.os.rename_bytes(tmp, path)?
+            } catch {
+                std.os.Errno { code } => {
+                    std.os.unlink_bytes_quiet(tmp)
+                    fail std.os.Errno { code }
+                },
+            }
+            if synced {
+                std.os.sync_dir_bytes(dir)?
+            }
+        },
+    }
+}
+
+priv fn replace_file_bytes_with_probe(
+    path: [u8],
+    bytes: [u8],
+    durability: std.os.Durability,
+    create_mode: u32,
+) needs { std.os.Libc, ReplaceModeProbe } fails { std.os.Errno } {
+    if path.len == 0 {
+        fail std.os.Errno { code: std.os.ENOENT }
+    }
+    if std.bytes.find_byte(path, 0u64, path.len, 0u8) < path.len {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_sep_in(flavor, path[path.len - 1]) {
+        fail std.os.Errno { code: slash_write_bytes_code(path) }
+    }
+    let os_p: std.path.OsPath = std.path.OsPath.from_bytes(path)
+    let .Some(leaf) = os_p.file_name_in(flavor) else {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    std.os.validate_single_leaf_bytes_in(flavor is .Windows, leaf)?
+    if flavor is .Windows {
+        win_require_literal_path(path)?
+    }
+    let .Some(dir) = os_p.parent_in(flavor) else {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let synced: bool = match durability {
+        std.os.Durability.Synced {} => true,
+        std.os.Durability.RenameOnly {} => false,
+    }
+    let keep_mode: Option<u32> = if replace_preserves_mode_os(std.os.target(), durability) {
+        existing_file_mode_bytes(path)?
+    } else {
+        Option.None
+    }
+    // Keep overwrites staged at 0600 until `stage_fd_bytes` applies `keep_mode`, so an existing
+    // restricted file is never briefly exposed; new files take `create_mode` (masked by POSIX umask).
+    let open_mode: u32 = match keep_mode {
+        .Some(_) => 384u32,
+        .None => create_mode,
+    }
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce_bytes(pid, leaf)
+    for attempt in 0..64 {
+        let tmp: std.path.OsPath = std.os.temp_name_bytes_in(flavor, dir, leaf, pid, std.u64.wrapping_add(seed, attempt))
+        let opened: Result<std.os.Fd, i32> = try {
+            Result.Ok {
+                value: std.os.open_bytes(tmp.view_of(), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL, open_mode)?,
+            }
+        } catch {
+            std.os.Errno { code } => Result.Err(code),
+        }
+        match opened {
+            .Ok(fd) => {
+                fill_and_replace_bytes(move fd, tmp.view_of(), path, dir, bytes, synced, keep_mode)?
+                break
+            },
+            .Err(error) => if error != std.os.EEXIST { fail std.os.Errno { code: error } },
+        }
+    } else {
+        fail std.os.Errno { code: std.os.EEXIST }
+    }
+}
+
+/// Atomically replaces raw OS-byte `path` with `bytes`, using `create_mode` (subject to the
+/// process `umask` on POSIX) when creating a new file and preserving an existing regular target's
+/// `0o777` permission bits (staging overwrites at `0600` before `fchmod`).
+pub fn std.os.replace_file_bytes_with_mode(
+    path: [u8],
+    bytes: [u8],
+    durability: std.os.Durability,
+    create_mode: u32,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    provide { HostReplaceModeProbe } {
+        replace_file_bytes_with_probe(path, bytes, durability, create_mode)?
+    }
+}
+
+/// Atomically replaces raw OS-byte `path` with `bytes`, matching [[std.os.replace_file]]
+/// (new files are created with mode `0600`).
+pub fn std.os.replace_file_bytes(
+    path: [u8],
+    bytes: [u8],
+    durability: std.os.Durability,
+) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.replace_file_bytes_with_mode(path, bytes, durability, 384u32)?
+}
+
+/// Durable crash-safe atomic replacement of raw OS-byte `path` (`Durability.Synced`).
+pub fn std.os.save_atomic_bytes(path: [u8], bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.replace_file_bytes(path, bytes, std.os.Durability.Synced)?
+}
+
+/// Presence probe (`lstat`) over raw OS-byte `path`, matching [[std.os.exists]].
+pub fn std.os.exists_bytes(path: [u8]) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let s: str = strict_win_path_str(path)?
+        return std.rt.win_exists(s)?
+    }
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_bytes_code(path, mut st)
+    if code == std.os.ENOENT || code == std.os.ENOTDIR {
+        false
+    } else if code != 0 {
+        fail std.os.Errno { code }
+    } else {
+        true
+    }
+}
+
+priv fn remove_code_bytes(path: [u8]) -> i32 needs { std.os.Libc } {
+    let unlink_err: i32 = try {
+        std.os.unlink_bytes(path)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if unlink_err == std.os.EPERM || unlink_err == std.os.EISDIR {
+        let rmdir_err: i32 = try {
+            std.os.rmdir_bytes(path)?
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if rmdir_err == std.os.ENOTDIR { unlink_err } else { rmdir_err }
+    } else {
+        unlink_err
+    }
+}
+
+/// Upper bound on `readlink(2)` buffer growth so a pathological filesystem cannot OOM the caller.
+priv const MAX_LINK_BYTES: u64 = 1048576u64;
+
+/// Decoded outcome of `readlink(2)` on a real symlink, keeping non-UTF-8 targets distinct from
+/// kernel `EINVAL` ("not a symlink").
+priv enum LinkTarget {
+    Text { value: str },
+    NonUtf8,
+}
+
+/// One candidate step inside `SystemFs.resolve`.
+priv enum LinkStep {
+    Link { target: str },
+    NonUtf8,
+    Plain,
+    Missing,
+}
+
+/// Reads the symlink at `path`, distinguishing a non-UTF-8 target (`LinkTarget.NonUtf8`) from
+/// `readlink`'s own `EINVAL` (not a symlink) and `ENOENT` (missing).
+priv fn read_link_checked(path: str) -> LinkTarget needs { std.os.Libc } fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        return LinkTarget.Text { value: std.rt.win_read_link(path)? }
+    }
+    loop (cap: u64 = 256) {
+        let got: Option<LinkTarget> = provide { Arena } {
+            let buf: [u8] = std.slice.new<u8>(cap, 0)
+            let rc: i64 = loop {
+                let step: std.os.Attempt<i64> = try {
+                    .Done(provide { std.sys.FsSys } { std.sys.FsSys.readlink(path, mut buf)? })
+                } catch {
+                    std.os.Errno { code } => std.os.interrupted(code),
+                }
+                if std.os.settle(step)? is .Some(n) { break n }
+            }
+            let n: u64 = rc.to_u64()
+            if n >= cap {
+                Option.None
+            } else {
+                let target: LinkTarget = try {
+                    LinkTarget.Text { value: std.bytes.to_str(buf[0..n])? }
+                } catch {
+                    std.Malformed { at: _ } => LinkTarget.NonUtf8,
+                }
+                Option.Some(target)
+            }
+        }
+        match got {
+            .Some(value) => break value,
+            .None => if cap >= MAX_LINK_BYTES {
+                fail std.os.Errno { code: std.os.ENAMETOOLONG }
+            } else {
+                continue(cap * 2)
+            },
+        }
+    }
+}
+
+/// The target of the symbolic link at `path`, or the `errno` reading it failed with (`EINVAL`
+/// when the target isn't UTF-8).
+priv fn read_link_text(path: str) -> str needs { std.os.Libc } fails { std.os.Errno } {
+    match read_link_checked(path)? {
+        LinkTarget.Text { value } => value,
+        LinkTarget.NonUtf8 => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}

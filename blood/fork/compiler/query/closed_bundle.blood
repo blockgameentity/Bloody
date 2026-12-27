@@ -1,0 +1,1100 @@
+/// One closed program: what a close hands the emitter, the test runner and the VM. It holds every
+/// unit, constant, nominal layout and runtime unit in the order `finish_closed_program` fixed, the
+/// entry or the tests it dispatches, pure `UnitSummary` building, nominal/twin/entry finalization
+/// (zero `Session`/`World`, pure `needs {}`), and VM fiber-dispatch helpers.
+namespace blood.query;
+
+/// One definition a close reached, as it stood when the close was sealed: what a later patch of
+/// its link compares (`ClosedBundle.tracked`).
+@derive(bind.Pack, Copy)
+pub struct TrackedDef {
+    lin: blood.ingest.Lineage
+    def_hash: blood.Hash
+    sig_digest: blood.Hash
+    facts_digest: blood.Hash
+    is_concrete_fn: bool
+}
+
+pub enum CloseFinishFault {
+    InvalidTarget { target: str }, EmptyTests, DuplicateUnit { id: blood.Hash }, SymbolCollision { symbol: str },
+    MissingEntry { hash: blood.Hash }, MissingConstSig { def: blood.Hash }, MissingRuntime { missing: Vec<str> },
+    MissingRuntimeUnit { name: str }, Unsupported { item: str, gap: blood.Unsupported }, Malformed { item: str, at: u64 },
+}
+
+/// One test case entry in a closed test batch (field order is part of `CLOSE_CACHE_VERSION`).
+@derive(bind.Pack)
+pub struct ClosedTest {
+    lin: blood.ingest.Lineage
+    name: str
+    run_id: blood.Hash
+    unit_id: blood.link.UnitId
+}
+
+/// What a closed program enters: its `main`, the dispatch unit of a test batch whose `cases`
+/// are in dispatch order (`close_sort_lineages` order, which `finish_closed_program` fixed), or a
+/// multi-root library export bundle with no process entry or test dispatch unit. Variant and field
+/// order are part of `CLOSE_CACHE_VERSION`.
+@derive(bind.Pack)
+pub enum BundleEntry {
+    Main { lineage: blood.ingest.Lineage, name: str, entry_unit: u64 }
+    Tests { cases: Vec<ClosedTest>, dispatch_unit: u64 }
+    Exports { exports: Vec<ClosedTest> }
+}
+
+/// Deferred constant-evaluation trap carried to the program entry shim.
+@derive(Copy)
+pub enum ConstTrap {
+    None
+    Trapped { trap: compiler.EntryConstTrap }
+}
+
+/// A closed program, ready for sharded LLVM emission, stage-id hashing or VM test routing.
+pub struct ClosedBundle {
+    target: str
+    rt_mode: compiler.RtMode = compiler.RtMode.Program
+    entry_abi: compiler.EntryAbi = compiler.EntryAbi.Program
+    entry: BundleEntry
+    units: Vec<FinalUnit>
+    unit_by_id: Map<blood.link.UnitId, u64>
+    unit_by_hash: Map<blood.Hash, u64>
+    consts: Vec<FinalConst>
+    const_by_id: Map<blood.link.UnitId, u64>
+    nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>
+    nominal_order: Vec<blood.link.LayoutId>
+    /// Unique unit nominal instance keys in first-seen unit order (excluding const-only keys);
+    /// per-unit `LinkUnit.nominals` are cleared once collected so snapshots and emit skip
+    /// duplicates.
+    pub nominal_keys: Vec<blood.link.CanonInstKey> = []
+    runtime: Vec<FinalRuntime>
+    rt_by_name: Map<str, blood.link.UnitId>
+    sigs: blood.Sigs
+    def_rows: Map<blood.Hash, u32>
+    const_trap: ConstTrap = ConstTrap.None
+    /// The reachable call graph, one row per unit and constant, sorted by packed `CloseNode`
+    /// (`close_cold_walk`): what the emitter proves shard-private linkage from, and what a
+    /// patch splices a moved unit into.
+    graph_nodes: Vec<ClosedNodeEntry> = []
+    /// One cone per test of a batch, sealed over the linked runtime (`inst_seal_cones`); empty for
+    /// a `main`.
+    test_cones: Vec<TestConeSpec> = []
+    /// Per-test case plans derived from each closed test unit's report-ABI signature.
+    test_case_plans: Vec<TestCasePlanRow> = []
+    /// `@export`/`@c_fn` unit ids rooted directly for native C callers (`LinkInputs.native_roots`),
+    /// seeded as live roots by target-dead pruning (`emit_target_dead_units`).
+    pub native_roots: Vec<blood.link.UnitId> = []
+    /// Every definition the close read, with the digests a later patch compares.
+    tracked: Vec<TrackedDef> = []
+    /// The `Key.Inst` head this close stamped at: the view, the stages and the specialization
+    /// universe. Zero when the view carried no stamp.
+    inst_head: blood.Hash = blood.Hash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+}
+
+/// The roots `b` was closed from, canonical: its entry, or its tests in dispatch order.
+pub fn ClosedBundle.roots(b: ClosedBundle) -> RootSpec {
+    match b.entry {
+        BundleEntry.Main { lineage, .. } => RootSpec.Main { entry: lineage }
+        BundleEntry.Tests { cases, .. } => RootSpec.Tests { tests: [c.lin for c in cases] }
+        BundleEntry.Exports { exports } => RootSpec.Tests { tests: [e.lin for e in exports] }
+    }
+}
+
+priv const RUNNER_FIBER_SYMS: [compiler.SymbolHash; 7] = [
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_spawn")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_join")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_yield")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_sleep")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_now")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_seed")),
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.fiber_park_timeout")),
+]
+
+priv const RUNNER_NATIVE_TASK_SYMS: [compiler.SymbolHash; 6] = [
+    compiler.symbol_hash(compiler.public_symbol("std.rt.pool_fork")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.pool_wait")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.pool_width")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.blocking_fork")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.blocking_wait")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.blocking_width")),
+]
+
+priv const RUNNER_PARK_TIMEOUT_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.park_u32_timeout"))
+priv const RUNNER_PARK_POINT_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.park_point"))
+
+/// `std.sync.mutex_lock_slow_inner` guards its `std.rt.park_u32_timeout` call behind
+/// `std.rt.pool_host_wait_slice_ns() != 0` (always `0` under the BIR VM).
+priv const RUNNER_MUTEX_LOCK_SLOW_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.sync.mutex_lock_slow_inner"))
+
+/// `std.sync.sem_park_once` calls `std.rt.park_u32` and returns when
+/// `fibers || std.perf.steps() != 0`, so `std.rt.park_point` runs only natively.
+priv const RUNNER_SEM_PARK_ONCE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.sync.sem_park_once"))
+
+/// pool_scope_link keeps the host unwinder linked with a dead call. A deterministic
+/// job reaches it only at nonzero export depth, which the VM never enters. Visiting
+/// that host-only edge would silently turn fiber tests into inline native runs.
+const RUNNER_SCOPE_LINK_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.pool_scope_link"))
+
+/// scope_unlink_linked matches pool_scope_link: retirable cancel hubs call it only at nonzero
+/// export depth (unreachable in the VM), and its fatal abort path holds a host CCall.
+const RUNNER_SCOPE_UNLINK_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.scope_unlink_linked"))
+
+/// `std.rt.fibers_active` only probes whether cooperative VM fibers are already running, returning
+/// `false` natively when `std.perf.steps() == 0` before calling `fiber_spawn`/`fiber_join`.
+/// Skipping it in `vm_case_flags` avoids routing probe-only callers to the VM without clearing
+/// `vm_safe` or widening `is_vm_safe_boundary` / `is_host_runtime_root`.
+priv const RUNNER_FIBERS_ACTIVE_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.fibers_active"))
+
+/// `std.rt.vm_wait_arm` and `std.rt.vm_wait_disarm` require callers to have verified
+/// `std.rt.fibers_active()` first (`std/tasks.blood`), so their internal `fiber_now`,
+/// `fiber_spawn`, and `fiber_yield` calls do not request VM fiber execution on their own.
+priv const RUNNER_VM_WAIT_ARM_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.vm_wait_arm"))
+priv const RUNNER_VM_WAIT_DISARM_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.rt.vm_wait_disarm"))
+
+/// `std.tasks.cancel_wait_drain` and `std.sync.chan_wait_drain` call `std.tasks.fiber_yield` only
+/// to cooperate with an already-active VM fiber scheduler while spinning on a waiter's `firing`
+/// pin before falling back to timed futex parks (`std.rt.park_u32_timeout` / `std.rt.park_point`);
+/// natively `fiber_yield` is a no-op, and neither drain helper requests VM fiber execution.
+priv const RUNNER_CANCEL_WAIT_DRAIN_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.tasks.cancel_wait_drain"))
+priv const RUNNER_CHAN_WAIT_DRAIN_SYM: compiler.SymbolHash =
+    compiler.symbol_hash(compiler.public_symbol("std.sync.chan_wait_drain"))
+
+/// Whether `close_build_test_cones` keeps a boundary's internal `TestTier` flags or drops
+/// `.HostEffectful` paths reaching host ops only through it to uncached `TestTier.RunDependent`
+/// (matching `UNIT_FLAG_VM_STRING_ALLOC`, while keeping the boundary and its callees inside
+/// `cone_obj_digest`).
+@derive(Copy, Eq)
+priv enum RtBoundaryTier { Inherit, RunDependent }
+
+/// One short `std.rt` label treated as a trusted in-process boundary by
+/// `is_rt_process_boundary`, with whether `vm_case_flags` may skip it as VM-safe and how
+/// `close_build_test_cones` treats its internal host effects (`tier`).
+priv struct RtProcessBoundary {
+    priv label: str
+    priv vm_safe: bool
+    priv tier: RtBoundaryTier = .Inherit
+}
+
+priv const RT_PROCESS_BOUNDARIES: [RtProcessBoundary; 14] = [
+    RtProcessBoundary { label: "rt_alloc", vm_safe: true },
+    RtProcessBoundary { label: "rt_free", vm_safe: true },
+    RtProcessBoundary { label: "pool_block_hint", vm_safe: true },
+    RtProcessBoundary { label: "pool_yield_now", vm_safe: true },
+    RtProcessBoundary { label: "str_with_capacity", vm_safe: false },
+    RtProcessBoundary { label: "str_reserve", vm_safe: false },
+    RtProcessBoundary { label: "lockdep_dispatch", vm_safe: true },
+    RtProcessBoundary { label: "enter_blocking", vm_safe: true },
+    RtProcessBoundary { label: "exit_blocking", vm_safe: true },
+    RtProcessBoundary { label: "det_sched_dispatch", vm_safe: true },
+    RtProcessBoundary { label: "ScratchU64.new", vm_safe: true, tier: .RunDependent },
+    RtProcessBoundary { label: "ScratchU64.wipe", vm_safe: true, tier: .RunDependent },
+    RtProcessBoundary { label: "ScratchU32.new", vm_safe: true, tier: .RunDependent },
+    RtProcessBoundary { label: "ScratchU32.wipe", vm_safe: true, tier: .RunDependent },
+]
+
+priv fn rt_process_boundary_sym(label: str) -> compiler.SymbolHash {
+    compiler.symbol_hash(compiler.public_symbol("std.rt.${label}"))
+}
+
+priv const RT_PROCESS_BOUNDARY_SYMS: [compiler.SymbolHash; 14] = [
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[0].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[1].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[2].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[3].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[4].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[5].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[6].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[7].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[8].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[9].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[10].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[11].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[12].label),
+    rt_process_boundary_sym(RT_PROCESS_BOUNDARIES[13].label),
+]
+
+/// Trusted `std.rt` runtime boundaries listed in `RT_PROCESS_BOUNDARIES` whose
+/// internal `STATE_ENVIRON` probes read only runtime/sanitizer knobs (`BLOOD_*`, already folded
+/// into `k2_verdict_env_for`, plus glibc malloc-threshold override checks in `tune_glibc_mmap`),
+/// not user-visible ambient process state. `DevRow.process` on the inner `rt_sanitize_init` /
+/// `guard_fallback_env` / `rt_prof_try_late_init` / `lockdep_probe_env` units stays `true` so emitted
+/// entries still initialize `@__blood_environ` (`EntryProcess.Used`).
+pub fn is_rt_process_boundary(id: blood.link.UnitId) -> bool {
+    let .Symbol { sym } = id else { return false }
+    for s in RT_PROCESS_BOUNDARY_SYMS {
+        if s == sym { return true }
+    }
+    false
+}
+
+priv fn is_rt_vm_safe_process_boundary(sym: compiler.SymbolHash) -> bool {
+    for i in 0..RT_PROCESS_BOUNDARIES.len() {
+        if RT_PROCESS_BOUNDARIES[i].vm_safe && RT_PROCESS_BOUNDARY_SYMS[i] == sym { return true }
+    }
+    false
+}
+
+/// Trusted `std.rt` one-shot zeroed scratch-buffer boundaries (`ScratchU{32,64}.{new,wipe}`)
+/// whose BIR VM branch (`std.perf.steps() != 0`) uses ordinary `std.buf.filled(n, 0)` and drops
+/// it after `volatile_zero_slice`, so cones reaching host effects only through them drop to
+/// uncached `TestTier.RunDependent` rather than `TestTier.HostEffectful` (never `TestTier.Pure`).
+priv fn is_rt_scratch_boundary(id: blood.link.UnitId) -> bool {
+    let .Symbol { sym } = id else { return false }
+    for i in 0..RT_PROCESS_BOUNDARIES.len() {
+        if RT_PROCESS_BOUNDARIES[i].tier is .RunDependent && RT_PROCESS_BOUNDARY_SYMS[i] == sym {
+            return true
+        }
+    }
+    false
+}
+
+/// Trusted `std.rt` helpers whose own bodies execute safely in the BIR VM despite using raw
+/// runtime ops (`eval_rt_state_get`/`set` heap accounting slots or cross-unit `rt_alloc` /
+/// `root_at` bases) that the conservative intra-procedural `unit_has_vm_host_op` scan rejects.
+/// Kept outside `RT_PROCESS_BOUNDARIES` (leaving `is_rt_process_boundary` unchanged), and their
+/// callees remain traversed by both `vm_case_flags` and `root_reaches_vm_host_op`.
+priv const AUDITED_VM_HOST_OP_SYMS: [compiler.SymbolHash; 3] = [
+    compiler.symbol_hash(compiler.public_symbol("std.rt.cell_alloc_aligned")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.cell_free_aligned")),
+    compiler.symbol_hash(compiler.public_symbol("std.rt.pool_host_wait_slice_ns")),
+]
+
+fn is_audited_vm_host_op_helper(sym: compiler.SymbolHash) -> bool {
+    for s in AUDITED_VM_HOST_OP_SYMS {
+        if s == sym { return true }
+    }
+    false
+}
+
+priv fn runner_sym_in_6(syms: [compiler.SymbolHash; 6], h: compiler.SymbolHash) -> bool {
+    for i in 0..6 {
+        if syms[i] == h { return true }
+    }
+    false
+}
+
+/// Facts needed by the VM dispatch rule, independent of a closed module.
+pub struct FiberNode { id: blood.link.UnitId, ccall: bool, callees: Vec<blood.Hash> }
+
+/// VM-execution eligibility facts gathered by walking a test root's reachable non-runtime calls.
+@derive(Eq, Copy)
+pub struct VmCaseFlags {
+    uses_fibers: bool = false
+    vm_safe: bool = false
+}
+
+pub fn fiber_hook(id: blood.link.UnitId) -> bool {
+    let .Symbol { sym } = id else { return false }
+    for s in RUNNER_FIBER_SYMS { if s == sym { break true } } else { false }
+}
+
+/// Runtime and wait-drain boundaries skipped for `fiber_case` traversal parity (guarded in
+/// fiber/task callers, requiring `std.rt.fibers_active()` first, or yielding cooperatively only
+/// while draining a waiter's `firing` pin) that are NOT unconditionally VM-safe when called
+/// directly by a non-fiber taped test.
+fn is_fiber_only_boundary(sym: compiler.SymbolHash) -> bool {
+    sym == RUNNER_PARK_TIMEOUT_SYM ||
+        sym == RUNNER_SCOPE_LINK_SYM ||
+        sym == RUNNER_SCOPE_UNLINK_SYM ||
+        sym == RUNNER_VM_WAIT_ARM_SYM ||
+        sym == RUNNER_VM_WAIT_DISARM_SYM ||
+        sym == RUNNER_CANCEL_WAIT_DRAIN_SYM ||
+        sym == RUNNER_CHAN_WAIT_DRAIN_SYM
+}
+
+/// Runtime symbols where `vm_case_flags` stops walking without rejecting VM eligibility.
+fn is_vm_safe_boundary(sym: compiler.SymbolHash) -> bool {
+    is_rt_vm_safe_process_boundary(sym)
+}
+
+/// Whether `parent -> child` is a native-only park edge guarded off under the BIR VM:
+/// `std.sync.mutex_lock_slow_inner -> std.rt.park_u32_timeout` (runs only when
+/// `std.rt.pool_host_wait_slice_ns() != 0`, always `0` in the VM where `ROOT_POOL_PAGE` stays `0`)
+/// or `std.sync.sem_park_once -> std.rt.park_point` (runs only when
+/// `!fibers && std.perf.steps() == 0`). Skipping only this edge (without marking `child` visited)
+/// rejects any unguarded call to either park helper in the same graph regardless of traversal
+/// order.
+fn is_guarded_park_timeout_edge(parent: blood.link.UnitId, child: blood.Hash, nodes: Map<blood.Hash, FiberNode>) -> bool {
+    let .Symbol { sym: psym } = parent else { return false }
+    let want = if psym == RUNNER_MUTEX_LOCK_SLOW_SYM {
+        RUNNER_PARK_TIMEOUT_SYM
+    } else if psym == RUNNER_SEM_PARK_ONCE_SYM {
+        RUNNER_PARK_POINT_SYM
+    } else {
+        return false
+    }
+    match nodes.get_view(child) {
+        .Some(cn) => cn.id is .Symbol { sym: csym } && csym == want
+        .None => false
+    }
+}
+
+/// Follow only program edges to record fiber use and VM safety. Callers must populate `nodes`
+/// with every reachable non-runtime unit.
+///
+/// `runtime` holds implicit/bound runtime roots whose bodies are skipped (not recursed into).
+/// `host_runtime` holds host-only runtime roots (such as `std.rt.monotonic_ns`, `std.rt.wall_ns`,
+/// `std.rt.arg_at`, and `std.rt.print_*`): reaching one (as `root` or as an edge `child`, whether
+/// or not it is in `runtime`) clears `vm_safe` while leaving `uses_fibers` unchanged, so guarded
+/// fiber tests (such as `std.sync.wait_any`) keep `uses_fibers: true` while non-fiber taped tests
+/// refuse host calls at selection time instead of failing with a VM gap. `std.rt.fibers_active`
+/// stops traversal without setting `uses_fibers` or clearing `vm_safe` (leaving
+/// `is_vm_safe_boundary` and `root_reaches_vm_host_op` unchanged). Fiber-only boundaries
+/// (`std.rt.park_u32_timeout` outside the guarded `mutex_lock_slow_inner` edge,
+/// `std.rt.pool_scope_link`, `std.rt.scope_unlink_linked`, `std.rt.vm_wait_arm`,
+/// `std.rt.vm_wait_disarm`, `std.tasks.cancel_wait_drain`, and `std.sync.chan_wait_drain`) are
+/// still skipped without setting `uses_fibers`, and clear `vm_safe` when reached. The guarded
+/// `sem_park_once -> std.rt.park_point` edge is likewise skipped without marking `park_point`
+/// visited.
+///
+/// An absent `root` fails closed with `VmCaseFlags {}`; a dangling non-runtime `child` absent from
+/// `nodes` clears `vm_safe` while leaving `uses_fibers` parity with `fiber_case`.
+pub fn vm_case_flags(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>, host_runtime: Set<blood.Hash>) -> VmCaseFlags {
+    let _ = nodes.get_view(root) ?? return VmCaseFlags {}
+    let seen = Set.new<blood.Hash>()
+    let work: Vec<blood.Hash> = [root]
+    let fibers = false
+    let saw_host = host_runtime.contains(root)
+    loop {
+        let hash = work.pop() ?? break
+        if !seen.insert(hash) { continue }
+        let .Some(node) = nodes.get_view(hash) else { saw_host = true; continue }
+        if node.id is .Symbol { sym } {
+            // Only skip the VM-safe runtime boundaries here: `rt_alloc`/`rt_free` are intercepted
+            // in `vm_fibers`, `pool_block_hint` returns when idle, `lockdep_dispatch` and
+            // `det_sched_dispatch` are pure no-ops under the BIR VM (`std.perf.steps() != 0`). `enter_blocking` and
+            // `exit_blocking` also return immediately under the BIR VM (`std.perf.steps() != 0`,
+            // and never map `ROOT_POOL_PAGE`). `ScratchU{64,32}.{new,wipe}` guard their native
+            // Linux `mmap`/`munmap` and header-disarm paths behind `std.perf.steps() == 0`, so
+            // under the BIR VM they only run `std.buf.filled`, `volatile_zero_slice`, and ordinary
+            // buffer drop. `str_with_capacity` and `str_reserve` stay
+            // conservatively `vm_safe: false` in `RT_PROCESS_BOUNDARIES` (this symbol-only walk has
+            // no ABI proof; `linked_vm_flags_many` adds `UNIT_FLAG_VM_STRING_ALLOC` units to `runtime`).
+            // Fiber-only boundaries still stop traversal for `fiber_case` parity but clear `vm_safe`
+            // when reached.
+            if is_vm_safe_boundary(sym) || sym == RUNNER_FIBERS_ACTIVE_SYM { continue }
+            if is_fiber_only_boundary(sym) { saw_host = true; continue }
+            if runner_sym_in_6(RUNNER_NATIVE_TASK_SYMS, sym) { return VmCaseFlags {} }
+            if fiber_hook(node.id) { fibers = true }
+        }
+        if node.ccall { return VmCaseFlags {} }
+        for child in node.callees {
+            if host_runtime.contains(child) { saw_host = true }
+            if !runtime.contains(child) && !is_guarded_park_timeout_edge(node.id, child, nodes) { work.push(child) }
+        }
+    }
+    VmCaseFlags { uses_fibers: fibers, vm_safe: !saw_host }
+}
+
+/// Whether a test root reaches a fiber hook on its non-runtime call graph.
+pub fn fiber_case(root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>) -> bool {
+    vm_case_flags(root, nodes, runtime, Set.new<blood.Hash>()).uses_fibers
+}
+
+pub const FN_SHARD_COUNT: u32 = 128u32
+
+pub struct PureSymbolTable { base: Map<blood.Hash, compiler.SymbolName>, counts: Map<blood.Hash, u64>, slot_edges: Map<compiler.SymbolHash, Vec<blood.link.SlotSymEdge>> }
+pub fn PureSymbolTable.empty() -> PureSymbolTable { PureSymbolTable { base: Map.new(), counts: Map.new(), slot_edges: Map.new() } }
+/// What a close enters and under which names: one entry, a test batch (with a synthesized 0-arg
+/// dispatch unit), or multiple library/export roots closed in one pass without a test dispatch unit.
+pub enum CloseEntrySeed {
+    Main { lineage: blood.ingest.Lineage, hash: blood.Hash, name: str = "main" }
+    Tests { lineages: Vec<blood.ingest.Lineage>, run_ids: Vec<blood.Hash>, names: Vec<str> = [] }
+    Exports { lineages: Vec<blood.ingest.Lineage>, run_ids: Vec<blood.Hash>, names: Vec<str> = [] }
+}
+pub struct FinalUnit {
+    id: blood.link.UnitId
+    content: blood.Hash
+    content_digest: blood.Hash = blood.Hash { a: 0, b: 0, c: 0, d: 0 }
+    unit: blood.link.LinkUnit
+}
+
+/// Compile-time `derive_key` chaining values for the unit-content and unit-stamp domains.
+priv const UNIT_CONTENT_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.emit.unit-content.v1")
+priv const UNIT_V5_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.unit.v5")
+
+pub fn raw_unit_content_digest(u: blood.Unit) -> blood.Hash {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(u.body.len() + 64)
+    raw_unit_content_digest_into(u, mut buf)
+}
+
+/// `raw_unit_content_digest` packing into a caller's scratch buffer, so a loop reuses one.
+fn raw_unit_content_digest_into(u: blood.Unit, mut buf: Vec<u8>) -> blood.Hash {
+    buf.clear()
+    bind.Pack.pack(u.hash, mut buf.items)
+    bind.Pack.pack(u.body, mut buf.items)
+    bind.Pack.pack(u.strings, mut buf.items)
+    bind.Pack.pack(u.types, mut buf.items)
+    let h = std.hash.Blake3.derive_key_from_cv(UNIT_CONTENT_CV)
+    h.update(buf.view_of())
+    blood.hash_from_bytes(h.finish())
+}
+
+/// Hash a program's unit contents across the pool only from this many units: below it, one
+/// thread finishes before the pool would start.
+const UNIT_DIGEST_PARALLEL_MIN: u64 = 256
+
+/// `raw_unit_content_digest` of `units[slice]`, in order, on one scratch buffer.
+fn unit_digest_slice(units: [blood.link.LinkUnit], slice: WorkSlice) -> Vec<blood.Hash> {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+    let out: Vec<blood.Hash> = Vec.with_capacity(slice.hi - slice.lo)
+    for i in slice.lo..slice.hi { out.push(raw_unit_content_digest_into(units[i].unit, mut buf)) }
+    out
+}
+
+/// A caller-verified `raw_unit_content_digest` carried forward from a prior close manifest entry
+/// whose authenticated `.CheckedUnit` digest matches the current unit.
+priv struct VerifiedUnitDigest {
+    id: blood.link.UnitId
+    unit_hash: blood.Hash
+    content_digest: blood.Hash
+}
+
+/// `raw_unit_content_digest` of `units[indices[slice]]`, in order, on one scratch buffer.
+priv fn unit_digest_indices(units: [blood.link.LinkUnit], indices: [u64], slice: WorkSlice) -> Vec<blood.Hash> {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+    let out: Vec<blood.Hash> = Vec.with_capacity(slice.hi - slice.lo)
+    for k in slice.lo..slice.hi { out.push(raw_unit_content_digest_into(units[indices[k]].unit, mut buf)) }
+    out
+}
+
+/// Every unit's `raw_unit_content_digest`, in `units` order: one contiguous slice and scratch
+/// buffer per pool thread from `parallel_min` units, this thread otherwise. Each digest reads
+/// only its own unit, so the answer never depends on the split.
+fn unit_content_digests(units: [blood.link.LinkUnit], parallel_min: u64) -> Vec<blood.Hash> {
+    if units.len() < parallel_min { return unit_digest_slice(units, WorkSlice { lo: 0, hi: units.len() }) }
+    let parts: Vec<Vec<blood.Hash>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slices = work_slices(units.len(), std.tasks.Tasks.width())
+        std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<blood.Hash> { unit_digest_slice(units, s) })
+    }
+    join_slices(move parts, units.len())
+}
+
+/// Every unit's `raw_unit_content_digest`, in `units` order, reusing a caller-verified entry from
+/// `known` only when `lu.id` appears once in `units` and `unit_id_of(lu)` and `lu.unit.hash` all
+/// match (never substituting `u.hash` itself, and never reusing slot `0` when `skip_first` is true
+/// so synthesized test dispatch units are always freshly hashed). Misses hash serially below
+/// `parallel_min` and across `PoolTasks` from it.
+fn unit_content_digests_with_known(units: [blood.link.LinkUnit], known: Map<blood.Hash, VerifiedUnitDigest>, skip_first: bool, parallel_min: u64) -> Vec<blood.Hash> {
+    if known.is_empty() { return unit_content_digests(units, parallel_min) }
+    let n = units.len()
+    let zero = blood.zero_hash()
+    let out: Vec<blood.Hash> = Vec.with_capacity(n)
+    let misses: Vec<u64> = []
+    let used_known = Map.with_capacity<blood.Hash, u64>(std.num.min<u64>(n, known.len()))
+    for i in 0..n {
+        let lu = units[i]
+        if known.get_view(lu.id) is .Some(v) {
+            if used_known.get_cloned(lu.id) is .Some(prev) {
+                if prev != std.u64.MAX {
+                    out[prev] = zero
+                    misses.push(prev)
+                    used_known.insert(lu.id, std.u64.MAX)
+                }
+                out.push(zero)
+                misses.push(i)
+            } else if !(skip_first && i == 0) && v.id == blood.link.unit_id_of(lu) &&
+                v.unit_hash.eq(lu.unit.hash) && !v.content_digest.eq(zero) {
+                used_known.insert(lu.id, i)
+                out.push(v.content_digest)
+            } else {
+                used_known.insert(lu.id, std.u64.MAX)
+                out.push(zero)
+                misses.push(i)
+            }
+        } else {
+            out.push(zero)
+            misses.push(i)
+        }
+    }
+    if misses.is_empty() { return out }
+    let computed = if misses.len() < parallel_min {
+        unit_digest_indices(units, misses.view_of(), WorkSlice { lo: 0, hi: misses.len() })
+    } else {
+        let idxs = misses.view_of()
+        let parts: Vec<Vec<blood.Hash>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let slices = work_slices(idxs.len(), std.tasks.Tasks.width())
+            std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<blood.Hash> { unit_digest_indices(units, idxs, s) })
+        }
+        join_slices(move parts, idxs.len())
+    }
+    for k in 0..misses.len() { out[misses[k]] = computed[k] }
+    out
+}
+pub struct FinalConst { id: blood.link.UnitId, row: u64, baked: blood.Baked, slice: blood.link.UnitConstSlice }
+pub struct FinalRuntime { name: str, id: blood.link.UnitId, unit_index: u64 }
+
+/// The shard of `blood.link.unit_fn_syms(id, Option.None).unit_name` (`fn_<32hex>`, or `fn_0` for a
+/// content id, its one `BodyGap`), spelled here without building the other six symbol strings
+/// that call validates: their hex-only text always passes `unit_sym_ok`.
+pub fn unit_bucket(id: blood.link.UnitId) -> u8 {
+    let name = match id {
+        blood.link.UnitId.Symbol { sym } => "fn_${compiler.symbol_hex(sym, compiler.FN_HEX_DIGITS)}"
+        blood.link.UnitId.Content { .. } => "fn_0"
+    }
+    compiler.shard_index(name, FN_SHARD_COUNT).to_u8()
+}
+
+pub fn unit_stamp_digest(stamp: blood.Hash, flags: UnitFlags) -> blood.Hash {
+    let out: Vec<u8> = Vec.with_capacity_u8(48u64)
+    bind.Pack.pack(stamp, mut out.items)
+    bind.Pack.pack(flags, mut out.items)
+    let h = std.hash.Blake3.derive_key_from_cv(UNIT_V5_CV)
+    h.update(out.view_of())
+    blood.hash_from_bytes(h.finish())
+}
+@inline
+priv fn callee_tag(e: CalleeEdge) -> u8 {
+    match e { CalleeEdge.Concrete { .. } => 0u8, CalleeEdge.Inst { .. } => 1u8, CalleeEdge.Runtime { .. } => 2u8 }
+}
+priv fn callee_pack_cmp(a: CalleeEdge, b: CalleeEdge) -> Ordering {
+    let ta = callee_tag(a); let tb = callee_tag(b)
+    if ta != tb { return ta.cmp(tb) }
+    match a {
+        CalleeEdge.Concrete { def: da } => if b is CalleeEdge.Concrete { def: db } { lin_pack_cmp(da, db) } else { Ordering.Equal }
+        CalleeEdge.Runtime { sym: sa } => if b is CalleeEdge.Runtime { sym: sb } { leb_u64_cmp(sa.to_u64(), sb.to_u64()) } else { Ordering.Equal }
+        CalleeEdge.Inst { req: ra } => if b is CalleeEdge.Inst { req: rb } {
+            let cm = hash_pack_cmp(ra.memo, rb.memo)
+            if !(cm is Ordering.Equal) { return cm }
+            let ct = lin_pack_cmp(ra.template, rb.template)
+            if !(ct is Ordering.Equal) { return ct }
+            if ra == rb { return Ordering.Equal }
+            let pa = blood.codec.pack(ra); let pb = blood.codec.pack(rb)
+            std.slice.cmp<u8>(pa.view_of(), pb.view_of())
+        } else { Ordering.Equal }
+    }
+}
+/// Canonical `callees`: ordered by packed bytes and deduplicated, so a body that calls the same
+/// definitions in another order (or calls one twice) still answers one summary.
+pub fn canon_callees(callees: Vec<CalleeEdge>) -> Vec<CalleeEdge> {
+    let n = callees.len()
+    if n <= 1 { return callees.clone() }
+    let order: Vec<u64> = [i for i in 0..n]
+    order.sort_unstable_by(|x: u64, y: u64| -> Ordering { callee_pack_cmp(callees[x], callees[y]) })
+    let out: Vec<CalleeEdge> = Vec.with_capacity(n)
+    out.push(callees[order[0]].clone())
+    for i in 1..n {
+        if !(callees[order[i]] == callees[order[i - 1u64]]) { out.push(callees[order[i]].clone()) }
+    }
+    out
+}
+
+pub fn summary_with_digest(id: blood.link.UnitId, unit_digest: blood.Hash, abi: Option<blood.link.CalleeAbi>, failure: Option<blood.link.FailureSet>, flags: UnitFlags, callees: Vec<CalleeEdge>, consts: Vec<blood.ingest.Lineage>, layouts: Vec<blood.ingest.Lineage>) -> UnitSummary {
+    UnitSummary { id, bucket: unit_bucket(id), unit_digest, abi: abi.clone(), failure: failure.clone(), flags, callees: canon_callees(callees), consts: Group.of(consts).members, layouts: Group.of(layouts).members }
+}
+/// `fn_symbol` writes only `FN_HEX_DIGITS` (128 bits) of a `SymbolHash`, so the emitted name — not
+/// the full hash — is what two definitions could share here, and a pair that differs past that
+/// prefix must be caught before LLVM merges or rejects both (`link.blood`'s `record_emitted_symbol`).
+/// Those 32 hex digits spell the digest's first 16 bytes, which are exactly words `a` and `b`
+/// (`blood.hash_to_bytes`), so `sym_name_key` is the emitted name without allocating its text.
+priv fn finish_check_sym_hash(mut seen: Map<(u64, u64), blood.Hash>, sym: compiler.SymbolName, sh: compiler.SymbolHash, id: blood.Hash) -> compiler.SymbolHash fails { CloseFinishFault } {
+    let key = sym_name_key(sh)
+    if seen.get_cloned(key) is Option.Some(prev) && !prev.eq(id) { fail CloseFinishFault.SymbolCollision { symbol: compiler.symbol_wire_name(sym) } }
+    seen.insert(key, id); sh
+}
+
+priv fn finish_check_sym(mut seen: Map<(u64, u64), blood.Hash>, sym: compiler.SymbolName, id: blood.Hash) -> compiler.SymbolHash fails { CloseFinishFault } {
+    let sh = compiler.symbol_hash(sym)
+    finish_check_sym_hash(mut seen, sym, sh, id)?
+}
+
+/// `blood.link.unit_id_of` for every unit in `units`, in order: across `PoolTasks` from `parallel_min`.
+priv fn finish_unit_ids(units: [blood.link.LinkUnit], parallel_min: u64) -> Vec<blood.link.UnitId> {
+    if units.len() < parallel_min { return [blood.link.unit_id_of(units[i]) for i in 0..units.len()] }
+    let parts: Vec<Vec<blood.link.UnitId>> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slices = work_slices(units.len(), std.tasks.Tasks.width())
+        std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> Vec<blood.link.UnitId> {
+            [blood.link.unit_id_of(units[i]) for i in s.lo..s.hi]
+        })
+    }
+    join_slices(move parts, units.len())
+}
+
+/// Whether `finish_collect_nominals` also computes each unit's `close_nominal_keys_digest` before
+/// `finish_clear_unit_nominals` drops the per-unit `LinkUnit.nominals` vectors.
+@derive(Copy, Eq)
+priv enum NominalDigestMode {
+    Skip
+    Compute
+}
+
+priv struct FinishNomSlice {
+    priv keys: Vec<(blood.link.LayoutId, blood.link.CanonInstKey)>
+    priv roots: Vec<blood.link.LayoutId>
+    priv digests: Vec<blood_core.ContentDigest>
+    priv err: Option<blood.Unsupported>
+}
+
+priv fn finish_nom_slice(units: [FinalUnit], nom_defs: Set<blood.Hash>, digest_mode: NominalDigestMode, slice: WorkSlice) -> FinishNomSlice {
+    let keys: Vec<(blood.link.LayoutId, blood.link.CanonInstKey)> = []
+    let roots: Vec<blood.link.LayoutId> = []
+    let want_digests = digest_mode is .Compute
+    let digests: Vec<blood_core.ContentDigest> = if want_digests { Vec.with_capacity(slice.hi - slice.lo) } else { [] }
+    let digest_buf: Vec<u8> = if want_digests { Vec.with_capacity<u8>(1024) } else { [] }
+    let key_seen = Set.new<blood.link.LayoutId>()
+    let root_seen = Set.new<blood.link.LayoutId>()
+    for i in slice.lo..slice.hi {
+        let cu = units[i]
+        if want_digests {
+            digests.push(close_nominal_keys_digest(cu.unit.nominals.view_of(), mut digest_buf))
+        }
+        for nk in cu.unit.nominals {
+            let h_res = try { Result<blood.Hash, blood.Unsupported>.Ok(blood.link.inst_hash(nk)?) } catch { e => Result<blood.Hash, blood.Unsupported>.Err(e) }
+            let kh = match h_res {
+                Result.Ok(h) => blood.link.layout_id_content(h)
+                Result.Err(e) => return FinishNomSlice { keys: move keys, roots: move roots, digests: move digests, err: .Some(e) }
+            }
+            if key_seen.insert(kh) { keys.push((kh, nk.clone())) }
+        }
+        for r in cu.unit.refs {
+            if r is Option.Some(h) && nom_defs.contains(h) {
+                let lh = blood.link.layout_id_content(h)
+                if root_seen.insert(lh) { roots.push(lh) }
+            }
+        }
+    }
+    FinishNomSlice { keys: move keys, roots: move roots, digests: move digests, err: .None }
+}
+
+/// Collect unique nominal instance keys and non-generic nominal root defs from `units` in exact
+/// unit order, reporting the first `inst_hash` fault deterministically. Under `.Compute`, also
+/// returns each unit's `close_nominal_keys_digest` in `units` order (empty under `.Skip`).
+priv fn finish_collect_nominals(
+    units: [FinalUnit],
+    nom_defs: Set<blood.Hash>,
+    parallel_min: u64,
+    digest_mode: NominalDigestMode,
+    mut key_seen: Set<blood.link.LayoutId>,
+    mut root_seen: Set<blood.link.LayoutId>,
+    mut nom_keys: Vec<blood.link.CanonInstKey>,
+    mut nom_roots: Vec<blood.link.LayoutId>,
+) -> Vec<blood_core.ContentDigest> fails { CloseFinishFault } {
+    let parts: Vec<FinishNomSlice> = if units.len() < parallel_min {
+        [finish_nom_slice(units, nom_defs, digest_mode, WorkSlice { lo: 0, hi: units.len() })]
+    } else {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let slices = work_slices(units.len(), std.tasks.Tasks.width())
+            std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> FinishNomSlice { finish_nom_slice(units, nom_defs, digest_mode, s) })
+        }
+    }
+    let out_digests: Vec<blood_core.ContentDigest> = if digest_mode is .Compute { Vec.with_capacity(units.len()) } else { [] }
+    for part in move parts {
+        let FinishNomSlice { keys, roots, digests, err } = move part
+        if err is .Some(gap) { fail CloseFinishFault.Unsupported { item: "nominals", gap } }
+        for entry in move keys {
+            let (kh, nk) = move entry
+            if key_seen.insert(kh) { nom_keys.push(move nk) }
+        }
+        for lh in move roots {
+            if root_seen.insert(lh) { nom_roots.push(lh) }
+        }
+        for d in move digests { out_digests.push(d) }
+    }
+    out_digests
+}
+
+/// Drop every unit's `LinkUnit.nominals` once `finish_collect_nominals` has extracted the unique
+/// program-wide keys (and optional per-unit snapshot digests), freeing them across `PoolTasks` from
+/// `parallel_min` instead of serially during shard planning.
+priv fn finish_clear_unit_nominals(mut units: Vec<FinalUnit>, parallel_min: u64) {
+    let n = units.len()
+    if n < parallel_min {
+        for i in 0..n { units[i].unit.nominals = [] }
+        return
+    }
+    let all: [FinalUnit] = units.view_of_mut()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width = std.num.max<u64>(1, std.tasks.Tasks.width())
+        let chunk = std.num.max<u64>(1, (n + width - 1) / width)
+        std.tasks.par_for_chunks_mut<FinalUnit>(mut all, chunk, |_c: u64, mut part: [FinalUnit]| -> () {
+            for fu in mut part { fu.unit.nominals = [] }
+        })
+    }
+}
+
+priv struct FinishCbSlice {
+    items: Vec<(u64, Vec<blood.link.NominalLayout>)>
+    err: Option<(u64, blood.Unsupported)>
+}
+
+priv fn finish_cb_slice(units: [FinalUnit], slice: WorkSlice) -> FinishCbSlice {
+    let items: Vec<(u64, Vec<blood.link.NominalLayout>)> = []
+    for i in slice.lo..slice.hi {
+        let cu = units[i]
+        let r = try { Result<Vec<blood.link.NominalLayout>, blood.Unsupported>.Ok(blood.link.unit_callback_results(cu.unit.unit, cu.unit.refs)?) } catch { e => Result<Vec<blood.link.NominalLayout>, blood.Unsupported>.Err(e) }
+        match move r {
+            Result.Ok(cbs) => if cbs.len() != 0 { items.push((i, move cbs)) }
+            Result.Err(e) => return FinishCbSlice { items: move items, err: .Some((i, e)) }
+        }
+    }
+    FinishCbSlice { items: move items, err: .None }
+}
+
+/// The part of `sh` an emitted function name spells (`symbol_hex(sh, FN_HEX_DIGITS)`): two hashes
+/// share a key exactly when they share that name.
+fn sym_name_key(sh: compiler.SymbolHash) -> (u64, u64) { (sh.a, sh.b) }
+priv fn finish_prepend_dispatch(run_ids: Vec<blood.Hash>, mut units: Vec<blood.link.LinkUnit>, mut all: blood.Sigs) fails { CloseFinishFault } {
+    let by_id = blood.link.hash_rows([lu.id for lu in units]); let sig_rows = blood.link.dispatch_sig_rows(all); let cases: Vec<blood.link.DispatchCase> = []; let target_syms: Vec<compiler.SymbolHash> = []; let all_named = true
+    for rid in run_ids {
+        let lu = units[(by_id.get_cloned(rid) ?? fail CloseFinishFault.MissingEntry { hash: rid }).to_u64()]
+        cases.push(try { blood.link.dispatch_case_with_rows(lu.unit, lu.refs, all, sig_rows)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "dispatch", gap: blood.Unsupported { feature, site } }, std.Malformed { at } => fail CloseFinishFault.Malformed { item: "dispatch", at } })
+        match lu.symbol { Option.Some(sym) => target_syms.push(compiler.symbol_hash(sym)), Option.None => { all_named = false } }
+    }
+    let d = try { blood.link.dispatch_solved_unit(run_ids, cases)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "dispatch", gap: blood.Unsupported { feature, site } } }
+    let d_hash = d.hash
+    let drefs = blood.link.dispatch_unit_refs(d_hash, run_ids, cases)
+    let dlu = blood.link.LinkUnit { id: d_hash, unit: move d, refs: drefs, symbol: if all_named { Option.Some(compiler.entry_symbol("report", target_syms)) } else { Option.None } }
+    try { units.insert(0, move dlu)? } catch { NotFound {} => fail CloseFinishFault.Malformed { item: "dispatch", at: 0 } }
+    all.defs.push(d_hash); all.lineages.push(blood.DefSubject.Instance { id: d_hash }); all.push_sig(blood.link.dispatch_sig(d_hash, blood.link.dispatch_words(cases))); all.edges.push([])
+}
+
+/// Reports whether enum `n` has a variant field pointing to a boxed recursive cycle (`Enum`
+/// matching `id` or in `group`, or `Struct` in `group`); non-enums return `Some(false)`.
+/// Returns `None` when `n` carries an out-of-bounds type or nominal index so callers fail closed.
+priv fn finish_nom_has_cells(n: blood.link.NominalLayout) -> Option<bool> {
+    let blood.link.NominalLayout.Enum { id, variants, group, types, defs } = n else { return Option<bool>.Some(false) }
+    for v in variants {
+        let found = for f in v.fields {
+            if f.ty.to_u64() >= types.len() { break Option<bool>.None }
+            let hit = match types[f.ty.to_u64()] {
+                compiler.BirTypeNode.Enum { def } => {
+                    if def.to_u64() >= defs.len() { break Option<bool>.None }
+                    defs[def.to_u64()] == id || group.contains(defs[def.to_u64()])
+                }
+                compiler.BirTypeNode.Struct { def } => {
+                    if def.to_u64() >= defs.len() { break Option<bool>.None }
+                    group.contains(defs[def.to_u64()])
+                }
+                _ => false
+            }
+            if hit { break Option<bool>.Some(true) }
+        } else { Option<bool>.Some(false) }
+        match found {
+            Option.None => return Option<bool>.None
+            Option.Some(true) => return Option<bool>.Some(true)
+            Option.Some(false) => ()
+        }
+    }
+    Option<bool>.Some(false)
+}
+
+/// What a fault calls a unit: its source name, else its short content hash (`#1a2b3c4d`), which
+/// `blood show` reads; never the hash's first word in decimal.
+pub fn finish_item(sym: Option<compiler.SymbolName>, h: blood.Hash) -> str {
+    let hex = blood.Hash.hex(h)
+    let cut: str = hex[0u64..8u64].clone()
+    let short: str = "#$cut"
+    match sym {
+        Option.Some(compiler.SymbolName.Public { qualified, inst }) if qualified.len > 0 && !qualified.starts_with("sym:") => if inst is Option.Some { "$qualified (instance $short)" } else { qualified.clone() }
+        Option.Some { value: compiler.SymbolName.Private { name, inst, .. } } if name.len > 0 => if inst is Option.Some { "$name (instance $short)" } else { name.clone() }
+        Option.Some { value: compiler.SymbolName.Lifted { ordinal, .. } } => "closure $ordinal ($short)"
+        _ => short
+    }
+}
+
+/// Decode one unit for runtime-op discovery from a view, so no unit is ever copied.
+priv fn finish_decode_unit(cu: FinalUnit) -> compiler.BirFunction fails { CloseFinishFault } {
+    try {
+        blood.link.decode_unit_body(cu.unit)?
+    } catch {
+        blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: finish_item(cu.unit.symbol, cu.content), gap: blood.Unsupported { feature, site } }
+        std.Malformed { at } => fail CloseFinishFault.Malformed { item: finish_item(cu.unit.symbol, cu.content), at }
+    }
+}
+
+/// The UTF-8 checks C call `op` in unit `cu` (body `f`) runs (`blood.link.rt_op_utf8_bits`),
+/// read only while `want` still asks `RtNeed.Utf8`: a bound `std.rt.str_utf8_valid` never
+/// reaches it. A struct out-sink reads its layout from `nominals`, a callback its target's own
+/// decoded parameters; a row the bundle does not hold answers the need.
+priv fn finish_op_utf8_bits(want: u64, units: [FinalUnit], nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>, cu: FinalUnit, f: compiler.BirFunction, op: compiler.BirOp) -> u64 fails { CloseFinishFault } {
+    let utf8 = blood.link.rt_need_bit(blood.link.RtNeed.Utf8)
+    if (want & utf8) == 0u64 { return 0u64 }
+    let compiler.BirOp.CCall { sig, args, .. } = op else { return 0u64 }
+    let (pools, views) = blood.link.rt_ccall_utf8_sites(f, sig, args)
+    let types = cu.unit.unit.types
+    let refs = cu.unit.refs
+    for ty in pools {
+        let pool = if ty.to_u64() < types.len() && types[ty.to_u64()] is compiler.BirTypeNode.Struct { def } {
+            if def.to_u64() < refs.len() && refs[def.to_u64()] is Option.Some(h) { blood.link.rt_nominal_string_pool(nominals, blood.link.layout_id_content(h)) } else { true }
+        } else { false }
+        if pool { return utf8 }
+    }
+    for (target, j) in views {
+        let h = if target.to_u64() < refs.len() && refs[target.to_u64()] is Option.Some(value) { value } else { return utf8 }
+        let view = for u in units {
+            if u.content != h { continue }
+            let tf = finish_decode_unit(u)?
+            break j < tf.params.len() && blood.link.rt_view_str(u.unit.unit.types, tf.params[j].ty)
+        } else { true }
+        if view { return utf8 }
+    }
+    0u64
+}
+
+/// Scan unit types for linked-runtime type bits, including recursive enum cells, stopping once
+/// `type_want` is met; `Some(found)` or `None` on a malformed type/nominal with `bad` set to
+/// the offending unit index.
+priv fn finish_scan_unit_types(units: [FinalUnit], indices: [u64], nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>, type_want: u64, mut bad: u64) -> Option<u64> {
+    let buf_flush = blood.link.rt_buf_flush_bits()
+    let found = 0u64
+    let box_alloc = blood.link.rt_need_bit(blood.link.RtNeed.BoxAlloc)
+    if (type_want & box_alloc) != 0 {
+        for nom in nominals.values_view() {
+            found = found | blood.link.rt_nominal_box_bits(nom)
+            if (found & box_alloc) != 0 { break }
+        }
+    }
+    for idx in indices {
+        let cu = units[idx]
+        for t in cu.unit.unit.types {
+            found = found | blood.link.rt_linked_type_bits(t)
+            if (found & buf_flush) != buf_flush && t is compiler.BirTypeNode.Enum { def } && def.to_u64() < cu.unit.refs.len() &&
+                cu.unit.refs[def.to_u64()] is Option.Some(h) &&
+                nominals.get_view(blood.link.layout_id_content(h)) is Option.Some(nom) {
+                match finish_nom_has_cells(nom) {
+                    Option.Some(true) => { found = found | buf_flush }
+                    Option.Some(false) => ()
+                    Option.None => { bad = idx; return Option<u64>.None }
+                }
+            }
+            if (found & type_want) == type_want { return Option<u64>.Some(found) }
+        }
+    }
+    Option<u64>.Some(found)
+}
+
+priv fn finish_bind_runtime(units: Vec<FinalUnit>, by_hash: Map<blood.Hash, u64>, runtime: Vec<blood.link.RtBinding>, nominals: Map<blood.link.LayoutId, blood.link.NominalLayout>) -> (Vec<FinalRuntime>, Map<str, blood.link.UnitId>) fails { CloseFinishFault } {
+    let out: Vec<FinalRuntime> = Vec.with_capacity<FinalRuntime>(runtime.len()); let bound = Set.new<str>(); let by_name = Map.new<str, blood.link.UnitId>()
+    for r in runtime {
+        let idx = by_hash.get_cloned(r.id) ?? fail CloseFinishFault.MissingRuntimeUnit { name: r.name.clone() }
+        let uid = units[idx].id; let name = r.name.clone()
+        bound.insert(name.clone())
+        by_name.insert(name.clone(), uid)
+        out.push(FinalRuntime { name, id: uid, unit_index: idx })
+    }
+    let active = blood.link.rt_unmet_active_mask(bound)
+    if active != 0 {
+        let type_mask = blood.link.rt_type_mask(); let found = 0u64; let type_want = active & type_mask
+        if type_want != 0 {
+            let bad = 0u64
+            let all_indices: Vec<u64> = [i for i in 0..units.len()]
+            let .Some(scanned) = finish_scan_unit_types(units.view_of(), all_indices.view_of(), nominals, type_want, mut bad) else {
+                let cu = units[bad]
+                fail CloseFinishFault.Malformed { item: finish_item(cu.unit.symbol, cu.content), at: 0 }
+            }
+            found = found | scanned
+        }
+        let op_want = active & (active ^ type_mask)
+        if op_want != 0 && (found & op_want) != op_want {
+            for cu in units {
+                let f = finish_decode_unit(cu)?
+                for b in f.blocks { for inst in b.insts { found = found | blood.link.rt_op_bits(inst.op) | finish_op_utf8_bits(op_want & ~found, units.view_of(), nominals, cu, f, inst.op)? } }
+                if (found & op_want) == op_want { break }
+            }
+        }
+        let missing = blood.link.rt_missing_for_bits(bound, found); if missing.len() != 0 { fail CloseFinishFault.MissingRuntime { missing } }
+    }
+    (out, by_name)
+}
+priv fn finish_sort_multi_seed(lineages: Vec<blood.ingest.Lineage>, run_ids: Vec<blood.Hash>, names: Vec<str>, fallback_prefix: str) -> (Vec<blood.ingest.Lineage>, Vec<blood.Hash>, Vec<str>) fails { CloseFinishFault } {
+    if run_ids.len() == 0 { fail CloseFinishFault.EmptyTests }
+    if lineages.len() != run_ids.len() { fail CloseFinishFault.Malformed { item: fallback_prefix.clone(), at: 0 } }
+    let asked_at = Map.new<blood.ingest.Lineage, u64>()
+    for i in 0..lineages.len() { asked_at.insert(lineages[i], i) }
+    let sorted_lins = close_sort_lineages(lineages)
+    let from: Vec<u64> = [asked_at.get_cloned(l) ?? fail CloseFinishFault.Malformed { item: fallback_prefix.clone(), at: 0 } for l in sorted_lins]
+    let sorted_names: Vec<str> = []
+    for k in 0..from.len() { sorted_names.push(if from[k] < names.len() { names[from[k]].clone() } else { "${fallback_prefix}_$k" }) }
+    (sorted_lins, [run_ids[i] for i in from], sorted_names)
+}
+
+priv fn finish_closed_cases(lineages: Vec<blood.ingest.Lineage>, names: Vec<str>, out_ids: Vec<blood.Hash>, final_units: Vec<FinalUnit>, unit_by_hash: Map<blood.Hash, u64>) -> Vec<ClosedTest> fails { CloseFinishFault } {
+    let cases: Vec<ClosedTest> = Vec.with_capacity<ClosedTest>(out_ids.len())
+    for i in 0..out_ids.len() {
+        let rid = out_ids[i]
+        let unit_id = final_units[unit_by_hash.get_cloned(rid) ?? fail CloseFinishFault.MissingEntry { hash: rid }].id
+        cases.push(ClosedTest { lin: lineages[i], name: names[i].clone(), run_id: rid, unit_id })
+    }
+    cases
+}
+
+/// Pure twin expansion, test dispatch, unit indexing, nominal closure, runtime binding, and entry
+/// finalization: the program half of a `ClosedBundle`, whose graph, cones and tracked definitions
+/// the close fills in from what it walked (`close_finish`).
+pub fn finish_closed_program(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>) -> ClosedBundle fails { CloseFinishFault } {
+    let empty: Map<blood.Hash, VerifiedUnitDigest> = Map.new()
+    finish_closed_program_with_digests(target, entry_seed, move units, move all, syms, move consts.clone(), rt_seeds, empty)?
+}
+
+/// `finish_closed_program`, reusing verified `content_digest` values from `known_digests` when no
+/// twin symbol splitting ran (ignoring slot `0` for `CloseEntrySeed.Tests`). Each baked const
+/// moves into its `FinalConst` rather than copying its value nodes.
+priv fn finish_closed_program_with_digests(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, move consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>, known_digests: Map<blood.Hash, VerifiedUnitDigest>) -> ClosedBundle fails { CloseFinishFault } {
+    let (program, _) = finish_closed_program_with_nominal_digests(target, entry_seed, move units, move all, syms, move consts, rt_seeds, known_digests, .Skip)?
+    program
+}
+
+/// [[finish_closed_program_with_digests]], also returning per-unit `close_nominal_keys_digest`
+/// values indexed by `program.units` when `digest_mode` is `.Compute` (computed before clearing
+/// each unit's `LinkUnit.nominals`).
+priv fn finish_closed_program_with_nominal_digests(target: str, entry_seed: CloseEntrySeed, move units: Vec<blood.link.LinkUnit>, move all: blood.Sigs, syms: PureSymbolTable, move consts: Vec<blood.Baked>, rt_seeds: Vec<blood.link.RtBinding>, known_digests: Map<blood.Hash, VerifiedUnitDigest>, digest_mode: NominalDigestMode) -> (ClosedBundle, Vec<blood_core.ContentDigest>) fails { CloseFinishFault } {
+    if compiler.target_from_triple(target) is Option.None { fail CloseFinishFault.InvalidTarget { target: target.clone() } }
+    let seed = match entry_seed {
+        CloseEntrySeed.Main { lineage, hash, name } => CloseEntrySeed.Main { lineage, hash, name: name.clone() }
+        CloseEntrySeed.Tests { lineages, run_ids, names } => {
+            let (sl, sr, sn) = finish_sort_multi_seed(lineages, run_ids, names, "test")?
+            CloseEntrySeed.Tests { lineages: sl, run_ids: sr, names: sn }
+        }
+        CloseEntrySeed.Exports { lineages, run_ids, names } => {
+            let (sl, sr, sn) = finish_sort_multi_seed(lineages, run_ids, names, "export")?
+            CloseEntrySeed.Exports { lineages: sl, run_ids: sr, names: sn }
+        }
+    }
+    let seed_ids: Vec<blood.Hash> = match seed {
+        CloseEntrySeed.Main { hash, .. } => [hash]
+        CloseEntrySeed.Tests { run_ids, .. } | CloseEntrySeed.Exports { run_ids, .. } => run_ids.clone()
+    }
+    // `hash_before` order is lexicographic on byte-swapped words: one 32-byte key per unit, read
+    // once, instead of a closure comparison through a unit index per probe. Equal ids stay stable.
+    if units.len() > 1 { units.sort_by_key(|u: blood.link.LinkUnit| -> (u64, u64, u64, u64) { (u.id.a.swap_bytes(), u.id.b.swap_bytes(), u.id.c.swap_bytes(), u.id.d.swap_bytes()) }) }
+    try { blood.link.check_subjects(all)? } catch {
+        blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "signatures", gap: blood.Unsupported { feature, site } }
+    }
+    for i in 0..all.lineages.len() {
+        if i < all.sig_count() && { let sig = all.sig_view(i); !(sig.node is blood.SigNode.Const) } { all.defs[i] = blood.DefSubject.id(all.lineages[i]) }
+    }
+    let rt = rt_seeds.clone(); let twins = Set.new<blood.Hash>()
+    if syms.counts.len() != 0 {
+        for h in blood.link.unit_symbol_deps(units) { if (syms.counts.get_cloned(h) ?? 0) > 1 { twins.insert(h); () } }
+    }
+    let twin_count = twins.len()
+    // With no twins, `expand_symbol_units` only names unnamed units from `syms.base` and returns
+    // the seed ids, so a cone whose every unit is already named skips it and the table copy.
+    let all_named = twin_count == 0
+    if all_named { for u in units { if u.symbol is Option.None { all_named = false; break } } }
+    let out_ids = if all_named { move seed_ids } else {
+        try {
+            blood.link.expand_symbol_units(mut units, mut all, mut rt, blood.link.SymbolExpandInput { roots: [blood.link.SymbolRoot { def: h, sym: syms.base.get_cloned(h) } for h in seed_ids], base_syms: syms.base.clone(), twins, slot_syms: if twin_count > 0 { syms.slot_edges.clone() } else { Map.new() } })?
+        } catch {
+            blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "symbols", gap: blood.Unsupported { feature, site } }
+        }
+    }
+    let has_dispatch = seed is CloseEntrySeed.Tests { .. }
+    if has_dispatch { finish_prepend_dispatch(out_ids, mut units, mut all)? }
+    let content_digests = if twin_count == 0 && !known_digests.is_empty() {
+        unit_content_digests_with_known(units.view_of(), known_digests, has_dispatch, UNIT_DIGEST_PARALLEL_MIN)
+    } else {
+        unit_content_digests(units.view_of(), UNIT_DIGEST_PARALLEL_MIN)
+    }
+    let unit_ids = finish_unit_ids(units.view_of(), UNIT_DIGEST_PARALLEL_MIN)
+    let final_units: Vec<FinalUnit> = Vec.with_capacity<FinalUnit>(units.len())
+    let at: u64 = 0
+    for lu in move units {
+        final_units.push(FinalUnit { id: unit_ids[at], content: lu.id, content_digest: content_digests[at], unit: lu })
+        at += 1
+    }
+    let unit_by_id = Map.with_capacity<blood.link.UnitId, u64>(final_units.len())
+    let unit_by_hash = Map.with_capacity<blood.Hash, u64>(final_units.len())
+    let seen_syms = Map.with_capacity<(u64, u64), blood.Hash>(final_units.len() + consts.len())
+    for i in 0..final_units.len() {
+        let fu = final_units[i]
+        // One probe inserts and detects a repeat; a failed finish drops the map.
+        let before = unit_by_hash.len()
+        let _ = unit_by_hash.ensure(fu.content, i)
+        if unit_by_hash.len() == before { fail CloseFinishFault.DuplicateUnit { id: fu.content } }
+        if fu.unit.symbol is Option.Some(sym) {
+            match fu.id {
+                blood.link.UnitId.Symbol { sym: sh } => { let _ = finish_check_sym_hash(mut seen_syms, sym, sh, fu.content)? }
+                blood.link.UnitId.Content { .. } => { let _ = finish_check_sym(mut seen_syms, sym, fu.content)? }
+            }
+        }
+        unit_by_id.insert(fu.id, i)
+    }
+    let def_rows = blood.link.hash_rows(all.defs);
+    // With no twins or dispatch, `all` only gained `Instance` rows since each non-`Const` row's
+    // `defs[i]` was set to its `DefSubject.id` above, so that row reuses it instead of rehashing.
+    let scount = all.sig_count(); let ids_fresh = twin_count == 0 && !has_dispatch
+    for i in 0..all.lineages.len() {
+        let id = if ids_fresh && i < scount && { let sig = all.sig_view(i); !(sig.node is blood.SigNode.Const) } { all.defs[i] } else { blood.DefSubject.id(all.lineages[i]) }
+        def_rows.insert(id, i.to_u32())
+    }
+    let dkeys = def_rows.keys_view()
+    let nom_defs = Set.with_capacity<blood.Hash>(dkeys.len() / 2 + 8)
+    let dvals = def_rows.values_view()
+    for i in 0..dkeys.len() {
+        let h = dkeys[i]
+        let row = dvals[i].to_u64()
+        if !unit_by_hash.contains(h) && row < scount {
+            let sig = all.sig_view(row)
+            if sig.generics.len() == 0 && (sig.node is blood.SigNode.Struct || sig.node is blood.SigNode.Enum) {
+                let _ = nom_defs.insert(h)
+            }
+        }
+    }
+    let nom_keys: Vec<blood.link.CanonInstKey> = []; let nom_roots: Vec<blood.link.LayoutId> = []; let root_seen = Set.new<blood.link.LayoutId>(); let key_seen = Set.new<blood.link.LayoutId>()
+    let nominal_key_digests = finish_collect_nominals(final_units.view_of(), nom_defs, UNIT_DIGEST_PARALLEL_MIN, digest_mode, mut key_seen, mut root_seen, mut nom_keys, mut nom_roots)?
+    finish_clear_unit_nominals(mut final_units, UNIT_DIGEST_PARALLEL_MIN)
+    let unit_nom_count = nom_keys.len()
+    let final_consts: Vec<FinalConst> = Vec.with_capacity<FinalConst>(consts.len()); let const_by_id = Map.with_capacity<blood.link.UnitId, u64>(consts.len())
+    for c in move consts {
+        let row = (def_rows.get_cloned(c.def) ?? fail CloseFinishFault.MissingConstSig { def: c.def }).to_u64()
+        let cid = match c.symbol { Option.Some(sym) => blood.link.unit_id_symbol(finish_check_sym(mut seen_syms, sym, c.def)?), Option.None => blood.link.unit_id_content(c.def) }
+        let slice = try { blood.link.nominal_field_keys(c.ty.types, c.ty.root, row, all, mut nom_keys, 0)?; blood.link.const_slice_from_baked(cid, c, row, all)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: finish_item(c.symbol, c.def), gap: blood.Unsupported { feature, site } } }
+        for lh in slice.defs { if root_seen.insert(lh) { nom_roots.push(lh) } }
+        const_by_id.insert(cid, final_consts.len()); final_consts.push(FinalConst { id: cid, row, baked: c, slice })
+    }
+    let nom_list = try { blood.link.nominal_closure_mut(nom_roots, nom_keys, mut all, mut def_rows, blood.link.LinearPolicy.AllowWithProof)? } catch { blood.Unsupported { feature, site } => fail CloseFinishFault.Unsupported { item: "nominals", gap: blood.Unsupported { feature, site } } }
+    while nom_keys.len() > unit_nom_count { let _ = (try nom_keys.pop()).ok() ?? break }
+    let nominals = Map.with_capacity<blood.link.LayoutId, blood.link.NominalLayout>(nom_list.len()); let nominal_order: Vec<blood.link.LayoutId> = Vec.with_capacity<blood.link.LayoutId>(nom_list.len())
+    for n in move nom_list {
+        let lh = blood.link.nominal_layout_id(n)
+        nominals.insert(lh, n); nominal_order.push(lh)
+    }
+    let cb_units = final_units.view_of()
+    let cb_parts: Vec<FinishCbSlice> = if cb_units.len() < UNIT_DIGEST_PARALLEL_MIN {
+        [finish_cb_slice(cb_units, WorkSlice { lo: 0, hi: cb_units.len() })]
+    } else {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            let slices = work_slices(cb_units.len(), std.tasks.Tasks.width())
+            std.tasks.par_map(slices.view_of(), |s: WorkSlice| -> FinishCbSlice { finish_cb_slice(cb_units, s) })
+        }
+    }
+    for part in move cb_parts {
+        let FinishCbSlice { items, err } = move part
+        for entry in move items {
+            let (idx, cbs) = move entry
+            let cu = final_units[idx]
+            for n in move cbs {
+                let lh = blood.link.nominal_layout_id(n)
+                let fresh = !nominals.contains(lh)
+                if !blood.link.direct_env_register_callback_nominal(mut nominals, n) {
+                    fail CloseFinishFault.Unsupported { item: finish_item(cu.unit.symbol, cu.content), gap: blood.Unsupported { feature: blood.Feature.Closure, site: blood.Site.Whole } }
+                }
+                if fresh { nominal_order.push(lh) }
+            }
+        }
+        if err is .Some((idx, gap)) {
+            let cu = final_units[idx]
+            fail CloseFinishFault.Unsupported { item: finish_item(cu.unit.symbol, cu.content), gap }
+        }
+    }
+    let (runtime, rt_by_name) = finish_bind_runtime(final_units, unit_by_hash, rt, nominals)?
+    let entry: BundleEntry = match seed {
+        CloseEntrySeed.Main { lineage, hash, name } => { let eid = if out_ids.len() > 0 { out_ids[0] } else { hash }; BundleEntry.Main { lineage, name: name.clone(), entry_unit: unit_by_hash.get_cloned(eid) ?? fail CloseFinishFault.MissingEntry { hash: eid } } }
+        CloseEntrySeed.Tests { lineages, names, .. } => {
+            BundleEntry.Tests { cases: finish_closed_cases(lineages, names, out_ids, final_units, unit_by_hash)?, dispatch_unit: 0 }
+        }
+        CloseEntrySeed.Exports { lineages, names, .. } => {
+            BundleEntry.Exports { exports: finish_closed_cases(lineages, names, out_ids, final_units, unit_by_hash)? }
+        }
+    }
+    (ClosedBundle { target: target.clone(), entry, units: final_units, unit_by_id, unit_by_hash, consts: final_consts, const_by_id, nominals, nominal_order, nominal_keys: move nom_keys, runtime, rt_by_name, sigs: all, def_rows }, move nominal_key_digests)
+}

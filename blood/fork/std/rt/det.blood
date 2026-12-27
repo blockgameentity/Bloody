@@ -1,0 +1,1078 @@
+/// Standalone, pure deterministic scheduler core (`DetSchedCore`) for native deterministic
+/// concurrency testing.
+///
+/// Scheduling decisions depend strictly on logical task IDs (`(slot, gen)`), explicit `wait_key`
+/// values (or first-seen registration indices via `register_addr`), and a seeded `std.rand.Rng`
+/// (SplitMix64), never on raw pointer values, ASLR bases, map iteration order, or OS-thread
+/// scheduling. For a fixed `(config, operation sequence)`, replay produces the identical dispatch
+/// order, virtual clock timestamps, and 64-bit `DetTraceRing` digest across targets.
+///
+/// `DetPolicy.Guided` replays an explicit `DetChoice` schedule instead of drawing from the PRNG.
+/// Capture one with `set_recording`, or build it in a stateless explorer from
+/// `ready_slots_sorted` and `waiter_count`.
+///
+/// This module is intentionally backend-agnostic and has zero reliance on instrumented `Mutex`
+/// locks, `park_u32` hooks, or OS threads. The follow-up runtime wiring reserves `TLS_DET_SCHED`
+/// in `RtTls` (reserving a dedicated slot), guards `DetSchedCore` with a raw lock backed by
+/// `park_u32_raw` / `wake_one_u32_raw`, maps futex addresses through `register_addr`, maps
+/// `Task.join` onto `park` / `wake_all` over the task's completion word, and drives pooled worker
+/// threads from the `DetHandoff` actions produced by `DetBackend`.
+///
+/// Complexity and bounds:
+/// - `ready`, `timers`, and per-key wait buckets store dense `u32` slot indices with back-indices
+///   on each slot, giving `O(1)` `park`, `wake_one`, timer cancel, `ready` insert/remove, and
+///   `finish` (excluding canonical ordering on `wake_all`, `reseed`, `wake_one_at`,
+///   `spurious_wake_one`, and any `wake_one` that is guided or recorded).
+/// - Slot and bucket tables recycle freed indices (lowest free slot first for deterministic IDs
+///   across repeated `reseed` rounds), so live state stays bounded by `config.max_tasks`.
+/// - Virtual clock arithmetic saturates at `std.u64.MAX` (treated as a never-due infinite sentinel;
+///   `std.u64.MAX - 1` is the largest finite deadline) and never moves backward.
+namespace std.rt;
+
+/// Default SplitMix64 seed (matching `std.rand.SPLITMIX_GAMMA` and `vm_fibers`'s golden-ratio seed).
+pub const DET_DEFAULT_SEED: u64 = 0x9e3779b97f4a7c15u64
+/// Minimum enforced `DetSchedConfig.max_tasks` so every scheduler covers `>= 256` blocked tasks.
+pub const DET_MIN_MAX_TASKS: u64 = 256u64
+/// Default `DetSchedConfig.max_tasks`.
+pub const DET_DEFAULT_MAX_TASKS: u64 = 1024u64
+/// Hard upper bound on `DetSchedConfig.max_tasks` (strictly below `std.u32.MAX` so `NO_POS` stays
+/// disjoint from every valid slot index).
+pub const DET_HARD_MAX_TASKS: u64 = 1_048_576u64
+/// Default `DetSchedConfig.max_turns` livelock budget.
+pub const DET_DEFAULT_MAX_TURNS: u64 = 1_000_000u64
+/// Default retained capacity for `DetTraceRing`.
+pub const DET_DEFAULT_TRACE_CAP: u64 = 256u64
+/// Default PCT bug-depth (`d = 3`, i.e. 2 priority-lowering points).
+pub const DET_DEFAULT_PCT_DEPTH: u32 = 3u32
+/// Upper bound on PCT priority-lowering points so adversarial `depth` values stay bounded.
+pub const DET_MAX_PCT_DROPS: u64 = 1024u64
+
+/// Sentinel `DetTaskId` recorded on scheduler-wide trace events (clock jump, deadlock, livelock,
+/// reseed, and `wake_all` headers).
+pub const DET_NO_TASK: DetTaskId = DetTaskId { slot: std.u32.MAX, gen: 0u32 }
+
+/// Sentinel back-index marking absence from `ready`, a wait bucket, or `timers`.
+priv const NO_POS: u32 = std.u32.MAX
+/// Fewest taken faults worth dropping from the front of a queue that has not emptied.
+priv const FAULT_COMPACT_MIN: u64 = 64u64
+/// FNV-1a 64-bit offset basis used as the initial `DetTraceRing` running digest.
+priv const TRACE_DIGEST_INIT: u64 = 0xcbf29ce484222325u64
+
+/// Logical task handle: dense slot index paired with a wrapping generation tag so stale IDs never
+/// alias a recycled slot.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DetTaskId {
+    pub slot: u32,
+    pub gen: u32,
+}
+
+/// Constructs a `DetTaskId` from its `slot` and `gen` parts.
+@inline
+pub fn DetTaskId.new(slot: u32, gen: u32) -> DetTaskId {
+    DetTaskId { slot, gen }
+}
+
+/// Returns the task's zero-based dense slot index as `u64`.
+@inline
+pub fn DetTaskId.slot_index(id: DetTaskId) -> u64 {
+    id.slot.to_u64()
+}
+
+/// Packs `(gen, slot)` into a single 64-bit word (`gen` in bits `32..63`, `slot` in bits `0..31`).
+@inline
+pub fn DetTaskId.raw(id: DetTaskId) -> u64 {
+    (id.gen.to_u64() << 32u64) | id.slot.to_u64()
+}
+
+/// Unpacks a `DetTaskId` previously encoded with `DetTaskId.raw`.
+@inline
+pub fn DetTaskId.from_raw(raw: u64) -> DetTaskId {
+    DetTaskId {
+        slot: (raw & std.u32.MAX_U64).to_u32(),
+        gen: (raw >> 32u64).to_u32(),
+    }
+}
+
+/// Lifecycle state of a task tracked by `DetSchedCore`.
+@derive(Copy, Eq, Show)
+pub enum DetTaskState {
+    Runnable,
+    Parked { key: u64, deadline_ns: Option<u64> },
+    Sleeping { deadline_ns: u64 },
+    Finished,
+}
+
+/// Scheduling policy used by `DetSchedCore.next_runnable`.
+@derive(Copy, Eq, Show)
+pub enum DetPolicy {
+    /// Uniform random choice among all runnable tasks via the seeded PRNG.
+    Random,
+    /// Probabilistic Concurrency Testing (Burckhardt et al., ASPLOS 2010): assigns distinct
+    /// random initial priorities above `1..depth`, then lowers the currently selected task's
+    /// priority at up to `depth - 1` uniformly chosen distinct step points in `1..=approx_steps`.
+    /// `depth <= 1` or `approx_steps == 0` emits zero drops and runs purely by initial priority.
+    Pct { depth: u32, approx_steps: u64 },
+    /// Follows the schedule installed by `DetSchedCore.set_guided`, then keeps choosing the lowest
+    /// runnable slot and lowest waiter once it is exhausted. Never draws from the PRNG.
+    Guided,
+}
+
+/// Constructs a `DetPolicy.Pct` with `depth` and `approx_steps`.
+@inline
+pub fn DetPolicy.pct(depth: u32, approx_steps: u64) -> DetPolicy {
+    DetPolicy.Pct { depth, approx_steps }
+}
+
+/// Fault a runtime seam can inject. The core only sequences faults; the seam that calls
+/// `DetSchedCore.take_fault` gives each one its effect.
+@derive(Copy, Eq, Show)
+pub enum DetFault {
+    /// Thread creation fails with a transient `EAGAIN`.
+    SpawnEagain,
+    /// The pool's rescue thread is not running.
+    RescueDead,
+    /// An `IoSlot` pool bit flips concurrently.
+    IoSlotFlip,
+    /// An exported entry point traps.
+    ExportTrap,
+    /// A `u32` counter wraps.
+    U32Wrap,
+}
+
+/// One nondeterministic choice in a `DetPolicy.Guided` schedule.
+@derive(Copy, Eq, Show)
+pub enum DetChoice {
+    /// `next_runnable` dispatches the task in `slot`.
+    RunSlot { slot: u32 },
+    /// `wake_one` wakes the waiter at `idx` in ascending slot order.
+    WakeIdx { idx: u32 },
+    /// `next_runnable` first wakes the lowest waiter on `key` without a matching notify.
+    SpuriousWake { key: u64 },
+    /// `take_fault` returns `kind`, once `skip` calls since the previous choice have returned `.None`.
+    Fault { kind: DetFault, skip: u64 = 0u64 },
+}
+
+/// Configuration for `DetSchedCore.new`.
+///
+/// `max_tasks` of `0` resolves to `DET_DEFAULT_MAX_TASKS` (`1024`); values in `1..256` clamp up
+/// to `DET_MIN_MAX_TASKS` (`256`); values above `DET_HARD_MAX_TASKS` clamp down. `max_turns == 0`
+/// is preserved and halts with `DetStep.Livelock { turns: 0 }` as soon as a live non-deadlocked
+/// task is due to run.
+@derive(Copy, Eq, Show)
+pub struct DetSchedConfig {
+    pub seed: u64 = DET_DEFAULT_SEED,
+    pub max_tasks: u64 = DET_DEFAULT_MAX_TASKS,
+    pub max_turns: u64 = DET_DEFAULT_MAX_TURNS,
+    pub policy: DetPolicy = DetPolicy.Random,
+    pub trace_cap: u64 = DET_DEFAULT_TRACE_CAP,
+}
+
+/// Returns a default `DetSchedConfig` seeded with `seed`.
+@inline
+pub fn DetSchedConfig.with_seed(seed: u64) -> DetSchedConfig {
+    DetSchedConfig { seed }
+}
+
+/// One blocked task recorded inside a `DetDeadlockReport`.
+///
+/// On a true deadlock, `remaining_ns` is always `.None` (`deadline_ns` is `.None` for indefinite
+/// parks, or `.Some(std.u64.MAX)` for saturated never-due waits/sleeps; sleepers use `wait_key: 0`).
+/// On a manual `deadlock_report()` call while finite timed waiters exist, `remaining_ns` holds
+/// `saturating_sub(deadline_ns, now_ns)`.
+@derive(Copy, Eq, Show)
+pub struct DetBlockedTask {
+    pub id: DetTaskId,
+    pub wait_key: u64,
+    pub deadline_ns: Option<u64>,
+    pub remaining_ns: Option<u64>,
+}
+
+/// Structured deadlock snapshot listing every parked task and saturated `std.u64.MAX` sleeper
+/// in ascending slot order.
+@derive(Eq, Show)
+pub struct DetDeadlockReport {
+    pub turns: u64,
+    pub now_ns: u64,
+    pub blocked: Vec<DetBlockedTask>,
+}
+
+/// Formats `report` as a single deterministic diagnostic line without I/O.
+pub fn DetDeadlockReport.format(report: DetDeadlockReport) -> str {
+    let out: str = std.text.with_capacity(64u64 + std.u64.saturating_mul(report.blocked.len(), 48u64))
+    out.push("deadlock at turn ")
+    std.text.push_u64(mut out, report.turns)
+    out.push(" (now_ns=")
+    std.text.push_u64(mut out, report.now_ns)
+    out.push(", blocked=")
+    std.text.push_u64(mut out, report.blocked.len())
+    out.push("):")
+    for i in 0..report.blocked.len() {
+        let b = report.blocked[i]
+        out.push(" task ")
+        std.text.push_u64(mut out, b.id.slot.to_u64())
+        out.push("#")
+        std.text.push_u64(mut out, b.id.gen.to_u64())
+        out.push(" key=")
+        std.text.push_u64(mut out, b.wait_key)
+        if b.remaining_ns is .Some(rem) {
+            out.push(" rem_ns=")
+            std.text.push_u64(mut out, rem)
+        }
+        out.push(";")
+    }
+    out
+}
+
+/// Outcome of one `DetSchedCore.next_runnable` call.
+@derive(Eq, Show)
+pub enum DetStep {
+    Run(DetTaskId),
+    AllDone,
+    Deadlock(DetDeadlockReport),
+    Livelock { turns: u64 },
+}
+
+@derive(Copy, Eq, Show)
+priv struct DetSlot {
+    gen: u32,
+    occupied: bool,
+    state: DetTaskState,
+    ready_pos: u32,
+    wait_pos: u32,
+    timer_pos: u32,
+    priority: u64,
+}
+
+priv struct DetWaitBucket {
+    waiters: Vec<u32>,
+}
+
+/// Pure, standalone deterministic scheduler state machine.
+///
+/// Construct with `DetSchedCore.new` or `DetSchedCore.with_seed`. A task created via `spawn` starts
+/// `Runnable` and stays `Runnable` when selected by `next_runnable` until the caller invokes
+/// `park`, `sleep_until`, or `finish`.
+pub struct DetSchedCore {
+    priv cfg: DetSchedConfig,
+    priv rng: std.rand.Rng,
+    priv now_ns: u64,
+    priv turns: u64,
+    priv slots: Vec<DetSlot>,
+    priv free_slots: Vec<u32>,
+    priv ready: Vec<u32>,
+    priv timers: Vec<u32>,
+    priv buckets: Vec<DetWaitBucket>,
+    priv free_buckets: Vec<u32>,
+    priv wait_index: Map<u64, u32>,
+    priv addr_to_key: Map<u64, u64>,
+    priv next_addr_key: u64,
+    priv pct_change_points: Vec<u64>,
+    priv pct_step: u64,
+    priv trace: DetTraceRing,
+    priv backend: DetBackend,
+    priv last_handoff: DetHandoff,
+    priv guided_active: bool,
+    priv guided: Vec<DetChoice>,
+    priv guided_cursor: u64,
+    priv guided_fault_skip: u64,
+    priv guided_diverged: bool,
+    priv record_enabled: bool,
+    priv recorded: Vec<DetChoice>,
+    priv fault_none_run: u64,
+    priv clock_stalled: bool,
+    priv pending_faults: Vec<DetFault>,
+    priv fault_cursor: u64,
+}
+
+/// Creates a new `DetSchedCore` with normalized configuration `config`.
+pub fn DetSchedCore.new(config: DetSchedConfig) -> DetSchedCore {
+    let norm = normalize_config(config)
+    let sched = DetSchedCore {
+        cfg: norm,
+        rng: std.rand.seeded(norm.seed),
+        now_ns: 0u64,
+        turns: 0u64,
+        slots: [],
+        free_slots: [],
+        ready: [],
+        timers: [],
+        buckets: [],
+        free_buckets: [],
+        wait_index: Map.new<u64, u32>(),
+        addr_to_key: Map.new<u64, u64>(),
+        next_addr_key: 1u64,
+        pct_change_points: [],
+        pct_step: 0u64,
+        trace: DetTraceRing.new(norm.trace_cap),
+        backend: DetBackend.new(),
+        last_handoff: DetHandoff.Halt,
+        guided_active: norm.policy is .Guided,
+        guided: [],
+        guided_cursor: 0u64,
+        guided_fault_skip: 0u64,
+        guided_diverged: false,
+        record_enabled: false,
+        recorded: [],
+        fault_none_run: 0u64,
+        clock_stalled: false,
+        pending_faults: [],
+        fault_cursor: 0u64,
+    }
+    pct_init(mut sched)
+    sched
+}
+
+/// Creates a new `DetSchedCore` using default settings and `seed`.
+@inline
+pub fn DetSchedCore.with_seed(seed: u64) -> DetSchedCore {
+    DetSchedCore.new(DetSchedConfig.with_seed(seed))
+}
+
+/// Returns the normalized configuration active on `s`.
+@inline
+pub fn DetSchedCore.config(s: DetSchedCore) -> DetSchedConfig { s.cfg }
+
+/// Returns the current virtual clock timestamp in nanoseconds, or `0` while the clock is stalled
+/// (see `set_clock_stalled`).
+@inline
+pub fn DetSchedCore.now_ns(s: DetSchedCore) -> u64 {
+    if s.clock_stalled { 0u64 } else { s.now_ns }
+}
+
+/// Returns the virtual clock plus `dur_ns`, saturating at `std.u64.MAX`. Ignores a clock stall.
+@inline
+pub fn DetSchedCore.deadline_after(s: DetSchedCore, dur_ns: u64) -> u64 {
+    add_sat_u64(s.now_ns, dur_ns)
+}
+
+/// Returns the number of turns dispatched since creation or the last `reseed`.
+@inline
+pub fn DetSchedCore.turns(s: DetSchedCore) -> u64 { s.turns }
+
+/// Returns the number of live (not yet finished) tasks.
+@inline
+pub fn DetSchedCore.active_count(s: DetSchedCore) -> u64 { s.backend.active_count }
+
+/// Returns the number of currently runnable tasks.
+@inline
+pub fn DetSchedCore.runnable_count(s: DetSchedCore) -> u64 { s.ready.len() }
+
+/// Returns the number of live tasks that are currently parked or sleeping.
+@inline
+pub fn DetSchedCore.blocked_count(s: DetSchedCore) -> u64 {
+    sub_sat_u64(s.backend.active_count, s.ready.len())
+}
+
+/// Returns the task currently holding the execution token, if any.
+@inline
+pub fn DetSchedCore.current_runner(s: DetSchedCore) -> Option<DetTaskId> { s.backend.current_runner }
+
+/// Returns a copy of the pure token-passing backend state.
+@inline
+pub fn DetSchedCore.backend(s: DetSchedCore) -> DetBackend { s.backend }
+
+/// Acknowledges that `id` observed its wake token in the execution backend.
+@inline
+pub fn DetSchedCore.ack_wake(mut s: DetSchedCore, id: DetTaskId) -> bool { s.backend.ack_wake(id) }
+
+/// Borrows the trace ring without cloning.
+@inline
+pub fn DetSchedCore.trace(s: DetSchedCore) -> view DetTraceRing { s.trace }
+
+/// Returns the running 64-bit digest over all trace events recorded so far.
+@inline
+pub fn DetSchedCore.trace_digest(s: DetSchedCore) -> u64 { s.trace.digest() }
+
+/// Formats the trace ring deterministically for debugging.
+@inline
+pub fn DetSchedCore.format_trace(s: DetSchedCore) -> str { s.trace.format() }
+
+/// Draws the next raw `u64` from the scheduler's single seeded PRNG.
+@inline
+pub fn DetSchedCore.next_u64(mut s: DetSchedCore) -> u64 { s.rng.next() }
+
+/// Draws an unbiased `u64` in `0..n` from the scheduler's single seeded PRNG.
+@inline
+pub fn DetSchedCore.next_below(mut s: DetSchedCore, n: u64) -> u64 requires n > 0u64 {
+    s.rng.below(n)
+}
+
+/// Returns `true` when `id` names a currently live (unfinished, non-stale) task.
+pub fn DetSchedCore.is_live(s: DetSchedCore, id: DetTaskId) -> bool {
+    let si = id.slot.to_u64()
+    si < s.slots.len() && s.slots[si].occupied && s.slots[si].gen == id.gen
+}
+
+/// Returns the state of `id`, or `.None` when `id` is out of bounds or stale (its slot was
+/// recycled with a newer generation). A finished task whose slot has not yet been recycled
+/// returns `.Some(DetTaskState.Finished)`.
+pub fn DetSchedCore.state(s: DetSchedCore, id: DetTaskId) -> Option<DetTaskState> {
+    let si = id.slot.to_u64()
+    if si >= s.slots.len() || s.slots[si].gen != id.gen { return .None }
+    .Some(s.slots[si].state)
+}
+
+/// Returns the current scheduling priority of live task `id` (`0` under `DetPolicy.Random` and
+/// `DetPolicy.Guided`), or `.None` when `id` is not live.
+pub fn DetSchedCore.priority_of(s: DetSchedCore, id: DetTaskId) -> Option<u64> {
+    if !s.is_live(id) { return .None }
+    .Some(s.slots[id.slot.to_u64()].priority)
+}
+
+/// Returns the number of tasks currently parked on `key`.
+pub fn DetSchedCore.waiter_count(s: DetSchedCore, key: u64) -> u64 {
+    let .Some(bidx) = s.wait_index.get_cloned(key) else { return 0u64 }
+    s.buckets[bidx.to_u64()].waiters.len()
+}
+
+/// Maps a raw wait address `addr` (such as a futex word pointer) to a deterministic sequential
+/// logical `wait_key` (`1, 2, 3, ...`) assigned in first-seen order, decoupling wait buckets from
+/// ASLR. Returns the existing key when `addr` is already registered.
+pub fn DetSchedCore.register_addr(mut s: DetSchedCore, addr: u64) -> u64 {
+    if s.addr_to_key.get_cloned(addr) is .Some(existing) {
+        return existing
+    }
+    let key = s.next_addr_key
+    s.next_addr_key = add_sat_u64(s.next_addr_key, 1)
+    s.addr_to_key.insert(addr, key)
+    key
+}
+
+/// Returns the logical `wait_key` registered for `addr`, or `.None` if unregistered.
+pub fn DetSchedCore.lookup_addr(s: DetSchedCore, addr: u64) -> Option<u64> {
+    s.addr_to_key.get_cloned(addr)
+}
+
+/// Removes `addr` from the address registry (e.g. when a synchronization object is freed),
+/// returning `true` if it was present. Does not alter live wait buckets or reuse prior keys.
+pub fn DetSchedCore.unregister_addr(mut s: DetSchedCore, addr: u64) -> bool {
+    s.addr_to_key.remove(addr) is .Some
+}
+
+/// Returns the slots of all runnable tasks in ascending order: the choices enabled at this point,
+/// for a stateless explorer to branch on.
+pub fn DetSchedCore.ready_slots_sorted(s: DetSchedCore) -> Vec<u32> {
+    let slots = s.ready.clone()
+    sort_u32_vec(mut slots)
+    slots
+}
+
+/// Makes `s` follow `choices` until the next `reseed`, whatever its policy, rewinding the cursor and
+/// clearing `guided_diverged`. Call it on a new or reseeded core, before the first dispatch: it does
+/// not rewind PCT steps, and it restarts the count of empty `take_fault` calls.
+///
+/// `config().policy` is left alone, so a `Pct` core still traces its `PriorityDrop` events. A replay
+/// needs them to match the digest of a `Pct` recording; construct with `DetPolicy.Guided` to leave
+/// them out.
+///
+/// Each choice is consumed in order by the call that owns it: `RunSlot` and `SpuriousWake` by
+/// `next_runnable`, `WakeIdx` by every `wake_one` that finds a waiter, and `Fault` by `take_fault`.
+/// When `next_runnable` or `wake_one` cannot honor the next choice, the choice stays in place,
+/// `guided_diverged` is set, and the lowest runnable slot or waiter is used instead, except that a
+/// `SpuriousWake` for a key with no waiter is still consumed by `next_runnable` as a no-op without
+/// setting `guided_diverged`. The same
+/// fallback continues the run, without divergence, once the schedule is exhausted.
+///
+/// To reproduce the `trace_digest` of a recorded run, install its `recorded_choices` on a
+/// `fresh_like` core before spawning. A `Pct` recording also needs its original seed, because the
+/// trace includes its priority drops. The schedule already supplies recorded spurious wakes and
+/// faults, so do not repeat those `spurious_wake_one` and `queue_fault` calls, but do repeat every
+/// `take_fault`. Values the caller draws with `next_u64` or `next_below` are not part of a schedule.
+pub fn DetSchedCore.set_guided(mut s: DetSchedCore, move choices: Vec<DetChoice>) {
+    s.guided_active = true
+    s.guided = move choices
+    s.guided_cursor = 0u64
+    s.guided_fault_skip = 0u64
+    s.guided_diverged = false
+    s.fault_none_run = 0u64
+}
+
+/// Returns the number of guided choices not yet consumed.
+@inline
+pub fn DetSchedCore.guided_remaining(s: DetSchedCore) -> u64 { s.guided.len() - s.guided_cursor }
+
+/// Returns `true` once a guided choice could not be honored, or the run halted with choices left.
+/// Stays set until `set_guided` or `reseed`.
+@inline
+pub fn DetSchedCore.guided_diverged(s: DetSchedCore) -> bool { s.guided_diverged }
+
+/// Turns choice recording on or off. Turning it on discards earlier choices so trials never mix;
+/// turning it off keeps them readable through `recorded_choices`. Turn it on before the first
+/// `take_fault`, because doing so restarts the count of empty calls for replay as well.
+pub fn DetSchedCore.set_recording(mut s: DetSchedCore, enabled: bool) {
+    if enabled {
+        s.recorded.clear()
+        s.fault_none_run = 0u64
+        s.guided_fault_skip = 0u64
+    }
+    s.record_enabled = enabled
+}
+
+/// Returns a copy of the choices made while recording, in the form `set_guided` replays. Choices
+/// made by a guided run are recorded too, including its fallbacks.
+pub fn DetSchedCore.recorded_choices(s: DetSchedCore) -> Vec<DetChoice> { s.recorded.clone() }
+
+/// Simulates a broken monotonic clock: while `stalled`, `now_ns` returns `0`. Virtual time still
+/// advances internally, so timers fire, relative deadlines stay correct, and the scheduler cannot
+/// deadlock itself. Clearing the stall makes `now_ns` report that internal time again.
+@inline
+pub fn DetSchedCore.set_clock_stalled(mut s: DetSchedCore, stalled: bool) { s.clock_stalled = stalled }
+
+/// Returns `true` while `now_ns` is held at `0` by `set_clock_stalled`.
+@inline
+pub fn DetSchedCore.is_clock_stalled(s: DetSchedCore) -> bool { s.clock_stalled }
+
+/// Queues `fault` for a later `take_fault`, in first-in first-out order.
+@inline
+pub fn DetSchedCore.queue_fault(mut s: DetSchedCore, fault: DetFault) { s.pending_faults.push(fault) }
+
+/// Takes the fault due at this point: the oldest queued fault, else the next guided choice when it
+/// is a `Fault` whose `skip` empty calls have passed. Returns `.None` when neither applies, which is
+/// not a divergence. Recording an empty call adds no choice; it counts toward the `skip` of the next
+/// `Fault`.
+pub fn DetSchedCore.take_fault(mut s: DetSchedCore) -> Option<DetFault> {
+    if s.fault_cursor < s.pending_faults.len() {
+        let queued = s.pending_faults[s.fault_cursor]
+        s.fault_cursor += 1u64
+        compact_faults(mut s)
+        record_fault(mut s, queued)
+        return .Some(queued)
+    }
+    if guided_next(s) is .Some(.Fault { kind, skip }) {
+        if s.guided_fault_skip >= skip {
+            advance_guided(mut s)
+            record_fault(mut s, kind)
+            return .Some(kind)
+        }
+        s.guided_fault_skip = add_sat_u64(s.guided_fault_skip, 1)
+    }
+    if s.record_enabled { s.fault_none_run = add_sat_u64(s.fault_none_run, 1) }
+    .None
+}
+
+/// Spawns a new `Runnable` task, recycling the lowest free slot index with a wrapping generation
+/// increment (`gen` wraps after `2^32` reuses of the same slot; `DET_NO_TASK` remains disjoint).
+/// Returns `.None` when `active_count() >= config().max_tasks` without advancing the PRNG.
+pub fn DetSchedCore.spawn(mut s: DetSchedCore) -> Option<DetTaskId> {
+    if s.free_slots.len() == 0u64 && s.slots.len() >= s.cfg.max_tasks { return .None }
+    let prio = alloc_priority(mut s)
+    let id: DetTaskId = if s.free_slots.len() > 0u64 {
+        let best: u64 = 0u64
+        for i in 1..s.free_slots.len() {
+            if s.free_slots[i] < s.free_slots[best] { best = i }
+        }
+        let slot = s.free_slots[best]
+        let last = s.free_slots.len() - 1u64
+        if best != last {
+            s.free_slots[best] = s.free_slots[last]
+        }
+        s.free_slots.truncate(last)
+        let si = slot.to_u64()
+        let next_gen = wrap_inc_u32(s.slots[si].gen)
+        s.slots[si] = DetSlot {
+            gen: next_gen,
+            occupied: true,
+            state: .Runnable,
+            ready_pos: NO_POS,
+            wait_pos: NO_POS,
+            timer_pos: NO_POS,
+            priority: prio,
+        }
+        DetTaskId { slot, gen: next_gen }
+    } else {
+        if s.slots.len() >= s.cfg.max_tasks { return .None }
+        let slot = s.slots.len().to_u32()
+        s.slots.push(DetSlot {
+            gen: 0u32,
+            occupied: true,
+            state: .Runnable,
+            ready_pos: NO_POS,
+            wait_pos: NO_POS,
+            timer_pos: NO_POS,
+            priority: prio,
+        })
+        DetTaskId { slot, gen: 0u32 }
+    }
+    ready_push(mut s, id.slot)
+    s.backend.on_spawn()
+    record_event(mut s, id, .Spawn, id.slot.to_u64())
+    .Some(id)
+}
+
+/// Marks `id` as `Finished`, detaching it from `ready`, any wait bucket, and any pending timer,
+/// and returns its slot to the free pool. Returns `false` if `id` is stale or already finished.
+pub fn DetSchedCore.finish(mut s: DetSchedCore, id: DetTaskId) -> bool {
+    if !s.is_live(id) { return false }
+    detach_slot(mut s, id.slot)
+    let si = id.slot.to_u64()
+    s.slots[si].occupied = false
+    s.slots[si].state = .Finished
+    s.free_slots.push(id.slot)
+    s.backend.on_finish(id)
+    record_event(mut s, id, .Finish, id.slot.to_u64())
+    true
+}
+
+/// Records a cooperative yield by a live `Runnable` task `id`. Returns `false` when `id` is not
+/// live or not `Runnable`. Call `next_runnable` afterward to select the next task to run.
+pub fn DetSchedCore.yield_now(mut s: DetSchedCore, id: DetTaskId) -> bool {
+    if !s.is_live(id) { return false }
+    if !(s.slots[id.slot.to_u64()].state is .Runnable) { return false }
+    record_event(mut s, id, .Yield, id.slot.to_u64())
+    true
+}
+
+/// Parks live task `id` on logical `key` with an optional absolute virtual `deadline_ns`.
+/// Detaches `id` from any prior runnable/parked/sleeping state first. Returns `false` for stale
+/// or finished IDs.
+pub fn DetSchedCore.park(mut s: DetSchedCore, id: DetTaskId, key: u64, deadline_ns: Option<u64>) -> bool {
+    if !s.is_live(id) { return false }
+    detach_slot(mut s, id.slot)
+    s.slots[id.slot.to_u64()].state = .Parked { key, deadline_ns }
+    bucket_add(mut s, key, id.slot)
+    if deadline_ns is .Some { timer_add(mut s, id.slot) }
+    record_event(mut s, id, .Park, key)
+    true
+}
+
+/// Parks live task `id` on logical `key` with a relative `timeout_ns` (saturating at `std.u64.MAX`).
+@inline
+pub fn DetSchedCore.park_for(mut s: DetSchedCore, id: DetTaskId, key: u64, timeout_ns: u64) -> bool {
+    let deadline = s.deadline_after(timeout_ns)
+    s.park(id, key, .Some(deadline))
+}
+
+/// Wakes one task parked on `key`, chosen uniformly at random using the seeded PRNG, or by the next
+/// `WakeIdx` choice on a guided core. Cancels any pending timeout on the woken task without
+/// advancing the virtual clock. Returns `.None` when no task is parked on `key`.
+pub fn DetSchedCore.wake_one(mut s: DetSchedCore, key: u64) -> Option<DetTaskId> {
+    let .Some(bidx) = s.wait_index.get_cloned(key) else { return .None }
+    let bi = bidx.to_u64()
+    let n = s.buckets[bi].waiters.len()
+    if n == 0u64 { return .None }
+    let slot = if s.guided_active {
+        let idx = take_guided_wake(mut s, n)
+        canonical_waiter(s.buckets[bi].waiters, idx)
+    } else {
+        let k = if n == 1u64 { 0u64 } else { s.rng.below(n) }
+        s.buckets[bi].waiters[k]
+    }
+    if s.record_enabled {
+        let rank = waiter_rank(s.buckets[bi].waiters, slot)
+        record_choice(mut s, .WakeIdx { idx: rank.to_u32() })
+    }
+    let id = wake_waiter(mut s, key, slot)
+    .Some(id)
+}
+
+/// Wakes the waiter at `idx` on `key`, counting in ascending slot order, and otherwise behaves like
+/// `wake_one`. Returns `.None` when `idx >= waiter_count(key)`. The caller makes this choice, so it
+/// neither consumes a guided choice nor is recorded.
+pub fn DetSchedCore.wake_one_at(mut s: DetSchedCore, key: u64, idx: u64) -> Option<DetTaskId> {
+    let .Some(bidx) = s.wait_index.get_cloned(key) else { return .None }
+    let bi = bidx.to_u64()
+    if idx >= s.buckets[bi].waiters.len() { return .None }
+    let slot = canonical_waiter(s.buckets[bi].waiters, idx)
+    let id = wake_waiter(mut s, key, slot)
+    .Some(id)
+}
+
+/// Injects a spurious wake: readies the lowest-slot waiter on `key` with no matching notify, traced
+/// as an ordinary `Wake`. Recorded as `SpuriousWake` when a task woke; returns `.None` when no task
+/// is parked on `key`. Replay applies it at the next dispatch, so inject it between turns, right
+/// before `next_runnable`, for an identical trace.
+pub fn DetSchedCore.spurious_wake_one(mut s: DetSchedCore, key: u64) -> Option<DetTaskId> {
+    let woken = s.wake_one_at(key, 0u64)
+    if woken is .Some { record_choice(mut s, .SpuriousWake { key }) }
+    woken
+}
+
+/// Wakes every task parked on `key` in canonical ascending slot-index order, cancelling any
+/// pending deadlines without advancing the virtual clock. Returns the number of tasks woken.
+pub fn DetSchedCore.wake_all(mut s: DetSchedCore, key: u64) -> u64 {
+    let .Some(bidx) = s.wait_index.remove(key) else { return 0u64 }
+    let bi = bidx.to_u64()
+    let count = s.buckets[bi].waiters.len()
+    if count == 0u64 {
+        s.free_buckets.push(bidx)
+        return 0u64
+    }
+    sort_u32_vec(mut s.buckets[bi].waiters)
+    record_event(mut s, DET_NO_TASK, .WakeAll, key)
+    for i in 0..count {
+        let slot = s.buckets[bi].waiters[i]
+        let si = slot.to_u64()
+        s.slots[si].wait_pos = NO_POS
+        if s.slots[si].state is .Parked { deadline_ns: .Some, .. } {
+            timer_remove(mut s, slot)
+        }
+        s.slots[si].state = .Runnable
+        ready_push(mut s, slot)
+        let id = DetTaskId { slot, gen: s.slots[si].gen }
+        record_event(mut s, id, .Wake, key)
+    }
+    s.buckets[bi].waiters.clear()
+    s.free_buckets.push(bidx)
+    count
+}
+
+/// Puts live task `id` to sleep until absolute virtual timestamp `deadline_ns`. Deadlines `<= now_ns`
+/// still suspend `id` so other runnable tasks may run first; the virtual clock never moves backward.
+pub fn DetSchedCore.sleep_until(mut s: DetSchedCore, id: DetTaskId, deadline_ns: u64) -> bool {
+    if !s.is_live(id) { return false }
+    detach_slot(mut s, id.slot)
+    s.slots[id.slot.to_u64()].state = .Sleeping { deadline_ns }
+    timer_add(mut s, id.slot)
+    record_event(mut s, id, .Sleep, deadline_ns)
+    true
+}
+
+/// Puts live task `id` to sleep for relative duration `dur_ns` (saturating at `std.u64.MAX`).
+@inline
+pub fn DetSchedCore.sleep_for(mut s: DetSchedCore, id: DetTaskId, dur_ns: u64) -> bool {
+    let deadline = s.deadline_after(dur_ns)
+    s.sleep_until(id, deadline)
+}
+
+priv fn next_finite_deadline(s: DetSchedCore) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for i in 0..s.timers.len() {
+        let slot = s.timers[i]
+        if slot_deadline(s.slots[slot.to_u64()].state) is .Some(d) && d < std.u64.MAX {
+            let take = match earliest {
+                .None => true,
+                .Some(cur) => d < cur,
+            }
+            if take { earliest = .Some(d) }
+        }
+    }
+    earliest
+}
+
+/// Advances the virtual clock to the earliest finite pending deadline (`< std.u64.MAX`) when no
+/// task is runnable, waking every task due at or before that timestamp in canonical ascending
+/// slot-index order. Saturated `std.u64.MAX` deadlines are treated as never-due sentinels and
+/// ignored so `now_ns` never jumps to `std.u64.MAX`; `std.u64.MAX - 1` behaves as a normal
+/// finite deadline. Returns `false` when a task is already runnable or no finite deadline exists.
+pub fn DetSchedCore.advance_clock_to_next_deadline(mut s: DetSchedCore) -> bool {
+    if s.ready.len() > 0u64 { return false }
+    let .Some(earliest) = next_finite_deadline(s) else { return false }
+    let target = if earliest > s.now_ns { earliest } else { s.now_ns }
+    let due: Vec<u32> = []
+    for i in 0..s.timers.len() {
+        let slot = s.timers[i]
+        if slot_deadline(s.slots[slot.to_u64()].state) is .Some(d) && d < std.u64.MAX && d <= target {
+            due.push(slot)
+        }
+    }
+    sort_u32_vec(mut due)
+    s.now_ns = target
+    record_event(mut s, DET_NO_TASK, .ClockJump, target)
+    for i in 0..due.len() {
+        let slot = due[i]
+        timer_remove(mut s, slot)
+        let si = slot.to_u64()
+        let detail: u64 = match s.slots[si].state {
+            .Parked { key, .. } => {
+                bucket_remove(mut s, key, slot)
+                key
+            },
+            _ => target,
+        }
+        s.slots[si].state = .Runnable
+        ready_push(mut s, slot)
+        let id = DetTaskId { slot, gen: s.slots[si].gen }
+        record_event(mut s, id, .Timeout, detail)
+    }
+    true
+}
+
+/// Reseeds the PRNG, resets `now_ns` to `0` (rebasing every sleeping and timed-parked deadline
+/// via `det_rebase_deadline`), resets `turns` and PCT change points for the new round, and
+/// canonicalizes `ready` and wait-bucket order by ascending slot index so repeated seeded rounds
+/// inside one scheduler instance do not depend on prior completion order. Preserves the
+/// cumulative `trace` ring and digest, slot generations, and `next_addr_key` (address registry).
+/// Clears the guided schedule, recorded choices, queued faults, and clock stall, returning to
+/// `config().policy`, but keeps the recording switch. Because `addr_to_key` survives, explore
+/// independent trials on `fresh_like` cores instead.
+pub fn DetSchedCore.reseed(mut s: DetSchedCore, seed: u64) {
+    let old = s.now_ns
+    s.cfg.seed = seed
+    s.rng = std.rand.seeded(seed)
+    s.now_ns = 0u64
+    s.turns = 0u64
+    if old > 0u64 {
+        for i in 0..s.timers.len() {
+            let si = s.timers[i].to_u64()
+            match s.slots[si].state {
+                .Sleeping { deadline_ns } => {
+                    s.slots[si].state = .Sleeping { deadline_ns: det_rebase_deadline(deadline_ns, old) }
+                },
+                .Parked { key, deadline_ns: .Some(d) } => {
+                    s.slots[si].state = .Parked { key, deadline_ns: .Some(det_rebase_deadline(d, old)) }
+                },
+                _ => (),
+            }
+        }
+    }
+    canonicalize_queues(mut s)
+    pct_init(mut s)
+    for i in 0..s.slots.len() {
+        if s.slots[i].occupied {
+            s.slots[i].priority = alloc_priority(mut s)
+        }
+    }
+    s.guided_active = s.cfg.policy is .Guided
+    s.guided.clear()
+    s.guided_cursor = 0u64
+    s.guided_fault_skip = 0u64
+    s.guided_diverged = false
+    s.recorded.clear()
+    s.fault_none_run = 0u64
+    s.clock_stalled = false
+    s.pending_faults.clear()
+    s.fault_cursor = 0u64
+    record_event(mut s, DET_NO_TASK, .Reseed, seed)
+}
+
+/// Returns a new, empty scheduler with the configuration of `s` and `seed`. Unlike `reseed`, nothing
+/// else carries over: tasks, trace, address registry, schedule, recording, and faults start afresh.
+pub fn DetSchedCore.fresh_like(s: DetSchedCore, seed: u64) -> DetSchedCore {
+    let base = s.cfg
+    DetSchedCore.new(DetSchedConfig { seed, ..base })
+}
+
+/// Builds a `DetDeadlockReport` listing every parked task and saturated `std.u64.MAX` sleeper
+/// (reported with `wait_key: 0`) in ascending slot order.
+pub fn DetSchedCore.deadlock_report(s: DetSchedCore) -> DetDeadlockReport {
+    let blocked: Vec<DetBlockedTask> = []
+    for i in 0..s.slots.len() {
+        let sl = s.slots[i]
+        if !sl.occupied { continue }
+        match sl.state {
+            .Parked { key, deadline_ns } => {
+                let rem: Option<u64> = match deadline_ns {
+                    .Some(d) if d < std.u64.MAX => .Some(sub_sat_u64(d, s.now_ns)),
+                    _ => .None,
+                }
+                blocked.push(DetBlockedTask {
+                    id: DetTaskId { slot: i.to_u32(), gen: sl.gen },
+                    wait_key: key,
+                    deadline_ns,
+                    remaining_ns: rem,
+                })
+            },
+            .Sleeping { deadline_ns } if deadline_ns == std.u64.MAX => {
+                blocked.push(DetBlockedTask {
+                    id: DetTaskId { slot: i.to_u32(), gen: sl.gen },
+                    wait_key: 0u64,
+                    deadline_ns: .Some(std.u64.MAX),
+                    remaining_ns: .None,
+                })
+            },
+            _ => (),
+        }
+    }
+    DetDeadlockReport { turns: s.turns, now_ns: s.now_ns, blocked }
+}
+
+/// Records `choice` while recording, which restarts the count of empty `take_fault` calls.
+priv fn record_choice(mut s: DetSchedCore, choice: DetChoice) {
+    if !s.record_enabled { return }
+    s.recorded.push(choice)
+    s.fault_none_run = 0u64
+}
+
+priv fn record_fault(mut s: DetSchedCore, kind: DetFault) {
+    let skip = s.fault_none_run
+    record_choice(mut s, .Fault { kind, skip })
+}
+
+/// Drops taken faults once they fill at least half the queue, so one that never empties stays
+/// proportional to its outstanding faults.
+priv fn compact_faults(mut s: DetSchedCore) {
+    let total = s.pending_faults.len()
+    if s.fault_cursor == total {
+        s.pending_faults.clear()
+        s.fault_cursor = 0u64
+    } else if s.fault_cursor >= FAULT_COMPACT_MIN && s.fault_cursor * 2u64 >= total {
+        let outstanding = total - s.fault_cursor
+        s.pending_faults.copy_within(0u64, s.fault_cursor, outstanding)
+        s.pending_faults.truncate(outstanding)
+        s.fault_cursor = 0u64
+    }
+}
+
+/// Position of `slot` among `waiters` in ascending slot order.
+priv fn waiter_rank(waiters: Vec<u32>, slot: u32) -> u64 {
+    let rank: u64 = 0u64
+    for other in waiters {
+        if other < slot { rank += 1u64 }
+    }
+    rank
+}
+
+priv fn lowest_slot(slots: Vec<u32>) -> u32 {
+    let lowest = slots[0u64]
+    for slot in slots {
+        if slot < lowest { lowest = slot }
+    }
+    lowest
+}
+
+/// The slot whose `waiter_rank` is `idx`. Leaves the bucket's own order alone, so forced wakes do
+/// not change what later PRNG draws select.
+priv fn canonical_waiter(waiters: Vec<u32>, idx: u64) -> u32 {
+    if waiters.len() == 1u64 { return waiters[0u64] }
+    if idx == 0u64 { return lowest_slot(waiters) }
+    let sorted = waiters.clone()
+    sort_u32_vec(mut sorted)
+    sorted[idx]
+}
+
+/// Moves `slot`, parked on `key`, back to `ready` and cancels any pending deadline.
+priv fn wake_waiter(mut s: DetSchedCore, key: u64, slot: u32) -> DetTaskId {
+    bucket_remove(mut s, key, slot)
+    let si = slot.to_u64()
+    if s.slots[si].state is .Parked { deadline_ns: .Some, .. } {
+        timer_remove(mut s, slot)
+    }
+    s.slots[si].state = .Runnable
+    ready_push(mut s, slot)
+    let id = DetTaskId { slot, gen: s.slots[si].gen }
+    record_event(mut s, id, .Wake, key)
+    id
+}
+
+/// The next unconsumed guided choice. Only `set_guided` fills `guided`, and it also sets
+/// `guided_active`, so this is always `.None` while that is off.
+@inline
+priv fn guided_next(s: DetSchedCore) -> Option<DetChoice> {
+    if s.guided_cursor >= s.guided.len() { return .None }
+    .Some(s.guided[s.guided_cursor])
+}
+
+/// Consumes the next guided choice, which restarts the count of empty `take_fault` calls.
+priv fn advance_guided(mut s: DetSchedCore) {
+    s.guided_cursor += 1u64
+    s.guided_fault_skip = 0u64
+}
+
+/// Consumes a `WakeIdx` below `waiter_count`, or falls back to the lowest waiter.
+priv fn take_guided_wake(mut s: DetSchedCore, waiter_count: u64) -> u64 {
+    let next = guided_next(s)
+    if next is .Some(.WakeIdx { idx }) && idx.to_u64() < waiter_count {
+        advance_guided(mut s)
+        idx.to_u64()
+    } else {
+        if next is .Some { s.guided_diverged = true }
+        0u64
+    }
+}
+
+priv fn is_ready_slot(s: DetSchedCore, slot: u32) -> bool {
+    let si = slot.to_u64()
+    si < s.slots.len() && s.slots[si].ready_pos != NO_POS
+}
+
+/// Consumes a `RunSlot` naming a runnable task, or falls back to the lowest runnable slot.
+priv fn pick_guided_slot(mut s: DetSchedCore) -> u32 {
+    let next = guided_next(s)
+    if next is .Some(.RunSlot { slot }) && is_ready_slot(s, slot) {
+        advance_guided(mut s)
+        slot
+    } else {
+        if next is .Some { s.guided_diverged = true }
+        lowest_slot(s.ready)
+    }
+}
+
+/// Releases the execution token because no task will run, flagging a schedule that expected more.
+priv fn halt_dispatch(mut s: DetSchedCore) {
+    if guided_next(s) is .Some { s.guided_diverged = true }
+    s.last_handoff = s.backend.begin_handoff(.None)
+}
+
+priv fn pick_runnable_slot(mut s: DetSchedCore) -> u32 {
+    let n = s.ready.len()
+    let policy: DetPolicy = if s.guided_active { .Guided } else { s.cfg.policy }
+    match policy {
+        .Guided => pick_guided_slot(mut s),
+        .Random => if n == 1u64 { s.ready[0u64] } else { s.ready[s.rng.below(n)] },
+        .Pct { .. } => {
+            let best_slot = s.ready[0u64]
+            let best_prio = s.slots[best_slot.to_u64()].priority
+            for i in 1..n {
+                let slot = s.ready[i]
+                let prio = s.slots[slot.to_u64()].priority
+                if prio > best_prio || (prio == best_prio && slot < best_slot) {
+                    best_slot = slot
+                    best_prio = prio
+                }
+            }
+            best_slot
+        },
+    }
+}
+
+/// Advances the scheduler by one decision and updates the embedded `DetBackend` token state:
+/// 1. Returns `AllDone` when no live tasks remain.
+/// 2. Returns `Deadlock(report)` when live tasks exist, none are runnable, and none have finite
+///    (`< std.u64.MAX`) deadlines.
+/// 3. Returns `Livelock { turns }` when `turns >= config.max_turns` (without advancing the clock).
+/// 4. Jumps the virtual clock to the earliest finite deadline when `ready` is empty.
+/// 5. Selects the next runnable task according to the guided schedule or `config.policy`, applies
+///    any matching PCT priority-lowering point after selecting it, records `Run`, and returns
+///    `Run(id)`.
+///
+/// A guided core applies any `SpuriousWake` choices at the cursor between steps 1 and 2; one that
+/// finds no waiter is a no-op.
+pub fn DetSchedCore.next_runnable(mut s: DetSchedCore) -> DetStep {
+    if s.backend.active_count == 0u64 {
+        halt_dispatch(mut s)
+        return .AllDone
+    }
+    while guided_next(s) is .Some(.SpuriousWake { key }) {
+        advance_guided(mut s)
+        let _ = s.spurious_wake_one(key)
+    }
+    if s.ready.len() == 0u64 && next_finite_deadline(s) is .None {
+        let report = s.deadlock_report()
+        record_event(mut s, DET_NO_TASK, .Deadlock, report.blocked.len())
+        halt_dispatch(mut s)
+        return .Deadlock(move report)
+    }
+    if s.turns >= s.cfg.max_turns {
+        record_event(mut s, DET_NO_TASK, .Livelock, s.turns)
+        halt_dispatch(mut s)
+        return .Livelock { turns: s.turns }
+    }
+    if s.ready.len() == 0u64 {
+        let _ = s.advance_clock_to_next_deadline()
+    }
+    let chosen_slot = pick_runnable_slot(mut s)
+    record_choice(mut s, .RunSlot { slot: chosen_slot })
+    let chosen_id = DetTaskId { slot: chosen_slot, gen: s.slots[chosen_slot.to_u64()].gen }
+    s.turns = add_sat_u64(s.turns, 1)
+    s.last_handoff = s.backend.begin_handoff(.Some(chosen_id))
+    record_event(mut s, chosen_id, .Run, s.turns)
+    // A guided `Pct` core keeps its change points, so a replay traces the same priority drops.
+    if s.pct_change_points.len() > 0u64 {
+        s.pct_step = add_sat_u64(s.pct_step, 1)
+        for j in 0..s.pct_change_points.len() {
+            if s.pct_change_points[j] == s.pct_step {
+                let new_prio = j + 1u64
+                s.slots[chosen_slot.to_u64()].priority = new_prio
+                record_event(mut s, chosen_id, .PriorityDrop, new_prio)
+                break
+            }
+        }
+    }
+    .Run(chosen_id)
+}
+
+/// Runs `next_runnable` and returns both the `DetStep` and its paired `DetHandoff` directive.
+pub fn DetSchedCore.step_handoff(mut s: DetSchedCore) -> (DetStep, DetHandoff) {
+    let step = s.next_runnable()
+    (move step, s.last_handoff)
+}

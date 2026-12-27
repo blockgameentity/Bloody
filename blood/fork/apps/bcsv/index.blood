@@ -1,0 +1,880 @@
+/// Compact self-verifying flat `u64` row-offset sidecar index (`<file>.idx`) for `bcsv`:
+/// accelerates `count` to O(1), `slice` to O(stride + len) via direct `pread`, and `--jobs N`
+/// `stats` to exact row-boundary stripes with zero cut guessing.
+///
+/// Binary layout (little-endian, 104-byte header + `8 * num_checkpoints` bytes + 8-byte checksum):
+///   [0..8]   magic "BCSVX1\0\0"
+///   [8..16]  version(4), delim, quote, comment_byte, flags(has_comment|has_header|strict|bom), 0, 0, 0
+///   [16..24] source_size (u64)
+///   [24..32] source_mtime_ns (u64)
+///   [32..40] stride (u64, >= 1, default 256)
+///   [40..48] total_rows (u64, data rows excluding header when has_header)
+///   [48..56] first_row_cols (u64)
+///   [56..64] bom_bytes (u64, 0 or 3)
+///   [64..72] data_start_offset (u64, byte offset of data row 0)
+///   [72..80] header_hash (u64, FNV-1a over first min(4096, source_size) bytes)
+///   [80..88] max_field_bytes (u64, field-size cap validated when building the index)
+///   [88..96] source_ctime_ns (u64, status change time)
+///   [96..104] source_inode (u64)
+///   [104..end - 8] flat u64[num_checkpoints] where offsets[k] = byte offset of data row k * stride
+///   [end - 8..end] checksum (u64, XXH64 over header and offsets `[0..end - 8]`)
+namespace bcsv
+
+pub const INDEX_DEFAULT_STRIDE: u64 = 256u64
+pub const INDEX_MAX_STRIDE: u64 = 1_000_000u64
+priv const INDEX_HDR_BYTES: u64 = 104u64
+priv const INDEX_CHECKSUM_BYTES: u64 = 8u64
+priv const INDEX_MIN_BYTES: u64 = INDEX_HDR_BYTES + INDEX_CHECKSUM_BYTES
+priv const INDEX_MAX_FILE_BYTES: u64 = 134_217_728u64
+priv const INDEX_MAX_CHECKPOINTS: u64 = (INDEX_MAX_FILE_BYTES - INDEX_MIN_BYTES) / 8u64
+priv const INDEX_HASH_SAMPLE: u64 = 4096u64
+priv const INDEX_VERSION: u8 = 4u8
+
+priv const IDX_FLAG_COMMENT: u8 = 1u8
+priv const IDX_FLAG_HEADERS: u8 = 2u8
+priv const IDX_FLAG_STRICT: u8 = 4u8
+priv const IDX_FLAG_BOM: u8 = 8u8
+
+pub struct CsvIndex {
+    source_size: u64
+    source_mtime_ns: u64
+    source_ctime_ns: u64
+    source_inode: u64
+    stride: u64
+    total_rows: u64
+    first_row_cols: u64
+    bom_bytes: u64
+    data_start_offset: u64
+    header_hash: u64
+    max_field_bytes: u64
+    offsets: Vec<u64>
+}
+
+/// What an edit cannot hide from the index. `touch -r`, `cp -p` and `rsync -t` can restore
+/// a file's mtime, but any write or rename moves its change time, and a copy gets a new inode.
+@derive(Copy, Eq)
+pub struct SourceStamp {
+    ctime_ns: u64
+    inode: u64
+}
+
+/// The stamp of host file `fd`, or `.None` when it can't be read. Windows reports the
+/// creation time as `ctime`, which an in-place write never moves, so there is no stamp there
+/// and `count`, `slice` and `stats` always stream instead of trusting an index.
+priv fn source_stamp(fd: std.os.Fd) -> Option<SourceStamp> needs { std.os.Libc } {
+    if std.os.target() is std.os.Os.Windows { return .None }
+    let st = try { fd.borrow().fstat()? } catch { std.os.Errno { .. } => return .None }
+    let c = std.sys.stat_ctime(st)
+    let ctime_ns = if c.sec < 0 || c.nsec < 0 {
+        0u64
+    } else if c.sec.to_u64() >= 18_000_000_000u64 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        c.sec.to_u64() * 1_000_000_000u64 + c.nsec.to_u64()
+    }
+    .Some(SourceStamp { ctime_ns, inode: std.sys.stat_meta(st).inode })
+}
+
+priv fn index_checksum(data: [u8]) -> u64 {
+    std.hash.xxh64(data, 0u64)
+}
+
+/// Number of checkpoints stored for `total_rows` data rows at `stride` (`stride >= 1`).
+priv fn index_checkpoints_for(total_rows: u64, stride: u64) -> u64 {
+    if total_rows == 0u64 { 0u64 } else { (total_rows - 1u64) / stride + 1u64 }
+}
+
+/// Encoded `.idx` byte length for `checkpoints`, or `.None` when it exceeds `INDEX_MAX_CHECKPOINTS`.
+priv fn index_encoded_bytes(checkpoints: u64) -> Option<u64> {
+    if checkpoints > INDEX_MAX_CHECKPOINTS { return .None }
+    .Some(INDEX_MIN_BYTES + checkpoints * 8u64)
+}
+
+priv fn index_too_large(input_path: str, stride: u64) -> Fault {
+    let msg = if stride < INDEX_MAX_STRIDE {
+        "index for $input_path exceeds $INDEX_MAX_FILE_BYTES bytes ($INDEX_MAX_CHECKPOINTS checkpoints) at --stride $stride; increase --stride (up to $INDEX_MAX_STRIDE)"
+    } else {
+        "index for $input_path exceeds $INDEX_MAX_FILE_BYTES bytes ($INDEX_MAX_CHECKPOINTS checkpoints) even at maximum --stride $INDEX_MAX_STRIDE"
+    }
+    Fault.Usage { msg }
+}
+
+priv fn check_index_checkpoints(checkpoints: u64, input_path: str, stride: u64) fails { Fault } {
+    if checkpoints > INDEX_MAX_CHECKPOINTS {
+        fail index_too_large(input_path, stride)
+    }
+}
+
+priv fn index_flags_of(o: Opts) -> u8 {
+    let f: u8 = 0u8
+    if o.comment is .Some(_) { f = f | IDX_FLAG_COMMENT }
+    if o.headers { f = f | IDX_FLAG_HEADERS }
+    if o.strict { f = f | IDX_FLAG_STRICT }
+    if o.bom { f = f | IDX_FLAG_BOM }
+    f
+}
+
+priv fn index_comment_byte_of(o: Opts) -> u8 {
+    match o.comment {
+        .Some(c) => c,
+        .None => 0u8,
+    }
+}
+
+pub fn default_index_path_os(input_os: std.path.OsPath) -> std.path.OsPath {
+    let raw: [u8] = input_os.view_of()
+    let b = std.bytes.Bytes.with_capacity(raw.len + 4u64)
+    b.push_bytes(raw)
+    b.push_str(".idx")
+    std.path.OsPath.from_bytes(b.view_of())
+}
+
+priv fn index_header_hash(fd: std.os.Fd, file_len: u64) -> Option<u64> needs { std.sys.Fs } {
+    let want = if file_len < INDEX_HASH_SAMPLE { file_len } else { INDEX_HASH_SAMPLE }
+    let sample = std.bytes.Bytes.with_capacity(want)
+    if want > 0u64 {
+        let got = std.sys.Fs.read_at(fd, 0u64, want, mut sample) ?? return .None
+        if got != want { return .None }
+    }
+    .Some(std.hash.fnv1a(sample.view_of()))
+}
+
+priv fn encode_index(idx: CsvIndex, o: Opts) -> Option<Vec<u8>> {
+    let n = idx.offsets.len()
+    let total_bytes = index_encoded_bytes(n) ?? return .None
+    let body_len = total_bytes - INDEX_CHECKSUM_BYTES
+    let b = std.bytes.Bytes.zeroed(total_bytes)
+    // Magic: "BCSVX1\0\0"
+    b.set(0u64, 'B'); b.set(1u64, 'C'); b.set(2u64, 'S'); b.set(3u64, 'V')
+    b.set(4u64, 'X'); b.set(5u64, '1'); b.set(6u64, 0u8); b.set(7u64, 0u8)
+    b.set(8u64, INDEX_VERSION)
+    b.set(9u64, o.delim)
+    b.set(10u64, o.quote)
+    b.set(11u64, index_comment_byte_of(o))
+    b.set(12u64, index_flags_of(o))
+    b.put_u64_le(16u64, idx.source_size)
+    b.put_u64_le(24u64, idx.source_mtime_ns)
+    b.put_u64_le(32u64, idx.stride)
+    b.put_u64_le(40u64, idx.total_rows)
+    b.put_u64_le(48u64, idx.first_row_cols)
+    b.put_u64_le(56u64, idx.bom_bytes)
+    b.put_u64_le(64u64, idx.data_start_offset)
+    b.put_u64_le(72u64, idx.header_hash)
+    b.put_u64_le(80u64, idx.max_field_bytes)
+    b.put_u64_le(88u64, idx.source_ctime_ns)
+    b.put_u64_le(96u64, idx.source_inode)
+    for i in 0..n {
+        b.put_u64_le(INDEX_HDR_BYTES + i * 8u64, idx.offsets[i])
+    }
+    let checksum = index_checksum(b.view_range(0u64, body_len))
+    b.put_u64_le(body_len, checksum)
+    .Some(b.into_vec())
+}
+
+/// Decode and strictly validate `raw` against `o`, `meta`, and `hdr_hash`. Returns `.None` on any
+/// staleness, dialect mismatch, truncation, or structural corruption (fail-closed).
+pub fn decode_index_checked(raw: [u8], o: Opts, source_size: u64, source_mtime_ns: u64, stamp: SourceStamp, hdr_hash: u64) -> Option<CsvIndex> {
+    if raw.len() < INDEX_MIN_BYTES { return .None }
+    if raw[0] != 'B' || raw[1] != 'C' || raw[2] != 'S' || raw[3] != 'V'
+        || raw[4] != 'X' || raw[5] != '1' || raw[6] != 0u8 || raw[7] != 0u8
+    {
+        return .None
+    }
+    if raw[8] != INDEX_VERSION { return .None }
+    if raw[9] != o.delim || raw[10] != o.quote || raw[11] != index_comment_byte_of(o) || raw[12] != index_flags_of(o) {
+        return .None
+    }
+    if raw[13] != 0u8 || raw[14] != 0u8 || raw[15] != 0u8 { return .None }
+    let idx_size = std.bytes.load_u64_le(raw, 16u64)
+    let idx_mtime = std.bytes.load_u64_le(raw, 24u64)
+    let stride = std.bytes.load_u64_le(raw, 32u64)
+    let total_rows = std.bytes.load_u64_le(raw, 40u64)
+    let first_row_cols = std.bytes.load_u64_le(raw, 48u64)
+    let bom_bytes = std.bytes.load_u64_le(raw, 56u64)
+    let data_start_offset = std.bytes.load_u64_le(raw, 64u64)
+    let idx_hash = std.bytes.load_u64_le(raw, 72u64)
+    let idx_max_field_bytes = std.bytes.load_u64_le(raw, 80u64)
+    let idx_ctime = std.bytes.load_u64_le(raw, 88u64)
+    let idx_inode = std.bytes.load_u64_le(raw, 96u64)
+    if idx_size != source_size || idx_mtime != source_mtime_ns || idx_hash != hdr_hash {
+        return .None
+    }
+    if idx_ctime != stamp.ctime_ns || idx_inode != stamp.inode { return .None }
+    if idx_max_field_bytes == 0u64 || idx_max_field_bytes > o.max_field_bytes {
+        return .None
+    }
+    if stride == 0u64 || stride > INDEX_MAX_STRIDE { return .None }
+    if bom_bytes != 0u64 && bom_bytes != 3u64 { return .None }
+    if bom_bytes > data_start_offset || data_start_offset > source_size { return .None }
+    let expected_ckpts = index_checkpoints_for(total_rows, stride)
+    let total_bytes = index_encoded_bytes(expected_ckpts) ?? return .None
+    if raw.len() != total_bytes { return .None }
+    let body_len = total_bytes - INDEX_CHECKSUM_BYTES
+    if std.bytes.load_u64_le(raw, body_len) != index_checksum(raw[0u64..body_len]) { return .None }
+    let offsets = Vec.with_capacity<u64>(expected_ckpts)
+    let prev: u64 = 0u64
+    for i in 0..expected_ckpts {
+        let off = std.bytes.load_u64_le(raw, INDEX_HDR_BYTES + i * 8u64)
+        if off >= source_size || off < data_start_offset { return .None }
+        if i == 0u64 && off != data_start_offset { return .None }
+        if i > 0u64 && off <= prev { return .None }
+        prev = off
+        offsets.push(off)
+    }
+    .Some(CsvIndex {
+        source_size: idx_size,
+        source_mtime_ns: idx_mtime,
+        source_ctime_ns: idx_ctime,
+        source_inode: idx_inode,
+        stride,
+        total_rows,
+        first_row_cols,
+        bom_bytes,
+        data_start_offset,
+        header_hash: idx_hash,
+        max_field_bytes: idx_max_field_bytes,
+        offsets,
+    })
+}
+
+/// Probe and load the sidecar `.idx` for `fd`/`o`, returning `.None` if absent, non-regular,
+/// oversized, stale, or corrupt.
+priv fn try_load_sidecar_index(fd: std.os.Fd, o: Opts, stamp: SourceStamp) -> Option<CsvIndex> needs { std.sys.Fs } {
+    let Input.File { path: input_os } = o.input else { return .None }
+    let meta = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(meta.kind is .File) { return .None }
+    let idx_os = default_index_path_os(input_os)
+    let idx_st = std.sys.Fs.stat_os(idx_os) ?? return .None
+    if !(idx_st.kind is .File) || idx_st.len < INDEX_MIN_BYTES || idx_st.len > INDEX_MAX_FILE_BYTES {
+        return .None
+    }
+    let idx_fd = std.sys.Fs.open_os(idx_os, std.sys.OpenHow.Read) ?? return .None
+    defer { let _ = try { std.sys.Fs.close(move idx_fd)?; true } catch { std.sys.IoError { .. } => false } }
+    let fmeta = std.sys.Fs.stat_fd(idx_fd) ?? return .None
+    if !(fmeta.kind is .File) || fmeta.len < INDEX_MIN_BYTES || fmeta.len > INDEX_MAX_FILE_BYTES {
+        return .None
+    }
+    let raw = std.bytes.Bytes.with_capacity(fmeta.len)
+    loop {
+        let n = std.sys.Fs.read_some(idx_fd, mut raw) ?? return .None
+        if n == 0u64 { break () }
+        if raw.len() > INDEX_MAX_FILE_BYTES { return .None }
+    }
+    // A change in the same clock tick as the index write can leave every stamp equal, so only
+    // trust an index written after the source last changed (git's "racily clean" rule).
+    if stamp.ctime_ns >= fmeta.modified.ns.to_u64() { return .None }
+    let hdr_hash = index_header_hash(fd, meta.len) ?? return .None
+    decode_index_checked(raw.view_of(), o, meta.len, meta.modified.ns.to_u64(), stamp, hdr_hash)
+}
+
+/// O(1) indexed `bcsv count`: returns `true` when answered from a fresh sidecar index.
+priv fn try_indexed_count(fd: std.os.Fd, o: Opts) -> bool needs { std.sys.Fs, std.sys.Stdio, FileJobs } fails { std.sys.IoError } {
+    let stamp = FileJobs.stamp(fd) ?? return false
+    let .Some(idx) = try_load_sidecar_index(fd, o, stamp) else { return false }
+    let out = Out.new()
+    out.push_u64(idx.total_rows)
+    out.push_byte(9u8)
+    out.push_u64(idx.first_row_cols)
+    out.push_byte(10u8)
+    out.flush()?
+    true
+}
+
+/// O(stride + len) indexed `bcsv slice`: emits header, seeks directly to `offsets[start / stride]`,
+/// skips `start % stride` rows, and emits `len` rows without scanning the rest of the file.
+priv fn try_indexed_slice(fd: std.os.Fd, o: Opts) -> bool needs { std.sys.Fs, std.sys.Stdio, FileJobs } fails { Fault, BadUtf8, csv.Error, std.sys.IoError, std.Malformed } {
+    let stamp = FileJobs.stamp(fd) ?? return false
+    let .Some(idx) = try_load_sidecar_index(fd, o, stamp) else { return false }
+    let opts = opts_of(o)
+    let out = record_out(o.comment)
+
+    // 1. Emit the header row if `--headers` is active and a header exists.
+    if o.headers && idx.data_start_offset > idx.bom_bytes {
+        let hdr_len = idx.data_start_offset - idx.bom_bytes
+        let buf_cap = if hdr_len < IN_CHUNK { hdr_len } else { IN_CHUNK }
+        let rdr_cap = if hdr_len < 4096u64 { hdr_len } else { 4096u64 }
+        let hdr_buf = std.bytes.Bytes.with_capacity(buf_cap)
+        let rdr = csv.StreamReader.with_capacity(opts, rdr_cap)
+        let hdr_pos = idx.bom_bytes
+        let hdr_spans = Vec.new<csv.FieldSpan>()
+        loop {
+            let prev_pos = hdr_pos
+            feed_index_chunk(fd, idx.data_start_offset, mut hdr_pos, mut hdr_buf, mut rdr)?
+            if prev_pos < idx.data_start_offset && hdr_pos == prev_pos { return false }
+            if o.comment is .Some(marker) {
+                if !rdr.skip_comments(marker) { continue }
+            }
+            match rdr.next_row(mut hdr_spans)? {
+                .NeedMore => continue,
+                .Eof => break,
+                .Row { .. } => {
+                    write_row_for(mut out, rdr.buffer(), hdr_spans, opts, opts)
+                    out.check()?
+                    break
+                },
+            }
+        }
+    }
+
+    // 2. Empty window or start past EOF: flush header and finish immediately.
+    let start = o.start ?? 0
+    let zero_len = match o.len {
+        .Some(n) => n == 0,
+        .None => false,
+    }
+    if zero_len || start >= idx.total_rows {
+        out.flush()?
+        return true
+    }
+
+    // 3. Jump directly to checkpoint `k = start / idx.stride` and stream only the needed window.
+    let ckpt_idx = start / idx.stride
+    if ckpt_idx >= idx.offsets.len() { return false }
+    let seek_pos = idx.offsets[ckpt_idx]
+    let skip_in_ckpt = start - ckpt_idx * idx.stride
+    let avail = idx.total_rows - start
+    let want_rows = match o.len {
+        .Some(n) if n < avail => n,
+        _ => avail,
+    }
+
+    let slc = slice_sink(opts, skip_in_ckpt, .Some(want_rows), move out)
+    let reader = csv.StreamReader.with_capacity(opts, 4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(IN_CHUNK)
+    let pos = seek_pos
+    let target_end = skip_in_ckpt + want_rows
+
+    while pos < idx.source_size && slc.rows < target_end {
+        let left = idx.source_size - pos
+        let room = IN_CHUNK - chunk.len()
+        let take = if left < room { left } else { room }
+        let n = std.sys.Fs.read_at(fd, pos, take, mut chunk)?
+        if n == 0u64 { break }
+        pos += n
+        let at_eof = pos >= idx.source_size
+        let end = if at_eof || o.comment is .Some(_) { chunk.len() } else { csv.chunk_cut(chunk.view_of()) }
+        let data = chunk.view_range(0u64, end)
+        if o.comment is .Some(marker) {
+            reader.feed(data)
+            loop {
+                if slc.rows >= target_end { break }
+                if !reader.skip_comments(marker) { break }
+                match reader.scan_row(mut slc)? {
+                    .Row { .. } => slc.out.check()?,
+                    .NeedMore | .Eof => break,
+                }
+            }
+        } else {
+            let tail_from: u64 = 0u64
+            let pend = if reader.buffered_bytes() == 0u64 { plain_chunk_end(data, opts) } else { 0u64 }
+            if pend > 0u64 {
+                let ps = scan_plain_kind(data, pend, opts.quote)
+                if ps.kind != 0u8 { feed_slice_plain(mut slc, data, pend, ps.kind, ps.rows)?; tail_from = pend }
+            }
+            if tail_from < data.len && slc.rows < target_end {
+                let _ = reader.feed_projected(data[tail_from..data.len], mut slc)?; slc.out.check()?
+            }
+        }
+        chunk.consume(end)
+    }
+
+    if slc.rows < target_end {
+        reader.finish()
+        if o.comment is .Some(marker) {
+            loop {
+                if slc.rows >= target_end { break }
+                if !reader.skip_comments(marker) { break }
+                match reader.scan_row(mut slc)? {
+                    .Row { .. } => slc.out.check()?,
+                    .NeedMore | .Eof => break,
+                }
+            }
+        } else {
+            let _ = reader.drain_sink(mut slc)?
+        }
+    }
+    slc.out.flush()?
+    true
+}
+
+/// Derive exact row-boundary stripes from a fresh sidecar index for parallel `stats --jobs N`.
+priv fn try_indexed_stripes(fd: std.os.Fd, o: Opts, start: u64, end_eof: u64, jobs: u64) -> Option<Vec<Stripe>> needs { std.sys.Fs, std.os.Libc } {
+    let stamp = source_stamp(fd) ?? return .None
+    let idx = try_load_sidecar_index(fd, o, stamp) ?? return .None
+    let nck = idx.offsets.len()
+    if nck < jobs || idx.data_start_offset > start { return .None }
+    let slots = Vec.filled<Stripe>(jobs, Stripe {})
+    let prev = start
+    for i in 0..jobs {
+        let seg_end = if i + 1u64 < jobs {
+            let ci = ((i + 1u64) * nck) / jobs
+            let off = idx.offsets[ci]
+            if off <= prev || off >= end_eof { return .None }
+            off
+        } else {
+            end_eof
+        }
+        slots[i] = Stripe { start: prev, end: seg_end }
+        prev = seg_end
+    }
+    .Some(slots)
+}
+
+/// Index one stripe in parallel using `csv.index_rows_prefix` once its exact `row_base` is known.
+priv fn index_carry_tail(
+    carry: std.bytes.Bytes,
+    end_off: u64,
+    line: u64,
+    opts: csv.Options,
+    stride: u64,
+    row_base: u64,
+    mut out: Vec<u64>,
+) -> csv.CountResult fails { csv.Error } {
+    let c_abs = end_off - carry.len()
+    try {
+        csv.index_rows_prefix(carry.view_of(), 0u64, line, opts, true, stride, row_base, c_abs, mut out)?
+    } catch { e => fail e.shifted(c_abs) }
+}
+
+priv fn index_chunk_step(
+    mut buf: std.bytes.Bytes,
+    mut carry: std.bytes.Bytes,
+    abs_buf: u64,
+    mut line: u64,
+    opts: csv.Options,
+    is_end: bool,
+    eof_here: bool,
+    stride: u64,
+    row_base: u64,
+    mut out: Vec<u64>,
+) -> u64 fails { csv.Error } {
+    if carry.len() > 0u64 {
+        let c_abs = abs_buf - carry.len()
+        carry.push_bytes(buf.view_of())
+        buf.clear()
+        let res = try {
+            csv.index_rows_prefix(carry.view_of(), 0u64, line, opts, eof_here, stride, row_base, c_abs, mut out)?
+        } catch { e => fail e.shifted(c_abs) }
+        line = res.line
+        carry.consume(res.consumed)
+        res.rows
+    } else {
+        let cut = if is_end { buf.len() } else { csv.chunk_cut(buf.view_of()) }
+        let res = try {
+            csv.index_rows_prefix(buf.view_range(0u64, cut), 0u64, line, opts, eof_here, stride, row_base, abs_buf, mut out)?
+        } catch { e => fail e.shifted(abs_buf) }
+        line = res.line
+        if res.consumed < buf.len() {
+            carry.push_bytes(buf.view_range(res.consumed, buf.len()))
+        }
+        buf.clear()
+        res.rows
+    }
+}
+
+priv fn index_stripe_range(
+    raw: i32,
+    stripe: Stripe,
+    len: u64,
+    opts: csv.Options,
+    stride: u64,
+    row_base: u64,
+) -> Option<Vec<u64>> needs { std.os.Libc } {
+    let out = Vec.new<u64>()
+    let buf = std.bytes.Bytes.with_capacity(IN_CHUNK)
+    let carry = std.bytes.Bytes.new()
+    let at = stripe.start
+    let rows_done: u64 = 0u64
+    let line: u64 = 1u64
+    while at < stripe.end {
+        let left = stripe.end - at
+        let room = IN_CHUNK - buf.len()
+        let n = if left < room { left } else { room }
+        let prev_len = buf.len()
+        let got = buf.read_at(raw, at, n) ?? return .None
+        if got != n { return .None }
+        let abs_buf = at - prev_len
+        at += n
+        let is_end = at == stripe.end
+        let eof_here = is_end && stripe.end == len
+        rows_done += index_chunk_step(mut buf, mut carry, abs_buf, mut line, opts, is_end, eof_here, stride, row_base + rows_done, mut out) ?? return .None
+    }
+    if carry.len() > 0u64 {
+        if stripe.end != len { return .None }
+        let res = index_carry_tail(carry, stripe.end, line, opts, stride, row_base + rows_done, mut out) ?? return .None
+        if res.consumed != carry.len() { return .None }
+    }
+    .Some(out)
+}
+
+priv fn index_stripes_pass1(raw: i32, stripes: [Stripe], len: u64, opts: csv.Options, mut counts: Vec<u64>) -> bool needs { std.tasks.Tasks, std.os.Libc } {
+    let parts = std.tasks.par_map(stripes, |s: Stripe| -> Option<Summary> { reduce_stripe(raw, s, len, opts, .Count, 0u64) })
+    for part in parts {
+        let .Some(value) = part else { return false }
+        counts.push(value.rows)
+    }
+    true
+}
+
+priv fn index_stripes_pass2(
+    raw: i32,
+    stripes: [Stripe],
+    bases: [u64],
+    len: u64,
+    opts: csv.Options,
+    stride: u64,
+    mut all_offsets: Vec<u64>,
+) -> bool needs { std.tasks.Tasks, std.os.Libc } {
+    let ks = Vec.with_capacity<u64>(stripes.len)
+    for k in 0..stripes.len { ks.push(k) }
+    let parts = std.tasks.par_map(ks.view_of(), |k: u64| -> Option<Vec<u64>> {
+        index_stripe_range(raw, stripes[k], len, opts, stride, bases[k])
+    })
+    for part in move parts {
+        let .Some(offs) = part else { return false }
+        for o_off in offs { all_offsets.push(o_off) }
+    }
+    true
+}
+
+/// Outcome of the parallel 2-pass index builder.
+@derive(Copy)
+pub enum ParallelIndex {
+    Fallback,
+    TooLarge,
+    Done { rows: u64 },
+}
+
+/// Parallel 2-pass SIMD index builder producing byte-identical checkpoints to serial `index`.
+priv fn build_index_parallel(
+    fd: std.os.Fd,
+    opts: csv.Options,
+    data_start: u64,
+    cols_count: u64,
+    jobs: u64,
+    stride: u64,
+    mut offsets: Vec<u64>,
+) -> ParallelIndex needs { std.sys.Fs, std.tasks.Tasks, std.os.Libc } {
+    let meta = std.sys.Fs.stat_fd(fd) ?? return .Fallback
+    if !(meta.kind is .File) || meta.len <= data_start || meta.len - data_start < jobs * MIN_PARALLEL_STRIPE {
+        return .Fallback
+    }
+    let slots = sample_stripes(fd, data_start, meta.len, jobs, opts, cols_count) ?? return .Fallback
+    let raw = fd.borrow().raw_fd()
+    let counts = Vec.with_capacity<u64>(jobs)
+    if !index_stripes_pass1(raw, slots.view_of(), meta.len, opts, mut counts) { return .Fallback }
+    let bases = Vec.with_capacity<u64>(jobs)
+    let total: u64 = 0u64
+    for i in 0..jobs {
+        bases.push(total)
+        total += counts[i]
+    }
+    let ckpts = index_checkpoints_for(total, stride)
+    if ckpts > INDEX_MAX_CHECKPOINTS {
+        let after = std.sys.Fs.stat_fd(fd) ?? return .Fallback
+        if after != meta { return .Fallback }
+        return .TooLarge
+    }
+    let local_offs = Vec.with_capacity<u64>(ckpts)
+    if !index_stripes_pass2(raw, slots.view_of(), bases.view_of(), meta.len, opts, stride, mut local_offs) {
+        return .Fallback
+    }
+    let after = std.sys.Fs.stat_fd(fd) ?? return .Fallback
+    if after != meta { return .Fallback }
+    for o_off in local_offs { offsets.push(o_off) }
+    .Done { rows: total }
+}
+
+/// Read up to one `IN_CHUNK` slice from `fd` into `reader`, marking EOF when exhausted.
+priv fn feed_index_chunk(
+    fd: std.os.Fd,
+    meta_len: u64,
+    mut file_pos: u64,
+    mut chunk: std.bytes.Bytes,
+    mut reader: csv.StreamReader,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if file_pos < meta_len {
+        let left = meta_len - file_pos
+        let take = if left < IN_CHUNK { left } else { IN_CHUNK }
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, file_pos, take, mut chunk)?
+        if n == 0u64 {
+            reader.finish()
+        } else {
+            file_pos += n
+            reader.feed(chunk.view_of())
+            if file_pos >= meta_len { reader.finish() }
+        }
+    } else {
+        reader.finish()
+    }
+}
+
+/// Fail with `Fault.Usage` when two file identities match or when either is unavailable (`.None`),
+/// so an existing output is never treated as distinct on filesystems without `FileId` support.
+priv fn require_distinct_file_id(
+    a: Option<std.sys.FileId>,
+    b: Option<std.sys.FileId>,
+    input_path: str,
+    out_display: str,
+) fails { Fault } {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if x == y {
+            fail Fault.Usage { msg: "index output '$out_display' must not be the same file as input '$input_path'" }
+        }
+        _ => fail Fault.Usage {
+            msg: "cannot verify index output '$out_display' is distinct from input '$input_path' (file identity unavailable)"
+        }
+    }
+}
+
+/// Refuse an index output path that names or aliases the input CSV (exact path bytes, alternate
+/// spelling such as `./data.csv`, hard link, or symlink to/from the input) so `Fs.write_os` does not
+/// replace the source file or its input symlink. Fails closed when a required `Stat.file_id()` is
+/// unavailable on an existing output (for example volumes without `FileIdInfo` or zero-inode `Fs`
+/// layers), while keeping missing outputs, directories (rejected by `Fs.write_os`), and distinct
+/// `.NotFound`-dangling symlinks allowed. Best-effort against concurrent directory mutations
+/// between this check and `Fs.write_os`'s atomic rename.
+priv fn reject_index_output_alias(
+    input_os: std.path.OsPath,
+    input_path: str,
+    input_meta: std.sys.Stat,
+    out_os: std.path.OsPath,
+    out_display: str,
+) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if std.bytes.eq(out_os.view_of(), input_os.view_of()) {
+        fail Fault.Usage { msg: "index output '$out_display' must not be the same file as input '$input_path'" }
+    }
+    let out_st: std.sys.Stat = try {
+        std.sys.Fs.stat_os(out_os)?
+    } catch {
+        e => {
+            if e.kind is .NotFound { return }
+            fail e.with_path(out_display)
+        }
+    }
+    if out_st.kind is .Dir { return }
+    // Re-stat `input_os` on each check rather than caching an unopened symlink's `FileId`, so
+    // inode reuse after unlink does not cause a stale match and a file recreated at `input_os` is
+    // still caught.
+    let input_entry: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_os(input_os)?)
+    } catch {
+        e => if e.kind is .NotFound { .None } else { fail e.with_path(input_path) }
+    }
+    let input_id = input_meta.file_id()
+    if out_st.kind is .Symlink {
+        if input_entry is .Some(in_st) && in_st.kind is .Symlink {
+            require_distinct_file_id(in_st.file_id(), out_st.file_id(), input_path, out_display)?
+        }
+        let target_st: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_follow_os(out_os)?)
+        } catch {
+            e => {
+                // A `.NotFound` dangling symlink cannot point at the opened regular input file, and
+                // `Fs.write_os` replaces the symlink entry itself via atomic rename.
+                if e.kind is .NotFound { .None } else { fail e.with_path(out_display) }
+            }
+        }
+        if target_st is .Some(ts) && !(ts.kind is .Dir) {
+            require_distinct_file_id(input_id, ts.file_id(), input_path, out_display)?
+            if input_entry is .Some(in_st) && !(in_st.kind is .Symlink | .Dir) {
+                require_distinct_file_id(in_st.file_id(), ts.file_id(), input_path, out_display)?
+            }
+        }
+        return
+    }
+    require_distinct_file_id(input_id, out_st.file_id(), input_path, out_display)?
+    if input_entry is .Some(in_st) && !(in_st.kind is .Symlink | .Dir) {
+        require_distinct_file_id(in_st.file_id(), out_st.file_id(), input_path, out_display)?
+    }
+}
+
+/// Build and atomically write a self-verifying `.idx` sidecar for `input_os`.
+priv fn run_index_file(move o: Opts, input_os: std.path.OsPath) -> u8 needs { std.sys.Fs, FileJobs } fails { Fault, csv.Error, std.sys.IoError } {
+    let input_path = input_os.display_safe()
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_os(input_os, std.sys.OpenHow.Read)?
+    } catch {
+        e => fail e.with_path(input_path),
+    }
+    defer { let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false } }
+    let meta = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail e.with_path(input_path) }
+    if !(meta.kind is .File) {
+        fail Fault.Usage { msg: "'index' requires a regular file: $input_path" }
+    }
+    let out_os: std.path.OsPath = match o.index_out {
+        .Some(p) => p.clone()
+        .None => default_index_path_os(input_os)
+    }
+    let out_display = out_os.display_safe()
+    reject_index_output_alias(input_os, input_path, meta, out_os, out_display)?
+    // Without a host descriptor the stamp is unknown; zeros never match a real file, so the
+    // index is written but never trusted.
+    let stamp = FileJobs.stamp(fd) ?? SourceStamp { ctime_ns: 0u64, inode: 0u64 }
+    let hdr_hash = index_header_hash(fd, meta.len) ?? fail Fault.Usage { msg: "failed to read header sample of $input_path" }
+    let opts = opts_of(o)
+    let stride = o.index_stride ?? INDEX_DEFAULT_STRIDE
+
+    // Read BOM + first row to determine bom_bytes, first_row_cols, and data_start_offset.
+    let bom_bytes: u64 = 0u64
+    let first_row_cols: u64 = 0u64
+    let data_start: u64 = 0u64
+    let start_line: u64 = 1u64
+    let reader = csv.StreamReader.with_capacity(opts, 4096u64)
+    let chunk = std.bytes.Bytes.with_capacity(IN_CHUNK)
+    let file_pos: u64 = 0u64
+
+    if meta.len > 0u64 {
+        let bom_probe = std.bytes.Bytes.with_capacity(3u64)
+        let probe_len = if meta.len < 3u64 { meta.len } else { 3u64 }
+        let _ = std.sys.Fs.read_at(fd, 0u64, probe_len, mut bom_probe)?
+        bom_bytes = bom_start(o, bom_probe.view_of())
+        file_pos = bom_bytes
+        data_start = bom_bytes
+        // Scan until we observe the first row (or EOF).
+        let got_first = false
+        while !got_first {
+            feed_index_chunk(fd, meta.len, mut file_pos, mut chunk, mut reader)?
+            if o.comment is .Some(marker) {
+                if !reader.skip_comments(marker) { continue }
+            }
+            let row_off = bom_bytes + reader.consumed_bytes()
+            let row_ln = reader.line()
+            let noop = csv.NoopSink {}
+            let step = try { reader.scan_row(mut noop)? } catch { e => fail e.shifted(bom_bytes) }
+            match step {
+                .NeedMore => continue,
+                .Eof => {
+                    data_start = bom_bytes + reader.consumed_bytes()
+                    start_line = reader.line()
+                    first_row_cols = 0u64
+                    got_first = true
+                },
+                .Row(r) => {
+                    first_row_cols = r.fields
+                    if o.headers {
+                        if o.comment is .Some(marker) {
+                            // Advance past post-header comments so data_start matches offsets[0] (or EOF).
+                            while !reader.skip_comments(marker) {
+                                feed_index_chunk(fd, meta.len, mut file_pos, mut chunk, mut reader)?
+                            }
+                        }
+                        data_start = bom_bytes + reader.consumed_bytes()
+                        start_line = reader.line()
+                    } else {
+                        data_start = row_off
+                        start_line = row_ln
+                    }
+                    got_first = true
+                },
+            }
+        }
+    }
+
+    let offsets = Vec.new<u64>()
+    let total_rows: u64 = 0u64
+    let used_parallel = false
+    if o.jobs > 1u64 && o.comment is .None && data_start < meta.len {
+        match FileJobs.index_parallel(fd, opts, data_start, first_row_cols, o.jobs, stride, mut offsets) {
+            .Done { rows } => {
+                total_rows = rows
+                used_parallel = true
+            },
+            .TooLarge => fail index_too_large(input_path, stride),
+            .Fallback => (),
+        }
+    }
+
+    if !used_parallel && data_start < meta.len {
+        if o.comment is .Some(marker) {
+            let crdr = csv.StreamReader.with_capacity(opts, 4096u64)
+            let cpos = data_start
+            let line_off = if start_line >= 1u64 { start_line - 1u64 } else { 0u64 }
+            let noop = csv.NoopSink {}
+            let rbuf = std.bytes.Bytes.with_capacity(IN_CHUNK)
+            loop {
+                if cpos < meta.len {
+                    let left = meta.len - cpos
+                    let take = if left < IN_CHUNK { left } else { IN_CHUNK }
+                    rbuf.clear()
+                    let n = std.sys.Fs.read_at(fd, cpos, take, mut rbuf)?
+                    if n == 0u64 { crdr.finish() } else { cpos += n; crdr.feed(rbuf.view_of()) }
+                } else {
+                    crdr.finish()
+                }
+                loop {
+                    if !crdr.skip_comments(marker) { break }
+                    let row_abs = data_start + crdr.consumed_bytes()
+                    let step = try { crdr.scan_row(mut noop)? } catch { e => fail shift_csv_err(e, line_off, data_start) }
+                    match step {
+                        .Row { .. } => {
+                            if total_rows % stride == 0u64 {
+                                check_index_checkpoints(offsets.len() + 1u64, input_path, stride)?
+                                offsets.push(row_abs)
+                            }
+                            total_rows += 1u64
+                        },
+                        .NeedMore | .Eof => break,
+                    }
+                }
+                if crdr.is_finished() { break }
+            }
+        } else {
+            let buf = std.bytes.Bytes.with_capacity(IN_CHUNK)
+            let carry = std.bytes.Bytes.new()
+            let at = data_start
+            let cur_line = start_line
+            while at < meta.len {
+                let left = meta.len - at
+                let room = IN_CHUNK - buf.len()
+                let n = if left < room { left } else { room }
+                let prev_len = buf.len()
+                let got = std.sys.Fs.read_at(fd, at, n, mut buf)?
+                if got == 0u64 { break }
+                let abs_buf = at - prev_len
+                at += got
+                let eof_here = at >= meta.len
+                total_rows += index_chunk_step(mut buf, mut carry, abs_buf, mut cur_line, opts, eof_here, eof_here, stride, total_rows, mut offsets)?
+                check_index_checkpoints(offsets.len(), input_path, stride)?
+            }
+            if carry.len() > 0u64 {
+                let res = index_carry_tail(carry, meta.len, cur_line, opts, stride, total_rows, mut offsets)?
+                total_rows += res.rows
+            }
+        }
+    }
+
+    let after = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail e.with_path(input_path) }
+    let after_stamp = FileJobs.stamp(fd) ?? SourceStamp { ctime_ns: 0u64, inode: 0u64 }
+    if after.len != meta.len || after.modified.ns != meta.modified.ns || after_stamp != stamp {
+        fail Fault.Usage { msg: "$input_path changed while it was being indexed; run bcsv index again" }
+    }
+    check_index_checkpoints(index_checkpoints_for(total_rows, stride), input_path, stride)?
+    check_index_checkpoints(offsets.len(), input_path, stride)?
+
+    let idx = CsvIndex {
+        source_size: meta.len,
+        source_mtime_ns: meta.modified.ns.to_u64(),
+        source_ctime_ns: stamp.ctime_ns,
+        source_inode: stamp.inode,
+        stride,
+        total_rows,
+        first_row_cols,
+        bom_bytes,
+        data_start_offset: data_start,
+        header_hash: hdr_hash,
+        max_field_bytes: o.max_field_bytes,
+        offsets,
+    }
+    let payload = encode_index(idx, o) ?? fail index_too_large(input_path, stride)
+    reject_index_output_alias(input_os, input_path, after, out_os, out_display)?
+    // Fs.write_os publishes durably via an exclusive sibling temp file + fsync + atomic rename
+    // (cleaning up the temp file on any error), so concurrent readers never observe a half-written .idx.
+    try {
+        std.sys.Fs.write_os(out_os, payload)?
+    } catch {
+        e => fail e.with_path(out_display),
+    }
+    0u8
+}

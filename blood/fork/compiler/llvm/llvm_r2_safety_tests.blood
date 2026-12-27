@@ -1,0 +1,386 @@
+/// Regression tests for compiler/llvm round-2 safety and fail-closed fixes:
+/// - `value_frame` binds `SliceLen` on `SsaSlice` with `[Deref]` via `place_is_whole_or_deref`.
+/// - `struct_contains_union_seen` and `ty_contains_union_seen` fail closed (`true`) past
+///   `UNION_WALK_DEPTH`.
+/// - `take_field` fails closed with `BodyGap` on non-cell variants in both tagged and niche enums.
+/// - `arm_pick_driver_flag` clears `last_armv_march` on any subsequent non-armv `-march=`.
+/// - `op_memory_class` classifies every `LaneOpKind` explicitly with no wildcard.
+/// - `op_non_alloc_reason` (tested via `op_charges_heap_non_alloc`) is shared by
+///   `op_charges_heap` and `heap_clean_bodies`.
+namespace compiler;
+
+priv fn r2_plain_fn_ctx(m: BirModule, mut memo: EmitMemo, f: BirFunction) -> FnCtx {
+    let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    let abi = for_function(m, mut memo.abi, f)
+    FnCtx { f: f.clone(), target: LlvmTarget.X86_64Linux, abi, ownership: own, strings: static_strings() }
+}
+
+test "value_frame and emit_fn_unit bind SliceLen on SsaSlice with single Deref" {
+    let deref = BirProj.Deref { elem_ty: 1, mutable: false }
+    let slots: Vec<SlotStorage> = [SlotStorage.SsaSlice { ptr: "%arg_0_ptr", len: "%arg_0_len" }]
+    let ops: Vec<BirOp> = [
+        BirOp.SliceLen { dst: 0, place: BirPlace { root: 0, projections: [] } },
+        BirOp.SliceLen { dst: 1, place: BirPlace { root: 0, projections: [deref] } },
+        BirOp.SliceLen { dst: 2, place: BirPlace { root: 0, projections: [deref, deref] } },
+    ]
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0, slots: [], reg_types: [0, 0, 0],
+        blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let frame = value_frame(f, slots, ops, static_strings())
+    assert frame.regs[0] == "%arg_0_len"
+    assert frame.regs[1] == "%arg_0_len"
+    assert frame.regs[2] == "%r_2"
+
+    // End-to-end: `fn(s: view [u64]) -> u64` with `SliceLen` over `[*s]` returns `%arg_0_len`
+    // directly with no undefined `%r_0`.
+    let m = empty_module()
+    // 0: u64, 1: [u64], 2: view [u64]
+    m.types = [
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Slice { elem: 0 },
+        BirTypeNode.View { elem: 1 },
+    ]
+    let params: Vec<BirParam> = [BirParam { name: "s", slot: 0, ty: 2, convention: ParamConvention.Read }]
+    let f_slots: Vec<BirSlot> = [BirSlot { id: 0, name: "s", ty: 2, kind: BirSlotKind.ParamBorrow }]
+    let insts: Vec<BirInst> = [
+        ir_probe_inst(BirOp.SliceLen { dst: 0, place: BirPlace { root: 0, projections: [deref] } }),
+    ]
+    let proc = ir_probe_fn(0, params, f_slots, 0, [0], insts, 0)
+    m.refs = [tcallee(0xAE72)]
+    m.functions.push(BirFunctionEntry { def: 0, function: proc })
+    let wire = BirWire {
+        target: "x86_64-unknown-linux-gnu",
+        entry_abi: EntryAbi.Program,
+        arena_capacity_bytes: 65536,
+        unchecked_bounds: false,
+        module: m,
+        library: Option<AbiPlan>.None,
+    }
+    let ir = emit_fn_unit(ir_probe_unit(wire, [])?)?
+    assert ir.contains("ret i64 %arg_0_len")
+    assert !ir.contains("%r_0")
+}
+
+test "take_field fails BodyGap on non-cell variants of both tagged and niche recursive enums" {
+    // 1. Tagged recursive enum: `Leaf(u64)` is inline, `Node(Tree, u64)` is a cell.
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_enum(1)]
+    m.enums = [BirEnumDef { def: 1, variants: [
+        variant("Leaf", fields([("v", 1u32)]), no_ranges()),
+        variant("Node", fields([("left", 2u32), ("v", 1u32)]), no_ranges()),
+    ], group: [] }]
+    m.enum_order = [1]
+    m.refs = [tcallee(0xAE73), tlayout(0xAE74)]
+    let slot = BirSlot { id: 0, name: "t", ty: 2, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical }
+    let f = ir_probe_fn(0, [], [slot], 1, [1], [], 0)
+    let memo = emit_memo(m)
+    let c = r2_plain_fn_ctx(m, mut memo, f)
+    let layout = body_layout(m, mut memo.abi, 1)?
+    assert !is_cell(m.enums[0], m, 0)
+    assert is_cell(m.enums[0], m, 1)
+    assert !is_cell_niche(m, memo.abi, 1, layout)
+    let fe = FnEmitter {
+        frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0"], next: 0 },
+        key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option.None,
+    }
+    let out = ""
+    let reason: str = try {
+        take_field(mut out, mut fe, c, m, mut memo, 0, 1, 0, 0, 0)?
+        ""
+    } catch { BodyGap { reason } => reason }
+    assert reason.contains("inline variant")
+    assert out == ""
+
+    // 2. Cell-niche recursive enum: `Nil` is inline, `Cons(List)` is a cell.
+    let mn = empty_module()
+    mn.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_enum(1)]
+    mn.enums = [BirEnumDef { def: 1, variants: [
+        variant("Nil", [], no_ranges()),
+        variant("Cons", fields([("next", 2u32)]), no_ranges()),
+    ], group: [] }]
+    mn.enum_order = [1]
+    mn.refs = [tcallee(0xAE75), tlayout(0xAE76)]
+    let fn_n = ir_probe_fn(0, [], [BirSlot { id: 0, name: "l", ty: 2, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical }], 1, [1], [], 0)
+    let memo_n = emit_memo(mn)
+    let cn = r2_plain_fn_ctx(mn, mut memo_n, fn_n)
+    let layout_n = body_layout(mn, mut memo_n.abi, 1)?
+    assert !is_cell(mn.enums[0], mn, 0)
+    assert is_cell_niche(mn, memo_n.abi, 1, layout_n)
+    let fe_n = FnEmitter {
+        frame: ValueFrame { slots: [SlotStorage.Ptr { name: "%slot_0" }], regs: ["%r_0"], next: 0 },
+        key: tsym(1), traps: trap_table(), glue: [], states: [SlotState.Init], moved: [], at: Option.None,
+    }
+    let out_n = ""
+    let reason_n: str = try {
+        take_field(mut out_n, mut fe_n, cn, mn, mut memo_n, 0, 1, 0, 0, 0)?
+        ""
+    } catch { BodyGap { reason } => reason }
+    assert reason_n.contains("inline variant")
+    assert out_n == ""
+}
+
+test "arm_driver_feature_attrs clears earlier armv -march= when overridden by a non-armv -march=" {
+    let f_native: Vec<str> = ["-march=armv8.2-a+dotprod", "-march=native"]
+    assert arm_driver_feature_attrs(f_native.view_of()) == ""
+    let f_apple: Vec<str> = ["-march=armv8.2-a+dotprod", "-march=apple-m1"]
+    assert arm_driver_feature_attrs(f_apple.view_of()) == ""
+    let f_reapply: Vec<str> = ["-march=armv8.2-a+dotprod", "-march=native", "-march=armv8-a+crypto"]
+    assert arm_driver_feature_attrs(f_reapply.view_of()) == "+crypto"
+    let f_gro: Vec<str> = ["-march=armv8.2-a+dotprod", "-march=native", "-mgeneral-regs-only"]
+    assert arm_driver_feature_attrs(f_gro.view_of()) == "-fp-armv8,-neon"
+    let f_fallback_mcpu: Vec<str> = ["-mcpu=neoverse-n1+nofp", "-march=armv8.2-a+dotprod", "-march=native"]
+    assert arm_driver_feature_attrs(f_fallback_mcpu.view_of()) == "-fp-armv8"
+    // `simd_isa_for` and `arm_driver_feature_attrs` both discard the earlier `+crypto` on `-march=native`.
+    let f_crypto_nat: Vec<str> = ["-march=armv8.2-a+crypto", "-march=native"]
+    assert arm_driver_feature_attrs(f_crypto_nat.view_of()) == ""
+    assert simd_isa_for(LlvmTarget.Aarch64Linux, f_crypto_nat.view_of()) is SimdIsa.Neon
+}
+
+priv fn r2_lane_mem(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, own: FnOwnership, kind: LaneOpKind, bounds: Bounds) -> FnMemory {
+    let op = BirOp.LaneOp { dst: Option.Some(0), ty: 0, kind, args: [], place: Option<BirPlace>.None, bounds }
+    let seen: Vec<u32> = Vec.new()
+    op_memory_class(m, mut memo, f, abi, own, BoundsPolicy.Checked, StepCount.Off, op, Option.None, mut seen)
+}
+
+test "op_memory_class classifies all 18 LaneOpKind variants explicitly" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit]
+    let f = ir_probe_fn(0, [], [], 0, [0], [], 0)
+    let memo = emit_memo(m)
+    let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    let abi = for_function(m, mut memo.abi, f)
+
+    let stores: Vec<LaneOpKind> = [LaneOpKind.Store, LaneOpKind.StoreSlice]
+    for k in stores {
+        assert r2_lane_mem(m, mut memo, f, abi, own, k, Bounds.Proved) is FnMemory.Impure
+        assert r2_lane_mem(m, mut memo, f, abi, own, k, Bounds.Checked) is FnMemory.Impure
+    }
+    let loads: Vec<LaneOpKind> = [LaneOpKind.Load, LaneOpKind.LoadSlice]
+    for k in loads {
+        assert r2_lane_mem(m, mut memo, f, abi, own, k, Bounds.Proved) is FnMemory.Reads
+        assert r2_lane_mem(m, mut memo, f, abi, own, k, Bounds.Checked) is FnMemory.Impure
+    }
+    assert r2_lane_mem(m, mut memo, f, abi, own, LaneOpKind.Alignr, Bounds.Proved) is FnMemory.None
+    assert r2_lane_mem(m, mut memo, f, abi, own, LaneOpKind.Alignr, Bounds.Checked) is FnMemory.Impure
+
+    let pure_kinds: Vec<LaneOpKind> = [
+        LaneOpKind.Movemask, LaneOpKind.Select, LaneOpKind.Swizzle, LaneOpKind.Fma,
+        LaneOpKind.SatAdd, LaneOpKind.SatSub, LaneOpKind.ReduceAdd, LaneOpKind.PopCount,
+        LaneOpKind.UDot, LaneOpKind.SDot, LaneOpKind.Madd, LaneOpKind.WidenU8, LaneOpKind.WidenI8,
+    ]
+    for k in pure_kinds {
+        assert r2_lane_mem(m, mut memo, f, abi, own, k, Bounds.Checked) is FnMemory.None
+        assert r2_lane_mem(m, mut memo, f, abi, own, k, Bounds.Proved) is FnMemory.None
+    }
+}
+
+priv fn r2_drop_mem(m: BirModule, mut memo: EmitMemo, f: BirFunction, abi: FnAbi, own: FnOwnership, slot: u32, row: Option<OwnershipOp>) -> FnMemory {
+    let seen: Vec<u32> = Vec.new()
+    op_memory_class(m, mut memo, f, abi, own, BoundsPolicy.Checked, StepCount.Off, BirOp.DropSlot { slot }, row, mut seen)
+}
+
+test "op_memory_class classifies DropSlot across non-owning, owning, unknown, and ownership rows" {
+    // 0: unit, 1: u64, 2: str, 3: buf<u64>, 4: [u64; 4], 5: view str, 6: mut str, 7: [str],
+    // 8: Plain { x: u64 }, 9: OwnWrap { s: str }, 10: Tree (recursive enum),
+    // 11: unresolved struct, 12: UnknownWrap { u: 11 }.
+    let m = empty_module()
+    m.refs = [tcallee(0xAE7A), tlayout(0xAE7B), tlayout(0xAE7C), tlayout(0xAE7D), tlayout(0xAE7E)]
+    m.types = [
+        BirTypeNode.Unit,
+        ty_scalar(BirScalar.U64),
+        BirTypeNode.Str,
+        ty_buf(1),
+        BirTypeNode.Array { elem: 1, len: 4 },
+        BirTypeNode.View { elem: 2 },
+        BirTypeNode.Mut { elem: 2 },
+        BirTypeNode.Slice { elem: 2 },
+        BirTypeNode.Struct { def: 1 },
+        BirTypeNode.Struct { def: 2 },
+        ty_enum(3),
+        BirTypeNode.Struct { def: 77 },
+        BirTypeNode.Struct { def: 4 },
+    ]
+    m.structs = [
+        BirStructDef { def: 1, fields: fields([("x", 1u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 2, fields: fields([("s", 2u32)]), field_ranges: no_ranges() },
+        BirStructDef { def: 4, fields: fields([("u", 11u32)]), field_ranges: no_ranges() },
+    ]
+    m.struct_order = [1, 2, 4]
+    m.enums = [BirEnumDef { def: 3, variants: [
+        variant("Leaf", fields([("v", 1u32)]), no_ranges()),
+        variant("Node", fields([("next", 10u32)]), no_ranges()),
+    ], group: [] }]
+    m.enum_order = [3]
+
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "u", ty: 1, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 1, name: "p", ty: 8, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 2, name: "a", ty: 4, kind: BirSlotKind.ParamSink, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 3, name: "v", ty: 5, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 4, name: "r", ty: 6, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 5, name: "sl", ty: 7, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 6, name: "lex", ty: 1, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical, guarded: true },
+        BirSlot { id: 7, name: "s", ty: 2, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical },
+        BirSlot { id: 8, name: "b", ty: 3, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical },
+        BirSlot { id: 9, name: "ow", ty: 9, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical },
+        BirSlot { id: 10, name: "tr", ty: 10, kind: BirSlotKind.Local, ownership: BirSlotOwn.Lexical },
+        BirSlot { id: 11, name: "bs", ty: 2, kind: BirSlotKind.ParamBorrow, ownership: BirSlotOwn.Lexical },
+        BirSlot { id: 12, name: "miss", ty: 11, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 13, name: "mwrap", ty: 12, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+        BirSlot { id: 14, name: "oob_ty", ty: 999, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary },
+    ]
+    let no_rc = RcFlags { borrowed: false, needs_zero: false }
+    let borrowed = RcFlags { borrowed: true, needs_zero: false }
+    let sflags = [if i == 3 || i == 11 { borrowed } else { no_rc } for i in 0..slots.len()]
+    let f = BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0, slots, reg_types: [0],
+        blocks: [], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: Option.Some(FnOwnership { regs: [no_rc], slots: sflags, blocks: [] }),
+    }
+    let own = f.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    let memo = emit_memo(m)
+    let abi = for_function(m, mut memo.abi, f)
+
+    // Resolved non-owning whole slots (both bare `None` and matching `OwnershipOp.Drop`) are `None`.
+    for si: u32 in 0u32..7u32 {
+        let drop_row = OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: si, projections: [] } }, flag: Option.None, reuse: Option.None }
+        assert r2_drop_mem(m, mut memo, f, abi, own, si, Option.None) is FnMemory.None
+        assert r2_drop_mem(m, mut memo, f, abi, own, si, Option.Some(drop_row)) is FnMemory.None
+    }
+    let guarded_row = OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: 6, projections: [] } }, flag: Option.Some(0), reuse: Option.None }
+    assert r2_drop_mem(m, mut memo, f, abi, own, 6, Option.Some(guarded_row)) is FnMemory.None
+
+    // Owning types (including borrowed `str`), unresolved nominals, OOB type, and OOB slot stay `Impure`.
+    for si: u32 in [7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 99u32] {
+        let drop_row = OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: si, projections: [] } }, flag: Option.None, reuse: Option.None }
+        assert r2_drop_mem(m, mut memo, f, abi, own, si, Option.None) is FnMemory.Impure
+        assert r2_drop_mem(m, mut memo, f, abi, own, si, Option.Some(drop_row)) is FnMemory.Impure
+    }
+
+    // Mismatched root, projected place, `Through`, `reuse`, or non-`Drop` ownership rows stay `Impure`.
+    let bad_rows: Vec<OwnershipOp> = [
+        OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: 7, projections: [] } }, flag: Option.None, reuse: Option.None },
+        OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: 1, projections: [BirProj.Field { field_idx: 0, field_ty: 1 }] } }, flag: Option.None, reuse: Option.None },
+        OwnershipOp.Drop { access: BirMem.Through { at: BirPlace { root: 0, projections: [] }, loan: 0, path: [] }, flag: Option.None, reuse: Option.None },
+        OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: 0, projections: [] } }, flag: Option.None, reuse: Option.Some(0) },
+        OwnershipOp.End { loan: 0 },
+    ]
+    for row in bad_rows {
+        let target: u32 = if row is OwnershipOp.Drop { access: BirMem.Root { at }, .. } && at.projections.len() != 0 { 1u32 } else { 0u32 }
+        assert r2_drop_mem(m, mut memo, f, abi, own, target, Option.Some(row.clone())) is FnMemory.Impure
+    }
+
+    // End-to-end `fn_memory_class` on a `Const` + `DropSlot` body preserves `None` for `u64` and `Impure` for unresolved struct.
+    let drop_u64 = BirInst { op: BirOp.DropSlot { slot: 0 }, origin: Option.None, ownership: Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: BirPlace { root: 0, projections: [] } }, flag: Option.None, reuse: Option.None }), body_start: 0, body_len: 0 }
+    let fp = ir_probe_fn(0, [], [BirSlot { id: 0, name: "x", ty: 1, kind: BirSlotKind.Local, ownership: BirSlotOwn.Ordinary }], 1, [1], [ir_probe_const(0, BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 }), drop_u64], 0)
+    let own_p = fp.counted.clone() ?? FnOwnership { regs: [], slots: [], blocks: [] }
+    let abi_p = for_function(m, mut memo.abi, fp)
+    let seen_p: Vec<u32> = Vec.new()
+    assert fn_memory_class(m, mut memo, fp, abi_p, own_p, BoundsPolicy.Checked, StepCount.Off, mut seen_p) is FnMemory.None
+
+    let fu = fp.clone()
+    fu.slots[0].ty = 11
+    let abi_u = for_function(m, mut memo.abi, fu)
+    let seen_u: Vec<u32> = Vec.new()
+    assert fn_memory_class(m, mut memo, fu, abi_u, own_p, BoundsPolicy.Checked, StepCount.Off, mut seen_u) is FnMemory.Impure
+}
+
+test "op_charges_heap_non_alloc aligns op_charges_heap and heap_clean_bodies on Call and non-Call ops" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), ty_buf(1)]
+    let memo = emit_memo(m)
+    let elem = BirPlace { root: 0, projections: [BirProj.Index { index: 1, elem_ty: 1, bounds: Bounds.Proved }] }
+    let scalar_place = BirPlace { root: 1, projections: [] }
+    let call_own = BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 0, convention: ParamConvention.Read }] }
+    let call_buf = BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByPlace { place: elem.clone(), convention: ParamConvention.Inout }] }
+    let call_plain = BirOp.Call { dst: 1, callee: 1, args: [BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read }] }
+    let call_ext = BirOp.Call { dst: 1, callee: 99, args: [BirCallArg.ByValue { reg: 1, convention: ParamConvention.Read }] }
+    let swap = BirOp.SwapPlaces { a: scalar_place.clone(), b: scalar_place }
+    let swap_buf = BirOp.SwapPlaces { a: elem.clone(), b: elem.clone() }
+    let state_set = BirOp.RtStateSet { slot: 0, val: 1 }
+    let alloc = BirOp.RtAlloc { dst: 1, size: 1 }
+
+    let f = cow_fn(0, [])
+    assert op_charges_heap_non_alloc(m, mut memo.abi, f, call_own)
+    assert op_charges_heap_non_alloc(m, mut memo.abi, f, call_buf)
+    assert !op_charges_heap_non_alloc(m, mut memo.abi, f, call_plain)
+    assert !op_charges_heap_non_alloc(m, mut memo.abi, f, call_ext)
+    assert !op_charges_heap_non_alloc(m, mut memo.abi, f, swap) && op_charges_heap_non_alloc(m, mut memo.abi, f, swap_buf)
+    assert op_charges_heap_non_alloc(m, mut memo.abi, f, state_set)
+    assert !op_charges_heap_non_alloc(m, mut memo.abi, f, alloc)
+
+    // `op_charges_heap` adds `op_alloc_kind` on top: clean callee passes, unknown callee or `RtAlloc` charges.
+    assert !op_charges_heap(m, mut memo, f, [1u32], call_plain)
+    assert op_charges_heap(m, mut memo, f, [], call_plain)
+    assert op_charges_heap(m, mut memo, f, [1u32], call_own)
+    assert op_charges_heap(m, mut memo, f, [1u32], call_buf)
+    assert op_charges_heap(m, mut memo, f, [1u32], alloc)
+
+    let callee = deadline_fn(1, [1], [], Option<BirBudget>.None, [BirOp.Const { dst: 0, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 7 } }])
+    let clean = heap_clean_bodies(m, mut memo, [
+        callee,
+        cow_fn(2, [call_own]),
+        cow_fn(3, [call_buf]),
+        cow_fn(4, [call_plain]),
+        cow_fn(5, [call_ext]),
+    ])
+    assert clean.contains(1u32) && clean.contains(4u32)
+    assert !clean.contains(2u32) && !clean.contains(3u32) && !clean.contains(5u32)
+}
+
+test "struct_contains_union and ty_contains_union fail closed past UNION_WALK_DEPTH" {
+    // 0: u32; 1..=33: [prev; 1] (no unions anywhere).
+    let m = empty_module()
+    m.refs.push(tcallee(0xAE7F))
+    m.types.push(ty_scalar(BirScalar.U32))
+    for i: u32 in 0u32..33u32 {
+        m.types.push(BirTypeNode.Array { elem: i, len: 1u32 })
+    }
+    // Struct chain S_0 { x: u32 }, S_k { x: S_{k-1} } for k in 1..=32 (defs 1..=33, types 34..=66).
+    let prev_ty: u32 = 0u32
+    for k: u32 in 0u32..33u32 {
+        let def: u32 = k + 1u32
+        let ty: u32 = m.types.len().to_u32()
+        m.refs.push(tlayout(0xAE80 + k.to_u64()))
+        m.types.push(BirTypeNode.Struct { def })
+        m.structs.push(BirStructDef { def, fields: fields([("x", prev_ty)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } })
+        m.struct_order.push(def)
+        prev_ty = ty
+    }
+    // Empty struct (def 34, type 67) to hit `struct_contains_union_seen`'s own depth check directly.
+    let empty_def: u32 = 34u32
+    m.refs.push(tlayout(0xAEB0))
+    m.types.push(BirTypeNode.Struct { def: empty_def })
+    m.structs.push(BirStructDef { def: empty_def, fields: [], field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } })
+    m.struct_order.push(empty_def)
+    // Shallow self-recursive plain struct (def 35, type 68) must remain `false` (cycle check stays false).
+    let cyc_def: u32 = 35u32
+    let cyc_ty: u32 = m.types.len().to_u32()
+    m.refs.push(tlayout(0xAEB1))
+    m.types.push(BirTypeNode.Struct { def: cyc_def })
+    m.structs.push(BirStructDef { def: cyc_def, fields: fields([("next", cyc_ty)]), field_ranges: no_ranges(), repr: BirRepr.C { nopad: false } })
+    m.struct_order.push(cyc_def)
+
+    let memo = emit_memo(m)
+    // Array nesting: depth 32 resolves cleanly to `false`; depth 33 fails closed to `true`.
+    assert !ty_contains_union(m, memo.abi, 32u32, 0u32)
+    assert ty_contains_union(m, memo.abi, 33u32, 0u32)
+    // Struct nesting: S_31 (def 32, leaf at depth 32) is `false`; S_32 (def 33, leaf at depth 33) is `true`.
+    assert !struct_contains_union(m, memo.abi, 32u32, 0u32)
+    assert struct_contains_union(m, memo.abi, 33u32, 0u32)
+    assert !ty_contains_union(m, memo.abi, 65u32, 0u32)
+    assert ty_contains_union(m, memo.abi, 66u32, 0u32)
+    // Direct entry at depth 32 vs 33 (and OOB type stays `false` within cap, `true` past cap).
+    assert !struct_contains_union(m, memo.abi, empty_def, 32u32)
+    assert struct_contains_union(m, memo.abi, empty_def, 33u32)
+    assert !ty_contains_union(m, memo.abi, 0u32, 32u32)
+    assert ty_contains_union(m, memo.abi, 0u32, 33u32)
+    assert !ty_contains_union(m, memo.abi, 9999u32, 0u32)
+    assert ty_contains_union(m, memo.abi, 9999u32, 33u32)
+    // Cycle-breaking `spill_u32_has` still returns `false` within the depth cap.
+    assert !struct_contains_union(m, memo.abi, cyc_def, 0u32)
+    assert !ty_contains_union(m, memo.abi, cyc_ty, 0u32)
+}
