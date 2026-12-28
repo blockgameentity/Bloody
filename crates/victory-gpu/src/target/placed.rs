@@ -426,9 +426,19 @@ pub(crate) fn sampled_placed_view(
         super::gpu_detile::mark_pending_owner(key, image_raw);
     }
     *uploaded = true;
-    let gpu_detiled = super::gpu_detile::try_detile_layout(
-        device, &tracked.image, addr, &layout, base, mip_shift, false,
-    );
+    // A stand-in's texels are wider than the title's: never upload title bytes into it.
+    let stands_in = super::stand_in::stands_in(desc.console_format(), img_desc.format);
+    let gpu_detiled = if stands_in {
+        if batching {
+            super::gpu_detile::unmark_pending_owner(key, image_raw);
+        }
+        *uploaded = false;
+        true
+    } else {
+        super::gpu_detile::try_detile_layout(
+            device, &tracked.image, addr, &layout, base, mip_shift, false,
+        )
+    };
     if !gpu_detiled {
         if batching {
             super::gpu_detile::unmark_pending_owner(key, image_raw);

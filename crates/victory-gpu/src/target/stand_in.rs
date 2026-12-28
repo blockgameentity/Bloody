@@ -2,8 +2,8 @@
 //!
 //! The title asks for unordered access to a full-screen B5G5R5A1 (86) target in every run. NVIDIA has
 //! no storage images of that format, so `Image::new` drops the usage bit and the view is refused:
-//! whatever compute writes there is lost. `VICTORY_FORMAT_STAND_IN=1` (runtime, default off: not run
-//! on a device yet) makes such a texture in a wider format with the same channels in the same order.
+//! whatever compute writes there is lost. `VICTORY_FORMAT_STAND_IN` (runtime, default on; `=0|off|false`
+//! disables) makes such a texture in a wider format with the same channels in the same order.
 //! The table is vodka's (`larp-gpu/src/resource.rs`, `target_format`, GPL-3.0); its rule asks the
 //! host for both uses, so does this.
 //!
@@ -31,9 +31,13 @@ fn of(format: u32) -> Option<vk::Format> {
     }
 }
 
+fn enabled_with(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some("0" | "off" | "false"))
+}
+
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FORMAT_STAND_IN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| enabled_with(std::env::var("VICTORY_FORMAT_STAND_IN").ok().as_deref()))
 }
 
 /// The format to make a texture of `format` and `flags` in, when `features` says the device cannot
@@ -62,12 +66,20 @@ pub(super) fn apply(device: &Device, desc: &ResourceDesc, made: &mut Description
     static SAID: AtomicU64 = AtomicU64::new(0);
     let on = enabled();
     if SAID.fetch_add(1, Relaxed) < 8 {
-        tracing::warn!(
-            console_format = format, flags = format_args!("{flags:#x}"), width = made.width, height = made.height,
-            own = ?made.format, stand_in = ?wide, used = on,
-            "the device cannot store to this unordered-access format: compute writes to it are lost unless \
-             VICTORY_FORMAT_STAND_IN=1"
-        );
+        if on {
+            tracing::info!(
+                console_format = format, flags = format_args!("{flags:#x}"), width = made.width, height = made.height,
+                own = ?made.format, stand_in = ?wide, used = on,
+                "using wider stand-in format so unordered-access compute writes are preserved"
+            );
+        } else {
+            tracing::warn!(
+                console_format = format, flags = format_args!("{flags:#x}"), width = made.width, height = made.height,
+                own = ?made.format, stand_in = ?wide, used = on,
+                "the device cannot store to this unordered-access format: compute writes to it are lost unless \
+                 VICTORY_FORMAT_STAND_IN=1"
+            );
+        }
     }
     if on {
         made.format = wide;
@@ -113,6 +125,17 @@ mod tests {
         assert_eq!(choose(86, 0x1, own(86), nvidia), None, "a render target only");
         assert_eq!(choose(28, 0x5, own(28), nvidia), None, "no such format");
         assert_eq!(choose(86, 0x5, own(86), |_| F::COLOR_ATTACHMENT), None, "nothing better to offer");
+    }
+
+    #[test]
+    fn defaults_on_and_respects_opt_out_values() {
+        assert!(enabled_with(None));
+        assert!(enabled_with(Some("1")));
+        assert!(enabled_with(Some("on")));
+        assert!(!enabled_with(Some("0")));
+        assert!(!enabled_with(Some("off")));
+        assert!(!enabled_with(Some("false")));
+        assert!(!enabled_with(Some(" 0 ")));
     }
 
     #[test]
