@@ -122,7 +122,7 @@ pub(super) fn prepare_jobs(
 pub(super) static STAMP_GATE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[inline]
-fn stamp_one(start: u64, step: u64, job: &Job) -> Stamped {
+pub(super) fn stamp_one(start: u64, step: u64, job: &Job) -> Stamped {
     let slot = start + job.i as u64 * step;
     let _watch = crate::list::stamp_stall::enter(crate::list::stamp_stall::Kind::Stamp, slot);
     let stamp = if victory_vulkan::desc_heap::ready() {
@@ -173,7 +173,20 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
         return;
     }
     let mut heap = HEAP.lock();
-    if heap.start != start || heap.count != count || heap.seen.len() != count as usize {
+    if heap.start != start || heap.count != count {
+        return;
+    }
+    debug_assert_eq!(heap.step, step);
+    commit_locked(&mut heap, results, deferred_only);
+    if deferred_only {
+        FAST_NEEDS_WORK.store(true, Ordering::Release);
+    }
+}
+
+/// [`commit_slice`] of results that belong to `heap`.
+pub(super) fn commit_locked(heap: &mut Heap, results: &[Stamped], deferred_only: bool) {
+    let (start, count, step) = (heap.start, heap.count, heap.step);
+    if heap.seen.len() != count as usize {
         return;
     }
     let mut readable: Option<usize> = None;
@@ -205,9 +218,6 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
             heap.clear_retry(i);
             has_retries = heap.retry_bounds.is_some();
         }
-    }
-    if deferred_only {
-        FAST_NEEDS_WORK.store(true, Ordering::Release);
     }
 }
 

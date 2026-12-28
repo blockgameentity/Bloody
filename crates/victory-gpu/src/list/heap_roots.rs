@@ -27,6 +27,8 @@
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+#[path = "heap_late.rs"]
+pub(super) mod late;
 #[path = "heap_light.rs"]
 mod light;
 #[path = "heap_pending.rs"]
@@ -323,7 +325,7 @@ fn worker_loop() {
                 else { WORKER_CV.wait_for(&mut g, sweep_interval()); }
             }
         }
-        if FAST_DEV_ADDR.load(Ordering::Acquire) != 0 && !heap_stamp::urgent_pending() {
+        if (FAST_DEV_ADDR.load(Ordering::Acquire) != 0 || late::on()) && !heap_stamp::urgent_pending() {
             let until = LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(publish_coalesce_ms());
             let now = fast_now_ms();
             if now < until {
@@ -463,6 +465,10 @@ pub(crate) fn set_geometry(start: u64, count: u32, step: u64) {
     }
     FAST_NEEDS_WORK.store(true, Ordering::Release);
     crate::phys::vram_tiles::note_heap_changed();
+    drop(heap);
+    if late::on() && !light::active() {
+        worker_wake();
+    }
 }
 
 /// Drops the tracked heap when its `ID3D12DescriptorHeap` is released.
@@ -991,6 +997,7 @@ fn ensure_imported(start: u64, count: u32, step: u64, epoch: u64) -> Option<u64>
 }
 
 fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
+    let smooth = late::on();
     let _running = settle::running();
     heap_stamp::flush_urgent();
     let mut serial = Some(PUBLISH_LOCK.lock(&PUBLISH));
@@ -998,6 +1005,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
         let dev = FAST_DEV_ADDR.load(Ordering::Acquire);
         if dev != 0 { return Some((RESOURCE_HEAP_SLOT, dev)); }
     }
+    let prewarm = late::prewarm(allow_cached);
     let began = std::time::Instant::now();
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
     let mut imported = None;
@@ -1023,8 +1031,9 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
             continue;
         }
         let skip_empty = heap_stamp::skip_non_view();
-        let (mut jobs, later, looked) = heap.gather_inner(std::time::Instant::now(), heap_sweep::enabled(), skip_empty);
+        let (mut jobs, later, looked) = heap.gather_inner(std::time::Instant::now(), heap_sweep::enabled() && !smooth, skip_empty);
         let (deferred, settled) = heap_stamp::prepare_jobs(&mut heap, &mut jobs, later, skip_empty);
+        if smooth { late::LATE.submit(&mut heap, &jobs); }
         break (heap.start, heap.count, heap.step, jobs, deferred, settled, looked);
     };
     let deferred_n = deferred.len();
@@ -1039,7 +1048,10 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     let gather_us = began.elapsed().as_micros() as u64;
     light::early(&mut serial, start, allow_cached);
     let _watch = super::stamp_stall::enter(super::stamp_stall::Kind::Publish, start);
-    let (owed, stamped) = if jobs.is_empty() {
+    let (owed, stamped) = if smooth {
+        let left = late::end(&mut serial, late::LATE.mark(), jobs.len(), allow_cached);
+        (left, settled + jobs.len() - left.min(jobs.len()))
+    } else if jobs.is_empty() {
         (0, settled)
     } else {
         STAMP_RESULTS.with(|cell| {
@@ -1060,6 +1072,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     drop(_watch);
     let now_ms = fast_now_ms();
     LAST_PUBLISH_MS.store(now_ms, Ordering::Relaxed);
+    if prewarm { return None; }
     let dev_addr = crate::resource::device_address_of(start);
     if dev_addr != 0 && fast_scan() {
         FAST_NEXT_SWEEP_MS.store(now_ms.saturating_add(sweep_ms()), Ordering::Relaxed);

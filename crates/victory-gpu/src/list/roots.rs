@@ -235,6 +235,13 @@ pub(crate) fn parameters_into(
     });
 }
 
+/// The root constants `list` has set, without their slots.
+pub(super) fn constants_of(list: super::This, compute: bool) -> Vec<u32> {
+    let (w, id) = (which(compute), list as usize);
+    let kept = with_list(id, |lists| lists.get(&id).map(|e| snapshot_constants(&e.constants[w], &e.roots[w])));
+    kept.map_or_else(Vec::new, |kept| kept.iter().flat_map(|(_, words)| words.iter().copied()).collect())
+}
+
 /// The roots and constants set last on any list at `w`, and the words of a slice of them. A slice that belongs to
 /// no list names no sampler heap: a list that set one always writes a slice of its own before it draws.
 fn last_words(w: usize) -> ([Root; SLOTS], ConstantSnapshot, smallvec::SmallVec<[(u32, u64); 16]>) {

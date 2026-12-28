@@ -31,6 +31,8 @@ use smallvec::SmallVec;
 
 use super::This;
 
+#[path = "bake_late.rs"]
+mod late;
 #[path = "bake_sources.rs"]
 mod sources;
 use sources::read_words;
@@ -95,6 +97,8 @@ tallies!(submissions, waited, wait_us, longest_us, expired, expired_us, sources,
 struct Work {
     program: &'static str,
     roots: SmallVec<[(u32, u64); 16]>,
+    /// Its root constants.
+    constants: Vec<u32>,
 }
 
 /// Lists that bind a bake, until their reset.
@@ -140,7 +144,7 @@ pub(super) fn work(list: This, compute: bool) {
     if let Some(work) = LISTS.lock().as_mut().and_then(|l| l.get_mut(&of))
         && work.len() < DRAWS
     {
-        work.push(Work { program, roots });
+        work.push(Work { program, roots, constants: super::roots::constants_of(list, compute) });
     }
 }
 
@@ -239,8 +243,9 @@ pub(crate) fn before_submit(lists: &[This]) {
     let spent = Duration::from_micros(tally::expired_us.load(Relaxed)) >= BUDGET;
     let deadline = if spent { began } else { began + limit() };
     let mark = super::heap_roots::settle::mark();
-    let stamped = until(deadline, || mark.settled());
+    let settled = until(deadline, || mark.settled());
     let mut sources = sources::sources_of(&works);
+    let stamped = late::wait(&works, sources.is_empty(), deadline) && settled;
     let slots: Vec<u64> = if sources.is_empty() { super::tex_lazy::first::all() } else { sources.iter().map(|s| s.slot).collect() };
     let owed = super::tex_lazy::first::first(&slots);
     let made = owed == 0 || until(deadline, || super::tex_lazy::first::left(&slots) == 0);
