@@ -127,6 +127,19 @@ fn step(gens: &[AtomicU64], first: u64, last: u64) {
 }
 
 fn mix_padded(mut acc: u64, gens: &[PaddedGen], first: u64, last: u64) -> u64 {
+    if super::roots::blood::enabled() {
+        debug_assert!(std::mem::size_of::<PaddedGen>() == 64);
+        // SAFETY: `gens` has power-of-two length `PAGE_BUCKETS`, 64-byte stride, aligned `AtomicU64` at +0.
+        return unsafe {
+            victory_blood::root_args::write_gen_pages_raw(
+                gens.as_ptr() as u64,
+                (gens.len() - 1) as u64,
+                first,
+                last,
+                acc,
+            )
+        };
+    }
     for at in first..=last {
         let g = gens[(at as usize) & (gens.len() - 1)].0.load(Ordering::Acquire);
         acc = acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ g;
@@ -135,11 +148,28 @@ fn mix_padded(mut acc: u64, gens: &[PaddedGen], first: u64, last: u64) -> u64 {
 }
 
 fn mix(mut acc: u64, gens: &[AtomicU64], first: u64, last: u64) -> u64 {
+    if super::roots::blood::enabled() {
+        // SAFETY: `gens` has power-of-two length `CHUNK_BUCKETS`, contiguous 8-byte `AtomicU64`.
+        return unsafe {
+            victory_blood::root_args::write_gen_chunks_raw(
+                gens.as_ptr() as u64,
+                (gens.len() - 1) as u64,
+                first,
+                last,
+                acc,
+            )
+        };
+    }
     for at in first..=last {
         let g = gens[(at as usize) & (gens.len() - 1)].load(Ordering::Acquire);
         acc = acc.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ g;
     }
     acc
+}
+
+#[cfg(test)]
+pub(super) fn write_gen_as_for_test(fine: bool, table: u64, bytes: u64) -> u32 {
+    write_gen_as(fine, table, bytes)
 }
 
 /// Lock-free 32-bit descriptor-write generation digest for `table..table+bytes`

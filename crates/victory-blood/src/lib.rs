@@ -47,6 +47,7 @@ pub mod xma;
 pub mod barrier_plan;
 pub mod indirect_plan;
 pub mod cmd_replay;
+pub mod root_args;
 
 pub use tile_fast::tile_fast;
 

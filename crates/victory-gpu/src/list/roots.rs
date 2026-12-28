@@ -24,6 +24,7 @@ use super::table_cache;
 use super::stamp_stall::{self, Phase};
 
 mod bind_lazy;
+pub(crate) mod blood;
 mod ei_flush_fast;
 mod last_constants;
 pub(super) use ei_flush_fast::{enabled as ei_flush_fast_enabled, reuse_count_span};

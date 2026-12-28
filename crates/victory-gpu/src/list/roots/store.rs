@@ -32,63 +32,23 @@ pub(super) const MAX_CONSTANTS: usize = 64;
 
 pub(super) type ConstantSlot = ([u32; MAX_CONSTANTS], u8);
 pub(super) type ConstantList = SmallVec<[(u8, ConstantSlot); 2]>;
-/// Compact snapshot of active inline 32-bit root constants (only active words are copied).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct ConstantSnapshot {
-    /// `(root_slot, start_in_words, len)`.
-    slots: SmallVec<[(u32, u16, u8); 4]>,
-    words: SmallVec<[u32; 16]>,
-}
-
-impl ConstantSnapshot {
-    #[inline]
-    pub(super) fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.slots.is_empty()
-    }
-
-    #[inline]
-    pub(super) fn push(&mut self, slot: u32, words: &[u32]) {
-        let len = words.len().min(MAX_CONSTANTS);
-        if len == 0 {
-            return;
-        }
-        let start = self.words.len() as u16;
-        self.words.extend_from_slice(&words[..len]);
-        self.slots.push((slot, start, len as u8));
-    }
-
-    #[inline]
-    pub(super) fn iter(&self) -> impl Iterator<Item = (u32, &[u32])> {
-        self.slots.iter().map(|&(slot, start, len)| {
-            let s = usize::from(start);
-            (slot, &self.words[s..s + usize::from(len)])
-        })
-    }
-
-    #[inline]
-    pub(super) fn find(&self, target: u32) -> Option<&[u32]> {
-        self.slots.iter().find(|&&(slot, _, _)| slot == target).map(|&(_, start, len)| {
-            let s = usize::from(start);
-            &self.words[s..s + usize::from(len)]
-        })
-    }
-}
+#[path = "store_constants.rs"]
+mod constants;
+pub(super) use constants::ConstantSnapshot;
 
 /// What a root argument is.
+/// `#[repr(C, u64)]` guarantees a 16-byte layout (`0`=None, `1`=Address with payload at +8,
+/// `2`=Constants) shared directly with `blood/kernels/root_args.blood`.
+#[repr(C, u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Root {
     /// Not set.
-    None,
+    None = 0,
     /// The address of a buffer, view or descriptor table.
-    Address(u64),
+    Address(u64) = 1,
     /// Inline 32-bit root constants (`Set*Root32BitConstant(s)`), stored in
     /// `ListRoots::constants`.
-    Constants,
+    Constants = 2,
 }
 
 /// Per-list published slice metadata shared by `Arc` so `write_and_record` can update
@@ -540,6 +500,9 @@ pub(super) fn last_constants(w: usize, roots: &[Root; SLOTS]) -> ConstantSnapsho
 /// Every address slot of `roots` named by `mask`, as `(slot, address)`, without a heap allocation.
 #[inline]
 pub(super) fn collect_roots_masked(roots: &[Root; SLOTS], mut mask: u64) -> SmallVec<[(u32, u64); 16]> {
+    if super::blood::enabled() {
+        return super::blood::collect_roots_masked(roots, mask);
+    }
     let mut out = SmallVec::new();
     while mask != 0 {
         let slot = mask.trailing_zeros() as usize;
@@ -554,6 +517,9 @@ pub(super) fn collect_roots_masked(roots: &[Root; SLOTS], mut mask: u64) -> Smal
 /// Bitmask of slots holding `Root::Address(_)` in `roots`.
 #[inline]
 pub(super) fn address_mask(roots: &[Root; SLOTS]) -> u64 {
+    if super::blood::enabled() {
+        return super::blood::address_mask(roots);
+    }
     let mut mask = 0u64;
     for (slot, root) in roots.iter().enumerate() {
         if matches!(root, Root::Address(_)) {

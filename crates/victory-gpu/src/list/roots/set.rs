@@ -35,18 +35,25 @@ fn exclude_table_if_needed(address: u64) {
     thread_local! {
         /// 1-entry fast hit for `VICTORY_ROOT_DISPATCH_FAST=1` (avoids `RefCell` borrow + hash).
         static LAST_EXCLUDED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new(EMPTY) };
-        /// Heap-boxed direct-mapped cache (keeps `PT_TLS` at 8 bytes).
+        /// Heap-boxed direct-mapped cache (keeps `PT_TLS` at 8 bytes) when `VICTORY_BLOOD_ROOT_ARGS=0`.
         static FAST: std::cell::RefCell<Option<Box<[(u64, u64); CACHE_LEN]>>> = const { std::cell::RefCell::new(None) };
+        /// Heap-boxed 4-way set-associative AVX2 SoA cache (1024 B, 0 extra memory) when Blood is enabled.
+        static FAST_4WAY: std::cell::RefCell<Option<Box<victory_blood::root_args::ExcludeCache>>> = const { std::cell::RefCell::new(None) };
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
     }
     if victory_vulkan::pipeline::root_dispatch_fast() && LAST_EXCLUDED.with(std::cell::Cell::get) == pages {
         return;
     }
-    let idx = slot_of(pages);
-    let fast_hit = FAST.with(|f| {
-        let guard = f.borrow();
-        guard.as_ref().is_some_and(|a| a[idx] == pages)
-    });
+    let use_blood = super::blood::enabled();
+    let idx = if use_blood { 0 } else { slot_of(pages) };
+    let fast_hit = if use_blood {
+        FAST_4WAY.with(|f| f.borrow().as_ref().is_some_and(|c| c.probe(pages.0, pages.1)))
+    } else {
+        FAST.with(|f| {
+            let guard = f.borrow();
+            guard.as_ref().is_some_and(|a| a[idx] == pages)
+        })
+    };
     if fast_hit {
         if victory_vulkan::pipeline::root_dispatch_fast() {
             LAST_EXCLUDED.with(|c| c.set(pages));
@@ -60,17 +67,30 @@ fn exclude_table_if_needed(address: u64) {
         }
         s.insert(pages)
     });
-    FAST.with(|f| {
-        let mut guard = f.borrow_mut();
-        let a = guard.get_or_insert_with(|| Box::new([EMPTY; CACHE_LEN]));
-        a[idx] = pages;
-    });
+    if use_blood {
+        FAST_4WAY.with(|f| {
+            let mut guard = f.borrow_mut();
+            let c = guard.get_or_insert_with(|| Box::new(victory_blood::root_args::ExcludeCache::new()));
+            c.insert(pages.0, pages.1);
+        });
+    } else {
+        FAST.with(|f| {
+            let mut guard = f.borrow_mut();
+            let a = guard.get_or_insert_with(|| Box::new([EMPTY; CACHE_LEN]));
+            a[idx] = pages;
+        });
+    }
     if victory_vulkan::pipeline::root_dispatch_fast() {
         LAST_EXCLUDED.with(|c| c.set(pages));
     }
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
     }
+}
+
+#[cfg(test)]
+pub(super) fn exclude_table_if_needed_for_test(address: u64) {
+    exclude_table_if_needed(address);
 }
 
 /// Records `address` at `slot` for `list` (`is_table` only for

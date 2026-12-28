@@ -1,0 +1,264 @@
+/// Fast 100%-safe, zero-trap AVX2/GPR Blood kernels for `victory_gpu::list`:
+/// 1. `victory_blood_root_recent_probe`: single-pass AVX2 4-way probe for
+///    `table_store_recent::Recent::get` (exact hit + refill detect + victim way).
+/// 2. `victory_blood_root_recent_victim`: single-pass AVX2 4-way victim selection for
+///    `table_store_recent::Recent::put` (matching table > empty > oldest frame).
+/// 3. `victory_blood_root_exclude_probe`: single-slice 4-way set-associative AVX2 SoA probe
+///    for `roots::set::exclude_table_if_needed` (16 sets x 4 ways = 1024 B, 0 allocs).
+/// 4. `victory_blood_root_addr_mask`: AVX2 `u64x4` shuffle+`vmovmskpd` 64-slot `Root` mask scan.
+/// 5. `victory_blood_root_collect_masked`: zero-alloc masked `(slot, address)` extractor.
+/// 6. `victory_blood_root_write_gen_pages`: Acquire-atomic 64 B-stride `PAGE_GEN` hash mix.
+/// 7. `victory_blood_root_write_gen_chunks`: Acquire-atomic 4-way pipelined 8 B-stride `CHUNK_GEN` hash mix.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`.
+namespace kernels
+
+const RA_TABLE_MASK: u64 = 0x0000_0007_ffff_ffff
+const RA_HASH_K: u64 = 0x9e37_79b9_7f4a_7c15
+const RA_HASH_M: u64 = 0xbf58_476d_1ce4_e5b9
+const RA_SENTINEL: u32 = 0xffff_ffff
+
+/// Single-pass 4-way AVX2 probe over `table_store_recent::Set`.
+/// Returns packed `u32`:
+/// - bits `0..2`: way index (`0..3`: hit way on hit, victim way on miss)
+/// - bit `2`: `1` = exact hit, `0` = miss
+/// - bit `3`: `1` = refilled (miss only: another fill of the same table is present)
+/// Returns `u32::MAX` if `keys.len() < 4 || frames.len() < 4`.
+@c_fn("victory_blood_root_recent_probe", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_recent_probe(
+    keys: [u64],
+    frames: [u32],
+    key: u64,
+    frame: u32,
+) -> u32 {
+    if keys.len() < 4 || frames.len() < 4 {
+        return RA_SENTINEL
+    }
+    let kv = std.simd.u64x4.load_slice(keys, 0)
+    let keyv = std.simd.u64x4.splat(key)
+    let hit_mask = std.simd.boolx4.bitmask(kv == keyv)
+    if hit_mask != 0 {
+        return 4u32 | (hit_mask.trailing_zeros() & 3u32)
+    }
+    let tmask = std.simd.u64x4.splat(RA_TABLE_MASK)
+    let zero64 = std.simd.u64x4.splat(0u64)
+    let refill_mask = std.simd.boolx4.bitmask(((kv ^ keyv) & tmask) == zero64)
+    if refill_mask != 0 {
+        return 8u32 | (refill_mask.trailing_zeros() & 3u32)
+    }
+    let empty_mask = std.simd.boolx4.bitmask(kv == zero64)
+    if empty_mask != 0 {
+        return empty_mask.trailing_zeros() & 3u32
+    }
+    let fv = std.simd.u32x4.load_slice(frames, 0)
+    let nowv = std.simd.u32x4.splat(frame + 16u32)
+    let ages = nowv - fv
+    let a0 = std.simd.u32x4.lane(ages, 0)
+    let a1 = std.simd.u32x4.lane(ages, 1)
+    let a2 = std.simd.u32x4.lane(ages, 2)
+    let a3 = std.simd.u32x4.lane(ages, 3)
+    let m01 = std.core.select_u32(a1 > a0, a1, a0)
+    let m23 = std.core.select_u32(a3 > a2, a3, a2)
+    let mx = std.core.select_u32(m23 > m01, m23, m01)
+    let best_mask = std.simd.boolx4.bitmask(ages == std.simd.u32x4.splat(mx))
+    best_mask.trailing_zeros() & 3u32
+}
+
+/// Single-pass 4-way AVX2 victim selector for `table_store_recent::Recent::put`.
+/// Priority: matching table (`(k ^ key) & TABLE_MASK == 0`) > empty (`k == 0`) > oldest frame.
+/// Lowest way index breaks ties (matches Rust `victim` bit-for-bit).
+/// Returns `u32::MAX` if `keys.len() < 4 || frames.len() < 4`.
+@c_fn("victory_blood_root_recent_victim", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_recent_victim(
+    keys: [u64],
+    frames: [u32],
+    key: u64,
+    frame: u32,
+) -> u32 {
+    if keys.len() < 4 || frames.len() < 4 {
+        return RA_SENTINEL
+    }
+    let kv = std.simd.u64x4.load_slice(keys, 0)
+    let keyv = std.simd.u64x4.splat(key)
+    let tmask = std.simd.u64x4.splat(RA_TABLE_MASK)
+    let zero64 = std.simd.u64x4.splat(0u64)
+    let refill_mask = std.simd.boolx4.bitmask(((kv ^ keyv) & tmask) == zero64)
+    if refill_mask != 0 {
+        return refill_mask.trailing_zeros() & 3u32
+    }
+    let empty_mask = std.simd.boolx4.bitmask(kv == zero64)
+    if empty_mask != 0 {
+        return empty_mask.trailing_zeros() & 3u32
+    }
+    let fv = std.simd.u32x4.load_slice(frames, 0)
+    let nowv = std.simd.u32x4.splat(frame + 16u32)
+    let ages = nowv - fv
+    let a0 = std.simd.u32x4.lane(ages, 0)
+    let a1 = std.simd.u32x4.lane(ages, 1)
+    let a2 = std.simd.u32x4.lane(ages, 2)
+    let a3 = std.simd.u32x4.lane(ages, 3)
+    let m01 = std.core.select_u32(a1 > a0, a1, a0)
+    let m23 = std.core.select_u32(a3 > a2, a3, a2)
+    let mx = std.core.select_u32(m23 > m01, m23, m01)
+    let best_mask = std.simd.boolx4.bitmask(ages == std.simd.u32x4.splat(mx))
+    best_mask.trailing_zeros() & 3u32
+}
+
+/// Single-slice 4-way set-associative AVX2 SoA probe for `roots::set::exclude_table_if_needed`.
+/// `keys` holds `keys0[0..64]` followed by `keys1[64..128]` (16 sets x 4 ways = 1024 B).
+/// Single pointer keeps the call in 4 registers with constant `+0x200` displacement.
+/// Returns `1` on hit, `0` on miss (or if `keys.len() < 128`).
+@c_fn("victory_blood_root_exclude_probe", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_exclude_probe(
+    keys: [u64],
+    p0: u64,
+    p1: u64,
+) -> u32 {
+    if keys.len() < 128 {
+        return 0u32
+    }
+    let h = (p0 * RA_HASH_K) ^ (p1 * RA_HASH_M)
+    let base = ((h >> 60) & 15u64) * 4u64
+    let v0 = std.simd.u64x4.load_slice(keys, base)
+    let v1 = std.simd.u64x4.load_slice(keys, base + 64u64)
+    let m0 = v0 == std.simd.u64x4.splat(p0)
+    let m1 = v1 == std.simd.u64x4.splat(p1)
+    if std.simd.boolx4.bitmask(m0 & m1) != 0 {
+        return 1u32
+    }
+    0u32
+}
+
+/// Scans 64 `#[repr(C, u64)]` `Root` entries (`128` `u64` words: `[tag, value] * 64`)
+/// using explicit AVX2 `u64x4` shuffle+`vmovmskpd` and returns the 64-bit bitmask of
+/// slots with `tag == 1` (`Root::Address`). Returns `0` if `roots.len() < 128`.
+@c_fn("victory_blood_root_addr_mask", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_addr_mask(roots: [u64]) -> u64 {
+    if roots.len() < 128 {
+        return 0u64
+    }
+    let one = std.simd.u64x4.splat(1u64)
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let base = i * 2u64
+        let a = std.simd.u64x4.load_slice(roots, base)
+        let b = std.simd.u64x4.load_slice(roots, base + 4u64)
+        let tags = std.simd.u64x4.from_array([
+            std.simd.u64x4.lane(a, 0),
+            std.simd.u64x4.lane(a, 2),
+            std.simd.u64x4.lane(b, 0),
+            std.simd.u64x4.lane(b, 2),
+        ])
+        let m = std.simd.boolx4.bitmask(tags == one).to_u64()
+        mask = mask | (m << i)
+        i += 4u64
+    }
+    mask
+}
+
+/// Zero-alloc extraction of active `(slot, address)` pairs from 64 `#[repr(C, u64)]`
+/// `Root` entries (`128` `u64` words) filtered by `mask`.
+/// Writes up to `64` entries and returns the count.
+@c_fn("victory_blood_root_collect_masked", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_collect_masked(
+    roots: [u64],
+    mask_in: u64,
+    mut out_slots: [u32],
+    mut out_addrs: [u64],
+) -> u32 {
+    if roots.len() < 128 || out_slots.len() < 64 || out_addrs.len() < 64 {
+        return 0u32
+    }
+    let mask = mask_in
+    let n: u64 = 0u64
+    while mask != 0u64 && n < 64u64 {
+        let slot = mask.trailing_zeros() & 63u64
+        mask = mask & (mask - 1u64)
+        let base = slot * 2u64
+        if roots[base] == 1u64 {
+            out_slots[n] = slot.to_u32()
+            out_addrs[n] = roots[base + 1u64]
+            n += 1u64
+        }
+    }
+    n.to_u32()
+}
+
+/// Acquire-atomic hash mix over `PaddedGen` (64 B stride) for `write_gen::write_gen_for`.
+@c_fn("victory_blood_root_write_gen_pages", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_write_gen_pages(
+    base_addr: u64,
+    buckets_mask: u64,
+    first: u64,
+    last: u64,
+    acc_in: u64,
+) -> u64 {
+    let acc = acc_in
+    let at = first
+    while at <= last {
+        let idx = at & buckets_mask
+        let g = std.core.atomic_load_u64_acq(base_addr + (idx << 6u64))
+        acc = (acc * RA_HASH_K) ^ g
+        at += 1u64
+    }
+    acc
+}
+
+/// Acquire-atomic 4-way pipelined hash mix over contiguous `CHUNK_GEN` (8 B stride).
+@c_fn("victory_blood_root_write_gen_chunks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_write_gen_chunks(
+    base_addr: u64,
+    buckets_mask: u64,
+    first: u64,
+    last: u64,
+    acc_in: u64,
+) -> u64 {
+    let acc = acc_in
+    let at = first
+    while at + 3u64 <= last {
+        let g0 = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 3u64))
+        let g1 = std.core.atomic_load_u64_acq(base_addr + (((at + 1u64) & buckets_mask) << 3u64))
+        let g2 = std.core.atomic_load_u64_acq(base_addr + (((at + 2u64) & buckets_mask) << 3u64))
+        let g3 = std.core.atomic_load_u64_acq(base_addr + (((at + 3u64) & buckets_mask) << 3u64))
+        acc = (acc * RA_HASH_K) ^ g0
+        acc = (acc * RA_HASH_K) ^ g1
+        acc = (acc * RA_HASH_K) ^ g2
+        acc = (acc * RA_HASH_K) ^ g3
+        at += 4u64
+    }
+    while at <= last {
+        let g = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 3u64))
+        acc = (acc * RA_HASH_K) ^ g
+        at += 1u64
+    }
+    acc
+}
+
+extern service RootArgsSyms {
+    @c_symbol("victory_blood_root_recent_probe")
+    fn rp() -> std.ffi.CFn<fn([u64], [u32], u64, u32) -> u32>
+    @c_symbol("victory_blood_root_recent_victim")
+    fn rv() -> std.ffi.CFn<fn([u64], [u32], u64, u32) -> u32>
+    @c_symbol("victory_blood_root_exclude_probe")
+    fn ep() -> std.ffi.CFn<fn([u64], u64, u64) -> u32>
+    @c_symbol("victory_blood_root_addr_mask")
+    fn am() -> std.ffi.CFn<fn([u64]) -> u64>
+    @c_symbol("victory_blood_root_collect_masked")
+    fn cm() -> std.ffi.CFn<fn([u64], u64, mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_root_write_gen_pages")
+    fn wgp() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("victory_blood_root_write_gen_chunks")
+    fn wgc() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> u64>
+}
+
+@export("victory_blood_root_args_anchor")
+pub fn victory_blood_root_args_anchor() -> u64 needs { RootArgsSyms } {
+    std.ffi.CFn.raw(RootArgsSyms.rp())
+        ^ std.ffi.CFn.raw(RootArgsSyms.rv())
+        ^ std.ffi.CFn.raw(RootArgsSyms.ep())
+        ^ std.ffi.CFn.raw(RootArgsSyms.am())
+        ^ std.ffi.CFn.raw(RootArgsSyms.cm())
+        ^ std.ffi.CFn.raw(RootArgsSyms.wgp())
+        ^ std.ffi.CFn.raw(RootArgsSyms.wgc())
+}

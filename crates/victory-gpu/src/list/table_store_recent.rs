@@ -157,6 +157,39 @@ impl Recent {
         let Some(key) = key_of(table, fill) else { return Got::Absent };
         let at = self.set_of(table);
         let set = &self.sets[at];
+        if crate::list::roots::blood::enabled() {
+            use victory_blood::root_args::{RecentProbe, recent_probe_raw};
+            // SAFETY: `set.keys` and `set.frames` are fixed-size 4-element arrays (`AtomicU64`/`AtomicU32`
+            // share layout with `u64`/`u32`). Relaxed concurrent reads are re-validated by `Body::read`.
+            let probe = unsafe {
+                recent_probe_raw(
+                    set.keys.as_ptr().cast::<u64>(),
+                    set.frames.as_ptr().cast::<u32>(),
+                    key,
+                    frame as u32,
+                )
+            };
+            match probe {
+                RecentProbe::Hit(w) => {
+                    if let Some((e, digest, s1)) = self.bodies[at * WAYS + w].read(key) {
+                        return Got::Entry(e, fill << 32 | u64::from(digest), at * WAYS + w, s1);
+                    }
+                    // Concurrent torn read: fall through to scalar scan.
+                }
+                RecentProbe::Refilled(w) => {
+                    let body = &self.bodies[at * WAYS + w];
+                    crate::list::prefetch_line(body);
+                    crate::list::prefetch_line(&body.tex);
+                    return Got::Refilled;
+                }
+                RecentProbe::Absent(w) => {
+                    let body = &self.bodies[at * WAYS + w];
+                    crate::list::prefetch_line(body);
+                    crate::list::prefetch_line(&body.tex);
+                    return Got::Absent;
+                }
+            }
+        }
         let mut refilled = false;
         for w in 0..WAYS {
             let k = set.keys[w].load(Relaxed);
@@ -230,6 +263,17 @@ impl Recent {
 /// The way that holds `key`'s table, else an empty one, else the one of the oldest frame.
 #[inline]
 fn victim(set: &Set, key: u64, frame: u64) -> usize {
+    if crate::list::roots::blood::enabled() {
+        // SAFETY: `set.keys` and `set.frames` are fixed-size 4-element arrays.
+        return unsafe {
+            victory_blood::root_args::recent_victim_raw(
+                set.keys.as_ptr().cast::<u64>(),
+                set.frames.as_ptr().cast::<u32>(),
+                key,
+                frame as u32,
+            )
+        };
+    }
     let mut best = (0, 0u64);
     for w in 0..WAYS {
         let k = set.keys[w].load(Relaxed);
@@ -246,6 +290,46 @@ fn victim(set: &Set, key: u64, frame: u64) -> usize {
         }
     }
     best.0
+}
+
+#[cfg(test)]
+pub(in crate::list) fn probe_and_victim_ref(
+    keys: &[u64; WAYS],
+    frames: &[u32; WAYS],
+    key: u64,
+    frame: u32,
+) -> (victory_blood::root_args::RecentProbe, usize) {
+    use victory_blood::root_args::RecentProbe;
+    let victim = {
+        let mut best = (0usize, 0u64);
+        let mut found = None;
+        for w in 0..WAYS {
+            let k = keys[w];
+            let score = if (k ^ key) & TABLE_MASK == 0 {
+                found = Some(w);
+                break;
+            } else if k == 0 {
+                u64::MAX
+            } else {
+                1 + u64::from(frame.wrapping_add(16).wrapping_sub(frames[w]))
+            };
+            if score > best.1 {
+                best = (w, score);
+            }
+        }
+        found.unwrap_or(best.0)
+    };
+    let mut refilled = false;
+    for w in 0..WAYS {
+        let k = keys[w];
+        if k == key {
+            return (RecentProbe::Hit(w), victim);
+        } else if (k ^ key) & TABLE_MASK == 0 {
+            refilled = true;
+        }
+    }
+    let probe = if refilled { RecentProbe::Refilled(victim) } else { RecentProbe::Absent(victim) };
+    (probe, victim)
 }
 
 impl Body {
