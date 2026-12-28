@@ -122,12 +122,13 @@ pub(crate) fn is_uncached_wc(addr: u64) -> bool {
 
 #[cold]
 fn init_blood_detile(slot: &std::sync::atomic::AtomicU8) -> bool {
-    let on = std::env::var_os("VICTORY_BLOOD_DETILE").is_none_or(|v| v != "0");
+    let on = victory_blood::detile_swizzle::supported()
+        && std::env::var_os("VICTORY_BLOOD_DETILE").is_none_or(|v| v != "0");
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
 
-/// Whether Blood's zero-`setjmp` AVX2/SSE detile kernel is enabled (`VICTORY_BLOOD_DETILE=0` disables).
+/// Whether Blood's zero-trap AVX2 detile/swizzle/row-pack kernels are enabled (`VICTORY_BLOOD_DETILE=0` disables).
 #[inline]
 pub(crate) fn blood_detile_enabled() -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -138,8 +139,8 @@ pub(crate) fn blood_detile_enabled() -> bool {
     }
 }
 
-/// Detiles one subresource into `linear`, using `victory_blood::detile_fast` by default
-/// (`VICTORY_BLOOD_DETILE=0` disables) and falling back to [`victory_formats::texture::Layout::detile`].
+/// Detiles one subresource into `linear`, using `victory_blood::detile_swizzle::detile` by default
+/// (when AVX2 is present; `VICTORY_BLOOD_DETILE=0` disables) and falling back to [`victory_formats::texture::Layout::detile`].
 #[inline]
 pub(crate) fn detile_into(
     layout: &victory_formats::texture::Layout,
@@ -151,11 +152,25 @@ pub(crate) fn detile_into(
     depth_pitch: usize,
 ) -> Result<(), victory_formats::texture::Error> {
     if blood_detile_enabled()
-        && victory_blood::detile_fast(layout, tiled, mip, slice, linear, row_pitch, depth_pitch)
+        && victory_blood::detile_swizzle::detile(layout, tiled, mip, slice, linear, row_pitch, depth_pitch)
     {
         return Ok(());
     }
     layout.detile(tiled, mip, slice, linear, row_pitch, depth_pitch)
+}
+
+/// Packs `rows` rows of `row_bytes` from `src` (`src_pitch` stride) into `dst` (`dst_pitch` stride),
+/// using Blood's zero-trap AVX2 row packer when enabled (`VICTORY_BLOOD_DETILE=0` disables).
+#[inline]
+pub(crate) fn pack_rows(src: &[u8], dst: &mut [u8], rows: usize, row_bytes: usize, src_pitch: usize, dst_pitch: usize) {
+    if blood_detile_enabled() && victory_blood::detile_swizzle::pack_rows(src, dst, rows, row_bytes, src_pitch, dst_pitch) {
+        return;
+    }
+    for r in 0..rows {
+        let so = r * src_pitch;
+        let doff = r * dst_pitch;
+        dst[doff..doff + row_bytes].copy_from_slice(&src[so..so + row_bytes]);
+    }
 }
 
 /// Copies `src` (WC / uncached guest memory) into cached `dst` using AVX2
@@ -413,72 +428,37 @@ mod tests {
     #[test]
     fn copy_from_wc_matches_bytes_for_aligned_and_unaligned_spans() {
         let _serial = crate::test_serial::lock();
-        let src: Vec<u8> = (0..10_000usize)
-            .map(|i| (i.wrapping_mul(29) ^ (i >> 3) ^ 0x3C) as u8)
-            .collect();
-        for &(off, len) in &[
-            (0, 0),
-            (1, 15),
-            (0, 64),
-            (5, 64),
-            (17, 128),
-            (31, 129),
-            (3, 4097),
-            (0, 8192),
-        ] {
+        let src: Vec<u8> = (0..10_000usize).map(|i| (i.wrapping_mul(29) ^ (i >> 3) ^ 0x3C) as u8).collect();
+        for &(off, len) in &[(0, 0), (1, 15), (0, 64), (5, 64), (17, 128), (31, 129), (3, 4097), (0, 8192)] {
             let mut dst = vec![0xEEu8; len + 11];
             copy_from_wc(&mut dst[7..7 + len], &src[off..off + len]);
             assert_eq!(&dst[7..7 + len], &src[off..off + len], "off={off} len={len}");
-            assert!(dst[..7].iter().all(|&b| b == 0xEE));
-            assert!(dst[7 + len..].iter().all(|&b| b == 0xEE));
+            assert!(dst[..7].iter().all(|&b| b == 0xEE) && dst[7 + len..].iter().all(|&b| b == 0xEE));
         }
     }
 
     #[test]
     fn pull_if_wc_copies_only_wc_and_preserves_tiled_detile_exactness() {
         let _serial = crate::test_serial::lock();
-        let desc = Desc {
-            dimension: Dimension::Tex2d,
-            width: 128,
-            height: 128,
-            depth: 1,
-            mips: 4,
-            element_bytes: 16,
-            block: 4,
-            samples: 1,
-            swizzle: Swizzle::SW_4KB_S,
-        };
+        let desc = Desc { dimension: Dimension::Tex2d, width: 128, height: 128, depth: 1, mips: 4, element_bytes: 16, block: 4, samples: 1, swizzle: Swizzle::SW_4KB_S };
         let layout = Layout::new(&desc).expect("layout");
         let mut tiled = vec![0u8; layout.size as usize];
         let mut expected = Vec::new();
         for mip in 0..4u32 {
             let m = &layout.mips[mip as usize];
-            let row = m.width as usize * 16;
-            let len = row * m.height as usize;
-            let linear: Vec<u8> = (0..len)
-                .map(|i| ((i.wrapping_mul(17) ^ (mip as usize * 53)) & 0xFF) as u8)
-                .collect();
-            layout
-                .tile(&mut tiled, mip, 0, &linear, row, len)
-                .expect("tile");
+            let (row, len) = (m.width as usize * 16, m.width as usize * 16 * m.height as usize);
+            let linear: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(17) ^ (mip as usize * 53)) & 0xFF) as u8).collect();
+            layout.tile(&mut tiled, mip, 0, &linear, row, len).expect("tile");
             expected.push((mip, row, len, linear));
         }
-
-        // Default heap buffer is not classified as WC -> borrowed zero-copy.
         let addr = tiled.as_ptr() as u64;
-        let borrowed = pull_if_wc(addr, &tiled);
-        assert!(matches!(borrowed, Cow::Borrowed(_)));
-
-        // Register its address as WC (0x400) -> MOVNTDQA owned pull, exact detile.
+        assert!(matches!(pull_if_wc(addr, &tiled), Cow::Borrowed(_)));
         crate::counters::memory::reserved(addr, tiled.len() as u64, 0x400, 0);
         let pulled = pull_if_wc(addr, &tiled);
-        assert!(matches!(pulled, Cow::Owned(_)));
-        assert_eq!(pulled.as_ref(), tiled.as_slice());
+        assert!(matches!(pulled, Cow::Owned(_)) && pulled.as_ref() == tiled.as_slice());
         for (mip, row, len, want) in expected {
             let mut got = vec![0u8; len];
-            layout
-                .detile(pulled.as_ref(), mip, 0, &mut got, row, len)
-                .expect("detile");
+            detile_into(&layout, pulled.as_ref(), mip, 0, &mut got, row, len).expect("detile");
             assert_eq!(got, want, "mip {mip}");
         }
         crate::counters::memory::released(addr);
@@ -488,34 +468,17 @@ mod tests {
     fn three_d_lut_detiles_all_depth_slices_tightly_for_tiled_and_linear() {
         let _serial = crate::test_serial::lock();
         for swizzle in [Swizzle::SW_4KB_S, Swizzle::LINEAR] {
-            let desc = Desc {
-                dimension: Dimension::Tex3d,
-                width: 33,
-                height: 33,
-                depth: 33,
-                mips: 1,
-                element_bytes: 4,
-                block: 1,
-                samples: 1,
-                swizzle,
-            };
+            let desc = Desc { dimension: Dimension::Tex3d, width: 33, height: 33, depth: 33, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle };
             let layout = Layout::new(&desc).expect("33x33x33 layout");
             let m = &layout.mips[0];
-            let row = m.width as usize * 4;
-            let depth_pitch = row * m.height as usize;
+            let (row, depth_pitch) = (m.width as usize * 4, m.width as usize * 4 * m.height as usize);
             let total = depth_pitch * m.depth as usize;
             assert_eq!(total, 33 * 33 * 33 * 4);
-            let expected: Vec<u8> = (0..total)
-                .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8)
-                .collect();
+            let expected: Vec<u8> = (0..total).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xFF) as u8).collect();
             let mut tiled = vec![0u8; layout.size as usize];
-            layout
-                .tile(&mut tiled, 0, 0, &expected, row, depth_pitch)
-                .expect("tile 33x33x33");
+            layout.tile(&mut tiled, 0, 0, &expected, row, depth_pitch).expect("tile 33x33x33");
             let mut got = vec![0u8; total];
-            layout
-                .detile(&tiled, 0, 0, &mut got, row, depth_pitch)
-                .expect("detile 33x33x33");
+            detile_into(&layout, &tiled, 0, 0, &mut got, row, depth_pitch).expect("detile 33x33x33");
             assert_eq!(got, expected, "swizzle={swizzle:?}");
         }
     }

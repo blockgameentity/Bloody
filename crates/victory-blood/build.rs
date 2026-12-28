@@ -15,6 +15,7 @@ fn main() {
     for file in [
         "package.blood",
         "detile.blood",
+        "detile_swizzle.blood",
         "tuned.blood",
         "raw.blood",
         "win64.blood",

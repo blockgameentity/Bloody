@@ -1,0 +1,1206 @@
+/// 100%-safe, zero-trap, zero-`ud2` AVX2 texture detile, Xbox 64KiB/4KiB XOR swizzle,
+/// and staging row-pack kernels (`victory_blood_detile_swizzle`, `victory_blood_pack_rows`).
+///
+/// Design:
+/// - NO `std.Unsafe`, NO `setjmp`, exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`.
+/// - Zero `ud2` and zero `__blood_trap*` calls in compiled machine code.
+/// - Compact `u32` column offsets (halves L1d footprint vs `u64` columns).
+/// - 4-bit nibble XOR lookup tables (computed from basis vectors in ~16 ops) replace
+///   per-column and per-row popcount loops for all Xbox 64KiB/4KiB XOR modes.
+/// - Covers chunk sizes 1, 2, 4, 8, 16, 32, 64, 128, 256 bytes (pattern & XOR),
+///   inline AVX2 linear copy (`kind == 0`), and inline AVX2 short-tail copy.
+/// - Inline AVX2 `u8x32` row packer (`victory_blood_pack_rows`) for strided/padded staging
+///   and mapped-texture row packing.
+namespace kernels
+
+@inline(always) @overflow(wrap)
+fn ds_copy_inline(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len: u64) {
+    let sl = src.len()
+    let dl = dst.len()
+    if len == 0 || len > sl || len > dl || src_off > sl - len || dst_off > dl - len {
+        return
+    }
+    let s_end = src_off + len
+    let d_end = dst_off + len
+    let i: u64 = 0
+    if len >= 128 {
+        let lim128 = len - 128
+        let s_lim128 = sl - 128
+        let d_lim128 = dl - 128
+        while i <= lim128 {
+            let so = src_off + i
+            let doff = dst_off + i
+            if so > s_lim128 || doff > d_lim128 { break }
+            let v0 = std.simd.u8x32.load(src, so)
+            let v1 = std.simd.u8x32.load(src, so + 32)
+            let v2 = std.simd.u8x32.load(src, so + 64)
+            let v3 = std.simd.u8x32.load(src, so + 96)
+            std.simd.u8x32.store(v0, mut dst, doff)
+            std.simd.u8x32.store(v1, mut dst, doff + 32)
+            std.simd.u8x32.store(v2, mut dst, doff + 64)
+            std.simd.u8x32.store(v3, mut dst, doff + 96)
+            i += 128
+        }
+    }
+    if len >= 32 {
+        let lim32 = len - 32
+        let s_lim32 = sl - 32
+        let d_lim32 = dl - 32
+        while i <= lim32 {
+            let so = src_off + i
+            let doff = dst_off + i
+            if so > s_lim32 || doff > d_lim32 { break }
+            let v = std.simd.u8x32.load(src, so)
+            std.simd.u8x32.store(v, mut dst, doff)
+            i += 32
+        }
+    }
+    if len >= 16 && i <= len - 16 {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so <= sl - 16 && doff <= dl - 16 {
+            let v = std.simd.u8x16.load(src, so)
+            std.simd.u8x16.store(v, mut dst, doff)
+            i += 16
+        }
+    }
+    if len >= 8 && i <= len - 8 {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so <= sl - 8 && doff <= dl - 8 {
+            let v = std.bytes.load_u64_le(src, so)
+            std.bytes.store_u64_le_slice(mut dst, doff, v)
+            i += 8
+        }
+    }
+    if len >= 4 && i <= len - 4 {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so <= sl - 4 && doff <= dl - 4 {
+            let v = std.bytes.load_u32_le(src, so)
+            std.bytes.store_u32_le_slice(mut dst, doff, v)
+            i += 4
+        }
+    }
+    while i < len {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so >= sl || doff >= dl { break }
+        dst[doff] = src[so]
+        i += 1
+    }
+    let _ = s_end
+    let _ = d_end
+}
+
+@inline(always) @overflow(wrap)
+fn ds_xor_offset_axis(masks: [u32], bits: u64, v: u32, lane: u64) -> u64 {
+    let ml = masks.len()
+    if bits > 32 || ml < bits * 3 { return 0 }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < bits {
+        let idx = i * 3 + lane
+        if idx >= ml { break }
+        let parity = v & masks[idx]
+        out |= (parity.popcount().to_u64() & 1) << i
+        i += 1
+    }
+    out
+}
+
+/// Fills 4 nibble LUTs (`64` `u32` entries at `luts[base..base+64]`) for one axis
+/// (`lane`: 0 = x, 1 = y, 2 = z) from the 4 basis bits of each nibble.
+@inline(never) @overflow(wrap)
+fn ds_fill_nibble_lut(masks: [u32], bits: u64, lane: u64, mut luts: [u32], base: u64) {
+    let ml = masks.len()
+    let ll = luts.len()
+    if bits > 32 || ml < bits * 3 || base > ll || ll - base < 64 {
+        return
+    }
+    let nib: u64 = 0
+    while nib < 4 {
+        let shift = (nib * 4).to_u32()
+        let bit0_mask = 1u32 << shift
+        let bit1_mask = 1u32 << (shift + 1)
+        let bit2_mask = 1u32 << (shift + 2)
+        let bit3_mask = 1u32 << (shift + 3)
+        let b0: u32 = 0
+        let b1: u32 = 0
+        let b2: u32 = 0
+        let b3: u32 = 0
+        let b: u64 = 0
+        while b < bits {
+            let idx = b * 3 + lane
+            if idx >= ml { break }
+            let m = masks[idx]
+            let bit = 1u32 << b.to_u32()
+            if (m & bit0_mask) != 0 { b0 ^= bit }
+            if (m & bit1_mask) != 0 { b1 ^= bit }
+            if (m & bit2_mask) != 0 { b2 ^= bit }
+            if (m & bit3_mask) != 0 { b3 ^= bit }
+            b += 1
+        }
+        let off = base + nib * 16
+        if off > ll - 16 { break }
+        luts[off] = 0
+        luts[off + 1] = b0
+        luts[off + 2] = b1
+        luts[off + 3] = b1 ^ b0
+        luts[off + 4] = b2
+        luts[off + 5] = b2 ^ b0
+        luts[off + 6] = b2 ^ b1
+        luts[off + 7] = b2 ^ b1 ^ b0
+        luts[off + 8] = b3
+        luts[off + 9] = b3 ^ b0
+        luts[off + 10] = b3 ^ b1
+        luts[off + 11] = b3 ^ b1 ^ b0
+        luts[off + 12] = b3 ^ b2
+        luts[off + 13] = b3 ^ b2 ^ b0
+        luts[off + 14] = b3 ^ b2 ^ b1
+        luts[off + 15] = b3 ^ b2 ^ b1 ^ b0
+        nib += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_lut_lookup(luts: [u32], base: u64, v: u32) -> u64 {
+    let ll = luts.len()
+    if base > ll || ll - base < 64 { return 0 }
+    let n0 = (v & 15).to_u64()
+    let n1 = ((v >> 4) & 15).to_u64() + 16
+    let n2 = ((v >> 8) & 15).to_u64() + 32
+    let n3 = ((v >> 12) & 15).to_u64() + 48
+    (luts[base + n0] ^ luts[base + n1] ^ luts[base + n2] ^ luts[base + n3]).to_u64()
+}
+
+struct DsColInfo {
+    size: u64
+    last: u64
+    count: u64
+    furthest: u64
+    furthest_last: u64
+    tail_col: u64
+}
+
+@inline(always) @overflow(wrap)
+fn ds_fill_columns_pat(
+    g: Geometry,
+    px: [u32],
+    mut cols: [u32],
+) -> DsColInfo {
+    let empty = DsColInfo { size: 0, last: 0, count: 0, furthest: 0, furthest_last: 0, tail_col: 0 }
+    let bits = g.block_log2.to_u64()
+    let pxl = px.len()
+    let cap = cols.len()
+    let bw = g.block_w
+    if pxl < bw.to_u64() { return empty }
+    let bw_pow2 = (bw & (bw - 1)) == 0
+    let bw_shift = bw.trailing_zeros()
+    let bw_mask = bw - 1
+    let n = g.element_bytes.to_u64()
+    let bytes = g.width.to_u64() * n
+    let x0i = (if bw_pow2 { g.tail_x & bw_mask } else { g.tail_x % bw }).to_u64()
+    if x0i >= pxl { return empty }
+    let x0b = if bw_pow2 { g.tail_x >> bw_shift } else { g.tail_x / bw }
+    let tiled = (x0b.to_u64() << bits) + px[x0i].to_u64()
+    let linear: u64 = 0
+    let count: u64 = 0
+    let size: u64 = 0
+    let last: u64 = 0
+    let furthest: u64 = 0
+    let prev_at: u64 = 0
+    let x: u32 = 1
+    while x < g.width {
+        let xs = x + g.tail_x
+        let xi = (if bw_pow2 { xs & bw_mask } else { xs % bw }).to_u64()
+        if xi >= pxl { return empty }
+        let xb = if bw_pow2 { xs >> bw_shift } else { xs / bw }
+        let offset = (xb.to_u64() << bits) + px[xi].to_u64()
+        let at_lin = x.to_u64() * n
+        if offset != tiled + (at_lin - linear) {
+            let len = at_lin - linear
+            if tiled >= 4294967296 { return empty }
+            if count == 0 {
+                size = len
+            } else if last != size {
+                return empty
+            } else if prev_at > furthest {
+                furthest = prev_at
+            }
+            if count >= cap { return empty }
+            cols[count] = tiled.to_u32()
+            prev_at = tiled
+            count += 1
+            last = len
+            tiled = offset
+            linear = at_lin
+        }
+        x += 1
+    }
+    let len = bytes - linear
+    if tiled >= 4294967296 { return empty }
+    if count == 0 {
+        size = len
+    } else if last != size {
+        return empty
+    } else if prev_at > furthest {
+        furthest = prev_at
+    }
+    if count >= cap { return empty }
+    cols[count] = tiled.to_u32()
+    prev_at = tiled
+    count += 1
+    last = len
+    if count == 0 || last > size { return empty }
+    let body = if last == size { count } else { count - 1 }
+    if body == count && prev_at > furthest {
+        furthest = prev_at
+    }
+    let fl: u64 = if body < count { prev_at } else { 0 }
+    DsColInfo { size, last, count, furthest, furthest_last: fl, tail_col: prev_at }
+}
+
+@inline(never) @overflow(wrap)
+fn ds_fill_columns_xor(
+    g: Geometry,
+    masks: [u32],
+    mut cols: [u32],
+    mut luts: [u32],
+) -> DsColInfo {
+    let empty = DsColInfo { size: 0, last: 0, count: 0, furthest: 0, furthest_last: 0, tail_col: 0 }
+    let bw = g.block_w
+    if bw == 0 { return empty }
+    let bw_pow2 = (bw & (bw - 1)) == 0
+    let bw_shift = bw.trailing_zeros()
+    let bits = g.block_log2.to_u64()
+    if bits > 31 || masks.len() < bits * 3 || luts.len() < 192 { return empty }
+    let n = g.element_bytes.to_u64()
+    let cap = cols.len()
+    let count: u64 = 0
+    let size: u64 = 0
+    let last: u64 = 0
+    let furthest: u64 = 0
+    let prev_at: u64 = 0
+    ds_fill_nibble_lut(masks, bits, 0, mut luts, 0)
+    ds_fill_nibble_lut(masks, bits, 1, mut luts, 64)
+    ds_fill_nibble_lut(masks, bits, 2, mut luts, 128)
+    let run = if g.xor_run == 0 { 1u32 } else { g.xor_run }
+    let x: u32 = 0
+    while x < g.width {
+        let xs = x + g.tail_x
+        let len_el: u32 = if xs % run == 0 && x + run <= g.width { run } else { 1 }
+        let len = len_el.to_u64() * n
+        let x_xor = if xs < 65536 {
+            ds_lut_lookup(luts, 0, xs)
+        } else {
+            ds_xor_offset_axis(masks, bits, xs, 0)
+        }
+        let xb = if bw_pow2 { xs >> bw_shift } else { xs / bw }
+        let at = (xb.to_u64() << bits) | x_xor
+        if at >= 4294967296 { return empty }
+        if count == 0 {
+            size = len
+        } else if last != size {
+            return empty
+        } else if prev_at > furthest {
+            furthest = prev_at
+        }
+        if count >= cap { return empty }
+        cols[count] = at.to_u32()
+        prev_at = at
+        count += 1
+        last = len
+        x += len_el
+    }
+    if count == 0 || last > size { return empty }
+    let body = if last == size { count } else { count - 1 }
+    if body == count && prev_at > furthest {
+        furthest = prev_at
+    }
+    let fl: u64 = if body < count { prev_at } else { 0 }
+    let tile = 1u64 << bits
+    if size > tile || last > tile { return empty }
+    if body > 0 { furthest = furthest | (tile - size) }
+    if body < count { fl = fl | (tile - last) }
+    DsColInfo { size, last, count, furthest, furthest_last: fl, tail_col: prev_at }
+}
+
+// ---------- Zero-trap row copy kernels (u32 column offsets, flip specialized) ----------
+
+@inline(always) @overflow(wrap)
+fn ds_row1(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let ol = out.len()
+    if sl == 0 || ol < n { return }
+    let lim = sl - 1
+    let i: u64 = 0
+    if flip == 0 {
+        while i + 8 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            let a4 = cols[i + 4].to_u64()
+            let a5 = cols[i + 5].to_u64()
+            let a6 = cols[i + 6].to_u64()
+            let a7 = cols[i + 7].to_u64()
+            if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+            let w = src[a0].to_u64()
+                | (src[a1].to_u64() << 8)
+                | (src[a2].to_u64() << 16)
+                | (src[a3].to_u64() << 24)
+                | (src[a4].to_u64() << 32)
+                | (src[a5].to_u64() << 40)
+                | (src[a6].to_u64() << 48)
+                | (src[a7].to_u64() << 56)
+            std.bytes.store_u64_le_slice(mut out, i, w)
+            i += 8
+        }
+        while i < n {
+            let a = cols[i].to_u64()
+            if a > lim { break }
+            out[i] = src[a]
+            i += 1
+        }
+        return
+    }
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let w = src[a0].to_u64()
+            | (src[a1].to_u64() << 8)
+            | (src[a2].to_u64() << 16)
+            | (src[a3].to_u64() << 24)
+            | (src[a4].to_u64() << 32)
+            | (src[a5].to_u64() << 40)
+            | (src[a6].to_u64() << 48)
+            | (src[a7].to_u64() << 56)
+        std.bytes.store_u64_le_slice(mut out, i, w)
+        i += 8
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        out[i] = src[a]
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row2(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 2 || out.len() < n * 2 { return }
+    let lim = sl - 2
+    let i: u64 = 0
+    if flip == 0 {
+        while i + 4 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            if (a0 | a1 | a2 | a3) > lim { break }
+            let w = src[a0].to_u64()
+                | (src[a0 + 1].to_u64() << 8)
+                | (src[a1].to_u64() << 16)
+                | (src[a1 + 1].to_u64() << 24)
+                | (src[a2].to_u64() << 32)
+                | (src[a2 + 1].to_u64() << 40)
+                | (src[a3].to_u64() << 48)
+                | (src[a3 + 1].to_u64() << 56)
+            std.bytes.store_u64_le_slice(mut out, i * 2, w)
+            i += 4
+        }
+        while i < n {
+            let a = cols[i].to_u64()
+            if a > lim { break }
+            let o = i * 2
+            out[o] = src[a]
+            out[o + 1] = src[a + 1]
+            i += 1
+        }
+        return
+    }
+    while i + 4 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3) > lim { break }
+        let w = src[a0].to_u64()
+            | (src[a0 + 1].to_u64() << 8)
+            | (src[a1].to_u64() << 16)
+            | (src[a1 + 1].to_u64() << 24)
+            | (src[a2].to_u64() << 32)
+            | (src[a2 + 1].to_u64() << 40)
+            | (src[a3].to_u64() << 48)
+            | (src[a3 + 1].to_u64() << 56)
+        std.bytes.store_u64_le_slice(mut out, i * 2, w)
+        i += 4
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 2
+        out[o] = src[a]
+        out[o + 1] = src[a + 1]
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row4(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 4 || out.len() < n * 4 { return }
+    let lim = sl - 4
+    let i: u64 = 0
+    if flip == 0 {
+        while i + 8 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            let a4 = cols[i + 4].to_u64()
+            let a5 = cols[i + 5].to_u64()
+            let a6 = cols[i + 6].to_u64()
+            let a7 = cols[i + 7].to_u64()
+            if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+            let v0 = std.bytes.load_u32_le(src, a0)
+            let v1 = std.bytes.load_u32_le(src, a1)
+            let v2 = std.bytes.load_u32_le(src, a2)
+            let v3 = std.bytes.load_u32_le(src, a3)
+            let v4 = std.bytes.load_u32_le(src, a4)
+            let v5 = std.bytes.load_u32_le(src, a5)
+            let v6 = std.bytes.load_u32_le(src, a6)
+            let v7 = std.bytes.load_u32_le(src, a7)
+            let o = i * 4
+            std.bytes.store_u64_le_slice(mut out, o, v0.to_u64() | (v1.to_u64() << 32))
+            std.bytes.store_u64_le_slice(mut out, o + 8, v2.to_u64() | (v3.to_u64() << 32))
+            std.bytes.store_u64_le_slice(mut out, o + 16, v4.to_u64() | (v5.to_u64() << 32))
+            std.bytes.store_u64_le_slice(mut out, o + 24, v6.to_u64() | (v7.to_u64() << 32))
+            i += 8
+        }
+        while i < n {
+            let a = cols[i].to_u64()
+            if a > lim { break }
+            std.bytes.store_u32_le_slice(mut out, i * 4, std.bytes.load_u32_le(src, a))
+            i += 1
+        }
+        return
+    }
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let v0 = std.bytes.load_u32_le(src, a0)
+        let v1 = std.bytes.load_u32_le(src, a1)
+        let v2 = std.bytes.load_u32_le(src, a2)
+        let v3 = std.bytes.load_u32_le(src, a3)
+        let v4 = std.bytes.load_u32_le(src, a4)
+        let v5 = std.bytes.load_u32_le(src, a5)
+        let v6 = std.bytes.load_u32_le(src, a6)
+        let v7 = std.bytes.load_u32_le(src, a7)
+        let o = i * 4
+        std.bytes.store_u64_le_slice(mut out, o, v0.to_u64() | (v1.to_u64() << 32))
+        std.bytes.store_u64_le_slice(mut out, o + 8, v2.to_u64() | (v3.to_u64() << 32))
+        std.bytes.store_u64_le_slice(mut out, o + 16, v4.to_u64() | (v5.to_u64() << 32))
+        std.bytes.store_u64_le_slice(mut out, o + 24, v6.to_u64() | (v7.to_u64() << 32))
+        i += 8
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.bytes.store_u32_le_slice(mut out, i * 4, std.bytes.load_u32_le(src, a))
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row8(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 8 || out.len() < n * 8 { return }
+    let lim = sl - 8
+    let i: u64 = 0
+    if flip == 0 {
+        while i + 8 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            let a4 = cols[i + 4].to_u64()
+            let a5 = cols[i + 5].to_u64()
+            let a6 = cols[i + 6].to_u64()
+            let a7 = cols[i + 7].to_u64()
+            if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+            let v0 = std.bytes.load_u64_le(src, a0)
+            let v1 = std.bytes.load_u64_le(src, a1)
+            let v2 = std.bytes.load_u64_le(src, a2)
+            let v3 = std.bytes.load_u64_le(src, a3)
+            let v4 = std.bytes.load_u64_le(src, a4)
+            let v5 = std.bytes.load_u64_le(src, a5)
+            let v6 = std.bytes.load_u64_le(src, a6)
+            let v7 = std.bytes.load_u64_le(src, a7)
+            let o = i * 8
+            std.bytes.store_u64_le_slice(mut out, o, v0)
+            std.bytes.store_u64_le_slice(mut out, o + 8, v1)
+            std.bytes.store_u64_le_slice(mut out, o + 16, v2)
+            std.bytes.store_u64_le_slice(mut out, o + 24, v3)
+            std.bytes.store_u64_le_slice(mut out, o + 32, v4)
+            std.bytes.store_u64_le_slice(mut out, o + 40, v5)
+            std.bytes.store_u64_le_slice(mut out, o + 48, v6)
+            std.bytes.store_u64_le_slice(mut out, o + 56, v7)
+            i += 8
+        }
+        while i < n {
+            let a = cols[i].to_u64()
+            if a > lim { break }
+            std.bytes.store_u64_le_slice(mut out, i * 8, std.bytes.load_u64_le(src, a))
+            i += 1
+        }
+        return
+    }
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let v0 = std.bytes.load_u64_le(src, a0)
+        let v1 = std.bytes.load_u64_le(src, a1)
+        let v2 = std.bytes.load_u64_le(src, a2)
+        let v3 = std.bytes.load_u64_le(src, a3)
+        let v4 = std.bytes.load_u64_le(src, a4)
+        let v5 = std.bytes.load_u64_le(src, a5)
+        let v6 = std.bytes.load_u64_le(src, a6)
+        let v7 = std.bytes.load_u64_le(src, a7)
+        let o = i * 8
+        std.bytes.store_u64_le_slice(mut out, o, v0)
+        std.bytes.store_u64_le_slice(mut out, o + 8, v1)
+        std.bytes.store_u64_le_slice(mut out, o + 16, v2)
+        std.bytes.store_u64_le_slice(mut out, o + 24, v3)
+        std.bytes.store_u64_le_slice(mut out, o + 32, v4)
+        std.bytes.store_u64_le_slice(mut out, o + 40, v5)
+        std.bytes.store_u64_le_slice(mut out, o + 48, v6)
+        std.bytes.store_u64_le_slice(mut out, o + 56, v7)
+        i += 8
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.bytes.store_u64_le_slice(mut out, i * 8, std.bytes.load_u64_le(src, a))
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row16(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 16 || out.len() < n * 16 { return }
+    let lim = sl - 16
+    let i: u64 = 0
+    if flip == 0 {
+        while i + 8 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            let a4 = cols[i + 4].to_u64()
+            let a5 = cols[i + 5].to_u64()
+            let a6 = cols[i + 6].to_u64()
+            let a7 = cols[i + 7].to_u64()
+            if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+            let v0 = std.simd.u8x16.load(src, a0)
+            let v1 = std.simd.u8x16.load(src, a1)
+            let v2 = std.simd.u8x16.load(src, a2)
+            let v3 = std.simd.u8x16.load(src, a3)
+            let v4 = std.simd.u8x16.load(src, a4)
+            let v5 = std.simd.u8x16.load(src, a5)
+            let v6 = std.simd.u8x16.load(src, a6)
+            let v7 = std.simd.u8x16.load(src, a7)
+            let o = i * 16
+            std.simd.u8x16.store(v0, mut out, o)
+            std.simd.u8x16.store(v1, mut out, o + 16)
+            std.simd.u8x16.store(v2, mut out, o + 32)
+            std.simd.u8x16.store(v3, mut out, o + 48)
+            std.simd.u8x16.store(v4, mut out, o + 64)
+            std.simd.u8x16.store(v5, mut out, o + 80)
+            std.simd.u8x16.store(v6, mut out, o + 96)
+            std.simd.u8x16.store(v7, mut out, o + 112)
+            i += 8
+        }
+        while i + 4 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            if (a0 | a1 | a2 | a3) > lim { break }
+            let v0 = std.simd.u8x16.load(src, a0)
+            let v1 = std.simd.u8x16.load(src, a1)
+            let v2 = std.simd.u8x16.load(src, a2)
+            let v3 = std.simd.u8x16.load(src, a3)
+            let o = i * 16
+            std.simd.u8x16.store(v0, mut out, o)
+            std.simd.u8x16.store(v1, mut out, o + 16)
+            std.simd.u8x16.store(v2, mut out, o + 32)
+            std.simd.u8x16.store(v3, mut out, o + 48)
+            i += 4
+        }
+        while i < n {
+            let a = cols[i].to_u64()
+            if a > lim { break }
+            std.simd.u8x16.store(std.simd.u8x16.load(src, a), mut out, i * 16)
+            i += 1
+        }
+        return
+    }
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let v0 = std.simd.u8x16.load(src, a0)
+        let v1 = std.simd.u8x16.load(src, a1)
+        let v2 = std.simd.u8x16.load(src, a2)
+        let v3 = std.simd.u8x16.load(src, a3)
+        let v4 = std.simd.u8x16.load(src, a4)
+        let v5 = std.simd.u8x16.load(src, a5)
+        let v6 = std.simd.u8x16.load(src, a6)
+        let v7 = std.simd.u8x16.load(src, a7)
+        let o = i * 16
+        std.simd.u8x16.store(v0, mut out, o)
+        std.simd.u8x16.store(v1, mut out, o + 16)
+        std.simd.u8x16.store(v2, mut out, o + 32)
+        std.simd.u8x16.store(v3, mut out, o + 48)
+        std.simd.u8x16.store(v4, mut out, o + 64)
+        std.simd.u8x16.store(v5, mut out, o + 80)
+        std.simd.u8x16.store(v6, mut out, o + 96)
+        std.simd.u8x16.store(v7, mut out, o + 112)
+        i += 8
+    }
+    while i + 4 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3) > lim { break }
+        let v0 = std.simd.u8x16.load(src, a0)
+        let v1 = std.simd.u8x16.load(src, a1)
+        let v2 = std.simd.u8x16.load(src, a2)
+        let v3 = std.simd.u8x16.load(src, a3)
+        let o = i * 16
+        std.simd.u8x16.store(v0, mut out, o)
+        std.simd.u8x16.store(v1, mut out, o + 16)
+        std.simd.u8x16.store(v2, mut out, o + 32)
+        std.simd.u8x16.store(v3, mut out, o + 48)
+        i += 4
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a), mut out, i * 16)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row32(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 32 || out.len() < n * 32 { return }
+    let lim = sl - 32
+    let i: u64 = 0
+    if flip == 0 {
+        while i + 4 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            if (a0 | a1 | a2 | a3) > lim { break }
+            let v0 = std.simd.u8x32.load(src, a0)
+            let v1 = std.simd.u8x32.load(src, a1)
+            let v2 = std.simd.u8x32.load(src, a2)
+            let v3 = std.simd.u8x32.load(src, a3)
+            let o = i * 32
+            std.simd.u8x32.store(v0, mut out, o)
+            std.simd.u8x32.store(v1, mut out, o + 32)
+            std.simd.u8x32.store(v2, mut out, o + 64)
+            std.simd.u8x32.store(v3, mut out, o + 96)
+            i += 4
+        }
+        while i < n {
+            let a = cols[i].to_u64()
+            if a > lim { break }
+            std.simd.u8x32.store(std.simd.u8x32.load(src, a), mut out, i * 32)
+            i += 1
+        }
+        return
+    }
+    while i + 4 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3) > lim { break }
+        let v0 = std.simd.u8x32.load(src, a0)
+        let v1 = std.simd.u8x32.load(src, a1)
+        let v2 = std.simd.u8x32.load(src, a2)
+        let v3 = std.simd.u8x32.load(src, a3)
+        let o = i * 32
+        std.simd.u8x32.store(v0, mut out, o)
+        std.simd.u8x32.store(v1, mut out, o + 32)
+        std.simd.u8x32.store(v2, mut out, o + 64)
+        std.simd.u8x32.store(v3, mut out, o + 96)
+        i += 4
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a), mut out, i * 32)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row64(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 64 || out.len() < n * 64 { return }
+    let lim = sl - 64
+    let i: u64 = 0
+    if flip == 0 {
+        while i + 4 <= n {
+            let a0 = cols[i].to_u64()
+            let a1 = cols[i + 1].to_u64()
+            let a2 = cols[i + 2].to_u64()
+            let a3 = cols[i + 3].to_u64()
+            if (a0 | a1 | a2 | a3) > lim { break }
+            let v0 = std.simd.u8x32.load(src, a0)
+            let v1 = std.simd.u8x32.load(src, a0 + 32)
+            let v2 = std.simd.u8x32.load(src, a1)
+            let v3 = std.simd.u8x32.load(src, a1 + 32)
+            let v4 = std.simd.u8x32.load(src, a2)
+            let v5 = std.simd.u8x32.load(src, a2 + 32)
+            let v6 = std.simd.u8x32.load(src, a3)
+            let v7 = std.simd.u8x32.load(src, a3 + 32)
+            let o = i * 64
+            std.simd.u8x32.store(v0, mut out, o)
+            std.simd.u8x32.store(v1, mut out, o + 32)
+            std.simd.u8x32.store(v2, mut out, o + 64)
+            std.simd.u8x32.store(v3, mut out, o + 96)
+            std.simd.u8x32.store(v4, mut out, o + 128)
+            std.simd.u8x32.store(v5, mut out, o + 160)
+            std.simd.u8x32.store(v6, mut out, o + 192)
+            std.simd.u8x32.store(v7, mut out, o + 224)
+            i += 4
+        }
+        while i < n {
+            let a = cols[i].to_u64()
+            if a > lim { break }
+            let o = i * 64
+            let v0 = std.simd.u8x32.load(src, a)
+            let v1 = std.simd.u8x32.load(src, a + 32)
+            std.simd.u8x32.store(v0, mut out, o)
+            std.simd.u8x32.store(v1, mut out, o + 32)
+            i += 1
+        }
+        return
+    }
+    while i + 4 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3) > lim { break }
+        let v0 = std.simd.u8x32.load(src, a0)
+        let v1 = std.simd.u8x32.load(src, a0 + 32)
+        let v2 = std.simd.u8x32.load(src, a1)
+        let v3 = std.simd.u8x32.load(src, a1 + 32)
+        let v4 = std.simd.u8x32.load(src, a2)
+        let v5 = std.simd.u8x32.load(src, a2 + 32)
+        let v6 = std.simd.u8x32.load(src, a3)
+        let v7 = std.simd.u8x32.load(src, a3 + 32)
+        let o = i * 64
+        std.simd.u8x32.store(v0, mut out, o)
+        std.simd.u8x32.store(v1, mut out, o + 32)
+        std.simd.u8x32.store(v2, mut out, o + 64)
+        std.simd.u8x32.store(v3, mut out, o + 96)
+        std.simd.u8x32.store(v4, mut out, o + 128)
+        std.simd.u8x32.store(v5, mut out, o + 160)
+        std.simd.u8x32.store(v6, mut out, o + 192)
+        std.simd.u8x32.store(v7, mut out, o + 224)
+        i += 4
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 64
+        let v0 = std.simd.u8x32.load(src, a)
+        let v1 = std.simd.u8x32.load(src, a + 32)
+        std.simd.u8x32.store(v0, mut out, o)
+        std.simd.u8x32.store(v1, mut out, o + 32)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row128(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 128 || out.len() < n * 128 { return }
+    let lim = sl - 128
+    let i: u64 = 0
+    while i < n {
+        let a = if flip == 0 { cols[i].to_u64() } else { cols[i].to_u64() ^ flip }
+        if a > lim { break }
+        let o = i * 128
+        let v0 = std.simd.u8x32.load(src, a)
+        let v1 = std.simd.u8x32.load(src, a + 32)
+        let v2 = std.simd.u8x32.load(src, a + 64)
+        let v3 = std.simd.u8x32.load(src, a + 96)
+        std.simd.u8x32.store(v0, mut out, o)
+        std.simd.u8x32.store(v1, mut out, o + 32)
+        std.simd.u8x32.store(v2, mut out, o + 64)
+        std.simd.u8x32.store(v3, mut out, o + 96)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_row256(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 256 || out.len() < n * 256 { return }
+    let lim = sl - 256
+    let i: u64 = 0
+    while i < n {
+        let a = if flip == 0 { cols[i].to_u64() } else { cols[i].to_u64() ^ flip }
+        if a > lim { break }
+        let o = i * 256
+        let v0 = std.simd.u8x32.load(src, a)
+        let v1 = std.simd.u8x32.load(src, a + 32)
+        let v2 = std.simd.u8x32.load(src, a + 64)
+        let v3 = std.simd.u8x32.load(src, a + 96)
+        let v4 = std.simd.u8x32.load(src, a + 128)
+        let v5 = std.simd.u8x32.load(src, a + 160)
+        let v6 = std.simd.u8x32.load(src, a + 192)
+        let v7 = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(v0, mut out, o)
+        std.simd.u8x32.store(v1, mut out, o + 32)
+        std.simd.u8x32.store(v2, mut out, o + 64)
+        std.simd.u8x32.store(v3, mut out, o + 96)
+        std.simd.u8x32.store(v4, mut out, o + 128)
+        std.simd.u8x32.store(v5, mut out, o + 160)
+        std.simd.u8x32.store(v6, mut out, o + 192)
+        std.simd.u8x32.store(v7, mut out, o + 224)
+        i += 1
+    }
+}
+
+/// 100%-safe, zero-`setjmp`, zero-`ud2`, zero-`__blood_trap*` AVX2 texture detile
+/// covering linear, pattern (`SW_4KB_*`, `SW_64KB_*`), and Xbox XOR (`_X`, `_T`) modes
+/// across chunk sizes 1, 2, 4, 8, 16, 32, 64, 128, and 256 bytes.
+/// `scratch` must hold at least `192 + width + 1` `u32` entries (first 192 hold XOR nibble LUTs).
+/// Returns 1 on success, 0 if unsupported or any slice is too short.
+@c_fn("victory_blood_detile_swizzle", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_detile_swizzle(
+    g: Geometry,
+    masks: [u32],
+    px: [u32],
+    py: [u32],
+    pz: [u32],
+    src: [u8],
+    mut dst: [u8],
+    mut luts: [u32],
+    mut cols: [u32],
+    row_pitch: u64,
+    depth_pitch: u64,
+) -> i32 {
+    if g.height == 0 || g.depth == 0 || g.width == 0 { return 1 }
+    if g.slab == 0 { return 0 }
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if g.kind == 0 {
+        let n = g.element_bytes.to_u64()
+        let row_bytes = g.width.to_u64() * n
+        let stride = g.pitch.to_u64() * n
+        if row_bytes > src_len || row_bytes > dst_len { return 0 }
+        let s_lim = src_len - row_bytes
+        let d_lim = dst_len - row_bytes
+        let z: u32 = 0
+        while z < g.depth {
+            let zs = g.first + z
+            let base = (zs / g.slab).to_u64() * g.slice_size + g.mip_offset
+            let z_row = z.to_u64() * depth_pitch
+            let y: u32 = 0
+            while y < g.height {
+                let from = base + y.to_u64() * stride
+                let row = z_row + y.to_u64() * row_pitch
+                if from > s_lim || row > d_lim { return 0 }
+                ds_copy_inline(src, from, mut dst, row, row_bytes)
+                y += 1
+            }
+            z += 1
+        }
+        return 1
+    }
+    if g.block_w == 0 || g.block_h == 0 || g.block_log2 > 31 || cols.len() < g.width.to_u64() + 1 {
+        return 0
+    }
+    let c = if g.kind == 2 {
+        ds_fill_columns_xor(g, masks, mut cols, mut luts)
+    } else if g.kind == 1 {
+        ds_fill_columns_pat(g, px, mut cols)
+    } else {
+        return 0
+    }
+    let fixed = c.size == 1
+        || c.size == 2
+        || c.size == 4
+        || c.size == 8
+        || c.size == 16
+        || c.size == 32
+        || c.size == 64
+        || c.size == 128
+        || c.size == 256
+    if !fixed { return 0 }
+    let bits = g.block_log2.to_u64()
+    let body = if c.last == c.size { c.count } else { c.count - 1 }
+    let has_tail = body < c.count
+    let body_bytes = body * c.size
+    let total_bytes = body_bytes + (if has_tail { c.last } else { 0 })
+    let max_off = if body > 0 { c.furthest + c.size } else { 0 }
+    if has_tail {
+        let tail_off = c.furthest_last + c.last
+        if tail_off > max_off { max_off = tail_off }
+    }
+    if max_off > src_len || total_bytes > dst_len { return 0 }
+    let src_limit = src_len - max_off
+    let dst_limit = dst_len - total_bytes
+    let blocks = (g.pitch / g.block_w).to_u64()
+    let bh = g.block_h
+    let bh_pow2 = (bh & (bh - 1)) == 0
+    let bh_shift = bh.trailing_zeros()
+    let bh_mask = bh - 1
+    let slab = g.slab
+    let slab_pow2 = (slab & (slab - 1)) == 0
+    let slab_shift = slab.trailing_zeros()
+    let slab_mask = slab - 1
+    let pyl = py.len()
+    let pzl = pz.len()
+    if body > cols.len() { return 0 }
+    let cols_body = cols[0..body]
+    let z: u32 = 0
+    while z < g.depth {
+        let zs = g.first + z
+        let z_slice = if slab_pow2 { zs >> slab_shift } else { zs / slab }
+        let base = z_slice.to_u64() * g.slice_size + g.mip_offset
+        let z_row = z.to_u64() * depth_pitch
+        let pz_val: u32 = 0
+        let z_flip: u64 = 0
+        if g.kind == 2 {
+            z_flip = if zs < 65536 {
+                ds_lut_lookup(luts, 128, zs)
+            } else {
+                ds_xor_offset_axis(masks, bits, zs, 2)
+            }
+        } else {
+            let zi = (if slab_pow2 { zs & slab_mask } else { zs % slab }).to_u64()
+            if zi >= pzl { return 0 }
+            pz_val = pz[zi]
+        }
+        let y: u32 = 0
+        while y < g.height {
+            let row = z_row + y.to_u64() * row_pitch
+            let ys = y + g.tail_y
+            let y_blk = if bh_pow2 { ys >> bh_shift } else { ys / bh }
+            let from = base + ((y_blk.to_u64() * blocks) << bits)
+            let flip: u64 = 0
+            if g.kind == 2 {
+                let y_xor = if ys < 65536 {
+                    ds_lut_lookup(luts, 64, ys)
+                } else {
+                    ds_xor_offset_axis(masks, bits, ys, 1)
+                }
+                flip = y_xor ^ z_flip
+            } else {
+                let yi = (if bh_pow2 { ys & bh_mask } else { ys % bh }).to_u64()
+                if yi >= pyl { return 0 }
+                from += (py[yi] | pz_val).to_u64()
+            }
+            if from > src_limit || row > dst_limit { return 0 }
+            let row_end = row + body_bytes
+            if row_end < row || row_end > dst_len || from > src_len { return 0 }
+            let src_win = src[from..src_len]
+            match c.size {
+                1 => ds_row1(src_win, mut dst[row..row_end], cols_body, flip)
+                2 => ds_row2(src_win, mut dst[row..row_end], cols_body, flip)
+                4 => ds_row4(src_win, mut dst[row..row_end], cols_body, flip)
+                8 => ds_row8(src_win, mut dst[row..row_end], cols_body, flip)
+                16 => ds_row16(src_win, mut dst[row..row_end], cols_body, flip)
+                32 => ds_row32(src_win, mut dst[row..row_end], cols_body, flip)
+                64 => ds_row64(src_win, mut dst[row..row_end], cols_body, flip)
+                128 => ds_row128(src_win, mut dst[row..row_end], cols_body, flip)
+                _ => ds_row256(src_win, mut dst[row..row_end], cols_body, flip)
+            }
+            if has_tail {
+                let tail_at = from + (c.tail_col ^ flip)
+                let tail_dst = row + body_bytes
+                ds_copy_inline(src, tail_at, mut dst, tail_dst, c.last)
+            }
+            y += 1
+        }
+        z += 1
+    }
+    1
+}
+
+/// 100%-safe, zero-`setjmp`, zero-`ud2`, zero-`__blood_trap*` AVX2 row packer for staging
+/// buffers and CPU-mapped linear textures (`rows` of `row_bytes`, strided by `src_pitch` -> `dst_pitch`).
+/// Returns 1 on success, 0 if any slice is too short or pitches overflow.
+@c_fn("victory_blood_pack_rows", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pack_rows(
+    src: [u8],
+    mut dst: [u8],
+    rows: u64,
+    row_bytes: u64,
+    src_pitch: u64,
+    dst_pitch: u64,
+) -> i32 {
+    if rows == 0 || row_bytes == 0 { return 1 }
+    let sl = src.len()
+    let dl = dst.len()
+    if row_bytes > sl || row_bytes > dl { return 0 }
+    if src_pitch == row_bytes && dst_pitch == row_bytes {
+        let total = rows * row_bytes
+        if total / row_bytes != rows || total > sl || total > dl { return 0 }
+        let _ = std.slice.copy_bytes(mut dst[0..total], src[0..total])
+        return 1
+    }
+    let last = rows - 1
+    let src_span = last * src_pitch
+    if last > 0 && src_pitch > 0 && src_span / src_pitch != last { return 0 }
+    let src_need = src_span + row_bytes
+    if src_need < src_span || src_need > sl { return 0 }
+    let dst_span = last * dst_pitch
+    if last > 0 && dst_pitch > 0 && dst_span / dst_pitch != last { return 0 }
+    let dst_need = dst_span + row_bytes
+    if dst_need < dst_span || dst_need > dl { return 0 }
+    let r: u64 = 0
+    let so: u64 = 0
+    let doff: u64 = 0
+    let s_lim = sl - row_bytes
+    let d_lim = dl - row_bytes
+    if (row_bytes & 255) == 0 && row_bytes >= 256 && row_bytes <= 8192 {
+        let s_lim256 = sl - 256
+        let d_lim256 = dl - 256
+        while r < rows {
+            if so > s_lim || doff > d_lim { return 0 }
+            let i: u64 = 0
+            while i < row_bytes {
+                let sp = so + i
+                let dp = doff + i
+                if sp > s_lim256 || dp > d_lim256 { break }
+                let v0 = std.simd.u8x32.load(src, sp)
+                let v1 = std.simd.u8x32.load(src, sp + 32)
+                let v2 = std.simd.u8x32.load(src, sp + 64)
+                let v3 = std.simd.u8x32.load(src, sp + 96)
+                let v4 = std.simd.u8x32.load(src, sp + 128)
+                let v5 = std.simd.u8x32.load(src, sp + 160)
+                let v6 = std.simd.u8x32.load(src, sp + 192)
+                let v7 = std.simd.u8x32.load(src, sp + 224)
+                std.simd.u8x32.store(v0, mut dst, dp)
+                std.simd.u8x32.store(v1, mut dst, dp + 32)
+                std.simd.u8x32.store(v2, mut dst, dp + 64)
+                std.simd.u8x32.store(v3, mut dst, dp + 96)
+                std.simd.u8x32.store(v4, mut dst, dp + 128)
+                std.simd.u8x32.store(v5, mut dst, dp + 160)
+                std.simd.u8x32.store(v6, mut dst, dp + 192)
+                std.simd.u8x32.store(v7, mut dst, dp + 224)
+                i += 256
+            }
+            so += src_pitch
+            doff += dst_pitch
+            r += 1
+        }
+    } else if (row_bytes & 127) == 0 && row_bytes >= 128 && row_bytes <= 8192 {
+        let s_lim128 = sl - 128
+        let d_lim128 = dl - 128
+        while r < rows {
+            if so > s_lim || doff > d_lim { return 0 }
+            let i: u64 = 0
+            while i < row_bytes {
+                let sp = so + i
+                let dp = doff + i
+                if sp > s_lim128 || dp > d_lim128 { break }
+                let v0 = std.simd.u8x32.load(src, sp)
+                let v1 = std.simd.u8x32.load(src, sp + 32)
+                let v2 = std.simd.u8x32.load(src, sp + 64)
+                let v3 = std.simd.u8x32.load(src, sp + 96)
+                std.simd.u8x32.store(v0, mut dst, dp)
+                std.simd.u8x32.store(v1, mut dst, dp + 32)
+                std.simd.u8x32.store(v2, mut dst, dp + 64)
+                std.simd.u8x32.store(v3, mut dst, dp + 96)
+                i += 128
+            }
+            so += src_pitch
+            doff += dst_pitch
+            r += 1
+        }
+    } else if row_bytes >= 256 {
+        while r < rows {
+            if so > s_lim || doff > d_lim { return 0 }
+            let _ = std.slice.copy_bytes(mut dst[doff..doff + row_bytes], src[so..so + row_bytes])
+            so += src_pitch
+            doff += dst_pitch
+            r += 1
+        }
+    } else {
+        while r < rows {
+            ds_copy_inline(src, so, mut dst, doff, row_bytes)
+            so += src_pitch
+            doff += dst_pitch
+            r += 1
+        }
+    }
+    1
+}
+
+extern service DetileSwizzleSyms {
+    @c_symbol("victory_blood_detile_swizzle")
+    fn detile_swizzle() -> std.ffi.CFn<fn(Geometry, [u32], [u32], [u32], [u32], [u8], mut [u8], mut [u32], mut [u32], u64, u64) -> i32>
+
+    @c_symbol("victory_blood_pack_rows")
+    fn pack_rows() -> std.ffi.CFn<fn([u8], mut [u8], u64, u64, u64, u64) -> i32>
+}
+
+@export("victory_blood_detile_swizzle_anchor")
+pub fn victory_blood_detile_swizzle_anchor() -> u64 needs { DetileSwizzleSyms } {
+    std.ffi.CFn.raw(DetileSwizzleSyms.detile_swizzle()) ^ std.ffi.CFn.raw(DetileSwizzleSyms.pack_rows())
+}

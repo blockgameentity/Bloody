@@ -40,7 +40,9 @@ impl Place {
         if self.pitch == self.row {
             return Cow::Borrowed(level);
         }
-        Cow::Owned(level.chunks(self.pitch).flat_map(|r| &r[..self.row]).copied().collect())
+        let mut out = vec![0u8; self.row * self.rows];
+        super::super::detile::pack_rows(level, &mut out, self.rows, self.row, self.pitch, self.row);
+        Cow::Owned(out)
     }
 }
 
