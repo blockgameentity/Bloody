@@ -185,6 +185,16 @@ trait SegmentSink {
         false
     }
     fn issue_segment(&mut self, pending: Pending);
+    /// Whether cutting a submission may fuse segment issue and wait under one lock.
+    fn fuse_cut_wait(&self) -> bool {
+        false
+    }
+    /// Issues `pending` and immediately queues a wait on `(fence, value)` (in that order).
+    /// Returns `true` when the wait was already queued; `false` if the caller must still call `queue_wait`.
+    fn issue_then_wait(&mut self, pending: Pending, _fence: usize, _value: u64, _now: u64) -> bool {
+        self.issue_segment(pending);
+        false
+    }
 }
 
 struct LiveSink {
@@ -218,6 +228,24 @@ impl SegmentSink for LiveSink {
     fn issue_segment(&mut self, pending: Pending) {
         if let Some(ticket) = self.shared.xq().submit_pending(self.queue, self.lane, self.value_wait, pending) {
             crate::queue_issue::issue(self.shared, ticket);
+        }
+    }
+
+    fn fuse_cut_wait(&self) -> bool {
+        victory_vulkan::presenter::pacing_smooth_on() && crate::record::xqueue::async_on()
+    }
+
+    fn issue_then_wait(&mut self, pending: Pending, fence: usize, value: u64, now: u64) -> bool {
+        match self
+            .shared
+            .xq()
+            .submit_pending_then_wait(self.queue, self.lane, self.value_wait, pending, fence, value, now)
+        {
+            Some(ticket) => {
+                crate::queue_issue::issue(self.shared, ticket);
+                false
+            }
+            None => true,
         }
     }
 }
@@ -262,7 +290,8 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                      tables: &mut Option<Vec<(u32, u64)>>,
                      active_waits: &mut Vec<(usize, u64)>,
                      queued_wait: bool,
-                     last: bool| {
+                     last: bool,
+                     fuse_wait: Option<(usize, u64, u64)>| -> bool {
         active_waits.clear();
         // Short-circuit empty/state-only submissions when nothing waits/writes:
         // carry the published root-parameter slices directly on an already-completed value.
@@ -280,7 +309,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             {
                 sink.carry_slices(&s, lane, done);
             }
-            return;
+            return false;
         }
         let has_pending_slices = last && slices.as_ref().is_some_and(|s| !s.is_empty());
         // Skip genuinely empty segments unless carrying final slices or an initial no-op marker.
@@ -290,7 +319,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             && !has_pending_slices
             && (issued_any || !last)
         {
-            return;
+            return false;
         }
         issued_any = true;
         // The root-parameter slices go with the last segment: it is issued last, and a slice is
@@ -312,7 +341,12 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             ahead: None,
             called: crate::ab::frames::called(),
         };
-        sink.issue_segment(pending);
+        if let Some((fence, value, now)) = fuse_wait {
+            sink.issue_then_wait(pending, fence, value, now)
+        } else {
+            sink.issue_segment(pending);
+            false
+        }
     };
 
     let label_points = sink.label_points();
@@ -355,13 +389,18 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                 (fence, value, now)
             };
             let flushed = !segment.is_empty() || has_ordered_writes(&writes) || !skin.is_empty();
-            if flushed {
+            let wait_fused = if flushed {
                 cuts += 1;
-                flush(sink, &mut segment, &mut writes, &mut skin, &mut tables, &mut active_waits, queued_wait, false);
-            }
+                let fuse = sink.fuse_cut_wait().then_some((fence, value, now));
+                flush(sink, &mut segment, &mut writes, &mut skin, &mut tables, &mut active_waits, queued_wait, false, fuse)
+            } else {
+                false
+            };
             // Only re-read after a flush (an earlier segment just issued or another queue may have
             // written it while flushing).
-            let (fence, value, now) = if flushed {
+            let (fence, value, now) = if wait_fused {
+                (fence, value, now)
+            } else if flushed {
                 if label_points {
                     let known = sink.label_known(fence, value);
                     if known || wait.is_met() {
@@ -380,7 +419,9 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                 (fence, value, now)
             };
             queued_wait = true;
-            sink.queue_wait(fence, value, now);
+            if !wait_fused {
+                sink.queue_wait(fence, value, now);
+            }
             if let Some((_, existing)) = active_waits.iter_mut().find(|(f, _)| *f == fence) {
                 *existing = (*existing).max(value);
             } else {
@@ -398,7 +439,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             push_write(&mut writes, &mut active_waits, (w.0, w.1, w.2));
         }
     }
-    flush(sink, &mut segment, &mut writes, &mut skin, &mut tables, &mut active_waits, queued_wait, true);
+    flush(sink, &mut segment, &mut writes, &mut skin, &mut tables, &mut active_waits, queued_wait, true, None);
     cuts
 }
 

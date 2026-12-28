@@ -124,23 +124,33 @@ impl Presenter {
         }
         let filter = self.blit_filter(source.format)?;
         let device = self.device.device().clone();
-        // SAFETY: the fence is ours and its last signal is waited for here.
-        unsafe { device.wait_for_fences(&[self.in_flight], true, u64::MAX) }
-            .map_err(|e| format!("vkWaitForFences: {e}"))?;
-
-        let waiting = Instant::now();
-        let acquired = self.acquire_for_blit(&device)?;
-        let blocked = waiting.elapsed();
-        let Some((index, acquire_status)) = acquired else {
-            // The display held every image past the deadline: this frame is
-            // not shown, the title goes on (and so does the queue).
-            self.stats.dropped += 1;
-            self.stats.publish(self.size);
-            return Ok(Status::NotReady);
+        let smooth = super::pacing_smooth_on()
+            && super::smooth::nonblocking_mode(self.swapchain.present_mode());
+        let (began_wait, index, acquire_status) = if smooth {
+            let Some((blocked, index, acquire_status)) = self.smooth_begin_frame(&device, window)?
+            else {
+                return Ok(Status::NotReady);
+            };
+            (blocked, index, acquire_status)
+        } else {
+            // SAFETY: the fence is ours and its last signal is waited for here.
+            unsafe { device.wait_for_fences(&[self.in_flight], true, u64::MAX) }
+                .map_err(|e| format!("vkWaitForFences: {e}"))?;
+            let waiting = Instant::now();
+            let Some((index, acquire_status)) = self.acquire_for_blit(&device)? else {
+                // The display held every image past the deadline: this frame is
+                // not shown, the title goes on (and so does the queue).
+                self.stats.dropped += 1;
+                self.stats.publish(self.size);
+                return Ok(Status::NotReady);
+            };
+            let blocked = waiting.elapsed();
+            // The semaphore this image's present waits on is free again only when that
+            // present has released it.
+            self.settle_present_fence(index)?;
+            (blocked, index, acquire_status)
         };
-        // The semaphore this image's present waits on is free again only when that
-        // present has released it.
-        self.settle_present_fence(index)?;
+        let blocked = began_wait;
         let Some(&buffer) = self.buffers.get(index) else {
             return Err(format!("no command buffer for image {index}"));
         };
@@ -164,6 +174,10 @@ impl Presenter {
             self.in_flight,
         )?;
         let extras = self.present_extras(index);
+        if smooth {
+            drop(queue);
+            return self.smooth_finish_frame(index, extras, acquire_status, began, blocked);
+        }
         let present = self.swapchain.present_with(
             self.device.queue(),
             index as u32,

@@ -540,3 +540,42 @@ fn each_segment_knows_the_slices_of_its_own_lists() {
         assert!(sink.segments[..2].iter().all(|s| s.slices.is_empty()));
     }
 }
+
+#[test]
+fn fused_cut_wait_preserves_exact_segment_wait_order_and_slices() {
+    #[derive(Default)]
+    struct FusedSink { events: Vec<String>, fused_calls: usize, last_slices: Vec<(u32, u64)> }
+    impl SegmentSink for FusedSink {
+        fn completed_for(&self, _: QueueLane) -> Option<u64> { None }
+        fn carry_slices(&mut self, _: &[(u32, u64)], _: QueueLane, _: u64) {}
+        fn queue_wait(&mut self, fence: usize, value: u64, _now: u64) { self.events.push(format!("W:{fence:#x}:{value}")); }
+        fn issue_segment(&mut self, pending: Pending) {
+            self.last_slices = pending.slices;
+            self.events.push(format!("S:{}", pending.lists));
+        }
+        fn fuse_cut_wait(&self) -> bool { true }
+        fn issue_then_wait(&mut self, pending: Pending, fence: usize, value: u64, _now: u64) -> bool {
+            self.fused_calls += 1;
+            self.events.push(format!("FUSED_S:{}_W:{fence:#x}:{value}", pending.lists));
+            true
+        }
+    }
+    let addr = 0x4000_0000u64;
+    let fence = TestWait::label_fence(addr);
+    let inputs = vec![
+        ListInput { stream: draw_stream(), waits: Vec::new(), ordered_writes: Vec::new(), skin: Vec::new(), tables: None },
+        ListInput {
+            stream: draw_stream(),
+            waits: vec![TestWait { seq: 1, addr, value: 42, met: false, now: 10 }],
+            ordered_writes: Vec::new(),
+            skin: Vec::new(),
+            tables: None,
+        },
+    ];
+    let mut sink = FusedSink::default();
+    let slices = vec![(1, 5), (2, 9)];
+    let cuts = submit_planned(&mut sink, QueueLane::Graphics, 0, true, inputs, slices.clone(), Default::default(), None, 0);
+    assert_eq!((cuts, sink.fused_calls), (1, 1));
+    assert_eq!(sink.events, vec![format!("FUSED_S:1_W:{fence:#x}:42"), "S:1".to_string()]);
+    assert_eq!(sink.last_slices, slices);
+}

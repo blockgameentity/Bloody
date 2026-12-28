@@ -24,11 +24,13 @@ mod capture;
 mod overlay;
 mod overlay_spv;
 mod retire;
+mod smooth;
 pub mod stats;
 mod stream;
 
 pub use blit::Source;
 pub use retire::Switch;
+pub use smooth::pacing_smooth_on;
 
 /// A swapchain, the command buffers that draw into it, and the semaphores
 /// that order the frames.
@@ -75,6 +77,8 @@ pub struct Presenter {
     overlay: Option<overlay::OverlayRenderer>,
     /// Cached `(format, filter)` result from `get_physical_device_format_properties`.
     blit_filter_cache: Option<(vk::Format, vk::Filter)>,
+    /// Dedicated background present worker (`VICTORY_PACING_SMOOTH=1`).
+    smooth: smooth::SmoothPresent,
     /// The surface, when this presenter made it (a window's): destroyed
     /// after the swapchain and before the device, which is the order its
     /// declaration gives. A struct drops its fields top to bottom, so the
@@ -187,6 +191,7 @@ impl Presenter {
             pending_acquire: None,
             overlay: None,
             blit_filter_cache: None,
+            smooth: smooth::SmoothPresent::default(),
             owned,
         };
         presenter.stats.mode = format!("{:?}", presenter.swapchain.present_mode());
@@ -484,6 +489,8 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        // Drain any queued background presents before waiting or destroying semaphores/swapchain.
+        self.smooth.drain();
         // SAFETY: the device is idle-able and ours; the fence makes sure no
         // submission is still running before anything is freed. The handle
         // is cloned so `release` can still take `&mut self`.

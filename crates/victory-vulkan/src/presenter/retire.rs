@@ -126,10 +126,33 @@ impl Presenter {
         Ok(())
     }
 
+    /// Waits for image `index`'s last present to have let go of its semaphore,
+    /// or returns `Ok(false)` immediately when still busy (`VICTORY_PACING_SMOOTH=1`).
+    pub(super) fn try_settle_present_fence(&mut self, index: usize) -> Result<bool, String> {
+        if !self.fence_busy.get(index).copied().unwrap_or(false) {
+            return Ok(true);
+        }
+        let fence = self.fences[index];
+        let device = self.device.device();
+        // SAFETY: the fence is ours and was submitted with a present.
+        match unsafe { device.get_fence_status(fence) } {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => return Err(format!("vkGetFenceStatus (present): {e}")),
+        }
+        // SAFETY: signalled above, and no present names it now.
+        unsafe { device.reset_fences(&[fence]) }
+            .map_err(|e| format!("vkResetFences (present): {e}"))?;
+        self.fence_busy[index] = false;
+        Ok(true)
+    }
+
     /// Everything the swapchain about to be replaced still has in flight, waited
     /// for: the last submission and every present that has not released its
     /// image. Without present fences that is the whole queue.
     pub(super) fn retire_old(&mut self) -> Result<(), String> {
+        // Ensure no background `vkQueuePresentKHR` still references the old swapchain or its semaphores.
+        self.smooth.drain();
         let waited = Instant::now();
         if self.maintenance && fences_wanted() {
             let device = self.device.device();

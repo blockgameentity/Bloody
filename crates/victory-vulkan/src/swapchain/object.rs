@@ -436,8 +436,36 @@ impl Swapchain {
         )
     }
 
+    /// Lightweight cloneable handle for presenting on a background worker thread.
+    /// Caller must drain all queued presents before dropping the `Swapchain` or its semaphores.
+    pub(crate) fn present_handle(&self) -> PresentHandle {
+        PresentHandle {
+            loader: self.loader.clone(),
+            handle: self.handle,
+        }
+    }
+
     /// [`Swapchain::present`] with a fence, a mode and an id.
     pub fn present_with(
+        &self,
+        queue: vk::Queue,
+        index: u32,
+        wait: vk::Semaphore,
+        extras: super::maintenance::PresentExtras,
+    ) -> Result<Status, String> {
+        self.present_handle().present_with(queue, index, wait, extras)
+    }
+}
+
+/// Cloneable swapchain presentation handle for [`crate::presenter::smooth`].
+#[derive(Clone)]
+pub(crate) struct PresentHandle {
+    loader: ash::khr::swapchain::Device,
+    handle: vk::SwapchainKHR,
+}
+
+impl PresentHandle {
+    pub(crate) fn present_with(
         &self,
         queue: vk::Queue,
         index: u32,

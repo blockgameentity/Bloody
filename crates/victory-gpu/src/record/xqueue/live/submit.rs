@@ -88,6 +88,20 @@ fn async_caps_bound_submissions_and_preserve_slice_overrides() {
     assert_eq!(caps(Some(161), None), (160, 16384));
 }
 
+/// Hold-aware admission timeout: under `VICTORY_PACING_SMOOTH=1`, keep the held-queue
+/// timeout short (`2 ms` vs `20 ms`) so a submitting thread carrying the label write that
+/// lifts the hold is not stalled for 20 ms at a time (`r200-base`: 12 timeouts, 240 ms).
+#[inline]
+pub(super) fn admit_limit(has_holds: bool, smooth: bool) -> Duration {
+    if !has_holds {
+        Duration::from_millis(2000)
+    } else if smooth {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(20)
+    }
+}
+
 impl<P: Send + 'static> Live<P> {
     /// Waits (bounded) until an async submission of `weight` slices fits under the caps, so the
     /// title cannot run so far ahead of the issue that it laps the root-parameter ring.
@@ -103,7 +117,7 @@ impl<P: Send + 'static> Live<P> {
         let began = Instant::now();
         // A held queue's backlog is what is in the way when a *later* submission of this very thread
         // would lift the hold (a label it writes): wait only briefly then, and go over the cap.
-        let limit = if !st.model.has_holds() { Duration::from_millis(2000) } else { Duration::from_millis(20) };
+        let limit = admit_limit(st.model.has_holds(), victory_vulkan::presenter::pacing_smooth_on());
         let deadline = began + limit;
         st.space_waiters += 1;
         while st.model.over_cap(weight, max_subs, max_weight) {
@@ -181,6 +195,106 @@ impl Live<crate::queue_issue::Pending> {
         self.submit_pending_in(Mode::process(), queue, lane, value_wait, payload)
     }
 
+    /// Enqueues `payload` while holding `st`. Returns `(ticket, needs_kick)`:
+    /// `needs_kick` is false when `payload` merged into an already-queued tail.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_locked(
+        &'static self,
+        st: &mut MutexGuard<'_, State<crate::queue_issue::Pending>>,
+        mode: Mode,
+        queue: QueueId,
+        lane: QueueLane,
+        value_wait: bool,
+        payload: crate::queue_issue::Pending,
+        weight: u64,
+    ) -> (Option<Ticket<crate::queue_issue::Pending>>, bool) {
+        let Mode { asynchronous, copy_coalesce, merge, merge_value_wait, max_lists } = mode;
+        let copies = copy_coalesce && !value_wait && batch::eligible(&payload);
+        let allow_vw = self.precise && merge_value_wait;
+        let merging = merge && (!value_wait || allow_vw);
+        let mergeable = copies || merging;
+        if asynchronous {
+            self.admit(st, weight);
+        }
+        if mergeable
+            && let Some((prev, prev_vw, epoch)) = st.model.merge_tail(queue, lane, value_wait, allow_vw)
+        {
+            if copies && batch::eligible(prev) && prev.queue_kind == payload.queue_kind {
+                batch::append(prev, payload);
+                st.model.charge_merge(epoch, weight);
+                COALESCED.fetch_add(1, Relaxed);
+                return (None, false);
+            }
+            if merging && batch::mergeable(prev, &payload, max_lists) {
+                MERGED.fetch_add(1, Relaxed);
+                MERGED_LISTS.fetch_add(payload.streams.len() as u64, Relaxed);
+                batch::append_merged(prev, payload);
+                *prev_vw |= value_wait;
+                st.model.charge_merge(epoch, weight);
+                return (None, false);
+            }
+        }
+        if asynchronous {
+            ASYNC_SUBMITS.fetch_add(1, Relaxed);
+            st.model.submit_deferred(queue, lane, value_wait, payload, weight);
+            return (None, true);
+        }
+        let admit = st.model.submit_weighted(queue, lane, value_wait, payload, if present::defer_wanted() { weight } else { 0 });
+        match admit {
+            Admit::Now(t) => (Some(t), true),
+            Admit::Held => (None, true),
+        }
+    }
+
+    /// Submits `payload` and queues a wait on `(fence, value)` atomically under a single
+    /// `STATE_LOCK` and `kick()` when queued/async (`VICTORY_PACING_SMOOTH=1`).
+    /// On the synchronous path (`Some(ticket)`), callers must issue `ticket` before calling `wait`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn submit_pending_then_wait(
+        &'static self,
+        queue: QueueId,
+        lane: QueueLane,
+        value_wait: bool,
+        payload: crate::queue_issue::Pending,
+        fence: FenceId,
+        value: u64,
+        cpu: u64,
+    ) -> Option<Ticket<crate::queue_issue::Pending>> {
+        self.submit_pending_then_wait_in(Mode::process(), queue, lane, value_wait, payload, fence, value, cpu)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::record::xqueue) fn submit_pending_then_wait_in(
+        &'static self,
+        mode: Mode,
+        queue: QueueId,
+        lane: QueueLane,
+        value_wait: bool,
+        payload: crate::queue_issue::Pending,
+        fence: FenceId,
+        value: u64,
+        cpu: u64,
+    ) -> Option<Ticket<crate::queue_issue::Pending>> {
+        if !mode.asynchronous {
+            let ticket = self.submit_pending_in(mode, queue, lane, value_wait, payload);
+            if ticket.is_none() {
+                self.wait(queue, fence, value, cpu);
+            }
+            return ticket;
+        }
+        let weight = payload.slices.len() as u64 + 1;
+        let mut st = self.st();
+        let (ticket, _needs_kick) = self.enqueue_locked(&mut st, mode, queue, lane, value_wait, payload, weight);
+        debug_assert!(ticket.is_none());
+        let cpu = if self.precise && self.holds && labels::unattributed(fence) { 0 } else { cpu };
+        if st.model.wait(queue, fence, value, cpu, self.holds) {
+            let hold = st.model.hold_id(queue);
+            st.clocks.see(queue, hold, Instant::now());
+        }
+        self.kick(&mut st);
+        None
+    }
+
     /// [`submit_pending`](Self::submit_pending) under an explicit `mode` (the process's, or a test's).
     pub(in crate::record::xqueue) fn submit_pending_in(
         &'static self,
@@ -190,7 +304,7 @@ impl Live<crate::queue_issue::Pending> {
         value_wait: bool,
         payload: crate::queue_issue::Pending,
     ) -> Option<Ticket<crate::queue_issue::Pending>> {
-        let Mode { asynchronous, copy_coalesce, merge, merge_value_wait, max_lists } = mode;
+        let Mode { asynchronous, copy_coalesce, merge, merge_value_wait, max_lists: _ } = mode;
         let copies = copy_coalesce && !value_wait && batch::eligible(&payload);
         let allow_vw = self.precise && merge_value_wait;
         let merging = merge && (!value_wait || allow_vw);
@@ -200,44 +314,11 @@ impl Live<crate::queue_issue::Pending> {
         }
         let weight = payload.slices.len() as u64 + 1;
         let mut st = self.st();
-        if asynchronous {
-            self.admit(&mut st, weight);
-        }
-        if mergeable
-            && let Some((prev, prev_vw, epoch)) = st.model.merge_tail(queue, lane, value_wait, allow_vw)
-        {
-            // Every adjacent pair is checked here under the model lock. At pop time
-            // the same pair can only be wider or have additional writes. Popping
-            // through a Wait, Signal or callback would lose its ordering boundary.
-            // Already queued and kicked. No new epoch is needed: the old one
-            // remains outstanding until the single combined ticket issues.
-            if copies && batch::eligible(prev) && prev.queue_kind == payload.queue_kind {
-                batch::append(prev, payload);
-                st.model.charge_merge(epoch, weight);
-                COALESCED.fetch_add(1, Relaxed);
-                return None;
-            }
-            if merging && batch::mergeable(prev, &payload, max_lists) {
-                MERGED.fetch_add(1, Relaxed);
-                MERGED_LISTS.fetch_add(payload.streams.len() as u64, Relaxed);
-                batch::append_merged(prev, payload);
-                *prev_vw |= value_wait;
-                st.model.charge_merge(epoch, weight);
-                return None;
-            }
-        }
-        if asynchronous {
-            ASYNC_SUBMITS.fetch_add(1, Relaxed);
-            st.model.submit_deferred(queue, lane, value_wait, payload, weight);
+        let (ticket, needs_kick) = self.enqueue_locked(&mut st, mode, queue, lane, value_wait, payload, weight);
+        if needs_kick {
             self.kick(&mut st);
-            return None;
         }
-        let admit = st.model.submit_weighted(queue, lane, value_wait, payload, if present::defer_wanted() { weight } else { 0 });
-        self.kick(&mut st);
-        match admit {
-            Admit::Now(t) => Some(t),
-            Admit::Held => None,
-        }
+        ticket
     }
 }
 
@@ -267,4 +348,88 @@ fn merge_value_wait_defaults_on_with_zero_rollback() {
     for off in ["0", " off ", "false"] {
         assert!(!merge_value_wait_setting(Some(off)));
     }
+}
+
+#[test]
+fn admit_limit_shortens_held_wait_only_when_smooth() {
+    assert_eq!(admit_limit(false, false), Duration::from_millis(2000));
+    assert_eq!(admit_limit(false, true), Duration::from_millis(2000));
+    assert_eq!(admit_limit(true, false), Duration::from_millis(20));
+    assert_eq!(admit_limit(true, true), Duration::from_millis(2));
+}
+
+#[test]
+fn submit_pending_then_wait_orders_merged_tail_before_hold_without_deadlock() {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicUsize;
+
+    static ORDER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    static NEXT_VAL: AtomicU64 = AtomicU64::new(1);
+    static LIVE: OnceLock<&'static Live<crate::queue_issue::Pending>> = OnceLock::new();
+    static ISSUED_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+    fn issue_stub(t: Ticket<crate::queue_issue::Pending>) {
+        let mut out = ORDER.lock();
+        for &(tag, _) in &t.payload.slices {
+            out.push(u64::from(tag));
+        }
+        drop(out);
+        ISSUED_COUNT.fetch_add(1, Relaxed);
+        let val = NEXT_VAL.fetch_add(1, Relaxed);
+        LIVE.get().unwrap().issued(t.queue, t.lane, t.epoch, t.waits, Some(val));
+    }
+
+    fn pending(tag: u32) -> crate::queue_issue::Pending {
+        crate::queue_issue::Pending {
+            streams: vec![victory_vulkan::stream::Stream::new()],
+            queue_kind: 0,
+            lists: 1,
+            slices: vec![(tag, 0)],
+            tables: None,
+            heap_writes: Default::default(),
+            enter_us: None,
+            between_us: 0,
+            planned_us: 0,
+            writes: Vec::new(),
+            skin: Vec::new(),
+            tile_writes: None,
+            stamp_ticket: 0,
+            ahead: None,
+            called: Default::default(),
+        }
+    }
+
+    ORDER.lock().clear();
+    let l = LIVE.get_or_init(|| Box::leak(Box::new(Live::new(true, issue_stub, |_, _, _| {}))));
+    let mode = Mode {
+        asynchronous: true,
+        copy_coalesce: false,
+        merge: true,
+        merge_value_wait: true,
+        max_lists: 24,
+    };
+    let q = 0x7700;
+    let fence = 0xDEAD_BEEFu64 as usize;
+    // Queue seg0, then fuse seg1 (merges into seg0!) + wait(fence, 5), then seg2 behind the hold.
+    assert!(l.submit_pending_in(mode, q, QueueLane::Graphics, false, pending(1)).is_none());
+    assert!(l.submit_pending_then_wait_in(mode, q, QueueLane::Graphics, false, pending(2), fence, 5, 0).is_none());
+    assert!(l.submit_pending_in(mode, q, QueueLane::Graphics, false, pending(3)).is_none());
+
+    // Wait for seg0+seg1 to issue; seg2 must stay blocked behind the unmet wait.
+    let start = Instant::now();
+    while ORDER.lock().len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(2), "seg0+seg1 did not issue");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    std::thread::sleep(Duration::from_millis(5));
+    assert_eq!(*ORDER.lock(), vec![1, 2], "seg2 must remain held behind the wait");
+
+    // Lift the hold: seg2 must now issue in strict order.
+    l.cpu_reached(fence, 5);
+    let start = Instant::now();
+    while ORDER.lock().len() < 3 {
+        assert!(start.elapsed() < Duration::from_secs(2), "seg2 did not issue after release");
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert_eq!(*ORDER.lock(), vec![1, 2, 3]);
 }

@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_writable_image_is_idle_only_when_every_key_of_it_is() {
-        let sample = |image_key, writable, idle| Sample {
+        let sample = |image_key, writable: bool, idle| Sample {
             image_key,
             vram_bytes: 1 << 20,
             uploaded: !writable,
