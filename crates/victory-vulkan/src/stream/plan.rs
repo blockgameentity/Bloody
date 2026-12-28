@@ -18,7 +18,10 @@ impl Stream {
         entry: bool,
     ) -> Vec<crate::target_layout::LayoutMap> {
         // `VICTORY_BARRIER_ENTRY`: what each list may take as ordered already goes along.
-        let mut tail = (entry && crate::title_barrier::entry::enabled() && crate::barrier_ranges::active_mode() == crate::barrier_ranges::Mode::Off)
+        let mut tail = (entry
+            && crate::title_barrier::entry::enabled()
+            && crate::barrier_ranges::active_mode() == crate::barrier_ranges::Mode::Off
+            && !crate::barrier_ranges::enhanced::enabled())
             .then(crate::title_barrier::entry::Tail::default);
         streams
             .iter()

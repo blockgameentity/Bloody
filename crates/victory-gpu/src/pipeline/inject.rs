@@ -68,6 +68,7 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
     let mut lost: Option<Lost> = None;
     let graphics_point = victory_vulkan::stream::handles::graphics();
     let widened_indirect = stream.take_widened_indirect_ordinals();
+    let enhanced_ranges = stream.take_enhanced_ranges();
     // What goes in after an opening and in place of a null bind is state, nothing of note to the index.
     let mut index = stream.take_index().map(Moving::new);
     let commands = stream.into_commands();
@@ -143,6 +144,7 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
     }
     let mut out = Stream::from_commands(with);
     out.set_widened_indirect_ordinals(widened_indirect);
+    out.set_enhanced_ranges(enhanced_ranges);
     if let Some(index) = index {
         out.set_index(index.done());
     }

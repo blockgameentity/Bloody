@@ -45,9 +45,11 @@ use crate::indirect_clamp::precise::{Range, overlap};
 use crate::stream::Command;
 
 pub mod disjoint;
+pub mod enhanced;
 
 pub use disjoint::enabled as disjoint_elide_enabled;
 pub use disjoint::v2_enabled as disjoint_v2_enabled;
+pub use enhanced::enabled as enhanced_ranges_enabled;
 
 /// What `VICTORY_BARRIER_RANGES` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -589,6 +591,7 @@ pub fn fields() -> Vec<(String, u64)> {
         out.push(("barrier_ranges_dropped".to_owned(), dropped));
     }
     out.extend(disjoint::fields());
+    out.extend(enhanced::fields());
     out
 }
 

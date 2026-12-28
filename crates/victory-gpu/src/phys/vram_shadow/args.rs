@@ -220,12 +220,14 @@ impl Named {
             // Rebuilt, not changed in place: what was planned of the stream (`Stream::entry`, the clamp's copies) names the old buffer.
             let mut old = std::mem::take(stream);
             let widened = old.take_widened_indirect_ordinals();
+            let enhanced_ranges = old.take_enhanced_ranges();
             let mut commands = old.into_commands();
             for (u, to) in &due {
                 n += u64::from(set_place(&mut commands[u.command], u.which, *to));
             }
             *stream = Stream::from_commands(commands);
             stream.set_widened_indirect_ordinals(widened);
+            stream.set_enhanced_ranges(enhanced_ranges);
         }
         n
     }

@@ -39,6 +39,17 @@ impl Stream {
     /// Appends a barrier set, optionally recording its 0-based `Command::Barrier`
     /// ordinal as widened without `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT` (`0x200`).
     pub fn barrier_with_indirect_mark(&mut self, barriers: Vec<Barrier>, indirect_widened: bool) {
+        self.barrier_with_enhanced_ranges(barriers, indirect_widened, None);
+    }
+
+    /// Appends a barrier set with optional per-resource enhanced barrier VA range metadata
+    /// (`VICTORY_BARRIER_ENHANCED_RANGES=1`).
+    pub fn barrier_with_enhanced_ranges(
+        &mut self,
+        barriers: Vec<Barrier>,
+        indirect_widened: bool,
+        enhanced_meta: Option<crate::barrier_ranges::enhanced::EnhancedMeta>,
+    ) {
         if barriers.is_empty() {
             return;
         }
@@ -57,6 +68,17 @@ impl Stream {
             } else if indirect_widened && self.widened_indirect.last() != Some(&ordinal) {
                 self.widened_indirect.push(ordinal);
             }
+            if let Some((last_ord, last_meta)) = self.enhanced_ranges.last_mut()
+                && *last_ord == ordinal
+            {
+                match enhanced_meta.and_then(|m| last_meta.merge(&m)) {
+                    Some(merged) => *last_meta = merged,
+                    None => {
+                        let _ = self.enhanced_ranges.pop();
+                        crate::barrier_ranges::enhanced::note_coalesced_dropped();
+                    }
+                }
+            }
             return;
         }
         let ordinal = self.barrier_count;
@@ -65,6 +87,30 @@ impl Stream {
         if indirect_widened {
             self.widened_indirect.push(ordinal);
         }
+        if let Some(meta) = enhanced_meta {
+            self.enhanced_ranges.push((ordinal, meta));
+        }
+    }
+
+    /// Sorted `(barrier_ordinal, EnhancedMeta)` entries (`VICTORY_BARRIER_ENHANCED_RANGES=1`).
+    pub fn enhanced_ranges(&self) -> &[(usize, crate::barrier_ranges::enhanced::EnhancedMeta)] {
+        &self.enhanced_ranges
+    }
+
+    /// Takes enhanced barrier range metadata out, for a pass that rebuilds the stream
+    /// without adding, removing, or reordering `Command::Barrier` commands.
+    pub fn take_enhanced_ranges(
+        &mut self,
+    ) -> Vec<(usize, crate::barrier_ranges::enhanced::EnhancedMeta)> {
+        std::mem::take(&mut self.enhanced_ranges)
+    }
+
+    /// Restores enhanced barrier range metadata after a barrier-preserving stream rebuild.
+    pub fn set_enhanced_ranges(
+        &mut self,
+        ranges: Vec<(usize, crate::barrier_ranges::enhanced::EnhancedMeta)>,
+    ) {
+        self.enhanced_ranges = ranges;
     }
 
     /// Sorted 0-based `Command::Barrier` ordinals widened without title `0x200`.
@@ -106,6 +152,7 @@ impl Stream {
             entry: Default::default(),
             barrier_count,
             widened_indirect: Vec::new(),
+            enhanced_ranges: Vec::new(),
             index: Index::default(),
             unindexed: true,
         }
@@ -155,6 +202,7 @@ impl Stream {
         self.commands.clear();
         self.barrier_count = 0;
         self.widened_indirect.clear();
+        self.enhanced_ranges.clear();
         self.index.clear();
         self.unindexed = false;
         if self.commands.capacity() > MAX_RETAINED_COMMANDS {

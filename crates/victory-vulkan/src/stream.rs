@@ -572,6 +572,9 @@ pub struct Stream {
     barrier_count: usize,
     /// Sorted 0-based `Command::Barrier` ordinals widened without title `0x200`.
     widened_indirect: Vec<usize>,
+    /// Per-resource enhanced barrier VA ranges (`VICTORY_BARRIER_ENHANCED_RANGES=1`),
+    /// sorted by 0-based `Command::Barrier` ordinal. Empty when the switch is off.
+    enhanced_ranges: Vec<(usize, crate::barrier_ranges::enhanced::EnhancedMeta)>,
     /// Where the commands of note lie, unless `unindexed` (`index.rs`).
     index: Index,
     unindexed: bool,
@@ -687,13 +690,23 @@ impl Stream {
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
         // Planned first: the elision below then sees the stream without them.
         let ranged = crate::barrier_ranges::plan_for(&self.commands, crate::bisect::enabled);
+        // `VICTORY_BARRIER_ENHANCED_RANGES=1`: per-resource enhanced barrier dedup / disjoint elision.
+        let enhanced_ranged = crate::barrier_ranges::enhanced::plan_for(
+            &self.commands,
+            &self.enhanced_ranges,
+            |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
+        );
+        let dropped_by_ranges = |i: usize| {
+            ranged.as_ref().is_some_and(|r| r.drops(i))
+                || enhanced_ranged.as_ref().is_some_and(|e| e.drops(i))
+        };
         // `VICTORY_BARRIER_LATER`: which consumers of each title barrier a later one orders.
         let later = (ledger.is_on() && crate::title_barrier::later::enabled())
             .then(|| {
                 crate::title_barrier::later::Later::plan(
                     &self.commands,
                     &mut ledger.lowering,
-                    |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
+                    |c, i| crate::bisect::enabled(c, i) && !dropped_by_ranges(i),
                     |i| clamp.starts_batch(i),
                 )
             })
@@ -701,7 +714,7 @@ impl Stream {
         // `VICTORY_BARRIER_DISJOINT_ELIDE=1`: post-ledger disjoint compute-to-compute elision.
         let disjoint = crate::barrier_ranges::disjoint::plan_for(
             &self.commands,
-            |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
+            |c, i| crate::bisect::enabled(c, i) && !dropped_by_ranges(i),
             |i| clamp.starts_batch(i),
             later.as_ref(),
             ledger.is_on(),
@@ -711,7 +724,7 @@ impl Stream {
         let elide = (later.is_none() && crate::frame_graph::elide::enabled()).then(|| {
             crate::frame_graph::elide::plan_with_clamp(
                 &self.commands,
-                |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
+                |c, i| crate::bisect::enabled(c, i) && !dropped_by_ranges(i),
                 |i| clamp_plan.batch_at(i).is_some(),
             )
         });
@@ -906,6 +919,10 @@ impl Stream {
                 flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
             }
             if let Command::Barrier(barriers) = command {
+                if enhanced_ranged.as_ref().is_some_and(|e| e.drops(command_index)) {
+                    crate::barrier_census::title(crate::barrier_census::Fate::Ranges);
+                    continue;
+                }
                 use crate::title_barrier::{NarrowCtx, has_draw_after_in_pass, is_noop_barrier, is_trailing_in_pass, kept, narrowed_full_cow};
                 let in_title_pass = commands.pass_is_open() && last_begin.is_some();
                 let titled = indirect_exact.title(&self.commands, command_index, barriers, in_title_pass);
@@ -1267,6 +1284,10 @@ impl Stream {
                 for &index in &early {
                     use crate::title_barrier::{NarrowCtx, kept, narrowed_full_cow};
                     let Command::Barrier(barriers) = &self.commands[index] else { continue };
+                    if enhanced_ranged.as_ref().is_some_and(|e| e.drops(index)) {
+                        crate::barrier_census::title(crate::barrier_census::Fate::Ranges);
+                        continue;
+                    }
                     let titled = indirect_exact.title(&self.commands, index, barriers, false);
                     if let Some(barriers) = kept(index, &titled, ranged.as_ref(), elide.as_ref()) {
                         clamp.note_barriers(&barriers);

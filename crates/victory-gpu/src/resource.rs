@@ -3750,6 +3750,46 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
 }
 
+/// Host VA range `(start, len)` for a D3D12 buffer barrier subrange `(offset, size)`.
+/// `size == u64::MAX` spans the remainder of the buffer from `offset`.
+pub(crate) fn buffer_subrange(this: This, offset: u64, size: u64) -> Option<(u64, u64)> {
+    let (data, total) = buffer_bytes(this)?;
+    if total == 0 || offset >= total {
+        return None;
+    }
+    let len = if size == u64::MAX { total - offset } else { size };
+    if len == 0 {
+        return None;
+    }
+    let end = offset.checked_add(len)?;
+    if end > total {
+        return None;
+    }
+    let base = data as u64;
+    let start = base.checked_add(offset)?;
+    let _ = start.checked_add(len)?;
+    Some((start, len))
+}
+
+/// Host VA range `(start, len)` covering a D3D12 texture resource's console layout footprint.
+/// Returns `None` if `this` is null, a buffer, or its layout size is unknown/zero.
+pub(crate) fn texture_va_range(this: This) -> Option<(u64, u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let size = texture_layout_size(&r.desc).filter(|&s| s > 0)?;
+    let start = r.data() as u64;
+    if start == 0 {
+        return None;
+    }
+    let _ = start.checked_add(size)?;
+    Some((start, size))
+}
+
 impl Resource {
     fn data(&self) -> *mut u8 {
         match self.backing {
