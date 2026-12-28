@@ -17,7 +17,7 @@ fn every_encoding_reads_back_as_written() {
     ];
     words.extend(asm::s_load_x4(108, 72, 0x2c));
     words.extend([asm::s_and_saveexec(112, VCC), asm::s_cbranch_execz(1), asm::s_branch(0)]);
-    words.extend([asm::s_mov(113, EXEC), asm::s_and(EXEC, EXEC, VCC)]);
+    words.extend([asm::s_mov(113, EXEC), asm::s_mov_b64(112, EXEC), asm::s_and(EXEC, EXEC, VCC)]);
     words.extend(asm::carrier(55, 30, 0x5254_0000));
     let got = text(&words);
     let want = [
@@ -30,6 +30,7 @@ fn every_encoding_reads_back_as_written() {
         "s_cbranch_execz",
         "s_branch",
         "s_mov_b32 ttmp5, exec_lo",
+        "s_mov_b64 ttmp[4:5], exec",
         "s_and_b32 exec_lo, exec_lo, vcc_lo",
         "v_add_nc_u32 v55, lit(0x52540000), v30",
     ];

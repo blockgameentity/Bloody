@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use super::asm::{self, EXEC};
 use super::input::{Bound, Commit};
 use super::{Cut, Flags, Op, Ray, Word, matcher};
-use crate::gfx10::{self, Fields, Instruction, Operand};
+use crate::gfx10::{self, Instruction};
 use crate::ir::{self, Inst, Reg};
 use crate::native::{NativeProgram, RootType};
 use crate::rt_sites::cut::flow::{Defs, Leaf};
@@ -312,12 +312,13 @@ struct Free {
 }
 
 /// The head and tail of one walk.
-fn blocks(f: &Found, free: Free) -> Result<(Block, Block), String> {
+fn blocks(f: &Found, free: Free, wave64: bool) -> Result<(Block, Block), String> {
     let (temp, src) = (free.temp, f.ray.origin[0]);
     let save = u32::from(free.save);
+    let mov_exec = if wave64 { asm::s_mov_b64 } else { asm::s_mov };
     let top_of = |at: usize, out: usize, done: usize| {
         let mut b = Block { at, words: Vec::new(), ops: Vec::new() };
-        b.push(asm::s_mov(save, EXEC));
+        b.push(mov_exec(save, EXEC));
         b.branch(done, asm::s_cbranch_execz);
         b.carry(temp, src, Op::Begin(f.ray.clone()));
         let top = b.here();
@@ -326,7 +327,7 @@ fn blocks(f: &Found, free: Free) -> Result<(Block, Block), String> {
             // `v_cmpx` writes EXEC and neither VCC nor SCC.
             b.push(asm::v_cmpx_ne_u32(asm::int(0), temp));
             b.branch(out, asm::s_cbranch_execz);
-            b.push(asm::s_mov(u32::from(BODY), EXEC));
+            b.push(mov_exec(u32::from(BODY), EXEC));
             for &(v, m) in &f.candidates {
                 match m {
                     Meaning::T => b.carry(v, src, Op::CandidateT),
@@ -352,11 +353,11 @@ fn blocks(f: &Found, free: Free) -> Result<(Block, Block), String> {
     let mut tail = Block { at: body_end.unwrap_or(head.here()), words: Vec::new(), ops: Vec::new() };
     if let Some((_, _, decision, commit)) = f.body {
         tail.carry(temp, src, Op::Confirm { decision, commit, terminate: false });
-        tail.push(asm::s_mov(EXEC, u32::from(BODY)));
+        tail.push(mov_exec(EXEC, u32::from(BODY)));
         tail.branch(top, asm::s_branch);
     }
     let out = tail.here();
-    tail.push(asm::s_mov(EXEC, save));
+    tail.push(mov_exec(EXEC, save));
     for &(reg, meaning) in &f.outputs {
         tail.carry(reg, reg, Op::Output(said(meaning)));
     }
@@ -364,7 +365,7 @@ fn blocks(f: &Found, free: Free) -> Result<(Block, Block), String> {
         tail.carry(temp, src, Op::Commit);
     }
     let done = tail.here();
-    tail.push(asm::s_mov(EXEC, save));
+    tail.push(mov_exec(EXEC, save));
     if done + 4 < f.exit {
         tail.branch(f.exit, asm::s_branch);
     }
@@ -377,9 +378,6 @@ fn blocks(f: &Found, free: Free) -> Result<(Block, Block), String> {
 
 /// The cut of the program `rt_tables` knows as `ours`: every walk it proves.
 pub fn of_listed(native: &NativeProgram, ours: u64) -> Result<Cut, String> {
-    if native.wave64 {
-        return Err("a 64-lane program".into());
-    }
     let raw = gfx10::decode(&native.code).map_err(|e| e.to_string())?;
     let p = ir::build(&native.code, native.wave64, native.vgprs).map_err(|e| e.to_string())?;
     let walks = rt_tables::walks(ours, &p).ok_or("rt_tables does not prove it")?;
@@ -392,7 +390,14 @@ pub fn of_listed(native: &NativeProgram, ours: u64) -> Result<Cut, String> {
         .collect();
     let cx = Ctx { raw: &raw, insts, defs: Defs::new(&p), tables };
     let (temp, (_, save, _)) = matcher::free_registers(&p, native)?;
-    if p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.writes.iter().any(|w| matches!(w.0, Reg::S(BODY)))) {
+    let body_top = if native.wave64 { BODY + 1 } else { BODY };
+    let body_used = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        i.reads
+            .iter()
+            .chain(&i.writes)
+            .any(|r| matches!(r.0, Reg::S(s) if (BODY..=body_top).contains(&s)))
+    });
+    if body_used {
         return Err("the program uses the trap registers".into());
     }
     let free = Free { temp, save };
@@ -402,9 +407,9 @@ pub fn of_listed(native: &NativeProgram, ours: u64) -> Result<Cut, String> {
             code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
     };
-    for (k, w) in walks.iter().enumerate() {
+    for (k, _) in walks.iter().enumerate() {
         let made = cx.walk(&walks, k).and_then(|f| {
-            Ok((blocks(&f, free)?, f))
+            Ok((blocks(&f, free, native.wave64)?, f))
         });
         let ((head, tail), f) = match made {
             Ok(x) => x,
@@ -457,6 +462,14 @@ pub static VERIFIED: &[(usize, u64, u64)] = &[
     (11072, 0xf884e1fcbb829b5d, 0x00b3ee0fa98c633d), // alpha gather
     (17728, 0x1019ec4379655f45, 0x7a724c7f8a44d26b), // alpha gather, far
     (7872, 0x002257ff129096eb, 0xb999ee057cd4a480), // ray traced shadows, mixed
+    // Wave64 GI (`indirect_diffuse_lighting`): proven by `rt_tables::check`, wired whole, validated by `spirv-val`.
+    (7232, 0xf1b5911f97f25707, 0x3e54d9b3c89aef72), // deferred gather, shared (wave64)
+    (7232, 0x6b83ee2f6e828464, 0xe3d916972ca8df18), // deferred gather, mixed (wave64)
+    (13952, 0x3734e88d71fdbd53, 0x89590f78dc0951e7), // screen probe trace rays, shared (wave64)
+    (20416, 0xaa3327d059fcb72b, 0xf0a713eea3d09ecc), // screen probe trace rays, shared, far (wave64)
+    (13952, 0x4614d406cb59f17d, 0xb68b1bac3d480403), // screen probe trace rays, mixed (wave64)
+    (20416, 0x29b800db7652fcf4, 0x7767aa7d17415862), // screen probe trace rays, mixed, far (wave64)
+    (12224, 0x2c4a6d2bbb4db241, 0xf5af2ebda10653e9), // ppr raytrace (wave32)
 ];
 
 /// The index in [`VERIFIED`] of `native`'s code.

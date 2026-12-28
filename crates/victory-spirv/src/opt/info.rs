@@ -117,6 +117,23 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
         _ if x == Op::Variable as u32 => OpInfo::res(false, Variable),
         _ if x == Op::FunctionCall as u32
             || x == Op::BufferPointerEXT as u32
+            || x == Op::ConvertUToAccelerationStructureKHR as u32
+            || x == Op::RayQueryProceedKHR as u32
+            || x == Op::RayQueryGetIntersectionTypeKHR as u32
+            || x == Op::RayQueryGetRayTMinKHR as u32
+            || x == Op::RayQueryGetRayFlagsKHR as u32
+            || x == Op::RayQueryGetIntersectionTKHR as u32
+            || x == Op::RayQueryGetIntersectionInstanceCustomIndexKHR as u32
+            || x == Op::RayQueryGetIntersectionInstanceIdKHR as u32
+            || x == Op::RayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetKHR as u32
+            || x == Op::RayQueryGetIntersectionGeometryIndexKHR as u32
+            || x == Op::RayQueryGetIntersectionPrimitiveIndexKHR as u32
+            || x == Op::RayQueryGetIntersectionBarycentricsKHR as u32
+            || x == Op::RayQueryGetIntersectionFrontFaceKHR as u32
+            || x == Op::RayQueryGetIntersectionCandidateAABBOpaqueKHR as u32
+            || x == Op::RayQueryGetWorldRayDirectionKHR as u32
+            || x == Op::RayQueryGetWorldRayOriginKHR as u32
+            || x == Op::RayQueryGetIntersectionTriangleVertexPositionsKHR as u32
             || x == Op::ImageTexelPointer as u32
             || x == Op::SampledImage as u32
             || x == Op::Image as u32
@@ -166,6 +183,10 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
         _ if x == Op::ControlBarrier as u32
             || x == Op::MemoryBarrier as u32
             || x == Op::AtomicStore as u32
+            || x == Op::RayQueryInitializeKHR as u32
+            || x == Op::RayQueryTerminateKHR as u32
+            || x == Op::RayQueryGenerateIntersectionKHR as u32
+            || x == Op::RayQueryConfirmIntersectionKHR as u32
             || x == Op::SetMeshOutputsEXT as u32
             || x == Op::Branch as u32
             || x == Op::ReturnValue as u32 =>

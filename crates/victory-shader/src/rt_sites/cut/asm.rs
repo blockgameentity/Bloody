@@ -33,6 +33,10 @@ pub fn s_mov(dst: u32, src: u32) -> u32 {
     sop1(0x03, dst, src)
 }
 
+pub fn s_mov_b64(dst: u32, src: u32) -> u32 {
+    sop1(0x04, dst, src)
+}
+
 pub fn s_and_saveexec(dst: u32, src: u32) -> u32 {
     sop1(0x3c, dst, src)
 }
