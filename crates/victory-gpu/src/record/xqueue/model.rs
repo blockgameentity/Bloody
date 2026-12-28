@@ -539,9 +539,11 @@ impl<P> Model<P> {
 
 mod async_issue;
 mod drain;
+mod dual;
 mod labels;
 pub use labels::LabelStats;
 pub use async_issue::Callback;
+pub(in crate::record::xqueue) use dual::WorkerLane;
 
 #[cfg(test)]
 mod merge_tests;

@@ -111,9 +111,10 @@ impl Shared {
         if let Some(tl) = &compute_timeline {
             victory_vulkan::stats::watch_compute(Arc::clone(tl));
         }
-        let holds = super::xqueue::holds_wanted(compute.is_some());
+        let has_compute = compute.is_some();
+        let holds = super::xqueue::holds_wanted(has_compute);
         if holds {
-            tracing::info!(compute_lane = compute.is_some(), "xqueue: a queue Wait before its Signal holds the queue's later work");
+            tracing::info!(compute_lane = has_compute, "xqueue: a queue Wait before its Signal holds the queue's later work");
         }
         Shared {
             recorder: parking_lot::Mutex::new(recorder),
@@ -127,6 +128,10 @@ impl Shared {
                 }
                 if crate::ahead::wanted() {
                     xq.look_ahead_with(crate::ahead::look);
+                }
+                if has_compute && super::submit2::async_compute_fast_enabled() {
+                    xq.enable_dual_workers();
+                    tracing::info!("xqueue: dual graphics+compute workers enabled (VICTORY_ASYNC_COMPUTE_FAST=1)");
                 }
                 xq
             },

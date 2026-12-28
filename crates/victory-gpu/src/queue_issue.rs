@@ -117,6 +117,33 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::args_snap::inject(shared.device(), streams, submit_frame)
     };
     let is_compute = lane == QueueLane::Compute;
+    if is_compute
+        && crate::record::submit2::async_compute_fast_enabled()
+        && !crate::framecap::armed()
+        && !crate::frame_dump::enabled()
+        && !crate::isolator::active()
+        && !crate::fence_serial::on()
+        && streams.is_empty()
+        && recorded.is_none()
+        && skin.is_empty()
+        && tile_writes.is_none()
+        && stamp_ticket == 0
+    {
+        let q_pos = xq.queue_pos(queue);
+        let point = [q_pos[0].max(waits[0]), q_pos[1].max(waits[1])];
+        if slices.is_empty() || point != [0, 0] {
+            if !slices.is_empty() {
+                victory_vulkan::slice_carry::carried_point(&slices, point);
+            }
+            crate::gpu_writes::uses::issued(lane, None, heap_writes);
+            xq.issued(queue, lane, epoch, waits, None);
+            let _writes = crate::critspan::ISSUE_WRITES.span();
+            let defer = !writes.is_empty() && crate::fence_async::wanted();
+            publish_writes(xq, Some(point), writes, defer);
+            crate::record::xqueue::note_async_fast_empty();
+            return;
+        }
+    }
     let dump_seq = {
         let _span = crate::critspan::ISSUE_FRAME_DUMP.span();
         crate::frame_dump::record_submission(&streams, if is_compute { "compute" } else { "direct" })
@@ -295,13 +322,42 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     // one of them runs on (`VICTORY_VALUE_WAIT_HOLD`).
     // The title sees them in memory then too, or, with fences told after the GPU
     // (`VICTORY_FENCE_ASYNC`), when the card has passed this submission: it recycles memory by them.
-    let later = issued_at.filter(|_| !writes.is_empty() && crate::fence_async::wanted());
-    let _publishing = (!writes.is_empty()).then(crate::record::xqueue::Publishing::begin);
+    let later = issued_at.is_some() && !writes.is_empty() && crate::fence_async::wanted();
     let point = issued_at.map(|value| if is_compute { [0, value] } else { [value, 0] });
+    publish_writes(xq, point, writes, later);
+    drop(_writes);
+    // Let the next submission on this lane enter `slot_wait` while post-submit
+    // retirement freeing and `completed_on` hooks finish; guest writes,
+    // `fence_async` ordering, `Publishing`, and label points stay ordered.
+    if early_turn_on() {
+        drop(_turn.take());
+    }
+    if let Some(gone) = retired_gone {
+        let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
+        gone.free_later();
+    }
+    if let Some(done) = completed {
+        crate::texcopy::completed_on(is_compute, done);
+        crate::args_snap::completed_on(is_compute, done);
+        crate::img_dump::completed_on(is_compute, done);
+    }
+}
+
+/// Publishes a submission's bottom-of-pipe writes ordered after `point`
+/// (either deferred via `fence_async::write_after` or written directly),
+/// keeping `Publishing` held until every label point is recorded in `xq`.
+fn publish_writes(
+    xq: &'static crate::record::xqueue::Live<Pending>,
+    point: Option<Point>,
+    writes: Vec<(u64, crate::queue::Written, usize)>,
+    defer: bool,
+) {
+    if writes.is_empty() {
+        return;
+    }
+    let _publishing = crate::record::xqueue::Publishing::begin();
     let batch_labels = crate::record::xqueue::batch_labels_on();
-    if let Some(value) = later {
-        // Keep only the label notifications locally. Publish their points after handing
-        // the original writes to the fence engine, in the same order as the writes.
+    if let Some(p) = point.filter(|_| defer) {
         let mut labels = smallvec::SmallVec::<[(u64, usize, u64); 4]>::new();
         for &(at, what, bytes) in &writes {
             if let crate::queue::Written::Value(v) = what {
@@ -311,16 +367,16 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         if !labels.is_empty() {
             crate::fence_async::note_in_flight(&writes);
         }
-        crate::fence_async::write_after(if is_compute { [0, value] } else { [value, 0] }, writes);
+        crate::fence_async::write_after(p, writes);
         if batch_labels {
             for &(at, _, v) in &labels {
                 crate::list::value_wait_diag::wrote(at, v);
             }
-            xq.labels_written(&labels, point);
+            xq.labels_written(&labels, Some(p));
         } else {
             for (at, bytes, v) in labels {
                 crate::list::value_wait_diag::wrote(at, v);
-                xq.label_written(at, bytes, v, point);
+                xq.label_written(at, bytes, v, Some(p));
             }
         }
     } else if batch_labels {
@@ -341,23 +397,6 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
                 xq.label_written(at, bytes, v, point);
             }
         }
-    }
-    drop(_publishing);
-    drop(_writes);
-    // Let the next submission on this lane enter `slot_wait` while post-submit
-    // retirement freeing and `completed_on` hooks finish; guest writes,
-    // `fence_async` ordering, `Publishing`, and label points stay ordered.
-    if early_turn_on() {
-        drop(_turn.take());
-    }
-    if let Some(gone) = retired_gone {
-        let _span = crate::critspan::ISSUE_FREE_RETIRED.span();
-        gone.free_later();
-    }
-    if let Some(done) = completed {
-        crate::texcopy::completed_on(is_compute, done);
-        crate::args_snap::completed_on(is_compute, done);
-        crate::img_dump::completed_on(is_compute, done);
     }
 }
 

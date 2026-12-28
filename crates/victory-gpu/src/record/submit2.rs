@@ -38,6 +38,33 @@ fn init_async_compute(slot: &AtomicU8) -> bool {
     on
 }
 
+/// Whether fast async-compute execution is enabled (`VICTORY_ASYNC_COMPUTE_FAST=1`;
+/// default OFF, only active when `VICTORY_ASYNC_COMPUTE=1`).
+///
+/// Enables:
+/// - dual `xqueue` release workers (`xqueue-release` for graphics + callbacks,
+///   `xqueue-compute` for compute) so compute recording bursts and `Present`
+///   never stall the other lane;
+/// - empty compute submission fast-forwarding (no empty `vkQueueSubmit2`,
+///   no fake `graphics -> empty compute -> graphics` cross-lane waits).
+#[inline]
+pub fn async_compute_fast_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    let fast = match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_async_compute_fast(&ON),
+    };
+    fast && async_compute_enabled()
+}
+
+#[cold]
+fn init_async_compute_fast(slot: &AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_ASYNC_COMPUTE_FAST").is_some_and(|v| v == "1");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Which Vulkan submission lane executes a D3D12 submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueLane {

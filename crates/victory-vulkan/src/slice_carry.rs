@@ -137,6 +137,32 @@ pub fn carried(slices: &[(u32, u64)], lane: usize, value: u64) {
     }
 }
 
+/// Stamps `(idx, lap)` with both lanes of `point = [graphics, compute]`.
+/// Writes `compute` before clearing `PENDING` in `graphics` so concurrent
+/// claims either skip on `PENDING` or observe both lane stamps.
+pub fn carried_point(slices: &[(u32, u64)], point: [u64; 2]) {
+    let [pg, pc] = point;
+    if pg == 0 && pc == 0 {
+        return;
+    }
+    for &(idx, lap) in slices {
+        let idx = idx as usize;
+        if idx >= SLICES {
+            continue;
+        }
+        let s = &SLOTS[idx];
+        if s.lap.load(Relaxed) != lap {
+            CARRIED_STALE.fetch_add(1, Relaxed);
+            continue;
+        }
+        let cur = [s.graphics.load(Relaxed), s.compute.load(Relaxed)];
+        let next = if pc != 0 { carry(cur, 1, pc) } else { cur };
+        let [g, c] = if pg != 0 { carry(next, 0, pg) } else { next };
+        s.compute.store(c, Relaxed);
+        s.graphics.store(g, Relaxed);
+    }
+}
+
 /// `(skips, abandoned, carried after a rewrite)` so far.
 pub fn counts() -> (u64, u64, u64, u64) {
     (SKIPS.load(Relaxed), ABANDONED.load(Relaxed), CARRIED_STALE.load(Relaxed), FORCED.load(Relaxed))
@@ -162,6 +188,22 @@ mod tests {
         assert_eq!(claim(s, 2, [9, 7]), Claim::Free);
         // Carried on compute only: graphics owes nothing.
         assert_eq!(carry([pending(1), 0], 1, 4), [0, 4]);
+    }
+
+    #[test]
+    fn carried_point_stamps_both_lanes_and_ignores_stale_laps() {
+        let idx = 17usize;
+        written(idx, 10);
+        assert_eq!(claim(stamps(idx), 11, [0, 0]), Claim::Skip);
+        // Stale lap is ignored.
+        carried_point(&[(idx as u32, 9)], [5, 8]);
+        assert_eq!(claim(stamps(idx), 11, [0, 0]), Claim::Skip);
+        // Matching lap stamps both lanes atomically with PENDING cleared.
+        carried_point(&[(idx as u32, 10)], [5, 8]);
+        assert_eq!(stamps(idx), [5, 8]);
+        assert_eq!(claim(stamps(idx), 11, [5, 7]), Claim::Wait([0, 8]));
+        assert_eq!(claim(stamps(idx), 11, [4, 8]), Claim::Wait([5, 0]));
+        assert_eq!(claim(stamps(idx), 11, [5, 8]), Claim::Free);
     }
 
     /// The ring under `VICTORY_QUEUE_OVERLAP`: the title records submissions of `per` slices ahead of

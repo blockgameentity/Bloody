@@ -15,12 +15,15 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use super::model::{Admit, Callback, FenceId, Model, Next, Point, QueueId, Stats, Ticket, Told};
 use crate::record::submit2::QueueLane;
 
+mod dual;
 mod hold_clock;
 mod labels;
 mod poll;
 mod present;
 mod release;
 mod submit;
+
+pub(crate) use dual::note_async_fast_empty;
 
 pub use submit::{async_on, async_present_on};
 pub(super) use submit::merge_value_wait_on;
@@ -142,6 +145,7 @@ struct State<P> {
     space_waiters: usize,
     drained_waiters: usize,
     wake_waiters: usize,
+    compute_waiters: usize,
     poll_waiters: usize,
     published_stats: Option<Stats>,
     published_lstats: Option<super::model::LabelStats>,
@@ -155,6 +159,7 @@ impl<P> State<P> {
             space_waiters: 0,
             drained_waiters: 0,
             wake_waiters: 0,
+            compute_waiters: 0,
             poll_waiters: 0,
             published_stats: None,
             published_lstats: None,
@@ -174,6 +179,8 @@ pub(crate) type Coalesce<P> = fn(&mut Model<P>, &mut Ticket<P>);
 pub struct Live<P: Send + 'static> {
     state: Mutex<State<P>>,
     wake: Condvar,
+    /// Wakes `xqueue-compute` when dual workers are enabled (`VICTORY_ASYNC_COMPUTE_FAST`).
+    compute_wake: Condvar,
     /// Wakes the poll thread when a queue is held ([`poll`]).
     poll_wake: Condvar,
     poller_started: std::sync::Once,
@@ -181,11 +188,13 @@ pub struct Live<P: Send + 'static> {
     /// Signalled when a submission was issued: an async admission waits on it.
     space: Condvar,
     holds: bool,
+    dual: AtomicBool,
     /// `VICTORY_LABEL_POINTS` (see `model::labels`).
     precise: bool,
     issue: fn(Ticket<P>),
     tell: fn(FenceId, u64, Point),
     started: std::sync::Once,
+    compute_started: std::sync::Once,
     look: std::sync::OnceLock<Look<P>>,
     coalesce: std::sync::OnceLock<Coalesce<P>>,
 }
@@ -207,15 +216,18 @@ impl<P: Send + 'static> Live<P> {
         Live {
             state: Mutex::new(State::new(m)),
             wake: Condvar::new(),
+            compute_wake: Condvar::new(),
             poll_wake: Condvar::new(),
             poller_started: std::sync::Once::new(),
             drained: Condvar::new(),
             space: Condvar::new(),
             holds,
+            dual: AtomicBool::new(false),
             precise: label_points_on(),
             issue,
             tell,
             started: std::sync::Once::new(),
+            compute_started: std::sync::Once::new(),
             look: std::sync::OnceLock::new(),
             coalesce: std::sync::OnceLock::new(),
         }
@@ -294,6 +306,10 @@ impl<P: Send + 'static> Live<P> {
             if !fast || st.poll_waiters > 0 {
                 self.poll_wake.notify_one();
             }
+        }
+        if self.dual_enabled() {
+            self.kick_dual_workers(st, holding);
+            return;
         }
         if st.model.has_ready() || (!poll::thread_on() && holding > 0) {
             self.start();
@@ -416,6 +432,10 @@ impl<P: Send + 'static> Live<P> {
     }
 
     fn worker(&'static self) {
+        if self.dual_enabled() {
+            self.worker_dual(super::model::WorkerLane::Graphics);
+            return;
+        }
         loop {
             let mut ahead = None;
             let next = {

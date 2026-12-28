@@ -80,15 +80,7 @@ impl<P: Send + 'static> Live<P> {
             if space_may_open && st.space_waiters > 0 {
                 self.space.notify_all();
             }
-            let fast = fast_wake_on();
-            let should_wake = if fast {
-                st.model.has_ready() && st.wake_waiters > 0
-            } else {
-                HOLDING.load(Relaxed) < before
-            };
-            if should_wake {
-                self.wake.notify_one();
-            }
+            self.wake_ready_after_poll(&mut st, HOLDING.load(Relaxed) < before);
         }
     }
 

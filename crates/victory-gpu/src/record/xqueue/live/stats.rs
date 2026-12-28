@@ -118,6 +118,7 @@ pub fn counts() -> Vec<(&'static str, u64)> {
     .chain(labels::counts())
     .chain(release::counts())
     .chain(hold_clock::counts())
+    .chain(dual::counts())
     .chain(super::super::drain::counts())
     .collect()
 }
