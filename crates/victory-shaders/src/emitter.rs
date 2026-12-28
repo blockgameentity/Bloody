@@ -342,6 +342,8 @@ const KEYED: &[&str] = &[
     "VICTORY_MESH_OPT",
     // `1`: two selections in a row on one condition are one (`emitter/branch_fuse.rs`).
     "VICTORY_BRANCH_FUSE",
+    // `1`: image/sampler descriptor CSE, both-arms hoisting, structured same-cond region fusion, dominated fact folding, and canonical guarded PSB load CSE (`emitter/img_desc_cse.rs`).
+    "VICTORY_IMG_DESC_CSE",
     // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
     "VICTORY_RESOLVE_SPECULATE",
     // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).
