@@ -53,17 +53,18 @@ pub fn role_of_name(name: &str) -> Option<Role> {
 }
 
 /// Whether a D3D12 SRV description names a stencil plane rather than depth.
-/// `DXGI_FORMAT_X32_TYPELESS_G8X24_UINT` (21), `X24_TYPELESS_G8_UINT` (47),
-/// or a 2D view with `PlaneSlice` (word 6) != 0.
+/// `DXGI_FORMAT_X32_TYPELESS_G8X24_UINT` (22), `X24_TYPELESS_G8_UINT` (47),
+/// or a 2D view with `PlaneSlice` (word 5) != 0.
 pub fn is_stencil_srv(desc: Option<&[u32; 10]>) -> bool {
     let Some(d) = desc else { return false };
     let fmt = d[0];
     let dim = d[1];
-    if matches!(fmt, 21 | 47) {
+    if matches!(fmt, 22 | 47) {
         return true;
     }
-    // D3D12_TEX2D_SRV: union starts at word 4 (MostDetailedMip, MipLevels, PlaneSlice).
-    dim == 4 && d[6] != 0
+    // D3D12_TEX2D_SRV: Format[0], ViewDimension[1], Shader4ComponentMapping[2],
+    // MostDetailedMip[3], MipLevels[4], PlaneSlice[5], ResourceMinLODClamp[6].
+    dim == 4 && d[5] != 0
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -208,23 +209,33 @@ pub(crate) fn after_dispatch(this: This, x: u32, y: u32, z: u32) {
             }
         }
         Role::Resolve => {
+            static MISS_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let mut log_miss = |why: &str, detail: u64| {
+                if MISS_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(shader = name, why, detail, "VICTORY_AMBIENT resolve skipped");
+                }
+            };
             let Some(light) = lookup_slot(&roots, LIGHT_SLOT, true) else {
+                log_miss("light_slot_missing", roots.len() as u64);
                 return;
             };
             let Some(depth) = lookup_slot(&roots, DEPTH_SLOT, false) else {
+                log_miss("depth_slot_missing", roots.len() as u64);
                 return;
             };
-            if is_stencil_srv(depth.srv_desc.as_ref()) {
-                return;
-            }
+            // Note: GTA VI binds the stencil SRV (`DXGI 22`, plane 1) of its combined
+            // `D32_FLOAT_S8X24_UINT` scene depth-stencil resource at `DEPTH_SLOT`;
+            // `ambient_depth_image` extracts the underlying Vulkan depth-aspect view directly.
             let Some((light_img, light_view, light_ext)) =
                 crate::target::ambient_storage_image(light.key, light.dxgi, true)
             else {
+                log_miss("light_image_not_r32ui", u64::from(light.dxgi));
                 return;
             };
             let Some((depth_img, depth_view, depth_ext)) =
                 crate::target::ambient_depth_image(depth.key)
             else {
+                log_miss("depth_image_missing", u64::from(depth.dxgi));
                 return;
             };
             AmbientOp {
@@ -296,15 +307,15 @@ mod tests {
         let mut depth = [0u32; 10];
         depth[0] = 40; // R32_FLOAT
         depth[1] = 4; // 2D
-        depth[6] = 0; // depth plane
+        depth[5] = 0; // depth plane
         assert!(!is_stencil_srv(Some(&depth)));
 
         let mut stencil_plane = depth;
-        stencil_plane[6] = 1;
+        stencil_plane[5] = 1;
         assert!(is_stencil_srv(Some(&stencil_plane)));
 
         let mut x32_g8 = depth;
-        x32_g8[0] = 21;
+        x32_g8[0] = 22;
         assert!(is_stencil_srv(Some(&x32_g8)));
 
         let mut x24_g8 = depth;

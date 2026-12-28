@@ -312,6 +312,7 @@ pub(super) fn execute_indirect(
             } else {
                 push_dispatch_indirect_run(this, sets, args.0, args.1, address, stride, max);
             }
+            crate::ambient_gi::after_dispatch(this, 1, 1, 1);
             true
         }
         10 => {

@@ -162,18 +162,22 @@ pub(crate) fn ambient_storage_image(
 
 /// Live sampled depth image handle, depth-aspect view, and `[width, height, depth]` for `VICTORY_AMBIENT`.
 pub(crate) fn ambient_depth_image(key: usize) -> Option<(u64, u64, [u32; 3])> {
-    TARGETS.with_ref(key, |t| {
-        let d = t.image.description();
-        let extent = [d.width, d.height, slices_of(&d)];
-        let view = t
-            .extra
-            .as_deref()
-            .and_then(|e| e.depth_view.as_ref())
-            .unwrap_or(&t.view)
-            .raw();
-        Some((t.image.raw(), view, extent))
-    })
-    .flatten()
+    TARGETS
+        .with_ref(key, |t| {
+            let d = t.image.description();
+            let extent = [d.width, d.height, slices_of(&d)];
+            // Prefer the explicit depth-aspect view (required for combined depth-stencil images);
+            // fall back to `t.view` only for pure depth-only formats (e.g. D32_SFLOAT / D16_UNORM).
+            let view = if let Some(v) = t.depth_view() {
+                v.raw()
+            } else if matches!(t.image.format_bits(), 124..=126) {
+                t.view.raw()
+            } else {
+                return None;
+            };
+            Some((t.image.raw(), view, extent))
+        })
+        .flatten()
 }
 
 /// An image a capture may read back.
