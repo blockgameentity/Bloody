@@ -698,6 +698,14 @@ impl Stream {
                 )
             })
             .flatten();
+        // `VICTORY_BARRIER_DISJOINT_ELIDE=1`: post-ledger disjoint compute-to-compute elision.
+        let disjoint = crate::barrier_ranges::disjoint::plan_for(
+            &self.commands,
+            |c, i| crate::bisect::enabled(c, i) && !ranged.as_ref().is_some_and(|r| r.drops(i)),
+            |i| clamp.starts_batch(i),
+            later.as_ref(),
+            ledger.is_on(),
+        );
         // `VICTORY_BARRIER_ELIDE`: title barriers an earlier or later one already provides (what the
         // ledger and the plan above find themselves).
         let elide = (later.is_none() && crate::frame_graph::elide::enabled()).then(|| {
@@ -936,6 +944,7 @@ impl Stream {
                         starts_batch: &starts_batch,
                         ledger: &mut ledger,
                         later: later.as_ref(),
+                        disjoint: if !in_title_pass { disjoint.as_ref() } else { None },
                     },
                 );
                 indirect_exact.note_emitted_barriers(&narrowed);
@@ -1251,6 +1260,7 @@ impl Stream {
                                 starts_batch: &starts_batch,
                                 ledger: &mut ledger,
                                 later: later.as_ref(),
+                                disjoint: None,
                             },
                         );
                         indirect_exact.note_emitted_barriers(&narrowed);

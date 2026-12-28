@@ -113,7 +113,7 @@ fn root_dispatch_fast_dispatch_hint_heap_matches_legacy() {
     if !crate::dispatch_hint::enabled() {
         return;
     }
-    let prog = crate::dispatch_access::Prog { ok: false, root_uav: true };
+    let prog = crate::dispatch_access::Prog::UNRESOLVABLE;
     let list = 0x9B00usize;
     crate::dispatch_hint::set_bound(
         list,
@@ -278,7 +278,7 @@ fn bench_root_dispatch_fast() {
     // 5. `dispatch_hint::hint` (`Class::Heap`, bounded, 5 threads)
     if crate::dispatch_hint::enabled() {
         const N: u64 = 60_000;
-        let prog = crate::dispatch_access::Prog { ok: false, root_uav: true };
+        let prog = crate::dispatch_access::Prog::UNRESOLVABLE;
         let hash: Arc<str> = Arc::from("bench_heap_hash");
         for tid in 0..5usize {
             crate::dispatch_hint::set_bound(

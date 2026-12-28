@@ -93,7 +93,9 @@ fn init_hint_mode(cell: &std::sync::atomic::AtomicU8) -> u8 {
     if enabled() {
         m |= HINT_ENABLED;
     }
-    if victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off {
+    if victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off
+        || victory_vulkan::barrier_ranges::disjoint_elide_enabled()
+    {
         m |= HINT_RANGES;
     }
     cell.store(m, std::sync::atomic::Ordering::Relaxed);
@@ -246,7 +248,7 @@ pub(crate) fn bind_parts(hash: &Arc<str>, container: &[u8]) -> Option<Bound> {
         .entry(hash.to_string())
         .or_insert_with(|| classify(container));
     let prog = if (mode & HINT_RANGES) == 0 {
-        crate::dispatch_access::Prog { ok: false, root_uav: true }
+        crate::dispatch_access::Prog::UNRESOLVABLE
     } else {
         crate::dispatch_access::program(hash, container)
     };
@@ -286,7 +288,7 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
         .entry(hash.to_owned())
         .or_insert_with(|| classify(container));
     let prog = if (mode & HINT_RANGES) == 0 {
-        crate::dispatch_access::Prog { ok: false, root_uav: true }
+        crate::dispatch_access::Prog::UNRESOLVABLE
     } else {
         crate::dispatch_access::program(hash, container)
     };
@@ -407,7 +409,7 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
         .unwrap_or_else(|| {
             (
                 Info { class: Class::Heap, root_uav: true },
-                crate::dispatch_access::Prog { ok: false, root_uav: true },
+                crate::dispatch_access::Prog::UNRESOLVABLE,
                 Some(Arc::clone(&UNKNOWN_HASH)),
             )
         });
@@ -519,7 +521,11 @@ mod tests {
         let m = hint_mode();
         assert_ne!(m & HINT_INIT, 0);
         assert_eq!((m & HINT_ENABLED) != 0, enabled());
-        assert_eq!((m & HINT_RANGES) != 0, victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off);
+        assert_eq!(
+            (m & HINT_RANGES) != 0,
+            victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off
+                || victory_vulkan::barrier_ranges::disjoint_elide_enabled()
+        );
     }
 
     #[test]
@@ -528,7 +534,7 @@ mod tests {
         if !enabled() {
             return;
         }
-        let prog = crate::dispatch_access::Prog { ok: false, root_uav: true };
+        let prog = crate::dispatch_access::Prog::UNRESOLVABLE;
         let list_none = 0x7f10usize;
         let list_roots = 0x7f11usize;
         let list_heap = 0x7f12usize;

@@ -428,6 +428,8 @@ pub(crate) struct NarrowCtx<'a> {
     pub ledger: &'a mut ledger::Ledger,
     /// What later barriers order (with it `elide` is `None`).
     pub later: Option<&'a later::Later>,
+    /// Post-ledger disjoint compute-to-compute elision (`VICTORY_BARRIER_DISJOINT_ELIDE=1`).
+    pub disjoint: Option<&'a crate::barrier_ranges::disjoint::Plan>,
 }
 
 /// Full narrowing pass for title barrier command `barriers`: by the [`ledger`] when it is on and no

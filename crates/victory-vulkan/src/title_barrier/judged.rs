@@ -125,8 +125,9 @@ impl Ledger {
 
     /// Title barrier `b` as it is to be recorded, noted; `None`: nothing of it is needed.
     /// Without `may_drop` one that adds nothing stays as it is. `covered`: the columns a later
-    /// barrier orders.
-    fn title(&mut self, b: Barrier, may_drop: bool, covered: u16) -> Option<Barrier> {
+    /// barrier orders. `disjoint_elide`: if true and the effective barrier is compute-only, elide
+    /// it without calling `self.issued` so the ledger stays exact.
+    fn title(&mut self, b: Barrier, may_drop: bool, covered: u16, disjoint_elide: bool) -> Option<Barrier> {
         JUDGED.fetch_add(1, Relaxed);
         let mut verdict = self.judge(&b, covered);
         if covered != 0 && !matches!(verdict, Verdict::Keep) {
@@ -149,6 +150,13 @@ impl Ledger {
                 b
             }
         };
+        if disjoint_elide && may_drop {
+            if crate::barrier_ranges::disjoint::is_compute_barrier(&out) {
+                DROPPED.fetch_add(1, Relaxed);
+                return None;
+            }
+            crate::barrier_ranges::disjoint::note_runtime_refused();
+        }
         self.issued(&out);
         Some(out)
     }
@@ -189,7 +197,10 @@ pub(super) fn title<'a>(
             continue;
         };
         let cov = covered.get(entry).copied().unwrap_or(0);
-        let left = ctx.ledger.title(cur, ctx.allow_drop, cov);
+        let disjoint_elide = barriers.len() == 1
+            && ctx.allow_drop
+            && ctx.disjoint.is_some_and(|d| d.drops(ctx.index));
+        let left = ctx.ledger.title(cur, ctx.allow_drop, cov, disjoint_elide);
         if cov == 0 {
             if !cut {
                 ctx.domains.note_barrier(&cur, false);

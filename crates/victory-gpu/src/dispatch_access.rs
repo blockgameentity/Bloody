@@ -42,9 +42,22 @@ pub(crate) struct Prog {
     pub ok: bool,
     /// A UAV comes through a root address.
     pub root_uav: bool,
+    /// Zero UAVs and zero `Other` resources: provably read-only (no writes at all).
+    pub read_only: bool,
+    /// Read-only program whose reads may touch the resource heap or table slots >= `SCAN_VIEWS`.
+    pub heap_reads: bool,
 }
 
-const UNRESOLVABLE: Prog = Prog { ok: false, root_uav: true };
+impl Prog {
+    pub(crate) const UNRESOLVABLE: Prog = Prog {
+        ok: false,
+        root_uav: true,
+        read_only: false,
+        heap_reads: false,
+    };
+}
+
+const UNRESOLVABLE: Prog = Prog::UNRESOLVABLE;
 
 /// The [`Prog`] of a compute container (its first compute program).
 pub(crate) fn summarize(container: &[u8]) -> Prog {
@@ -53,23 +66,62 @@ pub(crate) fn summarize(container: &[u8]) -> Prog {
     let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return UNRESOLVABLE };
     let Ok(programs) = victory_shader::native::native_programs(part.data) else { return UNRESOLVABLE };
     let Some(p) = programs.iter().find(|p| p.stage == HwStage::Cs) else { return UNRESOLVABLE };
-    let layout_ok = p.layout.iter().all(|l| {
-        matches!(
+    summarize_program(p)
+}
+
+pub(crate) fn summarize_program(p: &victory_shader::native::NativeProgram) -> Prog {
+    use victory_shader::native::{ResourceType, RootType};
+    let has_other_layout = p.layout.iter().any(|l| {
+        !matches!(
             l.root,
-            RootType::Constants | RootType::Descriptor | RootType::Table | RootType::ImmediateSampler | RootType::SamplerHeap
+            RootType::Constants
+                | RootType::Descriptor
+                | RootType::Table
+                | RootType::ImmediateSampler
+                | RootType::SamplerHeap
+                | RootType::ResourceHeap
         )
     });
-    let used_ok = p.used.iter().all(|u| match u.kind {
-        ResourceType::Sampler => true,
-        ResourceType::Srv | ResourceType::Cbv | ResourceType::Uav => match u.root {
-            RootType::Constants | RootType::Descriptor => true,
-            RootType::Table => u64::from(u.table_offset_dwords / 8) < SCAN_VIEWS,
-            _ => false,
-        },
-        ResourceType::Other(_) => false,
-    });
-    let root_uav = p.used.iter().any(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor);
-    Prog { ok: layout_ok && used_ok, root_uav }
+    let has_heap_layout = p.layout.iter().any(|l| l.root == RootType::ResourceHeap);
+    let layout_ok = !has_other_layout && !has_heap_layout;
+    let mut used_ok = true;
+    let mut has_uav = false;
+    let mut has_other_res = false;
+    let mut has_heap_or_wide_read = false;
+    let mut root_uav = false;
+    for u in &p.used {
+        match u.kind {
+            ResourceType::Sampler => {}
+            ResourceType::Srv | ResourceType::Cbv => match u.root {
+                RootType::Constants | RootType::Descriptor => {}
+                RootType::Table if u64::from(u.table_offset_dwords / 8) < SCAN_VIEWS => {}
+                RootType::Table | RootType::ResourceHeap => {
+                    used_ok = false;
+                    has_heap_or_wide_read = true;
+                }
+                _ => {
+                    used_ok = false;
+                    has_other_res = true;
+                }
+            },
+            ResourceType::Uav => {
+                has_uav = true;
+                match u.root {
+                    RootType::Constants => {}
+                    RootType::Descriptor => root_uav = true,
+                    RootType::Table if u64::from(u.table_offset_dwords / 8) < SCAN_VIEWS => {}
+                    _ => used_ok = false,
+                }
+            }
+            ResourceType::Other(_) => {
+                used_ok = false;
+                has_other_res = true;
+            }
+        }
+    }
+    let read_only = !has_uav && !has_other_res && !has_other_layout;
+    let heap_reads = read_only && (has_heap_layout || has_heap_or_wide_read);
+    Prog { ok: layout_ok && used_ok, root_uav, read_only, heap_reads }
 }
 
 /// Why a dispatch's access is not known.
@@ -87,15 +139,19 @@ impl Bail {
 }
 
 static RESOLVED: AtomicU64 = AtomicU64::new(0);
+static RESOLVED_READ_ONLY_ALL: AtomicU64 = AtomicU64::new(0);
 static BAILS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NS: AtomicU64 = AtomicU64::new(0);
 
 /// `dispatch_access.*` counters.
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
-    if victory_vulkan::barrier_ranges::mode() == victory_vulkan::barrier_ranges::Mode::Off {
+    if victory_vulkan::barrier_ranges::active_mode() == victory_vulkan::barrier_ranges::Mode::Off
+        && !victory_vulkan::barrier_ranges::disjoint_elide_enabled()
+    {
         return;
     }
     out.push(("dispatch_access.resolved".to_owned(), RESOLVED.load(Relaxed)));
+    out.push(("dispatch_access.resolved_read_only_all".to_owned(), RESOLVED_READ_ONLY_ALL.load(Relaxed)));
     out.push(("dispatch_access.ns".to_owned(), NS.load(Relaxed)));
     for (name, n) in Bail::NAMES.iter().zip(&BAILS) {
         out.push((format!("dispatch_access.bail_{name}"), n.load(Relaxed)));
@@ -106,11 +162,15 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
 /// (`None`: a direct dispatch). `None` when anything cannot be placed.
 pub(crate) fn access(list: usize, prog: Prog, args: Option<u64>) -> Option<Access> {
     let start = std::time::Instant::now();
-    let found = resolve(list, prog, args);
+    let allow_read_only = victory_vulkan::barrier_ranges::disjoint_elide_enabled();
+    let found = resolve_with(list, prog, args, allow_read_only);
     NS.fetch_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
     match found {
         Ok(access) => {
             RESOLVED.fetch_add(1, Relaxed);
+            if access.reads_unknown && access.writes.is_empty() {
+                RESOLVED_READ_ONLY_ALL.fetch_add(1, Relaxed);
+            }
             Some(access)
         }
         Err(why) => {
@@ -120,11 +180,23 @@ pub(crate) fn access(list: usize, prog: Prog, args: Option<u64>) -> Option<Acces
     }
 }
 
-fn resolve(list: usize, prog: Prog, args: Option<u64>) -> Result<Access, Bail> {
+fn resolve_with(list: usize, prog: Prog, args: Option<u64>, allow_read_only: bool) -> Result<Access, Bail> {
     use crate::descriptor::View;
+    if allow_read_only && prog.read_only && prog.heap_reads {
+        // Provably zero UAVs, reads may come from bindless heap or deep table slots:
+        // conflicts with any write (RAW/WAR), never with another read-only dispatch (RAR).
+        return Ok(Access::read_only_all());
+    }
     if !prog.ok {
         return Err(Bail::Program);
     }
+    let degrade_ro = |why: Bail| -> Result<Access, Bail> {
+        if allow_read_only && prog.read_only {
+            Ok(Access::read_only_all())
+        } else {
+            Err(why)
+        }
+    };
     let (mut reads, mut writes): (Vec<Range>, Vec<Range>) = (Vec::new(), Vec::new());
     for (_, addr) in crate::list::roots::parameters_in(list as crate::object::This, true) {
         if addr < 0x10000 {
@@ -134,7 +206,7 @@ fn resolve(list: usize, prog: Prog, args: Option<u64>) -> Result<Access, Bail> {
         let Some(end) = crate::resource::readable_end(addr) else { continue };
         let known = crate::list::count_at(addr);
         if known.is_some_and(|n| n > SCAN_VIEWS) {
-            return Err(Bail::WideTable);
+            return degrade_ro(Bail::WideTable);
         }
         let slots = (end.saturating_sub(addr) / 32).min(known.unwrap_or(SCAN_VIEWS)).min(SCAN_VIEWS);
         let mut any_view = false;
@@ -143,7 +215,7 @@ fn resolve(list: usize, prog: Prog, args: Option<u64>) -> Result<Access, Bail> {
             let Some((view, bufs)) = crate::descriptor::live::view_and_buffers(at) else {
                 // A record of a view that is gone: the program may read it.
                 if crate::descriptor::record_at(at).is_some() {
-                    return Err(Bail::DeadView);
+                    return degrade_ro(Bail::DeadView);
                 }
                 continue;
             };
@@ -168,7 +240,7 @@ fn resolve(list: usize, prog: Prog, args: Option<u64>) -> Result<Access, Bail> {
                     if res[0] == 1 {
                         let base = u64::from(d[10]) | u64::from(d[11]) << 32;
                         if base < 0x10000 {
-                            return Err(Bail::PlacedBase);
+                            return degrade_ro(Bail::PlacedBase);
                         }
                         let size = (u64::from(res[4]) | u64::from(res[5]) << 32).max(1);
                         if uav { writes.push((base, size)) } else { reads.push((base, size)) }
@@ -213,9 +285,67 @@ mod tests {
 
     #[test]
     fn a_list_with_no_roots_resolves_to_its_args_only() {
-        let prog = Prog { ok: true, root_uav: false };
+        let prog = Prog { ok: true, root_uav: false, read_only: true, heap_reads: false };
         let a = access(0xdead_0000, prog, Some(0x8000_0000)).expect("no roots, nothing unresolved");
         assert_eq!(&*a.reads, &[(0x8000_0000, 12)]);
         assert!(a.writes.is_empty());
+        assert!(!a.reads_unknown);
+    }
+
+    #[test]
+    fn read_only_bindless_program_resolves_to_read_only_all_only_when_allowed() {
+        use victory_shader::native::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+        let ro_heap = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+            io: victory_shader::native::StageIo::None,
+            code: Vec::new(),
+            float_mode: None,
+        };
+        let prog = summarize_program(&ro_heap);
+        assert!(!prog.ok);
+        assert!(prog.read_only);
+        assert!(prog.heap_reads);
+        assert!(resolve_with(0xdead_0000, prog, Some(0x8000_0000), false).is_err());
+        let a = resolve_with(0xdead_0000, prog, Some(0x8000_0000), true).expect("read-only heap resolves");
+        assert!(a.reads_unknown);
+        assert!(a.writes.is_empty());
+
+        // Any UAV in a heap program must stay strictly unresolvable.
+        let mut rw_heap = ro_heap;
+        rw_heap.used.push(UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::ResourceHeap,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        });
+        let rw_prog = summarize_program(&rw_heap);
+        assert!(!rw_prog.ok);
+        assert!(!rw_prog.read_only);
+        assert!(!rw_prog.heap_reads);
+        assert!(resolve_with(0xdead_0000, rw_prog, None, true).is_err());
     }
 }

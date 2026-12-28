@@ -310,6 +310,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                 starts_batch: &starts,
                 ledger: &mut r.ledger,
                 later: later.as_ref(),
+                disjoint: None,
             });
             exact.note_emitted_barriers(&narrowed);
             if in_pass {
@@ -394,6 +395,7 @@ fn record_in(commands: &[Command], rules: Rules, lap: usize, steps: Option<&[Ste
                         starts_batch: &starts,
                         ledger: &mut r.ledger,
                         later: later.as_ref(),
+                        disjoint: None,
                     });
                     exact.note_emitted_barriers(&narrowed);
                     if !narrowed.is_empty() && front.is_empty() {

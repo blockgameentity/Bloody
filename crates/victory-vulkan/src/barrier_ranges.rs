@@ -44,6 +44,10 @@ use crate::command::Barrier;
 use crate::indirect_clamp::precise::{Range, overlap};
 use crate::stream::Command;
 
+pub mod disjoint;
+
+pub use disjoint::enabled as disjoint_elide_enabled;
+
 /// What `VICTORY_BARRIER_RANGES` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -91,16 +95,41 @@ pub fn active_mode() -> Mode {
 /// Everything one dispatch reads and writes, as sorted disjoint byte ranges of title memory.
 /// UAVs are in `writes` only (a write conflicts with any access, so they need no read entry);
 /// an indirect dispatch's argument record is in `reads`.
+/// When `reads_unknown` is true, the dispatch may read any byte (e.g. a bindless read-only
+/// compute shader with no UAVs); `writes` remains exact.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Access {
     pub reads: std::sync::Arc<[Range]>,
     pub writes: std::sync::Arc<[Range]>,
+    pub reads_unknown: bool,
 }
 
 impl Access {
     /// An access from unsorted ranges (empty ones dropped, overlapping ones merged).
     pub fn new(reads: Vec<Range>, writes: Vec<Range>) -> Access {
-        Access { reads: normalize(reads).into(), writes: normalize(writes).into() }
+        Access { reads: normalize(reads).into(), writes: normalize(writes).into(), reads_unknown: false }
+    }
+
+    /// An access that may read unknown addresses (e.g. bindless SRVs) with exact `writes`.
+    pub fn new_with_unknown_reads(reads: Vec<Range>, writes: Vec<Range>, reads_unknown: bool) -> Access {
+        let reads = if reads_unknown { Vec::new() } else { normalize(reads) };
+        Access { reads: reads.into(), writes: normalize(writes).into(), reads_unknown }
+    }
+
+    /// A provably read-only dispatch whose read addresses are unknown (conflicts with any write,
+    /// never conflicts with another read-only dispatch).
+    pub fn read_only_all() -> Access {
+        Access {
+            reads: std::sync::Arc::from([]),
+            writes: std::sync::Arc::from([]),
+            reads_unknown: true,
+        }
+    }
+
+    /// Whether this dispatch writes no memory.
+    #[inline]
+    pub fn is_read_only(&self) -> bool {
+        self.writes.is_empty()
     }
 }
 
@@ -213,7 +242,12 @@ impl Summary {
 
     fn add_access(&mut self, a: &Access) {
         self.items += 1;
-        a.reads.iter().for_each(|&r| self.reads.add(r));
+        if a.reads_unknown {
+            self.reads.v.clear();
+            self.reads.full = true;
+        } else {
+            a.reads.iter().for_each(|&r| self.reads.add(r));
+        }
         a.writes.iter().for_each(|&r| self.writes.add(r));
     }
 
@@ -428,14 +462,14 @@ pub(crate) fn plan_v2(
     let mut seg = Summary::default();
     let mut candidate: Option<usize> = None;
     let mut candidate_scoped = false;
-    // The access of the dispatch that follows: `Some(None)` = a hint that resolved none.
-    let mut hint: Option<Option<&Access>> = None;
+        // The access of the dispatch that follows: `Some(None)` = a hint that resolved none.
+    let mut hint: Option<Option<&crate::indirect_clamp::precise::DispatchHint>> = None;
     for (index, command) in commands.iter().enumerate() {
         if !enabled(command, index) {
             continue;
         }
         if let Command::DispatchHint(h) = command {
-            hint = Some(h.access.as_ref());
+            hint = Some(Some(h));
             continue;
         }
         if crate::stream_opt::is_pure_state(command)
@@ -461,16 +495,21 @@ pub(crate) fn plan_v2(
         }
         let side = if candidate.is_some() { &mut seg } else { &mut before };
         match command {
-            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => match hint.take().flatten() {
-                Some(a) => {
-                    plan.stats.known += 1;
-                    side.add_access(a);
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
+                match disjoint::resolve_dispatch_hint(command, hint.take().flatten()) {
+                    Some((a, extra_args)) => {
+                        plan.stats.known += 1;
+                        side.add_access(a);
+                        if let Some(r) = extra_args {
+                            side.reads.add(r);
+                        }
+                    }
+                    None => {
+                        plan.stats.unknown += 1;
+                        side.add_opaque(OPAQUE_DISPATCH);
+                    }
                 }
-                None => {
-                    plan.stats.unknown += 1;
-                    side.add_opaque(OPAQUE_DISPATCH);
-                }
-            },
+            }
             _ => {
                 hint = None;
                 side.add_opaque(OPAQUE_OTHER);
@@ -530,26 +569,25 @@ static TOTALS: Totals = Totals {
 /// The totals as `(name, value)` fields of the stats file (`barrier_ranges_*`); nothing when the
 /// switch is off.
 pub fn fields() -> Vec<(String, u64)> {
-    if active_mode() == Mode::Off {
-        return Vec::new();
-    }
-    let mut out = vec![
-        ("barrier_ranges_streams".to_owned(), TOTALS.streams.load(Relaxed)),
-        ("barrier_ranges_dispatch_known".to_owned(), TOTALS.known.load(Relaxed)),
-        ("barrier_ranges_dispatch_unknown".to_owned(), TOTALS.unknown.load(Relaxed)),
-    ];
-    let mut judged = 0;
-    let mut dropped = 0;
-    for (i, name) in Verdict::NAMES.iter().enumerate() {
-        let n = TOTALS.verdicts[i].load(Relaxed);
-        judged += n;
-        if Verdict::ALL[i].drops() {
-            dropped += n;
+    let mut out = Vec::new();
+    if active_mode() != Mode::Off {
+        out.push(("barrier_ranges_streams".to_owned(), TOTALS.streams.load(Relaxed)));
+        out.push(("barrier_ranges_dispatch_known".to_owned(), TOTALS.known.load(Relaxed)));
+        out.push(("barrier_ranges_dispatch_unknown".to_owned(), TOTALS.unknown.load(Relaxed)));
+        let mut judged = 0;
+        let mut dropped = 0;
+        for (i, name) in Verdict::NAMES.iter().enumerate() {
+            let n = TOTALS.verdicts[i].load(Relaxed);
+            judged += n;
+            if Verdict::ALL[i].drops() {
+                dropped += n;
+            }
+            out.push((format!("barrier_ranges_{name}"), n));
         }
-        out.push((format!("barrier_ranges_{name}"), n));
+        out.push(("barrier_ranges_judged".to_owned(), judged));
+        out.push(("barrier_ranges_dropped".to_owned(), dropped));
     }
-    out.push(("barrier_ranges_judged".to_owned(), judged));
-    out.push(("barrier_ranges_dropped".to_owned(), dropped));
+    out.extend(disjoint::fields());
     out
 }
 

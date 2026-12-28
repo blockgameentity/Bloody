@@ -285,7 +285,7 @@ fn a_dispatch_whose_set_is_not_exact_stays_a_heap_writer() {
     far.put(40, View::Unordered(buffer(0x4000).0, 0, None));
     crate::list::roots::set_for(list as crate::object::This, true, 0, far.at, true);
     let uavs: &'static [Uav] = &[Uav { root: 0, slot: 40 }];
-    let prog = crate::dispatch_access::Prog { ok: false, root_uav: true };
+    let prog = crate::dispatch_access::Prog::UNRESOLVABLE;
     let proof: &'static Proof = Box::leak(Box::new(Proof::of(Some(uavs.to_vec()))));
     let info = super::super::Info { class: Class::Deep(proof), root_uav: false };
     super::super::set_bound(list, &(info, Arc::from("test_deep"), prog));
