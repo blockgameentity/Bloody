@@ -62,5 +62,6 @@ fi
 echo "gate: line cap ok for changed files (<= $cap)"
 
 # The build inside the shell: several crates need libX11, libudev and the
-# Vulkan loader, which only the dev shell provides.
-nix develop --impure --command cargo check --workspace --all-targets
+# Vulkan loader, which only the dev shell provides. Going through scripts/shell
+# also enforces the shared cargo build lock, nice -n 19, and CARGO_BUILD_JOBS cap.
+exec "$PWD/scripts/shell" cargo check --workspace --all-targets
