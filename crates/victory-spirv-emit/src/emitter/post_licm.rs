@@ -143,6 +143,7 @@ fn finish(
     super::sass_slim::apply(&mut spirv);
     super::legacy_mul_finite::apply(&mut spirv);
     super::compute_slim::apply(&mut spirv);
+    super::cull_mesh_slim::apply(stage, &mut spirv, protected);
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,

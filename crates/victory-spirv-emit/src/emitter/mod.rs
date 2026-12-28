@@ -186,6 +186,9 @@ pub(crate) mod mesh_opt;
 #[cfg(test)]
 mod tests_mesh_opt;
 pub(crate) mod mesh_opt_v2;
+pub(crate) mod cull_mesh_slim;
+mod cull_mesh_slim_fold;
+mod cull_mesh_slim_mem;
 #[cfg(test)]
 mod tests_mesh_opt_v2;
 pub(crate) mod private_promote;

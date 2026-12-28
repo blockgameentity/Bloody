@@ -345,6 +345,8 @@ const KEYED: &[&str] = &[
     "VICTORY_MESH_OPT",
     // `1`: nonneg SMax/UMin fold, read-only SB/PSB/AC/UMulExtended GVN+LCA, and mark-and-sweep DCE (`emitter/mesh_opt_v2.rs`).
     "VICTORY_MESH_OPT_V2",
+    // `1`: const dedup/fold, nonneg SMax/UMin, scalar Function-var fwd+DSE, scoped SB/PSB GVN, zero-redir PSB hoist (`emitter/cull_mesh_slim.rs`).
+    "VICTORY_CULL_MESH_SLIM",
     // `1`: two selections in a row on one condition are one (`emitter/branch_fuse.rs`).
     "VICTORY_BRANCH_FUSE",
     // `1`: image/sampler descriptor CSE, both-arms hoisting, structured same-cond region fusion, dominated fact folding, and canonical guarded PSB load CSE (`emitter/img_desc_cse.rs`).

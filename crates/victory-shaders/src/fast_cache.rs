@@ -360,6 +360,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_MESH_OPT",
     // `1`: nonneg SMax/UMin fold, read-only SB/PSB/AC/UMulExtended GVN+LCA, and mark-and-sweep DCE (`emitter/mesh_opt_v2.rs`).
     "VICTORY_MESH_OPT_V2",
+    // `1`: const dedup/fold, nonneg SMax/UMin, scalar Function-var fwd+DSE, scoped SB/PSB GVN, zero-redir PSB hoist (`emitter/cull_mesh_slim.rs`).
+    "VICTORY_CULL_MESH_SLIM",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
