@@ -21,6 +21,7 @@ use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex};
 
+use super::pipeline::{self, PipeJob, PipeShared};
 use super::portable_reads;
 use super::run::{Command, ErrorState, run_batch};
 
@@ -43,8 +44,13 @@ struct Shared {
     idle: Condvar,
 }
 
+enum Backend {
+    Serial(Arc<Shared>),
+    Pipeline(Arc<PipeShared>),
+}
+
 pub(super) struct Executor {
-    shared: Arc<Shared>,
+    backend: Backend,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -53,6 +59,14 @@ const MAX_POOLED_VECS: usize = 8;
 impl Executor {
     /// Starts the worker, or says why it could not start.
     pub(super) fn spawn(errors: Arc<ErrorState>) -> std::io::Result<Self> {
+        if pipeline::enabled() {
+            Self::spawn_pipeline(errors, super::pipe::get())
+        } else {
+            Self::spawn_serial(errors)
+        }
+    }
+
+    fn spawn_serial(errors: Arc<ErrorState>) -> std::io::Result<Self> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Shared {
@@ -74,51 +88,100 @@ impl Executor {
                 work(&worker, &errors);
             })?;
         Ok(Self {
-            shared,
+            backend: Backend::Serial(shared),
+            thread: Some(thread),
+        })
+    }
+
+    pub(super) fn spawn_pipeline(
+        errors: Arc<ErrorState>,
+        pipe: Option<&'static super::pipe::Pipe>,
+    ) -> std::io::Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(PipeShared::new());
+        let worker = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("dstorage-submit-{id}"))
+            .spawn(move || {
+                crate::roles::apply(crate::roles::Role::Background);
+                pipeline::work(&worker, &errors, pipe);
+            })?;
+        Ok(Self {
+            backend: Backend::Pipeline(shared),
             thread: Some(thread),
         })
     }
 
     /// Pops a recycled empty command buffer, or allocates one sized to `cap`.
     pub(super) fn take_vec(&self, cap: usize) -> Vec<Command> {
-        self.shared
-            .inner
-            .lock()
-            .free
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(cap))
+        let popped = match &self.backend {
+            Backend::Serial(shared) => shared.inner.lock().free.pop(),
+            Backend::Pipeline(shared) => shared.inner.lock().free.pop(),
+        };
+        popped.unwrap_or_else(|| Vec::with_capacity(cap))
     }
 
     /// Queues one submission behind the ones before it.
     pub(super) fn push(&self, cmds: Vec<Command>) {
-        let mut inner = self.shared.inner.lock();
-        let was_running = inner.running;
-        inner.jobs.push_back(Job {
-            cmds,
-            queued: Instant::now(),
-        });
-        portable_reads::async_depth(inner.jobs.len() + usize::from(was_running));
-        drop(inner);
-        // If `running` is true, the worker will loop back and pop from `jobs`
-        // under `inner` before ever waiting on `work`.
-        if !was_running {
-            self.shared.work.notify_one();
+        match &self.backend {
+            Backend::Serial(shared) => {
+                let mut inner = shared.inner.lock();
+                let was_running = inner.running;
+                inner.jobs.push_back(Job {
+                    cmds,
+                    queued: Instant::now(),
+                });
+                portable_reads::async_depth(inner.jobs.len() + usize::from(was_running));
+                drop(inner);
+                // If `running` is true, the worker will loop back and pop from `jobs`
+                // under `inner` before ever waiting on `work`.
+                if !was_running {
+                    shared.work.notify_one();
+                }
+            }
+            Backend::Pipeline(shared) => {
+                let mut inner = shared.inner.lock();
+                inner.jobs.push_back(PipeJob {
+                    cmds,
+                    queued: Instant::now(),
+                });
+                portable_reads::async_depth(inner.jobs.len() + inner.inflight_count);
+                drop(inner);
+                shared.work.notify_one();
+            }
         }
     }
 
     /// Waits until every submission pushed so far has completed.
     pub(super) fn drain(&self) {
         let start = Instant::now();
-        let mut inner = self.shared.inner.lock();
-        let waited = !inner.jobs.is_empty() || inner.running;
-        if waited {
-            inner.drain_waiters = inner.drain_waiters.saturating_add(1);
-            while !inner.jobs.is_empty() || inner.running {
-                self.shared.idle.wait(&mut inner);
+        let waited = match &self.backend {
+            Backend::Serial(shared) => {
+                let mut inner = shared.inner.lock();
+                let waited = !inner.jobs.is_empty() || inner.running;
+                if waited {
+                    inner.drain_waiters = inner.drain_waiters.saturating_add(1);
+                    while !inner.jobs.is_empty() || inner.running {
+                        shared.idle.wait(&mut inner);
+                    }
+                    inner.drain_waiters = inner.drain_waiters.saturating_sub(1);
+                }
+                waited
             }
-            inner.drain_waiters = inner.drain_waiters.saturating_sub(1);
-        }
-        drop(inner);
+            Backend::Pipeline(shared) => {
+                let mut inner = shared.inner.lock();
+                let waited = !inner.jobs.is_empty() || inner.inflight_count > 0;
+                if waited {
+                    inner.drain_waiters = inner.drain_waiters.saturating_add(1);
+                    while !inner.jobs.is_empty() || inner.inflight_count > 0 {
+                        shared.idle.wait(&mut inner);
+                    }
+                    inner.drain_waiters = inner.drain_waiters.saturating_sub(1);
+                }
+                waited
+            }
+        };
         if waited {
             portable_reads::async_drained(start);
         }
@@ -127,8 +190,16 @@ impl Executor {
 
 impl Drop for Executor {
     fn drop(&mut self) {
-        self.shared.inner.lock().closing = true;
-        self.shared.work.notify_all();
+        match &self.backend {
+            Backend::Serial(shared) => {
+                shared.inner.lock().closing = true;
+                shared.work.notify_all();
+            }
+            Backend::Pipeline(shared) => {
+                shared.inner.lock().closing = true;
+                shared.work.notify_all();
+            }
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

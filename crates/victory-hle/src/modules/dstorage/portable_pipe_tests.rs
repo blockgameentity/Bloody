@@ -140,8 +140,7 @@ fn decoding_goes_first_and_submissions_take_turns() {
             left: AtomicUsize::new(n),
             marks: Marks::new(),
             plan: Plan::default(),
-            done: Mutex::new(false),
-            wake: Condvar::new(),
+            completion: Completion::Wait { done: Mutex::new(false), wake: Condvar::new() },
             reads,
         })
     };

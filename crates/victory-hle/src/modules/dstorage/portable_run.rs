@@ -52,12 +52,7 @@ pub(super) fn run_batch(errors: &ErrorState, cmds: &[Command]) {
             batch_err = run_segment(errors, &cmds[i..seg_end], batch_err, &mut reads);
         }
         if let Some(&Command::Signal { fence, value }) = cmds.get(seg_end) {
-            // The fence is our own D3D12 fence (host code: `victory-gpu`'s
-            // `fence::signal`, which wakes waiters through the runtime's
-            // `SetEvent`): no guest frame is entered, so a worker thread needs
-            // no TEB for it.
-            let _ = unsafe { super::queue::com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x50)(fence, value) };
-            let _ = unsafe { super::queue::com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
+            signal_fence(fence, value);
         }
         i = seg_end + 1;
     }
@@ -103,7 +98,17 @@ pub(super) fn can_fuse_across_status(cmds: &[Command]) -> bool {
     ranges.windows(2).all(|w| w[0].1 <= w[1].0)
 }
 
-fn finish_read(q: &ErrorState, req: &Request, res: Result<(), i32>, mut batch_err: i32) -> i32 {
+/// Signals `fence` with `value` and drops the reference `enqueue_signal` took.
+///
+/// The fence is our own D3D12 fence (host code: `victory-gpu`'s `fence::signal`,
+/// which wakes waiters through the runtime's `SetEvent`): no guest frame is
+/// entered, so a worker thread needs no TEB for it.
+pub(super) fn signal_fence(fence: usize, value: u64) {
+    let _ = unsafe { super::queue::com::<extern "win64" fn(usize, u64) -> i32>(fence, 0x50)(fence, value) };
+    let _ = unsafe { super::queue::com::<extern "win64" fn(usize) -> u32>(fence, 0x10)(fence) };
+}
+
+pub(super) fn finish_read(q: &ErrorState, req: &Request, res: Result<(), i32>, mut batch_err: i32) -> i32 {
     super::portable_reads::note_read(req.options, u64::from(req.source_size), u64::from(req.destination_size), res);
     if req.options & MEMORY_SOURCE == 0 && !req.source.is_null() {
         release_instance(req.source.cast_mut().cast::<Instance<DStorageFile>>());
@@ -119,7 +124,7 @@ fn finish_read(q: &ErrorState, req: &Request, res: Result<(), i32>, mut batch_er
     batch_err
 }
 
-fn store_status(array: usize, index: u32, batch_err: i32) {
+pub(super) fn store_status(array: usize, index: u32, batch_err: i32) {
     let ptr = array as StatusRef;
     if let Some(slot) = unsafe { &*ptr }.state.entries.get(index as usize) {
         slot.store(batch_err, Ordering::Release);

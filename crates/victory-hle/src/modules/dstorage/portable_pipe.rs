@@ -32,6 +32,13 @@ use super::latency::Marks;
 use super::queue::Request;
 use super::{E_PENDING, S_OK};
 
+type DoneFn = Box<dyn FnOnce(Vec<Result<(), i32>>) + Send>;
+
+enum Completion {
+    Wait { done: Mutex<bool>, wake: Condvar },
+    Callback(Mutex<Option<DoneFn>>),
+}
+
 struct Job {
     reads: Vec<Request>,
     plan: Plan,
@@ -40,8 +47,7 @@ struct Job {
     results: Vec<AtomicI32>,
     left: AtomicUsize,
     marks: Marks,
-    done: Mutex<bool>,
-    wake: Condvar,
+    completion: Completion,
 }
 
 /// Reads of `job` whose bytes are in memory (or could not be read together: `None`).
@@ -174,11 +180,7 @@ impl Pipe {
         }
     }
 
-    /// Runs `reads` on the workers and returns their results in request order.
-    pub(super) fn execute(&self, reads: &[Request], coalesce: bool) -> Vec<Result<(), i32>> {
-        if reads.is_empty() {
-            return Vec::new();
-        }
+    fn enqueue_job(&self, reads: &[Request], coalesce: bool, completion: Completion) -> Arc<Job> {
         let plan = if coalesce { plan(reads) } else { Plan::default() };
         let mut spanned = vec![false; reads.len()];
         for span in &plan.spans {
@@ -193,21 +195,45 @@ impl Pipe {
             left: AtomicUsize::new(reads.len()),
             marks: Marks::new(),
             plan,
-            done: Mutex::new(false),
-            wake: Condvar::new(),
+            completion,
         });
-        {
-            let mut lanes = self.lanes.lock();
-            lanes.fresh.push_back(Fresh { job: Arc::clone(&job), next: 0 });
-            self.wake(&lanes, job.plan.spans.len() + job.single.len());
+        let tasks = job.plan.spans.len() + job.single.len();
+        let mut lanes = self.lanes.lock();
+        lanes.fresh.push_back(Fresh { job: Arc::clone(&job), next: 0 });
+        self.wake(&lanes, tasks);
+        job
+    }
+
+    /// Runs `reads` on the workers and calls `on_done` with results in request order
+    /// as soon as the last read completes, without blocking the caller.
+    pub(super) fn submit_job(&self, reads: &[Request], coalesce: bool, on_done: DoneFn) {
+        if reads.is_empty() {
+            on_done(Vec::new());
+            return;
         }
-        let mut done = job.done.lock();
-        while !*done {
-            job.wake.wait(&mut done);
+        self.enqueue_job(reads, coalesce, Completion::Callback(Mutex::new(Some(on_done))));
+    }
+
+    /// Runs `reads` on the workers and returns their results in request order.
+    pub(super) fn execute(&self, reads: &[Request], coalesce: bool) -> Vec<Result<(), i32>> {
+        if reads.is_empty() {
+            return Vec::new();
         }
-        drop(done);
+        let job = self.enqueue_job(reads, coalesce, Completion::Wait { done: Mutex::new(false), wake: Condvar::new() });
+        if let Completion::Wait { done, wake } = &job.completion {
+            let mut finished = done.lock();
+            while !*finished {
+                wake.wait(&mut finished);
+            }
+        }
         job.marks.close();
-        job.results
+        job.collect_results()
+    }
+}
+
+impl Job {
+    fn collect_results(&self) -> Vec<Result<(), i32>> {
+        self.results
             .iter()
             .map(|r| match r.load(Ordering::Relaxed) {
                 S_OK => Ok(()),
@@ -215,9 +241,7 @@ impl Pipe {
             })
             .collect()
     }
-}
 
-impl Job {
     fn decode(&self, idx: usize, pre: Option<Prefetched>) {
         // A panic must not leave the submission unanswered: its queue would wait for good.
         let res = self.marks.around(|| {
@@ -230,17 +254,28 @@ impl Job {
         self.results[idx].store(res.err().unwrap_or(S_OK), Ordering::Relaxed);
         // The last one's `Acquire` sees every result and every byte written before the others' `Release`.
         if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
-            *self.done.lock() = true;
-            self.wake.notify_one();
+            match &self.completion {
+                Completion::Wait { done, wake } => {
+                    *done.lock() = true;
+                    wake.notify_one();
+                }
+                Completion::Callback(cb) => {
+                    self.marks.close();
+                    if let Some(on_done) = cb.lock().take() {
+                        on_done(self.collect_results());
+                    }
+                }
+            }
         }
     }
 }
 
-/// The pipe when `VICTORY_DSTORAGE_PIPE=1` and its workers run; one for every queue.
+/// The pipe when `VICTORY_DSTORAGE_PIPE=1` or `VICTORY_DSTORAGE_PIPELINE=1` and its workers run; one for every queue.
 pub(super) fn get() -> Option<&'static Pipe> {
     static PIPE: OnceLock<Option<&'static Pipe>> = OnceLock::new();
     *PIPE.get_or_init(|| {
-        if !victory_core::helper_cpus::dstorage_pipe() || std::env::var_os("VICTORY_DSTORAGE_SERIAL").is_some_and(|v| v == "1") {
+        let wanted = victory_core::helper_cpus::dstorage_pipe() || super::pipeline::enabled();
+        if !wanted || std::env::var_os("VICTORY_DSTORAGE_SERIAL").is_some_and(|v| v == "1") {
             return None;
         }
         make()
@@ -248,12 +283,16 @@ pub(super) fn get() -> Option<&'static Pipe> {
 }
 
 /// As many workers as the old pool has, or one a CPU they may use when those are fewer.
-fn make() -> Option<&'static Pipe> {
+pub(super) fn make() -> Option<&'static Pipe> {
     let cpus = victory_core::helper_cpus::dstorage_cpus()
         .map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |c| c.len());
     let pipe: &'static Pipe = Box::leak(Box::new(Pipe::new()));
     let threads = pipe.start(cpus.clamp(2, 16));
-    tracing::info!(threads, "dstorage(portable): VICTORY_DSTORAGE_PIPE=1, reads and decodes overlap");
+    tracing::info!(
+        threads,
+        pipeline = super::pipeline::enabled(),
+        "dstorage(portable): pipe active, reads and decodes overlap"
+    );
     (threads > 0).then_some(pipe)
 }
 

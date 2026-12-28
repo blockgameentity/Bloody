@@ -52,7 +52,7 @@ thread_local! {
 }
 
 #[inline]
-fn coalesce_enabled() -> bool {
+pub(super) fn coalesce_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static ON: AtomicU8 = AtomicU8::new(0);
     match ON.load(Ordering::Relaxed) {

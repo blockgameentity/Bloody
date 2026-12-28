@@ -25,6 +25,8 @@ mod inflate_cache;
 mod latency;
 #[path = "portable_pipe.rs"]
 mod pipe;
+#[path = "portable_pipeline.rs"]
+mod pipeline;
 #[path = "portable_reads.rs"]
 mod portable_reads;
 #[path = "provenance.rs"]
