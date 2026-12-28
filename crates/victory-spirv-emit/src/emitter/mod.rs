@@ -162,6 +162,9 @@ mod lca_load_guard;
 pub(crate) mod lca_load_hoist;
 #[cfg(test)]
 mod tests_lca_load_hoist;
+pub(crate) mod mesh_opt;
+#[cfg(test)]
+mod tests_mesh_opt;
 pub(crate) mod private_promote;
 pub(crate) mod resolve_hoist;
 mod resolve_hoist_post;

@@ -347,6 +347,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GUARD_COALESCE",
     // `1`: hoist duplicate `ptr_check_root_reach`, reuse flattened resolve ops across groups, and clean up post-batch (`emitter/resolve_hoist.rs`).
     "VICTORY_RESOLVE_HOIST",
+    // `1`: mesh_sync forwarding, uncapped LCA hoist, non-speculative pure LICM, and branch sinking (`emitter/mesh_opt.rs`).
+    "VICTORY_MESH_OPT",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
