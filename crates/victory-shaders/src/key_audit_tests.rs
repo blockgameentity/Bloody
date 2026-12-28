@@ -14,6 +14,7 @@ const TOOLING: &[&str] = &[
     "VICTORY_BLOOD_GFX10_DECODE",
     // The same words from Blood and from Rust (`emitter/tests_pure_dce_blood.rs`).
     "VICTORY_BLOOD_SPIRV_DCE",
+    "VICTORY_BLOOD_SPIRV_OPT",
     // The same instruction list from Blood and from Rust (`victory_spirv::parse`).
     "VICTORY_BLOOD_SPIRV_SCAN",
     "VICTORY_LICM_TRACE",

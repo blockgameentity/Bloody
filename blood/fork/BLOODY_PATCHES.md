@@ -47,3 +47,7 @@ blood/build-toolchain.sh
 8. **Cold sentinel early-return branch weights** (`compiler/llvm/metadata.blood`, `compiler/llvm/body/function.blood`)
    - Adds `cold_sentinel_return_prof(blocks, i)` reusing reserved `!0` / `!1` (`cold_branch_prof`) on unweighed `Branch` terminators where exactly one target is a side-effect-free constant-sentinel return (`0` / `u32::MAX` / `u64::MAX`) and the other continues execution (non-`Return`).
    - Prevents LLVM `LoopVectorize` and block placement from bloating zero-trap early-return bounds guards in hot loops; turned `cfg_dom_intervals` on `1309k.spv` from 0.86× to 1.08× vs matched safe Rust and lifted `live_gate_init` from 1.12× to 1.13–1.29× vs matched safe Rust (14.7–17.5× vs live Rust).
+
+9. **Entry-guard slice-length `@llvm.assume` preservation** (`compiler/llvm/body/function.blood`)
+   - Adds `plan_entry_guard_slice_assumes` + `collect_entry_or_facts` to emit `@llvm.assume(icmp uge %arg_i_len, C)` at the post-guard block of linear early-return slice-length guard chains (including `BitOr`-combined guards).
+   - Preserves length invariants across LLVM 23's `SimplifyCFG` folding of guard chains into `select i1`, eliminating bounds traps across `bcpack_blocks.blood` (BC1/BC4/BC5 traps `4/4/7 -> 0/0/0`).
