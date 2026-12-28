@@ -156,14 +156,16 @@ pub fn enabled() -> bool {
 fn init() -> bool {
     static INIT: OnceLock<bool> = OnceLock::new();
     *INIT.get_or_init(|| {
-        let var = std::env::var("VICTORY_MMAP_CENSUS").ok();
-        let want = match var.as_deref().map(str::trim) {
-            Some("0" | "off") => false,
-            Some("") | None => crate::critpath::on(),
-            Some(_) => true,
-        };
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        let on = want && sampler::start(var.as_deref().map(str::trim).unwrap_or(""));
+        let on = {
+            let var = std::env::var("VICTORY_MMAP_CENSUS").ok();
+            let want = match var.as_deref().map(str::trim) {
+                Some("0" | "off") => false,
+                Some("") | None => crate::critpath::on(),
+                Some(_) => true,
+            };
+            want && sampler::start(var.as_deref().map(str::trim).unwrap_or(""))
+        };
         #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         let on = false;
         STATE.store(if on { 2 } else { 1 }, Relaxed);
@@ -272,6 +274,7 @@ pub(crate) fn force_on() {
 }
 
 /// `(OS thread id, op)` of every thread that is inside a tagged section.
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) fn tagged() -> Vec<(u32, Op)> {
     CELLS
         .lock()

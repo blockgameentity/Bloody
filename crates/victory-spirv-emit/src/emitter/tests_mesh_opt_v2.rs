@@ -38,16 +38,14 @@ impl Hooks for BufMem {
     }
 }
 
-fn spirv_val_bin() -> &'static str {
-    "/nix/store/waldv9c4122pcbdf6n6600jmfhkm1nwp-spirv-tools-1.4.363.0/bin/spirv-val"
+fn spirv_val_bin() -> String {
+    std::env::var("VICTORY_SPIRV_VAL")
+        .or_else(|_| std::env::var("SPIRV_VAL"))
+        .unwrap_or_else(|_| "spirv-val".into())
 }
 
 fn validate(spv: &[u8]) {
-    let val = if std::path::Path::new(spirv_val_bin()).exists() {
-        spirv_val_bin()
-    } else {
-        "spirv-val"
-    };
+    let val = spirv_val_bin();
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("mesh_opt_v2_{}_{seq}.spv", std::process::id()));
     std::fs::write(&path, spv).unwrap();

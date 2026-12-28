@@ -74,8 +74,17 @@ static KEPT: AtomicBool = AtomicBool::new(false);
 fn config() -> Config {
     *CONFIG.get_or_init(|| {
         let env = |k: &str| std::env::var(k).unwrap_or_default();
+        // When `VICTORY_AMBIENT` is unset, default to `"1"` so it automatically serves
+        // as the indirect-light fallback whenever hardware Vulkan RT is off or unsupported
+        // (and is automatically bypassed in `after_dispatch` when hardware RT is active).
+        let raw_ambient = env("VICTORY_AMBIENT");
+        let effective_ambient = if raw_ambient.trim().is_empty() {
+            "1"
+        } else {
+            raw_ambient.as_str()
+        };
         let cfg = parse_config(
-            &env("VICTORY_AMBIENT"),
+            effective_ambient,
             &env("VICTORY_AMBIENT_SHADE"),
             &env("VICTORY_AMBIENT_AIR"),
             &env("VICTORY_AMBIENT_CHROMA_SCRUB"),
@@ -88,7 +97,8 @@ fn config() -> Config {
                 shade = ?cfg.shade,
                 air = cfg.air,
                 chroma_scrub = cfg.chroma_scrub,
-                "VICTORY_AMBIENT enabled (runtime Vulkan compute pass, no warm needed)"
+                auto_fallback = raw_ambient.trim().is_empty(),
+                "VICTORY_AMBIENT ready (active when hardware Vulkan RT is off/unsupported)"
             );
         }
         cfg
@@ -151,7 +161,7 @@ pub(crate) fn after_dispatch(this: This, x: u32, y: u32, z: u32) {
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if crate::dxr_host::enabled() {
+    if crate::pipeline::pc_graphics::host_rt_query_active() {
         return;
     }
     let cfg = config();

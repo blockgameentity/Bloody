@@ -102,6 +102,8 @@ pub fn open_current_thread() -> Option<HANDLE> {
 
 /// Asks the scheduler to prefer `ids` for `thread`; an empty slice clears the
 /// selection. Returns whether Windows accepted it.
+// `HANDLE` is an opaque Win32 kernel handle, not a dereferenced memory pointer.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn set_thread_cpu_sets(thread: HANDLE, ids: &[u32]) -> bool {
     let ptr = if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() };
     // SAFETY: `ids` is valid for `len` u32s; a null pointer with 0 clears.

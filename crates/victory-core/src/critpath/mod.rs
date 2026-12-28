@@ -22,7 +22,9 @@
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 mod dump;
@@ -500,6 +502,7 @@ mod tests_hle;
 mod tests_spin;
 
 /// Whether the recorder's kernel-wait sampler runs (the mmap census then takes its trigger from it).
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) fn wchan_sampler_on() -> bool {
     on() && wchan::enabled()
 }

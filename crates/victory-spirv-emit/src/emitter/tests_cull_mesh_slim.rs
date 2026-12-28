@@ -12,9 +12,9 @@ use super::{Stats, enabled, run};
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn spirv_val_path() -> String {
-    std::env::var("SPIRV_VAL").unwrap_or_else(|_| {
-        "/nix/store/2077gjwvya4qyvhw28jjvas4s4zf4z6i-spirv-tools-1.4.363.0/bin/spirv-val".into()
-    })
+    std::env::var("VICTORY_SPIRV_VAL")
+        .or_else(|_| std::env::var("SPIRV_VAL"))
+        .unwrap_or_else(|_| "spirv-val".into())
 }
 
 fn validate(bytes: &[u8]) {

@@ -538,7 +538,15 @@ impl Drop for PlacedStructure<'_> {
 /// Only host-RT sessions need the extra usage on title memory.
 pub fn input_usage(device: &Device) -> vk::BufferUsageFlags {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("VICTORY_HOST_RT").is_ok_and(|s| s.trim() == "1"))
+    let is_off = |var: &str| {
+        std::env::var(var).is_ok_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
+    };
+    if *ON.get_or_init(|| !is_off("VICTORY_HOST_RT") && !is_off("VICTORY_RAYTRACING"))
         && device.extensions.ray_tracing.acceleration_structure
     {
         vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR

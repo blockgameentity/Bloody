@@ -134,11 +134,13 @@ pub fn counts() -> [(&'static str, u64); 5] {
     ]
 }
 
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 enum Op {
     Wait { expected: u32, timeout_us: u32 },
     Wake,
 }
 
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 enum Woke {
     Woken,
     /// The epoch had moved already.

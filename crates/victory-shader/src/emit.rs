@@ -156,7 +156,7 @@ pub const MEMORY_READ_ONLY: u32 = 2;
 /// each of these, so a module built under one setting is never served to a
 /// run that asked for another. [`tests::every_switch_named_is_one_this_reads`]
 /// keeps the list and the code in step.
-pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS,VICTORY_REGISTER_ADDRESS,VICTORY_ADDRESS_PHI,VICTORY_MESH_FALLBACK,VICTORY_F16";
+pub const SWITCHES: &str = "VICTORY_LOOP_LIMIT,VICTORY_EARLY_DEPTH,VICTORY_GROUP_SYNC,VICTORY_SHADER_OPT,VICTORY_BVH_NO_HIT,VICTORY_BVH_RAY_QUERY,VICTORY_RAYTRACING,VICTORY_SAMPLED_MARKS,VICTORY_VIEW_HEAP_LIMIT,VICTORY_RAW_VIEWS,VICTORY_ROBUST_NULL_DESCRIPTOR,VICTORY_ROBUST_BUFFER_ACCESS,VICTORY_REGISTER_ADDRESS,VICTORY_ADDRESS_PHI,VICTORY_MESH_FALLBACK,VICTORY_F16";
 
 // The program being translated, per thread: one slot, so [`with_program`]
 // and [`program`] see the same one (a function-local `static` would give
@@ -311,10 +311,19 @@ pub fn bvh_no_hit() -> bool {
 }
 
 /// Whether the console's node test is lowered to a Vulkan ray query instead of
-/// the miss. Off unless asked for, and it changes the emitted module, so it is
-/// in the cache key (`shader_cache`); the lowering itself is the emitter's.
+/// the miss. Default ON when ray tracing is enabled (and device supports
+/// `VK_KHR_ray_query`); `VICTORY_BVH_RAY_QUERY=0` or `VICTORY_RAYTRACING=off`
+/// disables it. Changes the emitted module, so both are in the cache key.
 pub fn bvh_ray_query() -> bool {
-    flag("VICTORY_BVH_RAY_QUERY")
+    let off = |name: &str| {
+        std::env::var(name).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
+    };
+    !(off("VICTORY_BVH_RAY_QUERY") || off("VICTORY_RAYTRACING"))
 }
 
 /// Whether modules are written for the Vulkan memory model where the device has it
@@ -742,7 +751,7 @@ mod tests {
         assert!(!sampled_marks_on());
         assert!(early_depth());
         assert!(!bvh_no_hit());
-        assert!(!bvh_ray_query());
+        assert!(bvh_ray_query());
         assert!(
             register_address(),
             "a register address is carried by default"

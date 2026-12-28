@@ -78,18 +78,19 @@ fn title_ticks(skip: &[u32]) -> u64 {
     // SAFETY: `snap` is a live snapshot, `e` is sized.
     let mut more = unsafe { Thread32First(snap, &mut e) } != 0;
     while more {
-        if e.th32OwnerProcessID == pid && !skip.contains(&e.th32ThreadID) {
-            if let Some(h) = winhost::open_thread(e.th32ThreadID) {
-                if description(h).is_some_and(|n| is_title(&n)) {
-                    // SAFETY: all-zero FILETIMEs, filled by the call.
-                    let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
-                    if unsafe { GetThreadTimes(h, &mut t[0], &mut t[1], &mut t[2], &mut t[3]) } != 0 {
-                        total += ft(t[2]) + ft(t[3]);
-                    }
+        if e.th32OwnerProcessID == pid
+            && !skip.contains(&e.th32ThreadID)
+            && let Some(h) = winhost::open_thread(e.th32ThreadID)
+        {
+            if description(h).is_some_and(|n| is_title(&n)) {
+                // SAFETY: all-zero FILETIMEs, filled by the call.
+                let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+                if unsafe { GetThreadTimes(h, &mut t[0], &mut t[1], &mut t[2], &mut t[3]) } != 0 {
+                    total += ft(t[2]) + ft(t[3]);
                 }
-                // SAFETY: ours.
-                unsafe { CloseHandle(h) };
             }
+            // SAFETY: ours.
+            unsafe { CloseHandle(h) };
         }
         // SAFETY: as above.
         more = unsafe { Thread32Next(snap, &mut e) } != 0;

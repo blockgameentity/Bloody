@@ -136,12 +136,13 @@ pub static REGISTRY: &[SettingMeta] = &[
     SettingMeta {
         key: "VICTORY_OUTPUT_SIZE",
         label: "Output Resolution",
-        help: "Render/output target resolution preset on next start.",
+        help: "Native 1:1 scene and output resolution preset on next start (Native = 4K 3840x2160 1:1).",
         values: &[
-            Choice { value: "native", label: "Native" },
-            Choice { value: "1080p", label: "1920x1080" },
-            Choice { value: "1440p", label: "2560x1440" },
-            Choice { value: "4k", label: "3840x2160" },
+            Choice { value: "native", label: "Native 4K (3840x2160)" },
+            Choice { value: "1080p", label: "1920x1080 (Native 1:1)" },
+            Choice { value: "1440p", label: "2560x1440 (Native 1:1)" },
+            Choice { value: "4k", label: "3840x2160 (Native 1:1)" },
+            Choice { value: "stock", label: "1440p -> 4K (Console)" },
         ],
         default: "native",
         apply: Apply::Restart,

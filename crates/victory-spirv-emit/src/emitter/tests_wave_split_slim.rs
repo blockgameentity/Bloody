@@ -16,9 +16,9 @@ fn i(op: u32, ops: Vec<u32>) -> Inst {
 fn spirv_val(bytes: &[u8]) -> Result<(), String> {
     let path = std::env::temp_dir().join(format!("wave_split_slim_{}_{}.spv", std::process::id(), bytes.len()));
     std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let val = std::env::var("SPIRV_VAL").unwrap_or_else(|_| {
-        "/nix/store/2077gjwvya4qyvhw28jjvas4s4zf4z6i-spirv-tools-1.4.363.0/bin/spirv-val".into()
-    });
+    let val = std::env::var("VICTORY_SPIRV_VAL")
+        .or_else(|_| std::env::var("SPIRV_VAL"))
+        .unwrap_or_else(|_| "spirv-val".into());
     let out = std::process::Command::new(val)
         .args(["--target-env", "vulkan1.3"])
         .arg(&path)

@@ -30,15 +30,23 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::dxr::{self, Inputs, INPUTS_BYTES};
 use crate::dxr_vk::{self, Options};
 
-/// `VICTORY_HOST_RT`'s meaning: on only when `1`.
+/// `VICTORY_HOST_RT`'s meaning: default ON unless explicitly disabled
+/// (`VICTORY_HOST_RT=0|off|false`) or ray tracing is off (`VICTORY_RAYTRACING=0|off|false`).
 pub fn parse_enabled(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
 }
 
 /// Whether the four builder calls are bound to the wrappers here.
+/// Non-RT GPUs (e.g. Pascal) still fall back to passthrough in [`mode`].
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_enabled(std::env::var("VICTORY_HOST_RT").ok().as_deref()))
+    *ON.get_or_init(|| {
+        parse_enabled(std::env::var("VICTORY_HOST_RT").ok().as_deref())
+            && parse_enabled(std::env::var("VICTORY_RAYTRACING").ok().as_deref())
+    })
 }
 
 /// The four calls, by the prefix of their decorated names (the class and

@@ -42,13 +42,9 @@ fn count_op(bytes: &[u8], op: Op) -> usize {
 }
 
 fn validate(spv: &[u8]) {
-    let val = [
-        "/nix/store/2077gjwvya4qyvhw28jjvas4s4zf4z6i-spirv-tools-1.4.363.0/bin/spirv-val",
-        "spirv-val",
-    ]
-    .into_iter()
-    .find(|p| p == &"spirv-val" || std::path::Path::new(p).exists())
-    .unwrap();
+    let val = std::env::var("VICTORY_SPIRV_VAL")
+        .or_else(|_| std::env::var("SPIRV_VAL"))
+        .unwrap_or_else(|_| "spirv-val".into());
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("compute_slim_v2_{}_{seq}.spv", std::process::id()));

@@ -34,6 +34,7 @@ mod camera;
 mod cinema;
 mod hud;
 mod map;
+pub mod native_4k;
 #[cfg(any(windows, target_os = "linux"))]
 mod near;
 mod plan;
@@ -42,6 +43,9 @@ pub mod sites;
 mod size;
 mod ui;
 
+pub use native_4k::{NATIVE_4K_HEAP, NATIVE_4K_PAGES};
+#[cfg(any(windows, target_os = "linux"))]
+pub use native_4k::apply_native_4k;
 pub use size::{Output, asked};
 
 /// What was done.

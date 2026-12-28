@@ -11,12 +11,14 @@ const REAL_SYMBOLS: [&str; 4] = [
 ];
 
 #[test]
-fn the_switch_is_on_only_for_1() {
-    assert!(!parse_enabled(None));
-    assert!(!parse_enabled(Some("0")));
-    assert!(!parse_enabled(Some("yes")));
+fn the_switch_is_on_by_default_with_zero_rollback() {
+    assert!(parse_enabled(None));
     assert!(parse_enabled(Some("1")));
     assert!(parse_enabled(Some(" 1 ")));
+    assert!(parse_enabled(Some("on")));
+    assert!(!parse_enabled(Some("0")));
+    assert!(!parse_enabled(Some("off")));
+    assert!(!parse_enabled(Some("false")));
 }
 
 #[test]
