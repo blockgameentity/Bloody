@@ -360,6 +360,9 @@ impl CommandBuffer<'_> {
         if buffers.is_empty() {
             return;
         }
+        if super::state_cache::enabled() && super::state_cache::ext_enabled() && self.state.borrow_mut().same_or_set_vertex_buffers(first, buffers) {
+            return;
+        }
         // A bind names a handful of buffers (D3D12 allows 16): on the stack,
         // since this runs for every vertex bind of every list submitted.
         const INLINE: usize = 16;
@@ -401,6 +404,9 @@ impl CommandBuffer<'_> {
         index_type: vk::IndexType,
         size: vk::DeviceSize,
     ) {
+        if super::state_cache::enabled() && super::state_cache::ext_enabled() && self.state.borrow_mut().same_or_set_index_buffer(buffer, offset, index_type, size) {
+            return;
+        }
         // Vulkan 1.4 `maintenance5`: the bound range ends where the title's
         // view does, so an index read past it is out of range (zero under
         // robustness) instead of whatever the buffer holds next. `0` is "to

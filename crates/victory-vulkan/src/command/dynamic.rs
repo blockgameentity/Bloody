@@ -440,6 +440,12 @@ impl CommandBuffer<'_> {
             .vertex_input
             .as_ref()
             .ok_or_else(|| missing("vertexInputDynamicState"))?;
+        if super::state_cache::enabled()
+            && super::state_cache::ext_enabled()
+            && self.state.borrow_mut().same_or_set_vertex_input(bindings, attributes)
+        {
+            return Ok(());
+        }
         // SAFETY: recording is open, the feature is enabled and both slices
         // borrow for the call.
         unsafe { table.cmd_set_vertex_input(self.raw(), bindings, attributes) };
@@ -460,6 +466,7 @@ impl CommandBuffer<'_> {
         if buffers.is_empty() {
             return Ok(());
         }
+        self.state.borrow_mut().invalidate_vertex_buffers();
         // SAFETY: as `set_cull_mode`; Vulkan reads `buffers.len()` of each
         // array, which the caller sizes alike.
         unsafe {

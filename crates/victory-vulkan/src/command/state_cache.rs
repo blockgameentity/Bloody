@@ -28,6 +28,10 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use ash::vk;
 
+mod ext;
+pub(crate) use ext::ext_enabled;
+#[cfg(test)]
+pub(crate) use ext::ext_enabled_with;
 mod parts;
 use parts::{DescBind, PushCache, StencilOpState};
 
@@ -113,7 +117,7 @@ fn f32x4_bits(v: [f32; 4]) -> [u32; 4] {
     [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()]
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct StateCache {
     gfx_pipeline: Option<vk::Pipeline>,
     comp_pipeline: Option<vk::Pipeline>,
@@ -149,6 +153,7 @@ pub(crate) struct StateCache {
     write_mask: [vk::ColorComponentFlags; MAX_ATTACH],
     push: PushCache,
     desc_sets: [DescBind; 2],
+    ext: Option<Box<ext::StateCacheExt>>,
 }
 
 impl Default for StateCache {
@@ -214,11 +219,17 @@ impl StateCache {
                 sets: [vk::DescriptorSet::null(); MAX_SETS],
                 dyn_offsets: [0; MAX_DYN_OFFSETS],
             }; 2],
+            ext: None,
         }
     }
 
     pub(crate) fn reset(&mut self) {
+        let mut ext = self.ext.take();
+        if let Some(e) = ext.as_mut() {
+            e.reset();
+        }
         *self = Self::new();
+        self.ext = ext;
     }
 
     /// Clears graphics pipeline and dynamic states (called on `bind_graphics(false)`,
@@ -254,16 +265,16 @@ impl StateCache {
         self.write_mask_bits = 0;
         self.push.clear();
         self.desc_sets[0].valid = false;
+        if let Some(e) = self.ext.as_mut() { e.invalidate_graphics(); }
     }
 
-    /// Clears state that out-of-band `commands.raw()` helpers (`indirect_clamp`,
-    /// `depth_copy`) may mutate immediately before calling `commands.barrier`.
     pub(crate) fn invalidate_after_barrier(&mut self) {
         self.gfx_pipeline = None;
         self.comp_pipeline = None;
         self.push.clear();
         self.desc_sets[0].valid = false;
         self.desc_sets[1].valid = false;
+        if let Some(e) = self.ext.as_mut() { e.invalidate_after_barrier(); }
     }
 
     pub(crate) fn maybe_invalidate_after_barrier(&mut self, keep_state: bool) {
@@ -272,8 +283,6 @@ impl StateCache {
         }
     }
 
-    /// Invalidates compute pipeline and all push constant words after an
-    /// out-of-band raw compute bind/push (`indirect_clamp::gpu`).
     pub(crate) fn invalidate_compute_raw(&mut self) {
         self.clear_pipeline(vk::PipelineBindPoint::COMPUTE);
         self.push.clear();
@@ -293,11 +302,7 @@ impl StateCache {
     }
 
     pub(crate) fn set_pipeline(&mut self, point: vk::PipelineBindPoint, pipeline: vk::Pipeline) {
-        match point {
-            vk::PipelineBindPoint::GRAPHICS => self.gfx_pipeline = Some(pipeline),
-            vk::PipelineBindPoint::COMPUTE => self.comp_pipeline = Some(pipeline),
-            _ => {}
-        }
+        match point { vk::PipelineBindPoint::GRAPHICS => self.gfx_pipeline = Some(pipeline), vk::PipelineBindPoint::COMPUTE => self.comp_pipeline = Some(pipeline), _ => {} }
     }
 
     /// Returns `true` if `pipeline` is already bound at `point` and may be skipped.
@@ -422,8 +427,7 @@ impl StateCache {
             depth_fail,
             compare,
         };
-        let do_front = faces.contains(vk::StencilFaceFlags::FRONT);
-        let do_back = faces.contains(vk::StencilFaceFlags::BACK);
+        let (do_front, do_back) = (faces.contains(vk::StencilFaceFlags::FRONT), faces.contains(vk::StencilFaceFlags::BACK));
         if !do_front && !do_back {
             return false;
         }
@@ -561,6 +565,7 @@ impl StateCache {
     }
 
     pub(crate) fn invalidate_desc_sets(&mut self, point: vk::PipelineBindPoint) {
+        if let Some(e) = self.ext.as_mut() { e.invalidate_desc_sets(point); }
         match point {
             vk::PipelineBindPoint::GRAPHICS => self.desc_sets[0].valid = false,
             vk::PipelineBindPoint::COMPUTE => self.desc_sets[1].valid = false,
@@ -581,5 +586,7 @@ fn same_or_set<T: Copy + PartialEq>(slot: &mut Option<T>, val: T) -> bool {
     false
 }
 
+#[cfg(test)]
+mod ext_tests;
 #[cfg(test)]
 mod tests;

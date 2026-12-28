@@ -23,6 +23,7 @@ mod release;
 mod submit;
 
 pub use submit::{async_on, async_present_on};
+pub(super) use submit::merge_value_wait_on;
 #[cfg(test)]
 pub(super) use submit::Mode;
 
@@ -165,6 +166,9 @@ impl<P> State<P> {
 /// model's lock (so it only marks), and answers what to do about it once the lock is let go (`crate::ahead`).
 pub(crate) type Look<P> = fn(&mut Model<P>, &mut Ticket<P>) -> Option<Box<dyn FnOnce()>>;
 
+/// Optional release-worker pass that coalesces adjacent queued submissions into `ticket` under the model lock.
+pub(crate) type Coalesce<P> = fn(&mut Model<P>, &mut Ticket<P>);
+
 /// See the module doc. `issue` runs a ticket (and must call [`Live::issued`]);
 /// `tell` tells a fence once the GPU passes a point.
 pub struct Live<P: Send + 'static> {
@@ -183,6 +187,7 @@ pub struct Live<P: Send + 'static> {
     tell: fn(FenceId, u64, Point),
     started: std::sync::Once,
     look: std::sync::OnceLock<Look<P>>,
+    coalesce: std::sync::OnceLock<Coalesce<P>>,
 }
 
 /// Waits for the model's lock are counted (`lock.xqueue.*`) and traced (`VICTORY_CRIT_PATH`).
@@ -212,12 +217,18 @@ impl<P: Send + 'static> Live<P> {
             tell,
             started: std::sync::Once::new(),
             look: std::sync::OnceLock::new(),
+            coalesce: std::sync::OnceLock::new(),
         }
     }
 
     /// The worker calls `look` with every submission it is about to issue.
     pub(crate) fn look_ahead_with(&self, look: Look<P>) {
         let _ = self.look.set(look);
+    }
+
+    /// The worker calls `coalesce` under the model lock when it pops an `Issue` ticket.
+    pub(crate) fn drain_coalesce_with(&self, coalesce: Coalesce<P>) {
+        let _ = self.coalesce.set(coalesce);
     }
 
     /// Whether `Wait`s may hold.
@@ -412,6 +423,9 @@ impl<P: Send + 'static> Live<P> {
                 let mut trimmed = false;
                 loop {
                     if let Some(mut n) = st.model.next() {
+                        if let (Some(coalesce), Next::Issue(t)) = (self.coalesce.get(), &mut n) {
+                            coalesce(&mut st.model, t);
+                        }
                         if let (Some(look), Next::Issue(t)) = (self.look.get(), &mut n) {
                             ahead = look(&mut st.model, t);
                         }

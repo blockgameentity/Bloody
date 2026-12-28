@@ -191,6 +191,10 @@ pub struct Model<P> {
     shrink: bool,
     /// Number of queues with `hold.is_some()` (kept in sync at every hold transition).
     held_count: usize,
+    /// `value_wait` flag of the submission most recently popped by [`Self::next`].
+    last_popped_vw: bool,
+    /// Epochs folded into an in-flight ticket by release-worker drain coalescing.
+    coalesced_epochs: FxHashMap<u64, smallvec::SmallVec<[u64; 4]>>,
     /// What the label path did (`labels`).
     pub labels: labels::LabelStats,
 }
@@ -210,6 +214,8 @@ impl<P> Default for Model<P> {
             label_wait: false,
             shrink: true,
             held_count: 0,
+            last_popped_vw: false,
+            coalesced_epochs: FxHashMap::default(),
             labels: Default::default(),
         }
     }
@@ -334,6 +340,11 @@ impl<P> Model<P> {
         }
         if epoch != 0 {
             self.settle_epoch(epoch);
+            if let Some(extra) = self.coalesced_epochs.remove(&epoch) {
+                for sub_epoch in extra {
+                    self.settle_epoch(sub_epoch);
+                }
+            }
         }
         let q = self.queues.entry(queue).or_default();
         if let Some(v) = value {
@@ -455,6 +466,7 @@ impl<P> Model<P> {
                     q.issuing = true;
                     q.ready = false;
                     self.ready.pop_front();
+                    self.last_popped_vw = value_wait;
                     return Some(Next::Issue(self.ticket(id, lane, value_wait, payload, epoch)));
                 }
             }
@@ -526,6 +538,7 @@ impl<P> Model<P> {
 }
 
 mod async_issue;
+mod drain;
 mod labels;
 pub use labels::LabelStats;
 pub use async_issue::Callback;

@@ -187,16 +187,16 @@ impl<'a> CommandBuffer<'a> {
         if sets.is_empty() {
             return;
         }
-        if super::super::state_cache::enabled()
-            && self.state.borrow_mut().same_or_set_desc_sets(
-                bind_point,
-                layout,
-                first_set,
-                sets,
-                dynamic_offsets,
-            )
-        {
-            return;
+        if super::super::state_cache::enabled() {
+            let mut state = self.state.borrow_mut();
+            let skip = if super::super::state_cache::ext_enabled() {
+                state.same_or_set_desc_sets_ext(bind_point, layout, first_set, sets, dynamic_offsets)
+            } else {
+                state.same_or_set_desc_sets(bind_point, layout, first_set, sets, dynamic_offsets)
+            };
+            if skip {
+                return;
+            }
         }
         // SAFETY: recording is open; the sets came from a layout compatible
         // with `layout`, which pairing them at bind time makes the caller's

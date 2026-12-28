@@ -120,7 +120,7 @@ impl<P: Send + 'static> Live<P> {
 /// `VICTORY_SUBMIT_MERGE_VALUE_WAIT=0|off|false` reverts to refusing to merge
 /// submissions tagged `value_wait` even when `VICTORY_LABEL_JOIN` (`precise`) is on.
 #[inline]
-pub(super) fn merge_value_wait_on() -> bool {
+pub(in crate::record::xqueue) fn merge_value_wait_on() -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     match ON.load(Relaxed) {
         2 => true,

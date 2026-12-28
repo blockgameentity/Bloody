@@ -44,9 +44,11 @@
 //!   source to `GENERAL`, keeps a submission on the graphics lane.
 
 mod batch;
+mod drain;
 mod live;
 pub mod model;
 
+pub(crate) use drain::{coalesce_live as drain_coalesce, wanted as drain_coalesce_wanted};
 pub use live::{Live, Publishing, async_on, async_present_on, batch_labels_on, counts, gate, holding, label_join_on, label_points_on, label_wait_on, oldest, passed, present_defer_on};
 pub(crate) use live::note_label_joined;
 
@@ -54,6 +56,8 @@ pub(crate) use live::note_label_joined;
 mod backlog_tests;
 #[cfg(test)]
 mod capture_tests;
+#[cfg(test)]
+mod drain_tests;
 #[cfg(test)]
 mod label_join_tests;
 #[cfg(test)]

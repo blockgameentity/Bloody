@@ -122,6 +122,9 @@ impl Shared {
             compute_timeline,
             xq: {
                 let xq = Live::new(holds, crate::queue_issue::issue_released, crate::queue_issue::tell_fence);
+                if super::xqueue::drain_coalesce_wanted() {
+                    xq.drain_coalesce_with(super::xqueue::drain_coalesce);
+                }
                 if crate::ahead::wanted() {
                     xq.look_ahead_with(crate::ahead::look);
                 }
