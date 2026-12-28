@@ -21,14 +21,14 @@ pub(super) struct Inst {
 
 impl Inst {
     #[inline]
-    pub fn ops<'a>(self, buf: &'a [u32]) -> &'a [u32] {
+    pub fn ops(self, buf: &[u32]) -> &[u32] {
         let start = self.offset as usize + 1;
         let end = self.offset as usize + self.words as usize;
         &buf[start..end]
     }
 
     #[inline]
-    pub fn ops_mut<'a>(self, buf: &'a mut [u32]) -> &'a mut [u32] {
+    pub fn ops_mut(self, buf: &mut [u32]) -> &mut [u32] {
         let start = self.offset as usize + 1;
         let end = self.offset as usize + self.words as usize;
         &mut buf[start..end]

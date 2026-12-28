@@ -54,7 +54,7 @@ impl Env {
         let mut unidx = vec![!0u64; UNINDEXED_WORDS];
         let trans = vec![0xaaaa_5555_ffff_0000u64; 16];
         for i in 0..160u32 {
-            let kind = (i % 3) as u32;
+            let kind = i % 3;
             let w1 = 0x1000 + i * 7;
             let w2 = (kind << 30) | (0x200 + i * 3);
             let k = record_key(w1, w2);
@@ -137,7 +137,7 @@ impl Env {
                 continue;
             }
             let i = (r % 165) as u32;
-            let kind = (i % 3) as u32;
+            let kind = i % 3;
             let w1 = 0x1000 + i * 7;
             let w2 = (kind << 30) | (0x200 + i * 3);
             let has_target = i % 5 != 0;
@@ -155,6 +155,7 @@ impl Env {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // test parity harness
 fn assert_parity(
     env: &Env,
     table: &[[u32; 8]],

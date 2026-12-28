@@ -66,7 +66,7 @@ fn encode_small(value: f32, mantissa_bits: u32) -> u32 {
     if !value.is_nan() && value.is_infinite() && value > 0.0 {
         return 31 << mantissa_bits;
     }
-    if !(value > 0.0) {
+    if value.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return 0;
     }
     if value < pow2_f32(-14) {
@@ -132,7 +132,7 @@ pub fn pack_r9g9b9e5(rgb: [f32; 3]) -> u32 {
         .copied()
         .filter(|v| v.is_finite())
         .fold(0.0f32, f32::max);
-    if !(brightest > 0.0) {
+    if brightest.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return 0;
     }
     let mut field = 0u32;

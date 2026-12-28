@@ -259,7 +259,7 @@ pub fn detile_raw(
 }
 
 thread_local! {
-    static COLS_SCRATCH: std::cell::RefCell<Vec<u64>> = std::cell::RefCell::new(Vec::new());
+    static COLS_SCRATCH: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// [`Layout::detile`] on this thread via the zero-`setjmp` 100%-safe AVX2/SSE Blood kernel.

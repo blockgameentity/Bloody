@@ -26,14 +26,14 @@ pub struct Arena {
 
 impl Arena {
     pub fn new(heap_bytes: u64, budget: u64) -> Arena {
-        assert!(heap_bytes % GRANULE == 0 && heap_bytes > 0);
+        assert!(heap_bytes.is_multiple_of(GRANULE) && heap_bytes > 0);
         Arena { heap_bytes, max_heaps: budget.div_ceil(heap_bytes) as u32, free: Vec::new(), placed: RangeMap::new() }
     }
 
     /// Reserves `len` bytes (granule multiple) in one heap. `None`: over budget
     /// or longer than a heap (callers split at heap size).
     pub fn alloc(&mut self, len: u64) -> Option<Slot> {
-        if len == 0 || len % GRANULE != 0 || len > self.heap_bytes {
+        if len == 0 || !len.is_multiple_of(GRANULE) || len > self.heap_bytes {
             return None;
         }
         for (h, f) in self.free.iter_mut().enumerate() {
@@ -59,12 +59,12 @@ impl Arena {
     fn give_back(&mut self, s: Slot, len: u64) {
         let f = &mut self.free[s.heap as usize];
         let (mut off, mut l) = (s.offset, len);
-        if let Some((&po, &pl)) = f.range(..off).next_back() {
-            if po + pl == off {
-                f.remove(&po);
-                off = po;
-                l += pl;
-            }
+        if let Some((&po, &pl)) = f.range(..off).next_back()
+            && po + pl == off
+        {
+            f.remove(&po);
+            off = po;
+            l += pl;
         }
         if let Some(&nl) = f.get(&(off + l)) {
             f.remove(&(off + l));

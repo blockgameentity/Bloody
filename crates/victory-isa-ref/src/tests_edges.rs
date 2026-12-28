@@ -294,11 +294,11 @@ fn mbcnt_counts_the_mask_below_the_lane() {
     let exec = 0b1111_0000;
     let before: Lanes = [0xdead; WAVE_LANES];
     let mut after = before;
-    for field in 0..WAVE_LANES {
+    for (field, slot) in after.iter_mut().enumerate() {
         if !mask::active(exec, field) {
             continue;
         }
-        after[field] = run_one(
+        *slot = run_one(
             Op::VMbcntLoU32B32,
             &Operands::with(&[low, Source::of(0)]).exec(exec).lane(field),
         )

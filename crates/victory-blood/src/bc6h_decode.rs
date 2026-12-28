@@ -123,8 +123,7 @@ mod tests {
     fn parity_extreme_endpoints_mode13_and_reserved() {
         // Explicit edge blocks (all 0s, all 1s, Mode 13 min/max -32768/+32767)
         for fmt in [BcFormat::Bc6hUf16, BcFormat::Bc6hSf16] {
-            for mode in 0..14 {
-                let hdr = MODE_HEADERS[mode];
+            for (mode, &hdr) in MODE_HEADERS.iter().enumerate() {
                 let mask = if mode < 2 { 0x03 } else { 0x1f };
                 for fill in [0x00u8, 0xffu8, 0x55u8, 0xaau8] {
                     let mut blk = [fill; 16];

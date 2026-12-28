@@ -1,3 +1,5 @@
+#[inline(never)]
+#[allow(clippy::too_many_arguments)] // bench mirrors Blood low_walk_rec kernel args
 fn low_walk_rec_rust(
     table: &[[u32; 8]],
     lo0: u64,
@@ -130,6 +132,7 @@ fn low_walk_rec_rust(
     (done, stamped, left, bytes, tex_len)
 }
 
+#[allow(dead_code)] // called by stamp_v3, not stamp_v4
 fn bench_low_walk_rec() {
     const TAG: u32 = 0x4549_5676;
     const LO: u64 = 0xf470_0000;

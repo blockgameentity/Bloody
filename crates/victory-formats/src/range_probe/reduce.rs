@@ -54,7 +54,7 @@ impl Channel {
 
     /// The mean of the finite values, or `None` when the channel held none.
     pub fn mean(&self) -> Option<f32> {
-        (self.finite > 0).then(|| (self.sum / self.finite as f64) as f32)
+        (self.finite > 0).then_some((self.sum / self.finite as f64) as f32)
     }
 
     /// Folds one value in: a NaN only counts (it would poison min and max),
@@ -230,13 +230,13 @@ impl Shape {
     fn push(&self, unit: &[u8], channels: &mut [Channel; 4]) {
         match *self {
             Shape::F32 => {
-                for (at, lane) in unit.chunks_exact(4).take(4).enumerate() {
-                    channels[at].push(f32::from_le_bytes([lane[0], lane[1], lane[2], lane[3]]));
+                for (at, &lane) in unit.as_chunks::<4>().0.iter().take(4).enumerate() {
+                    channels[at].push(f32::from_le_bytes(lane));
                 }
             }
             Shape::F16 => {
-                for (at, lane) in unit.chunks_exact(2).take(4).enumerate() {
-                    channels[at].push(half(u16::from_le_bytes([lane[0], lane[1]])));
+                for (at, &lane) in unit.as_chunks::<2>().0.iter().take(4).enumerate() {
+                    channels[at].push(half(u16::from_le_bytes(lane)));
                 }
             }
             Shape::R11G11B10 => {

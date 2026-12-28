@@ -75,23 +75,23 @@ mod tests {
     use super::*;
 
     fn reference_rgba8(rgba: &[u8]) -> Rgba8Summary {
-        let mut chunks = rgba.chunks_exact(4);
-        let Some(first) = chunks.next() else {
+        let (chunks, _) = rgba.as_chunks::<4>();
+        let Some(&first) = chunks.first() else {
             return Rgba8Summary::default();
         };
-        let luma_of = |px: &[u8]| -> f32 {
+        let luma_of = |px: &[u8; 4]| -> f32 {
             (0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2]))
                 / 255.0
         };
-        let mut min = [first[0], first[1], first[2], first[3]];
+        let mut min = first;
         let mut max = min;
-        let first_luma = luma_of(first);
+        let first_luma = luma_of(&first);
         let mut min_luma = first_luma;
         let mut max_luma = first_luma;
         let mut non_zero_px = u64::from((first[0] | first[1] | first[2]) != 0);
-        let mut sum = [first[0], first[1], first[2], first[3]].map(u64::from);
+        let mut sum = first.map(u64::from);
         let mut alpha_px = u64::from(first[3] != 0);
-        for px in chunks {
+        for px in &chunks[1..] {
             for c in 0..4 {
                 min[c] = min[c].min(px[c]);
                 max[c] = max[c].max(px[c]);
@@ -119,11 +119,11 @@ mod tests {
     fn make_random_rgba(px: usize, seed: u64) -> Vec<u8> {
         let mut out = vec![0u8; px * 4];
         let mut x = seed ^ 0x9e37_79b9_7f4a_7c15u64;
-        for chunk in out.chunks_exact_mut(4) {
+        for chunk in out.as_chunks_mut::<4>().0 {
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
-            chunk.copy_from_slice(&(x as u32).to_le_bytes());
+            *chunk = (x as u32).to_le_bytes();
         }
         out
     }

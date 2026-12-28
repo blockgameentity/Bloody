@@ -133,7 +133,7 @@ pub(super) fn run_bc6(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8
         (7, 11, 11, 11), (8, 10, 11, 11), (8, 11, 10, 11), (8, 11, 11, 10), (10, 10, 10, 10),
         (6, 6, 6, 6), (5, 7, 7, 7), (4, 8, 8, 8), (0, 12, 12, 12),
     ];
-    for (i, block) in dst.chunks_exact_mut(16).enumerate() {
+    for (i, block) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let r = &rec[i * stride..i * stride + 32];
         let mode = u64::from(r[30].wrapping_add(1));
         assert!((1..=14).contains(&mode));
@@ -196,7 +196,7 @@ pub(super) fn run_bc6(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8
 
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 pub(super) fn run_bc7(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut BlockScratch) {
-    for (i, block) in dst.chunks_exact_mut(16).enumerate() {
+    for (i, block) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let r = &rec[i * stride..i * stride + 32];
         let code = (usize::from(r[31] & 15) << 5) | usize::from(r[30] & 31);
         let ctrl = u64::from(bt.ctrl7[code]);

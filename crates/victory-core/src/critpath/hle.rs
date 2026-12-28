@@ -80,12 +80,19 @@ pub fn hle_family(name: &'static str) -> u16 {
     if !on() {
         return 0;
     }
-    match NEXT.try_update(Relaxed, Relaxed, |v| v.checked_add(1)) {
-        Ok(id) => {
-            register_family(id, name);
-            id
+    // Explicit CAS loop avoids both MSRV 1.95 `try_update` and deprecated `fetch_update`.
+    let mut id = NEXT.load(Relaxed);
+    loop {
+        let Some(next) = id.checked_add(1) else {
+            return 0;
+        };
+        match NEXT.compare_exchange_weak(id, next, Relaxed, Relaxed) {
+            Ok(_) => {
+                register_family(id, name);
+                return id;
+            }
+            Err(cur) => id = cur,
         }
-        Err(_) => 0,
     }
 }
 

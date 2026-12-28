@@ -359,12 +359,14 @@ impl Rng {
     }
 }
 
+type Workload = (Vec<(u64, u64)>, Vec<u64>, Vec<(u64, bool)>, Vec<u64>, Vec<u8>);
+
 fn make_workload(
     ns: usize,
     nf: usize,
     noop: bool,
     seed: u64,
-) -> (Vec<(u64, u64)>, Vec<u64>, Vec<(u64, bool)>, Vec<u64>, Vec<u8>) {
+) -> Workload {
     let mut rng = Rng(seed);
     let mut spans = Vec::with_capacity(ns);
     let mut flat = Vec::with_capacity(ns * 2);

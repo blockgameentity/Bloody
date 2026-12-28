@@ -42,6 +42,8 @@ struct Dumper {
 /// Wait this long after kicking async writeback before calling `POSIX_FADV_DONTNEED`.
 const DROP_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
+type WriteDropPlan = (Option<(u64, u64)>, Option<(u64, u64)>);
+
 /// Advances the async-writeback/drop pipeline for a write-once trace file.
 /// Returns `((sync_off, sync_len), (drop_off, drop_len))` when either range is non-empty.
 fn plan_write_drop(
@@ -50,7 +52,7 @@ fn plan_write_drop(
     dropped_to: &mut u64,
     pending: &mut std::collections::VecDeque<(std::time::Instant, u64)>,
     now: std::time::Instant,
-) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+) -> WriteDropPlan {
     const PAGE: u64 = 4096;
     let aligned = written & !(PAGE - 1);
     let sync = if aligned > *synced_to {
@@ -198,6 +200,13 @@ pub fn flush() {
     }
 }
 
+/// The `critpath-<suffix>.bin` that goes with a `VICTORY_COUNTERS` file.
+pub fn default_path_for(counters: &std::path::Path) -> PathBuf {
+    let name = counters.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stem = name.strip_suffix(".json").unwrap_or(name);
+    counters.with_file_name(format!("critpath{}.bin", stem.strip_prefix("counters").unwrap_or("")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,12 +243,4 @@ mod tests {
         );
         assert!(pending.is_empty());
     }
-}
-
-
-/// The `critpath-<suffix>.bin` that goes with a `VICTORY_COUNTERS` file.
-pub fn default_path_for(counters: &std::path::Path) -> PathBuf {
-    let name = counters.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let stem = name.strip_suffix(".json").unwrap_or(name);
-    counters.with_file_name(format!("critpath{}.bin", stem.strip_prefix("counters").unwrap_or("")))
 }

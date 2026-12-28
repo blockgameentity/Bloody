@@ -34,6 +34,7 @@ pub struct LiveFilters {
 }
 
 impl Default for LiveFilters {
+    #[allow(clippy::large_unopt_stack_frames)] // constructed only for static storage
     fn default() -> Self {
         Self::new()
     }
@@ -57,6 +58,7 @@ pub(super) fn words(lo: u64, hi: u64) -> impl Iterator<Item = (usize, u64)> {
 }
 
 impl LiveFilters {
+    #[allow(clippy::large_unopt_stack_frames)] // const fn initializer for static storage
     pub const fn new() -> Self {
         Self { tiles: [const { AtomicU32::new(0) }; COUNTS], excluded: [const { AtomicU64::new(0) }; VA_WORDS], far: AtomicU64::new(0) }
     }

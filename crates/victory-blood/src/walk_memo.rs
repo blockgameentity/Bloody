@@ -233,6 +233,7 @@ impl BloodWalkMemo {
     }
 
     /// Inserts or updates a learned root table entry in the Blood SIMD SwissMap.
+    #[allow(clippy::too_many_arguments)] // mirrors Blood SwissMap put kernel inputs
     pub fn put(
         &mut self,
         hash: u64,

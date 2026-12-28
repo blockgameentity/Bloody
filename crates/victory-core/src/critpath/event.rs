@@ -180,16 +180,16 @@ impl Event {
 
     pub fn to_bytes(&self) -> [u8; EVENT_BYTES] {
         let mut out = [0u8; EVENT_BYTES];
-        for (chunk, w) in out.chunks_exact_mut(8).zip(self.words()) {
-            chunk.copy_from_slice(&w.to_le_bytes());
+        for (chunk, w) in out.as_chunks_mut::<8>().0.iter_mut().zip(self.words()) {
+            *chunk = w.to_le_bytes();
         }
         out
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Event> {
         let mut w = [0u64; 8];
-        for (slot, chunk) in w.iter_mut().zip(bytes.get(..EVENT_BYTES)?.chunks_exact(8)) {
-            *slot = u64::from_le_bytes(chunk.try_into().ok()?);
+        for (slot, &chunk) in w.iter_mut().zip(bytes.get(..EVENT_BYTES)?.as_chunks::<8>().0) {
+            *slot = u64::from_le_bytes(chunk);
         }
         Some(Event::from_words(w))
     }

@@ -137,11 +137,10 @@ impl Meta {
                     || x == Op::Undef as u32
                     || x == Op::Variable as u32
                     || x == Op::UntypedVariableKHR as u32)
-                    && ops.len() >= 2 =>
+                    && ops.len() >= 2
+                    && (ops[1] as usize) < bound =>
                 {
-                    if (ops[1] as usize) < bound {
-                        meta.res_type[ops[1] as usize] = ops[0];
-                    }
+                    meta.res_type[ops[1] as usize] = ops[0];
                 }
                 _ => {}
             }

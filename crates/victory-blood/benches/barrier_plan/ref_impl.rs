@@ -453,23 +453,21 @@ pub fn reduce_memory_live(mem: &mut Vec<MemB>, tight: bool, tight_v2: bool) -> (
             let mut j = i + 1;
             while j < mem.len() {
                 let (a, b) = (mem[i], mem[j]);
-                if a.ss == b.ss {
-                    if let Some(ca) = covering_access(a.sa, b.sa)
-                        && can_merge_other_v2(a.ds, a.da, b.ds, b.da)
-                    {
-                        mem[i] = MemB { ss: a.ss, sa: ca, ds: a.ds | b.ds, da: a.da | b.da };
-                        mem.remove(j);
-                        continue;
-                    }
+                if a.ss == b.ss
+                    && let Some(ca) = covering_access(a.sa, b.sa)
+                    && can_merge_other_v2(a.ds, a.da, b.ds, b.da)
+                {
+                    mem[i] = MemB { ss: a.ss, sa: ca, ds: a.ds | b.ds, da: a.da | b.da };
+                    mem.remove(j);
+                    continue;
                 }
-                if a.ds == b.ds {
-                    if let Some(ca) = covering_access(a.da, b.da)
-                        && can_merge_other_v2(a.ss, a.sa, b.ss, b.sa)
-                    {
-                        mem[i] = MemB { ss: a.ss | b.ss, sa: a.sa | b.sa, ds: a.ds, da: ca };
-                        mem.remove(j);
-                        continue;
-                    }
+                if a.ds == b.ds
+                    && let Some(ca) = covering_access(a.da, b.da)
+                    && can_merge_other_v2(a.ss, a.sa, b.ss, b.sa)
+                {
+                    mem[i] = MemB { ss: a.ss | b.ss, sa: a.sa | b.sa, ds: a.ds, da: ca };
+                    mem.remove(j);
+                    continue;
                 }
                 j += 1;
             }

@@ -70,10 +70,10 @@ fn rust_soa_4wide_1(starts: &[u64], ends: &[u64], s0: u64, e0: u64) -> Option<us
         return None;
     }
     let n = starts.len().min(ends.len());
-    let sc = starts[..n].chunks_exact(4);
-    let ec = ends[..n].chunks_exact(4);
+    let sc = starts[..n].as_chunks::<4>().0;
+    let ec = ends[..n].as_chunks::<4>().0;
     let mut i = 0;
-    for (s, e) in sc.zip(ec) {
+    for (s, e) in sc.iter().zip(ec.iter()) {
         let m0 = (s[0] < e0) & (s0 < e[0]);
         let m1 = (s[1] < e0) & (s0 < e[1]);
         let m2 = (s[2] < e0) & (s0 < e[2]);
@@ -84,12 +84,7 @@ fn rust_soa_4wide_1(starts: &[u64], ends: &[u64], s0: u64, e0: u64) -> Option<us
         }
         i += 4;
     }
-    for j in i..n {
-        if starts[j] < e0 && s0 < ends[j] {
-            return Some(j);
-        }
-    }
-    None
+    (i..n).find(|&j| starts[j] < e0 && s0 < ends[j])
 }
 
 #[inline(never)]
@@ -112,10 +107,10 @@ fn rust_soa_4wide_2(
     } else {
         (s0, e0, s1, e1)
     };
-    let sc = starts[..n].chunks_exact(4);
-    let ec = ends[..n].chunks_exact(4);
+    let sc = starts[..n].as_chunks::<4>().0;
+    let ec = ends[..n].as_chunks::<4>().0;
     let mut i = 0;
-    for (s, e) in sc.zip(ec) {
+    for (s, e) in sc.iter().zip(ec.iter()) {
         let m0 = ((s[0] < b0) & (a0 < e[0])) | ((s[0] < b1) & (a1 < e[0]));
         let m1 = ((s[1] < b0) & (a0 < e[1])) | ((s[1] < b1) & (a1 < e[1]));
         let m2 = ((s[2] < b0) & (a0 < e[2])) | ((s[2] < b1) & (a1 < e[2]));

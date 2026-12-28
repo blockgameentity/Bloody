@@ -59,8 +59,10 @@ fn make_bitmap(density_permille: u32) -> Vec<u32> {
 
 /// Exact replica of `crates/victory-devmem/src/bitmap.rs::decode` (live Rust baseline).
 fn live_rust_decode(words: &[u32], windows: &[Window]) -> Decoded {
-    let mut out = Decoded::default();
-    out.set_bits = words.iter().map(|w| u64::from(w.count_ones())).sum();
+    let mut out = Decoded {
+        set_bits: words.iter().map(|w| u64::from(w.count_ones())).sum(),
+        ..Decoded::default()
+    };
     let mut owners: HashMap<u32, u32> = HashMap::new();
     let mut explained = 0u64;
     let mut seen = HashSet::new();
@@ -101,15 +103,15 @@ fn rust_sparse_scan_indices(words: &[u32], out_idx: &mut [u32]) -> Option<(u64, 
     let mut pop = 0u64;
     let mut emitted = 0usize;
     let cap = out_idx.len();
-    let mut chunks = words.chunks_exact(32);
+    let (chunks, rem) = words.as_chunks::<32>();
     let mut base = 0usize;
-    for c32 in &mut chunks {
+    for c32 in chunks {
         let mut any = 0u32;
         for &w in c32 {
             any |= w;
         }
         if any != 0 {
-            for (g8, c8) in c32.chunks_exact(8).enumerate() {
+            for (g8, c8) in c32.as_chunks::<8>().0.iter().enumerate() {
                 let mut m = 0u32;
                 for (l, &w) in c8.iter().enumerate() {
                     if w != 0 {
@@ -138,7 +140,7 @@ fn rust_sparse_scan_indices(words: &[u32], out_idx: &mut [u32]) -> Option<(u64, 
         }
         base += 32;
     }
-    for (k, &w0) in chunks.remainder().iter().enumerate() {
+    for (k, &w0) in rem.iter().enumerate() {
         if w0 != 0 {
             let mut w = w0;
             let p = u64::from(w.count_ones());
@@ -163,9 +165,9 @@ fn rust_sparse_scan_nz_words(words: &[u32], out_words: &mut [u32]) -> Option<(u6
     let mut pop = 0u64;
     let mut emitted = 0usize;
     let cap = out_words.len();
-    let mut chunks = words.chunks_exact(32);
+    let (chunks, rem) = words.as_chunks::<32>();
     let mut base = 0usize;
-    for c32 in &mut chunks {
+    for c32 in chunks {
         let mut any = 0u32;
         for &w in c32 {
             any |= w;
@@ -184,7 +186,7 @@ fn rust_sparse_scan_nz_words(words: &[u32], out_words: &mut [u32]) -> Option<(u6
         }
         base += 32;
     }
-    for (k, &w) in chunks.remainder().iter().enumerate() {
+    for (k, &w) in rem.iter().enumerate() {
         if w != 0 {
             if emitted >= cap {
                 return None;

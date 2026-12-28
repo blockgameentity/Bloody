@@ -244,7 +244,7 @@ fn g8_mprotect_fallback_cost() {
     // SAFETY: install a SEGV handler for the test, restore after.
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handler as usize;
+        sa.sa_sigaction = handler as *const () as usize;
         sa.sa_flags = libc::SA_SIGINFO | libc::SA_NODEFER;
         let mut old: libc::sigaction = std::mem::zeroed();
         libc::sigaction(libc::SIGSEGV, &sa, &mut old);

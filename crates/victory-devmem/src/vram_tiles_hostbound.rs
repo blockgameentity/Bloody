@@ -196,7 +196,7 @@ mod tests {
         let gone = reg.take_host_bound_in(0x2ff * P, 0x301 * P);
         assert_eq!(gone, [(0x300 * P, (1, 6))]);
         assert!(!reg.is_va_excluded(0x300 * P) && reg.host_bound_len() == 0);
-        assert!(reg.bind_host_va(0x300 * P, (1, 5)) == false, "tile of (1,5) still lives");
+        assert!(!reg.bind_host_va(0x300 * P, (1, 5)), "tile of (1,5) still lives");
     }
 
     /// Reference model: pages are `Tile` (VRAM copy authoritative), `Bound` (host memory through the
@@ -204,7 +204,7 @@ mod tests {
     /// equal to the model's, and no physical page is ever both a tile and host-bound.
     #[test]
     fn a_random_ownership_walk_matches_a_page_model() {
-        let mut rng = Rng(0x5eed_0f_a11ce);
+        let mut rng = Rng(0x05ee_d0fa_11ce);
         let mut reg: TileRegistry<u32> = TileRegistry::default();
         let mut tiles: BTreeMap<u64, u64> = BTreeMap::new(); // va page index -> backing page
         let mut live: BTreeSet<u64> = BTreeSet::new(); // backing pages with a tile (a drop keeps the tile)

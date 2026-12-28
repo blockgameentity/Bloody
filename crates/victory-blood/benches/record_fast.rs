@@ -203,8 +203,8 @@ fn matched_reduce_globals(ss: &[u64], ds: &[u64], sa: &[u64], da: &[u64], plain:
 fn matched_view_tag_mask(w0: &[u32], count: usize, tag: u32) -> u64 {
     let n = count.min(64).min(w0.len());
     let mut m = 0u64;
-    for i in 0..n {
-        if w0[i] == tag {
+    for (i, &w) in w0[..n].iter().enumerate() {
+        if w == tag {
             m |= 1u64 << i;
         }
     }
@@ -213,12 +213,7 @@ fn matched_view_tag_mask(w0: &[u32], count: usize, tag: u32) -> u64 {
 
 #[inline(never)]
 fn matched_trace_find(ats: &[u64], roots: &[u8], count: usize, target_at: u64, target_root: u8) -> Option<usize> {
-    for i in 0..count {
-        if ats[i] == target_at && roots[i] == target_root {
-            return Some(i);
-        }
-    }
-    None
+    (0..count).find(|&i| ats[i] == target_at && roots[i] == target_root)
 }
 
 fn main() {

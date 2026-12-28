@@ -691,10 +691,10 @@ mod tests {
 
     fn ref_readable(sorted: &[(u64, u64)], addr: u64) -> u64 {
         let i = sorted.partition_point(|&(_, e)| e <= addr);
-        if let Some(&(b, e)) = sorted.get(i) {
-            if addr >= b {
-                return e;
-            }
+        if let Some(&(b, e)) = sorted.get(i)
+            && addr >= b
+        {
+            return e;
         }
         0
     }

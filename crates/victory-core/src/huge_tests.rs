@@ -165,7 +165,7 @@ fn bench_huge_tables() {
                     while n < kib << 10 {
                         // SAFETY: inside the cold mapping.
                         acc = acc.wrapping_add(unsafe { ((cold + c) as *const u64).read_volatile() });
-                        c = (c + step) % (COLD - 64) & !63;
+                        c = ((c + step) % (COLD - 64)) & !63;
                         n += step;
                     }
                     let t = std::time::Instant::now();

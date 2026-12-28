@@ -158,13 +158,9 @@ impl ConstantCache {
     pub(super) fn get(&self, key: &ConstantKey, hash: u32) -> Option<Id> {
         let mut index = hash as usize & self.mask;
         for _ in 0..self.slots.len() {
-            match &self.slots[index] {
-                None => return None,
-                Some(slot) => {
-                    if slot.tag == hash && slot.key == *key {
-                        return Some(slot.value);
-                    }
-                }
+            let slot = self.slots[index].as_ref()?;
+            if slot.tag == hash && slot.key == *key {
+                return Some(slot.value);
             }
             index = (index + 1) & self.mask;
         }

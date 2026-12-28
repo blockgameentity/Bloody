@@ -482,7 +482,7 @@ impl BloodStampMemo {
                     out_renew_cap,
                     std::ptr::null(),
                     0,
-                    |t, s, d| f(t, s, d),
+                    f,
                     |_, _, _| FrameRenewal::None,
                     |_, _| false,
                 )
@@ -1003,7 +1003,7 @@ impl BloodStampMemo {
                         let delta = slot_addr - heap_start;
                         let idx_opt = if heap_stride == 32 {
                             ((delta & 31) == 0).then_some(delta >> 5)
-                        } else if heap_stride != 0 && (delta % heap_stride) == 0 {
+                        } else if heap_stride != 0 && delta.is_multiple_of(heap_stride) {
                             Some(delta / heap_stride)
                         } else {
                             None

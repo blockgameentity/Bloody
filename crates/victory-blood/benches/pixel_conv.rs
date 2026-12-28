@@ -152,7 +152,7 @@ fn live_f32_to_f16(src: &[f32], dst: &mut [u16]) {
 }
 #[inline(never)]
 fn live_r11g11b10f_to_rgba32f(src: &[u32], dst: &mut [f32]) {
-    for (&p, out) in src.iter().zip(dst.chunks_exact_mut(4)) {
+    for (&p, out) in src.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
         let [r, g, b] = pixel::r11g11b10(p);
         out[0] = r;
         out[1] = g;
@@ -162,7 +162,7 @@ fn live_r11g11b10f_to_rgba32f(src: &[u32], dst: &mut [f32]) {
 }
 #[inline(never)]
 fn live_r10g10b10a2_to_rgba32f(src: &[u32], dst: &mut [f32]) {
-    for (&p, out) in src.iter().zip(dst.chunks_exact_mut(4)) {
+    for (&p, out) in src.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
         out[0] = (p & 0x3ff) as f32 / 1023.0;
         out[1] = ((p >> 10) & 0x3ff) as f32 / 1023.0;
         out[2] = ((p >> 20) & 0x3ff) as f32 / 1023.0;
@@ -171,7 +171,7 @@ fn live_r10g10b10a2_to_rgba32f(src: &[u32], dst: &mut [f32]) {
 }
 #[inline(never)]
 fn live_r9g9b9e5_to_rgba32f(src: &[u32], dst: &mut [f32]) {
-    for (&p, out) in src.iter().zip(dst.chunks_exact_mut(4)) {
+    for (&p, out) in src.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
         let [r, g, b] = pixel::r9g9b9e5(p);
         out[0] = r;
         out[1] = g;
@@ -331,7 +331,7 @@ fn fast_r11g11b10f_to_rgba32f(src: &[u32], dst: &mut [f32]) {
             f32x8::from(_mm256_cvtph_ps(h)).copy_to_slice(&mut d[k * 8..k * 8 + 8]);
         }
     }
-    for (&p, out) in s_rem.iter().zip(d_rem.chunks_exact_mut(4)) {
+    for (&p, out) in s_rem.iter().zip(d_rem.as_chunks_mut::<4>().0.iter_mut()) {
         let [r, g, b] = pixel::r11g11b10(p);
         out[0] = r;
         out[1] = g;
@@ -362,7 +362,7 @@ fn fast_r10g10b10a2_to_rgba32f(src: &[u32], dst: &mut [f32]) {
             amask.select(raw * inv3, rgb).copy_to_slice(&mut d[k * 8..k * 8 + 8]);
         }
     }
-    for (&p, out) in s_rem.iter().zip(d_rem.chunks_exact_mut(4)) {
+    for (&p, out) in s_rem.iter().zip(d_rem.as_chunks_mut::<4>().0.iter_mut()) {
         out[0] = (p & 0x3ff) as f32 / 1023.0;
         out[1] = ((p >> 10) & 0x3ff) as f32 / 1023.0;
         out[2] = ((p >> 20) & 0x3ff) as f32 / 1023.0;
@@ -390,7 +390,7 @@ fn fast_r9g9b9e5_to_rgba32f(src: &[u32], dst: &mut [f32]) {
             (m * sc).copy_to_slice(&mut d[k * 8..k * 8 + 8]);
         }
     }
-    for (&p, out) in s_rem.iter().zip(d_rem.chunks_exact_mut(4)) {
+    for (&p, out) in s_rem.iter().zip(d_rem.as_chunks_mut::<4>().0.iter_mut()) {
         let [r, g, b] = pixel::r9g9b9e5(p);
         out[0] = r;
         out[1] = g;

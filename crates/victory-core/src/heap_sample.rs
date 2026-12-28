@@ -169,7 +169,7 @@ fn report(ranges: &[crate::heap_walk::Range]) -> Vec<(usize, usize, String, usiz
         e.2 += res;
     }
     let mut v: Vec<_> = by.into_iter().map(|(k, (b, n, r))| (b, n, k, r)).collect();
-    v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    v.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
     v
 }
 
@@ -202,7 +202,7 @@ fn glibc_numbers() -> (usize, usize, usize) {
     {
         // SAFETY: plain query of the process's malloc state.
         let m = unsafe { libc::mallinfo2() };
-        return (m.arena >> 20, m.uordblks >> 20, m.fordblks >> 20);
+        (m.arena >> 20, m.uordblks >> 20, m.fordblks >> 20)
     }
     #[cfg(not(target_env = "gnu"))]
     (0, 0, 0)

@@ -168,24 +168,22 @@ fn matched_v3_safe_rust(
         let has_k1 = (e.flags & FLAG_HAS_KEY1) != 0;
         let need_tex = if has_keys && recording { if has_k1 { 2 } else { 1 } } else { 0 };
         if ok && has_keys {
-            if dirty_any && !dirty_filter {
-                ok = false;
-            } else if tex_count + need_tex > out_tex.len() || e.frame != params.cur_frame || epochs[epoch_bucket(c.key0)] != e.epoch0 {
-                ok = false;
-            } else if dirty_any && {
+            let dirty0 = dirty_any && {
                 let db = dirty_bucket(c.key0);
                 (dirty[db >> 6] & (1u64 << (db & 63))) != 0
-            } {
+            };
+            let key1_bad = has_k1 && (epochs[epoch_bucket(c.key1)] != e.epoch1 || (dirty_any && {
+                let d1 = dirty_bucket(c.key1);
+                (dirty[d1 >> 6] & (1u64 << (d1 & 63))) != 0
+            }));
+            if (dirty_any && !dirty_filter)
+                || tex_count + need_tex > out_tex.len()
+                || e.frame != params.cur_frame
+                || epochs[epoch_bucket(c.key0)] != e.epoch0
+                || dirty0
+                || key1_bad
+            {
                 ok = false;
-            } else if has_k1 {
-                if epochs[epoch_bucket(c.key1)] != e.epoch1 {
-                    ok = false;
-                } else if dirty_any && {
-                    let d1 = dirty_bucket(c.key1);
-                    (dirty[d1 >> 6] & (1u64 << (d1 & 63))) != 0
-                } {
-                    ok = false;
-                }
             }
         }
         if ok && track_unidx && e.target >= 0x10000 {
@@ -332,6 +330,7 @@ impl ScanFixture {
         Self { memo, frees, epochs, dirty, unidx, retired, unowned, miss_v2, tile_cache, tables, n_tables, slots_per_table }
     }
 
+    #[allow(dead_code)] // called by stamp_v3, not stamp_v4
     fn reset_renewals(&mut self, n_records: usize) {
         for i in 0..n_records as u32 {
             let kind = if i % 2 == 0 { 0u32 } else { 2u32 };

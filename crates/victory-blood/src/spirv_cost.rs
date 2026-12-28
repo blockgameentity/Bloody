@@ -344,8 +344,10 @@ mod tests {
             buf[at + 16..at + 20].copy_from_slice(&32u32.to_le_bytes());
         }
         let u64s: Vec<u64> = buf
-            .chunks_exact(8)
-            .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| u64::from_le_bytes(c))
             .collect();
         (buf, u64s, hashes)
     }

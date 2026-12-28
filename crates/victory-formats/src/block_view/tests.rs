@@ -180,7 +180,7 @@ fn a_device_without_the_features_is_the_pcs() {
     ] {
         let one_short = FormatFeatures {
             linear_tiling: u32::MAX,
-            optimal_tiling: u32::MAX & !missing,
+            optimal_tiling: !missing,
             buffer: u32::MAX,
         };
         assert!(!one_short.serves_a_block_view(), "{missing:#x}");

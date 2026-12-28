@@ -115,7 +115,7 @@ pub fn limit_arenas() -> Option<i32> {
             arenas,
             "VICTORY_ARENA_MAX: glibc malloc capped at {arenas} arenas (PLAN §16/§3: 25 were measured, 1.5 GiB)"
         );
-        return Some(arenas);
+        Some(arenas)
     }
     #[cfg(not(target_env = "gnu"))]
     {
@@ -358,6 +358,10 @@ fn should_trim_at(now_ms: u64, last_ms: &std::sync::atomic::AtomicU64, interval_
 static UCRT_LIVE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Usable glibc allocation size for `ptr`, or `0` on non-GNU targets.
+///
+/// # Safety
+/// Callers must pass null or a live glibc `malloc` allocation pointer.
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // public API called by victory-hle outside this change
 pub fn malloc_usable_size(ptr: *const std::ffi::c_void) -> usize {
     if ptr.is_null() {
         return 0;
@@ -478,7 +482,7 @@ mod tests {
         })
         .join()
         .expect("join thread");
-        assert!(PURGE_CALLS.load(Ordering::Relaxed) >= before + 1);
+        assert!(PURGE_CALLS.load(Ordering::Relaxed) > before);
     }
 
     #[test]

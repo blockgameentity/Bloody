@@ -143,6 +143,7 @@ pub fn enhanced_matched(barriers: &[[u32; 4]], drop_cross_r2r: bool, sync_none: 
     }
 }
 
+#[allow(clippy::too_many_arguments)] // bench mirrors live SoA reducer signature
 pub fn reduce_memory_matched_soa(
     src_s: &mut [u64],
     dst_s: &mut [u64],
@@ -245,21 +246,19 @@ pub fn reduce_memory_matched_soa(
             for j in (i + 1)..n {
                 if scratch.buf[o_al + j] == 0 { continue; }
                 let (jss, jds, jsa, jda) = (src_s[j], dst_s[j], src_a[j], dst_a[j]);
-                if iss == jss {
-                    if let Some(ca) = super::ref_impl::covering_access_pub(isa, jsa)
-                        && super::ref_impl::can_merge_other_v2_pub(ids, ida, jds, jda)
-                    {
-                        isa = ca; ids |= jds; ida |= jda;
-                        scratch.buf[o_al + j] = 0; merged += 1; continue;
-                    }
+                if iss == jss
+                    && let Some(ca) = super::ref_impl::covering_access_pub(isa, jsa)
+                    && super::ref_impl::can_merge_other_v2_pub(ids, ida, jds, jda)
+                {
+                    isa = ca; ids |= jds; ida |= jda;
+                    scratch.buf[o_al + j] = 0; merged += 1; continue;
                 }
-                if ids == jds {
-                    if let Some(ca) = super::ref_impl::covering_access_pub(ida, jda)
-                        && super::ref_impl::can_merge_other_v2_pub(iss, isa, jss, jsa)
-                    {
-                        ida = ca; iss |= jss; isa |= jsa;
-                        scratch.buf[o_al + j] = 0; merged += 1;
-                    }
+                if ids == jds
+                    && let Some(ca) = super::ref_impl::covering_access_pub(ida, jda)
+                    && super::ref_impl::can_merge_other_v2_pub(iss, isa, jss, jsa)
+                {
+                    ida = ca; iss |= jss; isa |= jsa;
+                    scratch.buf[o_al + j] = 0; merged += 1;
                 }
             }
             src_s[i] = iss; dst_s[i] = ids; src_a[i] = isa; dst_a[i] = ida;

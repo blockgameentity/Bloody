@@ -156,15 +156,15 @@ fn rust_gate_build_uses(
     use_off[..=m].fill(0);
     for i in 0..ni {
         if alive[i] != 0 {
-            for k in uoff[i] as usize..uoff[i + 1] as usize {
-                let vi = uval[k] as usize;
+            for &vi in &uval[uoff[i] as usize..uoff[i + 1] as usize] {
+                let vi = vi as usize;
                 if vi < m { use_off[vi + 1] += 1; }
             }
         }
     }
+    cursor[..m].copy_from_slice(&use_off[..m]);
     for p in 0..m {
         use_off[p + 1] += use_off[p];
-        cursor[p] = use_off[p];
     }
     let tot = use_off[m] as usize;
     for i in 0..ni {
@@ -299,7 +299,7 @@ fn main() {
     let mut idom = vec![0u32; nb];
     let mut ss = vec![0u32; nb];
     let mut se = vec![0u32; nb];
-    for b in 1..nb { idom[b] = (next() % b as u32).min(b as u32 - 1); }
+    for (b, slot) in idom.iter_mut().enumerate().skip(1) { *slot = (next() % b as u32).min(b as u32 - 1); }
     for b in 0..nb { ss[b] = b as u32; se[b] = nb as u32; }
 
     let mut op = Vec::with_capacity(ni);
@@ -317,7 +317,7 @@ fn main() {
     let mut uval = Vec::with_capacity(ni * 2);
     let mut uphi = Vec::with_capacity(ni * 2);
 
-    for i in 0..ni {
+    for (i, d) in dec.iter_mut().enumerate() {
         let b = (i * nb / ni) as u32;
         blk.push(b);
         pos.push((i % 20) as u32);
@@ -326,7 +326,7 @@ fn main() {
         let o = if is_lbl { 248 } else if is_bc { 124 } else { 128 + (next() % 20) };
         op.push(o);
         ty.push(1 + (next() % 4));
-        dec[i] = 0;
+        *d = 0;
         flags.push(if is_lbl { 0 } else { 1 | ((i as u8 & 1) << 1) });
         def_id.push((10 + i) as u32);
         rty.push(1 + (next() % 4));

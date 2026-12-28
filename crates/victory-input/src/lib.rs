@@ -55,7 +55,13 @@ use parking_lot::Mutex;
 pub enum InputError {
     /// `gilrs` refused: no device, no permission, or no backend for this host.
     #[error("the gamepad system could not be opened: {0}")]
-    Gamepads(#[from] gilrs::Error),
+    Gamepads(Box<gilrs::Error>),
+}
+
+impl From<gilrs::Error> for InputError {
+    fn from(err: gilrs::Error) -> Self {
+        Self::Gamepads(Box::new(err))
+    }
 }
 
 /// Every input device this process can see.

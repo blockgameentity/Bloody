@@ -200,7 +200,7 @@ mod live {
                         pages.resize(total, Page::Absent);
                         break;
                     }
-                    pages.extend(buf[..got].chunks_exact(8).map(|c| flags(u64::from_ne_bytes(c.try_into().unwrap_or_default()))));
+                    pages.extend(buf[..got].as_chunks::<8>().0.iter().map(|&c| flags(u64::from_ne_bytes(c))));
                 }
                 Range { start: lo, pages }
             })

@@ -322,7 +322,7 @@ fn compares_set_the_scalar_bit_and_the_lane_mask() {
         Op::VCmpEqI32,
         &Operands::with(&[5.into(), 5.into()])
             .exec(0b1111)
-            .vcc(u64::MAX & !0b1111),
+            .vcc(!0b1111),
     );
     assert_eq!(out.vcc, u64::MAX);
     let out = run_one(

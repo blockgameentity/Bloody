@@ -698,7 +698,7 @@ fn blood_scan_record_batch_parity() {
     write_slot(&mut table, 15, 10, (1u32 << 30) | 1, 256, 0xd000_0100, 16);
 
     let heap_start = 0xf400_0000u64;
-    let mut trans_bits = vec![0u64; 4];
+    let mut trans_bits = [0u64; 4];
     for s in [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 13] {
         trans_bits[s >> 6] |= 1u64 << (s & 63);
     }

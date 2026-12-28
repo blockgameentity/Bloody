@@ -344,9 +344,8 @@ mod tests {
             );
             let why = filter(word, false).unwrap_err();
             assert!(why.contains("minmax"), "0x{word:x}: {why}");
-            assert_eq!(
+            assert!(
                 filter(word | 0x15, true).is_ok(),
-                true,
                 "0x{word:x} with linear bits"
             );
         }

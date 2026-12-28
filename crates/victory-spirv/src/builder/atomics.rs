@@ -49,6 +49,7 @@ impl Builder {
     }
 
     /// `OpAtomicCompareExchange`: `value` when the memory holds `comparator`.
+    #[allow(clippy::too_many_arguments)] // matches SPIR-V OpAtomicCompareExchange operands
     pub fn atomic_compare_exchange(
         &mut self,
         ty: Id,

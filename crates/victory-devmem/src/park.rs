@@ -111,8 +111,26 @@ impl Trap {
     /// A granule at `addr` is accessible again (call after).
     pub fn unprotected(&self, addr: u64) {
         let b = Self::bucket(addr);
-        if self.counts[b].try_update(SeqCst, SeqCst, |c| c.checked_sub(1)).is_ok() {
-            let _ = self.groups[b >> GROUP_SHIFT].try_update(SeqCst, SeqCst, |c| c.checked_sub(1));
+        // Explicit CAS loops avoid both MSRV 1.95 `try_update` and deprecated `fetch_update`.
+        let mut cur = self.counts[b].load(SeqCst);
+        let dec = loop {
+            let Some(next) = cur.checked_sub(1) else {
+                break false;
+            };
+            match self.counts[b].compare_exchange_weak(cur, next, SeqCst, SeqCst) {
+                Ok(_) => break true,
+                Err(seen) => cur = seen,
+            }
+        };
+        if dec {
+            let g = &self.groups[b >> GROUP_SHIFT];
+            let mut gcur = g.load(SeqCst);
+            while let Some(next) = gcur.checked_sub(1) {
+                match g.compare_exchange_weak(gcur, next, SeqCst, SeqCst) {
+                    Ok(_) => break,
+                    Err(seen) => gcur = seen,
+                }
+            }
         } else {
             self.underflows.fetch_add(1, Relaxed);
         }

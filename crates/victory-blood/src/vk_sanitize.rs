@@ -188,6 +188,7 @@ pub fn dir_write(bases: &[u64], out: &mut [u32]) -> bool {
 /// Finds the top-2 widest ranges (`span` desc, tie-broken by `base` asc).
 /// Returns `(Option<(base, end)>, Option<(base, end)>)`.
 #[inline]
+#[allow(clippy::type_complexity)] // public API returning top-2 optional (base, end) pairs
 pub fn hot2(bases: &[u64], spans: &[u64]) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
     let mut out = [0u64; 5];
     // SAFETY: all pointers are live slices paired with their lengths; `out` is exclusive.

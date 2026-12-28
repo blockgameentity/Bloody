@@ -38,7 +38,7 @@ mod tests {
     fn plain(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
         let mut at = now.iter().zip(then).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i);
         let first = at.next()?;
-        Some((first, at.last().unwrap_or(first)))
+        Some((first, at.next_back().unwrap_or(first)))
     }
 
     #[test]

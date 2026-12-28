@@ -232,6 +232,7 @@ pub fn ledger_judge_nobatch(
 
 /// General AVX2 `Ledger::judge` with `bn` pending global barriers in `batch_soa`.
 #[inline]
+#[allow(clippy::too_many_arguments)] // mirrors victory_blood_cr_ledger_judge_batch FFI args
 pub fn ledger_judge_batch(
     soa: &[u64],
     n: usize,

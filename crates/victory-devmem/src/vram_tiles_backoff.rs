@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn a_graded_probation_is_short_first_long_second_and_a_ban_third() {
         let (mut r, k) = (reg(), (1, 7));
-        let mut fast = |r: &mut TileRegistry<u32>, now: u64| {
+        let fast = |r: &mut TileRegistry<u32>, now: u64| {
             r.insert_tile(k, 0, &[k.1 * P], false);
             let banned = r.demote_page_graded(k, now - 1, now, (120, 600), 3, 600).unwrap().2;
             (banned, r.cooldown_until(k).map(|u| u - now))

@@ -64,9 +64,8 @@ fn rust_avx2<const LATE: bool, const UNROLL: bool>(input: &[u8]) -> u128 {
             }
         }
     };
-    let mut blocks = input[..input.len() - 1].chunks_exact(1024);
-    for block in &mut blocks {
-        let block: &[u8; 1024] = block.try_into().unwrap();
+    let (blocks, rem) = input[..input.len() - 1].as_chunks::<1024>();
+    for block in blocks {
         if UNROLL {
             for (i, x) in block.as_chunks::<256>().0.iter().enumerate() {
                 let (x, k): (_, &[u64; 11]) = (x.as_chunks::<64>().0, S[i * 4..i * 4 + 11].try_into().unwrap());
@@ -88,7 +87,7 @@ fn rust_avx2<const LATE: bool, const UNROLL: bool>(input: &[u8]) -> u128 {
             acc[h] = _mm256_add_epi64(_mm256_mul_epu32(x, prime), _mm256_slli_epi64::<32>(high));
         }
     }
-    for (j, x) in blocks.remainder().as_chunks::<64>().0.iter().enumerate() {
+    for (j, x) in rem.as_chunks::<64>().0.iter().enumerate() {
         stripe(&mut acc, &mut sum, x, S[j..j + 8].try_into().unwrap());
     }
     stripe(&mut acc, &mut sum, input.last_chunk().unwrap(), &last_secret());
@@ -130,7 +129,8 @@ fn blood(x: &[u8]) -> u128 {
 fn main() {
     const ROUNDS: usize = 61;
     let data: Vec<u8> = (0..(64usize << 20) + 64).map(|i| (i.wrapping_mul(2654435761) >> 9) as u8).collect();
-    let sides: [(&str, fn(&[u8]) -> u128); 5] =
+    type HashSide = (&'static str, fn(&[u8]) -> u128);
+    let sides: [HashSide; 5] =
         [("live", live), ("rust avx2", rust_ref), ("rust late swap", rust_late), ("rust late x4", rust_unrolled), ("blood", blood)];
     println!("GB/s, median (best) of {ROUNDS} alternating rounds");
     for len in [241usize, 512, 1024, 4096, 16 << 10, 64 << 10, 256 << 10, 1 << 20, 8 << 20, 64 << 20] {

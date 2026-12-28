@@ -73,17 +73,12 @@ pub(super) fn compute_fn_external_effects(
         }
         if op == Op::ReturnValue as u32 {
             has_ret_val[cur_fn] = true;
-        } else if op == Op::Store as u32 && !ops.is_empty() {
-            if is_external_ptr(meta, is_fn_var, ops[0] as usize) {
-                has_write[cur_fn] = true;
-            }
-        } else if (op == Op::CopyMemory as u32 || op == Op::CopyMemorySized as u32)
+        } else if (op == Op::Store as u32
+            || op == Op::CopyMemory as u32
+            || op == Op::CopyMemorySized as u32
+            || op == Op::AtomicStore as u32)
             && !ops.is_empty()
         {
-            if is_external_ptr(meta, is_fn_var, ops[0] as usize) {
-                has_write[cur_fn] = true;
-            }
-        } else if op == Op::AtomicStore as u32 && !ops.is_empty() {
             if is_external_ptr(meta, is_fn_var, ops[0] as usize) {
                 has_write[cur_fn] = true;
             }
@@ -253,10 +248,9 @@ pub(super) fn pass_forward_and_fold(
                 let cond = resolve(&mut alias, ops[2]);
                 let a = resolve(&mut alias, ops[3]);
                 let b = resolve(&mut alias, ops[4]);
-                let folded = if a == b {
-                    Some(a)
-                } else if meta.bool_const.get(cond as usize).copied() == Some(2)
-                    && meta.res_type.get(a as usize).copied() == Some(ty)
+                let folded = if a == b
+                    || (meta.bool_const.get(cond as usize).copied() == Some(2)
+                        && meta.res_type.get(a as usize).copied() == Some(ty))
                 {
                     Some(a)
                 } else if meta.bool_const.get(cond as usize).copied() == Some(1)

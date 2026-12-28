@@ -64,10 +64,10 @@ pub fn blood_scan_enabled() -> bool {
 /// Uses the 100%-safe Blood AVX2 `u32x8` nonzero-word scanner by default; set
 /// `VICTORY_BLOOD_BITMAP_SCAN=0` to force the original Rust `HashMap`/`HashSet` path.
 pub fn decode(words: &[u32], windows: &[Window]) -> Decoded {
-    if blood_scan_enabled() {
-        if let Some(d) = decode_blood(words, windows) {
-            return d;
-        }
+    if blood_scan_enabled()
+        && let Some(d) = decode_blood(words, windows)
+    {
+        return d;
     }
     decode_rust(words, windows)
 }
@@ -75,8 +75,10 @@ pub fn decode(words: &[u32], windows: &[Window]) -> Decoded {
 /// Original Rust `HashMap`/`HashSet` reference implementation (also used when
 /// `VICTORY_BLOOD_BITMAP_SCAN=0` or as fallback on oversized/wrapping inputs).
 pub fn decode_rust(words: &[u32], windows: &[Window]) -> Decoded {
-    let mut out = Decoded::default();
-    out.set_bits = words.iter().map(|w| u64::from(w.count_ones())).sum();
+    let mut out = Decoded {
+        set_bits: words.iter().map(|w| u64::from(w.count_ones())).sum(),
+        ..Decoded::default()
+    };
     let mut owners: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
     let mut explained = 0u64;
     let mut seen = std::collections::HashSet::new();
@@ -221,12 +223,12 @@ fn merged_collisions(sorted_ranges: &[(u32, u32, u64, usize)]) -> Vec<(u32, u32)
     let mut raw: Vec<(u32, u32)> = Vec::new();
     for i in 0..sorted_ranges.len() {
         let hi_i = sorted_ranges[i].1;
-        for j in (i + 1)..sorted_ranges.len() {
-            let lo_j = sorted_ranges[j].0;
+        for sr in &sorted_ranges[i + 1..] {
+            let lo_j = sr.0;
             if lo_j > hi_i {
                 break;
             }
-            let hi = hi_i.min(sorted_ranges[j].1);
+            let hi = hi_i.min(sr.1);
             raw.push((lo_j, hi));
         }
     }
@@ -236,11 +238,11 @@ fn merged_collisions(sorted_ranges: &[(u32, u32, u64, usize)]) -> Vec<(u32, u32)
     raw.sort_unstable();
     let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw.len());
     for (lo, hi) in raw {
-        if let Some(last) = merged.last_mut() {
-            if lo <= last.1.saturating_add(1) {
-                last.1 = last.1.max(hi);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+            continue;
         }
         merged.push((lo, hi));
     }
@@ -336,7 +338,7 @@ mod tests {
         };
         let win_d = Window {
             va: 0x4_0000_0000,
-            device: 0x1000_0000 + (2 * BITS << GRANULE_SHIFT) + (3 << GRANULE_SHIFT),
+            device: 0x1000_0000 + ((2 * BITS) << GRANULE_SHIFT) + (3 << GRANULE_SHIFT),
             len: 1 << GRANULE_SHIFT,
         };
         let windows = [win_a, win_b, win_c, win_d];

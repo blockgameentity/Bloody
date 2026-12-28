@@ -117,8 +117,8 @@ fn load_workload(path: &str) -> Workload {
     let mut pcur = pred_off[..nb].to_vec();
     let mut pred_dst = vec![0u32; total_succ];
     for b in 0..nb {
-        for si in succ_off[b] as usize..succ_off[b + 1] as usize {
-            let t = succ_dst[si] as usize;
+        for &t in &succ_dst[succ_off[b] as usize..succ_off[b + 1] as usize] {
+            let t = t as usize;
             let pos = pcur[t] as usize;
             pcur[t] += 1;
             pred_dst[pos] = b as u32;
@@ -197,8 +197,7 @@ fn build_events(
                 // bit 3 = saw_def, clear bit 1 (gen)
                 state[di] = (state[di] & !2) | 8;
             }
-            for ui in use_off[k] as usize..use_off[k + 1] as usize {
-                let u = use_val[ui];
+            for &u in &use_val[use_off[k] as usize..use_off[k + 1] as usize] {
                 let ui_s = u as usize;
                 if tag[ui_s] != epoch { tag[ui_s] = epoch; state[ui_s] = 0; touched.push(u); }
                 state[ui_s] |= 2;

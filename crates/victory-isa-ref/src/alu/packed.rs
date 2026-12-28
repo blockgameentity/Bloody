@@ -71,7 +71,7 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
     // lane.
     let read = |i: usize, high: bool| -> u16 {
         let word = operands.sources[i].lane(lane);
-        let upper = operands.from_high(i, high);
+        let upper = operands.reads_high(i, high);
         if upper {
             (word >> 16) as u16
         } else {

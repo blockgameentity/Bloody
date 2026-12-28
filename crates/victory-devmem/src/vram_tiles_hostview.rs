@@ -28,12 +28,14 @@ pub struct HostViews {
 }
 
 impl Default for HostViews {
+    #[allow(clippy::large_unopt_stack_frames)] // constructed only for static storage
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl HostViews {
+    #[allow(clippy::large_unopt_stack_frames)] // const fn initializer for static storage
     pub const fn new() -> Self {
         Self { words: [const { AtomicU64::new(0) }; VA_WORDS] }
     }

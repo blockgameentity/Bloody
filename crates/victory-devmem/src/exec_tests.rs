@@ -31,9 +31,12 @@ struct Mock(RefCell<World>);
 
 impl Mock {
     fn new(granules: u64) -> Mock {
-        let mut w = World::default();
-        w.pages = (0..granules * GRANULE).map(|i| (i % 251) as u8).collect();
-        { w.done = u64::MAX; Mock(RefCell::new(w)) }
+        let w = World {
+            pages: (0..granules * GRANULE).map(|i| (i % 251) as u8).collect(),
+            done: u64::MAX,
+            ..World::default()
+        };
+        Mock(RefCell::new(w))
     }
     fn log(&self) -> Vec<String> {
         self.0.borrow().log.clone()
@@ -133,7 +136,7 @@ fn gpu_writes(e: &Executor<Mock>, va: u64, byte: u8) {
 #[test]
 fn promote_protects_every_view_before_the_copy_and_publishes_after() {
     let mut e = exec(8, 2, 100);
-    let moved = e.run_plan(&[BASE..BASE + 4 * GRANULE]);
+    let moved = e.run_plan(std::slice::from_ref(&(BASE..BASE + 4 * GRANULE)));
     assert_eq!(moved, 4 * GRANULE);
     assert_eq!(e.host().log(), ["protect", "upload", "publish", "publish"], "the range, then its alias");
     let w = e.host().0.borrow();
@@ -147,7 +150,7 @@ fn promote_protects_every_view_before_the_copy_and_publishes_after() {
 #[test]
 fn a_touch_brings_the_gpu_written_bytes_home_before_the_cpu_resumes() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 4 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 4 * GRANULE)));
     gpu_writes(&e, BASE + GRANULE, 0xEE);
     e.host().0.borrow_mut().log.clear();
     assert!(e.on_fault(BASE + GRANULE + 100, false));
@@ -167,7 +170,7 @@ fn a_touch_brings_the_gpu_written_bytes_home_before_the_cpu_resumes() {
 #[test]
 fn a_fault_outside_the_placed_ranges_is_a_real_fault() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE)));
     assert!(!e.on_fault(BASE + 5 * GRANULE, false));
     assert_eq!(e.stats.faults_foreign, 0, "a Host granule is simply not ours");
 }
@@ -176,12 +179,12 @@ fn a_fault_outside_the_placed_ranges_is_a_real_fault() {
 fn a_granule_that_came_home_twice_is_never_placed_again() {
     let mut e = exec(8, 2, 100);
     for _ in 0..2 {
-        assert_eq!(e.run_plan(&[BASE..BASE + 4 * GRANULE]) > 0, true);
+        assert!(e.run_plan(std::slice::from_ref(&(BASE..BASE + 4 * GRANULE))) > 0);
         assert!(e.on_fault(BASE, false));
         e.tick();
     }
     // granule 0 is pinned: the third plan moves the other three only
-    let moved = e.run_plan(&[BASE..BASE + 4 * GRANULE]);
+    let moved = e.run_plan(std::slice::from_ref(&(BASE..BASE + 4 * GRANULE)));
     assert_eq!(moved, 0, "1..4 are still resident, 0 is pinned");
     assert_eq!(e.state(BASE), State::Pinned);
 }
@@ -190,7 +193,7 @@ fn a_granule_that_came_home_twice_is_never_placed_again() {
 fn a_failed_upload_leaves_no_trace() {
     let mut e = exec(8, 2, 100);
     e.host().0.borrow_mut().fail_upload = true;
-    assert_eq!(e.run_plan(&[BASE..BASE + 2 * GRANULE]), 0);
+    assert_eq!(e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE))), 0);
     assert_eq!(e.host().log(), ["protect", "upload", "unprotect"]);
     let w = e.host().0.borrow();
     assert!(w.protected.is_empty() && w.published.is_empty());
@@ -202,7 +205,7 @@ fn a_failed_upload_leaves_no_trace() {
 #[test]
 fn a_fault_storm_trips_the_breaker_and_tick_evacuates_everything() {
     let mut e = exec(16, 5, 2);
-    e.run_plan(&[BASE..BASE + 8 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 8 * GRANULE)));
     e.new_frame(1);
     gpu_writes(&e, BASE + 7 * GRANULE, 0x77);
     for g in 0..3 {
@@ -213,14 +216,14 @@ fn a_fault_storm_trips_the_breaker_and_tick_evacuates_everything() {
     assert_eq!(e.resident_granules(), 0);
     assert_eq!(e.host().0.borrow().pages[(7 * GRANULE) as usize], 0x77, "evacuation reads back too");
     assert_eq!(e.stats.evacuated, 5);
-    assert_eq!(e.run_plan(&[BASE..BASE + GRANULE]), 0, "off for the run");
+    assert_eq!(e.run_plan(std::slice::from_ref(&(BASE..BASE + GRANULE))), 0, "off for the run");
 }
 
 #[test]
 fn the_budget_bounds_what_is_placed() {
     let p = Policy { budget: HEAP, ..Policy::default() };
     let mut e = Executor::new(Mock::new(32), &p, HEAP, 100);
-    let moved = e.run_plan(&[BASE..BASE + 32 * GRANULE]);
+    let moved = e.run_plan(std::slice::from_ref(&(BASE..BASE + 32 * GRANULE)));
     assert_eq!(moved, HEAP, "one heap is the whole budget");
     assert_eq!(e.placed_bytes(), HEAP);
 }
@@ -228,7 +231,7 @@ fn the_budget_bounds_what_is_placed() {
 #[test]
 fn a_remap_brings_only_the_remapped_granules_home() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 6 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 6 * GRANULE)));
     gpu_writes(&e, BASE + 2 * GRANULE, 0x42);
     let n = e.evacuate_range(BASE + 2 * GRANULE + 10, BASE + 4 * GRANULE);
     assert_eq!(n, 2);
@@ -241,7 +244,7 @@ fn a_remap_brings_only_the_remapped_granules_home() {
 #[test]
 fn demotions_are_reported_to_the_ledger_once() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 4 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 4 * GRANULE)));
     e.on_fault(BASE + GRANULE, false);
     e.on_fault(BASE + 3 * GRANULE, false);
     assert_eq!(e.take_demoted(), vec![BASE / GRANULE + 1, BASE / GRANULE + 3]);
@@ -251,7 +254,7 @@ fn demotions_are_reported_to_the_ledger_once() {
 #[test]
 fn a_slot_stays_quarantined_until_the_gpu_passes_the_mark_taken_at_its_retract() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE)));
     e.host().0.borrow_mut().done = 0; // nothing has finished
     assert!(e.on_fault(BASE + 5, false));
     assert_eq!(e.quarantined(), 1);
@@ -265,7 +268,7 @@ fn a_slot_stays_quarantined_until_the_gpu_passes_the_mark_taken_at_its_retract()
 #[test]
 fn a_fault_from_a_thread_holding_the_table_lock_never_waits_for_it() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE)));
     e.host().0.borrow_mut().log.clear();
     assert!(e.on_fault(BASE + 7, true));
     assert_eq!(e.host().log(), ["retract-nowait", "retract-nowait", "wait", "readback", "unprotect"]);
@@ -277,7 +280,7 @@ fn a_fault_from_a_thread_holding_the_table_lock_never_waits_for_it() {
 #[test]
 fn a_list_recorded_before_a_retract_and_submitted_after_it_keeps_the_slot_until_it_is_gone_and_done() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE)));
     // A list begins recording (epoch 0) and stamps the VRAM address.
     e.host().0.borrow_mut().open_lists.push(0);
     // The granule comes home; the GPU has finished everything issued so far.
@@ -328,7 +331,7 @@ fn a_read_hot_buffer_is_placed_serves_the_gpu_and_comes_home_on_a_cpu_touch() {
 #[test]
 fn every_alias_is_published_to_the_same_vram_bytes() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 3 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 3 * GRANULE)));
     let w = e.host().0.borrow();
     for i in 0..3 {
         let (g, a) = (BASE + i * GRANULE, ALIAS + i * GRANULE);
@@ -345,7 +348,7 @@ fn every_alias_is_published_to_the_same_vram_bytes() {
 #[test]
 fn a_fault_on_an_alias_brings_the_primary_home_and_retracts_every_view() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE)));
     gpu_writes(&e, BASE + GRANULE, 0xAB);
     e.host().0.borrow_mut().log.clear();
     assert!(e.on_fault(ALIAS + GRANULE + 4, false), "the alias is ours");
@@ -363,16 +366,16 @@ fn a_fault_on_an_alias_brings_the_primary_home_and_retracts_every_view() {
 #[test]
 fn a_plan_naming_an_alias_of_a_placed_granule_moves_nothing() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE)));
     let before = e.placed_bytes();
-    assert_eq!(e.run_plan(&[ALIAS..ALIAS + 2 * GRANULE]), 0, "a second copy of the same pages is never made");
+    assert_eq!(e.run_plan(std::slice::from_ref(&(ALIAS..ALIAS + 2 * GRANULE))), 0, "a second copy of the same pages is never made");
     assert_eq!(e.placed_bytes(), before);
 }
 
 #[test]
 fn a_remap_of_an_alias_range_brings_the_primary_home() {
     let mut e = exec(8, 2, 100);
-    e.run_plan(&[BASE..BASE + 2 * GRANULE]);
+    e.run_plan(std::slice::from_ref(&(BASE..BASE + 2 * GRANULE)));
     assert_eq!(e.evacuate_range(ALIAS, ALIAS + GRANULE), 1);
     assert_eq!(e.state(BASE), State::Host);
     assert!(e.in_vram(BASE + GRANULE));

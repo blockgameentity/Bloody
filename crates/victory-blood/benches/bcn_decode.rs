@@ -178,8 +178,8 @@ fn rust_bc4_eval_16(pal: f32x8, bits48: u64) -> ([f32; 8], [f32; 8]) {
 fn rust_bc1_avx2(src: &[u8], out: &mut [Texels]) {
     let n = out.len();
     let dst = out.as_flattened_mut().as_flattened_mut();
-    for (i, blk) in src.chunks_exact(8).take(n).enumerate() {
-        let w = u64::from_le_bytes(blk.try_into().unwrap());
+    for (i, &blk) in src.as_chunks::<8>().0.iter().take(n).enumerate() {
+        let w = u64::from_le_bytes(blk);
         let (p0, p1, p2, p3) = rust_color_palette((w & 0xffff) as u32, ((w >> 16) & 0xffff) as u32, true);
         let sv = u32x8::splat((w >> 32) as u32);
         let d = i << 6;
@@ -196,7 +196,7 @@ fn rust_bc2_avx2(src: &[u8], out: &mut [Texels]) {
     let dst = out.as_flattened_mut().as_flattened_mut();
     let amask = mask32x8::from_array([false, false, false, true, false, false, false, true]);
     let nsh = u32x8::from_array([0, 4, 8, 12, 16, 20, 24, 28]);
-    for (i, blk) in src.chunks_exact(16).take(n).enumerate() {
+    for (i, blk) in src.as_chunks::<16>().0.iter().take(n).enumerate() {
         let abits = u64::from_le_bytes(blk[..8].try_into().unwrap());
         let w = u64::from_le_bytes(blk[8..].try_into().unwrap());
         let (p0, p1, p2, p3) = rust_color_palette((w & 0xffff) as u32, ((w >> 16) & 0xffff) as u32, false);
@@ -225,7 +225,7 @@ fn rust_bc3_avx2(src: &[u8], out: &mut [Texels]) {
     let n = out.len();
     let dst = out.as_flattened_mut().as_flattened_mut();
     let amask = mask32x8::from_array([false, false, false, true, false, false, false, true]);
-    for (i, blk) in src.chunks_exact(16).take(n).enumerate() {
+    for (i, blk) in src.as_chunks::<16>().0.iter().take(n).enumerate() {
         let aw = u64::from_le_bytes(blk[..8].try_into().unwrap());
         let cw = u64::from_le_bytes(blk[8..].try_into().unwrap());
         let (aa, ab) = rust_bc4_eval_16(
@@ -254,8 +254,8 @@ fn rust_bc3_avx2(src: &[u8], out: &mut [Texels]) {
 fn rust_bc4_avx2(src: &[u8], out: &mut [Texels], signed: bool) {
     let n = out.len();
     let dst = out.as_flattened_mut().as_flattened_mut();
-    for (i, blk) in src.chunks_exact(8).take(n).enumerate() {
-        let w = u64::from_le_bytes(blk.try_into().unwrap());
+    for (i, &blk) in src.as_chunks::<8>().0.iter().take(n).enumerate() {
+        let w = u64::from_le_bytes(blk);
         let pal = if signed {
             rust_bc4_palette_snorm(blk[0] as i8 as i32, blk[1] as i8 as i32)
         } else {
@@ -278,7 +278,7 @@ fn rust_bc4_avx2(src: &[u8], out: &mut [Texels], signed: bool) {
 fn rust_bc5_avx2(src: &[u8], out: &mut [Texels], signed: bool) {
     let n = out.len();
     let dst = out.as_flattened_mut().as_flattened_mut();
-    for (i, blk) in src.chunks_exact(16).take(n).enumerate() {
+    for (i, blk) in src.as_chunks::<16>().0.iter().take(n).enumerate() {
         let rw = u64::from_le_bytes(blk[..8].try_into().unwrap());
         let gw = u64::from_le_bytes(blk[8..].try_into().unwrap());
         let (rpal, gpal) = if signed {
@@ -388,12 +388,12 @@ fn main() {
     let max_n = 65_536usize;
     let mut seed = 0x517c_c1b7_2722_0a95u64;
     let mut raw8 = vec![0u8; max_n * 8];
-    for c in raw8.chunks_exact_mut(8) {
-        c.copy_from_slice(&next(&mut seed).to_le_bytes());
+    for c in raw8.as_chunks_mut::<8>().0 {
+        *c = next(&mut seed).to_le_bytes();
     }
     let mut raw16 = vec![0u8; max_n * 16];
-    for c in raw16.chunks_exact_mut(8) {
-        c.copy_from_slice(&next(&mut seed).to_le_bytes());
+    for c in raw16.as_chunks_mut::<8>().0 {
+        *c = next(&mut seed).to_le_bytes();
     }
     println!("ns/block, min (median) of {TURNS} alternating turns, pinned to core 0 (target avx2={})", cfg!(target_feature = "avx2"));
     println!("{:<14} {:>6} {:>14} {:>14} {:>14} {:>9} {:>9}", "format", "blocks", "live Rust", "safe Rust", "Blood AVX2", "vs live", "vs safe");

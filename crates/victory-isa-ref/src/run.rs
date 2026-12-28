@@ -17,7 +17,7 @@ use crate::reg::{ALL_LANES, Lanes, Mask, WAVE_LANES};
 /// lane. For the scalar instructions the value is simply `sources[0]`, so the
 /// field position does not matter; for the vector ones it is
 /// `sources[i].lanes[lane]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Field {
     /// The lane the instruction executes at.
     pub lane: usize,
@@ -27,12 +27,6 @@ impl Field {
     /// The instruction executes at `lane`.
     pub fn at(lane: usize) -> Field {
         Field { lane }
-    }
-}
-
-impl Default for Field {
-    fn default() -> Self {
-        Field { lane: 0 }
     }
 }
 
@@ -258,7 +252,7 @@ impl Operands {
 
     /// Which 16-bit half of source `i` the destination's `high` half reads:
     /// `op_sel_hi` picks for the high lane, `op_sel` for the low one.
-    pub(crate) fn from_high(&self, i: usize, high: bool) -> bool {
+    pub(crate) fn reads_high(&self, i: usize, high: bool) -> bool {
         if i >= 3 {
             return false;
         }

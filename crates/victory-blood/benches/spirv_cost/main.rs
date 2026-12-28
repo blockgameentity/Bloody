@@ -111,7 +111,7 @@ fn main() {
     );
     for &count in &[4096usize, 16384, 26500] {
         let (buf, u64_view, hashes) = make_packfile(count);
-        let mut rng = Rng(0xabcdef01_2345_6789 ^ count as u64);
+        let mut rng = Rng(0xabcd_ef01_2345_6789 ^ count as u64);
         let q_hits: Vec<u64> = (0..1024).map(|_| hashes[(rng.next() as usize) % count]).collect();
         let q_miss: Vec<u64> = (0..1024).map(|_| rng.next() | 1).collect();
         for (name, qs) in [("HIT", &q_hits), ("MISS", &q_miss)] {
@@ -197,7 +197,7 @@ fn main() {
                     let ns = match arm {
                         0 => time_ns(iters, || {
                             let mut s = 0usize;
-                            for chunk in qs.chunks_exact(16) {
+                            for chunk in qs.as_chunks::<16>().0 {
                                 for &k in chunk {
                                     s = s.wrapping_add(live_pack_get(&buf, count, black_box(k)).map_or(0, |x| x.0));
                                 }
@@ -206,7 +206,7 @@ fn main() {
                         }) / qs.len() as f64,
                         1 => time_ns(iters, || {
                             let mut s = 0usize;
-                            for chunk in qs.chunks_exact(16) {
+                            for chunk in qs.as_chunks::<16>().0 {
                                 safe_rust_pack_batch_u64(&u64_view, buf.len(), count, black_box(chunk), &mut r_off, &mut r_len);
                                 s = s.wrapping_add(r_off[0] as usize);
                             }
@@ -214,7 +214,7 @@ fn main() {
                         }) / qs.len() as f64,
                         _ => time_ns(iters, || {
                             let mut s = 0usize;
-                            for chunk in qs.chunks_exact(16) {
+                            for chunk in qs.as_chunks::<16>().0 {
                                 spirv_cost::packfile_lookup_batch_u64(&u64_view, buf.len(), count, black_box(chunk), &mut b_off, &mut b_len);
                                 s = s.wrapping_add(b_off[0] as usize);
                             }

@@ -199,7 +199,7 @@ fn os_tid() -> u32 {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         // SAFETY: `gettid` has no preconditions and always succeeds on Linux.
-        return unsafe { libc::syscall(libc::SYS_gettid) as u32 };
+        unsafe { libc::syscall(libc::SYS_gettid) as u32 }
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
@@ -240,10 +240,10 @@ pub fn enter_if_none(op: Op) -> Guard {
 fn enter_on_if_none(op: Op) -> Guard {
     let cell = MINE.try_with(|m| m.0).ok();
     let prev = cell.map_or(0, |c| c.op.load(Relaxed));
-    if prev == 0 {
-        if let Some(c) = cell {
-            c.op.store(op as u32, Relaxed);
-        }
+    if prev == 0
+        && let Some(c) = cell
+    {
+        c.op.store(op as u32, Relaxed);
     }
     Guard { cell, prev, _not_send: PhantomData }
 }

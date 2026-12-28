@@ -66,10 +66,10 @@ pub(crate) fn writes_scan_live(words: &[u32]) -> (bool, bool) {
     let mut i = 5;
     while i < words.len() {
         let count = (words[i] >> 16) as usize;
-        if count >= 3 {
-            if let Some(&c) = ptr_class.get(&words[i + 1]) {
-                class_of.insert(words[i + 2], c);
-            }
+        if count >= 3
+            && let Some(&c) = ptr_class.get(&words[i + 1])
+        {
+            class_of.insert(words[i + 2], c);
         }
         i += count;
     }

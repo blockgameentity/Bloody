@@ -199,8 +199,8 @@ impl FlatTail {
         if k != n_words {
             return Verdict::Differs;
         }
-        let holds = |p: &[u32]| frees_table[p[0] as usize & (FREES_LEN - 1)] == p[1];
-        if self.frees().chunks_exact(2).all(holds) { Verdict::Hit } else { Verdict::Stale }
+        let holds = |p: &[u32; 2]| frees_table[p[0] as usize & (FREES_LEN - 1)] == p[1];
+        if self.frees().as_chunks::<2>().0.iter().all(holds) { Verdict::Hit } else { Verdict::Stale }
     }
 
     /// The check in Blood. `None`: the kernel refused the lengths (more than [`MAX_SLOTS`] slots, or a tail never filled).
@@ -232,7 +232,7 @@ impl FlatTail {
     /// Adds the remembered ranges to `out`.
     #[inline]
     pub fn append(&self, out: &mut Vec<(u64, u64)>) {
-        out.extend(self.block[..self.n_ranges as usize * 2].chunks_exact(2).map(|r| (r[0], r[1])));
+        out.extend(self.block[..self.n_ranges as usize * 2].as_chunks::<2>().0.iter().map(|&r| (r[0], r[1])));
     }
 
     /// Bytes held on the heap.

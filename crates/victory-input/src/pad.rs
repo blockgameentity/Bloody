@@ -311,7 +311,7 @@ mod tests {
 
     #[test]
     fn a_gilrs_pad_reads_its_axes_and_starts_with_nothing_pressed() {
-        let mut devices = match gilrs::Gilrs::new() {
+        let devices = match gilrs::Gilrs::new() {
             Ok(devices) => devices,
             Err(_) => return,
         };

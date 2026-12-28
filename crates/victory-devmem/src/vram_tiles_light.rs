@@ -257,7 +257,7 @@ impl<T> TileRegistry<T> {
         }
         // The final state of every touched page (a stable sort keeps the order of one page's entries).
         pages.sort_by_key(|p| p.0);
-        let (mut rva, mut ron, mut pva, mut pon, mut nva, mut non): (Vec<u64>, Vec<u8>, Vec<u64>, Vec<u8>, Vec<u64>, Vec<u8>) = Default::default();
+        let (mut rva, mut ron, mut pva, mut pon, mut nva, mut non) = (Vec::<u64>::new(), Vec::<u8>::new(), Vec::<u64>::new(), Vec::<u8>::new(), Vec::<u64>::new(), Vec::<u8>::new());
         let mut i = 0;
         while i < pages.len() {
             let va = pages[i].0;

@@ -227,12 +227,12 @@ mod tests {
         const N: usize = 16_384;
         let mut seed = 0xd1b5_4a32_d192_ed03u64;
         let mut raw8 = vec![0u8; N * 8];
-        for chunk in raw8.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&next(&mut seed).to_le_bytes());
+        for chunk in raw8.as_chunks_mut::<8>().0 {
+            *chunk = next(&mut seed).to_le_bytes();
         }
         let mut raw16 = vec![0u8; N * 16];
-        for chunk in raw16.chunks_exact_mut(8) {
-            chunk.copy_from_slice(&next(&mut seed).to_le_bytes());
+        for chunk in raw16.as_chunks_mut::<8>().0 {
+            *chunk = next(&mut seed).to_le_bytes();
         }
 
         let mut out = vec![[[0.0f32; 4]; 16]; N];

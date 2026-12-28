@@ -283,7 +283,7 @@ pub fn preferred_cpus() -> Option<Vec<u32>> {
 }
 
 /// What the GPU side may assume about an adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct GpuTuning {
     /// The adapter is a discrete NVIDIA part whose driver honours
     /// `VK_KHR_present_wait`, so presentation can wait on the image instead of
@@ -292,15 +292,6 @@ pub struct GpuTuning {
     /// The adapter has unified memory (integrated or CPU), so a "device-local"
     /// heap is host memory and does not need staging.
     pub unified_memory: bool,
-}
-
-impl Default for GpuTuning {
-    fn default() -> Self {
-        GpuTuning {
-            present_wait: false,
-            unified_memory: false,
-        }
-    }
 }
 
 /// The tuning an adapter name implies.
@@ -420,13 +411,11 @@ mod tests {
                 unified_memory: true
             }
         );
-        assert_eq!(
-            gpu("AMD Radeon RX 7900 XTX", true, false).present_wait,
-            false
+        assert!(
+            !gpu("AMD Radeon RX 7900 XTX", true, false).present_wait
         );
-        assert_eq!(
-            gpu("Intel(R) UHD Graphics 770", false, true).present_wait,
-            false
+        assert!(
+            !gpu("Intel(R) UHD Graphics 770", false, true).present_wait
         );
         // A discrete NVIDIA Ada part opts in.
         assert!(gpu("NVIDIA GeForce RTX 4090", true, false).present_wait);
@@ -437,6 +426,6 @@ mod tests {
         );
         // A 4090 name on an integrated adapter (a spoofed string) does not.
         assert!(!gpu("NVIDIA GeForce RTX 4090", false, false).present_wait);
-        assert_ne!(portable.unified_memory, true);
+        assert!(!portable.unified_memory);
     }
 }

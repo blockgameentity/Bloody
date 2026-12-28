@@ -44,10 +44,10 @@ mod tests {
     fn make_table(slots: usize, seed: u64) -> Vec<u8> {
         let mut buf = vec![0u8; slots * 32];
         let mut s = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        for chunk in buf.chunks_exact_mut(8) {
+        for chunk in buf.as_chunks_mut::<8>().0 {
             s = s.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(0x94d0_49bb_1331_11eb);
             let v = s ^ (s >> 29);
-            chunk.copy_from_slice(&v.to_le_bytes());
+            *chunk = v.to_le_bytes();
         }
         buf
     }

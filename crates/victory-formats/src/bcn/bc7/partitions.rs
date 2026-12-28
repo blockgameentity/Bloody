@@ -4,7 +4,7 @@
 //! bit set.
 
 /// The three-subset partition table: 64 shapes, three anchors each.
-pub(super) const PARTITION3: [[u8; 16]; 64] = [
+#[allow(clippy::identity_op)] pub(super) const PARTITION3: [[u8; 16]; 64] = [
     [
         0x80 | 0,
         0,

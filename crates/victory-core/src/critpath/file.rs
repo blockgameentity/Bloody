@@ -164,7 +164,7 @@ pub fn read(mut from: impl Read, mut keep: impl FnMut(u64, &Event) -> bool) -> O
                 let n = u32::from_le_bytes(take(&mut from)?) as usize;
                 body(&mut from, n * EVENT_BYTES, &mut buf)?;
                 let origin = trace.origin_unix_us;
-                let events = buf.chunks_exact(EVENT_BYTES).filter_map(Event::from_bytes).filter(|e| keep(origin, e));
+                let events = buf.as_chunks::<EVENT_BYTES>().0.iter().filter_map(|c| Event::from_bytes(c)).filter(|e| keep(origin, e));
                 trace.thread_mut(id).events.extend(events);
             }
             4 => trace.thread_mut(id).lost += u64::from_le_bytes(take(&mut from)?),

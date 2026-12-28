@@ -141,10 +141,8 @@ fn matched_placed_norm_pack(unordered: bool, mut resource: [u32; 14], mut desc: 
         match dim { 1 => 5, 2 => 3, 3 => 5, 4 => 4, 5 => 6, 6 => 1, 7 => 2, 8 => 3, 9 => 3, 10 => 5, 11 => 2, _ => 6 }
     };
     let tail = (start + used).min(10);
-    for i in 2..10 {
-        if i as u32 >= tail {
-            desc[i] = 0;
-        }
+    for slot in &mut desc[tail as usize..10] {
+        *slot = 0;
     }
     out_rest[..10].copy_from_slice(&desc[..10]);
     out_rest[10..].copy_from_slice(&desc[12..]);

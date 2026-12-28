@@ -46,7 +46,7 @@ fn push_name(out: &mut Vec<u32>, id: u32, s: &str) {
     }
     let mut operands = Vec::with_capacity(1 + b.len() / 4);
     operands.push(id);
-    operands.extend(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    operands.extend(b.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)));
     push_op(out, OP_NAME, &operands);
 }
 

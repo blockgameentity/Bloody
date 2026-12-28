@@ -62,11 +62,9 @@ fn safe_rust_contains_scan(bases: &[u64], ends: &[u64], addrs: &[u64], spans: &[
             continue;
         }
         let mut hit = 0u8;
-        let bc = bases[..n].chunks_exact(4);
-        let ec = ends[..n].chunks_exact(4);
-        let rem_b = bc.remainder();
-        let rem_e = ec.remainder();
-        for (b, e) in bc.zip(ec) {
+        let (bc, rem_b) = bases[..n].as_chunks::<4>();
+        let (ec, rem_e) = ends[..n].as_chunks::<4>();
+        for (b, e) in bc.iter().zip(ec.iter()) {
             let m = ((b[0] <= a) & (eq <= e[0]))
                 | ((b[1] <= a) & (eq <= e[1]))
                 | ((b[2] <= a) & (eq <= e[2]))
@@ -279,8 +277,10 @@ fn live_hot2(ranges: &[Range]) -> [Option<Range>; 2] {
     top
 }
 
+type HotPair = (Option<(u64, u64)>, Option<(u64, u64)>);
+
 #[inline(never)]
-fn safe_rust_hot2(bases: &[u64], spans: &[u64]) -> (Option<(u64, u64)>, Option<(u64, u64)>) {
+fn safe_rust_hot2(bases: &[u64], spans: &[u64]) -> HotPair {
     let n = bases.len().min(spans.len());
     let (mut h0, mut h1) = (false, false);
     let (mut b0, mut s0, mut b1, mut s1) = (0u64, 0u64, 0u64, 0u64);

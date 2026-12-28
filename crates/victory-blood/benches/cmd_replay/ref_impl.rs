@@ -299,8 +299,8 @@ pub fn live_later_back(
                 live &= !(ev_arg[p] as u16);
             } else {
                 let first = (ev_arg[p] >> 32) as usize;
-                for di in first..upto {
-                    let Some(d) = deps[di] else { continue };
+                for &opt_d in &deps[first..upto] {
+                    let Some(d) = opt_d else { continue };
                     let mut m = d.dst_exec;
                     while m != 0 {
                         let c = m.trailing_zeros() as usize;
@@ -510,11 +510,11 @@ pub fn matched_work_in(soa: &[u64; 128], n: usize, cols: u16) -> (u16, u16) {
         }
     }
     let (mut push, mut merge) = (0u16, 0u16);
-    for p in 0..=12 {
+    for (p, &cnt) in counts.iter().enumerate() {
         let col = if p == 12 { OTHER } else { 1 << p };
         if col & cols != 0 && has_zero & (1 << p) == 0 {
             push |= 1 << p;
-            if counts[p] >= 4 {
+            if cnt >= 4 {
                 merge |= 1 << p;
             }
         }

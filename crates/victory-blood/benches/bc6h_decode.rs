@@ -108,7 +108,7 @@ fn f16_bits_to_f32(half: u16) -> f32 {
         f32::from_bits(sign)
     } else {
         // Subnormal: normalize via leading_zeros (single lzcnt instruction).
-        let shift = (abs.leading_zeros() - 21) as u32;
+        let shift = abs.leading_zeros() - 21;
         let mant = (abs << shift) & 0x3ff;
         let exp = 113 - shift;
         f32::from_bits(sign | (exp << 23) | (mant << 13))
@@ -175,7 +175,7 @@ fn emit_1sub<const SIGNED: bool>(out: &mut [f32; 64], a: [[i32; 3]; 2], hi: u64)
     }
 }
 
-#[inline(always)]
+#[inline(always)] #[allow(clippy::too_many_arguments)] // BC6H unpacked endpoint fields
 fn finish_2sub_tx<const SIGNED: bool>(
     out: &mut [f32; 64],
     rw: u32, gw: u32, bw: u32,
@@ -200,7 +200,7 @@ fn finish_2sub_tx<const SIGNED: bool>(
     emit_2sub::<SIGNED>(out, [[u(rw), u(gw), u(bw)], [u(r1), u(g1), u(b1)]], [[u(r2), u(g2), u(b2)], [u(r3), u(g3), u(b3)]], hi, d);
 }
 
-#[inline(always)]
+#[inline(always)] #[allow(clippy::too_many_arguments)] // BC6H unpacked endpoint fields
 fn finish_1sub_tx<const SIGNED: bool>(
     out: &mut [f32; 64],
     rw: u32, gw: u32, bw: u32,

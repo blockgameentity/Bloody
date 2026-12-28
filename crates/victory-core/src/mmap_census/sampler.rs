@@ -238,12 +238,12 @@ fn run(cfg: Config, mut out: File, stop: &AtomicBool) {
         let at = now_us();
         stats.ticks += 1;
         let closed = tracker.tick(at, &threads);
-        if cfg.raw {
-            if let Some(id) = tracker.open_id().or(closed.as_ref().map(|e| e.id)) {
-                let mut s = String::new();
-                write_raw(&mut s, id, at, &threads);
-                let _ = out.write_all(s.as_bytes());
-            }
+        if cfg.raw
+            && let Some(id) = tracker.open_id().or(closed.as_ref().map(|e| e.id))
+        {
+            let mut s = String::new();
+            write_raw(&mut s, id, at, &threads);
+            let _ = out.write_all(s.as_bytes());
         }
         last_cost_us = t.elapsed().as_micros() as u64;
         stats.busy_us += last_cost_us;

@@ -77,12 +77,11 @@ fn main() {
     // The one file of another crate the emitter's output depends on: the device-memory bitmap's
     // layout constants (`emitter/devmem_mark.rs` uses `HEADER_BITMAP_AT`, `BITS_LOG2`,
     // `GRANULE_SHIFT`). The rest of `victory-devmem` changes daily and emits nothing, so it stays out.
-    for rel in ["victory-devmem/src/bitmap.rs"] {
-        let p = crates.join(rel);
-        println!("cargo:rerun-if-changed={}", p.display());
-        fnv(&mut state, rel.as_bytes());
-        fnv(&mut state, &std::fs::read(&p).unwrap_or_default());
-    }
+    let rel = "victory-devmem/src/bitmap.rs";
+    let p = crates.join(rel);
+    println!("cargo:rerun-if-changed={}", p.display());
+    fnv(&mut state, rel.as_bytes());
+    fnv(&mut state, &std::fs::read(&p).unwrap_or_default());
     // `pure_dce` runs in Blood (`emitter/pure_dce_blood.rs`).
     for rel in [
         "victory-blood/src/spirv_dce.rs",

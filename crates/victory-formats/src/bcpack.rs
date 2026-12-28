@@ -131,7 +131,7 @@ impl Tables {
     }
 
     /// Raw rank tables `(rank1, rank3a, rank3c, rank4, rank5)` for external block assemblers.
-    #[doc(hidden)]
+    #[doc(hidden)] #[allow(clippy::type_complexity)] // mirrors internal fixed-size table slices
     pub fn ranks(&self) -> (&[u8; 256], &[u8; 64], &[u8; 256], &[u8; 64], &[u8; 64]) {
         (&self.rank1, &self.rank3a, &self.rank3c, &self.rank4, &self.rank5)
     }
@@ -162,7 +162,7 @@ impl Tables {
     }
 
     /// Raw BC7 dictionary entry `i` (`0..255`) as `(ctrl, rows[3][8], bits[2], ix[2][16])`.
-    #[doc(hidden)]
+    #[doc(hidden)] #[allow(clippy::type_complexity)] // mirrors internal BC7 dictionary fields
     pub fn bc7_dict(&self, i: usize) -> (u16, &[[u16; 8]; 3], &[u8; 2], &[[i16; 16]; 2]) {
         let (ep, ix) = &self.bc7[i];
         (ep.ctrl, &ep.rows, &ix.bits, &ix.ix)

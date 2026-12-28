@@ -237,7 +237,7 @@ fn is_live(cur_off: u64, cur_epoch: u64, e_epoch: u64, e_dst: u64, ring: u64, re
     }
 }
 
-#[inline(never)]
+#[inline(never)] #[allow(clippy::too_many_arguments)] // bench mirrors live dedup lookup
 fn dedup_lookup_live(
     entries: &[LiveEntry],
     q_kind: u32,
@@ -260,7 +260,7 @@ fn dedup_lookup_live(
             }
         } else {
             let e_end = e.src_offset.saturating_add(u64::from(e.records).saturating_mul(rec_bytes));
-            if q_off >= e.src_offset && q_end <= e_end && (q_off - e.src_offset) % rec_bytes == 0
+            if q_off >= e.src_offset && q_end <= e_end && (q_off - e.src_offset).is_multiple_of(rec_bytes)
                 && is_live(q_cur.0, q_cur.1, e.epoch, e.abs_dst, q_cur.2, q_cur.3, q_cur.4)
             {
                 return Some(idx);
@@ -294,7 +294,7 @@ fn dedup_lookup_soa_rust(d: &SoaDedup, q: &[u64; 14]) -> Option<usize> {
         } else {
             let eo = d.u64s[bp::D_OFF + i];
             let ee = eo.saturating_add(u64::from(d.u32s[i]).saturating_mul(rec_bytes));
-            if q_off >= eo && q_end <= ee && (q_off - eo) % rec_bytes == 0
+            if q_off >= eo && q_end <= ee && (q_off - eo).is_multiple_of(rec_bytes)
                 && is_live(q[7], q[8], d.u64s[bp::D_EPOCH + i], d.u64s[bp::D_DST + i], q[9], q[10], q[11])
             {
                 return Some(i);

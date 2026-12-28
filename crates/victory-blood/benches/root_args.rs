@@ -70,8 +70,7 @@ const TABLE_MASK: u64 = (1u64 << 35) - 1;
 #[inline(never)]
 fn live_recent_probe(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u32) -> RecentProbe {
     let mut refilled = false;
-    for w in 0..4 {
-        let k = keys[w];
+    for (w, &k) in keys.iter().enumerate() {
         if k == key {
             return RecentProbe::Hit(w);
         } else if (k ^ key) & TABLE_MASK == 0 {
@@ -85,8 +84,7 @@ fn live_recent_probe(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u32) -
 #[inline(never)]
 fn live_recent_victim(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u32) -> usize {
     let mut best = (0usize, 0u64);
-    for w in 0..4 {
-        let k = keys[w];
+    for (w, &k) in keys.iter().enumerate() {
         let score = if (k ^ key) & TABLE_MASK == 0 {
             return w;
         } else if k == 0 {
@@ -106,8 +104,7 @@ fn matched_recent_probe(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u32
     let mut hit_mask = 0u32;
     let mut refill_mask = 0u32;
     let mut empty_mask = 0u32;
-    for w in 0..4 {
-        let k = keys[w];
+    for (w, &k) in keys.iter().enumerate() {
         hit_mask |= u32::from(k == key) << w;
         refill_mask |= u32::from(((k ^ key) & TABLE_MASK) == 0) << w;
         empty_mask |= u32::from(k == 0) << w;
@@ -130,8 +127,8 @@ fn matched_recent_probe(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u32
     ];
     let mx = a[0].max(a[1]).max(a[2]).max(a[3]);
     let mut best_mask = 0u32;
-    for w in 0..4 {
-        best_mask |= u32::from(a[w] == mx) << w;
+    for (w, &val) in a.iter().enumerate() {
+        best_mask |= u32::from(val == mx) << w;
     }
     RecentProbe::Absent(best_mask.trailing_zeros() as usize)
 }
@@ -140,8 +137,7 @@ fn matched_recent_probe(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u32
 fn matched_recent_victim(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u32) -> usize {
     let mut refill_mask = 0u32;
     let mut empty_mask = 0u32;
-    for w in 0..4 {
-        let k = keys[w];
+    for (w, &k) in keys.iter().enumerate() {
         refill_mask |= u32::from(((k ^ key) & TABLE_MASK) == 0) << w;
         empty_mask |= u32::from(k == 0) << w;
     }
@@ -160,8 +156,8 @@ fn matched_recent_victim(keys: &[u64; 4], frames: &[u32; 4], key: u64, frame: u3
     ];
     let mx = a[0].max(a[1]).max(a[2]).max(a[3]);
     let mut best_mask = 0u32;
-    for w in 0..4 {
-        best_mask |= u32::from(a[w] == mx) << w;
+    for (w, &val) in a.iter().enumerate() {
+        best_mask |= u32::from(val == mx) << w;
     }
     best_mask.trailing_zeros() as usize
 }
@@ -392,15 +388,15 @@ fn main() {
     let mut dm = [(u64::MAX, u64::MAX); EXCLUDE_LEN];
     let mut ec = ExcludeCache::new();
     let mut queries = [(0u64, 0u64); 64];
-    for i in 0..48usize {
+    for (i, q) in queries.iter_mut().enumerate().take(48) {
         let p0 = 0x10000 + (i as u64) * 3;
         let p1 = p0 + (i as u64 & 1);
         dm[live_exclude_slot(p0, p1)] = (p0, p1);
         ec.insert(p0, p1);
-        queries[i] = (p0, p1);
+        *q = (p0, p1);
     }
-    for i in 48..64usize {
-        queries[i] = (0x99999 + i as u64, 0x99999 + i as u64 + 1);
+    for (i, q) in queries.iter_mut().enumerate().skip(48) {
+        *q = (0x99999 + i as u64, 0x99999 + i as u64 + 1);
     }
     report(
         "exclude_probe (48/64)",

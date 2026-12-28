@@ -148,7 +148,8 @@ fn stamp_v3_scan_parity_fast_skip_wide_inline_and_fallback() {
     };
     let retire_ok = |h: &StampHot, _c: &StampCold| h.target != t4;
 
-    let skip_cases: [(&str, Option<([u64; 4], usize)>); 3] = [
+    type SkipCase = (&'static str, Option<([u64; 4], usize)>);
+    let skip_cases: [SkipCase; 3] = [
         ("fast", None),
         ("skip_le64", Some(([0x0000_0000_0000_0020, 0, 0, 0], 0))),
         ("skip_wide", Some(([0, 0x0000_0000_0000_0002, 0, 0], 60))),

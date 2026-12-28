@@ -1,4 +1,5 @@
 //! Exact replica of live Rust `victory-devmem/src/vram_tiles_light.rs` span flips for the `span_flips` bench.
+#![allow(dead_code)] // reference baseline helpers kept alongside Blood bench
 
 const GRANULE: u64 = 64 << 10;
 const FEW_FLIPS: usize = 32;

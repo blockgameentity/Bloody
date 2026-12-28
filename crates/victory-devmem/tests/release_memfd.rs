@@ -32,7 +32,7 @@ fn setup(rel: RelCfg) -> Executor<Real> {
 
 fn promote(e: &mut Executor<Real>, granules: u64) -> u64 {
     let base = e.host().base;
-    e.run_plan(&[base..base + granules * GRANULE])
+    e.run_plan(std::slice::from_ref(&(base..base + granules * GRANULE)))
 }
 
 fn ticks(e: &mut Executor<Real>, n: u32) {

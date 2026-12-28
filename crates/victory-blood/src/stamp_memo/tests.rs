@@ -250,7 +250,7 @@ fn scan_batch_mixed_heap_indexed_and_unindexed() {
     // leave slots 2, 4 indexed.
     let heap_start = 0xf400_0000u64;
     let table_addr = heap_start + 64 * 32; // starts at heap slot index 64 (word 1, bit 0)
-    let mut trans_bits = vec![0u64; 8];
+    let mut trans_bits = [0u64; 8];
     for &s in &[0usize, 1, 3, 5, 6] {
         let idx = 64 + s;
         trans_bits[idx >> 6] |= 1u64 << (idx & 63);

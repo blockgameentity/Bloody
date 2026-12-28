@@ -293,7 +293,7 @@ mod tests {
         assert_eq!(ep.ticks, 103);
         assert!((99_000..=101_000).contains(&ep.us()), "{}", ep.us());
         assert_eq!(ep.waiters.len(), 2);
-        assert_eq!(ep.waiters[0].wchan.len() > 0, true);
+        assert!(!ep.waiters[0].wchan.is_empty());
         let by = ep.by_holder();
         assert_eq!((by[0].0.as_str(), by[0].1.as_str()), ("import.prefault", "tex-make-1"), "{by:?}");
         assert!((89_000..=91_000).contains(&by[0].2), "{by:?}");

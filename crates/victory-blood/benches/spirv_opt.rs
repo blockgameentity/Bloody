@@ -36,7 +36,7 @@ struct Workload {
 fn load_workload(name: &str, path: &str) -> Option<Workload> {
     let bytes = std::fs::read(path).ok()?;
     if bytes.len() < 24 || bytes.len() % 4 != 0 { return None; }
-    let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let mut insts = Vec::with_capacity(w.len() / 4);
     let mut at = 5;
     while at < w.len() {
@@ -89,7 +89,7 @@ fn load_workload(name: &str, path: &str) -> Option<Workload> {
             OP_BRANCH_CONDITIONAL if o.len() >= 3 => { add(o[1]); add(o[2]); }
             OP_SWITCH if o.len() >= 2 => {
                 add(o[1]);
-                for pair in o[2..].chunks_exact(2) { add(pair[1]); }
+                for pair in o[2..].as_chunks::<2>().0 { add(pair[1]); }
             }
             _ => {}
         }
@@ -137,7 +137,7 @@ fn load_workload(name: &str, path: &str) -> Option<Workload> {
         for &inst in &insts[bs..be] {
             let o = &w[inst.1 + 1..inst.1 + inst.2];
             if inst.0 == OP_PHI && o.len() >= 3 {
-                for pair in o[2..].chunks_exact(2) {
+                for pair in o[2..].as_chunks::<2>().0 {
                     if let (Some(&vi), Some(&p)) = (id_to_idx.get(&pair[0]), lbl_to_bi.get(&pair[1])) {
                         uses[vi].push((p as u32) | END_BIT);
                     }
@@ -168,6 +168,7 @@ fn load_workload(name: &str, path: &str) -> Option<Workload> {
 }
 
 // --- Matched-algorithm safe Rust: cfg_dom_intervals ---
+#[allow(clippy::too_many_arguments)] // mirrors Blood cfg_dom_intervals kernel buffers
 fn matched_cfg_dom_intervals(
     reach: &[u8], pred_off: &[u32], pred_dst: &[u32],
     succ_off: &mut [u32], succ_dst: &mut [u32], cursor: &mut [u32],
@@ -253,8 +254,7 @@ fn matched_cfg_dom_intervals(
         }
     }
     cursor[..n].fill(0);
-    for v in 1..n {
-        let d = idom[v];
+    for &d in &idom[1..n] {
         if d != NONE { cursor[d as usize] += 1; }
     }
     let mut acc = 0u32;
@@ -265,8 +265,7 @@ fn matched_cfg_dom_intervals(
         acc += c;
     }
     succ_off[n] = acc;
-    for v in 1..n {
-        let d = idom[v];
+    for (v, &d) in idom.iter().enumerate().take(n).skip(1) {
         if d != NONE {
             let pos = cursor[d as usize] as usize;
             succ_dst[pos] = v as u32;

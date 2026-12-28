@@ -131,7 +131,7 @@ pub(super) fn drop_bit(r: u64, lo_mask: u64) -> u64 {
     (r & lo_mask) | ((r >> 1) & !lo_mask)
 }
 
-#[inline(always)]
+#[inline(always)] #[allow(clippy::too_many_arguments)] // nibble LUT gather helper
 pub(super) fn load_nibbles(no: &[u32; 256], ne: &[u32; 256], rec: &[u8], o0: usize, o1: usize, o2: usize, o3: usize, sh: u16) -> u16x16 {
     let v = u32x8::from_array([
         no[rec[o0] as usize], no[rec[o0 + 1] as usize],
@@ -159,7 +159,7 @@ pub fn unpack_records(bc: u8, rec: &[u8], stride: usize, dst: &mut [u8], bt: &Bl
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 fn run_bc1(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut BlockScratch) {
     let mask = 0x0000_1f3f_1f1f_3f1fu64;
-    for (i, block) in dst.chunks_exact_mut(8).enumerate() {
+    for (i, block) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let r = &rec[i * stride..i * stride + 12];
         let (ep_r, ix_r) = refs1(r[0], r[1]);
         let es = i.wrapping_sub(ep_r) & 255;
@@ -189,7 +189,7 @@ fn run_bc1(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut 
 
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 fn run_bc4(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut BlockScratch) {
-    for (i, block) in dst.chunks_exact_mut(8).enumerate() {
+    for (i, block) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
         let r = &rec[i * stride..i * stride + 12];
         let (ep_r, ix_r) = refs1(r[0], r[1]);
         let es = i.wrapping_sub(ep_r) & 255;
@@ -215,7 +215,7 @@ fn run_bc4(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut 
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 fn run_bc3(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut BlockScratch) {
     let mask = 0x0000_1f3f_1f1f_3f1fu64;
-    for (i, block) in dst.chunks_exact_mut(16).enumerate() {
+    for (i, block) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let r = &rec[i * stride..i * stride + 24];
         let (ep_r, ix_r) = refs2(r[0], r[1], r[2], r[3]);
         let es = i.wrapping_sub(ep_r) & 255;
@@ -249,7 +249,7 @@ fn run_bc3(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut 
 
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 fn run_bc5(bt: &BlockTables, rec: &[u8], stride: usize, dst: &mut [u8], s: &mut BlockScratch) {
-    for (i, block) in dst.chunks_exact_mut(16).enumerate() {
+    for (i, block) in dst.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let r = &rec[i * stride..i * stride + 24];
         let (ep_r, ix_r) = refs2(r[0], r[1], r[2], r[3]);
         let es = i.wrapping_sub(ep_r) & 255;

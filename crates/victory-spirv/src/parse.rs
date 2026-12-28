@@ -1,6 +1,6 @@
 //! Reading a finished module back instruction by instruction.
 
-use crate::{MAGIC, VERSION};
+use crate::MAGIC;
 
 /// Reads a literal string back out of instruction words (tests and
 /// diagnostics only).

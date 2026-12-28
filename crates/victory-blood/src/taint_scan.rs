@@ -176,20 +176,18 @@ pub fn overlap_spans(starts: &[u64], ends: &[u64], spans: &[(u64, u64)]) -> Opti
         _ => {
             let mut limit = n;
             let mut best: Option<usize> = None;
-            let mut chunks = spans.chunks_exact(2);
-            for chunk in &mut chunks {
+            let (chunks, rem) = spans.as_chunks::<2>();
+            for &[(s0, e0), (s1, e1)] in chunks {
                 if limit == 0 {
                     break;
                 }
-                let (s0, e0) = chunk[0];
-                let (s1, e1) = chunk[1];
                 if let Some(i) = overlap_2_auto(&starts[..limit], &ends[..limit], s0, e0, s1, e1) {
                     best = Some(i);
                     limit = i;
                 }
             }
             if limit > 0
-                && let Some(&(s0, e0)) = chunks.remainder().first()
+                && let Some(&(s0, e0)) = rem.first()
                 && let Some(i) = overlap_1_auto(&starts[..limit], &ends[..limit], s0, e0)
             {
                 best = Some(i);

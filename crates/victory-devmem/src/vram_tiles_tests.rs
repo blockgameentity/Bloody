@@ -57,8 +57,7 @@ fn prot_read_tiles_remain_cpu_readable_while_owned_for_writes() {
 
 #[test]
 fn exclude_va_range_and_coldest_n() {
-    let mut reg = TileRegistry::default();
-    reg.tick = 10;
+    let mut reg = TileRegistry { tick: 10, ..TileRegistry::default() };
     reg.insert_tile((1, 0), "a", &[0x1000_0000], true);
     reg.tick = 5;
     reg.insert_tile((1, 1), "b", &[0x1001_0000], false);

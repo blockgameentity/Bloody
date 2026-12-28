@@ -114,8 +114,8 @@ fn pair_d(n0: u32, f0: u32, n1: u32, f1: u32) -> Simd<u32, 8> {
 fn store_u32x8(v: Simd<u32, 8>, dst: &mut [u8]) {
     let arr = v.to_array();
     let out = &mut dst[..32];
-    for (chunk, &w) in out.chunks_exact_mut(4).zip(arr.iter()) {
-        chunk.copy_from_slice(&w.to_le_bytes());
+    for (chunk, &w) in out.as_chunks_mut::<4>().0.iter_mut().zip(arr.iter()) {
+        *chunk = w.to_le_bytes();
     }
 }
 #[inline(always)]

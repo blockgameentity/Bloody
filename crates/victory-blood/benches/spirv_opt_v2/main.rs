@@ -89,7 +89,7 @@ pub struct Workload {
 
 fn load_workload(path: &std::path::Path) -> Option<Workload> {
     let bytes = std::fs::read(path).ok()?;
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let bound = (words[3] as usize).max(1) + 1;
     let mut spans = Vec::with_capacity(words.len() / 3);
     let mut p = 5usize;
@@ -120,8 +120,7 @@ fn load_workload(path: &std::path::Path) -> Option<Workload> {
     }
     let mut var_dense: HashMap<u32, usize> = HashMap::new();
     let mut nv = 0usize;
-    for idx in fs + 1..fe {
-        let sp = spans[idx];
+    for (idx, &sp) in spans.iter().enumerate().take(fe).skip(fs + 1) {
         if sp.op == OP_LABEL {
             if let Some(last) = blocks.last_mut() { last.1 = idx; }
             label_to_blk.insert(words[sp.start + 1], blocks.len());
@@ -173,8 +172,7 @@ fn load_workload(path: &std::path::Path) -> Option<Workload> {
     for (bi, &(bs, be)) in blocks.iter().enumerate() {
         blk_evt_off.push(evt_kind_var.len() as u32);
         blk_touch.clear();
-        for idx in bs..be {
-            let sp = spans[idx];
+        for (idx, &sp) in spans.iter().enumerate().take(be).skip(bs) {
             let ops = &words[sp.start + 1..sp.start + sp.words];
             if reach[bi] && let Some(Some(di)) = defined_id_index(sp.op as u16) && let Some(&id) = ops.get(di) && (id as usize) < bound {
                 def_blk[id as usize] = bi as u32;

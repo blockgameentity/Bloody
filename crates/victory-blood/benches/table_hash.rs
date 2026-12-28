@@ -9,9 +9,9 @@ use xxhash_rust::xxh3::xxh3_64;
 fn make_aligned_table(slots: usize) -> Vec<u8> {
     let mut buf = vec![0u8; slots * 32 + 32];
     let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ (slots as u64);
-    for chunk in buf.chunks_exact_mut(8) {
+    for chunk in buf.as_chunks_mut::<8>().0 {
         s = s.wrapping_mul(0xbf58_476d_1ce4_e5b9).wrapping_add(0x94d0_49bb_1331_11eb);
-        chunk.copy_from_slice(&(s ^ (s >> 29)).to_le_bytes());
+        *chunk = (s ^ (s >> 29)).to_le_bytes();
     }
     buf
 }
@@ -43,7 +43,8 @@ fn measure(data: &[u8], iters: usize, f: fn(&[u8]) -> u64) -> (f64, f64) {
 }
 
 fn main() {
-    let fns: [(&str, fn(&[u8]) -> u64); 5] = [
+    type HashSide = (&'static str, fn(&[u8]) -> u64);
+    let fns: [HashSide; 5] = [
         ("xxh3_64", xxh3_64),
         ("blood avx2", table_hash::hash_avx2),
         ("blood avx2_4x", table_hash::hash_avx2_4x),

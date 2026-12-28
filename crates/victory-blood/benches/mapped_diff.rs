@@ -145,7 +145,8 @@ fn blood(now: &[u8], then: &[u8]) -> Span {
 }
 
 const NAMES: [&str; 4] = ["live", "rust memcmp", "rust avx2", "blood"];
-const SIDES: [fn(&[u8], &[u8]) -> Span; 4] = [live, rust_memcmp, avx2, blood];
+type DiffFn = fn(&[u8], &[u8]) -> Span;
+const SIDES: [DiffFn; 4] = [live, rust_memcmp, avx2, blood];
 const TURNS: usize = 41;
 
 fn row(size: usize, name: &str, now: &[u8], then: &[u8]) {

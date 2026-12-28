@@ -36,7 +36,7 @@ impl<H: Host> Executor<H> {
     /// Offers texture `id` whose title pages are `va..va+len` (granule aligned, in `Host` state).
     /// `true`: protected and queued. The release happens in a later [`Executor::tick`].
     pub fn release_texture(&mut self, id: u64, va: u64, len: u64) -> bool {
-        if !self.rel.enabled || !self.rel.tex || self.coh.disabled() || len == 0 || va % GRANULE != 0 || len % GRANULE != 0 {
+        if !self.rel.enabled || !self.rel.tex || self.coh.disabled() || len == 0 || !va.is_multiple_of(GRANULE) || !len.is_multiple_of(GRANULE) {
             return false;
         }
         if self.texs.contains_key(&id) || self.stats.released_bytes + len > self.rel.max_bytes {

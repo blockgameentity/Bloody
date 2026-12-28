@@ -28,7 +28,7 @@ fn calls(t0: u64, n: u64, caller: u64, addr: u64, target: u64) -> u64 {
 fn a_run_of_calls_at_one_site_with_the_same_words_is_one_spin_event() {
     let path = started();
     let t0 = now_ns();
-    let end = calls(t0, 50, 0x1_4fb0_c27, 0x7f00_1000, 41);
+    let end = calls(t0, 50, 0x14fb_0c27, 0x7f00_1000, 41);
     assert_eq!(spin::pending(), Some((0x7f00_1000, 41, 50)));
     present(1);
     let ev = events(&path);

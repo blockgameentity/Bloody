@@ -357,7 +357,7 @@ fn bench_scan(label: &str, f: &mut ScanFixture, n_records: usize, skip_done: Opt
     };
     let mut out_r = victory_blood::stamp_v3::StampV3Out::default();
     let mut ns_raw = vec![0.0f64; rounds];
-    for r in 0..rounds {
+    for raw_slot in &mut ns_raw {
         let t_raw = cpu_ns();
         for _ in 0..iters {
             for t in 0..f.n_tables {
@@ -371,7 +371,7 @@ fn bench_scan(label: &str, f: &mut ScanFixture, n_records: usize, skip_done: Opt
                 black_box(out_r.out_hits);
             }
         }
-        ns_raw[r] = (cpu_ns() - t_raw) as f64 / (iters * f.n_tables) as f64;
+        *raw_slot = (cpu_ns() - t_raw) as f64 / (iters * f.n_tables) as f64;
     }
     let mraw = med(ns_raw);
     println!("  (v3 reused_ctx pure_kernel={mraw:6.1}ns | raw/matched={:.2}x | wrapper_overhead={:+.1}ns)", mm / mraw, m3 - mraw);
@@ -476,8 +476,6 @@ fn bench_scan_always_renew(label: &str, f: &mut ScanFixture, n_records: usize, s
     println!("{label:<26} v2_renew={m2:6.1}ns  v3_renew={m3:6.1}ns  | v3/v2={:.2}x", m2 / m3);
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
 include!("low_bench.rs");
 fn main() {
     pin_core0();

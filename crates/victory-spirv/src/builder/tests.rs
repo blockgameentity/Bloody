@@ -12,8 +12,10 @@ use crate::parse::parse;
 fn rspirv_loads(bytes: &[u8]) -> rspirv::dr::Module {
     use rspirv::binary::Assemble;
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
         .collect();
     let module = rspirv::dr::load_words(words.clone()).expect("rspirv loads the module");
     // `rspirv` stamps its own generator id (header word 2), so everything

@@ -32,8 +32,8 @@ pub(crate) fn make_packfile(count: usize) -> (Vec<u8>, Vec<u64>, Vec<u64>) {
         buf[at + 16..at + 20].copy_from_slice(&(payload_len as u32).to_le_bytes());
     }
     let mut u64_view = Vec::with_capacity(total / 8);
-    for c in buf.chunks_exact(8) {
-        u64_view.push(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+    for &c in buf.as_chunks::<8>().0 {
+        u64_view.push(u64::from_le_bytes(c));
     }
     (buf, u64_view, hashes)
 }

@@ -43,10 +43,11 @@ impl Folder {
     /// A reading at `now`: `None` = the thread was not blocked silently (it ran, or its ring moved). Returns the run
     /// that ended at `now` when it was long enough.
     pub fn feed(&mut self, now: u64, sample: Option<(u8, &str)>) -> Option<(Run, u64)> {
-        if let (Some(run), Some((state, wchan))) = (&self.run, sample) {
-            if run.state == state && run.wchan == wchan {
-                return None;
-            }
+        if let (Some(run), Some((state, wchan))) = (&self.run, sample)
+            && run.state == state
+            && run.wchan == wchan
+        {
+            return None;
         }
         let done = self.run.take().filter(|r| now.saturating_sub(r.begin) >= MIN_RUN_NS).map(|r| (r, now));
         self.run = sample.map(|(state, wchan)| Run { wchan: wchan.to_owned(), state, begin: now });

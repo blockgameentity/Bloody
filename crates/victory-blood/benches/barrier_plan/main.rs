@@ -168,7 +168,7 @@ fn main() {
     println!("PASS parity: reduce_memory (360 cases)");
 
     // 3. Parity check on same_layout_images.
-    let mut keep_b = vec![0u8; 64];
+    let mut keep_b = [0u8; 64];
     for (m_len, i_len) in [(0, 4), (4, 8), (8, 16), (32, 32)] {
         let mem = make_mem_batch(&mut rng, m_len);
         let imgs: Vec<(u64, u64, u64, u64, bool)> = (0..i_len)

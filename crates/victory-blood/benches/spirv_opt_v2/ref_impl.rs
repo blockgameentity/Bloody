@@ -69,8 +69,13 @@ pub fn live_rust_forward(wl: &Workload) -> (Vec<u32>, Vec<usize>, Vec<u32>) {
             }
             if sp.op == OP_STORE && ops.len() >= 2 && let Some(&k) = wl.var_dense.get(&ops[0]) {
                 blk_kill[bi * nv + k] = true; blk_gen[bi * nv + k] = ops[1];
-            } else if sp.op == OP_LOAD && ops.len() >= 3 && let Some(&k) = wl.var_dense.get(&ops[2]) {
-                if !blk_kill[bi * nv + k] && blk_gen[bi * nv + k] == 0 { blk_gen[bi * nv + k] = ops[1]; }
+            } else if sp.op == OP_LOAD
+                && ops.len() >= 3
+                && let Some(&k) = wl.var_dense.get(&ops[2])
+                && !blk_kill[bi * nv + k]
+                && blk_gen[bi * nv + k] == 0
+            {
+                blk_gen[bi * nv + k] = ops[1];
             }
         }
     }
@@ -100,8 +105,9 @@ pub fn live_rust_forward(wl: &Workload) -> (Vec<u32>, Vec<usize>, Vec<u32>) {
             }
             let off = b * nv;
             for k in 0..nv {
-                if blk_kill[off + k] { cur[k] = blk_gen[off + k]; }
-                else if cur[k] == BOT && blk_gen[off + k] != 0 { cur[k] = blk_gen[off + k]; }
+                if blk_kill[off + k] || (cur[k] == BOT && blk_gen[off + k] != 0) {
+                    cur[k] = blk_gen[off + k];
+                }
             }
             if !visited[b] || state_out[off..off + nv] != cur[..] {
                 state_out[off..off + nv].copy_from_slice(&cur);
@@ -137,8 +143,7 @@ pub fn live_rust_dead_stores(wl: &Workload) -> Vec<u32> {
     let mut gen_live = vec![0u64; nb * wlen];
     let mut kill = vec![0u64; nb * wlen];
     for b in 0..nb {
-        for ei in wl.blk_evt_off[b] as usize..wl.blk_evt_off[b + 1] as usize {
-            let kv = wl.evt_kind_var[ei];
+        for &kv in &wl.evt_kind_var[wl.blk_evt_off[b] as usize..wl.blk_evt_off[b + 1] as usize] {
             let d = (kv & 0x7fff_ffff) as usize;
             let (w, m) = (d / 64, 1u64 << (d % 64));
             if kv & 0x8000_0000 != 0 { kill[b * wlen + w] |= m; }
@@ -188,8 +193,7 @@ pub fn matched_rust_dead_stores(
     gen_b[..need].fill(0); kill_b[..need].fill(0); live_b[..need].fill(0);
     for b in 0..nb {
         let base = b * wlen;
-        for ei in wl.blk_evt_off[b] as usize..wl.blk_evt_off[b + 1] as usize {
-            let kv = wl.evt_kind_var[ei];
+        for &kv in &wl.evt_kind_var[wl.blk_evt_off[b] as usize..wl.blk_evt_off[b + 1] as usize] {
             let d = (kv & 0x7fff_ffff) as usize;
             let (w, bit) = (d >> 6, 1u64 << (d & 63));
             if kv & 0x8000_0000 != 0 { kill_b[base + w] |= bit; }
@@ -260,6 +264,7 @@ pub fn matched_rust_dead_stores(
     dn
 }
 
+#[allow(clippy::too_many_arguments)] // mirrors Blood forward solver scratch buffers
 pub fn matched_rust_forward(
     wl: &Workload, rpo: &[u32], rpo_len: usize, rpo_pos: &[u32], tin: &[u32], tout: &[u32], q_out: &mut [u32],
     blk_tag: &mut [u32], blk_gen_val: &mut [u32], state_out: &mut [u32], out_tag: &mut [u32],
@@ -359,7 +364,7 @@ pub fn matched_rust_forward(
             };
             if wn * 4 <= rpo_len {
                 work[..wn].sort_unstable_by_key(|&u| rpo_pos[u as usize]);
-                for si in 0..wn { sweep_one(work[si] as usize, state_out, out_tag, in_q, queue, &mut qt, &mut qc); }
+                for &w in &work[..wn] { sweep_one(w as usize, state_out, out_tag, in_q, queue, &mut qt, &mut qc); }
             } else {
                 for &u in &rpo[..rpo_len] {
                     if vis_tag[u as usize] == epoch { sweep_one(u as usize, state_out, out_tag, in_q, queue, &mut qt, &mut qc); }

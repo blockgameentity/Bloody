@@ -701,8 +701,8 @@ impl Decoder {
     /// samples per channel.
     pub fn flush(&mut self, out: &mut Vec<i16>) {
         for i in 0..FRAME_SAMPLES / 2 {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
+            for ch in &self.ch[..self.channels] {
+                out.push(to_i16(ch.out[i]));
             }
         }
         self.reset();
@@ -952,9 +952,9 @@ impl Decoder {
                 if !ch.reuse_sf {
                     ch.scale_factor_step = b.read(2) as i32 + 1;
                     let mut val = 45 / ch.scale_factor_step;
-                    for band in 0..self.num_bands {
+                    for slot in &mut ch.saved_scale_factors[target][..self.num_bands] {
                         val += codes.scale.read(b);
-                        ch.saved_scale_factors[target][band] = val;
+                        *slot = val;
                     }
                 } else {
                     let mut band = 0;
@@ -994,8 +994,7 @@ impl Decoder {
         let mut offset = FRAME_SAMPLES;
         let mut subframe_len = FRAME_SAMPLES;
         let mut total_samples = FRAME_SAMPLES * self.channels;
-        for c in 0..self.channels {
-            let ch = &self.ch[c];
+        for ch in &self.ch[..self.channels] {
             if offset > ch.decoded_samples {
                 offset = ch.decoded_samples;
                 subframe_len = ch.subframe_len[ch.cur_subframe.min(MAX_SUBFRAMES - 1)];

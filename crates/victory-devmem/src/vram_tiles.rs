@@ -125,7 +125,7 @@ fn push_span(spans: &mut Vec<(u64, u64)>, va: u64) {
     }
 }
 
-#[inline]
+#[cfg(test)] #[inline]
 fn spans_overlap(spans: &[(u64, u64)], start: u64, len: u64) -> bool {
     spans_overlap_with(spans, None, start, len)
 }
@@ -165,7 +165,7 @@ fn spans_overlap_with(spans: &[(u64, u64)], eytz: Option<&EytzRanges>, start: u6
     mid.get(idx).is_some_and(|&(lo, _)| lo < end)
 }
 
-#[inline]
+#[cfg(test)] #[inline]
 fn span_in(spans: &[(u64, u64)], va: u64) -> Option<(u64, u64)> {
     span_in_with(spans, None, va)
 }

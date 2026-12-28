@@ -449,8 +449,10 @@ mod tests {
     fn the_header_is_magic_version_generator_bound_schema() {
         let out = Module::new().finish();
         let words: Vec<u32> = out
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect();
         assert_eq!(words, [MAGIC, VERSION, 0, 1, 0]);
         assert_eq!(out.len(), 20);

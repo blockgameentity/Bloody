@@ -256,7 +256,7 @@ fn dedup_images_and_scanners_parity() {
     // trace_pending_find parity.
     let mut rng = Rng(0x243f_6a88_85a3_08d3);
     for n in [0usize, 1, 3, 4, 7, 16, 63, 128, 255] {
-        let ats: Vec<u64> = (0..n).map(|i| 0x1000 + (i as u64) * 32 + (rng.next() % 2) * 0).collect();
+        let ats: Vec<u64> = (0..n).map(|i| { let _ = rng.next(); 0x1000 + (i as u64) * 32 }).collect();
         let roots: Vec<u8> = (0..n).map(|i| (i & 1) as u8).collect();
         if n > 0 {
             let pick = (rng.next() as usize) % n;

@@ -21,8 +21,8 @@ fn rgb565(c: u16) -> [u8; 3] {
     ]
 }
 
-/// The specification's integer interpolation `(a_parts * a + (den - a_parts)
-/// * b) / den`, rounded down — the arithmetic D3D's hardware does, not a
+/// The specification's integer interpolation `(a_parts * a + (den - a_parts) * b) / den`,
+/// rounded down — the arithmetic D3D's hardware does, not a
 /// float blend rounded to nearest.
 fn mix(a: u8, b: u8, a_parts: u32, den: u32) -> u8 {
     ((u32::from(a) * a_parts + u32::from(b) * (den - a_parts)) / den) as u8

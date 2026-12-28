@@ -109,7 +109,7 @@ pub const G5: FormatFeatures = FormatFeatures {
 /// sample and store these formats, and it cannot make one image of two.
 pub const NO_EXTENDED_USAGE: FormatFeatures = FormatFeatures {
     linear_tiling: u32::MAX,
-    optimal_tiling: u32::MAX & !EXTENDED_USAGE,
+    optimal_tiling: !EXTENDED_USAGE,
     buffer: u32::MAX,
 };
 

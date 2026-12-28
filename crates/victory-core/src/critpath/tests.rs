@@ -164,9 +164,11 @@ pub(super) fn fake_clock() -> Option<u64> {
     })
 }
 
+type BurstRow = (u16, u64, u64, u64, u64);
+
 /// Two hook calls with cuts, a stage span and a hook inside, on a driven clock: every live burst as
 /// `(family, calls, busy, first, last)`, and how often the clock was read.
-fn hooks_on_a_driven_clock(parts: bool) -> (Vec<(u16, u64, u64, u64, u64)>, u32) {
+fn hooks_on_a_driven_clock(parts: bool) -> (Vec<BurstRow>, u32) {
     record::PARTS_ON.store(if parts { 2 } else { 1 }, Relaxed);
     flush_bursts();
     FAKE.set(Some((1_000, 0)));
@@ -226,7 +228,7 @@ fn every_hook_family_has_its_own_burst_slot() {
     }
     for &(family, _) in event::OWN_FAMILIES {
         assert_eq!(burst(family).map(|b| b.count), Some(1), "family {family} was evicted");
-        assert!(family >= event::FAMILY_OWN && family < event::FAMILY_OWN + event::OWN_SLOTS);
+        assert!((event::FAMILY_OWN..event::FAMILY_OWN + event::OWN_SLOTS).contains(&family));
     }
     list_closed();
     assert!(LOCAL.with(|l| l.live.get()) == 0 && burst(event::FAM_RECORD_PIPELINE).is_none());

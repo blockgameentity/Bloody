@@ -41,10 +41,7 @@ fn to_words(bytes: &[u8]) -> Option<(Vec<u32>, Vec<Inst>)> {
     if bytes.len() < 24 || bytes.len() % 4 != 0 {
         return None;
     }
-    let w: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
+    let w: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let mut insts = Vec::with_capacity(w.len() / 4);
     let mut at = 5usize;
     while at < w.len() {
@@ -62,7 +59,7 @@ fn to_bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn ops_of<'a>(w: &'a [u32], i: Inst) -> &'a [u32] {
+fn ops_of(w: &[u32], i: Inst) -> &[u32] {
     &w[i.at + 1..i.at + i.len]
 }
 
@@ -99,12 +96,11 @@ fn pure_dce_with(bytes: &[u8], more: impl Fn(u32, &[u32]) -> bool) -> Option<Vec
             && o[4] == 0
         {
             glsl_id = o[0];
-        } else if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING) {
-            if let Some(&id) = o.first()
-                && (id as usize) < bound
-            {
-                decorated[id as usize] = true;
-            }
+        } else if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING)
+            && let Some(&id) = o.first()
+            && (id as usize) < bound
+        {
+            decorated[id as usize] = true;
         }
     }
     let is_dead_cand = |i: Inst| -> bool {
@@ -125,8 +121,7 @@ fn pure_dce_with(bytes: &[u8], more: impl Fn(u32, &[u32]) -> bool) -> Option<Vec
             continue;
         }
         let end = (k..insts.len()).find(|&j| insts[j].op == OP_FUNCTION_END)?;
-        for j in k + 1..end {
-            let i = insts[j];
+        for (j, &i) in insts.iter().enumerate().take(end).skip(k + 1) {
             if let Some(d) = def_id(&w, i)
                 && (d as usize) < bound
             {
@@ -149,8 +144,7 @@ fn pure_dce_with(bytes: &[u8], more: impl Fn(u32, &[u32]) -> bool) -> Option<Vec
             continue;
         }
         let end = (k..insts.len()).find(|&j| insts[j].op == OP_FUNCTION_END)?;
-        for j in k + 1..end {
-            let i = insts[j];
+        for (j, &i) in insts.iter().enumerate().take(end).skip(k + 1) {
             if is_dead_cand(i)
                 && let Some(d) = def_id(&w, i)
                 && (d as usize) < bound
@@ -201,7 +195,7 @@ fn operand_uses(w: &[u32], i: Inst) -> Vec<u32> {
         OP_LABEL | OP_LOOP_MERGE | OP_SELECTION_MERGE | OP_BRANCH | OP_NAME | OP_DECORATE
         | OP_DECORATE_ID | OP_DECORATE_STRING => Vec::new(),
         OP_SWITCH | OP_BRANCH_CONDITIONAL => o.first().copied().into_iter().collect(),
-        OP_PHI => o.get(2..).map_or(Vec::new(), |s| s.chunks_exact(2).map(|p| p[0]).collect()),
+        OP_PHI => o.get(2..).map_or(Vec::new(), |s| s.as_chunks::<2>().0.iter().map(|p| p[0]).collect()),
         OP_COMPOSITE_EXTRACT => o.get(2).copied().into_iter().collect(),
         OP_LOAD => o.get(2).copied().into_iter().collect(),
         OP_STORE => o.iter().take(2).copied().collect(),
@@ -468,7 +462,7 @@ fn synthetic(words: usize, drop: u64) -> Vec<u8> {
             16..=22 => put(Op::Select as u32, &[6, id, old(0), old(1), old(2)]),
             23..=27 => put(OP_EXT_INST, &[6, id, 1, 37, old(0), old(1)]),
             28..=33 => put(Op::AccessChain as u32, &[7, id, old(0), old(1), old(2)]),
-            34..=37 if r % drop != 0 => put(OP_STORE, &[old(0), old(1), 2, 4]),
+            34..=37 if !r.is_multiple_of(drop) => put(OP_STORE, &[old(0), old(1), 2, 4]),
             _ => put(Op::IAdd as u32, &[6, id, old(0), old(1)]),
         };
         id += 1;
@@ -488,7 +482,7 @@ fn thinned(bytes: &[u8], every: u64) -> Vec<u8> {
     let mut x = 0x9e37_79b9_7f4a_7c15;
     let dead: Vec<u32> = insts
         .iter()
-        .filter(|i| matches!(i.op, OP_STORE | 99) && next(&mut x) % every == 0)
+        .filter(|i| matches!(i.op, OP_STORE | 99) && next(&mut x).is_multiple_of(every))
         .map(|i| i.at as u32)
         .collect();
     drop(w);

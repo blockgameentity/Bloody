@@ -168,12 +168,12 @@ impl Program {
             }
             Dest::Sgpr | Dest::Scc => {
                 let out = run_one(inst.op, &operands(&sources, args, wave.vcc, wave.scc, 0));
-                if info.dest == Dest::Sgpr {
-                    if let Reg::Sgpr(reg) = inst.dst {
-                        wave.sgpr[reg] = out.scalar;
-                        if info.pair {
-                            wave.sgpr[reg + 1] = (out.pair >> 32) as u32;
-                        }
+                if info.dest == Dest::Sgpr
+                    && let Reg::Sgpr(reg) = inst.dst
+                {
+                    wave.sgpr[reg] = out.scalar;
+                    if info.pair {
+                        wave.sgpr[reg + 1] = (out.pair >> 32) as u32;
                     }
                 }
                 if info.writes_scc || info.dest == Dest::Scc {
@@ -217,8 +217,8 @@ fn source(reg: Reg, wave: &Wave, uniform: bool) -> Source {
         return Source::of(word(reg, wave, 0));
     }
     let mut src = Source::of(0);
-    for lane in 0..WAVE_LANES {
-        src.lanes[lane] = word(reg, wave, lane);
+    for (lane, slot) in src.lanes.iter_mut().enumerate() {
+        *slot = word(reg, wave, lane);
     }
     src.scalar = src.lanes[0];
     src

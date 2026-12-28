@@ -47,7 +47,7 @@ pub(super) fn subset_of(partition: usize, count: usize, texel: usize) -> (usize,
 
 /// The two-subset partition table: 64 shapes, each texel's subset with `0x80`
 /// on the anchor of each subset after the first.
-
+#[allow(clippy::identity_op)] // `0x80 | 0` marks subset 0 as an anchor texel
 pub(in crate::bcn) const PARTITION2: [[u8; 16]; 64] = [
     [0x80 | 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0x80 | 1], // 0
     [0x80 | 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0x80 | 1], // 1

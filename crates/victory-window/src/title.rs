@@ -185,17 +185,16 @@ pub enum Outcome<R> {
 #[derive(Debug)]
 struct Done;
 
-struct App<R> {
+struct App {
     options: Options,
     window: Option<Window>,
     /// `VICTORY_WINDOW_RESIZE`: the sizes to ask the window for, and when.
     resizes: Vec<(std::time::Duration, (u32, u32))>,
     opened: Option<std::time::Instant>,
-    result: std::sync::Arc<Mutex<Option<R>>>,
     failed: Option<String>,
 }
 
-impl<R> ApplicationHandler<Done> for App<R> {
+impl ApplicationHandler<Done> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -287,10 +286,10 @@ impl<R> ApplicationHandler<Done> for App<R> {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    if !event.repeat {
-                        shared.key(code, event.state == ElementState::Pressed);
-                    }
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && !event.repeat
+                {
+                    shared.key(code, event.state == ElementState::Pressed);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -307,11 +306,9 @@ impl<R> ApplicationHandler<Done> for App<R> {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => {
-                if shared.focused() {
-                    if let Some(pos) = *shared.cursor.lock() {
-                        *shared.pending_click.lock() = Some(pos);
-                    }
+            } if shared.focused() => {
+                if let Some(pos) = *shared.cursor.lock() {
+                    *shared.pending_click.lock() = Some(pos);
                 }
             }
             _ => {}
@@ -381,7 +378,6 @@ pub fn host<R: Send + 'static>(
         window: None,
         resizes: resize_script(),
         opened: None,
-        result: std::sync::Arc::clone(&result),
         failed: None,
     };
     event_loop
