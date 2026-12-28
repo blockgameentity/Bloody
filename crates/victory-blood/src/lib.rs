@@ -15,6 +15,7 @@ pub mod view_memo;
 pub mod stamp_memo;
 pub mod stamp_hot;
 pub mod stamp_v3;
+pub mod stamp_v4;
 pub mod table_shared;
 pub mod table_shared_ops;
 pub mod low_stamp;

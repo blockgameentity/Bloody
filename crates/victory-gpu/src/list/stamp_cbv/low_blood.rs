@@ -106,7 +106,11 @@ pub(super) fn try_walk(
         };
         // SAFETY: `table` covers `max_slots * 32` aligned descriptor bytes; `unindexed_ptr`,
         // `written_*_ptr`, `tex_*`, and (when non-null) `shape_*` arrays are live and aligned.
-        let ok = if victory_blood::stamp_v3::low_walk_rec_eligible(&args)
+        let ok = if victory_blood::stamp_v4::low_walk_rec_eligible(&args)
+            && super::super::stamp_memo::blood::v4::enabled()
+        {
+            unsafe { victory_blood::stamp_v4::low_walk_rec(&mut args) }
+        } else if victory_blood::stamp_v3::low_walk_rec_eligible(&args)
             && super::super::stamp_memo::blood::v3::enabled()
         {
             unsafe { victory_blood::stamp_v3::low_walk_rec(&mut args) }

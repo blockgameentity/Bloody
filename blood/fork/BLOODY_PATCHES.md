@@ -60,3 +60,8 @@ blood/build-toolchain.sh
     - Extends `plan_entry_guard_slice_assumes` with `EntryDynLenFact { len_reg, rhs_reg, strict_gt }` to emit `@llvm.assume(icmp uge/ugt i64 %len_ssa, %rhs_ssa)` for single-def dynamic `SliceLen` entry guards (`Lt`/`Le`, including `mut [T]` slices and `BitOr` chains).
     - Fixes a pre-existing bug where the linear walk required `next_b > b`, which stopped after guard #1 on Blood's AST-to-BIR block order `[bb_0, bb_1 (merge), bb_2 (then), bb_3 (else)]` (where `else_bb (3) -> merge (1)` has `1 < 3`). Replaced with acyclic `!visited[next_b]`.
     - Verified via `llvm-dis` emitting `%eg_dyn_5/6/7` assumptions on `stamp_v3_scan_fast` (`ctrl.len() >= mask + 17`, `hot.len() > mask`, `cold.len() > mask`). Built & sealed into isolated `$PWD/target/blood-dev/` (installed `~/.blood/toolchains/v0.0.25-bloody/` untouched).
+
+12. **Direct x86 AVX2 `pmovmskb` intrinsics (`w == 16`/`32`) with `range` attrs, eliminating `asm ""` barriers** (`compiler/llvm/simd/movemask.blood`)
+    - Lowers `w == 16` and `w == 32` non-`ZeroTest` `Movemask` ops on x86-64 AVX2 / AVX-512BW directly to `@llvm.x86.sse2.pmovmskb.128(<16 x i8>)` (with `range(i32 0, 65536)`) and `@llvm.x86.avx2.pmovmskb(<32 x i8>)`, and attaches `range(i32 0, 256)` to `w == 8` `@llvm.x86.avx.movmsk.ps.256`.
+    - Eliminates `bitcast <W x i1>` (immune to LLVM 18–23 `combineBITREVERSE` #250985) and removes the `call i32 asm "", "=r,0"` optimization barrier on every SwissMap `boolx16.bitmask` / `boolx32.bitmask` probe loop across Bloody.
+    - Built & sealed strictly into isolated `$PWD/target/blood-dev/` (installed `~/.blood/toolchains/v0.0.25-bloody/` untouched).
