@@ -83,7 +83,7 @@ fn bench_pipeline_vs_pool() {
                                     t
                                 })
                                 .collect();
-                            let mut seen = vec![false; SUBS_PER_QUEUE];
+                            let mut seen = [false; SUBS_PER_QUEUE];
                             let mut done = 0;
                             let deadline = Instant::now() + Duration::from_secs(60);
                             while done < SUBS_PER_QUEUE {

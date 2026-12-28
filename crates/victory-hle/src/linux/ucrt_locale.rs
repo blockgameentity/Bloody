@@ -36,15 +36,15 @@ pub const ALPHA: u16 = 0x0100;
 /// Printable, space included: everything from 0x20 up, not being control.
 pub const PRINT: u16 = 0x0200;
 
-/// The CRT's locale lock, as a *thread-local* depth.
-///
-/// The UCRT holds one lock per thread rather than one per process, and the
-/// reason matters: `_lock_locales` is taken around a locale-sensitive call and
-/// released at its end, and two threads doing that concurrently must both make
-/// progress. A process-wide mutex would serialise every `strftime`, and a
-/// process-wide *counter* would let one thread's `_unlock_locales` release a
-/// lock another thread is holding — which is why this is a thread-local depth
-/// and not an atomic.
+// The CRT's locale lock, as a *thread-local* depth.
+//
+// The UCRT holds one lock per thread rather than one per process, and the
+// reason matters: `_lock_locales` is taken around a locale-sensitive call and
+// released at its end, and two threads doing that concurrently must both make
+// progress. A process-wide mutex would serialise every `strftime`, and a
+// process-wide *counter* would let one thread's `_unlock_locales` release a
+// lock another thread is holding — which is why this is a thread-local depth
+// and not an atomic.
 thread_local! {
     /// How many times this thread holds the locale lock.
     static HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -432,10 +432,10 @@ mod tests {
         // title tests `_ALPHA` and means the bit, so every letter has it and
         // nothing else does.
         assert_eq!(ALPHA & (LOWER | UPPER), 0, "the bits are distinct");
-        for letter in [b'a', b'q', b'Z', b'M'] {
+        for letter in *b"aqZM" {
             assert_eq!(ctype(i32::from(letter)) & ALPHA, ALPHA, "{letter}");
         }
-        for other in [b'#', b'7', b' ', b'\n'] {
+        for other in *b"#7 \n" {
             assert_eq!(ctype(i32::from(other)) & ALPHA, 0, "{other}");
         }
     }

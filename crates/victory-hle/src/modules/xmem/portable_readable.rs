@@ -151,9 +151,11 @@ fn memo_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROBE_MEMO").is_none_or(|v| v != "0"))
 }
 
+type ProbeMemo = ([(usize, usize, u64); 4], usize);
+
 thread_local! {
     /// The last four runs of touching arenas this thread was answered for: `(start, end, generation)`, and the next to replace.
-    static LAST: std::cell::Cell<([(usize, usize, u64); 4], usize)> = const { std::cell::Cell::new(([(0, 0, 0); 4], 0)) };
+    static LAST: std::cell::Cell<ProbeMemo> = const { std::cell::Cell::new(([(0, 0, 0); 4], 0)) };
 }
 
 /// The answer for the GPU side: how far memory readable from `address` goes.

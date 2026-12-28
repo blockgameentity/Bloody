@@ -74,7 +74,7 @@ impl WorldClock {
                 && let (Some(pushed), Some(silent)) = (num(stats, "pushed="), num(stats, "silent="))
             {
                 let (p0, s0) = *sound.get_or_insert((pushed, silent));
-                w.silent = (pushed > p0).then(|| (silent - s0) / (pushed - p0));
+                w.silent = (pushed > p0).then_some((silent - s0) / (pushed - p0));
                 continue;
             }
             let Some((_, rest)) = line.split_once(HEAD) else { continue };

@@ -208,11 +208,10 @@ impl AutoA {
     /// Whether A is down at `now` (since the pad started), `on_start_screen`
     /// saying the title's start screen is shown.
     pub fn held(&mut self, now: Duration, on_start_screen: bool) -> bool {
-        if let Some(at) = self.last {
-            if now < at + HOLD {
+        if let Some(at) = self.last
+            && now < at + HOLD {
                 return true;
             }
-        }
         if on_start_screen && self.last.is_none_or(|at| now >= at + AUTO_EVERY) {
             self.last = Some(now);
             return true;

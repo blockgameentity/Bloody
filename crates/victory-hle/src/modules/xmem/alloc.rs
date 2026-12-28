@@ -46,7 +46,7 @@ impl Header {
     pub fn padding(alignment: usize) -> usize {
         let align = Self::align_to(alignment);
         let needed = std::mem::size_of::<Header>();
-        (needed + align - 1) / align * align
+        needed.div_ceil(align) * align
     }
 
     /// The layout `size` bytes at `alignment` is allocated and freed with.

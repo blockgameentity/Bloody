@@ -74,7 +74,7 @@ pub unsafe extern "win64" fn SubmitThreadpoolWork(handle: *mut c_void) {
     let Some(callback) = found.callback else {
         return;
     };
-    let parameter = found.parameter as usize;
+    let parameter = found.parameter;
     let at = found as *const Work as usize;
     found.requested.store(true, Ordering::SeqCst);
     // The item is detached and runs once: a pool whose callback may run on any
@@ -190,7 +190,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(
     let wait = if relative == 0 {
         Duration::ZERO
     } else if relative < 0 {
-        Duration::from_nanos((relative.unsigned_abs() * 100).min(u64::MAX))
+        Duration::from_nanos(relative.unsigned_abs() * 100)
     } else {
         // An absolute time: compared against the process's own counter, which
         // is the same epoch `QueryPerformanceCounter` reports.
@@ -200,7 +200,7 @@ pub unsafe extern "win64" fn SetThreadpoolTimer(
         // Already armed: the loop re-reads the period.
         return;
     }
-    let parameter = found.parameter as usize;
+    let parameter = found.parameter;
     let at = found as *const Timer as usize;
     let _ = std::thread::Builder::new()
         .name("tp-timer".into())

@@ -2,7 +2,6 @@
 //! helpers `soak_run` ends with, kept apart so the run engine stays under the
 //! file cap.
 
-use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::cli::Options;

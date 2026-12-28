@@ -105,11 +105,10 @@ fn print_stack_preview(rsp: u64) {
         while i < valid_bytes && (0x20..0x7f).contains(&raw[i]) {
             i += 1;
         }
-        if i - start >= 4 {
-            if let Ok(s) = std::str::from_utf8(&raw[start..i]) {
+        if i - start >= 4
+            && let Ok(s) = std::str::from_utf8(&raw[start..i]) {
                 strings.push(format!("[rsp+{start:#x}]=\"{s}\""));
             }
-        }
         i += 1;
     }
     if !strings.is_empty() {
@@ -158,7 +157,7 @@ pub(crate) fn string_preview(addr: u64) -> Option<String> {
         return Some(format!("\"{s}\""));
     }
     let mut utf16 = String::new();
-    for pair in bytes[..len].chunks_exact(2) {
+    for pair in bytes[..len].as_chunks::<2>().0 {
         let ch = u16::from_le_bytes([pair[0], pair[1]]);
         if ch == 0 {
             break;

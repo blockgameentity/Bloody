@@ -62,7 +62,7 @@ impl Defect {
 impl Channels {
     /// Statistics of decoded 8-bit RGBA pixels.
     pub fn of_rgba(rgba: &[u8]) -> Channels {
-        let mut px = rgba.chunks_exact(4);
+        let mut px = rgba.as_chunks::<4>().0.iter();
         let Some(first) = px.next() else { return Channels::default() };
         let (mut min, mut max) = ([first[0], first[1], first[2], first[3]], [first[0], first[1], first[2], first[3]]);
         let mut sum = min.map(u64::from);

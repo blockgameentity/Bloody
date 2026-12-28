@@ -17,6 +17,7 @@ fn ms(ns: f64) -> f64 {
 
 impl Walker<'_> {
     /// Charges `[a, b)` of `th`, parked on a fault of kind `fam`, to the service thread `waker`'s spans and to `fam`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn service(&self, out: &mut FramePath, th: usize, waker: Option<usize>, a: u64, b: u64, fam: u16, site: u64) {
         let mut left = b.saturating_sub(a);
         if let Some(wk) = waker {

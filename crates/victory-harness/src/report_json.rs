@@ -35,7 +35,7 @@ impl Report {
             "{{\"verdict\":{},\"stopped\":{},\"passed_early\":{},\"fault\":{},\"hints\":{},\"probes\":{},\"disasm\":{},\"calls_tail\":{},\"stall_kind\":{},\"stall_stacks\":{},\
              \"progress\":{{\"imports_bound\":{},\"tls_callbacks\":{},\"hle_calls\":{},\"time_to_fault_ms\":{}}},\
              \"revision\":{{\"commit\":{},\"dirty\":{}}},\"kernel_xid\":{},\"stuck_submission\":{},\"gpu\":{},\"lines\":{},\"ran_s\":{:.3},\"exit\":{},\"signal\":{},\"crashed\":{},\"stalled\":{},\
-             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"pss_start\":{},\"pss_end\":{},\"pss_peak\":{},\"cpu_s\":{:.3},{}}}",
+             \"rss_start\":{},\"rss_end\":{},\"rss_peak\":{},\"pss_start\":{},\"pss_end\":{},\"pss_peak\":{},\"cpu_s\":{:.3},{},\"score\":{},\"cache\":{},\"tax\":{},\"placement\":{},\"ab\":{}}}",
             json_quoted(self.stop_reason()),
             json_quoted(self.stopped.unwrap_or("")),
             self.passed_early,
@@ -82,15 +82,12 @@ impl Report {
             self.pss_end,
             self.pss_peak,
             self.cost.cpu_ticks as f64 / 100.0,
-            format!(
-                "{},\"score\":{},\"cache\":{},\"tax\":{},\"placement\":{},\"ab\":{}",
-                self.extra_json(),
-                self.score.as_ref().map_or_else(|| "null".to_owned(), crate::scoreboard::Scoreboard::json),
-                self.score.as_ref().and_then(|s| s.cache.as_ref()).map_or_else(|| "null".to_owned(), |c| c.json().to_string()),
-                self.tax.as_ref().map_or_else(|| "null".to_owned(), crate::tax::Tax::json),
-                self.placement.as_ref().map_or_else(|| "null".to_owned(), crate::placement::Placement::json),
-                self.inrun.as_ref().map_or_else(|| "null".to_owned(), |s| s.json().to_string())
-            ),
+            self.extra_json(),
+            self.score.as_ref().map_or_else(|| "null".to_owned(), crate::scoreboard::Scoreboard::json),
+            self.score.as_ref().and_then(|s| s.cache.as_ref()).map_or_else(|| "null".to_owned(), |c| c.json().to_string()),
+            self.tax.as_ref().map_or_else(|| "null".to_owned(), crate::tax::Tax::json),
+            self.placement.as_ref().map_or_else(|| "null".to_owned(), crate::placement::Placement::json),
+            self.inrun.as_ref().map_or_else(|| "null".to_owned(), |s| s.json().to_string()),
         )
     }
 

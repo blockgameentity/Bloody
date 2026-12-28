@@ -71,7 +71,8 @@ fn run(device: &Device, which: Option<&[usize]>, limit: Option<usize>) -> Result
     // One thread per core, because this half is the emitter — pure CPU, one
     // container at a time, no shared state. The containers are pre-read so
     // the parallel half touches no file handle.
-    let containers: Vec<Result<Vec<(u8, Vec<u8>)>>> = wanted
+    type ContainerSet = Vec<(u8, Vec<u8>)>;
+    let containers: Vec<Result<ContainerSet>> = wanted
         .iter()
         .map(|(_, recording)| {
             recording
@@ -157,7 +158,7 @@ fn job_of(shaders: Vec<(u8, Vec<u8>)>, recording: &Recording) -> Result<victory_
         })?;
         let words: Vec<u32> = translated
             .spirv
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
         modules.push((

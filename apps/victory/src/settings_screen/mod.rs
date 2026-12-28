@@ -15,6 +15,7 @@ use victory_settings::{Category, MenuRowView, RowKind, category_of_row};
 
 pub use layout::{Hit, Layout};
 pub use input::{FrameInput, handle_open, toggle_requested};
+#[cfg(test)]
 pub use nav::{Nav, NavCtx};
 pub use render::Frame;
 

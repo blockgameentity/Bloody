@@ -353,6 +353,7 @@ impl B {
     }
 
     /// An exact span with cumulative readings: `begin_cum` at its begin, then it ran `cpu` and sat runnable `runnable` ms.
+    #[allow(clippy::too_many_arguments)]
     fn span_cum(mut self, tid: u16, family: u64, begin: u64, end: u64, begin_cum: (u64, u64), cpu: u64, runnable: u64) -> B {
         let mut e = Event::new(Kind::Span, end * MS);
         (e.a, e.b, e.c, e.d, e.e, e.f) = (begin * MS, family, begin_cum.0 * MS, begin_cum.1 * MS, cpu * MS, runnable * MS);
@@ -362,6 +363,7 @@ impl B {
     }
 
     /// An apportioned run of `calls` calls to an import from title site `x`: `busy` ms inside them over `[begin, end]` ms.
+    #[allow(clippy::too_many_arguments)]
     fn hle_run(mut self, tid: u16, family: u64, begin: u64, end: u64, busy: u64, calls: u64, x: u32) -> B {
         let mut e = Event::new(Kind::Span, end * MS);
         (e.a, e.b, e.c, e.d, e.x, e.flags) = (begin * MS, family, calls, busy * MS, x, span_flags::APPORTION | span_flags::HLE);
@@ -509,7 +511,7 @@ fn a_fault_wait_is_charged_to_the_service_spans_and_the_answer_and_the_path_stay
     assert_eq!(charged(&a, "guest-23", |c| c == Cat::Wake), 2 * MS, "the stamp at 48 to the wake at 50");
     assert_eq!(charged(&a, "title-main", |c| c == Cat::Wake), 30 * MS);
     assert_eq!(charged(&a, "guest-23", |c| c == Cat::Title), 40 * MS, "10 ms after the park, 30 before it");
-    assert_eq!(f.faults.iter().map(|(_, n)| n).sum::<u64>(), 1);
+    assert_eq!(f.faults.values().sum::<u64>(), 1);
 }
 
 #[test]

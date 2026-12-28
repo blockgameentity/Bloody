@@ -299,7 +299,6 @@ fn realloc_tracks_the_new_block_and_preserves_it_on_failure() {
 }
 
 /// `_set_new_mode`: whether `malloc`'s failure runs the C++ new handler.
-
 ///
 /// `1` is the default on Windows, and it is the answer a program that replaces
 /// `operator new` expects, so it is remembered and reported.

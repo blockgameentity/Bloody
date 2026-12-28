@@ -192,7 +192,7 @@ pub extern "win64" fn WSAStartup(version: u16, data: *mut WsaData) -> i32 {
 }
 
 pub extern "win64" fn WSACleanup() -> i32 {
-    let ok = STARTED
+    #[allow(deprecated)] let ok = STARTED
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         .is_ok();
     if ok { 0 } else { fail(WSANOTINITIALISED) }
@@ -1321,6 +1321,18 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// Whether `name` is this machine's own (`VICTORY_ONLINE=fake`: it resolves
+/// to loopback, as a machine's own name does on Windows).
+fn own_name(name: &str) -> bool {
+    let mut buf = [0u8; 256];
+    // SAFETY: room for 256 bytes; Linux NUL-terminates names that fit.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return false;
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    name.as_bytes().eq_ignore_ascii_case(&buf[..n])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1571,16 +1583,4 @@ mod tests {
         let mut name = [0 as c_char; 256];
         assert_eq!(gethostname(name.as_mut_ptr(), 256), 0);
     }
-}
-
-/// Whether `name` is this machine's own (`VICTORY_ONLINE=fake`: it resolves
-/// to loopback, as a machine's own name does on Windows).
-fn own_name(name: &str) -> bool {
-    let mut buf = [0u8; 256];
-    // SAFETY: room for 256 bytes; Linux NUL-terminates names that fit.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
-        return false;
-    }
-    let n = buf.iter().position(|&b| b == 0).unwrap_or(0);
-    name.as_bytes().eq_ignore_ascii_case(&buf[..n])
 }

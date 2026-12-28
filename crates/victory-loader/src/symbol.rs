@@ -38,26 +38,22 @@ pub fn readable(name: &str) -> String {
         // which is a *wrong* name and worse than a mangled one.
         return rtti_type(decorated).unwrap_or_else(|| name.to_owned());
     }
-    if decorated.starts_with('?') {
-        if let Ok(read) = msvc_demangler::demangle(decorated, flags()) {
+    if decorated.starts_with('?')
+        && let Ok(read) = msvc_demangler::demangle(decorated, flags()) {
             return tidy(read);
         }
-    }
     // Rust: an `_R…` name is never valid in the other two, and the test is a
     // prefix rather than a parse attempt.
-    if name.starts_with("_R") {
-        if let Ok(parsed) = rustc_demangle::try_demangle(name) {
+    if name.starts_with("_R")
+        && let Ok(parsed) = rustc_demangle::try_demangle(name) {
             return format!("{parsed:#}");
         }
-    }
     // Itanium C++, which `cpp_demangle` handles and MSVC's does not.
-    if name.starts_with("_Z") {
-        if let Ok(symbol) = cpp_demangle::Symbol::new(name) {
-            if let Ok(demangled) = symbol.demangle() {
+    if name.starts_with("_Z")
+        && let Ok(symbol) = cpp_demangle::Symbol::new(name)
+            && let Ok(demangled) = symbol.demangle() {
                 return demangled;
             }
-        }
-    }
     name.to_owned()
 }
 
@@ -80,7 +76,7 @@ fn is_rtti(decorated: &str) -> bool {
     };
     matches!(
         chars.next(),
-        Some('V' | 'U' | 'T' | 'W' | 'X' | 'P' | 'Q' | 'R' | 'S')
+        Some('P'..='X')
     )
 }
 

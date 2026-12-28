@@ -424,19 +424,19 @@ extern "win64" fn release_buffer(this: *mut Render, frames: u32, flags: u32) -> 
         scratch.reserve(sample_count);
         match state.encoding {
             SampleEncoding::F32 => {
-                for chunk in bytes.chunks_exact(4).take(sample_count) {
+                for chunk in bytes.as_chunks::<4>().0.iter().take(sample_count) {
                     let s = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     scratch.push(super::audio_mix::sanitize_sample(s));
                 }
             }
             SampleEncoding::I16 => {
-                for chunk in bytes.chunks_exact(2).take(sample_count) {
+                for chunk in bytes.as_chunks::<2>().0.iter().take(sample_count) {
                     let s = i16::from_le_bytes([chunk[0], chunk[1]]);
                     scratch.push(f32::from(s) / 32_768.0);
                 }
             }
             SampleEncoding::I24 => {
-                for chunk in bytes.chunks_exact(3).take(sample_count) {
+                for chunk in bytes.as_chunks::<3>().0.iter().take(sample_count) {
                     let raw = (i32::from(chunk[0])
                         | (i32::from(chunk[1]) << 8)
                         | (i32::from(chunk[2] as i8) << 16)) as f32;
@@ -444,7 +444,7 @@ extern "win64" fn release_buffer(this: *mut Render, frames: u32, flags: u32) -> 
                 }
             }
             SampleEncoding::I32 => {
-                for chunk in bytes.chunks_exact(4).take(sample_count) {
+                for chunk in bytes.as_chunks::<4>().0.iter().take(sample_count) {
                     let s = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                     scratch.push((f64::from(s) / 2_147_483_648.0) as f32);
                 }

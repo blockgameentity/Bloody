@@ -198,11 +198,10 @@ pub(crate) fn compute_selected(text: &str, frames: Option<f64>, selected: impl F
                     calls.push(call as f64 / 1e3);
                 }
             }
-            Some("P") => {
-                if num(1).is_some_and(&selected) {
+            Some("P")
+                if num(1).is_some_and(&selected) => {
                     presents += 1;
                 }
-            }
             _ => {}
         }
     }

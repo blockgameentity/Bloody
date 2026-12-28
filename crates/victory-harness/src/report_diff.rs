@@ -217,7 +217,7 @@ pub fn first_pass_differing(before: &str, report: &Report) -> String {
         )
     };
     match (then.is_empty(), now.is_empty()) {
-        (true, true) => format!("diff pass      none: neither report has a pass table"),
+        (true, true) => "diff pass      none: neither report has a pass table".to_string(),
         (true, false) => format!(
             "diff pass      none before ({} passes now): nothing to compare",
             now.len()

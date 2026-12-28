@@ -40,7 +40,7 @@ pub use live::{HostPad, Live, install_live};
 
 /// Stops the motors of the PlayStation pads read over HID, before the
 /// process ends (XInput pads stop by themselves when it does).
-pub(crate) fn stop_rumble() {
+#[allow(dead_code)] pub(crate) fn stop_rumble() {
     #[cfg(windows)]
     if playstation::stop_rumble() {
         // Their readers send it with their next report.
@@ -140,7 +140,7 @@ const LETTER_POSITIONS: [(u32, u8); 16] = [
 ];
 
 /// The scan code of the stand-in pad's letter `vk` on a US layout.
-fn letter_position(vk: u8) -> Option<u32> {
+#[allow(dead_code)] fn letter_position(vk: u8) -> Option<u32> {
     LETTER_POSITIONS
         .iter()
         .find(|(_, letter)| *letter == vk)
@@ -204,7 +204,7 @@ const _: () = assert!(size_of::<MouseState>() == 40);
 /// motion deltas are discarded and button bits are cleared while keeping the
 /// virtual mouse connected at its last position (so closing the menu causes
 /// no camera jump and no disconnect/reconnect churn).
-fn apply_mouse_sample(
+#[allow(dead_code)] fn apply_mouse_sample(
     mouse: &mut MouseState,
     (dx, dy): (i64, i64),
     buttons: u32,
@@ -2648,7 +2648,7 @@ mod tests {
         };
         // One pass is `pad` then `keys`, which is the order the poll loop
         // reads them in; frame N's events land on pass N.
-        let mut pass = |recorded: &mut Recorded| {
+        let pass = |recorded: &mut Recorded| {
             let pad = recorded.pad(0).expect("the recorded pad");
             recorded.keys();
             pad

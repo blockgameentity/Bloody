@@ -48,7 +48,7 @@ pub(crate) fn shown_in_log_line(line: &str) -> Option<String> {
 
 /// The row of the presented target: the last frame-sized pass writing a shown address.
 pub fn presented_idx(rows: &[Row], shown: &[String], min_area: u64) -> Option<usize> {
-    rows.iter().rev().find(|r| r.w * r.h >= min_area && shown.iter().any(|a| *a == r.addr)).map(|r| r.idx)
+    rows.iter().rev().find(|r| r.w * r.h >= min_area && shown.contains(&r.addr)).map(|r| r.idx)
 }
 
 /// A dump taken on a movie frame: a `PS_Bink*` pass drew and the G-buffer is empty.

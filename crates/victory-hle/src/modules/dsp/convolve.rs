@@ -47,8 +47,8 @@ fn fft() -> &'static Fft {
 impl Fft {
     /// In place; `inverse` flips the sign of the exponent and does not scale.
     fn run(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
-        for i in 0..N {
-            let j = self.rev[i] as usize;
+        for (i, &rev) in self.rev.iter().enumerate() {
+            let j = rev as usize;
             if i < j {
                 re.swap(i, j);
                 im.swap(i, j);

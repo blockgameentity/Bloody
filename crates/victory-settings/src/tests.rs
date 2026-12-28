@@ -8,7 +8,9 @@ use crate::{
     START_REVERTED_TOAST, SettingsStore, read_settings_file,
 };
 
-fn env_from(pairs: &[(&str, &str)]) -> Box<dyn Fn(&str) -> Option<String> + Send + Sync> {
+type EnvLookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+fn env_from(pairs: &[(&str, &str)]) -> EnvLookup {
     let map: HashMap<String, String> = pairs
         .iter()
         .map(|&(k, v)| (k.to_owned(), v.to_owned()))

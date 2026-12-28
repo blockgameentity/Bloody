@@ -87,7 +87,7 @@ pub(super) fn preserve(address: usize, size: usize) -> Freed {
     };
     match mapping.state {
         State::Placeholder => {
-            if size == 0 || address % HOST_PAGE != 0 || size % HOST_PAGE != 0 {
+            if size == 0 || !address.is_multiple_of(HOST_PAGE) || !size.is_multiple_of(HOST_PAGE) {
                 return Freed::Refused("a split needs a non-zero, page-aligned range");
             }
             if address.checked_add(size).is_none_or(|end| end > base + mapping.size) {
@@ -186,7 +186,7 @@ pub(super) fn replace(address: usize, size: usize, protection: libc::c_int, flag
     if mapping.state != State::Placeholder {
         return Replaced::NotPlaceholder;
     }
-    if address % HOST_PAGE != 0 || address.checked_add(size).is_none_or(|end| end > base + mapping.size) {
+    if !address.is_multiple_of(HOST_PAGE) || address.checked_add(size).is_none_or(|end| end > base + mapping.size) {
         return Replaced::Refused;
     }
     let flags = (flags & !libc::MAP_FIXED_NOREPLACE) | libc::MAP_FIXED;

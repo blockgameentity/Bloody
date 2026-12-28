@@ -1007,7 +1007,7 @@ mod tests {
         unsafe { assert_eq!((*__p___argc(), (**__p___argv()).is_null()), (1, false)) };
     }
 
-    fn w(text: &str) -> Vec<u16> {
+    #[cfg(windows)] fn w(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
 

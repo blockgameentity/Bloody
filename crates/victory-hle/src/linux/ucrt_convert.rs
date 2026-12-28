@@ -16,7 +16,7 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::{c_char, c_void};
+use std::ffi::c_char;
 
 use crate::linux::ucrt_runtime::{EINVAL, ERANGE, fail};
 use crate::{HleModule, hle_export};
@@ -393,7 +393,7 @@ unsafe fn itoa(value: i32, buffer: *mut c_char, size: usize, radix: i32) -> *mut
         return std::ptr::null_mut();
     }
     let negative = value < 0;
-    let magnitude = u32::try_from(value.unsigned_abs()).unwrap_or(0);
+    let magnitude = value.unsigned_abs();
     let mut digits = [0u8; 32];
     let mut len = 0usize;
     let mut left = magnitude;

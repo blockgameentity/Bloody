@@ -127,7 +127,7 @@ pub struct ApuResult {
 // dereferenced after the result is made.
 unsafe impl Send for ApuResult {}
 
-struct Connection {
+pub struct Connection {
     memory: *mut u8,
     layout: Layout,
     event: usize,
@@ -184,9 +184,7 @@ pub unsafe extern "win64" fn XApuConnect(
     }
     let event = if input.options & RESULT_EVENT != 0 {
         // SAFETY: an auto-reset event, no name, from this runtime's own table.
-        let event = unsafe {
-            crate::linux::w32_synch::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null())
-        };
+        let event = crate::linux::w32_synch::CreateEventW(std::ptr::null_mut(), 0, 0, std::ptr::null());
         if event == 0 {
             // SAFETY: allocated above with `layout`.
             unsafe { std::alloc::dealloc(memory, layout) };
@@ -237,7 +235,7 @@ pub unsafe extern "win64" fn XApuDisconnect(handle: *mut Connection) -> i32 {
     let connection = unsafe { Box::from_raw(handle) };
     if connection.event != 0 {
         // SAFETY: this runtime's own event table.
-        unsafe { crate::linux::w32_synch::CloseHandle(connection.event) };
+        crate::linux::w32_synch::CloseHandle(connection.event);
     }
     // SAFETY: allocated in `XApuConnect` with this layout.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };

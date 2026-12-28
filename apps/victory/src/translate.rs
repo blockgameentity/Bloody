@@ -252,7 +252,7 @@ pub fn warm(
     let skipped = outcome.skipped;
     let (entries, dropped) = crate::warm_translate::without_skipped(
         entries,
-        |e| crate::warm_pipelines::hashes_of(e),
+        crate::warm_pipelines::hashes_of,
         &skipped,
     );
     if dropped > 0 {

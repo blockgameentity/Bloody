@@ -219,7 +219,7 @@ impl Waits {
             ));
         }
         let mut open: Vec<&Wait> = self.waits.iter().filter(|w| w.open).collect();
-        open.sort_by(|a, b| b.dropped.cmp(&a.dropped));
+        open.sort_by_key(|a| std::cmp::Reverse(a.dropped));
         for w in open.into_iter().take(5) {
             lines.push(format!("waits open    {:>7.1} s {:>7} dropped  {} {}", w.ms as f64 / 1e3, w.dropped, w.name, short(&w.token)));
         }

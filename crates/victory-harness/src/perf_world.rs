@@ -35,7 +35,7 @@ pub struct WorldStart {
 /// The end of the last loading-rate bin in `[t0, t1]`; `between(a, b)` = frames presented in (a, b].
 pub fn collapse(between: &dyn Fn(f64, f64) -> Option<f64>, t0: f64, t1: f64) -> Option<f64> {
     let span = t1 - t0;
-    if !(span >= 4.0 * BIN_S) {
+    if !matches!(span.partial_cmp(&(4.0 * BIN_S)), Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)) {
         return None;
     }
     let tail = (0.2 * span).max(10.0).min(span / 2.0);

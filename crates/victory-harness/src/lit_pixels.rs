@@ -21,7 +21,7 @@ pub(super) struct Pixels {
 impl Pixels {
     fn row(&mut self, gb: &[u8], lit: Option<&[u8]>) {
         let mut skin = 0;
-        for (x, pixel) in gb.chunks_exact(4).enumerate() {
+        for (x, pixel) in gb.as_chunks::<4>().0.iter().enumerate() {
             let id = pixel[3] & 31;
             skin += usize::from(id == 29);
             self.hair += usize::from(id == 6);

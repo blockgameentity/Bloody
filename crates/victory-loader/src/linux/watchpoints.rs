@@ -6,6 +6,7 @@
 //! pointer to follow first: `*+0x98448a8+8` is "8 bytes at `[base+0x98448a8]
 //! + 8`". `len` is 1, 2, 4 or 8 (default 8; the address is aligned down to
 //! it), `count` the hits logged (default 20) before the watch is disabled.
+//!
 //! At most 4 (the CPU's debug registers).
 //!
 //! A host thread resolves each target every millisecond until it reads as a

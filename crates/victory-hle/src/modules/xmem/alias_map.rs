@@ -231,7 +231,7 @@ pub(in super::super) fn merged(ranges: &[(u64, u64, u64)]) -> AliasBatch {
         out.extend_from_slice(ranges);
         return out;
     }
-    let aligned = |r: &(u64, u64, u64)| (r.0 | r.1 | r.2) % PAGE as u64 == 0;
+    let aligned = |r: &(u64, u64, u64)| (r.0 | r.1 | r.2).is_multiple_of(PAGE as u64);
     let mut out: AliasBatch = SmallVec::with_capacity(ranges.len());
     for &r in ranges {
         if let Some(last) = out.last_mut()
@@ -282,7 +282,7 @@ fn unmap(at: usize, len: usize) -> bool {
 }
 
 fn valid(to: usize, from: usize, len: usize) -> bool {
-    to % PAGE == 0 && from % PAGE == 0 && len % PAGE == 0
+    to.is_multiple_of(PAGE) && from.is_multiple_of(PAGE) && len.is_multiple_of(PAGE)
 }
 
 /// The new path: see the module.

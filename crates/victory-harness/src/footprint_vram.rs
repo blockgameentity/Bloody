@@ -91,8 +91,6 @@ impl Allocations {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     fn fields() -> Vec<(String, u64)> {
         [
             ("smaps.t60.vram_alloc.image_block.bytes", 1),

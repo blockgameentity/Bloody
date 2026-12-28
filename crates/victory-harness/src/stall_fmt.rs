@@ -153,11 +153,10 @@ fn parse_threads(raw: &[String]) -> Vec<ThreadStack> {
                 name: rest.to_owned(),
                 frames: Vec::new(),
             });
-        } else if t.starts_with('#') {
-            if let Some(cur) = threads.last_mut() {
+        } else if t.starts_with('#')
+            && let Some(cur) = threads.last_mut() {
                 cur.frames.push(t.to_owned());
             }
-        }
     }
     threads
 }

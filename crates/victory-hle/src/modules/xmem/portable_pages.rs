@@ -407,6 +407,7 @@ fn physical_slices(pages: &[usize], offset: usize, len: usize) -> Option<Vec<Pag
 /// decoding into [`Self::bytes`] writes the destination itself, not a staging
 /// copy. The pages stay alive until the window is dropped, and its temporary
 /// virtual mappings are then removed.
+#[allow(dead_code)]
 pub(crate) struct PageWindow {
     window: Option<super::host::Window>,
     within: usize,
@@ -416,6 +417,7 @@ pub(crate) struct PageWindow {
     _writing: Option<victory_gpu::remap::BackingWriteGuard>,
 }
 
+#[allow(dead_code)]
 impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
         let Some(window) = &self.window else {
@@ -437,6 +439,7 @@ impl PageWindow {
 /// Maps bytes `[offset, offset + len)` of `pages` as one sequential output
 /// slice. Returns `None` for an unknown page or a host mapping failure, so a
 /// caller can retain its buffered fallback. An empty output needs no pages.
+#[allow(dead_code)]
 pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<PageWindow> {
     let writing = victory_gpu::remap::backing_write_guard();
     let slices = physical_slices(pages, offset, len)?;

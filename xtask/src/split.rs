@@ -155,7 +155,7 @@ fn run_list(cap: usize, root: &Path) -> Result<()> {
             rows.push((n, path.to_path_buf()));
         }
     }
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (n, path) in &rows {
         println!("{n:7}  {}", path.display());
     }

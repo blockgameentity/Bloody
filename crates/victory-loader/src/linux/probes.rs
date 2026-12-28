@@ -325,11 +325,10 @@ fn log_hit(rva: u64, hit_num: u64, dreg: u64, doff: u64, uc: &libc::ucontext_t) 
     }
     if let Some(base) = reg_value(g, dreg) {
         let addr = base.wrapping_add(doff);
-        if (0x10000..0x0000_8000_0000_0000).contains(&addr) {
-            if let (Some(w0), Some(w1)) = (asm::read64(addr), asm::read64(addr.wrapping_add(8))) {
+        if (0x10000..0x0000_8000_0000_0000).contains(&addr)
+            && let (Some(w0), Some(w1)) = (asm::read64(addr), asm::read64(addr.wrapping_add(8))) {
                 let _ = write!(line, " *({addr:#x})={w0:#018x},{w1:#018x}");
             }
-        }
     }
     // Image addresses on the stack, nearest first: the callers (unverified, a
     // stale word reads like a return address), so a hit says who was running.
@@ -420,15 +419,14 @@ fn append_preview(out: &mut Buf, name: &str, addr: u64) {
         .iter()
         .take_while(|&&b| (0x20..0x7f).contains(&b))
         .count();
-    if ascii >= 4 {
-        if let Ok(s) = std::str::from_utf8(&raw[..ascii]) {
+    if ascii >= 4
+        && let Ok(s) = std::str::from_utf8(&raw[..ascii]) {
             let _ = write!(out, " {name}=\"{s}\"");
             return;
         }
-    }
     let mut wbuf = [0u8; 20];
     let mut wlen = 0usize;
-    for pair in raw[..len].chunks_exact(2) {
+    for pair in raw[..len].as_chunks::<2>().0 {
         let ch = u16::from_le_bytes([pair[0], pair[1]]);
         if ch == 0 {
             break;
@@ -440,10 +438,9 @@ fn append_preview(out: &mut Buf, name: &str, addr: u64) {
             return;
         }
     }
-    if wlen >= 4 {
-        if let Ok(s) = std::str::from_utf8(&wbuf[..wlen]) {
+    if wlen >= 4
+        && let Ok(s) = std::str::from_utf8(&wbuf[..wlen]) {
             let _ = write!(out, " {name}=L\"{s}\"");
         }
-    }
 }
 

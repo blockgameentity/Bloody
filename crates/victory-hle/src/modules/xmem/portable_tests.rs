@@ -5,7 +5,7 @@
 use super::*;
 
 #[cfg(test)]
-mod tests {
+mod cases {
     use super::*;
 
     /// The alignment encoding is the console's: a shift in the low bits, the
@@ -214,10 +214,8 @@ mod tests {
     fn freeing_returns_the_block_and_tolerates_null() {
         let block = XMemAlloc(64, 0);
         assert!(!block.is_null());
-        // SAFETY: what `XMemAlloc` returned.
-        unsafe { XMemFree(block, 0) };
-        // SAFETY: null is what the function checks.
-        unsafe { XMemFree(std::ptr::null_mut(), 0) };
+        XMemFree(block, 0);
+        XMemFree(std::ptr::null_mut(), 0);
     }
 
     /// Every accepted alignment round-trips through the real allocator: the
@@ -231,8 +229,7 @@ mod tests {
         for attributes in [0u64, 1, 2, 3, 4, 6, 0x10, 0x20] {
             let wanted = alignment_of(attributes);
             let size = 100usize;
-            // SAFETY: the module's allocator.
-            let block = unsafe { XMemAlloc(size, attributes) };
+            let block = XMemAlloc(size, attributes);
             assert!(!block.is_null(), "attributes {attributes:#x}");
             assert_eq!(
                 block as usize % wanted,
@@ -247,8 +244,7 @@ mod tests {
             // would read a corrupted record.
             // SAFETY: within the block.
             unsafe { block.cast::<u8>().write(0xA5) };
-            // SAFETY: the pointer came from `XMemAlloc`.
-            unsafe { XMemFree(block, attributes) };
+            XMemFree(block, attributes);
         }
     }
 

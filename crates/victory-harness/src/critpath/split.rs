@@ -57,7 +57,8 @@ impl Analysis {
             a
         });
         let row = |name: String, r: [u64; 4]| SpanRow { name, wall: r[0] as f64, known: r[1] as f64, run: r[2] as f64, runnable: r[3] as f64 };
-        let mut roles: Vec<(&str, [u64; 4], &HashMap<u64, [u64; 4]>)> = by_role.iter().map(|(r, s)| (*r, total(s), s)).collect();
+        type RoleSites<'a> = (&'a str, [u64; 4], &'a HashMap<u64, [u64; 4]>);
+        let mut roles: Vec<RoleSites<'_>> = by_role.iter().map(|(r, s)| (*r, total(s), s)).collect();
         roles.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then_with(|| a.0.cmp(b.0)));
         let mut out = Vec::new();
         for (role, tot, sites) in roles.into_iter().take(4) {
@@ -112,7 +113,8 @@ impl Analysis {
                 }
             }
         }
-        let mut roles: Vec<(&str, f64, Vec<(String, Imp)>)> = by_role
+        type RoleImports<'a> = (&'a str, f64, Vec<(String, Imp)>);
+        let mut roles: Vec<RoleImports<'_>> = by_role
             .into_iter()
             .map(|(role, imps)| {
                 let total: f64 = imps.values().map(|i| i.wall).sum();

@@ -102,7 +102,7 @@ mod tests {
         unsafe { std::env::set_var("VICTORY_TITLE_HEAP_BELOW_GIB", "512") };
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
         let at = reserve_below(1 << 24, 1 << 16, flags).expect("a gap below 512 GiB");
-        assert!(at >= 1 << 32 && at + (1 << 24) <= 512 << 30 && at % (1 << 16) == 0);
+        assert!(at >= 1 << 32 && at + (1 << 24) <= 512 << 30 && at.is_multiple_of(1 << 16));
         // SAFETY: the mapping just made.
         unsafe { libc::munmap(at as *mut _, 1 << 24) };
     }

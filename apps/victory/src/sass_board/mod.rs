@@ -14,7 +14,7 @@ mod diff;
 pub(crate) mod parse;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -48,7 +48,7 @@ pub struct Args {
     pub console_cache: Option<PathBuf>,
 }
 
-fn build(path: &PathBuf, a: &Args) -> Result<Vec<board::Row>> {
+fn build(path: &Path, a: &Args) -> Result<Vec<board::Row>> {
     let run = parse::load(path)?;
     let mut table = console::Table::new();
     if !a.no_console {

@@ -172,7 +172,7 @@ pub fn on_line(ctx: &mut LineCtx<'_>, line: &mut String) {
         // colourless copy of: the search says whether it is worth making.
         let reached = contains_uncoloured(line, "frame") && {
             strip_ansi_into(line, ctx.clean);
-            crate::env_banner::parse_frame_number(&ctx.clean).is_some_and(|f| f >= target)
+            crate::env_banner::parse_frame_number(ctx.clean).is_some_and(|f| f >= target)
         };
         if reached {
             ctx.frame_reached.store(true, Ordering::Release);
@@ -190,7 +190,7 @@ pub fn on_line(ctx: &mut LineCtx<'_>, line: &mut String) {
     }
     if !base_known && contains_uncoloured(line, "mapped at") {
         strip_ansi_into(line, ctx.clean);
-        if let Some(base) = parse_mapped_base(&ctx.clean) {
+        if let Some(base) = parse_mapped_base(ctx.clean) {
             ctx.image_base.store(base, Ordering::Release);
         }
     }

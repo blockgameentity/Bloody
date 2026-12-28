@@ -98,7 +98,7 @@ impl Session {
         let module = dev.shader_module(spirv)?;
         let began = Instant::now();
         let pipeline = if heap_form {
-            let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             if victory_vulkan::desc_heap::pipeline::needs_legacy(&words) {
                 return Err("uses the descriptor heap but declares a binding the heap mapping lacks".into());
             }
@@ -168,7 +168,8 @@ fn entry_for(target: &Target, entries: &[Entry]) -> Option<Entry> {
 /// Builds `targets` with the runtime's warm path and returns each one's
 /// outcome by key. `entries` come from the run's `hot-pipelines.txt`.
 pub fn via_runtime(targets: &[&Target], entries: &[Entry], rpf: &Path) -> Result<HashMap<String, Outcome>, String> {
-    let sunk: Arc<Mutex<Vec<(String, Vec<ExecutableStats>)>>> = Arc::default();
+    type SunkExecs = Vec<(String, Vec<ExecutableStats>)>;
+    let sunk: Arc<Mutex<SunkExecs>> = Arc::default();
     let sink = Arc::clone(&sunk);
     shader_stats::set_sink(move |label, execs| sink.lock().push((label.to_owned(), execs.to_vec())));
     let mut asked: Vec<(&Target, Entry)> = Vec::new();

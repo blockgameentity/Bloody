@@ -52,7 +52,7 @@ fn kind_of(stages: u32) -> &'static str {
 }
 
 /// The hash of the stage of `target` an executable of `stages` is.
-fn hash_for<'a>(target: &'a Target, stages: u32) -> &'a str {
+fn hash_for(target: &Target, stages: u32) -> &str {
     let kind = kind_of(stages);
     target
         .parts
@@ -153,7 +153,7 @@ pub fn row_json(r: &Row) -> Value {
 /// SPIR-V execution model of the first entry point: 0 vertex, 4 fragment,
 /// 5 compute, 5364 task, 5365 mesh.
 pub fn execution_model(spirv: &[u8]) -> Option<u32> {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let mut at = 5;
     while at < words.len() {
         let (op, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);

@@ -100,9 +100,9 @@ fn scan_all(data: &[u8], info: &ImageInfo, target_vas: &Want) -> Result<()> {
         let gaps = pdata_gaps(info, &funcs);
         funcs
             .par_iter()
-            .flat_map_iter(|&(begin, end)| scan_range(data, info, begin, end, &target_vas))
+            .flat_map_iter(|&(begin, end)| scan_range(data, info, begin, end, target_vas))
             .chain(gaps.par_iter().flat_map_iter(|&(begin, end)| {
-                scan_range(data, info, begin, end, &target_vas)
+                scan_range(data, info, begin, end, target_vas)
                     .into_iter()
                     .map(|(at, _, _, text)| (at, 0, 0, text))
             }))
@@ -112,7 +112,7 @@ fn scan_all(data: &[u8], info: &ImageInfo, target_vas: &Want) -> Result<()> {
         info.sections
             .par_iter()
             .filter(|s| s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0 && s.file_size > 0)
-            .flat_map_iter(|s| scan_range(data, info, s.rva, s.rva + s.file_size, &target_vas))
+            .flat_map_iter(|s| scan_range(data, info, s.rva, s.rva + s.file_size, target_vas))
             .collect()
     };
 
@@ -336,7 +336,7 @@ fn expand_utf16_start(slice: &[u8], pos: usize) -> usize {
 
 fn read_utf16_preview(slice: &[u8]) -> String {
     let mut out = String::new();
-    for pair in slice.chunks_exact(2).take(80) {
+    for pair in slice.as_chunks::<2>().0.iter().take(80) {
         let ch = u16::from_le_bytes([pair[0], pair[1]]);
         if ch == 0 || !(0x20..0x7f).contains(&ch) {
             break;

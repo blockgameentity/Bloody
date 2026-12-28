@@ -351,7 +351,7 @@ fn json_range(row: &str) -> Vec<Channel> {
         .filter_map(|v| v.trim().parse().ok())
         .collect();
     values
-        .chunks_exact(2)
+        .as_chunks::<2>().0.iter()
         .map(|pair| Channel {
             min: pair[0],
             max: pair[1],

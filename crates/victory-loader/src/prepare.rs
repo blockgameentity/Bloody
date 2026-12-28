@@ -197,7 +197,6 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
 
 /// The base relocations `only` asks for, or every typed one when it is `None`.
 fn relocations_of(bytes: &[u8], info: &ImageInfo, only: Option<u16>) -> Vec<(usize, u32)> {
-    const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
         return out;

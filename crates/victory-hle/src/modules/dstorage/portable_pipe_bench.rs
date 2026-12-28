@@ -133,7 +133,7 @@ struct Side {
 #[ignore = "a benchmark"]
 fn bench_submissions() {
     let (files, chunks, _pack) = packs();
-    let mean = |f: fn(&Chunk) -> u32| chunks.iter().map(|c| f(c) as usize).sum::<usize>() / chunks.len() >> 10;
+    let mean = |f: fn(&Chunk) -> u32| (chunks.iter().map(|c| f(c) as usize).sum::<usize>() / chunks.len()) >> 10;
     println!("{} chunks, {} KiB -> {} KiB on average", chunks.len(), mean(|c| c.src), mean(|c| c.dst));
     let topo = victory_core::topology::host();
     let (p, e) = (topo.p_cores.clone(), topo.e_cores.clone());

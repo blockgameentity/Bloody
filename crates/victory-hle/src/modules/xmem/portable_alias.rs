@@ -19,7 +19,6 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use parking_lot::Mutex;
 
 use super::pages::{PAGE, PageSlice};
 
@@ -87,14 +86,13 @@ fn views_lookup(va: u64, len: u64) -> Vec<(u64, u64)> {
     let mut at = va as usize;
     let end = (va + len) as usize;
     while at < end {
-        if let Some((&s, run)) = g.views.range(..=at).next_back() {
-            if at < s + run.pages * PAGE {
+        if let Some((&s, run)) = g.views.range(..=at).next_back()
+            && at < s + run.pages * PAGE {
                 let page = (Arc::as_ptr(&run.first.backing) as usize, run.first.index + (at - s) / PAGE);
                 if let Some(list) = g.shown.get(&page) {
                     addrs.extend_from_slice(list);
                 }
             }
-        }
         at += PAGE;
     }
     drop(g);

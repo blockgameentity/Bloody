@@ -24,7 +24,7 @@ use crate::{HleModule, hle_export};
 /// reserved words, three desktop strings, three titles, the position, the
 /// show and the two flags, and the three standard handles.
 #[repr(C)]
-struct StartupInfo {
+pub struct StartupInfo {
     size: u32,
     _pad: u32,
     reserved: *mut u16,

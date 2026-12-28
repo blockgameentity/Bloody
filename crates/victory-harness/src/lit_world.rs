@@ -201,7 +201,7 @@ impl LitWorld {
             None => at.last()?.1.clone(),
         };
         lit.timed_pixels = at.iter().filter_map(|(dir, l)| Some((dir.clone(), l.pixels.clone()?))).collect();
-        lit.at = at.into_iter().filter_map(|(dir, l)| Some((dir, format!("{}{}", l.score_line(), l.frame.map_or(String::new(), |f| format!(" (frame {f})")))))).collect();
+        lit.at = at.into_iter().map(|(dir, l)| (dir, format!("{}{}", l.score_line(), l.frame.map_or(String::new(), |f| format!(" (frame {f})"))))).collect();
         Some(lit)
     }
 
@@ -346,6 +346,22 @@ pub fn vs_line(prev_json: &str, now: &LitWorld) -> Option<String> {
     (!cells.is_empty()).then(|| format!("delta lit    : {}", cells.join(" | ")))
 }
 
+/// The `at-<s>/passes.md` folders of a `--dump-at 60,90` run, by time.
+fn timed(out: &Path, shown: &[String]) -> Vec<(String, LitWorld)> {
+    let Ok(dir) = std::fs::read_dir(out) else { return Vec::new() };
+    let mut at: Vec<(f64, String, LitWorld)> = dir
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            let secs: f64 = victory_core::shots::dir_seconds(&name)?;
+            let dir = out.join(&name);
+            let lit = LitWorld::parse_with(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir), shown)?;
+            Some((secs, name, lit))
+        })
+        .collect();
+    at.sort_by(|a, b| a.0.total_cmp(&b.0));
+    at.into_iter().map(|(_, n, l)| (n, l)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,20 +460,4 @@ mod tests {
         assert_eq!(w.lit_balance.as_deref(), Some("RGB max 0.21/0/0 RED-ONLY"));
         assert!(w.first_degenerate.as_deref().unwrap().starts_with("#72 "));
     }
-}
-
-/// The `at-<s>/passes.md` folders of a `--dump-at 60,90` run, by time.
-fn timed(out: &Path, shown: &[String]) -> Vec<(String, LitWorld)> {
-    let Ok(dir) = std::fs::read_dir(out) else { return Vec::new() };
-    let mut at: Vec<(f64, String, LitWorld)> = dir
-        .filter_map(|e| {
-            let name = e.ok()?.file_name().into_string().ok()?;
-            let secs: f64 = victory_core::shots::dir_seconds(&name)?;
-            let dir = out.join(&name);
-            let lit = LitWorld::parse_with(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir), shown)?;
-            Some((secs, name, lit))
-        })
-        .collect();
-    at.sort_by(|a, b| a.0.total_cmp(&b.0));
-    at.into_iter().map(|(_, n, l)| (n, l)).collect()
 }

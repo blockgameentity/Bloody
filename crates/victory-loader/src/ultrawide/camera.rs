@@ -31,7 +31,7 @@ pub fn plan(p: &mut Plan) {
     let aspect = p.output.aspect();
     let mut table = p.stock(ASPECTS);
     let known = table
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .any(|t| (f32::from_le_bytes([t[0], t[1], t[2], t[3]]) - aspect).abs() < 0.005);
     if !known {
         table[4 * SPARE..4 * SPARE + 4].copy_from_slice(&aspect.to_le_bytes());

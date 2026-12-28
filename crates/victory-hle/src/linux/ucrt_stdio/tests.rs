@@ -62,7 +62,7 @@ fn a_double_is_passed_in_its_integer_slot() {
 
 #[test]
 fn a_counted_buffer_is_terminated_and_never_overruns() {
-    let (_, out) = sprintf(6, "%s", &[b"abcdefgh\0".as_ptr() as u64]);
+    let (_, out) = sprintf(6, "%s", &[c"abcdefgh".as_ptr() as u64]);
     assert_eq!(&out[..], b"abcde\0");
 }
 

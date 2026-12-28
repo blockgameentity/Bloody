@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 
 /// O0.3: Kernel memory and scheduler counters sampled from `/proc/<pid>/status`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(windows, allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) struct KernelStatus {
     pub vm_pte_kib: u64,
     pub vm_pmd_kib: u64,
@@ -19,7 +19,7 @@ pub(crate) struct KernelStatus {
     pub nonvoluntary_ctxt_switches: u64,
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[allow(dead_code)]
 impl KernelStatus {
     /// Parses `/proc/<pid>/status` text into `KernelStatus`.
     pub(crate) fn parse(text: &str) -> Self {

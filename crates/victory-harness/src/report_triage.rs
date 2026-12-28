@@ -209,7 +209,9 @@ impl PipelineTriage {
     }
 }
 
-pub(crate) fn parse_gpu_entry(line: &str) -> Option<(TopShader, Option<(f64, f64, u64)>)> {
+type GpuEntry = (TopShader, Option<(f64, f64, u64)>);
+
+pub(crate) fn parse_gpu_entry(line: &str) -> Option<GpuEntry> {
     if !line.starts_with([' ', '\t']) {
         return None;
     }

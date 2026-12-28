@@ -114,6 +114,7 @@ pub extern "win64" fn release<T: Com>(this: *mut c_void) -> u32 {
     // The count goes down by one, unless it is already zero — which is a title
     // that released twice. That case keeps the count at zero instead of
     // wrapping to four billion (a leak) or freeing the box twice (a fault).
+    #[allow(deprecated)]
     let Ok(was) = refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
     else {
         return 0;
@@ -188,9 +189,7 @@ pub const IUNKNOWN: Guid = guid(0, 0, 0, [0xc0, 0, 0, 0, 0, 0, 0, 0x46]);
 /// `object` is a live object from [`new`], `iid` is the title's own (null is
 /// tolerated) and `out` is room for a pointer.
 pub fn hand_out<T: Com>(object: *mut T, iid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    // SAFETY: forwarded to the method's own implementation, which the caller
-    // guarantees is the object's.
-    unsafe { query_interface::<T>(object.cast(), iid, out) }
+    query_interface::<T>(object.cast(), iid, out)
 }
 
 /// Writes `value` through `out` when `out` is not null.
@@ -277,7 +276,7 @@ mod tests {
         let first = unsafe { *(object.cast::<*const ()>()) };
         assert_eq!(first, &COUNTER as *const Vtbl<4> as *const ());
         // SAFETY: its only reference is this one.
-        unsafe { release_unknown(object.cast()) };
+        release_unknown(object.cast());
     }
 
     /// Handing out takes one reference, `IUnknown` is always answered, a
@@ -298,7 +297,7 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { (*object).refs.load(Ordering::Relaxed) }, 2);
 
-        let mut stranger: *mut c_void = 1 as *mut c_void;
+        let mut stranger: *mut c_void = std::ptr::dangling_mut::<c_void>();
         let other = guid(8, 0, 0, [0; 8]);
         assert_eq!(hand_out(object, &other, &mut stranger), E_NOINTERFACE);
         assert!(stranger.is_null(), "a refused id writes a null");
@@ -306,9 +305,9 @@ mod tests {
         assert_eq!(unsafe { (*object).refs.load(Ordering::Relaxed) }, 2);
 
         // SAFETY: the two interface pointers handed out above.
-        assert_eq!(unsafe { release::<Counter>(out) }, 1);
+        assert_eq!(release::<Counter>(out), 1);
         // SAFETY: as above; this is the last one.
-        assert_eq!(unsafe { release::<Counter>(unknown) }, 0);
+        assert_eq!(release::<Counter>(unknown), 0);
     }
 
     /// A null out pointer is refused rather than written, and a null release
@@ -321,10 +320,10 @@ mod tests {
             E_POINTER
         );
         // SAFETY: the object was never handed out; this is its only reference.
-        unsafe { release_unknown(object.cast()) };
+        release_unknown(object.cast());
         assert_eq!(release::<Counter>(std::ptr::null_mut()), 0);
         // SAFETY: null is what the function checks.
-        unsafe { release_unknown(std::ptr::null_mut()) };
+        release_unknown(std::ptr::null_mut());
     }
 
     /// The ids a title passes compare by value, which is what `IIDS` relies

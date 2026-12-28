@@ -21,9 +21,9 @@ pub fn read_png(path: &Path) -> anyhow::Result<Rgba> {
     buf.truncate(info.buffer_size());
     let px = match info.color_type {
         png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Rgb => buf.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
         png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::GrayscaleAlpha => buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::GrayscaleAlpha => buf.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
         png::ColorType::Indexed => anyhow::bail!("{}: indexed png", path.display()),
     };
     Ok(Rgba { w: info.width, h: info.height, px })
@@ -31,7 +31,7 @@ pub fn read_png(path: &Path) -> anyhow::Result<Rgba> {
 
 /// Share of pixels (percent) with any non-zero colour channel; alpha ignored.
 pub fn nonzero_percent(img: &Rgba) -> f64 {
-    let n = img.px.chunks_exact(4).filter(|p| p[0] | p[1] | p[2] != 0).count();
+    let n = img.px.as_chunks::<4>().0.iter().filter(|p| p[0] | p[1] | p[2] != 0).count();
     100.0 * n as f64 / (img.px.len() / 4).max(1) as f64
 }
 
@@ -43,7 +43,7 @@ pub fn diff(a: &Rgba, b: &Rgba) -> Option<(u64, Vec<u8>)> {
     }
     let mut moved = 0u64;
     let mut out = Vec::with_capacity(a.px.len());
-    for (p, q) in a.px.chunks_exact(4).zip(b.px.chunks_exact(4)) {
+    for (p, q) in a.px.as_chunks::<4>().0.iter().zip(b.px.as_chunks::<4>().0) {
         if p[..3] != q[..3] {
             moved += 1;
             out.extend([255, 0, 255, 255]);

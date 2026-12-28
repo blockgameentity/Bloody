@@ -383,9 +383,9 @@ mod vram_peak_tests {
     fn arenas_and_pipeline_caches_get_their_own_lines() {
         let gib = 1u64 << 30;
         let fields: Vec<(String, u64)> = [
-            ("smaps.t40.pss_kb", 16 * gib >> 10),
+            ("smaps.t40.pss_kb", (16 * gib) >> 10),
             ("smaps.t40.arena_heaps", 9),
-            ("smaps.t40.other.anon.pss_kb", 5 * gib >> 10),
+            ("smaps.t40.other.anon.pss_kb", (5 * gib) >> 10),
             ("smaps.t40.other.arena.pss_kb", 576 << 10),
             ("pipeline_cache.loaded_bytes", 4_899_859_206),
             ("pipeline_cache.saves", 3),

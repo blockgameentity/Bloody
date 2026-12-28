@@ -6,18 +6,18 @@ use super::*;
 #[test]
 fn the_queue_slots_are_the_titles() {
     let slots = queue_vtable();
-    assert_eq!(slots[0], query_instance::<QueueState> as usize, "0x00");
-    assert_eq!(slots[3], enqueue_request as usize, "0x18 EnqueueRequest");
-    assert_eq!(slots[4], enqueue_status as usize, "0x20 EnqueueStatus");
-    assert_eq!(slots[6], submit as usize, "0x30 Submit");
-    assert_eq!(slots[8], queue_close as usize, "0x40 Close");
+    assert_eq!(slots[0], query_instance::<QueueState> as *const () as usize, "0x00");
+    assert_eq!(slots[3], enqueue_request as *const () as usize, "0x18 EnqueueRequest");
+    assert_eq!(slots[4], enqueue_status as *const () as usize, "0x20 EnqueueStatus");
+    assert_eq!(slots[6], submit as *const () as usize, "0x30 Submit");
+    assert_eq!(slots[8], queue_close as *const () as usize, "0x40 Close");
 }
 
 /// A pointer that cannot be an object is not one, and is not dereferenced.
 #[test]
 fn an_impossible_object_is_recognised() {
     assert!(!plausible_object(std::ptr::null()));
-    assert!(!plausible_object(1 as *const c_void), "odd address");
+    assert!(!plausible_object(std::ptr::dangling::<c_void>()), "odd address");
     assert!(plausible_object(0x1000 as *const c_void));
 }
 

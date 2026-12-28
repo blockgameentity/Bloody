@@ -50,6 +50,7 @@ pub struct CodePageInfo {
 }
 
 /// `LOCALE_NAME_MAX_LENGTH`.
+#[allow(dead_code)]
 const LOCALE_NAME_MAX_LENGTH: u32 = 85;
 /// `ERROR_INSUFFICIENT_BUFFER`.
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -310,12 +311,8 @@ pub unsafe extern "win64" fn GetUserDefaultGeoName(out: *mut u16, count: i32) ->
 /// `LocaleNameToLCID`: `en-US`'s numeric id, which is `0x0409`.
 pub unsafe extern "win64" fn LocaleNameToLCID(name: *const u16, _flags: u32) -> u32 {
     let units = wide(name, -1);
-    let text = String::from_utf16_lossy(&units).to_ascii_lowercase();
-    if text.starts_with("en") {
-        0x0409
-    } else {
-        0x0409
-    }
+    let _text = String::from_utf16_lossy(&units).to_ascii_lowercase();
+    0x0409
 }
 
 /// `FormatMessageA`: the system's own text for an error code.

@@ -43,7 +43,7 @@
 use std::ffi::{c_char, c_int, c_void};
 
 use super::ucrt_heap::malloc;
-use super::ucrt_runtime::{EINVAL, errno, errno_set, fail};
+use super::ucrt_runtime::{EINVAL, errno, errno_set};
 use crate::{HleModule, hle_export};
 
 #[path = "ucrt_assert.rs"]
@@ -92,7 +92,7 @@ pub unsafe extern "win64" fn _initterm(first: *const InitTerm, last: *const Init
 ///
 /// # Safety
 /// The range is a `.CRT` array of the image being initialised.
-unsafe fn run_initterm(first: *const InitTerm, last: *const InitTerm, careful: bool) -> c_int {
+unsafe fn run_initterm(first: *const InitTerm, last: *const InitTerm, _careful: bool) -> c_int {
     if first.is_null() || last.is_null() || (last as usize) <= (first as usize) {
         return 0;
     }
@@ -420,7 +420,7 @@ fn acmdln() -> *const std::ffi::c_char {
 pub extern "win64" fn __p__commode() -> *mut i32 {
     // SAFETY: the static lives for the process, and a title only reads or
     // writes this one word.
-    unsafe { (&raw const COMMODE as *mut std::sync::atomic::AtomicI32).cast::<i32>() }
+    (&raw const COMMODE as *mut std::sync::atomic::AtomicI32).cast::<i32>()
 }
 
 /// `__p__fmode`: the address of the CRT's default stream mode.
@@ -428,7 +428,7 @@ pub extern "win64" fn __p__fmode() -> *mut i32 {
     // SAFETY: the same static `_set_fmode` writes, so the two agree by
     // construction — which is the whole reason this is an accessor and not a
     // second copy.
-    unsafe { (&raw const FMODE as *mut std::sync::atomic::AtomicI32).cast::<i32>() }
+    (&raw const FMODE as *mut std::sync::atomic::AtomicI32).cast::<i32>()
 }
 
 /// `__p__acmdln`: the address of the command line pointer.
@@ -438,7 +438,7 @@ pub extern "win64" fn __p__acmdln() -> *mut *const std::ffi::c_char {
     static SLOT: std::sync::OnceLock<std::sync::atomic::AtomicUsize> = std::sync::OnceLock::new();
     let slot = SLOT.get_or_init(|| std::sync::atomic::AtomicUsize::new(acmdln() as usize));
     // SAFETY: the slot lives for the process.
-    unsafe { (&raw const *slot as *mut std::sync::atomic::AtomicUsize).cast() }
+    (&raw const *slot as *mut std::sync::atomic::AtomicUsize).cast()
 }
 
 /// `__p___argc`: the address of the argument count.
@@ -451,7 +451,7 @@ pub extern "win64" fn __p___argc() -> *mut i32 {
         std::sync::atomic::Ordering::Relaxed,
     );
     // SAFETY: the static lives for the process.
-    unsafe { (&raw const ARGC as *mut std::sync::atomic::AtomicI32).cast::<i32>() }
+    (&raw const ARGC as *mut std::sync::atomic::AtomicI32).cast::<i32>()
 }
 
 /// The module: `ucrtbase`'s process start-up, under the names the title
@@ -572,11 +572,11 @@ mod stdio {
 
     /// `stdout`/`stderr`/`stdin` as data symbols: a title reads the *pointer*
     /// out of its own import, and these are the values it must find.
-    pub static STDOUT: usize = 0x1001;
+    #[allow(dead_code)] pub static STDOUT: usize = 0x1001;
     /// The `stderr` pointer.
-    pub static STDERR: usize = 0x1002;
+    #[allow(dead_code)] pub static STDERR: usize = 0x1002;
     /// The `stdin` pointer.
-    pub static STDIN: usize = 0x1000;
+    #[allow(dead_code)] pub static STDIN: usize = 0x1000;
 }
 
 // The stdio entry points, at this module's own scope, which is where

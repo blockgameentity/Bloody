@@ -50,8 +50,8 @@ impl Progress {
             if let Some(n) = crate::report_extra::imports_on_line(trimmed) {
                 logged_imports += n;
             }
-            if let Some(rest) = trimmed.strip_prefix("bound ") {
-                if let Some((_, counts)) = rest.split_once(':') {
+            if let Some(rest) = trimmed.strip_prefix("bound ")
+                && let Some((_, counts)) = rest.split_once(':') {
                     for part in counts.split(',') {
                         let mut toks = part.split_whitespace();
                         if let (Some(num), Some(kind)) = (toks.next(), toks.next())
@@ -62,7 +62,6 @@ impl Progress {
                         }
                     }
                 }
-            }
             if trimmed.contains("tls callback") && trimmed.contains("returned") {
                 tls_callbacks += 1;
             }

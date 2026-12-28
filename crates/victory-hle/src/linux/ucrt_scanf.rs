@@ -426,9 +426,9 @@ mod tests {
         let n = unsafe {
             __stdio_common_vsscanf(
                 0,
-                b"[VERSION_NUMBER]\0".as_ptr().cast(),
+                c"[VERSION_NUMBER]".as_ptr().cast(),
                 usize::MAX,
-                b"%s\0".as_ptr().cast(),
+                c"%s".as_ptr().cast(),
                 std::ptr::null(),
                 args.as_ptr(),
             )
@@ -445,9 +445,9 @@ mod tests {
         let n2 = unsafe {
             __stdio_common_vsscanf(
                 0,
-                b"930.048.020\0".as_ptr().cast(),
+                c"930.048.020".as_ptr().cast(),
                 usize::MAX,
-                b"%u.%u.%u\0".as_ptr().cast(),
+                c"%u.%u.%u".as_ptr().cast(),
                 std::ptr::null(),
                 args2.as_ptr(),
             )

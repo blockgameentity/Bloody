@@ -19,7 +19,6 @@
 
 use std::ffi::c_void;
 
-use victory_loader::linux::teb;
 
 use crate::linux::combase::{Guid, guid};
 use crate::{HleModule, hle_export};
@@ -29,6 +28,7 @@ const S_OK: i32 = 0;
 /// `S_FALSE`.
 const S_FALSE: i32 = 1;
 /// `E_NOINTERFACE`.
+#[allow(dead_code)]
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 /// `REGDB_E_CLASSNOTREG`.
 const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154u32 as i32;
@@ -42,6 +42,7 @@ const COINIT_MULTITHREADED: u32 = 0;
 /// `RPC_E_CHANGED_MODE`: the apartment was already different.
 const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
 /// `CO_E_NOTINITIALIZED`.
+#[allow(dead_code)]
 const CO_E_NOTINITIALIZED: i32 = 0x8004_01F0u32 as i32;
 
 /// The apartment this thread joined, if any.
@@ -233,12 +234,11 @@ pub unsafe extern "win64" fn PropVariantClear(variant: *mut c_void) -> i32 {
             }
         }
         // VT_UNKNOWN (13) and VT_DISPATCH (9): an interface pointer.
-        13 | 9 => {
-            if payload != 0 {
+        13 | 9
+            if payload != 0 => {
                 // SAFETY: the object's own `Release`, its third vtable slot.
-                unsafe { crate::linux::combase::release_unknown(payload as *mut c_void) };
+                crate::linux::combase::release_unknown(payload as *mut c_void);
             }
-        }
         _ => {}
     }
     // The variant is empty afterwards, which is what the API promises.

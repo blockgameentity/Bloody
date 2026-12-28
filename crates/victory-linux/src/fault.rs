@@ -100,12 +100,11 @@ impl Guards {
     pub fn take(&self, address: u64) -> bool {
         let block = address & !(crate::region::GRANULARITY - 1);
         let mut opened = false;
-        if let Some(mut count) = self.blocks.get_mut(&block) {
-            if *count > 0 {
+        if let Some(mut count) = self.blocks.get_mut(&block)
+            && *count > 0 {
                 *count -= 1;
                 opened = true;
             }
-        }
         if opened {
             self.opened.fetch_add(1, Ordering::Relaxed);
         }

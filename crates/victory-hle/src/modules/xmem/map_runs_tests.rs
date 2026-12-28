@@ -105,15 +105,14 @@ fn old_zero(w: &World, page: usize, run: usize) {
 fn pick_map(rng: &mut Rng, model: &[Option<(usize, usize)>]) -> (usize, usize, usize, usize) {
     let run = 1 + rng.below(4);
     let page = rng.below(ARENA - run + 1);
-    if rng.below(100) < 35 {
-        if let Some((b, i)) = model[page] {
+    if rng.below(100) < 35
+        && let Some((b, i)) = model[page] {
             let fits = i + run <= BACKING_PAGES
                 && (0..run).all(|k| model[page + k] == Some((b, i + k)));
             if fits {
                 return (page, b, i, run);
             }
         }
-    }
     (page, rng.below(NB), rng.below(BACKING_PAGES - run + 1), run)
 }
 

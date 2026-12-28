@@ -98,34 +98,6 @@ pub fn copy_preview(slot: usize, out: &mut [u8; PREVIEW_CAP]) -> usize {
     len
 }
 
-fn read_pair(a: u64, b: u64, wide: bool, out: &mut [u8; PREVIEW_CAP]) -> usize {
-    let mut left = [0u8; 24];
-    let mut right = [0u8; 24];
-    let l = if wide {
-        read_utf16_into(a, &mut left)
-    } else {
-        read_ascii_into(a, &mut left)
-    };
-    let r = if wide {
-        read_utf16_into(b, &mut right)
-    } else {
-        read_ascii_into(b, &mut right)
-    };
-    if l == 0 && r == 0 {
-        return 0;
-    }
-    let mut n = 0usize;
-    let mut push = |bytes: &[u8]| {
-        let take = bytes.len().min(out.len().saturating_sub(n));
-        out[n..n + take].copy_from_slice(&bytes[..take]);
-        n += take;
-    };
-    push(&left[..l]);
-    push(b"\" vs \"");
-    push(&right[..r]);
-    n
-}
-
 fn read_ascii(ptr: u64, out: &mut [u8; PREVIEW_CAP]) -> usize {
     read_ascii_into(ptr, out)
 }
@@ -184,7 +156,7 @@ fn read_utf16_into(ptr: u64, out: &mut [u8]) -> usize {
             break;
         };
         let bytes = word.to_le_bytes();
-        for pair in bytes.chunks_exact(2) {
+        for pair in bytes.as_chunks::<2>().0 {
             let ch = u16::from_le_bytes([pair[0], pair[1]]);
             if ch == 0 {
                 return n;

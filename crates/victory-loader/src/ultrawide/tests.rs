@@ -120,7 +120,7 @@ fn has_imm(code: &[Instruction], value: u32) -> bool {
 fn f32s(p: &Plan, at: usize, n: usize) -> Vec<f32> {
     let from = at - CODE;
     p.data()[from..from + 4 * n]
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect()
 }
@@ -287,7 +287,7 @@ fn our_code_leads_nowhere_else() {
 fn resolution_group() {
     let p = plan(WIDE);
     let words: Vec<u32> = bytes(&p, PRESETS)
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     assert_eq!(

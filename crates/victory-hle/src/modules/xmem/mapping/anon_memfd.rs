@@ -91,7 +91,7 @@ pub(super) unsafe fn attach(
     commits: bool,
 ) -> bool {
     let addr = mapped as usize;
-    if addr % PAGE != 0 || size == 0 || size % PAGE != 0 {
+    if !addr.is_multiple_of(PAGE) || size == 0 || !size.is_multiple_of(PAGE) {
         return false;
     }
     let Some(end) = (addr as u64).checked_add(size as u64) else {

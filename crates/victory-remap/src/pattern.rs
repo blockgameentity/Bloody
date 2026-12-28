@@ -297,7 +297,7 @@ impl Signatures {
                      adjust: &mut isize,
                      note: &mut String| {
             let (Some(name), Some(text)) = (name.take(), pattern.take()) else {
-                *note = String::new();
+                note.clear();
                 *adjust = 0;
                 return;
             };

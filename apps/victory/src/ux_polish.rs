@@ -61,6 +61,7 @@ pub fn note_gamepad_activity(
 }
 
 /// Returns dynamic menu footer prompts for the active input device.
+#[allow(dead_code)]
 pub fn menu_footer_prompts(device: ActiveInputDevice) -> [(ButtonGlyph, &'static str); 4] {
     match device {
         ActiveInputDevice::Gamepad => [
@@ -243,11 +244,10 @@ impl SettingMeasure {
         {
             self.recent.pop_front();
         }
-        if let Some(m) = self.active.as_mut() {
-            if now.saturating_duration_since(m.started) <= MEASURE_WINDOW {
+        if let Some(m) = self.active.as_mut()
+            && now.saturating_duration_since(m.started) <= MEASURE_WINDOW {
                 m.after.push(dt_ms);
             }
-        }
     }
 
     pub fn begin(&mut self, label: impl Into<String>, now: Instant) {

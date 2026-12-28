@@ -185,22 +185,6 @@ fn low_blocks(addr: usize, len: usize, offset: usize) -> Option<std::ops::Range<
     (addr % BLOCK == offset % BLOCK && !blocks.is_empty()).then_some(blocks)
 }
 
-#[cfg(test)]
-mod huge_tests {
-    use super::low_blocks;
-
-    /// The five views of w360, in the order the title maps them.
-    #[test]
-    fn the_descriptor_heap_pieces_complete_each_block_once() {
-        assert_eq!(low_blocks(0xf6d0_0000, 0x2f0_0000, 0), None, "1 MiB off its file offset");
-        assert_eq!(low_blocks(0xf9c0_0000, 0x640_0000, 0x2f0_0000), None);
-        assert_eq!(low_blocks(0xf470_0000, 0xa0_0000, 0x930_0000), Some(0xf460_0000..0xf500_0000));
-        assert_eq!(low_blocks(0xf510_0000, 0x10_0000, 0x9d0_0000), Some(0xf500_0000..0xf520_0000));
-        assert_eq!(low_blocks(0xf520_0000, 0x1b0_0000, 0x9e0_0000), Some(0xf520_0000..0xf6c0_0000));
-        assert_eq!(low_blocks(0xf510_0000, 0x1_0000, 0x9d0_0000), None, "completes nothing");
-    }
-}
-
 /// Fresh zero pages (read-write, no commit charge) at `[addr, addr + len)`.
 pub(super) fn map_zero(addr: usize, len: usize) -> bool {
     super::host_stats::timed(super::host_stats::Kind::Zero, len / PAGE, || map_zero_call(addr, len))
@@ -275,11 +259,13 @@ fn map_none_call(addr: usize, len: usize) {
 }
 
 /// A contiguous writable window onto pages, scatter included.
+#[allow(dead_code)]
 pub(super) struct Window {
     base: *mut u8,
     mapped: usize,
 }
 
+#[allow(dead_code)]
 impl Window {
     /// Maps `slices` one after another; `None` if the host refuses.
     pub(super) fn new(slices: &[PageSlice]) -> Option<Window> {
@@ -345,5 +331,21 @@ pub(super) fn punch(backing: &Backing, index: usize, run: usize) {
             (index * PAGE) as libc::off_t,
             (run * PAGE) as libc::off_t,
         );
+    }
+}
+
+#[cfg(test)]
+mod huge_tests {
+    use super::low_blocks;
+
+    /// The five views of w360, in the order the title maps them.
+    #[test]
+    fn the_descriptor_heap_pieces_complete_each_block_once() {
+        assert_eq!(low_blocks(0xf6d0_0000, 0x2f0_0000, 0), None, "1 MiB off its file offset");
+        assert_eq!(low_blocks(0xf9c0_0000, 0x640_0000, 0x2f0_0000), None);
+        assert_eq!(low_blocks(0xf470_0000, 0xa0_0000, 0x930_0000), Some(0xf460_0000..0xf500_0000));
+        assert_eq!(low_blocks(0xf510_0000, 0x10_0000, 0x9d0_0000), Some(0xf500_0000..0xf520_0000));
+        assert_eq!(low_blocks(0xf520_0000, 0x1b0_0000, 0x9e0_0000), Some(0xf520_0000..0xf6c0_0000));
+        assert_eq!(low_blocks(0xf510_0000, 0x1_0000, 0x9d0_0000), None, "completes nothing");
     }
 }

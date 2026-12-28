@@ -88,8 +88,8 @@ pub fn scan(mem: &impl ReadMem, execs: &[Exec], rsp: u64) -> Vec<u64> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for word in stack[..got - got % 8].chunks_exact(8) {
-        let value = u64::from_le_bytes(word.try_into().unwrap_or_default());
+    for word in stack[..got - got % 8].as_chunks::<8>().0 {
+        let value = u64::from_le_bytes(*word);
         if value < 8 || exec_of(execs, value).is_none() {
             continue;
         }

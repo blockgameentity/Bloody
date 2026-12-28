@@ -315,7 +315,7 @@ use victory_formats::xma;
 
 fn xma_kernels() -> &'static xma::Kernels {
     static K: OnceLock<&'static xma::Kernels> = OnceLock::new();
-    *K.get_or_init(|| {
+    K.get_or_init(|| {
         if std::env::var_os("VICTORY_BLOOD_XMA").is_some_and(|v| v == "0") {
             return &xma::RUST;
         }

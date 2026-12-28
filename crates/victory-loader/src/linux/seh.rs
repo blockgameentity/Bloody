@@ -439,14 +439,13 @@ fn annotate_registers(report: &mut crate::crash_log::Report, gpr: &[u64; 16]) {
             .iter()
             .take_while(|&&b| (0x20..0x7f).contains(&b))
             .count();
-        if ascii_len >= 4 {
-            if let Ok(s) = std::str::from_utf8(&buf[..ascii_len]) {
+        if ascii_len >= 4
+            && let Ok(s) = std::str::from_utf8(&buf[..ascii_len]) {
                 report.line(format!("  {} -> \"{s}\"", NAMES[idx]));
                 continue;
             }
-        }
         let mut utf16 = String::new();
-        for pair in buf.chunks_exact(2) {
+        for pair in buf.as_chunks::<2>().0 {
             let ch = u16::from_le_bytes([pair[0], pair[1]]);
             if ch == 0 {
                 break;
@@ -1120,8 +1119,8 @@ pub unsafe extern "win64" fn raise_exception(
     let caller = unsafe { &mut *caller };
     let mut record = ExceptionRecord::new(code, flags, caller.rip as usize);
     let copy = (count as usize).min(crate::linux::context::EXCEPTION_MAXIMUM_PARAMETERS);
-    for index in 0..copy {
-        record.information[index] = if parameters.is_null() {
+    for (index, slot) in record.information[..copy].iter_mut().enumerate() {
+        *slot = if parameters.is_null() {
             0
         } else {
             // SAFETY: the caller passes `count` parameters.

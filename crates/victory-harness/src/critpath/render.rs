@@ -53,7 +53,9 @@ impl Analysis {
         let mut lens: Vec<u64> = self.frames.iter().map(|f| f.len).collect();
         lens.sort_unstable();
         let q = |p: f64| ms(lens[((lens.len() - 1) as f64 * p).round() as usize] as f64);
-        let mut groups: HashMap<(String, &'static str), (f64, HashMap<String, f64>)> = HashMap::new();
+        type GroupKey = (String, &'static str);
+        type GroupVal = (f64, HashMap<String, f64>);
+        let mut groups: HashMap<GroupKey, GroupVal> = HashMap::new();
         for f in &self.frames {
             for (&(th, cat), &ns) in &f.by {
                 let role = if thread_less(cat) { String::new() } else { self.role(th).to_owned() };
@@ -182,15 +184,14 @@ impl Analysis {
         self.frames
             .iter()
             .take(n)
-            .map(|f| {
+            .flat_map(|f| {
                 let mut v: Vec<(String, u64)> = f.by.iter().map(|(&(th, cat), &ns)| (format!("{} {}", if thread_less(cat) { "" } else { self.role(th) }, class(cat)).trim().to_owned(), ns)).collect();
-                v.sort_by(|a, b| b.1.cmp(&a.1));
+                v.sort_by_key(|a| std::cmp::Reverse(a.1));
                 let top: Vec<String> = v.iter().take(4).map(|(k, ns)| format!("{k} {:.1}", ms(*ns as f64))).collect();
                 let mut lines = vec![format!("  frame {:<8} {:6.1} ms  {} jumps  {}", f.frame, ms(f.len as f64), f.jumps, top.join(", "))];
                 lines.extend(self.frame_stall_lines(f.frame));
                 lines
             })
-            .flatten()
             .collect()
     }
 }

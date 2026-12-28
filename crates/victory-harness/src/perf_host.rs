@@ -95,7 +95,7 @@ pub fn window(snaps: &[Snap], frames: f64, p_cpus: &[usize], e_cpus: &[usize]) -
             busy += b.0.saturating_sub(a.0);
             total += b.1.saturating_sub(a.1);
         }
-        (total > 0).then(|| 100.0 * busy as f64 / total as f64)
+        (total > 0).then_some(100.0 * busy as f64 / total as f64)
     };
     let p_busy_pct = share(p_cpus)?;
     let e_busy_pct = share(e_cpus);
@@ -129,7 +129,7 @@ pub fn window(snaps: &[Snap], frames: f64, p_cpus: &[usize], e_cpus: &[usize]) -
         e_busy_pct,
         child_p_pct,
         load1: (first.sys.load1, last.sys.load1),
-        job_wait_ms_frame: (known && frames >= 1.0).then(|| wait_ms / frames),
+        job_wait_ms_frame: (known && frames >= 1.0).then_some(wait_ms / frames),
         on_e_samples: (on_e, seen),
     })
 }

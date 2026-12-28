@@ -37,13 +37,13 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 /// `ERROR_INVALID_HANDLE`.
 const ERROR_INVALID_HANDLE: u32 = 6;
 /// `ERROR_NOT_ENOUGH_MEMORY`.
-const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
+#[allow(dead_code)] const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 /// `ERROR_NO_MORE_FILES`: a scan has nothing left.
 const ERROR_NO_MORE_FILES: u32 = 18;
 /// `ERROR_HANDLE_EOF`.
 const ERROR_HANDLE_EOF: u32 = 38;
 /// `ERROR_FILE_EXISTS`.
-const ERROR_FILE_EXISTS: u32 = 80;
+#[allow(dead_code)] const ERROR_FILE_EXISTS: u32 = 80;
 /// `ERROR_INVALID_PARAMETER`.
 const ERROR_INVALID_PARAMETER: u32 = 87;
 /// `ERROR_ALREADY_EXISTS`.
@@ -185,7 +185,7 @@ fn make(file: Option<File>) -> usize {
 }
 
 fn with_file<R>(handle: usize, body: impl FnOnce(&File) -> R) -> Option<R> {
-    if handle < FIRST || (handle - FIRST) % STRIDE != 0 || handle == INVALID {
+    if handle < FIRST || !(handle - FIRST).is_multiple_of(STRIDE) || handle == INVALID {
         return None;
     }
     // Clone the `Arc<File>` under a brief shared read lock and drop the lock
@@ -199,7 +199,7 @@ fn with_file<R>(handle: usize, body: impl FnOnce(&File) -> R) -> Option<R> {
 }
 
 fn close(handle: usize) {
-    if handle < FIRST || (handle - FIRST) % STRIDE != 0 || handle == INVALID {
+    if handle < FIRST || !(handle - FIRST).is_multiple_of(STRIDE) || handle == INVALID {
         return;
     }
     let removed = {
@@ -969,7 +969,7 @@ pub unsafe extern "win64" fn GetDiskFreeSpaceExW(
         teb::set_last_error(ERROR_PATH_NOT_FOUND);
         return 0;
     };
-    let unit = u64::from(stats.f_frsize.max(1));
+    let unit = stats.f_frsize.max(1);
     let all = stats.f_blocks * unit;
     let free_bytes = stats.f_bfree * unit;
     let usable = stats.f_bavail * unit;
@@ -1269,7 +1269,7 @@ fn shift_zone(units: u64, to_local: bool) -> u64 {
         let at = unix as libc::time_t;
         let mut local: libc::tm = std::mem::zeroed();
         libc::localtime_r(&at, &mut local);
-        i64::from(local.tm_gmtoff)
+        local.tm_gmtoff
     };
     let moved = if to_local {
         unix + offset
@@ -1354,7 +1354,7 @@ unsafe fn scan(pattern: *const u16, data: *mut FindData, _extended: bool) -> usi
 
 /// `FindNextFileW`.
 pub unsafe extern "win64" fn FindNextFileW(handle: usize, data: *mut FindData) -> i32 {
-    if data.is_null() || handle < FIRST || (handle - FIRST) % STRIDE != 0 || handle == INVALID {
+    if data.is_null() || handle < FIRST || !(handle - FIRST).is_multiple_of(STRIDE) || handle == INVALID {
         return 0;
     }
     let mut scans = SCANS.lock();
@@ -1380,7 +1380,7 @@ pub unsafe extern "win64" fn FindNextFileW(handle: usize, data: *mut FindData) -
 
 /// `FindClose`: a scan handle, or a file that was opened on a directory.
 pub extern "win64" fn FindClose(handle: usize) -> i32 {
-    if handle < FIRST || (handle - FIRST) % STRIDE != 0 || handle == INVALID {
+    if handle < FIRST || !(handle - FIRST).is_multiple_of(STRIDE) || handle == INVALID {
         return 0;
     }
     let mut scans = SCANS.lock();
@@ -1614,7 +1614,7 @@ mod tests {
     /// A path the console's model does not own is taken as the host's own.
     #[test]
     fn a_host_path_is_left_alone() {
-        let path = host_path_a(b"/tmp/x\0".as_ptr()).expect("a path");
+        let path = host_path_a(c"/tmp/x".as_ptr().cast()).expect("a path");
         assert_eq!(path, PathBuf::from("/tmp/x"));
     }
 

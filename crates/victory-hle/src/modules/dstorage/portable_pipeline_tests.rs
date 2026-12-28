@@ -94,11 +94,11 @@ extern "win64" fn release_fence(this: *mut Instance<OrderFence>) -> u32 {
 fn order_fence_vtable() -> &'static [usize] {
     static VT: OnceLock<&'static [usize]> = OnceLock::new();
     VT.get_or_init(|| {
-        let mut v = vec![stub_i32 as usize; 16];
-        v[0] = query_instance::<OrderFence> as usize;
-        v[1] = add_ref_fence as usize;
-        v[2] = release_fence as usize;
-        v[10] = order_signal as usize; // 0x50 Signal
+        let mut v = vec![stub_i32 as *const () as usize; 16];
+        v[0] = query_instance::<OrderFence> as *const () as usize;
+        v[1] = add_ref_fence as *const () as usize;
+        v[2] = release_fence as *const () as usize;
+        v[10] = order_signal as *const () as usize; // 0x50 Signal
         Box::leak(v.into_boxed_slice())
     })
 }

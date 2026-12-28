@@ -8,6 +8,7 @@
 
 /// Exact per-channel bounds and non-background coverage over every pixel.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Default)]
 pub struct PixelStats {
     pub total_pixels: usize,
     pub channel_min: [u8; 4],
@@ -19,18 +20,6 @@ pub struct PixelStats {
     pub crop_path: Option<String>,
 }
 
-impl Default for PixelStats {
-    fn default() -> Self {
-        Self {
-            total_pixels: 0,
-            channel_min: [0; 4],
-            channel_max: [0; 4],
-            non_common_pixels: 0,
-            non_common_bbox: None,
-            crop_path: None,
-        }
-    }
-}
 
 impl PixelStats {
     /// Scans all `width * height` RGBA pixels relative to `common`.
@@ -51,7 +40,7 @@ impl PixelStats {
         for y in 0..height as usize {
             let row_start = y * w * 4;
             let row = &rgba[row_start..row_start + w * 4];
-            for (x, px) in row.chunks_exact(4).enumerate() {
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
                 for ch in 0..4 {
                     let v = px[ch];
                     if v < cmin[ch] {
@@ -61,7 +50,7 @@ impl PixelStats {
                         cmax[ch] = v;
                     }
                 }
-                if px != common {
+                if *px != common {
                     non_common += 1;
                     let xu = x as u32;
                     let yu = y as u32;
@@ -200,7 +189,7 @@ mod tests {
     #[test]
     fn detects_single_non_background_pixel_and_bbox() {
         let mut rgba = vec![0u8; 4 * 4 * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         // Paint pixel (2, 3) faint dark grey.

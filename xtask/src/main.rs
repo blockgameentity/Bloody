@@ -191,13 +191,13 @@ fn main() -> Result<()> {
             // The title's names by hash, built here because every container is
             // unpacked here anyway: what turns a refusal into an effect and a
             // hash in a report into something a reader can act on.
-            if let Some(archive) = victory_shaders::names::archive_under(&roots) {
-                if let Some(table) = victory_shaders::names::install(
+            if let Some(archive) = victory_shaders::names::archive_under(&roots)
+                && let Some(table) = victory_shaders::names::install(
                     victory_shaders::names::index_path(&cfg).ok(),
                     &archive,
-                ) {
-                    println!("  {} shader names from {}", table.len(), archive.display());
-                }
+                )
+            {
+                println!("  {} shader names from {}", table.len(), archive.display());
             }
             let cache = victory_pipeline::Cache::open(&cache_dir)?;
             let mut run = victory_shaders::Precompile::new(

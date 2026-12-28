@@ -1,5 +1,9 @@
 //! `victory-soak`: run something, headless, and report what went wrong.
 
+// Many modules are compiled in both `lib.rs` and `main.rs`; items only used by
+// the library (or tests) look unused from the binary crate root.
+#![allow(dead_code, unused_imports)]
+
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -270,7 +274,6 @@ fn run() -> Result<()> {
             60
         }));
         let _watchdog = Watchdog::arm(budget);
-        std::mem::forget(_watchdog);
     }
 
     if let Some(trials) = options.trials {

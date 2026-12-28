@@ -149,8 +149,8 @@ pub fn with_timeline(i: &Inputs, timeline: &str) -> Perf {
     let mut p = Perf { ran_s: i.ran_s, pacing: Pacing::from_trace(timeline), ..Perf::default() };
     if let Some(w) = i.window {
         let (d50, d99) = (w.get("duration_p50_ms"), w.get("duration_p99_ms"));
-        p.fps_p50 = (d50 > 0.0).then(|| 1000.0 / d50);
-        p.fps_low1 = (d99 > 0.0).then(|| 1000.0 / d99);
+        p.fps_p50 = (d50 > 0.0).then_some(1000.0 / d50);
+        p.fps_low1 = (d99 > 0.0).then_some(1000.0 / d99);
         p.frame_p99_ms = (d99 > 0.0).then_some(d99);
         p.frames = Some(w.get("frames"));
     }
@@ -160,7 +160,7 @@ pub fn with_timeline(i: &Inputs, timeline: &str) -> Perf {
         _ => (f64::NAN, f64::NAN),
     };
     let (t0, t1) = if t0.is_nan() { log_range(i.log) } else { (t0, t1) };
-    if !(t1 > t0) {
+    if t1.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
         return p;
     }
     let frames = Counts::new(i, timeline);
@@ -204,7 +204,7 @@ fn live_end(frames: &[(f64, f64)], t0: f64, t1: f64) -> f64 {
 fn log_range(log: &str) -> (f64, f64) {
     let mut it = log.lines().filter_map(perf_log::parse_ts);
     let first = it.next().unwrap_or(f64::NAN);
-    (first, it.last().unwrap_or(first))
+    (first, it.next_back().unwrap_or(first))
 }
 
 fn steady_blocks(blocks: &[GpuBlock], steady: f64) -> Vec<&GpuBlock> {
@@ -240,7 +240,7 @@ fn gpu(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
             }
         }
     }
-    p.gpu_busy_pct = (elapsed > 0.0).then(|| busy / elapsed);
+    p.gpu_busy_pct = (elapsed > 0.0).then_some(busy / elapsed);
     if n >= 1.0 {
         p.gpu_ms_frame = Some(ms / n);
     }

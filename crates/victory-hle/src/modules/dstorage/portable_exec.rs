@@ -398,6 +398,7 @@ fn write_pages(req: &Request, bytes: &[u8]) -> Result<(), i32> {
     }
 }
 
+#[allow(dead_code)]
 fn destination_window(req: &Request, len: usize) -> Option<crate::modules::xmem::PageWindow> {
     const PAGE: usize = 64 * 1024;
     let offset = (req.page_offset & 0xffff) as usize;

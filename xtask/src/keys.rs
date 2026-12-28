@@ -11,7 +11,7 @@
 //!   same `victory-remap` performs in a run, so what passes here is what
 //!   applies there.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -68,7 +68,7 @@ fn scan(file: &PathBuf, offset: usize, len: usize) -> Result<()> {
     Ok(())
 }
 
-fn verify(file: &PathBuf, signatures: &PathBuf) -> Result<()> {
+fn verify(file: &PathBuf, signatures: &Path) -> Result<()> {
     let bytes = std::fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let parsed = Signatures::load(signatures);
     for complaint in &parsed.complaints {

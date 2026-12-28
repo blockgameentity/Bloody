@@ -93,6 +93,7 @@ fn finish(options: &Options, log: &mut Vec<String>, good: &str, bad: &str) -> Re
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_revision(
     base: &Options,
     budget: &Budget,

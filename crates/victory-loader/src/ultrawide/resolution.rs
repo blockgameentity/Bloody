@@ -62,7 +62,7 @@ pub fn plan(p: &mut Plan) {
     // Every mode at least as large as the output becomes the output, so none larger is chosen.
     let mut presets = p.stock(PRESETS);
     let rows = presets.len() / 16;
-    for (i, row) in presets.chunks_exact_mut(16).enumerate() {
+    for (i, row) in presets.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         let word = |at: usize| u32::from_le_bytes([row[at], row[at + 1], row[at + 2], row[at + 3]]);
         let pixels = u64::from(word(0)) * u64::from(word(4));
         if i + 1 == rows || pixels >= u64::from(w) * u64::from(h) {

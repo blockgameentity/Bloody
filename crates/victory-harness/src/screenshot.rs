@@ -62,7 +62,7 @@ pub fn wants(which: &Which, frame: u64) -> bool {
         Which::All => true,
         // `parse` refuses `every:0`; a zero that got here some other way
         // would divide by zero, so it is answered rather than trusted.
-        Which::EveryNth(every) => every != 0 && frame % every == 0,
+        Which::EveryNth(every) => every != 0 && frame.is_multiple_of(every),
     }
 }
 

@@ -236,7 +236,7 @@ pub fn run_translate_warm_with(
     let mut cmd = Command::new(&bin);
     cmd.arg("translate")
         .arg("--warm")
-        .arg(&hot_file)
+        .arg(hot_file)
         .arg("--jobs")
         .arg(&jobs);
     if let Some(p) = &pipelines {

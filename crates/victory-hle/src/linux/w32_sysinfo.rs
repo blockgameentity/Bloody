@@ -29,7 +29,7 @@ const RELATION_PROCESSOR_CORE: u32 = 0;
 /// One `SYSTEM_LOGICAL_PROCESSOR_INFORMATION`, as x64 lays it out: a mask,
 /// the relationship word, and 16 bytes of union.
 #[repr(C)]
-struct ProcessorInformation {
+pub struct ProcessorInformation {
     mask: usize,
     relationship: u32,
     _pad: u32,
@@ -38,7 +38,7 @@ struct ProcessorInformation {
 
 /// `MEMORYSTATUSEX`: the length first, then the two loads and the six sizes.
 #[repr(C)]
-struct MemoryStatusEx {
+pub struct MemoryStatusEx {
     length: u32,
     load: u32,
     total_physical: u64,
@@ -54,7 +54,7 @@ struct MemoryStatusEx {
 /// limits, the processor mask and count, the allocation granularity and the
 /// two level words.
 #[repr(C)]
-struct SystemInfo {
+pub struct SystemInfo {
     architecture: u16,
     reserved: u16,
     page_size: u32,
@@ -151,11 +151,7 @@ pub unsafe extern "win64" fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -
         return 0;
     }
     let (total, available) = memory();
-    let load = if total == 0 {
-        0
-    } else {
-        u32::try_from((total - available) * 100 / total).unwrap_or(0)
-    };
+    let load = u32::try_from(((total - available) * 100).checked_div(total).unwrap_or(0)).unwrap_or(0);
     let filled = MemoryStatusEx {
         length: std::mem::size_of::<MemoryStatusEx>() as u32,
         load,

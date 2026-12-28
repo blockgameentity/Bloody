@@ -118,7 +118,7 @@ fn multi_producer_full_scale_mix_stays_soft_limited_without_clipping() {
     let out = cb.mix_into(200);
     assert_eq!(out.len(), 400);
     let mut prev_l = 0.0f32;
-    for (i, frame) in out.chunks_exact(2).enumerate() {
+    for (i, frame) in out.as_chunks::<2>().0.iter().enumerate() {
         assert!(frame[0].is_finite() && frame[1].is_finite());
         assert!(frame[0].abs() <= audio_mix::SAFETY_CEILING);
         assert!(frame[1].abs() <= audio_mix::SAFETY_CEILING);

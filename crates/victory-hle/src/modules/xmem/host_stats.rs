@@ -17,6 +17,7 @@ pub(super) enum Kind {
     Shared,
     Zero,
     None,
+    #[allow(dead_code)]
     Window,
     /// `PROCMAP_QUERY` asks (the no-op and in-place-zero checks).
     Probe,
@@ -48,14 +49,18 @@ struct Cells {
     pages: AtomicU64,
 }
 
-const NEW: Cells = Cells {
-    calls: AtomicU64::new(0),
-    us: AtomicU64::new(0),
-    max_us: AtomicU64::new(0),
-    over_5ms: AtomicU64::new(0),
-    pages: AtomicU64::new(0),
-};
-static CELLS: [Cells; 6] = [NEW; 6];
+impl Cells {
+    const fn new() -> Self {
+        Self {
+            calls: AtomicU64::new(0),
+            us: AtomicU64::new(0),
+            max_us: AtomicU64::new(0),
+            over_5ms: AtomicU64::new(0),
+            pages: AtomicU64::new(0),
+        }
+    }
+}
+static CELLS: [Cells; 6] = [const { Cells::new() }; 6];
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

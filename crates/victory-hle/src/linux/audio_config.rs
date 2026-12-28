@@ -143,7 +143,7 @@ pub const CROSSFEED: f32 = 0.28;
 /// sound keeps its level.
 pub fn crossfeed(stereo: &mut [f32]) {
     let norm = 1.0 / (1.0 + CROSSFEED);
-    for f in stereo.chunks_exact_mut(2) {
+    for f in stereo.as_chunks_mut::<2>().0 {
         let (l, r) = (f[0], f[1]);
         f[0] = (l + CROSSFEED * r) * norm;
         f[1] = (r + CROSSFEED * l) * norm;
@@ -172,7 +172,8 @@ pub struct SourceStats {
     pub silent: AtomicU64,
 }
 
-static SOURCES: LazyLock<Mutex<Vec<(String, Arc<SourceStats>)>>> =
+type SourceList = Vec<(String, Arc<SourceStats>)>;
+static SOURCES: LazyLock<Mutex<SourceList>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 /// Frames the device callback (or the discard clock) asked for.
 pub static DEVICE_FRAMES: AtomicU64 = AtomicU64::new(0);

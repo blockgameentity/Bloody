@@ -15,8 +15,11 @@ impl Rng {
     }
 }
 
+type CbLogEntry = (u8, u64, u64, u64, u64);
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 static CB_RET_POOL: AtomicUsize = AtomicUsize::new(0);
-static CB_LOG: Mutex<Vec<(u8, u64, u64, u64, u64)>> = Mutex::new(Vec::new());
+static CB_LOG: Mutex<Vec<CbLogEntry>> = Mutex::new(Vec::new());
 
 extern "win64" fn fake_cb_l1(ctx: u64, slot: u64, old_obj: u64, bytes: u64) -> u64 {
     CB_LOG.lock().push((1, ctx, slot, old_obj, bytes));
@@ -132,6 +135,7 @@ impl Fixture {
 }
 
 fn check_spec(template: &Spec, seed: u64, native: Option<&Native>) {
+    let _guard = TEST_LOCK.lock();
     assert!(cpu_supported(), "test host must support AVX2+BMI1");
     let mut rng = Rng(seed);
     let mut f_ref = Fixture::new(&mut rng, template);

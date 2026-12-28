@@ -5,7 +5,7 @@
 use super::*;
 
 #[cfg(test)]
-mod tests {
+mod cases {
     use super::*;
 
     /// The onexit table runs its handlers in reverse, once: the C standard's
@@ -102,8 +102,8 @@ mod tests {
     #[test]
     fn an_invalid_parameter_is_not_fatal() {
         extern "win64" fn handler() {}
-        let previous = _set_invalid_parameter_handler(handler as usize);
-        assert_eq!(invalid_parameter_handler(), handler as usize);
+        let previous = _set_invalid_parameter_handler(handler as *const () as usize);
+        assert_eq!(invalid_parameter_handler(), handler as *const () as usize);
         _invalid_parameter_noinfo();
         let _ = _set_invalid_parameter_handler(previous);
     }

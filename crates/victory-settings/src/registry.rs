@@ -32,6 +32,7 @@ pub struct SettingMeta {
 /// Host capabilities used to attach honest `disabled_reason` explanations
 /// to optional features (DLSS, Frame Generation, HDR) without hiding them.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Default)]
 pub struct Capabilities {
     pub dlss_reason: Option<String>,
     pub frame_gen_reason: Option<String>,
@@ -39,16 +40,6 @@ pub struct Capabilities {
     pub hdr_reason: Option<String>,
 }
 
-impl Default for Capabilities {
-    fn default() -> Self {
-        Self {
-            dlss_reason: None,
-            frame_gen_reason: None,
-            ray_reconstruction_reason: None,
-            hdr_reason: None,
-        }
-    }
-}
 
 impl Capabilities {
     pub(crate) fn disabled_reason(&self, key: &str) -> Option<&str> {

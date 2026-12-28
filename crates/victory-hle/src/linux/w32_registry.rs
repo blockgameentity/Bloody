@@ -30,6 +30,7 @@ const ERROR_INVALID_HANDLE: u32 = 6;
 /// `ERROR_NOT_ENOUGH_MEMORY`.
 const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 /// `ERROR_MORE_DATA`: the buffer was too small, and the size says how big.
+#[allow(dead_code)]
 const ERROR_MORE_DATA: u32 = 234;
 
 /// The handles this module hands out. A title only compares them and gives
@@ -37,6 +38,7 @@ const ERROR_MORE_DATA: u32 = 234;
 /// never opened is reported as such.
 static OPEN_KEYS: parking_lot::Mutex<Vec<usize>> = parking_lot::Mutex::new(Vec::new());
 
+#[allow(dead_code)]
 fn open_key() -> usize {
     let mut keys = OPEN_KEYS.lock();
     // Small multiples of four, as Windows' own, and never the pseudo-handles.

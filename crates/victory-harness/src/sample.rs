@@ -220,6 +220,37 @@ impl Frames {
     }
 }
 
+/// A percentile of `values`, which are sorted here.
+///
+/// Nearest-rank, which needs no interpolation and never reports a value the
+/// run did not produce -- the point of a p99 is that it is a real frame.
+pub fn percentile(values: &mut [f64], p: f64) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(f64::total_cmp);
+    let rank = ((p / 100.0) * values.len() as f64).ceil() as usize;
+    values[rank.clamp(1, values.len()) - 1]
+}
+
+/// The durations as a p50/p95/p99 line, absent when the run drew no frames.
+pub fn frame_line(frames: &Frames) -> Option<String> {
+    if frames.durations_ms.is_empty() {
+        return None;
+    }
+    let mut d = frames.durations_ms.clone();
+    let (p50, p95, p99) = (
+        percentile(&mut d, 50.0),
+        percentile(&mut d, 95.0),
+        percentile(&mut d, 99.0),
+    );
+    Some(format!(
+        "{:.1} fps over {} frames: p50 {p50:.2} ms, p95 {p95:.2} ms, p99 {p99:.2} ms",
+        frames.fps(),
+        frames.durations_ms.len()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,35 +448,4 @@ mod tests {
         assert!(frame_line(&Frames::default()).is_none());
         assert_eq!(Frames::default().fps(), 0.0);
     }
-}
-
-/// A percentile of `values`, which are sorted here.
-///
-/// Nearest-rank, which needs no interpolation and never reports a value the
-/// run did not produce -- the point of a p99 is that it is a real frame.
-pub fn percentile(values: &mut [f64], p: f64) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.sort_by(f64::total_cmp);
-    let rank = ((p / 100.0) * values.len() as f64).ceil() as usize;
-    values[rank.clamp(1, values.len()) - 1]
-}
-
-/// The durations as a p50/p95/p99 line, absent when the run drew no frames.
-pub fn frame_line(frames: &Frames) -> Option<String> {
-    if frames.durations_ms.is_empty() {
-        return None;
-    }
-    let mut d = frames.durations_ms.clone();
-    let (p50, p95, p99) = (
-        percentile(&mut d, 50.0),
-        percentile(&mut d, 95.0),
-        percentile(&mut d, 99.0),
-    );
-    Some(format!(
-        "{:.1} fps over {} frames: p50 {p50:.2} ms, p95 {p95:.2} ms, p99 {p99:.2} ms",
-        frames.fps(),
-        frames.durations_ms.len()
-    ))
 }

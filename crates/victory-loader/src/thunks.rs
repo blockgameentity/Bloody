@@ -377,7 +377,7 @@ impl ThunkBlock {
     pub fn emit_trace(&mut self, site: &'static TraceSite) -> Result<usize> {
         let template = unsafe {
             std::slice::from_raw_parts(
-                &raw const victory_trace_template as *const u8,
+                &raw const victory_trace_template,
                 (&raw const victory_trace_template_end as usize)
                     - (&raw const victory_trace_template as usize),
             )

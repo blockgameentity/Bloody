@@ -130,7 +130,7 @@ fn calls_the_wrapper(e: usize) -> u32 {
 #[test]
 fn the_call_site_is_the_wrapper_and_its_caller_not_stale_stack() {
     sites_on();
-    let (wrapper, caller) = (calls_the_wait as usize, calls_the_wrapper as usize);
+    let (wrapper, caller) = (calls_the_wait as *const () as usize, calls_the_wrapper as *const () as usize);
     // A range of just these two functions: a debug build leaves stale return words of other code in the
     // frames, and a range of the whole test binary would take them for calls.
     let base = wrapper.min(caller) & !0xf;

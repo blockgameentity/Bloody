@@ -38,13 +38,13 @@ fn every_call_that_takes_memory_away_tells_the_gpu_side_first() {
         let at = XMemVirtualAlloc(std::ptr::null_mut(), len, reserve_commit, 0, 4);
         assert!(!at.is_null());
         let mut was = 0;
-        told("commit over", &mut || drop(XMemVirtualAlloc(at, len, 0x1000, 0, 4)));
-        told("protect", &mut || drop(crate::linux::w32_base::VirtualProtect(at, len, 0x02, &mut was)));
-        drop(crate::linux::w32_base::VirtualProtect(at, len, 0x04, &mut was));
-        told("unmap pages", &mut || drop(XMemMapPhysicalPages(at, 4, std::ptr::null())));
-        told("unmap scattered pages", &mut || drop(XMemMapPhysicalPagesScatter(&at, 1, std::ptr::null())));
-        told("free pages", &mut || drop(XMemFreePhysicalPages(0, std::ptr::NonNull::dangling().as_ptr())));
-        told("decommit", &mut || drop(XMemVirtualFree(at, PAGE, 0x4000)));
-        told("release", &mut || drop(XMemVirtualFree(at, 0, 0x8000)));
+        told("commit over", &mut || { let _ = XMemVirtualAlloc(at, len, 0x1000, 0, 4); });
+        told("protect", &mut || { let _ = crate::linux::w32_base::VirtualProtect(at, len, 0x02, &mut was); });
+        let _ = crate::linux::w32_base::VirtualProtect(at, len, 0x04, &mut was);
+        told("unmap pages", &mut || { let _ = XMemMapPhysicalPages(at, 4, std::ptr::null()); });
+        told("unmap scattered pages", &mut || { let _ = XMemMapPhysicalPagesScatter(&at, 1, std::ptr::null()); });
+        told("free pages", &mut || { let _ = XMemFreePhysicalPages(0, std::ptr::NonNull::dangling().as_ptr()); });
+        told("decommit", &mut || { let _ = XMemVirtualFree(at, PAGE, 0x4000); });
+        told("release", &mut || { let _ = XMemVirtualFree(at, 0, 0x8000); });
     }
 }

@@ -83,7 +83,6 @@ pub enum ImageError {
 /// Reads a PE32+ header out of `bytes` without copying.
 pub fn geometry(bytes: &[u8]) -> Result<Geometry, ImageError> {
     let (dos, _) = DosHeader::ref_from_prefix(bytes).map_err(|_| ImageError::Short)?;
-    let dos = dos;
     if &dos.magic != b"MZ" {
         return Err(ImageError::NotMz);
     }

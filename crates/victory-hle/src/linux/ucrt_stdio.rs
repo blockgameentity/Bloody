@@ -22,7 +22,6 @@
 
 use std::ffi::{c_char, c_void};
 
-use victory_loader::linux::teb;
 
 use crate::{HleModule, hle_export};
 
@@ -105,9 +104,7 @@ impl Stream {
             return i32::from(byte);
         }
         self.buffered.push(byte);
-        if self.line_buffered && byte == b'\n' {
-            self.flush();
-        } else if self.buffered.len() >= 8192 {
+        if (self.line_buffered && byte == b'\n') || self.buffered.len() >= 8192 {
             self.flush();
         }
         i32::from(byte)
@@ -1106,7 +1103,7 @@ pub unsafe extern "win64" fn __stdio_common_vsnprintf_s(
     count: usize,
     maximum: usize,
     specifier: *const u16,
-    locale: *const c_void,
+    _locale: *const c_void,
     arguments: *const u8,
 ) -> i32 {
     let _ = options;
@@ -1143,9 +1140,9 @@ fn write_narrow(buffer: *mut u8, count: usize, units: &[u16], ok: bool) {
         return;
     }
     let copy = units.len().min(count - 1);
-    for index in 0..copy {
+    for (index, &unit) in units[..copy].iter().enumerate() {
         // SAFETY: the caller offers `count` writable bytes.
-        unsafe { buffer.add(index).write_unaligned(units[index] as u8) };
+        unsafe { buffer.add(index).write_unaligned(unit as u8) };
     }
     // SAFETY: the last byte is inside the caller's buffer.
     unsafe { buffer.add(copy).write_unaligned(0) };
@@ -1196,7 +1193,7 @@ pub unsafe extern "win64" fn __stdio_common_vsnwprintf_s(
     count: usize,
     maximum: usize,
     specifier: *const u16,
-    locale: *const c_void,
+    _locale: *const c_void,
     arguments: *const u8,
 ) -> i32 {
     let limit = count.min(maximum);
@@ -1216,9 +1213,9 @@ fn write_wide(buffer: *mut u16, count: usize, units: &[u16]) {
         return;
     }
     let copy = units.len().min(count - 1);
-    for index in 0..copy {
+    for (index, &unit) in units[..copy].iter().enumerate() {
         // SAFETY: the caller offers `count` writable units.
-        unsafe { buffer.add(index).write_unaligned(units[index]) };
+        unsafe { buffer.add(index).write_unaligned(unit) };
     }
     // SAFETY: the last unit is inside the caller's buffer.
     unsafe { buffer.add(copy).write_unaligned(0) };

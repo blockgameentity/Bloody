@@ -395,10 +395,12 @@ fn hex_str(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+type PatchBytes = (u32, Vec<u8>, Vec<u8>);
+
 fn collect_title_patches(
     build: Option<&victory_game::KnownBuild>,
     own_upscaler: bool,
-) -> Result<(Vec<(u32, Vec<u8>, Vec<u8>)>, Vec<String>)> {
+) -> Result<(Vec<PatchBytes>, Vec<String>)> {
     let mut patches = Vec::new();
     let mut names = Vec::new();
     if !own_upscaler && build.is_some_and(|b| !b.patches.is_empty()) {

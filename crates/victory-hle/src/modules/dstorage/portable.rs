@@ -78,22 +78,22 @@ fn factory() -> &'static Factory {
     FACTORY.get_or_init(|| {
         let vtable: &'static [usize] = Box::leak(
             vec![
-                query_interface as usize,         // 0x00
-                add_ref as usize,                 // 0x08
-                release as usize,                 // 0x10
-                create_queue_legacy as usize,     // 0x18
-                open_file as usize,               // 0x20
-                create_status_array as usize,     // 0x28
-                set_cpu_affinity as usize,        // 0x30
-                set_debug_flags as usize,         // 0x38
-                set_staging_buffer_size as usize, // 0x40
-                no_impl as usize,                 // 0x48
-                create_queue as usize,            // 0x50
-                no_impl as usize,                 // 0x58
-                no_impl as usize,                 // 0x60
-                no_impl as usize,                 // 0x68
-                no_impl as usize,                 // 0x70
-                no_impl as usize,                 // 0x78
+                query_interface as *const () as usize,         // 0x00
+                add_ref as *const () as usize,                 // 0x08
+                release as *const () as usize,                 // 0x10
+                create_queue_legacy as *const () as usize,     // 0x18
+                open_file as *const () as usize,               // 0x20
+                create_status_array as *const () as usize,     // 0x28
+                set_cpu_affinity as *const () as usize,        // 0x30
+                set_debug_flags as *const () as usize,         // 0x38
+                set_staging_buffer_size as *const () as usize, // 0x40
+                no_impl as *const () as usize,                 // 0x48
+                create_queue as *const () as usize,            // 0x50
+                no_impl as *const () as usize,                 // 0x58
+                no_impl as *const () as usize,                 // 0x60
+                no_impl as *const () as usize,                 // 0x68
+                no_impl as *const () as usize,                 // 0x70
+                no_impl as *const () as usize,                 // 0x78
             ]
             .into_boxed_slice(),
         );
@@ -292,11 +292,11 @@ mod tests {
     #[test]
     fn the_vtable_starts_with_iunknown() {
         let table = unsafe { *factory().vtable };
-        assert_eq!(table, query_interface as usize);
+        assert_eq!(table, query_interface as *const () as usize);
         unsafe {
-            assert_eq!(*factory().vtable.add(1), add_ref as usize);
-            assert_eq!(*factory().vtable.add(2), release as usize);
-            assert_eq!(*factory().vtable.add(4), open_file as usize);
+            assert_eq!(*factory().vtable.add(1), add_ref as *const () as usize);
+            assert_eq!(*factory().vtable.add(2), release as *const () as usize);
+            assert_eq!(*factory().vtable.add(4), open_file as *const () as usize);
         }
     }
 

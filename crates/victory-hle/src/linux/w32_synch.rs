@@ -1065,6 +1065,24 @@ pub fn title_call_site(marker: usize) -> u64 {
     if sites::on() { sites::call_site(marker) } else { 0 }
 }
 
+/// Records a `WaitForMultipleObjects` that may have blocked: its waker is the stamp of the object it took (the
+/// newest of them for an all-wait).
+fn crit_multi_end(begin: u64, count: u32, handles: *const usize, all: bool, result: u32, marker: usize) {
+    // SAFETY: the same array the wait just read.
+    let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
+    let timed_out = result == WAIT_TIMEOUT;
+    let taken = if all { None } else { result.checked_sub(WAIT_OBJECT_0).and_then(|i| list.get(i as usize).copied()) };
+    let pick: Vec<usize> = if timed_out || result == WAIT_FAILED { Vec::new() } else { taken.map_or_else(|| list.to_vec(), |h| vec![h]) };
+    let stamp = pick
+        .iter()
+        .filter_map(|h| object(*h))
+        .map(|o| o.state.lock().crit)
+        .max_by_key(|s| s.ns)
+        .unwrap_or_default();
+    let flags = victory_core::critpath::event::wait_flags::MULTI | if timed_out { victory_core::critpath::event::wait_flags::TIMEOUT } else { 0 };
+    victory_core::critpath::wait_end(begin, list.first().copied().unwrap_or(0) as u64, title_call_site(marker), stamp, result, flags);
+}
+
 #[cfg(test)]
 mod crit_tests;
 #[cfg(test)]
@@ -1393,23 +1411,4 @@ mod tests {
         assert_eq!(waiter.join().unwrap(), WAIT_OBJECT_0);
         assert_eq!(mtx_obj.ready_hint.load(Ordering::Acquire), 0);
     }
-}
-
-
-/// Records a `WaitForMultipleObjects` that may have blocked: its waker is the stamp of the object it took (the
-/// newest of them for an all-wait).
-fn crit_multi_end(begin: u64, count: u32, handles: *const usize, all: bool, result: u32, marker: usize) {
-    // SAFETY: the same array the wait just read.
-    let list = unsafe { std::slice::from_raw_parts(handles, count as usize) };
-    let timed_out = result == WAIT_TIMEOUT;
-    let taken = if all { None } else { result.checked_sub(WAIT_OBJECT_0).and_then(|i| list.get(i as usize).copied()) };
-    let pick: Vec<usize> = if timed_out || result == WAIT_FAILED { Vec::new() } else { taken.map_or_else(|| list.to_vec(), |h| vec![h]) };
-    let stamp = pick
-        .iter()
-        .filter_map(|h| object(*h))
-        .map(|o| o.state.lock().crit)
-        .max_by_key(|s| s.ns)
-        .unwrap_or_default();
-    let flags = victory_core::critpath::event::wait_flags::MULTI | if timed_out { victory_core::critpath::event::wait_flags::TIMEOUT } else { 0 };
-    victory_core::critpath::wait_end(begin, list.first().copied().unwrap_or(0) as u64, title_call_site(marker), stamp, result, flags);
 }

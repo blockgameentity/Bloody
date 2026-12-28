@@ -54,7 +54,7 @@ impl Setup {
     });
     let _ = timeline_path
         .as_ref()
-        .map(|path| std::fs::remove_file(path));
+        .map(std::fs::remove_file);
 
     let frame_dump_path = options.frame_dump.then(|| {
         let p = options.out.join("frame-dump.txt");
@@ -125,13 +125,13 @@ impl Setup {
                 .then(|| ("VICTORY_PSS_CEILING_MIB", options.max_rss.to_string())),
         )
         .env("VICTORY_SEH_TRACE", seh_trace)
-        .env("VICTORY_TRACE_FILE", &trace_file)
-        .env("VICTORY_WINDOW_STATS", &window_stats_path)
-        .env("VICTORY_LOG_FILE", &log_file)
-        .env("VICTORY_PIPELINE_STATS", &pipeline_stats)
-        .env("VICTORY_GPU_STATS", &gpu_stats_path)
-        .env("VICTORY_COUNTERS", &counters_path)
-        .env("VICTORY_DEVICE_FAULT", &fault_path)
+        .env("VICTORY_TRACE_FILE", trace_file)
+        .env("VICTORY_WINDOW_STATS", window_stats_path)
+        .env("VICTORY_LOG_FILE", log_file)
+        .env("VICTORY_PIPELINE_STATS", pipeline_stats)
+        .env("VICTORY_GPU_STATS", gpu_stats_path)
+        .env("VICTORY_COUNTERS", counters_path)
+        .env("VICTORY_DEVICE_FAULT", fault_path)
         .env("MIMALLOC_PURGE_DELAY", std::env::var("MIMALLOC_PURGE_DELAY").unwrap_or("10".into()))
         .env("MIMALLOC_ARENA_EAGER_COMMIT", std::env::var("MIMALLOC_ARENA_EAGER_COMMIT").unwrap_or("0".into()))
         .envs(seeded_data.as_ref().map(|p| ("VICTORY_DATA_DIR", p)))
@@ -272,7 +272,8 @@ pub fn artefacts(
     if let Some(sheet) = crate::contact_sheet::build_for_dir(&options.out) {
         tracing::info!(path = %sheet.display(), "wrote contact-sheet.png");
     }
-    let golden = options.golden.as_deref().and_then(|ref_png| {
+    
+    options.golden.as_deref().and_then(|ref_png| {
         let pic = picture.as_ref()?;
         match crate::picture_diff::compare_golden(
             ref_png,
@@ -286,8 +287,7 @@ pub fn artefacts(
                 None
             }
         }
-    });
-    golden
+    })
 }
 
 /// What the run's side files and log say, loaded once the child is gone.

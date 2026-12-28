@@ -140,18 +140,16 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
         // and counting it as one would make this survey's number a lie. The
         // check runs only when `VICTORY_RT_VALIDATE=1`, because it spawns
         // `spirv-val` once per container.
-        Ok((translation, _)) if check_modules() => match validate_spirv(&translation.spirv) {
-            Some(reason) => Some(Refusal {
-                reason: format!("spirv-val: {reason}"),
-                offset: None,
-            }),
-            None => None,
-        },
+        Ok((translation, _)) if check_modules() => validate_spirv(&translation.spirv).map(|reason| Refusal {
+            reason: format!("spirv-val: {reason}"),
+            offset: None,
+        }),
         Ok(_) => None,
         Err(error) => Some(refusal_of(&error)),
     };
-    if disasm() > 0 {
-        if let Some(offset) = refusal.as_ref().and_then(|r| r.offset) {
+    if disasm() > 0
+        && let Some(offset) = refusal.as_ref().and_then(|r| r.offset)
+    {
             let wave64 = programs.iter().any(|p| p.wave64);
             // The program that holds the refusal, and its own instructions
             // only: flattening every program's code together printed another
@@ -219,7 +217,6 @@ pub fn survey(container: &[u8]) -> Option<Survey> {
                 }
                 text
             });
-        }
     }
     Some(Survey {
         hash,

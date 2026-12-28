@@ -56,13 +56,12 @@ pub fn find(frames: &[FramePath], min_ns: u64) -> Vec<Stall> {
         let mut cur: Option<Stall> = None;
         let mut parts: HashMap<(Cat, u64), u64> = HashMap::new();
         let flush = |cur: &mut Option<Stall>, parts: &mut HashMap<(Cat, u64), u64>, out: &mut Vec<Stall>| {
-            if let Some(mut s) = cur.take() {
-                if s.ns >= min_ns {
+            if let Some(mut s) = cur.take()
+                && s.ns >= min_ns {
                     s.parts = parts.drain().map(|((c, site), ns)| (c, site, ns)).collect();
                     s.parts.sort_by(|x, y| y.2.cmp(&x.2).then_with(|| x.0.cmp(&y.0)).then_with(|| x.1.cmp(&y.1)));
                     out.push(s);
                 }
-            }
             parts.clear();
         };
         for &i in &idx {
@@ -206,7 +205,7 @@ impl Analysis {
     /// busiest one. A stall during which every other thread was idle is not lock contention among our threads.
     fn others_cpu(&self, th: usize, a: u64, b: u64) -> (f64, usize, Option<(String, f64)>) {
         let (mut sum, mut n, mut top): (f64, usize, Option<(String, f64)>) = (0.0, 0, None);
-        for (k, t) in self.model.threads.iter().enumerate().filter(|(k, _)| *k != th) {
+        for (_, t) in self.model.threads.iter().enumerate().filter(|(k, _)| *k != th) {
             if let Some((cpu, _)) = t.sched_between(a, b) {
                 sum += cpu;
                 n += 1;

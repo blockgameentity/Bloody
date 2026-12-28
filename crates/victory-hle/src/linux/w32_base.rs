@@ -201,13 +201,13 @@ fn civil_with(unix_seconds: i64, local: bool) -> SystemTime {
     // SAFETY: `localtime_r` fills the caller's `tm` from a `time_t`; both are
     // locals, and it is thread-safe by contract.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let mut at = unix_seconds as libc::time_t;
+    let at = unix_seconds as libc::time_t;
     // SAFETY: as above; the `_r` form writes only `tm`.
     let ok = unsafe {
         if local {
-            !libc::localtime_r(&mut at, &mut tm).is_null()
+            !libc::localtime_r(&at, &mut tm).is_null()
         } else {
-            !libc::gmtime_r(&mut at, &mut tm).is_null()
+            !libc::gmtime_r(&at, &mut tm).is_null()
         }
     };
     if !ok {
@@ -536,7 +536,7 @@ pub unsafe extern "win64" fn EnterCriticalSection(section: *mut CriticalSection)
     if !(section.recursion_count > 0 && section.owning_thread == tid) {
         // SAFETY: a raw lock is taken without a guard, which is what a
         // Windows section needs: the matching release is `Leave`.
-        unsafe { lock.mutex.lock() };
+        lock.mutex.lock();
     }
     section.recursion_count += 1;
     section.owning_thread = tid;
@@ -583,7 +583,7 @@ pub unsafe extern "win64" fn TryEnterCriticalSection(section: *mut CriticalSecti
     let tid = GetCurrentThreadId();
     if !(section.recursion_count > 0 && section.owning_thread == tid) {
         // SAFETY: as above.
-        if !unsafe { lock.mutex.try_lock() } {
+        if !lock.mutex.try_lock() {
             return 0;
         }
     }
@@ -651,7 +651,7 @@ unsafe fn srw(lock: *mut SrwLock) -> Option<&'static Lock> {
 pub unsafe extern "win64" fn AcquireSRWLockExclusive(lock: *mut SrwLock) {
     if let Some(state) = unsafe { srw(lock) } {
         // SAFETY: the raw lock is released by `ReleaseSRWLockExclusive`.
-        unsafe { state.mutex.lock() };
+        state.mutex.lock();
     }
 }
 
@@ -667,7 +667,7 @@ pub unsafe extern "win64" fn ReleaseSRWLockExclusive(lock: *mut SrwLock) {
 pub unsafe extern "win64" fn TryAcquireSRWLockExclusive(lock: *mut SrwLock) -> u8 {
     match unsafe { srw(lock) } {
         // SAFETY: the lock is the title's, initialised before use.
-        Some(state) => u8::from(unsafe { state.mutex.try_lock() }),
+        Some(state) => u8::from(state.mutex.try_lock()),
         None => 0,
     }
 }
@@ -701,7 +701,7 @@ struct GenState {
     waiters: u32,
 }
 
-struct Waiter {
+pub struct Waiter {
     generation: parking_lot::Mutex<GenState>,
     woken: parking_lot::Condvar,
     /// The mutex the condition variable was last waited on with.
@@ -817,7 +817,7 @@ unsafe fn cs_leave_all(section: *mut CriticalSection) -> u32 {
 /// condition variable.
 #[inline]
 fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, GenState>) {
-    use parking_lot::lock_api::MutexGuard as _;
+    
     use std::sync::atomic::Ordering;
     let mutex =
         parking_lot::MutexGuard::mutex(guard) as *const parking_lot::Mutex<GenState> as usize;
@@ -836,6 +836,7 @@ fn pair(w: &Waiter, guard: &parking_lot::MutexGuard<'_, GenState>) {
 }
 
 /// Waits for `w` to be woken, and says whether it was (rather than timing out).
+#[allow(dead_code)]
 fn wait_on(w: &Waiter, milliseconds: u32) -> bool {
     let mut generation = w.generation.lock();
     pair(w, &generation);
@@ -997,7 +998,7 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(
         crit_cv_end(crit_begin, w, woken, std::hint::black_box(&crit_frame) as *const u8 as usize);
     }
     // SAFETY: the same lock, re-taken by the thread that released it.
-    unsafe { state.mutex.lock() };
+    state.mutex.lock();
     if woken {
         1
     } else {
@@ -1017,7 +1018,6 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut ConditionVariable
 }
 
 /// `LocalFree`: the local heap is the process's, which is `ucrt_heap`'s.
-
 pub unsafe extern "win64" fn LocalFree(memory: *mut c_void) -> *mut c_void {
     // SAFETY: `memory` is a block from this layer's heap, or null.
     unsafe { super::ucrt_heap::free(memory.cast()) };
@@ -1166,7 +1166,7 @@ pub extern "win64" fn GetProcessHeap() -> usize {
 /// `HeapAlloc`: `malloc`-shaped, which is what the CRT's allocator is.
 pub unsafe extern "win64" fn HeapAlloc(_heap: usize, _flags: u32, size: usize) -> *mut c_void {
     // SAFETY: forwarded to the CRT's own allocator, which zeroes nothing.
-    unsafe { super::ucrt_heap::malloc(size).cast() }
+    super::ucrt_heap::malloc(size).cast()
 }
 
 /// `HeapFree`.
@@ -1586,7 +1586,7 @@ pub fn fls_destructor(index: u32) -> Option<usize> {
 /// calls the loader's dispatcher with the record built from the arguments, so
 /// a `catch`/`__try` runs and only an uncaught throw ends the process.
 pub fn raise_exception_entry() -> usize {
-    victory_loader::linux::seh::raise_impl as usize
+    victory_loader::linux::seh::raise_impl as *const () as usize
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1723,11 +1723,11 @@ pub(crate) fn module() -> HleModule {
             // must walk from the guest's frame, not from a wrapper's.
             crate::HleExport {
                 name: "RtlUnwindEx",
-                address: victory_loader::linux::seh::unwind_ex_impl as usize,
+                address: victory_loader::linux::seh::unwind_ex_impl as *const () as usize,
             },
             crate::HleExport {
                 name: "RtlUnwind",
-                address: victory_loader::linux::seh::unwind_impl as usize,
+                address: victory_loader::linux::seh::unwind_impl as *const () as usize,
             },
             crate::HleExport {
                 name: "RaiseFailFastException",

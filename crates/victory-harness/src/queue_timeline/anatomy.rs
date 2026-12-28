@@ -403,8 +403,6 @@ mod tests {
 
 #[cfg(test)]
 mod real_trace {
-    use super::*;
-
     /// `VICTORY_TEST_TIMELINE=<queue-timeline-*.txt> cargo nextest run -p victory-harness real_trace --run-ignored all --no-capture`
     /// prints the lines a run's file gives over its second half.
     #[test]

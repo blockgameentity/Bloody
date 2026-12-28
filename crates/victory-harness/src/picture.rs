@@ -139,8 +139,8 @@ impl Picture {
 fn sample_points(width: u32, height: u32) -> (usize, usize) {
     const SIDE: usize = 64;
     (
-        (width as usize).min(SIDE).max(1),
-        (height as usize).min(SIDE).max(1),
+        (width as usize).clamp(1, SIDE),
+        (height as usize).clamp(1, SIDE),
     )
 }
 
@@ -223,7 +223,7 @@ pub(crate) fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         png::ColorType::Rgba => raw.to_vec(),
         png::ColorType::Rgb => {
             let mut rgba = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 rgba.extend_from_slice(px);
                 rgba.push(255);
             }
@@ -238,7 +238,7 @@ pub(crate) fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
         png::ColorType::GrayscaleAlpha => {
             let mut rgba = Vec::with_capacity((info.width as usize) * (info.height as usize) * 4);
-            for px in raw.chunks_exact(2) {
+            for px in raw.as_chunks::<2>().0 {
                 rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             rgba

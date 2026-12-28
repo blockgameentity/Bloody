@@ -50,11 +50,9 @@ impl Default for DownloadStatus {
 impl DownloadStatus {
     /// Human-readable status line for the overlay, empty when idle or complete.
     pub fn format_line(&self, component_name: &str) -> String {
-        let pct = if self.total_bytes > 0 {
-            ((self.bytes_done.min(self.total_bytes) * 100) / self.total_bytes) as u64
-        } else {
-            0
-        };
+        let pct = (self.bytes_done.min(self.total_bytes) * 100)
+            .checked_div(self.total_bytes)
+            .unwrap_or(0);
         match &self.state {
             DownloadState::Idle | DownloadState::Done => String::new(),
             DownloadState::Downloading => format!("Downloading {component_name} · {pct}%"),
@@ -237,7 +235,7 @@ fn try_download_once(
     final_path: &Path,
     status: &ArcSwap<DownloadStatus>,
 ) -> std::result::Result<u64, AttemptError> {
-    let (mut offset, mut hasher) = if part_path.exists() {
+    let (mut offset, hasher) = if part_path.exists() {
         let (len, h) = hash_file(part_path).map_err(|e| AttemptError::Io(e.to_string()))?;
         if manifest.size_bytes > 0 && len > manifest.size_bytes {
             let _ = std::fs::remove_file(part_path);

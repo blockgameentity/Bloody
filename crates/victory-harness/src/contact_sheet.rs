@@ -163,7 +163,7 @@ fn stitch_tiles(tiles: &[(PathBuf, [u8; 4])], out: &Path) -> anyhow::Result<()> 
     let w = cols * TW + (cols + 1) * GAP;
     let h = rows * (TH + BAR) + (rows + 1) * GAP;
     let mut canvas = vec![0x14u8; (w * h * 4) as usize];
-    for px in canvas.chunks_exact_mut(4) {
+    for px in canvas.as_chunks_mut::<4>().0 {
         px[3] = 0xff;
     }
     for (idx, (path, accent)) in tiles.iter().enumerate() {
@@ -209,9 +209,9 @@ fn decode_rgba(path: &Path) -> anyhow::Result<(u32, u32, Vec<u8>)> {
     let raw = &buf[..info.buffer_size()];
     let rgba = match info.color_type {
         png::ColorType::Rgba => raw.to_vec(),
-        png::ColorType::Rgb => raw.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
+        png::ColorType::Rgb => raw.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
         png::ColorType::Grayscale => raw.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::GrayscaleAlpha => raw.chunks_exact(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
+        png::ColorType::GrayscaleAlpha => raw.as_chunks::<2>().0.iter().flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
         _ => anyhow::bail!("unsupported PNG color type {:?}", info.color_type),
     };
     Ok((info.width, info.height, rgba))

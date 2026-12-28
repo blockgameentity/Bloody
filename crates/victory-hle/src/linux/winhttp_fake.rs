@@ -45,6 +45,7 @@ struct Request {
     answer: Option<(u32, Vec<u8>)>,
     read: usize,
     avail: u32,
+    #[allow(dead_code)]
     wrote: u32,
 }
 

@@ -108,7 +108,7 @@ mod tests {
     fn the_platform_starts_and_factories_refuse() {
         assert_eq!(MFStartup(0x0002_0070, 0), S_OK);
         // SAFETY: room for the interface pointer.
-        let mut out: *mut c_void = 1 as *mut c_void;
+        let mut out: *mut c_void = std::ptr::dangling_mut::<c_void>();
         // SAFETY: as above.
         let answer = unsafe { MFCreateSourceResolver(&mut out) };
         assert_eq!(answer, REGDB_E_CLASSNOTREG);

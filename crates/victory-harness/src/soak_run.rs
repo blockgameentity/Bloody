@@ -6,9 +6,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
@@ -285,7 +282,8 @@ pub fn soak_with_env(
 
         if vram_watch.tick(child.id(), timeline_wait.load(Ordering::Acquire) > 0, &tail) {
             tracing::warn!(why = ?vram_watch.breach, "killed a run past its VRAM ceiling");
-            (end(&mut child), stopped = Some("past its VRAM ceiling"));
+            end(&mut child);
+            stopped = Some("past its VRAM ceiling");
             break crate::run::reap(&mut child);
         }
         if max_rss > 0 && current_pss > max_rss {
@@ -494,7 +492,7 @@ pub fn soak_with_env(
     let (mut perf, timeline) = {
         let mut names = std::collections::HashMap::new();
         crate::blocker_parse::load_names_file(&mut names);
-        let window_now = crate::report_window::WindowStats::load(&window_stats_path);
+        let window_now = crate::report_window::WindowStats::load(window_stats_path);
         // With a `VICTORY_FREE_HOOKS` window: of the run before it, the window's own lines added.
         crate::free_hooks::perf(&crate::perf::Inputs {
             log: &log_text,
@@ -512,8 +510,8 @@ pub fn soak_with_env(
     lit_clock.apply(&mut perf, &options.out, std::path::Path::new(&log_file));
     let stuck_log = crate::report_stuck::first_in(log_text.lines());
     drop(log_text);
-    let window = crate::report_window::WindowStats::load(&window_stats_path);
-    let device_fault: Vec<String> = std::fs::read_to_string(&fault_path)
+    let window = crate::report_window::WindowStats::load(window_stats_path);
+    let device_fault: Vec<String> = std::fs::read_to_string(fault_path)
         .map(|t| t.lines().map(str::to_owned).collect())
         .unwrap_or_default();
     // The driver's fault report is itself proof of a loss: a run that stopped

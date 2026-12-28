@@ -23,6 +23,7 @@ pub use super::audio_ctl::{
     apply_config, host_layout, host_rate, is_muted, master_gain, mix_layout, set_master_gain,
     set_mute_when_unfocused, set_muted, set_window_focused,
 };
+#[cfg(test)]
 pub(super) use super::audio_ctl::hardware_silenced;
 /// Two 10 ms passes at 48 kHz for paced blocking `Sink::write` callers (`XAudio2`).
 const QUEUED_FRAMES: usize = 960;

@@ -13,7 +13,7 @@
 use std::time::Instant;
 
 use victory_vulkan::surface::{Surface, headless, headless_surface_refusal};
-use victory_vulkan::{Device, Presenter};
+use victory_vulkan::Presenter;
 use victory_window::{ApplicationHandler, EventLoop};
 
 /// What a run of the frame loop saw, for the caller to report.

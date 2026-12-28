@@ -27,6 +27,11 @@
 //! are translated to SPIR-V and drawn through Vulkan on both hosts, so the
 //! graphics stack is never behind this gate.
 
+// Hundreds of `pub unsafe extern "win64" fn` ABI export shims implement the
+// guest's imported Win32/Xbox C APIs directly; their safety contract is the
+// console ABI itself, not repeated `# Safety` boilerplate on every stub.
+#![allow(clippy::missing_safety_doc)]
+
 mod host;
 mod roles;
 #[cfg(windows)]

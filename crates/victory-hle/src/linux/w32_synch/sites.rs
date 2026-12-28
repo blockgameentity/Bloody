@@ -165,9 +165,7 @@ fn image_range() -> Option<(usize, usize)> {
         2 => return None,
         _ => {}
     }
-    let Some(base) = crate::runtime::main_image() else {
-        return None;
-    };
+    let base = crate::runtime::main_image()?;
     // SAFETY: `base` is the title's mapped main image; its DOS and NT headers are the first
     // page, and `e_lfanew` bounds the NT header the size is read from.
     let size = unsafe {

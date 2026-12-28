@@ -119,22 +119,22 @@ pub fn file_vtable() -> &'static [usize] {
     VT.get_or_init(|| {
         Box::leak(
             vec![
-                query_instance::<DStorageFile> as usize,   // 0x00 QueryInterface
-                add_ref_instance::<DStorageFile> as usize, // 0x08 AddRef
-                release_instance::<DStorageFile> as usize, // 0x10 Release
-                file_close as usize,                       // 0x18 Close
-                file_stub as usize,                        // 0x20 GetFileInformation
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
+                query_instance::<DStorageFile> as *const () as usize,   // 0x00 QueryInterface
+                add_ref_instance::<DStorageFile> as *const () as usize, // 0x08 AddRef
+                release_instance::<DStorageFile> as *const () as usize, // 0x10 Release
+                file_close as *const () as usize,                       // 0x18 Close
+                file_stub as *const () as usize,                        // 0x20 GetFileInformation
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
             ]
             .into_boxed_slice(),
         )
@@ -169,14 +169,14 @@ pub fn status_vtable() -> &'static [usize] {
     VT.get_or_init(|| {
         Box::leak(
             vec![
-                query_instance::<StatusArray> as usize,
-                add_ref_instance::<StatusArray> as usize,
-                release_instance::<StatusArray> as usize,
-                status_is_complete as usize, // 0x18
-                status_result as usize,      // 0x20
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
+                query_instance::<StatusArray> as *const () as usize,
+                add_ref_instance::<StatusArray> as *const () as usize,
+                release_instance::<StatusArray> as *const () as usize,
+                status_is_complete as *const () as usize, // 0x18
+                status_result as *const () as usize,      // 0x20
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
             ]
             .into_boxed_slice(),
         )
@@ -470,22 +470,22 @@ pub fn queue_vtable() -> &'static [usize] {
         // puts it and nothing depends on it.
         Box::leak(
             vec![
-                query_instance::<QueueState> as usize,
-                add_ref_instance::<QueueState> as usize,
-                release_instance::<QueueState> as usize,
-                enqueue_request as usize, // 0x18
-                enqueue_status as usize,  // 0x20
-                enqueue_signal as usize,  // 0x28
-                submit as usize,          // 0x30
-                file_stub as usize,       // 0x38 cancel
-                queue_close as usize,     // 0x40
-                error_event as usize,     // 0x48
-                error_record as usize,    // 0x50
-                query_queue as usize,     // 0x58
-                file_stub as usize,       // 0x60
-                file_stub as usize,
-                file_stub as usize,
-                file_stub as usize,
+                query_instance::<QueueState> as *const () as usize,
+                add_ref_instance::<QueueState> as *const () as usize,
+                release_instance::<QueueState> as *const () as usize,
+                enqueue_request as *const () as usize, // 0x18
+                enqueue_status as *const () as usize,  // 0x20
+                enqueue_signal as *const () as usize,  // 0x28
+                submit as *const () as usize,          // 0x30
+                file_stub as *const () as usize,       // 0x38 cancel
+                queue_close as *const () as usize,     // 0x40
+                error_event as *const () as usize,     // 0x48
+                error_record as *const () as usize,    // 0x50
+                query_queue as *const () as usize,     // 0x58
+                file_stub as *const () as usize,       // 0x60
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
+                file_stub as *const () as usize,
             ]
             .into_boxed_slice(),
         )

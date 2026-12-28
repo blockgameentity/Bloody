@@ -232,14 +232,14 @@ fn slice_rva<'a>(data: &'a [u8], info: &ImageInfo, rva: u32, len: usize) -> Opti
 fn string_preview(data: &[u8], info: &ImageInfo, rva: u32) -> Option<String> {
     let bytes = slice_rva(data, info, rva, 96)?;
     // Try ASCII / UTF-8 first.
-    let ascii_len = bytes.iter().take_while(|&&b| b >= 0x20 && b < 0x7f).count();
+    let ascii_len = bytes.iter().take_while(|&&b| (0x20..0x7f).contains(&b)).count();
     if ascii_len >= 4 {
         let s = std::str::from_utf8(&bytes[..ascii_len.min(64)]).ok()?;
         return Some(format!("\"{s}\""));
     }
     // Try UTF-16LE (common in Windows/Xbox assert messages and paths).
     let mut utf16 = String::new();
-    for pair in bytes.chunks_exact(2).take(48) {
+    for pair in bytes.as_chunks::<2>().0.iter().take(48) {
         let ch = u16::from_le_bytes([pair[0], pair[1]]);
         if ch == 0 {
             break;

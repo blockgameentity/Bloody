@@ -70,6 +70,7 @@ pub const KSAUDIO_SPEAKER_5POINT1: u32 = 0x3F;
 
 /// The module. `mmdevapi`'s device *enumerators* and property stores are not
 /// here (see the header); a title that only asks for formats gets them.
+#[allow(dead_code)]
 pub(crate) fn module() -> crate::HleModule {
     crate::HleModule {
         name: "mmdevapi",

@@ -103,7 +103,10 @@ fn bcpack_blocks(tables: &Tables) -> Option<&'static BlockTables> {
 }
 
 pub(super) fn unpack_bcpack(source: &[u8], fmt: u8, out: &mut [u8]) -> Result<(), i32> {
-    let tables = bcpack_tables()?;
+    unpack_bcpack_with(bcpack_tables()?, source, fmt, out)
+}
+
+fn unpack_bcpack_with(tables: &Tables, source: &[u8], fmt: u8, out: &mut [u8]) -> Result<(), i32> {
     match (bcpack_lanes(tables), bcpack_blocks(tables)) {
         (Some(lanes), Some(blocks)) => victory_blood::bcpack_blocks::decode_with_blocks(fmt, source, out, lanes, blocks),
         (Some(lanes), None) => victory_blood::bcpack::decode(fmt, source, out, tables, lanes),
@@ -145,7 +148,7 @@ fn the_switch_decides_who_decodes_and_not_what_comes_out() {
             let len = if matches!(bc, 1 | 4) { 8 } else { 16 } * (1 + round % 5);
             let (mut want, mut got) = (vec![0; len], vec![0; len]);
             let live = bcpack::decode(bc, &source, &mut want, tables).map_err(|_| INVALID_DATA);
-            assert_eq!(unpack_bcpack(&source, bc, &mut got), live, "BC{bc} round {round}");
+            assert_eq!(unpack_bcpack_with(tables, &source, bc, &mut got), live, "BC{bc} round {round}");
             assert!(want == got, "BC{bc} round {round}");
             decoded += usize::from(live.is_ok());
         }

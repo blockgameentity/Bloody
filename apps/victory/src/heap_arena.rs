@@ -11,7 +11,7 @@
 //! `sparse.outside` counter would show.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::ffi::{CStr, c_int, c_long, c_void};
+use std::ffi::{CStr, c_long, c_void};
 
 /// Highest address the heap arena may end at, in GiB, when asked for: the env semantics of
 /// `vm_range::limit`, from already-read values (no allocation: this runs before the heap exists).
@@ -149,7 +149,7 @@ mod tests {
     fn reserve_lands_below_the_ceiling_aligned_and_skips_taken_addresses() {
         let (ceiling, len) = (512usize << 30, 1usize << 30);
         let a = reserve(ceiling, len).expect("a gap");
-        assert!(a + len <= ceiling && a % (256 << 20) == 0 && a >= 1 << 32);
+        assert!(a + len <= ceiling && a.is_multiple_of(256 << 20) && a >= 1 << 32);
         let b = reserve(ceiling, len).expect("the next gap down");
         assert!(b + len <= a, "{b:#x} vs {a:#x}");
         // SAFETY: the mappings just made.

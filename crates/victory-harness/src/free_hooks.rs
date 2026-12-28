@@ -106,7 +106,7 @@ fn threads(snaps: &[Snap], w: &Window, fps: f64) -> String {
         .filter_map(|t| {
             let was = first.threads.iter().find(|o| o.tid == t.tid)?;
             let cpu_s = t.ticks.saturating_sub(was.ticks) as f64 * TICK_S;
-            (100.0 * cpu_s / dt >= MIN_CORE_PCT).then(|| (cpu_s * 1000.0 / frames, t.comm.as_str(), 100.0 * cpu_s / dt))
+            (100.0 * cpu_s / dt >= MIN_CORE_PCT).then_some((cpu_s * 1000.0 / frames, t.comm.as_str(), 100.0 * cpu_s / dt))
         })
         .collect();
     costs.sort_by(|a, b| b.0.total_cmp(&a.0));

@@ -19,11 +19,10 @@ impl Summary {
     /// b26c: a warm run outside the dev shell had no Vulkan device and refused 1487 and 3144 pipelines
     /// with exit 0, so both live sides ran cold.
     pub fn failure(&self) -> Option<String> {
-        if let Some(note) = self.note.as_deref() {
-            if note.starts_with("failed:") || note.starts_with("translate printed no pipeline summary") {
+        if let Some(note) = self.note.as_deref()
+            && (note.starts_with("failed:") || note.starts_with("translate printed no pipeline summary")) {
                 return Some(note.to_owned());
             }
-        }
         let asked = self.built + self.refused + self.missing;
         // A handful of refusals (b37: 1 of 3, the same one known refusal on every warm) is not a broken warm:
         // only a large share of a real batch, or nothing built at all out of a batch, is.
@@ -66,7 +65,7 @@ impl Summary {
             self.refused,
             self.missing,
             self.seconds,
-            self.slowest.iter().map(|(ms, w)| format!("{{\"ms\":{ms},\"what\":{}}}", format!("\"{}\"", crate::blocker_parse::esc(w)))).collect::<Vec<_>>().join(","),
+            self.slowest.iter().map(|(ms, w)| format!("{{\"ms\":{ms},\"what\":\"{}\"}}", crate::blocker_parse::esc(w))).collect::<Vec<_>>().join(","),
             self.note.as_deref().map_or_else(|| "null".to_owned(), |n| format!("\"{}\"", crate::blocker_parse::esc(n)))
         )
     }

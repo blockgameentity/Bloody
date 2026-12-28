@@ -34,7 +34,7 @@ impl SideResult {
         let verdict = r
             .header_lines(false)
             .iter()
-            .find_map(|l| l.strip_prefix("verdict       ").map(|v| crate::report::strip_ansi(v)))
+            .find_map(|l| l.strip_prefix("verdict       ").map(crate::report::strip_ansi))
             .unwrap_or_else(|| r.stop_reason().to_owned());
         SideResult {
             name: name.to_owned(),

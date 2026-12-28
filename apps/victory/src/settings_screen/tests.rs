@@ -113,7 +113,7 @@ fn remapper_page_is_reachable_and_takes_a_rebind() {
     rig.keybinds.selected_idx = 1;
     rig.screen.remap_input(&[0x0D], 0, &mut rig.keybinds, &mut toasts, now);
     assert!(rig.keybinds.listening);
-    rig.screen.remap_input(&[b'H'], 0, &mut rig.keybinds, &mut toasts, now);
+    rig.screen.remap_input(b"H", 0, &mut rig.keybinds, &mut toasts, now);
     assert!(!rig.keybinds.listening);
     assert_eq!(rig.keybinds.to_diagram_state(0).binding_for(victory_vulkan::overlay::ControlId::LeftTrigger), "H");
     // Esc leaves the page for the tabs, not the whole screen.

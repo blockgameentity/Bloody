@@ -70,7 +70,7 @@ pub struct Sample {
 
 impl Sample {
     pub fn ratio(&self) -> Option<f64> {
-        (self.draws > 0).then(|| self.drawn as f64 / self.draws as f64)
+        (self.draws > 0).then_some(self.drawn as f64 / self.draws as f64)
     }
 }
 
@@ -272,11 +272,10 @@ impl Detector {
         if let Some(h) = self.null_fallback.take() {
             self.hits.push(h);
         }
-        if let Some((t, frame)) = self.last_read {
-            if span - t >= QUIET_SECS {
+        if let Some((t, frame)) = self.last_read
+            && span - t >= QUIET_SECS {
                 self.hits.push(Hit { key: "streaming_quiet", t, frame, via: "last dstorage read" });
             }
-        }
         self.hits.sort_by_key(|h| KEYS.iter().position(|(k, _)| *k == h.key));
         let mut frame = 0;
         let series = self

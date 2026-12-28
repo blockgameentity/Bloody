@@ -44,7 +44,6 @@ mod ux_polish;
 mod ux_runtime;
 #[cfg(test)]
 mod overlay_renders;
-#[allow(unexpected_cfgs)]
 #[cfg(victory_pgo)]
 mod pgo;
 mod windowed;
@@ -307,7 +306,6 @@ fn pin_layout() {
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     pin_layout();
-    #[allow(unexpected_cfgs)]
     #[cfg(victory_pgo)]
     pgo::start();
     // SAFETY: nothing has started a thread or loaded Vulkan yet.

@@ -99,11 +99,11 @@ extern "win64" fn fake_signal(this: *mut Instance<FakeFence>, value: u64) -> i32
 fn fake_fence_vtable() -> &'static [usize] {
     static VT: OnceLock<&'static [usize]> = OnceLock::new();
     VT.get_or_init(|| {
-        let mut v = vec![file_stub as usize; 16];
-        v[0] = query_instance::<FakeFence> as usize;
-        v[1] = add_ref_instance::<FakeFence> as usize;
-        v[2] = release_instance::<FakeFence> as usize;
-        v[10] = fake_signal as usize; // 0x50 Signal
+        let mut v = vec![file_stub as *const () as usize; 16];
+        v[0] = query_instance::<FakeFence> as *const () as usize;
+        v[1] = add_ref_instance::<FakeFence> as *const () as usize;
+        v[2] = release_instance::<FakeFence> as *const () as usize;
+        v[10] = fake_signal as *const () as usize; // 0x50 Signal
         Box::leak(v.into_boxed_slice())
     })
 }

@@ -174,7 +174,7 @@ pub fn append_preview(out: &mut String, name: &str, addr: u64, read: Reader<'_>)
         return;
     }
     let mut wide = String::new();
-    for pair in raw[..len].chunks_exact(2) {
+    for pair in raw[..len].as_chunks::<2>().0 {
         let ch = u16::from_le_bytes([pair[0], pair[1]]);
         if ch == 0 {
             break;

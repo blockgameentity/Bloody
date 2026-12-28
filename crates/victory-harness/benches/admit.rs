@@ -13,7 +13,7 @@
 //!
 //! Run: `cargo bench -p victory-harness -- admit`.
 
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
 use std::hint::black_box;
 use std::time::Instant;

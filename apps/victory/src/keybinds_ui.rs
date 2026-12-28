@@ -171,6 +171,7 @@ impl KeybindsUi {
         }
     }
 
+    #[allow(dead_code)]
     pub fn note_pad_name(&mut self, name: Option<&str>) {
         self.detected_style = detect_controller_style(name.unwrap_or(""), None);
     }
@@ -292,6 +293,7 @@ impl KeybindsUi {
         }
     }
 
+    #[allow(dead_code)]
     pub fn render(
         &self,
         atlas: &GlyphAtlas,
@@ -302,6 +304,7 @@ impl KeybindsUi {
         self.render_with_device(atlas, viewport, pressed_mask, active_input_device(), list);
     }
 
+    #[allow(dead_code)]
     pub fn render_with_device(
         &self,
         atlas: &GlyphAtlas,
@@ -430,14 +433,14 @@ mod tests {
         let now = Instant::now();
         ui.handle_inputs(&[VK_RETURN], 0, &mut toasts, now);
         assert!(ui.listening);
-        ui.handle_inputs(&[b'H'], 0, &mut toasts, now);
+        ui.handle_inputs(b"H", 0, &mut toasts, now);
         assert!(!ui.listening);
         assert_eq!(ui.pending_conflict, None);
         assert_eq!(ui.to_diagram_state(0).binding_for(ControlId::LeftTrigger), "H");
 
         // Now bind LeftTrigger to 'Q' (already owned by LeftBumper) -> conflict highlighted, Tab swaps.
         ui.handle_inputs(&[VK_RETURN], 0, &mut toasts, now);
-        ui.handle_inputs(&[b'Q'], 0, &mut toasts, now);
+        ui.handle_inputs(b"Q", 0, &mut toasts, now);
         assert_eq!(ui.pending_conflict.map(|c| c.existing), Some(Button::LeftBumper));
         assert_eq!(ui.to_diagram_state(0).conflict, Some(ControlId::LeftBumper));
 
@@ -478,7 +481,7 @@ mod tests {
         let mut toasts = ToastQueue::default();
         let now = Instant::now();
         ui.handle_inputs(&[VK_RETURN], 0, &mut toasts, now);
-        ui.handle_inputs(&[b'Q'], 0, &mut toasts, now);
+        ui.handle_inputs(b"Q", 0, &mut toasts, now);
         assert!(ui.pending_conflict.is_some());
 
         let atlas = GlyphAtlas::build_default();

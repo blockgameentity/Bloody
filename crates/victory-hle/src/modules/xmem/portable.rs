@@ -354,7 +354,7 @@ pub fn alignment_of(attributes: u64) -> usize {
     if attributes & 0x20 != 0 {
         alignment = alignment.max(2 << 20);
     }
-    alignment.min(2 << 20).max(16)
+    alignment.clamp(16, 2 << 20)
 }
 
 /// `XMemIsToolsMemAvailable`: a title asks whether the debug tools' memory is

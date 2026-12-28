@@ -16,7 +16,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use victory_loader::linux::teb;
@@ -233,10 +232,10 @@ pub unsafe extern "win64" fn GetEnvironmentVariableA(
     if length == 0 || length >= count {
         return length;
     }
-    for index in 0..length as usize {
+    for (index, &unit) in wide_buffer[..length as usize].iter().enumerate() {
         if !buffer.is_null() {
             // SAFETY: the caller offers `count` bytes, checked above.
-            unsafe { buffer.add(index).write_unaligned(wide_buffer[index] as u8) };
+            unsafe { buffer.add(index).write_unaligned(unit as u8) };
         }
     }
     length
@@ -494,7 +493,7 @@ mod tests {
             }
             let text = String::from_utf16_lossy(
                 // SAFETY: the entry just measured.
-                &unsafe { std::slice::from_raw_parts(pointer.add(start), at - start) },
+                unsafe { std::slice::from_raw_parts(pointer.add(start), at - start) },
             );
             assert!(text.contains('='), "an entry is NAME=VALUE: {text}");
             assert!(

@@ -228,7 +228,7 @@ fn step_double(x: f64, toward: f64) -> f64 {
     let next = if (toward > x) == (x > 0.0) {
         bits.checked_add(1).unwrap_or(bits)
     } else {
-        bits.checked_sub(1).unwrap_or(0)
+        bits.saturating_sub(1)
     };
     // The step from -0.0 down is -0.0's predecessor, which is its negation.
     f64::from_bits(if x == 0.0 && toward < x {
@@ -250,7 +250,7 @@ fn step_float(x: f32, toward: f32) -> f32 {
     let next = if (toward > x) == (x > 0.0) {
         bits.checked_add(1).unwrap_or(bits)
     } else {
-        bits.checked_sub(1).unwrap_or(0)
+        bits.saturating_sub(1)
     };
     f32::from_bits(if x == 0.0 && toward < x {
         next | 1 << 31

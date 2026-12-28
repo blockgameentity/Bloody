@@ -249,7 +249,7 @@ pub fn index_name(env: &[(String, String)]) -> String {
         return victory_vulkan::cache_identity::index_file(INDEX, binary);
     }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in env.iter().flat_map(|(k, v)| k.bytes().chain([b'=']).chain(v.bytes()).chain([b';'])) {
+    for b in env.iter().flat_map(|(k, v)| k.bytes().chain(*b"=").chain(v.bytes()).chain(*b";")) {
         h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
     }
     victory_vulkan::cache_identity::index_file(&format!("warm-built-{h:016x}.idx"), binary)
@@ -286,8 +286,8 @@ pub fn auto_of(options: &Options, env: &[(String, String)], only: &[String]) -> 
         return Ok(None);
     }
     let (shared, active) = cache_dirs();
-    if let (Some(shared), Some(active)) = (&shared, &active) {
-        if !options.cold_cache && std::env::var_os("VICTORY_PIPELINE_CACHE_DIR").is_some() {
+    if let (Some(shared), Some(active)) = (&shared, &active)
+        && !options.cold_cache && std::env::var_os("VICTORY_PIPELINE_CACHE_DIR").is_some() {
             // The binary store needs none of the cache files (gigabytes) and
             // all of its own entries.
             let seeded = if binary_store(env) { seed_binaries(shared, active) } else { seed_cache(shared, active) };
@@ -297,7 +297,6 @@ pub fn auto_of(options: &Options, env: &[(String, String)], only: &[String]) -> 
                 Err(why) => println!("cache seed    failed: {why:#}"),
             }
         }
-    }
     let began = Instant::now();
     let book = shared.as_ref().and_then(|s| s.parent()).map(|c| c.join(crate::hot_pipelines::FILE));
     let all = match std::env::var_os("VICTORY_WARM_RUNS").filter(|s| !s.is_empty()) {
