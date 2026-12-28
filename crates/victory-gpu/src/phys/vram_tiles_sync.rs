@@ -609,8 +609,9 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         fault::outcome(Outcome::Passed);
         return Some(true);
     }
-    // Internal reads always snapshot to PROT_READ; guest reads snapshot once, then cooldown-demote.
-    if prot_none && !f.write && (ours || keep || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
+    // Internal reads always snapshot to PROT_READ; guest reads snapshot once, then cooldown-demote (a seam page: `guest_read_yields`).
+    let seam = if prot_none && !f.write && !ours && !keep { super::seam::guest_read_yields(key) } else { None };
+    if prot_none && !f.write && seam != Some(true) && (ours || keep || seam.is_some() || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
         match snapshot_tile_to_read(key, &tile) {
             Ok(_) => {
                 fault::read_ahead(addr, f);

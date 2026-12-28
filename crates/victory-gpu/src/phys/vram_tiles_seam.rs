@@ -37,6 +37,8 @@
 //! - Optional `VICTORY_VRAM_TILES_SEAM_WT_BUDGET` (default `0` = unlimited to keep the full PCIe win):
 //!   a `gpu_writable` seam page exceeding N trapped write faults in 30 frames yields its mark to `FaultCooldown`.
 //!
+//! **Pages that keep faulting (`VICTORY_VRAM_TILES_SEAM_ADAPT=1`, default off)** go home and are held there: [`adapt`].
+//!
 //! Lock order: tile gate -> `REG` -> `SEAMS`. `VICTORY_VRAM_TILES_SEAM_WT_MAX` caps the seam pages (4096).
 
 use std::collections::BTreeMap;
@@ -60,12 +62,12 @@ pub(super) fn enabled() -> bool {
 
 pub(super) fn fast_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_FAST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| adapt::enabled() || std::env::var_os("VICTORY_VRAM_TILES_SEAM_FAST").is_some_and(|v| v == "1"))
 }
 
 fn hold_binds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_HOLD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| adapt::enabled() || std::env::var_os("VICTORY_VRAM_TILES_SEAM_HOLD").is_some_and(|v| v == "1"))
 }
 
 fn cap() -> usize {
@@ -85,6 +87,8 @@ fn fault_budget() -> u32 {
 
 #[path = "vram_tiles_seam_fast.rs"]
 mod fast_path;
+#[path = "vram_tiles_seam_adapt.rs"]
+mod adapt;
 
 static SEAMS: Mutex<BTreeMap<PageKey, SeamPage>> = Mutex::new(BTreeMap::new());
 static BUDGET: Mutex<SeamBudget> = Mutex::new(SeamBudget::new());
@@ -122,6 +126,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         out.push((format!("vram_tiles.seam_{n}"), v.load(Relaxed)));
     }
     out.push(("vram_tiles.seam_dirty_now".into(), DIRTY.load(Relaxed) as u64));
+    adapt::counts(out);
 }
 
 fn recount(m: &BTreeMap<PageKey, SeamPage>) {
@@ -207,9 +212,22 @@ pub(super) fn handle_fault_write(key: PageKey, tile: &Arc<TileState>, prot_none:
     false
 }
 
+/// A guest read of the trapped tile `key` (`VICTORY_VRAM_TILES_SEAM_ADAPT`): `Some(false)` = a snapshot, the seam tile stays; `Some(true)` =
+/// it keeps faulting, send it home; `None` = no seam page, or the switch is off.
+pub(super) fn guest_read_yields(key: PageKey) -> Option<bool> {
+    if !adapt::enabled() {
+        return None;
+    }
+    let mut reg = REG.lock();
+    reg.is_seam(key).then(|| adapt::trapped(&mut reg, key, true))
+}
+
 /// Drops any shadow or fault-budget state when `key` is demoted out of `REG`.
-/// Lock order: caller holds `tile.gate -> REG`.
-pub(super) fn on_demoted(key: PageKey) {
+/// Lock order: caller holds `tile.gate -> REG` (`reg` is its registry).
+pub(super) fn on_demoted(reg: &mut super::reglock::Registry, key: PageKey) {
+    if adapt::enabled() {
+        adapt::demoted(reg, key);
+    }
     if DIRTY.load(Relaxed) != 0 {
         let mut m = SEAMS.lock();
         if m.remove(&key).is_some() {
@@ -328,10 +346,26 @@ pub(super) fn flush_dirty() {
     drop(held);
 }
 
-/// A tile is read back into its host file: pending CPU deltas stay on top of the VRAM bytes.
+/// Closes an open dirty page for writes, so that no CPU store lands between the merge reading the host bytes and its result being written
+/// over them (a mixed view's demotion reads back pages that are open). A store that comes now faults and waits for the gate the caller holds.
+fn close_for_merge(key: PageKey, tile: &TileState) {
+    if !SEAMS.lock().get(&key).is_some_and(SeamPage::is_dirty) {
+        return;
+    }
+    let reg = REG.lock();
+    let Some(e) = reg.get(key).filter(|e| !e.prot_none && std::ptr::eq(Arc::as_ptr(&e.tile), tile)) else { return };
+    if let Err(why) = reprotect_read(&fast::coalesce_page_ranges(e.aliases.iter().copied().collect())) {
+        tracing::warn!(why, backing = key.0, page = key.1, "seam write-through: cannot close the page for its readback");
+    }
+}
+
+/// A tile is read back into its host file: pending CPU deltas stay on top of the VRAM bytes. The caller holds the gate, not `REG`.
 pub(super) fn merge_readback(key: PageKey, tile: &TileState, vram: &[u8]) -> Option<Vec<u8>> {
     if DIRTY.load(Relaxed) == 0 {
         return None;
+    }
+    if adapt::enabled() {
+        close_for_merge(key, tile);
     }
     let mut m = SEAMS.lock();
     let page = m.get_mut(&key)?;
@@ -396,7 +430,12 @@ pub(super) fn cover_view(start: u64, len: u64) -> bool {
         }
         reg.set_seam_yields(hold_binds());
         let now = crate::frame::current();
-        if mark.iter().any(|&(_, key)| reg.seam_vetoed(key, now) || (fast_enabled() && fault_budget() > 0 && reg.is_host_or_cooling(key, now))) {
+        let held = if adapt::enabled() {
+            adapt::holds(mark.iter().map(|m| m.1), len, now)
+        } else {
+            fast_enabled() && fault_budget() > 0 && mark.iter().any(|&(_, key)| reg.is_host_or_cooling(key, now))
+        };
+        if held || mark.iter().any(|&(_, key)| reg.seam_vetoed(key, now)) {
             HELD_OFF.fetch_add(1, Relaxed);
             return false;
         }

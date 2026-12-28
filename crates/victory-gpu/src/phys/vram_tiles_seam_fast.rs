@@ -22,7 +22,7 @@ use super::super::{POOL, READBACK_BYTES, REG, SNAPSHOT_READS, TileState, fast, p
 use super::{
     BUDGET, DELTA_BYTES, DELTA_RANGES, FAST_BUDGET_YIELDS, FAST_FLIP_CLOSES, FAST_IDLE_CLOSES,
     FAST_SINGLE_GATE, FAST_STALE_RETRIES, FAST_STAY_OPEN_HITS, FAST_STAY_OPEN_IDLE, FLUSH_TILES,
-    FLUSHES, SEAMS, SKIPPED, UPLOAD_FAILED, WRITE_FAULTS, fault_budget, idle_limit, open_for_write,
+    FLUSHES, SEAMS, SKIPPED, UPLOAD_FAILED, WRITE_FAULTS, adapt, fault_budget, idle_limit, open_for_write,
     recount, with_mem,
 };
 use crate::devmem::svc::{self, Phase};
@@ -77,6 +77,7 @@ pub(super) fn enter_write(key: PageKey, tile: &Arc<TileState>, keep: bool) -> Op
             return Some(true);
         }
         let ranges = fast::coalesce_page_ranges(e.aliases.iter().copied().collect());
+        let rearms = e.rearms;
         let gpu_writable = tile.gpu_writable.load(SeqCst);
         if !e.prot_none {
             return if open_exposed_locked(key, tile, &ranges, gpu_writable) {
@@ -89,13 +90,17 @@ pub(super) fn enter_write(key: PageKey, tile: &Arc<TileState>, keep: bool) -> Op
                 None
             };
         }
-        let budget = fault_budget();
+        // Before the GPU wait: a page that yields costs this thread the demotion alone.
+        if !keep && adapt::enabled() && adapt::trapped(&mut reg, key, false) {
+            return None;
+        }
+        let budget = if adapt::enabled() { 0 } else { fault_budget() };
         if !keep && budget > 0 && BUDGET.lock().record_trapped_write(key, crate::frame::current(), budget) {
             reg.unmark_seam(key);
             FAST_BUDGET_YIELDS.fetch_add(1, Relaxed);
             return None;
         }
-        (e.rearms, true, ranges, gpu_writable)
+        (rearms, true, ranges, gpu_writable)
     };
     debug_assert!(prot_none);
     let issued = crate::devmem::issued();
