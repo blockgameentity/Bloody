@@ -380,6 +380,15 @@ pub(super) fn work(shared: &Arc<PipeShared>, errors: &ErrorState, pipe: Option<&
             attach_done(&mut inflight, more);
             continue;
         }
+        // Guard against a submission arriving between step 3 unlocking `inner` and step 4
+        // re-locking it (without this check `notify_one()` is lost and the queue stalls forever).
+        if let Some(front) = inner.jobs.front()
+            && (pipe.is_none()
+                || can_dispatch(extract_disjoint_ranges(&front.cmds).as_deref(), &inflight))
+        {
+            drop(inner);
+            continue;
+        }
         if inner.closing && inner.jobs.is_empty() && inner.inflight_count == 0 {
             return;
         }
