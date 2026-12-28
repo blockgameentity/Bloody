@@ -23,10 +23,13 @@
 //! and doubles back once slices are fast again: a slow stretch is cut into pieces a waiter can get between.
 //!
 //! Ranges a live import already covers are left out (`skip`, `VICTORY_PREFAULT_SKIP_LIVE`). A chunk of a title backing is made resident through its
-//! file first, without the lock (`backing`, `VICTORY_PREFAULT_BACKING`).
+//! file first, without the lock (`backing`, `VICTORY_PREFAULT_BACKING`). `VICTORY_IMPORT_SMOOTH=1` (`smooth`) does so for every import, and warms the low arena.
 
 mod backing;
 mod skip;
+mod smooth;
+
+pub use smooth::shown;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -179,9 +182,10 @@ pub(crate) fn populate_sliced(ptr: usize, len: u64, slice: u64) -> u64 {
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(test), allow(dead_code))]
 fn populate_with(ptr: usize, len: u64, slice: u64, adapt: bool) -> u64 {
-    populate_with_policy(ptr, len, slice, adapt, false, 0, None)
+    populate_with_policy(ptr, len, slice, adapt, false, 0, None).0
 }
 
+/// The slices populated, and whether that was all of them (`false`: the kernel refused one).
 #[cfg(target_os = "linux")]
 fn populate_with_policy(
     ptr: usize,
@@ -191,11 +195,11 @@ fn populate_with_policy(
     use_coop: bool,
     sleep_us: u64,
     persist: Option<&AtomicU64>,
-) -> u64 {
+) -> (u64, bool) {
     let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::Prefault);
     const PAGE: u64 = 4096;
     if slice == 0 || len == 0 {
-        return 0;
+        return (0, true);
     }
     let base = slice.max(PAGE) & !(PAGE - 1);
     let floor = if use_coop { COOP_MIN_SLICE.min(base) } else { MIN_SLICE.min(base) };
@@ -261,7 +265,7 @@ fn populate_with_policy(
     if adapt && use_coop && let Some(p) = persist {
         p.store(slice, Relaxed);
     }
-    done
+    (done, at >= end)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -294,6 +298,10 @@ fn prepare(ptr: usize, len: u64, file: Option<(i32, u64)>) {
     };
     let mut n = 0;
     for (lo, hi) in parts {
+        if smooth::on() {
+            n += smooth::prepare(lo, hi, file.map(|(fd, at)| (fd, at + (lo - first))), s);
+            continue;
+        }
         let (ptr, len) = (lo as usize, hi - lo);
         if let Some((fd, at)) = file {
             backing::commit(fd, at + (lo - first), len);
@@ -304,7 +312,7 @@ fn prepare(ptr: usize, len: u64, file: Option<(i32, u64)>) {
             let use_coop = adapt && coop();
             let sleep_us = if use_coop { backoff_us() } else { 0 };
             let persist = use_coop.then_some(&LAST_SLICE);
-            n += populate_with_policy(ptr, len, s, adapt, use_coop, sleep_us, persist);
+            n += populate_with_policy(ptr, len, s, adapt, use_coop, sleep_us, persist).0;
         }
         #[cfg(not(target_os = "linux"))]
         {

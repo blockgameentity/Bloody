@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Bytes a call: the file's lock is free between two.
 const SLICE: u64 = 1 << 20;
+/// The shortest call of an adapting commit.
+const MIN_SLICE: u64 = 64 << 10;
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static US: AtomicU64 = AtomicU64::new(0);
@@ -39,10 +41,17 @@ pub(super) fn fields() -> [(&'static str, u64); 4] {
 /// Makes `[at, at + len)` of the file resident. `false`: refused somewhere, the rest was not tried.
 #[cfg(target_os = "linux")]
 pub(super) fn commit(fd: i32, at: u64, len: u64) -> bool {
+    commit_in(fd, at, len, false)
+}
+
+/// [`commit`]; `adapt`: slow calls get shorter, as the populate's do (whoever else wants the file's lock waits for one call).
+#[cfg(target_os = "linux")]
+pub(super) fn commit_in(fd: i32, at: u64, len: u64, adapt: bool) -> bool {
     let end = at + len;
     let mut from = at;
+    let mut slice = SLICE;
     while from < end {
-        let n = SLICE.min(end - from);
+        let n = slice.min(end - from);
         let began = std::time::Instant::now();
         // SAFETY: no memory of ours is named; the size of the file and the bytes in it stay.
         let r = unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, from as i64, n as i64) };
@@ -58,12 +67,20 @@ pub(super) fn commit(fd: i32, at: u64, len: u64) -> bool {
         }
         BYTES.fetch_add(n, Relaxed);
         from += n;
+        if adapt {
+            slice = super::next_slice_coop(slice, us, SLICE).max(MIN_SLICE);
+        }
     }
     true
 }
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn commit(_fd: i32, _at: u64, _len: u64) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn commit_in(_fd: i32, _at: u64, _len: u64, _adapt: bool) -> bool {
     false
 }
 

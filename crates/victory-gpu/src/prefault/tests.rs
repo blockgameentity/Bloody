@@ -81,7 +81,8 @@ fn coop_policy_persists_adapted_slice_and_populates_every_page() {
     let persist = AtomicU64::new(COOP_MIN_SLICE);
     // Starting from the persisted 4 KiB floor, fast slices double back cleanly
     // and leave every single page resident.
-    let calls = populate_with_policy(p, len as u64, 2 << 20, true, true, 50, Some(&persist));
+    let (calls, all) = populate_with_policy(p, len as u64, 2 << 20, true, true, 50, Some(&persist));
+    assert!(all);
     assert!(calls >= 2, "must populate in slices from persisted floor");
     assert_eq!(resident(p, len), len / 4096);
     assert!(persist.load(Relaxed) >= COOP_MIN_SLICE);

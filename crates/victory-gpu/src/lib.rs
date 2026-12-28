@@ -45,6 +45,8 @@ mod gpu_marks;
 mod draw_stats;
 mod import_dedup;
 mod prefault;
+/// Told after physical pages are shown to the title (`VICTORY_IMPORT_SMOOTH`).
+pub use prefault::shown as physical_pages_shown;
 mod isolator;
 mod file_at;
 mod host_os;

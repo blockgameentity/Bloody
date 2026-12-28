@@ -251,6 +251,7 @@ pub unsafe extern "win64" fn XMemMapPhysicalPages(
     };
     note_map("XMemMapPhysicalPages", address as usize, numbers, &slices);
     map_contiguous_runs(address as usize, &slices);
+    victory_gpu::physical_pages_shown(address as u64, (n * PAGE) as u64);
     address
 }
 
