@@ -86,11 +86,18 @@ impl<T: Send + 'static> Freer<T> {
 impl<T: Send + 'static> Inner<T> {
     fn run(&self) {
         let mut st = self.state.lock();
+        let mut freed_any = false;
         loop {
             let Some(batch) = st.batches.pop_front() else {
+                if freed_any && victory_core::slim::host_trim_v2() && victory_core::arena::trim_thread_due() {
+                    freed_any = false;
+                    parking_lot::MutexGuard::unlocked(&mut st, victory_core::arena::trim_thread_v2);
+                    continue;
+                }
                 self.work.wait(&mut st);
                 continue;
             };
+            freed_any = true;
             let n = batch.len();
             drop(st);
             let began = Instant::now();

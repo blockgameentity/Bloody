@@ -317,6 +317,14 @@ pub fn trim_thread_soon() {
     trim_thread_soon_on(elapsed_ms());
 }
 
+/// Rate-limited per-thread heap purge gated behind `VICTORY_HOST_TRIM_V2=1`.
+#[inline]
+pub fn trim_thread_v2() {
+    if crate::slim::host_trim_v2() {
+        trim_thread_soon();
+    }
+}
+
 fn trim_thread_soon_on(now_ms: u64) {
     let interval_ms = trim_interval_ms();
     let should_purge = THREAD_LAST_TRIM_MS.with(|cell| {

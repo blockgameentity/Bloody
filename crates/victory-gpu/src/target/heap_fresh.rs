@@ -64,7 +64,9 @@ pub(crate) fn start() {
             loop {
                 std::thread::sleep(EVERY);
                 if crate::record::shared().is_some() {
-                    pass(&mut looked, dirty::now_ms(), |key| crate::list::heap_owners::named(key as u64), again);
+                    if pass(&mut looked, dirty::now_ms(), |key| crate::list::heap_owners::named(key as u64), again) > 0 {
+                        victory_core::arena::trim_thread_v2();
+                    }
                 }
             }
         };

@@ -89,3 +89,16 @@ fn a_drain_takes_the_read_pages_out_of_the_cache() {
     let after = cached_pages(&file, LEN);
     assert!((900..=1100).contains(&after), "half was read and dropped, {after} pages are left");
 }
+
+#[test]
+fn cap_bytes_v2_triggers_drain_before_pressure() {
+    let book = Book::default();
+    let file = tempfile::tempfile().unwrap();
+    assert_eq!(book.should_drain(false, Some(100)), (false, false), "empty book never drains");
+    book.note(&file, 0, 60);
+    assert_eq!(book.should_drain(false, None), (false, false), "no cap when switch is off");
+    assert_eq!(book.should_drain(false, Some(100)), (false, false), "below cap stays cached");
+    assert_eq!(book.should_drain(true, Some(100)), (true, false), "memory pressure always drains");
+    book.note(&file, 60, 40);
+    assert_eq!(book.should_drain(false, Some(100)), (true, true), "at cap drains proactively");
+}

@@ -344,6 +344,7 @@ fn worker_loop() {
                 || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed))
         {
             let _ = publish_once(false);
+            victory_core::arena::trim_thread_v2();
         }
     }
 }

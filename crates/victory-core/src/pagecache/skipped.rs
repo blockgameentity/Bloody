@@ -31,6 +31,9 @@ const PAUSE: Duration = Duration::from_millis(2);
 const MAX_FILES: usize = 128;
 /// Ranges held: 1 MiB of memory.
 const MAX_RANGES: usize = 1 << 16;
+/// Under `VICTORY_HOST_TRIM_V2=1`, cap deferred read-once pack page-cache retention at 256 MiB
+/// so pages are gently advised out in [`STEP`] chunks *before* kernel direct reclaim hits.
+const CAP_BYTES_V2: u64 = 256 << 20;
 
 struct Kept {
     file: File,
@@ -53,6 +56,7 @@ pub(super) struct Book {
     dropped: AtomicU64,
     refused: AtomicU64,
     drains: AtomicU64,
+    cap_drains: AtomicU64,
     drain_max_us: AtomicU64,
 }
 
@@ -172,10 +176,27 @@ impl Book {
         self.drain_max_us.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
     }
 
+    fn should_drain(&self, pressed: bool, cap_bytes: Option<u64>) -> (bool, bool) {
+        let s = self.state.lock();
+        if s.ranges == 0 {
+            return (false, false);
+        }
+        if pressed {
+            return (true, false);
+        }
+        let over_cap = cap_bytes.is_some_and(|cap| s.bytes >= cap);
+        (over_cap, over_cap)
+    }
+
     fn run(&self) {
+        let cap_bytes = crate::slim::host_trim_v2().then_some(CAP_BYTES_V2);
         loop {
             std::thread::sleep(LOOK);
-            if self.state.lock().ranges > 0 && super::pressed_now() {
+            let (drain, by_cap) = self.should_drain(super::pressed_now(), cap_bytes);
+            if drain {
+                if by_cap {
+                    self.cap_drains.fetch_add(1, Relaxed);
+                }
                 self.drain(super::drop_range, PAUSE);
             }
         }
@@ -208,6 +229,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
         ("dropped_bytes", &book.dropped),
         ("refused_bytes", &book.refused),
         ("drains", &book.drains),
+        ("cap_drains", &book.cap_drains),
         ("drain_max_us", &book.drain_max_us),
     ] {
         out.push((format!("pagecache.skipped.{name}"), value.load(Relaxed)));

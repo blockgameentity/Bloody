@@ -24,6 +24,21 @@ pub fn asked(name: &str) -> bool {
     decide_asked(std::env::var(name).ok().as_deref(), std::env::var("VICTORY_HOST_SLIM").ok().as_deref())
 }
 
+/// `VICTORY_HOST_TRIM_V2=1` (runtime, default off, no warm): opt-in W2-10 host/VRAM trim bundle:
+/// caps deferred read-once page-cache retention at 256 MiB, purges thread-local mimalloc heaps on
+/// heavy-churn background workers (`tex-make`, `tex-prep`, `heap-fresh`, `heap-publish`,
+/// `retire-free`), and places driver `prefers_dedicated`-only images (<= 64 MiB) in shared
+/// `image_block` pools instead of dedicated `VkDeviceMemory` allocations.
+#[inline]
+pub fn host_trim_v2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_on(std::env::var("VICTORY_HOST_TRIM_V2").ok().as_deref()))
+}
+
+fn parse_on(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on"))
+}
+
 fn decide_asked(own: Option<&str>, all: Option<&str>) -> bool {
     decide(own, Some(all.filter(|v| !v.trim().is_empty()).unwrap_or("0")))
 }
@@ -48,5 +63,17 @@ mod tests {
         for empty in ["", " "] {
             assert!(!decide_asked(None, Some(empty)), "an empty VICTORY_HOST_SLIM says nothing");
         }
+    }
+
+    #[test]
+    fn host_trim_v2_parses_default_off() {
+        assert!(!super::parse_on(None));
+        assert!(!super::parse_on(Some("")));
+        assert!(!super::parse_on(Some("0")));
+        assert!(!super::parse_on(Some("false")));
+        assert!(super::parse_on(Some("1")));
+        assert!(super::parse_on(Some(" 1 ")));
+        assert!(super::parse_on(Some("true")));
+        assert!(super::parse_on(Some("on")));
     }
 }

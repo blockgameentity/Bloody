@@ -49,11 +49,13 @@ pub(super) fn alias_view_dxgi_with(on: bool, view_dxgi: u32, resource_dxgi: u32,
 }
 
 static MISMATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static MIP_UPGRADE_COUNT: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_MISMATCH_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORMAT_ALIAS_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn register_desc_check_counters(out: &mut Vec<(String, u64)>) {
     out.push(("placed_cache.target_desc_mismatch".to_owned(), MISMATCH_COUNT.load(Ordering::Relaxed)));
+    out.push(("placed_cache.target_desc_mip_upgrade".to_owned(), MIP_UPGRADE_COUNT.load(Ordering::Relaxed)));
     out.push(("placed_cache.written_desc_mismatch".to_owned(), WRITTEN_MISMATCH_COUNT.load(Ordering::Relaxed)));
     out.push(("placed_cache.target_format_alias".to_owned(), FORMAT_ALIAS_COUNT.load(Ordering::Relaxed)));
 }
@@ -156,6 +158,20 @@ pub(super) fn placed_existing_matches(
     }
 }
 
+/// Whether two read-only descriptions share the exact same texture identity
+/// (`dimension`, `depth_or_array_size`, `format`, `layout`, `sample_count`) and
+/// differ only in streamed resolution / mip count (normal mip-tail -> full-res streaming).
+pub(super) fn is_mip_stream_resize(existing: &ResourceDesc, wanted: &ResourceDesc) -> bool {
+    existing.dimension == wanted.dimension
+        && existing.depth_or_array_size == wanted.depth_or_array_size
+        && existing.format == wanted.format
+        && existing.layout == wanted.layout
+        && existing.sample_count == wanted.sample_count
+        && (existing.width != wanted.width
+            || existing.height != wanted.height
+            || existing.mip_count() != wanted.mip_count())
+}
+
 pub(super) fn check_target_desc_with(
     on: bool,
     addr: u64,
@@ -202,15 +218,28 @@ pub(super) fn check_target_desc_with(
                     }
                 }
                 ExistingMatch::ReadonlyMismatch => {
-                    let n = MISMATCH_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n <= 16 || n.is_power_of_two() {
-                        tracing::warn!(
-                            n,
-                            addr = format_args!("{addr:#x}"),
-                            existing = ?(prev.dimension, prev.width, prev.height, prev.depth_or_array_size, prev.mip_count(), prev.format, prev.layout),
-                            wanted = ?(wanted.dimension, wanted.width, wanted.height, wanted.depth_or_array_size, wanted.mip_count(), wanted.format, wanted.layout),
-                            "read-only placed target at recycled address does not match the new description; retiring it"
-                        );
+                    if is_mip_stream_resize(prev, wanted) {
+                        let n = MIP_UPGRADE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 16 || n.is_power_of_two() {
+                            tracing::info!(
+                                n,
+                                addr = format_args!("{addr:#x}"),
+                                existing = ?(prev.dimension, prev.width, prev.height, prev.depth_or_array_size, prev.mip_count(), prev.format, prev.layout),
+                                wanted = ?(wanted.dimension, wanted.width, wanted.height, wanted.depth_or_array_size, wanted.mip_count(), wanted.format, wanted.layout),
+                                "read-only placed target changed streamed mip resolution; retiring old image"
+                            );
+                        }
+                    } else {
+                        let n = MISMATCH_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 16 || n.is_power_of_two() {
+                            tracing::warn!(
+                                n,
+                                addr = format_args!("{addr:#x}"),
+                                existing = ?(prev.dimension, prev.width, prev.height, prev.depth_or_array_size, prev.mip_count(), prev.format, prev.layout),
+                                wanted = ?(wanted.dimension, wanted.width, wanted.height, wanted.depth_or_array_size, wanted.mip_count(), wanted.format, wanted.layout),
+                                "read-only placed target at recycled address does not match the new description; retiring it"
+                            );
+                        }
                     }
                 }
                 ExistingMatch::Exact => {}

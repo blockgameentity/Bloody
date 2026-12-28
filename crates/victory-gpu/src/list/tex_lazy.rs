@@ -698,6 +698,9 @@ fn run() {
                         }
                     }
                 }
+                if victory_core::slim::host_trim_v2() && victory_core::arena::trim_thread_due() {
+                    parking_lot::MutexGuard::unlocked(&mut state, victory_core::arena::trim_thread_v2);
+                }
                 WAKE.wait(&mut state);
             }
         }

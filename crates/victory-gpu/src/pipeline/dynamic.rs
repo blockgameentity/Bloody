@@ -148,14 +148,27 @@ fn vertex_input(state: &State, shaders: &[Arc<super::Shader>]) -> DynamicState {
             if seen.len() >= 200 {
                 SEEN_FULL.store(true, Ordering::Relaxed);
             } else if seen.insert(key) {
-                tracing::warn!(
-                    stages = ?shaders,
-                    stride,
-                    from_pso = !elements.is_empty(),
-                    pso_elements = ?elements,
-                    described = ?described,
-                    "the vertex input a list sets"
-                );
+                let suspicious = (!elements.is_empty() && described.len() != inputs.len())
+                    || described.iter().any(|&(_, _, format, _)| format == 0);
+                if suspicious {
+                    tracing::warn!(
+                        stages = ?shaders,
+                        stride,
+                        from_pso = !elements.is_empty(),
+                        pso_elements = ?elements,
+                        described = ?described,
+                        "the vertex input a list sets"
+                    );
+                } else {
+                    tracing::debug!(
+                        stages = ?shaders,
+                        stride,
+                        from_pso = !elements.is_empty(),
+                        pso_elements = ?elements,
+                        described = ?described,
+                        "the vertex input a list sets"
+                    );
+                }
             }
         }
     }

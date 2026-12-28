@@ -104,3 +104,19 @@ fn missing_description_falls_back_to_image_geometry_check_for_readonly() {
     assert!(image_geom_matches(shifted, 1, geom));
     assert!(!image_geom_matches(wrong, 0, geom));
 }
+
+#[test]
+fn mip_stream_resize_is_distinguished_from_recycled_address_collision() {
+    let base = ResourceDesc::sampled(71, 128, 128).with_mips_and_flags(6, 0).with_layout(261);
+    let upgraded = ResourceDesc::sampled(71, 1024, 1024).with_mips_and_flags(9, 0).with_layout(261);
+    let same = ResourceDesc::sampled(71, 128, 128).with_mips_and_flags(6, 0).with_layout(261);
+    let other_fmt = ResourceDesc::sampled(98, 1024, 1024).with_mips_and_flags(9, 0).with_layout(261);
+    let other_layout = ResourceDesc::sampled(71, 1024, 1024).with_mips_and_flags(9, 0).with_layout(266);
+    let other_array = ResourceDesc::sampled(71, 1024, 1024).with_mips_and_flags(9, 0).with_layout(261).with_depth_or_array(2);
+
+    assert!(views::is_mip_stream_resize(&base, &upgraded));
+    assert!(!views::is_mip_stream_resize(&base, &same));
+    assert!(!views::is_mip_stream_resize(&base, &other_fmt));
+    assert!(!views::is_mip_stream_resize(&base, &other_layout));
+    assert!(!views::is_mip_stream_resize(&base, &other_array));
+}

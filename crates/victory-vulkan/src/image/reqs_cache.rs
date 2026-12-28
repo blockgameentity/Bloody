@@ -36,11 +36,12 @@ pub(super) struct Key {
     format_list: bool,
 }
 
-/// Requirements and whether the driver wants (or prefers) a dedicated allocation.
+/// Requirements and whether the driver requires or merely prefers a dedicated allocation.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Reqs {
     pub requirements: vk::MemoryRequirements,
-    pub dedicated: bool,
+    pub requires_dedicated: bool,
+    pub prefers_dedicated: bool,
 }
 
 pub(super) fn enabled() -> bool {
@@ -114,7 +115,8 @@ mod tests {
     fn reqs(size: u64) -> Reqs {
         Reqs {
             requirements: vk::MemoryRequirements { size, alignment: 4096, memory_type_bits: 1 },
-            dedicated: false,
+            requires_dedicated: false,
+            prefers_dedicated: false,
         }
     }
 

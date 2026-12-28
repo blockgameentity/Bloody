@@ -187,11 +187,11 @@ impl Image {
                 };
                 reqs_cache::Reqs {
                     requirements: out.memory_requirements,
-                    dedicated: dedicated.prefers_dedicated_allocation == vk::TRUE
-                        || dedicated.requires_dedicated_allocation == vk::TRUE,
+                    requires_dedicated: dedicated.requires_dedicated_allocation == vk::TRUE,
+                    prefers_dedicated: dedicated.prefers_dedicated_allocation == vk::TRUE,
                 }
             });
-            Some((sized.requirements, sized.dedicated))
+            Some((sized.requirements, sized.requires_dedicated, sized.prefers_dedicated))
         } else {
             None
         };
@@ -203,14 +203,23 @@ impl Image {
             .map_err(|e| format!("vkCreateImage: {e}"))?;
         // SAFETY: the image was created just above on this device.
         let requirements = sized
-            .map(|(requirements, _)| requirements)
+            .map(|(requirements, _, _)| requirements)
             .unwrap_or_else(|| unsafe { device.device().get_image_memory_requirements(image) });
         // `requiresDedicatedAllocation` is only answered by a query that was
         // given the create info, which is the `maintenance4` one above; the
         // per-image call has no such field, and a driver that requires one
         // without `maintenance4` is a driver whose block binding fails
         // visibly in `vkBindImageMemory` rather than silently.
-        let dedicated_allocation = sized.is_some_and(|(_, dedicated)| dedicated);
+        let requires_dedicated = sized.is_some_and(|(_, req, _)| req);
+        let driver_prefers_dedicated = sized.is_some_and(|(_, _, pref)| pref);
+        // Under `VICTORY_HOST_TRIM_V2=1`, only mandatory dedicated allocations
+        // (`requiresDedicatedAllocation`), explicit caller requests, or images
+        // over `DEDICATED_ABOVE` (64 MiB) bypass shared `image_block` pools.
+        let dedicated_allocation = if victory_core::slim::host_trim_v2() {
+            requires_dedicated
+        } else {
+            requires_dedicated || driver_prefers_dedicated
+        };
         let properties = device.memory_properties();
         let Some(index) = choose_type(properties, requirements.memory_type_bits) else {
             // SAFETY: the image exists and nothing else refers to it.
@@ -235,7 +244,7 @@ impl Image {
             // `VICTORY_IMAGE_BLOCKS=0` or a dedicated image: one allocation of
             // its own, which is what every image did before §10.
             mode if mode == MemoryMode::Dedicated || request.dedicated() => {
-                dedicated(device, image, &description, &requirements, index)
+                dedicated(device, image, &description, &requirements, index, requires_dedicated, driver_prefers_dedicated)
             }
             _ => match crate::blocks::place(device.device(), index, &request) {
                 Ok(placed) => Ok(Memory::Block(placed)),
@@ -442,14 +451,37 @@ impl Drop for Image {
     }
 }
 
+static DED_TARGET_REQ_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DED_TARGET_REQ_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DED_TARGET_PREF_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DED_TARGET_PREF_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DED_TARGET_OTHER_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DED_TARGET_OTHER_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Cumulative dedicated render-target/depth allocation breakdown by driver reason:
+/// `requires` (`requiresDedicatedAllocation`), `prefers` (advisory only), or `other` (size/caller/mode).
+pub fn dedicated_target_fields() -> [(&'static str, u64); 6] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        ("image_dedicated_target.requires_n", DED_TARGET_REQ_N.load(Relaxed)),
+        ("image_dedicated_target.requires_bytes", DED_TARGET_REQ_BYTES.load(Relaxed)),
+        ("image_dedicated_target.prefers_n", DED_TARGET_PREF_N.load(Relaxed)),
+        ("image_dedicated_target.prefers_bytes", DED_TARGET_PREF_BYTES.load(Relaxed)),
+        ("image_dedicated_target.other_n", DED_TARGET_OTHER_N.load(Relaxed)),
+        ("image_dedicated_target.other_bytes", DED_TARGET_OTHER_BYTES.load(Relaxed)),
+    ]
+}
+
 /// An allocation of the image's own: what every image had before §10, and
-/// what an image above 64 MiB or one that prefers it still gets.
+/// what an image above 64 MiB or one that requires/prefers it still gets.
 fn dedicated(
     device: &Device,
     image: vk::Image,
     description: &Description,
     requirements: &vk::MemoryRequirements,
     index: u32,
+    requires_dedicated: bool,
+    prefers_dedicated: bool,
 ) -> Result<Memory, String> {
     // `VUID-VkMemoryAllocateInfo-pNext-00639`: an allocation naming an image
     // is that image's alone, which is why `prefers_dedicated` and this path
@@ -474,9 +506,23 @@ fn dedicated(
     let _t = DEDICATED_ALLOC.time();
     // SAFETY: the size and index came from the driver's own requirements for
     // this image, which is the one `info` names.
-    unsafe { device.device().allocate_named(&allocate, if target { "image_dedicated_target" } else { "image_dedicated" }) }
+    let mem = unsafe { device.device().allocate_named(&allocate, if target { "image_dedicated_target" } else { "image_dedicated" }) }
         .map(Memory::Dedicated)
-        .map_err(|e| format!("vkAllocateMemory (image): {e}"))
+        .map_err(|e| format!("vkAllocateMemory (image): {e}"))?;
+    if target {
+        use std::sync::atomic::Ordering::Relaxed;
+        if requires_dedicated {
+            DED_TARGET_REQ_N.fetch_add(1, Relaxed);
+            DED_TARGET_REQ_BYTES.fetch_add(requirements.size, Relaxed);
+        } else if prefers_dedicated {
+            DED_TARGET_PREF_N.fetch_add(1, Relaxed);
+            DED_TARGET_PREF_BYTES.fetch_add(requirements.size, Relaxed);
+        } else {
+            DED_TARGET_OTHER_N.fetch_add(1, Relaxed);
+            DED_TARGET_OTHER_BYTES.fetch_add(requirements.size, Relaxed);
+        }
+    }
+    Ok(mem)
 }
 
 /// The memory type an image of `wanted` bits belongs in.

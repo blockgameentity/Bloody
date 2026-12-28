@@ -216,9 +216,14 @@ fn start() {
 fn run() {
     victory_core::topology::pin_background_worker();
     let mut me = QUEUE.worker();
+    let mut done = 0u64;
     loop {
         let slot = QUEUE.take(&mut me, || LINGER.on());
         look(slot, &mut me);
+        done = done.wrapping_add(1);
+        if done.is_multiple_of(64) && victory_core::slim::host_trim_v2() && victory_core::arena::trim_thread_due() {
+            victory_core::arena::trim_thread_v2();
+        }
     }
 }
 
