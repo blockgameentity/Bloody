@@ -1,0 +1,757 @@
+/// Zero-allocation, zero-trap SPIR-V optimization & CFG/dominator kernels:
+/// 1. `victory_blood_cfg_dom_intervals`: CSR Cooper-Harvey-Kennedy dominator tree + Euler-tour intervals.
+/// 2. `victory_blood_live_gate_init`: CSR epoch-stamped backward liveness for `hoist_gate::Gate::new`.
+/// 3. `victory_blood_live_gate_admit`: CSR epoch-stamped delta + cap check + commit for `hoist_gate::Gate::admit`.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`, no trap in a loop.
+namespace kernels
+
+const SPV_NONE: u32 = 0xffff_ffffu32
+const SPV_END_BIT: u32 = 0x8000_0000u32
+const SPV_BLK_MASK: u32 = 0x7fff_ffffu32
+
+@inline(always) @overflow(wrap)
+fn chk_intersect(idom: [u32], rpo: [u32], a_in: u32, b_in: u32) -> u32 {
+    let n = idom.len()
+    let rl = rpo.len()
+    let lim = if n < rl { n } else { rl }
+    let a = a_in
+    let b = b_in
+    while a != b {
+        let ai = a.to_u64()
+        let bi = b.to_u64()
+        if ai >= lim || bi >= lim {
+            return 0u32
+        }
+        let ra = rpo[ai]
+        let rb = rpo[bi]
+        while ra > rb {
+            if ai >= n {
+                return 0u32
+            }
+            let na = idom[ai]
+            if na == SPV_NONE || na == a {
+                return 0u32
+            }
+            a = na
+            ai = a.to_u64()
+            if ai >= lim {
+                return 0u32
+            }
+            ra = rpo[ai]
+        }
+        while rb > ra {
+            if bi >= n {
+                return 0u32
+            }
+            let nb = idom[bi]
+            if nb == SPV_NONE || nb == b {
+                return 0u32
+            }
+            b = nb
+            bi = b.to_u64()
+            if bi >= lim {
+                return 0u32
+            }
+            rb = rpo[bi]
+        }
+    }
+    a
+}
+
+/// Computes `idom` and half-open Euler-tour intervals `[span_start, span_end)` over a flat CSR graph.
+/// Matches `cfg_dom::Intervals::build` identically. Returns `1` on success, `0` on invalid bounds.
+@c_fn("victory_blood_cfg_dom_intervals", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cfg_dom_intervals(
+    reach: [u8],
+    pred_off: [u32],
+    pred_dst: [u32],
+    mut succ_off: [u32],
+    mut succ_dst: [u32],
+    mut cursor: [u32],
+    mut order: [u32],
+    mut rpo: [u32],
+    mut stack_u: [u32],
+    mut stack_i: [u32],
+    mut idom: [u32],
+    mut span_start: [u32],
+    mut span_end: [u32],
+) -> u32 {
+    let n = reach.len()
+    if n == 0 {
+        return 1u32
+    }
+    let e_cap = pred_dst.len()
+    if pred_off.len() < n + 1
+        || succ_off.len() < n + 1
+        || succ_dst.len() < e_cap
+        || cursor.len() < n
+        || order.len() < n
+        || rpo.len() < n
+        || stack_u.len() < n
+        || stack_i.len() < n
+        || idom.len() < n
+        || span_start.len() < n
+        || span_end.len() < n
+    {
+        return 0u32
+    }
+    // 1. Count out-degrees for reachable blocks (ignoring edges into node 0).
+    let i: u64 = 0
+    while i < n {
+        cursor[i] = 0u32
+        rpo[i] = SPV_NONE
+        idom[i] = SPV_NONE
+        span_start[i] = SPV_NONE
+        span_end[i] = SPV_NONE
+        i += 1
+    }
+    let v: u64 = 1
+    while v < n {
+        if reach[v] != 0u8 {
+            let ps = pred_off[v].to_u64()
+            let pe = pred_off[v + 1].to_u64()
+            if ps > pe || pe > e_cap {
+                return 0u32
+            }
+            let k = ps
+            while k < pe {
+                let p = pred_dst[k].to_u64()
+                if p >= n {
+                    return 0u32
+                }
+                cursor[p] = cursor[p] + 1u32
+                k += 1
+            }
+        }
+        v += 1
+    }
+    // Prefix sum into succ_off.
+    let acc: u32 = 0u32
+    i = 0
+    while i < n {
+        succ_off[i] = acc
+        let c = cursor[i]
+        cursor[i] = acc
+        acc = acc + c
+        i += 1
+    }
+    succ_off[n] = acc
+    if acc.to_u64() > e_cap {
+        return 0u32
+    }
+    // Fill succ_dst.
+    v = 1
+    while v < n {
+        if reach[v] != 0u8 {
+            let ps = pred_off[v].to_u64()
+            let pe = pred_off[v + 1].to_u64()
+            let k = ps
+            while k < pe {
+                let p = pred_dst[k].to_u64()
+                if p < n {
+                    let pos = cursor[p].to_u64()
+                    if pos < e_cap {
+                        succ_dst[pos] = v.to_u32()
+                    }
+                    cursor[p] = cursor[p] + 1u32
+                }
+                k += 1
+            }
+        }
+        v += 1
+    }
+
+    // 2. Iterative DFS from node 0 for reverse post-order (reuse rpo as seen flag: 0=seen, SPV_NONE=unseen).
+    let ord_len: u64 = 0
+    let sp: u64 = 1
+    stack_u[0] = 0u32
+    stack_i[0] = succ_off[0]
+    rpo[0] = 0u32
+    while sp > 0 {
+        let top = sp - 1
+        let u = stack_u[top].to_u64()
+        let cur = stack_i[top].to_u64()
+        if u < n {
+            let end_u = succ_off[u + 1].to_u64()
+            if cur < end_u && cur < e_cap {
+                stack_i[top] = (cur + 1).to_u32()
+                let w = succ_dst[cur].to_u64()
+                if w < n && rpo[w] == SPV_NONE {
+                    rpo[w] = 0u32
+                    if sp < n {
+                        stack_u[sp] = w.to_u32()
+                        stack_i[sp] = succ_off[w]
+                        sp += 1
+                    }
+                }
+            } else {
+                if ord_len < n {
+                    order[ord_len] = u.to_u32()
+                    ord_len += 1
+                }
+                sp = top
+            }
+        } else {
+            sp = top
+        }
+    }
+    // Reverse order[0..ord_len] in place.
+    let lo: u64 = 0
+    let hi: u64 = if ord_len > 0 { ord_len - 1 } else { 0 }
+    while lo < hi {
+        let tmp = order[lo]
+        order[lo] = order[hi]
+        order[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+    // Reset rpo to SPV_NONE and assign RPO indices.
+    i = 0
+    while i < n {
+        rpo[i] = SPV_NONE
+        i += 1
+    }
+    i = 0
+    while i < ord_len {
+        let u = order[i].to_u64()
+        if u >= n {
+            return 0u32
+        }
+        rpo[u] = i.to_u32()
+        i += 1
+    }
+
+    // 3. Cooper-Harvey-Kennedy immediate dominators.
+    idom[0] = 0u32
+    let changed = true
+    while changed {
+        changed = false
+        let oi: u64 = 1
+        while oi < ord_len {
+            let vb = order[oi].to_u64()
+            if vb < n {
+                let ps = pred_off[vb].to_u64()
+                let pe = pred_off[vb + 1].to_u64()
+                let new_d = SPV_NONE
+                let k = ps
+                while k < pe && k < e_cap {
+                    let p = pred_dst[k]
+                    let pi = p.to_u64()
+                    if pi < n && idom[pi] != SPV_NONE {
+                        if new_d == SPV_NONE {
+                            new_d = p
+                        } else {
+                            new_d = chk_intersect(idom, rpo, p, new_d)
+                        }
+                    }
+                    k += 1
+                }
+                if new_d != SPV_NONE && idom[vb] != new_d {
+                    idom[vb] = new_d
+                    changed = true
+                }
+            }
+            oi += 1
+        }
+    }
+
+    // 4. Build dominator-tree child CSR reusing succ_off/succ_dst/cursor.
+    i = 0
+    while i < n {
+        cursor[i] = 0u32
+        i += 1
+    }
+    v = 1
+    while v < n {
+        let d = idom[v].to_u64()
+        if d < n {
+            cursor[d] = cursor[d] + 1u32
+        }
+        v += 1
+    }
+    acc = 0u32
+    i = 0
+    while i < n {
+        succ_off[i] = acc
+        let c = cursor[i]
+        cursor[i] = acc
+        acc = acc + c
+        i += 1
+    }
+    succ_off[n] = acc
+    if acc.to_u64() > succ_dst.len() {
+        return 0u32
+    }
+    v = 1
+    while v < n {
+        let d = idom[v].to_u64()
+        if d < n {
+            let pos = cursor[d].to_u64()
+            if pos < succ_dst.len() {
+                succ_dst[pos] = v.to_u32()
+            }
+            cursor[d] = cursor[d] + 1u32
+        }
+        v += 1
+    }
+
+    // 5. Euler-tour half-open intervals [span_start, span_end) from root 0.
+    // Reuses stack_u (node) and stack_i (next child index).
+    let next_t: u32 = 0u32
+    sp = 1
+    stack_u[0] = 0u32
+    stack_i[0] = succ_off[0]
+    span_start[0] = next_t
+    next_t = next_t + 1u32
+    while sp > 0 {
+        let top = sp - 1
+        let u = stack_u[top].to_u64()
+        let cur = stack_i[top].to_u64()
+        if u < n {
+            let end_u = succ_off[u + 1].to_u64()
+            if cur < end_u && cur < succ_dst.len() {
+                stack_i[top] = (cur + 1).to_u32()
+                let c = succ_dst[cur].to_u64()
+                if c < n && sp < n {
+                    span_start[c] = next_t
+                    next_t = next_t + 1u32
+                    stack_u[sp] = c.to_u32()
+                    stack_i[sp] = succ_off[c]
+                    sp += 1
+                }
+            } else {
+                span_end[u] = next_t
+                sp = top
+            }
+        } else {
+            sp = top
+        }
+    }
+    1u32
+}
+
+/// Computes `top[0..n]` and `end[0..n]` and records `(blk, val_idx)` pairs for `live_end[b]`
+/// across all SSA values in a single call with zero heap allocations.
+/// Returns the total number of `(blk, val_idx)` pairs needed (if > `pair_blk.len()`, caller resizes
+/// `pair_blk`/`pair_val` and calls again after zeroing `top`/`end`), or `u64::MAX` on invalid input.
+@c_fn("victory_blood_live_gate_init", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_live_gate_init(
+    pred_off: [u32],
+    pred_dst: [u32],
+    val_def: [u32],
+    val_w: [u32],
+    use_off: [u32],
+    use_blk: [u32],
+    mut seen_top: [u32],
+    mut seen_end: [u32],
+    mut stack: [u32],
+    mut top: [u32],
+    mut end: [u32],
+    mut pair_blk: [u32],
+    mut pair_val: [u32],
+) -> u64 {
+    let n = top.len()
+    let m = val_def.len()
+    let e_cap = pred_dst.len()
+    let u_cap = use_blk.len()
+    let p_cap = pair_blk.len()
+    if n == 0
+        || pred_off.len() < n + 1
+        || end.len() < n
+        || seen_top.len() < n
+        || seen_end.len() < n
+        || stack.len() < n
+        || val_w.len() < m
+        || use_off.len() < m + 1
+        || pair_val.len() < p_cap
+    {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let gen: u32 = 0u32
+    let pair_n: u64 = 0
+
+    let vi: u64 = 0
+    while vi < m {
+        let w = val_w[vi]
+        let us = use_off[vi].to_u64()
+        let ue = use_off[vi + 1].to_u64()
+        if w != 0u32 && us < ue {
+            if ue > u_cap {
+                return 0xffff_ffff_ffff_ffffu64
+            }
+            let def = val_def[vi].to_u64()
+            if def >= n {
+                return 0xffff_ffff_ffff_ffffu64
+            }
+            // Fast path: skip values whose uses are all non-phi uses inside their own defining block.
+            let local_only = true
+            let ui = us
+            while ui < ue {
+                let raw = use_blk[ui]
+                if (raw & SPV_END_BIT) != 0u32 || raw.to_u64() != def {
+                    local_only = false
+                    break
+                }
+                ui += 1
+            }
+            if !local_only {
+                gen = gen + 1u32
+                if gen == 0u32 {
+                    let z: u64 = 0
+                    while z < n {
+                        seen_top[z] = 0u32
+                        seen_end[z] = 0u32
+                        z += 1
+                    }
+                    gen = 1u32
+                }
+                let sp: u64 = 0
+                let vi32 = vi.to_u32()
+                ui = us
+                while ui < ue {
+                    let raw = use_blk[ui]
+                    let is_end = (raw & SPV_END_BIT) != 0u32
+                    let b = (raw & SPV_BLK_MASK).to_u64()
+                    if b >= n {
+                        return 0xffff_ffff_ffff_ffffu64
+                    }
+                    if is_end && seen_end[b] != gen {
+                        seen_end[b] = gen
+                        end[b] = end[b] + w
+                        if pair_n < p_cap {
+                            pair_blk[pair_n] = b.to_u32()
+                            pair_val[pair_n] = vi32
+                        }
+                        pair_n += 1
+                    }
+                    if b != def && seen_top[b] != gen {
+                        seen_top[b] = gen
+                        top[b] = top[b] + w
+                        if sp < n {
+                            stack[sp] = b.to_u32()
+                            sp += 1
+                        }
+                    }
+                    ui += 1
+                }
+                while sp > 0 {
+                    sp -= 1
+                    let u = stack[sp].to_u64()
+                    if u < n {
+                        let ps = pred_off[u].to_u64()
+                        let pe = pred_off[u + 1].to_u64()
+                        let k = ps
+                        while k < pe && k < e_cap {
+                            let p = pred_dst[k].to_u64()
+                            if p < n {
+                                if seen_end[p] != gen {
+                                    seen_end[p] = gen
+                                    end[p] = end[p] + w
+                                    if pair_n < p_cap {
+                                        pair_blk[pair_n] = p.to_u32()
+                                        pair_val[pair_n] = vi32
+                                    }
+                                    pair_n += 1
+                                }
+                                if p != def && seen_top[p] != gen {
+                                    seen_top[p] = gen
+                                    top[p] = top[p] + w
+                                    if sp < n {
+                                        stack[sp] = p.to_u32()
+                                        sp += 1
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+        }
+        vi += 1
+    }
+    pair_n
+}
+
+/// Evaluates and (if under `cap`) commits a batch of signed liveness deltas for `hoist_gate::Gate::admit`.
+/// `ops` is stride-4: `[def, use_start, use_end, weight_i32_bits]` per op.
+/// `state` holds `[bfs_gen, delta_gen]`.
+/// Returns `1` if admitted and committed, `0` if refused (leaving `top`/`end`/`peak` untouched), `2` on invalid input.
+@c_fn("victory_blood_live_gate_admit", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_live_gate_admit(
+    pred_off: [u32],
+    pred_dst: [u32],
+    ops: [u32],
+    use_blk: [u32],
+    mut top: [u32],
+    mut end: [u32],
+    mut peak: [u32],
+    mut delta_top: [i64],
+    mut delta_end: [i64],
+    mut dgen_top: [u32],
+    mut dgen_end: [u32],
+    mut seen_top: [u32],
+    mut seen_end: [u32],
+    mut touched_top: [u32],
+    mut touched_end: [u32],
+    mut stack: [u32],
+    mut state: [u32],
+    cap: i64,
+) -> u32 {
+    let n = top.len()
+    let e_cap = pred_dst.len()
+    let u_cap = use_blk.len()
+    let ops_len = ops.len()
+    if n == 0
+        || pred_off.len() < n + 1
+        || end.len() < n
+        || peak.len() < n
+        || delta_top.len() < n
+        || delta_end.len() < n
+        || dgen_top.len() < n
+        || dgen_end.len() < n
+        || seen_top.len() < n
+        || seen_end.len() < n
+        || touched_top.len() < n
+        || touched_end.len() < n
+        || stack.len() < n
+        || state.len() < 2
+    {
+        return 2u32
+    }
+    let bfs_gen = state[0]
+    let dgen = state[1] + 1u32
+    if dgen == 0u32 {
+        let z: u64 = 0
+        while z < n {
+            dgen_top[z] = 0u32
+            dgen_end[z] = 0u32
+            z += 1
+        }
+        dgen = 1u32
+    }
+    let nt: u64 = 0
+    let ne: u64 = 0
+
+    let oi: u64 = 0
+    let ops_lim = if ops_len >= 4 { ops_len - 3 } else { 0 }
+    while oi < ops_lim {
+        let def = ops[oi].to_u64()
+        let us = ops[oi + 1].to_u64()
+        let ue = ops[oi + 2].to_u64()
+        let w_i64 = ops[oi + 3].to_i32().to_i64()
+        oi += 4
+        if w_i64 != 0i64 && us < ue {
+            if def >= n || ue > u_cap {
+                state[0] = bfs_gen
+                state[1] = dgen
+                return 2u32
+            }
+            // Skip pure single-block non-phi ranges.
+            let local_only = true
+            let ui = us
+            while ui < ue {
+                let raw = use_blk[ui]
+                if (raw & SPV_END_BIT) != 0u32 || raw.to_u64() != def {
+                    local_only = false
+                    break
+                }
+                ui += 1
+            }
+            if !local_only {
+                bfs_gen = bfs_gen + 1u32
+                if bfs_gen == 0u32 {
+                    let z: u64 = 0
+                    while z < n {
+                        seen_top[z] = 0u32
+                        seen_end[z] = 0u32
+                        z += 1
+                    }
+                    bfs_gen = 1u32
+                }
+                let sp: u64 = 0
+                ui = us
+                while ui < ue {
+                    let raw = use_blk[ui]
+                    let is_end = (raw & SPV_END_BIT) != 0u32
+                    let b = (raw & SPV_BLK_MASK).to_u64()
+                    if b >= n {
+                        state[0] = bfs_gen
+                        state[1] = dgen
+                        return 2u32
+                    }
+                    if is_end && seen_end[b] != bfs_gen {
+                        seen_end[b] = bfs_gen
+                        if dgen_end[b] != dgen {
+                            dgen_end[b] = dgen
+                            delta_end[b] = w_i64
+                            if ne < n {
+                                touched_end[ne] = b.to_u32()
+                                ne += 1
+                            }
+                        } else {
+                            delta_end[b] = delta_end[b] + w_i64
+                        }
+                    }
+                    if b != def && seen_top[b] != bfs_gen {
+                        seen_top[b] = bfs_gen
+                        if dgen_top[b] != dgen {
+                            dgen_top[b] = dgen
+                            delta_top[b] = w_i64
+                            if nt < n {
+                                touched_top[nt] = b.to_u32()
+                                nt += 1
+                            }
+                        } else {
+                            delta_top[b] = delta_top[b] + w_i64
+                        }
+                        if sp < n {
+                            stack[sp] = b.to_u32()
+                            sp += 1
+                        }
+                    }
+                    ui += 1
+                }
+                while sp > 0 {
+                    sp -= 1
+                    let u = stack[sp].to_u64()
+                    if u < n {
+                        let ps = pred_off[u].to_u64()
+                        let pe = pred_off[u + 1].to_u64()
+                        let k = ps
+                        while k < pe && k < e_cap {
+                            let p = pred_dst[k].to_u64()
+                            if p < n {
+                                if seen_end[p] != bfs_gen {
+                                    seen_end[p] = bfs_gen
+                                    if dgen_end[p] != dgen {
+                                        dgen_end[p] = dgen
+                                        delta_end[p] = w_i64
+                                        if ne < n {
+                                            touched_end[ne] = p.to_u32()
+                                            ne += 1
+                                        }
+                                    } else {
+                                        delta_end[p] = delta_end[p] + w_i64
+                                    }
+                                }
+                                if p != def && seen_top[p] != bfs_gen {
+                                    seen_top[p] = bfs_gen
+                                    if dgen_top[p] != dgen {
+                                        dgen_top[p] = dgen
+                                        delta_top[p] = w_i64
+                                        if nt < n {
+                                            touched_top[nt] = p.to_u32()
+                                            nt += 1
+                                        }
+                                    } else {
+                                        delta_top[p] = delta_top[p] + w_i64
+                                    }
+                                    if sp < n {
+                                        stack[sp] = p.to_u32()
+                                        sp += 1
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state[0] = bfs_gen
+    state[1] = dgen
+
+    // Check cap (exact parity with hoist_gate.rs lines 253-256).
+    let ti: u64 = 0
+    while ti < nt {
+        let b = touched_top[ti].to_u64()
+        if b < n {
+            let by = delta_top[b]
+            if by > 0i64 {
+                let t_now = top[b].to_i64()
+                if t_now + by > cap {
+                    return 0u32
+                }
+                let e_by = if dgen_end[b] == dgen { delta_end[b] } else { by }
+                let min_be = if by < e_by { by } else { e_by }
+                if min_be > 0i64 && peak[b].to_i64() + min_be > cap {
+                    return 0u32
+                }
+            }
+        }
+        ti += 1
+    }
+    let ei: u64 = 0
+    while ei < ne {
+        let b = touched_end[ei].to_u64()
+        if b < n {
+            let by = delta_end[b]
+            if by > 0i64 && end[b].to_i64() + by > cap {
+                return 0u32
+            }
+        }
+        ei += 1
+    }
+
+    // Commit top, end, and peak (exact parity with hoist_gate.rs lines 258-269).
+    ti = 0
+    while ti < nt {
+        let b = touched_top[ti].to_u64()
+        if b < n {
+            let v = top[b].to_i64() + delta_top[b]
+            top[b] = if v > 0i64 { v.to_u32() } else { 0u32 }
+        }
+        ti += 1
+    }
+    ei = 0
+    while ei < ne {
+        let b = touched_end[ei].to_u64()
+        if b < n {
+            let by = delta_end[b]
+            let v_end = end[b].to_i64() + by
+            let new_end = if v_end > 0i64 { v_end.to_u32() } else { 0u32 }
+            end[b] = new_end
+            let has_t = dgen_top[b] == dgen
+            let t_by = if has_t { delta_top[b] } else { 0i64 }
+            let through = if by < t_by { by } else { t_by }
+            let p_val = peak[b].to_i64()
+            if through > 0i64 {
+                p_val = p_val + through
+            } else if has_t && t_by < 0i64 && by < 0i64 {
+                let drop_by = if by > t_by { by } else { t_by }
+                p_val = p_val + drop_by
+            }
+            let new_peak = if p_val > 0i64 { p_val.to_u32() } else { 0u32 }
+            let new_top = top[b]
+            if new_top > new_peak {
+                new_peak = new_top
+            }
+            if new_end > new_peak {
+                new_peak = new_end
+            }
+            peak[b] = new_peak
+        }
+        ei += 1
+    }
+    1u32
+}
+
+extern service SpirvOptSyms {
+    @c_symbol("victory_blood_cfg_dom_intervals")
+    fn cfg_dom_intervals() -> std.ffi.CFn<fn([u8], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_live_gate_init")
+    fn live_gate_init() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u64>
+    @c_symbol("victory_blood_live_gate_admit")
+    fn live_gate_admit() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [i64], mut [i64], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], i64) -> u32>
+}
+
+/// Roots the `@c_fn` symbols in the staticlib.
+@export("victory_blood_spirv_opt_anchor")
+pub fn victory_blood_spirv_opt_anchor() -> u64 needs { SpirvOptSyms } {
+    std.ffi.CFn.raw(SpirvOptSyms.cfg_dom_intervals())
+        ^ std.ffi.CFn.raw(SpirvOptSyms.live_gate_init())
+        ^ std.ffi.CFn.raw(SpirvOptSyms.live_gate_admit())
+}

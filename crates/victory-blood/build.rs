@@ -46,6 +46,7 @@ fn main() {
         "vk_sanitize.blood",
         "bcpack.blood",
         "spirv_dce.blood",
+        "spirv_opt.blood",
         "core_fast.blood",
         "spirv_scan.blood",
         "mapped_diff.blood",

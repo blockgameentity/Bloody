@@ -74,7 +74,7 @@ fn types_cost_their_dwords() {
 fn the_cap_is_the_worst_the_function_already_had() {
     let g = gate(&diamond(2, false), diamond_preds(), None);
     assert_eq!(g.cap(), 9, "two vectors and a");
-    assert_eq!((g.top[1], g.end[1], g.top[3]), (9, 8, 8));
+    assert_eq!((g.top()[1], g.end()[1], g.top()[3]), (9, 8, 8));
 }
 
 /// `a` dies in the arms, so the sum takes its place: nothing is added.
@@ -82,7 +82,7 @@ fn the_cap_is_the_worst_the_function_already_had() {
 fn a_merge_that_frees_its_operand_is_taken_at_the_cap() {
     let mut g = gate(&diamond(2, false), diamond_preds(), None);
     assert!(g.admit(0, None, &ARMS, &[10, K]));
-    assert_eq!((g.end[0], g.top[1], g.top[2]), (9, 9, 9), "one dword in, one out");
+    assert_eq!((g.end()[0], g.top()[1], g.top()[2]), (9, 9, 9), "one dword in, one out");
 }
 
 /// `a` is read after the arms, so both stay live through them.
@@ -93,10 +93,10 @@ fn a_merge_that_only_adds_is_refused_at_the_cap() {
     let peak = g.cap();
     let mut tight = gate(&blocks, diamond_preds(), Some(9));
     assert!(!tight.admit(0, None, &ARMS, &[10, K]));
-    assert_eq!((tight.end[0], tight.top[1]), (9, 9), "a refused merge books nothing");
+    assert_eq!((tight.end()[0], tight.top()[1]), (9, 9), "a refused merge books nothing");
     assert_eq!(peak, 10, "a, its sum and the vectors meet inside an arm already");
     assert!(g.admit(0, None, &ARMS, &[10, K]));
-    assert_eq!((g.end[0], g.top[1]), (10, 10));
+    assert_eq!((g.end()[0], g.top()[1]), (10, 10));
 }
 
 /// Two merges fit one at a time, not together: the first is booked.
@@ -122,7 +122,7 @@ fn a_value_read_in_a_loop_is_live_around_it() {
         (103, vec![op(Op::Return, &[])]),
     ];
     let g = gate(&blocks, vec![vec![], vec![0, 2], vec![1], vec![1]], None);
-    assert_eq!((&g.top[..], &g.end[..]), (&[0, 1, 1, 0][..], &[1, 1, 1, 0][..]));
+    assert_eq!((g.top(), g.end()), (&[0, 1, 1, 0][..], &[1, 1, 1, 0][..]));
 }
 
 /// A phi reads at the end of the block it names, not at the top of its own.
@@ -131,5 +131,5 @@ fn a_phi_reads_at_the_end_of_its_predecessor() {
     let mut blocks = diamond(0, false);
     blocks[3].1.insert(0, op(Op::Phi, &[U32, 75, 21, 101, 31, 102]));
     let g = gate(&blocks, diamond_preds(), None);
-    assert_eq!((g.end[1], g.end[2], g.top[3]), (1, 1, 0));
+    assert_eq!((g.end()[1], g.end()[2], g.top()[3]), (1, 1, 0));
 }

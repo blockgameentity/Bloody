@@ -163,6 +163,7 @@ mod late_fold_parts;
 pub(crate) mod sass_slim;
 pub(crate) mod uncalled;
 mod hoist_gate;
+mod hoist_gate_blood;
 pub(crate) mod lca_hoist;
 #[cfg(test)]
 mod tests_lca_hoist;

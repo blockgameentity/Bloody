@@ -39,3 +39,11 @@ blood/build-toolchain.sh
    - Extended `x86_f32_reg_bounds` to propagate bounds through `LaneBinary.FloatMul` (non-negative constant splat factor) and `LaneOp.Fma` (non-negative constant splat factor + finite constant splat addend), evaluated in `f64` and capped to `[-2^31, 2147483520]`.
    - Added `x86_i32_vec_in_range`, `x86_has_avx2` (gating strictly on AVX2, failing closed on AVX1-only/generic targets), and `maybe_push_vec_narrow_array` (in `push_place_op` `.MakeTuple`, between `maybe_push_vec_cast_array` and `maybe_push_vec_shuffle_array`): folds proven in-range `[u8; 32]`, `[i8; 32]`, `[u16; 16]`, `[i16; 16]` built from `i32x8`/`u32x8` `IntTrunc` lanes into `@llvm.x86.avx2.pack{u,s}sdw` + `pack{u,s}swb` + `vpermd` (`[0,4,1,5,2,6,3,7]`) or `vpermq` (`[0,2,1,3]`), replacing LLVM 23's 13-instruction `vpshufb` + 3× `vpermd` + 3× `vpblendd` lowering with 4 instructions.
    - Attached LLVM 23 `range(i32 0, 16)` to `@llvm.x86.sse.movmsk.ps` and `@llvm.x86.avx.movmsk.pd.256` call sites in `emit_lane_movemask`.
+
+7. **Native atomics (`lock cmpxchg16b`), unaligned loads/stores, address prefetch, AVX2 `vmovmskps` (`w == 8`)** (`std/core.blood`, `compiler/bir/symbol_id.blood`, `compiler/llvm/{calls,llvm_body,simd/movemask}.blood`)
+   - Added 11 intrinsics (`prefetch_read_addr`, `atomic_load_{slice_u32,u32,u64}_acq`, `atomic_cas_{u64,u128}_acqrel`, `atomic_fetch_or_u64_seqcst`, `unaligned_{load,store}_{u32,u64}`), lowering `atomic_cas_u128_acqrel` directly to LLVM `cmpxchg ptr, i128, i128 acq_rel acquire, align 16`.
+   - Added direct AVX2 `llvm.x86.avx.movmsk.ps.256` lowering for `w == 8`.
+
+8. **Cold sentinel early-return branch weights** (`compiler/llvm/metadata.blood`, `compiler/llvm/body/function.blood`)
+   - Adds `cold_sentinel_return_prof(blocks, i)` reusing reserved `!0` / `!1` (`cold_branch_prof`) on unweighed `Branch` terminators where exactly one target is a side-effect-free constant-sentinel return (`0` / `u32::MAX` / `u64::MAX`) and the other continues execution (non-`Return`).
+   - Prevents LLVM `LoopVectorize` and block placement from bloating zero-trap early-return bounds guards in hot loops; turned `cfg_dom_intervals` on `1309k.spv` from 0.86× to 1.08× vs matched safe Rust and lifted `live_gate_init` from 1.12× to 1.13–1.29× vs matched safe Rust (14.7–17.5× vs live Rust).

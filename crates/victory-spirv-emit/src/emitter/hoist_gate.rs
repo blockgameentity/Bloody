@@ -101,6 +101,15 @@ struct Live {
 }
 
 pub(super) struct Gate {
+    inner: GateInner,
+}
+
+enum GateInner {
+    Blood(super::hoist_gate_blood::FastGate),
+    Slow(SlowGate),
+}
+
+struct SlowGate {
     preds: Vec<Vec<usize>>,
     words: HashMap<u32, u32>,
     def: HashMap<u32, usize>,
@@ -127,9 +136,76 @@ fn def_of(words: &[u32]) -> Option<u32> {
 }
 
 impl Gate {
+    #[cfg(test)]
+    pub(super) fn new_slow<'a, I>(widths: &Widths, blocks: &[(u32, I)], preds: Vec<Vec<usize>>, cap: Option<u32>) -> Gate
+    where
+        I: Clone + DoubleEndedIterator<Item = &'a [u32]> + ExactSizeIterator,
+    {
+        Gate { inner: GateInner::Slow(SlowGate::new(widths, blocks, preds, cap)) }
+    }
+
     /// `blocks`: the label and the instructions of each block, terminator included. `cap`: that of the pass's
     /// first round; `None` takes the function's own worst block.
     pub(super) fn new<'a, I>(widths: &Widths, blocks: &[(u32, I)], preds: Vec<Vec<usize>>, cap: Option<u32>) -> Gate
+    where
+        I: Clone + DoubleEndedIterator<Item = &'a [u32]> + ExactSizeIterator,
+    {
+        let pct = knob("HG_PCT", 100);
+        if let Some(fast) = super::hoist_gate_blood::FastGate::new(&widths.words, blocks, &preds, cap, pct) {
+            return Gate { inner: GateInner::Blood(fast) };
+        }
+        Gate { inner: GateInner::Slow(SlowGate::new(widths, blocks, preds, cap)) }
+    }
+
+    #[cfg(test)]
+    pub(super) fn top_eq(&self, other: &Self) -> bool {
+        self.top() == other.top() && self.end() == other.end() && self.peak() == other.peak()
+    }
+
+    #[cfg(test)]
+    fn top(&self) -> &[u32] {
+        match &self.inner {
+            GateInner::Blood(g) => g.top_slice(),
+            GateInner::Slow(g) => &g.top,
+        }
+    }
+
+    #[cfg(test)]
+    fn end(&self) -> &[u32] {
+        match &self.inner {
+            GateInner::Blood(g) => g.end_slice(),
+            GateInner::Slow(g) => &g.end,
+        }
+    }
+
+    #[cfg(test)]
+    fn peak(&self) -> &[u32] {
+        match &self.inner {
+            GateInner::Blood(g) => g.peak_slice(),
+            GateInner::Slow(g) => &g.peak,
+        }
+    }
+
+    /// The most dwords a merge may leave live at one place.
+    pub(super) fn cap(&self) -> u32 {
+        match &self.inner {
+            GateInner::Blood(g) => g.cap(),
+            GateInner::Slow(g) => g.cap,
+        }
+    }
+
+    /// Whether the copies `list` (block, position, result) of one expression over `args` may become one at the end of
+    /// block `home`, or stay the copy `keep` already in `home`. Books the merge when it may.
+    pub(super) fn admit(&mut self, home: usize, keep: Option<u32>, list: &[(usize, usize, u32)], args: &[u32]) -> bool {
+        match &mut self.inner {
+            GateInner::Blood(g) => g.admit(home, keep, list, args),
+            GateInner::Slow(g) => g.admit(home, keep, list, args),
+        }
+    }
+}
+
+impl SlowGate {
+    fn new<'a, I>(widths: &Widths, blocks: &[(u32, I)], preds: Vec<Vec<usize>>, cap: Option<u32>) -> SlowGate
     where
         I: Clone + DoubleEndedIterator<Item = &'a [u32]> + ExactSizeIterator,
     {
@@ -165,7 +241,7 @@ impl Gate {
                 }
             }
         }
-        let mut g = Gate { preds, words, def, uses, top: vec![0; n], end: vec![0; n], peak: vec![0; n], cap: 0 };
+        let mut g = SlowGate { preds, words, def, uses, top: vec![0; n], end: vec![0; n], peak: vec![0; n], cap: 0 };
         let mut live_end: Vec<HashSet<u32>> = vec![HashSet::new(); n];
         for (&id, list) in &g.uses {
             let (w, d) = (g.words[&id], g.def[&id]);
@@ -201,14 +277,9 @@ impl Gate {
         g
     }
 
-    /// The most dwords a merge may leave live at one place.
-    pub(super) fn cap(&self) -> u32 {
-        self.cap
-    }
-
     /// Whether the copies `list` (block, position, result) of one expression over `args` may become one at the end of
     /// block `home`, or stay the copy `keep` already in `home`. Books the merge when it may.
-    pub(super) fn admit(&mut self, home: usize, keep: Option<u32>, list: &[(usize, usize, u32)], args: &[u32]) -> bool {
+    fn admit(&mut self, home: usize, keep: Option<u32>, list: &[(usize, usize, u32)], args: &[u32]) -> bool {
         let canon = keep.unwrap_or(list[0].2);
         let w = self.words.get(&canon).copied().unwrap_or(0) as i64;
         let merged: Vec<(usize, usize)> =

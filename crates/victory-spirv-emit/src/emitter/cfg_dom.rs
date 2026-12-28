@@ -119,6 +119,14 @@ pub(crate) struct Intervals(Vec<(usize, usize)>);
 
 impl Intervals {
     pub(crate) fn build(reach: &[bool], preds: &[Vec<usize>]) -> (Self, Vec<Vec<usize>>, Vec<usize>) {
+        if let Some((spans, idom)) = super::hoist_gate_blood::cfg_dom_intervals(reach, preds) {
+            let children = dom_children(&idom);
+            return (Self(spans), children, idom);
+        }
+        Self::build_slow(reach, preds)
+    }
+
+    pub(super) fn build_slow(reach: &[bool], preds: &[Vec<usize>]) -> (Self, Vec<Vec<usize>>, Vec<usize>) {
         let (idom, _) = forward_tree(reach, preds);
         let children = dom_children(&idom);
         (Self::from_root(&children, 0), children, idom)

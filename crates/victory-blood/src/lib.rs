@@ -33,6 +33,7 @@ pub mod spirv_cost;
 pub mod vk_sanitize;
 pub mod bcpack;
 pub mod spirv_dce;
+pub mod spirv_opt;
 pub mod core_fast;
 pub mod spirv_scan;
 pub mod mapped_diff;
