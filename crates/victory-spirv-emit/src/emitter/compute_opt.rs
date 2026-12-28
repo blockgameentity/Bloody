@@ -292,7 +292,7 @@ pub(super) fn visit_value_uses(op: u16, ops: &[u32], mut f: impl FnMut(u32)) -> 
 
 pub(super) fn rewrite_value_uses(op: u16, ops: &mut [u32], mut f: impl FnMut(u32) -> u32) -> bool {
     if u32::from(op) == Op::Switch as u32 {
-        if let Some(sel) = ops.get_mut(0) {
+        if let Some(sel) = ops.first_mut() {
             *sel = f(*sel);
         }
         return true;
