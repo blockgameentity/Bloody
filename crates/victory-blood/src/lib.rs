@@ -35,6 +35,7 @@ pub mod core_fast;
 pub mod spirv_scan;
 pub mod mapped_diff;
 pub mod dirty_fold;
+pub mod hazard_scan;
 pub mod xma;
 
 pub use tile_fast::tile_fast;

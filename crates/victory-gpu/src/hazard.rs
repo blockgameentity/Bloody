@@ -286,7 +286,7 @@ impl SampledKeyShard {
 
 #[repr(align(64))]
 struct SampledBucketShard {
-    map: RwLock<Option<FxHashMap<u64, Vec<(usize, u64, u64)>>>>,
+    map: RwLock<Option<FxHashMap<u64, crate::hazard_scan::BucketList>>>,
     count: AtomicUsize,
 }
 
@@ -326,7 +326,7 @@ fn sampled_buckets_add(key: usize, start: u64, end: u64) {
         let shard = &SAMPLED_BUCKETS[sampled_bucket_shard_idx(b)];
         let mut guard = shard.map.write();
         let map = guard.get_or_insert_with(FxHashMap::default);
-        map.entry(b).or_default().push((key, start, end));
+        map.entry(b).or_default().push(key, start, end);
         shard.count.store(map.len(), std::sync::atomic::Ordering::Release);
     }
 }
@@ -346,7 +346,7 @@ fn sampled_buckets_remove(key: usize, start: u64, end: u64) {
         if let Some(map) = guard.as_mut()
             && let Some(list) = map.get_mut(&b)
         {
-            list.retain(|&(k, s, e)| !(k == key && s == start && e == end));
+            list.retain_not(key, start, end);
             if list.is_empty() {
                 map.remove(&b);
                 shard.count.store(map.len(), std::sync::atomic::Ordering::Release);
@@ -417,15 +417,16 @@ fn sampled_overlaps(start: u64, end: u64, exclude_key: usize) -> SmallVec<[Found
         }
         let guard = shard.map.read();
         if let Some(list) = guard.as_ref().and_then(|m| m.get(&b)) {
-            for &(k, s, e) in list {
-                if k != exclude_key && s < end && e > start {
-                    if let Some(set) = seen.as_mut()
-                        && !set.insert(k)
-                    {
-                        continue;
+            if let Some(set) = seen.as_mut() {
+                let mut hits: SmallVec<[usize; 8]> = SmallVec::new();
+                list.collect_overlaps(exclude_key, start, end, &mut hits);
+                for k in hits {
+                    if set.insert(k) {
+                        candidates.push(k);
                     }
-                    candidates.push(k);
                 }
+            } else {
+                list.collect_overlaps(exclude_key, start, end, &mut candidates);
             }
         }
     }
@@ -464,7 +465,7 @@ fn sampled_has_overlap(start: u64, end: u64, exclude_key: usize) -> bool {
         }
         let guard = shard.map.read();
         if let Some(list) = guard.as_ref().and_then(|m| m.get(&b))
-            && list.iter().any(|&(k, s, e)| k != exclude_key && s < end && e > start)
+            && list.has_overlap(exclude_key, start, end)
         {
             return true;
         }

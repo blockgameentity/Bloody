@@ -5,6 +5,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-env-changed=BLOOD");
+    println!("cargo::rerun-if-env-changed=BLOOD_BIN");
     println!("cargo::rerun-if-env-changed=BLOOD_CC");
     println!("cargo::rerun-if-env-changed=BLOOD_LD");
     println!("cargo::rerun-if-env-changed=BLOOD_CPU");
@@ -48,14 +49,19 @@ fn main() {
         "mapped_diff.blood",
         "dirty_fold.blood",
         "xma_imdct.blood",
+        "hazard_scan.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let home = std::env::var("HOME").unwrap();
     let patched = format!("{home}/.blood/toolchains/v0.0.25-bloody/blood");
-    let (blood, use_local) = match std::env::var("BLOOD") {
-        Ok(b) => (b, std::env::var("BLOOD_TOOLCHAIN").is_err() && patched == std::env::var("BLOOD").unwrap_or_default()),
+    let (blood, use_local) = match std::env::var("BLOOD_BIN").or_else(|_| std::env::var("BLOOD")) {
+        Ok(b) => {
+            let sibling_store = PathBuf::from(&b).parent().map(|d| d.join("std-store")).is_some_and(|p| p.exists());
+            let local = std::env::var("BLOOD_TOOLCHAIN").is_err() && (patched == b || sibling_store);
+            (b, local)
+        }
         Err(_) if std::path::Path::new(&patched).exists() => (patched, true),
         Err(_) => (format!("{home}/.blood/bin/blood"), false),
     };

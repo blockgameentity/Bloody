@@ -1291,7 +1291,104 @@ priv fn f32_const_scalar(
     }
 }
 
-/// Extracts a finite `f32` constant splat from vector register `reg`.
+/// Extracts a finite `f32` scalar constant from `reg` inside `insts` (including `Unary.FloatNeg`
+/// and same-block `Copy`/whole-slot chains).
+priv fn f32_const_scalar_in(
+    insts: Vec<BirInst>, at_idx: u64, reg: u32, depth: u32,
+) -> Option<f32> {
+    if depth == 0u32 { return .None }
+    let cur = reg
+    let limit = at_idx
+    for _ in 0..8 {
+        let found: Option<u64> = .None
+        let i = limit
+        while i > 0u64 {
+            i -= 1u64
+            match insts[i].op {
+                .Const { dst, .. } | .Unary { dst, .. } | .Copy { dst, .. }
+                    | .LoadPlace { dst, .. } if dst == cur => { found = .Some(i); break }
+                _ => ()
+            }
+        }
+        let .Some(idx) = found else { return .None }
+        match insts[idx].op {
+            .Const { dst, value: .Scalar { scalar: .F32, bits } } if dst == cur => {
+                let b = bits.to_u32()
+                if (b & 0x7f80_0000u32) == 0x7f80_0000u32 { return .None }
+                return .Some(std.f32.from_bits(b))
+            }
+            .Unary { dst, op: .FloatNeg, src, .. } if dst == cur => {
+                let v = f32_const_scalar_in(insts, idx, src, depth - 1u32)?
+                return .Some(-v)
+            }
+            .Copy { dst, src } if dst == cur => { cur = src; limit = idx }
+            .LoadPlace { dst, place } if dst == cur && place.projections.len() == 0u64 => {
+                let .Some((si, ssrc)) = f32_slot_last_store(insts, idx, place.root) else {
+                    return .None
+                }
+                cur = ssrc; limit = si
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Returns the constant splat value of `slot` when `slot` has exactly one whole-slot `StorePlace`
+/// across the whole function, is never partially written, taken, swapped, or lent, and stores a
+/// finite `f32` `LaneSplat` constant. Soundly handles hoisted `let zero = f32x8.splat(0.0)`
+/// outside loops.
+priv fn f32_slot_unique_const_splat(c: FnCtx, slot: u32) -> Option<f32> {
+    let found_blk: Option<u64> = .None
+    let found_idx: u64 = 0u64
+    let found_src: u32 = 0u32
+    for bi in 0..c.f.blocks.len() {
+        let binsts = c.f.blocks[bi].insts
+        for ii in 0..binsts.len() {
+            match binsts[ii].op {
+                .StorePlace { place, src } if place.root == slot => {
+                    if place.projections.len() != 0u64 || found_blk is .Some { return .None }
+                    found_blk = .Some(bi)
+                    found_idx = ii
+                    found_src = src
+                }
+                .TakeSlot { slot: ts, .. } if ts == slot => return .None
+                .LendPlace { place, .. } if place.root == slot => return .None
+                .SwapPlaces { a, b } if a.root == slot || b.root == slot => return .None
+                _ => ()
+            }
+        }
+    }
+    let .Some(bi) = found_blk else { return .None }
+    let binsts = c.f.blocks[bi].insts
+    let cur = found_src
+    let limit = found_idx
+    for _ in 0..8 {
+        let def: Option<u64> = .None
+        let i = limit
+        while i > 0u64 {
+            i -= 1u64
+            match binsts[i].op {
+                .LaneSplat { dst, .. } | .Unary { dst, .. } | .Copy { dst, .. } if dst == cur => {
+                    def = .Some(i); break
+                }
+                _ => ()
+            }
+        }
+        let .Some(idx) = def else { return .None }
+        match binsts[idx].op {
+            .LaneSplat { dst, src, .. } if dst == cur => {
+                return f32_const_scalar_in(binsts, idx, src, 4u32)
+            }
+            .Copy { dst, src } if dst == cur => { cur = src; limit = idx }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Extracts a finite `f32` constant splat from vector register `reg`, falling back to
+/// [[f32_slot_unique_const_splat]] for hoisted loop-invariant splats.
 priv fn f32_splat_const(
     c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, reg: u32,
 ) -> Option<f32> {
@@ -1301,6 +1398,9 @@ priv fn f32_splat_const(
         .Unary { dst, op: .FloatNeg, src, .. } if dst == r => {
             let v = f32_splat_const(c, mut fe, insts, idx, src)?
             .Some(-v)
+        }
+        .LoadPlace { dst, place } if dst == r && place.projections.len() == 0u64 => {
+            f32_slot_unique_const_splat(c, place.root)
         }
         _ => .None
     }
@@ -1405,6 +1505,59 @@ priv fn x86_f32_reg_bounds(
                 _ => .None
             }
             F32VecBounds { lo, hi, no_nan: ab.no_nan && bb.no_nan }
+        }
+        .LaneBinary { dst: d, op: .FloatMul, lhs, rhs, .. } if d == r => {
+            let (xb, kb) = if f32_splat_const(c, mut fe, insts, idx, rhs) is .Some(k) && k >= 0.0f32 {
+                (x86_f32_reg_bounds(c, mut fe, insts, idx, lhs, depth - 1u32), k)
+            } else if f32_splat_const(c, mut fe, insts, idx, lhs) is .Some(k) && k >= 0.0f32 {
+                (x86_f32_reg_bounds(c, mut fe, insts, idx, rhs, depth - 1u32), k)
+            } else {
+                return f32_vec_bounds_unknown()
+            }
+            let kf = kb.to_f64()
+            let lo: Option<f32> = match xb.lo {
+                .Some(a) => {
+                    let p = a.to_f64() * kf
+                    if p >= -2147483648.0 && p <= 2147483520.0 { .Some(p.to_f32()) } else { .None }
+                }
+                _ => .None
+            }
+            let hi: Option<f32> = match xb.hi {
+                .Some(a) => {
+                    let p = a.to_f64() * kf
+                    if p >= -2147483648.0 && p <= 2147483520.0 { .Some(p.to_f32()) } else { .None }
+                }
+                _ => .None
+            }
+            F32VecBounds { lo, hi, no_nan: xb.no_nan }
+        }
+        .LaneOp { dst: .Some(d), kind: .Fma, args, .. } if d == r && args.len() == 3u64 => {
+            let (xb, kb) = if f32_splat_const(c, mut fe, insts, idx, args[1]) is .Some(k) && k >= 0.0f32 {
+                (x86_f32_reg_bounds(c, mut fe, insts, idx, args[0], depth - 1u32), k)
+            } else if f32_splat_const(c, mut fe, insts, idx, args[0]) is .Some(k) && k >= 0.0f32 {
+                (x86_f32_reg_bounds(c, mut fe, insts, idx, args[1], depth - 1u32), k)
+            } else {
+                return f32_vec_bounds_unknown()
+            }
+            let .Some(kc) = f32_splat_const(c, mut fe, insts, idx, args[2]) else {
+                return f32_vec_bounds_unknown()
+            }
+            let kf = kb.to_f64(); let cf = kc.to_f64()
+            let lo: Option<f32> = match xb.lo {
+                .Some(a) => {
+                    let p = a.to_f64() * kf + cf
+                    if p >= -2147483648.0 && p <= 2147483520.0 { .Some(p.to_f32()) } else { .None }
+                }
+                _ => .None
+            }
+            let hi: Option<f32> = match xb.hi {
+                .Some(a) => {
+                    let p = a.to_f64() * kf + cf
+                    if p >= -2147483648.0 && p <= 2147483520.0 { .Some(p.to_f32()) } else { .None }
+                }
+                _ => .None
+            }
+            F32VecBounds { lo, hi, no_nan: xb.no_nan }
         }
         _ => f32_vec_bounds_unknown()
     }
@@ -1996,6 +2149,187 @@ priv fn maybe_push_vec_shuffle_array(
     true
 }
 
+/// Proves that an `<8 x i32>` / `<8 x u32>` register defined at or before `cur_idx` in `insts`
+/// has every lane within `[want_lo, want_hi]` (inclusive), inspecting the producing `MakeTuple`
+/// of 8 `f32 -> i32`/`u32` saturating casts via [[x86_f32_srcs_bounds]].
+priv fn x86_i32_vec_in_range(
+    c: FnCtx, mut fe: FnEmitter, m: BirModule, insts: Vec<BirInst>, cur_idx: u64, reg: u32,
+    want_lo: f32, want_hi_excl: f32,
+) -> bool {
+    let .Some((idx, r)) = f32_resolve_reg(c, mut fe, insts, cur_idx, reg) else { return false }
+    let .MakeTuple { dst, elems, .. } = insts[idx].op else { return false }
+    if dst != r || elems.len() != 8u64 { return false }
+    let srcs: Vec<u32> = Vec.with_capacity(8u64)
+    for k in 0..8u64 {
+        let er = elems[k]
+        let .Some(cpos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, er) else { return false }
+        let .Cast { dst: cdst, src_ty, dst_ty, kind, src } = insts[cpos.index].op else { return false }
+        if cdst != er || src_ty.to_u64() >= m.types.len() || dst_ty.to_u64() >= m.types.len() { return false }
+        let ok = match (kind, m.types[src_ty.to_u64()], m.types[dst_ty.to_u64()]) {
+            (.FloatToIntSatSigned, .Scalar { scalar: .F32 }, .Scalar { scalar: .I32 }) => true
+            (.FloatToIntSatUnsigned, .Scalar { scalar: .F32 }, .Scalar { scalar: .U32 }) => true
+            _ => false
+        }
+        if !ok { return false }
+        srcs.push(src)
+    }
+    let bounds = x86_f32_srcs_bounds(c, mut fe, insts, idx, srcs)
+    if !bounds.no_nan { return false }
+    let (.Some(l), .Some(h)) = (bounds.lo, bounds.hi) else { return false }
+    l >= want_lo && h < want_hi_excl
+}
+
+/// True when x86-64 AVX2 is enabled for `c`, failing closed to `false` on AVX1-only or generic targets.
+priv fn x86_has_avx2(c: FnCtx) -> bool {
+    if !is_x86_64_target(c.target) { return false }
+    let cpu = c.target_attrs.cpu.trim()
+    let feats = c.target_attrs.features.trim()
+    if cpu == "" && feats == "" {
+        return fn_simd_isa(c.simd_isa, c.simd_features) is (.X86Avx2 | .X86Avx512Bw)
+    }
+    if split_cpu_spec(cpu).1 is .Some { return false }
+    let .Some(entries) = parse_strict_attr_features(feats) else { return false }
+    let st = x86_cpu_init_state(cpu)
+    for e in entries { x86_apply_feature(mut st, e.feat, e.toggle) }
+    if st.soft_float { return false }
+    if c.simd_features != 0 { return true }
+    st.avx2
+}
+
+/// Folds `[u8; 32]` / `[i8; 32]` / `[u16; 16]` / `[i16; 16]` built from 4 (or 2) contiguous 8-lane
+/// `i32`/`u32` SIMD vectors via `IntTrunc` into AVX2 `vpackusdw`/`vpackuswb` (or signed
+/// `vpackssdw`/`vpacksswb`) plus a single `vpermd`/`vpermq` cross-lane fixup.
+///
+/// Only fires when every source vector is proven within the destination integer range (e.g.
+/// `[0, 255]` for `u8`), matching truncating semantics bit-for-bit while replacing LLVM 23's
+/// 13-instruction `vpshufb` + 3x `vpermd` + 3x `vpblendd` lowering with 4 instructions.
+priv fn maybe_push_vec_narrow_array(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    dst: u32, elems: Vec<u32>,
+) -> bool {
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { return false }
+    let .Array { elem, len } = m.types[dty.to_u64()] else { return false }
+    if elem.to_u64() >= m.types.len() { return false }
+    let .Scalar { scalar } = m.types[elem.to_u64()] else { return false }
+    let (groups, is_byte, is_signed, want_lo, want_hi_excl): (u64, bool, bool, f32, f32) = match (scalar, len) {
+        (.U8, 32) => (4u64, true, false, 0.0f32, 256.0f32)
+        (.I8, 32) => (4u64, true, true, -128.0f32, 128.0f32)
+        (.U16, 16) => (2u64, false, false, 0.0f32, 65536.0f32)
+        (.I16, 16) => (2u64, false, true, -32768.0f32, 32768.0f32)
+        _ => return false
+    }
+    if elems.len() != groups * 8u64 { return false }
+    if !x86_has_avx2(c) { return false }
+    let .Some(pos) = fe.at else { return false }
+    let bi = pos.block
+    if bi.to_u64() >= c.f.blocks.len() || c.f.blocks[bi.to_u64()].id != bi { return false }
+    let insts = c.f.blocks[bi.to_u64()].insts
+
+    let vregs: Vec<u32> = Vec.with_capacity(groups)
+    for g in 0..groups {
+        let g_vec: Option<u32> = .None
+        for k in 0..8u64 {
+            let er = elems[g * 8u64 + k]
+            if reg_is_dest_field(fe, er, dst, g * 8u64 + k) { return false }
+            let .Some(cpos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, er) else { return false }
+            if cpos.index >= pos.index { return false }
+            let .Cast { dst: cdst, kind: .IntTrunc, src_ty, src, .. } = insts[cpos.index].op else {
+                return false
+            }
+            if cdst != er || src_ty.to_u64() >= m.types.len() { return false }
+            if !(m.types[src_ty.to_u64()] is .Scalar { scalar: .I32 | .U32 }) { return false }
+            let .Some(lpos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, src) else { return false }
+            if lpos.index >= cpos.index { return false }
+            let vraw: u32 = match insts[lpos.index].op {
+                .LaneGet { dst: ld, src: lv, index, .. } if ld == src => {
+                    let .Some(li) = vec_shuffle_const_idx(c, mut fe, insts, lpos.index, index, 8u64) else {
+                        return false
+                    }
+                    if li != k { return false }
+                    lv
+                }
+                .LoadPlace { dst: ld, place } if ld == src && place.projections.len() == 1u64 => {
+                    let .Index { index, .. } = place.projections[0] else { return false }
+                    let .Some(li) = vec_shuffle_const_idx(c, mut fe, insts, lpos.index, index, 8u64) else {
+                        return false
+                    }
+                    if li != k { return false }
+                    let .Some((_, ssrc)) = f32_slot_last_store(insts, lpos.index, place.root) else {
+                        return false
+                    }
+                    ssrc
+                }
+                _ => return false
+            }
+            // Unwrap simple `Copy` (`to_array` / `from_array`) to reach `<8 x i32|u32>`.
+            let vcur = vraw
+            let v_ok = false
+            for _ in 0..4 {
+                let vty = body_reg_ty(c, vcur)
+                if vty.to_u64() < m.types.len()
+                    && (m.types[vty.to_u64()] is .Simd { lane: .I32 | .U32, width: 8 })
+                {
+                    v_ok = true
+                    break
+                }
+                let .Some(vp) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, vcur) else { break }
+                if vp.index >= pos.index { break }
+                match insts[vp.index].op {
+                    .Copy { dst: cd, src: cs } if cd == vcur => { vcur = cs }
+                    _ => break
+                }
+            }
+            if !v_ok { return false }
+            match g_vec {
+                .None => { g_vec = .Some(vcur) }
+                .Some(prev) if prev == vcur => ()
+                .Some(_) => return false
+            }
+        }
+        let .Some(vg) = g_vec else { return false }
+        if !x86_i32_vec_in_range(c, mut fe, m, insts, pos.index, vg, want_lo, want_hi_excl) {
+            return false
+        }
+        vregs.push(vg)
+    }
+
+    let dw_intr = if is_signed { "llvm.x86.avx2.packssdw" } else { "llvm.x86.avx2.packusdw" }
+    fe.traps.sites.push(c_decl(dw_intr, "declare <16 x i16> @$dw_intr(<8 x i32>, <8 x i32>) nounwind readnone"))
+    let n = fresh_tmp(mut fe)
+    let v0 = load_lane_value(mut out, mut fe, c.f, vregs[0], "<8 x i32>", 16)
+    let v1 = load_lane_value(mut out, mut fe, c.f, vregs[1], "<8 x i32>", 16)
+    let p01 = ir_id("%vpk01_", n)
+    emit_ir4(mut out, fe, "  ~0 = call <16 x i16> @~1(<8 x i32> ~2, <8 x i32> ~3)\n", 0, p01, dw_intr, v0, v1)
+    let da = type_size_align(m, mut memo.abi, dty).align
+    if is_byte {
+        let wb_intr = if is_signed { "llvm.x86.avx2.packsswb" } else { "llvm.x86.avx2.packuswb" }
+        fe.traps.sites.push(c_decl(wb_intr, "declare <32 x i8> @$wb_intr(<16 x i16>, <16 x i16>) nounwind readnone"))
+        let v2 = load_lane_value(mut out, mut fe, c.f, vregs[2], "<8 x i32>", 16)
+        let v3 = load_lane_value(mut out, mut fe, c.f, vregs[3], "<8 x i32>", 16)
+        let p23 = ir_id("%vpk23_", n)
+        let pw = ir_id("%vpkw_", n)
+        let pi = ir_id("%vpki_", n)
+        let pp = ir_id("%vpkp_", n)
+        let pr = ir_id("%vpkr_", n)
+        emit_ir4(mut out, fe, "  ~0 = call <16 x i16> @~1(<8 x i32> ~2, <8 x i32> ~3)\n", 0, p23, dw_intr, v2, v3)
+        emit_ir4(mut out, fe, "  ~0 = call <32 x i8> @~1(<16 x i16> ~2, <16 x i16> ~3)\n", 0, pw, wb_intr, p01, p23)
+        emit_ir2(mut out, fe, "  ~0 = bitcast <32 x i8> ~1 to <8 x i32>\n", 0, pi, pw)
+        emit_ir2(mut out, fe, "  ~0 = shufflevector <8 x i32> ~1, <8 x i32> poison, <8 x i32> <i32 0, i32 4, i32 1, i32 5, i32 2, i32 6, i32 3, i32 7>\n", 0, pp, pi)
+        emit_ir2(mut out, fe, "  ~0 = bitcast <8 x i32> ~1 to <32 x i8>\n", 0, pr, pp)
+        store_lane_vec(mut out, fe, dst, "<32 x i8>", pr, da)
+    } else {
+        let pq = ir_id("%vpkq_", n)
+        let pp = ir_id("%vpkp_", n)
+        let pr = ir_id("%vpkr_", n)
+        emit_ir2(mut out, fe, "  ~0 = bitcast <16 x i16> ~1 to <4 x i64>\n", 0, pq, p01)
+        emit_ir2(mut out, fe, "  ~0 = shufflevector <4 x i64> ~1, <4 x i64> poison, <4 x i32> <i32 0, i32 2, i32 1, i32 3>\n", 0, pp, pq)
+        emit_ir2(mut out, fe, "  ~0 = bitcast <4 x i64> ~1 to <16 x i16>\n", 0, pr, pp)
+        store_lane_vec(mut out, fe, dst, "<16 x i16>", pr, da)
+    }
+    true
+}
+
 pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) fails { BodyGap } {
     let ctx = PlaceCtx { c, m }
     match op {
@@ -2008,6 +2342,7 @@ pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         BirOp.ReadRecTag { dst, enum_hash, place } => push_read_rec_tag(mut out, mut fe, ctx, mut memo, dst, enum_hash, place)?
         .MakeTuple { dst, elems, .. } =>
             if !maybe_push_vec_cast_array(mut out, mut fe, c, m, mut memo, dst, elems)
+                && !maybe_push_vec_narrow_array(mut out, mut fe, c, m, mut memo, dst, elems)
                 && !maybe_push_vec_shuffle_array(mut out, mut fe, c, m, mut memo, dst, elems)
             {
                 push_fields(mut out, mut fe, c, m, mut memo, dst, elems, "mtf")?

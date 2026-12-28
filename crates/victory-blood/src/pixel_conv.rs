@@ -3,6 +3,7 @@
 unsafe extern "C" {
     fn victory_blood_pixel_conv_anchor() -> u64;
     fn victory_blood_rgba8_to_f32(src: *const u8, src_len: usize, dst: *mut f32, dst_len: usize) -> u64;
+    fn victory_blood_f32_to_rgba8(src: *const f32, src_len: usize, dst: *mut u8, dst_len: usize) -> u64;
     fn victory_blood_srgb8_to_linear_f32(src: *const u8, src_len: usize, dst: *mut f32, dst_len: usize) -> u64;
     fn victory_blood_f16_to_f32(src: *const u16, src_len: usize, dst: *mut f32, dst_len: usize) -> u64;
     fn victory_blood_f32_to_f16(src: *const f32, src_len: usize, dst: *mut u16, dst_len: usize) -> u64;
@@ -24,6 +25,15 @@ pub fn rgba8_to_f32(src: &[u8], dst: &mut [f32]) -> usize {
     let n = src.len().min(dst.len());
     // SAFETY: pointers and lengths match live slices truncated to `n`; `dst` is exclusive.
     unsafe { victory_blood_rgba8_to_f32(src.as_ptr(), n, dst.as_mut_ptr(), n) as usize }
+}
+
+/// Converts `min(src.len(), dst.len())` `f32` channels to clamped 8-bit UNORM bytes
+/// (`((v * 255.0).clamp(0.0, 255.0) + 0.5) as u8`, NaN -> `0`).
+#[inline]
+pub fn f32_to_rgba8(src: &[f32], dst: &mut [u8]) -> usize {
+    let n = src.len().min(dst.len());
+    // SAFETY: pointers and lengths match live slices truncated to `n`; `dst` is exclusive.
+    unsafe { victory_blood_f32_to_rgba8(src.as_ptr(), n, dst.as_mut_ptr(), n) as usize }
 }
 
 /// Decodes `min(src.len(), dst.len())` sRGB8 bytes to linear `f32`.

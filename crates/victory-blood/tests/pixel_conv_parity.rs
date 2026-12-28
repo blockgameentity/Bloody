@@ -131,6 +131,64 @@ fn rgba8_to_f32_exhaustive_and_random() {
 }
 
 #[test]
+fn f32_to_rgba8_edges_tails_and_random() {
+    let mut inputs = vec![
+        0.0f32,
+        -0.0,
+        -1.0,
+        -1e30,
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+        f32::from_bits(0x7fc0_0001),
+        f32::from_bits(0xffc0_1234),
+        f32::from_bits(0x7f80_0001),
+        1.0,
+        1.0 + f32::EPSILON,
+        1.0 - f32::EPSILON,
+        2.0,
+        1e30,
+        0.5 / 255.0,
+        1.5 / 255.0,
+        127.5 / 255.0,
+        254.5 / 255.0,
+        254.9999 / 255.0,
+    ];
+    for b in 0..=255u8 {
+        let base = b as f32 / 255.0;
+        for d in -2i32..=2 {
+            inputs.push(f32::from_bits(base.to_bits().wrapping_add(d as u32)));
+        }
+        inputs.push((b as f32 + 0.5) / 255.0);
+        inputs.push((b as f32 + 0.4999) / 255.0);
+    }
+    let mut rng = Rng(0xcafe_babe_0123_4567);
+    for _ in 0..150_000 {
+        let r = rng.next_u32();
+        let v = match r & 7 {
+            0 => f32::from_bits(rng.next_u32()),
+            1 => ((rng.next_u32() as f32) / (u32::MAX as f32)) * 2.0 - 0.5,
+            _ => (rng.next_u32() as f32) / (u32::MAX as f32),
+        };
+        inputs.push(v);
+    }
+    let ref_fn = |x: f32| -> u8 { ((x * 255.0).clamp(0.0, 255.0) + 0.5) as u8 };
+    let mut out = vec![0xAAu8; inputs.len()];
+    assert_eq!(pixel_conv::f32_to_rgba8(&inputs, &mut out), inputs.len());
+    for (i, &v) in inputs.iter().enumerate() {
+        assert_eq!(out[i], ref_fn(v), "idx {i} val={v:?} ({:#x}): got {}, want {}", v.to_bits(), out[i], ref_fn(v));
+    }
+    for len in 0..=35 {
+        let mut t = vec![0x55u8; len];
+        assert_eq!(pixel_conv::f32_to_rgba8(&inputs[..len], &mut t), len);
+        for i in 0..len {
+            assert_eq!(t[i], ref_fn(inputs[i]), "len={len} idx={i}");
+        }
+    }
+    assert_eq!(pixel_conv::f32_to_rgba8(&inputs[..16], &mut out[..5]), 5);
+}
+
+#[test]
 fn srgb8_to_linear_f32_exhaustive_and_random() {
     let all: Vec<u8> = (0..=255u8).collect();
     let mut out = vec![f32::NAN; all.len()];

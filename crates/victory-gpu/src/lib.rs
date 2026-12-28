@@ -95,6 +95,7 @@ pub mod frame;
 mod gpu_writes;
 mod huge_tables;
 mod hazard;
+mod hazard_scan;
 pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;
 pub(crate) mod indirect_audit;

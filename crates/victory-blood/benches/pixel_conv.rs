@@ -5,8 +5,11 @@
 #![feature(portable_simd)]
 
 use std::arch::x86_64::{
-    _mm_loadl_epi64, _mm_loadu_si128, _mm_storeu_si128, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32,
-    _mm256_cvtph_ps, _mm256_cvtps_ph, _mm256_fmadd_ps, _mm256_mul_ps, _mm256_set1_ps,
+    _mm_loadl_epi64, _mm_loadu_si128, _mm_storeu_si128, _mm256_add_ps, _mm256_cvtepi32_ps,
+    _mm256_cvtepu8_epi32, _mm256_cvtph_ps, _mm256_cvtps_ph, _mm256_cvttps_epi32, _mm256_fmadd_ps,
+    _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_packus_epi16,
+    _mm256_packus_epi32, _mm256_permutevar8x32_epi32, _mm256_set1_ps, _mm256_setr_epi32,
+    _mm256_setzero_ps, _mm256_storeu_si256,
 };
 use std::hint::black_box;
 use std::simd::StdFloat;
@@ -124,6 +127,12 @@ fn live_rgba8_to_f32(src: &[u8], dst: &mut [f32]) {
     }
 }
 #[inline(never)]
+fn live_f32_to_rgba8(src: &[f32], dst: &mut [u8]) {
+    for (o, &v) in dst.iter_mut().zip(src.iter()) {
+        *o = ((v * 255.0).clamp(0.0, 255.0) + 0.5) as u8;
+    }
+}
+#[inline(never)]
 fn live_srgb8_to_f32(src: &[u8], dst: &mut [f32]) {
     for (o, &b) in dst.iter_mut().zip(src.iter()) {
         *o = pixel::srgb8_decode(b);
@@ -193,6 +202,40 @@ fn fast_rgba8_to_f32(src: &[u8], dst: &mut [f32]) {
     }
     for (o, &b) in d_rem.iter_mut().zip(s_rem.iter()) {
         *o = pixel::unorm8(b);
+    }
+}
+
+#[target_feature(enable = "avx2")]
+fn fast_f32_to_rgba8(src: &[f32], dst: &mut [u8]) {
+    let n = src.len().min(dst.len());
+    let scale = _mm256_set1_ps(255.0);
+    let half = _mm256_set1_ps(0.5);
+    let zero = _mm256_setzero_ps();
+    let perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    let mut i = 0;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n <= min(src.len(), dst.len())`.
+        unsafe {
+            let p = src.as_ptr().add(i);
+            let c0 = _mm256_add_ps(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p), scale), zero), scale), half);
+            let c1 = _mm256_add_ps(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p.add(8)), scale), zero), scale), half);
+            let c2 = _mm256_add_ps(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p.add(16)), scale), zero), scale), half);
+            let c3 = _mm256_add_ps(_mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(_mm256_loadu_ps(p.add(24)), scale), zero), scale), half);
+            let q0 = _mm256_cvttps_epi32(c0);
+            let q1 = _mm256_cvttps_epi32(c1);
+            let q2 = _mm256_cvttps_epi32(c2);
+            let q3 = _mm256_cvttps_epi32(c3);
+            let out = _mm256_permutevar8x32_epi32(
+                _mm256_packus_epi16(_mm256_packus_epi32(q0, q1), _mm256_packus_epi32(q2, q3)),
+                perm,
+            );
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i).cast(), out);
+        }
+        i += 32;
+    }
+    while i < n {
+        dst[i] = ((src[i] * 255.0).clamp(0.0, 255.0) + 0.5) as u8;
+        i += 1;
     }
 }
 
@@ -415,6 +458,7 @@ fn main() {
         let u32_in: Vec<u32> = (0..pixels).map(|_| rng.next_u32()).collect();
 
         let mut f32_out = vec![0.0f32; ch];
+        let mut u8_out = vec![0u8; ch];
         let mut u16_out = vec![0u16; ch];
 
         println!("--- {pixels} pixels ---");
@@ -426,6 +470,15 @@ fn main() {
             |o| { live_rgba8_to_f32(black_box(&u8_in), black_box(o)); },
             |o| { unsafe { fast_rgba8_to_f32(black_box(&u8_in), black_box(o)); } },
             |o| { black_box(pixel_conv::rgba8_to_f32(black_box(&u8_in), black_box(o))); },
+        );
+        bench_3(
+            "f32_to_rgba8",
+            pixels,
+            iters,
+            &mut u8_out,
+            |o| { live_f32_to_rgba8(black_box(&f32_in), black_box(o)); },
+            |o| { unsafe { fast_f32_to_rgba8(black_box(&f32_in), black_box(o)); } },
+            |o| { black_box(pixel_conv::f32_to_rgba8(black_box(&f32_in), black_box(o))); },
         );
         bench_3(
             "srgb8_to_linear_f32",
