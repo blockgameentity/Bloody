@@ -62,7 +62,8 @@ struct PrivVar {
 }
 
 /// Promotes qualifying `StorageClass::Private` variables in the sole entry function.
-pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> { run_with_min_loads(bytes, 2) }
+pub(crate) fn run_with_min_loads(bytes: &[u8], min_loads: usize) -> Option<Vec<u8>> {
     let (mut w, insts) = to_words(bytes)?;
     let fns = find_functions(&insts);
     if fns.is_empty() {
@@ -423,7 +424,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
 
         // Pattern B: entry-diamond init — stored in block `0` and one immediate successor `ib`
         // such that `preds[ib] == [0]`, `succs[ib] == [mb]`, and `preds[mb] == {0, ib}`.
-        if store_blks.len() == 2 && store_blks.contains(&0) && v.entry_loads.len() >= 2 {
+        if store_blks.len() == 2 && store_blks.contains(&0) && v.entry_loads.len() >= min_loads {
             let ib = if store_blks[0] == 0 { store_blks[1] } else { store_blks[0] };
             if !reachable[ib] || preds[ib].len() != 1 || preds[ib][0] != 0 || succs[ib].len() != 1 {
                 continue;

@@ -347,6 +347,8 @@ const KEYED: &[&str] = &[
     "VICTORY_MESH_OPT_V2",
     // `1`: const dedup/fold, nonneg SMax/UMin, scalar Function-var fwd+DSE, scoped SB/PSB GVN, zero-redir PSB hoist (`emitter/cull_mesh_slim.rs`).
     "VICTORY_CULL_MESH_SLIM",
+    // `1`: late private_promote, u64 cmp narrowing, Select(c,v,0) canon, same-block align mask & UMulExtended.lo reuse, FP nonneg/half cleanups, live-gated loop-body invariant preheader hoist (`emitter/compute_slim_v2.rs`).
+    "VICTORY_COMPUTE_SLIM_V2",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).
