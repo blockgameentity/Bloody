@@ -32,7 +32,7 @@ pub struct Access {
 pub type Accesses = HashMap<usize, Vec<Access>>;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Dep {
+pub(crate) struct Dep {
     /// Named stages: the access scopes are limited to these.
     pub(super) src: S,
     pub(super) dst: S,
@@ -46,14 +46,14 @@ pub(super) struct Dep {
 }
 
 #[derive(Debug)]
-pub(super) enum Item {
+pub(crate) enum Item {
     Work(usize),
     Batch(Vec<Dep>),
 }
 
 /// A stream as issued.
 pub struct Issued {
-    pub(super) items: Vec<Item>,
+    pub(crate) items: Vec<Item>,
 }
 
 fn dep(src: S, dst: S, src_access: A, dst_access: A, image: Option<u64>) -> Dep {
@@ -69,7 +69,7 @@ fn dep(src: S, dst: S, src_access: A, dst_access: A, image: Option<u64>) -> Dep 
     }
 }
 
-pub(super) fn lower_barrier(b: &Barrier) -> Dep {
+pub(crate) fn lower_barrier(b: &Barrier) -> Dep {
     use ash::vk::Handle;
     match *b {
         Barrier::Memory { src_access, dst_access } => dep(S::ALL_COMMANDS, S::ALL_COMMANDS, src_access, dst_access, None),

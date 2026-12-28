@@ -715,6 +715,12 @@ impl Stream {
                 |i| clamp_plan.batch_at(i).is_some(),
             )
         });
+        let mut open_tracker = crate::command::same_layout_v2::OpenTracker::new(
+            crate::command::same_layout_v2::enabled()
+                && crate::command::attach_general::enabled()
+                && elide.is_none(),
+        );
+        pending.set_track_flushed(open_tracker.is_active());
         let mut indirect_exact =
             crate::command::IndirectExactTracker::new(crate::command::omissions_possible());
         if !self.widened_indirect.is_empty() {
@@ -732,7 +738,8 @@ impl Stream {
                             dirty: &mut crate::stream_opt::WorkStages,
                             domains: &mut crate::title_barrier::narrow::DomainState,
                             ledger: &mut crate::title_barrier::ledger::Ledger,
-                            clamp: &mut crate::indirect_clamp::gpu::Replay<'_>| {
+                            clamp: &mut crate::indirect_clamp::gpu::Replay<'_>,
+                            open_tracker: &mut crate::command::same_layout_v2::OpenTracker| {
             if !run.is_empty() {
                 let emitted = !commands.pass_is_open() && run.iter().any(|c| c.size != 0);
                 ledger.flush();
@@ -742,6 +749,8 @@ impl Stream {
                 crate::copy_memory::record_run_into(commands, run, pending, coalesce);
                 if emitted {
                     clamp.note_copy_post();
+                    open_tracker.sync_from(pending);
+                    open_tracker.note_stages(vk::PipelineStageFlags2::ALL_TRANSFER);
                 }
                 run.clear();
                 *dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
@@ -796,6 +805,8 @@ impl Stream {
                 if commands.pass_is_open() {
                     if open.holds_clear(*image, area, *value) {
                         crate::target_layout::record_clear_area(commands, *image, *format, *value, area, &open);
+                        open_tracker.sync_from(&mut pending);
+                        open_tracker.note_command(command);
                         ledger.graphics();
                         dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                         domains.note_stages(crate::stream_opt::WorkStages::GRAPHICS);
@@ -810,10 +821,12 @@ impl Stream {
                             pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                         }
                         reopen_pending = last_begin;
-                        flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                        flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                         crate::stream_clear::clear_outside_pass(
                             commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                         );
+                        open_tracker.sync_from(&mut pending);
+                        open_tracker.note_command(command);
                         ledger.outside_clear();
                         dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                         domains.note_stages(crate::stream_opt::WorkStages::TRANSFER);
@@ -822,7 +835,7 @@ impl Stream {
                     && crate::stream_clear::begin_holds(begin, *image, area, *value)
                 {
                     reopen_pending = None;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                     if let Some(b) =
                         indirect_exact.before_pass(&self.commands, command_index, &[], false, &mut ledger)
                     {
@@ -843,6 +856,8 @@ impl Stream {
                         coalesce,
                         Vec::new(),
                     );
+                    open_tracker.sync_from(&mut pending);
+                    open_tracker.note_command(command);
                     if rect {
                         crate::target_layout::record_clear_area(commands, *image, *format, *value, area, &open);
                     }
@@ -866,10 +881,12 @@ impl Stream {
                     dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                     domains.note_stages(crate::stream_opt::WorkStages::GRAPHICS);
                 } else {
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                     crate::stream_clear::clear_outside_pass(
                         commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                     );
+                    open_tracker.sync_from(&mut pending);
+                    open_tracker.note_command(command);
                     ledger.outside_clear();
                     dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                     domains.note_stages(crate::stream_opt::WorkStages::TRANSFER);
@@ -886,7 +903,7 @@ impl Stream {
                 if kinds && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::COPY_RUN);
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
             }
             if let Command::Barrier(barriers) = command {
                 use crate::title_barrier::{NarrowCtx, has_draw_after_in_pass, is_noop_barrier, is_trailing_in_pass, kept, narrowed_full_cow};
@@ -923,7 +940,7 @@ impl Stream {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
                     reopen_pending = last_begin;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                 }
                 let narrowed = narrowed_full_cow(
                     &barriers,
@@ -996,7 +1013,7 @@ impl Stream {
                     }
                     reopen_pending = last_begin;
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                 if !clamp.shares() {
                     pending.flush(commands);
                 }
@@ -1006,6 +1023,8 @@ impl Stream {
                 let ran = clamp.run(commands, command_index, dirty, Some((&mut pending, coalesce)));
                 ledger.clamp_with_post(clamp.drains(), clamp.shares(), !clamp.lazy_post_enabled());
                 if ran {
+                    open_tracker.sync_from(&mut pending);
+                    open_tracker.note_stages(vk::PipelineStageFlags2::COMPUTE_SHADER);
                     // The batch bound its own compute pipeline and push
                     // constants: put the title's back.
                     for again in last_cbind.into_iter().chain(last_cpush.iter().copied()) {
@@ -1045,7 +1064,7 @@ impl Stream {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
                     reopen_pending = last_begin;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                 }
                 if kinds && !pending.is_empty() && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::BARRIER);
@@ -1068,6 +1087,8 @@ impl Stream {
                         ledger.issued(&crate::indirect_clamp::POST);
                     }
                     crate::copy_memory::record_to_buffer_into(commands, copy, &mut pending, coalesce);
+                    open_tracker.sync_from(&mut pending);
+                    open_tracker.note_command(command);
                     dirty = dirty.union(crate::stream_opt::command_work_stages(command));
                     domains.note_command(command);
                     ledger.command(command, null_binds.drops(command));
@@ -1079,6 +1100,8 @@ impl Stream {
                     pending.push_slice(commands, &[b], coalesce);
                 }
                 pending.flush(commands);
+                open_tracker.sync_from(&mut pending);
+                open_tracker.note_command(command);
                 if kinds && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::WORK);
                 }
@@ -1185,12 +1208,12 @@ impl Stream {
                         continue;
                     }
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                 // Only an `UNDEFINED` depth clear reads it: a pass with no depth is not scanned.
                 let pass_cmp = matches!(command, Command::BeginTarget { depth: Some(_), .. })
                     .then(|| pass_depth_compare(&self.commands, command_index))
                     .flatten();
-                let prepared = if let Command::BeginTarget {
+                let mut prepared = if let Command::BeginTarget {
                     color,
                     depth,
                     clear,
@@ -1214,6 +1237,12 @@ impl Stream {
                 } else {
                     None
                 };
+                if open_tracker.is_active()
+                    && let Some((opens, ..)) = &mut prepared
+                {
+                    open_tracker.sync_from(&mut pending);
+                    open_tracker.filter_open(opens);
+                }
                 let pre_skipped: &[usize] = prepared
                     .as_ref()
                     .map_or(&[], |(_, _, _, f)| f.skipped_indices.as_slice());
@@ -1329,6 +1358,10 @@ impl Stream {
                     },
                 )?;
                 skipped_clears = skips;
+                open_tracker.sync_from(&mut pending);
+                if let Command::BeginTarget { color, depth, .. } = command {
+                    open_tracker.note_begin_target(color, *depth);
+                }
                 if took_lazy_post && !post_already_merged && front_merged {
                     clamp.note_post_merged();
                 }
@@ -1384,6 +1417,8 @@ impl Stream {
                     pending.push_slice(commands, &[b], coalesce);
                 }
                 pending.flush(commands);
+                open_tracker.sync_from(&mut pending);
+                open_tracker.note_command(command);
                 ledger.disable();
                 command.record_with_desc_state(commands, &mut desc_state)?;
                 commands.set_stencil_reference(stencil_reference);
@@ -1407,7 +1442,7 @@ impl Stream {
                 && !commands.pass_is_open()
                 && let Some(begin) = reopen_pending.take()
             {
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
                 if clamp.take_lazy_post(!pending.is_empty()) {
                     pending.push_slice(commands, &[crate::indirect_clamp::POST], coalesce);
                     crate::barrier_census::clamp_post();
@@ -1437,6 +1472,10 @@ impl Stream {
                     coalesce,
                     Vec::new(),
                 );
+                if let Command::BeginTarget { color, depth, .. } = begin {
+                    open_tracker.sync_from(&mut pending);
+                    open_tracker.note_begin_target(color, *depth);
+                }
                 commands.set_stencil_reference(stencil_reference);
                 for again in [last_viewport, last_scissor, last_bind, last_sets]
                     .into_iter()
@@ -1556,6 +1595,8 @@ impl Stream {
                 crate::target_layout::note_compute_dispatch();
             }
             if !(tight_v2 && matches!(command, Command::WriteTimestamp { .. })) {
+                open_tracker.sync_from(&mut pending);
+                open_tracker.note_command(command);
                 dirty = dirty.union(crate::stream_opt::command_work_stages(command));
                 domains.note_command(command);
                 null_binds.note(command);
@@ -1603,7 +1644,7 @@ impl Stream {
             pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
         }
         if !run.is_empty() {
-            flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+            flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp, &mut open_tracker);
         }
         clamp.finish_lazy_post();
         if let Some(b) = indirect_exact.at_end() {

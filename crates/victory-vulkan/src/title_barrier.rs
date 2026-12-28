@@ -32,7 +32,7 @@ pub(crate) mod ledger;
 mod ledger_judge;
 pub(crate) mod narrow;
 #[cfg(test)]
-mod hb;
+pub(crate) mod hb;
 #[cfg(test)]
 mod hb_live;
 #[cfg(test)]

@@ -56,9 +56,23 @@ pub(crate) fn clear_test_override() -> Option<[f32; 4]> {
 #[derive(Default)]
 pub struct PendingBarriers {
     barriers: Vec<Barrier>,
+    track_flushed: bool,
+    flushed_log: Vec<Barrier>,
 }
 
 impl PendingBarriers {
+    /// Enables recording of every flushed barrier batch (used by
+    /// `command::same_layout_v2::OpenTracker` when the switch is on).
+    pub(crate) fn set_track_flushed(&mut self, on: bool) {
+        self.track_flushed = on;
+    }
+
+    /// Drains barriers actually flushed to `CommandBuffer::barrier` since the
+    /// last call (always empty unless [`Self::set_track_flushed`] is `true`).
+    pub(crate) fn take_flushed(&mut self) -> std::vec::Drain<'_, Barrier> {
+        self.flushed_log.drain(..)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.barriers.is_empty()
     }
@@ -85,12 +99,21 @@ impl PendingBarriers {
             self.flush(commands);
             if crate::bisect::barriers_enabled() {
                 commands.barrier(&next);
+                if self.track_flushed {
+                    self.flushed_log.extend_from_slice(&next);
+                }
             }
             return;
         }
-        self.push_with_flusher(next, |batch| {
+        let track = self.track_flushed;
+        let log = &mut self.flushed_log;
+        let barriers = &mut self.barriers;
+        Self::push_slice_into(barriers, &next, |batch| {
             if crate::bisect::barriers_enabled() {
                 commands.barrier(batch);
+                if track {
+                    log.extend_from_slice(batch);
+                }
             }
         });
     }
@@ -104,12 +127,21 @@ impl PendingBarriers {
             self.flush(commands);
             if crate::bisect::barriers_enabled() {
                 commands.barrier(next);
+                if self.track_flushed {
+                    self.flushed_log.extend_from_slice(next);
+                }
             }
             return;
         }
-        self.push_slice_with_flusher(next, |batch| {
+        let track = self.track_flushed;
+        let log = &mut self.flushed_log;
+        let barriers = &mut self.barriers;
+        Self::push_slice_into(barriers, next, |batch| {
             if crate::bisect::barriers_enabled() {
                 commands.barrier(batch);
+                if track {
+                    log.extend_from_slice(batch);
+                }
             }
         });
     }
@@ -127,6 +159,14 @@ impl PendingBarriers {
     pub(crate) fn push_slice_with_flusher(
         &mut self,
         next: &[Barrier],
+        on_flush: impl FnMut(&[Barrier]),
+    ) {
+        Self::push_slice_into(&mut self.barriers, next, on_flush);
+    }
+
+    fn push_slice_into(
+        barriers: &mut Vec<Barrier>,
+        next: &[Barrier],
         mut on_flush: impl FnMut(&[Barrier]),
     ) {
         for &b in next {
@@ -141,14 +181,13 @@ impl PendingBarriers {
                 dst_access,
             } = b
             {
-                if !self.barriers.is_empty()
-                    && let Some(pos) = self
-                        .barriers
+                if !barriers.is_empty()
+                    && let Some(pos) = barriers
                         .iter()
                         .position(|p| matches!(p, Barrier::Image { image: pi, .. } if *pi == image))
                 {
                     let collapsible = matches!(
-                        self.barriers[pos],
+                        barriers[pos],
                         Barrier::Image { to: prev_to, aspect: prev_aspect, .. }
                             if prev_to == from && prev_aspect == aspect
                     );
@@ -158,9 +197,9 @@ impl PendingBarriers {
                             src: prev_src,
                             src_access: prev_src_access,
                             ..
-                        } = self.barriers[pos]
+                        } = barriers[pos]
                         {
-                            self.barriers[pos] = Barrier::Image {
+                            barriers[pos] = Barrier::Image {
                                 image,
                                 aspect,
                                 from: prev_from,
@@ -173,10 +212,10 @@ impl PendingBarriers {
                         }
                         continue;
                     }
-                    on_flush(&self.barriers);
-                    self.barriers.clear();
+                    on_flush(barriers);
+                    barriers.clear();
                 }
-                self.barriers.push(Barrier::Image {
+                barriers.push(Barrier::Image {
                     image,
                     aspect,
                     from,
@@ -187,7 +226,7 @@ impl PendingBarriers {
                     dst_access,
                 });
             } else {
-                coalesce_one(&mut self.barriers, b);
+                coalesce_one(barriers, b);
             }
         }
     }
@@ -199,6 +238,9 @@ impl PendingBarriers {
         }
         if crate::bisect::barriers_enabled() {
             commands.barrier(&self.barriers);
+            if self.track_flushed {
+                self.flushed_log.extend_from_slice(&self.barriers);
+            }
         }
         self.barriers.clear();
     }

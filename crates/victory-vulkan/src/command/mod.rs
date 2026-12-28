@@ -78,6 +78,8 @@ pub(crate) mod attach_general;
 pub(crate) mod barrier_plan_blood;
 pub mod barrier_tight;
 pub mod barrier_tight_v2;
+mod same_layout_open;
+pub mod same_layout_v2;
 #[cfg(test)]
 mod record_bench;
 #[cfg(test)]

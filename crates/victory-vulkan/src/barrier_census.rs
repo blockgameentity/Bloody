@@ -285,6 +285,7 @@ pub fn fields() -> Vec<(String, u64)> {
     out.extend(crate::barrier_ask::fields());
     out.extend(crate::title_barrier::fields());
     out.extend(crate::command::barrier_tight::fields());
+    out.extend(crate::command::same_layout_v2::fields());
     out
 }
 

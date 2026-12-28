@@ -58,3 +58,29 @@ pub(super) fn rewrite(images: &mut [vk::ImageMemoryBarrier2<'_>]) -> bool {
     }
     changed
 }
+
+/// Like [`rewrite`], also recording in `was_att` which entries originally named
+/// an attachment layout (`COLOR_ATTACHMENT_OPTIMAL` or `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`).
+pub(super) fn rewrite_tagged(
+    images: &mut [vk::ImageMemoryBarrier2<'_>],
+    was_att: &mut smallvec::SmallVec<[bool; 4]>,
+) -> bool {
+    let on = enabled();
+    let mut changed = false;
+    for i in images {
+        let is_att = matches!(
+            i.old_layout,
+            L::COLOR_ATTACHMENT_OPTIMAL | L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        ) || matches!(
+            i.new_layout,
+            L::COLOR_ATTACHMENT_OPTIMAL | L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        );
+        was_att.push(is_att);
+        if on {
+            let (old, new) = (driver_layout(i.old_layout), driver_layout(i.new_layout));
+            changed |= (old, new) != (i.old_layout, i.new_layout);
+            (i.old_layout, i.new_layout) = (old, new);
+        }
+    }
+    changed
+}

@@ -26,6 +26,14 @@ mod dedup;
 use dedup::{dedup_same_layout_images, reduce_memory_barriers};
 #[cfg(test)]
 pub(crate) use dedup::{reduce_memory_barriers_v2, reduce_memory_barriers_v2_rust, reduce_memory_barriers_with};
+pub(super) fn reduce_memory_barriers_pub(memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>) {
+    reduce_memory_barriers(memory);
+}
+pub(super) fn dedup_same_layout_images_pub(
+    images: &mut smallvec::SmallVec<[vk::ImageMemoryBarrier2<'_>; 4]>,
+) -> usize {
+    dedup_same_layout_images(images)
+}
 mod bind;
 pub(crate) use bind::next_bind_state;
 pub(super) use bind::{invalidate_compute_raw_state, should_defer_fold_bind};
@@ -457,14 +465,7 @@ impl CommandBuffer<'_> {
             }
         }
         // `VICTORY_ATTACHMENTS_GENERAL`: transitions that are none any more fold as above.
-        if super::attach_general::rewrite(&mut images) {
-            let dropped = super::reduce::same_layout_images(&memory, &mut images);
-            crate::barrier_census::note_same_layout_dropped(dropped);
-            let folded = super::reduce::fold_same_layout(&mut memory, &mut images);
-            crate::barrier_census::note_same_layout_folded(folded);
-            super::reduce::globals(&mut memory);
-            reduce_memory_barriers(&mut memory);
-        }
+        let folded_all = folded_all || super::same_layout_v2::rewrite_and_fold(&mut memory, &mut images);
         if memory.is_empty() && images.is_empty() {
             return;
         }
