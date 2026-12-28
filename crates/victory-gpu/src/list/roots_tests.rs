@@ -234,7 +234,7 @@ fn published_words_equal_the_uncached_lookups_through_import_changes() {
     // After the move slot 0 reads the new import; with `b` gone the table slot is the title's pointer.
     let (_, last, _) = written.last().unwrap();
     assert!(last.iter().any(|&(s, w)| s == 0 && w >> 40 == 0xd7c0_0000_0000 >> 40), "{last:x?}");
-    assert!(last.iter().any(|&(s, w)| s == 1 && w == b_lo + (299 % 13) * 4096), "{last:x?}");
+    assert!(last.iter().any(|&(s, w)| s == 1 && w == b_lo), "{last:x?}");
     assert_eq!(store::last(0), expect_last);
     assert_eq!(parameters(false), store::collect_roots(&expect_last).to_vec());
     store::set_last_all(0, &saved_last);

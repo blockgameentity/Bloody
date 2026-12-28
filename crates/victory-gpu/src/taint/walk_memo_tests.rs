@@ -34,8 +34,12 @@ fn table(list: usize, slots: usize, seed: u64) -> Table {
 }
 
 fn same(a: &Roots, b: &Roots) -> bool {
-    (&a.uav, &a.raw, &a.raw_inputs, &a.raw_full, &a.uav_placed, &a.uav_other, &a.tables)
-        == (&b.uav, &b.raw, &b.raw_inputs, &b.raw_full, &b.uav_placed, &b.uav_other, &b.tables)
+    let mut at = a.tables.clone();
+    let mut bt = b.tables.clone();
+    at.sort_unstable();
+    bt.sort_unstable();
+    (&a.uav, &a.raw, &a.raw_inputs, &a.raw_full, &a.uav_placed, &a.uav_other, &at)
+        == (&b.uav, &b.raw, &b.raw_inputs, &b.raw_full, &b.uav_placed, &b.uav_other, &bt)
 }
 
 #[test]

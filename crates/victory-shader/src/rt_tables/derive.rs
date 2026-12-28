@@ -343,6 +343,7 @@ fn masked_writes(site: &Site, p: &Program, w: &[bool]) -> Result<Commits, String
 
 /// Each commit select: its mask's maker (`usize::MAX`: a join), the mask register, its bit
 /// of a committing lane, and the committed t where that is what it writes.
+#[allow(clippy::type_complexity)]
 fn commits(site: &Site, p: &Program, insts: &[&Inst]) -> Vec<((usize, usize), Reg, bool, Option<Value>)> {
     let mut found = Vec::new();
     for inst in insts.iter().filter(|i| i.name() == "v_cndmask_b32") {

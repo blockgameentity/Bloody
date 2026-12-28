@@ -177,6 +177,7 @@ impl Arena {
         }
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn bytes(&self) -> &mut [u8] {
         // SAFETY: the whole reservation is mapped read-write and only this test uses it.
         unsafe { std::slice::from_raw_parts_mut(self.at as *mut u8, self.len as usize) }

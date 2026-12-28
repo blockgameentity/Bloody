@@ -236,8 +236,9 @@ struct Budget(AtomicU64);
 impl Budget {
     fn take(&self, frame: u64, cap: u32) -> bool {
         let frame = frame << 32;
+        #[allow(deprecated)]
         self.0
-            .try_update(Relaxed, Relaxed, |v| {
+            .fetch_update(Relaxed, Relaxed, |v| {
                 let used = if v & !0xffff_ffff == frame { v & 0xffff_ffff } else { 0 };
                 (used < u64::from(cap)).then_some(frame | (used + 1))
             })

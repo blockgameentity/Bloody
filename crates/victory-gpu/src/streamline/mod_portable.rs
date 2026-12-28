@@ -47,5 +47,6 @@ pub fn bink_movie_opened() {
 }
 
 pub fn bink_movie_closed() {
+    #[allow(deprecated)]
     let _ = BINK_MOVIES_OPEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
 }

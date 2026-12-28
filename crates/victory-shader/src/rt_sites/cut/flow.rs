@@ -40,6 +40,7 @@ impl<'a> Defs<'a> {
         self.insts.get(&v).copied()
     }
 
+    #[allow(dead_code)]
     pub fn is_phi(&self, v: Value) -> bool {
         self.phis.contains_key(&v)
     }

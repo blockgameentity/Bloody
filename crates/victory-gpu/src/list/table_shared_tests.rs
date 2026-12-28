@@ -51,6 +51,7 @@ impl Tables {
         self.table(k) + i as u64 * 32
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn word(&self, k: usize, i: usize) -> &mut [u32; 8] {
         // SAFETY: inside `mem` (one spare slot at the end covers the alignment).
         unsafe { &mut *(self.slot(k, i) as *mut [u32; 8]) }

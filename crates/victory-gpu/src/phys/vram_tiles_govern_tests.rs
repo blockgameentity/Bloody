@@ -104,7 +104,7 @@ fn a_protect_wait_is_settled_once_by_the_thread_that_waited() {
     std::thread::spawn(|| {
         note_protect(3_000);
         note_protect(2_000);
-        assert_eq!(settle(Duration::ZERO, MS(6)), MS(5));
+        assert_eq!(settle(Duration::ZERO, MS(6)), super::super::super::smooth::relief(5_000));
         assert_eq!(settle(Duration::ZERO, MS(6)), Duration::ZERO);
     })
     .join()

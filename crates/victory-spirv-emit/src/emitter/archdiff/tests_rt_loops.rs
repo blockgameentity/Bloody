@@ -199,7 +199,7 @@ impl Hooks for Counting {
 /// Loop headers of `module` (a block with `OpLoopMerge`), with the name of the function they
 /// are in (`entry` for the entry point).
 fn loop_headers(module: &[u8]) -> HashMap<u32, String> {
-    let words: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = module.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let (mut names, mut entry, mut function, mut label) = (HashMap::new(), 0u32, 0u32, 0u32);
     let mut heads = Vec::new();
     let mut at = 5;
@@ -227,6 +227,7 @@ fn loop_headers(module: &[u8]) -> HashMap<u32, String> {
 
 /// Per loop header of the translation, the most times one invocation entered it, and how the
 /// run ended.
+#[allow(clippy::type_complexity)]
 pub(super) fn translated_trips(program: &NativeProgram, seed: u64) -> Result<(Vec<(u32, String, u64, usize)>, String), String> {
     let (t, total, width) = shape(program)?;
     let p = ir::build(&program.patched_code(), program.wave64, program.vgprs).map_err(|e| format!("ir {e}"))?;

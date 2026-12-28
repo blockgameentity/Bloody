@@ -425,8 +425,9 @@ pub(super) fn note_part_evicted() {
 pub(super) fn note_slot_reloaded(reload_count: &std::sync::atomic::AtomicU8) -> bool {
     register_counters();
     RELOADED.fetch_add(1, Relaxed);
+    #[allow(deprecated)]
     let prev = reload_count
-        .try_update(std::sync::atomic::Ordering::AcqRel, Relaxed, |c| {
+        .fetch_update(std::sync::atomic::Ordering::AcqRel, Relaxed, |c| {
             Some(c.saturating_add(1))
         })
         .unwrap_or(MAX_RELOADS_BEFORE_PIN);

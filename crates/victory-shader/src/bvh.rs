@@ -536,7 +536,7 @@ pub(crate) mod tests {
     /// The hit a result describes: distance, I, J, front face.
     fn hit(r: [u32; 4]) -> Option<(f32, f32, f32, bool)> {
         let [t, det, i, j] = r.map(f32::from_bits);
-        (t != f32::INFINITY).then(|| (t / det, i / det, j / det, det > 0.0))
+        (t != f32::INFINITY).then_some((t / det, i / det, j / det, det > 0.0))
     }
 
     /// Clockwise seen from the origin looking down +z in a left-handed

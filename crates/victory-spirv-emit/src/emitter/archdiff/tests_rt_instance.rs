@@ -331,8 +331,8 @@ fn the_builders_node_means_the_vulkan_record() {
                 let mut vulkan = record(matrix, id, contribution, address);
                 patch_instance(&mut vulkan, |t| table.iter().find(|e| e.0 == t).map(|e| e.1));
                 // The transform, object to world, as it came.
-                for i in 0..12 {
-                    assert_eq!(node[i], word(&vulkan, i), "transform {i}");
+                for (i, &w) in node.iter().enumerate().take(12) {
+                    assert_eq!(w, word(&vulkan, i), "transform {i}");
                 }
                 // Id and mask: the console clears the mask where there is no
                 // structure, Vulkan's record is inactive by its address 0.

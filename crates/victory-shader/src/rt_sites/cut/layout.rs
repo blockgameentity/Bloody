@@ -31,11 +31,13 @@ impl Block {
     }
 
     /// Reserves a forward branch; returns its index.
+    #[allow(dead_code)]
     fn forward(&mut self) -> usize {
         self.push(asm::S_NOP);
         self.words.len() - 1
     }
 
+    #[allow(dead_code)]
     fn land(&mut self, branch: usize, encode: fn(i32) -> u32) {
         self.words[branch] = encode((self.words.len() - branch - 1) as i32);
     }

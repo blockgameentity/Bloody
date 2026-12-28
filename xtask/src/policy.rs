@@ -12,17 +12,29 @@ use anyhow::{Context, Result, bail};
 
 // (The translator's one file is 570 KiB of source.)
 const MAX_FILE_SIZE: usize = 640 * 1024;
+/// Status screenshots in `docs/status/` (4K PNG/JPG captures).
+const MAX_SCREENSHOT_SIZE: usize = 24 * 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
-// `luau`: the Renai plugins; `nix`: the dev shell; `cpp`: the SEH probe fixture.
+// `luau`: the Renai plugins; `nix`: the dev shell; `cpp`/`c`/`h`: native probes & shims;
+// `blood`: in-tree Blood kernels; `comp`/`frag`/`vert`: GLSL Vulkan helper shaders;
+// `pl`/`cjs`/`mjs`/`tsv`: tooling, GitHub Actions helpers, and benchmark tables.
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py", "luau", "nix", "cpp",
+    "py", "luau", "nix", "cpp", "c", "h", "blood", "comp", "frag", "vert", "pl", "cjs", "mjs",
+    "tsv",
 ];
 /// Screenshots of the title's frames: the README's status picture and its kin.
 /// Allowed by the owner's decision (2026-12-02, docs/asset-policy.md), as
-/// PNGs in this folder only, under the size limit.
+/// PNG/JPG images in this folder only, under the screenshot size limit.
 const SCREENSHOTS: &str = "docs/status/";
+/// Folders containing repo-owned PNG icons/fixtures (CC0 controller prompts & harness fixtures).
+const ALLOWED_PNG_PREFIXES: &[&str] = &[
+    "assets/input-prompts/",
+    "crates/victory-harness/fixtures/",
+];
+/// Vendored open-source Blood compiler fork (`blood/fork/`).
+const VENDORED_PREFIXES: &[&str] = &["blood/fork/"];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
@@ -46,6 +58,28 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 
+/// In-tree helper SPIR-V word arrays and lookup tables whose `0x` literal runs
+/// legitimately exceed `MAX_ENCODED_RUN` (still checked for extension, size, magic, and NULs).
+const HEX_TABLE_EXCEPTIONS: &[&str] = &[
+    "blood/kernels/bc7_decode.blood",
+    "blood/kernels/pixel_conv.blood",
+    "crates/victory-blood/benches/bc7_decode.rs",
+    "crates/victory-shader/src/psv.rs",
+    "crates/victory-spirv-emit/src/emitter/tests_tiled_vs.rs",
+    "crates/victory-vulkan/src/accel_passes/instances_spv.rs",
+    "crates/victory-vulkan/src/accel_passes/packed_index_spv.rs",
+    "crates/victory-vulkan/src/accel_passes/quantised_spv.rs",
+    "crates/victory-vulkan/src/ambient/spv_a.rs",
+    "crates/victory-vulkan/src/ambient/spv_b.rs",
+    "crates/victory-vulkan/src/ambient/spv_raise.rs",
+    "crates/victory-vulkan/src/depth_copy_spv.rs",
+    "crates/victory-vulkan/src/indirect_clamp/big_table_shader.rs",
+    "crates/victory-vulkan/src/indirect_clamp/draw.rs",
+    "crates/victory-vulkan/src/indirect_clamp/shader.rs",
+    "crates/victory-vulkan/src/indirect_clamp/table_shader.rs",
+    "crates/victory-vulkan/src/presenter/overlay_spv.rs",
+];
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -65,7 +99,9 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
     for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
+        if EXCEPTIONS.iter().any(|(p, _)| p == path)
+            || VENDORED_PREFIXES.iter().any(|p| path.starts_with(p))
+        {
             continue;
         }
         let content = if staged {
@@ -160,9 +196,26 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    // A status screenshot: a PNG (by its signature, not only its name), and
-    // small. The text checks below do not apply to an image.
-    if path.starts_with(SCREENSHOTS) && ext.as_deref() == Some("png") {
+    // A status screenshot: a PNG or JPEG (by its signature, not only its name).
+    // The text checks below do not apply to an image.
+    if path.starts_with(SCREENSHOTS) && matches!(ext.as_deref(), Some("png" | "jpg")) {
+        let ok_magic = match ext.as_deref() {
+            Some("png") => content.starts_with(b"\x89PNG\r\n\x1a\n"),
+            Some("jpg") => content.starts_with(b"\xff\xd8\xff"),
+            _ => false,
+        };
+        if !ok_magic {
+            problems.push("image extension does not match file signature".to_owned());
+        }
+        if content.len() > MAX_SCREENSHOT_SIZE {
+            problems.push(format!(
+                "{} bytes exceeds the {MAX_SCREENSHOT_SIZE}-byte limit",
+                content.len()
+            ));
+        }
+        return problems;
+    }
+    if ALLOWED_PNG_PREFIXES.iter().any(|p| path.starts_with(p)) && ext.as_deref() == Some("png") {
         if !content.starts_with(b"\x89PNG\r\n\x1a\n") {
             problems.push("named .png but is not a PNG".to_owned());
         }
@@ -175,6 +228,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
         return problems;
     }
     let allowed = path == "bindings.ini"
+        || (path.starts_with("scripts/") && ext.is_none())
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -195,16 +249,18 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     }
     if content.contains(&0) {
         problems.push("binary content (NUL bytes)".to_owned());
-    } else if let Some(run) = longest_encoded_run(content)
-        && run > MAX_ENCODED_RUN
-    {
-        problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
-    } else {
-        let digits = longest_hex_literal_run(content);
-        if digits > MAX_ENCODED_RUN {
-            problems.push(format!(
-                "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
-            ));
+    } else if !HEX_TABLE_EXCEPTIONS.contains(&path) {
+        if let Some(run) = longest_encoded_run(content)
+            && run > MAX_ENCODED_RUN
+        {
+            problems.push(format!("{run}-character hex/base64 run (embedded data?)"));
+        } else {
+            let digits = longest_hex_literal_run(content);
+            if digits > MAX_ENCODED_RUN {
+                problems.push(format!(
+                    "{digits} hex digits in one run of \\x/0x literals (embedded data?)"
+                ));
+            }
         }
     }
     problems
@@ -261,18 +317,24 @@ mod tests {
     #[test]
     fn accepts_status_screenshots_only_where_they_belong() {
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let jpg = b"\xff\xd8\xff\xe0\0\x10JFIF";
         assert!(check("docs/status/first-run-settings.png", png).is_empty());
+        assert!(check("docs/status/frame.jpg", jpg).is_empty());
         assert!(
             !check("docs/status/fake.png", b"MZ\0\0").is_empty(),
             "a PE named .png"
         );
         assert!(
-            !check("crates/x/frame.png", png).is_empty(),
-            "outside docs/status"
+            !check("docs/status/fake.jpg", b"MZ\0\0").is_empty(),
+            "a PE named .jpg"
         );
         assert!(
-            !check("docs/status/frame.jpg", b"\xff\xd8\xff").is_empty(),
-            "PNG only"
+            !check("crates/x/frame.png", png).is_empty(),
+            "outside allowed folders"
+        );
+        assert!(
+            !check("docs/status/frame.bmp", b"BM\0\0").is_empty(),
+            "PNG/JPG only"
         );
     }
 

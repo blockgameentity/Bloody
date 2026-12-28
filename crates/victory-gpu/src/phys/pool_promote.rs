@@ -193,7 +193,7 @@ pub(crate) fn fault_cooling_params_for(on: bool, limits: (u64, u32), forgive: u6
         return (limits, forgive);
     }
     let base = limits.0.min(FAULT_BASE_CAP);
-    let strikes = limits.1.max(FAULT_STRIKES_MIN);
+    let strikes = if limits.1 == 0 { 0 } else { limits.1.max(FAULT_STRIKES_MIN) };
     let forgive = if forgive == 0 { 0 } else { forgive.min(FAULT_FORGIVE_CAP) };
     ((base, strikes), forgive)
 }

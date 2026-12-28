@@ -272,10 +272,12 @@ fn delta_matches_full_block_diff_for_every_single_field_mutation() {
     });
     check("set_bind_new_shaders", &|| {
         draw_state::set_bind(list, Command::Barrier(Vec::new()), &shaders2);
-        assert_eq!(
-            draw_state::snapshot(list).dirty_mask,
+        let want = if super::super::hook_switch::BIND_DESC_FAST.on() {
+            draw_state::DIRTY_VERTEX
+        } else {
             draw_state::DIRTY_VERTEX | draw_state::DIRTY_BLEND | draw_state::DIRTY_DEPTH
-        );
+        };
+        assert_eq!(draw_state::snapshot(list).dirty_mask, want);
     });
     check("open_pass_resets_sent_and_sends_all", &|| {
         draw_state::note_pass_open(list);

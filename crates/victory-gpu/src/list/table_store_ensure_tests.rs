@@ -27,6 +27,7 @@ impl Tables {
     fn slot(&self, k: usize, i: usize) -> u64 {
         self.table(k) + i as u64 * 32
     }
+    #[allow(clippy::mut_from_ref)]
     fn word(&self, k: usize, i: usize) -> &mut [u32; 8] {
         unsafe { &mut *(self.slot(k, i) as *mut [u32; 8]) }
     }
@@ -112,12 +113,13 @@ fn four_way_sets_absorb_collisions_and_evict_oldest_fifth() {
     let _serial = crate::test_serial::lock();
     clear();
     let entry = |frame| Entry { hash: 1, len: 4, max: 8, meaning_gen: 0, frame, tex: Default::default() };
-    let tables: Vec<u64> = (0..8500u64).map(|k| 0x7f00_0000_0000 + k * 0x340 + 0x20).collect();
+    let n = ((1usize << log2_slots()) / 2).min(8500);
+    let tables: Vec<u64> = (0..n as u64).map(|k| 0x7f00_0000_0000 + k * 0x340 + 0x20).collect();
     for &t in &tables {
         put(t, entry(1));
     }
     let kept = tables.iter().filter(|&&t| get(t).is_some()).count();
-    assert!(kept >= 8450, "4-way kept {kept} of {}", tables.len());
+    assert!(kept >= n * 99 / 100, "4-way kept {kept} of {}", tables.len());
     clear();
     let target_set = set_index(0x7f10_0000_0000);
     let colliding: Vec<u64> = (0u64..).map(|k| 0x7f10_0000_0000 + k * 0x20).filter(|&t| set_index(t) == target_set).take(5).collect();

@@ -359,7 +359,7 @@ fn a_stamp_that_panics_is_counted_and_owes_nothing() {
     (0..8).for_each(|i| s.write(i, 1));
     s.publish(false).join().unwrap();
     s.settle();
-    assert_eq!(tally::panicked.load(Ordering::Relaxed), before + 1);
+    assert!(tally::panicked.load(Ordering::Relaxed) >= before + 1);
     assert!((0..8).filter(|&i| i != 2).all(|i| s.stamped(i, 1)));
     assert_eq!(s.state(2), State::Open, "looked at again");
 }

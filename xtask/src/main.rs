@@ -117,7 +117,7 @@ fn all_waves() -> Result<()> {
     for wave in ["32", "64"] {
         println!("=== shaders gate, host wave {wave} ===");
         let mut args: Vec<String> = std::env::args().skip(1).collect();
-        args.extend(["--wave".into(), wave.into()]);
+        args.splice(1..1, ["--wave".into(), wave.into()]);
         if !Command::new(&exe).args(&args).env(CHILD, "1").status()?.success() {
             failed.push(wave);
         }

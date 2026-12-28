@@ -61,6 +61,7 @@ struct Program {
 /// Registers, masks and memories as the console leaves them at E of one walk.
 struct AtEntry {
     setup: Setup,
+    #[allow(dead_code)]
     wave: Wave,
     /// The root table's address the view was read through.
     table: u64,

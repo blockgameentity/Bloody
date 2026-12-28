@@ -349,7 +349,7 @@ fn v3_cpu_overhead_microbench_and_real_shader_coverage() {
     let tex_r = crate::resource::test_texture_2d(32, 32, 28);
     let mut table = vec![0u8; 32 * 24];
     let base = (table.as_mut_ptr() as u64 + 31) & !31;
-    crate::descriptor::test_record(base + 0 * 32, crate::descriptor::View::Constant(0x4000_0000, 256));
+    crate::descriptor::test_record(base, crate::descriptor::View::Constant(0x4000_0000, 256));
     crate::descriptor::test_record(base + 1 * 32, crate::descriptor::View::Constant(0x4000_1000, 256));
     crate::descriptor::test_record(base + 2 * 32, crate::descriptor::View::Constant(0x4000_2000, 256));
     crate::descriptor::test_record(base + 18 * 32, crate::descriptor::View::Unordered(tex_w as usize, 0, None));

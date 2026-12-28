@@ -11,7 +11,8 @@ struct Memory {
 
 impl Memory {
     fn new() -> Self {
-        Memory { heap: vec![[0; 8]; COUNT as usize], words: vec![[0; 1024]; 4] }
+        // 16 trailing zero pages (64 KiB) keep `read_words(page(3), BUFFER)` inside `words`.
+        Memory { heap: vec![[0; 8]; COUNT as usize], words: vec![[0; 1024]; 20] }
     }
 
     fn geometry(&self) -> (u64, u32, u64) {

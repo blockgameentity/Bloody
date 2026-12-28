@@ -167,7 +167,7 @@ impl Scene {
         for i in 0..4 {
             let placed = self.instances.get(i);
             let record = INSTANCES + INSTANCE_BYTES * i as u64;
-            word(top + 4 * i as u64, placed.map_or(bvh::NONE, |_| (record / 64) as u32 * 8 | 6));
+            word(top + 4 * i as u64, placed.map_or(bvh::NONE, |_| ((record / 64) as u32 * 8) | 6));
             let Some(instance) = placed else { continue };
             let own: Vec<&Triangle> = self.triangles.iter().filter(|t| t.instance == i).collect();
             let world = own.iter().flat_map(|t| t.vertices.map(|v| Instance::apply(&instance.object_to_world, v, 1.0)));
@@ -178,10 +178,10 @@ impl Scene {
             word(at + 52, u32::from(instance.flags) << 24 | instance.contribution);
             word(at + 56, (1 << 3 | 5) | u32::from(instance.translation_only) << 31);
             word(at + 60, (bottom >> 8) as u32);
-            for r in 0..3 {
-                word(at + 64 + 4 * r as u64, instance.world_to_object[r][3].to_bits());
-                for c in 0..3 {
-                    word(at + 76 + 4 * (3 * r + c) as u64, instance.world_to_object[r][c].to_bits());
+            for (r, row) in instance.world_to_object.iter().enumerate() {
+                word(at + 64 + 4 * r as u64, row[3].to_bits());
+                for (c, &val) in row.iter().enumerate().take(3) {
+                    word(at + 76 + 4 * (3 * r + c) as u64, val.to_bits());
                 }
             }
             if instance.lost != 0 {

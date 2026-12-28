@@ -133,7 +133,8 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     }
     // SAFETY: `ours` said the object is one of ours.
     let refs = &unsafe { &*this }.refs;
-    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
+    #[allow(deprecated)]
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then_some(n + 1)).is_ok()
 }
 
 /// Whether a reference to `this` is left. Only for an object of ours that cannot be freed meanwhile.
@@ -149,6 +150,7 @@ pub(crate) extern "win64" fn release(this: This) -> u32 {
     }
     // SAFETY: `ours` said the object is one of ours.
     let refs = &unsafe { &*this }.refs;
+    #[allow(deprecated)]
     let _ = refs.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
     refs.load(Ordering::Relaxed)
 }
@@ -221,6 +223,7 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
 pub(crate) fn release_boxed_after<T>(this: This, before: impl FnOnce(This) -> bool) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
+    #[allow(deprecated)]
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
             let address = this as usize;

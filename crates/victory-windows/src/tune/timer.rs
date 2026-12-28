@@ -60,7 +60,7 @@ fn wait_timer(d: Duration) -> bool {
         let t = slot.take().unwrap_or_else(make_timer);
         let ok = t.as_ref().is_some_and(|t| {
             // Negative = relative, in 100 ns units.
-            let due = -((d.as_nanos() / 100).min(i64::MAX as u128) as i64).max(1);
+            let due = -((d.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
             // SAFETY: a valid timer handle, no APC.
             unsafe {
                 SetWaitableTimer(t.0, &due, 0, None, std::ptr::null(), 0) != 0 && WaitForSingleObject(t.0, INFINITE) == 0

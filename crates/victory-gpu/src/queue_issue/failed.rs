@@ -30,11 +30,6 @@ pub(super) fn log_failure(streams: &[Stream], lists: usize, e: &str) {
                     .commands()
                     .iter()
                     .map(|c| match c {
-                        victory_vulkan::stream::Command::Draw {
-                            vertex_count,
-                            instance_count,
-                            ..
-                        } => format!("draw({vertex_count}x{instance_count})"),
                         victory_vulkan::stream::Command::DrawIndexed {
                             index_count,
                             instance_count,

@@ -274,6 +274,7 @@ fn containers(
                     let key = hash16_u64(&bytes);
                     if missing.contains(&key) {
                         more.lock().push((key, bytes.into_owned()));
+                        #[allow(deprecated)]
                         let _ = remaining.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
                     }
                 }

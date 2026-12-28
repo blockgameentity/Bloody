@@ -307,7 +307,8 @@ fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, pace: Pace, mo
             broke(&ranges, done.held_out);
         } else {
             MEMBERS.fetch_add(done.results.iter().filter(|r| r.is_ok()).count() as u64, Relaxed);
-            let _ = HALVED.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+            #[allow(deprecated)]
+            let _ = HALVED.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
             for (r, result) in ranges.iter().zip(&done.results) {
                 if matches!(result, Err(Why::Later)) {
                     LATER.fetch_add(1, Relaxed);
@@ -331,7 +332,8 @@ fn broke(ranges: &[Range], held_out: bool) {
         if let [(start, ..)] = ranges {
             wide::broke(*start);
         }
-        let _ = HALVED.try_update(Relaxed, Relaxed, |n| (n < HALVED_MOST).then_some(n + 1));
+        #[allow(deprecated)]
+        let _ = HALVED.fetch_update(Relaxed, Relaxed, |n| (n < HALVED_MOST).then_some(n + 1));
     }
     ranges.iter().copied().for_each(again);
 }

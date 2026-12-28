@@ -55,9 +55,9 @@ fn bench_descriptor_hooks() {
     let _serial = crate::test_serial::lock();
     let buf = crate::resource::test_buffer(0x10000);
     BUF.store(buf as usize, std::sync::atomic::Ordering::Relaxed);
-    run("create_cbv", |i, mem, k| {
+    run("create_cbv", |_, mem, k| {
         let desc = [0x6000_0000 + k * 256, 0, 256, 0];
-        create_cbv(std::ptr::null(), &desc, slot(mem, k) + 0 * i as u64);
+        create_cbv(std::ptr::null(), &desc, slot(mem, k));
     });
     run("create_srv (buffer)", |_, mem, k| {
         create_srv(std::ptr::null(), BUF.load(std::sync::atomic::Ordering::Relaxed) as This, std::ptr::null(), slot(mem, k));
@@ -101,7 +101,7 @@ fn bench_shared_counter() {
     run("one shared fetch_add", |_, _, _| {
         ONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     });
-    run("page-gen step (4096 buckets)", |i, mem, k| {
-        crate::list::table_cache::bump_range(slot(mem, k) + i as u64 * 0, slot(mem, k) + 32);
+    run("page-gen step (4096 buckets)", |_, mem, k| {
+        crate::list::table_cache::bump_range(slot(mem, k), slot(mem, k) + 32);
     });
 }

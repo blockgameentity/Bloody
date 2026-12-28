@@ -175,7 +175,9 @@ fn the_book_answers_the_same_under_either_hasher() {
 }
 
 fn fields(r: &Roots) -> (Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>, Vec<(u64, u64)>, usize, Vec<(u64, u64)>) {
-    (r.uav.clone(), r.raw.clone(), r.raw_inputs.clone(), r.raw_full.clone(), r.uav_placed.clone(), r.uav_other, r.tables.clone())
+    let mut tables = r.tables.clone();
+    tables.sort_unstable();
+    (r.uav.clone(), r.raw.clone(), r.raw_inputs.clone(), r.raw_full.clone(), r.uav_placed.clone(), r.uav_other, tables)
 }
 
 /// A walk result given back and used again holds what the next walk finds and nothing of the one before.

@@ -404,7 +404,8 @@ pub(super) fn retry_after_refusal(slot: &Slot, shaders: &[Arc<Shader>], release:
     release();
     slot.retry_later(wait);
     // `refused` counted this build; the key is not refused yet.
-    let _ = COUNTS[1].try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
+    #[allow(deprecated)]
+    let _ = COUNTS[1].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
     retry::scheduled();
     let n = retry::SCHEDULED.load(Ordering::Relaxed);
     if n <= 16 || n.is_power_of_two() {

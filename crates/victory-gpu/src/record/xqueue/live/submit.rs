@@ -409,7 +409,9 @@ fn submit_pending_then_wait_orders_merged_tail_before_hold_without_deadlock() {
         max_lists: 24,
     };
     let q = 0x7700;
-    let fence = 0xDEAD_BEEFu64 as usize;
+    static WORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    WORD.store(0, std::sync::atomic::Ordering::SeqCst);
+    let fence = crate::list::label_fence(WORD.as_ptr() as u64, false);
     // Queue seg0, then fuse seg1 (merges into seg0!) + wait(fence, 5), then seg2 behind the hold.
     assert!(l.submit_pending_in(mode, q, QueueLane::Graphics, false, pending(1)).is_none());
     assert!(l.submit_pending_then_wait_in(mode, q, QueueLane::Graphics, false, pending(2), fence, 5, 0).is_none());
@@ -425,6 +427,7 @@ fn submit_pending_then_wait_orders_merged_tail_before_hold_without_deadlock() {
     assert_eq!(*ORDER.lock(), vec![1, 2], "seg2 must remain held behind the wait");
 
     // Lift the hold: seg2 must now issue in strict order.
+    WORD.store(5, std::sync::atomic::Ordering::SeqCst);
     l.cpu_reached(fence, 5);
     let start = Instant::now();
     while ORDER.lock().len() < 3 {

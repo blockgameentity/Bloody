@@ -61,12 +61,10 @@ fn kind_of(head: &[u8]) -> Kind {
     let word = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
     // gfx10/mod.rs: the top bits name the encoding, and a program starts at
     // its own offset 0.
-    let gfx10 = match word >> 26 {
-        0b110101 | 0b110011 | 0b110110 | 0b110111 | 0b111000 | 0b111010 | 0b111100
-        | 0b111101 | 0b111110 => true,
-        0b110010 | 0b110011 => true,
-        _ => false,
-    };
+    let gfx10 = matches!(
+        word >> 26,
+        0b110101 | 0b110011 | 0b110110 | 0b110111 | 0b111000 | 0b111010 | 0b111100 | 0b111101 | 0b111110 | 0b110010
+    );
     if gfx10 {
         return Kind::Gfx10;
     }

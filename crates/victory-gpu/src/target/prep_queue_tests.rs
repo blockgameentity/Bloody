@@ -253,10 +253,11 @@ fn a_kept_queue_is_the_old_one_below_its_cap_and_looks_at_each_last_write_above_
                 assert_eq!(gone.0, gone.1);
                 open.insert(slot);
             } else {
+                let was_empty = kept.len() == 0;
                 let (a, b) = (old.pop(), kept.pop());
                 assert!(a.is_none() || a == b, "newest first, as before");
                 assert!(cap < 4000 || a == b);
-                assert_eq!(b.is_none(), kept.len() == 0);
+                assert_eq!(b.is_none(), was_empty);
                 b.inspect(|slot| _ = open.remove(slot));
             }
             assert!(kept.len() <= cap + 300, "each slot is set aside once");

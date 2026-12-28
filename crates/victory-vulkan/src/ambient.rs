@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 
 use crate::command::{Barrier, CommandBuffer};
 use crate::device::Device;
+use crate::vram_ledger::Ledger as _;
 
 pub use math::{AmbientParams, Config, Mode};
 
@@ -237,7 +238,7 @@ fn init_state(device: &Device) -> Result<State, String> {
         .allocation_size(total_bytes)
         .memory_type_index(mem_type);
     // SAFETY: valid memory type and non-zero size.
-    let memory = unsafe { dev.allocate_memory(&alloc, None) }
+    let memory = unsafe { dev.allocate_named(&alloc, "ambient") }
         .map_err(|e| format!("ambient vkAllocateMemory({total_bytes}): {e}"))?;
     // SAFETY: disjoint aligned ranges inside `memory`.
     unsafe {

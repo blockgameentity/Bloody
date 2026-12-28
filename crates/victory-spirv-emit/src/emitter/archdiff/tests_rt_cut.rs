@@ -115,7 +115,7 @@ impl Scene {
         let ray = Ray::new(origin, direction, T_MAX);
         let [n, d, i, j] = bvh::triangle(&self.triangles[k].vertices, &ray);
         let t = n / d;
-        (t.is_finite() && (T_MIN..T_MAX).contains(&t)).then(|| (t, i / d, j / d))
+        (t.is_finite() && (T_MIN..T_MAX).contains(&t)).then_some((t, i / d, j / d))
     }
 
     fn crossed(&self) -> Vec<usize> {

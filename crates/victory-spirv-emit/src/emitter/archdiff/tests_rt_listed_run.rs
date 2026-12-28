@@ -16,6 +16,7 @@
 //!   after X (`rt_sites::cut::live`). So nothing kept of rejected candidates,
 //!   which a traversal may or may not give beyond the committed hit, is seen
 //!   outside.
+//!
 //! Each translated run is made twice, the query giving the triangles in the
 //! scene's order and in the reverse.
 
@@ -195,14 +196,13 @@ fn guard_words(p: &Program, open: bool, seed: u64) -> Vec<(usize, Vec<u32>)> {
     let zero = |i: &&gfx10::Instruction, name: &str| {
         i.name() == Some(name) && matches!(i.fields(false), gfx10::Fields::Valu(ref v) if v.src.iter().any(|s| matches!(s, gfx10::Operand::Const(128))))
     };
-    let sphere = p.list.iter().filter(|i| zero(i, "v_cmp_le_f32")).map(|i| i.offset).last().expect("a radius test");
+    let sphere = p.list.iter().filter(|i| zero(i, "v_cmp_le_f32")).map(|i| i.offset).next_back().expect("a radius test");
     let compare = p.list.iter().find(|i| i.offset > sphere && zero(i, "v_cmpx_lt_f32")).expect("a compare");
     let left = compare.words[0] >> 9 & 0xff;
     let sub = p
         .list
         .iter()
-        .filter(|i| i.offset < compare.offset && i.name() == Some("v_sub_f32") && i.words[0] >> 17 & 0xff == left)
-        .last()
+        .rfind(|i| i.offset < compare.offset && i.name() == Some("v_sub_f32") && i.words[0] >> 17 & 0xff == left)
         .expect("a length left");
     assert_eq!(sub.words.len(), 1);
     words.push((sub.offset, vec![0x7e00_0200 | left << 17 | if open { 242 } else { 128 }]));
@@ -320,7 +320,7 @@ fn run_walk(program: &Program, k: usize, earlier: Earlier, plan: Plan, t: &mut T
         let mut crossings: Vec<(f32, usize)> = scene
             .crossed()
             .into_iter()
-            .filter(|&n| scene.instances.get(scene.triangles[n].instance).is_none_or(|i| u32::from(i.mask) & u32::from(w.site.mask) != 0))
+            .filter(|&n| scene.instances.get(scene.triangles[n].instance).is_none_or(|i| u32::from(i.mask) & w.site.mask != 0))
             .map(|n| (scene.crossing(n).expect("crossed").0, scene.triangles[n].instance))
             .collect();
         crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
