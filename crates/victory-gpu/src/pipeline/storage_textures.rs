@@ -54,6 +54,16 @@ fn record_storage_slot_view(slot: u32, view_raw: u64) {
 
 /// Resets Set 2 `slot` back to the storage stand-in if it still holds `view_raw`.
 pub(crate) fn clear_storage_slot_if(slot: u32, view_raw: u64) {
+    clear_storage_slot_inner(slot, view_raw, false);
+}
+
+/// [`clear_storage_slot_if`] for `RetiredTarget::drop`, which already waited
+/// `remap::MARGIN` + compute + `xqueue` gate.
+pub(crate) fn clear_storage_slot_retired_if(slot: u32, view_raw: u64) {
+    clear_storage_slot_inner(slot, view_raw, true);
+}
+
+fn clear_storage_slot_inner(slot: u32, view_raw: u64, retired: bool) {
     if slot == 0 || view_raw == 0 {
         return;
     }
@@ -66,7 +76,16 @@ pub(crate) fn clear_storage_slot_if(slot: u32, view_raw: u64) {
         && let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
     {
         bound.clear_storage(slot);
-        if slots::enabled() {
+        if slot >= STORAGE_PLACED_BASE && super::placed_slot_pool::enabled() {
+            if slots::enabled() {
+                bound.clear_sampled(slot);
+            }
+            if retired {
+                super::placed_slot_pool::release_ready(slot);
+            } else {
+                super::placed_slot_pool::release_deferred(slot);
+            }
+        } else if slots::enabled() {
             bound.clear_sampled(slot);
             slots::release(slot);
         }
@@ -98,7 +117,15 @@ fn publish(
     placed: bool,
     sampled: impl FnOnce() -> Option<u64>,
 ) -> Option<u32> {
-    let slot = if slots::enabled() {
+    let slot = if placed && super::placed_slot_pool::enabled() {
+        let read = if slots::enabled() { Some(sampled()?) } else { None };
+        let slot = super::placed_slot_pool::reserve()?;
+        if let Some(read) = read {
+            victory_vulkan::stats::slot_rebound(slot);
+            bound.update_sampled_raw(slot, read, false);
+        }
+        slot
+    } else if slots::enabled() {
         let read = sampled()?;
         let slot = slots::reserve(placed)?;
         victory_vulkan::stats::slot_rebound(slot);

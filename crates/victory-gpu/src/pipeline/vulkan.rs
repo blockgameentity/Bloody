@@ -840,11 +840,11 @@ pub(crate) use super::storage_textures::{test_seed_storage_placed_slot, test_see
 #[cfg(test)]
 pub(crate) use super::textures::{test_has_slots, test_seed_placed_slot, test_seed_sampled_slot_with};
 pub(crate) use super::storage_textures::{
-    bind_storage_placed, bind_storage_texture, clear_storage_slot_if,
+    bind_storage_placed, bind_storage_texture, clear_storage_slot_if, clear_storage_slot_retired_if,
 };
 pub(crate) use super::textures::{
-    bind_placed_texture, bind_sampled_texture, clear_sampled_slot_if, forget_texture_slots,
-    make_placed_texture, placed_texture_cached, placed_texture_cached_job,
+    bind_placed_texture, bind_sampled_texture, clear_sampled_slot_if, clear_sampled_slot_retired_if,
+    forget_texture_slots, make_placed_texture, placed_texture_cached, placed_texture_cached_job,
 };
 
 /// Same as [`sets_command`], binding the parameters ring at `offset`.

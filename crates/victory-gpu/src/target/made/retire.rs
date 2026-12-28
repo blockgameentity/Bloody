@@ -38,48 +38,48 @@ impl Drop for RetiredTarget {
         let depth_raw = self.0.depth_view.as_ref().map(|v| v.raw());
         let stencil_raw = self.0.stencil_view.as_ref().map(|v| v.raw());
         for &slot in &self.0.bound_slots {
-            crate::pipeline::vulkan::clear_sampled_slot_if(slot, whole_raw);
+            crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, whole_raw);
             if let Some(raw) = depth_raw {
-                crate::pipeline::vulkan::clear_sampled_slot_if(slot, raw);
+                crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, raw);
             }
             if let Some(raw) = stencil_raw {
-                crate::pipeline::vulkan::clear_sampled_slot_if(slot, raw);
+                crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, raw);
             }
             for &(_, _, ref view) in &self.0.firsts {
-                crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+                crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
             }
             for (key, view) in &self.0.shaped {
                 if !key.2 {
-                    crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+                    crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
                 }
             }
             for &(_, storage, _, ref view) in &self.0.format_views {
                 if !storage {
-                    crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+                    crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
                 }
             }
             for (_, view) in self.0.stencil_uav_twin.iter().flat_map(|t| &t.sampled) {
-                crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+                crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
             }
         }
         for &slot in &self.0.bound_storage_slots {
-            crate::pipeline::vulkan::clear_storage_slot_if(slot, whole_raw);
+            crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, whole_raw);
             for &(_, _, ref view) in &self.0.firsts {
-                crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
+                crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, view.raw());
             }
             for (key, view) in &self.0.shaped {
                 if key.2 {
-                    crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
+                    crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, view.raw());
                 }
             }
             for &(_, storage, _, ref view) in &self.0.format_views {
                 if storage {
-                    crate::pipeline::vulkan::clear_storage_slot_if(slot, view.raw());
+                    crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, view.raw());
                 }
             }
             for twin in [&self.0.depth_uav_twin, &self.0.stencil_uav_twin].into_iter().flatten() {
-                crate::pipeline::vulkan::clear_storage_slot_if(slot, twin.storage_float_view.raw());
-                crate::pipeline::vulkan::clear_storage_slot_if(slot, twin.storage_uint_view.raw());
+                crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, twin.storage_float_view.raw());
+                crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, twin.storage_uint_view.raw());
             }
         }
     }

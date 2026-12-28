@@ -226,11 +226,14 @@ impl Ring {
     pub fn bind(&self) {
         self.binds.fetch_add(1, Relaxed);
     }
-    fn fields(&self, name: &str, out: &mut Vec<(String, u64)>) {
+    fn fields_with_overwrites(&self, name: &str, overwrites: u64, out: &mut Vec<(String, u64)>) {
         let b = self.binds.load(Relaxed);
         out.push((format!("ring.{name}.binds"), b));
         out.push((format!("ring.{name}.size"), self.size));
-        out.push((format!("ring.{name}.overwrites"), b.saturating_sub(self.size)));
+        out.push((format!("ring.{name}.overwrites"), overwrites));
+    }
+    fn fields(&self, name: &str, out: &mut Vec<(String, u64)>) {
+        self.fields_with_overwrites(name, self.binds.load(Relaxed).saturating_sub(self.size), out);
     }
 }
 
@@ -331,7 +334,12 @@ pub fn fields() -> Vec<(String, u64)> {
     out.push(("detile_buffer.fallback_full".into(), buffered.fallback_full));
     out.push(("detile_buffer.fallback_too_big".into(), buffered.fallback_too_big));
     IMAGES.fields("image", &mut out);
-    PLACED_RING.fields("placed", &mut out);
+    if crate::pipeline::placed_slot_pool::enabled() {
+        PLACED_RING.fields_with_overwrites("placed", 0, &mut out);
+    } else {
+        PLACED_RING.fields("placed", &mut out);
+    }
+    crate::pipeline::placed_slot_pool::fields(&mut out);
     SAMPLED_RING.fields("sampled", &mut out);
     out.push(("heap.start".into(), HEAP_START.load(Relaxed)));
     out.push(("heap.count".into(), HEAP_COUNT.load(Relaxed)));
@@ -487,5 +495,17 @@ mod tests {
         // and placed_base..total are placed slots.
         assert_eq!(1 + sampled_size + placed_size, total);
         assert!(placed_size >= 131_072);
+    }
+
+    #[test]
+    fn placed_ring_reports_zero_overwrites_when_slot_reuse_is_enabled() {
+        let _serial = crate::test_serial::lock();
+        crate::pipeline::placed_slot_pool::TEST_ON.with(|c| c.set(Some(true)));
+        let f = fields();
+        crate::pipeline::placed_slot_pool::TEST_ON.with(|c| c.set(None));
+        let get = |k: &str| f.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
+        assert_eq!(get("ring.placed.overwrites"), Some(0));
+        assert_eq!(get("ring.placed.reuse_enabled"), Some(1));
+        assert_eq!(get("ring.placed.capacity"), Some(131_072));
     }
 }

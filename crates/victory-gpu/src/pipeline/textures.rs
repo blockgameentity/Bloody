@@ -84,7 +84,18 @@ fn record_slot_view(slot: u32, view_raw: u64) {
 }
 
 /// Resets Set 1 `slot` back to the stand-in texture if it still holds `view_raw`.
+/// Releases placed slots into the fence-ordered deferred queue when `VICTORY_PLACED_SLOT_REUSE=1`.
 pub(crate) fn clear_sampled_slot_if(slot: u32, view_raw: u64) {
+    clear_sampled_slot_inner(slot, view_raw, false);
+}
+
+/// [`clear_sampled_slot_if`] for `RetiredTarget::drop`, which already waited
+/// `remap::MARGIN` + compute + `xqueue` gate.
+pub(crate) fn clear_sampled_slot_retired_if(slot: u32, view_raw: u64) {
+    clear_sampled_slot_inner(slot, view_raw, true);
+}
+
+fn clear_sampled_slot_inner(slot: u32, view_raw: u64, retired: bool) {
     if slot == 0 || view_raw == 0 {
         return;
     }
@@ -97,7 +108,11 @@ pub(crate) fn clear_sampled_slot_if(slot: u32, view_raw: u64) {
         && let Some(bound) = BOUND.get().and_then(|b| b.as_ref())
     {
         bound.clear_sampled(slot);
-        slots::release(slot);
+        if slot >= PLACED_BASE && super::placed_slot_pool::enabled() {
+            if retired { super::placed_slot_pool::release_ready(slot); } else { super::placed_slot_pool::release_deferred(slot); }
+        } else {
+            slots::release(slot);
+        }
     }
 }
 
@@ -240,6 +255,9 @@ pub(crate) fn bind_sampled_texture(resource: usize, first: u32, plane: Plane, vi
 }
 
 fn reserve_placed_slot() -> Option<u32> {
+    if super::placed_slot_pool::enabled() {
+        return super::placed_slot_pool::reserve();
+    }
     static NEXT_PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PLACED_BASE);
     if slots::enabled() {
         slots::reserve(true)
@@ -518,14 +536,25 @@ pub(crate) fn make_placed_texture(
     }
     let binding = PlacedBinding { slot, owner, view: view_raw };
     let _map_timer = crate::counters::time(crate::counters::Stage::PlacedMap);
-    {
+    let dup_keep = {
         let mut guard = placed_slots(addr).write();
         let entries = guard.get_or_insert_with(FxHashMap::default).entry(addr).or_default();
         if let Some(existing) = entries.iter_mut().find(|(f, p, v, _, _)| *f == first && *p == plane && *v == view_key) {
-            *existing = (first, plane, view_key, binding, *desc);
+            if super::placed_slot_pool::enabled() && existing.3.current(owner) && existing.3.view == view_raw {
+                Some(existing.3.slot)
+            } else {
+                *existing = (first, plane, view_key, binding, *desc);
+                None
+            }
         } else {
             entries.push((first, plane, view_key, binding, *desc));
+            None
         }
+    };
+    if let Some(keep_slot) = dup_keep {
+        clear_sampled_slot_if(slot, view_raw);
+        super::placed_slot_pool::note_dup_skipped();
+        return keep_slot;
     }
     if said_bind() {
         tracing::info!(addr = format_args!("{addr:#x}"), slot, "bound placed title texture into Descriptor Set 1 via hostImageCopy");

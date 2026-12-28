@@ -513,6 +513,7 @@ mod driver_retry;
 mod compute_fold;
 mod compute_poison;
 mod storage_textures;
+pub(crate) mod placed_slot_pool;
 mod textures;
 mod textures_lookup_stats;
 pub(crate) mod placed_volatile;

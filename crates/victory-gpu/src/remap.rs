@@ -299,6 +299,15 @@ pub(crate) fn retire(thing: Box<dyn Send>) {
     push(Deferred::Plain(thing), 0);
 }
 
+/// Current `(due_gfx, due_compute)` fence pair for a newly deferred retirement.
+#[inline]
+pub(crate) fn retire_due() -> (u64, u64) {
+    let due_gfx = ISSUED.load(Relaxed) + margin();
+    let pre = GUARD_PHASE.lock();
+    let due_compute = COMPUTE_ISSUED.load(Relaxed) + pre[1];
+    (due_gfx, due_compute)
+}
+
 fn push(thing: Deferred, bytes: u64) {
     let due_gfx = ISSUED.load(Relaxed) + margin();
     let mut retired = RETIRED.lock();

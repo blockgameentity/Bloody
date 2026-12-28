@@ -266,6 +266,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             } else {
                 crate::remap::release_with_compute(gfx_done, comp_done);
             }
+            crate::pipeline::placed_slot_pool::drain(gfx_done, comp_done);
             if let Some(enter_us) = enter_us {
                 let behind = value.saturating_sub(1).saturating_sub(done);
                 crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us, plan_us, entry_us);
