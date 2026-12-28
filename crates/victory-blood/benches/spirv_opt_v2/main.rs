@@ -1,6 +1,6 @@
-mod ref_impl;
 //! Live Rust vs Matched-Algorithm Safe Rust vs Blood (`blood/kernels/spirv_opt_v2.blood`)
 //! on real dumped GTA VI `reg_opt` input SPIR-V modules.
+mod ref_impl;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hint::black_box;
@@ -226,29 +226,6 @@ fn load_workload(path: &std::path::Path) -> Option<Workload> {
 }
 
 use ref_impl::{live_rust_dead_stores, live_rust_forward, matched_rust_dead_stores, matched_rust_forward};
-            while qc > 0 {
-                let u = queue[qh] as usize; qh = (qh + 1) % nb; qc -= 1;
-                in_q[u] = 0;
-                let inv = compute_in(u, out_tag, state_out, epoch);
-                let utag = blk_tag[u];
-                let outv = if inv == BOT && (utag & !3) == ebase && (utag & 2) != 0 { blk_gen_val[u] } else { inv };
-                if outv != state_out[u] {
-                    state_out[u] = outv;
-                    for &s in &wl.succ_dst[wl.succ_off[u] as usize..wl.succ_off[u + 1] as usize] {
-                        let s = s as usize;
-                        if vis_tag[s] == epoch && in_q[s] != epoch {
-                            in_q[s] = epoch; queue[qt] = s as u32; qt = (qt + 1) % nb; qc += 1;
-                        }
-                    }
-                }
-            }
-        }
-        for qi in qs..qe {
-            let qb = wl.q_blk[qi] as usize;
-            if qb > 0 && rpo_pos[qb] != NONE { q_out[qi] = compute_in(qb, out_tag, state_out, epoch); }
-        }
-    }
-}
 
 fn measure<T>(iters: usize, mut f: impl FnMut() -> T) -> (f64, u64, u64) {
     black_box(f());

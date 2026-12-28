@@ -365,3 +365,26 @@ pub fn matched_rust_forward(
                     if vis_tag[u as usize] == epoch { sweep_one(u as usize, state_out, out_tag, in_q, queue, &mut qt, &mut qc); }
                 }
             }
+            while qc > 0 {
+                let u = queue[qh] as usize; qh = (qh + 1) % nb; qc -= 1;
+                in_q[u] = 0;
+                let inv = compute_in(u, out_tag, state_out, epoch);
+                let utag = blk_tag[u];
+                let outv = if inv == BOT && (utag & !3) == ebase && (utag & 2) != 0 { blk_gen_val[u] } else { inv };
+                if outv != state_out[u] {
+                    state_out[u] = outv;
+                    for &s in &wl.succ_dst[wl.succ_off[u] as usize..wl.succ_off[u + 1] as usize] {
+                        let s = s as usize;
+                        if vis_tag[s] == epoch && in_q[s] != epoch {
+                            in_q[s] = epoch; queue[qt] = s as u32; qt = (qt + 1) % nb; qc += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for qi in qs..qe {
+            let qb = wl.q_blk[qi] as usize;
+            if qb > 0 && rpo_pos[qb] != NONE { q_out[qi] = compute_in(qb, out_tag, state_out, epoch); }
+        }
+    }
+}

@@ -282,7 +282,6 @@ fn resolve_params(
         }
     };
     for &(_, addr) in params {
->>>>>>> 3184d3690 (perf(gpu): add VICTORY_DISPATCH_LEAN=1 fast paths for execute_indirect and dispatch)
         if addr < 0x10000 {
             continue;
         }
