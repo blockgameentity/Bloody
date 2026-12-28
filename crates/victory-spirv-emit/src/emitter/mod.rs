@@ -197,6 +197,7 @@ pub(crate) mod flag_pack;
 #[cfg(test)]
 mod tests_flag_pack;
 mod reg_opt_cfg;
+mod reg_opt_blood;
 mod reg_opt_meta;
 pub(crate) mod licm;
 mod licm_budget;

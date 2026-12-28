@@ -50,6 +50,7 @@ fn main() {
         "bcpack_blocks.blood",
         "spirv_dce.blood",
         "spirv_opt.blood",
+        "spirv_opt_v2.blood",
         "core_fast.blood",
         "spirv_scan.blood",
         "mapped_diff.blood",

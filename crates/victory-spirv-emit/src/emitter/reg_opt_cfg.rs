@@ -131,6 +131,11 @@ pub(super) fn cfg_forward(
     dead: &mut [bool],
     stats: &mut Stats,
 ) {
+    if super::reg_opt_blood::cfg_forward(
+        meta, blocks, label_to_blk, var_dense, nv, spans, words, alias, dead, stats,
+    ) {
+        return;
+    }
     let nb = blocks.len();
     let (_succ, preds, rpo, rpo_pos, idom) = build_cfg(blocks, label_to_blk, spans, words);
 
@@ -402,6 +407,11 @@ fn cfg_dead_stores(
     words: &[u32],
     dead: &[bool],
 ) -> Vec<usize> {
+    if let Some(out) = super::reg_opt_blood::cfg_dead_stores(
+        blocks, label_to_blk, var_dense, nv, spans, words, dead,
+    ) {
+        return out;
+    }
     let nb = blocks.len();
     let mut succ = vec![Vec::new(); nb];
     for (b, &(_, be)) in blocks.iter().enumerate() {

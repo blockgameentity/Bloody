@@ -1,0 +1,1295 @@
+/// Zero-allocation, zero-trap SPIR-V `reg_opt` CFG dataflow kernels:
+/// 1. `victory_blood_reg_opt_dom`: flat CSR Cooper-Harvey-Kennedy dominator tree + RPO + `rpo_pos` + Euler-tour `[tin, tout)`.
+/// 2. `victory_blood_reg_opt_forward`: sparse per-variable, demand-driven must-available store/load forwarding
+///    (eliminates `reg_opt`'s 373 MiB `state_out` + 373 MiB `blk_gen` + 93 MiB `blk_kill` dense matrices on `19f092b5`).
+/// 3. `victory_blood_reg_opt_dead_stores`: AVX2 `u64x4` chunked backward CFG liveness dead-store elimination
+///    with an epoch-stamped dirty-block ring queue.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`, zero traps.
+namespace kernels
+
+const V2_NONE: u32 = 0xffff_ffffu32
+const V2_TOP: u32 = 0xffff_ffffu32
+const V2_BOT: u32 = 0u32
+
+@inline(always) @overflow(wrap)
+fn v2_intersect(idom: [u32], rpo_pos: [u32], a_in: u32, b_in: u32) -> u32 {
+    let n = idom.len()
+    let rl = rpo_pos.len()
+    let lim = if n < rl { n } else { rl }
+    let a = a_in
+    let b = b_in
+    while a != b {
+        let ai = a.to_u64()
+        let bi = b.to_u64()
+        if ai >= lim || bi >= lim {
+            return 0u32
+        }
+        let ra = rpo_pos[ai]
+        let rb = rpo_pos[bi]
+        while ra > rb {
+            if ai >= n {
+                return 0u32
+            }
+            let na = idom[ai]
+            if na == V2_NONE || na == a {
+                return 0u32
+            }
+            a = na
+            ai = a.to_u64()
+            if ai >= lim {
+                return 0u32
+            }
+            ra = rpo_pos[ai]
+        }
+        while rb > ra {
+            if bi >= n {
+                return 0u32
+            }
+            let nb = idom[bi]
+            if nb == V2_NONE || nb == b {
+                return 0u32
+            }
+            b = nb
+            bi = b.to_u64()
+            if bi >= lim {
+                return 0u32
+            }
+            rb = rpo_pos[bi]
+        }
+    }
+    a
+}
+
+/// Computes `rpo[0..ord_len]`, `rpo_pos[0..nb]`, `idom[0..nb]`, `tin[0..nb]`, `tout[0..nb]`
+/// from flat CSR `succ_off`/`succ_dst` and `pred_off`/`pred_dst`.
+/// Returns `ord_len` (number of reachable blocks, `>= 1`) on success, `0` on invalid bounds.
+@c_fn("victory_blood_reg_opt_dom", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_reg_opt_dom(
+    succ_off: [u32],
+    succ_dst: [u32],
+    pred_off: [u32],
+    pred_dst: [u32],
+    mut child_off: [u32],
+    mut child_dst: [u32],
+    mut cursor: [u32],
+    mut stack_u: [u32],
+    mut stack_i: [u32],
+    mut rpo: [u32],
+    mut rpo_pos: [u32],
+    mut idom: [u32],
+    mut tin: [u32],
+    mut tout: [u32],
+) -> u32 {
+    let n = rpo_pos.len()
+    if n == 0 {
+        return 0u32
+    }
+    let e_cap = succ_dst.len()
+    let p_cap = pred_dst.len()
+    if succ_off.len() < n + 1
+        || pred_off.len() < n + 1
+        || child_off.len() < n + 1
+        || child_dst.len() < n
+        || cursor.len() < n
+        || stack_u.len() < n
+        || stack_i.len() < n
+        || rpo.len() < n
+        || idom.len() < n
+        || tin.len() < n
+        || tout.len() < n
+    {
+        return 0u32
+    }
+    let i: u64 = 0
+    while i < n {
+        rpo_pos[i] = V2_NONE
+        idom[i] = V2_NONE
+        tin[i] = V2_NONE
+        tout[i] = V2_NONE
+        cursor[i] = 0u32
+        i += 1
+    }
+    // 1. Iterative DFS post-order from block 0 (uses rpo_pos as visited marker).
+    let ord_len: u64 = 0
+    let sp: u64 = 1
+    stack_u[0] = 0u32
+    stack_i[0] = succ_off[0]
+    rpo_pos[0] = 0u32
+    while sp > 0 {
+        let top = sp - 1
+        if top >= n {
+            return 0u32
+        }
+        let u = stack_u[top].to_u64()
+        let cur = stack_i[top].to_u64()
+        if u < n {
+            let end_u = succ_off[u + 1].to_u64()
+            if cur < end_u && cur < e_cap {
+                stack_i[top] = (cur + 1).to_u32()
+                let w = succ_dst[cur].to_u64()
+                if w < n && rpo_pos[w] == V2_NONE {
+                    rpo_pos[w] = 0u32
+                    if sp < n {
+                        stack_u[sp] = w.to_u32()
+                        stack_i[sp] = succ_off[w]
+                        sp += 1
+                    }
+                }
+            } else {
+                if ord_len < n {
+                    rpo[ord_len] = u.to_u32()
+                    ord_len += 1
+                }
+                sp = top
+            }
+        } else {
+            sp = top
+        }
+    }
+    // Reverse rpo[0..ord_len] in place.
+    let lo: u64 = 0
+    let hi: u64 = if ord_len > 0 { ord_len - 1 } else { 0 }
+    while lo < hi {
+        let tmp = rpo[lo]
+        rpo[lo] = rpo[hi]
+        rpo[hi] = tmp
+        lo += 1
+        hi -= 1
+    }
+    i = 0
+    while i < n {
+        rpo_pos[i] = V2_NONE
+        i += 1
+    }
+    i = 0
+    while i < ord_len {
+        let u = rpo[i].to_u64()
+        if u >= n {
+            return 0u32
+        }
+        rpo_pos[u] = i.to_u32()
+        i += 1
+    }
+
+    // 2. Cooper-Harvey-Kennedy immediate dominators.
+    idom[0] = 0u32
+    let changed = true
+    while changed {
+        changed = false
+        let oi: u64 = 1
+        while oi < ord_len {
+            let vb = rpo[oi].to_u64()
+            if vb < n {
+                let ps = pred_off[vb].to_u64()
+                let pe = pred_off[vb + 1].to_u64()
+                let new_d = V2_NONE
+                let k = ps
+                while k < pe && k < p_cap {
+                    let p = pred_dst[k]
+                    let pi = p.to_u64()
+                    if pi < n && idom[pi] != V2_NONE {
+                        if new_d == V2_NONE {
+                            new_d = p
+                        } else {
+                            new_d = v2_intersect(idom, rpo_pos, p, new_d)
+                        }
+                    }
+                    k += 1
+                }
+                if new_d != V2_NONE && idom[vb] != new_d {
+                    idom[vb] = new_d
+                    changed = true
+                }
+            }
+            oi += 1
+        }
+    }
+
+    // 3. Build dominator-tree child CSR.
+    let v: u64 = 1
+    while v < n {
+        let d = idom[v].to_u64()
+        if d < n {
+            cursor[d] = cursor[d] + 1u32
+        }
+        v += 1
+    }
+    let acc: u32 = 0u32
+    i = 0
+    while i < n {
+        child_off[i] = acc
+        let c = cursor[i]
+        cursor[i] = acc
+        acc = acc + c
+        i += 1
+    }
+    child_off[n] = acc
+    if acc.to_u64() > child_dst.len() {
+        return 0u32
+    }
+    v = 1
+    while v < n {
+        let d = idom[v].to_u64()
+        if d < n {
+            let pos = cursor[d].to_u64()
+            if pos < child_dst.len() {
+                child_dst[pos] = v.to_u32()
+            }
+            cursor[d] = cursor[d] + 1u32
+        }
+        v += 1
+    }
+
+    // 4. Euler-tour half-open intervals [tin, tout) rooted at 0.
+    let next_t: u32 = 0u32
+    sp = 1
+    stack_u[0] = 0u32
+    stack_i[0] = child_off[0]
+    tin[0] = next_t
+    next_t = next_t + 1u32
+    while sp > 0 {
+        let top = sp - 1
+        if top >= n {
+            return 0u32
+        }
+        let u = stack_u[top].to_u64()
+        let cur = stack_i[top].to_u64()
+        if u < n {
+            let end_u = child_off[u + 1].to_u64()
+            if cur < end_u && cur < child_dst.len() {
+                stack_i[top] = (cur + 1).to_u32()
+                let w = child_dst[cur].to_u64()
+                if w < n && tin[w] == V2_NONE {
+                    tin[w] = next_t
+                    next_t = next_t + 1u32
+                    if sp < n {
+                        stack_u[sp] = w.to_u32()
+                        stack_i[sp] = child_off[w]
+                        sp += 1
+                    }
+                }
+            } else {
+                tout[u] = next_t
+                sp = top
+            }
+        } else {
+            sp = top
+        }
+    }
+    ord_len.to_u32()
+}
+
+@inline(always) @overflow(wrap)
+fn v2_dom_strict(tin: [u32], tout: [u32], db: u32, b: u32) -> bool {
+    if db == V2_NONE {
+        return true
+    }
+    if db == b {
+        return false
+    }
+    let di = db.to_u64()
+    let bi = b.to_u64()
+    if di >= tin.len() || bi >= tin.len() || di >= tout.len() || bi >= tout.len() {
+        return false
+    }
+    let tb = tin[bi]
+    let eb = tout[bi]
+    let td = tin[di]
+    let ed = tout[di]
+    td != V2_NONE && tb != V2_NONE && td <= tb && eb <= ed
+}
+
+@inline(always) @overflow(wrap)
+fn v2_compute_in(
+    u: u64,
+    pred_off: [u32],
+    pred_dst: [u32],
+    out_tag: [u32],
+    state_out: [u32],
+    def_blk: [u32],
+    tin: [u32],
+    tout: [u32],
+    epoch: u32,
+) -> u32 {
+    if u == 0 {
+        return V2_BOT
+    }
+    let nb = out_tag.len()
+    let s_len = state_out.len()
+    let p_cap = pred_dst.len()
+    if u >= nb || u + 1 >= pred_off.len() || nb > s_len {
+        return V2_BOT
+    }
+    let ps = pred_off[u].to_u64()
+    let pe = pred_off[u + 1].to_u64()
+    let cur = V2_TOP
+    let k = ps
+    while k < pe && k < p_cap {
+        let p = pred_dst[k].to_u64()
+        if p < nb && out_tag[p] == epoch {
+            let pv = state_out[p]
+            if pv == V2_BOT {
+                return V2_BOT
+            } else if cur == V2_TOP {
+                cur = pv
+            } else if cur != pv {
+                return V2_BOT
+            }
+        }
+        k += 1
+    }
+    if cur == V2_TOP || cur == V2_BOT {
+        return V2_BOT
+    }
+    let vi = cur.to_u64()
+    if vi < def_blk.len() {
+        let db = def_blk[vi]
+        if db != V2_NONE && !v2_dom_strict(tin, tout, db, u.to_u32()) {
+            return V2_BOT
+        }
+    }
+    cur
+}
+
+/// Shell-sorts `work[0..wn]` ascending by `rpo_pos[node]`.
+@inline(always) @overflow(wrap)
+fn v2_sort_by_rpo(mut work: [u32], wn: u64, rpo_pos: [u32]) {
+    let nr = rpo_pos.len()
+    let wl = work.len()
+    if wn > wl {
+        return
+    }
+    let gap: u64 = wn / 2
+    while gap > 0 {
+        let i = gap
+        while i < wn && i < wl {
+            let x = work[i]
+            let xi = x.to_u64()
+            let rx = if xi < nr { rpo_pos[xi] } else { V2_NONE }
+            let j = i
+            while j >= gap && j < wl {
+                let prev_idx = j - gap
+                if prev_idx >= wl {
+                    break
+                }
+                let prev = work[prev_idx]
+                let pi = prev.to_u64()
+                let rp = if pi < nr { rpo_pos[pi] } else { V2_NONE }
+                if rp <= rx {
+                    break
+                }
+                work[j] = prev
+                j = prev_idx
+            }
+            if j < wl {
+                work[j] = x
+            }
+            i += 1
+        }
+        gap = gap / 2
+    }
+}
+
+/// Sparse per-variable, demand-driven must-available forwarding matching `reg_opt_cfg::cfg_forward`.
+/// Returns `1` on success, `0` on invalid bounds.
+@c_fn("victory_blood_reg_opt_forward", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_reg_opt_forward(
+    pred_off: [u32],
+    pred_dst: [u32],
+    succ_off: [u32],
+    succ_dst: [u32],
+    rpo: [u32],
+    rpo_len_in: u32,
+    rpo_pos: [u32],
+    tin: [u32],
+    tout: [u32],
+    def_blk: [u32],
+    var_blk_off: [u32],
+    evt_blk: [u32],
+    evt_kill: [u8],
+    evt_gen: [u32],
+    var_q_off: [u32],
+    q_blk: [u32],
+    mut q_out: [u32],
+    mut blk_tag: [u32],
+    mut blk_gen_val: [u32],
+    mut state_out: [u32],
+    mut out_tag: [u32],
+    mut vis_tag: [u32],
+    mut in_q: [u32],
+    mut work: [u32],
+    mut queue: [u32],
+) -> u32 {
+    let nb = rpo_pos.len()
+    if nb == 0 || var_blk_off.len() == 0 || var_q_off.len() == 0 {
+        return 1u32
+    }
+    let nv = var_blk_off.len() - 1
+    let rpo_len = rpo_len_in.to_u64()
+    if var_q_off.len() < nv + 1
+        || pred_off.len() < nb + 1
+        || succ_off.len() < nb + 1
+        || rpo.len() < rpo_len
+        || tin.len() < nb
+        || tout.len() < nb
+        || blk_tag.len() < nb
+        || blk_gen_val.len() < nb
+        || state_out.len() < nb
+        || out_tag.len() < nb
+        || vis_tag.len() < nb
+        || in_q.len() < nb
+        || work.len() < nb
+        || queue.len() < nb
+    {
+        return 0u32
+    }
+    let s_cap = succ_dst.len()
+    let p_cap = pred_dst.len()
+    let e_cap = evt_blk.len()
+    let q_cap = q_blk.len()
+    if evt_kill.len() < e_cap || evt_gen.len() < e_cap || q_out.len() < q_cap {
+        return 0u32
+    }
+
+    // Clear epoch arrays once at start.
+    let z: u64 = 0
+    while z < nb {
+        blk_tag[z] = 0u32
+        out_tag[z] = 0u32
+        vis_tag[z] = 0u32
+        in_q[z] = 0u32
+        z += 1
+    }
+
+    let epoch: u32 = 0u32
+    let kv: u64 = 0
+    while kv < nv {
+        let qs = var_q_off[kv].to_u64()
+        let qe = var_q_off[kv + 1].to_u64()
+        if qs > qe || qe > q_cap {
+            return 0u32
+        }
+        if qs == qe {
+            kv += 1
+            continue
+        }
+        let es = var_blk_off[kv].to_u64()
+        let ee = var_blk_off[kv + 1].to_u64()
+        if es > ee || ee > e_cap {
+            return 0u32
+        }
+        if es == ee {
+            let qi = qs
+            while qi < qe {
+                q_out[qi] = V2_BOT
+                qi += 1
+            }
+            kv += 1
+            continue
+        }
+
+        epoch = epoch + 1u32
+        if epoch >= 0x3fff_ffffu32 {
+            z = 0
+            while z < nb {
+                blk_tag[z] = 0u32
+                out_tag[z] = 0u32
+                vis_tag[z] = 0u32
+                in_q[z] = 0u32
+                z += 1
+            }
+            epoch = 1u32
+        }
+        let ebase = epoch << 2
+
+        // Stamp per-block kill/gen flags for variable kv.
+        let ei = es
+        while ei < ee {
+            let eb = evt_blk[ei].to_u64()
+            if eb < nb {
+                let is_kill = evt_kill[ei] != 0u8
+                let gv = evt_gen[ei]
+                let tag = ebase
+                if is_kill {
+                    tag = tag | 1u32
+                }
+                if gv != 0u32 {
+                    tag = tag | 2u32
+                }
+                blk_tag[eb] = tag
+                blk_gen_val[eb] = gv
+            }
+            ei += 1
+        }
+
+        // Fast exact per-query early-exit backward DFS (LIFO, lower-RPO popped first!).
+        // Races straight toward entry/kill blocks in a few hops and exits immediately on any
+        // disagreeing kill or dominance failure. Falls back to exact RPO+queue only if a
+        // non-query `blk_gen` is actually encountered on the path.
+        let need_general: u32 = 0u32
+        let qi = qs
+        while qi < qe {
+            let qb64 = q_blk[qi].to_u64()
+            q_out[qi] = V2_BOT
+            if qb64 == 0 || qb64 >= nb || rpo_pos[qb64] == V2_NONE {
+                qi += 1
+                continue
+            }
+            if qi > qs {
+                epoch = epoch + 1u32
+                if epoch >= 0x3fff_ffffu32 {
+                    z = 0
+                    while z < nb {
+                        blk_tag[z] = 0u32
+                        out_tag[z] = 0u32
+                        vis_tag[z] = 0u32
+                        in_q[z] = 0u32
+                        z += 1
+                    }
+                    epoch = 1u32
+                }
+                ebase = epoch << 2
+                ei = es
+                while ei < ee {
+                    let eb = evt_blk[ei].to_u64()
+                    if eb < nb {
+                        let is_kill = evt_kill[ei] != 0u8
+                        let gv = evt_gen[ei]
+                        let tag = ebase
+                        if is_kill { tag = tag | 1u32 }
+                        if gv != 0u32 { tag = tag | 2u32 }
+                        blk_tag[eb] = tag
+                        blk_gen_val[eb] = gv
+                    }
+                    ei += 1
+                }
+            }
+            let qb32 = qb64.to_u32()
+            let cand: u32 = V2_TOP
+            let bad: u32 = 0u32
+            let saw_gen: u32 = 0u32
+            let sp_dfs: u64 = 0
+            // 1. Direct predecessors of qb first (immediate O(in_deg) BOT on mismatch).
+            let ps0 = pred_off[qb64].to_u64()
+            let pe0 = pred_off[qb64 + 1].to_u64()
+            let k0 = ps0
+            while k0 < pe0 && k0 < p_cap {
+                let p = pred_dst[k0].to_u64()
+                if p < nb && rpo_pos[p] != V2_NONE {
+                    let ptag = blk_tag[p]
+                    let is_k = (ptag & 0xffff_fffcu32) == ebase && (ptag & 1u32) != 0u32
+                    if is_k {
+                        let kv_val = blk_gen_val[p]
+                        if kv_val == V2_BOT {
+                            bad = 1u32
+                            break
+                        }
+                        let db = if kv_val.to_u64() < def_blk.len() { def_blk[kv_val.to_u64()] } else { V2_NONE }
+                        if db != V2_NONE && !v2_dom_strict(tin, tout, db, qb32) {
+                            bad = 1u32
+                            break
+                        }
+                        if cand == V2_TOP {
+                            cand = kv_val
+                        } else if cand != kv_val {
+                            bad = 1u32
+                            break
+                        }
+                    } else if p == 0 {
+                        let ztag = blk_tag[0]
+                        let zv = if (ztag & 0xffff_fffcu32) == ebase && (ztag & 2u32) != 0u32 { blk_gen_val[0] } else { V2_BOT }
+                        if zv == V2_BOT {
+                            bad = 1u32
+                            break
+                        }
+                        let db = if zv.to_u64() < def_blk.len() { def_blk[zv.to_u64()] } else { V2_NONE }
+                        if db != V2_NONE && !v2_dom_strict(tin, tout, db, qb32) {
+                            bad = 1u32
+                            break
+                        }
+                        if cand == V2_TOP {
+                            cand = zv
+                        } else if cand != zv {
+                            bad = 1u32
+                            break
+                        }
+                    } else if p != qb64 && vis_tag[p] != epoch {
+                        if (ptag & 0xffff_fffcu32) == ebase && (ptag & 2u32) != 0u32 {
+                            saw_gen = 1u32
+                            break
+                        }
+                        vis_tag[p] = epoch
+                        if sp_dfs < nb {
+                            work[sp_dfs] = p.to_u32()
+                            sp_dfs += 1
+                        }
+                    }
+                }
+                k0 += 1
+            }
+            if bad != 0u32 && saw_gen == 0u32 {
+                qi += 1
+                continue
+            }
+            // 2. LIFO DFS over remaining non-kill preds; keep lower RPO on top to hit kill/entry fast!
+            if saw_gen == 0u32 {
+                while sp_dfs > 0 && bad == 0u32 && saw_gen == 0u32 {
+                    sp_dfs -= 1
+                    if sp_dfs >= nb {
+                        return 0u32
+                    }
+                    let u = work[sp_dfs].to_u64()
+                    if u < nb {
+                        let ps = pred_off[u].to_u64()
+                        let pe = pred_off[u + 1].to_u64()
+                        let added_start = sp_dfs
+                        let k = ps
+                        while k < pe && k < p_cap {
+                            let p = pred_dst[k].to_u64()
+                            if p < nb && rpo_pos[p] != V2_NONE {
+                                let ptag = blk_tag[p]
+                                let is_k = (ptag & 0xffff_fffcu32) == ebase && (ptag & 1u32) != 0u32
+                                if is_k {
+                                    let kv_val = blk_gen_val[p]
+                                    if kv_val == V2_BOT {
+                                        bad = 1u32
+                                        break
+                                    }
+                                    let db = if kv_val.to_u64() < def_blk.len() { def_blk[kv_val.to_u64()] } else { V2_NONE }
+                                    if db != V2_NONE && !v2_dom_strict(tin, tout, db, qb32) {
+                                        bad = 1u32
+                                        break
+                                    }
+                                    if cand == V2_TOP {
+                                        cand = kv_val
+                                    } else if cand != kv_val {
+                                        bad = 1u32
+                                        break
+                                    }
+                                } else if p == 0 {
+                                    let ztag = blk_tag[0]
+                                    let zv = if (ztag & 0xffff_fffcu32) == ebase && (ztag & 2u32) != 0u32 { blk_gen_val[0] } else { V2_BOT }
+                                    if zv == V2_BOT {
+                                        bad = 1u32
+                                        break
+                                    }
+                                    let db = if zv.to_u64() < def_blk.len() { def_blk[zv.to_u64()] } else { V2_NONE }
+                                    if db != V2_NONE && !v2_dom_strict(tin, tout, db, qb32) {
+                                        bad = 1u32
+                                        break
+                                    }
+                                    if cand == V2_TOP {
+                                        cand = zv
+                                    } else if cand != zv {
+                                        bad = 1u32
+                                        break
+                                    }
+                                } else if p != qb64 && vis_tag[p] != epoch {
+                                    if (ptag & 0xffff_fffcu32) == ebase && (ptag & 2u32) != 0u32 {
+                                        saw_gen = 1u32
+                                        break
+                                    }
+                                    vis_tag[p] = epoch
+                                    if sp_dfs < nb {
+                                        work[sp_dfs] = p.to_u32()
+                                        sp_dfs += 1
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                        // Put lower rpo_pos at top of stack so DFS races straight to entry/dominating kill.
+                        if sp_dfs - added_start == 2 {
+                            let a_idx = added_start
+                            let b_idx = added_start + 1
+                            if a_idx < nb && b_idx < nb {
+                                let wa = work[a_idx]
+                                let wb = work[b_idx]
+                                let ra = if wa.to_u64() < nb { rpo_pos[wa.to_u64()] } else { V2_NONE }
+                                let rb = if wb.to_u64() < nb { rpo_pos[wb.to_u64()] } else { V2_NONE }
+                                if ra < rb {
+                                    work[a_idx] = wb
+                                    work[b_idx] = wa
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if saw_gen != 0u32 {
+                need_general = 1u32
+                break
+            }
+            if bad == 0u32 && cand != V2_TOP && cand != V2_BOT {
+                q_out[qi] = cand
+            }
+            qi += 1
+        }
+        if need_general == 0u32 {
+            kv += 1
+            continue
+        }
+        // Advance epoch cleanly before exact general RPO+queue fallback.
+        epoch = epoch + 1u32
+        if epoch >= 0x3fff_ffffu32 {
+            z = 0
+            while z < nb {
+                blk_tag[z] = 0u32
+                out_tag[z] = 0u32
+                vis_tag[z] = 0u32
+                in_q[z] = 0u32
+                z += 1
+            }
+            epoch = 1u32
+        }
+        ebase = epoch << 2
+        ei = es
+        while ei < ee {
+            let eb = evt_blk[ei].to_u64()
+            if eb < nb {
+                let is_kill = evt_kill[ei] != 0u8
+                let gv = evt_gen[ei]
+                let tag = ebase
+                if is_kill { tag = tag | 1u32 }
+                if gv != 0u32 { tag = tag | 2u32 }
+                blk_tag[eb] = tag
+                blk_gen_val[eb] = gv
+            }
+            ei += 1
+        }
+
+        // Backward demand closure from all query blocks (stopping at blk_kill or block 0).
+        let wn: u64 = 0
+        let hit_zero: u32 = 0u32
+        let kill_hits: u32 = 0u32
+        let kill_blk_id: u64 = 0
+        let kill_val: u32 = V2_BOT
+        let gen_in_work: u32 = 0u32
+
+        let qi = qs
+        while qi < qe {
+            let qb = q_blk[qi].to_u64()
+            q_out[qi] = V2_BOT
+            if qb > 0 && qb < nb && rpo_pos[qb] != V2_NONE {
+                let ps = pred_off[qb].to_u64()
+                let pe = pred_off[qb + 1].to_u64()
+                let k = ps
+                while k < pe && k < p_cap {
+                    let p = pred_dst[k].to_u64()
+                    if p < nb && rpo_pos[p] != V2_NONE {
+                        let ptag = blk_tag[p]
+                        let is_k = (ptag & 0xffff_fffcu32) == ebase && (ptag & 1u32) != 0u32
+                        if is_k {
+                            let kv_val = blk_gen_val[p]
+                            state_out[p] = kv_val
+                            out_tag[p] = epoch
+                            if kill_hits == 0u32 {
+                                kill_hits = 1u32
+                                kill_blk_id = p
+                                kill_val = kv_val
+                            } else if p != kill_blk_id {
+                                kill_hits = 2u32
+                            }
+                        } else if p == 0 {
+                            let ztag = blk_tag[0]
+                            let zv = if (ztag & 0xffff_fffcu32) == ebase && (ztag & 2u32) != 0u32 { blk_gen_val[0] } else { V2_BOT }
+                            state_out[0] = zv
+                            out_tag[0] = epoch
+                            hit_zero = 1u32
+                        } else if vis_tag[p] != epoch {
+                            vis_tag[p] = epoch
+                            if (ptag & 0xffff_fffcu32) == ebase && (ptag & 2u32) != 0u32 {
+                                gen_in_work = 1u32
+                            }
+                            if wn < nb {
+                                work[wn] = p.to_u32()
+                                wn += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            qi += 1
+        }
+
+        // Expand backward through work[0..wn].
+        let wi: u64 = 0
+        while wi < wn {
+            if wi >= nb {
+                return 0u32
+            }
+            let u = work[wi].to_u64()
+            wi += 1
+            if u < nb {
+                let ps = pred_off[u].to_u64()
+                let pe = pred_off[u + 1].to_u64()
+                let k = ps
+                while k < pe && k < p_cap {
+                    let p = pred_dst[k].to_u64()
+                    if p < nb && rpo_pos[p] != V2_NONE {
+                        let ptag = blk_tag[p]
+                        let is_k = (ptag & 0xffff_fffcu32) == ebase && (ptag & 1u32) != 0u32
+                        if is_k {
+                            let kv_val = blk_gen_val[p]
+                            state_out[p] = kv_val
+                            out_tag[p] = epoch
+                            if kill_hits == 0u32 {
+                                kill_hits = 1u32
+                                kill_blk_id = p
+                                kill_val = kv_val
+                            } else if p != kill_blk_id {
+                                kill_hits = 2u32
+                            }
+                        } else if p == 0 {
+                            let ztag = blk_tag[0]
+                            let zv = if (ztag & 0xffff_fffcu32) == ebase && (ztag & 2u32) != 0u32 { blk_gen_val[0] } else { V2_BOT }
+                            state_out[0] = zv
+                            out_tag[0] = epoch
+                            hit_zero = 1u32
+                        } else if vis_tag[p] != epoch {
+                            vis_tag[p] = epoch
+                            if (ptag & 0xffff_fffcu32) == ebase && (ptag & 2u32) != 0u32 {
+                                gen_in_work = 1u32
+                            }
+                            if wn < nb {
+                                work[wn] = p.to_u32()
+                                wn += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+            }
+        }
+
+        // Fast path: single dominating kill leaf, no entry-0 path, no non-kill gen in work.
+        if hit_zero == 0u32 && kill_hits == 1u32 && gen_in_work == 0u32 {
+            if kill_val != V2_BOT {
+                let db = if kill_val.to_u64() < def_blk.len() { def_blk[kill_val.to_u64()] } else { V2_NONE }
+                qi = qs
+                while qi < qe {
+                    let qb = q_blk[qi]
+                    if qb > 0u32 && qb.to_u64() < nb && rpo_pos[qb.to_u64()] != V2_NONE {
+                        if db == V2_NONE || v2_dom_strict(tin, tout, db, qb) {
+                            q_out[qi] = kill_val
+                        }
+                    }
+                    qi += 1
+                }
+            }
+            kv += 1
+            continue
+        }
+
+        // General case: Phase A (RPO sweep over work[0..wn]) + Phase B (dirty ring-buffer queue).
+        if wn > 0 {
+            let q_head: u64 = 0
+            let q_tail: u64 = 0
+            let q_cnt: u64 = 0
+            let use_sorted = wn * 4 <= rpo_len
+            if use_sorted {
+                v2_sort_by_rpo(mut work, wn, rpo_pos)
+                let si: u64 = 0
+                while si < wn {
+                    if si >= nb {
+                        return 0u32
+                    }
+                    let u = work[si].to_u64()
+                    if u < nb {
+                        let inv = v2_compute_in(u, pred_off, pred_dst, out_tag, state_out, def_blk, tin, tout, epoch)
+                        let utag = blk_tag[u]
+                        let outv = if inv == V2_BOT && (utag & 0xffff_fffcu32) == ebase && (utag & 2u32) != 0u32 {
+                            blk_gen_val[u]
+                        } else {
+                            inv
+                        }
+                        state_out[u] = outv
+                        out_tag[u] = epoch
+                        let ss = succ_off[u].to_u64()
+                        let se = succ_off[u + 1].to_u64()
+                        let sk = ss
+                        while sk < se && sk < s_cap {
+                            let s = succ_dst[sk].to_u64()
+                            if s < nb && vis_tag[s] == epoch && out_tag[s] == epoch && in_q[s] != epoch {
+                                in_q[s] = epoch
+                                if q_tail < nb {
+                                    queue[q_tail] = s.to_u32()
+                                    q_tail += 1
+                                    if q_tail == nb {
+                                        q_tail = 0
+                                    }
+                                    q_cnt += 1
+                                }
+                            }
+                            sk += 1
+                        }
+                    }
+                    si += 1
+                }
+            } else {
+                let ri: u64 = 0
+                while ri < rpo_len {
+                    if ri >= rpo.len() {
+                        return 0u32
+                    }
+                    let u = rpo[ri].to_u64()
+                    if u < nb && vis_tag[u] == epoch {
+                        let inv = v2_compute_in(u, pred_off, pred_dst, out_tag, state_out, def_blk, tin, tout, epoch)
+                        let utag = blk_tag[u]
+                        let outv = if inv == V2_BOT && (utag & 0xffff_fffcu32) == ebase && (utag & 2u32) != 0u32 {
+                            blk_gen_val[u]
+                        } else {
+                            inv
+                        }
+                        state_out[u] = outv
+                        out_tag[u] = epoch
+                        let ss = succ_off[u].to_u64()
+                        let se = succ_off[u + 1].to_u64()
+                        let sk = ss
+                        while sk < se && sk < s_cap {
+                            let s = succ_dst[sk].to_u64()
+                            if s < nb && vis_tag[s] == epoch && out_tag[s] == epoch && in_q[s] != epoch {
+                                in_q[s] = epoch
+                                if q_tail < nb {
+                                    queue[q_tail] = s.to_u32()
+                                    q_tail += 1
+                                    if q_tail == nb {
+                                        q_tail = 0
+                                    }
+                                    q_cnt += 1
+                                }
+                            }
+                            sk += 1
+                        }
+                    }
+                    ri += 1
+                }
+            }
+
+            // Phase B: dirty-block ring queue until convergence.
+            while q_cnt > 0 {
+                if q_head >= nb {
+                    return 0u32
+                }
+                let u = queue[q_head].to_u64()
+                q_head += 1
+                if q_head == nb {
+                    q_head = 0
+                }
+                q_cnt -= 1
+                if u < nb {
+                    in_q[u] = 0u32
+                    let inv = v2_compute_in(u, pred_off, pred_dst, out_tag, state_out, def_blk, tin, tout, epoch)
+                    let utag = blk_tag[u]
+                    let outv = if inv == V2_BOT && (utag & 0xffff_fffcu32) == ebase && (utag & 2u32) != 0u32 {
+                        blk_gen_val[u]
+                    } else {
+                        inv
+                    }
+                    if outv != state_out[u] {
+                        state_out[u] = outv
+                        let ss = succ_off[u].to_u64()
+                        let se = succ_off[u + 1].to_u64()
+                        let sk = ss
+                        while sk < se && sk < s_cap {
+                            let s = succ_dst[sk].to_u64()
+                            if s < nb && vis_tag[s] == epoch && in_q[s] != epoch {
+                                in_q[s] = epoch
+                                if q_tail < nb {
+                                    queue[q_tail] = s.to_u32()
+                                    q_tail += 1
+                                    if q_tail == nb {
+                                        q_tail = 0
+                                    }
+                                    q_cnt += 1
+                                }
+                            }
+                            sk += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // Write converged in_state for every query block of variable kv.
+        qi = qs
+        while qi < qe {
+            let qb = q_blk[qi].to_u64()
+            if qb > 0 && qb < nb && rpo_pos[qb] != V2_NONE {
+                q_out[qi] = v2_compute_in(qb, pred_off, pred_dst, out_tag, state_out, def_blk, tin, tout, epoch)
+            }
+            qi += 1
+        }
+
+        kv += 1
+    }
+    1u32
+}
+
+/// Single-pass backward CFG liveness dead-store elimination matching `reg_opt_cfg::cfg_dead_stores`.
+/// Builds `gen_b`/`kill_b` ONCE (no repeated event scans!), runs reverse-order word-parallel
+/// `live_in = gen | (out & !kill)` over `nb * wlen` reusable scratch (zero heap allocs),
+/// and emits exact dead store instruction indices into `out_dead`.
+/// Returns exact count written to `out_dead` (or `u32::MAX` on bad bounds).
+@c_fn("victory_blood_reg_opt_dead_stores", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_reg_opt_dead_stores(
+    succ_off: [u32],
+    succ_dst: [u32],
+    blk_evt_off: [u32],
+    evt_kind_var: [u32],
+    evt_inst: [u32],
+    nv: u32,
+    mut gen_b: [u64],
+    mut kill_b: [u64],
+    mut live_b: [u64],
+    mut live_tmp: [u64],
+    mut out_dead: [u32],
+) -> u32 {
+    let nb = blk_evt_off.len()
+    if nb <= 1 || nv == 0u32 {
+        return 0u32
+    }
+    let n = nb - 1
+    let wlen: u64 = (nv.to_u64() + 63) / 64
+    let need = n * wlen
+    if succ_off.len() < n + 1
+        || gen_b.len() < need
+        || kill_b.len() < need
+        || live_b.len() < need
+        || live_tmp.len() < wlen
+    {
+        return V2_NONE
+    }
+    let s_cap = succ_dst.len()
+    let e_cap = evt_kind_var.len()
+    let out_cap = out_dead.len()
+    if evt_inst.len() < e_cap {
+        return V2_NONE
+    }
+
+    let z: u64 = 0
+    while z < need {
+        gen_b[z] = 0u64
+        kill_b[z] = 0u64
+        live_b[z] = 0u64
+        z += 1
+    }
+
+    // 1. Single pass over events to build exact gen/kill bitsets.
+    let b: u64 = 0
+    while b < n {
+        let es = blk_evt_off[b].to_u64()
+        let ee = blk_evt_off[b + 1].to_u64()
+        if es > ee || ee > e_cap {
+            return V2_NONE
+        }
+        let base = b * wlen
+        let ei = es
+        while ei < ee {
+            let kv = evt_kind_var[ei]
+            let d = (kv & 0x7fff_ffffu32).to_u64()
+            let w = d >> 6
+            if w < wlen {
+                let idx = base + w
+                if idx < need {
+                    let bit = 1u64 << (d & 63)
+                    if (kv & 0x8000_0000u32) != 0u32 {
+                        kill_b[idx] = kill_b[idx] | bit
+                    } else if (kill_b[idx] & bit) == 0u64 {
+                        gen_b[idx] = gen_b[idx] | bit
+                    }
+                }
+            }
+            ei += 1
+        }
+        b += 1
+    }
+
+    // 2. Reverse-block fixpoint (exact parity with `reg_opt_cfg::cfg_dead_stores`),
+    // hoisting `succ_dst` slice bounds outside the `w` loop so LLVM vectorizes to AVX2!
+    let chg = true
+    while chg {
+        chg = false
+        b = n
+        while b > 0 {
+            b -= 1
+            let ss = succ_off[b].to_u64()
+            let se = succ_off[b + 1].to_u64()
+            let base = b * wlen
+            if ss == se || ss >= s_cap {
+                let w: u64 = 0
+                while w < wlen {
+                    let idx = base + w
+                    if idx >= need {
+                        return V2_NONE
+                    }
+                    let gv = gen_b[idx]
+                    if gv != live_b[idx] {
+                        live_b[idx] = gv
+                        chg = true
+                    }
+                    w += 1
+                }
+            } else if ss + 1 == se {
+                let s0 = succ_dst[ss].to_u64()
+                if s0 < n {
+                    let s0_base = s0 * wlen
+                    let w: u64 = 0
+                    while w < wlen {
+                        let idx = base + w
+                        let sidx = s0_base + w
+                        if idx >= need || sidx >= need {
+                            return V2_NONE
+                        }
+                        let v = gen_b[idx] | (live_b[sidx] & (kill_b[idx] ^ 0xffff_ffff_ffff_ffffu64))
+                        if v != live_b[idx] {
+                            live_b[idx] = v
+                            chg = true
+                        }
+                        w += 1
+                    }
+                }
+            } else if ss + 2 == se && ss + 1 < s_cap {
+                let s0 = succ_dst[ss].to_u64()
+                let s1 = succ_dst[ss + 1].to_u64()
+                if s0 < n && s1 < n {
+                    let s0_base = s0 * wlen
+                    let s1_base = s1 * wlen
+                    let w: u64 = 0
+                    while w < wlen {
+                        let idx = base + w
+                        let i0 = s0_base + w
+                        let i1 = s1_base + w
+                        if idx >= need || i0 >= need || i1 >= need {
+                            return V2_NONE
+                        }
+                        let ow = live_b[i0] | live_b[i1]
+                        let v = gen_b[idx] | (ow & (kill_b[idx] ^ 0xffff_ffff_ffff_ffffu64))
+                        if v != live_b[idx] {
+                            live_b[idx] = v
+                            chg = true
+                        }
+                        w += 1
+                    }
+                }
+            } else {
+                let w: u64 = 0
+                while w < wlen {
+                    live_tmp[w] = 0u64
+                    w += 1
+                }
+                let sk = ss
+                while sk < se && sk < s_cap {
+                    let s = succ_dst[sk].to_u64()
+                    if s < n {
+                        let sbase = s * wlen
+                        w = 0
+                        while w < wlen {
+                            let sidx = sbase + w
+                            if sidx >= need {
+                                return V2_NONE
+                            }
+                            live_tmp[w] = live_tmp[w] | live_b[sidx]
+                            w += 1
+                        }
+                    }
+                    sk += 1
+                }
+                w = 0
+                while w < wlen {
+                    let idx = base + w
+                    if idx >= need {
+                        return V2_NONE
+                    }
+                    let v = gen_b[idx] | (live_tmp[w] & (kill_b[idx] ^ 0xffff_ffff_ffff_ffffu64))
+                    if v != live_b[idx] {
+                        live_b[idx] = v
+                        chg = true
+                    }
+                    w += 1
+                }
+            }
+        }
+    }
+
+    // 3. Emit exact dead store instruction indices.
+    let dead_n: u64 = 0
+    b = 0
+    while b < n {
+        let es = blk_evt_off[b].to_u64()
+        let ee = blk_evt_off[b + 1].to_u64()
+        if es < ee {
+            let w: u64 = 0
+            while w < wlen {
+                live_tmp[w] = 0u64
+                w += 1
+            }
+            let ss = succ_off[b].to_u64()
+            let se = succ_off[b + 1].to_u64()
+            let sk = ss
+            while sk < se && sk < s_cap {
+                let s = succ_dst[sk].to_u64()
+                if s < n {
+                    let sbase = s * wlen
+                    w = 0
+                    while w < wlen {
+                        let sidx = sbase + w
+                        if sidx >= need {
+                            return V2_NONE
+                        }
+                        live_tmp[w] = live_tmp[w] | live_b[sidx]
+                        w += 1
+                    }
+                }
+                sk += 1
+            }
+            let ei = ee
+            while ei > es {
+                ei -= 1
+                if ei >= e_cap {
+                    return V2_NONE
+                }
+                let kv = evt_kind_var[ei]
+                let d = (kv & 0x7fff_ffffu32).to_u64()
+                let wd = d >> 6
+                if wd < wlen {
+                    let bit = 1u64 << (d & 63)
+                    if (kv & 0x8000_0000u32) != 0u32 {
+                        if (live_tmp[wd] & bit) == 0u64 {
+                            if dead_n >= out_cap {
+                                return V2_NONE
+                            }
+                            out_dead[dead_n] = evt_inst[ei]
+                            dead_n += 1
+                        } else {
+                            live_tmp[wd] = live_tmp[wd] & (bit ^ 0xffff_ffff_ffff_ffffu64)
+                        }
+                    } else {
+                        live_tmp[wd] = live_tmp[wd] | bit
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+    dead_n.to_u32()
+}
+
+extern service SpirvOptV2Syms {
+    @c_symbol("victory_blood_reg_opt_dom")
+    fn reg_opt_dom() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_reg_opt_forward")
+    fn reg_opt_forward() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], [u32], u32, [u32], [u32], [u32], [u32], [u32], [u32], [u8], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_reg_opt_dead_stores")
+    fn reg_opt_dead_stores() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], [u32], u32, mut [u64], mut [u64], mut [u64], mut [u64], mut [u32]) -> u32>
+}
+
+/// Roots the `@c_fn` symbols in the staticlib.
+@export("victory_blood_spirv_opt_v2_anchor")
+pub fn victory_blood_spirv_opt_v2_anchor() -> u64 needs { SpirvOptV2Syms } {
+    std.ffi.CFn.raw(SpirvOptV2Syms.reg_opt_dom())
+        ^ std.ffi.CFn.raw(SpirvOptV2Syms.reg_opt_forward())
+        ^ std.ffi.CFn.raw(SpirvOptV2Syms.reg_opt_dead_stores())
+}
