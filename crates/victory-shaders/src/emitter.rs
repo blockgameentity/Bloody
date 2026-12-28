@@ -332,6 +332,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LCA_LOAD_HOIST",
     // `1`: mesh_sync forwarding, uncapped LCA hoist, non-speculative pure LICM, and branch sinking (`emitter/mesh_opt.rs`).
     "VICTORY_MESH_OPT",
+    // `1`: two selections in a row on one condition are one (`emitter/branch_fuse.rs`).
+    "VICTORY_BRANCH_FUSE",
     // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
     "VICTORY_RESOLVE_SPECULATE",
     // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).

@@ -237,6 +237,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       beside a finite factor, as compute and mesh do. Static, from cached SPIR-V: at least 0.3-0.8 % of the ops of the top pixel programs. Do not expect
       more from the legacy multiply: the guards left test factors nothing can prove finite, NVIDIA offers no `f32` flush-to-zero mode, and the console's
       MAD is not fused. `emitter/legacy_facts.rs`.
+    - `VICTORY_BRANCH_FUSE=1` (2026-12-28, **off**, keyed, CPU-proved only, needs a warm, never timed on a device): two selections in a row on one condition become one
+      (a texture view's 2D/3D branch, once a tap). 13-18 a tiled-lighting pixel program, 16 in `8a807bf7`; static: -1.6 % (`TL_PS_*`) and -0.6 % SPIR-V instructions, `OpSampledImage` 63 -> 49 in
+      `000d0757`; guarded loads unchanged. Nothing is speculated or copied. `emitter/branch_fuse.rs`; before and after of a run's modules: `BRANCH_FUSE_CACHE=<SPIR-V folder>`, test `cached_tiled_lighting_programs`.
     - `VICTORY_PACK2_CHANNELS` (2026-12-22, CPU-proved only): the high halves of a packed 16-bit parameter row travel in their own
       `Location` 0..=6, which pixel *inputs* and vertex *outputs* now use (colour outputs keep theirs). 1,169 pixel programs (ped, vehicle,
       particle, glass families) read a wrong value before. `docs/status/pack2-row2-2026-12-22.md`.

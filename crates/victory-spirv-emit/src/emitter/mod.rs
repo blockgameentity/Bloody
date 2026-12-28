@@ -151,6 +151,9 @@ mod fn_mem_opt_dse;
 #[cfg(test)]
 mod tests_fn_mem_opt;
 pub(crate) mod bitcast_opt;
+pub(crate) mod branch_fuse;
+#[cfg(test)]
+mod tests_branch_fuse;
 mod cast_join;
 pub(crate) mod cfg_simplify;
 pub(crate) mod const_fold_late;
