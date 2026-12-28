@@ -26,13 +26,55 @@ if [ -z "${BLOOD_CC:-}" ] && [ -x "$CLANG23" ] && [ -d "$LLD23_BIN" ]; then
 fi
 
 TMP_BIN="$(mktemp /tmp/blood-v0.0.25-bloody.XXXXXX)"
-trap 'rm -f "$TMP_BIN"' EXIT
+STAGE_DIR=""
+cleanup() {
+    rm -f "$TMP_BIN"
+    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+        rm -rf "$STAGE_DIR"
+    fi
+}
+trap cleanup EXIT
 
-echo "Building Blood fork from $FORK using $BOOT (BLOOD_CC=${BLOOD_CC:-clang})..."
-(
-    cd "$FORK"
-    BLOOD_TOOLCHAIN=local "$BOOT" build --release -o "$TMP_BIN"
-)
+FORK_VER=""
+if [ -f "$FORK/compiler/ir/version.blood" ]; then
+    maj="$(awk '$1=="pub" && $2=="const" && $3=="BLOOD_VERSION_MAJOR:" {v=$6; sub(/\r$/,"",v); sub(/u16$/,"",v); print v}' "$FORK/compiler/ir/version.blood")"
+    min="$(awk '$1=="pub" && $2=="const" && $3=="BLOOD_VERSION_MINOR:" {v=$6; sub(/\r$/,"",v); sub(/u16$/,"",v); print v}' "$FORK/compiler/ir/version.blood")"
+    pat="$(awk '$1=="pub" && $2=="const" && $3=="BLOOD_VERSION_PATCH:" {v=$6; sub(/\r$/,"",v); sub(/u16$/,"",v); print v}' "$FORK/compiler/ir/version.blood")"
+    if [ -n "$maj" ] && [ -n "$min" ] && [ -n "$pat" ]; then
+        FORK_VER="$maj.$min.$pat"
+    fi
+fi
+BOOT_VER="$("$BOOT" --version 2>/dev/null | head -n 1 || true)"
+USE_BOOTSTRAP="${BLOOD_BOOTSTRAP:-0}"
+if [ "$USE_BOOTSTRAP" != "1" ] && [ -n "$FORK_VER" ]; then
+    case "$BOOT_VER" in
+        "blood $FORK_VER "* | "blood $FORK_VER") ;;
+        *) USE_BOOTSTRAP=1 ;;
+    esac
+fi
+
+echo "Building Blood fork from $FORK using $BOOT (BLOOD_CC=${BLOOD_CC:-clang}, bootstrap=$USE_BOOTSTRAP)..."
+STD_WS="$FORK"
+if [ "$USE_BOOTSTRAP" = "1" ]; then
+    # Cold bootstrap from an older seed (e.g. v0.0.23 in CI): stage only the compiler
+    # closure and disable the seed's incompatible std-store/object cache.
+    STAGE_DIR="$(mktemp -d /tmp/blood-bootstrap.XXXXXX)"
+    sh "$FORK/tools/stage-bootstrap-ws.sh" "$STAGE_DIR/ws" "$FORK"
+    (
+        cd "$STAGE_DIR/ws"
+        env -u BLOOD_DB -u BLOOD_QUERY_V2 \
+            BLOOD_TOOLCHAIN=local \
+            BLOOD_STD_STORE=0 \
+            BLOOD_OBJ_CACHE=0 \
+            "$BOOT" --db "$STAGE_DIR/db" build blood.drive.main -o "$TMP_BIN"
+    )
+    STD_WS="$STAGE_DIR/ws"
+else
+    (
+        cd "$FORK"
+        BLOOD_TOOLCHAIN=local "$BOOT" build --release -o "$TMP_BIN"
+    )
+fi
 
 mkdir -p "$DEST"
 if [ -x "$DEST/blood" ]; then
@@ -49,8 +91,10 @@ fi
 
 rm -rf "$DEST/std-store"
 (
-    cd "$FORK"
-    BLOOD_TOOLCHAIN=local "$DEST/blood" build --std-store "$DEST/std-store"
+    cd "$STD_WS"
+    env -u BLOOD_DB -u BLOOD_QUERY_V2 -u BLOOD_STD_STORE \
+        BLOOD_TOOLCHAIN=local \
+        "$DEST/blood" build --std-store "$DEST/std-store"
 )
 
 echo "Installed Blood fork to $DEST"
