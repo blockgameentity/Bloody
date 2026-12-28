@@ -88,6 +88,9 @@ pub(crate) const DIRTY_BLEND_FACTOR: u8 = 1 << 4;
 pub(crate) const DIRTY_ALL: u8 =
     DIRTY_TOPO | DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH | DIRTY_BLEND_FACTOR;
 
+#[path = "draw_state_blood.rs"]
+mod blood;
+
 /// Lightweight snapshot of the `State` fields that feed `dynamic::block`, used
 /// by [`edit`] and [`edit_and_snapshot`] to maintain [`Draw::dirty_mask`]
 /// without cloning `State` or changing external callers.
@@ -140,6 +143,14 @@ impl DynamicMeta {
 
     #[inline]
     fn diff(&self, after: &State) -> u8 {
+        if victory_blood::hooks_fast::enabled() {
+            return blood::diff_meta(self, after);
+        }
+        self.diff_scalar(after)
+    }
+
+    #[inline]
+    fn diff_scalar(&self, after: &State) -> u8 {
         let mut mask = 0u8;
         if self.topology != after.topology {
             mask |= DIRTY_TOPO;

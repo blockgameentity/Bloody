@@ -63,6 +63,7 @@ fn main() {
         "indirect_plan.blood",
         "cmd_replay.blood",
         "root_args.blood",
+        "hooks_fast.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

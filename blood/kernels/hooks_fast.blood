@@ -1,0 +1,548 @@
+/// Zero-trap, 100%-safe AVX2 Blood kernels for Bloody's W2-08 CPU critical-path hotspots:
+/// - `descriptor.{create,copy}`: placed-view normalize+pack+hash, 112 B shape hash/eq,
+///   entry_cache parallel hash.
+/// - `set_pipeline.{books,key,delta,state}`: 64 B `kept::Shape` 4-way AVX2 lookup,
+///   160 B lossless `DynamicMeta` 5×AVX2 diff.
+/// - `execute_indirect` & `dispatch`: direct-to-pair `collect_pairs`, root constant packing,
+///   indirect-span overlap scan & merge.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`, NO `std.Unsafe`.
+namespace kernels
+
+const HF_SENTINEL: u32 = 0xffff_ffff
+const HF_U64_SENTINEL: u64 = 0xffff_ffff_ffff_ffff
+const HF_K0: u64 = 0x9e37_79b9_7f4a_7c15
+const HF_K1: u64 = 0xbf58_476d_1ce4_e5b9
+const HF_K2: u64 = 0x94d0_49bb_1331_11eb
+const HF_K3: u64 = 0x517c_c1b7_2722_0a95
+const HF_K4: u64 = 0x243f_6a88_85a3_08d3
+
+const HF_DIRTY_TOPO: u32 = 1u32
+const HF_DIRTY_VERTEX: u32 = 2u32
+const HF_DIRTY_BLEND: u32 = 4u32
+const HF_DIRTY_DEPTH: u32 = 8u32
+const HF_DIRTY_BLEND_FACTOR: u32 = 16u32
+const HF_DIRTY_ALL: u32 = 31u32
+const HF_TOPO_RECTANGLES: u64 = 17u64
+
+const HF_CONST_BASE: u32 = 64u32
+const HF_SLICE_SLOTS: u32 = 128u32
+const HF_MAX_CONST: u32 = 64u32
+
+@inline(always) @overflow(wrap)
+fn hf_mix64(x: u64) -> u64 {
+    let h = (x ^ (x >> 30)) * HF_K1
+    h = (h ^ (h >> 27)) * HF_K2
+    h ^ (h >> 31)
+}
+
+@inline(always) @overflow(wrap)
+fn hf_hash_shape_vecs(unordered: u32, r0: simd<u32, 8>, r1: simd<u32, 8>, d0: simd<u32, 8>, d1: simd<u32, 8>) -> u64 {
+    let k0 = std.simd.u32x8.from_array([
+        0x9e37_79b1u32, 0x85eb_ca77u32, 0xc2b2_ae3du32, 0x27d4_eb2fu32,
+        0x1656_67b1u32, 0x9fb2_1c65u32, 0x2545_f491u32, 0x6c8e_9cf5u32,
+    ])
+    let k1 = std.simd.u32x8.from_array([
+        0x7f4a_7c15u32, 0x94d0_49bbu32, 0xd6e8_feb9u32, 0xa076_1d65u32,
+        0xe703_7ed1u32, 0x8ebc_6af1u32, 0x5899_65cdu32, 0x1d8e_4e27u32,
+    ])
+    let fvec = std.simd.u32x8.splat(unordered)
+    let p0 = std.simd.u32x8.rotate_left((r0 ^ k0 ^ fvec) * k1, 13)
+    let p1 = std.simd.u32x8.rotate_left((r1 ^ k1) * k0, 11)
+    let p2 = std.simd.u32x8.rotate_left((d0 ^ k0) * k0, 7)
+    let p3 = std.simd.u32x8.rotate_left((d1 ^ k1) * k1, 17)
+    let acc = (p0 ^ std.simd.u32x8.rotate_left(p1, 5)) + (p2 ^ std.simd.u32x8.rotate_left(p3, 19))
+    let w = std.simd.u32x8.to_array(acc)
+    let x0 = (w[0].to_u64() | (w[1].to_u64() << 32)) ^ unordered.to_u64()
+    let x1 = w[2].to_u64() | (w[3].to_u64() << 32)
+    let x2 = w[4].to_u64() | (w[5].to_u64() << 32)
+    let x3 = w[6].to_u64() | (w[7].to_u64() << 32)
+    let h = (x0 ^ x2) * HF_K1 + (x1 ^ x3) * HF_K2
+    hf_mix64(h)
+}
+
+@inline(always) @overflow(wrap)
+fn hf_uav_used(dim: u32) -> u32 {
+    // 4-bit LUT indexed by `dim` in `0..9` (default 8):
+    // 0->8, 1->7, 2->1, 3->3, 4->2, 5->4, 6->1, 7->2, 8->3
+    if dim <= 8u32 {
+        return ((0x3214_2317_8u64 >> (dim * 4u32).to_u64()) & 0xfu64).to_u32()
+    }
+    8u32
+}
+
+@inline(always) @overflow(wrap)
+fn hf_srv_used(dim: u32) -> u32 {
+    // 4-bit LUT indexed by `dim` in `0..12` (default 6):
+    // 0->6, 1->5, 2->3, 3->5, 4->4, 5->6, 6->1, 7->2, 8->3, 9->3, 10->5, 11->2
+    if dim <= 11u32 {
+        return ((0x2533_2164_5356u64 >> (dim * 4u32).to_u64()) & 0xfu64).to_u32()
+    }
+    6u32
+}
+
+/// Ensures the linker retains `hooks_fast` symbols.
+@c_fn("victory_blood_hooks_fast_anchor", signal_safe: true, trusted_abi: true)
+pub fn victory_blood_hooks_fast_anchor() -> u64 {
+    HF_K0 ^ HF_K3
+}
+
+/// Normalizes a placed view's `(resource[14], desc[16])` in place, packs `rest[14]`
+/// (skipping address words `desc[10..12]`), computes its parallel AVX2 shape hash into
+/// `out_hash[0]`, and returns the 64-bit GPU/title address.
+/// Returns `u64::MAX` on short slices.
+@c_fn("victory_blood_placed_norm_pack", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_placed_norm_pack(
+    unordered: u32,
+    mut resource: [u32],
+    mut desc: [u32],
+    mut out_rest: [u32],
+    mut out_hash: [u64],
+) -> u64 {
+    if resource.len() < 14u64 || desc.len() < 16u64 || out_rest.len() < 14u64 || out_hash.len() < 1u64 {
+        return HF_U64_SENTINEL
+    }
+    resource[1u64] = 0u32
+    resource[13u64] = 0u32
+    let dim = desc[1u64]
+    let is_uav = unordered != 0u32
+    if !is_uav {
+        desc[3u64] = 0u32
+    }
+    let start = std.core.select_u32(is_uav, 2u32, 4u32)
+    let used = std.core.select_u32(is_uav, hf_uav_used(dim), hf_srv_used(dim))
+    let raw_tail = start + used
+    let tail = std.core.select_u32(raw_tail < 10u32, raw_tail, 10u32)
+    // Build `d0` (`out_rest[0..8]`) and `d1` (`out_rest[6..14]`) in registers with zero
+    // store-to-load forwarding from `out_rest`, and mask `desc[2..10]` with a single `vpand`.
+    let idx = std.simd.u32x8.from_array([2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32])
+    let keep = idx < std.simd.u32x8.splat(tail)
+    let kmask = std.simd.u32x8.select(keep, std.simd.u32x8.splat(0xffff_ffffu32), std.simd.u32x8.splat(0u32))
+    let d_raw_mid = std.simd.u32x8.load_slice(desc, 2u64)
+    let d_mid = d_raw_mid & kmask
+    let m_arr = std.simd.u32x8.to_array(d_mid)
+    let d_hi = std.simd.u32x4.load_slice(desc, 12u64)
+    let h_arr = std.simd.u32x4.to_array(d_hi)
+    let d0_word = desc[0u64]
+    let d0 = std.simd.u32x8.from_array([d0_word, dim, m_arr[0], m_arr[1], m_arr[2], m_arr[3], m_arr[4], m_arr[5]])
+    let d1 = std.simd.u32x8.from_array([m_arr[4], m_arr[5], m_arr[6], m_arr[7], h_arr[0], h_arr[1], h_arr[2], h_arr[3]])
+    let r0 = std.simd.u32x8.load_slice(resource, 0u64)
+    let r1 = std.simd.u32x8.load_slice(resource, 6u64)
+    let addr = desc[10u64].to_u64() | (desc[11u64].to_u64() << 32)
+    out_hash[0u64] = hf_hash_shape_vecs(unordered & 1u32, r0, r1, d0, d1)
+
+    std.simd.u32x8.store_slice(d_mid, mut desc, 2u64)
+    std.simd.u32x8.store_slice(d_mid, mut out_rest, 2u64)
+    out_rest[0u64] = d0_word
+    out_rest[1u64] = dim
+    std.simd.u32x4.store_slice(d_hi, mut out_rest, 10u64)
+    addr
+}
+
+/// Parallel AVX2 hash over a placed view `Shape` `(unordered, res[14], rest[14])`.
+/// Matches the hash written by `victory_blood_placed_norm_pack`.
+@c_fn("victory_blood_shape_hash", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_shape_hash(
+    unordered: u32,
+    res: [u32],
+    rest: [u32],
+) -> u64 {
+    if res.len() < 14u64 || rest.len() < 14u64 {
+        return 0u64
+    }
+    let r0 = std.simd.u32x8.load_slice(res, 0u64)
+    let r1 = std.simd.u32x8.load_slice(res, 6u64)
+    let d0 = std.simd.u32x8.load_slice(rest, 0u64)
+    let d1 = std.simd.u32x8.load_slice(rest, 6u64)
+    hf_hash_shape_vecs(unordered & 1u32, r0, r1, d0, d1)
+}
+
+/// Branchless 112-byte AVX2 equality check for two placed-view `Shape`s.
+/// Returns `1` if equal, `0` otherwise.
+@c_fn("victory_blood_shape_eq", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_shape_eq(
+    a_flag: u32,
+    a_res: [u32],
+    a_rest: [u32],
+    b_flag: u32,
+    b_res: [u32],
+    b_rest: [u32],
+) -> u32 {
+    if a_res.len() < 14u64 || a_rest.len() < 14u64 || b_res.len() < 14u64 || b_rest.len() < 14u64 {
+        return 0u32
+    }
+    if (a_flag & 1u32) != (b_flag & 1u32) {
+        return 0u32
+    }
+    let ar0 = std.simd.u32x8.load_slice(a_res, 0u64)
+    let br0 = std.simd.u32x8.load_slice(b_res, 0u64)
+    let ar1 = std.simd.u32x8.load_slice(a_res, 6u64)
+    let br1 = std.simd.u32x8.load_slice(b_res, 6u64)
+    let ad0 = std.simd.u32x8.load_slice(a_rest, 0u64)
+    let bd0 = std.simd.u32x8.load_slice(b_rest, 0u64)
+    let ad1 = std.simd.u32x8.load_slice(a_rest, 6u64)
+    let bd1 = std.simd.u32x8.load_slice(b_rest, 6u64)
+    let diff = (ar0 ^ br0) | (ar1 ^ br1) | (ad0 ^ bd0) | (ad1 ^ bd1)
+    if std.simd.boolx8.any(diff != std.simd.u32x8.splat(0u32)) {
+        return 0u32
+    }
+    1u32
+}
+
+/// Parallel AVX2 hash for `descriptor::entry_cache` (`View::Shader` / `View::Unordered`).
+/// `kind`: `2` = Shader, `3` = Unordered. `has_desc`: `0` = None, `1` = Some(`desc[0..10]`).
+@c_fn("victory_blood_view_entry_hash", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_view_entry_hash(
+    kind: u32,
+    res: u64,
+    counter: u64,
+    has_desc: u32,
+    desc: [u32],
+) -> u64 {
+    let h = ((HF_K4 ^ kind.to_u64()) * HF_K0) ^ (res * HF_K1) ^ (counter.rotate_left(17) * HF_K2)
+    if has_desc == 0u32 {
+        return hf_mix64(h)
+    }
+    if desc.len() < 10u64 {
+        return 0u64
+    }
+    let v0 = std.simd.u32x8.load_slice(desc, 0u64)
+    let k0 = std.simd.u32x8.from_array([
+        0x9e37_79b1u32, 0x85eb_ca77u32, 0xc2b2_ae3du32, 0x27d4_eb2fu32,
+        0x1656_67b1u32, 0x9fb2_1c65u32, 0x2545_f491u32, 0x6c8e_9cf5u32,
+    ])
+    let p = std.simd.u32x8.rotate_left((v0 ^ k0) * k0, 13)
+    let w = std.simd.u32x8.to_array(p)
+    let a = w[0].to_u64() | (w[1].to_u64() << 32)
+    let b = w[2].to_u64() | (w[3].to_u64() << 32)
+    let c = w[4].to_u64() | (w[5].to_u64() << 32)
+    let d = w[6].to_u64() | (w[7].to_u64() << 32)
+    let tail = desc[8u64].to_u64() | (desc[9u64].to_u64() << 32)
+    hf_mix64(h ^ ((a ^ c) * HF_K1 + (b ^ d) * HF_K2) ^ (tail * HF_K3))
+}
+
+/// Searches up to 4 packed 64-byte (`8 x u64`) `kept::Shape + shader_ptr` entries using AVX2 `u64x4`.
+/// Returns matched index `0..3` or `u32::MAX` on miss.
+@c_fn("victory_blood_kept_shape_find", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_kept_shape_find(
+    entries: [u64],
+    count: u64,
+    query: [u64],
+) -> u32 {
+    if query.len() < 8u64 || count == 0u64 || entries.len() < 8u64 {
+        return HF_SENTINEL
+    }
+    let q0 = std.simd.u64x4.load_slice(query, 0u64)
+    let q1 = std.simd.u64x4.load_slice(query, 4u64)
+    let zero = std.simd.u64x4.splat(0u64)
+    // Fast path for the full 4-entry table: single length guard, zero mid-search branches.
+    if count >= 4u64 && entries.len() >= 32u64 {
+        let e0 = std.simd.u64x4.load_slice(entries, 0u64)
+        let e1 = std.simd.u64x4.load_slice(entries, 4u64)
+        let e2 = std.simd.u64x4.load_slice(entries, 8u64)
+        let e3 = std.simd.u64x4.load_slice(entries, 12u64)
+        let e4 = std.simd.u64x4.load_slice(entries, 16u64)
+        let e5 = std.simd.u64x4.load_slice(entries, 20u64)
+        let e6 = std.simd.u64x4.load_slice(entries, 24u64)
+        let e7 = std.simd.u64x4.load_slice(entries, 28u64)
+        let hit0 = if !std.simd.boolx4.any(((e0 ^ q0) | (e1 ^ q1)) != zero) { 1u32 } else { 0u32 }
+        let hit1 = if !std.simd.boolx4.any(((e2 ^ q0) | (e3 ^ q1)) != zero) { 2u32 } else { 0u32 }
+        let hit2 = if !std.simd.boolx4.any(((e4 ^ q0) | (e5 ^ q1)) != zero) { 4u32 } else { 0u32 }
+        let hit3 = if !std.simd.boolx4.any(((e6 ^ q0) | (e7 ^ q1)) != zero) { 8u32 } else { 0u32 }
+        let m = hit0 | hit1 | hit2 | hit3
+        if m == 0u32 {
+            return HF_SENTINEL
+        }
+        return m.trailing_zeros()
+    }
+    let e0 = std.simd.u64x4.load_slice(entries, 0u64)
+    let e1 = std.simd.u64x4.load_slice(entries, 4u64)
+    if !std.simd.boolx4.any(((e0 ^ q0) | (e1 ^ q1)) != zero) {
+        return 0u32
+    }
+    if count >= 2u64 && entries.len() >= 16u64 {
+        let e2 = std.simd.u64x4.load_slice(entries, 8u64)
+        let e3 = std.simd.u64x4.load_slice(entries, 12u64)
+        if !std.simd.boolx4.any(((e2 ^ q0) | (e3 ^ q1)) != zero) {
+            return 1u32
+        }
+    }
+    if count >= 3u64 && entries.len() >= 24u64 {
+        let e4 = std.simd.u64x4.load_slice(entries, 16u64)
+        let e5 = std.simd.u64x4.load_slice(entries, 20u64)
+        if !std.simd.boolx4.any(((e4 ^ q0) | (e5 ^ q1)) != zero) {
+            return 2u32
+        }
+    }
+    if count >= 4u64 && entries.len() >= 32u64 {
+        let e6 = std.simd.u64x4.load_slice(entries, 24u64)
+        let e7 = std.simd.u64x4.load_slice(entries, 28u64)
+        if !std.simd.boolx4.any(((e6 ^ q0) | (e7 ^ q1)) != zero) {
+            return 3u32
+        }
+    }
+    HF_SENTINEL
+}
+
+/// Lossless 160-byte (20 `u64`s = 5×AVX2 `u64x4`) `DynamicMeta` diff for `pipeline::draw_state`.
+/// Layout:
+///  0: topology (u64::MAX=None)       1: stride              2: blend               3: bind_shaders.ptr
+///  4: bind_shaders.len               5: elements.ptr        6: elements.len        7: writes.ptr
+///  8: writes.len                     9: blend_rest.ptr     10: blend_rest.len     11: formats (0=None)
+/// 12: depth_stencil[0..2]           13: depth_stencil[2]|raster<<32               14: depth_bias[0..2]
+/// 15: depth_bias[2]|clip<<32        16: depth_bounds[0..2] 17: flags (bit0..3=depth, bit4=bf_has)
+/// 18: blend_factor[0..2]            19: blend_factor[2..4]
+/// Returns `DIRTY_TOPO|VERTEX|BLEND|DEPTH|BLEND_FACTOR` bitmask.
+@c_fn("victory_blood_dynamic_meta_diff", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dynamic_meta_diff(
+    before: [u64],
+    after: [u64],
+) -> u32 {
+    if before.len() < 20u64 || after.len() < 20u64 {
+        return HF_DIRTY_ALL
+    }
+    let m0 = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(before, 0u64) != std.simd.u64x4.load_slice(after, 0u64))
+    let m1 = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(before, 4u64) != std.simd.u64x4.load_slice(after, 4u64))
+    let m2 = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(before, 8u64) != std.simd.u64x4.load_slice(after, 8u64))
+    let m3 = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(before, 12u64) != std.simd.u64x4.load_slice(after, 12u64))
+    let m4 = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(before, 16u64) != std.simd.u64x4.load_slice(after, 16u64))
+    let diff = m0 | (m1 << 4) | (m2 << 8) | (m3 << 12) | (m4 << 16)
+    if diff == 0u32 {
+        return 0u32
+    }
+    let out: u32 = 0u32
+    if (diff & 1u32) != 0u32 {
+        out = HF_DIRTY_TOPO
+        if (before[0u64] == HF_TOPO_RECTANGLES) != (after[0u64] == HF_TOPO_RECTANGLES) {
+            out = out | HF_DIRTY_DEPTH
+        }
+    }
+    if (diff & 2u32) != 0u32 { out = out | HF_DIRTY_VERTEX | HF_DIRTY_BLEND }
+    if (diff & 4u32) != 0u32 { out = out | HF_DIRTY_BLEND }
+    if (diff & 0x18u32) != 0u32 { out = out | HF_DIRTY_VERTEX | HF_DIRTY_BLEND | HF_DIRTY_DEPTH }
+    if (diff & 0x60u32) != 0u32 { out = out | HF_DIRTY_VERTEX }
+    if (diff & 0x780u32) != 0u32 { out = out | HF_DIRTY_BLEND }
+    if (diff & 0x800u32) != 0u32 { out = out | HF_DIRTY_BLEND | HF_DIRTY_DEPTH }
+    if (diff & 0x1f000u32) != 0u32 { out = out | HF_DIRTY_DEPTH }
+    if (diff & 0x20000u32) != 0u32 {
+        let fdiff = before[17u64] ^ after[17u64]
+        out = out | std.core.select_u32((fdiff & 0x0fu64) != 0u64, HF_DIRTY_DEPTH, 0u32)
+        out = out | std.core.select_u32((fdiff & 0x10u64) != 0u64, HF_DIRTY_BLEND_FACTOR, 0u32)
+    }
+    if (diff & 0xc0000u32) != 0u32 { out = out | HF_DIRTY_BLEND_FACTOR }
+    out
+}
+
+/// Directly extracts active `(slot, address)` pairs from 64 `#[repr(C, u64)]` `Root` entries
+/// (`128` `u64` words) into a flat 2-`u64`-per-entry output buffer (`out_words`), eliminating
+/// intermediate `[u32; 64]`/`[u64; 64]` stack copies.
+/// `slot_first != 0` writes `[slot, addr]`; `slot_first == 0` writes `[addr, slot]`.
+/// Returns number of pairs written.
+@c_fn("victory_blood_root_collect_pairs", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_collect_pairs(
+    roots: [u64],
+    mask: u64,
+    mut out_words: [u64],
+    slot_first: u32,
+) -> u32 {
+    if roots.len() < 128u64 || mask == 0u64 {
+        return 0u32
+    }
+    let m = mask
+    let cap_pairs = out_words.len() >> 1
+    let n: u64 = 0u64
+    if slot_first != 0u32 {
+        while m != 0u64 && n < cap_pairs {
+            let slot = m.trailing_zeros()
+            m = m & (m - 1u64)
+            let base = slot * 2u64
+            if roots[base] == 1u64 {
+                let dst = n * 2u64
+                out_words[dst] = slot
+                out_words[dst + 1u64] = roots[base + 1u64]
+                n += 1u64
+            }
+        }
+    } else {
+        while m != 0u64 && n < cap_pairs {
+            let slot = m.trailing_zeros()
+            m = m & (m - 1u64)
+            let base = slot * 2u64
+            if roots[base] == 1u64 {
+                let dst = n * 2u64
+                out_words[dst] = roots[base + 1u64]
+                out_words[dst + 1u64] = slot
+                n += 1u64
+            }
+        }
+    }
+    n.to_u32()
+}
+
+/// Packs inline 32-bit root constant slices into `(slot, cursor)` + `(cursor + p, lo | hi << 32)`
+/// entries matching `victory_gpu::list::roots::words::pack_constants`.
+/// Returns number of `(out_slots, out_vals)` entries written.
+@c_fn("victory_blood_root_pack_constants", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_root_pack_constants(
+    slot_ids: [u32],
+    slot_lens: [u32],
+    words: [u32],
+    mut out_slots: [u32],
+    mut out_vals: [u64],
+) -> u32 {
+    let n_slots = if slot_ids.len() < slot_lens.len() { slot_ids.len() } else { slot_lens.len() }
+    if n_slots == 0u64 || out_slots.len() == 0u64 || out_vals.len() == 0u64 {
+        return 0u32
+    }
+    let out_cap = if out_slots.len() < out_vals.len() { out_slots.len() } else { out_vals.len() }
+    let w_len = words.len()
+    let cursor = HF_CONST_BASE
+    let woff: u64 = 0u64
+    let out_n: u64 = 0u64
+    let s: u64 = 0u64
+    while s < n_slots && s < slot_ids.len() && s < slot_lens.len() {
+        let raw_len = slot_lens[s]
+        let len = if raw_len < HF_MAX_CONST { raw_len } else { HF_MAX_CONST }
+        let pairs = (len + 1u32) >> 1
+        if pairs == 0u32 || cursor + pairs > HF_SLICE_SLOTS {
+            woff += raw_len.to_u64()
+            s += 1u64
+            continue
+        }
+        let need_out = out_n + 1u64 + pairs.to_u64()
+        let need_words = woff + len.to_u64()
+        if need_words > w_len || need_out > out_cap || need_out > out_slots.len() || need_out > out_vals.len() {
+            return out_n.to_u32()
+        }
+        let slot_id = slot_ids[s]
+        if out_n < out_slots.len() && out_n < out_vals.len() {
+            out_slots[out_n] = slot_id
+            out_vals[out_n] = cursor.to_u64()
+        }
+        out_n += 1u64
+        let p: u32 = 0u32
+        let full_pairs = len >> 1
+        let base = woff
+        while p < full_pairs {
+            if base < w_len && base + 1u64 < w_len && out_n < out_slots.len() && out_n < out_vals.len() {
+                let lo = words[base].to_u64()
+                let hi = words[base + 1u64].to_u64()
+                out_slots[out_n] = cursor + p
+                out_vals[out_n] = lo | (hi << 32)
+            }
+            out_n += 1u64
+            base += 2u64
+            p += 1u32
+        }
+        if (len & 1u32) != 0u32 {
+            if base < w_len && out_n < out_slots.len() && out_n < out_vals.len() {
+                out_slots[out_n] = cursor + full_pairs
+                out_vals[out_n] = words[base].to_u64()
+            }
+            out_n += 1u64
+        }
+        cursor += pairs
+        woff += raw_len.to_u64()
+        s += 1u64
+    }
+    out_n.to_u32()
+}
+
+/// AVX2 4-wide SoA overlap scan returning the first index where `q_start < ends[i] && starts[i] < q_end`.
+/// Returns `u32::MAX` if no overlap (or `q_start >= q_end`).
+@c_fn("victory_blood_indirect_span_overlap", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_indirect_span_overlap(
+    starts: [u64],
+    ends: [u64],
+    q_start: u64,
+    q_end: u64,
+) -> u32 {
+    if q_start >= q_end {
+        return HF_SENTINEL
+    }
+    let n = if starts.len() < ends.len() { starts.len() } else { ends.len() }
+    let vqs = std.simd.u64x4.splat(q_start)
+    let vqe = std.simd.u64x4.splat(q_end)
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vs = std.simd.u64x4.load_slice(starts, i)
+        let ve = std.simd.u64x4.load_slice(ends, i)
+        let hit = (vqs < ve) & (vs < vqe)
+        if std.simd.boolx4.any(hit) {
+            return (i + std.simd.boolx4.bitmask(hit).trailing_zeros().to_u64()).to_u32()
+        }
+        i += 4u64
+    }
+    while i < n && i < starts.len() && i < ends.len() {
+        if q_start < ends[i] && starts[i] < q_end {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    HF_SENTINEL
+}
+
+/// Merges sorted half-open `[in_starts[i], in_ends[i])` indirect spans into disjoint
+/// sorted spans in `(out_starts, out_ends)`. Drops empty (`lo >= hi`) intervals.
+/// Returns merged count.
+@c_fn("victory_blood_indirect_span_merge", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_indirect_span_merge(
+    in_starts: [u64],
+    in_ends: [u64],
+    mut out_starts: [u64],
+    mut out_ends: [u64],
+) -> u32 {
+    let n = if in_starts.len() < in_ends.len() { in_starts.len() } else { in_ends.len() }
+    let out_cap = if out_starts.len() < out_ends.len() { out_starts.len() } else { out_ends.len() }
+    if n == 0u64 || out_cap == 0u64 {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    let cur_lo: u64 = 0u64
+    let cur_hi: u64 = 0u64
+    let found = false
+    while i < n && i < in_starts.len() && i < in_ends.len() {
+        let lo = in_starts[i]
+        let hi = in_ends[i]
+        i += 1u64
+        if lo < hi {
+            cur_lo = lo
+            cur_hi = hi
+            found = true
+            break
+        }
+    }
+    if !found {
+        return 0u32
+    }
+    let out_n: u64 = 0u64
+    while i < n && i < in_starts.len() && i < in_ends.len() {
+        let lo = in_starts[i]
+        let hi = in_ends[i]
+        i += 1u64
+        if lo < hi {
+            if lo <= cur_hi {
+                if hi > cur_hi {
+                    cur_hi = hi
+                }
+            } else {
+                if out_n >= out_cap {
+                    return out_n.to_u32()
+                }
+                if out_n < out_starts.len() && out_n < out_ends.len() {
+                    out_starts[out_n] = cur_lo
+                    out_ends[out_n] = cur_hi
+                }
+                out_n += 1u64
+                cur_lo = lo
+                cur_hi = hi
+            }
+        }
+    }
+    if out_n < out_cap && out_n < out_starts.len() && out_n < out_ends.len() {
+        out_starts[out_n] = cur_lo
+        out_ends[out_n] = cur_hi
+        out_n += 1u64
+    }
+    out_n.to_u32()
+}

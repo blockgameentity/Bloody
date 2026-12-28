@@ -50,18 +50,32 @@ fn alloc_table() -> Box<Table> {
 
 #[inline]
 fn hash_of(shape: &Shape) -> (usize, u64) {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = u64::from(shape.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let mut i = 0;
-    while i < 14 {
-        let a = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
-        let b = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
-        h = (h ^ a).rotate_left(5).wrapping_mul(K);
-        h = (h ^ b).rotate_left(5).wrapping_mul(K);
-        i += 2;
-    }
+    let h = if victory_blood::hooks_fast::enabled() {
+        victory_blood::hooks_fast::shape_hash(shape.0, &shape.1, &shape.2)
+    } else {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = u64::from(shape.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut i = 0;
+        while i < 14 {
+            let a = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+            let b = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
+            h = (h ^ a).rotate_left(5).wrapping_mul(K);
+            h = (h ^ b).rotate_left(5).wrapping_mul(K);
+            i += 2;
+        }
+        h
+    };
     let idx = ((h ^ (h >> 29)) as usize) & (SLOTS - 1);
     (idx, h)
+}
+
+#[inline]
+fn shapes_eq(a: &Shape, b: &Shape) -> bool {
+    if victory_blood::hooks_fast::enabled() {
+        victory_blood::hooks_fast::shape_eq(a.0, &a.1, &a.2, b.0, &b.1, &b.2)
+    } else {
+        *a == *b
+    }
 }
 
 /// The number of `shape` if this thread has met it.
@@ -72,7 +86,7 @@ pub(super) fn get(shape: &Shape) -> Option<u32> {
         let table = unsafe { (*m.get()).as_deref() }?;
         let (idx, tag) = hash_of(shape);
         let s = table[idx].as_ref()?;
-        (s.tag == tag && s.shape == *shape).then_some(s.id)
+        (s.tag == tag && shapes_eq(&s.shape, shape)).then_some(s.id)
     })
 }
 

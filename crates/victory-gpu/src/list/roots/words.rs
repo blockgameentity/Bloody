@@ -124,6 +124,32 @@ fn finish(
 /// Packs inline 32-bit root constants into `u64` slots `64..128` of the
 /// parameter slice and writes each slot's starting `u64` index at `block[slot]`.
 fn pack_constants(consts: &ConstantSnapshot, out: &mut SmallVec<[(u32, u64); 16]>) {
+    if victory_blood::hooks_fast::enabled() && consts.len() >= 2 && consts.len() <= SLOTS {
+        let mut slot_ids = [0u32; SLOTS];
+        let mut slot_lens = [0u32; SLOTS];
+        let mut max_out = 0usize;
+        for (i, (slot, ws)) in consts.iter().enumerate() {
+            slot_ids[i] = slot;
+            slot_lens[i] = ws.len() as u32;
+            max_out += ws.len().min(MAX_CONSTANTS).div_ceil(2) + 1;
+        }
+        let mut out_slots = SmallVec::<[u32; 64]>::with_capacity(max_out);
+        let mut out_vals = SmallVec::<[u64; 64]>::with_capacity(max_out);
+        out_slots.resize(max_out, 0);
+        out_vals.resize(max_out, 0);
+        let n = victory_blood::hooks_fast::root_pack_constants(
+            &slot_ids[..consts.len()],
+            &slot_lens[..consts.len()],
+            consts.raw_words(),
+            &mut out_slots,
+            &mut out_vals,
+        );
+        out.reserve(n);
+        for i in 0..n {
+            out.push((out_slots[i], out_vals[i]));
+        }
+        return;
+    }
     let mut cursor = CONSTANTS_BASE_SLOT;
     for (slot, words) in consts.iter() {
         let len = words.len().min(MAX_CONSTANTS);

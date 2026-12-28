@@ -55,14 +55,44 @@ pub(super) fn address_mask(roots: &[Root; SLOTS]) -> u64 {
 }
 
 /// Zero-alloc masked extraction of active `(slot, address)` pairs via Blood.
+/// When `VICTORY_BLOOD_HOOKS_FAST` is enabled, writes directly into `SmallVec`'s backing
+/// buffer with zero intermediate stack arrays and zero copy loop.
 #[inline]
 pub(super) fn collect_roots_masked(
     roots: &[Root; SLOTS],
     mask: u64,
 ) -> smallvec::SmallVec<[(u32, u64); 16]> {
-    let mut out = smallvec::SmallVec::new();
+    let mut out: smallvec::SmallVec<[(u32, u64); 16]> = smallvec::SmallVec::new();
     if mask == 0 {
         return out;
+    }
+    if victory_blood::hooks_fast::enabled()
+        && std::mem::size_of::<(u32, u64)>() == 16
+        && std::mem::align_of::<(u32, u64)>() == 8
+    {
+        let need = mask.count_ones() as usize;
+        out.reserve(need);
+        let slot_off = std::mem::offset_of!((u32, u64), 0);
+        let addr_off = std::mem::offset_of!((u32, u64), 1);
+        let slot_first = slot_off == 0 && addr_off == 8;
+        if slot_first || (addr_off == 0 && slot_off == 8) {
+            // SAFETY: layout of `(u32, u64)` is checked above (16 B, align 8, field offsets
+            // `(0, 8)` or `(8, 0)`). Writing both 8-byte words initializes the full 16 B slot
+            // including padding, and `out.reserve(need)` guarantees capacity for all set bits.
+            let n = unsafe {
+                victory_blood::hooks_fast::root_collect_pairs_raw(
+                    roots.as_ptr().cast::<u64>(),
+                    mask,
+                    out.as_mut_ptr().cast::<u64>(),
+                    need,
+                    slot_first,
+                )
+            };
+            debug_assert!(n <= need);
+            // SAFETY: Blood initialized `0..n` pairs in place.
+            unsafe { out.set_len(n) };
+            return out;
+        }
     }
     let mut slots = [0u32; SLOTS];
     let mut addrs = [0u64; SLOTS];

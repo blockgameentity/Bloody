@@ -24,6 +24,16 @@ impl ConstantSnapshot {
     }
 
     #[inline]
+    pub(in crate::list::roots) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub(in crate::list::roots) fn raw_words(&self) -> &[u32] {
+        &self.words
+    }
+
+    #[inline]
     pub(in crate::list::roots) fn push(&mut self, slot: u32, words: &[u32]) {
         let len = words.len().min(MAX_CONSTANTS);
         if len == 0 {
