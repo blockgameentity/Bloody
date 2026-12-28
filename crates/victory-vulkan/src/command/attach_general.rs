@@ -24,7 +24,7 @@ pub(crate) fn enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let set = std::env::var_os("VICTORY_ATTACHMENTS_GENERAL").is_some_and(|v| v == "1");
+            let set = std::env::var_os("VICTORY_ATTACHMENTS_GENERAL").is_none_or(|v| v != "0");
             ON.store(if set { 2 } else { 1 }, Ordering::Relaxed);
             set
         }

@@ -36,7 +36,7 @@ const MAX_BETWEEN: usize = 160;
 
 /// Off unless asked for: not timed on a device yet.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_BRANCH_FUSE").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_BRANCH_FUSE").is_none_or(|v| v != "0")
 }
 
 pub(crate) fn apply(spirv: &mut Vec<u8>) {

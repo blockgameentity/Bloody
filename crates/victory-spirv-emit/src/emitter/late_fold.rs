@@ -44,9 +44,9 @@ const GROUPS: std::ops::RangeInclusive<u32> = 73..=75;
 /// Rounds of folding and value numbering: a rule can open another, and all that were seen settle in three.
 const ROUNDS: usize = 4;
 
-/// Whether `VICTORY_LATE_FOLD=1` is set (default off).
+/// Whether `VICTORY_LATE_FOLD` is enabled (default on; `=0` disables).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_LATE_FOLD").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_LATE_FOLD").is_none_or(|v| v != "0")
 }
 
 /// Applies [`run`] in place when `VICTORY_LATE_FOLD=1`.

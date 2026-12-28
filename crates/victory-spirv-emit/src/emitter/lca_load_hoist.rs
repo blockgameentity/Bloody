@@ -50,9 +50,9 @@ struct LoadKey {
     mem: Vec<u32>,
 }
 
-/// Whether `VICTORY_LCA_LOAD_HOIST=1` is set (default off).
+/// Whether `VICTORY_LCA_LOAD_HOIST` is enabled (default on; `=0` disables).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_LCA_LOAD_HOIST").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_LCA_LOAD_HOIST").is_none_or(|v| v != "0")
 }
 
 /// Applies [`run`] in place when `VICTORY_LCA_LOAD_HOIST=1`.

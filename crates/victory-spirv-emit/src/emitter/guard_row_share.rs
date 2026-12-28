@@ -53,7 +53,7 @@ const OP_TO_PTR: u32 = Op::ConvertUToPtr as u32;
 const DEPTH: u32 = 24;
 
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_GUARD_ROW_SHARE").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_GUARD_ROW_SHARE").is_none_or(|v| v != "0")
 }
 
 pub(crate) fn apply(spirv: &mut Vec<u8>) {

@@ -52,9 +52,9 @@ const MAX_ROUNDS: usize = 4;
 const SC_PSB: u32 = StorageClass::PhysicalStorageBuffer as u32; const SC_SB: u32 = StorageClass::StorageBuffer as u32;
 const DEC_VOLATILE: u32 = Decoration::Volatile as u32; const DEC_COHERENT: u32 = Decoration::Coherent as u32;
 
-/// Off unless `VICTORY_PSB_LOAD_HOIST=1`.
+/// On by default (`VICTORY_PSB_LOAD_HOIST=0` disables).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_PSB_LOAD_HOIST").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_PSB_LOAD_HOIST").is_none_or(|v| v != "0")
 }
 
 /// Applies [`run`] in place when `VICTORY_PSB_LOAD_HOIST=1`.

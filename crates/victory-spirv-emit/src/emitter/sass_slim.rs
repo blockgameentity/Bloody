@@ -49,9 +49,9 @@ const ONE: u32 = 0x3f80_0000;
 /// How deep a tree of selects is followed.
 const DEPTH: usize = 12;
 
-/// Whether `VICTORY_SASS_SLIM=1` is set (default off).
+/// Whether `VICTORY_SASS_SLIM` is enabled (default on; `=0` disables).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_SASS_SLIM").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_SASS_SLIM").is_none_or(|v| v != "0")
 }
 
 /// Applies [`run`] in place when `VICTORY_SASS_SLIM=1`.

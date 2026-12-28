@@ -130,7 +130,7 @@ pub fn enabled() -> bool {
 
 #[cold]
 fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
-    let on = std::env::var_os("VICTORY_INDIRECT_CLAMP").is_none_or(|v| v != "0");
+    let on = std::env::var_os("VICTORY_INDIRECT_CLAMP").is_some_and(|v| v == "1");
     slot.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     on
 }

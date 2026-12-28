@@ -60,7 +60,7 @@ struct Cfg {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ExprKey { op: u32, ty: u32, dec: u8, args: Vec<u32> }
 
-pub(crate) fn enabled() -> bool { std::env::var_os("VICTORY_MESH_OPT").is_some_and(|v| v == "1") }
+pub(crate) fn enabled() -> bool { std::env::var_os("VICTORY_MESH_OPT").is_none_or(|v| v != "0") }
 pub(crate) fn apply(_stage: Stage, spirv: &mut Vec<u8>) {
     if enabled() && let Some((out, _)) = run(spirv) { *spirv = out; }
 }
