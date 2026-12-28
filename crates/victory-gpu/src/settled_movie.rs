@@ -37,9 +37,11 @@ pub(crate) fn skipped_movie(shaders: &[std::sync::Arc<crate::pipeline::Shader>])
         .map(|s| s.hash())
 }
 
-/// A skipped conversion leaves the movie surface's opaque black initialization
-/// intact. The UI samples that surface on later frames, covering the whole scene.
-/// Only substitute transparent black on a dedicated sRGB conversion surface.
+/// A skipped conversion leaves the movie surface uninitialized (or opaque black)
+/// instead of decoded video. Clear single-RT, depthless movie conversion surfaces
+/// (both `R8G8B8A8_SRGB` and `R8G8B8A8_UNORM`, downscaled or upscaled) to
+/// transparent black `[0.0; 4]` so RGB is solid black behind credits (no raw VRAM
+/// garbage) and alpha is 0 so later UI overlays never cover the 3D scene.
 pub(crate) fn after_quad(this: crate::object::This, count: u32, instances: u32) {
     if !SKIP_ALL_MOVIES.load(Ordering::Relaxed) || instances != 1 || !matches!(count, 3 | 4 | 6) {
         return;
@@ -50,39 +52,71 @@ pub(crate) fn after_quad(this: crate::object::This, count: u32, instances: u32) 
         return;
     }
     // The movie conversion table has its three planar SRVs in slots 1..=3.
-    let Some((_, table)) = crate::list::roots::parameters_in(this, false)
-        .into_iter().find(|&(root, _)| root == 0) else { return };
-    let planes = [1, 2, 3].map(|slot| {
-        use crate::descriptor::View;
-        let (view, texture) = crate::descriptor::live::view_and_texture(table.checked_add(slot * 32)?)?;
-        let desc = match view {
-            View::Placed(false, words, _) => crate::resource::ResourceDesc::from_words(words),
-            View::Shader(..) => texture?.1,
-            _ => return None,
-        };
-        let (dim, fmt, width, height, _, _) = desc.shape_summary();
-        (dim == 3 && fmt == 61).then_some((width, height))
+    let table = crate::list::roots::parameters_in(this, false)
+        .into_iter().find(|&(root, _)| root == 0).map(|(_, addr)| addr);
+    let planes = table.map_or([None; 3], |table| {
+        [1, 2, 3].map(|slot| {
+            use crate::descriptor::View;
+            let (view, texture) = crate::descriptor::live::view_and_texture(table.checked_add(slot * 32)?)?;
+            let desc = match view {
+                View::Placed(false, words, _) => crate::resource::ResourceDesc::from_words(words),
+                View::Shader(..) => texture?.1,
+                _ => return None,
+            };
+            let (dim, fmt, width, height, _, _) = desc.shape_summary();
+            (dim == 3 && matches!(fmt, 60 | 61)).then_some((width, height))
+        })
     });
     let Some(mut list) = crate::list::vulkan(this) else { return };
     if let Some(clear) = movie_clear(list.stream().commands(), planes) {
         list.stream_mut().push(clear);
+    } else {
+        static MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            let opening = list.stream().commands().iter().rev().find(|c| matches!(c,
+                Command::BeginTarget { .. } | Command::BeginRendering { .. } | Command::EndRendering
+            )).map(|c| match c {
+                Command::BeginTarget { color, depth, extent, .. } => format!(
+                    "BeginTarget(colors={} fmt={:?} depth={} {}x{})",
+                    color.len(),
+                    color.first().map(|(_, _, f)| handles::format_bits(*f)),
+                    depth.is_some(),
+                    extent.width,
+                    extent.height
+                ),
+                Command::BeginRendering { .. } => "BeginRendering".to_owned(),
+                Command::EndRendering => "EndRendering".to_owned(),
+                _ => String::new(),
+            });
+            tracing::warn!(
+                n, count, has_table = table.is_some(), ?planes, ?opening,
+                "skipped movie conversion draw did not match clearable target"
+            );
+        }
     }
+}
+
+fn is_movie_target_format(fmt: i32) -> bool {
+    fmt == victory_vulkan::format::numbers::r8g8b8a8_srgb()
+        || fmt == victory_vulkan::format::numbers::r8g8b8a8_unorm()
 }
 
 fn movie_clear(commands: &[Command], planes: [Option<(u64, u32)>; 3]) -> Option<Command> {
     let opening = commands.iter().rev().find(|c| matches!(c,
         Command::BeginTarget { .. } | Command::BeginRendering { .. } | Command::EndRendering
     ))?;
-    let Command::BeginTarget { color, depth: None, extent, .. } = opening else { return None };
+    let Command::BeginTarget { color, depth: None, .. } = opening else { return None };
     let &[(image, _, format)] = color.as_slice() else { return None };
-    if handles::format_bits(format) != victory_vulkan::format::numbers::r8g8b8a8_srgb() {
+    if !is_movie_target_format(handles::format_bits(format)) {
         return None;
     }
-    // b77 frame 6298 scales 1440p video into a square 512px intermediate.
+    // b77 frame 6298 scales 1440p video into a square 512px intermediate;
+    // smaller movies can also upscale into a 2560x1440 target.
     // Validate the 4:2:0 layout against luma, independently of output scaling.
     let [Some(u), Some((width, height)), Some(v)] = planes else { return None };
     let half = (width.div_ceil(2), height.div_ceil(2));
-    if u != half || v != half || u64::from(extent.width) > width || extent.height > height {
+    if u != half || v != half {
         return None;
     }
     Some(Command::ClearTarget { image, format, value: ClearValue::Color([0.0; 4]), area: None })
@@ -164,6 +198,14 @@ mod tests {
             *extent = handles::extent(512, 512);
         }
         assert!(movie_clear(&[square], scaled).is_some());
+        // R8G8B8A8_UNORM (37) movie targets (e.g. PS_BinkNoAlpha in bink-diag) must clear too.
+        let Some(Command::ClearTarget { image, value: ClearValue::Color(color), .. }) =
+            movie_clear(&[begin(37)], planes) else { panic!("missing UNORM movie clear") };
+        assert_eq!(handles::image_raw(image), 17);
+        assert_eq!(color, [0.; 4]);
+        // Upscaled 4:2:0 movies (e.g. 640x360 -> 1280x720) must clear too.
+        assert!(movie_clear(&[begin(43)], [Some((320, 180)), Some((640, 360)), Some((320, 180))]).is_some());
+        assert!(movie_clear(&[begin(37)], [Some((960, 540)), Some((1920, 1080)), Some((960, 540))]).is_some());
         let mut multiple = begin(43);
         if let Command::BeginTarget { color, .. } = &mut multiple {
             color.push((handles::image(19), handles::image_view(20), handles::format(43)));
@@ -174,8 +216,7 @@ mod tests {
             *depth = Some((handles::image(21), handles::image_view(22), handles::format(126)));
         }
         assert!(movie_clear(&[with_depth], planes).is_none());
-        assert!(movie_clear(&[begin(43)], [Some((320, 180)), Some((640, 360)), Some((320, 180))]).is_none());
-        assert!(movie_clear(&[begin(37)], planes).is_none());
+        assert!(movie_clear(&[begin(97)], planes).is_none());
         assert!(movie_clear(&[begin(43), Command::EndRendering], planes).is_none());
         assert!(movie_clear(&[begin(43)], [None, planes[1], planes[2]]).is_none());
         assert!(movie_clear(&[begin(43)], [Some((1920, 1080)), planes[0], planes[2]]).is_none());

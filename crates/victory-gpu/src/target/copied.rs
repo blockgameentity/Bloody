@@ -164,6 +164,23 @@ pub(crate) fn written_by_copy(key: usize) {
     }
 }
 
+/// Records that a GPU texture copy just wrote `key` at title memory `addr` with `desc`.
+/// Drops `key` from `UPLOADED` (matching `copy_region`'s `GENERAL` layout and preventing
+/// eviction/mapped overwrite) and registers it as GPU-written in `crate::hazard` so
+/// same-shape placed SRVs at `addr` alias to the copied/baked image instead of uploading
+/// stale CPU memory.
+pub(crate) fn mark_copy_dst(key: usize, addr: u64, desc: &ResourceDesc, via: &str) {
+    written_by_copy(key);
+    if addr < 0x10000 {
+        return;
+    }
+    if key as u64 != addr {
+        crate::hazard::note_committed_storage_bind(key, addr, desc, via);
+    } else {
+        crate::hazard::note_bind(crate::hazard::Side::Storage, key, addr, desc, via);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +234,51 @@ mod tests {
         assert_eq!(keys_of(object, addr, &desc), [0x1234_5000, addr as usize, addr as usize]);
         assert_eq!(existing_key(object, addr, &desc), None);
         assert_eq!(side(addr as usize), None);
+    }
+
+    #[test]
+    fn mark_copy_dst_drops_uploaded_and_aliases_same_shape_placed_views_only() {
+        let _serial = crate::test_serial::lock();
+        let committed_key = 0x2007_cf32_d80usize;
+        let addr = 0x742a_2c00_00u64;
+        let baked_desc = ResourceDesc::sampled(71, 256, 256).with_mips_and_flags(9, 0);
+        let placed_same_shape = ResourceDesc::sampled(71, 256, 256).with_mips_and_flags(7, 0);
+        let placed_lut = ResourceDesc::sampled(10, 16, 10).with_mips_and_flags(1, 0);
+        let placed_small_bc1 = ResourceDesc::sampled(71, 128, 128).with_mips_and_flags(6, 0);
+
+        UPLOADED.insert(committed_key);
+        mark_copy_dst(committed_key, addr, &baked_desc, "copy_dst");
+
+        assert!(!UPLOADED.contains(committed_key), "copied image must leave UPLOADED");
+        assert!(crate::hazard::gpu_written(committed_key), "copied image must be tracked as GPU-written");
+        assert!(super::super::made::copied::must_stay(committed_key), "copied image must not be evicted or freshened");
+        assert_eq!(
+            crate::hazard::written_alias(addr, &placed_same_shape),
+            Some(committed_key),
+            "placed SRV with same dim/size/format aliases to baked image"
+        );
+        assert_eq!(crate::hazard::written_alias(addr, &placed_lut), None);
+        assert_eq!(crate::hazard::written_alias(addr, &placed_small_bc1), None);
+
+        crate::hazard::forget(committed_key);
+        assert!(!crate::hazard::gpu_written(committed_key));
+    }
+
+    #[test]
+    fn mark_copy_dst_for_placed_target_tracks_gpu_written() {
+        let _serial = crate::test_serial::lock();
+        let addr = 0x742a_3000_00u64;
+        let placed_key = addr as usize;
+        let desc = ResourceDesc::sampled(98, 256, 256).with_mips_and_flags(9, 0);
+
+        UPLOADED.insert(placed_key);
+        mark_copy_dst(placed_key, addr, &desc, "copy_placed_dst");
+
+        assert!(!UPLOADED.contains(placed_key));
+        assert!(crate::hazard::gpu_written(placed_key));
+        assert!(super::super::made::copied::must_stay(placed_key));
+
+        crate::hazard::forget(placed_key);
+        assert!(!crate::hazard::gpu_written(placed_key));
     }
 }

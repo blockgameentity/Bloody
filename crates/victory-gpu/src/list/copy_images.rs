@@ -136,7 +136,8 @@ pub(super) fn texture_to_texture(
     let mut recorded = super::vulkan(list).ok_or("no list")?;
     recorded.stream_mut().push(Command::CopyImageRegion(region));
     drop(recorded);
-    crate::target::gpu_writes_image(dst.resource as usize);
+    drop(_held);
+    crate::target::copied::mark_copy_dst(dst.resource as usize, dst_ptr as u64, &dst_desc, "copy_dst");
     let memory = (dst_ptr as u64, dst_ptr as u64 + crate::resource::texture_layout(&dst_desc).map_or(0, |l| l.size));
     let (sw, sh) = (right - left, bottom - top);
     let (dw, dh) = match (
@@ -182,7 +183,7 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
         }
         return;
     }
-    let (Some((_, dst_desc)), Some((_, src_desc))) = (
+    let (Some((dst_ptr, dst_desc)), Some((_, src_desc))) = (
         crate::resource::texture_memory(dst),
         crate::resource::texture_memory(src),
     ) else {
@@ -314,7 +315,8 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
         }
     }
     if sub_count > 0 {
-        crate::target::gpu_writes_image(dst as usize);
+        drop(_held);
+        crate::target::copied::mark_copy_dst(dst as usize, dst_ptr as u64, &dst_desc, "copy_resource_dst");
         static TEX_N: AtomicU64 = AtomicU64::new(0);
         let n = TEX_N.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {

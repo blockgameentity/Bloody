@@ -145,7 +145,7 @@ pub(super) fn record_with(
     let to = copied::side(to_key).ok_or("the destination image went away")?;
     let region = plan(&from, &to, subs.0, subs.1, boxed, at)?;
     super::vulkan(list).ok_or("no list")?.stream_mut().push(Command::CopyImageRegion(region));
-    copied::written_by_copy(to_key);
+    copied::mark_copy_dst(to_key, dst_ptr as u64, dst_desc, "copy_placed_dst");
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
