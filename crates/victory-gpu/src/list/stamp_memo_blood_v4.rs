@@ -109,7 +109,8 @@ where
             std::ptr::null()
         };
         let host_reval_on = retire_scoped_on && address::host_reval_enabled();
-        let res = address::with_unowned_snapshot(|unowned_ptr, unowned_tiles_gen| {
+        let mut cb_buf = std::mem::MaybeUninit::<[u64; 256]>::uninit();
+        let out = address::with_unowned_snapshot(|unowned_ptr, unowned_tiles_gen| {
             crate::phys::vram_tiles::with_stamp_v3_caches(
                 |tile_cache_ptr, miss_v2_ptr, front_epoch, promote_off, promote_check| {
                     let caches = V4InlineCaches {
@@ -124,7 +125,7 @@ where
                         promote_check,
                     };
                     unsafe {
-                        victory_blood::stamp_v4::scan_v4_record_raw(
+                        victory_blood::stamp_v4::scan_v4_kernel_raw(
                             table,
                             frees_ptr,
                             key_epochs_ptr,
@@ -144,17 +145,33 @@ where
                             skip_done,
                             &caches,
                             use_reval,
-                            &mut reval_tile,
                             use_frame,
-                            &mut renew_frame,
                             retire_scoped_on,
-                            &mut reval_gens,
+                            &mut cb_buf,
                         )
                     }
                 },
             )
         });
-        if let Some((stats, note_cnt, note_bytes)) = res {
+        if let Some(out) = out {
+            let (stats, note_cnt, note_bytes) = unsafe {
+                victory_blood::stamp_v4::finish_callbacks(
+                    table,
+                    params,
+                    out,
+                    &cb_buf,
+                    out_slow_ptr,
+                    out_tex_ptr,
+                    out_renew_ptr,
+                    out_renew_cap,
+                    use_reval,
+                    &mut reval_tile,
+                    use_frame,
+                    &mut renew_frame,
+                    retire_scoped_on,
+                    &mut reval_gens,
+                )
+            };
             if note_cnt != 0 {
                 crate::placement::note_stamps(note_cnt, note_bytes);
             }

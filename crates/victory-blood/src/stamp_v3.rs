@@ -227,22 +227,15 @@ pub fn low_walk_rec_eligible(args: &LowStampArgs) -> bool {
             == (LOW_FL_RECORDING | LOW_FL_FREE)
 }
 
-/// Runs the Blood v3 batch scanner with inline `retire_scoped` and 8-slot `TileEntry`
-/// renewals directly on `memo`'s hot/cold tables.
-///
-/// Returns `Some((stats, note_stamp_count, note_stamp_bytes))` on success, or `None`
-/// if preconditions are not met (caller falls back to `stamp_hot` or Rust).
+/// Runs Phase 1 (the Blood v3 kernel only) without invoking any Rust renewal callbacks.
+/// Callers holding TLS `RefCell` guards for `caches` must drop those guards before calling
+/// [`finish_callbacks`] so renewal callbacks can borrow TLS caches mutably.
 ///
 /// # Safety
-/// Same raw pointer invariants as [`crate::stamp_hot::scan_hot_record_raw`], plus any
-/// non-null pointers in `caches` must be live, aligned, and readable for the call:
-/// - `retired_ptr`: 16,384 `AtomicU64` words.
-/// - `unowned_ptr`: 1,024 [`V3UnownedEntry`] entries.
-/// - `miss_v2_ptr`: 1,024 [`V3MissEntry`] entries.
-/// - `tile_cache_ptr`: 8 [`V3TileEntry`] entries.
+/// Same raw pointer invariants as [`scan_v3_record_raw`].
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub unsafe fn scan_v3_record_raw<F, G, H>(
+pub unsafe fn scan_v3_kernel_raw(
     memo: &BloodStampMemo,
     frees_ptr: *const u32,
     key_epochs_ptr: *const u32,
@@ -260,17 +253,10 @@ pub unsafe fn scan_v3_record_raw<F, G, H>(
     skip_done: Option<(&[u64; 4], usize)>,
     caches: &V3InlineCaches,
     reval_on: bool,
-    mut reval_tile: F,
     frame_on: bool,
-    mut renew_frame: G,
     retire_scoped_on: bool,
-    mut reval_gens: H,
-) -> Option<(ScanStats, u64, u64)>
-where
-    F: FnMut(u64, u64, u64) -> bool,
-    G: FnMut(&StampHot, &StampCold, u64) -> FrameRenewal,
-    H: FnMut(&StampHot, &StampCold) -> bool,
-{
+    cb_buf: &mut std::mem::MaybeUninit<[u64; 256]>,
+) -> Option<StampV3Out> {
     if n_slots == 0
         || n_slots > 256
         || out_slow_cap < n_slots
@@ -313,14 +299,8 @@ where
         cfg |= V3_CFG_PROMOTE_CHECK;
     }
 
-    let mut cb_buf = std::mem::MaybeUninit::<[u64; 256]>::uninit();
     let cb_cap = if can_renew { 256 } else { 0 };
     let (ctrl, hot, cold, mask) = memo.raw_parts();
-    let hot_ptr = hot.as_ptr();
-    let hot_len = hot.len();
-    let cold_ptr = cold.as_ptr();
-    let cold_len = cold.len();
-
     let cfg_s = StampV3Cfg {
         frees_ptr: frees_ptr as u64,
         key_epochs_ptr: key_epochs_ptr as u64,
@@ -367,14 +347,14 @@ where
     let ok = if skip_done.is_none() {
         unsafe {
             victory_blood_stamp_v3_scan_fast(
-                ctrl.as_ptr(), ctrl.len(), hot_ptr, hot_len, cold_ptr, cold_len,
+                ctrl.as_ptr(), ctrl.len(), hot.as_ptr(), hot.len(), cold.as_ptr(), cold.len(),
                 &cfg_s, out_s.as_mut_ptr(),
             )
         }
     } else {
         unsafe {
             victory_blood_stamp_v3_scan_skip(
-                ctrl.as_ptr(), ctrl.len(), hot_ptr, hot_len, cold_ptr, cold_len,
+                ctrl.as_ptr(), ctrl.len(), hot.as_ptr(), hot.len(), cold.as_ptr(), cold.len(),
                 &cfg_s, out_s.as_mut_ptr(),
             )
         }
@@ -382,7 +362,41 @@ where
     if ok != 1 {
         return None;
     }
-    let out = unsafe { out_s.assume_init() };
+    Some(unsafe { out_s.assume_init() })
+}
+
+/// Runs Phase 2 (Rust renewal callbacks over `cb_buf[..out.out_cb_count]`) for both v3 and v4
+/// after any TLS `RefCell` guards used during Phase 1 have been released.
+///
+/// # Safety
+/// `out` and `cb_buf` must come from a successful [`scan_v3_kernel_raw`] or
+/// [`crate::stamp_v4::scan_v4_kernel_raw`] call on the same `memo` and output buffers.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn finish_callbacks<F, G, H>(
+    memo: &BloodStampMemo,
+    params: &ScanParams,
+    out: StampV3Out,
+    cb_buf: &std::mem::MaybeUninit<[u64; 256]>,
+    out_slow_ptr: *mut u32,
+    out_tex_ptr: *mut RecordedTex,
+    out_renew_ptr: *mut u32,
+    out_renew_cap: usize,
+    reval_on: bool,
+    mut reval_tile: F,
+    frame_on: bool,
+    mut renew_frame: G,
+    retire_scoped_on: bool,
+    mut reval_gens: H,
+) -> (ScanStats, u64, u64)
+where
+    F: FnMut(u64, u64, u64) -> bool,
+    G: FnMut(&StampHot, &StampCold, u64) -> FrameRenewal,
+    H: FnMut(&StampHot, &StampCold) -> bool,
+{
+    let (_, hot, cold, _) = memo.raw_parts();
+    let hot_ptr = hot.as_ptr();
+    let cold_ptr = cold.as_ptr();
 
     let scanned_len = out.out_scanned_len as usize;
     let mut slow_count = out.out_slow_count as usize;
@@ -494,7 +508,7 @@ where
         }
     }
 
-    Some((
+    (
         ScanStats {
             scanned_len,
             slow_count,
@@ -511,7 +525,61 @@ where
         },
         note_stamps,
         note_bytes,
-    ))
+    )
+}
+
+/// Runs the Blood v3 batch scanner with inline `retire_scoped` and 8-slot `TileEntry`
+/// renewals directly on `memo`'s hot/cold tables.
+///
+/// # Safety
+/// Same raw pointer invariants as [`scan_v3_kernel_raw`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn scan_v3_record_raw<F, G, H>(
+    memo: &BloodStampMemo,
+    frees_ptr: *const u32,
+    key_epochs_ptr: *const u32,
+    dirty_bits_ptr: *const u64,
+    unindexed_bits_ptr: *const u64,
+    table_words_ptr: *const u32,
+    n_slots: usize,
+    params: &ScanParams,
+    out_slow_ptr: *mut u32,
+    out_slow_cap: usize,
+    out_tex_ptr: *mut RecordedTex,
+    out_tex_cap: usize,
+    out_renew_ptr: *mut u32,
+    out_renew_cap: usize,
+    skip_done: Option<(&[u64; 4], usize)>,
+    caches: &V3InlineCaches,
+    reval_on: bool,
+    reval_tile: F,
+    frame_on: bool,
+    renew_frame: G,
+    retire_scoped_on: bool,
+    reval_gens: H,
+) -> Option<(ScanStats, u64, u64)>
+where
+    F: FnMut(u64, u64, u64) -> bool,
+    G: FnMut(&StampHot, &StampCold, u64) -> FrameRenewal,
+    H: FnMut(&StampHot, &StampCold) -> bool,
+{
+    let mut cb_buf = std::mem::MaybeUninit::<[u64; 256]>::uninit();
+    let out = unsafe {
+        scan_v3_kernel_raw(
+            memo, frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+            table_words_ptr, n_slots, params, out_slow_ptr, out_slow_cap,
+            out_tex_ptr, out_tex_cap, out_renew_ptr, out_renew_cap,
+            skip_done, caches, reval_on, frame_on, retire_scoped_on, &mut cb_buf,
+        )
+    }?;
+    Some(unsafe {
+        finish_callbacks(
+            memo, params, out, &cb_buf, out_slow_ptr, out_tex_ptr,
+            out_renew_ptr, out_renew_cap, reval_on, reval_tile,
+            frame_on, renew_frame, retire_scoped_on, reval_gens,
+        )
+    })
 }
 
 #[cfg(test)]
