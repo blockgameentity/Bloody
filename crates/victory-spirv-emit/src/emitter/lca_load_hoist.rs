@@ -80,7 +80,12 @@ pub(super) fn run_with_stats(bytes: &[u8], wants_fresh: bool) -> Option<(Vec<u8>
     let mut deleted: HashSet<u32> = HashSet::new();
     let mut blobs: Vec<(usize, usize, Vec<u32>)> = Vec::with_capacity(fns.len());
     for &(fs, fe) in &fns {
-        if let Some((words, st)) = optimize_fn(&w, &insts, fs, fe, &info, &mut deleted) {
+        let res = match super::lca_load_hoist_blood::optimize_fn(&w, &insts, fs, fe, w[3], &info, &mut deleted) {
+            Some(Ok(x)) => Some(x),
+            Some(Err(())) => None,
+            None => optimize_fn(&w, &insts, fs, fe, &info, &mut deleted),
+        };
+        if let Some((words, st)) = res {
             total.pure_eliminated += st.pure_eliminated;
             total.loads_eliminated += st.loads_eliminated;
             total.loads_hoisted += st.loads_hoisted;
@@ -353,7 +358,7 @@ fn pure_round(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn load_round(
+pub(super) fn load_round(
     blocks: &mut [Block],
     iv: &Intervals,
     idom: &[usize],

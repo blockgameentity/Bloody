@@ -62,6 +62,8 @@ impl Widths {
         Widths { words: t, wide, consts }
     }
 
+    /// Dwords of type `ty`, or `0` if unknown.
+    #[inline]
     pub(super) fn word_of(&self, ty: u32) -> u32 {
         self.words.get(&ty).copied().unwrap_or(0)
     }
@@ -379,5 +381,10 @@ fn live(preds: &[Vec<usize>], def: usize, uses: impl Iterator<Item = (usize, usi
 #[cfg(test)]
 #[path = "tests_hoist_gate.rs"]
 mod tests;
+
+#[inline]
+pub(super) fn pct() -> i64 {
+    knob("HG_PCT", 100)
+}
 
 fn knob(n: &str, d: i64) -> i64 { std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d) }

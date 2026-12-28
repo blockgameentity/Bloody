@@ -1,0 +1,932 @@
+/// Zero-allocation, zero-trap SPIR-V optimization kernels for W3-08 (`lca_load_hoist` + `bitcast_opt`):
+/// 1. `victory_blood_v4_lca_pure_groups`: single-pass flat open-addressed CSE grouping + Euler-tour
+///    dominator LCA for `lca_load_hoist::pure_round`. Resolves dense `alias[]`, skips literal tail
+///    words, canonicalizes 2-arg commutative ops, and emits ONLY duplicate groups (`count >= 2`) in
+///    exact first-occurrence order.
+/// 2. `victory_blood_v4_gate_build_uses`: flat CSR `val -> (use_raw, use_blk)` builder from
+///    pre-extracted per-instruction value uses (zero `rewrite_values` calls).
+/// 3. `victory_blood_v4_gate_peaks`: epoch-stamped reverse block scan computing exact `peak[b]`
+///    for `lca_load_hoist`'s `FastGate` without heap allocations or opcode decoding.
+/// 4. `victory_blood_v4_bc_build_csr`: single-pass dense `def_idx`, `res_ty`, `use_count`,
+///    deduplicated CSR `use_off`/`use_inst`, and block map builder for `bitcast_opt::index_fn`.
+/// 5. `victory_blood_v4_bc_sweep_dead`: fixpoint dead-`OpBitcast` sweep over dense `use_count`.
+/// 6. `victory_blood_v4_rewrite_ids`: dense alias resolution over flat ID slices.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`, zero traps.
+namespace kernels
+
+const V4_NONE: u32 = 0xffff_ffffu32
+const V4_ERR: u32 = 0xffff_ffffu32
+const V4_END_BIT: u32 = 0x8000_0000u32
+const V4_END_POS: u32 = 0xffff_ffffu32
+
+@inline(always) @overflow(wrap)
+fn v4_mix64(x: u64) -> u64 {
+    let h = x
+    h = h ^ (h >> 30)
+    h = h * 0xbf58_476d_1ce4_e5b9u64
+    h = h ^ (h >> 27)
+    h = h * 0x94d0_49bb_1331_11ebu64
+    h ^ (h >> 31)
+}
+
+@inline(always) @overflow(wrap)
+fn v4_resolve(alias: [u32], id: u32) -> u32 {
+    let alen = alias.len()
+    let cur = id
+    let steps: u64 = 0
+    while steps < 64 {
+        let cu = cur.to_u64()
+        if cu >= alen {
+            break
+        }
+        let nxt = alias[cu]
+        if nxt == cur || nxt == V4_NONE {
+            break
+        }
+        cur = nxt
+        steps = steps + 1
+    }
+    cur
+}
+
+@inline(always) @overflow(wrap)
+fn v4_is_lit(lit_mode: u8, pos: u64) -> bool {
+    if lit_mode == 0u8 {
+        return false
+    }
+    if lit_mode == 1u8 {
+        return pos == 1
+    }
+    if lit_mode == 2u8 {
+        return pos >= 1
+    }
+    pos >= 2
+}
+
+@inline(always) @overflow(wrap)
+fn v4_contains(span_s: [u32], span_e: [u32], a: u32, b: u32) -> bool {
+    let slen = span_s.len()
+    let elen = span_e.len()
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if au >= slen || bu >= slen || au >= elen {
+        return false
+    }
+    let sa = span_s[au]
+    let ea = span_e[au]
+    let sb = span_s[bu]
+    sa != V4_NONE && sb >= sa && sb < ea
+}
+
+@inline(always) @overflow(wrap)
+fn v4_lca(idom: [u32], span_s: [u32], span_e: [u32], a_in: u32, b: u32) -> u32 {
+    let ilen = idom.len()
+    let a = a_in
+    let guard: u64 = 0
+    let max_steps = ilen + 1
+    while a != b && guard < max_steps {
+        if v4_contains(span_s, span_e, a, b) {
+            return a
+        }
+        let au = a.to_u64()
+        if au >= ilen {
+            return 0u32
+        }
+        let p = idom[au]
+        if p == V4_NONE || p == a {
+            return 0u32
+        }
+        a = p
+        guard = guard + 1
+    }
+    a
+}
+
+/// Groups alive CSE-eligible pure instructions across reachable blocks by
+/// `(op, ty, dec, canonicalized_args)` in exact first-occurrence order, emitting ONLY
+/// duplicate groups (`count >= 2`) with their dominator LCA and basic eligibility filter.
+///
+/// `inst_flags` bits:
+///   bit 0 (`1`): alive & eligible
+///   bit 1 (`2`): commutative 2-arg exact op
+///   bits 2..3 (`>> 2`): `lit_mode` (0=none, 1=pos1_only, 2=from_1, 3=from_2)
+///
+/// `ht_head` length MUST be a power of 2 and pre-filled with `V4_NONE`.
+/// Writes `out_off[0..n_dup+1]`, `out_inst[0..total_dup]`, `out_lca[0..n_dup]`.
+/// Also writes `canon_args[0..total_args]` with resolved & swapped operands.
+/// Returns `n_dup` on success, `V4_ERR` if any scratch/output buffer is too small.
+@c_fn("victory_blood_v4_lca_pure_groups", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v4_lca_pure_groups(
+    ni: u32,
+    nb: u32,
+    inst_op: [u32],
+    inst_ty: [u32],
+    inst_dec: [u8],
+    inst_flags: [u8],
+    inst_blk: [u32],
+    inst_arg_off: [u32],
+    inst_args: [u32],
+    alias: [u32],
+    idom: [u32],
+    span_s: [u32],
+    span_e: [u32],
+    mut canon_args: [u32],
+    mut ht_head: [u32],
+    mut grp_next: [u32],
+    mut grp_rep: [u32],
+    mut grp_cnt: [u32],
+    mut grp_head: [u32],
+    mut grp_tail: [u32],
+    mut inst_next: [u32],
+    mut grp_dup_off: [u32],
+    mut out_off: [u32],
+    mut out_inst: [u32],
+    mut out_lca: [u32],
+) -> u32 {
+    let n = ni.to_u64()
+    let b_cnt = nb.to_u64()
+    let ht_len = ht_head.len()
+    if n == 0 || b_cnt == 0 {
+        if out_off.len() > 0 {
+            out_off[0] = 0u32
+        }
+        return 0u32
+    }
+    if ht_len == 0 || (ht_len & (ht_len - 1)) != 0 {
+        return V4_ERR
+    }
+    let total_args = inst_args.len()
+    let g_cap = grp_rep.len()
+    let out_g_cap = out_lca.len()
+    if inst_op.len() < n
+        || inst_ty.len() < n
+        || inst_dec.len() < n
+        || inst_flags.len() < n
+        || inst_blk.len() < n
+        || inst_arg_off.len() < n + 1
+        || idom.len() < b_cnt
+        || span_s.len() < b_cnt
+        || span_e.len() < b_cnt
+        || canon_args.len() < total_args
+        || grp_next.len() < g_cap
+        || grp_cnt.len() < g_cap
+        || grp_head.len() < g_cap
+        || grp_tail.len() < g_cap
+        || grp_dup_off.len() < g_cap
+        || inst_next.len() < n
+        || out_off.len() < out_g_cap + 1
+        || out_inst.len() < n
+    {
+        return V4_ERR
+    }
+
+    let ht_mask = ht_len - 1
+    let n_grp: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let fl = inst_flags[i]
+        if (fl & 1u8) == 0u8 {
+            i = i + 1
+            continue
+        }
+        let bi = inst_blk[i].to_u64()
+        if bi >= b_cnt || idom[bi] == V4_NONE {
+            i = i + 1
+            continue
+        }
+        let a_s = inst_arg_off[i].to_u64()
+        let a_e = inst_arg_off[i + 1].to_u64()
+        if a_s > a_e || a_e > total_args {
+            return V4_ERR
+        }
+        let alen = a_e - a_s
+        let lit_mode = (fl >> 2) & 3u8
+        let is_comm = (fl & 2u8) != 0u8
+
+        // Canonicalize operands into `canon_args[a_s..a_e]` and compute hash.
+        let op = inst_op[i]
+        let ty = inst_ty[i]
+        let dec = inst_dec[i]
+        let p: u64 = 0
+        while p < alen {
+            let raw = inst_args[a_s + p]
+            let v = if v4_is_lit(lit_mode, p) { raw } else { v4_resolve(alias, raw) }
+            canon_args[a_s + p] = v
+            p = p + 1
+        }
+        if is_comm && alen == 2 {
+            let c0 = canon_args[a_s]
+            let c1 = canon_args[a_s + 1]
+            if c0 > c1 {
+                canon_args[a_s] = c1
+                canon_args[a_s + 1] = c0
+            }
+        }
+        let h = v4_mix64(op.to_u64() ^ (ty.to_u64() << 20) ^ (dec.to_u64() << 48) ^ (alen << 52))
+        let hp: u64 = 0
+        while hp < alen {
+            h = v4_mix64(h ^ (canon_args[a_s + hp].to_u64() + (hp * 0x9e37_79b9u64)))
+            hp = hp + 1
+        }
+        let bucket = h & ht_mask
+
+        // Search chain in `ht_head[bucket]`.
+        let found = V4_NONE
+        let g = ht_head[bucket]
+        while g != V4_NONE {
+            let gu = g.to_u64()
+            if gu >= g_cap {
+                return V4_ERR
+            }
+            let r = grp_rep[gu].to_u64()
+            if r < n && inst_op[r] == op && inst_ty[r] == ty && inst_dec[r] == dec {
+                let rs = inst_arg_off[r].to_u64()
+                let re = inst_arg_off[r + 1].to_u64()
+                if re >= rs && (re - rs) == alen && re <= total_args {
+                    let eq = true
+                    let ep: u64 = 0
+                    while ep < alen {
+                        if canon_args[rs + ep] != canon_args[a_s + ep] {
+                            eq = false
+                            break
+                        }
+                        ep = ep + 1
+                    }
+                    if eq {
+                        found = g
+                        break
+                    }
+                }
+            }
+            g = grp_next[gu]
+        }
+
+        if found != V4_NONE {
+            let gu = found.to_u64()
+            let prev = grp_tail[gu].to_u64()
+            if prev < n {
+                inst_next[prev] = i.to_u32()
+            }
+            inst_next[i] = V4_NONE
+            grp_tail[gu] = i.to_u32()
+            grp_cnt[gu] = grp_cnt[gu] + 1u32
+        } else {
+            if n_grp >= g_cap {
+                return V4_ERR
+            }
+            let ng = n_grp.to_u32()
+            grp_next[n_grp] = ht_head[bucket]
+            ht_head[bucket] = ng
+            grp_rep[n_grp] = i.to_u32()
+            grp_cnt[n_grp] = 1u32
+            grp_head[n_grp] = i.to_u32()
+            grp_tail[n_grp] = i.to_u32()
+            inst_next[i] = V4_NONE
+            n_grp = n_grp + 1
+        }
+        i = i + 1
+    }
+
+    // Emit ONLY groups with `count >= 2` in exact first-occurrence order `0..n_grp`.
+    // Also clear `ht_head` entries we touched? Wait: caller tracks or clears `ht_head`;
+    // clearing touched buckets right here avoids a full memset on small functions!
+    let ci: u64 = 0
+    while ci < n_grp {
+        let r = grp_rep[ci].to_u64()
+        if r < n {
+            let a_s = inst_arg_off[r].to_u64()
+            let a_e = inst_arg_off[r + 1].to_u64()
+            if a_s <= a_e && a_e <= total_args {
+                let alen = a_e - a_s
+                let h = v4_mix64(
+                    inst_op[r].to_u64()
+                        ^ (inst_ty[r].to_u64() << 20)
+                        ^ (inst_dec[r].to_u64() << 48)
+                        ^ (alen << 52),
+                )
+                let hp: u64 = 0
+                while hp < alen {
+                    h = v4_mix64(
+                        h ^ (canon_args[a_s + hp].to_u64() + (hp * 0x9e37_79b9u64)),
+                    )
+                    hp = hp + 1
+                }
+                ht_head[h & ht_mask] = V4_NONE
+            }
+        }
+        ci = ci + 1
+    }
+
+    let n_dup: u64 = 0
+    let cursor: u64 = 0
+    let gi: u64 = 0
+    while gi < n_grp {
+        let cnt = grp_cnt[gi].to_u64()
+        if cnt >= 2 {
+            if n_dup >= out_g_cap || cursor + cnt > n {
+                return V4_ERR
+            }
+            out_off[n_dup] = cursor.to_u32()
+            let cur_inst = grp_head[gi]
+            let first_u = cur_inst.to_u64()
+            if first_u >= n {
+                return V4_ERR
+            }
+            let out_inst_len = out_inst.len()
+            let acc_lca = inst_blk[first_u]
+            let step: u64 = 0
+            while cur_inst != V4_NONE && step < cnt {
+                let iu = cur_inst.to_u64()
+                if iu >= n || cursor >= out_inst_len {
+                    return V4_ERR
+                }
+                out_inst[cursor] = cur_inst
+                cursor = cursor + 1
+                if step > 0 {
+                    acc_lca = v4_lca(idom, span_s, span_e, acc_lca, inst_blk[iu])
+                }
+                cur_inst = inst_next[iu]
+                step = step + 1
+            }
+            out_lca[n_dup] = acc_lca
+            grp_dup_off[n_dup] = gi.to_u32()
+            n_dup = n_dup + 1
+        }
+        gi = gi + 1
+    }
+    out_off[n_dup] = cursor.to_u32()
+    n_dup.to_u32()
+}
+
+/// Builds flat CSR `use_off[0..m+1]`, `use_raw[0..total_u]`, `use_blk[0..total_u]` for `FastGate`
+/// from pre-extracted per-instruction use lists (`inst_use_off`, `inst_use_val`, `inst_use_blk_tag`).
+/// If `inst_use_blk_tag[u] == V4_END_BIT | pred_blk`, it is a phi edge use at `(pred_blk, END)`.
+/// Otherwise it uses the instruction's own `(inst_blk, inst_pos)`.
+/// Returns `total_u` on success, `V4_ERR` on overflow/bounds.
+@c_fn("victory_blood_v4_gate_build_uses", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v4_gate_build_uses(
+    ni: u32,
+    m_in: u32,
+    inst_alive: [u8],
+    inst_blk: [u32],
+    inst_pos: [u32],
+    inst_use_off: [u32],
+    inst_use_val: [u32],
+    inst_use_phi_blk: [u32],
+    mut use_off: [u32],
+    mut cursor: [u32],
+    mut use_raw: [u64],
+    mut use_blk: [u32],
+) -> u32 {
+    let n = ni.to_u64()
+    let m = m_in.to_u64()
+    let u_len = inst_use_val.len()
+    let out_cap = use_raw.len()
+    if inst_alive.len() < n
+        || inst_blk.len() < n
+        || inst_pos.len() < n
+        || inst_use_off.len() < n + 1
+        || inst_use_phi_blk.len() < u_len
+        || use_off.len() < m + 1
+        || cursor.len() < m
+        || use_blk.len() < out_cap
+    {
+        return V4_ERR
+    }
+
+    // Zero `use_off[0..m+1]`.
+    let zi: u64 = 0
+    while zi <= m {
+        use_off[zi] = 0u32
+        zi = zi + 1
+    }
+
+    // Count pass.
+    let i: u64 = 0
+    while i < n {
+        if inst_alive[i] != 0u8 {
+            let s = inst_use_off[i].to_u64()
+            let e = inst_use_off[i + 1].to_u64()
+            if s > e || e > u_len {
+                return V4_ERR
+            }
+            let k = s
+            while k < e {
+                let vi = inst_use_val[k].to_u64()
+                if vi < m {
+                    use_off[vi + 1] = use_off[vi + 1] + 1u32
+                }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+
+    // Prefix sum.
+    let p: u64 = 0
+    while p < m {
+        let sum = use_off[p] + use_off[p + 1]
+        use_off[p + 1] = sum
+        cursor[p] = use_off[p]
+        p = p + 1
+    }
+    let total_u = use_off[m].to_u64()
+    if total_u > out_cap {
+        return V4_ERR
+    }
+
+    // Scatter pass.
+    let j: u64 = 0
+    while j < n {
+        if inst_alive[j] != 0u8 {
+            let s = inst_use_off[j].to_u64()
+            let e = inst_use_off[j + 1].to_u64()
+            if s > e || e > u_len {
+                return V4_ERR
+            }
+            let b32 = inst_blk[j]
+            let pos32 = inst_pos[j]
+            let k = s
+            while k < e {
+                let vi = inst_use_val[k].to_u64()
+                if vi < m {
+                    let dst = cursor[vi].to_u64()
+                    if dst >= out_cap {
+                        return V4_ERR
+                    }
+                    cursor[vi] = cursor[vi] + 1u32
+                    let pb = inst_use_phi_blk[k]
+                    if pb != V4_NONE {
+                        use_raw[dst] = (pb.to_u64() << 32) | V4_END_POS.to_u64()
+                        use_blk[dst] = pb | V4_END_BIT
+                    } else {
+                        use_raw[dst] = (b32.to_u64() << 32) | pos32.to_u64()
+                        use_blk[dst] = b32
+                    }
+                }
+                k = k + 1
+            }
+        }
+        j = j + 1
+    }
+    total_u.to_u32()
+}
+
+/// Epoch-stamped reverse block scan computing exact `peak[b]` for `FastGate`.
+/// Scatters `(pair_blk, pair_val)` by block into `end_vals`, then scans each block's
+/// alive non-phi instructions backwards.
+/// Returns `1` on success, `0` on invalid bounds.
+@c_fn("victory_blood_v4_gate_peaks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v4_gate_peaks(
+    nb: u32,
+    m_in: u32,
+    pair_n: u32,
+    blk_inst_off: [u32],
+    blk_insts: [u32],
+    inst_is_phi: [u8],
+    inst_def_val: [u32],
+    inst_use_off: [u32],
+    inst_use_val: [u32],
+    val_w: [u32],
+    top: [u32],
+    end: [u32],
+    pair_blk: [u32],
+    pair_val: [u32],
+    mut end_off: [u32],
+    mut end_cur: [u32],
+    mut end_vals: [u32],
+    mut in_set: [u32],
+    mut peak: [u32],
+) -> u32 {
+    let n = nb.to_u64()
+    let m = m_in.to_u64()
+    let pn = pair_n.to_u64()
+    let bi_len = blk_insts.len()
+    let ni = inst_is_phi.len()
+    let u_len = inst_use_val.len()
+    if blk_inst_off.len() < n + 1
+        || inst_def_val.len() < ni
+        || inst_use_off.len() < ni + 1
+        || val_w.len() < m
+        || top.len() < n
+        || end.len() < n
+        || pair_blk.len() < pn
+        || pair_val.len() < pn
+        || end_off.len() < n + 1
+        || end_cur.len() < n
+        || end_vals.len() < pn
+        || in_set.len() < m
+        || peak.len() < n
+    {
+        return 0u32
+    }
+
+    // Zero `end_off[0..n+1]` and `in_set[0..m]`.
+    let zi: u64 = 0
+    while zi <= n {
+        end_off[zi] = 0u32
+        zi = zi + 1
+    }
+    let zm: u64 = 0
+    while zm < m {
+        in_set[zm] = 0u32
+        zm = zm + 1
+    }
+
+    // Scatter live-out pairs by block.
+    let pi: u64 = 0
+    while pi < pn {
+        let b = pair_blk[pi].to_u64()
+        if b < n {
+            end_off[b + 1] = end_off[b + 1] + 1u32
+        }
+        pi = pi + 1
+    }
+    let bp: u64 = 0
+    while bp < n {
+        end_off[bp + 1] = end_off[bp + 1] + end_off[bp]
+        end_cur[bp] = end_off[bp]
+        bp = bp + 1
+    }
+    let pj: u64 = 0
+    while pj < pn {
+        let b = pair_blk[pj].to_u64()
+        if b < n {
+            let pos = end_cur[b].to_u64()
+            if pos < pn {
+                end_vals[pos] = pair_val[pj]
+                end_cur[b] = end_cur[b] + 1u32
+            }
+        }
+        pj = pj + 1
+    }
+
+    let epoch: u32 = 0u32
+    let b: u64 = 0
+    while b < n {
+        epoch = epoch + 1u32
+        if epoch == 0u32 {
+            let cm: u64 = 0
+            while cm < m {
+                in_set[cm] = 0u32
+                cm = cm + 1
+            }
+            epoch = 1u32
+        }
+        let es = end_off[b].to_u64()
+        let ee = end_off[b + 1].to_u64()
+        let ek = es
+        while ek < ee && ek < pn {
+            let vi = end_vals[ek].to_u64()
+            if vi < m {
+                in_set[vi] = epoch
+            }
+            ek = ek + 1
+        }
+        let now = end[b]
+        let best = now
+        let bs = blk_inst_off[b].to_u64()
+        let be = blk_inst_off[b + 1].to_u64()
+        if bs > be || be > bi_len {
+            return 0u32
+        }
+        let k = be
+        while k > bs {
+            k = k - 1
+            let idx = blk_insts[k].to_u64()
+            if idx >= ni {
+                return 0u32
+            }
+            if inst_is_phi[idx] != 0u8 {
+                continue
+            }
+            let dv = inst_def_val[idx]
+            if dv != V4_NONE {
+                let dvu = dv.to_u64()
+                if dvu < m && in_set[dvu] == epoch {
+                    in_set[dvu] = 0u32
+                    now = now - val_w[dvu]
+                }
+            }
+            let us = inst_use_off[idx].to_u64()
+            let ue = inst_use_off[idx + 1].to_u64()
+            if us > ue || ue > u_len {
+                return 0u32
+            }
+            let uk = us
+            while uk < ue {
+                let uvi = inst_use_val[uk].to_u64()
+                if uvi < m {
+                    let w = val_w[uvi]
+                    if w > 0u32 && in_set[uvi] != epoch {
+                        in_set[uvi] = epoch
+                        now = now + w
+                    }
+                }
+                uk = uk + 1
+            }
+            if now > best {
+                best = now
+            }
+        }
+        let tb = top[b]
+        peak[b] = if tb > best { tb } else { best }
+        b = b + 1
+    }
+    1u32
+}
+
+/// Zero-allocation CSR index builder for `bitcast_opt::index_fn`.
+/// Computes dense `def_idx[id]`, `res_ty[id]`, `use_count[id]`, deduplicated `use_off`/`use_inst`,
+/// `inst_blk[idx]`, `blk_start[b]`, `blk_end[b]`, and `label_to_blk[lbl]`.
+/// Returns `(nb << 32) | total_dedup_uses` on success, `u64::MAX` on bounds/capacity error.
+@c_fn("victory_blood_v4_bc_build_csr", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v4_bc_build_csr(
+    ni: u32,
+    id_len_in: u32,
+    inst_dead: [u8],
+    inst_op: [u32],
+    inst_def_id: [u32],
+    inst_res_ty: [u32],
+    inst_label_id: [u32],
+    inst_use_off: [u32],
+    inst_use_ids: [u32],
+    mut def_idx: [u32],
+    mut res_ty: [u32],
+    mut use_count: [u32],
+    mut last_inst: [u32],
+    mut use_off: [u32],
+    mut cursor: [u32],
+    mut use_inst: [u32],
+    mut inst_blk: [u32],
+    mut blk_start: [u32],
+    mut blk_end: [u32],
+    mut label_to_blk: [u32],
+) -> u64 {
+    let err: u64 = 0xffff_ffff_ffff_ffffu64
+    let n = ni.to_u64()
+    let id_len = id_len_in.to_u64()
+    let u_len = inst_use_ids.len()
+    let blk_cap = blk_start.len()
+    let ui_cap = use_inst.len()
+    let op_label: u32 = 248u32
+    if inst_dead.len() < n
+        || inst_op.len() < n
+        || inst_def_id.len() < n
+        || inst_res_ty.len() < n
+        || inst_label_id.len() < n
+        || inst_use_off.len() < n + 1
+        || def_idx.len() < id_len
+        || res_ty.len() < id_len
+        || use_count.len() < id_len
+        || last_inst.len() < id_len
+        || use_off.len() < id_len + 1
+        || cursor.len() < id_len
+        || inst_blk.len() < n
+        || blk_end.len() < blk_cap
+        || label_to_blk.len() < id_len
+    {
+        return err
+    }
+
+    // Clear dense tables.
+    let z: u64 = 0
+    while z < id_len {
+        def_idx[z] = V4_NONE
+        res_ty[z] = 0u32
+        use_count[z] = 0u32
+        last_inst[z] = V4_NONE
+        use_off[z] = 0u32
+        label_to_blk[z] = V4_NONE
+        z = z + 1
+    }
+    use_off[id_len] = 0u32
+
+    // Pass 1: blocks, defs, exact `use_count`, and deduplicated CSR counts.
+    let nb: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if inst_dead[i] != 0u8 {
+            inst_blk[i] = V4_NONE
+            i = i + 1
+            continue
+        }
+        let op = inst_op[i]
+        if op == op_label {
+            let lbl = inst_label_id[i]
+            if lbl != V4_NONE {
+                if nb > 0 {
+                    blk_end[nb - 1] = i.to_u32()
+                }
+                if nb >= blk_cap {
+                    return err
+                }
+                let lu = lbl.to_u64()
+                if lu < id_len {
+                    label_to_blk[lu] = nb.to_u32()
+                }
+                blk_start[nb] = i.to_u32()
+                blk_end[nb] = ni
+                nb = nb + 1
+            }
+        }
+        inst_blk[i] = if nb > 0 { (nb - 1).to_u32() } else { V4_NONE }
+        let did = inst_def_id[i]
+        if did != V4_NONE {
+            let du = did.to_u64()
+            if du < id_len {
+                def_idx[du] = i.to_u32()
+                let rt = inst_res_ty[i]
+                if rt != 0u32 {
+                    res_ty[du] = rt
+                }
+            }
+        }
+        let us = inst_use_off[i].to_u64()
+        let ue = inst_use_off[i + 1].to_u64()
+        if us > ue || ue > u_len {
+            return err
+        }
+        let i32v = i.to_u32()
+        let uk = us
+        while uk < ue {
+            let uid = inst_use_ids[uk].to_u64()
+            if uid < id_len {
+                use_count[uid] = use_count[uid] + 1u32
+                if last_inst[uid] != i32v {
+                    last_inst[uid] = i32v
+                    use_off[uid + 1] = use_off[uid + 1] + 1u32
+                }
+            }
+            uk = uk + 1
+        }
+        i = i + 1
+    }
+
+    // Prefix sum & reset `last_inst` for scatter dedup.
+    let p: u64 = 0
+    while p < id_len {
+        let sum = use_off[p] + use_off[p + 1]
+        use_off[p + 1] = sum
+        cursor[p] = use_off[p]
+        last_inst[p] = V4_NONE
+        p = p + 1
+    }
+    let total_dedup = use_off[id_len].to_u64()
+    if total_dedup > ui_cap {
+        return err
+    }
+
+    // Pass 2: scatter deduplicated consumer instruction indices.
+    let j: u64 = 0
+    while j < n {
+        if inst_dead[j] == 0u8 {
+            let us = inst_use_off[j].to_u64()
+            let ue = inst_use_off[j + 1].to_u64()
+            if us > ue || ue > u_len {
+                return err
+            }
+            let j32 = j.to_u32()
+            let uk = us
+            while uk < ue {
+                let uid = inst_use_ids[uk].to_u64()
+                if uid < id_len && last_inst[uid] != j32 {
+                    last_inst[uid] = j32
+                    let dst = cursor[uid].to_u64()
+                    if dst >= ui_cap {
+                        return err
+                    }
+                    use_inst[dst] = j32
+                    cursor[uid] = cursor[uid] + 1u32
+                }
+                uk = uk + 1
+            }
+        }
+        j = j + 1
+    }
+    (nb << 32) | total_dedup
+}
+
+/// Zero-allocation fixpoint dead-`OpBitcast` sweep over dense `use_count`.
+/// Marks dead undecorated 3-operand `OpBitcast` instructions whose `use_count[res] == 0`
+/// and decrements `use_count` of their operands until fixpoint.
+/// Returns number of dropped `OpBitcast` instructions, or `V4_ERR` on bounds error.
+@c_fn("victory_blood_v4_bc_sweep_dead", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v4_bc_sweep_dead(
+    ni: u32,
+    id_len_in: u32,
+    inst_op: [u32],
+    inst_res: [u32],
+    inst_use_off: [u32],
+    inst_use_ids: [u32],
+    decorated: [u8],
+    mut inst_dead: [u8],
+    mut use_count: [u32],
+) -> u32 {
+    let n = ni.to_u64()
+    let id_len = id_len_in.to_u64()
+    let u_len = inst_use_ids.len()
+    let op_bitcast: u32 = 124u32
+    if inst_op.len() < n
+        || inst_res.len() < n
+        || inst_use_off.len() < n + 1
+        || decorated.len() < id_len
+        || inst_dead.len() < n
+        || use_count.len() < id_len
+    {
+        return V4_ERR
+    }
+
+    let dropped: u32 = 0u32
+    let chg = true
+    while chg {
+        chg = false
+        let i: u64 = 0
+        while i < n {
+            if inst_dead[i] == 0u8 && inst_op[i] == op_bitcast {
+                let us = inst_use_off[i].to_u64()
+                let ue = inst_use_off[i + 1].to_u64()
+                if us > ue || ue > u_len {
+                    return V4_ERR
+                }
+                let res = inst_res[i].to_u64()
+                if res < id_len && decorated[res] == 0u8 && use_count[res] == 0u32 {
+                    inst_dead[i] = 1u8
+                    dropped = dropped + 1u32
+                    chg = true
+                    let uk = us
+                    while uk < ue {
+                        let uid = inst_use_ids[uk].to_u64()
+                        if uid < id_len {
+                            let c = use_count[uid]
+                            if c > 0u32 {
+                                use_count[uid] = c - 1u32
+                            }
+                        }
+                        uk = uk + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    dropped
+}
+
+/// Resolves all non-literal IDs in `ids[0..count]` through dense `alias[]`.
+/// Returns count of entries modified.
+@c_fn("victory_blood_v4_rewrite_ids", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v4_rewrite_ids(
+    count: u32,
+    alias: [u32],
+    mut ids: [u32],
+) -> u32 {
+    let n = count.to_u64()
+    if ids.len() < n {
+        return V4_ERR
+    }
+    let alen = alias.len()
+    let changed: u32 = 0u32
+    let i: u64 = 0
+    while i < n {
+        let orig = ids[i]
+        let ou = orig.to_u64()
+        if ou < alen {
+            let nxt = alias[ou]
+            if nxt != orig && nxt != V4_NONE {
+                let final_id = v4_resolve(alias, nxt)
+                ids[i] = final_id
+                changed = changed + 1u32
+            }
+        }
+        i = i + 1
+    }
+    changed
+}
+
+extern service SpirvOptV4Syms {
+    @c_symbol("victory_blood_v4_lca_pure_groups")
+    fn v4_lca_pure_groups() -> std.ffi.CFn<fn(u32, u32, [u32], [u32], [u8], [u8], [u32], [u32], [u32], [u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_v4_gate_build_uses")
+    fn v4_gate_build_uses() -> std.ffi.CFn<fn(u32, u32, [u8], [u32], [u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u64], mut [u32]) -> u32>
+    @c_symbol("victory_blood_v4_gate_peaks")
+    fn v4_gate_peaks() -> std.ffi.CFn<fn(u32, u32, u32, [u32], [u32], [u8], [u32], [u32], [u32], [u32], [u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_v4_bc_build_csr")
+    fn v4_bc_build_csr() -> std.ffi.CFn<fn(u32, u32, [u8], [u32], [u32], [u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u64>
+    @c_symbol("victory_blood_v4_bc_sweep_dead")
+    fn v4_bc_sweep_dead() -> std.ffi.CFn<fn(u32, u32, [u32], [u32], [u32], [u32], [u8], mut [u8], mut [u32]) -> u32>
+    @c_symbol("victory_blood_v4_rewrite_ids")
+    fn v4_rewrite_ids() -> std.ffi.CFn<fn(u32, [u32], mut [u32]) -> u32>
+}
+
+/// Roots the `@c_fn` symbols in the staticlib.
+@export("victory_blood_spirv_opt_v4_anchor")
+pub fn victory_blood_spirv_opt_v4_anchor() -> u64 needs { SpirvOptV4Syms } {
+    std.ffi.CFn.raw(SpirvOptV4Syms.v4_lca_pure_groups())
+        ^ std.ffi.CFn.raw(SpirvOptV4Syms.v4_gate_build_uses())
+        ^ std.ffi.CFn.raw(SpirvOptV4Syms.v4_gate_peaks())
+        ^ std.ffi.CFn.raw(SpirvOptV4Syms.v4_bc_build_csr())
+        ^ std.ffi.CFn.raw(SpirvOptV4Syms.v4_bc_sweep_dead())
+        ^ std.ffi.CFn.raw(SpirvOptV4Syms.v4_rewrite_ids())
+}

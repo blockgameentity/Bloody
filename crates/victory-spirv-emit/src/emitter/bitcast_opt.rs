@@ -278,19 +278,7 @@ struct FInst {
     ops: Vec<u32>,
 }
 
-fn inst_uses_sw(op: u32, ops: &[u32]) -> Option<Vec<u32>> {
-    let mut copy = ops.to_vec();
-    let mut out = Vec::with_capacity(ops.len());
-    if !rewrite_uses_sw(op, &mut copy, |id| {
-        out.push(id);
-        id
-    }) {
-        return None;
-    }
-    Some(out)
-}
-
-struct FnIndex {
+struct SlowIndex {
     def_idx: HashMap<u32, usize>,
     res_ty: HashMap<u32, u32>,
     use_count: HashMap<u32, usize>,
@@ -300,7 +288,94 @@ struct FnIndex {
     label_to_blk: HashMap<u32, usize>,
 }
 
-fn index_fn(body: &[FInst], dead: &[bool], info: &ModInfo) -> Option<FnIndex> {
+enum FnIndex<'a> {
+    Blood(&'a super::bitcast_opt_blood::BcWorkspace),
+    Slow(&'a SlowIndex),
+}
+
+impl<'a> FnIndex<'a> {
+    #[inline]
+    fn def_idx(&self, id: u32) -> Option<usize> {
+        match self {
+            FnIndex::Blood(ws) => ws.def_idx(id),
+            FnIndex::Slow(s) => s.def_idx.get(&id).copied(),
+        }
+    }
+    #[inline]
+    fn res_ty(&self, id: u32) -> Option<u32> {
+        match self {
+            FnIndex::Blood(ws) => ws.res_ty(id),
+            FnIndex::Slow(s) => s.res_ty.get(&id).copied(),
+        }
+    }
+    #[inline]
+    fn use_count(&self, id: u32) -> usize {
+        match self {
+            FnIndex::Blood(ws) => ws.use_count(id),
+            FnIndex::Slow(s) => s.use_count.get(&id).copied().unwrap_or(0),
+        }
+    }
+    #[inline]
+    fn for_each_use(&self, id: u32, mut f: impl FnMut(usize)) -> bool {
+        match self {
+            FnIndex::Blood(ws) => match ws.uses(id) {
+                Some(list) => {
+                    for &ui in list {
+                        f(ui as usize);
+                    }
+                    true
+                }
+                None => false,
+            },
+            FnIndex::Slow(s) => match s.uses.get(&id) {
+                Some(list) => {
+                    for &ui in list {
+                        f(ui);
+                    }
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+    #[inline]
+    fn any_use(&self, id: u32, mut f: impl FnMut(usize) -> bool) -> bool {
+        match self {
+            FnIndex::Blood(ws) => ws.uses(id).is_some_and(|l| l.iter().any(|&ui| f(ui as usize))),
+            FnIndex::Slow(s) => s.uses.get(&id).is_some_and(|l| l.iter().any(|&ui| f(ui))),
+        }
+    }
+    #[inline]
+    fn inst_blk(&self, idx: usize) -> usize {
+        match self {
+            FnIndex::Blood(ws) => ws.inst_blk(idx),
+            FnIndex::Slow(s) => s.inst_blk[idx],
+        }
+    }
+    #[inline]
+    fn first_block(&self) -> Option<(usize, usize)> {
+        match self {
+            FnIndex::Blood(ws) => ws.first_block(),
+            FnIndex::Slow(s) => s.blocks.first().copied(),
+        }
+    }
+    #[inline]
+    fn block(&self, bi: usize) -> (usize, usize) {
+        match self {
+            FnIndex::Blood(ws) => ws.block(bi),
+            FnIndex::Slow(s) => s.blocks[bi],
+        }
+    }
+    #[inline]
+    fn label_to_blk(&self, lbl: u32) -> Option<usize> {
+        match self {
+            FnIndex::Blood(ws) => ws.label_to_blk(lbl),
+            FnIndex::Slow(s) => s.label_to_blk.get(&lbl).copied(),
+        }
+    }
+}
+
+fn index_fn(body: &[FInst], dead: &[bool], info: &ModInfo) -> Option<SlowIndex> {
     let mut def_idx = HashMap::new();
     let mut res_ty = HashMap::new();
     let mut use_count: HashMap<u32, usize> = HashMap::new();
@@ -331,30 +406,30 @@ fn index_fn(body: &[FInst], dead: &[bool], info: &ModInfo) -> Option<FnIndex> {
                 res_ty.insert(id, fi.ops[0]);
             }
         }
-        let u = inst_uses_sw(fi.op, &fi.ops)?;
-        for id in u {
+        let ok = super::bitcast_opt_blood::visit_uses_fast(fi.op, &fi.ops, |id| {
             *use_count.entry(id).or_insert(0) += 1;
             let list = uses.entry(id).or_default();
             if list.last().copied() != Some(idx) {
                 list.push(idx);
             }
+        });
+        if !ok {
+            return None;
         }
     }
     let _ = info;
-    Some(FnIndex { def_idx, res_ty, use_count, uses, inst_blk, blocks, label_to_blk })
+    Some(SlowIndex { def_idx, res_ty, use_count, uses, inst_blk, blocks, label_to_blk })
 }
 
 #[inline]
-fn res_ty_of(id: u32, ix: &FnIndex, info: &ModInfo) -> u32 {
-    ix.res_ty
-        .get(&id)
-        .copied()
+fn res_ty_of(id: u32, ix: &FnIndex<'_>, info: &ModInfo) -> u32 {
+    ix.res_ty(id)
         .or_else(|| info.global_res_ty.get(&id).copied())
         .unwrap_or(0)
 }
 
 #[inline]
-fn kind_of(id: u32, ix: &FnIndex, info: &ModInfo) -> Option<Kind> {
+fn kind_of(id: u32, ix: &FnIndex<'_>, info: &ModInfo) -> Option<Kind> {
     let ty = res_ty_of(id, ix, info);
     info.ty_kind.get(&ty).copied()
 }
@@ -364,10 +439,10 @@ fn as_bitcast(
     id: u32,
     body: &[FInst],
     dead: &[bool],
-    ix: &FnIndex,
+    ix: &FnIndex<'_>,
     info: &ModInfo,
 ) -> Option<(usize, u32, Kind, Kind)> {
-    let &bi = ix.def_idx.get(&id)?;
+    let bi = ix.def_idx(id)?;
     if dead[bi] || body[bi].op != OP_BITCAST || body[bi].ops.len() != 3 {
         return None;
     }
@@ -431,7 +506,7 @@ pub(super) fn is_int_sign_ignoring_consumer(op: u32) -> bool {
 fn strip_int_sign_casts(
     body: &[FInst],
     dead: &mut [bool],
-    ix: &FnIndex,
+    ix: &FnIndex<'_>,
     info: &ModInfo,
     alias: &mut HashMap<u32, u32>,
     stats: &mut Stats,
@@ -455,20 +530,18 @@ fn strip_int_sign_casts(
         if !dst_k.is_int() || !src_k.is_int() || dst_k == src_k {
             continue;
         }
-        let Some(use_list) = ix.uses.get(&res) else {
-            continue;
-        };
         let mut live_uses = 0usize;
         let mut all_ok = true;
-        for &ui in use_list {
-            if dead[ui] {
-                continue;
+        if !ix.for_each_use(res, |ui| {
+            if !all_ok || dead[ui] {
+                return;
             }
             live_uses += 1;
             if !is_int_sign_ignoring_consumer(body[ui].op) {
                 all_ok = false;
-                break;
             }
+        }) {
+            continue;
         }
         if !all_ok || live_uses == 0 {
             continue;
@@ -495,16 +568,36 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
 
 fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool {
     if body.iter().any(|fi| {
-        defined_id_index(fi.op as u16).is_none() || inst_uses_sw(fi.op, &fi.ops).is_none()
+        defined_id_index(fi.op as u16).is_none()
+            || !super::bitcast_opt_blood::visit_uses_fast(fi.op, &fi.ops, |_| {})
     }) {
         return false;
     }
     let mut any_fn = false;
+    let mut bc_ws = super::bitcast_opt_blood::BcWorkspace::new(info.bound, &info.decorated);
 
     for _round in 0..MAX_ROUNDS {
         let mut dead = vec![false; body.len()];
-        let Some(ix) = index_fn(body, &dead, info) else {
-            break;
+        let slow_ix;
+        let using_blood = if let Some(ws) = bc_ws.as_mut() {
+            if ws.rebuild(info.bound, body.iter().map(|fi| (fi.op, fi.ops.as_slice())), &dead) {
+                slow_ix = None;
+                true
+            } else {
+                bc_ws = None;
+                let Some(s) = index_fn(body, &dead, info) else { break };
+                slow_ix = Some(s);
+                false
+            }
+        } else {
+            let Some(s) = index_fn(body, &dead, info) else { break };
+            slow_ix = Some(s);
+            false
+        };
+        let ix = if using_blood {
+            FnIndex::Blood(bc_ws.as_ref().unwrap())
+        } else {
+            FnIndex::Slow(slow_ix.as_ref().unwrap())
         };
         let mut alias: HashMap<u32, u32> = HashMap::new();
         let mut touched: HashSet<u32> = HashSet::new();
@@ -543,7 +636,7 @@ fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool 
                 round_chg = true;
                 continue;
             }
-            if let Some(&si) = ix.def_idx.get(&src)
+            if let Some(si) = ix.def_idx(src)
                 && !dead[si]
                 && body[si].op == OP_BITCAST
                 && body[si].ops.len() == 3
@@ -571,7 +664,6 @@ fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool 
                 }
             }
         }
-
         // Apply alias folding from A before analyzing retyping candidates.
         if round_chg {
             apply_edits(body, &dead, &alias, &before, &after);
@@ -580,13 +672,22 @@ fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool 
         }
 
         // Dead OpBitcast sweep (safe here because `before`/`after` are empty).
-        let swept = sweep_dead_bitcasts(body, &mut dead, info);
+        let swept = if let Some(ws) = bc_ws.as_mut() {
+            ws.sweep_dead(&mut dead).unwrap_or_else(|| sweep_dead_bitcasts(body, &mut dead, info))
+        } else {
+            sweep_dead_bitcasts(body, &mut dead, info)
+        };
         if swept > 0 {
             stats.dropped_dead_bc += swept;
             apply_edits(body, &dead, &alias, &before, &after);
             any_fn = true;
             continue;
         }
+        let ix = if using_blood {
+            FnIndex::Blood(bc_ws.as_ref().unwrap())
+        } else {
+            FnIndex::Slow(slow_ix.as_ref().unwrap())
+        };
 
         // Cross-block duplicate scalar OpBitcast hoisting/deduplication.
         if dedup_bitcasts(body, &mut dead, &ix, info, &mut alias, &mut before, &mut after, stats) {
@@ -618,8 +719,26 @@ fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool 
     // then fold any newly exposed identity/chained/dead OpBitcasts.
     for _ in 0..16 {
         let mut dead = vec![false; body.len()];
-        let Some(ix) = index_fn(body, &dead, info) else {
-            break;
+        let slow_ix;
+        let using_blood = if let Some(ws) = bc_ws.as_mut() {
+            if ws.rebuild(info.bound, body.iter().map(|fi| (fi.op, fi.ops.as_slice())), &dead) {
+                slow_ix = None;
+                true
+            } else {
+                bc_ws = None;
+                let Some(s) = index_fn(body, &dead, info) else { break };
+                slow_ix = Some(s);
+                false
+            }
+        } else {
+            let Some(s) = index_fn(body, &dead, info) else { break };
+            slow_ix = Some(s);
+            false
+        };
+        let ix = if using_blood {
+            FnIndex::Blood(bc_ws.as_ref().unwrap())
+        } else {
+            FnIndex::Slow(slow_ix.as_ref().unwrap())
         };
         let mut alias: HashMap<u32, u32> = HashMap::new();
         let before: HashMap<usize, Vec<FInst>> = HashMap::new();
@@ -632,7 +751,16 @@ fn opt_fn(body: &mut Vec<FInst>, info: &mut ModInfo, stats: &mut Stats) -> bool 
         apply_edits(body, &dead, &alias, &before, &after);
         any_fn = true;
         let mut dead2 = vec![false; body.len()];
-        let swept = sweep_dead_bitcasts(body, &mut dead2, info);
+        let swept = if let Some(ws) = bc_ws.as_mut() {
+            if ws.rebuild(info.bound, body.iter().map(|fi| (fi.op, fi.ops.as_slice())), &dead2) {
+                ws.sweep_dead(&mut dead2).unwrap_or_else(|| sweep_dead_bitcasts(body, &mut dead2, info))
+            } else {
+                bc_ws = None;
+                sweep_dead_bitcasts(body, &mut dead2, info)
+            }
+        } else {
+            sweep_dead_bitcasts(body, &mut dead2, info)
+        };
         if swept > 0 {
             stats.dropped_dead_bc += swept;
             apply_edits(body, &dead2, &HashMap::new(), &before, &after);
@@ -671,7 +799,7 @@ fn dedup_bitcasts(
     }
     dup_groups.sort_by_key(|(_, v)| v[0].0);
 
-    let entry_pos = ix.blocks.first().and_then(|&(bs, be)| {
+    let entry_pos = ix.first_block().and_then(|(bs, be)| {
         let mut p = bs + 1;
         while p < be && (dead[p] || body[p].op == OP_VARIABLE) {
             p += 1;
@@ -684,7 +812,7 @@ fn dedup_bitcasts(
         if info.consts.contains_key(&src) {
             continue;
         }
-        let Some(&di) = ix.def_idx.get(&src) else {
+        let Some(di) = ix.def_idx(src) else {
             continue;
         };
         if dead[di] || body[di].op == OP_VARIABLE || body[di].op == OP_BITCAST {
@@ -753,14 +881,11 @@ fn collect_consumer_bitcasts_ex(
     let mut n_other = 0usize;
     let mut bc_drops = Vec::new();
     let mut bc_retarget = HashSet::new();
-    let Some(use_list) = ix.uses.get(&res) else {
-        return ConsumerInfo { bc_drops, bc_retarget, n_other: 0 };
-    };
     let target_ty = info.kind_ty[target_k.idx()];
     let int_flip = cur_k.is_int() && target_k.is_int();
-    for &ui in use_list {
+    if !ix.for_each_use(res, |ui| {
         if dead[ui] {
-            continue;
+            return;
         }
         let u = &body[ui];
         if let Some(vid) = skip_self_store_var
@@ -769,7 +894,7 @@ fn collect_consumer_bitcasts_ex(
             && u.ops[0] == vid
             && u.ops[1] == res
         {
-            continue;
+            return;
         }
         if u.op == OP_BITCAST
             && u.ops.len() == 3
@@ -786,19 +911,25 @@ fn collect_consumer_bitcasts_ex(
             }
         } else if int_flip && is_int_sign_ignoring_consumer(u.op) {
             bc_retarget.insert(ui);
-        } else if let Some(ids) = inst_uses_sw(u.op, &u.ops) {
-            n_other += ids.into_iter().filter(|&x| x == res).count();
+        } else {
+            super::bitcast_opt_blood::visit_uses_fast(u.op, &u.ops, |x| {
+                if x == res {
+                    n_other += 1;
+                }
+            });
         }
+    }) {
+        return ConsumerInfo { bc_drops, bc_retarget, n_other: 0 };
     }
     ConsumerInfo { bc_drops, bc_retarget, n_other }
 }
 
 fn phi_block_last_idx(idx: usize, body: &[FInst], dead: &[bool], ix: &FnIndex) -> usize {
-    let bi = ix.inst_blk[idx];
+    let bi = ix.inst_blk(idx);
     if bi == usize::MAX {
         return idx;
     }
-    let (bs, be) = ix.blocks[bi];
+    let (bs, be) = ix.block(bi);
     let mut last_phi = idx;
     for k in (bs + 1)..be {
         if !dead[k] {
@@ -813,8 +944,8 @@ fn phi_block_last_idx(idx: usize, body: &[FInst], dead: &[bool], ix: &FnIndex) -
 }
 
 fn hoist_cast_after_idx(rhs: u32, body: &[FInst], dead: &[bool], ix: &FnIndex) -> Option<usize> {
-    let &di = ix.def_idx.get(&rhs)?;
-    if dead[di] || ix.inst_blk[di] == usize::MAX || body[di].op == OP_VARIABLE {
+    let di = ix.def_idx(rhs)?;
+    if dead[di] || ix.inst_blk(di) == usize::MAX || body[di].op == OP_VARIABLE {
         return None;
     }
     if body[di].op == OP_PHI {
@@ -858,24 +989,20 @@ fn retype_fn_vars(
         {
             continue;
         }
-        let Some(use_list) = ix.uses.get(&vid) else {
-            continue;
-        };
-
         let mut stores: Vec<(usize, u32)> = Vec::new();
         let mut loads: Vec<(usize, u32)> = Vec::new();
         let mut ok = true;
         let mut cands = [false; 3];
-        for &ui in use_list {
-            if dead[ui] {
-                continue;
+        if !ix.for_each_use(vid, |ui| {
+            if !ok || dead[ui] {
+                return;
             }
             let u = &body[ui];
             if u.op == OP_STORE && u.ops.len() == 2 && u.ops[0] == vid && u.ops[1] != vid {
                 let rhs = u.ops[1];
                 if !info.consts.contains_key(&rhs) && touched.contains(&rhs) {
                     ok = false;
-                    break;
+                    return;
                 }
                 stores.push((ui, rhs));
                 if let Some((_, _, dst_k, src_k)) = as_bitcast(rhs, body, dead, ix, info)
@@ -893,28 +1020,27 @@ fn retype_fn_vars(
             {
                 let ld = u.ops[1];
                 loads.push((ui, ld));
-                if let Some(ld_uses) = ix.uses.get(&ld) {
-                    for &lui in ld_uses {
-                        if dead[lui] {
-                            continue;
-                        }
-                        let lu = &body[lui];
-                        if lu.op == OP_BITCAST
-                            && lu.ops.len() == 3
-                            && lu.ops[2] == ld
-                            && !info.decorated.contains(&lu.ops[1])
-                            && !touched.contains(&lu.ops[1])
-                            && let Some(&dk) = info.ty_kind.get(&lu.ops[0])
-                            && dk != cur_k
-                        {
-                            cands[dk.idx()] = true;
-                        }
+                ix.for_each_use(ld, |lui| {
+                    if dead[lui] {
+                        return;
                     }
-                }
+                    let lu = &body[lui];
+                    if lu.op == OP_BITCAST
+                        && lu.ops.len() == 3
+                        && lu.ops[2] == ld
+                        && !info.decorated.contains(&lu.ops[1])
+                        && !touched.contains(&lu.ops[1])
+                        && let Some(&dk) = info.ty_kind.get(&lu.ops[0])
+                        && dk != cur_k
+                    {
+                        cands[dk.idx()] = true;
+                    }
+                });
             } else {
                 ok = false;
-                break;
             }
+        }) {
+            continue;
         }
         if !ok || (stores.is_empty() && loads.is_empty()) {
             continue;
@@ -950,7 +1076,7 @@ fn retype_fn_vars(
                 } else if let Some((_, src, dst_k, src_k)) = as_bitcast(rhs, body, dead, ix, info)
                     && dst_k == cur_k
                 {
-                    let sole = ix.use_count.get(&rhs).copied().unwrap_or(0) == cnt;
+                    let sole = ix.use_count(rhs) == cnt;
                     if src_k == cand_k {
                         if sole {
                             gain += 1;
@@ -1037,7 +1163,7 @@ fn retype_fn_vars(
             } else if let Some((bci, src, dst_k, src_k)) = as_bitcast(rhs, body, dead, ix, info)
                 && dst_k == cur_k
             {
-                let sole = ix.use_count.get(&rhs).copied().unwrap_or(0) == rhs_in_var[&rhs];
+                let sole = ix.use_count(rhs) == rhs_in_var[&rhs];
                 if src_k == target_k {
                     if !info.consts.contains_key(&src) {
                         touched.insert(src);
@@ -1210,7 +1336,7 @@ fn retype_int_ops(
             if let Some((_, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                 && dk == cur_k
             {
-                let sole = ix.use_count.get(&a).copied().unwrap_or(0) == cnt;
+                let sole = ix.use_count(a) == cnt;
                 if sk == target_k {
                     if sole {
                         gain += 1;
@@ -1257,7 +1383,7 @@ fn retype_int_ops(
             } else if let Some((bci, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                 && dk == cur_k
             {
-                let sole = ix.use_count.get(&a).copied().unwrap_or(0) == op_cnt[&a];
+                let sole = ix.use_count(a) == op_cnt[&a];
                 if sk == target_k {
                     if !info.consts.contains_key(&src) {
                         touched.insert(src);
@@ -1367,24 +1493,22 @@ fn retype_selects(
                 cands[sk.idx()] = true;
             }
         }
-        if let Some(use_list) = ix.uses.get(&res) {
-            for &ui in use_list {
-                if dead[ui] {
-                    continue;
-                }
-                let u = &body[ui];
-                if u.op == OP_BITCAST
-                    && u.ops.len() == 3
-                    && u.ops[2] == res
-                    && !info.decorated.contains(&u.ops[1])
-                    && !touched.contains(&u.ops[1])
-                    && let Some(&dk) = info.ty_kind.get(&u.ops[0])
-                    && dk != cur_k
-                {
-                    cands[dk.idx()] = true;
-                }
+        ix.for_each_use(res, |ui| {
+            if dead[ui] {
+                return;
             }
-        }
+            let u = &body[ui];
+            if u.op == OP_BITCAST
+                && u.ops.len() == 3
+                && u.ops[2] == res
+                && !info.decorated.contains(&u.ops[1])
+                && !touched.contains(&u.ops[1])
+                && let Some(&dk) = info.ty_kind.get(&u.ops[0])
+                && dk != cur_k
+            {
+                cands[dk.idx()] = true;
+            }
+        });
 
         let mut arm_cnt: HashMap<u32, usize> = HashMap::new();
         *arm_cnt.entry(tv).or_insert(0) += 1;
@@ -1404,7 +1528,7 @@ fn retype_selects(
                 } else if let Some((_, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                     && dk == cur_k
                 {
-                    let sole = ix.use_count.get(&a).copied().unwrap_or(0) == cnt;
+                    let sole = ix.use_count(a) == cnt;
                     if sk == cand_k {
                         if sole {
                             gain += 1;
@@ -1457,7 +1581,7 @@ fn retype_selects(
             } else if let Some((bci, src, dk, sk)) = as_bitcast(a, body, dead, ix, info)
                 && dk == cur_k
             {
-                let sole = ix.use_count.get(&a).copied().unwrap_or(0) == arm_cnt[&a];
+                let sole = ix.use_count(a) == arm_cnt[&a];
                 if sk == target_k {
                     if !info.consts.contains_key(&src) {
                         touched.insert(src);
@@ -1552,11 +1676,11 @@ fn retype_phis(
         let Some(&cur_k) = info.ty_kind.get(&old_ty) else {
             continue;
         };
-        let bi = ix.inst_blk[idx];
+        let bi = ix.inst_blk(idx);
         if bi == usize::MAX {
             continue;
         }
-        let (bs, _be) = ix.blocks[bi];
+        let (bs, _be) = ix.block(bi);
         let my_label = body[bs].ops[0];
         let last_phi = phi_block_last_idx(idx, body, dead, ix);
         // Check if any incoming value is touched or any predecessor block is missing.
@@ -1565,7 +1689,7 @@ fn retype_phis(
         let mut inc_cnt: HashMap<u32, usize> = HashMap::new();
         for pair in body[idx].ops[2..].chunks_exact(2) {
             let (val, pred_lbl) = (pair[0], pair[1]);
-            if !ix.label_to_blk.contains_key(&pred_lbl) {
+            if ix.label_to_blk(pred_lbl).is_none() {
                 ok = false;
                 break;
             }
@@ -1586,35 +1710,31 @@ fn retype_phis(
         }
         // If another OpPhi in the SAME block reads `res` via a self-edge `my_label -> my_label`,
         // inserting a fallback bitcast after `last_phi` would not dominate that OpPhi. Skip.
-        let self_edge_consumer = ix.uses.get(&res).is_some_and(|list| {
-            list.iter().any(|&ui| {
-                ui != idx
-                    && !dead[ui]
-                    && ix.inst_blk[ui] == bi
-                    && body[ui].op == OP_PHI
-                    && body[ui].ops[2..]
-                        .chunks_exact(2)
-                        .any(|p| p[0] == res && p[1] == my_label)
-            })
+        let self_edge_consumer = ix.any_use(res, |ui| {
+            ui != idx
+                && !dead[ui]
+                && ix.inst_blk(ui) == bi
+                && body[ui].op == OP_PHI
+                && body[ui].ops[2..]
+                    .chunks_exact(2)
+                    .any(|p| p[0] == res && p[1] == my_label)
         });
-        if let Some(use_list) = ix.uses.get(&res) {
-            for &ui in use_list {
-                if dead[ui] {
-                    continue;
-                }
-                let u = &body[ui];
-                if u.op == OP_BITCAST
-                    && u.ops.len() == 3
-                    && u.ops[2] == res
-                    && !info.decorated.contains(&u.ops[1])
-                    && !touched.contains(&u.ops[1])
-                    && let Some(&dk) = info.ty_kind.get(&u.ops[0])
-                    && dk != cur_k
-                {
-                    cands[dk.idx()] = true;
-                }
+        ix.for_each_use(res, |ui| {
+            if dead[ui] {
+                return;
             }
-        }
+            let u = &body[ui];
+            if u.op == OP_BITCAST
+                && u.ops.len() == 3
+                && u.ops[2] == res
+                && !info.decorated.contains(&u.ops[1])
+                && !touched.contains(&u.ops[1])
+                && let Some(&dk) = info.ty_kind.get(&u.ops[0])
+                && dk != cur_k
+            {
+                cands[dk.idx()] = true;
+            }
+        });
 
         let mut best: Option<(Kind, i64)> = None;
         for cand_k in [Kind::I32, Kind::U32, Kind::F32] {
@@ -1640,7 +1760,7 @@ fn retype_phis(
                 } else if let Some((_, src, dk, sk)) = as_bitcast(val, body, dead, ix, info)
                     && dk == cur_k
                 {
-                    let sole = ix.use_count.get(&val).copied().unwrap_or(0) == inc_cnt[&val];
+                    let sole = ix.use_count(val) == inc_cnt[&val];
                     if sk == cand_k {
                         if sole && seen_bc_saved.insert(val) {
                             gain += 1;
@@ -1692,7 +1812,7 @@ fn retype_phis(
                 } else {
                     let cast_id = *edge_cast.entry((val, pred_lbl)).or_insert_with(|| {
                         let cid = info.alloc_id();
-                        let pos = merge_insert_idx(body, ix.blocks[ix.label_to_blk[&pred_lbl]]);
+                        let pos = merge_insert_idx(body, ix.block(ix.label_to_blk(pred_lbl).unwrap()));
                         before
                             .entry(pos)
                             .or_default()
@@ -1704,7 +1824,7 @@ fn retype_phis(
             } else if let Some((bci, src, dk, sk)) = as_bitcast(val, body, dead, ix, info)
                 && dk == cur_k
             {
-                let sole = ix.use_count.get(&val).copied().unwrap_or(0) == inc_cnt[&val];
+                let sole = ix.use_count(val) == inc_cnt[&val];
                 if sk == target_k {
                     if !info.consts.contains_key(&src) {
                         touched.insert(src);
@@ -1736,7 +1856,7 @@ fn retype_phis(
                 } else {
                     let cast_id = *edge_cast.entry((val, pred_lbl)).or_insert_with(|| {
                         let cid = info.alloc_id();
-                        let pos = merge_insert_idx(body, ix.blocks[ix.label_to_blk[&pred_lbl]]);
+                        let pos = merge_insert_idx(body, ix.block(ix.label_to_blk(pred_lbl).unwrap()));
                         before
                             .entry(pos)
                             .or_default()
@@ -1748,7 +1868,7 @@ fn retype_phis(
             } else {
                 let cast_id = *edge_cast.entry((val, pred_lbl)).or_insert_with(|| {
                     let cid = info.alloc_id();
-                    let pos = merge_insert_idx(body, ix.blocks[ix.label_to_blk[&pred_lbl]]);
+                    let pos = merge_insert_idx(body, ix.block(ix.label_to_blk(pred_lbl).unwrap()));
                     before
                         .entry(pos)
                         .or_default()
@@ -1813,12 +1933,9 @@ fn rewrite_remaining_uses_ex(
     skip_self_store_var: Option<u32>,
     skip_idxs: &HashSet<usize>,
 ) {
-    let Some(use_list) = ix.uses.get(&old) else {
-        return;
-    };
-    for &ui in use_list {
+    ix.for_each_use(old, |ui| {
         if dead[ui] || ui == def_idx || skip_idxs.contains(&ui) {
-            continue;
+            return;
         }
         let fi = &mut body[ui];
         if let Some(vid) = skip_self_store_var
@@ -1827,10 +1944,10 @@ fn rewrite_remaining_uses_ex(
             && fi.ops[0] == vid
             && fi.ops[1] == old
         {
-            continue;
+            return;
         }
         rewrite_uses_sw(fi.op, &mut fi.ops, |id| if id == old { new_id } else { id });
-    }
+    });
 }
 
 fn sweep_dead_bitcasts(body: &[FInst], dead: &mut [bool], info: &ModInfo) -> usize {
@@ -1839,11 +1956,9 @@ fn sweep_dead_bitcasts(body: &[FInst], dead: &mut [bool], info: &ModInfo) -> usi
         if dead[idx] {
             continue;
         }
-        if let Some(uses) = inst_uses_sw(fi.op, &fi.ops) {
-            for id in uses {
-                *use_count.entry(id).or_insert(0) += 1;
-            }
-        }
+        super::bitcast_opt_blood::visit_uses_fast(fi.op, &fi.ops, |id| {
+            *use_count.entry(id).or_insert(0) += 1;
+        });
     }
     let mut dropped = 0usize;
     loop {
@@ -1860,13 +1975,11 @@ fn sweep_dead_bitcasts(body: &[FInst], dead: &mut [bool], info: &ModInfo) -> usi
                 dead[idx] = true;
                 dropped += 1;
                 chg = true;
-                if let Some(uses) = inst_uses_sw(fi.op, &fi.ops) {
-                    for id in uses {
-                        if let Some(c) = use_count.get_mut(&id) {
-                            *c = c.saturating_sub(1);
-                        }
+                super::bitcast_opt_blood::visit_uses_fast(fi.op, &fi.ops, |id| {
+                    if let Some(c) = use_count.get_mut(&id) {
+                        *c = c.saturating_sub(1);
                     }
-                }
+                });
             }
         }
         if !chg {

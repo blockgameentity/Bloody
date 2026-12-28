@@ -17,6 +17,7 @@ const TOOLING: &[&str] = &[
     "VICTORY_BLOOD_SPIRV_OPT",
     "VICTORY_BLOOD_SPIRV_OPT_V2",
     "VICTORY_BLOOD_SPIRV_OPT_V3",
+    "VICTORY_BLOOD_SPIRV_OPT_V4",
     // The same instruction list from Blood and from Rust (`victory_spirv::parse`).
     "VICTORY_BLOOD_SPIRV_SCAN",
     "VICTORY_LICM_TRACE",

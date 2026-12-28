@@ -54,6 +54,7 @@ fn main() {
         "spirv_opt.blood",
         "spirv_opt_v2.blood",
         "spirv_opt_v3.blood",
+        "spirv_opt_v4.blood",
         "core_fast.blood",
         "spirv_scan.blood",
         "mapped_diff.blood",

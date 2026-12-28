@@ -154,6 +154,11 @@ impl Intervals {
         let (start, end) = self.0[h];
         (start..end).contains(&self.0[u].0)
     }
+
+    #[inline]
+    pub(crate) fn span(&self, u: usize) -> (usize, usize) {
+        self.0[u]
+    }
 }
 
 /// The dominator tree's child lists, from [`dominators_with_idom`]'s `idom`.

@@ -156,6 +156,7 @@ mod fn_mem_opt_dse;
 #[cfg(test)]
 mod tests_fn_mem_opt;
 pub(crate) mod bitcast_opt;
+pub(crate) mod bitcast_opt_blood;
 pub(crate) mod branch_fuse;
 pub(crate) mod img_desc_cse;
 #[cfg(test)]
@@ -180,6 +181,8 @@ pub(crate) mod lca_hoist;
 mod tests_lca_hoist;
 mod lca_load_guard;
 pub(crate) mod lca_load_hoist;
+pub(crate) mod lca_load_hoist_blood;
+pub(crate) mod lca_load_hoist_gate;
 #[cfg(test)]
 mod tests_lca_load_hoist;
 pub(crate) mod mesh_opt;
