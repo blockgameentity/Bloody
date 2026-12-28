@@ -36,6 +36,12 @@ Notes for anyone — human or agent — working in this repository.
   work. It is pre-alpha and the faster implementation depends on the kernel.
   Measure the Rust baseline and compare identical inputs, results, runtime and
   memory use before adopting a port. Record build times separately.
+- **Blood compiler (user, 2026-12-28).** Always the fork in `blood/fork`, built by
+  `blood/build-toolchain.sh`. Never download Blood or use an official release. The
+  installed copy in `~/.blood/toolchains/v0.0.25-bloody` does not follow the source:
+  after a change under `blood/fork`, run the script again before measuring or
+  building kernels. `blood-stage0-only-compiles-the-fork` (the Nix package) is an old
+  build that only compiles the fork; never use it for anything else.
 
 ## RAM: 31 GB shared with the desktop, never OOM it
 
