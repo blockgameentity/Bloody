@@ -230,6 +230,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_CVT_RPI`: round half up.
     - `VICTORY_BLOOD_SPIRV_DCE` (2026-12-27, default on, `=0` = the Rust walk; not keyed, as it changes no word: 3,235 cached modules three ways): `guard_coalesce::pure_dce` runs in
       Blood, 4.5-7.9 times faster than before (the same walk in safe Rust ties); translation time only, whole-translation gain not measured. The emitter's source changed, so the next load needs a warm. `emitter/pure_dce_blood.rs`.
+    - `VICTORY_LATE_FOLD=1` (2026-12-28, **off**, keyed, CPU-proved only, needs a warm, never run on a device): the last look at a finished module. Helper functions nothing calls any more leave it (size only: the driver drops them, so no
+      GPU time), then the guard's snapshot variables and the range algebra the expanded resolves left are folded. `1e0c7e3e` 1,064 -> 731 ops (849 without the uncalled ones), with the nine switches of `ab-emit-all` 923 -> 660 (708); 599 compute modules
+      -4.7 % (-1.2 %) in what runs, 1,306 graphics -3.6 %. Judge it by a paired A/B, not by the `tax` line, which counts uncalled functions. `emitter/{late_fold,late_fold_parts,uncalled}.rs`; a sweep over cached modules: `LATE_FOLD_SPV=<dir>`, test `late_fold_sweep`.
     - `VICTORY_LEGACY_MUL_OPT=1` (2026-12-27, **off**, keyed, CPU-proved only, needs a warm): pixel and vertex programs drop the DX9 zero test
       beside a finite factor, as compute and mesh do. Static, from cached SPIR-V: at least 0.3-0.8 % of the ops of the top pixel programs. Do not expect
       more from the legacy multiply: the guards left test factors nothing can prove finite, NVIDIA offers no `f32` flush-to-zero mode, and the console's

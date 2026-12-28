@@ -212,6 +212,8 @@ const KEYED: &[&str] = &[
     "VICTORY_BOUNDS_UNSWITCH",
     "VICTORY_BOUNDS_UNSWITCH_MIN_PCT",
     "VICTORY_LATE_DCE",
+    // `1`: uncalled helpers dropped and range algebra folded in the finished module (`emitter/late_fold.rs`).
+    "VICTORY_LATE_FOLD",
     "VICTORY_KNOWN_RANGE",
     "VICTORY_MOVREL_NARROW",
     "VICTORY_ATOMIC_FOLD",

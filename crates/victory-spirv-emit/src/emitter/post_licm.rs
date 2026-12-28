@@ -132,6 +132,7 @@ fn finish(
     {
         spirv = pruned;
     }
+    super::late_fold::apply(&mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,
