@@ -357,12 +357,18 @@ impl<P: Send + 'static> Live<P> {
 
     /// A ticket's submission went out as `value` (`None`: it failed).
     pub fn issued(&'static self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
-        let mut st = self.st();
-        st.model.issued(queue, lane, epoch, waits, value);
-        if st.space_waiters > 0 {
-            self.space.notify_all();
+        let tells = {
+            let mut st = self.st();
+            let tells = st.model.issued_with_tells(queue, lane, epoch, waits, value);
+            if st.space_waiters > 0 {
+                self.space.notify_all();
+            }
+            self.kick(&mut st);
+            tells
+        };
+        for (fence, fval, point) in tells {
+            (self.tell)(fence, fval, point);
         }
-        self.kick(&mut st);
     }
 
     /// `Signal`: `Told::Now` = tell the fence (at once or when the GPU passes the point).

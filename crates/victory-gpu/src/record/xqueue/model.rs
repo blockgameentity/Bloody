@@ -195,6 +195,8 @@ pub struct Model<P> {
     last_popped_vw: bool,
     /// Epochs folded into an in-flight ticket by release-worker drain coalescing.
     coalesced_epochs: FxHashMap<u64, smallvec::SmallVec<[u64; 4]>>,
+    /// `Item::Signal`s crossed by `VICTORY_SUBMIT_FUSE`, recorded and told once the ticket is issued.
+    fused_signals: FxHashMap<u64, smallvec::SmallVec<[(FenceId, u64); 4]>>,
     /// What the label path did (`labels`).
     pub labels: labels::LabelStats,
 }
@@ -216,6 +218,7 @@ impl<P> Default for Model<P> {
             held_count: 0,
             last_popped_vw: false,
             coalesced_epochs: FxHashMap::default(),
+            fused_signals: FxHashMap::default(),
             labels: Default::default(),
         }
     }
@@ -332,26 +335,7 @@ impl<P> Model<P> {
     /// The ticket's submission went to `lane` as `value` (`None`: it failed and
     /// nothing will run, so the queue's position stays).
     pub fn issued(&mut self, queue: QueueId, lane: QueueLane, epoch: u64, waits: Point, value: Option<u64>) {
-        let (l, o) = (lane.index(), lane.other().index());
-        if let Some(v) = value {
-            self.lanes[l].issued = self.lanes[l].issued.max(v);
-            self.lanes[l].after = self.lanes[l].after.max(waits[o]);
-            self.label_note_issued(lane, waits);
-        }
-        if epoch != 0 {
-            self.settle_epoch(epoch);
-            if let Some(extra) = self.coalesced_epochs.remove(&epoch) {
-                for sub_epoch in extra {
-                    self.settle_epoch(sub_epoch);
-                }
-            }
-        }
-        let q = self.queues.entry(queue).or_default();
-        if let Some(v) = value {
-            q.pos[l] = q.pos[l].max(v);
-        }
-        q.issuing = false;
-        self.requeue(queue);
+        let _ = self.issued_with_tells(queue, lane, epoch, waits, value);
     }
 
     /// `Signal(fence, value)` on `queue`.
@@ -542,6 +526,7 @@ mod drain;
 mod dual;
 mod labels;
 pub use labels::LabelStats;
+pub(in crate::record::xqueue) use labels::is_label;
 pub use async_issue::Callback;
 pub(in crate::record::xqueue) use dual::WorkerLane;
 

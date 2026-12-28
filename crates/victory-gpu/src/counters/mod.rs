@@ -367,6 +367,9 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in crate::record::xqueue::counts() {
         out.push((format!("xqueue.{name}"), n));
     }
+    for (name, n) in crate::record::xqueue::fuse_counts() {
+        out.push((format!("submit_fuse.{name}"), n));
+    }
     out.extend(crate::record::inflight::counts());
     if let Some(n) = victory_vulkan::sanitize::refused_evidence() {
         out.push(("ptr_guard.refused".into(), n));

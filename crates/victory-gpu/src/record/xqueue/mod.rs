@@ -45,10 +45,15 @@
 
 mod batch;
 mod drain;
+mod fuse;
 mod live;
 pub mod model;
 
 pub(crate) use drain::{coalesce_live as drain_coalesce, wanted as drain_coalesce_wanted};
+pub(crate) use fuse::{
+    coalesce_live as fuse_coalesce, counts as fuse_counts, enabled as fuse_enabled,
+    note_empty_skipped as note_fuse_empty_skipped, wanted as fuse_wanted,
+};
 pub use live::{Live, Publishing, async_on, async_present_on, batch_labels_on, counts, gate, holding, label_join_on, label_points_on, label_wait_on, oldest, passed, present_defer_on};
 pub(crate) use live::{note_async_fast_empty, note_label_joined};
 
@@ -60,6 +65,8 @@ mod capture_tests;
 mod drain_tests;
 #[cfg(test)]
 mod dual_tests;
+#[cfg(test)]
+mod fuse_tests;
 #[cfg(test)]
 mod label_join_tests;
 #[cfg(test)]

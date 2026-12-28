@@ -11,11 +11,16 @@ impl<P> Model<P> {
 
     /// Peeks at the front item of `queue`'s backlog when unheld.
     pub(in crate::record::xqueue) fn peek_front(&self, queue: QueueId) -> Option<&Item<P>> {
+        self.peek_at(queue, 0)
+    }
+
+    /// Peeks at the item at `idx` in `queue`'s backlog when unheld.
+    pub(in crate::record::xqueue) fn peek_at(&self, queue: QueueId, idx: usize) -> Option<&Item<P>> {
         let q = self.queues.get(&queue)?;
         if q.hold.is_some() {
             return None;
         }
-        q.backlog.front()
+        q.backlog.get(idx)
     }
 
     /// Pops the front item of `queue`'s backlog.
@@ -80,5 +85,64 @@ impl<P> Model<P> {
             .entry(first_epoch)
             .or_default()
             .push(sub_epoch);
+    }
+
+    /// Defers `Signal(fence, value)` until the fused ticket `first_epoch` finishes issuing.
+    pub(in crate::record::xqueue) fn attach_fused_signal(
+        &mut self,
+        first_epoch: u64,
+        fence: FenceId,
+        value: u64,
+    ) {
+        debug_assert_ne!(first_epoch, 0);
+        self.fused_signals
+            .entry(first_epoch)
+            .or_default()
+            .push((fence, value));
+    }
+
+    /// Like [`Self::issued`], also recording and returning any deferred `Signal`s
+    /// attached to `epoch` by `VICTORY_SUBMIT_FUSE` with the ticket's exact GPU point.
+    pub(in crate::record::xqueue) fn issued_with_tells(
+        &mut self,
+        queue: QueueId,
+        lane: QueueLane,
+        epoch: u64,
+        waits: Point,
+        value: Option<u64>,
+    ) -> smallvec::SmallVec<[(FenceId, u64, Point); 4]> {
+        let (l, o) = (lane.index(), lane.other().index());
+        if let Some(v) = value {
+            self.lanes[l].issued = self.lanes[l].issued.max(v);
+            self.lanes[l].after = self.lanes[l].after.max(waits[o]);
+            self.label_note_issued(lane, waits);
+        }
+        if epoch != 0 {
+            self.settle_epoch(epoch);
+            if let Some(extra) = self.coalesced_epochs.remove(&epoch) {
+                for sub_epoch in extra {
+                    self.settle_epoch(sub_epoch);
+                }
+            }
+        }
+        let point = {
+            let q = self.queues.entry(queue).or_default();
+            if let Some(v) = value {
+                q.pos[l] = q.pos[l].max(v);
+            }
+            q.issuing = false;
+            q.pos
+        };
+        let mut tells = smallvec::SmallVec::<[(FenceId, u64, Point); 4]>::new();
+        if epoch != 0
+            && let Some(sigs) = self.fused_signals.remove(&epoch)
+        {
+            for (fence, fval) in sigs {
+                self.record_point(fence, fval, point);
+                tells.push((fence, fval, point));
+            }
+        }
+        self.requeue(queue);
+        tells
     }
 }

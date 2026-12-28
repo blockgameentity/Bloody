@@ -117,8 +117,11 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::args_snap::inject(shared.device(), streams, submit_frame)
     };
     let is_compute = lane == QueueLane::Compute;
-    if is_compute
-        && crate::record::submit2::async_compute_fast_enabled()
+    let skip_compute_empty = is_compute && crate::record::submit2::async_compute_fast_enabled();
+    let skip_fuse_empty = !skip_compute_empty
+        && crate::record::xqueue::fuse_enabled()
+        && waits == [0, 0];
+    if (skip_compute_empty || skip_fuse_empty)
         && !crate::framecap::armed()
         && !crate::frame_dump::enabled()
         && !crate::isolator::active()
@@ -140,7 +143,11 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             let _writes = crate::critspan::ISSUE_WRITES.span();
             let defer = !writes.is_empty() && crate::fence_async::wanted();
             publish_writes(xq, Some(point), writes, defer);
-            crate::record::xqueue::note_async_fast_empty();
+            if skip_compute_empty {
+                crate::record::xqueue::note_async_fast_empty();
+            } else {
+                crate::record::xqueue::note_fuse_empty_skipped();
+            }
             return;
         }
     }
