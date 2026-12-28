@@ -109,6 +109,152 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     note_told(ranges).0
 }
 
+/// Like [`note_told`] over multiple range slices in one call: checks one combined `note_repeat`
+/// key, reads `generation()` once, and borrows `THREAD_STATE` once instead of once per slice
+/// (`VICTORY_ROOT_DISPATCH_FAST=1`).
+pub(crate) fn note_told_batch(batches: &[&[(u64, u64)]]) -> (u64, bool) {
+    if batches.iter().all(|b| b.is_empty()) {
+        return (0, true);
+    }
+    let tiles_gen = super::generation();
+    let gen_even = tiles_gen & 1 == 0;
+    let repeat = (gen_even && super::super::note_repeat::enabled()).then(|| {
+        let mut h = batches.len() as u64;
+        for &ranges in batches {
+            h = (h.rotate_left(17) ^ (ranges.len() as u64)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for &(a, l) in ranges {
+                h = (h.rotate_left(29) ^ a).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h = (h.rotate_left(31) ^ l).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+            }
+        }
+        h | 1
+    });
+    if let Some(key) = repeat
+        && REPEAT.with(|r| r.seen(key, tiles_gen))
+    {
+        return (0, true);
+    }
+    let mut fresh: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
+    let mut still_live: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
+    let mut settled = true;
+    THREAD_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if st.seen.len() > 1 << 16 {
+            st.seen.clear();
+            st.clean.clear();
+            st.clean_gen = tiles_gen;
+        } else if st.clean_gen != tiles_gen || st.clean.len() > 1 << 16 {
+            st.clean_gen = tiles_gen;
+            st.clean.clear();
+        }
+        for &ranges in batches {
+            for &(a, l) in ranges {
+                if l == 0 {
+                    continue;
+                }
+                if gen_even && st.clean.contains(&(a, l)) {
+                    continue;
+                }
+                if st.seen.insert((a, l)) {
+                    fresh.push((a, l));
+                    settled = false;
+                } else if super::owns(a, l.min(RANGE_MOST)) {
+                    still_live.push((a, l.min(RANGE_MOST)));
+                    settled = false;
+                } else if gen_even && super::generation() == tiles_gen {
+                    st.clean.insert((a, l));
+                } else {
+                    settled = false;
+                }
+            }
+        }
+    });
+    if settled
+        && let Some(key) = repeat
+        && super::generation() == tiles_gen
+    {
+        REPEAT.with(|r| r.remember(key, tiles_gen));
+    }
+    for &(start, len) in fresh.iter().filter(|r| r.1 > RANGE_MOST) {
+        note_big(start, len);
+    }
+    finish_note(fresh, still_live, settled, gen_even)
+}
+
+fn finish_note(
+    fresh: smallvec::SmallVec<[(u64, u64); 8]>,
+    mut newly: smallvec::SmallVec<[(u64, u64); 4]>,
+    settled: bool,
+    gen_even: bool,
+) -> (u64, bool) {
+    if !fresh.is_empty() {
+        let mut total_pages = 0u64;
+        for &(start, len) in &fresh {
+            let (lo, hi) = pages_of(start, len.min(RANGE_MOST));
+            total_pages = total_pages.saturating_add(hi - lo + 1);
+            if total_pages > 64 {
+                break;
+            }
+        }
+        let all_present = total_pages <= 64
+            && PAGES_NONEMPTY.load(Acquire)
+            && PAGES.read().as_ref().is_some_and(|set| {
+                fresh.iter().all(|&(start, len)| {
+                    let (lo, hi) = pages_of(start, len.min(RANGE_MOST));
+                    (lo..=hi).all(|p| set.contains(&p))
+                })
+            });
+        if all_present {
+            for &(start, len) in &fresh {
+                let len = len.min(RANGE_MOST);
+                if super::owns(start, len) {
+                    newly.push((start, len));
+                }
+            }
+        } else {
+            let mut pages = PAGES.write();
+            let set = pages.get_or_insert_with(FxHashSet::default);
+            for &(start, len) in &fresh {
+                let len = len.min(RANGE_MOST);
+                let (lo, hi) = pages_of(start, len);
+                let mut any = false;
+                for p in lo..=hi {
+                    if set.insert(p) {
+                        MARKED.fetch_add(1, Relaxed);
+                        any = true;
+                    }
+                }
+                if any || super::owns(start, len) {
+                    newly.push((start, len));
+                }
+            }
+            if !set.is_empty() && !PAGES_NONEMPTY.load(Relaxed) {
+                PAGES_NONEMPTY.store(true, Release);
+            }
+        }
+    }
+    let viewed = if fresh.is_empty() { 0 } else { super::hostview::written(&fresh) };
+    if newly.is_empty() {
+        return (viewed, settled && gen_even && viewed == 0);
+    }
+    #[cfg(test)]
+    if TEST_TRACKING.load(Relaxed) {
+        TEST_ASKED.lock().extend_from_slice(&newly);
+    }
+    if allowed() {
+        return (viewed, false);
+    }
+    let mut total = viewed;
+    for (start, len) in newly {
+        let demoted = super::sync::demote_written_range(start, len);
+        if demoted != 0 {
+            DEMOTED.fetch_add(demoted, Relaxed);
+            total += demoted;
+        }
+    }
+    (total, false)
+}
+
 /// [`note`], and whether it found nothing to do and will find nothing for these ranges until the tile generation moves.
 pub(crate) fn note_told(ranges: &[(u64, u64)]) -> (u64, bool) {
     if ranges.is_empty() {

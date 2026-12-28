@@ -49,6 +49,7 @@ pub(crate) fn tell(list: usize, lists: &Lists, shadows: bool, tracking: bool) ->
         note_group::ask(lists, note_group::bound_word(list), shadows && any, tracking)
     });
     let mut quiet = None;
+    let fast = victory_vulkan::pipeline::root_dispatch_fast();
     if shadows {
         // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
         match &group {
@@ -56,6 +57,15 @@ pub(crate) fn tell(list: usize, lists: &Lists, shadows: bool, tracking: bool) ->
             Some(_) => {
                 let q = written_through.into_iter().map(|v| vram_shadow::note_dispatch_quiet(list, v));
                 quiet = Some(q.fold(Quiet::Always, Quiet::min));
+            }
+            None if fast => {
+                if any {
+                    // Hoist once across all three write lists instead of repeating per slice.
+                    crate::skin_alloc::keep_ring_host(list);
+                    for ranges in written_through.into_iter().filter(|v| some(v)) {
+                        vram_shadow::note_dispatch_after_ring(list, ranges);
+                    }
+                }
             }
             None => {
                 for ranges in written_through.into_iter().filter(|v| some(v)) {
@@ -68,18 +78,27 @@ pub(crate) fn tell(list: usize, lists: &Lists, shadows: bool, tracking: bool) ->
     }
     // A write no frame repeats keeps its page where it is until it has run (`VICTORY_VRAM_TILES_RARE_WRITES`).
     for ranges in written_through {
+        if fast && ranges.is_empty() {
+            continue;
+        }
         crate::phys::vram_tiles::rare::note(ranges);
         crate::out_witness::note(list, ranges);
     }
     let (mut demoted, mut settled) = (0, None);
     if tracking && !group.as_ref().is_some_and(|g| g.tile) {
-        let mut all = true;
-        for ranges in [lists.uav, lists.raw_full, lists.placed, lists.extra].into_iter().filter(|v| some(v)) {
-            let (n, known) = written::note_told(ranges);
+        if fast {
+            let (n, known) = written::note_told_batch(&[lists.uav, lists.raw_full, lists.placed, lists.extra]);
             demoted += n;
-            all &= known;
+            settled = Some(known);
+        } else {
+            let mut all = true;
+            for ranges in [lists.uav, lists.raw_full, lists.placed, lists.extra].into_iter().filter(|v| some(v)) {
+                let (n, known) = written::note_told(ranges);
+                demoted += n;
+                all &= known;
+            }
+            settled = Some(all);
         }
-        settled = Some(all);
     }
     if let Some(g) = &group {
         note_group::learn(g, quiet, settled);

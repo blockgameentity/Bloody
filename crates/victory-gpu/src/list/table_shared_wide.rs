@@ -95,6 +95,13 @@ fn set_of(table: u64) -> usize {
 /// Whether `table` still holds the stamp this thread remembers.
 #[inline]
 pub(super) fn try_hit(table: u64, frame: u64) -> bool {
+    try_hit_with_fill(table, None, frame)
+}
+
+/// Like [`try_hit`], reusing an already-fetched `table_fill::fill_gen_at(table)` when `known_fg`
+/// is `Some(fg)` so filled-table hits skip a second `table_fill` shard lookup.
+#[inline]
+pub(super) fn try_hit_with_fill(table: u64, known_fg: Option<Option<u64>>, frame: u64) -> bool {
     if !enabled() {
         return false;
     }
@@ -104,10 +111,14 @@ pub(super) fn try_hit(table: u64, frame: u64) -> bool {
             return false;
         };
         let set = set_of(table);
-        let Some(at) = (set..set + WAYS).find(|&i| level.tags[i] == table) else {
+        let at = if level.tags[set] == table {
+            set
+        } else if level.tags[set + 1] == table {
+            set + 1
+        } else {
             return false;
         };
-        if holds(&mut level.entries[at], table, frame) {
+        if holds(&mut level.entries[at], table, known_fg, frame) {
             HITS.add(1);
             // The other entry of the set is the one a put replaces.
             if at != set {
@@ -122,9 +133,13 @@ pub(super) fn try_hit(table: u64, frame: u64) -> bool {
     })
 }
 
-fn holds(e: &mut Wide, table: u64, frame: u64) -> bool {
+fn holds(e: &mut Wide, table: u64, known_fg: Option<Option<u64>>, frame: u64) -> bool {
     let same = if e.fill_gen != 0 {
-        super::current_fill_gen(table, u64::from(e.len)) == e.fill_gen
+        let cur = match known_fg {
+            Some(fg) => super::current_fill_gen_with(fg, table, u64::from(e.len)),
+            None => super::current_fill_gen(table, u64::from(e.len)),
+        };
+        cur == e.fill_gen
     } else {
         same_bytes(e, table)
     };

@@ -33,9 +33,14 @@ fn exclude_table_if_needed(address: u64) {
         (h >> 58) as usize
     }
     thread_local! {
+        /// 1-entry fast hit for `VICTORY_ROOT_DISPATCH_FAST=1` (avoids `RefCell` borrow + hash).
+        static LAST_EXCLUDED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new(EMPTY) };
         /// Heap-boxed direct-mapped cache (keeps `PT_TLS` at 8 bytes).
         static FAST: std::cell::RefCell<Option<Box<[(u64, u64); CACHE_LEN]>>> = const { std::cell::RefCell::new(None) };
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
+    }
+    if victory_vulkan::pipeline::root_dispatch_fast() && LAST_EXCLUDED.with(std::cell::Cell::get) == pages {
+        return;
     }
     let idx = slot_of(pages);
     let fast_hit = FAST.with(|f| {
@@ -43,6 +48,9 @@ fn exclude_table_if_needed(address: u64) {
         guard.as_ref().is_some_and(|a| a[idx] == pages)
     });
     if fast_hit {
+        if victory_vulkan::pipeline::root_dispatch_fast() {
+            LAST_EXCLUDED.with(|c| c.set(pages));
+        }
         return;
     }
     let fresh = SEEN.with(|s| {
@@ -57,6 +65,9 @@ fn exclude_table_if_needed(address: u64) {
         let a = guard.get_or_insert_with(|| Box::new([EMPTY; CACHE_LEN]));
         a[idx] = pages;
     });
+    if victory_vulkan::pipeline::root_dispatch_fast() {
+        LAST_EXCLUDED.with(|c| c.set(pages));
+    }
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
     }

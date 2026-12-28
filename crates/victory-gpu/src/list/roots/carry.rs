@@ -140,6 +140,14 @@ pub(super) fn note_cached(offset: u32, meta: &ListMeta) {
     meta.history.push(slice_at(offset));
 }
 
+/// Like [`note_cached`] when the caller already holds the ring `lap` written at `offset`,
+/// avoiding a redundant `slice_carry::lap_of` load.
+#[inline]
+pub(super) fn note_cached_lap(offset: u32, lap: u64, meta: &ListMeta) {
+    let idx = (u64::from(offset) / PARAMETERS_SLICE_BYTES) as u32;
+    meta.history.push((idx, lap));
+}
+
 /// Every slice since Reset. A list executed twice is carried twice.
 pub(crate) fn of(lists: &[crate::object::This]) -> Vec<(u32, u64)> {
     let mut out = Vec::new();

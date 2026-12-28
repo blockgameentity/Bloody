@@ -70,6 +70,25 @@ static BINDS: Gauge = Gauge::new();
 static BARRIERS: Gauge = Gauge::new();
 static PASSES: Gauge = Gauge::new();
 
+thread_local! {
+    /// Per-thread batched slice count when `VICTORY_ROOT_DISPATCH_FAST=1`, avoiding two contended
+    /// atomic `fetch_add`s on the shared `SLICES` cache line on every parameter-slice publish.
+    static SLICES_LOCAL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn add_slice_fast() {
+    SLICES_LOCAL.with(|c| {
+        let n = c.get() + 1;
+        if n >= 64 {
+            SLICES.add(u64::from(n));
+            c.set(0);
+        } else {
+            c.set(n);
+        }
+    });
+}
+
 static SLICE_OVERWRITES_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 
 static SLOT_REBINDS: AtomicU64 = AtomicU64::new(0);
@@ -137,9 +156,16 @@ pub fn issued(value: u64) {
 /// issue with their own lane and value, so a list on the async compute lane or
 /// held behind a title `Wait` is waited for on the timeline that runs it.
 pub fn claim_slice(idx: u64, lap: u64) -> bool {
+    claim_slice_fast(idx, lap).0
+}
+
+/// Like [`claim_slice`], also returning whether the slot is already known free/abandoned so
+/// [`slice_written_fast`] can skip a redundant `stamps(idx)` + `done_on` re-read.
+#[inline]
+pub fn claim_slice_fast(idx: u64, lap: u64) -> (bool, bool) {
     use crate::slice_carry::{ABANDONED, Claim, PENDING, SKIPS, claim, stamps};
     if lap == 0 {
-        return true;
+        return (true, true);
     }
     let stamps = stamps(idx as usize);
     let done = if stamps[0] & PENDING != 0 {
@@ -149,14 +175,14 @@ pub fn claim_slice(idx: u64, lap: u64) -> bool {
         [done_on(0, stamps[0]), done_on(1, stamps[1])]
     };
     match claim(stamps, lap, done) {
-        Claim::Free => true,
+        Claim::Free => (true, true),
         Claim::Abandoned => {
             ABANDONED.fetch_add(1, Relaxed);
-            true
+            (true, true)
         }
         Claim::Skip => {
             SKIPS.fetch_add(1, Relaxed);
-            false
+            (false, false)
         }
         Claim::Wait(need) => {
             let deadline = Instant::now() + SLICE_WAIT;
@@ -165,7 +191,7 @@ pub fn claim_slice(idx: u64, lap: u64) -> bool {
                     wait_lane(lane, value, deadline);
                 }
             }
-            true
+            (true, false)
         }
     }
 }
@@ -228,6 +254,22 @@ static SLICE_WAITS: AtomicU64 = AtomicU64::new(0);
 pub fn slice_written(idx: u64, lap: u64) {
     SLICES.add(1);
     if lap != 0 {
+        let [g, c] = crate::slice_carry::stamps(idx as usize);
+        let carried = g & crate::slice_carry::PENDING == 0;
+        if carried && ((g != 0 && done_on(0, g) < g) || (c != 0 && done_on(1, c) < c)) {
+            SLICE_OVERWRITES_INFLIGHT.fetch_add(1, Relaxed);
+        }
+    }
+    crate::slice_carry::written(idx as usize, lap);
+}
+
+/// Fast-path counterpart to [`slice_written`] (`VICTORY_ROOT_DISPATCH_FAST=1`): batches the
+/// shared `SLICES` gauge per thread and skips re-loading `stamps(idx)` when [`claim_slice_fast`]
+/// just proved the slice free or abandoned.
+#[inline]
+pub fn slice_written_fast(idx: u64, lap: u64, skip_recheck: bool) {
+    add_slice_fast();
+    if lap != 0 && !skip_recheck {
         let [g, c] = crate::slice_carry::stamps(idx as usize);
         let carried = g & crate::slice_carry::PENDING == 0;
         if carried && ((g != 0 && done_on(0, g) < g) || (c != 0 && done_on(1, c) < c)) {

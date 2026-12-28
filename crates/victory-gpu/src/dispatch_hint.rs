@@ -293,6 +293,28 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     bound_shard(list).lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
 }
 
+const BY_HASH_FLUSH: u64 = 64;
+
+type LocalHashBuf = Vec<(Arc<str>, [u64; 4])>;
+
+thread_local! {
+    /// Small per-thread batch for `BY_HASH` (`VICTORY_ROOT_DISPATCH_FAST=1`) so `Class::Heap`
+    /// dispatches avoid locking `BY_HASH` and cloning/hashing `Arc<str>` on every call.
+    static BY_HASH_LOCAL: std::cell::RefCell<LocalHashBuf> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn flush_hash_entry(hash: Arc<str>, counts: [u64; 4]) {
+    let mut shard = BY_HASH[Sharded::shard_index()].0.lock();
+    let map = shard.get_or_insert_with(Default::default);
+    if let Some(c) = map.get_mut(&*hash) {
+        for (dst, src) in c.iter_mut().zip(counts) {
+            *dst += src;
+        }
+    } else {
+        map.insert(hash, counts);
+    }
+}
+
 #[cold]
 fn bump_hash(list: usize, hash: Option<Arc<str>>, k: usize) {
     let hash = hash.unwrap_or_else(|| {
@@ -302,6 +324,32 @@ fn bump_hash(list: usize, hash: Option<Arc<str>>, k: usize) {
             .and_then(|m| m.get(&list).map(|(_, h, _)| Arc::clone(h)))
             .unwrap_or_else(|| Arc::clone(&UNKNOWN_HASH))
     });
+    if victory_vulkan::pipeline::root_dispatch_fast() {
+        let flush = BY_HASH_LOCAL.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            if let Some((i, (_, counts))) = buf.iter_mut().enumerate().find(|(_, (h, _))| Arc::ptr_eq(h, &hash) || **h == *hash) {
+                counts[k] += 1;
+                if counts[k] >= BY_HASH_FLUSH {
+                    let (h, c) = buf.swap_remove(i);
+                    return Some((h, c));
+                }
+                return None;
+            }
+            let mut counts = [0u64; 4];
+            counts[k] = 1;
+            if buf.len() >= 4 {
+                let evicted = buf.swap_remove(0);
+                buf.push((hash, counts));
+                return Some(evicted);
+            }
+            buf.push((hash, counts));
+            None
+        });
+        if let Some((h, c)) = flush {
+            flush_hash_entry(h, c);
+        }
+        return;
+    }
     let mut shard = BY_HASH[Sharded::shard_index()].0.lock();
     let map = shard.get_or_insert_with(Default::default);
     if let Some(c) = map.get_mut(&*hash) {
@@ -311,20 +359,48 @@ fn bump_hash(list: usize, hash: Option<Arc<str>>, k: usize) {
     }
 }
 
+/// Checks `BY_HASH_LOCAL` by pointer while holding `bound_shard` (never locks `BY_HASH`).
+/// Returns `(counted, flush_entry, cloned_hash_on_miss)`.
+#[inline]
+fn try_bump_hash_local(hash: &Arc<str>, k: usize) -> (bool, Option<(Arc<str>, [u64; 4])>, Option<Arc<str>>) {
+    BY_HASH_LOCAL.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if let Some((i, (_, counts))) = buf.iter_mut().enumerate().find(|(_, (h, _))| Arc::ptr_eq(h, hash)) {
+            counts[k] += 1;
+            let flush = (counts[k] >= BY_HASH_FLUSH).then(|| buf.swap_remove(i));
+            return (true, flush, None);
+        }
+        (false, None, Some(Arc::clone(hash)))
+    })
+}
+
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
 pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     let mode = hint_mode();
     if mode == HINT_INIT {
         return None;
     }
+    let fast = victory_vulkan::pipeline::root_dispatch_fast();
+    let bounded_cfg = bound_on();
     // Clone `hash` only for `Class::Heap` and a refused `Class::Deep` (which record into `BY_HASH`); `Class::Roots`
     // only needs it on the rare unresolved path, avoiding atomic refcount traffic on ~73% of dispatches.
+    // Under `VICTORY_ROOT_DISPATCH_FAST=1`, `Class::Heap` bumps the per-thread buffer by pointer to skip `Arc::clone` too.
+    let mut heap_bumped = false;
+    let mut flush_pending: Option<(Arc<str>, [u64; 4])> = None;
     let (info, prog, hash) = bound_shard(list)
         .lock()
         .as_ref()
         .and_then(|m| {
             m.get(&list).map(|(info, h, prog)| {
-                let hash = matches!(info.class, Class::Heap | Class::Deep(_)).then(|| Arc::clone(h));
+                let hash = if fast && matches!(info.class, Class::Heap) && (mode & HINT_ENABLED) != 0 {
+                    let k = usize::from(!(!info.root_uav && bounded_cfg));
+                    let (hit, flush, miss_clone) = try_bump_hash_local(h, k);
+                    heap_bumped = hit;
+                    flush_pending = flush;
+                    miss_clone
+                } else {
+                    matches!(info.class, Class::Heap | Class::Deep(_)).then(|| Arc::clone(h))
+                };
                 (*info, *prog, hash)
             })
         })
@@ -335,6 +411,9 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
                 Some(Arc::clone(&UNKNOWN_HASH)),
             )
         });
+    if let Some((h, c)) = flush_pending {
+        flush_hash_entry(h, c);
+    }
     // `VICTORY_BARRIER_RANGES` alone (the clamp is not in `precise`): nobody reads the write set.
     let access = ((mode & HINT_RANGES) != 0)
         .then(|| crate::dispatch_access::access(list, prog, args))
@@ -343,7 +422,7 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
         return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
     }
     // No UAV is a root address: whatever the scan misses is memory a descriptor names.
-    let bounded = !info.root_uav && bound_on();
+    let bounded = !info.root_uav && bounded_cfg;
     let deep = match info.class {
         Class::Deep(proof) => deep::writes(list, proof),
         _ => None,
@@ -361,11 +440,15 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
             HEAP.add(1);
             if bounded {
                 BOUNDED.add(1);
-                bump_hash(list, hash, 0);
+                if !heap_bumped {
+                    bump_hash(list, hash, 0);
+                }
                 let ranges = crate::taint::with_dispatch_writes(list, |r| r.map_or_else(|| Arc::clone(&EMPTY_RANGES), arc_ranges));
                 WriteSet::Heap(ranges)
             } else {
-                bump_hash(list, hash, 1);
+                if !heap_bumped {
+                    bump_hash(list, hash, 1);
+                }
                 WriteSet::Unknown
             }
         }

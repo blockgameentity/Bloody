@@ -67,10 +67,28 @@ pub fn carry(stamps: [u64; 2], lane: usize, value: u64) -> [u64; 2] {
 
 const SLICES: usize = crate::pipeline::PARAMETERS_SLICES as usize;
 
-/// Per slice: graphics stamp (or pending), compute stamp, lap last written.
-static GRAPHICS: [AtomicU64; SLICES] = [const { AtomicU64::new(0) }; SLICES];
-static COMPUTE: [AtomicU64; SLICES] = [const { AtomicU64::new(0) }; SLICES];
-static LAP: [AtomicU64; SLICES] = [const { AtomicU64::new(0) }; SLICES];
+/// Per-slice carry metadata packed into one 32-byte aligned slot so a claim, write, or carry
+/// touches one cache line instead of three separate 512 KiB arrays.
+#[repr(C, align(32))]
+struct SliceSlot {
+    graphics: AtomicU64,
+    compute: AtomicU64,
+    lap: AtomicU64,
+    _pad: u64,
+}
+
+impl SliceSlot {
+    const fn new() -> Self {
+        Self {
+            graphics: AtomicU64::new(0),
+            compute: AtomicU64::new(0),
+            lap: AtomicU64::new(0),
+            _pad: 0,
+        }
+    }
+}
+
+static SLOTS: [SliceSlot; SLICES] = [const { SliceSlot::new() }; SLICES];
 
 pub(crate) static SKIPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ABANDONED: AtomicU64 = AtomicU64::new(0);
@@ -79,20 +97,25 @@ pub(crate) static CARRIED_STALE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FORCED: AtomicU64 = AtomicU64::new(0);
 
 /// The stamps of slice `idx`.
+#[inline]
 pub(crate) fn stamps(idx: usize) -> [u64; 2] {
-    [GRAPHICS[idx].load(Relaxed), COMPUTE[idx].load(Relaxed)]
+    let s = &SLOTS[idx];
+    [s.graphics.load(Relaxed), s.compute.load(Relaxed)]
 }
 
 /// Slice `idx` was written in lap `lap`: pending until a submission carries it.
+#[inline]
 pub(crate) fn written(idx: usize, lap: u64) {
-    LAP[idx].store(lap, Relaxed);
-    COMPUTE[idx].store(0, Relaxed);
-    GRAPHICS[idx].store(pending(lap), Relaxed);
+    let s = &SLOTS[idx];
+    s.lap.store(lap, Relaxed);
+    s.compute.store(0, Relaxed);
+    s.graphics.store(pending(lap), Relaxed);
 }
 
 /// The lap slice `idx` was last written in: what a list notes beside the index.
+#[inline]
 pub fn lap_of(idx: usize) -> u64 {
-    LAP.get(idx).map_or(0, |l| l.load(Relaxed))
+    SLOTS.get(idx).map_or(0, |s| s.lap.load(Relaxed))
 }
 
 /// The slices `(idx, lap)` were carried by `value` on `lane` (0 graphics, 1
@@ -103,13 +126,14 @@ pub fn carried(slices: &[(u32, u64)], lane: usize, value: u64) {
         if idx >= SLICES || value == 0 {
             continue;
         }
-        if LAP[idx].load(Relaxed) != lap {
+        let s = &SLOTS[idx];
+        if s.lap.load(Relaxed) != lap {
             CARRIED_STALE.fetch_add(1, Relaxed);
             continue;
         }
-        let [g, c] = carry(stamps(idx), lane, value);
-        COMPUTE[idx].store(c, Relaxed);
-        GRAPHICS[idx].store(g, Relaxed);
+        let [g, c] = carry([s.graphics.load(Relaxed), s.compute.load(Relaxed)], lane, value);
+        s.compute.store(c, Relaxed);
+        s.graphics.store(g, Relaxed);
     }
 }
 

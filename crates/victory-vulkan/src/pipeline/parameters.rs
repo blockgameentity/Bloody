@@ -174,6 +174,12 @@ pub fn write_compute_parameters(words: &[(u32, u64)]) -> u32 {
     write_slice(words)
 }
 
+/// Like [`write_compute_parameters`], also returning the ring lap just written so callers skip
+/// re-loading `slice_carry::lap_of`.
+pub fn write_compute_parameters_with_lap(words: &[(u32, u64)]) -> (u32, u64) {
+    write_slice_with_lap(words)
+}
+
 /// A copy of `len` bytes of the parameters ring at byte `offset`: what a frame
 /// capture keeps of the slices its draws read. `None` before the block exists
 /// or past its end.
@@ -269,7 +275,12 @@ pub fn restore_parameters(bytes: &[u8]) -> bool {
 /// Writes the root argument at each slot into a fresh 512-byte slice of the
 /// parameters ring buffer and returns its dynamic byte offset.
 pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
-    let off = write_slice(words);
+    write_parameters_with_lap(words).0
+}
+
+/// Like [`write_parameters`], also returning the ring lap just written.
+pub fn write_parameters_with_lap(words: &[(u32, u64)]) -> (u32, u64) {
+    let (off, lap) = write_slice_with_lap(words);
     LAST_PARAM_OFFSET.0.store(off, std::sync::atomic::Ordering::Relaxed);
     // The offset a push must name to read this write. Two numbers, one line:
     // a shader that loads zeros while the host wrote an address is either a
@@ -297,7 +308,7 @@ pub fn write_parameters(words: &[(u32, u64)]) -> u32 {
             );
         }
     }
-    off
+    (off, lap)
 }
 
 /// The number of stamped publishes [`write_slice`] has made: the serial a slice
@@ -310,9 +321,34 @@ pub(super) static PUBLISH_SERIAL: CacheAligned<std::sync::atomic::AtomicU64> =
 pub(super) static COMPOSE_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 static SLICE_COMPOSE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ROOT_DISPATCH_FAST_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static ROOT_DISPATCH_FAST_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn init_slice_compose() -> bool {
     std::env::var_os("VICTORY_SLICE_COMPOSE").is_none_or(|v| v != "0")
+}
+
+fn init_root_dispatch_fast() -> bool {
+    std::env::var_os("VICTORY_ROOT_DISPATCH_FAST").is_some_and(|v| v == "1")
+}
+
+/// `VICTORY_ROOT_DISPATCH_FAST=1` (default OFF, runtime, no warm): enables the streamlined
+/// root-argument, parameter-slice publish, and compute-dispatch fast paths across
+/// `victory-vulkan` and `victory-gpu`.
+#[inline(always)]
+pub fn root_dispatch_fast() -> bool {
+    match ROOT_DISPATCH_FAST_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    cached_flag(&ROOT_DISPATCH_FAST_STATE, init_root_dispatch_fast)
+}
+
+/// Test/bench override for [`root_dispatch_fast`]: `0` = env, `1` = on, `2` = off.
+#[doc(hidden)]
+pub fn force_root_dispatch_fast(mode: u8) {
+    ROOT_DISPATCH_FAST_FORCE.store(mode, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// `VICTORY_SLICE_COMPOSE` (default on, `=0` = zero the slice in the ring and patch it in place).
@@ -421,6 +457,10 @@ pub(super) unsafe fn fill_slice(
 }
 
 pub(super) fn write_slice(words: &[(u32, u64)]) -> u32 {
+    write_slice_with_lap(words).0
+}
+
+pub(super) fn write_slice_with_lap(words: &[(u32, u64)]) -> (u32, u64) {
     let Some(base) = PARAMETERS.get() else {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -430,8 +470,9 @@ pub(super) fn write_slice(words: &[(u32, u64)]) -> u32 {
                 "root arguments written before the block exists"
             );
         }
-        return 0;
+        return (0, 0);
     };
+    let fast = root_dispatch_fast();
     let is_stamping = stamping();
     let serial = next_publish_serial(is_stamping);
     trace_words(words);
@@ -443,21 +484,29 @@ pub(super) fn write_slice(words: &[(u32, u64)]) -> u32 {
     // not issued yet (a list held behind a title `Wait`) is skipped, a bounded
     // number of times (`crate::slice_carry`).
     let mut tries = 0;
-    let turn = loop {
+    let (turn, clean_claim) = loop {
         let turn = PARAMETERS_RING.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tries += 1;
-        if crate::stats::claim_slice(turn % PARAMETERS_SLICES, turn / PARAMETERS_SLICES) {
-            break turn;
+        let idx = turn % PARAMETERS_SLICES;
+        let lap = turn / PARAMETERS_SLICES;
+        let (claimed, clean) = crate::stats::claim_slice_fast(idx, lap);
+        if claimed {
+            break (turn, clean);
         }
         if tries >= 64 {
             crate::slice_carry::FORCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            break turn;
+            break (turn, false);
         }
     };
     let idx = turn % PARAMETERS_SLICES;
+    let lap = turn / PARAMETERS_SLICES;
     let byte_offset = (idx * PARAMETERS_SLICE_BYTES) as usize;
     let seq_index = u64::from(idx);
-    crate::stats::slice_written(seq_index, turn / PARAMETERS_SLICES);
+    if fast {
+        crate::stats::slice_written_fast(seq_index, lap, clean_claim);
+    } else {
+        crate::stats::slice_written(seq_index, lap);
+    }
     // SAFETY: the ring buffer is mapped for the process's life with size
     // `PARAMETERS_BYTES`; `byte_offset + PARAMETERS_SLICE_BYTES <= PARAMETERS_BYTES`.
     unsafe {
@@ -467,7 +516,18 @@ pub(super) fn write_slice(words: &[(u32, u64)]) -> u32 {
         // buffers again for lines already pushed out.
         if slice_compose() {
             let mut staged = [0u64; (PARAMETERS_SLICE_BYTES / 8) as usize];
-            fill_slice(staged.as_mut_ptr(), words, seq_index, is_stamping, serial);
+            if fast && !is_stamping && !ptr_check_enabled() && crate::mesh_probe::address().is_none() {
+                const SLOTS: usize = (PARAMETERS_SLICE_BYTES / 8) as usize;
+                let dst = staged.as_mut_ptr();
+                for &(slot, value) in words {
+                    let s = slot as usize;
+                    if s < SLOTS {
+                        dst.add(s).write(value);
+                    }
+                }
+            } else {
+                fill_slice(staged.as_mut_ptr(), words, seq_index, is_stamping, serial);
+            }
             if slice_lines::enabled() {
                 slice_lines::write(idx as usize, slice_ptr, &staged);
             } else {
@@ -480,7 +540,7 @@ pub(super) fn write_slice(words: &[(u32, u64)]) -> u32 {
             slice_lines::whole(idx as usize);
         }
     }
-    byte_offset as u32
+    (byte_offset as u32, lap)
 }
 
 #[inline(always)]

@@ -364,9 +364,13 @@ pub(super) fn root(this: This, compute: bool, slot: u32, address: u64, is_table:
         && address >= 0x10000
         && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on())
     {
-        // (`maps` directly: the `readable` stage timer costs more than the answer.)
-        let len = crate::maps::readable_end(address)
-            .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
+        let len = if victory_vulkan::pipeline::root_dispatch_fast() {
+            crate::readable_memo::end(address)
+        } else {
+            // (`maps` directly: the `readable` stage timer costs more than the answer.)
+            crate::maps::readable_end(address)
+        }
+        .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
         crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, len)]);
         crate::phys::vram_tiles::written::note_range(address, len);
     }

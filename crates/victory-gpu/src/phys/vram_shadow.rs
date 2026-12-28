@@ -155,7 +155,7 @@ pub(super) use knobs::{min_hits, small_cap, small_enabled, small_max, small_min,
 use knobs::{MIN_PAGES, delay_ms, is_medium_len, is_small_len, kernel_allowed, knob, max_bytes, medium_kernels, min_bytes, small_kernels, small_only};
 mod noted_slots;
 mod notes;
-pub(crate) use notes::{note_dispatch, note_dispatch_quiet};
+pub(crate) use notes::{note_dispatch, note_dispatch_after_ring, note_dispatch_quiet};
 pub(super) use notes::{RangeCfg, range_cfg};
 use notes::{CANDS, Cand, Cands, SEEN_CLEARS, propose, ripe};
 #[cfg(test)]

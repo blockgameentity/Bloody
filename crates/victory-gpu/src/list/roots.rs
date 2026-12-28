@@ -534,7 +534,7 @@ fn write_slice(
     precomputed_heap: Option<Option<(u32, u64)>>,
     samplers: u64,
     key: Option<slice_same::Key>,
-) -> (u32, u64, u64) {
+) -> (u32, Option<u64>, u64, u64) {
     stamp_stall::root_phase(Phase::Words);
     let (mut words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
     let sampler_dev = sampler_heap::add(&mut words, samplers);
@@ -554,10 +554,16 @@ fn write_slice(
         }
         super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
         stamp_stall::root_phase(Phase::Carry);
-        return (at, heap_dev, sampler_dev);
+        return (at, None, heap_dev, sampler_dev);
     }
-    let at = if compute {
-        let at = victory_vulkan::pipeline::write_compute_parameters(&words);
+    let fast = victory_vulkan::pipeline::root_dispatch_fast();
+    let (at, lap) = if compute {
+        let (at, lap) = if fast {
+            let (a, l) = victory_vulkan::pipeline::write_compute_parameters_with_lap(&words);
+            (a, Some(l))
+        } else {
+            (victory_vulkan::pipeline::write_compute_parameters(&words), None)
+        };
         COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
         // A dispatch's `[VIEWS]` used to read the entry a *graphics* publish left at this ring offset a
         // lap earlier (b16: CS_GenerateMaterialMasks "slot 110 = BC4 8x4" was another table's slot).
@@ -565,11 +571,19 @@ fn write_slice(
             crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
             crate::frame_dump::dispatches::record_constants(at, consts.find(1));
         }
-        at
+        (at, lap)
     } else if let Some(roots) = roots {
-        publish_graphics_words(roots, consts, &words)
+        if fast {
+            let (a, l) = publish_graphics_words_with_lap(roots, consts, &words);
+            (a, Some(l))
+        } else {
+            (publish_graphics_words(roots, consts, &words), None)
+        }
+    } else if fast {
+        let (a, l) = publish_graphics_addrs_with_lap(addrs, &words);
+        (a, Some(l))
     } else {
-        publish_graphics_addrs(addrs, &words)
+        (publish_graphics_addrs(addrs, &words), None)
     };
     if crate::frame_dump::jobs::enabled() {
         crate::frame_dump::jobs::record_roots(at, compute, addrs);
@@ -579,7 +593,7 @@ fn write_slice(
     }
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
     stamp_stall::root_phase(Phase::Carry);
-    (at, heap_dev, sampler_dev)
+    (at, lap, heap_dev, sampler_dev)
 }
 
 #[cfg(test)]
@@ -614,19 +628,31 @@ fn write_and_record_same_last(
 ) -> u32 {
     #[cfg(test)]
     record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
-    let (key, samplers) = LAST_LIST.with_borrow(|last| {
-        last.as_ref()
-            .filter(|l| l.0 == id)
-            .map_or((None, 0), |(_, meta)| (Some((id, meta.history.recording())), meta.samplers()))
-    });
-    let samplers = if ei_flush_fast::enabled() { samplers } else { sampler_heap::of(id) };
-    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers, key);
+    let need_key = !(victory_vulkan::pipeline::root_dispatch_fast() && !slice_same::enabled());
+    let (key, samplers) = if ei_flush_fast::enabled() {
+        LAST_LIST.with_borrow(|last| {
+            last.as_ref().filter(|l| l.0 == id).map_or((None, 0), |(_, meta)| {
+                (need_key.then(|| (id, meta.history.recording())), meta.samplers())
+            })
+        })
+    } else {
+        let key = if need_key {
+            LAST_LIST.with_borrow(|last| last.as_ref().filter(|l| l.0 == id).map(|(_, meta)| (id, meta.history.recording())))
+        } else {
+            None
+        };
+        (key, sampler_heap::of(id))
+    };
+    let (at, lap, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers, key);
     let updated = LAST_LIST.with(|last| {
         let guard = last.borrow();
         if let Some((k, meta)) = guard.as_ref()
             && *k == id
         {
-            carry::note_cached(at, meta);
+            match lap {
+                Some(l) => carry::note_cached_lap(at, l, meta),
+                None => carry::note_cached(at, meta),
+            }
             meta.set_offset(w, at);
             meta.set_heap_dev(w, heap_dev);
             sampler_heap::note(meta, w, sampler_dev);
@@ -666,10 +692,17 @@ fn write_and_record(
     let samplers = meta.as_ref().map_or(0, |m| m.samplers());
     #[cfg(test)]
     record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, samplers);
-    let key = meta.as_ref().map(|m| (id, m.history.recording()));
-    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers, key);
+    let key = if victory_vulkan::pipeline::root_dispatch_fast() && !slice_same::enabled() {
+        None
+    } else {
+        meta.as_ref().map(|m| (id, m.history.recording()))
+    };
+    let (at, lap, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers, key);
     if let Some(meta) = meta {
-        carry::note_cached(at, &meta);
+        match lap {
+            Some(l) => carry::note_cached_lap(at, l, &meta),
+            None => carry::note_cached(at, &meta),
+        }
         meta.set_offset(w, at);
         meta.set_heap_dev(w, heap_dev);
         sampler_heap::note(&meta, w, sampler_dev);
@@ -752,6 +785,13 @@ fn publish_graphics_addrs(addrs: &[(u32, u64)], words: &[(u32, u64)]) -> u32 {
     victory_vulkan::pipeline::write_parameters(words)
 }
 
+fn publish_graphics_addrs_with_lap(addrs: &[(u32, u64)], words: &[(u32, u64)]) -> (u32, u64) {
+    if let Some(n) = next_graphics_publish_log() {
+        log_graphics_publish(n, addrs);
+    }
+    victory_vulkan::pipeline::write_parameters_with_lap(words)
+}
+
 fn publish_graphics_words(
     roots: &[Root; SLOTS],
     consts: &ConstantSnapshot,
@@ -770,6 +810,26 @@ fn publish_graphics_words(
         }
     }
     at
+}
+
+fn publish_graphics_words_with_lap(
+    roots: &[Root; SLOTS],
+    consts: &ConstantSnapshot,
+    words: &[(u32, u64)],
+) -> (u32, u64) {
+    if let Some(n) = next_graphics_publish_log() {
+        log_graphics_publish(n, &collect_roots(roots));
+    }
+    let (at, lap) = victory_vulkan::pipeline::write_parameters_with_lap(words);
+    if crate::frame_dump::active() {
+        crate::frame_dump::record_root_tables(at, frame_dump_tables(roots, consts));
+        if let Some(cwords) = consts.find(4) && cwords.len() >= 2 {
+            crate::frame_dump::record_root_constants_slot4(at, [cwords[0], cwords[1]]);
+        } else if let Root::Address(addr) = roots[4] {
+            crate::frame_dump::record_root_address_slot4(at, addr);
+        }
+    }
+    (at, lap)
 }
 
 /// The compute root arguments' slice, written by [`publish_compute`]: what a
@@ -814,6 +874,8 @@ pub(in crate::list) mod tests;
 pub(in crate::list) mod bench;
 #[cfg(test)]
 mod flush_bench;
+#[cfg(test)]
+mod fast_tests;
 #[cfg(test)]
 mod wide_tests;
 pub(crate) mod carry;

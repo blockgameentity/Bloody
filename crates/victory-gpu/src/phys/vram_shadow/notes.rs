@@ -131,6 +131,15 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
     }
     // The pre-skinning output ring takes no tiles; a shadow only unless `VICTORY_SKIN_RING_HOST=host` (`vram_tiles_ring.rs`).
     crate::skin_alloc::keep_ring_host(list);
+    note_dispatch_after_ring(list, ranges);
+}
+
+/// Like [`note_dispatch`] when the caller already ran `skin_alloc::keep_ring_host(list)` once
+/// for the dispatch's write lists (`VICTORY_ROOT_DISPATCH_FAST=1`).
+pub(crate) fn note_dispatch_after_ring(list: usize, ranges: &[(u64, u64)]) {
+    if ranges.is_empty() {
+        return;
+    }
     if quiet::enabled() {
         quiet::through(list, ranges, |program| note_dispatch_now(list, ranges, Some(program)));
     } else {

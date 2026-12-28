@@ -11,6 +11,24 @@ use crate::resource;
 thread_local! {
     /// Import hits answered from the thread's ranges, added to the shared counter every 256.
     static ROOT_HITS: Cell<u32> = const { Cell::new(0) };
+    /// Root slots `< 128` already reported to `resource::note_published` on this thread
+    /// (`VICTORY_ROOT_DISPATCH_FAST=1`): skips the call and shared `SAID_BITS` load thereafter.
+    static SAID_SLOTS_LOCAL: Cell<u128> = const { Cell::new(0) };
+}
+
+#[inline]
+fn note_published_fast(slot: u32, at: u64) {
+    if slot < 128 {
+        let bit = 1u128 << slot;
+        let seen = SAID_SLOTS_LOCAL.with(Cell::get);
+        if seen & bit != 0 {
+            return;
+        }
+        resource::note_published(slot, at, Some(0));
+        SAID_SLOTS_LOCAL.with(|c| c.set(seen | bit));
+    } else {
+        resource::note_published(slot, at, Some(0));
+    }
 }
 
 #[cfg(test)]
@@ -198,7 +216,11 @@ fn answer_runs(
         for (i, (&at, &device)) in at[..found].iter().zip(&devices).enumerate() {
             let slot = addrs[*idx + i].0;
             tally.hit(at, tiles >> i & 1 != 0, now);
-            resource::note_published(slot, at, Some(0));
+            if !victory_vulkan::pipeline::root_dispatch_fast() {
+                resource::note_published(slot, at, Some(0));
+            } else {
+                note_published_fast(slot, at);
+            }
             out.push((slot, device));
             if observing {
                 crate::phys::vram_tiles::coherent::observe_stamp(at, 1, device);
