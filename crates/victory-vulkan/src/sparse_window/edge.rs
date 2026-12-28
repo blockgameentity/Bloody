@@ -112,7 +112,7 @@ impl EdgePool {
         }
         let mut binds = Vec::with_capacity(edges.len());
         let mut records = Vec::with_capacity(edges.len());
-        for (e, slot) in edges.iter().zip(allocated.into_iter()) {
+        for (e, slot) in edges.iter().zip(allocated) {
             binds.push(PendingBind {
                 off: e.off,
                 len: TILE_SIZE,

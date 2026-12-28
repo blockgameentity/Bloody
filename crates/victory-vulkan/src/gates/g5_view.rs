@@ -337,13 +337,13 @@ fn run(g: &Gate, c: &Case) -> Result<String, String> {
                 );
                 g.device
                     .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, w_pipe);
-                for m in 0..MIPS {
+                for (m, &set) in sets.iter().enumerate().take(MIPS) {
                     g.device.cmd_bind_descriptor_sets(
                         cb,
                         vk::PipelineBindPoint::COMPUTE,
                         w_pl,
                         0,
-                        &[sets[m]],
+                        &[set],
                         &[],
                     );
                     push(w_pl, m, 0);

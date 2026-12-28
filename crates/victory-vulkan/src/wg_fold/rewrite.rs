@@ -84,7 +84,7 @@ fn parse(spirv: &[u8]) -> Res<Mod> {
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return Err("not a module");
     }
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     if words[0] != MAGIC {
         return Err("no SPIR-V magic");
     }
@@ -226,7 +226,7 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits, v
     // Under V1 that requires 1D along x; under V2 any [lx, ly, lz] with vol % subgroup == 0 folds
     // by flattening to [vol * k, 1, 1].
     let subgroup_ok_1d = limits.subgroup > 0 && local[1] == 1 && local[2] == 1 && local[0] % limits.subgroup == 0;
-    let subgroup_ok_nd = v2 && limits.subgroup > 0 && vol32 % limits.subgroup == 0;
+    let subgroup_ok_nd = v2 && limits.subgroup > 0 && vol32.is_multiple_of(limits.subgroup);
     let subgroup_ok_shape = subgroup_ok_1d || subgroup_ok_nd;
     let var_of = |b: u32| builtin_of.iter().find(|(v, x)| **x == b && var_type.contains_key(v)).map(|(v, _)| *v);
     let (lid, wid) = (var_of(BUILTIN_LOCAL_INVOCATION_ID), var_of(BUILTIN_WORKGROUP_ID));

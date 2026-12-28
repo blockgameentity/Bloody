@@ -194,9 +194,23 @@ fn a_chain_of_disjoint_dispatches_cannot_hide_a_hazard_between_the_ends() {
 #[test]
 fn scoped_and_image_barriers_are_never_dropped_and_count_as_opaque() {
     let draw = [draw_cmd()];
-    let p = run(&[&draw, &[generic()], &known(&[], &[A]), &[scoped()], &known(&[], &[B]), &[generic()], &known(&[], &[C]), &[generic()], &known(&[], &[(0x4000, 8)])]);
+    let commands: Vec<Command> = [
+        &draw[..],
+        &[generic()],
+        &known(&[], &[A]),
+        &[scoped()],
+        &known(&[], &[B]),
+        &[generic()],
+        &known(&[], &[C]),
+        &[generic()],
+        &known(&[], &[(0x4000, 8)]),
+    ]
+    .iter()
+    .flat_map(|p| p.iter().cloned())
+    .collect();
+    let p = plan_with(&commands, |_, _| true, false);
     assert!(!p.dropped.contains(&4), "a scoped barrier is not judged");
-    assert!(!is_judged(&scoped()));
+    assert!(!is_judged_with(&scoped(), false));
     // The scoped barrier is an opaque item: the next generic barrier cannot be dropped across it.
     assert_eq!(p.stats.count(Verdict::KeepOtherWork), 2);
     assert_eq!(p.stats.count(Verdict::KeepLast), 1);
@@ -375,14 +389,14 @@ fn drops_over(seed: u64, rounds: usize) -> (usize, usize, Option<String>) {
     for _ in 0..rounds {
         let len = 4 + rng.below(60) as usize;
         let (commands, items, bars) = random_stream(&mut rng, len);
-        let p = plan(&commands, |_, _| true);
+        let p = plan_with(&commands, |_, _| true, false);
         total += bars.len();
         dropped += p.dropped.len();
         if let Some(why) = violation(&commands, &items, &bars, &p) {
             return (total, dropped, Some(why));
         }
         // Only generic barriers are ever dropped.
-        assert!(p.dropped.iter().all(|&i| is_judged(&commands[i])));
+        assert!(p.dropped.iter().all(|&i| is_judged_with(&commands[i], false)));
         // The last generic barrier is kept when anything follows it.
         if let Some(&last) = bars.last()
             && commands[last + 1..].iter().any(|c| !crate::stream_opt::is_pure_state(c))
@@ -393,9 +407,27 @@ fn drops_over(seed: u64, rounds: usize) -> (usize, usize, Option<String>) {
     (total, dropped, None)
 }
 
+static BREAK_MERGE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+struct BreakMergeGuard(#[allow(dead_code)] parking_lot::MutexGuard<'static, ()>);
+
+impl BreakMergeGuard {
+    fn new(on: bool) -> Self {
+        let guard = BREAK_MERGE_LOCK.lock();
+        BREAK_MERGE.store(on, Relaxed);
+        Self(guard)
+    }
+}
+
+impl Drop for BreakMergeGuard {
+    fn drop(&mut self) {
+        BREAK_MERGE.store(false, Relaxed);
+    }
+}
+
 #[test]
 fn random_streams_leave_no_hazard_unguarded() {
-    BREAK_MERGE.store(false, Relaxed);
+    let _g = BreakMergeGuard::new(false);
     let (total, dropped, why) = drops_over(0x9e37_79b9_7f4a_7c15, 4000);
     assert_eq!(why, None);
     assert!(total > 5000, "the generator makes barriers: {total}");
@@ -406,7 +438,7 @@ fn random_streams_leave_no_hazard_unguarded() {
 #[test]
 fn random_streams_with_wide_pools_drop_more() {
     // Many distinct cells: most windows are disjoint, so elision is frequent and still sound.
-    BREAK_MERGE.store(false, Relaxed);
+    let _g = BreakMergeGuard::new(false);
     for seed in 1..=8u64 {
         let (_, _, why) = drops_over(seed.wrapping_mul(0x1234_5678_9abc_def1) | 1, 1500);
         assert_eq!(why, None, "seed {seed}");
@@ -417,9 +449,7 @@ fn random_streams_with_wide_pools_drop_more() {
 /// disjoint dispatches then hides a hazard between its ends) is caught.
 #[test]
 fn the_oracle_catches_a_planner_that_forgets_dropped_segments() {
-    // The knob is process-wide: this relies on nextest running one test per process.
-    BREAK_MERGE.store(true, Relaxed);
+    let _g = BreakMergeGuard::new(true);
     let (_, _, why) = drops_over(0x9e37_79b9_7f4a_7c15, 4000);
-    BREAK_MERGE.store(false, Relaxed);
     assert!(why.is_some(), "the broken planner must violate the oracle");
 }

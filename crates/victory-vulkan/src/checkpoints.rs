@@ -13,7 +13,10 @@ use crate::device::Device;
 
 /// Emits a `vkCmdSetCheckpointNV` breadcrumb with a static marker pointer
 /// when `VK_NV_device_diagnostic_checkpoints` is supported.
-pub fn mark(device: &Device, cb: vk::CommandBuffer, marker: *const c_void) {
+/// # Safety
+/// Caller ensures `VK_NV_device_diagnostic_checkpoints` is enabled on
+/// `device`, `cb` is recording, and `marker` is a valid static address.
+pub unsafe fn mark(device: &Device, cb: vk::CommandBuffer, marker: *const c_void) {
     if marker.is_null() {
         return;
     }

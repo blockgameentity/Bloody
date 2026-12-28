@@ -268,9 +268,11 @@ fn create(
     // precompile` made is the one a run gets. No per-stage feedback (a count
     // of 0 is always valid; any other must equal the stage count).
     let mut feedback = vk::PipelineCreationFeedback::default();
-    let mut asked = vk::PipelineCreationFeedbackCreateInfo::default();
-    asked.p_pipeline_creation_feedback = &raw mut feedback;
-    asked.p_next = info.p_next;
+    let asked = vk::PipelineCreationFeedbackCreateInfo {
+        p_pipeline_creation_feedback: &raw mut feedback,
+        p_next: info.p_next,
+        ..Default::default()
+    };
     info.p_next = std::ptr::from_ref(&asked).cast();
     let began = std::time::Instant::now();
     let raw = device.device().clone();
@@ -282,8 +284,10 @@ fn create(
     let made = if through_store {
         let flags = info.flags;
         let original = info.p_next;
-        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-        pipeline_create.p_next = std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut();
+        let pipeline_create = vk::PipelineCreateInfoKHR {
+            p_next: std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut(),
+            ..Default::default()
+        };
         let mut chained = info;
         crate::pipeline_binary::create(device, &pipeline_create, flags, original, |p_next, cached| {
             chained.p_next = p_next;
@@ -394,9 +398,11 @@ pub fn pre_raster(
         .viewport_count(1)
         .scissor_count(1);
     let raster = crate::pipeline::raster_state();
-    let mut rendering = vk::PipelineRenderingCreateInfo::default();
     // `p_next` by hand, as everywhere here: the fork's `ash` has no `push_next`.
-    rendering.p_next = std::ptr::from_mut(&mut kind).cast();
+    let mut rendering = vk::PipelineRenderingCreateInfo {
+        p_next: std::ptr::from_mut(&mut kind).cast(),
+        ..Default::default()
+    };
     let mut info = vk::GraphicsPipelineCreateInfo::default()
         .flags(part_flags(layout.uses_descriptor_buffer()))
         .stages(&infos)
@@ -440,8 +446,10 @@ pub fn fragment_shader(
         .max_depth_bounds(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let mut rendering = vk::PipelineRenderingCreateInfo::default();
-    rendering.p_next = std::ptr::from_mut(&mut kind).cast();
+    let mut rendering = vk::PipelineRenderingCreateInfo {
+        p_next: std::ptr::from_mut(&mut kind).cast(),
+        ..Default::default()
+    };
     let mut info = vk::GraphicsPipelineCreateInfo::default()
         .flags(part_flags(layout.uses_descriptor_buffer()))
         .stages(&infos)

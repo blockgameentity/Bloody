@@ -178,7 +178,7 @@ mod tests {
             assert!(v[0] < ROWS);
         }
         // The furthest row of a free trip is inside the data.
-        assert!(511 + (FREE - 1) * APART < ROWS);
+        const { assert!(511 + (FREE - 1) * APART < ROWS) };
     }
 
     /// Each spelling says in SPIR-V what its name says, and loads as many bits as asked.

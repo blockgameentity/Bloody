@@ -147,6 +147,7 @@ impl PendingBarriers {
     }
 
     /// Pure core of [`Self::push`], testable without a Vulkan device.
+    #[allow(dead_code)]
     pub(crate) fn push_with_flusher(
         &mut self,
         next: Vec<Barrier>,
@@ -156,6 +157,7 @@ impl PendingBarriers {
     }
 
     /// Pure slice-based core of [`Self::push_slice`], testable without a Vulkan device.
+    #[allow(dead_code)]
     pub(crate) fn push_slice_with_flusher(
         &mut self,
         next: &[Barrier],

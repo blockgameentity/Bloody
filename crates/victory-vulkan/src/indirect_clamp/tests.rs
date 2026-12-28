@@ -294,7 +294,7 @@ fn a_run_of_adjacent_draws_is_one_copy_hoisted_to_its_first_draw() {
         mesh(7, 24, 2),
         mesh(7, 48, 1),
     ];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     assert_eq!(p.batches.len(), 1);
     let (_, b) = p.batch_at(1).expect("batch before the first draw");
     assert_eq!(b.groups.len(), 1);
@@ -309,7 +309,7 @@ fn a_run_of_adjacent_draws_is_one_copy_hoisted_to_its_first_draw() {
 #[test]
 fn far_apart_or_different_buffers_are_separate_copies() {
     let cmds = vec![mesh(7, 0, 1), mesh(7, 1 << 20, 1), mesh(8, 0, 1)];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     assert_eq!(p.batches[0].groups.len(), 3);
     let mut seen = std::collections::HashSet::new();
     for g in &p.batches[0].groups {
@@ -320,7 +320,7 @@ fn far_apart_or_different_buffers_are_separate_copies() {
 #[test]
 fn a_dispatch_ends_a_run_because_it_may_write_the_arguments() {
     let cmds = vec![mesh(7, 0, 1), dispatch(), mesh(7, 0, 1)];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     assert_eq!(p.batches.len(), 2);
     assert!(p.batch_at(0).is_some() && p.batch_at(2).is_some());
     assert_ne!(p.redirect(0).unwrap().batch, p.redirect(2).unwrap().batch);
@@ -334,7 +334,7 @@ fn state_and_plain_draws_do_not_end_a_run() {
         Command::SetStencilReference(1),
         mesh(7, 12, 1),
     ];
-    assert_eq!(plan(&cmds).batches.len(), 1);
+    assert_eq!(plan_with(&cmds, barriers()).batches.len(), 1);
 }
 
 #[test]
@@ -354,7 +354,7 @@ fn a_count_draw_gets_its_own_record_range_and_a_count_slot() {
         count_offset: 4,
         max_count: 10,
     }];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     let g = p.batches[0].groups[0];
     assert_eq!((g.records, g.count), (10, Some((buf(9), 4))));
     assert!(g.count_dst >= g.dst + 120 && p.batches[0].bytes >= g.count_dst + 4);
@@ -370,7 +370,7 @@ fn nothing_inside_a_conditional_block_is_clamped_and_a_batch_never_crosses_it() 
         Command::EndConditional,
         mesh(7, 24, 1),
     ];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     assert_eq!(p.batches.len(), 2);
     assert!(p.redirect(2).is_none());
     assert!(p.redirect(0).is_some() && p.redirect(4).is_some());
@@ -378,7 +378,7 @@ fn nothing_inside_a_conditional_block_is_clamped_and_a_batch_never_crosses_it() 
 
 #[test]
 fn absurd_record_counts_are_passed_through() {
-    let p = plan(&[mesh(7, 0, 0), mesh(7, 0, MAX_RECORDS + 1)]);
+    let p = plan_with(&[mesh(7, 0, 0), mesh(7, 0, MAX_RECORDS + 1)], barriers());
     assert!(p.is_empty());
 }
 
@@ -395,7 +395,7 @@ fn the_replay_points_draws_and_dispatches_at_the_ring() {
         },
         Command::DispatchIndirect { buffer: buf(7), offset: 96 },
     ];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     let mut replay = Replay::new(&p);
     // Nothing recorded yet: nothing is redirected.
     assert!(cmds.iter().enumerate().all(|(i, c)| replay.rewrite(i, c).is_none()));
@@ -427,9 +427,9 @@ fn the_replay_points_draws_and_dispatches_at_the_ring() {
 
 #[test]
 fn the_switch_is_read_once_and_defaults_on() {
-    // Not set in the test environment unless the runner sets it.
-    let off = std::env::var_os("VICTORY_INDIRECT_CLAMP").is_some_and(|v| v == "0");
-    assert_eq!(enabled(), !off);
+    // Default OFF since `e7c42ad66`; `VICTORY_INDIRECT_CLAMP=1` turns it on.
+    let on = std::env::var_os("VICTORY_INDIRECT_CLAMP").is_some_and(|v| v == "1");
+    assert_eq!(enabled(), on);
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn records_between_two_draws_are_not_copied_or_judged() {
     // any draw (other data of the buffer) and must not be copied, clamped
     // or counted.
     let cmds = vec![mesh(7, 0, 1), mesh(7, 12 * 256, 1)];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     let groups = &p.batches[0].groups;
     assert_eq!(groups.len(), 2);
     assert_eq!(groups.iter().map(|g| u64::from(g.records)).sum::<u64>(), 2);
@@ -456,7 +456,7 @@ fn a_count_draw_never_widens_to_cover_other_draws() {
             max_count: 4,
         },
     ];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     let total: u64 = p.batches[0].groups.iter().map(|g| u64::from(g.records)).sum();
     assert_eq!(total, 5);
 }

@@ -21,7 +21,7 @@ fn string(s: &str) -> Vec<u32> {
 }
 
 fn words(m: &[u8]) -> Vec<u32> {
-    m.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    m.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
 }
 
 fn parse_insts(m: &[u8]) -> (Vec<u32>, Vec<(u32, usize, usize)>) {
@@ -152,7 +152,9 @@ fn build_mod(
 
 /// Evaluates the logical `(orig_lid, orig_lidx, orig_wx)` produced by a folded module at one
 /// physical `(wx, tid)`.
-fn eval_ids(m: &[u8], wx: u32, tid: u32) -> (Option<[u32; 3]>, Option<u32>, Option<[u32; 3]>, bool) {
+type EvalIds = (Option<[u32; 3]>, Option<u32>, Option<[u32; 3]>, bool);
+
+fn eval_ids(m: &[u8], wx: u32, tid: u32) -> EvalIds {
     let (w, insts) = parse_insts(m);
     let mut reg: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut builtin_var = HashMap::new();
@@ -186,10 +188,11 @@ fn eval_ids(m: &[u8], wx: u32, tid: u32) -> (Option<[u32; 3]>, Option<u32>, Opti
                         _ => vec![0],
                     };
                     reg.insert(a[1], v);
-                    if !in_guard {
-                        if b == 27 && a[1] == 22 {
-                            out_lid = None;
-                        }
+                    if !in_guard
+                        && b == 27
+                        && a[1] == 22
+                    {
+                        out_lid = None;
                     }
                 } else {
                     reg.insert(a[1], vec![1000]);
@@ -304,7 +307,7 @@ fn subgroup_mode_and_scope_checks_stay_strict() {
     let ballot_sg = inst(339, &[4, 30, 10, 4]);
     let ballot_wg = inst(339, &[4, 30, 11, 4]);
     // Mismatched SubgroupSize execution mode (64 on 32-lane device).
-    let bad_mode = build_mod([8, 4, 1], Some(64), None, false, &[], &[ballot_sg.clone()], &[]);
+    let bad_mode = build_mod([8, 4, 1], Some(64), None, false, &[], std::slice::from_ref(&ballot_sg), &[]);
     assert_eq!(fold_v2(&bad_mode, 64, false, 32).err(), Some("subgroup size mismatch"));
     // Workgroup-scope subgroup op refused even in V2.
     let bad_scope = build_mod([8, 4, 1], Some(32), None, false, &[], &[ballot_wg], &[]);

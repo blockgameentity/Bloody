@@ -50,6 +50,7 @@ pub fn clamp_draw(record: &[u32], total: u64) -> (Vec<u32>, Verdict) {
 }
 
 /// The push block of one group: `records` records of `words` words.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn push_bytes(
     src: u64,
     dst: u64,

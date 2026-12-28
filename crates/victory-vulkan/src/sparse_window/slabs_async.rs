@@ -49,7 +49,7 @@ impl PendingTiles {
     /// Sleeps (50 us spin, then 50-500 us naps) until the copies completed, at most 20 s.
     pub fn wait(mut self) -> Result<(), String> {
         let started = std::time::Instant::now();
-        let raw = self.pool.raw.clone();
+        let raw = self.pool.raw;
         let Some((cmds, stage)) = self.inner.take() else { return Ok(()) };
         let fence = cmds.fence;
         let res = poll_until(
@@ -155,13 +155,11 @@ impl TileSlabPool {
         let sent = unsafe {
             record_and_submit(d, cmds.cb, cmds.fence, queue, |d, cb| {
                 // SAFETY: inside the one-time command buffer; offsets/sizes are 4-byte aligned.
-                unsafe {
-                    for &(buf, off, sz) in &fills {
-                        d.cmd_fill_buffer(cb, buf, off, sz, 0);
-                    }
-                    if let Some(src) = stg_buf {
-                        record_grouped_copies(d, cb, src, &copies);
-                    }
+                for &(buf, off, sz) in &fills {
+                    d.cmd_fill_buffer(cb, buf, off, sz, 0);
+                }
+                if let Some(src) = stg_buf {
+                    record_grouped_copies(d, cb, src, &copies);
                 }
             })
         };

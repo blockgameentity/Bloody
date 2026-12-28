@@ -95,8 +95,10 @@ fn timed(g: &Gate, pool: vk::QueryPool, period_ns: f64, record: &dyn Fn(vk::Comm
 fn g35_dispatch_param() {
     let Some(g) = Gate::open("G35", &[vk::EXT_DESCRIPTOR_BUFFER_NAME]) else { return };
     let mut db_props = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceProperties2::default();
-    props2.p_next = std::ptr::from_mut(&mut db_props).cast();
+    let mut props2 = vk::PhysicalDeviceProperties2 {
+        p_next: std::ptr::from_mut(&mut db_props).cast(),
+        ..Default::default()
+    };
     // SAFETY: `props2` and `db_props` are locals for this query.
     unsafe { g.instance.get_physical_device_properties2(g.physical, &mut props2) };
     let limits = props2.properties.limits;

@@ -142,8 +142,10 @@ fn off(ring: &mut Ring, cases: &[Case]) -> Vec<(Log, Vec<(vk::ImageLayout, Targe
     out
 }
 
+type OnResult = (Vec<(Log, Vec<(vk::ImageLayout, TargetWriter)>)>, [u64; 2]);
+
 /// The same with `depth` submissions in the window. Also how many recordings were used and thrown away.
-fn on(ring: &mut Ring, cases: &[Case], depth: usize) -> (Vec<(Log, Vec<(vk::ImageLayout, TargetWriter)>)>, [u64; 2]) {
+fn on(ring: &mut Ring, cases: &[Case], depth: usize) -> OnResult {
     target_layout::reset();
     let device = ring.shared_device();
     let (mut chain, mut stale) = (Chain::default(), false);
@@ -207,6 +209,7 @@ fn same(seed: u64, runs: u64, rare: u64) -> [u64; 2] {
 
 #[test]
 fn random_submissions_are_recorded_the_same_ahead() {
+    let _guard = crate::command::attach_general::test_guard();
     let [used, thrown] = same(0x5eed_0249, 60, u64::MAX / 3);
     println!("AHEAD quiet: used {used}, thrown away {thrown}");
     assert!(used > thrown * 4, "used {used}, thrown away {thrown}");
@@ -214,6 +217,7 @@ fn random_submissions_are_recorded_the_same_ahead() {
 
 #[test]
 fn and_the_same_while_images_move_go_and_grow_between_them() {
+    let _guard = crate::command::attach_general::test_guard();
     let [used, thrown] = same(0x0249_5eed, 60, 3);
     println!("AHEAD busy: used {used}, thrown away {thrown}");
     assert!(used > 0 && thrown > 0, "used {used}, thrown away {thrown}");
@@ -222,6 +226,7 @@ fn and_the_same_while_images_move_go_and_grow_between_them() {
 /// The logs are worth comparing: they hold work, barriers and passes.
 #[test]
 fn the_logs_hold_what_was_recorded() {
+    let _guard = crate::command::attach_general::test_guard();
     let mut ring = Ring::new(mock::device(), LISTS as u32).unwrap();
     let cases = sequence(&mut Rng(7), 30, 3);
     let all: Vec<String> = off(&mut ring, &cases).into_iter().flat_map(|(l, _)| l).flatten().collect();
@@ -232,6 +237,7 @@ fn the_logs_hold_what_was_recorded() {
 
 #[test]
 fn a_submission_that_is_never_issued_is_waited_for_and_gives_its_buffers_back() {
+    let _guard = crate::command::attach_general::test_guard();
     let device = Arc::new(mock::device());
     let streams = sequence(&mut Rng(9), 1, 3).pop().unwrap().streams;
     let n = streams.len();

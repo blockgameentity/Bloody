@@ -138,10 +138,12 @@ mod g32_cpu {
     fn block(change: bool) -> usize {
         // SAFETY: a fresh block of `DICT` bytes, filled whole before use.
         unsafe {
-            let p = libc::malloc(DICT).cast::<u8>();
+            let mut p: *mut c_void = std::ptr::null_mut();
+            assert_eq!(libc::posix_memalign(&mut p, PAGE, DICT), 0);
+            let p = p.cast::<u8>();
             assert!(!p.is_null());
             for i in 0..DICT {
-                p.add(i).write((i * 31 >> 3) as u8);
+                p.add(i).write(((i * 31) >> 3) as u8);
             }
             std::ptr::copy_nonoverlapping(DICT_MAGIC.as_ptr(), p, 4);
             if change {
@@ -164,7 +166,7 @@ mod g32_cpu {
         assert_eq!(found, want);
         // SAFETY: this test owns the blocks and is their only user.
         let shared = unsafe { share_pages(&[same[0], same[1], same[2], odd], DICT) }.unwrap();
-        assert_eq!(shared % 3, 0);
+        assert_eq!(shared % 3, 0, "shared={shared} mods={:?}", same.map(|a| a % PAGE));
         assert!(shared / 3 >= DICT - 2 * PAGE && shared / 3 <= DICT, "{shared}");
         // SAFETY: live blocks of this test, `DICT` bytes each.
         unsafe {

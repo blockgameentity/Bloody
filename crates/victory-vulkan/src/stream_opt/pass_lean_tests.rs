@@ -229,6 +229,7 @@ const ARMS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (
 
 #[test]
 fn random_submissions_do_the_same_with_less() {
+    let _guard = attach_general::test_guard();
     let mut ring = Ring::new(mock::device(), LISTS as u32).unwrap();
     let mut rng = Rng(0x0200_ba44_5eed);
     let mut total = [Cost::default(); 4];
@@ -287,6 +288,7 @@ fn shaped() -> Vec<Command> {
 
 #[test]
 fn passes_of_the_titles_shapes() {
+    let _guard = attach_general::test_guard();
     let mut ring = Ring::new(mock::device(), LISTS as u32).unwrap();
     let streams = [Stream::from_commands(shaped())];
     let runs = ARMS.map(|arm| run(&mut ring, &streams, arm));
@@ -327,6 +329,7 @@ fn only_a_pass_with_nothing_inside_is_empty() {
 #[test]
 fn a_target_without_contents_is_still_cleared() {
     use vk::ImageLayout as L;
+    let _guard = attach_general::test_guard();
     let b = begin(1, true, 4);
     assert!(filled(&b, |_| L::GENERAL));
     assert!(!filled(&b, |i| if i.as_raw() == DEPTH { L::UNDEFINED } else { L::GENERAL }));

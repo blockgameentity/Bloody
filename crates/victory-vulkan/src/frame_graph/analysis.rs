@@ -187,8 +187,10 @@ fn ties(src: u64, dst: u64, from: u64, to: u64) -> bool {
 
 /// Overlap opportunities; `queue_kind[s]` is submission `s`'s title queue (2 = compute).
 pub fn overlap(g: &Graph, queue_kind: &[u32]) -> Overlap {
-    let mut o = Overlap::default();
-    o.compute_queue_submissions = queue_kind.iter().filter(|k| **k == 2).count();
+    let mut o = Overlap {
+        compute_queue_submissions: queue_kind.iter().filter(|k| **k == 2).count(),
+        ..Default::default()
+    };
     let nodes = &g.nodes;
     let mut i = 0;
     while i < nodes.len() {

@@ -182,8 +182,10 @@ fn local_heaps(
 fn read(instance: &ash::Instance, physical: vk::PhysicalDevice, exact: bool) -> (u64, u64) {
     if exact {
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-        let mut props = vk::PhysicalDeviceMemoryProperties2::default();
-        props.p_next = std::ptr::from_mut(&mut budget).cast::<c_void>();
+        let mut props = vk::PhysicalDeviceMemoryProperties2 {
+            p_next: std::ptr::from_mut(&mut budget).cast::<c_void>(),
+            ..Default::default()
+        };
         // SAFETY: a physical device of `instance`, with `VK_EXT_memory_budget`
         // enabled on its device; `budget` is a local that outlives the call.
         unsafe { instance.get_physical_device_memory_properties2(physical, &mut props) };
@@ -376,8 +378,10 @@ mod tests {
 
     #[test]
     fn heap_fallback_has_no_usage_and_nonlocal_heaps_are_excluded() {
-        let mut memory = vk::PhysicalDeviceMemoryProperties::default();
-        memory.memory_heap_count = 3;
+        let mut memory = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 3,
+            ..Default::default()
+        };
         for (i, size, local) in [(0, 100, true), (1, 900, false), (2, 200, true)] {
             memory.memory_heaps[i].size = size;
             if local {

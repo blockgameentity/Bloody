@@ -20,8 +20,10 @@ fn g13_draw_cost() {
         return say("G13", "SKIP", "no glslangValidator");
     };
     let mut features = vk::PhysicalDeviceVulkan13Features::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = (&raw mut features).cast();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: (&raw mut features).cast(),
+        ..Default::default()
+    };
     // SAFETY: the query chain points to the live local above.
     unsafe { g.instance.get_physical_device_features2(g.physical, &mut query) };
     if features.dynamic_rendering != vk::TRUE {

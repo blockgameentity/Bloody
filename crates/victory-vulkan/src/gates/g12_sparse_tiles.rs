@@ -136,8 +136,10 @@ fn g12_strict_device_local_tile_slab_alias_coherence_and_semaphore_chain() {
     let tl_type = vk::SemaphoreTypeCreateInfo::default()
         .semaphore_type(vk::SemaphoreType::TIMELINE)
         .initial_value(0);
-    let mut sem_info = vk::SemaphoreCreateInfo::default();
-    sem_info.p_next = std::ptr::from_ref(&tl_type).cast();
+    let sem_info = vk::SemaphoreCreateInfo {
+        p_next: std::ptr::from_ref(&tl_type).cast(),
+        ..Default::default()
+    };
     // SAFETY: live device.
     let bind_sem = unsafe { g.device.create_semaphore(&sem_info, None) }.expect("timeline sem");
 

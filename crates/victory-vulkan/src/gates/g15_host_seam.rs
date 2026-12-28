@@ -84,11 +84,13 @@ fn import(g: &Gate, at: *mut u8, size: u64, sparse_bits: u32) -> Result<Imported
     if !conforming && std::env::var_os("VICTORY_G15_CONFORMING_ONLY").is_some() {
         return Err("CONFORMING_ONLY: the sparse buffer lists no host type".into());
     }
-    let mut imp = vk::ImportMemoryHostPointerInfoEXT::default();
-    imp.handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-    imp.p_host_pointer = at.cast();
     let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    imp.p_next = std::ptr::from_mut(&mut flags).cast();
+    let mut imp = vk::ImportMemoryHostPointerInfoEXT {
+        handle_type: vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+        p_host_pointer: at.cast(),
+        p_next: std::ptr::from_mut(&mut flags).cast(),
+        ..Default::default()
+    };
     let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty);
     alloc.p_next = std::ptr::from_mut(&mut imp).cast();
     // SAFETY: locals alive for the call.

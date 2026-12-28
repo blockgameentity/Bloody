@@ -44,8 +44,10 @@ fn an_owner_is_named_by_its_file() {
 
 #[test]
 fn a_type_is_vram_by_its_heap() {
-    let mut p = vk::PhysicalDeviceMemoryProperties::default();
-    p.memory_heap_count = 2;
+    let mut p = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 2,
+        ..Default::default()
+    };
     p.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
     p.memory_type_count = 3;
     p.memory_types[1].heap_index = 1;

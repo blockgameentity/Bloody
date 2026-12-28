@@ -16,7 +16,7 @@ pub(super) struct RootUse {
 
 /// Root slots used by the entry's calls of the resolve helpers; only calls with constant operands count.
 pub(super) fn root_uses(module: &[u8]) -> BTreeMap<u32, RootUse> {
-    let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let w: Vec<u32> = module.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let (mut names, mut consts) = (BTreeMap::<u32, String>::new(), BTreeMap::<u32, u32>::new());
     let mut calls: Vec<(u32, Vec<u32>)> = Vec::new();
     let mut at = 5;

@@ -342,7 +342,7 @@ pub fn narrow_barriers(
         has_deferred_copies,
     ) {
         std::borrow::Cow::Owned(v) => v,
-        std::borrow::Cow::Borrowed(s) if s.is_empty() => Vec::new(),
+        std::borrow::Cow::Borrowed([]) => Vec::new(),
         std::borrow::Cow::Borrowed(s) => s.to_vec(),
     }
 }

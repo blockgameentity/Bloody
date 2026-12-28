@@ -49,7 +49,7 @@ pub fn type_ok(bits: u32, memory_type: Option<u32>) -> bool {
 /// The bind for `piece`, or why not.
 pub fn bind_of(g: &Geometry, piece: &Piece, type_bits: u32, memory_type: Option<u32>) -> Result<Bind, Refuse> {
     let off = g.offset(piece.va, piece.len).ok_or(Refuse::Window)?;
-    if piece.memory_offset % g.page != 0 {
+    if !piece.memory_offset.is_multiple_of(g.page) {
         return Err(Refuse::MemoryOffset);
     }
     if !type_ok(type_bits, memory_type) {

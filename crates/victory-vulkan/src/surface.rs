@@ -135,7 +135,7 @@ impl Surface {
     /// The device must have been created with [`HEADLESS_EXTENSION`] enabled,
     /// which is the caller's job because the extension is asked for at instance
     /// creation.
-    pub fn headless(device: &Device, width: u32, height: u32) -> Result<Surface, String> {
+    pub fn headless(device: &Device, _width: u32, _height: u32) -> Result<Surface, String> {
         let entry = crate::loader::entry()?;
         let instance = device.instance();
         let loader = ash::ext::headless_surface::Instance::load(entry, instance);

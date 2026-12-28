@@ -67,6 +67,7 @@ pub struct DepthCopy {
 
 struct Cache {
     device_raw: u64,
+    #[allow(dead_code)]
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     vert: vk::ShaderModule,

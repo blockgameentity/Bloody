@@ -378,6 +378,15 @@ fn stream_coalescing_and_clear_maintain_widened_ordinals() {
 #[test]
 fn a_flip_between_the_titles_recording_and_ours_loses_no_barrier() {
     use victory_core::ab::live::{self, Live};
+    let _guard = crate::command::attach_general::test_guard();
+    struct ResetLive;
+    impl Drop for ResetLive {
+        fn drop(&mut self) {
+            live::set(Live::IndirectReadExact, None);
+            live::latch();
+        }
+    }
+    let _reset = ResetLive;
     let uav = [[SYNC_COMPUTE, SYNC_COMPUTE, ACC_UAV, ACC_UAV]];
     let of = |exact| enhanced_memory_barrier_full(&uav, true, false, exact).0.unwrap();
     let made = |on: u8| {
@@ -405,6 +414,4 @@ fn a_flip_between_the_titles_recording_and_ours_loses_no_barrier() {
         Command::Barrier(vec![of(false)]), draw_indirect(), Command::EndRendering, Command::Barrier(vec![of(false)]),
     ];
     assert_eq!(replay_exact(&old, true, |_| false), replay_exact(&old, false, |_| false));
-    live::set(Live::IndirectReadExact, None);
-    live::latch();
 }

@@ -34,15 +34,14 @@ pub(super) struct Limits {
     pub sampler_size: u64,
     pub image_size: u64,
     pub buffer_size: u64,
-    pub image_align: u64,
-    pub buffer_align: u64,
-    pub max_push: u64,
+    #[allow(dead_code)] pub image_align: u64,
+    #[allow(dead_code)] pub buffer_align: u64,
+    #[allow(dead_code)] pub max_push: u64,
 }
 
 pub(super) fn limits(g: &Gate) -> Limits {
     let mut p = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
-    let mut q = vk::PhysicalDeviceProperties2::default();
-    q.p_next = std::ptr::from_mut(&mut p).cast();
+    let mut q = vk::PhysicalDeviceProperties2 { p_next: std::ptr::from_mut(&mut p).cast(), ..Default::default() };
     // SAFETY: locals outlive the call.
     unsafe {
         g.instance
@@ -297,6 +296,7 @@ pub(super) fn buffer_resource<'a>(
 }
 
 /// Heap, buffers and images of one run, and the pipeline.
+#[allow(clippy::too_many_arguments)]
 fn run_once(
     g: &Gate,
     dev: &ext::Device,
@@ -504,8 +504,7 @@ fn g4_descriptor_heap() {
         return;
     };
     let mut feat = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
-    let mut q = vk::PhysicalDeviceFeatures2::default();
-    q.p_next = std::ptr::from_mut(&mut feat).cast();
+    let mut q = vk::PhysicalDeviceFeatures2 { p_next: std::ptr::from_mut(&mut feat).cast(), ..Default::default() };
     // SAFETY: locals outlive the call.
     unsafe { g.instance.get_physical_device_features2(g.physical, &mut q) };
     if feat.descriptor_heap != vk::TRUE {

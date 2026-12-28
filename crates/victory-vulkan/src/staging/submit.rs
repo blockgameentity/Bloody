@@ -109,10 +109,10 @@ impl Uploads {
             };
             (!list.is_empty(), has_ready_cb(list, done))
         };
-        if (list_non_empty && !ready) || other_last > done {
-            if let Ok(fresh) = self.poll_done() {
-                done = done.max(fresh);
-            }
+        if ((list_non_empty && !ready) || other_last > done)
+            && let Ok(fresh) = self.poll_done()
+        {
+            done = done.max(fresh);
         }
         let (pool, free_list) = if let Some(tp) = submit.transfer_pool.filter(|_| use_transfer_pool) {
             (tp, &mut submit.free_transfer)
@@ -233,10 +233,10 @@ impl Uploads {
         let mut done = self.observed_done();
         let need_poll = (!submit.free.is_empty() && !has_ready_cb(&submit.free, done))
             || submit.last_transfer_value > done;
-        if need_poll {
-            if let Ok(fresh) = self.poll_done() {
-                done = done.max(fresh);
-            }
+        if need_poll
+            && let Ok(fresh) = self.poll_done()
+        {
+            done = done.max(fresh);
         }
         let pool = submit.pool;
         let cb = self.take_or_alloc_cb(pool, &mut submit.free, done, "transition")?;

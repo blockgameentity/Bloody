@@ -18,8 +18,10 @@ fn g2_unmap_reserve_keeps_the_range() {
         return;
     };
     let mut features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut features).cast();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut features).cast(),
+        ..Default::default()
+    };
     // SAFETY: locals outlive the call.
     unsafe {
         g.instance

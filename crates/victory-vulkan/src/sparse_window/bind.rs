@@ -233,7 +233,7 @@ impl Window {
             }
             return None;
         };
-        if memory_offset % self.geometry.page != 0 {
+        if !memory_offset.is_multiple_of(self.geometry.page) {
             if direct_requested() {
                 tracing::warn!(
                     va = format_args!("{va:#x}"),

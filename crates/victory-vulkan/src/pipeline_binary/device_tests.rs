@@ -38,8 +38,10 @@ fn make(device: &Device, shared: &Shared, layout: &Layout, m: &ShaderModule) -> 
         .flags(layout.pipeline_create_flags())
         .stage(stage_info)
         .layout(layout.handle());
-    let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-    pipeline_create.p_next = std::ptr::from_ref(&info).cast::<c_void>().cast_mut();
+    let pipeline_create = vk::PipelineCreateInfoKHR {
+        p_next: std::ptr::from_ref(&info).cast::<c_void>().cast_mut(),
+        ..Default::default()
+    };
     let mut chained = info;
     let raw = device.device().clone();
     let mut make = |p_next: *const c_void, cached: bool| {

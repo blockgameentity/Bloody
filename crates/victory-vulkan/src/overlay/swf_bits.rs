@@ -206,13 +206,13 @@ fn read_cxform(b: &mut Bits<'_>, alpha: bool) -> Option<Cxform> {
     let k = if alpha { 4 } else { 3 };
     let mut cx = Cxform::default();
     if has_mul {
-        for i in 0..k {
-            cx.mul[i] = b.s(n)? as f32 / 256.0;
+        for slot in cx.mul.iter_mut().take(k) {
+            *slot = b.s(n)? as f32 / 256.0;
         }
     }
     if has_add {
-        for i in 0..k {
-            cx.add[i] = b.s(n)? as f32 / 255.0;
+        for slot in cx.add.iter_mut().take(k) {
+            *slot = b.s(n)? as f32 / 255.0;
         }
     }
     Some(cx)

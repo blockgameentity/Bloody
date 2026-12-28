@@ -82,7 +82,7 @@ impl Window {
         let req = unsafe { d.get_buffer_memory_requirements(buffer) };
         if req.alignment != TILE_SIZE { return Err(format!("sparse alignment {} is not 64 KiB", req.alignment)); }
         let types = unsafe { dev.instance().get_physical_device_memory_properties(dev.physical()) };
-        let ty = pick_strict_device_local(&types.memory_types[..types.memory_type_count as usize], req.memory_type_bits).ok_or("no strict DEVICE_LOCAL type in the window's bits")? as u32;
+        let ty = pick_strict_device_local(&types.memory_types[..types.memory_type_count as usize], req.memory_type_bits).ok_or("no strict DEVICE_LOCAL type in the window's bits")?;
         let tiles = (skew + len).div_ceil(TILE_SIZE) as usize;
         let plan = plan_tiles(tiles, scatter);
         let mems = (0..slabs_of(&plan))

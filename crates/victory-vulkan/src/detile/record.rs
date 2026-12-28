@@ -93,6 +93,8 @@ pub(super) struct Ctx<'a> {
 /// `out`. Every view and (when `sets` is `Some`) every allocated descriptor set is pushed to
 /// `views` / `sets`, so the caller can release them on an `Err` (which leaves `out` unchanged)
 /// or keep them until the GPU is done.
+type AllocSetsFn<'a> = dyn FnMut(usize, &mut SmallVec<[vk::DescriptorSet; 16]>) -> Result<(), String> + 'a;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     c: &Ctx<'_>,
@@ -101,7 +103,7 @@ pub(super) fn prepare(
     view_format: vk::Format,
     dispatches: &[DetileDispatch],
     page_table_bda: Option<u64>,
-    alloc_sets: &mut dyn FnMut(usize, &mut SmallVec<[vk::DescriptorSet; 16]>) -> Result<(), String>,
+    alloc_sets: &mut AllocSetsFn<'_>,
     views: &mut Vec<ImageView>,
     sets: Option<&mut Vec<vk::DescriptorSet>>,
     out: &mut Vec<Dispatch>,

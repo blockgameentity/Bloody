@@ -22,7 +22,7 @@ impl Geometry {
     /// (a partly bindable range must not claim the window address: its unbound
     /// pages would read zero where the old import read the title's bytes).
     pub fn offset(&self, va: u64, len: u64) -> Option<u64> {
-        if len == 0 || self.page == 0 || va % self.page != 0 || len % self.page != 0 {
+        if len == 0 || self.page == 0 || !va.is_multiple_of(self.page) || !len.is_multiple_of(self.page) {
             return None;
         }
         let off = va.checked_sub(self.origin)?;

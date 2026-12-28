@@ -293,11 +293,10 @@ impl Pool {
             largest_free,
             dedicated_count: self.dedicated.len(),
             dedicated_bytes: self.dedicated.values().map(|(_, size)| *size).sum(),
-            fragmented_per_mille: if free == 0 {
-                0
-            } else {
-                (free - largest_free).saturating_mul(1000) / free
-            },
+            fragmented_per_mille: (free - largest_free)
+                .saturating_mul(1000)
+                .checked_div(free)
+                .unwrap_or(0),
         }
     }
 }

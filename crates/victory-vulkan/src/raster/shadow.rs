@@ -118,7 +118,7 @@ pub fn op(d3d12: u32, hardware: Option<u32>, reversed: bool) -> Result<vk::Compa
     } else {
         (0.0f32, 1.0f32)
     };
-    let _ = (passes(stated, near, cleared) || stated == vk::CompareOp::ALWAYS)
+    (passes(stated, near, cleared) || stated == vk::CompareOp::ALWAYS)
         .then_some(())
         .ok_or_else(|| {
             format!(

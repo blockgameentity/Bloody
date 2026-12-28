@@ -94,7 +94,7 @@ fn batches(between: &[Command]) -> (usize, usize) {
     let mut c = vec![bind(5), hint(&[], false, Some((0x100, 12))), ind(0)];
     c.extend_from_slice(between);
     c.extend([hint(&[], false, Some((0x200, 12))), ind(0x100)]);
-    let of = |join| plan_joined(&c, Barriers::Precise, &|_| true, crate::indirect_clamp::Rules { join: join, through_null: true }).batches.len();
+    let of = |join| plan_joined(&c, Barriers::Precise, &|_| true, crate::indirect_clamp::Rules { join, through_null: true }).batches.len();
     (of(false), of(true))
 }
 

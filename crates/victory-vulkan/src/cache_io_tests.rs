@@ -111,8 +111,12 @@ fn cached(path: &Path) -> u64 {
 /// page cache. Mapped: no anonymous growth, and no page cache left after the
 /// write or after the read is dropped. (Scale: the real files are 2.1 GB and 2.8 GB.)
 #[cfg(target_os = "linux")]
+pub(crate) static RSS_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+#[cfg(target_os = "linux")]
 #[test]
 fn the_mapped_way_holds_no_heap_copy_and_drops_the_page_cache() {
+    let _rss_guard = RSS_TEST_LOCK.lock();
     const N: usize = 256 << 20;
     const SLACK: u64 = 24 << 20;
     let dir = tempfile::tempdir().expect("a temporary directory");

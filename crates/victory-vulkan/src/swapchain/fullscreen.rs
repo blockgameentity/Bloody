@@ -96,10 +96,14 @@ impl Chain {
     /// `None` when the window's monitor cannot be found (not Windows, or a dead `HWND`).
     pub(super) fn new(request: Request) -> Option<Chain> {
         let monitor = monitor_of(request.hwnd)?;
-        let mut win32 = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default();
-        win32.hmonitor = monitor;
-        let mut info = vk::SurfaceFullScreenExclusiveInfoEXT::default();
-        info.full_screen_exclusive = request.mode.raw();
+        let win32 = vk::SurfaceFullScreenExclusiveWin32InfoEXT {
+            hmonitor: monitor,
+            ..Default::default()
+        };
+        let info = vk::SurfaceFullScreenExclusiveInfoEXT {
+            full_screen_exclusive: request.mode.raw(),
+            ..Default::default()
+        };
         Some(Chain { info, win32, mode: request.mode })
     }
 

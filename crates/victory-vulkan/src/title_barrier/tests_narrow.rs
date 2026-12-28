@@ -547,7 +547,7 @@ fn narrow_src_preserves_chained_availability_to_visibility_barrier() {
 
 #[test]
 fn hb_narrow_src_dst_defer_and_elide_lose_no_orderings() {
-    let mut rng = Rng(0x17d0_cafe_babe_42);
+    let mut rng = Rng(0x0017_d0ca_feba_be42);
     for case in 0..6000u64 {
         let (commands, accesses) = rand_stream(&mut rng);
         let baseline = issue(&commands, false);
@@ -573,7 +573,7 @@ fn hb_narrow_src_dst_defer_and_elide_lose_no_orderings() {
 
 #[test]
 fn hb_early_clear_and_non_att_image_hoist_lose_no_orderings() {
-    let mut rng = Rng(0x17d0_beef_9876_55);
+    let mut rng = Rng(0x0017_d0be_ef98_7655);
     for case in 0..4000u64 {
         let (commands, accesses) = rand_stream(&mut rng);
         // Model production `BeginTarget` clear fusion in the baseline (removing
@@ -618,7 +618,7 @@ fn hb_early_clear_and_non_att_image_hoist_lose_no_orderings() {
 
 #[test]
 fn hb_elide_window_loses_no_orderings() {
-    let mut rng = Rng(0x17d0_feed_1234_99);
+    let mut rng = Rng(0x0017_d0fe_ed12_3499);
     for case in 0..4000u64 {
         let (commands, accesses) = rand_stream(&mut rng);
         let baseline = issue(&commands, false);
@@ -854,7 +854,7 @@ fn elide_drops_same_layout_image_covered_by_global_barrier() {
 
 #[test]
 fn hb_wave18d_stress_fuzz_with_images_and_state() {
-    let mut rng = Rng(0x18d0_dead_beef_77);
+    let mut rng = Rng(0x0018_d0de_adbe_ef77);
     let stages = [
         S::NONE,
         S::COMPUTE_SHADER,

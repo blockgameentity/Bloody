@@ -45,7 +45,6 @@ pub fn layout_of(image: &Image) -> (Vec<Level>, u64) {
 
 /// The layout the title's tracker has for `image`, as a raw number.
 pub fn tracked_layout(image: &Image) -> i32 {
-    use ash::vk::Handle as _;
     crate::target_layout::get(image.handle()).as_raw()
 }
 
@@ -80,10 +79,9 @@ pub struct Enqueued {
 /// queue's timeline) on the GPU, never on the host. The caller holds the
 /// title's submit locks. Fails images, not the call.
 pub fn enqueue(device: &Device, images: &[(&Image, i32)], staging_budget: u64, waits: &[Sem]) -> Enqueued {
-    use ash::vk::Handle as _;
     let mut out = Enqueued::default();
     let (mut batch, mut size) = (Vec::<usize>::new(), 0u64);
-    let mut flush = |batch: &mut Vec<usize>, size: &mut u64, out: &mut Enqueued| {
+    let flush = |batch: &mut Vec<usize>, size: &mut u64, out: &mut Enqueued| {
         if batch.is_empty() {
             return;
         }
@@ -127,7 +125,6 @@ fn submit_batch(
     total: u64,
     waits: &[Sem],
 ) -> Result<Pending, String> {
-    use ash::vk::Handle as _;
     let raw = device.device();
     let mut heap = crate::readback::staging(device, total.saturating_add(crate::resource::HEAP_ALIGNMENT))?;
     // SAFETY: as `crate::readback`: the buffer is dropped before its heap is destroyed.
@@ -228,12 +225,12 @@ fn submit_batch(
     }
     // SAFETY: recording is open.
     unsafe { raw.end_command_buffer(cb) }.map_err(|e| fail(format!("vkEndCommandBuffer: {e}")))?;
-    let fence = Fence::new(device).map_err(&fail)?;
+    let fence = Fence::new(device).map_err(fail)?;
     {
         let _queue = device.queue_access();
-        crate::submit2::submit(device, &[cb], waits, &[], fence.handle()).map_err(&fail)?;
+        crate::submit2::submit(device, &[cb], waits, &[], fence.handle()).map_err(fail)?;
     }
-    Ok(Pending { device: crate::device::DeviceTable::of(&raw), pool, fence, heap, buffer, items })
+    Ok(Pending { device: crate::device::DeviceTable::of(raw), pool, fence, heap, buffer, items })
 }
 
 impl Pending {

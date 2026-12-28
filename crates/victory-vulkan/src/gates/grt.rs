@@ -245,7 +245,7 @@ fn grt_decode_build_trace() {
         let shader = grt_walk::module(tlas.address, a + 2048, candidates);
         write(2048, &[u32::MAX; 256]);
         dispatch(&g, &shader, [0; 4]);
-        for (i, pixel) in read(2048, 256).chunks_exact(4).enumerate() {
+        for (i, &pixel) in read(2048, 256).as_chunks::<4>().0.iter().enumerate() {
             let inside = i % 8 + i / 8 < 8;
             let hit = inside && (!candidates || i % 8 < 4);
             let expected = [
@@ -270,7 +270,7 @@ fn grt_decode_build_trace() {
             g.device.free_memory(memory, None);
         }
     }
-    for (i, pair) in results.chunks_exact(2).enumerate() {
+    for (i, &pair) in results.as_chunks::<2>().0.iter().enumerate() {
         // Interior iff (column + .25 + row + .25) / 8 < 1.
         let expected = if i % 8 + i / 8 < 8 { [7, two] } else { [0, 0] };
         assert_eq!(pair, expected, "ray {i}");

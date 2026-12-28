@@ -61,7 +61,7 @@ const MAX_LISTED: usize = 40;
 /// Checks `meta` and `submissions`; `has_blob` says whether a section exists.
 pub fn validate(meta: &Meta, submissions: &[Vec<CmdRec>], has_blob: &dyn Fn(&str) -> bool) -> Report {
     let mut report = Report::default();
-    let mut problem = |report: &mut Report, text: String| {
+    let problem = |report: &mut Report, text: String| {
         if report.problems.len() < MAX_LISTED {
             report.problems.push(text);
         } else if report.problems.len() == MAX_LISTED {

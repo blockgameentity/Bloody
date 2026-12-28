@@ -17,7 +17,7 @@ fn the_common_literal_sampler() {
 #[test]
 fn wrap_modes_border_and_compare() {
     // wrap x, mirror y, clamp-border z, border colour opaque white, less-equal.
-    let w = [0 | 1 << 3 | 6 << 6 | 3 << 12, 0xFFF << 12, 2 << 26, 2 << 30];
+    let w = [1 << 3 | 6 << 6 | 3 << 12, 0xFFF << 12, 2 << 26, 2 << 30];
     let plain = create_info(w, false, CAPS);
     assert_eq!(plain.address_mode_u, vk::SamplerAddressMode::REPEAT);
     assert_eq!(plain.address_mode_v, vk::SamplerAddressMode::MIRRORED_REPEAT);

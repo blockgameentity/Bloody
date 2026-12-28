@@ -69,12 +69,14 @@ impl Gate {
             )
             .or_else(|| self.memory_type(props.memory_type_bits, want))
             .ok_or_else(|| format!("no host-visible type in {:#x}", props.memory_type_bits))?;
-        let mut import = vk::ImportMemoryHostPointerInfoEXT::default();
-        import.handle_type = handle_type();
-        import.p_host_pointer = at.cast();
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        import.p_next = std::ptr::from_mut(&mut flags).cast();
+        let import = vk::ImportMemoryHostPointerInfoEXT {
+            handle_type: handle_type(),
+            p_host_pointer: at.cast(),
+            p_next: std::ptr::from_mut(&mut flags).cast(),
+            ..Default::default()
+        };
         let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(ty);
@@ -126,8 +128,10 @@ pub(super) fn limits(g: &Gate) -> (u64, u64) {
     let mut tail: *mut std::ffi::c_void = std::ptr::null_mut();
     super::link(&mut tail, &mut host_props);
     super::link(&mut tail, &mut v11);
-    let mut query = vk::PhysicalDeviceProperties2::default();
-    query.p_next = tail;
+    let mut query = vk::PhysicalDeviceProperties2 {
+        p_next: tail,
+        ..Default::default()
+    };
     // SAFETY: locals outlive the call.
     unsafe {
         g.instance

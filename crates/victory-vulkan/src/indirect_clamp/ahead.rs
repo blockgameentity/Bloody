@@ -74,6 +74,7 @@ impl Ahead {
         Ahead::with_tight(switches::pre_once(), switches::pre_ranges(), switches::pre_tight())
     }
 
+    #[allow(dead_code)]
     pub fn with(once: bool, ranges: bool) -> Ahead {
         Ahead::with_tight(once, ranges, false)
     }
@@ -198,6 +199,7 @@ impl Ahead {
         }
     }
 
+    #[allow(dead_code)]
     pub fn work_with(&mut self, command: &Command, may_write: &dyn Fn(u64) -> bool) {
         if !self.ranges {
             return self.fallback_work(command);

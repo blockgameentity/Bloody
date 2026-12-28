@@ -439,7 +439,7 @@ mod tests {
         assert_eq!(dst_stage, vk::PipelineStageFlags2::COMPUTE_SHADER);
         assert_eq!(src_access, vk::AccessFlags2::NONE);
         assert_eq!(dst_access, vk::AccessFlags2::SHADER_READ);
-        assert!(get("barrier_ask_sanitize_all_src") >= base_san_src + 1);
+        assert!(get("barrier_ask_sanitize_all_src") > base_san_src);
 
         // Already-clean stream is borrowed without cloning.
         let mut clean = Stream::new();

@@ -319,7 +319,7 @@ mod tests {
     /// What sharing adds to an import: one hash of the dictionary. Prints the cost.
     #[test]
     fn the_cost_of_one_identity_of_a_two_mib_binary() {
-        let binaries = [Binary { key: vec![7; 20], data: (0..2u32 << 20).map(|i| (i * 31 >> 3) as u8).collect() }];
+        let binaries = [Binary { key: vec![7; 20], data: (0..2u32 << 20).map(|i| ((i * 31) >> 3) as u8).collect() }];
         let best = (0..20)
             .map(|_| {
                 let began = std::time::Instant::now();

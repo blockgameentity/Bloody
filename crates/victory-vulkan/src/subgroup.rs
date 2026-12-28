@@ -22,8 +22,10 @@ pub fn enabled() -> bool {
 /// 32 or 64 on AMD).
 pub fn query_size(instance: &ash::Instance, physical: vk::PhysicalDevice) -> u32 {
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
-    let mut props = vk::PhysicalDeviceProperties2::default();
-    props.p_next = std::ptr::from_mut(&mut subgroup).cast::<std::ffi::c_void>();
+    let mut props = vk::PhysicalDeviceProperties2 {
+        p_next: std::ptr::from_mut(&mut subgroup).cast::<std::ffi::c_void>(),
+        ..Default::default()
+    };
     // SAFETY: `physical` belongs to `instance`, and both property structs
     // outlive the query.
     unsafe { instance.get_physical_device_properties2(physical, &mut props) };

@@ -11,6 +11,7 @@ use crate::stream::{ClearValue, Command, Stream};
 use crate::target_layout::{self, TargetWriter, commit_layouts, with_local_layouts};
 use crate::title_barrier::hb::{self, Access, Accesses, Item, lower_barrier};
 
+#[allow(clippy::too_many_arguments)]
 fn img_bar(
     raw: u64,
     aspect: vk::ImageAspectFlags,
@@ -62,6 +63,7 @@ fn depth_close(raw: u64) -> vk::ImageMemoryBarrier2<'static> {
 
 #[test]
 fn post_rewrite_folds_mixed_color_depth_and_lone_attachment_barriers() {
+    let _guard = attach_general::test_guard();
     attach_general::force(true);
     force(true);
 
@@ -117,6 +119,7 @@ fn post_rewrite_folds_mixed_color_depth_and_lone_attachment_barriers() {
 
 #[test]
 fn preserves_transitions_queue_transfers_and_p_next_chains() {
+    let _guard = attach_general::test_guard();
     attach_general::force(true);
     force(true);
 
@@ -371,6 +374,7 @@ fn parse_stats(log: &[String]) -> RecordedStats {
 
 #[test]
 fn mock_device_eliminates_all_same_layout_images_and_image_only_calls() {
+    let _guard = attach_general::test_guard();
     let mut ring = Ring::new(mock::device(), 2).unwrap();
     let mut cmds = Vec::new();
     for _ in 0..8 {
@@ -424,6 +428,7 @@ fn mock_device_eliminates_all_same_layout_images_and_image_only_calls() {
 
 #[test]
 fn happens_before_holds_for_folded_same_layout_and_open_tracker() {
+    let _guard = attach_general::test_guard();
     attach_general::force(true);
     force(true);
 

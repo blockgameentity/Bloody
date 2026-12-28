@@ -176,6 +176,7 @@ const PLANNED: vk::ImageLayout = vk::ImageLayout::PREINITIALIZED;
 
 impl Slot {
     /// Keeps `steps` (and optional precomputed `clamp_plan`) for the recording that starts from `seed`.
+    #[allow(dead_code)]
     #[cfg(test)]
     pub fn plan(&self, steps: Option<Box<[Step]>>, seed: &mut crate::target_layout::LayoutMap) {
         self.plan_with_clamp(steps, None, seed);
@@ -241,6 +242,10 @@ mod tests {
         crate::target_layout::with_local_layouts(seed, || list.entry_steps()).0
     }
 
+    fn plan_with_entry(lists: &[Stream]) -> Vec<crate::target_layout::LayoutMap> {
+        crate::target_layout::plan_with(|snapshot| Stream::plan_layouts_with_entry(lists, snapshot, true))
+    }
+
     #[test]
     fn a_planned_list_knows_what_the_one_before_left_and_only_that_once() {
         if !enabled() {
@@ -248,13 +253,13 @@ mod tests {
         }
         let uav = barrier(SHADING, UAV, SHADING, UAV);
         let lists = [list(&[uav]), list(&[uav])];
-        let mut seeds = Stream::plan_layouts(&lists).into_iter();
+        let mut seeds = plan_with_entry(&lists).into_iter();
         assert!(taken(&lists[0], seeds.next().unwrap()).is_none(), "nothing is known in front of the first");
         let seed = seeds.next().unwrap();
         assert!(taken(&lists[1].clone(), seed.clone()).is_none(), "a copy was not planned");
         assert_eq!(taken(&lists[1], seed.clone()).map(|s| s.len()), Some(2), "a dispatch, a barrier");
         assert!(taken(&lists[1], seed).is_none(), "recorded again");
-        Stream::plan_layouts(&lists);
+        plan_with_entry(&lists);
         assert!(taken(&lists[1], Default::default()).is_none(), "recorded without a plan");
     }
 
@@ -271,7 +276,7 @@ mod tests {
             .map(|l| matches!(crate::command::sanitize_stream_for_compute(l), std::borrow::Cow::Borrowed(_)))
             .collect();
         assert_eq!(kept, [false, true, true]);
-        let seeds = Stream::plan_layouts(&lists);
+        let seeds = plan_with_entry(&lists);
         let known: Vec<bool> = lists.iter().zip(seeds).map(|(l, s)| taken(l, s).is_some()).collect();
         assert_eq!(known, [false, false, true]);
     }

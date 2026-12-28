@@ -432,7 +432,7 @@ mod tests {
         assert_eq!(byte_size_3d(rgba, 33, 33, 33), Some(33 * 33 * 33 * 4));
         assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 0), Some(8 * 8 * 4 * 4));
         assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 1), Some(4 * 4 * 2 * 4));
-        assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 2), Some(2 * 2 * 1 * 4));
+        assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 2), Some(2 * 2 * 4));
         assert_eq!(level_bytes_3d(rgba, 8, 8, 4, 3), Some(4));
     }
 }

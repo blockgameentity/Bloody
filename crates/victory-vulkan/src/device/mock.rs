@@ -126,16 +126,23 @@ mod stubs {
         if quiet::on() {
             return;
         }
-        let one = |a: *const vk::RenderingAttachmentInfo<'_>| {
-            // SAFETY: null or one attachment. The clear value is a union: its words.
+        let one = |a: *const vk::RenderingAttachmentInfo<'_>, is_depth: bool| {
+            // SAFETY: null or one attachment. Only read the active clear-value union member
+            // (depth/stencil leaves bytes 8..16 uninitialized).
             unsafe { a.as_ref() }.map(|a| {
-                (a.image_view, a.image_layout, a.resolve_mode, a.load_op, a.store_op, unsafe { a.clear_value.color.uint32 })
+                let clear = if is_depth {
+                    let ds = unsafe { a.clear_value.depth_stencil };
+                    [ds.depth.to_bits(), ds.stencil, 0, 0]
+                } else {
+                    unsafe { a.clear_value.color.uint32 }
+                };
+                (a.image_view, a.image_layout, a.resolve_mode, a.load_op, a.store_op, clear)
             })
         };
         // SAFETY: as above.
         let r = unsafe { &*r };
-        let colors: Vec<_> = (0..r.color_attachment_count as usize).map(|i| one(unsafe { r.p_color_attachments.add(i) })).collect();
-        let (depth, stencil) = (one(r.p_depth_attachment), one(r.p_stencil_attachment));
+        let colors: Vec<_> = (0..r.color_attachment_count as usize).map(|i| one(unsafe { r.p_color_attachments.add(i) }, false)).collect();
+        let (depth, stencil) = (one(r.p_depth_attachment, true), one(r.p_stencil_attachment, true));
         log(cb, format!("vkCmdBeginRendering {:?} {:?} {} {colors:?} {depth:?} {stencil:?}", r.flags, r.render_area, r.layer_count));
     }
 

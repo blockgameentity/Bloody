@@ -67,6 +67,7 @@ fn record_both(ring: &mut Ring, streams: &[Stream], in_place: bool) -> Vec<Vec<S
 
 #[test]
 fn recorded_in_place_is_call_for_call_what_the_pool_records() {
+    let _layout = crate::command::attach_general::test_guard();
     let _guard = LAYOUT_TEST_GUARD.lock();
     let mut ring = Ring::new(mock::device(), LISTS as u32).unwrap();
     let mut rng = Rng(0x0520_5eed);
@@ -119,6 +120,7 @@ fn split_fast_aligns_bundle_threshold_and_covers_every_list() {
 
 #[test]
 fn recorded_fast_is_call_for_call_what_the_pool_records() {
+    let _layout = crate::command::attach_general::test_guard();
     let _guard = LAYOUT_TEST_GUARD.lock();
     let mut ring = Ring::new(mock::device(), LISTS as u32).unwrap();
     let mut rng = Rng(0xfa57_0520);

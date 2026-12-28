@@ -29,8 +29,10 @@ pub(super) fn transformed(x: u64) -> u64 {
 impl Gate {
     /// `vkMapMemory2` with `VkMemoryMapPlacedInfoEXT` over the whole of `memory`.
     pub fn map_placed(&self, memory: vk::DeviceMemory, at: *mut u8) -> Result<*mut u8, vk::Result> {
-        let mut placed = vk::MemoryMapPlacedInfoEXT::default();
-        placed.p_placed_address = at.cast();
+        let placed = vk::MemoryMapPlacedInfoEXT {
+            p_placed_address: at.cast(),
+            ..Default::default()
+        };
         let mut info = vk::MemoryMapInfo::default()
             .flags(vk::MemoryMapFlags::PLACED_EXT)
             .memory(memory)
@@ -112,8 +114,10 @@ fn g1_placed_map_of_rebar_memory() {
         return;
     };
     let mut features = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut features).cast();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut features).cast(),
+        ..Default::default()
+    };
     // SAFETY: locals outlive the call.
     unsafe {
         g.instance

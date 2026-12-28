@@ -80,8 +80,10 @@ struct Limits {
 /// The heap's properties as the adapter reports them.
 fn limits(device: &Device) -> Limits {
     let mut p = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
-    let mut q = vk::PhysicalDeviceProperties2::default();
-    q.p_next = std::ptr::from_mut(&mut p).cast();
+    let mut q = vk::PhysicalDeviceProperties2 {
+        p_next: std::ptr::from_mut(&mut p).cast(),
+        ..Default::default()
+    };
     // SAFETY: both are locals that outlive the call, and the extension is
     // enabled (the caller checked `descriptor_heap`).
     unsafe {

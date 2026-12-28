@@ -76,6 +76,7 @@ impl Sharded {
         self.0[at].0.fetch_add(n, Relaxed);
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn add(&self, n: u64) {
         self.add_at(Self::idx(), n);
@@ -465,16 +466,16 @@ mod tests {
         note_sanitize_all(true);
         note_sanitize_all(false);
 
-        assert!(get("barrier_ask_emitted_all_to_all_mem") >= base_mem + 1);
+        assert!(get("barrier_ask_emitted_all_to_all_mem") > base_mem);
         assert!(get("barrier_ask_emitted_all_to_all_scoped") >= base_scoped);
-        assert!(get("barrier_ask_emitted_all_to_all_folded") >= base_folded + 1);
-        assert!(get("barrier_ask_emitted_all_to_all_empty_access") >= base_empty + 1);
-        assert!(get("barrier_ask_emitted_xfer_to_all_all_transfer") >= base_xfer_all + 1);
-        assert!(get("barrier_ask_emitted_xfer_to_all_copy") >= base_xfer_copy + 1);
-        assert!(get("barrier_ask_emitted_xfer_to_all_host") >= base_xfer_host + 1);
-        assert!(get("barrier_ask_emitted_img_all_src") >= base_img_src + 1);
-        assert!(get("barrier_ask_emitted_img_all_dst") >= base_img_dst + 1);
-        assert!(get("barrier_ask_sanitize_all_src") >= base_san_src + 1);
-        assert!(get("barrier_ask_sanitize_all_dst") >= base_san_dst + 1);
+        assert!(get("barrier_ask_emitted_all_to_all_folded") > base_folded);
+        assert!(get("barrier_ask_emitted_all_to_all_empty_access") > base_empty);
+        assert!(get("barrier_ask_emitted_xfer_to_all_all_transfer") > base_xfer_all);
+        assert!(get("barrier_ask_emitted_xfer_to_all_copy") > base_xfer_copy);
+        assert!(get("barrier_ask_emitted_xfer_to_all_host") > base_xfer_host);
+        assert!(get("barrier_ask_emitted_img_all_src") > base_img_src);
+        assert!(get("barrier_ask_emitted_img_all_dst") > base_img_dst);
+        assert!(get("barrier_ask_sanitize_all_src") > base_san_src);
+        assert!(get("barrier_ask_sanitize_all_dst") > base_san_dst);
     }
 }

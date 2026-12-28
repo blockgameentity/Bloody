@@ -5,6 +5,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use super::*;
 
 /// A ring of normal memory standing in for the mapped block; leaked, the pointer is global.
+static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 fn ring() -> usize {
     static RING: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *RING.get_or_init(|| {
@@ -20,6 +22,7 @@ fn slice_at(offset: u32) -> Vec<u8> {
 
 #[test]
 fn the_composed_slice_holds_the_bytes_of_the_slice_built_in_place() {
+    let _serial = SERIAL.lock();
     let words: Vec<(u32, u64)> = vec![
         (0, 0x1122_3344_5566_7788),
         (1, u64::MAX),
@@ -96,6 +99,7 @@ fn random_words(rng: &mut Rng) -> Vec<(u32, u64)> {
 
 #[test]
 fn the_lines_write_leaves_the_bytes_of_the_whole_write() {
+    let _serial = SERIAL.lock();
     PARAMETERS.set(ring());
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut lap = 0;
@@ -155,6 +159,7 @@ fn the_lines_write_leaves_the_bytes_of_the_whole_write() {
 
 #[test]
 fn the_lines_write_touches_only_lines_of_the_old_or_the_new_slice() {
+    let _serial = SERIAL.lock();
     PARAMETERS.set(ring());
     COMPOSE_FORCE.store(1, Relaxed);
     slice_lines::FORCE.store(1, Relaxed);

@@ -367,7 +367,7 @@ fn capture_exact_batches() {
     for p in &pipes {
         let Some(st) = p.stages.first() else { continue };
         let Ok(bytes) = open.blob(&st.spirv) else { continue };
-        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
         let w = writes::scan(&words);
         match (w.pointer, w.image) {
             (true, true) => both += 1,
@@ -459,7 +459,7 @@ fn capture_precise_batches() {
     for p in open.meta.pipelines.iter().filter(|p| p.compute).cloned().collect::<Vec<_>>() {
         let Some(st) = p.stages.first() else { continue };
         let Ok(bytes) = open.blob(&st.spirv) else { continue };
-        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
         writing.insert(p.handle, writes::scan(&words).any());
         let l = names.get(p.label.trim_start_matches("compute:")).cloned().unwrap_or_default();
         producer.insert(p.handle, l.is_empty() || l.contains("meshlet_culling") || l.contains("instanceculling") || l.contains("indirectargs"));

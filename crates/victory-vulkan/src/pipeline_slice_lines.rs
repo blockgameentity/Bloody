@@ -62,7 +62,7 @@ pub(super) fn entry(idx: usize) -> &'static AtomicU32 {
 #[inline]
 pub(super) fn lines_of(staged: &[u64; WORDS]) -> u32 {
     let mut mask = 0;
-    for (i, line) in staged.chunks_exact(LINE_WORDS).enumerate() {
+    for (i, line) in staged.as_chunks::<LINE_WORDS>().0.iter().enumerate() {
         mask |= u32::from(line.iter().fold(0, |a, w| a | w) != 0) << i;
     }
     mask

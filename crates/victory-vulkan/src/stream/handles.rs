@@ -97,7 +97,6 @@ pub fn viewport(rect: [f32; 6]) -> ash::vk::Viewport {
 
 /// A format from the number `Image::format_bits` answers.
 pub fn format(bits: i32) -> ash::vk::Format {
-    use ash::vk::Handle as _;
     ash::vk::Format::from_raw(bits)
 }
 

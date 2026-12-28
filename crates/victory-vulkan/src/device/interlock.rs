@@ -26,8 +26,10 @@ pub fn query(instance: &ash::Instance, physical: vk::PhysicalDevice, available: 
         return Offered::default();
     }
     let mut f = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut f).cast();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut f).cast(),
+        ..Default::default()
+    };
     // SAFETY: `physical` belongs to `instance`; `f` outlives the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
     Offered {

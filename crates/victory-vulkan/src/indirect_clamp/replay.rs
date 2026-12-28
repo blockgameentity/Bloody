@@ -46,7 +46,7 @@ struct ChunkPlan<'p> {
     missing: Vec<Missing<'p>>,
     missing_bytes: u64,
     resolved: Vec<Resolved>,
-    batches: SmallVec<[(usize, &'p Batch, usize, usize, bool); 4]>,
+    #[allow(clippy::type_complexity)] batches: SmallVec<[(usize, &'p Batch, usize, usize, bool); 4]>,
     dedup_groups: u64,
     dedup_batches: u64,
 }
@@ -382,7 +382,7 @@ impl<'p> Replay<'p> {
         let pre = self.drain(&placed, dirty);
         self.emit_pre_barrier(commands, pre, pending);
         let mut active_groups: Vec<ActiveGroup<'p>> = Vec::new();
-        let mut ranges: SmallVec<[(usize, &'p Batch, u64, usize, usize); 4]> = SmallVec::new();
+        #[allow(clippy::type_complexity)] let mut ranges: SmallVec<[(usize, &'p Batch, u64, usize, usize); 4]> = SmallVec::new();
         for &(b, batch, (base, _)) in &placed {
             let start = active_groups.len();
             for g in &batch.groups {
@@ -452,7 +452,7 @@ impl<'p> Replay<'p> {
             return self.run_chunk_plain(commands, res, chunk, dirty, pending);
         }
         let mut active_groups: Vec<ActiveGroup<'p>> = Vec::with_capacity(plan.missing.len());
-        let mut batch_meta: SmallVec<[(usize, &'p Batch, usize, usize, Option<u64>); 4]> = SmallVec::new();
+        #[allow(clippy::type_complexity)] let mut batch_meta: SmallVec<[(usize, &'p Batch, usize, usize, Option<u64>); 4]> = SmallVec::new();
         let mut placed_for_drain: SmallVec<[Placed<'p>; 4]> = SmallVec::new();
         for &(b, batch, start, end, has_hit) in &plan.batches {
             let g_start = active_groups.len();

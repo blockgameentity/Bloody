@@ -141,8 +141,8 @@ pub fn build(ranges: &[(u64, u64)]) -> Vec<u32> {
     let mut next_w = 0usize;
     for &(base, end) in ranges {
         let ws = words_of(base, end);
-        for w in ws.start.max(next_w)..ws.end {
-            out[w] = word_with_cursor(ranges, w, &mut cursor);
+        for (w, slot) in out.iter_mut().enumerate().take(ws.end).skip(ws.start.max(next_w)) {
+            *slot = word_with_cursor(ranges, w, &mut cursor);
         }
         next_w = next_w.max(ws.end);
     }

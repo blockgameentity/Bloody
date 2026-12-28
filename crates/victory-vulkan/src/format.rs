@@ -43,7 +43,7 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
         15 | 16 => F::R32G32_SFLOAT,
         17 => F::R32G32_UINT,
         18 => F::R32G32_SINT,
-        19 | 20 | 21 | 22 => F::D32_SFLOAT_S8_UINT,
+        19..=22 => F::D32_SFLOAT_S8_UINT,
         23 | 24 => F::A2B10G10R10_UNORM_PACK32,
         25 => F::A2B10G10R10_UINT_PACK32,
         26 => F::B10G11R11_UFLOAT_PACK32,
@@ -61,7 +61,7 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
         41 => F::R32_SFLOAT,
         42 => F::R32_UINT,
         43 => F::R32_SINT,
-        44 | 45 | 46 | 47 => F::D24_UNORM_S8_UINT,
+        44..=47 => F::D24_UNORM_S8_UINT,
         48 | 49 => F::R8G8_UNORM,
         50 => F::R8G8_UINT,
         51 => F::R8G8_SNORM,
@@ -107,7 +107,7 @@ pub fn from_console(value: u32) -> Option<vk::Format> {
         // so `D24_UNORM_S8_UINT` stands in (matching `victory-gpu`'s `pc_format`:
         // 118->45, 119->46, 120->47), preserving UNORM depth + 8-bit stencil
         // semantics and dual-plane `depth_view`/`stencil_view` sampling.
-        118 | 119 | 120 => F::D24_UNORM_S8_UINT,
+        118..=120 => F::D24_UNORM_S8_UINT,
         // 0 is UNKNOWN; 39 (`R32_TYPELESS`) and 53 (`R16_TYPELESS`) depend on
         // `ALLOW_DEPTH_STENCIL` via `from_console_for_flags`; 89 is XR-bias;
         // the rest (video, palettized) are not ones this backend makes an image of.
@@ -264,7 +264,6 @@ pub fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
 /// Whether `vkCmdCopyImage` between raw Vulkan formats `from` and `to` has
 /// matching aspects, texel blocks of one size and no cross-format depth/stencil copy.
 pub fn copy_image_formats_compatible(from: i32, to: i32) -> bool {
-    use ash::vk::Handle as _;
     let a = aspect(vk::Format::from_raw(from));
     let b = aspect(vk::Format::from_raw(to));
     if a == vk::ImageAspectFlags::COLOR && b == vk::ImageAspectFlags::COLOR {
@@ -299,11 +298,9 @@ pub fn to_console(format: vk::Format) -> Option<u32> {
     (0..=u32::from(u16::MAX))
         .filter(|value| !TYPELESS.contains(value))
         .find(|value| from_console(*value) == Some(format))
-        .map(|v| v as u32)
         .or_else(|| {
             (0..=u32::from(u16::MAX))
                 .find(|v| from_console(*v) == Some(format))
-                .map(|v| v as u32)
         })
 }
 
@@ -633,7 +630,6 @@ pub enum TexelKind {
 /// Takes the number and not the `vk::Format` so a caller that recorded the
 /// number asks without naming an `ash` type.
 pub fn texel_kind(bits: i32) -> TexelKind {
-    use ash::vk::Handle as _;
     use vk::Format as F;
     let format = vk::Format::from_raw(bits);
     if is_integer(format) {
@@ -683,7 +679,6 @@ pub fn texel_kind(bits: i32) -> TexelKind {
 /// red, so a dump that took whichever channel came first would show two of the
 /// three as a black sheet.
 pub fn channels(bits: i32) -> &'static [u8] {
-    use ash::vk::Handle as _;
     use vk::Format as F;
     match vk::Format::from_raw(bits) {
         F::A8_UNORM => &[3],
@@ -697,7 +692,6 @@ pub fn channels(bits: i32) -> &'static [u8] {
 
 /// A format's Vulkan name from its number, for a dump's index page.
 pub fn name(bits: i32) -> String {
-    use ash::vk::Handle as _;
     format!("{:?}", vk::Format::from_raw(bits))
 }
 
@@ -707,10 +701,9 @@ pub fn name(bits: i32) -> String {
 /// names one here without depending on `ash` itself.
 pub mod numbers {
     use ash::vk::Format as F;
-    use ash::vk::Handle as _;
 
     fn bits(format: F) -> i32 {
-        format.as_raw() as i32
+        format.as_raw()
     }
     pub fn r8_unorm() -> i32 {
         bits(F::R8_UNORM)
@@ -775,11 +768,10 @@ pub mod numbers {
 #[cfg(test)]
 mod texel_kind_tests {
     use super::*;
-    use ash::vk::Handle as _;
 
     #[test]
     fn a_targets_kind_is_read_from_its_format_number() {
-        let kind = |f: vk::Format| texel_kind(f.as_raw() as i32);
+        let kind = |f: vk::Format| texel_kind(f.as_raw());
         assert_eq!(kind(vk::Format::R8G8B8A8_UNORM), TexelKind::Color);
         assert_eq!(kind(vk::Format::B8G8R8A8_SRGB), TexelKind::Color);
         assert_eq!(kind(vk::Format::R16G16B16A16_SFLOAT), TexelKind::ColorFloat);
@@ -803,8 +795,7 @@ mod texel_kind_tests {
 
     #[test]
     fn a_single_channel_target_is_split_by_the_channel_that_carries_it() {
-        use ash::vk::Handle as _;
-        let has = |f: vk::Format| channels(f.as_raw() as i32);
+        let has = |f: vk::Format| channels(f.as_raw());
         // A glyph atlas is alpha; a shadow map and an AO buffer are red.
         assert_eq!(has(vk::Format::A8_UNORM), &[3]);
         assert_eq!(has(vk::Format::R8_UNORM), &[0]);
@@ -816,14 +807,13 @@ mod texel_kind_tests {
 
     #[test]
     fn a_named_number_is_the_number_ash_gives() {
-        use ash::vk::Handle as _;
         assert_eq!(
             numbers::r8g8b8a8_unorm(),
-            vk::Format::R8G8B8A8_UNORM.as_raw() as i32
+            vk::Format::R8G8B8A8_UNORM.as_raw()
         );
         assert_eq!(
             numbers::d32_sfloat(),
-            vk::Format::D32_SFLOAT.as_raw() as i32
+            vk::Format::D32_SFLOAT.as_raw()
         );
         // And it reads back as the kind it names, which is why they exist.
         assert_eq!(texel_kind(numbers::r8g8b8a8_unorm()), TexelKind::Color);

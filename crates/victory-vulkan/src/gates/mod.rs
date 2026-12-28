@@ -110,6 +110,7 @@ pub(crate) struct Gate {
     pub mem: vk::PhysicalDeviceMemoryProperties,
     /// Which of the asked extensions the adapter listed (all of them, or the
     /// gate is skipped).
+    #[allow(dead_code)]
     pub name: &'static str,
 }
 
@@ -214,7 +215,7 @@ impl Gate {
         family: u32,
         extensions: &[&'static CStr],
     ) -> Result<ash::Device, vk::Result> {
-        let want = |name: &CStr| extensions.iter().any(|e| *e == name);
+        let want = |name: &CStr| extensions.contains(&name);
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut v14 = vk::PhysicalDeviceVulkan14Features::default();
@@ -234,8 +235,10 @@ impl Gate {
         if want(vk::KHR_SHADER_UNTYPED_POINTERS_NAME) {
             link(&mut tail, &mut untyped);
         }
-        let mut query = vk::PhysicalDeviceFeatures2::default();
-        query.p_next = tail;
+        let mut query = vk::PhysicalDeviceFeatures2 {
+            p_next: tail,
+            ..Default::default()
+        };
         // SAFETY: the chain is locals that outlive the call.
         unsafe { instance.get_physical_device_features2(physical, &mut query) };
         let offered = query.features;
@@ -269,14 +272,20 @@ impl Gate {
             .maintenance5(v14.maintenance5 == vk::TRUE)
             .host_image_copy(v14.host_image_copy == vk::TRUE)
             .push_descriptor(v14.push_descriptor == vk::TRUE);
-        let mut eplaced = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
-        eplaced.memory_map_placed = placed.memory_map_placed;
-        eplaced.memory_map_range_placed = placed.memory_map_range_placed;
-        eplaced.memory_unmap_reserve = placed.memory_unmap_reserve;
-        let mut eheap = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
-        eheap.descriptor_heap = heap.descriptor_heap;
-        let mut euntyped = vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR::default();
-        euntyped.shader_untyped_pointers = untyped.shader_untyped_pointers;
+        let mut eplaced = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT {
+            memory_map_placed: placed.memory_map_placed,
+            memory_map_range_placed: placed.memory_map_range_placed,
+            memory_unmap_reserve: placed.memory_unmap_reserve,
+            ..Default::default()
+        };
+        let mut eheap = vk::PhysicalDeviceDescriptorHeapFeaturesEXT {
+            descriptor_heap: heap.descriptor_heap,
+            ..Default::default()
+        };
+        let mut euntyped = vk::PhysicalDeviceShaderUntypedPointersFeaturesKHR {
+            shader_untyped_pointers: untyped.shader_untyped_pointers,
+            ..Default::default()
+        };
         let mut tail: *mut c_void = std::ptr::null_mut();
         link(&mut tail, &mut e12);
         link(&mut tail, &mut e13);
@@ -493,8 +502,10 @@ impl Drop for Gate {
 /// GLSL to SPIR-V with `glslangValidator`, or `None` when it is not on `PATH`.
 pub(crate) fn glsl(source: &str, stage: &str) -> Option<Vec<u32>> {
     use std::process::{Command, Stdio};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out = std::env::temp_dir().join(format!(
-        "victory-gate-{}-{:x}.spv",
+        "victory-gate-{}-{seq}-{:x}.spv",
         std::process::id(),
         source.len()
             ^ source
@@ -529,8 +540,10 @@ pub(crate) fn glsl(source: &str, stage: &str) -> Option<Vec<u32>> {
     let _ = std::fs::remove_file(&out);
     Some(
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect(),
     )
 }

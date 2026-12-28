@@ -147,6 +147,7 @@ impl<T> Graveyard<T> {
         Graveyard { items: Vec::new() }
     }
 
+    #[allow(dead_code)]
     pub(super) fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

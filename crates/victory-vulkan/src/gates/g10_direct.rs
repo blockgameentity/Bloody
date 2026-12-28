@@ -146,7 +146,7 @@ fn g10_the_window_folds_every_address_into_itself() {
     let wild: Vec<u64> = vec![
         0, 8, 0x1_0000, k.wrapping_sub(8), k, k + 8, k + last, k + last + page - 8, k + WINDOW - 8, k + WINDOW,
         k + WINDOW + 24, k + WINDOW + PAD, 0x7e8f_49e7_6000, 0xdead_0000_0000_1230, 0x1813_f800_0092_62f8,
-        k + (WINDOW / 2), u64::MAX & !7, k + 3 * page,
+        k + (WINDOW / 2), !7, k + 3 * page,
     ];
     let n = wild.len();
     let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;

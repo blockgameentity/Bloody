@@ -89,7 +89,7 @@ pub(crate) fn offered(instance: &ash::Instance, physical: vk::PhysicalDevice, me
     let core = query.features.pipeline_statistics_query == vk::TRUE;
     let offered = Offered { core, mesh: core && mesh_shader && mesh.mesh_shader_queries == vk::TRUE };
     tracing::info!(every = every(), statistics = offered.core, mesh = offered.mesh, "draw stats: query features");
-    GRANTED.store(u8::from(offered.core) * CORE | u8::from(offered.mesh) * MESH, Ordering::Relaxed);
+    GRANTED.store((u8::from(offered.core) * CORE) | (u8::from(offered.mesh) * MESH), Ordering::Relaxed);
     offered
 }
 

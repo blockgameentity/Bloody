@@ -148,7 +148,7 @@ impl Image {
         // view format(s) so NVIDIA preserves hardware lossless DCC compression
         // (default ON; `VICTORY_DCC_FORMAT_LIST=0` opts out).
         let dcc_formats: [vk::Format; 2];
-        let mut format_list = vk::ImageFormatListCreateInfo::default();
+        let mut format_list;
         let mut format_listed = false;
         if description.block_view_compatible
             && !description.mutable_format
@@ -176,8 +176,10 @@ impl Image {
             let sized = reqs_cache::get_or_query(key, || {
                 let ask = vk::DeviceImageMemoryRequirements::default().create_info(&info);
                 let mut dedicated = vk::MemoryDedicatedRequirements::default();
-                let mut out = vk::MemoryRequirements2::default();
-                out.p_next = std::ptr::from_mut(&mut dedicated).cast();
+                let mut out = vk::MemoryRequirements2 {
+                    p_next: std::ptr::from_mut(&mut dedicated).cast(),
+                    ..Default::default()
+                };
                 // SAFETY: `ask` names a create info that outlives the call and
                 // `out` (with `dedicated` behind it) is a local that does too.
                 unsafe {
@@ -392,7 +394,6 @@ impl Image {
 
     /// Its format as the number Vulkan gives it, likewise.
     pub fn format_bits(&self) -> i32 {
-        use ash::vk::Handle as _;
         self.description.format.as_raw()
     }
 

@@ -65,7 +65,7 @@ fn g24_heap_and_window_dispatches_stay_in_bounds() {
         assert!(bytes <= PLAIN_DST && PLAIN_DST + bytes <= PLAIN);
     }
     // The window binds one object; the transform stays in it.
-    assert!(WINDOW_AT % OBJECT == 0 && WINDOW_AT + OBJECT <= WINDOW);
+    const { assert!(WINDOW_AT.is_multiple_of(OBJECT) && WINDOW_AT + OBJECT <= WINDOW) };
     assert!(DST + u64::from(WORDS) * 8 <= OBJECT);
 }
 

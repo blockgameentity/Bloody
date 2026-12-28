@@ -13,8 +13,10 @@ fn query_pipeline_binary(
         return false;
     }
     let mut binaries = vk::PhysicalDevicePipelineBinaryFeaturesKHR::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut binaries).cast::<std::ffi::c_void>();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut binaries).cast::<std::ffi::c_void>(),
+        ..Default::default()
+    };
     // SAFETY: `physical` belongs to `instance`, and the feature structs live
     // across this query.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
@@ -30,8 +32,10 @@ fn query_mesh_shader(
         return false;
     }
     let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut mesh).cast::<std::ffi::c_void>();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut mesh).cast::<std::ffi::c_void>(),
+        ..Default::default()
+    };
     // SAFETY: `physical` belongs to `instance`, and the feature structs live
     // across this query.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
@@ -47,8 +51,10 @@ fn query_descriptor_buffer(
         return false;
     }
     let mut desc_buf = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut desc_buf).cast::<std::ffi::c_void>();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut desc_buf).cast::<std::ffi::c_void>(),
+        ..Default::default()
+    };
     // SAFETY: `physical` belongs to `instance`, and `desc_buf` outlives the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
     desc_buf.descriptor_buffer == vk::TRUE
@@ -64,8 +70,10 @@ fn query_descriptor_heap(
         return false;
     }
     let mut heap = vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut heap).cast::<std::ffi::c_void>();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut heap).cast::<std::ffi::c_void>(),
+        ..Default::default()
+    };
     // SAFETY: `physical` came from `instance`, and `heap` outlives the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
     heap.descriptor_heap == vk::TRUE

@@ -311,6 +311,7 @@ impl TimestampPool {
     /// [`resolve`](Self::resolve), plus the buffer's first and last mark in
     /// GPU nanoseconds (`None` with fewer than two marks): what the queue
     /// timeline (`victory-gpu::queue_timeline`) compares across submissions.
+    #[allow(clippy::type_complexity)]
     pub fn resolve_span(&self) -> Option<(Vec<(u64, f64)>, Option<(u64, u64)>)> {
         let mut scratch = Vec::new();
         let (times, span) = self.resolve_into(&mut scratch)?;
@@ -319,6 +320,7 @@ impl TimestampPool {
 
     /// Reads into caller-owned storage shared across sequential pool reads.
     /// Only the written prefix contributes intervals, even after a larger buffer.
+    #[allow(clippy::type_complexity)]
     pub fn resolve_into<'a>(
         &'a self,
         scratch: &'a mut Vec<u64>,
@@ -405,11 +407,18 @@ mod tests {
         use victory_core::ab::live::{self, Live};
         // The variable is not set in tests: an arm turns nothing on.
         if mode() == Mode::Off {
+            let _guard = crate::command::attach_general::test_guard();
+            struct ResetLive;
+            impl Drop for ResetLive {
+                fn drop(&mut self) {
+                    live::set(Live::GpuTimestamps, None);
+                    live::latch();
+                }
+            }
+            let _reset = ResetLive;
             live::set(Live::GpuTimestamps, Some(live::MARKS_PER_BIND));
             live::latch();
             assert_eq!(recording_mode(), Mode::Off);
-            live::set(Live::GpuTimestamps, None);
-            live::latch();
         }
     }
 

@@ -282,7 +282,7 @@ mod tests {
         assert_eq!(footprint(64), 128);
         assert_eq!(footprint(1), 128);
         assert_eq!(footprint(320), 384);
-        assert!(footprint(7) % ALIGN == 0 && footprint(7) >= 7 + PAD);
+        assert!(footprint(7).is_multiple_of(ALIGN) && footprint(7) >= 7 + PAD);
     }
 
     #[test]

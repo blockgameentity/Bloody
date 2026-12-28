@@ -340,7 +340,7 @@ fn fast_binds_only_preserves_page_table_and_leaves_unbinds_for_worker() {
     f.queue(|q| q.push_tile(bind(1, 1, 0)));
     assert!(f.gate().before_submit_fast(|take| f.flush(take, [0; 2], [1, 0], |_, _| {}), || {}).is_some());
     // Queue both a plain unbind of page 1 and a new bind of page 2.
-    f.queue(|q| q.queued_unbinds.push((1 * P, P, 1)));
+    f.queue(|q| q.queued_unbinds.push((P, P, 1)));
     f.queue(|q| q.push_tile(bind(2, 2, 7)));
     let sent = f.gate().before_submit_fast(|take| {
         assert_eq!(take, Take::BindsOnly);

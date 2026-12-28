@@ -69,8 +69,10 @@ impl TexCacheKey {
 /// `VkPhysicalDeviceHostImageCopyProperties`.
 pub fn optimal_tiling_uuid(device: &Device) -> [u8; 16] {
     let mut hic = vk::PhysicalDeviceHostImageCopyProperties::default();
-    let mut props2 = vk::PhysicalDeviceProperties2::default();
-    props2.p_next = std::ptr::from_mut(&mut hic).cast();
+    let mut props2 = vk::PhysicalDeviceProperties2 {
+        p_next: std::ptr::from_mut(&mut hic).cast(),
+        ..Default::default()
+    };
     // SAFETY: `physical()` belongs to `instance()`, and `hic` outlives the call.
     unsafe {
         device

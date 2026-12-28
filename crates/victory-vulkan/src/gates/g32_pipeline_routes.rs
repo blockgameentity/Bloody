@@ -360,8 +360,10 @@ fn with_callbacks(r: &Rig, shared: &Shared, m: &ShaderModule, callbacks: &vk::Al
         stage_info.p_next = std::ptr::from_mut(smci).cast::<c_void>();
     }
     let info = vk::ComputePipelineCreateInfo::default().flags(r.layout.pipeline_create_flags()).stage(stage_info).layout(r.layout.handle());
-    let mut keyed = vk::PipelineCreateInfoKHR::default();
-    keyed.p_next = std::ptr::from_ref(&info).cast::<c_void>().cast_mut();
+    let keyed = vk::PipelineCreateInfoKHR {
+        p_next: std::ptr::from_ref(&info).cast::<c_void>().cast_mut(),
+        ..Default::default()
+    };
     let mut chained = info;
     let raw = r.dev.device().clone();
     let mut make = |p_next: *const c_void, _: bool| {

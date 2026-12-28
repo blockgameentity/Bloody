@@ -64,8 +64,8 @@ mod tests {
 
     #[test]
     fn the_word_fits_every_device_and_meets_no_other_push() {
-        assert!(QUAD_MASK_OFFSET + 4 <= super::super::PUSH_CONSTANT_BYTES);
-        assert!(QUAD_MASK_OFFSET + 4 <= crate::wg_fold::X_PUSH_OFFSET);
+        const { assert!(QUAD_MASK_OFFSET + 4 <= super::super::PUSH_CONSTANT_BYTES) };
+        const { assert!(QUAD_MASK_OFFSET + 4 <= crate::wg_fold::X_PUSH_OFFSET) };
         assert_eq!(word_of(QUAD_MASK_STAGES, QUAD_MASK_OFFSET, &[5]), Some(5));
         assert_eq!(word_of(vk::ShaderStageFlags::ALL, crate::wg_fold::X_PUSH_OFFSET, &[5]), None);
         assert_eq!(word_of(QUAD_MASK_STAGES, QUAD_MASK_OFFSET, &[5, 6]), None);

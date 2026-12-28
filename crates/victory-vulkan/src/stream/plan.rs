@@ -18,11 +18,19 @@ impl Stream {
         entry: bool,
     ) -> Vec<crate::target_layout::LayoutMap> {
         // `VICTORY_BARRIER_ENTRY`: what each list may take as ordered already goes along.
-        let mut tail = (entry
+        let use_entry = entry
             && crate::title_barrier::entry::enabled()
             && crate::barrier_ranges::active_mode() == crate::barrier_ranges::Mode::Off
-            && !crate::barrier_ranges::enhanced::enabled())
-            .then(crate::title_barrier::entry::Tail::default);
+            && !crate::barrier_ranges::enhanced::enabled();
+        Self::plan_layouts_with_entry(streams, snapshot, use_entry)
+    }
+
+    pub(crate) fn plan_layouts_with_entry(
+        streams: &[Stream],
+        snapshot: &mut crate::target_layout::LayoutSnapshot<'_>,
+        use_entry: bool,
+    ) -> Vec<crate::target_layout::LayoutMap> {
+        let mut tail = use_entry.then(crate::title_barrier::entry::Tail::default);
         streams
             .iter()
             .map(|stream| {

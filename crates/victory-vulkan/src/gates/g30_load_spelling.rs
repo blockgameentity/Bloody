@@ -182,7 +182,7 @@ fn round(g: &Gate, on: &Shared, period: f64, kernels: &[Kernel], order: &[usize]
     let mut t = vec![0u64; count as usize];
     // SAFETY: every query was written by the finished submission above.
     unsafe { g.device.get_query_pool_results(on.queries, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.expect("timestamps");
-    t.chunks_exact(2).map(|p| p[1].saturating_sub(p[0]) as f64 * period).collect()
+    t.as_chunks::<2>().0.iter().map(|p| p[1].saturating_sub(p[0]) as f64 * period).collect()
 }
 
 /// Lower quartile, median, upper quartile.

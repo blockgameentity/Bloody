@@ -282,8 +282,10 @@ pub(super) fn query(
     link!(has(vk::KHR_COMPUTE_SHADER_DERIVATIVES_NAME), deriv);
     link!(has(vk::KHR_MAINTENANCE8_NAME), m8);
     link!(victory_shader::emit::vk_memory_model(), memory_model);
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = tail;
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: tail,
+        ..Default::default()
+    };
     // SAFETY: a physical device the caller's instance listed; the chain is
     // locals that outlive the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
@@ -438,6 +440,21 @@ impl Chain {
     }
 }
 
+/// Whether the adapter offers `robustImageAccess2` (an out-of-range texel
+/// fetch reads zero), asked of `VK_EXT_robustness2`'s feature struct.
+pub(super) fn robust_image_access2(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut robust).cast::<c_void>(),
+        ..Default::default()
+    };
+    // SAFETY: a physical device the caller's instance listed; `robust` is a
+    // local that outlives the call.
+    unsafe { instance.get_physical_device_features2(physical, &mut query) };
+    robust.robust_image_access2 == vk::TRUE
+        && !std::env::var_os("VICTORY_EXTRAS").is_some_and(|v| v == "0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,17 +485,4 @@ mod tests {
         assert!(names.contains(&vk::EXT_MEMORY_PRIORITY_NAME));
         assert!(names.contains(&vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME));
     }
-}
-
-/// Whether the adapter offers `robustImageAccess2` (an out-of-range texel
-/// fetch reads zero), asked of `VK_EXT_robustness2`'s feature struct.
-pub(super) fn robust_image_access2(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
-    let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut robust).cast::<c_void>();
-    // SAFETY: a physical device the caller's instance listed; `robust` is a
-    // local that outlives the call.
-    unsafe { instance.get_physical_device_features2(physical, &mut query) };
-    robust.robust_image_access2 == vk::TRUE
-        && !std::env::var_os("VICTORY_EXTRAS").is_some_and(|v| v == "0")
 }

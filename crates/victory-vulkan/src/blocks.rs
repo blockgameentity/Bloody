@@ -214,8 +214,8 @@ static POOL_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("blo
 static GATE_WAIT: crate::waitstat::Stat = crate::waitstat::Stat::lock_named("block_create_gate");
 /// `vkAllocateMemory` of a whole new image block (`dur.block_alloc.*`).
 static BLOCK_ALLOC: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("block_alloc");
-static CREATE_GATES: [Mutex<()>; vk::MAX_MEMORY_TYPES as usize] =
-    [const { Mutex::new(()) }; vk::MAX_MEMORY_TYPES as usize];
+static CREATE_GATES: [Mutex<()>; vk::MAX_MEMORY_TYPES] =
+    [const { Mutex::new(()) }; vk::MAX_MEMORY_TYPES];
 
 fn create_gate_for(memory_type: u32) -> &'static Mutex<()> {
     let idx = (memory_type as usize).min(CREATE_GATES.len() - 1);

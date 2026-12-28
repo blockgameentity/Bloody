@@ -213,6 +213,7 @@ fn guard_table(f: &Fixture<'_>, ranges: Vec<(u64, u64)>) -> Result<Buf, String> 
 }
 
 /// Microseconds per dispatch of `runs` timed command buffers, each `reps` dispatches with a barrier between them.
+#[allow(clippy::too_many_arguments)]
 fn time_us(dev: &Device, layout: &Layout, bound: &Bound, pipe: &Pipeline, off: u32, groups: u32, reps: u32, runs: u32, period_ns: f64) -> Result<Vec<f64>, String> {
     let qp = unsafe { dev.device().create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2), None) }.map_err(|e| e.to_string())?;
     let (pool, fence) = (dev.pool()?, unsafe { dev.device().create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| e.to_string())?);

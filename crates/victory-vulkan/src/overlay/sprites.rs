@@ -123,11 +123,11 @@ fn bleed(rgba: &mut [u8], x0: u32, y0: u32, w: u32, h: u32) {
                     n += 1;
                 }
             }
-            if n > 0 {
+            if let [Some(r), Some(g), Some(b)] = sum.map(|c| c.checked_div(n)) {
                 let i = at(x, y);
-                for c in 0..3 {
-                    rgba[i + c] = (sum[c] / n) as u8;
-                }
+                rgba[i] = r as u8;
+                rgba[i + 1] = g as u8;
+                rgba[i + 2] = b as u8;
             }
         }
     }
@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn transparent_pixels_take_their_neighbours_colour() {
-        let mut px = vec![0u8; 3 * 1 * 4];
+        let mut px = vec![0u8; 3 * 4];
         px[0..4].copy_from_slice(&[200, 100, 50, 255]);
         let s = SpriteSheet::pack(&[SpriteImage { name: "x".into(), width: 3, height: 1, rgba: &px }]);
         let e = s.get("x").unwrap();

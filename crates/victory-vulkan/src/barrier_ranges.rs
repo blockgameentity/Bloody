@@ -349,6 +349,7 @@ pub fn is_judged(command: &Command) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn is_judged_with(command: &Command, tight: bool) -> bool {
     is_judged_v2(command, tight, false)
 }
@@ -438,6 +439,7 @@ pub fn plan(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> 
     )
 }
 
+#[cfg(test)]
 pub(crate) fn plan_with(
     commands: &[Command],
     enabled: impl Fn(&Command, usize) -> bool,

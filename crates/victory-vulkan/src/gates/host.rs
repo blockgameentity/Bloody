@@ -94,6 +94,7 @@ pub fn maps_line(addr: u64) -> Option<String> {
 }
 
 /// Resident set in KiB from `/proc/self/statm`.
+#[allow(dead_code)]
 pub fn rss_kib() -> u64 {
     let text = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     text.split_whitespace()

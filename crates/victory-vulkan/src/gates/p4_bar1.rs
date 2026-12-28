@@ -452,8 +452,10 @@ fn p4_bar1_per_image_or_per_block() {
         return;
     };
     let mut v14 = vk::PhysicalDeviceVulkan14Features::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut v14).cast();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut v14).cast(),
+        ..Default::default()
+    };
     // SAFETY: locals outlive the call.
     unsafe {
         g.instance

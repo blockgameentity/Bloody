@@ -502,7 +502,7 @@ pub(super) fn write_slice_with_lap(words: &[(u32, u64)]) -> (u32, u64) {
     let idx = turn % PARAMETERS_SLICES;
     let lap = turn / PARAMETERS_SLICES;
     let byte_offset = (idx * PARAMETERS_SLICE_BYTES) as usize;
-    let seq_index = u64::from(idx);
+    let seq_index = idx;
     if fast {
         crate::stats::slice_written_fast(seq_index, lap, clean_claim);
     } else {

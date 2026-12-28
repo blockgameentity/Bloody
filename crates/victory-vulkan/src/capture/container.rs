@@ -426,6 +426,8 @@ mod stream_tests {
 
     #[test]
     fn a_streamed_section_round_trips_and_a_failed_one_leaves_no_trace() {
+        #[cfg(target_os = "linux")]
+        let _rss_guard = crate::cache_io::tests::RSS_TEST_LOCK.lock();
         let mut w = Writer::new(Cursor::new(Vec::new()), 1 << 30).unwrap();
         w.section_stream("big", 20 << 20, fill).unwrap();
         let bad = w.section_stream("bad", 20 << 20, |at, b| if at >= 8 << 20 { Err("gone".into()) } else { fill(at, b) });
@@ -449,13 +451,15 @@ mod stream_tests {
     /// 2 GiB written and read back with the process's peak RSS growing by a small fraction of that.
     #[test]
     fn two_gib_streams_through_bounded_memory() {
+        #[cfg(target_os = "linux")]
+        let _rss_guard = crate::cache_io::tests::RSS_TEST_LOCK.lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.vcap");
         let file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
         let before = hwm_kib();
         let mut w = Writer::new(file, 4 << 30).unwrap();
         for i in 0..8 {
-            w.section_stream(&format!("mem/{i}"), 256 << 20, |at, b| fill(at, b)).unwrap();
+            w.section_stream(&format!("mem/{i}"), 256 << 20, fill).unwrap();
         }
         assert_eq!(w.raw_total(), 2 << 30);
         let (_, out) = w.finish().unwrap();

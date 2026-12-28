@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
-use ash::vk::{self, AccessFlags2 as A, PipelineStageFlags2 as S};
+use ash::vk::{self, AccessFlags2 as A};
 use smallvec::SmallVec;
 use victory_blood::record_fast as blood;
 
@@ -210,6 +210,7 @@ pub(crate) fn ranges_merge_into(dst: &mut Vec<Range>, other: &[Range], max_inter
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash::vk::PipelineStageFlags2 as S;
 
     #[test]
     fn reduce_globals_matches_reference_order() {

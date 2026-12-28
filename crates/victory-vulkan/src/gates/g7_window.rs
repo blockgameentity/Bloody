@@ -72,12 +72,14 @@ impl Gate {
                 props.memory_type_bits
             )
         })?;
-        let mut import = vk::ImportMemoryHostPointerInfoEXT::default();
-        import.handle_type = host_handle();
-        import.p_host_pointer = at.cast();
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        import.p_next = std::ptr::from_mut(&mut flags).cast();
+        let import = vk::ImportMemoryHostPointerInfoEXT {
+            handle_type: host_handle(),
+            p_host_pointer: at.cast(),
+            p_next: std::ptr::from_mut(&mut flags).cast(),
+            ..Default::default()
+        };
         let mut alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(ty);

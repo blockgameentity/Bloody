@@ -521,7 +521,7 @@ impl Buffer {
         }
 
         Ok(Buffer {
-            device: crate::device::DeviceTable::of(&device),
+            device: crate::device::DeviceTable::of(device),
             memory,
             buffer,
             address,

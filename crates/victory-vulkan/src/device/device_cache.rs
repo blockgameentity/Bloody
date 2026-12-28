@@ -32,8 +32,10 @@ impl DeviceCache {
         let buffer_image_granularity = props.limits.buffer_image_granularity.max(1);
         let has_maintenance4 = if ext_maintenance4 {
             let mut four = vk::PhysicalDeviceMaintenance4Features::default();
-            let mut query = vk::PhysicalDeviceFeatures2::default();
-            query.p_next = std::ptr::from_mut(&mut four).cast::<std::ffi::c_void>();
+            let mut query = vk::PhysicalDeviceFeatures2 {
+                p_next: std::ptr::from_mut(&mut four).cast::<std::ffi::c_void>(),
+                ..Default::default()
+            };
             // SAFETY: `physical` belongs to `instance` and `four` outlives the call.
             unsafe { instance.get_physical_device_features2(physical, &mut query) };
             four.maintenance4 == vk::TRUE
@@ -44,8 +46,10 @@ impl DeviceCache {
             let mut host = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
             let mut v11 = vk::PhysicalDeviceVulkan11Properties::default();
             host.p_next = std::ptr::from_mut(&mut v11).cast();
-            let mut query = vk::PhysicalDeviceProperties2::default();
-            query.p_next = std::ptr::from_mut(&mut host).cast();
+            let mut query = vk::PhysicalDeviceProperties2 {
+                p_next: std::ptr::from_mut(&mut host).cast(),
+                ..Default::default()
+            };
             // SAFETY: locals outlive the call; `ext_external_memory_host` is enabled.
             unsafe { instance.get_physical_device_properties2(physical, &mut query) };
             let max_size = if v11.max_memory_allocation_size == 0 {

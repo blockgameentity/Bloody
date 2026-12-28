@@ -387,8 +387,8 @@ fn assert_precise_differential(cmds: &[Command]) {
 
 fn assert_differential(cmds: &[Command], join: bool) {
     use super::{plan_joined, plan_oracle};
-    let precise = plan_joined(cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join: join, through_null: true });
-    let precise_again = plan_joined(cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join: join, through_null: true });
+    let precise = plan_joined(cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join, through_null: true });
+    let precise_again = plan_joined(cmds, Barriers::Precise, &oracle, crate::indirect_clamp::Rules { join, through_null: true });
     assert_eq!(precise.batches, precise_again.batches, "planner must be deterministic");
     for i in 0..cmds.len() {
         assert_eq!(precise.redirect(i), precise_again.redirect(i));

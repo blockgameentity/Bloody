@@ -569,8 +569,10 @@ impl super::create::Device {
             return cached;
         }
         let mut props3 = vk::FormatProperties3::default();
-        let mut props2 = vk::FormatProperties2::default();
-        props2.p_next = std::ptr::from_mut(&mut props3).cast::<std::ffi::c_void>();
+        let mut props2 = vk::FormatProperties2 {
+            p_next: std::ptr::from_mut(&mut props3).cast::<std::ffi::c_void>(),
+            ..Default::default()
+        };
         // SAFETY: `self.physical` belongs to `self.instance` and both output
         // structs live for the duration of the call.
         unsafe {

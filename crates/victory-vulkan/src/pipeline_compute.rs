@@ -192,8 +192,10 @@ fn create(
         // (VUID-vkCreateComputePipelines-binaryCount-09622).
         info.flags &= !vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
         let flags = info.flags;
-        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-        pipeline_create.p_next = std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut();
+        let pipeline_create = vk::PipelineCreateInfoKHR {
+            p_next: std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut(),
+            ..Default::default()
+        };
         let mut chained = info;
         let make = |p_next: *const std::ffi::c_void, cached: bool| {
             chained.p_next = p_next;

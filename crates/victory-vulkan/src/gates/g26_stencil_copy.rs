@@ -218,7 +218,8 @@ fn g26_stencil_copy() {
         let out = |cb| unsafe { g.device.cmd_copy_image_to_buffer(cb, twin.image, L::GENERAL, stage, &[region(Asp::COLOR)]) };
         let back = |cb| unsafe { g.device.cmd_copy_buffer_to_image(cb, stage, target.image, L::GENERAL, &[region(Asp::STENCIL)]) };
         let direct = |cb| unsafe { g.device.cmd_copy_image(cb, twin.image, L::GENERAL, target.image, L::GENERAL, &straight) };
-        let cases: &[(&str, bool, &dyn Fn(vk::CommandBuffer))] = &[
+        type Case<'a> = (&'a str, bool, &'a dyn Fn(vk::CommandBuffer));
+        let cases: &[Case<'_>] = &[
             ("twin -> buffer", false, &out),
             ("buffer -> stencil", false, &back),
             ("through a buffer", true, &|cb| {

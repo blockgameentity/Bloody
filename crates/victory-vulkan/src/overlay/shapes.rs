@@ -71,7 +71,7 @@ impl OverlayDrawList {
         let mut xs: Vec<f32> = Vec::new();
         // Spans of one row that equal the previous row's are merged into one quad.
         let mut open: Vec<(f32, f32, f32)> = Vec::new(); // (x0, x1, first row y)
-        let mut flush = |list: &mut Self, open: &mut Vec<(f32, f32, f32)>, until: f32, keep: &[(f32, f32)]| {
+        let flush = |list: &mut Self, open: &mut Vec<(f32, f32, f32)>, until: f32, keep: &[(f32, f32)]| {
             let mut still = Vec::new();
             for &(a, b, y) in open.iter() {
                 if keep.iter().any(|&(ka, kb)| (ka - a).abs() < 0.5 && (kb - b).abs() < 0.5) {
@@ -97,7 +97,7 @@ impl OverlayDrawList {
                     }
                 }
                 xs.sort_by(|a, b| a.total_cmp(b));
-                xs.chunks_exact(2).map(|p| (p[0], p[1])).filter(|p| p.1 - p.0 > 0.01).collect()
+                xs.as_chunks::<2>().0.iter().map(|&[a, b]| (a, b)).filter(|p| p.1 - p.0 > 0.01).collect()
             };
             let y = top + r as f32;
             flush(self, &mut open, y, &spans);
@@ -122,10 +122,12 @@ impl OverlayDrawList {
         self.push_polygon(atlas, &[circle_pts(cx, cy, r, n), inner], color);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_round_rect(&mut self, atlas: &GlyphAtlas, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
         self.push_polygon(atlas, &[round_rect_pts(x, y, w, h, r)], color);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn push_line(&mut self, atlas: &GlyphAtlas, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, color: Color) {
         self.push_polygon(atlas, &[line_pts(x0, y0, x1, y1, thick)], color);
     }

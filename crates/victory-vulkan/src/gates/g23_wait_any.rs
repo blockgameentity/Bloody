@@ -16,8 +16,10 @@ use super::{Gate, say};
 
 fn timeline(device: &ash::Device) -> vk::Semaphore {
     let typed = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
-    let mut info = vk::SemaphoreCreateInfo::default();
-    info.p_next = std::ptr::from_ref(&typed).cast::<std::ffi::c_void>();
+    let info = vk::SemaphoreCreateInfo {
+        p_next: std::ptr::from_ref(&typed).cast::<std::ffi::c_void>(),
+        ..Default::default()
+    };
     // SAFETY: a timeline semaphore on a live device; `typed` outlives the call.
     unsafe { device.create_semaphore(&info, None) }.expect("vkCreateSemaphore")
 }

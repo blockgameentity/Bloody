@@ -82,15 +82,15 @@ impl<T> SlabTable<T> {
 
     pub fn alloc_existing(&mut self) -> Option<(u32, u16, &T)> {
         while let Some(&id) = self.partial.last() {
-            if let Some(slab) = self.slabs.get_mut(&id) {
-                if let Some(slot) = slab.free_slots.pop() {
-                    slab.in_use += 1;
-                    if slab.free_slots.is_empty() {
-                        self.partial.pop();
-                    }
-                    let payload = &self.slabs.get(&id)?.payload;
-                    return Some((id, slot, payload));
+            if let Some(slab) = self.slabs.get_mut(&id)
+                && let Some(slot) = slab.free_slots.pop()
+            {
+                slab.in_use += 1;
+                if slab.free_slots.is_empty() {
+                    self.partial.pop();
                 }
+                let payload = &self.slabs.get(&id)?.payload;
+                return Some((id, slot, payload));
             }
             self.partial.pop();
         }
@@ -378,6 +378,7 @@ impl TileSlabPool {
     /// Byte segments into tiles, `(slot, [(in_tile_off, bytes)])` each, with one copy submission and one fence
     /// wait per [`READBACK_BATCH`] tiles (seam pages the CPU wrote: `vram_tiles_seam.rs`). Only the named
     /// bytes of a tile change: the rest of it may be written by the GPU meanwhile.
+    #[allow(clippy::type_complexity)]
     pub fn upload_deltas(&self, device: &Device, items: &[(TileSlot, Vec<(u64, &[u8])>)]) -> Result<(), String> {
         for batch in items.chunks(READBACK_BATCH) {
             let total: u64 = batch.iter().flat_map(|(_, s)| s.iter()).map(|(_, b)| b.len() as u64).sum();

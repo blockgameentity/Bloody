@@ -150,7 +150,7 @@ impl Buffer {
             .pointer()
             .map(|base| unsafe { base.as_ptr().add(offset as usize) });
         Ok(Buffer {
-            device: crate::device::DeviceTable::of(&device),
+            device: crate::device::DeviceTable::of(device),
             buffer,
             address,
             offset,

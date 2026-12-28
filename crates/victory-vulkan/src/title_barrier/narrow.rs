@@ -164,7 +164,7 @@ impl DomainState {
         (eff & other.dirty) == other.dirty
     }
 
-    #[inline]
+    #[allow(dead_code)] #[inline]
     pub const fn is_empty(self) -> bool {
         self.dirty == 0 && self.chain == 0
     }

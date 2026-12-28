@@ -290,7 +290,7 @@ impl Swapchain {
         }
         crate::vram_ledger::swapchain_made(device, handle, images.len(), extent);
         Ok(Swapchain {
-            device: crate::device::DeviceTable::of(&device),
+            device: crate::device::DeviceTable::of(device),
             loader,
             handle,
             images,

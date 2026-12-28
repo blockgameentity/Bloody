@@ -158,6 +158,7 @@ impl HostBuffer {
     ///
     /// Nothing else may touch the range (the ring hands each range to one
     /// writer, and the GPU reads it only after the writer is done).
+    #[allow(clippy::mut_from_ref)]
     pub unsafe fn bytes_mut(&self, offset: u64, len: u64) -> Option<&mut [u8]> {
         let base = self.heap.pointer()?;
         if offset.checked_add(len)? > self.heap.size() {

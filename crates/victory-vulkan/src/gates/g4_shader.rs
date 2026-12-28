@@ -193,7 +193,9 @@ fn source_text(stride: Stride) -> String {
 /// Assembles `text` (and validates it with `spirv-val` when that is on `PATH`);
 /// `None` when `spirv-as` is missing.
 pub fn assemble(text: &str) -> Option<Vec<u32>> {
-    let out = std::env::temp_dir().join(format!("victory-g4-{}.spv", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("victory-g4-{}-{seq}.spv", std::process::id()));
     let mut child = Command::new("spirv-as")
         .args(["--target-env", "spv1.6", "-o"])
         .arg(&out)
@@ -225,8 +227,10 @@ pub fn assemble(text: &str) -> Option<Vec<u32>> {
     let _ = std::fs::remove_file(&out);
     Some(
         bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
             .collect(),
     )
 }

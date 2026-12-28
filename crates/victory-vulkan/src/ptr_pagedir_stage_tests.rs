@@ -24,7 +24,9 @@ impl Record for Log {
 fn a_prologue_is_barrier_copies_barrier_and_nothing_when_idle() {
     let mut log = Log::default();
     assert_eq!(record_copies(&mut log, &[]), 0);
-    assert_eq!(record_copies(&mut log, &[5..5]), 0, "an empty range copies nothing");
+    #[allow(clippy::single_range_in_vec_init)]
+    let empty = [5..5];
+    assert_eq!(record_copies(&mut log, &empty), 0, "an empty range copies nothing");
     assert!(log.0.is_empty(), "no barrier without a copy: {:?}", log.0);
 
     let bytes = record_copies(&mut log, &[2..4, 10..11]);

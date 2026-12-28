@@ -69,7 +69,7 @@ pub(super) fn load_real(hash: &str) -> Result<(Vec<u8>, String), String> {
 /// Every `OpConstant` of a 32-bit integer type (any `OpTypeInt`): the module's literals, for checking what
 /// table layout the translation was made against.
 pub(super) fn int_constants(bytes: &[u8]) -> std::collections::BTreeSet<u32> {
-    let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let w: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
     let (mut out, mut at) = (std::collections::BTreeSet::new(), 5);
     while at < w.len() {
         let (op, count) = (w[at] & 0xffff, (w[at] >> 16) as usize);

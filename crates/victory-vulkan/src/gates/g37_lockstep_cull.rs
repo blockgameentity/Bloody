@@ -186,14 +186,13 @@ fn grouped_plan(runs: &[usize]) -> Vec<Op> {
 }
 
 fn kernel_source(k: Kernel) -> String {
-    let header = format!(
-        "#version 460\n\
+    let header = "#version 460\n\
          #extension GL_EXT_buffer_reference : require\n\
          #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require\n\
          layout(local_size_x = 64) in;\n\
-         layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {{ uint w[]; }};\n\
-         layout(push_constant) uniform P {{ Words sys; Words vram; uint view; uint salt; }} p;\n"
-    );
+         layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };\n\
+         layout(push_constant) uniform P { Words sys; Words vram; uint view; uint salt; } p;\n"
+        .to_string();
     let body = match k {
         // ~20 insns, ~24 regs: zeroes per-view clear offsets.
         Kernel::Clear => format!(
@@ -516,7 +515,7 @@ fn g37_cpu_plans_and_preconditions() {
 
     // Every view must preserve strict step order and contain one indirect meshlet dispatch.
     for ops in [&serial, &lockstep, &w301] {
-        let mut step_seen = vec![0usize; VIEWS];
+        let mut step_seen = [0usize; VIEWS];
         let mut indirect = 0usize;
         for op in ops {
             match *op {

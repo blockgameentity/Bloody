@@ -176,7 +176,7 @@ impl Cache {
                     let e_end = e.src_offset.saturating_add(u64::from(e.records).saturating_mul(rec_bytes));
                     if group.src_offset >= e.src_offset
                         && g_end <= e_end
-                        && (group.src_offset - e.src_offset) % rec_bytes == 0
+                        && (group.src_offset - e.src_offset).is_multiple_of(rec_bytes)
                         && is_live(e.epoch, e.abs_dst)
                     {
                         hit = Some(Hit {
@@ -208,7 +208,7 @@ impl Cache {
                 let e_end = e.src_offset.saturating_add(u64::from(e.records).saturating_mul(rec_bytes));
                 if group.src_offset >= e.src_offset
                     && g_end <= e_end
-                    && (group.src_offset - e.src_offset) % rec_bytes == 0
+                    && (group.src_offset - e.src_offset).is_multiple_of(rec_bytes)
                     && is_live(e.epoch, e.abs_dst)
                 {
                     let delta = group.src_offset - e.src_offset;
@@ -440,7 +440,7 @@ pub(crate) fn match_group(
         let g_end = group.src_offset.saturating_add(u64::from(group.records).saturating_mul(rec_bytes));
         (group.src_offset >= earlier.src_offset
             && g_end <= e_end
-            && (group.src_offset - earlier.src_offset) % rec_bytes == 0)
+            && (group.src_offset - earlier.src_offset).is_multiple_of(rec_bytes))
             .then_some(group.src_offset - earlier.src_offset)
     }
 }

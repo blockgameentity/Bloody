@@ -29,7 +29,7 @@ pub const SAMPLER_HEAP_SLOT: u32 = 55;
 pub fn values(ring: &[u8], slot: u32) -> BTreeMap<u64, usize> {
     let mut out = BTreeMap::new();
     let at = slot as usize * 8;
-    for s in ring.chunks_exact(PARAMETERS_SLICE_BYTES as usize) {
+    for s in ring.as_chunks::<{ PARAMETERS_SLICE_BYTES as usize }>().0 {
         let w = u64::from_le_bytes(s[at..at + 8].try_into().unwrap_or_default());
         *out.entry(w).or_default() += 1;
     }
@@ -45,7 +45,7 @@ pub fn most_common(ring: &[u8], slot: u32) -> Option<u64> {
 pub fn restamp(ring: &mut [u8], slot: u32, from: u64, to: u64) -> usize {
     let at = slot as usize * 8;
     let mut n = 0;
-    for s in ring.chunks_exact_mut(PARAMETERS_SLICE_BYTES as usize) {
+    for s in ring.as_chunks_mut::<{ PARAMETERS_SLICE_BYTES as usize }>().0 {
         if s[at..at + 8] == from.to_le_bytes() {
             s[at..at + 8].copy_from_slice(&to.to_le_bytes());
             n += 1;
@@ -58,7 +58,7 @@ pub fn restamp(ring: &mut [u8], slot: u32, from: u64, to: u64) -> usize {
 pub fn set_all(ring: &mut [u8], slot: u32, to: u64) -> usize {
     let at = slot as usize * 8;
     let mut n = 0;
-    for s in ring.chunks_exact_mut(PARAMETERS_SLICE_BYTES as usize) {
+    for s in ring.as_chunks_mut::<{ PARAMETERS_SLICE_BYTES as usize }>().0 {
         if s[at..at + 8] != to.to_le_bytes() {
             s[at..at + 8].copy_from_slice(&to.to_le_bytes());
             n += 1;
@@ -100,7 +100,7 @@ mod tests {
 
     fn ring(words: &[(u32, u64)], slices: usize) -> Vec<u8> {
         let mut r = vec![0u8; slices * PARAMETERS_SLICE_BYTES as usize];
-        for (i, s) in r.chunks_exact_mut(PARAMETERS_SLICE_BYTES as usize).enumerate() {
+        for (i, s) in r.as_chunks_mut::<{ PARAMETERS_SLICE_BYTES as usize }>().0.iter_mut().enumerate() {
             for (slot, v) in words {
                 let v = if i == 0 && *slot == 0 { 0 } else { *v };
                 s[*slot as usize * 8..*slot as usize * 8 + 8].copy_from_slice(&v.to_le_bytes());

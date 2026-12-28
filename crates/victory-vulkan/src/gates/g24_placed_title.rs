@@ -232,8 +232,10 @@ fn g24_video_memory_as_title_pages() {
         return;
     };
     let mut placed = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = std::ptr::from_mut(&mut placed).cast();
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: std::ptr::from_mut(&mut placed).cast(),
+        ..Default::default()
+    };
     // SAFETY: locals outlive the call.
     unsafe { g.instance.get_physical_device_features2(g.physical, &mut query) };
     if placed.memory_map_placed != vk::TRUE || placed.memory_unmap_reserve != vk::TRUE {

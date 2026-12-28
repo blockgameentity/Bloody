@@ -404,8 +404,8 @@ unsafe fn write_mapped_bytes(dst: *mut u8, src: &[u8]) {
         unsafe { (*dst.cast::<AtomicU32>()).store(word, Ordering::Release) };
     } else if addr.is_multiple_of(8) && src.len().is_multiple_of(8) {
         let words = dst.cast::<AtomicU64>();
-        for (i, chunk) in src.chunks_exact(8).enumerate() {
-            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        for (i, chunk) in src.as_chunks::<8>().0.iter().enumerate() {
+            let word = u64::from_ne_bytes(*chunk);
             // SAFETY: `dst` is 8-byte aligned and `i * 8 + 8 <= src.len()`.
             unsafe { (*words.add(i)).store(word, Ordering::Relaxed) };
         }

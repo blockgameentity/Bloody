@@ -139,7 +139,7 @@ fn a_random_run_never_shares_a_byte_and_ends_with_nothing() {
                 let placed = place_cpu(&mut pool, ty, &ask, &policy);
                 let block = &pool.blocks[&placed.key];
                 assert_eq!((placed.key.memory_type, placed.memory), (ty, block.memory));
-                assert!(placed.size >= size && placed.offset % ask.alignment == 0, "{placed:?} for {ask:?}");
+                assert!(placed.size >= size && placed.offset.is_multiple_of(ask.alignment), "{placed:?} for {ask:?}");
                 assert!(placed.offset + placed.size <= block.size);
                 let at = (placed.memory.as_raw(), placed.offset);
                 if let Some((_, (before, _))) = live.range(..=at).next_back().filter(|(k, _)| k.0 == at.0) {

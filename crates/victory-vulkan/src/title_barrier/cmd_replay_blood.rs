@@ -316,6 +316,7 @@ impl LedgerSoa {
         self.len + (cols & !present).count_ones() as usize <= blood::SOA_CAP
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn try_judge<R>(
         &self,

@@ -316,7 +316,7 @@ pub fn decode_copied(format: vk::Format, copied: Vec<u8>) -> Result<(Vec<u8>, Fl
         (copied, FloatStats::default())
     };
     if swizzle {
-        for texel in rgba.chunks_exact_mut(4) {
+        for texel in rgba.as_chunks_mut::<4>().0 {
             texel.swap(0, 2);
         }
     }
@@ -327,8 +327,8 @@ pub fn decode_copied(format: vk::Format, copied: Vec<u8>) -> Result<(Vec<u8>, Fl
 /// into 8-bit RGBA for diagnostic `VICTORY_PASS_TARGETS=1` dumps.
 fn rgb10a2_rgba(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
-    for px in bytes.chunks_exact(4) {
-        let w = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+    for px in bytes.as_chunks::<4>().0 {
+        let w = u32::from_le_bytes(*px);
         let r = (((w & 0x3ff) * 255 + 511) / 1023) as u8;
         let g = ((((w >> 10) & 0x3ff) * 255 + 511) / 1023) as u8;
         let b = ((((w >> 20) & 0x3ff) * 255 + 511) / 1023) as u8;
@@ -377,7 +377,7 @@ pub fn float_rgba(format: vk::Format, bytes: &[u8]) -> (Vec<u8>, FloatStats) {
         }
     };
     if wide {
-        for px in bytes.chunks_exact(16) {
+        for px in bytes.as_chunks::<16>().0 {
             let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
             let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
             let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
@@ -387,7 +387,7 @@ pub fn float_rgba(format: vk::Format, bytes: &[u8]) -> (Vec<u8>, FloatStats) {
             out.extend_from_slice(&[encode_rgb(r), encode_rgb(g), encode_rgb(b), encode_a(a)]);
         }
     } else {
-        for px in bytes.chunks_exact(8) {
+        for px in bytes.as_chunks::<8>().0 {
             let r = half_to_float(u16::from_le_bytes([px[0], px[1]]));
             let g = half_to_float(u16::from_le_bytes([px[2], px[3]]));
             let b = half_to_float(u16::from_le_bytes([px[4], px[5]]));

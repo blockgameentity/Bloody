@@ -47,7 +47,7 @@ static TWINS: parking_lot::RwLock<Option<Twins>> = parking_lot::RwLock::new(None
 /// The create info of the twin of a view made with `info`; `None` for a view that is not plain 2D.
 fn info_of<'a>(info: &vk::ImageViewCreateInfo<'a>) -> Option<vk::ImageViewCreateInfo<'a>> {
     (info.view_type == vk::ImageViewType::TYPE_2D)
-        .then(|| vk::ImageViewCreateInfo { view_type: vk::ImageViewType::TYPE_2D_ARRAY, ..*info })
+        .then_some(vk::ImageViewCreateInfo { view_type: vk::ImageViewType::TYPE_2D_ARRAY, ..*info })
 }
 
 /// Makes and remembers the twin of `view`, just made with `info`. The caller holds the view gate.

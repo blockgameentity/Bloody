@@ -122,7 +122,7 @@ pub(super) fn fill(spec: &Spec, view: &View, i: usize) -> Vec<u8> {
     if spec.hash != "eed314cee7b7ecba" { return data; }
     match (view.table, view.slot) {
         (0, 20) => { data.fill(0); data[0x588..0x58c].copy_from_slice(&16u32.to_le_bytes()); }
-        (1, 0) => for (r, pair) in data.chunks_exact_mut(8).enumerate() {
+        (1, 0) => for (r, pair) in data.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let r = r as u32;
             pair[..4].copy_from_slice(&((r * 37 + 11) % 4096).to_le_bytes());
             pair[4..].copy_from_slice(&((r * 53 + 5) % 4096).to_le_bytes());
@@ -161,7 +161,8 @@ fn run_case(c: &Ctx<'_>, spec: &Spec, plc: &Placement) -> Result<Run, String> {
         let data = fill(spec, view, i);
         put(dev, stage, &buf, host, skew as usize, &data)?;
         before.push((view.role == Role::Uav).then_some(data));
-        (bufs.push(buf), skews.push(skew));
+        bufs.push(buf);
+        skews.push(skew);
     }
     let mut words = vec![vec![0u32; TABLE_BUF_BYTES as usize / 4]; 2];
     for (i, view) in spec.views.iter().enumerate() {

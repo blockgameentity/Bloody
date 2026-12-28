@@ -20,8 +20,6 @@
 
 use std::ptr::NonNull;
 
-use ash::vk::Handle as _;
-
 use crate::device::Device;
 use crate::heap::Heap;
 use crate::resource::Class;
@@ -126,7 +124,7 @@ impl Mirror {
         // SAFETY: `memory_type` came from this adapter's list and `class`
         // or `want` asked for exactly the properties it has; the device outlives the
         // heap because `Mirror` keeps the handle it needs to free it.
-        let mut heap = unsafe {
+        let heap = unsafe {
             Heap::new_with_usage(
                 device.device(),
                 memory_type,
@@ -171,7 +169,7 @@ impl Mirror {
             "a title heap is mirrored to the device"
         );
         Ok(Mirror {
-            device: crate::device::DeviceTable::of(&device),
+            device: crate::device::DeviceTable::of(device),
             heap,
         })
     }
@@ -181,7 +179,7 @@ impl Mirror {
         Placement {
             // `new` refused a heap without either, so both are present.
             pointer: self.heap.pointer().map_or(0, |p| p.as_ptr() as usize),
-            buffer: self.heap.buffer().map_or(0, |b| ash::vk::Handle::as_raw(b)),
+            buffer: self.heap.buffer().map_or(0, ash::vk::Handle::as_raw),
             device_address: self.heap.address().unwrap_or(0),
             size: self.heap.size(),
         }
@@ -318,18 +316,20 @@ pub fn import(
     // `push_next`.
     let mut external =
         ash::vk::ExternalMemoryBufferCreateInfo::default().handle_types(external_type());
-    let mut import = ash::vk::ImportMemoryHostPointerInfoEXT::default();
+    let mut flags = ash::vk::MemoryAllocateFlagsInfo::default()
+        .flags(ash::vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     // `VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT` is 0x80: the
     // handle type `VK_EXT_external_memory_host` imports. 0x40000000 is not a
     // handle type at all, and the driver answers
     // `ERROR_INITIALIZATION_FAILED` for it.
-    import.handle_type = external_type();
-    import.p_host_pointer = handle;
     // `DEVICE_ADDRESS` on imported memory, and the import info chained after
     // it: both are `p_next` entries, so the two are linked by hand.
-    let mut flags = ash::vk::MemoryAllocateFlagsInfo::default()
-        .flags(ash::vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    import.p_next = std::ptr::from_mut(&mut flags).cast();
+    let mut import = ash::vk::ImportMemoryHostPointerInfoEXT {
+        handle_type: external_type(),
+        p_host_pointer: handle,
+        p_next: std::ptr::from_mut(&mut flags).cast(),
+        ..Default::default()
+    };
     let mut allocate = ash::vk::MemoryAllocateInfo::default()
         .allocation_size(bytes)
         .memory_type_index(memory_type);

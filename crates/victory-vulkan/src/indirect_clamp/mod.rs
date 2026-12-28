@@ -117,7 +117,7 @@ pub const MAX_RECORDS: u32 = 1 << 22;
 /// counters (taint2a: 5-8% of records).
 const MERGE_GAP: u64 = 0;
 
-/// Whether the clamp is on (`VICTORY_INDIRECT_CLAMP=0` turns it off).
+/// Whether the clamp is on (default OFF since `e7c42ad66`; `VICTORY_INDIRECT_CLAMP=1` turns it on).
 #[inline]
 pub fn enabled() -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -164,12 +164,12 @@ pub enum Barriers {
 /// pass, so a title's chain of indirect dispatches that the console runs side by side (no barrier between
 /// them) ran strictly one after another. The particle chain of a street frame is 74 `CS_UpdateParticles`
 /// + 74 `CS_DrawBatch` + 53 `CS_CollisionRaytraced` dispatches of ONE 64-thread workgroup each (4 shared UAV
-/// ranges, none holding a record; `w47-diag`), 8.1 + 4.8 + 2.9 ms of pure latency under `all` (110 us per
-/// one-wave dispatch) and absent from the top 40 under `precise` (`w35-precise` vs `w35-plain`: 7.6 / 4.5 /
-/// 2.7 ms -> below 0.8 ms). `title` stays opt-in: a bs3 replay A/B moved 101k px in 6 pass targets because
-/// some dispatch inside a span feeds a later one; `precise` ends a span exactly there (a write set that
-/// overlaps the later record, or an unresolved write set) and is `exact` for a dispatch without a hint.
-/// `=all` restores the old drain.
+///   ranges, none holding a record; `w47-diag`), 8.1 + 4.8 + 2.9 ms of pure latency under `all` (110 us per
+///   one-wave dispatch) and absent from the top 40 under `precise` (`w35-precise` vs `w35-plain`: 7.6 / 4.5 /
+///   2.7 ms -> below 0.8 ms). `title` stays opt-in: a bs3 replay A/B moved 101k px in 6 pass targets because
+///   some dispatch inside a span feeds a later one; `precise` ends a span exactly there (a write set that
+///   overlaps the later record, or an unresolved write set) and is `exact` for a dispatch without a hint.
+///   `=all` restores the old drain.
 #[inline]
 pub fn barriers() -> Barriers {
     static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -347,6 +347,9 @@ fn note_consumer(list: &mut Vec<u64>, bound: u64) {
 /// predicated batch would be skipped with their draws, but one hoisted over
 /// the block's edge would not be.
 pub fn plan(commands: &[Command]) -> Plan {
+    if !enabled() {
+        return Plan::default();
+    }
     plan_with(commands, barriers())
 }
 
@@ -395,9 +398,6 @@ pub(crate) fn plan_unhoisted(commands: &[Command], mode: Barriers) -> Plan {
 
 fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -> bool, rules: Rules) -> Plan {
     let mut plan = Plan::default();
-    if !enabled() {
-        return plan;
-    }
     let spans = mode != Barriers::All;
     let exact = mode == Barriers::Exact;
     let precise = mode == Barriers::Precise;

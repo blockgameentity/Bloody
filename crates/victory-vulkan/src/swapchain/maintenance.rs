@@ -44,8 +44,10 @@ pub fn surface_support(
     let mut id = vk::SurfaceCapabilitiesPresentId2KHR::default();
     let mut wait = vk::SurfaceCapabilitiesPresentWait2KHR::default();
     id.p_next = std::ptr::from_mut(&mut wait).cast();
-    let mut caps = vk::SurfaceCapabilities2KHR::default();
-    caps.p_next = std::ptr::from_mut(&mut id).cast();
+    let mut caps = vk::SurfaceCapabilities2KHR {
+        p_next: std::ptr::from_mut(&mut id).cast(),
+        ..Default::default()
+    };
     let query = info(surface, None);
     // SAFETY: the surface and adapter belong to `instance`, and the chain is
     // locals that outlive the call.
@@ -75,8 +77,10 @@ pub fn compatible_modes(
     let ask = |compat: &mut vk::SurfacePresentModeCompatibilityKHR<'_>| -> bool {
         let which = vk::SurfacePresentModeKHR::default().present_mode(mode);
         let query = info(surface, Some(&which));
-        let mut caps = vk::SurfaceCapabilities2KHR::default();
-        caps.p_next = std::ptr::from_mut(compat).cast();
+        let mut caps = vk::SurfaceCapabilities2KHR {
+            p_next: std::ptr::from_mut(compat).cast(),
+            ..Default::default()
+        };
         // SAFETY: as `surface_support`.
         unsafe { loader.get_physical_device_surface_capabilities2(physical, &query, &mut caps) }
             .is_ok()
@@ -86,9 +90,11 @@ pub fn compatible_modes(
         return Vec::new();
     }
     let mut modes = vec![vk::PresentModeKHR::FIFO; count.present_mode_count as usize];
-    let mut filled = vk::SurfacePresentModeCompatibilityKHR::default();
-    filled.present_mode_count = count.present_mode_count;
-    filled.p_present_modes = modes.as_mut_ptr();
+    let mut filled = vk::SurfacePresentModeCompatibilityKHR {
+        present_mode_count: count.present_mode_count,
+        p_present_modes: modes.as_mut_ptr(),
+        ..Default::default()
+    };
     if !ask(&mut filled) {
         return Vec::new();
     }

@@ -115,8 +115,7 @@ fn limits(device: &Device) -> (Limits, Limits) {
     let dispatch = dispatch_limits(core.max_compute_work_group_count, dispatch_max());
     let mut mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
     let mesh_limits = if device.extensions.mesh_shader {
-        let mut p2 = vk::PhysicalDeviceProperties2::default();
-        p2.p_next = std::ptr::from_mut(&mut mesh).cast();
+        let mut p2 = vk::PhysicalDeviceProperties2 { p_next: std::ptr::from_mut(&mut mesh).cast(), ..Default::default() };
         // SAFETY: the extension is enabled, so the struct is chainable.
         unsafe { inst.get_physical_device_properties2(phys, &mut p2) };
         let m = mesh;

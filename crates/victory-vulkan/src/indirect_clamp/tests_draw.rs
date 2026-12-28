@@ -225,7 +225,7 @@ fn vertex_draws_get_their_own_batch_with_their_record_size_and_consumers() {
         Command::DrawIndexedIndirect { buffer: buf(8), offset: 80, count: 1 },
         Command::DrawIndirectCount { buffer: buf(9), offset: 16, count_buffer: buf(10), count_offset: 4, max_count: 3 },
     ];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     let kinds: Vec<Kind> = p.batches.iter().map(|b| b.kind).collect();
     assert_eq!(kinds, vec![Kind::Mesh, Kind::Draw]);
     let (_, draw) = p.batch_at(1).expect("the draw batch sits at the first vertex draw");
@@ -262,7 +262,7 @@ fn records_that_do_not_line_up_are_separate_groups() {
         Command::DrawIndirect { buffer: buf(7), offset: 8, count: 1 },
         Command::DrawIndexedIndirect { buffer: buf(7), offset: 0, count: 1 },
     ];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     assert_eq!(p.batches.len(), 1);
     assert_eq!(p.batches[0].groups.len(), 3);
 }
@@ -273,7 +273,7 @@ fn the_replay_points_vertex_draws_at_the_ring() {
         Command::DrawIndirect { buffer: buf(7), offset: 0xa2fee0, count: 1 },
         Command::DrawIndexedIndirectCount { buffer: buf(7), offset: 0, count_buffer: buf(9), count_offset: 4, max_count: 2 },
     ];
-    let p = plan(&cmds);
+    let p = plan_with(&cmds, barriers());
     let mut replay = Replay::new(&p);
     assert!(replay.rewrite(0, &cmds[0]).is_none(), "nothing recorded yet");
     let ring = buf(0x50);
@@ -300,5 +300,5 @@ fn vertex_draws_in_a_conditional_block_are_left_alone() {
         Command::DrawIndirect { buffer: buf(7), offset: 0, count: 1 },
         Command::EndConditional,
     ];
-    assert!(plan(&cmds).is_empty());
+    assert!(plan_with(&cmds, barriers()).is_empty());
 }

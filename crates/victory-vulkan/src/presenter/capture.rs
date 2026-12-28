@@ -152,12 +152,12 @@ impl Capture {
         let pixels = unsafe { std::slice::from_raw_parts(self.mapped as *const u8, bytes) };
         let mut rgba = pixels.to_vec();
         if bgra {
-            for texel in rgba.chunks_exact_mut(4) {
+            for texel in rgba.as_chunks_mut::<4>().0 {
                 texel.swap(0, 2);
             }
         }
         // The swapchain is opaque: its alpha byte is whatever the blit left.
-        for texel in rgba.chunks_exact_mut(4) {
+        for texel in rgba.as_chunks_mut::<4>().0 {
             texel[3] = 255;
         }
         let png = crate::png::rgba_png(width, height, &rgba);

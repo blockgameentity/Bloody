@@ -146,7 +146,7 @@ impl<'a> Font<'a> {
             }
         }
         flags.truncate(pts);
-        let mut coord = |short: u8, same: u8, o: &mut usize| -> Option<Vec<f32>> {
+        let coord = |short: u8, same: u8, o: &mut usize| -> Option<Vec<f32>> {
             let (mut v, mut out) = (0i32, Vec::with_capacity(pts));
             for &f in &flags {
                 if f & short != 0 {
@@ -176,8 +176,7 @@ impl<'a> Font<'a> {
     fn composite(&self, mut o: usize, depth: u32) -> Vec<Vec<(f32, f32)>> {
         let d = self.d;
         let mut out = Vec::new();
-        loop {
-            let (Some(fl), Some(gi)) = (u16_at(d, o), u16_at(d, o + 2)) else { break };
+        while let (Some(fl), Some(gi)) = (u16_at(d, o), u16_at(d, o + 2)) {
             o += 4;
             let (dx, dy) = if fl & 1 != 0 {
                 let v = (i16_at(d, o).unwrap_or(0), i16_at(d, o + 2).unwrap_or(0));
@@ -222,7 +221,8 @@ fn flatten(pts: &[(f32, f32, bool)]) -> Vec<(f32, f32)> {
     let mid = |a: (f32, f32, bool), b: (f32, f32, bool)| ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5, true);
     // Start at an on-curve point (or the midpoint of two off-curve ones).
     let first = pts.iter().position(|p| p.2);
-    let (start, seq): ((f32, f32), Vec<(f32, f32, bool)>) = match first {
+    type ContourSeq = ((f32, f32), Vec<(f32, f32, bool)>);
+    let (start, seq): ContourSeq = match first {
         Some(i) => ((pts[i].0, pts[i].1), (1..=n).map(|k| pts[(i + k) % n]).collect()),
         None => {
             let m = mid(pts[0], pts[n - 1]);

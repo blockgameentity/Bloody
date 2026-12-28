@@ -40,7 +40,6 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 use ash::vk::{self, AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
 use smallvec::SmallVec;
 
-use super::Barrier;
 use crate::frame_graph::stages::{expand_access, expand_stages, logically_earlier, logically_later};
 pub(crate) use super::same_layout_open::OpenTracker;
 
@@ -107,6 +106,7 @@ fn access_covers(sup: A, sub: A) -> bool {
         || matches!((expand_access(sup), expand_access(sub)), (Some(a), Some(b)) if a.contains(b))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 pub(super) fn mem_covers(
     sup_s: S,

@@ -63,7 +63,7 @@ fn module_c(local: [u32; 3], extra: Option<u32>, globals: &[Vec<u32>], body: &[V
 }
 
 fn words(m: &[u8]) -> Vec<u32> {
-    m.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    m.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
 }
 
 /// Opcodes of the module, in order.
@@ -118,10 +118,12 @@ fn a_fold_stays_within_the_devices_limits() {
     assert_eq!(k([8, 1, 1], 512, Limits { size_x: 8, ..small }), Err("no room to fold"));
     // The RTX 4090's numbers are the constants this had.
     assert_eq!((k([8, 1, 1], 512, Limits::OFFLINE), k([8, 1, 1], 4096, Limits::OFFLINE)), (Ok(64), Ok(128)));
-    let mut vk_limits = vk::PhysicalDeviceLimits::default();
-    vk_limits.max_compute_work_group_size = [1024; 3];
-    vk_limits.max_compute_work_group_invocations = 1024;
-    vk_limits.max_compute_shared_memory_size = 49152;
+    let vk_limits = vk::PhysicalDeviceLimits {
+        max_compute_work_group_size: [1024; 3],
+        max_compute_work_group_invocations: 1024,
+        max_compute_shared_memory_size: 49152,
+        ..Default::default()
+    };
     assert_eq!(Limits::of(&vk_limits, 32), Limits::OFFLINE);
 }
 

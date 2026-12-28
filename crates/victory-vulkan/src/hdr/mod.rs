@@ -127,7 +127,7 @@ pub fn probe_wayland_color_management_stream(
     req[4..8].copy_from_slice(&((12u32 << 16) | 1).to_ne_bytes());
     req[8..12].copy_from_slice(&2u32.to_ne_bytes());
     req[12..16].copy_from_slice(&1u32.to_ne_bytes());
-    req[16..20].copy_from_slice(&((12u32 << 16) | 0).to_ne_bytes());
+    req[16..20].copy_from_slice(&(12u32 << 16).to_ne_bytes());
     req[20..24].copy_from_slice(&3u32.to_ne_bytes());
     stream.write_all(&req).ok()?;
 
@@ -325,14 +325,14 @@ mod tests {
             let size = (8 + 8 + iface.len() + 4) as u32;
             let mut msg = Vec::new();
             msg.extend_from_slice(&2u32.to_ne_bytes());
-            msg.extend_from_slice(&((size << 16) | 0).to_ne_bytes());
+            msg.extend_from_slice(&(size << 16).to_ne_bytes());
             msg.extend_from_slice(&42u32.to_ne_bytes());
             msg.extend_from_slice(&(iface.len() as u32).to_ne_bytes());
             msg.extend_from_slice(iface);
             msg.extend_from_slice(&1u32.to_ne_bytes());
             // Send wl_callback(3)::done(0)
             msg.extend_from_slice(&3u32.to_ne_bytes());
-            msg.extend_from_slice(&((12u32 << 16) | 0).to_ne_bytes());
+            msg.extend_from_slice(&(12u32 << 16).to_ne_bytes());
             msg.extend_from_slice(&0u32.to_ne_bytes());
             server.write_all(&msg).unwrap();
         });

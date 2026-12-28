@@ -96,7 +96,7 @@ impl Row {
     /// Console instructions to SASS instructions (`None` without both).
     pub fn sass_per_native(&self) -> Option<f64> {
         let (s, n) = (self.sass_insts?, self.native_insts?);
-        (n > 0).then(|| s as f64 / n as f64)
+        (n > 0).then_some(s as f64 / n as f64)
     }
 
     /// Whether the driver reports local memory or a stack for this executable

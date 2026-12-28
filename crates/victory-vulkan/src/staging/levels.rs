@@ -19,12 +19,14 @@ const STACK_REGIONS: usize = 16;
 
 /// The planned levels of an upload and the staging bytes they take: each
 /// level's offset from the range's start, aligned to its plan's alignment.
+type LevelsLayout = (smallvec::SmallVec<[(Plan, u64); STACK_REGIONS]>, u64);
+
 pub(super) fn layout(
     format: vk::Format,
     (width, height, depth): (u32, u32, u32),
     levels: &[((u32, u32), &[u8])],
     limits: plan::Limits,
-) -> Result<(smallvec::SmallVec<[(Plan, u64); STACK_REGIONS]>, u64), String> {
+) -> Result<LevelsLayout, String> {
     let block = crate::footprint::block_size(format)
         .ok_or_else(|| format!("{format:?} has no known byte size"))?;
     let mut plans = smallvec::SmallVec::with_capacity(levels.len());

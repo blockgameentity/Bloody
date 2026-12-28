@@ -146,8 +146,10 @@ pub(super) fn query(
     link!(has(vk::EXT_DEPTH_CLIP_ENABLE_NAME), clip);
     link!(has(vk::EXT_DEPTH_BIAS_CONTROL_NAME), bias);
     link!(true, cache);
-    let mut query = vk::PhysicalDeviceFeatures2::default();
-    query.p_next = tail;
+    let mut query = vk::PhysicalDeviceFeatures2 {
+        p_next: tail,
+        ..Default::default()
+    };
     // SAFETY: a physical device the caller's instance listed; the chain is
     // locals that outlive the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
@@ -184,8 +186,10 @@ pub(super) fn query(
         eds3_props.p_next = ptail;
         ptail = std::ptr::from_mut(&mut eds3_props).cast::<c_void>();
     }
-    let mut props = vk::PhysicalDeviceProperties2::default();
-    props.p_next = ptail;
+    let mut props = vk::PhysicalDeviceProperties2 {
+        p_next: ptail,
+        ..Default::default()
+    };
     // SAFETY: as above; the property structs are locals too.
     unsafe { instance.get_physical_device_properties2(physical, &mut props) };
 

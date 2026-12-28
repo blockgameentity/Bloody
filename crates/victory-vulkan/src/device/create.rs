@@ -109,8 +109,8 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
     // *instance* one. The window layer may not have asked for a surface (a
     // headless soak has none), so it is added here when the loader offers it.
     let mut wanted = required.to_vec();
-    if let Some(surface) = adapter::surface_offered(&entry)
-        && !wanted.iter().any(|name| *name == surface)
+    if let Some(surface) = adapter::surface_offered(entry)
+        && !wanted.contains(&surface)
     {
         wanted.push(surface);
     }

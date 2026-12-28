@@ -68,6 +68,7 @@ impl Body {
         self.len
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -259,4 +260,4 @@ fn reserve(file: &fs::File, len: usize) -> std::io::Result<()> {
 
 #[cfg(test)]
 #[path = "cache_io_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -223,7 +223,7 @@ pub(crate) fn covering_dst_stages_for(
                         if !img_chain {
                             return None;
                         }
-                        let Some(exp_src) = expand_stages(src) else { return None };
+                        let exp_src = expand_stages(src)?;
                         if exp_src.contains(S::ALL_COMMANDS)
                             || exp_src.intersects(RT_AS_STAGES)
                             || logically_earlier(exp_src).intersects(b_dst_exec)
@@ -232,7 +232,7 @@ pub(crate) fn covering_dst_stages_for(
                         }
                     }
                     Barrier::MemoryScoped { src_stage, dst_stage, src_access, dst_access } => {
-                        let Some(exp_src) = expand_stages(src_stage) else { return None };
+                        let exp_src = expand_stages(src_stage)?;
                         if logically_earlier(exp_src).intersects(b_dst_exec) {
                             return None;
                         }

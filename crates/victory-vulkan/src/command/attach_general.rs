@@ -31,10 +31,39 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
-/// The switch for a test (one process a test).
+/// The switch for a test (paired with [`test_guard`] under parallel `cargo test`).
 #[cfg(test)]
 pub(crate) fn force(on: bool) {
     ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Serializes tests that mutate process-global layout switches (`attach_general`,
+/// `same_layout_v2`, `pass_lean`) or global `target_layout`, restoring prior values on drop.
+#[cfg(test)]
+pub(crate) struct TestGuard {
+    _lock: parking_lot::MutexGuard<'static, ()>,
+    prev_attach: bool,
+    prev_same_v2: bool,
+    prev_pass_lean: bool,
+}
+
+#[cfg(test)]
+impl Drop for TestGuard {
+    fn drop(&mut self) {
+        force(self.prev_attach);
+        super::same_layout_v2::force(self.prev_same_v2);
+        crate::stream_opt::pass_lean::force(self.prev_pass_lean);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_guard() -> TestGuard {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _lock = LOCK.lock();
+    let prev_attach = enabled();
+    let prev_same_v2 = super::same_layout_v2::enabled();
+    let prev_pass_lean = crate::stream_opt::pass_lean::enabled();
+    TestGuard { _lock, prev_attach, prev_same_v2, prev_pass_lean }
 }
 
 /// The layout the driver is told where the recorder tracks `layout`.

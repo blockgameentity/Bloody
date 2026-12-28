@@ -74,6 +74,7 @@ impl Ledger {
     /// The passes themselves are no work here. They read records and write the ring; what must
     /// come after the read is ordered by whatever orders the *consumer* of the records, which runs
     /// later and behind [`POST`], and the ring is only written again behind a drain of everything.
+    #[allow(dead_code)]
     pub fn clamp(&mut self, drains: &[Option<Barrier>], shared: bool) {
         self.clamp_with_post(drains, shared, true);
     }

@@ -121,8 +121,10 @@ impl Shared {
         }
         let store = BinaryStore::open(root).map_err(|e| format!("{e:#}"))?;
         let mut ids = vk::PhysicalDeviceIDProperties::default();
-        let mut props = vk::PhysicalDeviceProperties2::default();
-        props.p_next = std::ptr::from_mut(&mut ids).cast::<c_void>();
+        let mut props = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::from_mut(&mut ids).cast::<c_void>(),
+            ..Default::default()
+        };
         // SAFETY: the physical device belongs to this live instance, and both
         // property structs outlive the query.
         unsafe { device.instance().get_physical_device_properties2(device.physical(), &mut props) };

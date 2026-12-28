@@ -348,6 +348,7 @@ fn try_merge_pair(a: vk::MemoryBarrier2<'_>, b: vk::MemoryBarrier2<'_>) -> Optio
 /// - `SHADER_WRITE` vs `SHADER_STORAGE_WRITE` (`enhanced.rs` + `indirect_clamp::POST`).
 /// - Shared `DRAW_INDIRECT` stage with identical `INDIRECT_COMMAND_READ`
 ///   (`guards_indirect` widening across title write barriers).
+///
 /// Returns count merged.
 pub(crate) fn merge_memory_same_side_v2(
     memory: &mut SmallVec<[vk::MemoryBarrier2<'_>; 4]>,

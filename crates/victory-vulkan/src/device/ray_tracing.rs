@@ -142,8 +142,10 @@ pub(super) fn query(
     }
     accel.p_next = tail;
     tail = std::ptr::from_mut(&mut accel).cast::<c_void>();
-    let mut chain = vk::PhysicalDeviceFeatures2::default();
-    chain.p_next = tail;
+    let mut chain = vk::PhysicalDeviceFeatures2 {
+        p_next: tail,
+        ..Default::default()
+    };
     // SAFETY: a physical device the caller's instance listed; every chain node
     // is a local that outlives the call.
     unsafe { instance.get_physical_device_features2(physical, &mut chain) };

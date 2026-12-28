@@ -283,6 +283,7 @@ pub(super) fn check_subgroup_mode(
 
 /// Emits `rem = (load(lid).x) % vol` and reconstructs the logical `(x, y, z)` `LocalInvocationId`
 /// from a flattened 1D `[vol * K, 1, 1]` workgroup.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_flattened_lid(
     out: &mut Vec<u32>,
     next_id: &mut impl FnMut() -> u32,
@@ -335,6 +336,7 @@ pub(super) fn emit_flattened_lid(
 }
 
 /// Emits `res = load(lid).x % vol` (exact `LocalInvocationIndex` for flattened `[vol * K, 1, 1]`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_local_index(
     out: &mut Vec<u32>,
     next_id: &mut impl FnMut() -> u32,
@@ -373,6 +375,7 @@ pub(super) fn emit_wg_globals(
 
 /// Attempts to rewrite a `Workgroup` variable access (`OpAccessChain`, `OpInBoundsAccessChain`,
 /// `OpLoad`, or `OpStore`) inside `main`. Returns `true` if handled.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_rewrite_wg_op(
     op: u32,
     text: &[u32],

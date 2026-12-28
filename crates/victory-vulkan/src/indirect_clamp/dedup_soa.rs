@@ -79,6 +79,7 @@ impl SoaCache {
         self.len = end;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn lookup(
         &self,
         kind: Kind,

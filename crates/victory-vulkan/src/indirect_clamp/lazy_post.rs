@@ -60,6 +60,7 @@ impl LazyPost {
         self.enabled
     }
 
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn is_pending(&self) -> bool {
         self.pending

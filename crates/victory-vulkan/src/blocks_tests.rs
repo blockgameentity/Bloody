@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 
 use ash::vk;
-use ash::vk::Handle as _;
 
 use super::blocks::policy::Order::Tightest;
 use super::blocks::{
@@ -201,8 +200,10 @@ fn pascal_bus() -> vk::PhysicalDeviceMemoryProperties {
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE
         | vk::MemoryPropertyFlags::HOST_COHERENT
         | vk::MemoryPropertyFlags::HOST_CACHED;
-    let mut properties = vk::PhysicalDeviceMemoryProperties::default();
-    properties.memory_heap_count = 3;
+    let mut properties = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 3,
+        ..Default::default()
+    };
     properties.memory_heaps[0] = vk::MemoryHeap {
         size: 6 * GIB,
         flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
@@ -236,8 +237,10 @@ fn ampere_bus() -> vk::PhysicalDeviceMemoryProperties {
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE
         | vk::MemoryPropertyFlags::HOST_COHERENT
         | vk::MemoryPropertyFlags::HOST_CACHED;
-    let mut properties = vk::PhysicalDeviceMemoryProperties::default();
-    properties.memory_heap_count = 2;
+    let mut properties = vk::PhysicalDeviceMemoryProperties {
+        memory_heap_count: 2,
+        ..Default::default()
+    };
     properties.memory_heaps[0] = vk::MemoryHeap {
         size: 24 * GIB,
         flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
@@ -325,8 +328,10 @@ fn image_blocks_are_on_unless_the_switch_says_off() {
 fn uma_means_every_device_local_type_shares_a_heap_with_a_visible_one() {
     use vk::MemoryPropertyFlags as F;
     let props = |types: &[(F, u32)]| {
-        let mut p = vk::PhysicalDeviceMemoryProperties::default();
-        p.memory_type_count = types.len() as u32;
+        let mut p = vk::PhysicalDeviceMemoryProperties {
+            memory_type_count: types.len() as u32,
+            ..Default::default()
+        };
         for (i, (f, h)) in types.iter().enumerate() {
             p.memory_types[i].property_flags = *f;
             p.memory_types[i].heap_index = *h;

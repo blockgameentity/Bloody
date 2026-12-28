@@ -46,6 +46,7 @@ fn calls(ring: &mut Ring, streams: &[Stream], on: bool) -> Vec<Vec<String>> {
 
 #[test]
 fn random_submissions_are_recorded_call_for_call_the_same() {
+    let _layout = crate::command::attach_general::test_guard();
     let mut ring = Ring::new(mock::device(), LISTS as u32).unwrap();
     let mut rng = Rng(0x1ea2_0001);
     let mut made = 0;
@@ -62,6 +63,7 @@ fn random_submissions_are_recorded_call_for_call_the_same() {
 
 #[test]
 fn the_shapes_of_a_load_are_recorded_call_for_call_the_same() {
+    let _layout = crate::command::attach_general::test_guard();
     let mut ring = Ring::new(mock::device(), 1).unwrap();
     for shape in shapes::shapes() {
         let streams = [Stream::from_commands((shape.make)())];
@@ -77,8 +79,8 @@ fn the_flat_index_answers_as_the_maps_do() {
     let (mut starts, mut redirects) = (0, 0);
     for _ in 0..1500 {
         let commands: Vec<Command> = (0..1 + rng.below(4)).flat_map(|_| random(&mut rng, 1).commands).collect();
-        let old = with(false, || indirect_clamp::plan(&commands));
-        let new = with(true, || indirect_clamp::plan(&commands));
+        let old = with(false, || indirect_clamp::plan_with(&commands, indirect_clamp::barriers()));
+        let new = with(true, || indirect_clamp::plan_with(&commands, indirect_clamp::barriers()));
         assert_eq!(old.batches, new.batches);
         for i in 0..commands.len() + 70 {
             let (a, b) = (old.batch_at(i).map(|b| b.0), new.batch_at(i).map(|b| b.0));
@@ -97,7 +99,7 @@ fn the_clamp_drains_alike_with_hints_read_in_place() {
     let mut drains = 0;
     for _ in 0..1500 {
         let commands: Vec<Command> = (0..1 + rng.below(4)).flat_map(|_| random(&mut rng, 1).commands).collect();
-        let plan = indirect_clamp::plan(&commands);
+        let plan = indirect_clamp::plan_with(&commands, indirect_clamp::barriers());
         let run = |on: bool| {
             with(on, || {
                 let mut replay = Replay::new(&plan);

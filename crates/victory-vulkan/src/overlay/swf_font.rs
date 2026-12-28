@@ -364,9 +364,7 @@ pub(crate) mod test_util {
         for a in [500i16, 520] {
             b.extend_from_slice(&a.to_le_bytes());
         }
-        for _ in 0..2 {
-            b.push(0); // empty RECT
-        }
+        b.extend_from_slice(&[0, 0]); // two empty RECTs
         b.extend_from_slice(&1u16.to_le_bytes());
         b.extend_from_slice(&65u16.to_le_bytes());
         b.extend_from_slice(&66u16.to_le_bytes());

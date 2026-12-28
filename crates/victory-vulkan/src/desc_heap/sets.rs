@@ -98,9 +98,9 @@ mod tests {
 
     #[test]
     fn the_regions_clear_the_title_and_fit_the_cap() {
-        assert!(SET1_BASE > super::super::TITLE_HIGHEST);
+        const { assert!(SET1_BASE > super::super::TITLE_HIGHEST) };
         let end = SET2_BASE + crate::pipeline::SAMPLED_COUNT;
         assert!(u64::from(end) <= 1_045_552);
-        assert!(SET2_BASE >= SET1_BASE + crate::pipeline::SAMPLED_COUNT);
+        const { assert!(SET2_BASE >= SET1_BASE + crate::pipeline::SAMPLED_COUNT) };
     }
 }

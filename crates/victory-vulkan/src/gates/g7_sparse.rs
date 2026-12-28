@@ -39,8 +39,10 @@ pub(super) struct Limits {
 impl Gate {
     pub(super) fn sparse_limits(&self) -> Limits {
         let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default();
-        p2.p_next = std::ptr::from_mut(&mut v13).cast();
+        let mut p2 = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::from_mut(&mut v13).cast(),
+            ..Default::default()
+        };
         // SAFETY: locals outlive the call.
         unsafe {
             self.instance

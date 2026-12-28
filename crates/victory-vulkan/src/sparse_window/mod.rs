@@ -332,7 +332,7 @@ fn create(device: &Device) -> Option<Window> {
         completed_signal: AtomicU64::new(0),
         pending_hint: AtomicBool::new(false),
         since_pass: AtomicU32::new(0),
-        raw: crate::device::DeviceTable::of(&raw),
+        raw: crate::device::DeviceTable::of(raw),
         queue_lock: Mutex::new(()),
         inner: Mutex::new(PendingQueue::default()),
         edge: edge::EdgePool::default(),

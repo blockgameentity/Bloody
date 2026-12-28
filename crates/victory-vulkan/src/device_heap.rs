@@ -148,7 +148,7 @@ impl DeviceHeap {
 
     /// `(buffer, device address of offset 0, size)`.
     pub fn placement(&self) -> (u64, u64, u64) {
-        (self.heap.buffer().map_or(0, |b| ash::vk::Handle::as_raw(b)), self.heap.address().unwrap_or(0), self.heap.size())
+        (self.heap.buffer().map_or(0, ash::vk::Handle::as_raw), self.heap.address().unwrap_or(0), self.heap.size())
     }
 
     /// Takes the heap's range out of the pointer guard's table now (the memory stays until

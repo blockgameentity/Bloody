@@ -140,7 +140,7 @@ impl CaptureShaders {
                 self.unmapped_tables += 1;
                 continue;
             };
-            for rec in bytes.chunks_exact(32) {
+            for rec in bytes.as_chunks::<32>().0 {
                 let w = |k: usize| u32::from_le_bytes(rec[4 * k..4 * k + 4].try_into().expect("4 bytes"));
                 let slot = w(6) & 0xffff;
                 if w(0) != VIEW_TAG || slot == 0 {

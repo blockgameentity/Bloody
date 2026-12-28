@@ -348,8 +348,8 @@ use super::*;
         assert_eq!(&dst[64..96], &[2u8; 32]);
         assert_eq!(dst.len(), 64 * 3 + 32);
         // a source that is too short, a destination that is too small.
-        assert!(copy_rows(&whole, &src[..100], &mut vec![0; 128]).is_none());
-        assert!(copy_rows(&whole, &src, &mut vec![0; 8]).is_none());
+        assert!(copy_rows(&whole, &src[..100], &mut [0; 128]).is_none());
+        assert!(copy_rows(&whole, &src, &mut [0; 8]).is_none());
     }
 
     /// The region names the subresource, the widened rectangle, the row

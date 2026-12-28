@@ -380,8 +380,10 @@ impl Pipeline {
         // `VICTORY_PIPELINE_STORE=binary` a stored binary is imported or the
         // compile is captured and stored; otherwise this is the plain create.
         let flags = info.flags;
-        let mut pipeline_create = vk::PipelineCreateInfoKHR::default();
-        pipeline_create.p_next = std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut();
+        let pipeline_create = vk::PipelineCreateInfoKHR {
+            p_next: std::ptr::from_ref(&info).cast::<std::ffi::c_void>().cast_mut(),
+            ..Default::default()
+        };
         let mut chained = info;
         let created = crate::pipeline_binary::create(device, &pipeline_create, flags, original_p_next, |p_next, cached| {
             chained.p_next = p_next;

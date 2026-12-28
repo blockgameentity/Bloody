@@ -2,8 +2,6 @@
 //! creation and persistently mapped BDA buffers for pattern tables and
 //! scattered 64 KiB page tables.
 
-use std::ffi::CStr;
-
 use ash::vk;
 
 use super::BufferPipes;
@@ -36,7 +34,7 @@ pub(super) fn make_compute_pipeline(
     let stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
-        .name(CStr::from_bytes_with_nul(b"main\0").unwrap());
+        .name(c"main");
     let cp_info = [vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout)];

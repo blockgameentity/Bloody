@@ -55,11 +55,11 @@ pub(super) fn ensure_staging<'a>(
 ) -> Result<&'a mut HostBuffer, String> {
     let want = min_bytes.max(TILE_SIZE);
     let grow = slot.as_ref().is_some_and(|(_, cap)| *cap < want);
-    if grow {
-        if let Some((mut old, _)) = slot.take() {
-            // SAFETY: every prior `submit_copy` using `old` already waited on its fence.
-            unsafe { old.destroy_in_place(device.device()) };
-        }
+    if grow
+        && let Some((mut old, _)) = slot.take()
+    {
+        // SAFETY: every prior `submit_copy` using `old` already waited on its fence.
+        unsafe { old.destroy_in_place(device.device()) };
     }
     if slot.is_none() {
         let mut families = vec![device.graphics_family(), device.compute_family(), device.transfer_family()];
@@ -173,10 +173,12 @@ pub(super) fn upload_batch(
 
 /// Copies each item's bytes into `dst_all` (staging, `sum of lens` long) and plans the GPU side: `fills` (zero the
 /// part of a tile the data does not cover, or all of a data-less tile) and `copies` (staging -> tile).
+type PlannedChunk = (Vec<(vk::Buffer, u64, u64)>, Vec<(vk::Buffer, vk::BufferCopy)>);
+
 pub(super) fn plan_chunk(
     dst_all: &mut [u8],
     chunk: &[BatchTileUpload<'_>],
-) -> (Vec<(vk::Buffer, u64, u64)>, Vec<(vk::Buffer, vk::BufferCopy)>) {
+) -> PlannedChunk {
     let mut cursor = 0u64;
     let mut fills: Vec<(vk::Buffer, u64, u64)> = Vec::new();
     let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(chunk.len());
@@ -291,10 +293,10 @@ pub(super) fn family_matches(recorded_family: u32, queue_family: u32) -> bool {
 /// The queue a tile copy goes to and its lock: the tile-copy queue (its own channel of the transfer family,
 /// `device/tile_queue.rs`) when the device has one, else the shared transfer queue, else the main queue.
 pub(super) fn lock_copy_queue(device: &Device) -> (u32, vk::Queue, parking_lot::MutexGuard<'_, ()>) {
-    if let Some((family, queue, lock)) = device.tile_copy_lane() {
-        if let Some(guard) = lock.try_lock_for(TRANSFER_LOCK_WAIT) {
-            return (family, queue, guard);
-        }
+    if let Some((family, queue, lock)) = device.tile_copy_lane()
+        && let Some(guard) = lock.try_lock_for(TRANSFER_LOCK_WAIT)
+    {
+        return (family, queue, guard);
     }
     match device.try_transfer_access_for(TRANSFER_LOCK_WAIT) {
         Some(guard) => (device.transfer_family(), device.transfer_queue(), guard),
@@ -470,7 +472,7 @@ fn g13_tile_copy_reuse() {
         }
         pool.readback_tile(&device, &tile, &mut bytes).unwrap();
         let expected = (round * 128 + 127).to_ne_bytes();
-        assert!(bytes.chunks_exact(4).all(|word| word == expected));
+        assert!(bytes.as_chunks::<4>().0.iter().all(|word| *word == expected));
     }
     pool.free_tile(tile.slab_id, tile.slot_idx);
     let [cold, reused] = timings.map(|mut v| { v.sort_unstable(); v[2] });

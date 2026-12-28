@@ -113,6 +113,7 @@ mod tests {
         issued: Mark,
         completed: Mark,
         books: Books,
+        #[allow(dead_code)]
         unbinds: Unbinds,
         /// Pages (window offsets) read by the submission with a given graphics value.
         reads: Vec<(u64, u64)>,

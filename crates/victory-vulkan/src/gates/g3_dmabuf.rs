@@ -76,13 +76,13 @@ fn try_export(
     let mut flags =
         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(buffer);
-    flags.p_next = std::ptr::from_mut(&mut export).cast();
     if ext
         .external_memory_features
         .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
     {
         export.p_next = std::ptr::from_mut(&mut dedicated).cast();
     }
+    flags.p_next = std::ptr::from_mut(&mut export).cast();
     let mut alloc = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(ty);

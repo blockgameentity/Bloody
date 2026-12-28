@@ -35,7 +35,7 @@ const DEFAULT_CS: &str = "02e29c340c3814a6";
 
 /// The words of a module as an iterator-friendly vector.
 fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
 }
 
 /// Opcodes that come before `OpModuleProcessed` in a module's layout (capabilities up to debug names).
@@ -63,7 +63,7 @@ pub(super) fn unique(module: &[u8], n: u32) -> Vec<u8> {
         text.push(0);
     }
     let mut ins = vec![(((text.len() / 4 + 1) as u32) << 16) | 330];
-    ins.extend(text.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())));
+    ins.extend(text.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)));
     let mut out = w[..at].to_vec();
     out.extend(ins);
     out.extend_from_slice(&w[at..]);
@@ -130,8 +130,8 @@ fn graphics_phase(dev: &crate::device::Device, layout: &Layout, vs: &[u8], ps: &
     if destroy_parts {
         // The crash class: parts gone under live links, then more made.
         let before = reading();
-        pre.truncate(0);
-        frag.truncate(0);
+        pre.clear();
+        frag.clear();
         let gone = phase("graphics: parts destroyed under live links", before, 2 * n);
         let vm = dev.shader_module(&unique(vs, 10_000))?;
         let pm = dev.shader_module(&unique(ps, 10_000))?;

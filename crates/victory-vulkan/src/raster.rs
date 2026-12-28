@@ -33,7 +33,6 @@ pub mod shadow;
 /// Takes the format's number, not an `ash` type, so a caller that recorded the
 /// number asks with it (`crate::format::texel_kind` takes one the same way).
 pub fn is_unorm_depth(bits: i32) -> bool {
-    use ash::vk::Handle as _;
     use vk::Format as F;
     matches!(
         vk::Format::from_raw(bits),
@@ -261,7 +260,6 @@ pub fn depth_range(min_depth: f32, max_depth: f32) -> Option<(f32, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ash::vk::Handle as _;
 
     fn viewport(min_depth: f32, max_depth: f32) -> vk::Viewport {
         vk::Viewport {
@@ -295,23 +293,23 @@ mod tests {
             F::D32_SFLOAT_S8_UINT,
         ] {
             assert_eq!(
-                bias.constant_factor(format.as_raw() as i32),
+                bias.constant_factor(format.as_raw()),
                 -3.0,
                 "{format:?}: the same number, the format does the scaling"
             );
         }
         // A float format is not rescaled either, and the two do not diverge.
         assert_eq!(
-            bias.constant_factor(F::D32_SFLOAT.as_raw() as i32),
-            bias.constant_factor(F::D24_UNORM_S8_UINT.as_raw() as i32)
+            bias.constant_factor(F::D32_SFLOAT.as_raw()),
+            bias.constant_factor(F::D24_UNORM_S8_UINT.as_raw())
         );
         // Which formats are the UNORM ones, so the question above has an
         // answer that is not "whichever is passed in".
-        assert!(is_unorm_depth(F::D24_UNORM_S8_UINT.as_raw() as i32));
-        assert!(is_unorm_depth(F::D16_UNORM.as_raw() as i32));
-        assert!(is_unorm_depth(F::X8_D24_UNORM_PACK32.as_raw() as i32));
-        assert!(!is_unorm_depth(F::D32_SFLOAT.as_raw() as i32));
-        assert!(!is_unorm_depth(F::D32_SFLOAT_S8_UINT.as_raw() as i32));
+        assert!(is_unorm_depth(F::D24_UNORM_S8_UINT.as_raw()));
+        assert!(is_unorm_depth(F::D16_UNORM.as_raw()));
+        assert!(is_unorm_depth(F::X8_D24_UNORM_PACK32.as_raw()));
+        assert!(!is_unorm_depth(F::D32_SFLOAT.as_raw()));
+        assert!(!is_unorm_depth(F::D32_SFLOAT_S8_UINT.as_raw()));
         // The slope scale is a float in both APIs and is passed through.
         assert_eq!(bias.slope_factor(), 1.25);
         // No bias at all is D3D12's default, and states nothing.

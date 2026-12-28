@@ -68,7 +68,7 @@ pub fn of(rec: &CmdRec) -> Option<(Kind, u64, u64, u32)> {
 }
 
 fn words(record: &[u8]) -> impl Iterator<Item = u32> + '_ {
-    record.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+    record.as_chunks::<4>().0.iter().map(|&w| u32::from_le_bytes(w))
 }
 
 /// Whether one record would make the GPU do absurd work (or is too short to be one).

@@ -307,7 +307,7 @@ mod tests {
         unsafe { *((at + FLAG_AT) as *mut u32) = 1 };
         p.publish(&table_of(1));
         assert_eq!(p.refused_flag(), 1);
-        assert!(FLAG_AT + 4 <= HEADER_BYTES);
+        const { assert!(FLAG_AT + 4 <= HEADER_BYTES) };
     }
 
     #[test]
@@ -342,10 +342,10 @@ mod tests {
 
     #[test]
     fn slots_fit_the_heap_and_do_not_overlap_the_header() {
-        assert!(SLOT_BYTES >= TABLE_BYTES);
+        const { assert!(SLOT_BYTES >= TABLE_BYTES) };
         assert_eq!(Publisher::slot_offset(0), SLOTS_AT);
         assert_eq!(Publisher::slot_offset(GENERATIONS as u64 - 1) + SLOT_BYTES, HEAP_BYTES);
-        assert!(COUNTER_AT + 4 <= HEADER_BYTES);
+        const { assert!(COUNTER_AT + 4 <= HEADER_BYTES) };
     }
 
     #[test]

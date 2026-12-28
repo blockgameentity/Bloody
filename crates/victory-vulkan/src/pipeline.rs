@@ -324,7 +324,7 @@ impl Bound {
             return Ok(Bound {
                 desc_buffers: Some(desc_buffers),
                 sets: None,
-                device: crate::device::DeviceTable::of(&raw),
+                device: crate::device::DeviceTable::of(raw),
                 buffer,
                 memory,
                 _stand_in: stand_in,
@@ -345,17 +345,16 @@ impl Bound {
             }
         };
         let push_parameters = layout.uses_push_descriptor();
-        if !push_parameters {
-            if let Err(e) =
+        if !push_parameters
+            && let Err(e) =
                 sets.set_parameters(PARAMETERS_SET as usize, buffer, PARAMETERS_SLICE_BYTES)
-            {
-                drop(sets);
-                unsafe {
-                    raw.free_counted(memory);
-                    raw.destroy_buffer(buffer, None);
-                }
-                return Err(e);
+        {
+            drop(sets);
+            unsafe {
+                raw.free_counted(memory);
+                raw.destroy_buffer(buffer, None);
             }
+            return Err(e);
         }
         let stand_in = match StandIn::new(device) {
             Ok(stand_in) => stand_in,
@@ -389,7 +388,7 @@ impl Bound {
         Ok(Bound {
             desc_buffers: None,
             sets: Some(sets),
-            device: crate::device::DeviceTable::of(&raw),
+            device: crate::device::DeviceTable::of(raw),
             buffer,
             memory,
             _stand_in: stand_in,

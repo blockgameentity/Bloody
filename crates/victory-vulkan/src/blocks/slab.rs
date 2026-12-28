@@ -56,7 +56,7 @@ pub(super) fn slot_size_with(request: &Request, medium: bool) -> Option<u64> {
     let base_step = if request.size < (256 << 10) { MEDIUM_STEP_LO } else { MEDIUM_STEP_HI };
     let slot = size_class(request.size, base_step.max(alignment));
     // If rounding already lands on a 64 KiB class (or reaches MEDIUM_MAX), the block itself matches it.
-    (slot < MEDIUM_MAX && slot % CLASS != 0).then_some(slot)
+    (slot < MEDIUM_MAX && !slot.is_multiple_of(CLASS)).then_some(slot)
 }
 
 /// Block span for a slab of `slot`-byte slots. Small slots keep the fixed [`SLAB`] (1 MiB).
@@ -121,7 +121,7 @@ impl Slab {
         let bit = 1u64 << (n % 64);
         if placed.memory != self.range.memory
             || placed.size != self.slot
-            || at % self.slot != 0
+            || !at.is_multiple_of(self.slot)
             || n >= u64::from(self.slots())
             || self.taken[n as usize / 64] & bit == 0
         {
@@ -144,12 +144,14 @@ pub(super) enum Back {
     Emptied(Placed),
 }
 
+type OpenSlabs = BTreeMap<(u32, u64), BTreeSet<(u32, Key, u64)>>;
+
 #[derive(Default)]
 pub(super) struct Slabs {
     /// By block and offset in it.
     all: BTreeMap<(Key, u64), Slab>,
     /// Slabs with a free slot, by memory type and slot size, the fullest first.
-    open: BTreeMap<(u32, u64), BTreeSet<(u32, Key, u64)>>,
+    open: OpenSlabs,
     live: u64,
     live_bytes: u64,
     reserved_bytes: u64,

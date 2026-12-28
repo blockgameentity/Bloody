@@ -43,8 +43,10 @@ pub fn query(instance: &ash::Instance, physical: vk::PhysicalDevice) -> u32 {
         return support::STATED;
     }
     let mut twelve = vk::PhysicalDeviceVulkan12Properties::default();
-    let mut query = vk::PhysicalDeviceProperties2::default();
-    query.p_next = std::ptr::from_mut(&mut twelve).cast();
+    let mut query = vk::PhysicalDeviceProperties2 {
+        p_next: std::ptr::from_mut(&mut twelve).cast(),
+        ..Default::default()
+    };
     // SAFETY: as above.
     unsafe { instance.get_physical_device_properties2(physical, &mut query) };
     bits_of(&twelve)

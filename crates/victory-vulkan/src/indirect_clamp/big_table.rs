@@ -140,7 +140,7 @@ pub(crate) fn dispatches<F: FnMut(vk::Buffer) -> u64>(
     let mut made = 0u32;
     for (idx, entry) in entries.iter().enumerate() {
         let need = entry.records.div_ceil(64);
-        debug_assert!(need >= 1 && need <= MAX_GROUPS);
+        debug_assert!((1..=MAX_GROUPS).contains(&need));
         if chunk_len > 0 && groups.saturating_add(need) > MAX_GROUPS {
             let push = encode_push(
                 table_base_addr + chunk_start as u64 * ENTRY_BYTES,

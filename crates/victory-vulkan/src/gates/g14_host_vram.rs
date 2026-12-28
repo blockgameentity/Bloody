@@ -297,10 +297,11 @@ pub(super) fn time_dispatch(dev: &Device, layout: &Layout, bound: &Bound, pipe: 
     Ok(times_ms[2])
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_case(dev: &Device, layout: &Layout, bound: &Bound, pipe: &Pipeline, fix: &Fixture, groups: u32, bytes: u64, period_ns: f64) -> Result<(f64, f64, u32, bool), String> {
     let mut words: Vec<(u32, u64)> = (0..16u32).map(|i| (i, fix.tables[(i as usize).min(2)].addr)).collect();
     words.push((POINTER_CHECK_SLOT, fix.guard.addr));
-    for (i, p) in [groups * 32, groups, 1, 1, 1920, 1080, fix.kind.info().3, 1].chunks_exact(2).enumerate() {
+    for (i, p) in [groups * 32, groups, 1, 1, 1920, 1080, fix.kind.info().3, 1].as_chunks::<2>().0.iter().enumerate() {
         words.push((64 + i as u32, u64::from(p[0]) | (u64::from(p[1]) << 32)));
     }
     let param_off = write_compute_parameters(&words);
@@ -329,8 +330,10 @@ fn g14_host_vs_vram_shader_roofline() {
     let (m_guard, s_guard) = load_spv(&dev, "VICTORY_G14_SPV_GUARDED", hash, "guarded", &baseline_glsl(true, reps)).expect("guarded").expect("glsl");
     let (m_ung, s_ung) = load_spv(&dev, "VICTORY_G14_SPV_UNGUARDED", hash, "unguarded", &baseline_glsl(false, reps)).expect("unguarded").expect("glsl");
     let mut host_p = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
-    let mut p2 = vk::PhysicalDeviceProperties2::default();
-    p2.p_next = std::ptr::from_mut(&mut host_p).cast();
+    let mut p2 = vk::PhysicalDeviceProperties2 {
+        p_next: std::ptr::from_mut(&mut host_p).cast(),
+        ..Default::default()
+    };
     unsafe { dev.instance().get_physical_device_properties2(dev.physical(), &mut p2) };
     let (align, period) = (host_p.min_imported_host_pointer_alignment.max(4096), f64::from(p2.properties.limits.timestamp_period));
     let (layout, pipe) = (Layout::new(&dev).expect("layout"), |l: &Layout, m: &_| Pipeline::compute(&dev, l, m, vk::PipelineCache::null()).expect("pipeline"));

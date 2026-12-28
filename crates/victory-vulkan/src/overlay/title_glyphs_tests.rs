@@ -49,7 +49,7 @@ fn sheet(movie: &Movie, all: &[(u32, u16)], cell: u32, size: u32, name: &str) {
     let mut sheet = cpu_ref::flat(w, h, [0x20, 0x20, 0x29, 255]);
     for (i, &(n, _)) in all.iter().enumerate() {
         let img = render_button(movie, n, size).unwrap_or_else(|| panic!("Main_Button_{n} does not render"));
-        let ink = img.rgba.chunks_exact(4).filter(|p| p[3] > 128).count();
+        let ink = img.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 128).count();
         assert!(ink > 50, "Main_Button_{n} has {ink} inked px");
         let (cx, cy) = ((i as u32 % cols) * cell + 12, (i as u32 / cols) * cell + 12);
         for y in 0..img.height.min(cell - 12) {

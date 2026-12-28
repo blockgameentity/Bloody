@@ -50,6 +50,11 @@ impl Device {
         (props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU, heaps)
     }
 
+    /// Allocates a [`Heap`] of `bytes` from the memory type matching `class`.
+    ///
+    /// # Safety
+    /// The caller must destroy the returned [`Heap`] only after no submitted
+    /// GPU work references it.
     #[track_caller]
     pub unsafe fn heap(&self, class: Class, bytes: u64) -> Result<Heap, String> {
         // SAFETY: the device is live, which `&self` guarantees.

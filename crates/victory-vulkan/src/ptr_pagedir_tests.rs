@@ -175,11 +175,11 @@ fn staged_copies_bring_each_queue_up_to_the_last_publish_with_only_changed_words
         since.iter_mut().for_each(|s| *s += written);
         let want = build(&merged(live.iter().copied()));
         let q = r.below(2) as usize;
-        if q == 0 {
-            if let Some(old) = late.take() {
-                // One queue runs its own copies in order: the late one lands first.
-                apply(&mut device, &mirror, &old);
-            }
+        if q == 0
+            && let Some(old) = late.take()
+        {
+            // One queue runs its own copies in order: the late one lands first.
+            apply(&mut device, &mirror, &old);
         }
         let ranges = dir.stage.as_mut().unwrap().pending.take(q);
         let n: usize = ranges.iter().map(std::ops::Range::len).sum();
@@ -191,12 +191,12 @@ fn staged_copies_bring_each_queue_up_to_the_last_publish_with_only_changed_words
             continue;
         }
         copied_total += apply(&mut device, &mirror, &ranges);
-        if q == 1 {
-            if let Some(old) = late.take() {
-                // Across queues the old copy may run after the new one: it reads the mirror as
-                // it is when it runs, so it writes the newest words, never older ones.
-                apply(&mut device, &mirror, &old);
-            }
+        if q == 1
+            && let Some(old) = late.take()
+        {
+            // Across queues the old copy may run after the new one: it reads the mirror as
+            // it is when it runs, so it writes the newest words, never older ones.
+            apply(&mut device, &mirror, &old);
         }
         assert!(device == want, "step {step}: queue {q} reads a directory other than the last publish");
     }

@@ -31,10 +31,14 @@ impl SamplerArray {
             return Ok(None);
         }
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
-        let mut p = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
-        p.p_next = std::ptr::from_mut(&mut v12).cast();
-        let mut q = vk::PhysicalDeviceProperties2::default();
-        q.p_next = std::ptr::from_mut(&mut p).cast();
+        let mut p = vk::PhysicalDeviceDescriptorBufferPropertiesEXT {
+            p_next: std::ptr::from_mut(&mut v12).cast(),
+            ..Default::default()
+        };
+        let mut q = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::from_mut(&mut p).cast(),
+            ..Default::default()
+        };
         // SAFETY: all structs live across the single chained query.
         unsafe {
             device

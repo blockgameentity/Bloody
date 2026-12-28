@@ -111,11 +111,13 @@ pub fn import_page(device: &Device, fd: i32, offset: u64, len: u64) -> Result<Ho
             None => return unmap(format!("no host-coherent type in {:#x}", props.memory_type_bits)),
         },
     };
-    let mut import = vk::ImportMemoryHostPointerInfoEXT::default();
-    import.handle_type = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
-    import.p_host_pointer = map;
     let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    import.p_next = std::ptr::from_mut(&mut flags).cast();
+    let mut import = vk::ImportMemoryHostPointerInfoEXT {
+        handle_type: vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+        p_host_pointer: map,
+        p_next: std::ptr::from_mut(&mut flags).cast(),
+        ..Default::default()
+    };
     let mut alloc = vk::MemoryAllocateInfo::default().allocation_size(len).memory_type_index(ty);
     alloc.p_next = std::ptr::from_mut(&mut import).cast();
     // SAFETY: a live, page-aligned host range of `len` bytes in a type the driver offered for it.

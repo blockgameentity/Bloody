@@ -49,8 +49,10 @@ pub(super) fn query(instance: &ash::Instance, physical: vk::PhysicalDevice) -> S
         && crate::instance::requested_version() >= vk::API_VERSION_1_3;
     let max_buffer_size = if api_1_3 {
         let mut v13 = vk::PhysicalDeviceVulkan13Properties::default();
-        let mut p2 = vk::PhysicalDeviceProperties2::default();
-        p2.p_next = std::ptr::from_mut(&mut v13).cast();
+        let mut p2 = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::from_mut(&mut v13).cast(),
+            ..Default::default()
+        };
         // SAFETY: `p2` and `v13` outlive the call; `physical` came from `instance`.
         unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
         if v13.max_buffer_size > 0 {

@@ -1648,10 +1648,8 @@ impl Stream {
                 | Command::PushDescriptorBuffer {
                     point: vk::PipelineBindPoint::GRAPHICS,
                     ..
-                } => {
-                    if held.is_some() && !commands.pass_is_open() {
-                        held_sets = Some(command);
-                    }
+                } if held.is_some() && !commands.pass_is_open() => {
+                    held_sets = Some(command);
                 }
                 _ => {}
             }

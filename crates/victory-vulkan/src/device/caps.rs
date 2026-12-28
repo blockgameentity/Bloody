@@ -24,7 +24,7 @@ pub enum Feature {
     /// `VK_EXT_descriptor_heap` (P1's fast path).
     DescriptorHeap,
     /// Resizable BAR: a `DEVICE_LOCAL | HOST_VISIBLE` type whose heap covers
-    /// >= 90% of the largest device-local heap (rule 1, P2). An old card's
+    /// \>= 90% of the largest device-local heap (rule 1, P2). An old card's
     /// 256 MiB BAR window is not this, which is why it is a capability.
     Rebar,
     /// `VK_EXT_map_memory_placed` with `memoryUnmapReserve` (P2).

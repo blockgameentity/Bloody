@@ -143,7 +143,7 @@ enum Held {
     /// `(pool, sets)` of its storage views.
     Sets(usize, u32),
     /// Its range of the scratch buffer.
-    Scratch(scratch::Buffered),
+    Scratch(Box<scratch::Buffered>),
 }
 
 /// What a queued texture holds until its batch is submitted.
@@ -479,7 +479,7 @@ fn prepare_one(
             &mut work.dispatches,
             &mut work.copies,
         ));
-        return Ok(Held::Scratch(b));
+        return Ok(Held::Scratch(Box::new(b)));
     }
     let pipe = st.pipe_for(view_format)?;
     let n = dispatches.len() as u32;

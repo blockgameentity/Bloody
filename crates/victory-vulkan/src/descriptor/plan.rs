@@ -81,8 +81,10 @@ impl Properties {
             return Err("VK_EXT_descriptor_buffer is not enabled on this device".to_owned());
         }
         let mut p = vk::PhysicalDeviceDescriptorBufferPropertiesEXT::default();
-        let mut q = vk::PhysicalDeviceProperties2::default();
-        q.p_next = std::ptr::from_mut(&mut p).cast::<std::ffi::c_void>();
+        let mut q = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::from_mut(&mut p).cast::<std::ffi::c_void>(),
+            ..Default::default()
+        };
         // SAFETY: `device.physical()` belongs to `device.instance()`, and both
         // structs live across the query call.
         unsafe {
@@ -404,11 +406,10 @@ impl SetBufferPlan {
 
     /// Aligned Set 0 offset for a parameter-ring byte offset (`idx * slice_bytes`).
     pub fn set0_offset_for_param_bytes(&self, param_byte_offset: u64, slice_bytes: u64) -> u64 {
-        let idx = if slice_bytes == 0 {
-            0
-        } else {
-            (param_byte_offset / slice_bytes).min(self.param_slices - 1)
-        };
+        let idx = param_byte_offset
+            .checked_div(slice_bytes)
+            .unwrap_or(0)
+            .min(self.param_slices - 1);
         self.set0_base_offset + idx * self.set0_stride
     }
 

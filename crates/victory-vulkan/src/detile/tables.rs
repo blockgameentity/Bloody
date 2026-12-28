@@ -142,9 +142,10 @@ pub fn upload_pattern_table(
     Ok(bda)
 }
 
+type SeenTables = (u64, HashMap<Vec<u32>, u64>);
 /// `(device, table words -> device address)`, a copy of `DetileRunner::tables`
 /// readable without the runner lock.
-static SEEN_TABLES: std::sync::LazyLock<parking_lot::RwLock<(u64, HashMap<Vec<u32>, u64>)>> =
+static SEEN_TABLES: std::sync::LazyLock<parking_lot::RwLock<SeenTables>> =
     std::sync::LazyLock::new(|| parking_lot::RwLock::new((0, HashMap::new())));
 /// Bumped whenever `SEEN_TABLES` is cleared/reset for a new device.
 static SEEN_GEN: AtomicU64 = AtomicU64::new(0);

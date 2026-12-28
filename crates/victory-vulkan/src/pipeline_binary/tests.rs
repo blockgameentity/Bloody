@@ -71,7 +71,9 @@ struct Case {
     export_ok: bool,
 }
 
-fn run(case: Case) -> (Result<(Vec<vk::Pipeline>, Outcome), String>, Vec<Step>, Stats) {
+type RunOut = (Result<(Vec<vk::Pipeline>, Outcome), String>, Vec<Step>, Stats);
+
+fn run(case: Case) -> RunOut {
     let steps = RefCell::new(Vec::new());
     let stats = Stats::default();
     let Case { lookup, import_ok, capture_ok, export_ok } = case;

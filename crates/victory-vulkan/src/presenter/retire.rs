@@ -31,6 +31,7 @@ const RETIRE_TIMEOUT: u64 = 2_000_000_000;
 /// semaphore never signalled; `GPU TIMELINE FROZEN`, 5 of 7 runs;
 /// `target/loop/ux-s4-sw3-inplace`, `ux-s4-sw4`), though a swapchain *created*
 /// in any of those modes ran fine. IMMEDIATE switched without trouble.
+#[allow(dead_code)]
 fn inplace_switching() -> bool {
     std::env::var_os("VICTORY_PRESENT_INPLACE").is_some_and(|v| v == "1")
 }

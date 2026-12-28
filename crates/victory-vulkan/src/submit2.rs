@@ -10,7 +10,6 @@
 //! call, which is what the caller used before.
 
 use ash::vk;
-use ash::vk::Handle as _;
 use smallvec::SmallVec;
 
 use crate::device::Device;
@@ -50,14 +49,13 @@ impl Sem {
 /// Binary semaphores (`value == 0`) are always preserved as-is.
 #[inline]
 fn push_wait(out: &mut SmallVec<[Sem; 4]>, sem: Sem) {
-    if sem.value > 0 {
-        if let Some(existing) = out
+    if sem.value > 0
+        && let Some(existing) = out
             .iter_mut()
             .find(|s| s.value > 0 && s.semaphore == sem.semaphore)
-        {
-            existing.value = existing.value.max(sem.value);
-            return;
-        }
+    {
+        existing.value = existing.value.max(sem.value);
+        return;
     }
     out.push(sem);
 }

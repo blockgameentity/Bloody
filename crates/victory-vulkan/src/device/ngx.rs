@@ -156,8 +156,10 @@ pub(super) fn query(
         tail = std::ptr::from_mut(&mut wait_feat).cast::<c_void>();
     }
     if !tail.is_null() {
-        let mut features2 = vk::PhysicalDeviceFeatures2::default();
-        features2.p_next = tail;
+        let mut features2 = vk::PhysicalDeviceFeatures2 {
+            p_next: tail,
+            ..Default::default()
+        };
         // SAFETY: `physical` belongs to `instance`, and `id_feat`/`wait_feat` outlive the call.
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
     }
