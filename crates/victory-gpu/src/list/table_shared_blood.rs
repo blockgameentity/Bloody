@@ -460,7 +460,7 @@ mod tests {
         let fg = super::super::table_fill::fill_gen_at(base).unwrap();
         let wg = super::super::table_cache::write_gen_for(base, 4 * 32);
         let mg = super::super::table_cache::meaning_generation();
-        let t = Tex { key: tex_key, epoch: ep, volatile: false };
+        let t = Tex::new(tex_key, ep, false);
         put(base, (fg << 32) | u64::from(wg), mg, frame, 4, &[t]);
         assert!(try_hit(base, frame));
 
@@ -470,7 +470,7 @@ mod tests {
 
         // Re-put, verify meaning_gen bump invalidates L1.
         let ep2 = super::super::table_shared::key_epoch(tex_key);
-        let t2 = Tex { key: tex_key, epoch: ep2, volatile: false };
+        let t2 = Tex::new(tex_key, ep2, false);
         put(base, (fg << 32) | u64::from(wg), mg, frame, 4, &[t2]);
         assert!(try_hit(base, frame));
         super::super::table_cache::bump_meaning_range(0, u64::MAX);
@@ -583,7 +583,7 @@ mod tests {
             let fg = super::super::table_fill::fill_gen_at(base).unwrap();
             let wg = super::super::table_cache::write_gen_for(base, 4 * 32);
             let mg = super::super::table_cache::meaning_generation();
-            let tex = [Tex { key: 0x1000 + i * 64, epoch: super::super::table_shared::key_epoch(0x1000 + i * 64), volatile: false }; 2];
+            let tex = [Tex::new(0x1000 + i * 64, super::super::table_shared::key_epoch(0x1000 + i * 64), false); 2];
             let entry = super::super::table_shared::Entry {
                 hash: 0x1234 + i as u64,
                 len: 4,
@@ -665,11 +665,11 @@ mod tests {
             super::super::table_fill::note_count(base, 4);
             let fg = super::super::table_fill::fill_gen_at(base).unwrap();
             let wg = super::super::table_cache::write_gen_for(base, 4 * 32);
-            let tex = [Tex {
-                key: 0x2000 + i * 64,
-                epoch: super::super::table_shared::key_epoch(0x2000 + i * 64),
-                volatile: false,
-            }; 1];
+            let tex = [Tex::new(
+                0x2000 + i * 64,
+                super::super::table_shared::key_epoch(0x2000 + i * 64),
+                false,
+            ); 1];
             put(base, (fg << 32) | u64::from(wg), mg, frame, 4, &tex);
         }
         let mut absent_addrs = Vec::with_capacity(n_absent);

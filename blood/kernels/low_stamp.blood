@@ -1,0 +1,641 @@
+/// Fused single-call Blood kernel for `victory_gpu::list::stamp_cbv::low::walk`.
+///
+/// Decodes low-arena CBV and placed buffer SRV views, resolves `Pieces::device`, performs
+/// `stamp_cas::write_low_slot` using native LLVM `load atomic` + `cmpxchg i64` +
+/// `cmpxchg i128` (`lock cmpxchg16b`), deduplicates `note_unindexed` per 4 KiB page with
+/// `atomic_fetch_or_u64_seqcst`, and buffers `PlacedSrv` texture keys in one tight loop
+/// with zero Rust<->Blood transitions per slot.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`.
+namespace kernels
+
+const LOW_TAG: u32 = 0x4549_5676
+const LOW_SLOT_MARK: u32 = 0x4d54_5376
+const LOW_UNINDEXED_GRANULES: u64 = 65521
+
+const LOW_FL_CONSTANTS: u32 = 1
+const LOW_FL_PLACED: u32 = 2
+const LOW_FL_SWIZZLED: u32 = 4
+const LOW_FL_RECORDING: u32 = 8
+const LOW_FL_FREE: u32 = 16
+const LOW_FL_CX16: u32 = 32
+const LOW_FL_UAV_TRACK: u32 = 64
+
+const LOW_RES_HELD: u32 = 0
+const LOW_RES_WRITTEN: u32 = 1
+const LOW_RES_UNSEALED: u32 = 2
+const LOW_RES_CHANGED: u32 = 3
+
+/// Compact 24-byte placed buffer shape cached per thread (matches `LowShape` in Rust).
+@repr(C) @derive(Copy)
+pub struct LowShape {
+    off: u64
+    size: u32
+    word6: u32
+    flags: u32 // bit 0 = unordered, bit 1 = volatile
+    pad: u32
+}
+
+/// Single-pointer argument + output block for `victory_blood_low_stamp_walk`.
+/// Layout shared with `victory_blood::low_stamp::LowStampArgs`.
+@repr(C) @derive(Copy)
+pub struct LowStampArgs {
+    table_addr: u64
+    max_slots: u64
+    delta: u64
+    span_len: u64
+    spans_lo0: u64
+    spans_lo1: u64
+    spans_lo2: u64
+    spans_lo3: u64
+    spans_lo4: u64
+    spans_lo5: u64
+    spans_lo6: u64
+    spans_lo7: u64
+    spans_hi0: u64
+    spans_hi1: u64
+    spans_hi2: u64
+    spans_hi3: u64
+    spans_hi4: u64
+    spans_hi5: u64
+    spans_hi6: u64
+    spans_hi7: u64
+    shape_tags_ptr: u64
+    shape_is_buf_ptr: u64
+    shape_lean_ptr: u64
+    unindexed_ptr: u64
+    written_gen_ptr: u64
+    written_count_ptr: u64
+    tex_keys_ptr: u64
+    tex_vol_ptr: u64
+    cbv_stride: u32
+    flags: u32
+    // Outputs:
+    done0: u64
+    done1: u64
+    done2: u64
+    done3: u64
+    first: u64
+    end: u64
+    len: u64
+    zeros: u64
+    bytes: u64
+    wrote_events: u64
+    wrote_bytes: u64
+    wrote_at: u64
+    tex_keys_len: u64
+    refused_unsealed: u64
+    stamped: u32
+    written: u32
+    left: u32
+    foreign: u32
+    no_head: u32
+    pad: u32
+}
+
+@inline(always) @overflow(wrap)
+fn low_seal_of(i: u32, generation: u32) -> u32 {
+    let r = (generation << 13) | (generation >> 19)
+    LOW_SLOT_MARK ^ (i * 0x9e37_79b1) ^ (r * 0x85eb_ca6b)
+}
+
+@inline(always) @overflow(wrap)
+fn low_is_title_pointer(v: u64) -> bool {
+    let hi = v >> 32
+    (hi >= 0xf0 && hi <= 0xff) || hi == 0x200
+}
+
+@inline(always) @overflow(wrap)
+fn low_span_holds(lo: u64, hi: u64, buf: u64, size: u64) -> bool {
+    buf >= lo && buf < hi && size <= hi - buf
+}
+
+@inline(always) @overflow(wrap)
+fn low_pieces_slow(a: LowStampArgs, buf: u64, size: u64, sl: u64) -> bool {
+    if sl <= 1 { return false }
+    if low_span_holds(a.spans_lo1, a.spans_hi1, buf, size) { return true }
+    if sl <= 2 { return false }
+    if low_span_holds(a.spans_lo2, a.spans_hi2, buf, size) { return true }
+    if sl <= 3 { return false }
+    if low_span_holds(a.spans_lo3, a.spans_hi3, buf, size) { return true }
+    if sl <= 4 { return false }
+    if low_span_holds(a.spans_lo4, a.spans_hi4, buf, size) { return true }
+    if sl <= 5 { return false }
+    if low_span_holds(a.spans_lo5, a.spans_hi5, buf, size) { return true }
+    if sl <= 6 { return false }
+    if low_span_holds(a.spans_lo6, a.spans_hi6, buf, size) { return true }
+    if sl <= 7 { return false }
+    low_span_holds(a.spans_lo7, a.spans_hi7, buf, size)
+}
+
+@inline(always) @overflow(wrap)
+fn low_write_slot(
+    slot: u64,
+    w01: u64,
+    w1: u32,
+    w2: u32,
+    dev: u64,
+    size: u32,
+    word6: u32,
+    use_cx16: bool,
+) -> u64 {
+    let expected_seal = low_seal_of(w1, w2).to_u64()
+    let new8_hi = size.to_u64() << 32
+    let new24_lo = word6.to_u64()
+    let tries: u32 = 0
+    while tries < 8 {
+        tries += 1
+        let old24 = std.core.atomic_load_u64_acq(slot + 24)
+        let old8 = std.core.atomic_load_u64_acq(slot + 8)
+        let now01 = std.core.unaligned_load_u64(slot)
+        let now2 = std.core.unaligned_load_u32(slot + 8)
+        if now01 != w01 || now2 != w2 {
+            return LOW_RES_CHANGED.to_u64()
+        }
+        if (old24 >> 32) != expected_seal || (old8 & 0xffff_ffff) != w2.to_u64() {
+            let re01 = std.core.unaligned_load_u64(slot)
+            let re2 = std.core.unaligned_load_u32(slot + 8)
+            if re01 != w01 || re2 != w2 {
+                return LOW_RES_CHANGED.to_u64()
+            }
+            return LOW_RES_UNSEALED.to_u64()
+        }
+        let old16 = std.core.atomic_load_u64_acq(slot + 16)
+        if std.core.atomic_load_u64_acq(slot + 8) != old8 || std.core.atomic_load_u64_acq(slot + 24) != old24 {
+            continue
+        }
+        let new8 = (old8 & 0xffff_ffff) | new8_hi
+        if old8 == new8 && (old24 & 0xffff_ffff) == new24_lo && old16 == dev {
+            return LOW_RES_HELD.to_u64()
+        }
+        if low_is_title_pointer(old16) {
+            return LOW_RES_CHANGED.to_u64()
+        }
+        let bytes: u64 = 0
+        if old8 != new8 {
+            if !std.core.atomic_cas_u64_acqrel(slot + 8, old8, new8) {
+                continue
+            }
+            bytes += 4
+        }
+        let need16 = old16 != dev
+        let need24 = (old24 & 0xffff_ffff) != new24_lo
+        if need16 || need24 {
+            let new24 = (old24 & 0xffff_ffff_0000_0000) | new24_lo
+            if use_cx16 {
+                if !std.core.atomic_cas_u128_acqrel(slot + 16, old16, old24, dev, new24) {
+                    continue
+                }
+            } else {
+                if need16 && !std.core.atomic_cas_u64_acqrel(slot + 16, old16, dev) {
+                    continue
+                }
+                if need24 && !std.core.atomic_cas_u64_acqrel(slot + 24, old24, new24) {
+                    continue
+                }
+            }
+            if need16 { bytes += 8 }
+            if need24 { bytes += 4 }
+        }
+        if bytes == 0 {
+            return LOW_RES_HELD.to_u64()
+        }
+        return LOW_RES_WRITTEN.to_u64() | (bytes << 8)
+    }
+    LOW_RES_UNSEALED.to_u64()
+}
+
+@inline(always) @overflow(wrap)
+fn low_note_unindexed(unindexed_ptr: u64, buf: u64) {
+    let g = (buf >> 12) % LOW_UNINDEXED_GRANULES
+    let word_addr = unindexed_ptr + ((g >> 6) << 3)
+    let bit = 1u64 << (g & 63)
+    if (std.core.atomic_load_u64_acq(word_addr) & bit) == 0 {
+        let _ = std.core.atomic_fetch_or_u64_seqcst(word_addr, bit)
+    }
+}
+
+/// Fast register-only path for the 99% case: `span_len == 1 && free && !swizzled && !recording && max_slots <= 64`.
+/// Keeps write-only counters in `args` so the `HELD` loop stays in registers with minimal stack traffic.
+@inline(never) @overflow(wrap)
+fn low_walk_fast1(mut args: LowStampArgs) -> u32 {
+    let table = args.table_addr
+    let max_slots = args.max_slots
+    let lo0 = args.spans_lo0
+    let hi0 = args.spans_hi0
+    let delta = args.delta
+    let flags = args.flags
+    let constants_on = (flags & LOW_FL_CONSTANTS) != 0
+    let placed_on = (flags & LOW_FL_PLACED) != 0
+    let cx16_ok = (flags & LOW_FL_CX16) != 0 && (table & 15) == 0
+    let uav_track = (flags & LOW_FL_UAV_TRACK) != 0
+    let unidx_ptr = args.unindexed_ptr
+    let done0: u64 = 0
+    let first = max_slots
+    let end: u64 = 0
+    let len = max_slots
+    let zeros: u64 = 0
+    let foreign: u32 = 0
+    let stamped: u32 = 0
+    let left: u32 = 0
+    let bytes: u64 = 0
+    let last_unidx_page: u64 = 0xffff_ffff_ffff_ffff
+    args.wrote_events = 0
+    args.wrote_bytes = 0
+    args.wrote_at = 0
+    args.refused_unsealed = 0
+    args.written = 0
+    let i: u64 = 0
+    let slot = table
+    let done_bit: u64 = 1
+    while i < max_slots {
+        let w01 = std.core.unaligned_load_u64(slot)
+        let w2 = std.core.unaligned_load_u32(slot + 8)
+        let w0 = (w01 & 0xffff_ffff).to_u32()
+        let w1 = (w01 >> 32).to_u32()
+        if w0 != LOW_TAG {
+            if w01 == 0 && w2 == 0 {
+                zeros += 1
+                i += 1
+                slot += 32
+                done_bit = done_bit << 1
+                continue
+            }
+            len = i + 1
+            foreign = 1
+            break
+        }
+        let kind = w2 >> 30
+        let buf: u64 = 0
+        let size: u32 = 0
+        let word6: u32 = 0
+        let ok = false
+        if kind == 1 && constants_on {
+            let payload = ((w2 & 0x3fff_ffff).to_u64() << 32) | w1.to_u64()
+            let code = (payload >> 47).to_u32()
+            size = if (code >> 14) == 0 { code } else { (code & 0x3fff) << 8 }
+            buf = payload & 0x0000_7fff_ffff_ffff
+            word6 = args.cbv_stride
+            ok = true
+        } else if kind == 2 && placed_on {
+            let payload = ((w2 & 0x3fff_ffff).to_u64() << 32) | w1.to_u64()
+            let id = (payload >> 40).to_u32()
+            let addr = payload & 0x0000_00ff_ffff_ffff
+            let stags = args.shape_tags_ptr
+            if addr != 0 && (addr >> 32) == 0 && stags != 0 {
+                let sidx = (id & 1023).to_u64()
+                if std.core.unaligned_load_u32(stags + (sidx << 2)) == (id + 1) {
+                    let bw = std.core.unaligned_load_u64(args.shape_is_buf_ptr + ((sidx >> 6) << 3))
+                    if ((bw >> (sidx & 63)) & 1) != 0 {
+                        let sp = args.shape_lean_ptr + sidx * 24
+                        let sf = std.core.unaligned_load_u32(sp + 16)
+                        if !uav_track || (sf & 1) == 0 {
+                            buf = addr + std.core.unaligned_load_u64(sp)
+                            size = std.core.unaligned_load_u32(sp + 8)
+                            word6 = std.core.unaligned_load_u32(sp + 12)
+                            ok = true
+                        }
+                    }
+                }
+            }
+        }
+        if !ok || size == 0 || !low_span_holds(lo0, hi0, buf, size.to_u64()) {
+            if i < first { first = i }
+            end = i + 1
+            left += 1
+            i += 1
+            slot += 32
+            done_bit = done_bit << 1
+            continue
+        }
+        let res = low_write_slot(slot, w01, w1, w2, buf + delta, size, word6, cx16_ok)
+        let kr = (res & 0xff).to_u32()
+        if kr == LOW_RES_CHANGED {
+            if i < first { first = i }
+            end = i + 1
+            left += 1
+            i += 1
+            slot += 32
+            done_bit = done_bit << 1
+            continue
+        }
+        if kr != LOW_RES_HELD {
+            if kr == LOW_RES_WRITTEN {
+                args.wrote_at = slot + 12
+                args.wrote_events += 1
+                args.wrote_bytes += res >> 8
+            } else {
+                args.refused_unsealed += 1
+            }
+            args.written += 1
+        }
+        let page = buf >> 12
+        if page != last_unidx_page {
+            low_note_unindexed(unidx_ptr, buf)
+            last_unidx_page = page
+        }
+        done0 |= done_bit
+        stamped += 1
+        bytes += size.to_u64()
+        i += 1
+        slot += 32
+        done_bit = done_bit << 1
+    }
+    args.done0 = done0
+    args.done1 = 0
+    args.done2 = 0
+    args.done3 = 0
+    args.first = first
+    args.end = end
+    args.len = len
+    args.zeros = zeros
+    args.bytes = bytes
+    args.tex_keys_len = 0
+    args.stamped = stamped
+    args.left = left
+    args.foreign = foreign
+    1
+}
+
+/// Walks up to `args.max_slots` (<= 256) descriptor slots at `args.table_addr`.
+@c_fn("victory_blood_low_stamp_walk", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_low_stamp_walk(mut args: LowStampArgs) -> u32 {
+    let table = args.table_addr
+    let max_slots = args.max_slots
+    let flags = args.flags
+    if max_slots == 0 || max_slots > 256 || (table & 7) != 0 {
+        args.no_head = 1
+        return 0
+    }
+    // Check first min(max_slots, 4) slots prove this is a table.
+    let hlim = if max_slots < 4 { max_slots } else { 4 }
+    let has_head = false
+    let hi: u64 = 0
+    while hi < hlim {
+        let s = table + (hi << 5)
+        let w0 = std.core.unaligned_load_u32(s)
+        let w2 = std.core.unaligned_load_u32(s + 8)
+        let kind = w2 >> 30
+        if w0 == LOW_TAG && (kind == 1 || kind == 2) {
+            has_head = true
+            break
+        }
+        hi += 1
+    }
+    if !has_head {
+        args.no_head = 1
+        return 0
+    }
+    args.no_head = 0
+    // Fast register-only path for the 99% case (single span, free, !swizzled, !recording, <= 64 slots).
+    if args.span_len == 1 && max_slots <= 64 && (flags & (LOW_FL_SWIZZLED | LOW_FL_RECORDING | LOW_FL_FREE)) == LOW_FL_FREE {
+        return low_walk_fast1(mut args)
+    }
+    let constants_on = (flags & LOW_FL_CONSTANTS) != 0
+    let placed_on = (flags & LOW_FL_PLACED) != 0
+    let swizzled = (flags & LOW_FL_SWIZZLED) != 0
+    let recording = (flags & LOW_FL_RECORDING) != 0
+    let free = (flags & LOW_FL_FREE) != 0
+    let cx16_ok = (flags & LOW_FL_CX16) != 0 && (table & 15) == 0
+    let uav_track = (flags & LOW_FL_UAV_TRACK) != 0
+    let delta = args.delta
+    let cbv_stride = args.cbv_stride
+    let shape_tags_ptr = args.shape_tags_ptr
+    let shape_is_buf_ptr = args.shape_is_buf_ptr
+    let shape_lean_ptr = args.shape_lean_ptr
+    let unindexed_ptr = args.unindexed_ptr
+    let written_gen_ptr = args.written_gen_ptr
+    let written_count_ptr = args.written_count_ptr
+    let tex_keys_ptr = args.tex_keys_ptr
+    let tex_vol_ptr = args.tex_vol_ptr
+    let tex_keys_len: u64 = 0
+
+    let done0: u64 = 0
+    let done1: u64 = 0
+    let done2: u64 = 0
+    let done3: u64 = 0
+    let first = max_slots
+    let end: u64 = 0
+    let len = max_slots
+    let zeros: u64 = 0
+    let foreign: u32 = 0
+    let stamped: u32 = 0
+    let written: u32 = 0
+    let left: u32 = 0
+    let bytes: u64 = 0
+    let wrote_events: u64 = 0
+    let wrote_bytes: u64 = 0
+    let wrote_at: u64 = 0
+    let refused_unsealed: u64 = 0
+    let last_unidx_page: u64 = 0xffff_ffff_ffff_ffff
+
+    let span_len = args.span_len
+    let lo0 = args.spans_lo0
+    let hi0 = args.spans_hi0
+    let i: u64 = 0
+    while i < max_slots {
+        let slot = table + (i << 5)
+        let w01 = std.core.unaligned_load_u64(slot)
+        let w2 = std.core.unaligned_load_u32(slot + 8)
+        let w0 = (w01 & 0xffff_ffff).to_u32()
+        let w1 = (w01 >> 32).to_u32()
+        if w0 != LOW_TAG {
+            if w01 == 0 && w2 == 0 {
+                zeros += 1
+                i += 1
+                continue
+            }
+            len = i + 1
+            foreign = 1
+            break
+        }
+        let kind = w2 >> 30
+        let buf: u64 = 0
+        let size: u32 = 0
+        let word6: u32 = 0
+        let is_srv = false
+        let owner_addr: u64 = 0
+        let owner_id: u32 = 0
+        let volatile: u8 = 0
+        let ok = false
+        if kind == 1 && constants_on {
+            let payload = ((w2 & 0x3fff_ffff).to_u64() << 32) | w1.to_u64()
+            let code = (payload >> 47).to_u32()
+            size = if (code >> 14) == 0 { code } else { (code & 0x3fff) << 8 }
+            buf = payload & 0x0000_7fff_ffff_ffff
+            word6 = cbv_stride
+            ok = true
+        } else if kind == 2 && placed_on {
+            let payload = ((w2 & 0x3fff_ffff).to_u64() << 32) | w1.to_u64()
+            let id = (payload >> 40).to_u32()
+            let addr = payload & 0x0000_00ff_ffff_ffff
+            if addr != 0 && (addr >> 32) == 0 && shape_tags_ptr != 0 {
+                let sidx = (id & 1023).to_u64()
+                let tag = std.core.unaligned_load_u32(shape_tags_ptr + (sidx << 2))
+                if tag == (id + 1) {
+                    let bw = std.core.unaligned_load_u64(shape_is_buf_ptr + ((sidx >> 6) << 3))
+                    if ((bw >> (sidx & 63)) & 1) != 0 {
+                        let sp = shape_lean_ptr + sidx * 24
+                        let sf = std.core.unaligned_load_u32(sp + 16)
+                        let is_uav = (sf & 1) != 0
+                        // Stamp UAVs directly when tile write tracking is off; leave only when tracking is on.
+                        if (!is_uav || !uav_track) && (is_uav || !swizzled) {
+                            let off = std.core.unaligned_load_u64(sp)
+                            buf = addr + off
+                            size = std.core.unaligned_load_u32(sp + 8)
+                            word6 = std.core.unaligned_load_u32(sp + 12)
+                            if !is_uav {
+                                volatile = ((sf >> 1) & 1).to_u8()
+                                is_srv = true
+                                owner_addr = addr
+                                owner_id = id
+                            }
+                            ok = true
+                        }
+                    }
+                }
+            }
+        }
+        let in_pieces = size != 0 && (low_span_holds(lo0, hi0, buf, size.to_u64()) || (span_len > 1 && low_pieces_slow(args, buf, size.to_u64(), span_len)))
+        if !ok || !free || !in_pieces {
+            if i < first { first = i }
+            end = i + 1
+            left += 1
+            i += 1
+            continue
+        }
+        let needs_alias: u32 = 0
+        if is_srv && recording {
+            if tex_keys_len >= 16 {
+                if i < first { first = i }
+                end = i + 1
+                left += 1
+                i += 1
+                continue
+            }
+            let wg = std.core.atomic_load_u64_acq(written_gen_ptr)
+            let wc = std.core.atomic_load_u64_acq(written_count_ptr)
+            if (wg & 1) != 0 || wc != 0 {
+                needs_alias = 2
+            }
+        }
+        let dev = buf + delta
+        let res = low_write_slot(slot, w01, w1, w2, dev, size, word6, cx16_ok)
+        let kind_res = (res & 0xff).to_u32()
+        if kind_res == LOW_RES_CHANGED {
+            if i < first { first = i }
+            end = i + 1
+            left += 1
+            i += 1
+            continue
+        } else if kind_res == LOW_RES_WRITTEN {
+            wrote_at = slot + 12
+            wrote_events += 1
+            wrote_bytes += res >> 8
+            written += 1
+        } else if kind_res == LOW_RES_UNSEALED {
+            refused_unsealed += 1
+            written += 1
+        }
+        if is_srv && recording {
+            let seen = false
+            let ti: u64 = 0
+            while ti < tex_keys_len {
+                if std.core.unaligned_load_u64(tex_keys_ptr + (ti << 3)) == owner_addr {
+                    seen = true
+                    break
+                }
+                ti += 1
+            }
+            if !seen && tex_keys_len < 16 {
+                std.core.unaligned_store_u64(tex_keys_ptr + (tex_keys_len << 3), owner_addr)
+                let meta = volatile.to_u32() | needs_alias | (owner_id << 2)
+                std.core.unaligned_store_u32(tex_vol_ptr + (tex_keys_len << 2), meta)
+                tex_keys_len += 1
+            }
+        }
+        let page = buf >> 12
+        if page != last_unidx_page {
+            low_note_unindexed(unindexed_ptr, buf)
+            last_unidx_page = page
+        }
+        let bit = 1u64 << (i & 63)
+        let word = i >> 6
+        if word == 0 { done0 |= bit }
+        else if word == 1 { done1 |= bit }
+        else if word == 2 { done2 |= bit }
+        else { done3 |= bit }
+        stamped += 1
+        bytes += size.to_u64()
+        i += 1
+    }
+    args.done0 = done0
+    args.done1 = done1
+    args.done2 = done2
+    args.done3 = done3
+    args.first = first
+    args.end = end
+    args.len = len
+    args.zeros = zeros
+    args.bytes = bytes
+    args.wrote_events = wrote_events
+    args.wrote_bytes = wrote_bytes
+    args.wrote_at = wrote_at
+    args.tex_keys_len = tex_keys_len
+    args.refused_unsealed = refused_unsealed
+    args.stamped = stamped
+    args.written = written
+    args.left = left
+    args.foreign = foreign
+    1
+}
+
+/// Direct entry point for the 99% single-span, free, !swizzled, !recording, <=64-slot fast path.
+/// Skips the double-function call and checks slot 0 head inline.
+@c_fn("victory_blood_low_stamp_walk_fast1", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_low_stamp_walk_fast1(mut args: LowStampArgs) -> u32 {
+    let table = args.table_addr
+    let max_slots = args.max_slots
+    let flags = args.flags
+    if max_slots == 0 || max_slots > 64 || (table & 7) != 0 {
+        args.no_head = 1
+        return 0
+    }
+    let w0h = std.core.unaligned_load_u32(table)
+    let w2h = std.core.unaligned_load_u32(table + 8)
+    let kh = w2h >> 30
+    if !(w0h == LOW_TAG && (kh == 1 || kh == 2)) {
+        let hlim = if max_slots < 4 { max_slots } else { 4 }
+        let has_head = false
+        let hi: u64 = 1
+        while hi < hlim {
+            let s = table + (hi << 5)
+            let w0 = std.core.unaligned_load_u32(s)
+            let w2 = std.core.unaligned_load_u32(s + 8)
+            let kind = w2 >> 30
+            if w0 == LOW_TAG && (kind == 1 || kind == 2) {
+                has_head = true
+                break
+            }
+            hi += 1
+        }
+        if !has_head {
+            args.no_head = 1
+            return 0
+        }
+    }
+    args.no_head = 0
+    low_walk_fast1(mut args)
+}
+
+extern service LowStampSyms {
+    @c_symbol("victory_blood_low_stamp_walk")
+    fn walk() -> std.ffi.CFn<fn(mut LowStampArgs) -> u32>
+    @c_symbol("victory_blood_low_stamp_walk_fast1")
+    fn walk_fast1() -> std.ffi.CFn<fn(mut LowStampArgs) -> u32>
+}
+
+@export("victory_blood_low_stamp_anchor")
+pub fn victory_blood_low_stamp_anchor() -> u64 needs { LowStampSyms } {
+    std.ffi.CFn.raw(LowStampSyms.walk()) ^ std.ffi.CFn.raw(LowStampSyms.walk_fast1())
+}

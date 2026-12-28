@@ -69,7 +69,7 @@ pub(crate) fn test_on(on: bool) {
 }
 
 /// Retire count per texture-key bucket.
-static KEY_EPOCH: [AtomicU32; KEY_BUCKETS] = [const { AtomicU32::new(0) }; KEY_BUCKETS];
+pub(super) static KEY_EPOCH: [AtomicU32; KEY_BUCKETS] = [const { AtomicU32::new(0) }; KEY_BUCKETS];
 /// One step per retire of any key: a stamp that saw one is not cached.
 static KEYS_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(0));
 
@@ -113,11 +113,22 @@ pub(super) fn keys_generation() -> u64 {
 
 /// A texture a stamp used: its key (and alias owner), and whether its image
 /// is one the CPU may rewrite in place (checked once a frame by a stamp).
+/// `bucket` occupies the 2 previously-wasted padding bytes after `volatile` (0 extra bytes).
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct Tex {
     pub(super) key: usize,
     pub(super) epoch: u32,
     pub(super) volatile: bool,
+    pub(super) _pad: u8,
+    pub(super) bucket: u16,
+}
+
+impl Tex {
+    #[inline]
+    pub(super) fn new(key: usize, epoch: u32, volatile: bool) -> Self {
+        Self { key, epoch, volatile, _pad: 0, bucket: bucket(key) as u16 }
+    }
 }
 
 const RECYCLE_MAX: usize = 16;
@@ -128,21 +139,31 @@ const RECYCLE_CAP_MAX: usize = 256;
 /// beyond that to avoid O(N*M) scans on wide tables.
 const BLOOM_AT: usize = 16;
 
-struct UsedBuf {
-    items: Vec<Tex>,
+pub(super) struct UsedBuf {
+    pub(super) items: Vec<Tex>,
+    pub(super) keys: Vec<u64>,
     bloom: TexBloom,
-    bloom_active: bool,
+    pub(super) bloom_active: bool,
 }
 
 impl UsedBuf {
     const fn new() -> Self {
-        Self { items: Vec::new(), bloom: TexBloom([0; 16]), bloom_active: false }
+        Self { items: Vec::new(), keys: Vec::new(), bloom: TexBloom([0; 16]), bloom_active: false }
     }
 
     #[inline]
     fn clear(&mut self) {
         self.items.clear();
+        self.keys.clear();
         self.bloom_active = false;
+    }
+
+    #[inline]
+    fn push(&mut self, t: Tex) {
+        if self.keys.len() == self.items.len() {
+            self.keys.push(t.key as u64);
+        }
+        self.items.push(t);
     }
 
     #[inline]
@@ -171,6 +192,9 @@ thread_local! {
     static RECORDING: Cell<bool> = const { Cell::new(false) };
     /// Heap-backed scratch vector with lazy Bloom dedup (tiny `PT_TLS`).
     static USED: RefCell<UsedBuf> = const { RefCell::new(UsedBuf::new()) };
+    /// Lazy per-thread generation-stamped 128-slot flat dedup table (0 B until `total > 8`).
+    static DEDUP_SCRATCH: RefCell<victory_blood::table_shared_ops::DedupScratch> =
+        const { RefCell::new(victory_blood::table_shared_ops::DedupScratch::new()) };
     /// Bounded pool of spilled `SmallVec<[Tex; 16]>` buffers recycled across misses/hits.
     static RECYCLED_TEX: RefCell<Vec<SmallVec<[Tex; 16]>>> = const { RefCell::new(Vec::new()) };
 }
@@ -240,7 +264,7 @@ pub(super) fn note_texture(key: usize, volatile: bool) {
         let mut u = u.borrow_mut();
         if u.is_new(key) {
             let epoch = KEY_EPOCH[bucket(key)].load(Ordering::Acquire);
-            u.items.push(Tex { key, epoch, volatile });
+            u.push(Tex::new(key, epoch, volatile));
         }
     });
 }
@@ -260,7 +284,7 @@ pub(super) fn note_texture_keys(keys: &[(usize, bool)]) {
         for &(key, volatile) in keys {
             if key != 0 && u.is_new(key) {
                 let epoch = KEY_EPOCH[bucket(key)].load(Ordering::Acquire);
-                u.items.push(Tex { key, epoch, volatile });
+                u.push(Tex::new(key, epoch, volatile));
             }
         }
     });
@@ -319,21 +343,32 @@ pub(super) fn note_texture_batch(items: &[victory_blood::stamp_memo::RecordedTex
     }
     USED.with(|u| {
         let mut u = u.borrow_mut();
+        let handled = DEDUP_SCRATCH.with(|ds| {
+            let mut ds = ds.borrow_mut();
+            super::table_shared_ops::try_note_batch(&mut u, items, &mut ds)
+        });
+        if handled {
+            return;
+        }
         if u.items.len() + items.len() <= 8 {
             for item in items {
                 let key = item.key as usize;
                 if key != 0 && !u.items.iter().any(|t| t.key == key) {
-                    u.items.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
+                    u.push(Tex::new(key, item.epoch, item.volatile != 0));
                 }
             }
             return;
         }
         u.ensure_bloom();
-        let UsedBuf { items: u_items, bloom, .. } = &mut *u;
+        let UsedBuf { items: u_items, keys: u_keys, bloom, .. } = &mut *u;
+        let sync_keys = u_keys.len() == u_items.len();
         for item in items {
             let key = item.key as usize;
             if key != 0 && bloom.should_push(u_items, key) {
-                u_items.push(Tex { key, epoch: item.epoch, volatile: item.volatile != 0 });
+                if sync_keys {
+                    u_keys.push(key as u64);
+                }
+                u_items.push(Tex::new(key, item.epoch, item.volatile != 0));
             }
         }
     });
@@ -485,7 +520,7 @@ fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), MissKind> {
     if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
         return Err(MissKind::Meaning);
     }
-    if e.tex.iter().any(|t| KEY_EPOCH[bucket(t.key)].load(Ordering::Acquire) != t.epoch) {
+    if !super::table_shared_ops::epochs_valid(&e.tex) {
         return Err(MissKind::Texture);
     }
     if e.frame != frame {

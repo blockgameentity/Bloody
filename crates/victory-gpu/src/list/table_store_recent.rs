@@ -267,11 +267,11 @@ impl Body {
             tex: Default::default(),
         };
         for k in 0..usize::from(self.n_tex.load(Relaxed)).min(INLINE_TEX) {
-            e.tex.push(Tex {
-                key: self.tex[k].load(Relaxed) as usize,
-                epoch: self.epochs[k].load(Relaxed),
-                volatile: volatile >> k & 1 != 0,
-            });
+            e.tex.push(Tex::new(
+                self.tex[k].load(Relaxed) as usize,
+                self.epochs[k].load(Relaxed),
+                volatile >> k & 1 != 0,
+            ));
         }
         fence(Acquire);
         (self.seq.load(Relaxed) == s1).then_some((e, digest, s1))

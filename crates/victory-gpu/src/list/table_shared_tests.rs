@@ -154,7 +154,7 @@ fn a_retired_texture_key_makes_its_tables_stale_and_no_other() {
         max: max as u16,
         meaning_gen: super::super::table_cache::meaning_generation(),
         frame,
-        tex: [Tex { key, epoch: KEY_EPOCH[bucket(key)].load(Ordering::Acquire), volatile: false }].into_iter().collect(),
+        tex: [Tex::new(key, KEY_EPOCH[bucket(key)].load(Ordering::Acquire), false)].into_iter().collect(),
     };
     let (mine, other) = (0x7700_0000_0000usize, 0x7700_0001_0000usize);
     assert_ne!(bucket(mine), bucket(other));
@@ -276,7 +276,7 @@ fn a_table_slot_stamped_with_a_title_pointer_is_stamped_again_once_imported() {
 fn twelve_texture_entry_stays_inline_and_spilled_buffer_is_reused_on_miss() {
     let _serial = crate::test_serial::lock();
     let tex_of = |n: usize| -> SmallVec<[Tex; 16]> {
-        (0..n).map(|i| Tex { key: 0x2000 + i * 0x40, epoch: key_epoch(0x2000 + i * 0x40), volatile: false }).collect()
+        (0..n).map(|i| Tex::new(0x2000 + i * 0x40, key_epoch(0x2000 + i * 0x40), false)).collect()
     };
 
     // 12 textures stay completely inline (no heap spill).

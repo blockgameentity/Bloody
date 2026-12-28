@@ -37,7 +37,7 @@ fn entry(table: u64, slots: usize, keys: &[usize], volatile: bool, frame: u64) -
         max: table_cache::max_slots_at(table).unwrap() as u16,
         meaning_gen: table_cache::meaning_generation(),
         frame,
-        tex: keys.iter().map(|&key| Tex { key, epoch: key_epoch(key), volatile }).collect(),
+        tex: keys.iter().map(|&key| Tex::new(key, key_epoch(key), volatile)).collect(),
     }
 }
 

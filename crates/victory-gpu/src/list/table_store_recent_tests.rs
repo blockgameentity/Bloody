@@ -22,7 +22,7 @@ fn rng(x: &mut u64) -> u64 {
 /// An entry whose every field follows from `(table, ver)`.
 fn entry(table: u64, ver: u64, n: usize) -> Entry {
     let tex = (0..n as u64)
-        .map(|k| Tex { key: (table ^ (ver << 20) ^ k) as usize, epoch: (ver * 7 + k) as u32, volatile: (ver ^ k) & 1 != 0 })
+        .map(|k| Tex::new((table ^ (ver << 20) ^ k) as usize, (ver * 7 + k) as u32, (ver ^ k) & 1 != 0))
         .collect();
     Entry { hash: 0, len: (ver % 200) as u16, max: 0, meaning_gen: table ^ ver, frame: ver >> 6, tex }
 }
@@ -141,7 +141,7 @@ fn bench_table_recent() {
         max: 16,
         meaning_gen: 1,
         frame,
-        tex: (0..4).map(|k| Tex { key: t as usize + k, epoch: 1, volatile: false }).collect(),
+        tex: (0..4).map(|k| Tex::new(t as usize + k, 1, false)).collect(),
     };
     for k in 0..2u64 << super::super::DEFAULT_LOG2 {
         let t = 0x71_0000_0000 + k * 0x340;

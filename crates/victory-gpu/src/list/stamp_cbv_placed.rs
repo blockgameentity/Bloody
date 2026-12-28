@@ -46,12 +46,16 @@ pub(super) struct LeanShape {
 const SLOTS: usize = 1024;
 const BIT_WORDS: usize = SLOTS / 64;
 
+use victory_blood::low_stamp::LowShape;
+
 /// SoA shape cache: texture hits touch only `tags` (4 KiB) and `is_buf` (128 B) and never read the 80-byte `Shape`.
+/// `lean` mirrors compact 24-byte buffer descriptors for `stamp_cbv::low_blood`.
 struct ShapeTable {
     /// Shape number + 1 (`0` = empty).
     tags: [u32; SLOTS],
     /// Bit `idx` is 1 when `tags[idx]` holds a buffer [`Shape`] in `shapes[idx]`.
     is_buf: [u64; BIT_WORDS],
+    lean: [LowShape; SLOTS],
     shapes: [MaybeUninit<Shape>; SLOTS],
 }
 
@@ -147,6 +151,13 @@ pub(super) fn lookup(id: u32) -> Option<LeanShape> {
         match found {
             Some(s) => {
                 t.shapes[idx].write(s);
+                t.lean[idx] = LowShape {
+                    off: s.off,
+                    size: s.size,
+                    word6: s.word6,
+                    flags: u32::from(s.unordered) | (u32::from(s.volatile) << 1),
+                    pad: 0,
+                };
                 t.set_buf_bit(idx, true);
                 Some(LeanShape {
                     unordered: s.unordered,
@@ -161,6 +172,17 @@ pub(super) fn lookup(id: u32) -> Option<LeanShape> {
                 None
             }
         }
+    })
+}
+
+/// Borrows the thread-local flat shape arrays `(tags, is_buf, lean)` for `low_blood::try_walk`.
+/// Returns `None` if no shape has been populated on this thread yet.
+#[inline]
+pub(super) fn with_low_table<R>(f: impl FnOnce(*const u32, *const u64, *const LowShape) -> R) -> Option<R> {
+    SHAPES.with(|once| {
+        let cell = once.get()?;
+        let t = cell.borrow();
+        Some(f(t.tags.as_ptr(), t.is_buf.as_ptr(), t.lean.as_ptr()))
     })
 }
 
@@ -205,6 +227,13 @@ pub(super) fn shape(id: u32) -> Option<Shape> {
         match found {
             Some(s) => {
                 t.shapes[idx].write(s);
+                t.lean[idx] = LowShape {
+                    off: s.off,
+                    size: s.size,
+                    word6: s.word6,
+                    flags: u32::from(s.unordered) | (u32::from(s.volatile) << 1),
+                    pad: 0,
+                };
                 t.set_buf_bit(idx, true);
                 Some(s)
             }

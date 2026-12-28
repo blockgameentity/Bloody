@@ -86,7 +86,7 @@ fn store_big_entries_and_stale_homes() {
         max: 9,
         meaning_gen: 5,
         frame: 2,
-        tex: (0..n).map(|i| Tex { key: 0x1000 * (i + 1), epoch: i as u32, volatile: i % 2 == 0 }).collect(),
+        tex: (0..n).map(|i| Tex::new(0x1000 * (i + 1), i as u32, i % 2 == 0)).collect(),
     };
     for n in [0usize, 3, INLINE_TEX, INLINE_TEX + 5] {
         put_with_fill(0x7000_0000, big(n), 42);

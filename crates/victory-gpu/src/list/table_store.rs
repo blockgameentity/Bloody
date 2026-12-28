@@ -325,7 +325,7 @@ fn get_slot(arr: &[Slot], table: u64, tagged: bool) -> Option<(Entry, u64, Home)
             };
             for k in 0..n {
                 let v = s.tex[2 * k + 1].load(Relaxed);
-                e.tex.push(Tex { key: s.tex[2 * k].load(Relaxed) as usize, epoch: v as u32, volatile: v >> 32 != 0 });
+                e.tex.push(Tex::new(s.tex[2 * k].load(Relaxed) as usize, v as u32, v >> 32 != 0));
             }
             fence(Acquire);
             if s.seq.load(Relaxed) == s1 {

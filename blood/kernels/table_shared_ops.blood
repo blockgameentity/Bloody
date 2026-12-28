@@ -1,0 +1,360 @@
+/// Fast Blood kernels for `victory_gpu::list::table_shared`:
+/// 1. `validate` (texture epoch verification, 4-way unrolled with acquire atomic loads)
+/// 2. `note_texture_batch` (AVX2 `u64x4` linear dedup for `len + n <= 20`,
+///    generation-stamped 128-slot open-addressed table for wider batches — zero `memset`,
+///    constant mask `127` so LLVM drops every bounds trap inside probe/insert loops).
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`.
+namespace kernels
+
+const TSO_HASH_K: u64 = 0x9e37_79b9_7f4a_7c15
+const TSO_EPOCH_LEN: u64 = 65536
+
+/// Shared `#[repr(C)]` layout with `victory_blood::stamp_memo::RecordedTex`.
+@repr(C) @derive(Copy)
+pub struct TsoRecordedTex {
+    key: u64
+    epoch: u32
+    volatile: u32
+}
+
+/// Shared 16-byte `#[repr(C)]` layout with `victory_gpu::list::table_shared::Tex`.
+/// `bucket` occupies the 2 previously-wasted padding bytes after `volatile` (0 extra memory).
+@repr(C) @derive(Copy)
+pub struct TsoTex {
+    key: u64
+    epoch: u32
+    volatile: u8
+    pad: u8
+    bucket: u16
+}
+
+/// Validates every texture epoch in `tex` using precomputed `t.bucket` and acquire loads.
+/// Pure-GPR 4-way parallel loads with zero `vpinsrd` cross-domain transfers and zero pushes.
+/// Returns 1 if every epoch matches, 0 if any is stale or `key_epochs` is too short.
+@c_fn("victory_blood_ts_validate_bucket", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ts_validate_bucket(tex: [TsoTex], key_epochs: [u32]) -> u32 {
+    if key_epochs.len() < TSO_EPOCH_LEN {
+        return 0
+    }
+    let n = tex.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let t0 = tex[i]
+        let t1 = tex[i + 1]
+        let t2 = tex[i + 2]
+        let t3 = tex[i + 3]
+        let d0 = std.core.atomic_load_slice_u32_acq(key_epochs, t0.bucket.to_u64()) ^ t0.epoch
+        let d1 = std.core.atomic_load_slice_u32_acq(key_epochs, t1.bucket.to_u64()) ^ t1.epoch
+        let d2 = std.core.atomic_load_slice_u32_acq(key_epochs, t2.bucket.to_u64()) ^ t2.epoch
+        let d3 = std.core.atomic_load_slice_u32_acq(key_epochs, t3.bucket.to_u64()) ^ t3.epoch
+        if ((d0 | d1) | (d2 | d3)) != 0 {
+            return 0
+        }
+        i += 4
+    }
+    while i < n {
+        let t = tex[i]
+        if std.core.atomic_load_slice_u32_acq(key_epochs, t.bucket.to_u64()) != t.epoch {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+/// Validates every texture epoch in `tex` by hashing `t.key` on the fly (4-way parallel).
+/// Returns 1 if every epoch matches, 0 if any is stale or `key_epochs` is too short.
+@c_fn("victory_blood_ts_validate_hash", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ts_validate_hash(tex: [TsoTex], key_epochs: [u32]) -> u32 {
+    if key_epochs.len() < TSO_EPOCH_LEN {
+        return 0
+    }
+    let n = tex.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let t0 = tex[i]
+        let t1 = tex[i + 1]
+        let t2 = tex[i + 2]
+        let t3 = tex[i + 3]
+        let b0 = (t0.key * TSO_HASH_K) >> 48
+        let b1 = (t1.key * TSO_HASH_K) >> 48
+        let b2 = (t2.key * TSO_HASH_K) >> 48
+        let b3 = (t3.key * TSO_HASH_K) >> 48
+        let got = std.simd.u32x4.from_array([
+            std.core.atomic_load_slice_u32_acq(key_epochs, b0),
+            std.core.atomic_load_slice_u32_acq(key_epochs, b1),
+            std.core.atomic_load_slice_u32_acq(key_epochs, b2),
+            std.core.atomic_load_slice_u32_acq(key_epochs, b3),
+        ])
+        let exp = std.simd.u32x4.from_array([t0.epoch, t1.epoch, t2.epoch, t3.epoch])
+        if std.simd.boolx4.bitmask(got != exp) != 0 {
+            return 0
+        }
+        i += 4
+    }
+    while i < n {
+        let t = tex[i]
+        let b = (t.key * TSO_HASH_K) >> 48
+        if std.core.atomic_load_slice_u32_acq(key_epochs, b) != t.epoch {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+/// Validates every texture epoch from SoA `buckets` + `epochs` (4-way `u32x4` `vptest`).
+@c_fn("victory_blood_ts_validate_soa", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ts_validate_soa(buckets: [u16], epochs: [u32], key_epochs: [u32]) -> u32 {
+    let n = epochs.len()
+    if buckets.len() < n || key_epochs.len() < TSO_EPOCH_LEN {
+        return 0
+    }
+    let i: u64 = 0
+    while i + 4 <= n {
+        let got = std.simd.u32x4.from_array([
+            std.core.atomic_load_slice_u32_acq(key_epochs, buckets[i].to_u64()),
+            std.core.atomic_load_slice_u32_acq(key_epochs, buckets[i + 1].to_u64()),
+            std.core.atomic_load_slice_u32_acq(key_epochs, buckets[i + 2].to_u64()),
+            std.core.atomic_load_slice_u32_acq(key_epochs, buckets[i + 3].to_u64()),
+        ])
+        let exp = std.simd.u32x4.load_slice(epochs, i)
+        if std.simd.boolx4.bitmask(got != exp) != 0 {
+            return 0
+        }
+        i += 4
+    }
+    while i < n {
+        if std.core.atomic_load_slice_u32_acq(key_epochs, buckets[i].to_u64()) != epochs[i] {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+/// Single 16-byte slot in the generation-stamped 128-slot flat dedup table.
+/// Keeping `gen` and `key` adjacent means every hash probe touches 1 cache line (not 2).
+@repr(C) @derive(Copy)
+pub struct TsoGenSlot {
+    key: u64
+    gen: u32
+    pad: u32
+}
+
+/// Deduplicates `items` into `(out_keys, out_tex)` starting at `cur_len`.
+/// - When `cur_len + items.len() <= 8`: pure AVX2 `u64x4` linear scan (zero hash, zero scratch).
+/// - When `cur_len + items.len() <= 96`: generation-stamped 128-slot flat table (`slots`: 1 pointer,
+///   constant mask `127`, zero `memset`, zero inner-loop bounds traps, zero stack spills).
+/// - When `cur_len + items.len() > 96`: returns `u64::MAX` so caller grows/falls back cleanly.
+@c_fn("victory_blood_ts_dedup_tex", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ts_dedup_tex(
+    mut out_keys: [u64],
+    mut out_tex: [TsoTex],
+    cur_len: u64,
+    items: [TsoRecordedTex],
+    mut slots: [TsoGenSlot],
+    cur_gen: u32,
+) -> u64 {
+    let n = items.len()
+    let cap = out_keys.len()
+    if cur_len > cap || n > cap - cur_len || out_tex.len() < cap {
+        return cur_len
+    }
+    let len = cur_len
+    if n == 0 {
+        return len
+    }
+    let total = len + n
+    if total <= 8 {
+        let idx: u64 = 0
+        while idx < n {
+            let it = items[idx]
+            let k = it.key
+            if k != 0 {
+                let dup = false
+                if len >= 4 {
+                    let kv = std.simd.u64x4.splat(k)
+                    let v0 = std.simd.u64x4.load_slice(out_keys, 0)
+                    if std.simd.boolx4.bitmask(v0 == kv) != 0 {
+                        dup = true
+                    }
+                    let j: u64 = 4
+                    while !dup && j < len {
+                        if out_keys[j] == k {
+                            dup = true
+                            break
+                        }
+                        j += 1
+                    }
+                } else {
+                    let j: u64 = 0
+                    while j < len {
+                        if out_keys[j] == k {
+                            dup = true
+                            break
+                        }
+                        j += 1
+                    }
+                }
+                if !dup && len < cap {
+                    out_keys[len] = k
+                    let vol: u8 = if it.volatile != 0 { 1u8 } else { 0u8 }
+                    let bkt = ((k * TSO_HASH_K) >> 48).to_u16()
+                    out_tex[len].key = k
+                out_tex[len].epoch = it.epoch
+                out_tex[len].volatile = vol
+                out_tex[len].bucket = bkt
+                    len += 1
+                }
+            }
+            idx += 1
+        }
+        return len
+    }
+    if total > 96 || slots.len() < 128 || cur_gen == 0 {
+        return 0xffff_ffff_ffff_ffff
+    }
+    // Generation-stamped 128-slot flat open-addressed table (constant mask 127 -> 0 bounds traps).
+    let p: u64 = 0
+    while p < len {
+        let k = out_keys[p]
+        let slot = ((k * TSO_HASH_K) >> 54) & 127
+        while slots[slot].gen == cur_gen {
+            slot = (slot + 1) & 127
+        }
+        slots[slot].key = k
+        slots[slot].gen = cur_gen
+        p += 1
+    }
+    let idx: u64 = 0
+    while idx < n {
+        let it = items[idx]
+        let k = it.key
+        if k != 0 {
+            let h = k * TSO_HASH_K
+            let slot = (h >> 54) & 127
+            let found = false
+            loop {
+                let s = slots[slot]
+                if s.gen != cur_gen {
+                    slots[slot].key = k
+                    slots[slot].gen = cur_gen
+                    break
+                }
+                if s.key == k {
+                    found = true
+                    break
+                }
+                slot = (slot + 1) & 127
+            }
+            if !found && len < cap {
+                out_keys[len] = k
+                let vol: u8 = if it.volatile != 0 { 1u8 } else { 0u8 }
+                let bkt = (h >> 48).to_u16()
+                out_tex[len].key = k
+                out_tex[len].epoch = it.epoch
+                out_tex[len].volatile = vol
+                out_tex[len].bucket = bkt
+                len += 1
+            }
+        }
+        idx += 1
+    }
+    len
+}
+
+/// Pure-GPR generation-stamped 128-slot flat dedup (NO AVX2 -> zero `vzeroupper`, constant
+/// mask `127` -> zero inner-loop bounds traps).
+@c_fn("victory_blood_ts_dedup_gen128", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ts_dedup_gen128(
+    mut out_keys: [u64],
+    mut out_tex: [TsoTex],
+    cur_len: u64,
+    items: [TsoRecordedTex],
+    mut slots: [TsoGenSlot],
+    cur_gen: u32,
+) -> u64 {
+    let n = items.len()
+    let cap = out_keys.len()
+    if cur_len > cap || n > cap - cur_len || out_tex.len() < cap {
+        return cur_len
+    }
+    let len = cur_len
+    if n == 0 {
+        return len
+    }
+    let total = len + n
+    if total > 96 || slots.len() < 128 || cur_gen == 0 {
+        return 0xffff_ffff_ffff_ffff
+    }
+    let p: u64 = 0
+    while p < len {
+        let k = out_keys[p]
+        let slot = ((k * TSO_HASH_K) >> 54) & 127
+        while slots[slot].gen == cur_gen {
+            slot = (slot + 1) & 127
+        }
+        slots[slot].key = k
+        slots[slot].gen = cur_gen
+        p += 1
+    }
+    let idx: u64 = 0
+    while idx < n {
+        let it = items[idx]
+        let k = it.key
+        if k != 0 {
+            let h = k * TSO_HASH_K
+            let slot = (h >> 54) & 127
+            let found = false
+            loop {
+                let s = slots[slot]
+                if s.gen != cur_gen {
+                    slots[slot].key = k
+                    slots[slot].gen = cur_gen
+                    break
+                }
+                if s.key == k {
+                    found = true
+                    break
+                }
+                slot = (slot + 1) & 127
+            }
+            if !found && len < cap {
+                out_keys[len] = k
+                let vol: u8 = if it.volatile != 0 { 1u8 } else { 0u8 }
+                let bkt = (h >> 48).to_u16()
+                out_tex[len].key = k
+                out_tex[len].epoch = it.epoch
+                out_tex[len].volatile = vol
+                out_tex[len].bucket = bkt
+                len += 1
+            }
+        }
+        idx += 1
+    }
+    len
+}
+
+extern service TableSharedOpsSyms {
+    @c_symbol("victory_blood_ts_validate_bucket")
+    fn vb() -> std.ffi.CFn<fn([TsoTex], [u32]) -> u32>
+    @c_symbol("victory_blood_ts_validate_hash")
+    fn vh() -> std.ffi.CFn<fn([TsoTex], [u32]) -> u32>
+    @c_symbol("victory_blood_ts_validate_soa")
+    fn vs() -> std.ffi.CFn<fn([u16], [u32], [u32]) -> u32>
+    @c_symbol("victory_blood_ts_dedup_tex")
+    fn dt() -> std.ffi.CFn<fn(mut [u64], mut [TsoTex], u64, [TsoRecordedTex], mut [TsoGenSlot], u32) -> u64>
+    @c_symbol("victory_blood_ts_dedup_gen128")
+    fn dg() -> std.ffi.CFn<fn(mut [u64], mut [TsoTex], u64, [TsoRecordedTex], mut [TsoGenSlot], u32) -> u64>
+}
+
+@export("victory_blood_table_shared_ops_anchor")
+pub fn victory_blood_table_shared_ops_anchor() -> u64 needs { TableSharedOpsSyms } {
+    std.ffi.CFn.raw(TableSharedOpsSyms.vb())
+        ^ std.ffi.CFn.raw(TableSharedOpsSyms.vh())
+        ^ std.ffi.CFn.raw(TableSharedOpsSyms.vs())
+        ^ std.ffi.CFn.raw(TableSharedOpsSyms.dt())
+        ^ std.ffi.CFn.raw(TableSharedOpsSyms.dg())
+}

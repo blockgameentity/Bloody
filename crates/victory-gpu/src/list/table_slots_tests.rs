@@ -141,7 +141,7 @@ fn a_table_the_fill_hook_does_not_tell_of_leaves_no_digests() {
 /// Puts a texture on the stored entry of `table`, as a slot with a placed texture would have left it.
 fn give_texture(table: u64, key: usize) {
     let (mut e, fill_gen, _) = super::super::table_store::get_with_fill(table).expect("stored");
-    e.tex.push(Tex { key, epoch: key_epoch(key), volatile: false });
+    e.tex.push(Tex::new(key, key_epoch(key), false));
     super::super::table_store::put_with_fill(table, e, fill_gen);
 }
 

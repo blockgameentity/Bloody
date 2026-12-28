@@ -18,6 +18,12 @@ pub(super) fn unindexed_bits_ptr() -> *const u64 {
     UNINDEXED.as_ptr().cast::<u64>()
 }
 
+/// Raw mutable pointer to `UNINDEXED` (`1024` `AtomicU64`s) for Blood `low_stamp::walk`.
+#[inline]
+pub(in crate::list) fn unindexed_bits_mut_ptr() -> *mut u64 {
+    UNINDEXED.as_ptr().cast::<u64>().cast_mut()
+}
+
 pub(in crate::list) fn note_unindexed(target: u64) {
     let g = (target >> GRANULE) % GRANULES;
     let (word, bit) = (&UNINDEXED[(g >> 6) as usize], 1u64 << (g & 63));

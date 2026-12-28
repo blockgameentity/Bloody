@@ -13,6 +13,8 @@ pub mod win64;
 pub mod view_memo;
 pub mod stamp_memo;
 pub mod table_shared;
+pub mod table_shared_ops;
+pub mod low_stamp;
 pub mod walk_memo;
 pub mod taint_tail;
 pub mod taint_scan;

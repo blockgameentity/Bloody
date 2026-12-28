@@ -49,6 +49,7 @@ use runs::{FLUSH_AT, SCAN_CACHE, SCAN_EMPTY, SCAN_OUTSIDE, SCAN_VALID, TALLIES, 
 #[cfg(test)]
 pub(super) use runs::{clear, totals};
 mod low;
+mod low_blood;
 pub(super) use low::{Rest, low_pass, stamp_fast_enabled};
 #[cfg(test)]
 pub(super) use low::TEST_STAMP_FAST;

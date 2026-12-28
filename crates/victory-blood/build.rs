@@ -24,6 +24,8 @@ fn main() {
         "stamp_memo.blood",
         "range_scan.blood",
         "table_shared.blood",
+        "table_shared_ops.blood",
+        "low_stamp.blood",
         "walk_memo.blood",
         "taint_tail.blood",
         "taint_scan.blood",
@@ -54,6 +56,8 @@ fn main() {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let dev_blood = manifest_dir.join("../../target/blood-dev/blood");
     let home = std::env::var("HOME").unwrap();
     let patched = format!("{home}/.blood/toolchains/v0.0.25-bloody/blood");
     let (blood, use_local) = match std::env::var("BLOOD_BIN").or_else(|_| std::env::var("BLOOD")) {
@@ -62,6 +66,7 @@ fn main() {
             let local = std::env::var("BLOOD_TOOLCHAIN").is_err() && (patched == b || sibling_store);
             (b, local)
         }
+        Err(_) if dev_blood.exists() => (dev_blood.to_string_lossy().into_owned(), true),
         Err(_) if std::path::Path::new(&patched).exists() => (patched, true),
         Err(_) => (format!("{home}/.blood/bin/blood"), false),
     };

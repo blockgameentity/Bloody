@@ -15,11 +15,11 @@ pub(super) fn entry_of(table: u64, ver: u64, n: usize) -> (Entry, u64) {
         meaning_gen: ver * 3,
         frame: ver,
         tex: (0..n)
-            .map(|k| Tex {
-                key: (table as usize) ^ (ver as usize) ^ k,
-                epoch: ver as u32 ^ k as u32,
-                volatile: (ver + k as u64) & 1 == 0,
-            })
+            .map(|k| Tex::new(
+                (table as usize) ^ (ver as usize) ^ k,
+                ver as u32 ^ k as u32,
+                (ver + k as u64) & 1 == 0,
+            ))
             .collect(),
     };
     (e, ver * 7)

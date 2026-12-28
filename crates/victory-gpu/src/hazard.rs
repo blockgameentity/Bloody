@@ -589,6 +589,18 @@ fn rebuild_written_bloom(t: &Tracker) {
     WRITTEN_GEN.store(g.wrapping_add(2), std::sync::atomic::Ordering::Release);
 }
 
+/// Raw pointer to `WRITTEN_GEN` for read-only Blood low-arena checks.
+#[inline]
+pub(crate) fn written_gen_ptr() -> *const u64 {
+    WRITTEN_GEN.as_ptr()
+}
+
+/// Raw pointer to `WRITTEN_COUNT` for read-only Blood low-arena checks.
+#[inline]
+pub(crate) fn written_count_ptr() -> *const u64 {
+    WRITTEN_COUNT.as_ptr()
+}
+
 #[inline]
 pub(crate) fn maybe_written(v: u64) -> bool {
     let g1 = WRITTEN_GEN.load(std::sync::atomic::Ordering::Acquire);

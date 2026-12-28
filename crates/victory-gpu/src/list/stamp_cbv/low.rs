@@ -177,6 +177,11 @@ pub(in crate::list) struct Rest {
 
 impl Rest {
     #[inline]
+    pub(super) fn from_raw(done: [u64; 4], first: usize, end: usize, len: usize, zeros: u64, foreign: bool) -> Self {
+        Self { done, first, end, len, zeros, foreign }
+    }
+
+    #[inline]
     pub(in crate::list) fn done(&self, slot: usize) -> bool {
         self.done[slot >> 6] >> (slot & 63) & 1 != 0
     }
@@ -251,6 +256,47 @@ fn walk(table: u64, max_slots: usize) -> Option<Rest> {
         let keys_fast = recording && keys_fast();
         let stamp_fast = stamp_fast_enabled();
         let free = super::super::heap_transient::all_unindexed(table, max_slots as u64);
+        if let Some(res) = super::low_blood::try_walk(
+            table,
+            max_slots,
+            &here.pieces,
+            constants,
+            placed_on,
+            swizzled,
+            recording,
+            free,
+        ) {
+            return match res {
+                Err(()) => {
+                    here.tally[NO_HEAD] += 1;
+                    here.count();
+                    None
+                }
+                Ok((mut rest, stamped, written, left, bytes)) => {
+                    #[cfg(test)]
+                    if let Some(race) = TEST_RACE.with(Cell::take) {
+                        race();
+                    }
+                    here.tally[TABLES] += 1;
+                    if stamped != 0 {
+                        if super::super::stamp_index::epoch() != since || Keys::now() != Some(keys) {
+                            here.tally[MOVED] += 1;
+                            here.count();
+                            rest.done = [0; 4];
+                            (rest.first, rest.end) = (0, rest.len - usize::from(rest.foreign));
+                            return Some(rest);
+                        }
+                        crate::placement::note_stamps(u64::from(stamped), bytes);
+                        here.tally[STAMPED] += stamped;
+                        here.tally[WRITTEN] += written;
+                    }
+                    here.tally[LEFT] += left;
+                    here.tally[WHOLE_TABLES] += u32::from(left == 0);
+                    here.count();
+                    Some(rest)
+                }
+            };
+        }
         let mut rest = Rest { done: [0; 4], first: max_slots, end: 0, len: max_slots, zeros: 0, foreign: false };
         let (mut stamped, mut written, mut left, mut bytes) = (0u32, 0u32, 0u32, 0u64);
         let (mut wrote_events, mut wrote_bytes, mut wrote_at) = (0u64, 0u64, 0u64);
