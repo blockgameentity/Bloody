@@ -355,6 +355,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RESOLVE_HOIST",
     // `1`: mesh_sync forwarding, uncapped LCA hoist, non-speculative pure LICM, and branch sinking (`emitter/mesh_opt.rs`).
     "VICTORY_MESH_OPT",
+    // `1`: nonneg SMax/UMin fold, read-only SB/PSB/AC/UMulExtended GVN+LCA, and mark-and-sweep DCE (`emitter/mesh_opt_v2.rs`).
+    "VICTORY_MESH_OPT_V2",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

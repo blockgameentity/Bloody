@@ -127,6 +127,7 @@ fn finish(
     super::lca_hoist::apply(&mut spirv);
     super::lca_load_hoist::apply(&mut spirv, super::read_load_cse::wants_fresh(program));
     super::mesh_opt::apply(stage, &mut spirv);
+    super::mesh_opt_v2::apply(stage, &mut spirv);
     super::guard_row_share::apply(&mut spirv);
     super::guard_range_coalesce::apply(&mut spirv);
     super::branch_fuse::apply(&mut spirv);

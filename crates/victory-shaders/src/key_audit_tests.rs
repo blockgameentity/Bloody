@@ -155,6 +155,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_LCA_HOIST",
         "VICTORY_LCA_LOAD_HOIST",
         "VICTORY_MESH_OPT",
+        "VICTORY_MESH_OPT_V2",
         "VICTORY_BRANCH_FUSE",
         "VICTORY_IMG_DESC_CSE",
         "VICTORY_OUTPUT",

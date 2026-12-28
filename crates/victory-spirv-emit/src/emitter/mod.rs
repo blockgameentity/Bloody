@@ -181,6 +181,9 @@ mod tests_lca_load_hoist;
 pub(crate) mod mesh_opt;
 #[cfg(test)]
 mod tests_mesh_opt;
+pub(crate) mod mesh_opt_v2;
+#[cfg(test)]
+mod tests_mesh_opt_v2;
 pub(crate) mod private_promote;
 pub(crate) mod resolve_hoist;
 mod resolve_hoist_post;
