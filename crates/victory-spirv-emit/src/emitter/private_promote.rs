@@ -326,7 +326,7 @@ pub(crate) fn run_with_min_loads(bytes: &[u8], min_loads: usize) -> Option<Vec<u
             }
             OP_SWITCH if o.len() >= 2 => {
                 add(o[1]);
-                for pair in o[2..].chunks_exact(2) {
+                for pair in o[2..].as_chunks::<2>().0.iter() {
                     add(pair[1]);
                 }
             }
@@ -354,7 +354,7 @@ pub(crate) fn run_with_min_loads(bytes: &[u8], min_loads: usize) -> Option<Vec<u
     let mut bound = w[3];
     let mut dead_inst = vec![false; insts.len()];
     let mut alias: HashMap<u32, u32> = HashMap::new();
-    let mut insert_phis: HashMap<usize, Vec<(u32, u32, u32, u32, u32, u32)>> = HashMap::new(); // merge_blk -> (ty, phi, v0, l0, v1, l1)
+    #[allow(clippy::type_complexity)] let mut insert_phis: HashMap<usize, Vec<(u32, u32, u32, u32, u32, u32)>> = HashMap::new(); // merge_blk -> (ty, phi, v0, l0, v1, l1)
     let mut any_change = false;
 
     for vid in var_ids {

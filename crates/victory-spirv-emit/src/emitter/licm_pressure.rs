@@ -140,7 +140,7 @@ pub(crate) fn block_peaks(
         let o = i.operands();
         if i.op == Op::Phi as u32 {
             defs[k] = o.get(1).and_then(|r| index.get(r).copied());
-            for pair in o[2..].chunks_exact(2) {
+            for pair in o[2..].as_chunks::<2>().0.iter() {
                 if let (Some(&v), Some(&p)) = (index.get(&pair[0]), block_of_label.get(&pair[1])) {
                     phi_out[p][v / 64] |= 1 << (v % 64);
                 }
@@ -198,12 +198,11 @@ pub(crate) fn block_peaks(
                 if body[k].op == Op::Phi as u32 {
                     continue;
                 }
-                if let Some(d) = defs[k] {
-                    if live[d / 64] >> (d % 64) & 1 != 0 {
+                if let Some(d) = defs[k]
+                    && live[d / 64] >> (d % 64) & 1 != 0 {
                         live[d / 64] &= !(1 << (d % 64));
                         now -= cost[d];
                     }
-                }
                 for &u in &uses[k] {
                     if live[u / 64] >> (u % 64) & 1 == 0 {
                         live[u / 64] |= 1 << (u % 64);

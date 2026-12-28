@@ -13,7 +13,7 @@ use victory_shaders::sources::sources;
 use victory_spirv_emit::driver::translate_full;
 
 fn words_of(bytes: &[u8]) -> Vec<u32> {
-    bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
 }
 
 fn string_of(w: &[u32]) -> String {
@@ -69,7 +69,7 @@ fn stats(w: &[u32]) -> String {
             empty_branch.insert(w[s + 1]);
         }
     }
-    for (k, &(s, op, n)) in insts.iter().enumerate() {
+    for (k, &(s, op, _n)) in insts.iter().enumerate() {
         if op == 54 {
             in_main = Some(w[s + 2]) == main_id;
         }

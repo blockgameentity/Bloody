@@ -144,9 +144,7 @@ fn eval_lane_expr<'a>(
         }
         OP_BITFIELD_UEXTRACT if ops.len() == 5 => {
             let (base, off, cnt) = (eval(ops[2])?, eval(ops[3])?, eval(ops[4])?);
-            if cnt == 0 {
-                Some(0)
-            } else if off >= 32 {
+            if cnt == 0 || off >= 32 {
                 Some(0)
             } else if off + cnt >= 32 {
                 Some(base >> off)

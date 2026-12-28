@@ -436,7 +436,7 @@ impl<'a> Flow<'a> {
             }
             OP_PHI => {
                 let mut r = None;
-                for edge in o[2..].chunks_exact(2) {
+                for edge in o[2..].as_chunks::<2>().0.iter() {
                     let from = *self.labels.get(&edge[1])?;
                     let passed = self.edge(from, block, |_| false).1;
                     r = join(r, self.where_true(all, edge[0], &passed));

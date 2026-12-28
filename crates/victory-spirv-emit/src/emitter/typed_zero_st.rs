@@ -123,7 +123,7 @@ fn push_name(out: &mut Vec<u32>, id: u32, name: &[u8]) {
     out.extend(encode(OP_NAME, &ops));
 }
 
-fn find_typed_st(
+#[allow(clippy::too_many_arguments)] fn find_typed_st(
     w: &[u32],
     insts: &[Inst],
     start: usize,
@@ -386,7 +386,7 @@ fn clone_zero_fn(
 
     let mut tainted = info.raw_params.clone();
     let mut skip = BTreeSet::new();
-    for abs in info.start + 1..info.end {
+    #[allow(clippy::needless_range_loop)] for abs in info.start + 1..info.end {
         if enc_idxs.contains(&abs) {
             continue;
         }
@@ -417,7 +417,7 @@ fn clone_zero_fn(
         skip.insert(seed_idx);
     }
 
-    for abs in info.start + 1..info.end {
+    #[allow(clippy::needless_range_loop)] for abs in info.start + 1..info.end {
         if skip.contains(&abs) || (enc_idxs.contains(&abs) && abs != last_enc.idx) {
             continue;
         }
@@ -428,7 +428,7 @@ fn clone_zero_fn(
     let (code_new, last_new) = (*id_map.get(&info.code_param)?, *id_map.get(&last_enc.res)?);
     let fo = ops_of(w, insts[info.start]);
     zb.new_fns.extend(encode(OP_FUNCTION, &[fo[0], new_id, fo[2], fn_ty]));
-    for abs in info.start + 1..info.end {
+    #[allow(clippy::needless_range_loop)] for abs in info.start + 1..info.end {
         if skip.contains(&abs) {
             continue;
         }

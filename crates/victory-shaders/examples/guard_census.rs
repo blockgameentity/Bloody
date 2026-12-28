@@ -44,7 +44,7 @@ fn main() {
             let name = hash.rsplit('/').next().unwrap_or(&hash).trim_end_matches(".spv");
             std::fs::write(std::path::Path::new(&dir).join(format!("{name}.spv")), &spirv).expect("dump");
         }
-        let w: Vec<u32> = spirv.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let mut names: HashMap<u32, String> = HashMap::new();
         let mut funcs: HashMap<u32, Fn> = HashMap::new();
         let (mut entry, mut cur, mut order, mut model) = (0u32, None::<u32>, Vec::new(), 0u32);

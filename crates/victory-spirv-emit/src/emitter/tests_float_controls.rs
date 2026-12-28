@@ -54,7 +54,7 @@ fn translate(code: &[u32], bits: u32) -> (Vec<u32>, u32) {
         Some(Val::Float(v)) => v.to_bits(),
         other => panic!("v3 holds {other:?}"),
     };
-    let words = module.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    let words = module.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
     (words, v3)
 }
 
@@ -118,6 +118,7 @@ fn a_denormal_operand_is_a_legacy_zero_under_the_mode() {
 #[test]
 fn the_mode_drops_the_magnitude_test_of_each_legacy_operand() {
     super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
+    super::switch::off_in_this_test("VICTORY_LEGACY_MUL_FINITE");
     let code = legacy_mul(0x3f80_0000, 0x4000_0000);
     let (radv, _) = translate(&code, support::RADV_LIKE);
     let (nv, _) = translate(&code, NVIDIA);
@@ -150,6 +151,7 @@ fn a_device_that_keeps_nan_and_inf_declares_it() {
 #[test]
 fn a_nonzero_factor_needs_only_the_other_zero_test_and_a_finite_one_none() {
     super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
+    super::switch::off_in_this_test("VICTORY_LEGACY_MUL_FINITE");
     for k in [1.0f32.to_bits(), f32::INFINITY.to_bits(), f32::NAN.to_bits()] {
         for x in [0, 0x8000_0000, 1, 0x8040_0000, 2.0f32.to_bits()] {
             let mut code = [mov(4, k), mov(5, x), mov(9, 0), vop2(0x03, 7, 261, 265)].concat();

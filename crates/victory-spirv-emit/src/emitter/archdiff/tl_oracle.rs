@@ -281,7 +281,7 @@ fn tl_oracle() {
         let (path, size) = v.rsplit_once(':')?;
         Some((std::fs::read(path).ok()?, size.split_once('x')?.0.parse().ok()?))
     });
-    let mut by_lane: BTreeMap<usize, Vec<(u8, [Option<u32>; 4])>> = BTreeMap::new();
+    #[allow(clippy::type_complexity)] let mut by_lane: BTreeMap<usize, Vec<(u8, [Option<u32>; 4])>> = BTreeMap::new();
     for (lane, target, ch) in &runs[0].exports {
         by_lane.entry(*lane).or_default().push((*target, *ch));
     }

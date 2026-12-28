@@ -49,8 +49,8 @@ impl<'a> Emitter<'a> {
                 (self.half_f32(b, inst, v, 0)?, self.half_f32(b, inst, v, 1)?)
             } else {
                 (
-                    self.float_of(b, inst, v.src[0], Some(&v), 0)?,
-                    self.float_of(b, inst, v.src[1], Some(&v), 1)?,
+                    self.float_of(b, inst, v.src[0], Some(v), 0)?,
+                    self.float_of(b, inst, v.src[1], Some(v), 1)?,
                 )
             };
             let condition = match name {
@@ -79,13 +79,13 @@ impl<'a> Emitter<'a> {
                 }
                 "v_cmp_f_f32" => b.constant_bool(false),
                 "v_cmp_tru_f32" | "v_cmp_t_f32" => b.constant_bool(true),
-                "v_cmp_class_f32" => return self.compare_class(b, inst, &v),
+                "v_cmp_class_f32" => return self.compare_class(b, inst, v),
                 _other => return Err(unsupported(inst)),
             };
             return Ok(condition);
         }
         if name.ends_with("_u64") || name.ends_with("_i64") {
-            return self.compare_64(b, inst, &v, name);
+            return self.compare_64(b, inst, v, name);
         }
         let (a, c) = if short {
             let signed = name.ends_with("_i32");

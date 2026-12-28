@@ -31,7 +31,7 @@ fn cfg_dom_intervals_matches_rust_on_random_graphs() {
     for round in 0..1000 {
         let n = 1 + (next(&mut seed) % 120) as usize;
         let mut succs = vec![Vec::new(); n];
-        for u in 0..n {
+        #[allow(clippy::needless_range_loop)] for u in 0..n {
             for _ in 0..(next(&mut seed) % 3) {
                 if round % 4 != 0 || next(&mut seed) % 2 == 0 {
                     succs[u].push((next(&mut seed) % n as u64) as usize);
@@ -132,7 +132,7 @@ fn gate_and_cfg_dom_match_rust_on_cached_gta6_modules() {
                 }
                 OP_SWITCH if o.len() >= 2 => {
                     add(o[1]);
-                    for pair in o[2..].chunks_exact(2) {
+                    for pair in o[2..].as_chunks::<2>().0.iter() {
                         add(pair[1]);
                     }
                 }
@@ -167,6 +167,6 @@ fn gate_and_cfg_dom_match_rust_on_cached_gta6_modules() {
         let gb = Gate::new(&widths, &views, preds.clone(), None);
         let gr = Gate::new_slow(&widths, &views, preds, None);
         assert_eq!(gb.cap(), gr.cap(), "{name} gate cap parity");
-        assert_eq!(gb.top_eq(&gr), true, "{name} gate top/end parity");
+        assert!(gb.top_eq(&gr), "{name} gate top/end parity");
     }
 }

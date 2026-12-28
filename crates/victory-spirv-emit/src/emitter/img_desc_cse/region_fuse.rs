@@ -242,7 +242,7 @@ impl FnState<'_> {
         let defs: HashMap<u32, usize> =
             body.iter().enumerate().filter_map(|(k, &i)| Some((def_id(self.w, i)?, k))).collect();
         let mut wanted = Vec::new();
-        for side in 0..2 {
+        #[allow(clippy::needless_range_loop)] for side in 0..2 {
             for &b in &two.arms[side].blocks {
                 for &i in &self.blocks[b].insts {
                     if matches!(i.op, OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SELECTION_MERGE | OP_SWITCH) {
@@ -454,14 +454,14 @@ impl FnState<'_> {
             }
         }
         if moved_dw > 0 {
-            for side in 0..2 {
+            #[allow(clippy::needless_range_loop)] for side in 0..2 {
                 for &b in &one.arms[side].blocks {
                     peaks[b] = peaks[b].saturating_add(moved_dw);
                 }
             }
         }
         if kept_phi_dw > 0 {
-            for side in 0..2 {
+            #[allow(clippy::needless_range_loop)] for side in 0..2 {
                 for &b in &two.arms[side].blocks {
                     peaks[b] = peaks[b].saturating_add(kept_phi_dw);
                 }
@@ -475,7 +475,7 @@ impl FnState<'_> {
     fn in_any_order(&self, one: &Selection, two: &Selection, body: &[Inst], moves: &[bool]) -> bool {
         let region_effects = |sel: &Selection| -> Vec<Effect> {
             let mut effs = Vec::new();
-            for side in 0..2 {
+            #[allow(clippy::needless_range_loop)] for side in 0..2 {
                 for &b in &sel.arms[side].blocks {
                     for &i in &self.blocks[b].insts {
                         effs.push(self.effect(i));
@@ -502,7 +502,7 @@ impl FnState<'_> {
     }
 
     fn incoming(&self, phi: Inst, parent: u32) -> Option<u32> {
-        self.ops(phi)[2..].chunks_exact(2).find(|p| p[1] == parent).map(|p| p[0])
+        self.ops(phi)[2..].as_chunks::<2>().0.iter().find(|p| p[1] == parent).map(|p| p[0])
     }
 
     fn retarget(&mut self, block: usize, from: u32, to: u32) {

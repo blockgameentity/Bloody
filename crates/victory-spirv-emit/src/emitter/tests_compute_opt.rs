@@ -562,7 +562,7 @@ fn ladder_resolves(n: usize) -> (Vec<u8>, u32) {
     let sel = m.id();
     m.op(Op::Load, Some(u32_), Some(sel), &[wg.0]);
     // Each diamond: `if (sel == k) call` with the call in the then-arm only.
-    for k in 0..n {
+    #[allow(clippy::needless_range_loop)] for k in 0..n {
         let (then_b, merge) = (m.id(), m.id());
         let c = m.id();
         m.op(Op::IEqual, Some(bool_ty), Some(c), &[sel.0, ks[k].0]);

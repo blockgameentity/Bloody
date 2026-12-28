@@ -416,7 +416,7 @@ impl Emitter<'_> {
     /// mask is the whole dword, else a narrow store or masked atomic fallback.
     pub(super) fn typed_store_dword(&mut self, b: &mut Builder, base: Id, off: Id, mask: Id, val: Id) -> Result<(), Error> {
         let bool_ = self.types.bool_;
-        let u32_ = self.types.u32_;
+        let _u32_ = self.types.u32_;
         let all = b.constant_u32(!0);
         let full = b.iequal(bool_, mask, all);
         self.flush_and_clear_ssa(b);

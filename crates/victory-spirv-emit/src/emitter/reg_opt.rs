@@ -63,7 +63,7 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return None;
     }
-    let mut words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let spans = parse_insts(&words)?;
     let mut meta = collect_meta(&words, &spans);
 
@@ -249,7 +249,7 @@ fn optimize_function(
     let mut vars: Vec<u32> = Vec::new();
     let mut var_dense: HashMap<u32, usize> = HashMap::default();
 
-    for idx in fs + 1..fe {
+    #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
         let sp = spans[idx];
         if sp.op == OP_LABEL {
             if let Some(last) = blocks.last_mut() {
@@ -366,11 +366,7 @@ fn optimize_function(
                         let cond = resolve(alias, ops[2]);
                         let a = resolve(alias, ops[3]);
                         let b = resolve(alias, ops[4]);
-                        let folded = if a == b {
-                            Some(a)
-                        } else if meta.bool_const.get(cond as usize).copied() == Some(2)
-                            && meta.res_type.get(a as usize).copied() == Some(ty)
-                        {
+                        let folded = if a == b || (meta.bool_const.get(cond as usize).copied() == Some(2) && meta.res_type.get(a as usize).copied() == Some(ty)) {
                             Some(a)
                         } else if meta.bool_const.get(cond as usize).copied() == Some(1)
                             && meta.res_type.get(b as usize).copied() == Some(ty)

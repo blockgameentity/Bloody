@@ -106,7 +106,7 @@ pub(super) fn path_key(chain: &[GuardLink]) -> Vec<(u32, bool)> {
 /// `q_block`) up through `chain` (outermost -> innermost). Returns `None` if any merge block
 /// has an unexpected predecessor not covered by the true chain or that level's false arm.
 /// Returns `(outer_phi_id, vec_of_(merge_block, PendingPhi))`.
-pub(super) fn materialize_chain(
+#[allow(clippy::too_many_arguments)] pub(super) fn materialize_chain(
     chain: &[GuardLink],
     ty: u32,
     res_id: u32,

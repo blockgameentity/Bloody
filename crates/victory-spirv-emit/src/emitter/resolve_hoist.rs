@@ -271,7 +271,7 @@ pub(super) fn hoist_root_reach_run(bytes: &[u8], roles: &Roles) -> Option<Vec<u8
     let mut q: VecDeque<u32> = [reach_fn].into_iter().collect();
     let mut priv_read: HashSet<u32> = HashSet::new();
     while let Some(fid) = q.pop_front() {
-        let Some(&(fs, fe)) = fn_spans.get(&fid) else { return None };
+        let &(fs, fe) = fn_spans.get(&fid)?;
         for &i in &insts[fs + 1..fe] {
             let o = ops_of(&w, i);
             match i.op {
@@ -302,7 +302,7 @@ pub(super) fn hoist_root_reach_run(bytes: &[u8], roles: &Roles) -> Option<Vec<u8
         })
         .collect();
 
-    let mut by_slot: BTreeMap<u32, Vec<(usize, usize, u32, u32, u32)>> = BTreeMap::new();
+    #[allow(clippy::type_complexity)] let mut by_slot: BTreeMap<u32, Vec<(usize, usize, u32, u32, u32)>> = BTreeMap::new();
     for idx in efs + 1..efe {
         let o = ops_of(&w, insts[idx]);
         if insts[idx].op != OP_CALL || o.len() != 4 || o[2] != reach_fn || decorated.contains(&o[1]) {

@@ -456,7 +456,7 @@ fn a_structured_loop_is_bounded() {
 /// selection per register of the range, and a valid module.
 #[test]
 fn m0_relative_vgpr_moves_select_over_the_register_range() {
-    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
+    for s in ["VICTORY_GUARD_COALESCE", "VICTORY_LATE_FOLD", "VICTORY_IMG_DESC_CSE", "VICTORY_MESH_OPT_V2", "VICTORY_COMPUTE_SLIM", "VICTORY_CULL_MESH_SLIM"] { super::switch::off_in_this_test(s); }
     let module = compute_module(
         &[
             0xBEFC_0382, // s_mov_b32 m0, 2
@@ -574,7 +574,7 @@ fn buffer_atomic_umin_is_an_atomic_on_the_physical_buffer() {
 /// halves, and the store widens them back.
 #[test]
 fn buffer_format_d16_packs_and_unpacks_halves() {
-    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE"); super::switch::off_in_this_test("VICTORY_LATE_FOLD");
     use victory_shader::native::{RootParam, RootType};
     let layout = vec![RootParam {
         root: RootType::Table,

@@ -102,12 +102,12 @@ fn wg_sweep() {
     }
     println!("verdicts: {kinds:?}");
     let mut sk: Vec<_> = skips.into_iter().collect();
-    sk.sort_by(|a, b| b.1.cmp(&a.1));
+    sk.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (why, n) in sk {
         println!("skip {n:6}  {why}");
     }
     let mut ranked: Vec<_> = classes.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.1.0));
     for (class, (n, ex)) in ranked {
         println!("{n:6}  {class}  e.g. {ex:?}");
     }

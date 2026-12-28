@@ -11,7 +11,7 @@ use crate::emitter::lds_barrier::blocks_in_cycles;
 
 #[derive(Default, Debug)]
 pub(super) struct Cost {
-    insts: usize,
+    #[allow(dead_code)] insts: usize,
     barriers: usize,
     loop_barriers: usize,
     /// Barriers at loop nesting depth 0, 1, 2, 3+ (`OpLoopMerge` header..merge in block order).

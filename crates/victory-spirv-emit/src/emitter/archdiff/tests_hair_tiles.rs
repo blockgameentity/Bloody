@@ -69,10 +69,10 @@ fn hair_tiles_match_visibility() {
         (w, h)
     );
     let mut expected = BTreeMap::new();
-    for (i, b) in vis.chunks_exact(8).enumerate() {
-        let strand = u64::from_le_bytes(b.try_into().unwrap());
+    for (i, b) in vis.as_chunks::<8>().0.iter().enumerate() {
+        let strand = u64::from_le_bytes(*b);
         if strand != 0 {
-            let origin = (((i / w & !7) << 16) | (i % w & !3)) as u32;
+            let origin = ((((i / w) & !7) << 16) | ((i % w) & !3)) as u32;
             *expected.entry(origin).or_insert(0u8) |= variant(strand, &records, &materials);
         }
     }
@@ -123,8 +123,8 @@ fn visible_strands_have_hair_material() {
     assert_eq!(rgba.len(), vis.w as usize * vis.h as usize * 4);
     assert_eq!(strands.len(), rgba.len() * 2);
     let mut counts = [0usize; 32];
-    for (strand, color) in strands.chunks_exact(8).zip(rgba.chunks_exact(4)) {
-        if strand != [0; 8] {
+    for (strand, color) in strands.as_chunks::<8>().0.iter().zip(rgba.as_chunks::<4>().0.iter()) {
+        if *strand != [0; 8] {
             counts[(color[3] & 31) as usize] += 1;
         }
     }

@@ -210,12 +210,12 @@ fn ref_cover() {
         let total: (usize, usize) = done.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         println!("== mode {mode}: {} of {} programs run to the end {done:?}", total.0, total.1);
         let mut cl: Vec<_> = classes.into_iter().collect();
-        cl.sort_by(|a, b| b.1.cmp(&a.1));
+        cl.sort_by_key(|a| std::cmp::Reverse(a.1));
         for (c, n) in cl.iter().take(40) {
             println!("  class {n:6}  {c}");
         }
         let mut rs: Vec<_> = reasons.into_iter().collect();
-        rs.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        rs.sort_by_key(|a| std::cmp::Reverse(a.1.0));
         for (r, (n, tags, ex)) in rs.iter().take(80) {
             println!("  {n:6} {tags:?}  {r}   e.g. {ex}");
         }

@@ -130,7 +130,7 @@ pub(super) fn census(spirv: &[u8]) -> Option<Census> {
 
     // Calls by key, in program order, through copies.
     let mut copy: HashMap<u32, u32> = HashMap::new();
-    let mut sites: BTreeMap<(u32, Vec<u32>), Vec<(usize, usize)>> = BTreeMap::new();
+    #[allow(clippy::type_complexity)] let mut sites: BTreeMap<(u32, Vec<u32>), Vec<(usize, usize)>> = BTreeMap::new();
     let mut own = vec![0usize; n];
     let mut c = Census { bytes: spirv.len(), helper_words, ..Census::default() };
     for b in (0..n).filter(|b| reachable[*b]) {

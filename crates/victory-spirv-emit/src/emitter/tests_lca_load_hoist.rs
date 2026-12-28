@@ -266,9 +266,9 @@ fn wants_fresh_skips_load_hoisting_but_keeps_deep_pure() {
 }
 
 #[test]
-fn switch_is_default_off() {
+fn switch_is_default_on() {
     unsafe { std::env::remove_var("VICTORY_LCA_LOAD_HOIST") };
-    assert!(!lca_load_hoist::enabled());
+    assert!(lca_load_hoist::enabled());
     unsafe { std::env::set_var("VICTORY_LCA_LOAD_HOIST", "0") };
     assert!(!lca_load_hoist::enabled());
     unsafe { std::env::set_var("VICTORY_LCA_LOAD_HOIST", "1") };

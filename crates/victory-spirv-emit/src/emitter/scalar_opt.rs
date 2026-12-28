@@ -285,7 +285,7 @@ enum Action {
     Replace(Vec<u32>),
 }
 
-fn try_simplify(
+#[allow(clippy::too_many_arguments)] fn try_simplify(
     idx: usize,
     i: Inst,
     o: &[u32],
@@ -312,7 +312,7 @@ fn try_simplify(
             if v0 == res || !meta.same_ty(v0, ty) {
                 return None;
             }
-            if !o[2..].chunks_exact(2).all(|p| p[0] == v0) {
+            if !o[2..].as_chunks::<2>().0.iter().all(|p| p[0] == v0) {
                 return None;
             }
             let safe_dom = def_pos.get(&v0).is_none_or(|&dp| dp < idx);
@@ -682,10 +682,9 @@ fn try_simplify(
             if matches!(i.op, OP_IADD | OP_BITWISE_OR | OP_BITWISE_XOR) {
                 let (x, c2) = if let Some(v) = cb {
                     (a, v)
-                } else if let Some(v) = ca {
-                    (b, v)
                 } else {
-                    return None;
+                    let v = ca?;
+                    (b, v)
                 };
                 let (dop, dops) = def_op(x)?;
                 if dops.len() != 4 || dops[0] != ty {
@@ -765,7 +764,7 @@ fn try_simplify(
             let width = meta.int_width(ty)?;
             let mask = width_mask(width);
             let (a, b) = (o[2], o[3]);
-            let Some(&(st, sv)) = meta.const_int.get(&b) else { return None };
+            let &(st, sv) = meta.const_int.get(&b)?;
             if sv >= u64::from(width) {
                 return None;
             }
@@ -788,7 +787,7 @@ fn try_simplify(
             if dops.len() != 4 || dops[0] != ty {
                 return None;
             }
-            let Some(&(_, s1)) = meta.const_int.get(&dops[3]) else { return None };
+            let &(_, s1) = meta.const_int.get(&dops[3])?;
             if s1 >= u64::from(width) || !meta.same_ty(dops[2], ty) {
                 return None;
             }
@@ -879,7 +878,7 @@ fn run_once(bytes: &[u8]) -> Option<Vec<u8>> {
             }
             id
         };
-        for idx in fstart..=fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart..=fend {
             let i = insts[idx];
             if !remap.is_empty() {
                 let ops = &mut w[i.at + 1..i.at + i.len];
@@ -908,7 +907,7 @@ fn run_once(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
         if !remap.is_empty() {
-            for idx in fstart..=fend {
+            #[allow(clippy::needless_range_loop)] for idx in fstart..=fend {
                 if drop_inst.contains(&idx) {
                     continue;
                 }

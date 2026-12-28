@@ -457,7 +457,7 @@ pub(crate) fn probe_suffix(get: impl Fn(&str) -> Option<String>) -> String {
             continue;
         };
         any = true;
-        for b in k.bytes().chain([b'=']).chain(v.bytes()).chain([0]) {
+        for b in k.bytes().chain(*b"=").chain(v.bytes()).chain([0]) {
             h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
     }
@@ -674,7 +674,7 @@ pub fn cached_hashes() -> Vec<String> {
 pub fn execution_model(spirv: &[u8]) -> Option<u32> {
     const OP_ENTRY_POINT: u32 = 15;
     let words: Vec<u32> = spirv
-        .chunks_exact(4)
+        .as_chunks::<4>().0.iter()
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let mut at = 5; // the header

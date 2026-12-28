@@ -51,7 +51,7 @@ type Counts = BTreeMap<&'static str, [usize; 3]>;
 /// The census of one program.
 fn census(p: &Program, st: &Structured) -> Counts {
     // Readers of each value: (block, index, guard), `None` index for a phi.
-    let mut readers: BTreeMap<Value, Vec<(usize, Option<usize>, Option<Bool>)>> = BTreeMap::new();
+    #[allow(clippy::type_complexity)] let mut readers: BTreeMap<Value, Vec<(usize, Option<usize>, Option<Bool>)>> = BTreeMap::new();
     for (i, block) in p.blocks.iter().enumerate() {
         for phi in &block.phis {
             for &a in &phi.args {
@@ -134,7 +134,7 @@ fn mask_write_census() {
         .collect();
     // (stage, family) -> [programs with a guarded write, with one read outside, with a skipped
     // region one read after], and the same summed over writes.
-    let mut rows: BTreeMap<(String, &str), ([usize; 3], [usize; 3])> = BTreeMap::new();
+    #[allow(clippy::type_complexity)] let mut rows: BTreeMap<(String, &str), ([usize; 3], [usize; 3])> = BTreeMap::new();
     let mut hazard: BTreeSet<String> = BTreeSet::new();
     let mut examples: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut lines = Vec::new();

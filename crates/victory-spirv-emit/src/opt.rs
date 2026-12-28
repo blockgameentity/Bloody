@@ -179,7 +179,7 @@ fn env_of(spirv: &[u8]) -> i32 {
 }
 
 fn in_process(api: &Api, spirv: &[u8]) -> Option<Vec<u8>> {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().expect("four bytes"))).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
     // SAFETY: one optimizer and one options object per call, destroyed here;
     // the input words outlive `run`; the output binary is copied, then destroyed.
     unsafe {

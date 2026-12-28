@@ -230,7 +230,7 @@ impl Rules {
     }
 
     /// The value of a tree of selects over constants for every value of the one or two small fields that decide it.
-    fn table(&self, f: &Folder, d: &Def) -> Option<(Vec<(u32, usize)>, Vec<u32>)> {
+    #[allow(clippy::type_complexity)] fn table(&self, f: &Folder, d: &Def) -> Option<(Vec<(u32, usize)>, Vec<u32>)> {
         let mut found = BTreeMap::new();
         for &o in &d.ops {
             selectors(f, self.true_id, o, 0, &mut found)?;

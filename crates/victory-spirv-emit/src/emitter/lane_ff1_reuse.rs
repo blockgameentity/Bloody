@@ -140,8 +140,8 @@ fn parse_module(bytes: &[u8]) -> Option<([u32; 5], Vec<Inst>)> {
         return None;
     }
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     if words[0] != victory_spirv::MAGIC {
         return None;
@@ -992,7 +992,7 @@ fn optimize_function(
     }
 
     let mut succs: Vec<Vec<usize>> = Vec::with_capacity(n);
-    for &(_, ref range) in &blocks {
+    for (_, range) in &blocks {
         let term = body[range.clone()].last()?;
         succs.push(block_succs(term, &label_to_blk, &defs, ctx)?);
     }
@@ -1018,7 +1018,7 @@ fn optimize_function(
     let mut exchanges: Vec<Exchange> = Vec::new();
     let mut matched_stores: HashSet<(usize, usize)> = HashSet::default();
     let mut matched_loads: HashSet<(usize, usize)> = HashSet::default();
-    for (b, &(_, ref range)) in blocks.iter().enumerate() {
+    for (b, (_, range)) in blocks.iter().enumerate() {
         let bi = &body[range.clone()];
         let mut st_pos = 0;
         while st_pos < bi.len() {
@@ -1105,18 +1105,16 @@ fn optimize_function(
     }
 
     // Ensure zero unmatched `wg_array` stores/loads exist in this function.
-    for (b, &(_, ref range)) in blocks.iter().enumerate() {
+    for (b, (_, range)) in blocks.iter().enumerate() {
         for (pos, inst) in body[range.clone()].iter().enumerate() {
-            if inst.op == OP_STORE && inst.ops.first().is_some_and(|p| wg_acs.contains_key(p)) {
-                if !matched_stores.contains(&(b, pos)) {
+            if inst.op == OP_STORE && inst.ops.first().is_some_and(|p| wg_acs.contains_key(p))
+                && !matched_stores.contains(&(b, pos)) {
                     return None;
                 }
-            }
-            if inst.op == OP_LOAD && inst.ops.get(2).is_some_and(|p| wg_acs.contains_key(p)) {
-                if !matched_loads.contains(&(b, pos)) {
+            if inst.op == OP_LOAD && inst.ops.get(2).is_some_and(|p| wg_acs.contains_key(p))
+                && !matched_loads.contains(&(b, pos)) {
                     return None;
                 }
-            }
         }
     }
     if exchanges.len() < 2 {
@@ -1265,7 +1263,7 @@ fn optimize_function(
 
     // Rewrite the function body block by block.
     let mut new_body = Vec::with_capacity(body.len() + exchanges.len() * 12);
-    for (b, &(_, ref range)) in blocks.iter().enumerate() {
+    for (b, (_, range)) in blocks.iter().enumerate() {
         let bi = &body[range.clone()];
         let mut skip: HashSet<usize> = HashSet::default();
         let mut replace_at: BTreeMap<usize, Vec<Inst>> = BTreeMap::default();
@@ -1341,7 +1339,7 @@ fn optimize_function(
                 k += 1;
             }
             new_body.push(Inst { op: OP_STORE, ops: vec![xphase_new, c0_u] });
-            for pos in k..bi.len() {
+            #[allow(clippy::needless_range_loop)] for pos in k..bi.len() {
                 if let Some(rep) = replace_at.remove(&pos) {
                     new_body.extend(rep);
                 } else if !skip.contains(&pos) {
@@ -1352,7 +1350,7 @@ fn optimize_function(
                 }
             }
         } else {
-            for pos in 0..bi.len() {
+            #[allow(clippy::needless_range_loop)] for pos in 0..bi.len() {
                 if let Some(rep) = replace_at.remove(&pos) {
                     new_body.extend(rep);
                 } else if !skip.contains(&pos) {
@@ -1484,8 +1482,8 @@ mod tests {
         // 35=gl_LocalInvocationIndex, 36=wg_xchg
         // 40=main, 41=entry, 42=old_xphase
         let mut glsl_words = b"GLSL.std.450\0\0\0\0"
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>().0.iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect::<Vec<_>>();
         let mut ext = vec![12];
         ext.append(&mut glsl_words);

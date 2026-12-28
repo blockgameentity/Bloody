@@ -14,6 +14,7 @@
 //!    - `W == 1` (4-inst): `%ok = OpULessThan %bool %off %eff`
 //!    - `W >= 2`: `%r_lim = umax(%reach, W - 1) - (W - 1)` (cached at LCA of uses)
 //!    - 6-inst (`W >= 1`): `%M = umin(%len, %r_lim)` (cached at LCA), `%ok = OpULessThan %bool %off %M`
+//!
 //!    Exact for all `u32` `(off, len, reach)` including `0` and `u32::MAX` (no overflow/underflow).
 //! 3. **Lane-condition chains ([`bool_chains`])**: `simplify_view_guards` also shares the
 //!    nested `OpLogicalAnd`/`OpLogicalOr` chains the emitter rebuilds at every level.
@@ -23,7 +24,6 @@
 //!    duplicate `flushed_zero` checks (`FAbs` + `OpFOrdLessThan`) and shared guard arithmetic.
 
 use std::collections::{HashMap, HashSet};
-
 mod bool_chains;
 
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
@@ -142,7 +142,7 @@ fn hoist_view_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
         let Some(cfg) = build_cfg(&w, &insts, fstart, fend) else { continue };
         let mut def_inst: HashMap<u32, (usize, Inst)> = HashMap::new();
         for (bi, &(_, bs, be)) in cfg.blocks.iter().enumerate() {
-            for idx in bs..be {
+            #[allow(clippy::needless_range_loop)] for idx in bs..be {
                 if let Some(id) = def_id(&w, insts[idx]) {
                     def_inst.insert(id, (bi, insts[idx]));
                 }
@@ -153,7 +153,7 @@ fn hoist_view_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
             if !cfg.reachable[bi] {
                 continue;
             }
-            for idx in bs..be {
+            #[allow(clippy::needless_range_loop)] for idx in bs..be {
                 if let Some(gm) = match_guard(idx, bi, insts[idx], &w, &def_inst, &meta) {
                     matches.push(gm);
                 }
@@ -665,7 +665,7 @@ pub(crate) fn cse_pure_dom_mode(bytes: &[u8], preserve_local_idx: bool) -> Optio
                 fabs_undo.len(),
             ];
             let (_, bs, be) = cfg.blocks[bi];
-            for idx in bs..be {
+            #[allow(clippy::needless_range_loop)] for idx in bs..be {
                 let i = insts[idx];
                 let o = ops_of(&w, i);
                 if i.op == OP_COPY_OBJECT && o.len() == 3 {

@@ -130,7 +130,7 @@ pub(super) fn fold_convert(
     Fold::Keep
 }
 
-pub(super) fn fold_int_binop_alg(
+#[allow(clippy::too_many_arguments)] pub(super) fn fold_int_binop_alg(
     op: u32,
     ty: u32,
     res: u32,

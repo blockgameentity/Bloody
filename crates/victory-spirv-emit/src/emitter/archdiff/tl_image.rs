@@ -35,7 +35,7 @@ thread_local! {
     /// What the model did, by outcome (`load ok`, `sample nearest`, `unmodelled: ...`).
     pub(super) static TL_STATS: RefCell<BTreeMap<String, u64>> = const { RefCell::new(BTreeMap::new()) };
     /// `image_store`s of the program under `cs_oracle`: `(T# id, x, y, dmask channels in order)`.
-    pub(super) static STORES: RefCell<Vec<(u32, u32, u32, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
+    #[allow(clippy::type_complexity)] pub(super) static STORES: RefCell<Vec<(u32, u32, u32, Vec<u32>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn note(what: impl Into<String>) {
@@ -332,10 +332,8 @@ impl Native<'_> {
         });
         match texel {
             Ok(t) => {
-                let mut k = 0u8;
-                for c in (0..4).filter(|c| dmask >> c & 1 != 0) {
-                    self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, t[c])?;
-                    k += 1;
+                for (k, c) in (0..4).filter(|c| dmask >> c & 1 != 0).enumerate() {
+                    self.write32(&Operand::Vector { reg: reg + k as u8, dwords: 1 }, t[c])?;
                 }
                 note(kind);
                 Ok(true)

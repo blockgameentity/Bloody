@@ -17,7 +17,7 @@
 //! Every hoist/merge must be admitted by [`Gate`] locked to the function's
 //! initial peak live dwords. Pure SPIR-V 1.4.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::cfg_dom::Intervals;
 use super::guard_spv::{
@@ -270,7 +270,7 @@ fn optimize_fn(
         let gate = Gate::new(&globals.widths, &views(&blocks), preds.clone(), cap);
         cap = Some(gate.cap());
         let single_load = find_single_load_addrs(&blocks, &idom, &alias);
-        let (mut occ, mut order): (HashMap<ExprKey, Vec<(usize, usize, u32)>>, Vec<ExprKey>) =
+        #[allow(clippy::type_complexity)] let (mut occ, mut order): (HashMap<ExprKey, Vec<(usize, usize, u32)>>, Vec<ExprKey>) =
             Default::default();
         for (bi, blk) in blocks.iter().enumerate() {
             if idom[bi] == usize::MAX {
@@ -331,7 +331,7 @@ fn optimize_fn(
                 stats.same_nest_elim += n;
                 round_changes += n;
             } else {
-                let mut by_nest: HashMap<&[usize], Vec<(usize, usize, u32)>> = HashMap::new();
+                let mut by_nest: BTreeMap<&[usize], Vec<(usize, usize, u32)>> = BTreeMap::new();
                 for &item in &list {
                     by_nest.entry(nests[item.0].as_slice()).or_default().push(item);
                 }

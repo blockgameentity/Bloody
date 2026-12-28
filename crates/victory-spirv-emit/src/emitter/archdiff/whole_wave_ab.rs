@@ -100,13 +100,12 @@ fn whole_wave_archive_ab() {
                 "new differences"
             };
             *tally.entry(how).or_default() += 1;
-            if std::env::var_os("WHOLE_AB_SHOW").is_some() {
-                if let WgVerdict::Mismatch(m) = wg::compare(&e.program, 7 + s as u64, host, None) {
+            if std::env::var_os("WHOLE_AB_SHOW").is_some()
+                && let WgVerdict::Mismatch(m) = wg::compare(&e.program, 7 + s as u64, host, None) {
                     for (c, d) in m.iter().take(8) {
                         println!("    {c}: {}", d.chars().take(300).collect::<String>());
                     }
                 }
-            }
             println!(
                 "{} {} wave64 {} seed {}: off {} ({}) | on {} ({}): {how} gone {gone:?} new {added:?}",
                 e.hash,

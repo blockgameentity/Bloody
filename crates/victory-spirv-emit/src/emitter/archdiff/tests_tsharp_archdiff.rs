@@ -98,7 +98,7 @@ fn planned(program: &NativeProgram) -> Option<(victory_shader::ir::Program, Vec<
 }
 
 /// Lays the T# slots of `loads` over the windows: `(address, native, stamped)`.
-fn slots(program: &NativeProgram, p: &victory_shader::ir::Program, loads: &[DescLoad], seed: u64) -> Option<Vec<(u64, [u32; 8], [u32; 8])>> {
+#[allow(clippy::type_complexity)] fn slots(program: &NativeProgram, p: &victory_shader::ir::Program, loads: &[DescLoad], seed: u64) -> Option<Vec<(u64, [u32; 8], [u32; 8])>> {
     let io = victory_shader::io::raise(p, program).ok()?;
     let s = run::setup(program, p, &io, seed, 0).ok()?;
     let res = victory_shader::resource::track(p, &program.layout, program.stage, None).ok()?;

@@ -24,7 +24,6 @@ use std::collections::BTreeSet;
 
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Inst, Program};
-use victory_shader::native::NativeProgram;
 use victory_shader::structure::{self, Atom, Bool, LaneExit, Structured};
 
 use super::lane_flow::Flow;

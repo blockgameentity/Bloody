@@ -182,8 +182,8 @@ fn a_wave64_host_needs_no_exchange() {
 }
 
 fn translate32(words: &[u32]) -> Vec<u8> {
-    let module = at_wave32(|| compute_module(words, 16));
-    module
+    
+    at_wave32(|| compute_module(words, 16))
 }
 
 /// `v_readfirstlane_b32` on a split wave: the first active lane of the *whole*

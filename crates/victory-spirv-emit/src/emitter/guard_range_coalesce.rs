@@ -204,7 +204,7 @@ fn dom_range_and_fold(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
                 }
             }
             let (_, bs, be) = cfg.blocks[bi];
-            for at in bs + 1..be {
+            #[allow(clippy::needless_range_loop)] for at in bs + 1..be {
                 let ins = insts[at];
                 let o = ops_of(&w, ins);
                 let Some(res) = def_id(&w, ins) else { continue };

@@ -225,7 +225,7 @@ impl<'a> Main<'a> {
             clock += 1;
             stack.push((b, true));
             stack.extend(main.cfg.children[b].iter().map(|&c| (c, false)));
-            for k in main.cfg.blocks[b].1..main.cfg.blocks[b].2 {
+            #[allow(clippy::needless_range_loop)] for k in main.cfg.blocks[b].1..main.cfg.blocks[b].2 {
                 let Some(id) = def_id(w, insts[k]).filter(|_| insts[k].op != Op::Label as u32) else { continue };
                 let number = main.key(insts[k]).map_or(id, |key| *seen.entry(key).or_insert(id));
                 main.defs.insert(id, k);
@@ -353,13 +353,12 @@ impl<'a> Main<'a> {
             self.same.extend(sites.iter().filter(|s| s.0 != to).map(|s| (s.0, to)));
             return;
         }
-        if self.pays(home, &sites) && self.fits(home, &sites) {
-            if let Some(to) = self.climb(number, home, &sites).or_else(|| self.build(number, home)) {
+        if self.pays(home, &sites) && self.fits(home, &sites)
+            && let Some(to) = self.climb(number, home, &sites).or_else(|| self.build(number, home)) {
                 self.leave(home, &sites);
                 self.same.extend(sites.iter().map(|s| (s.0, to)));
                 return;
             }
-        }
         // By the arm they are in.
         let arms = self.cfg.children[home].clone();
         for arm in arms {

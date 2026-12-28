@@ -288,7 +288,7 @@ pub(crate) fn immediate_postdom_by_size(
     let n = post.len();
     let set = post.get(i)?;
     let mut best: Option<(usize, usize)> = None;
-    for cand in 0..n {
+    #[allow(clippy::needless_range_loop)] for cand in 0..n {
         if cand == i
             || exclude.is_some_and(|ex| ex.contains(&cand))
             || !bit_is_set(set, cand)
@@ -315,7 +315,7 @@ pub(crate) fn common_postdom(post: &[Vec<u64>], nodes: &BTreeSet<usize>) -> Opti
         }
     }
     let mut best: Option<(usize, usize)> = None;
-    for cand in 0..n {
+    #[allow(clippy::needless_range_loop)] for cand in 0..n {
         if !bit_is_set(&acc, cand) {
             continue;
         }

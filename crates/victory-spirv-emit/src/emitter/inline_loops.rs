@@ -76,7 +76,7 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Report)> {
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return None;
     }
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     // Instruction starts (word offsets).
     let mut at = Vec::new();
     let mut p = 5;

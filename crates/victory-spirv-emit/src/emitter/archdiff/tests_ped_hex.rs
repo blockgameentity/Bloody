@@ -37,8 +37,7 @@ fn ped_hex_gradients_match_the_console() {
     // V85, V88): a different random cell offset, not a different shape. The gradients are pure
     // swizzle differences of the UV and are exact on every seed.
     let live: BTreeSet<Reg> = [91, 92, 93, 94].into_iter().map(Reg::V).collect();
-    let mut checked = 0;
-    for k in [875usize, 917] {
+    for (checked, k) in [875usize, 917].into_iter().enumerate() {
         eprintln!("cut #{k} at {:#x}", list[k].offset);
         assert_eq!(list[k].offset, [0x121c, 0x130c][checked % 2], "the cut moved: the program changed");
         let program = archive::end_after(&e.program, &list, k);
@@ -51,6 +50,5 @@ fn ped_hex_gradients_match_the_console() {
                 }
             }
         }
-        checked += 1;
     }
 }

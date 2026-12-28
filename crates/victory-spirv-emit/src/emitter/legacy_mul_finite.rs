@@ -231,7 +231,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             users: &users,
         };
         let mut products: HashMap<u32, LegacyProduct> = HashMap::new();
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             let (i, o) = (insts[idx], ops_of(&w, insts[idx]));
             if i.op == OP_SELECT
                 && o.len() == 5
@@ -320,7 +320,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
 
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             if drop_inst.contains(&idx) || replaced.contains_key(&idx) {
                 continue;
             }

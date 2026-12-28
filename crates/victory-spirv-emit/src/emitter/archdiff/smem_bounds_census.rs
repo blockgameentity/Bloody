@@ -73,7 +73,7 @@ fn census(program: &NativeProgram) -> Option<Census> {
 
 /// SPIR-V instructions of a module.
 fn insts(spirv: &[u8]) -> usize {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let (mut at, mut n) = (5, 0);
     while at < words.len() {
         at += (words[at] >> 16).max(1) as usize;
@@ -128,7 +128,7 @@ fn smem_bounds_census() {
             native_programs(dxil.data).map(|ps| ps.into_iter().map(|p| (format!("{:?}", p.stage), p)).collect()).unwrap_or_default()
         })
         .collect();
-    let rows: Vec<(String, Census, Option<[Option<usize>; 3]>)> = programs
+    #[allow(clippy::type_complexity)] let rows: Vec<(String, Census, Option<[Option<usize>; 3]>)> = programs
         .par_iter()
         .enumerate()
         .map(|(k, (stage, p))| {

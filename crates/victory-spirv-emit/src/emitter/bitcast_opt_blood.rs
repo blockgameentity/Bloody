@@ -87,7 +87,7 @@ impl BcWorkspace {
     }
 
     #[inline]
-    pub(super) fn is_decorated(&self, id: u32) -> bool {
+    #[allow(dead_code)] pub(super) fn is_decorated(&self, id: u32) -> bool {
         self.decorated.get(id as usize).copied().unwrap_or(0) != 0
     }
 

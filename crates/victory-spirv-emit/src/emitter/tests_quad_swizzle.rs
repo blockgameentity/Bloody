@@ -70,7 +70,7 @@ fn module(body: &[u32]) -> (Vec<u8>, [usize; 3]) {
         panic!("spirv-val: {e}");
     }
     let parsed = victory_spirv::parse::parse(&spirv).expect("parses");
-    let counts = OPS.map(|op| parsed.iter().filter(|i| u32::from(i.op) == op).count());
+    let counts = OPS.map(|op| parsed.iter().filter(|i| i.op == op).count());
     (spirv, counts)
 }
 

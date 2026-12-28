@@ -86,7 +86,7 @@ fn strict_refuses_the_lane_varying_one_and_names_it() {
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::set_var("VICTORY_SPLIT_STRICT", "1") };
     let p = program(&lane_varying());
-    let err = victory_shader::emit::with_host_max_wave(32, || crate::driver::translate_program(&p)).err().expect("refused");
+    let err = victory_shader::emit::with_host_max_wave(32, || crate::driver::translate_program(&p)).expect_err("refused");
     assert!(err.to_string().contains("VICTORY_SPLIT_STRICT"), "{err}");
     let p = program(&uniform());
     assert!(victory_shader::emit::with_host_max_wave(32, || crate::driver::translate_program(&p)).is_ok(), "a uniform one passes");

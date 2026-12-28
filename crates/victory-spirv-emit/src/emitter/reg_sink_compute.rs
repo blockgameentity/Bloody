@@ -147,11 +147,10 @@ fn scan_meta(w: &[u32], insts: &[Inst]) -> Meta {
                     other_decorated.insert(o[0]);
                 }
             }
-            op if is_id_annotation(op) => {
-                if !o.is_empty() {
+            op if is_id_annotation(op)
+                && !o.is_empty() => {
                     other_decorated.insert(o[0]);
                 }
-            }
             _ => {}
         }
     }

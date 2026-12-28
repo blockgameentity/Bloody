@@ -45,7 +45,7 @@ struct Recording {
     skewed: u64,
     written: HashMap<u64, u8>,
     stores: Vec<(usize, u64, u32, u64)>,
-    images: Option<Vec<(usize, [u32; 2], [u32; 4])>>,
+    #[allow(clippy::type_complexity)] images: Option<Vec<(usize, [u32; 2], [u32; 4])>>,
 }
 
 impl Hooks for Recording {
@@ -128,7 +128,7 @@ pub(super) fn indirect_address(meta: &Meta, buffer: u64, offset: u64) -> Option<
 
 /// `OpExecutionMode %main LocalSize x y z` of a module.
 pub(super) fn local_size(module: &[u8]) -> [u32; 3] {
-    let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let w: Vec<u32> = module.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut at = 5;
     while at < w.len() {
         let (n, op) = ((w[at] >> 16) as usize, w[at] & 0xffff);
@@ -196,7 +196,7 @@ fn submission_of(open: &Opened<File>, first: &str, want: usize) -> usize {
 }
 
 /// The chain's dispatches, and the indirect mesh draws after it: `(command, argument address)`.
-pub(super) fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize) -> (usize, Vec<Job>, Vec<(usize, Option<u64>)>) {
+#[allow(clippy::type_complexity)] pub(super) fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize) -> (usize, Vec<Job>, Vec<(usize, Option<u64>)>) {
     let meta = open.meta.clone();
     let whole = meta.ring.first().map(|r| open.blob(&r.section).expect("ring blob")).expect("a parameter ring");
     let si = submission_of(open, first, want);
@@ -243,8 +243,8 @@ pub(super) fn plan(open: &mut Opened<File>, first: &str, last: &str, want: usize
                 }
                 let at = off.expect("a parameter offset before the dispatch") as usize;
                 let block = whole[at..(at + 4096).min(whole.len())]
-                    .chunks_exact(8)
-                    .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<8>().0.iter()
+                    .map(|c| u64::from_le_bytes(*c))
                     .collect();
                 let groups = match c {
                     CmdRec::Dispatch { x, y, z } => Groups::Direct([*x, *y, *z]),
@@ -312,7 +312,7 @@ fn capture_cs() {
         let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).expect("hex");
         let (at, v) = (hex(at), hex(v) as u32);
         println!("poke {at:#x}: {:#x} -> {v:#x}", rec.cap.load(at, 4) as u32);
-        (0..4u64).for_each(|k| drop(rec.written.insert(at + k, (v >> (8 * k)) as u8)));
+        (0..4u64).for_each(|k| { let _ = rec.written.insert(at + k, (v >> (8 * k)) as u8); });
     }
     let header = 0x7000_0000;
     // `ARCHDIFF_GUARD=real`: the capture's own guard table (+ the page directory with the switch on).
@@ -448,7 +448,7 @@ fn capture_who_writes() {
         let Some(dev) = m.device_address.map(|d| d + h.title - m.base) else { continue };
         if (dev..dev + h.len).contains(&addr) {
             let at = (h.at + addr - dev) as usize;
-            let words: Vec<u32> = kept.get(at..at + 32).unwrap_or(&[]).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let words: Vec<u32> = kept.get(at..at + 32).unwrap_or(&[]).as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
             println!("  kept before submission {}: title {:#x} len {:#x}, words at the address {words:x?}", h.submission, h.title, h.len);
         }
     }

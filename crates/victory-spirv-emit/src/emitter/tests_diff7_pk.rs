@@ -8,7 +8,7 @@ use super::tests_diff7::{
 };
 use super::tests_valu::{V0, V1, V2, mov, vop2, vop3p};
 
-fn vop3p_clamp(
+#[allow(clippy::too_many_arguments)] fn vop3p_clamp(
     op: u32,
     dst: u32,
     src: [u32; 3],

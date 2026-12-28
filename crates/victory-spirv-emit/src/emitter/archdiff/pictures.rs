@@ -27,7 +27,7 @@ thread_local! {
     pub(super) static PICTURES: RefCell<Option<Pictures>> = const { RefCell::new(None) };
     /// In place of [`PICTURES`], for a program that only loads: channel `.2` of texel `(.0, .1)`, of
     /// every image alike (the binding is not in it).
-    pub(super) static COLOURS: Cell<Option<fn(u32, u32, u32) -> f32>> = const { Cell::new(None) };
+    #[allow(clippy::type_complexity)] pub(super) static COLOURS: Cell<Option<fn(u32, u32, u32) -> f32>> = const { Cell::new(None) };
 }
 
 /// The reference's `image_load` of a 2D image under [`COLOURS`].

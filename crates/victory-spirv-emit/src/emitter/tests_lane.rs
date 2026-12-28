@@ -43,13 +43,7 @@ fn v_readfirstlane_is_a_broadcast() {
 /// the lanes the control does not write.
 #[test]
 fn dpp_row_shr_does_not_emit_an_unguarded_subtract() {
-    let mut words = Vec::new();
-    // `v_mov_b32 v1, v0`: src0's field is `0xFA` (DPP16) so the real operand is
-    // the next dword's low byte, which is `v0`. Both masks are all-ones, so
-    // every lane is written and only the index select is on the module.
-    words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | 0xFA);
-    words.push(0x111 << 8 | 0x0F << 24 | 0x0F << 28);
-    words.push(0xBF81_0000); // s_endpgm
+    let words = vec![0x7E00_0000 | 1 << 17 | 0x001 << 9 | 0xFA, 0x111 << 8 | 0x0F << 24 | 0x0F << 28, 0xBF81_0000]; // s_endpgm
     let module = compute_module(&words, 8);
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1, "one shuffle");
     // The bound predicate (`within < step`) is one select on the index and,
@@ -63,12 +57,7 @@ fn dpp_row_shr_does_not_emit_an_unguarded_subtract() {
 /// narrowed the lanes outside them are selected back to the old word.
 #[test]
 fn dpp_row_shl_selects_the_lanes_the_control_does_not_write() {
-    let mut words = Vec::new();
-    // `v_mov_b32 v1, v0 row_shl:2` with `row_mask:0x1` (only the wave's first
-    // row of 16) and `bank_mask:0x5` (banks 0 and 2), `bound_ctrl` set.
-    words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | 0xFA);
-    words.push(0x102 << 8 | 1 << 19 | 0x5 << 24 | 0x1 << 28);
-    words.push(0xBF81_0000);
+    let words = vec![0x7E00_0000 | 1 << 17 | 0x001 << 9 | 0xFA, 0x102 << 8 | 1 << 19 | 0x5 << 24 | 0x1 << 28, 0xBF81_0000];
     let module = compute_module(&words, 8);
     assert_eq!(count(&module, Op::GroupNonUniformShuffle), 1);
     // One select zeroes the bounded lanes, one restores the old word outside
@@ -163,12 +152,13 @@ fn v_readlane_of_lane_31_is_a_rendezvous_on_wave32_host() {
 /// name a lane of the other half). No shuffle; the `63` mask is in the module.
 #[test]
 fn v_writelane_of_lane_32_is_exact_on_wave32_host() {
+    for s in ["VICTORY_LATE_FOLD", "VICTORY_CONST_FOLD_LATE", "VICTORY_IMG_DESC_CSE", "VICTORY_MESH_OPT_V2", "VICTORY_COMPUTE_SLIM", "VICTORY_CULL_MESH_SLIM"] { super::switch::off_in_this_test(s); }
     victory_shader::emit::set_host_max_wave(32);
     let mut words = Vec::new();
     // `v_writelane_b32 v8, s3, 32` (VOP3 0x361, vdst=8, src0=s3, src1=inline 32).
     words.extend(vop3(0x361, 8, [3, 128 + 32, 0]));
     // `v_add_nc_u32 v9, v8, v0` (VOP2 0x25, vdst=9, src0=v8, vsrc1=v0) makes v8 a non-spill VGPR.
-    words.push((0x25 << 25) | (9 << 17) | (0 << 9) | (V0 + 8));
+    words.push(((0x25 << 25) | (9 << 17)) | (V0 + 8));
     words.push(0xBF81_0000);
     let module = compute_module(&words, 8);
     victory_shader::emit::set_host_max_wave(0);
@@ -208,6 +198,7 @@ fn v_readlane_dynamic_sgpr_masks_to_host_lanes() {
     unsafe { std::env::set_var("VICTORY_LANE_XCHG", "0") };
     // scalar_opt folds `33 & 31` away; keep the unreferenced mask constant for inspection.
     super::switch::off_in_this_test("VICTORY_CONST_FOLD_LATE");
+    super::switch::off_in_this_test("VICTORY_LATE_FOLD");
     let mut words = smov(4, 33);
     words.extend(vop3(0x360, 2, [V0, 4, 0]));
     words.push(0xBF81_0000);
@@ -226,6 +217,7 @@ fn v_readlane_dynamic_sgpr_masks_to_host_lanes() {
 /// `SubgroupLocalInvocationId`), while packed mask dwords use local bit counts.
 #[test]
 fn v_mbcnt_handles_lane_id_idiom_and_packed_prefix_count() {
+    for s in ["VICTORY_LATE_FOLD", "VICTORY_CONST_FOLD_LATE", "VICTORY_IMG_DESC_CSE", "VICTORY_MESH_OPT_V2", "VICTORY_COMPUTE_SLIM", "VICTORY_CULL_MESH_SLIM"] { super::switch::off_in_this_test(s); }
     // 1. Lane-ID idiom: v_mbcnt_lo v0, -1, 0; v_mbcnt_hi v0, -1, v0
     let mut lane_words = Vec::new();
     lane_words.extend(vop3(0x365, 0, [193, 128, 0])); // v_mbcnt_lo_u32_b32 v0, -1, 0

@@ -267,7 +267,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FiniteStats)> {
             const_f32: &const_f32, def: &def, users: &users,
         };
         let mut products: HashMap<u32, LegacyProduct> = HashMap::new();
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             let (i, o) = (insts[idx], ops_of(&w, insts[idx]));
             if i.op == OP_SELECT && o.len() == 5 && o[0] == f32_ty && !other_dec.contains(&o[1])
                 && let Some(p) = cx.match_product(i, o)
@@ -350,7 +350,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FiniteStats)> {
         }
 
         // 2. Standalone FAbs(x) where !may_nan && lo >= 0.0 && !may_neg_zero.
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             if drop_inst.contains(&idx) || replaced.contains_key(&idx) {
                 continue;
             }
@@ -368,7 +368,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FiniteStats)> {
         }
 
         // 3. Standalone zero tests + redundant FAbs inside FOrdLT(FAbs(x), c>0) + cvt_i32_f32 NaN/range folds.
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             if drop_inst.contains(&idx) || replaced.contains_key(&idx) {
                 continue;
             }

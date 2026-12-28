@@ -187,7 +187,8 @@ fn todays_ab_switches_are_classified() {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }
     // Not read by any translator crate (runtime view swizzle).
-    for v in ["VICTORY_SRV_SWIZZLE"] {
+    {
+        let v = "VICTORY_SRV_SWIZZLE";
         assert!(!keyed().contains(v), "{v} keys a translation it does not change");
     }
 }

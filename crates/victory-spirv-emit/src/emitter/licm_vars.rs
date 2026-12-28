@@ -65,16 +65,14 @@ pub(crate) fn live_in(body: &[Instruction<'_>], spans: &[(usize, usize)], succ: 
         for i in &body[first..end] {
             let o = i.operands();
             if i.op == Op::Load as u32 && o.len() >= 3 {
-                if let Some(&x) = index.get(&o[2]) {
-                    if kill[b][x / 64] >> (x % 64) & 1 == 0 {
+                if let Some(&x) = index.get(&o[2])
+                    && kill[b][x / 64] >> (x % 64) & 1 == 0 {
                         used[b][x / 64] |= 1 << (x % 64);
                     }
-                }
-            } else if i.op == Op::Store as u32 {
-                if let Some(&x) = index.get(&o[0]) {
+            } else if i.op == Op::Store as u32
+                && let Some(&x) = index.get(&o[0]) {
                     kill[b][x / 64] |= 1 << (x % 64);
                 }
-            }
         }
     }
     let mut live = used.clone();

@@ -59,7 +59,7 @@ impl Mem {
             // The directory words over every address the cases touch (H .. H + 2 MiB).
             let words = ptr_pagedir::build(&ptr_pagedir::merged(rs));
             let first = (h >> (PAGEDIR_PAGE_BITS + 4)) as usize;
-            for w in first..first + 2 {
+            #[allow(clippy::needless_range_loop)] for w in first..first + 2 {
                 m.set(DIR + 4 * w as u64, 4, u64::from(words[w]));
             }
         }
@@ -110,8 +110,7 @@ fn with_pagedir<T>(on: bool, body: impl FnOnce() -> T) -> T {
 
 /// The module of `global_load_dword v4, v[1:2]` at `(hi << 32) + v1 * 4`.
 fn module(hi: u32, pagedir: bool) -> Vec<u8> {
-    let parts = vec![
-        mov(2, hi),
+    let parts = [mov(2, hi),
         vec![0x3402_0082],
         {
             let mut w = vop2(0x25, 1, 255, super::tests_valu::V1);
@@ -119,8 +118,7 @@ fn module(hi: u32, pagedir: bool) -> Vec<u8> {
             w
         },
         vec![0xDC00_0000 | 2 << 14 | 0xc << 18, 1 | 0x7d << 16 | 4 << 24],
-        vec![0xBF81_0000],
-    ];
+        vec![0xBF81_0000]];
     let words: Vec<u32> = parts.iter().flatten().copied().collect();
     let program = NativeProgram {
         float_mode: None,

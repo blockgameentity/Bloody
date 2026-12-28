@@ -242,10 +242,7 @@ impl<'a> Emitter<'a> {
         // RDNA2 leaves `soffset` out of the range check (`victory_isa_ref::buffer`): the stamped length
         // bounds `rel + span`, the guard range still bounds the whole address.
         // Likewise an access with no index through a structured view is bounded by the index alone.
-        let view = match view {
-            Some(v) => Some(self.view_console_bound(b, v, soffset_add, *idxen)),
-            None => None,
-        };
+        let view = view.map(|v| self.view_console_bound(b, v, soffset_add, *idxen));
         if self.view_direct() && !in_code && bounded_view.is_none() {
             let root = match access_base {
                 AccessBase::Direct(address) => Some(address),

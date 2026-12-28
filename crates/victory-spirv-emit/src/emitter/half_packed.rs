@@ -403,7 +403,7 @@ impl<'a> Emitter<'a> {
     /// Places a native `f16` result into the destination dword (`i32`),
     /// clearing the high half when `op_sel[3] == 0` or inserting into the
     /// high half while preserving the low half when `op_sel[3] == 1`.
-    fn finish_half_f16(
+    #[allow(clippy::too_many_arguments)] fn finish_half_f16(
         &mut self,
         b: &mut Builder,
         inst: &Inst,
@@ -503,7 +503,7 @@ impl<'a> Emitter<'a> {
         let f32_ = self.types.f32_;
         let (a_lo, a_hi) = self.unpacked_pair_f32(b, inst, v, 0);
         let (c_lo, c_hi) = self.unpacked_pair_f32(b, inst, v, 1);
-        let mut lane = |this: &mut Self, b: &mut Builder, a: Id, c: Id, d: Option<Id>| match op {
+        let lane = |this: &mut Self, b: &mut Builder, a: Id, c: Id, d: Option<Id>| match op {
             "add" => b.fadd(f32_, a, c),
             "mul" => b.fmul(f32_, a, c),
             "min" => this.glsl(b, f32_, Glsl::NMin, &[a, c]),
@@ -521,7 +521,7 @@ impl<'a> Emitter<'a> {
         let (lo, hi) = if v.clamp {
             let zero = b.constant_f32(0.0);
             let one = b.constant_f32(1.0);
-            let mut clamp = |this: &mut Self, b: &mut Builder, x: Id| {
+            let clamp = |this: &mut Self, b: &mut Builder, x: Id| {
                 let t = this.glsl(b, f32_, Glsl::NMax, &[x, zero]);
                 this.glsl(b, f32_, Glsl::NMin, &[t, one])
             };

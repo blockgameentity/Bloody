@@ -29,7 +29,7 @@ pub(crate) const STRIDE: u64 = 32;
 /// The byte offset of heap index `index`: its distance from the heap's device
 /// address, which is what the shader's index selects once the driver scales
 /// it by [`STRIDE`].
-pub(crate) fn offset_of(index: u32) -> u64 {
+#[allow(dead_code)] pub(crate) fn offset_of(index: u32) -> u64 {
     u64::from(index) * STRIDE
 }
 
@@ -78,7 +78,7 @@ impl HeapChain {
 
     /// The heap variable itself, for the entry point's interface and for a
     /// second access.
-    pub(crate) fn heap(&self) -> Id {
+    #[allow(dead_code)] pub(crate) fn heap(&self) -> Id {
         self.heap
     }
 
@@ -95,7 +95,7 @@ impl HeapChain {
     /// `OpUntypedAccessChainKHR` alone, for a descriptor that is *loaded*
     /// rather than addressed: an image, a sampler, or a constant buffer whose
     /// descriptor is read out of the heap.
-    pub(crate) fn descriptor_at(&self, b: &mut Builder, index: Id) -> Id {
+    #[allow(dead_code)] pub(crate) fn descriptor_at(&self, b: &mut Builder, index: Id) -> Id {
         b.untyped_access_chain(self.descriptor, self.element, self.heap, &[index])
     }
 }

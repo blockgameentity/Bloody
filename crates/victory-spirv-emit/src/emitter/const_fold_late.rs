@@ -387,7 +387,7 @@ fn mark_id_uses(w: &[u32], i: Inst, used: &mut [bool]) {
             if let Some(&ty) = o.first() {
                 mark(ty);
             }
-            for pair in o.get(2..).unwrap_or(&[]).chunks_exact(2) {
+            for pair in o.get(2..).unwrap_or(&[]).as_chunks::<2>().0.iter() {
                 mark(pair[0]);
             }
         }

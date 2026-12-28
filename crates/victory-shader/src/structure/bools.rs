@@ -213,7 +213,8 @@ impl Bools {
             }
         }
         // A constraint with no variable is a constant, and stands alone.
-        let mut groups: Vec<(Option<u32>, Vec<(Bool, bool)>)> = Vec::new();
+        type ConstraintGroup = (Option<u32>, Vec<(Bool, bool)>);
+        let mut groups: Vec<ConstraintGroup> = Vec::new();
         for (i, &(b, holds)) in all.iter().enumerate() {
             if b == Bool::FALSE || b == Bool::TRUE {
                 continue;

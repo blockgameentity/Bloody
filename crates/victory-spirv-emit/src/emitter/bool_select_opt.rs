@@ -758,7 +758,7 @@ fn try_simplify(
                                 return Some(Action::Alias(x));
                             }
                             if (m1 & mv) == mv {
-                                let inner_x = if meta.const_int32.get(&xo[3]).is_some() { xo[2] } else { xo[3] };
+                                let inner_x = if meta.const_int32.contains_key(&xo[3]) { xo[2] } else { xo[3] };
                                 return Some(Action::Replace(encode(OP_BITWISE_AND, &[ty, res, inner_x, m])));
                             }
                         }
@@ -1080,9 +1080,7 @@ fn try_simplify(
             None
         }
         OP_SHL | OP_SHR_L | OP_SHR_A if o.len() == 4 && meta.is_scalar_int32(ty) => {
-            let Some(&(_, s2)) = meta.const_int32.get(&o[3]) else {
-                return None;
-            };
+            let &(_, s2) = meta.const_int32.get(&o[3])?;
             if s2 == 0 {
                 return Some(Action::Alias(o[2]));
             }
@@ -1185,7 +1183,7 @@ fn run_once(bytes: &[u8]) -> Option<Vec<u8>> {
             }
             id
         };
-        for idx in fstart..=fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart..=fend {
             let i = insts[idx];
             if !remap.is_empty() {
                 let ops = &mut w[i.at + 1..i.at + i.len];
@@ -1237,7 +1235,7 @@ fn run_once(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         // Finalize any late remap references (e.g., backward Phi edges in loops).
         if !remap.is_empty() {
-            for idx in fstart..=fend {
+            #[allow(clippy::needless_range_loop)] for idx in fstart..=fend {
                 if drop_inst.contains(&idx) {
                     continue;
                 }

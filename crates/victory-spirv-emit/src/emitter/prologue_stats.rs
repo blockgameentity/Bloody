@@ -16,7 +16,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::module::Section;
 
 thread_local! {
-    static MARKS: RefCell<Vec<(&'static str, (u64, u64, u64))>> = const { RefCell::new(Vec::new()) };
+    #[allow(clippy::type_complexity)] static MARKS: RefCell<Vec<(&'static str, (u64, u64, u64))>> = const { RefCell::new(Vec::new()) };
     static FROM: RefCell<usize> = const { RefCell::new(0) };
 }
 

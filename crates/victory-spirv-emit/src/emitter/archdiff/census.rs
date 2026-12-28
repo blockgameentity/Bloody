@@ -330,7 +330,7 @@ fn capture_mesh_census() {
             continue;
         };
         let at = d.ring as usize;
-        cap.block = whole[at..(at + 4096).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+        cap.block = whole[at..(at + 4096).min(whole.len())].as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
         if let Some(slot) = cap.block.get_mut(62) {
             *slot = header;
         }

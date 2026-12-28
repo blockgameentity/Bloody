@@ -21,7 +21,6 @@ use super::archive;
 use super::fake::{Mem, Side};
 use super::run::{GUARD_HEADER, SimHooks, panic_text, setup, silence_panics};
 use super::wg_ab::AbHooks;
-use crate::emitter::sim::mem::Hooks;
 use crate::emitter::sim::prep::prepare;
 use crate::emitter::sim::{Val, group};
 

@@ -94,7 +94,7 @@ pub(super) fn pick_best(
     budget_left: usize,
 ) -> Option<Plan> {
     let mut best: Option<(u64, usize, u32, u32, Plan)> = None;
-    let mut by_tgts: HashMap<Vec<usize>, Vec<(u32, u32, Vec<(usize, Vec<UseSite>)>)>> =
+    #[allow(clippy::type_complexity)] let mut by_tgts: HashMap<Vec<usize>, Vec<(u32, u32, Vec<(usize, Vec<UseSite>)>)>> =
         HashMap::new();
     for &vid in &live.live_top[peak_b] {
         if stalled_at.contains(&vid) {
@@ -162,7 +162,7 @@ pub(super) fn pick_best(
         let key = (score, eff_new, u32::MAX - w_dw, vid);
         let better = best.as_ref().is_none_or(|b| {
             let bk = (b.0, b.1, b.2, b.3);
-            (is_move > b.4.is_move) || (is_move == b.4.is_move && key < bk)
+            (is_move & !b.4.is_move) || (is_move == b.4.is_move && key < bk)
         });
         if better {
             best = Some((key.0, key.1, key.2, key.3, Plan {
@@ -183,7 +183,7 @@ pub(super) fn pick_best(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pick_bundle(
+#[allow(clippy::type_complexity)] fn pick_bundle(
     pk: u32,
     blocks: &[Block],
     cfg: &Cfg,

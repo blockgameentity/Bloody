@@ -9,11 +9,11 @@ use crate::module::{Module, Stage};
 use crate::validate_ffi;
 
 fn small_module(stage: Stage) -> Vec<u8> {
-    let words = Module::new(stage).finish("main", |b, function| {
+    
+    Module::new(stage).finish("main", |b, function| {
         b.return_void();
         b.end_function(function);
-    });
-    words
+    })
 }
 
 fn both(spirv: &[u8]) -> Option<(Validity, Validity)> {

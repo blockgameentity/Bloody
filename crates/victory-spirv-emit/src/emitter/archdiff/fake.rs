@@ -91,7 +91,7 @@ thread_local! {
     /// 32-byte image slots `(address, native T#, stamped record)` a test lays over a window
     /// (`tests_tsharp_archdiff`): the reference reads a real T# of the shape, the translation the
     /// stamp naming its Set 1 slot, whose image query answers [`TSHARP_SHAPE`].
-    pub static TSHARP_SLOTS: std::cell::RefCell<Vec<(u64, [u32; 8], [u32; 8])>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[allow(clippy::type_complexity)] pub static TSHARP_SLOTS: std::cell::RefCell<Vec<(u64, [u32; 8], [u32; 8])>> = const { std::cell::RefCell::new(Vec::new()) };
     /// `(width, height, depth or layers, levels)` every image query of the translation answers.
     pub static TSHARP_SHAPE: std::cell::Cell<Option<[u32; 4]>> = const { std::cell::Cell::new(None) };
 }
@@ -306,7 +306,7 @@ impl Mem {
     }
 
     /// The final value of every byte written, by address.
-    pub fn final_bytes(&self) -> &BTreeMap<u64, u8> {
+    #[allow(dead_code)] pub fn final_bytes(&self) -> &BTreeMap<u64, u8> {
         &self.written
     }
 }

@@ -53,7 +53,7 @@ fn fma_mix_reads_each_half_in_place_and_shares_repeated_registers() {
                     }
                     // A register read by two operands holds one dword: the first operand's.
                     let mut regs = [0u32; 3];
-                    for r in 0..3 {
+                    #[allow(clippy::needless_range_loop)] for r in 0..3 {
                         if let Some(first) = shape.iter().position(|&s| s == r) {
                             regs[r] = words[first];
                         }

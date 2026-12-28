@@ -104,7 +104,7 @@ fn wide_at(table_off: u32, offset: u32) -> Vec<u32> {
         0x7E10_0202, 0x7E12_0203,            // v[8:9] = s[2:3]
     ];
     for k in 0..4 {
-        code.extend([0xDC70_8000 | 4 * k, 0x007D_0008 | (4 + k) << 8]);
+        code.extend([0xDC70_8000 | (4 * k), 0x007D_0008 | (4 + k) << 8]);
         code.push(0x7E14_020C + k);
         code.extend([0xDC70_8010 + 4 * k, 0x007D_0A08]);
         code.push(0xBF8C_0000);

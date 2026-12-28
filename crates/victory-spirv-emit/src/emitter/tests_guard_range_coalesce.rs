@@ -86,7 +86,7 @@ fn fn_header() -> Vec<Vec<u32>> {
 }
 
 fn count_op(bytes: &[u8], op: Op) -> usize {
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut at = 5;
     let mut n = 0;
     while at < words.len() {
@@ -100,7 +100,7 @@ fn count_op(bytes: &[u8], op: Op) -> usize {
 }
 
 fn count_ext(bytes: &[u8], ext: u32) -> usize {
-    let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut at = 5;
     let mut n = 0;
     while at < words.len() {
@@ -335,7 +335,7 @@ fn sweep_real_shaders() {
         "7de70a3e90f83bf1",
     ];
     let inst_count = |bytes: &[u8]| -> usize {
-        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let (mut at, mut n) = (5usize, 0usize);
         while at < words.len() {
             at += (words[at] >> 16) as usize;

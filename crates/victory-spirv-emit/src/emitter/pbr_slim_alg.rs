@@ -204,7 +204,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
             let mut block_unpack: HashMap<u32, u32> = HashMap::new();
             let mut block_umul: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
             let mut block_and_align: HashMap<(u32, u32), u32> = HashMap::new();
-            for idx in bs..be {
+            #[allow(clippy::needless_range_loop)] for idx in bs..be {
                 let (i, o) = (insts[idx], ops_of(&w, insts[idx]));
                 if i.op == OP_UMUL_EXT && o.len() == 4 {
                     let (a, b) = (resolve(&alias, o[2]), resolve(&alias, o[3]));
@@ -303,18 +303,9 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
                 if i.op == OP_EXT_INST && o.len() == 5 && o[2] == meta.glsl_id && o[3] == GLSL_UNPACK_HALF2X16 {
                     let src = resolve(&alias, o[4]);
                     let hi_of = defs.get(&src).and_then(|d| {
-                        if d.op == OP_BFE_U && d.ops.len() == 3
-                            && const_u32.get(&d.ops[1]) == Some(&16)
-                            && const_u32.get(&d.ops[2]) == Some(&16)
-                        {
-                            Some(resolve(&alias, d.ops[0]))
-                        } else if d.op == OP_SHR_L && d.ops.len() == 2
-                            && const_u32.get(&d.ops[1]) == Some(&16)
-                        {
-                            Some(resolve(&alias, d.ops[0]))
-                        } else {
-                            None
-                        }
+                        let is_bfe = d.op == OP_BFE_U && d.ops.len() == 3 && const_u32.get(&d.ops[1]) == Some(&16) && const_u32.get(&d.ops[2]) == Some(&16);
+                        let is_shr = d.op == OP_SHR_L && d.ops.len() == 2 && const_u32.get(&d.ops[1]) == Some(&16);
+                        (is_bfe || is_shr).then(|| resolve(&alias, d.ops[0]))
                     });
                     if let Some(base) = hi_of
                         && let Some(&prev_v2) = block_unpack.get(&base)
@@ -417,8 +408,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
                 }
 
                 // 7. Constant float comparisons and bool/select identities.
-                if matches!(i.op, OP_FORD_EQ | OP_FORD_LT | OP_FORD_LTE | OP_FORD_GT | OP_FORD_GTE) && o.len() == 4 && rty == meta.bool_ty {
-                    if let (Some(&ab), Some(&bb)) = (const_f32.get(&resolve(&alias, o[2])), const_f32.get(&resolve(&alias, o[3]))) {
+                if matches!(i.op, OP_FORD_EQ | OP_FORD_LT | OP_FORD_LTE | OP_FORD_GT | OP_FORD_GTE) && o.len() == 4 && rty == meta.bool_ty
+                    && let (Some(&ab), Some(&bb)) = (const_f32.get(&resolve(&alias, o[2])), const_f32.get(&resolve(&alias, o[3]))) {
                         let (a, b) = (f32::from_bits(ab), f32::from_bits(bb));
                         let v = match i.op {
                             OP_FORD_EQ => a == b,
@@ -432,7 +423,6 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
                         stats.bool_sel += 1;
                         continue;
                     }
-                }
                 if i.op == OP_LOGICAL_NOT && o.len() == 3 {
                     let s = resolve(&alias, o[2]);
                     if s == true_id && true_id != 0 {
@@ -460,9 +450,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
                         (true_id != 0).then_some(true_id)
                     } else if a == false_id && false_id != 0 {
                         Some(b)
-                    } else if b == false_id && false_id != 0 {
-                        Some(a)
-                    } else if a == b {
+                    } else if (b == false_id && false_id != 0) || a == b {
                         Some(a)
                     } else {
                         None
@@ -480,9 +468,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
                         (false_id != 0).then_some(false_id)
                     } else if a == true_id && true_id != 0 {
                         Some(b)
-                    } else if b == true_id && true_id != 0 {
-                        Some(a)
-                    } else if a == b {
+                    } else if (b == true_id && true_id != 0) || a == b {
                         Some(a)
                     } else {
                         None
@@ -496,9 +482,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
                 }
                 if i.op == OP_SELECT && o.len() == 5 {
                     let (c, t, f) = (resolve(&alias, o[2]), resolve(&alias, o[3]), resolve(&alias, o[4]));
-                    let to = if t == f {
-                        Some(t)
-                    } else if c == true_id && true_id != 0 {
+                    let to = if t == f || (c == true_id && true_id != 0) {
                         Some(t)
                     } else if c == false_id && false_id != 0 {
                         Some(f)

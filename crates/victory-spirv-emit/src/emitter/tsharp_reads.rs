@@ -159,11 +159,10 @@ pub(crate) fn analyse_with(p: &Program, prove_constants: bool) -> Vec<DescLoad> 
         for block in &p.blocks {
             for phi in &block.phis {
                 let mut args = phi.args.iter().map(|a| origin.get(a).copied());
-                if let Some(Some(first)) = args.next() {
-                    if args.all(|a| a == Some(first)) {
+                if let Some(Some(first)) = args.next()
+                    && args.all(|a| a == Some(first)) {
                         origin.insert(phi.value, first);
                     }
-                }
             }
             for inst in &block.insts {
                 let name = inst.name();

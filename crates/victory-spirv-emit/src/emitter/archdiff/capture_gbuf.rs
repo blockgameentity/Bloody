@@ -79,14 +79,14 @@ fn capture_gbuf() {
                 }
                 CmdRec::DrawMeshTasksIndirect { buffer, offset, count } => {
                     let kept = meta.host_args.iter().find(|a| a.submission as usize == si && a.command as usize == ci).map(|a| {
-                        a.bytes.chunks_exact(4).take(3).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>()
+                        a.bytes.as_chunks::<4>().0.iter().take(3).map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>()
                     });
                     let after = device_at(&meta, *buffer, *offset).and_then(|(_, section, at)| {
                         if !blobs.contains_key(&section) {
                             blobs.insert(section.clone(), open.blob(&section).ok()?);
                         }
                         let b = blobs[&section].get(at as usize..at as usize + 12)?;
-                        Some(b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>())
+                        Some(b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>())
                     });
                     let t = tally.entry(key).or_default();
                     t.indirect += 1;
@@ -133,7 +133,7 @@ fn capture_heap_stale() {
     let held = |a: u64| ranges.iter().any(|&(b, l)| (b..b + l).contains(&a));
     let words = |slot: u64| -> Option<Vec<u32>> {
         let at = (base - m.base + slot * 32) as usize;
-        bytes.get(at..at + 32).map(|b| b.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+        bytes.get(at..at + 32).map(|b| b.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect())
     };
     let (mut tagged, mut stale) = (0usize, Vec::new());
     for slot in 0..count {

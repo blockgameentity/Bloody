@@ -105,7 +105,7 @@ fn scan_meta(w: &[u32], insts: &[Inst]) -> ModMeta {
         match i.op {
             OP_FUNCTION => break,
             OP_ENTRY_POINT if o.len() >= 2 && o[0] == ExecutionModel::MeshEXT as u32 => m.mesh_entry = Some(o[1]),
-            OP_EXT_INST_IMPORT if o.len() >= 5 && &o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] => m.glsl_id = o[0],
+            OP_EXT_INST_IMPORT if o.len() >= 5 && o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] => m.glsl_id = o[0],
             OP_DECORATE if o.len() >= 2 => {
                 let s = m.dec_state.entry(o[0]).or_insert(0);
                 *s = if o[1] == Decoration::NoContraction as u32 && *s <= 1 { 1 } else { 2 };
@@ -454,7 +454,7 @@ fn build_cfg(blocks: &[Block]) -> Cfg {
         match t[0] & 0xffff {
             OP_BRANCH if t.len() >= 2 => add(t[1]),
             OP_BRANCH_CONDITIONAL if t.len() >= 4 => { add(t[2]); add(t[3]); }
-            OP_SWITCH if t.len() >= 3 => { add(t[2]); for p in t[3..].chunks_exact(2) { add(p[1]); } }
+            OP_SWITCH if t.len() >= 3 => { add(t[2]); for p in t[3..].as_chunks::<2>().0.iter() { add(p[1]); } }
             _ => {}
         }
     }

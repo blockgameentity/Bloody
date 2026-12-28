@@ -201,7 +201,7 @@ fn analyse_rust(words: &[u32]) -> Option<SpirvCost> {
 
 /// Little-endian bytes as words (`None` when the length is not a multiple of 4).
 pub fn words(bytes: &[u8]) -> Option<Vec<u32>> {
-    (bytes.len() % 4 == 0).then(|| bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    (bytes.len() % 4 == 0).then(|| bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
 #[cfg(test)]
@@ -220,7 +220,7 @@ mod tests {
             b.push(0);
         }
         let mut operands = vec![id];
-        operands.extend(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+        operands.extend(b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
         op(out, OP_NAME, &operands);
     }
 

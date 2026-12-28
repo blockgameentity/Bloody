@@ -188,7 +188,7 @@ pub(super) fn exec(
     let signed = |k: usize| v(k).u() as i32;
     let out = |val: Val| Some((id, val));
     let bool_ = |b: bool| Some((id, Val::Bool(b)));
-    let shift = |k: usize| v(k).u() & 31;
+    let _shift = |k: usize| v(k).u() & 31;
     match op {
         1 => out(match &types[&ty] {
             Ty::Half => Val::Half(0),

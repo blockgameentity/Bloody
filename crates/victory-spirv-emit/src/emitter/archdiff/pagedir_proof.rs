@@ -320,7 +320,7 @@ impl Captured {
             let hw = ptr_pagedir::header_word(at, &extents);
             assert!(hw & PAGEDIR_PRESENT != 0);
             let poke = header + u64::from(victory_shader::emit::PAGEDIR_HEADER_AT);
-            (0..8).for_each(|k| drop(self.pokes.insert(poke + k, (hw >> (8 * k)) as u8)));
+            (0..8).for_each(|k| { let _ = self.pokes.insert(poke + k, (hw >> (8 * k)) as u8); });
             self.pd.dir = Some((at, words, hw));
         }
         self.pd.extents = extents;

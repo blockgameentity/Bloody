@@ -178,7 +178,7 @@ fn body_of(w: &[u32], insts: &[Inst], g: &Globals) -> Option<(Body, HashMap<u32,
         let mut def = def_id(w, inst).filter(|&id| o.len() >= 2 && o[1] == id).and_then(|id| index.get(&id).copied());
         let mut uses = Vec::new();
         if inst.op == Op::Phi as u32 {
-            for pair in o.get(2..)?.chunks_exact(2) {
+            for pair in o.get(2..)?.as_chunks::<2>().0.iter() {
                 if let Some(&v) = index.get(&pair[0]) {
                     phis.push((v, pair[1]));
                     blocked.insert(v);
@@ -215,7 +215,7 @@ fn body_of(w: &[u32], insts: &[Inst], g: &Globals) -> Option<(Body, HashMap<u32,
         let targets: Vec<u32> = match op {
             x if x == Op::Branch as u32 => vec![o[0]],
             x if x == Op::BranchConditional as u32 => vec![o[1], o[2]],
-            OP_SWITCH => std::iter::once(o[1]).chain(o[2..].chunks_exact(2).map(|p| p[1])).collect(),
+            OP_SWITCH => std::iter::once(o[1]).chain(o[2..].as_chunks::<2>().0.iter().map(|p| p[1])).collect(),
             _ => Vec::new(),
         };
         succ[b] = targets.iter().filter_map(|t| labels.get(t).copied()).collect();

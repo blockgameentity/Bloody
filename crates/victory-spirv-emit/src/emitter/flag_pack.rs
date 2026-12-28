@@ -321,7 +321,7 @@ fn pack_function(body: &[Inst], ctx: &mut Ctx, protected: &HashSet<u32>, stats: 
         }
         let ops_start = match defined_id_index(i.op as u16) {
             Some(Some(1)) if i.ops.len() >= 2 => 2,
-            Some(Some(0)) if i.ops.len() >= 1 => 1,
+            Some(Some(0)) if !i.ops.is_empty() => 1,
             _ => 0,
         };
         for &id in &i.ops[ops_start..] {

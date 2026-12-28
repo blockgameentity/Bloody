@@ -125,7 +125,7 @@ pub(super) fn fold_op_image_sampled(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 /// `OpAccessChain` / `OpLoad` / `OpImage` sequences from both arms of a 2-way
 /// `OpSelectionMerge` diamond into its header block.
 pub(super) fn hoist_both_arms(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let (mut w, insts) = to_words(bytes)?;
+    let (w, insts) = to_words(bytes)?;
     let meta = scan_desc_meta(&w, &insts);
     if meta.has_group_decorate || meta.uc_desc_vars.is_empty() {
         return None;
@@ -186,7 +186,7 @@ pub(super) fn hoist_both_arms(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             }
             let hdr_pos = be - 2;
             let mut ac_t: HashMap<(u32, u32, u32), (usize, u32)> = HashMap::new();
-            for k in cfg.blocks[t].1..cfg.blocks[t].2 {
+            #[allow(clippy::needless_range_loop)] for k in cfg.blocks[t].1..cfg.blocks[t].2 {
                 let o = ops_of(&w, insts[k]);
                 if insts[k].op == OP_ACCESS_CHAIN
                     && o.len() == 4
@@ -219,7 +219,7 @@ pub(super) fn hoist_both_arms(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 continue;
             }
             let mut ld_t: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
-            for k in cfg.blocks[t].1..cfg.blocks[t].2 {
+            #[allow(clippy::needless_range_loop)] for k in cfg.blocks[t].1..cfg.blocks[t].2 {
                 let o = ops_of(&w, insts[k]);
                 if insts[k].op == OP_LOAD
                     && o.len() == 3
@@ -255,7 +255,7 @@ pub(super) fn hoist_both_arms(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 continue;
             }
             let mut im_t: HashMap<(u32, u32), (usize, u32)> = HashMap::new();
-            for k in cfg.blocks[t].1..cfg.blocks[t].2 {
+            #[allow(clippy::needless_range_loop)] for k in cfg.blocks[t].1..cfg.blocks[t].2 {
                 let o = ops_of(&w, insts[k]);
                 if insts[k].op == OP_IMAGE
                     && o.len() == 3
@@ -334,7 +334,7 @@ pub(super) fn cse_dom_uc_and_image(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             }
             let marks = [ua.len(), ul.len(), ui.len(), ur.len()];
             let (_, bs, be) = cfg.blocks[bi];
-            for k in bs..be {
+            #[allow(clippy::needless_range_loop)] for k in bs..be {
                 let i = insts[k];
                 let o = ops_of(&w, i);
                 if i.op == OP_ACCESS_CHAIN && o.len() == 4 && meta.uc_desc_vars.contains(&o[2]) && !meta.decorated.contains(&o[1]) {

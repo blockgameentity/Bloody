@@ -104,9 +104,7 @@ pub(super) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
         return None;
     }
 
-    let Some(globals) = scan_globals(&w, &insts) else {
-        return None;
-    };
+    let globals = scan_globals(&w, &insts)?;
 
     let mut total = Stats::default();
     let mut deleted_ids: HashSet<u32> = HashSet::new();
@@ -434,7 +432,7 @@ fn build_dominators(blocks: &[Block]) -> Option<(Intervals, Vec<usize>, Vec<Vec<
             }
             OP_SWITCH if o.len() >= 2 => {
                 add(o[1]);
-                for pair in o[2..].chunks_exact(2) {
+                for pair in o[2..].as_chunks::<2>().0.iter() {
                     add(pair[1]);
                 }
             }

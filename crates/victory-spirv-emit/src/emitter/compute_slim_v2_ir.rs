@@ -128,7 +128,7 @@ pub(super) fn scan_info(w: &[u32], insts: &[Inst]) -> Option<ModInfo> {
         let o = ops_of(w, i);
         match i.op {
             OP_EXT_INST_IMPORT
-                if o.len() >= 5 && &o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] =>
+                if o.len() >= 5 && o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] =>
             {
                 m.glsl_id = o[0];
             }
@@ -195,7 +195,7 @@ pub(super) fn scan_info(w: &[u32], insts: &[Inst]) -> Option<ModInfo> {
     Some(m)
 }
 
-pub(super) fn split_blocks(w: &[u32], slice: &[Inst]) -> Option<(Vec<Vec<u32>>, Vec<Blk>, Vec<u32>)> {
+#[allow(clippy::type_complexity)] pub(super) fn split_blocks(w: &[u32], slice: &[Inst]) -> Option<(Vec<Vec<u32>>, Vec<Blk>, Vec<u32>)> {
     let (mut prefix, mut blocks, mut fn_end, mut in_body) =
         (Vec::new(), Vec::<Blk>::new(), Vec::new(), false);
     for &i in slice {
@@ -214,7 +214,7 @@ pub(super) fn split_blocks(w: &[u32], slice: &[Inst]) -> Option<(Vec<Vec<u32>>, 
     (!blocks.is_empty() && !fn_end.is_empty()).then_some((prefix, blocks, fn_end))
 }
 
-pub(super) fn build_cfg_preds(blocks: &[Blk]) -> (Vec<Vec<usize>>, Vec<Vec<usize>>, Vec<bool>, Intervals) {
+#[allow(clippy::type_complexity)] pub(super) fn build_cfg_preds(blocks: &[Blk]) -> (Vec<Vec<usize>>, Vec<Vec<usize>>, Vec<bool>, Intervals) {
     let n = blocks.len();
     let lbl_to: HashMap<u32, usize> = blocks.iter().enumerate().map(|(k, b)| (b.label, k)).collect();
     let mut succs = vec![Vec::new(); n];

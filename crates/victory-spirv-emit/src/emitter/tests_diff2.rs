@@ -339,7 +339,7 @@ fn differential_float_cvt_round_and_mad_lit() {
             }
         }
         // v_cvt_u32_f32 / v_cvt_i32_f32 on in-range finite values
-        if x.is_finite() && x >= 0.0 && x < 1e8 {
+        if x.is_finite() && (0.0..1e8).contains(&x) {
             let (got_u, _, _) = run_emitted(&[mov(0, bits), vop1(0x07, DST, V0)]);
             if got_u != x as u32 {
                 mismatches.push(format!("v_cvt_u32_f32({x}): got {got_u} want {}", x as u32));

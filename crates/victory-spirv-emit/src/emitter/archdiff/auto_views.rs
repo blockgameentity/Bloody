@@ -63,7 +63,7 @@ fn slots(program: &NativeProgram, seed: u64, [w, h, d, levels]: [u32; 4]) -> (Op
             _ => [w, h, 1],
         };
         let uint = if seed % 4 == 3 { UINT_IMAGE_BIT } else { 0 };
-        let slot = FIRST + out.len() as u32 | ImageDim::for_op(dim, ImageOp::Query).encoded_bits() | uint;
+        let slot = (FIRST + out.len() as u32) | ImageDim::for_op(dim, ImageOp::Query).encoded_bits() | uint;
         out.push((at, native_tsharp(dim, size, levels), [MAGIC, 3, 0x55, 0, 0x5201_9000, 5, slot, 0x1234]));
     };
     let defs: HashMap<Value, (usize, usize, usize)> = p.blocks.iter().enumerate()

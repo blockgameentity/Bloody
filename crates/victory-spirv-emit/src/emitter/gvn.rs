@@ -225,7 +225,7 @@ fn numbered(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             }
             Step::Enter(v) => {
                 let mut added: Vec<Key> = Vec::new();
-                for k in blocks[v].first..blocks[v].end {
+                #[allow(clippy::needless_range_loop)] for k in blocks[v].first..blocks[v].end {
                     let i = &body[k];
                     let Some(key) = key_of(i, &vn, &class_of, roles, writes_sb, writes_mem) else {
                         continue;

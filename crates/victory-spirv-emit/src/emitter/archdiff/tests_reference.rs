@@ -122,7 +122,8 @@ fn archive_programs_match() {
     let none = BTreeSet::new();
     for e in &entries {
         for seed in 7..=10 {
-            for host in [32u32] {
+            {
+                let host = 32u32;
                 let bad = differences(&e.program, seed, host, Some(&none));
                 assert!(bad.is_empty(), "{} {} seed {seed} host {host}: {bad:?}", e.hash, e.name);
             }

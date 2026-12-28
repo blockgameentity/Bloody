@@ -49,7 +49,7 @@ fn module(blocks: &[(bool, End)]) -> Vec<u8> {
 
 /// `B`/`E`/`r` (access)/`.` (other work)/`x` (exit), block by block.
 fn shape(m: &[u8]) -> Vec<String> {
-    let w: Vec<u32> = m.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = m.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let (mut at, mut out) = (5, vec![]);
     while at < w.len() {
         let c = match w[at] & 0xffff {
@@ -144,7 +144,7 @@ fn a_translated_atomic_has_the_small_section() {
         with_supported(true, || super::tests_ptr::with_ptr_check(false, || translate_stage(HwStage::Ps, &[w0 | 1 << 12, w1]).0))
     };
     let words = |m: &[u8]| -> Vec<Vec<u32>> {
-        let w: Vec<u32> = m.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let w: Vec<u32> = m.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let (mut at, mut out) = (5, vec![]);
         while at < w.len() {
             let n = (w[at] >> 16) as usize;

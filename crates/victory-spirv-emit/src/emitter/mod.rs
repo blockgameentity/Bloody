@@ -295,7 +295,7 @@ mod lane_exact;
 mod lane_first;
 pub(crate) mod lane_flow;
 pub(crate) mod wave_branches;
-pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
+#[cfg(test)] pub(crate) use lane_exact::exact_wanted as lane_exact_wanted;
 pub(crate) use exact_regions::exact_structure;
 pub(crate) use lane_exact::retrying as lane_exact_retrying;
 pub(crate) use lds_no_skip::{falling_back as lds_falling_back, refuse as lds_refuse};
@@ -421,7 +421,7 @@ mod valu_more;
 mod vector;
 mod wave;
 
-pub(crate) use body::{has_effect, operands, static_name, unsupported};
+pub(crate) use body::{static_name, unsupported};
 
 #[cfg(test)]
 mod blocks_probe;
@@ -623,9 +623,9 @@ mod tests_trig_fract;
 use victory_spirv::det::HashMap;
 
 use victory_shader::binding::UserData;
-use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::gfx10::Fields;
 use victory_shader::io::Io;
-use victory_shader::ir::{Inst, Program, Reg, Value};
+use victory_shader::ir::{Program, Reg, Value};
 use victory_shader::native::NativeProgram;
 use victory_shader::resource::Resources;
 use victory_shader::structure::Structured;
@@ -870,7 +870,7 @@ pub(crate) struct Emitter<'a> {
     /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
     pub(crate) host_lanes: u32,
     /// The lane's index within its wave, loaded once.
-    pub(crate) subgroup_lane: Option<Id>,
+    #[allow(dead_code)] pub(crate) subgroup_lane: Option<Id>,
     /// Per-instruction lane guards ([`guard`]).
     pub(crate) guards: guard::Guards,
     /// Lifted unsigned divides ([`udiv`]).
@@ -927,7 +927,7 @@ pub(crate) struct Emitter<'a> {
     /// Split-wave Workgroup LDS barrier insertion plan ([`lds_barrier`]).
     pub(crate) lds_plan: lds_barrier::SplitWaveLdsPlan,
     /// P1 `SPV_EXT_descriptor_heap` chain when `VICTORY_DESC_HEAP=1`.
-    pub(crate) desc_heap: Option<heap_chain::HeapChain>,
+    #[allow(dead_code)] pub(crate) desc_heap: Option<heap_chain::HeapChain>,
     /// `VICTORY_DESC_HEAP=1`: the accesses read through the heap by index.
     pub(crate) heap_plan: heap_image::HeapPlan,
     pub(crate) heap_img: Option<heap_image::HeapImg>,
@@ -1562,10 +1562,10 @@ impl<'a> Emitter<'a> {
         // what the parameter describes, which is what makes a console
         // shader's root signature one host descriptor.
         let slots = self.program.layout.len();
-        if let Ok(slots) = u32::try_from(slots) {
-            if slots > 0 {
-                self.parameters = Some(module.parameters(slots).id);
-            }
+        if let Ok(slots) = u32::try_from(slots)
+            && slots > 0
+        {
+            self.parameters = Some(module.parameters(slots).id);
         }
         self.glsl_set = module.glsl();
         self.mesh_limits = module.mesh_limits();
@@ -1825,14 +1825,14 @@ impl<'a> Emitter<'a> {
             let wg_x = b.composite_extract(self.types.u32_, wg, 0);
             // RDNA2 mesh shaders receive `WorkgroupId.x * threads` in `v5`
             // (e.g. `s_lshr_b32 s19, s0, 7` recovers `WorkgroupId.x` for `threads=128`).
-            let stride = b.constant_u32(threads as u32);
+            let stride = b.constant_u32(threads);
             let scaled = b.imul(self.types.u32_, wg_x, stride);
             let bits = b.bitcast(self.types.i32_, scaled);
             self.store_i32(b, Reg::V(5), bits);
         }
         // Seed `s3` (`MergedWaveInfo`): thread count in `[7:0]` and
         // `wave_id_in_tg = (LocalInvocationIndex >> 6) & 0xf` in `[27:24]`.
-        let base_info = b.constant_u32(threads as u32);
+        let base_info = b.constant_u32(threads);
         let info_u32 = if let Some(idx) = local_idx {
             let six = b.constant_u32(6);
             let mask4 = b.constant_u32(0xf);

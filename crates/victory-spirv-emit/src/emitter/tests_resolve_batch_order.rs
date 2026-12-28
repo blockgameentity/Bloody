@@ -35,7 +35,7 @@ fn program(before: &[u32], parts: &[u32]) -> NativeProgram {
     code.extend([0xF420_0504, 0xFA00_0000, WAIT]); // s_buffer_load_dword s20, s[8:11], 0
     code.extend(parts);
     for (k, s) in [20, 21, 25].into_iter().enumerate() {
-        code.extend([0x7E14_0200 + s, 0xDC70_8000 | 4 * k as u32, 0x007D_0A08, WAIT]);
+        code.extend([0x7E14_0200 + s, 0xDC70_8000 | (4 * k as u32), 0x007D_0A08, WAIT]);
     }
     code.push(0xBF81_0000);
     NativeProgram {

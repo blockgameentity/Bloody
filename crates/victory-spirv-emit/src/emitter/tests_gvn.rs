@@ -182,7 +182,7 @@ fn smem_module() -> (Vec<u8>, u32, u32, u32, u32) {
     m.op(Op::TypeFunction, None, Some(fn_main), &[void.0]);
     m.op(Op::TypeFunction, None, Some(fn_helper), &[u32_.0, u32_.0]);
     m.op(Op::Constant, Some(u32_), Some(seven), &[7]);
-    let mut helper = |m: &mut Module| {
+    let helper = |m: &mut Module| {
         let f = m.id();
         m.op(Op::Function, Some(u32_), Some(f), &[function_control::DONT_INLINE, fn_helper.0]);
         let (p, l) = (m.id(), m.id());

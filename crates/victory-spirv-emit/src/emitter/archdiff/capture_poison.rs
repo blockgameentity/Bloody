@@ -46,7 +46,7 @@ fn capture_poison() {
             let _ = run(&mut cap);
             let mut refused: BTreeMap<usize, (usize, BTreeSet<u64>)> = BTreeMap::new();
             for (k, a, n) in cap.trace.take().unwrap_or_default() {
-                if a >= HEADER && a < HEADER + 0x2_0000 {
+                if (HEADER..HEADER + 0x2_0000).contains(&a) {
                     continue;
                 }
                 if !inside(&real, a, u64::from(n)) {

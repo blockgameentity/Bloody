@@ -305,7 +305,7 @@ pub(super) fn optimize_fn(
         for (idx, words) in words_flat.iter().enumerate() {
             inst_use_off.push(inst_use_val.len() as u32);
             if inst_op[idx] == OP_PHI {
-                for pair in words[3..].chunks_exact(2) {
+                for pair in words[3..].as_chunks::<2>().0.iter() {
                     let (vid, lid) = (pair[0] as usize, pair[1] as usize);
                     if vid < id_len && lid < id_len && lbl_to_blk[lid] != NONE_U32 && id_to_idx[vid] != NONE_U32 {
                         inst_use_raw_id.push(pair[0]);
@@ -336,13 +336,11 @@ pub(super) fn optimize_fn(
         for _pr in 0..MAX_PURE_ROUNDS {
             ep_counter += 1;
             let cur_ep = ep_counter;
-            let Some(n_dup) = spirv_opt_v4::lca_pure_groups(
+            let n_dup = spirv_opt_v4::lca_pure_groups(
                 ni, nb, &inst_op, &inst_ty, &inst_dec, &inst_flags, &inst_blk,
                 &inst_arg_off, &inst_args, &alias, &idom_u32, &span_s, &span_e,
                 &mut grp_scratch,
-            ) else {
-                return None;
-            };
+            )?;
             if n_dup == 0 {
                 break;
             }

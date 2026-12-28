@@ -32,7 +32,7 @@ pub(crate) fn force(on: Option<bool>) {
 }
 
 /// `want + soffset` saturating at `u32::MAX`, the stamped length as seen from the full offset.
-pub(crate) fn widened(want: u32, soffset: u32) -> u32 {
+#[allow(dead_code)] pub(crate) fn widened(want: u32, soffset: u32) -> u32 {
     want.saturating_add(soffset)
 }
 
@@ -101,7 +101,7 @@ mod tests {
         assert!(ours(1920, 1 << 24, s9, 4));
         assert!(!{
             // The old rule: soffset counted against the length.
-            let old = 1920u32.min(1 << 24);
+            let old = 1920u32;
             u64::from(s9) + 4 + 4 <= u64::from(old)
         });
     }

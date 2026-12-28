@@ -127,7 +127,7 @@ pub(super) fn run(
     let mut loops = Vec::new();
     let mut count_stores: Vec<(usize, usize)> = Vec::new();
     for (b, blk) in f.blocks.iter().enumerate() {
-        for k in blk.first..blk.end {
+        #[allow(clippy::needless_range_loop)] for k in blk.first..blk.end {
             let i = &f.ins[k];
             let o = i.operands();
             match i.op {

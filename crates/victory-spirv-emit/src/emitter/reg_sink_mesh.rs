@@ -274,7 +274,7 @@ fn optimize_fn(
                         .map_or(0, |&(_, added)| added);
                     let iw = &mut blocks[u.inst_blk].insts[u.inst_idx + shift];
                     if u.eff_inst == END {
-                        for pair in iw[3..].chunks_exact_mut(2) {
+                        for pair in iw[3..].as_chunks_mut::<2>().0.iter_mut() {
                             if pair[0] == vid && pair[1] == u.phi_pred_lbl {
                                 pair[0] = new_root;
                                 touched_any = true;

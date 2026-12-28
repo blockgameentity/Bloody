@@ -226,7 +226,7 @@ fn constant_primitive(v: impl Fn(&Ids) -> u32) -> Vec<&'static str> {
         a.b(253, &[]);
     });
     // `OpDecorate out BuiltIn PrimitiveTriangleIndicesEXT`, before the first type.
-    let mut w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut w: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut at = 5;
     while w[at] & 0xffff != 19 {
         at += (w[at] >> 16) as usize;

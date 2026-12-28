@@ -1,5 +1,3 @@
-use super::*;
-
 /// A source or destination of an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operand {

@@ -197,13 +197,12 @@ fn measure(rpf: &str, hashes: &[(String, String)], opt: bool) -> Vec<Row> {
                 r.label = format!("{label}:{}", &hash[..8]);
                 r.stage = format!("{:?}", p.stage);
                 r.rdna = rdna;
-                if opt {
-                    if let Some(o) = spirv_opt(&t.spirv) {
+                if opt
+                    && let Some(o) = spirv_opt(&t.spirv) {
                         let a = analyse(&o);
                         r.opt = a.spv;
                         r.opt_expanded = a.expanded;
                     }
-                }
                 out.push(r);
             }
             out
@@ -235,7 +234,7 @@ fn spirv_opt(spv: &[u8]) -> Option<Vec<u8>> {
 
 /// Walks the module: function sizes, call graph, helper roles.
 fn analyse(spv: &[u8]) -> Row {
-    let w: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let mut names: HashMap<u32, String> = HashMap::new();
     let mut funcs: Vec<(u32, usize, Vec<u32>)> = Vec::new(); // id, body size, callees
     let mut entry_fn = 0u32;
@@ -269,7 +268,7 @@ fn analyse(spv: &[u8]) -> Row {
                 61 => r.loads += 1,
                 62 => r.stores += 1,
                 59 if w[at + 3] == 7 => r.vars += 1,
-                87..=100 => r.samples += (matches!(op, 87 | 88 | 89 | 90 | 91 | 92 | 93 | 94)) as usize,
+                87..=100 => r.samples += (matches!(op, 87..=94)) as usize,
                 _ => {}
             }
         }

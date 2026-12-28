@@ -74,7 +74,7 @@ impl<'a> Emitter<'a> {
                     Reg::S(r) => Reg::S(r.wrapping_add(1)),
                     other => other,
                 };
-                let mut dword = |this: &mut Self, b: &mut Builder, reg: Reg| match inst
+                let dword = |this: &mut Self, b: &mut Builder, reg: Reg| match inst
                     .read(reg)
                     .and_then(|value| this.load_i32(b, value))
                 {

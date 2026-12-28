@@ -325,7 +325,7 @@ enum Val {
     Phi(usize),
 }
 
-fn pruned_ssa(local: &Local, cfg: &Cfg, live_in: &[bool]) -> Option<(Vec<(u32, Val)>, Vec<(usize, Vec<Val>)>)> {
+#[allow(clippy::type_complexity)] fn pruned_ssa(local: &Local, cfg: &Cfg, live_in: &[bool]) -> Option<(Vec<(u32, Val)>, Vec<(usize, Vec<Val>)>)> {
     let nb = cfg.preds.len();
     let mut phi_idx_at = vec![usize::MAX; nb];
     let mut phi_blks: Vec<usize> = Vec::new();

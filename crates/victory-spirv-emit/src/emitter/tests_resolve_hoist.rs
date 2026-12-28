@@ -28,7 +28,7 @@ fn encode_str(s: &str) -> Vec<u32> {
     while b.len() % 4 != 0 {
         b.push(0);
     }
-    b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 fn finish_spv(bound: u32, body: Vec<u32>) -> Vec<u8> {

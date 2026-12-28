@@ -248,7 +248,7 @@ mod tests {
     fn a_spread_like_a_live_load_takes_about_one_step() {
         // 600 ranges over 28 GiB.
         let mut next = rng(99);
-        let mut bases: Vec<u64> = (0..600).map(|_| next() % (28 << 30) & !0xffff).collect();
+        let mut bases: Vec<u64> = (0..600).map(|_| (next() % (28 << 30)) & !0xffff).collect();
         bases.sort_unstable();
         bases.dedup();
         let t: Vec<(u64, u64)> = bases.iter().map(|b| (*b, 0x8000)).collect();

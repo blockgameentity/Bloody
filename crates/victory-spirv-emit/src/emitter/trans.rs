@@ -19,7 +19,7 @@ use crate::Error;
 
 /// The `GLSL.std.450` instruction numbers this emitter uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Glsl {
+#[allow(dead_code)] pub enum Glsl {
     Round = 1,
     RoundEven = 2,
     Trunc = 3,

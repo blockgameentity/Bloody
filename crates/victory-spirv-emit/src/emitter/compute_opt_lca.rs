@@ -140,8 +140,8 @@ fn lca_blk(idom: &[usize], depth: &[usize], mut a: usize, mut b: usize) -> usize
 
 fn hoist_round(spirv: &[u8], roles: &Roles, speculate: bool) -> Option<Vec<u8>> {
     let mut words: Vec<u32> = spirv
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let spans = parse_spans(&words)?;
     let main_id = spans
@@ -202,7 +202,7 @@ fn hoist_round(spirv: &[u8], roles: &Roles, speculate: bool) -> Option<Vec<u8>> 
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     let mut label_to_blk: HashMap<u32, usize> = HashMap::new();
     let mut cur_start = None;
-    for idx in fs + 1..fe {
+    #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
         let sp = spans[idx];
         if sp.op == OP_LABEL {
             if let Some(bs) = cur_start.take() {
@@ -294,7 +294,7 @@ fn hoist_round(spirv: &[u8], roles: &Roles, speculate: bool) -> Option<Vec<u8>> 
         if !reachable[bi] {
             continue;
         }
-        for idx in bs..be {
+        #[allow(clippy::needless_range_loop)] for idx in bs..be {
             let sp = spans[idx];
             if sp.op != OP_FUNCTION_CALL {
                 continue;

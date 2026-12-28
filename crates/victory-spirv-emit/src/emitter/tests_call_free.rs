@@ -19,7 +19,7 @@ fn set(name: &str, value: Option<&str>) {
 
 /// The control words of the module's functions, the entry point's left out.
 fn helpers(spirv: &[u8]) -> Vec<u32> {
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let (mut at, mut out) = (5, Vec::new());
     while at < w.len() {
         if w[at] & 0xffff == 54 && w[at + 3] != 0 {
@@ -51,7 +51,7 @@ fn a_module_above_the_byte_cap_leaves_without_a_call_by_default() {
         let old = big();
         assert!(helpers(&old).iter().all(|&c| c == DONT_INLINE), "{off}: {:?}", helpers(&old));
         assert_eq!(old.len(), on.len());
-        let changed = old.chunks_exact(4).zip(on.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        let changed = old.as_chunks::<4>().0.iter().zip(on.as_chunks::<4>().0.iter()).filter(|(a, b)| a != b).count();
         assert_eq!(changed, helpers(&on).len(), "{off}");
     }
 }

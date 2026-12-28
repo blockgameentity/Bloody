@@ -103,7 +103,7 @@ fn float_mode_census() {
 
 /// Instructions in a SPIR-V module (header left out) and how many are `FAbs`.
 fn count(spirv: &[u8]) -> (usize, usize) {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
     let (mut all, mut fabs, mut at) = (0, 0, 5);
     while at < words.len() {
         let n = ((words[at] >> 16) as usize).max(1);

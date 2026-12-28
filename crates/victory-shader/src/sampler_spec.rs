@@ -53,10 +53,10 @@ pub fn entries(words: &[u32]) -> Vec<Entry> {
         if op == 5 && count > 2 {
             let bytes: Vec<u8> = words[at + 2..at + count].iter().flat_map(|w| w.to_le_bytes()).collect();
             let text = bytes.split(|b| *b == 0).next().unwrap_or(&[]);
-            if text.starts_with(PREFIX.as_bytes()) {
-                if let Some(e) = std::str::from_utf8(text).ok().and_then(parse) {
-                    out.push(e);
-                }
+            if text.starts_with(PREFIX.as_bytes())
+                && let Some(e) = std::str::from_utf8(text).ok().and_then(parse)
+            {
+                out.push(e);
             }
         }
         at += count;

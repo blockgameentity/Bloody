@@ -62,8 +62,8 @@ pub(super) fn to_words(bytes: &[u8]) -> Option<(Vec<u32>, Vec<Inst>)> {
         return None;
     }
     let w: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let mut insts = Vec::with_capacity(w.len() / 4);
     let mut at = 5usize;
@@ -319,7 +319,7 @@ pub(super) fn build_cfg(w: &[u32], insts: &[Inst], start: usize, end: usize) -> 
             }
             OP_SWITCH if o.len() >= 2 => {
                 add_edge(o[1], &mut preds, &mut succs);
-                for pair in o[2..].chunks_exact(2) {
+                for pair in o[2..].as_chunks::<2>().0.iter() {
                     add_edge(pair[1], &mut preds, &mut succs);
                 }
             }

@@ -289,7 +289,7 @@ impl<'a> Ranges<'a> {
     fn computed(&mut self, op: u32, o: &[u32], depth: u32) -> Range {
         let whole = |lo: u64, hi: u64| if hi <= u64::from(u32::MAX) { (lo as u32, hi as u32) } else { ANY };
         // Two operands' intervals.
-        let mut two = |this: &mut Self| {
+        let two = |this: &mut Self| {
             let (a, b) = (this.of(o[2], depth), this.of(o[3], depth));
             [a.0, a.1, b.0, b.1].map(u64::from)
         };
@@ -313,7 +313,7 @@ impl<'a> Ranges<'a> {
             }
             OP_UDIV => {
                 let [a, b, c, d] = two(self);
-                if c > 0 { whole(a / d, b / c) } else { ANY }
+                if let Some(hi) = b.checked_div(c) { whole(a / d, hi) } else { ANY }
             }
             OP_UMOD => {
                 let [_, b, c, d] = two(self);
@@ -350,7 +350,7 @@ impl<'a> Ranges<'a> {
                 let (a, b) = (self.of(o[3], depth), self.of(o[4], depth));
                 (a.0.min(b.0), a.1.max(b.1))
             }
-            OP_PHI => o[2..].chunks_exact(2).fold((u32::MAX, 0), |r, edge| {
+            OP_PHI => o[2..].as_chunks::<2>().0.iter().fold((u32::MAX, 0), |r, edge| {
                 let v = self.of(edge[0], depth);
                 (r.0.min(v.0), r.1.max(v.1))
             }),

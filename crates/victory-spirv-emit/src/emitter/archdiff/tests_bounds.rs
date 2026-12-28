@@ -319,7 +319,7 @@ fn without_the_check_out_of_range_loads_read_data() {
 
 /// `(words, instructions)` of a SPIR-V module.
 fn size_of(spirv: &[u8]) -> (usize, usize) {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let (mut at, mut insts) = (5, 0);
     while at < words.len() {
         at += (words[at] >> 16).max(1) as usize;
@@ -330,7 +330,7 @@ fn size_of(spirv: &[u8]) -> (usize, usize) {
 
 /// Instruction count by opcode.
 fn opcodes(spirv: &[u8], into: &mut std::collections::BTreeMap<u32, usize>) {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut at = 5;
     while at < words.len() {
         *into.entry(words[at] & 0xffff).or_default() += 1;

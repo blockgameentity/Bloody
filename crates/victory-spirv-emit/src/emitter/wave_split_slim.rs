@@ -396,8 +396,8 @@ fn optimize_fn(fn_insts: &[Inst], ctx: &mut Ctx, deleted_ids: &mut HashSet<u32>)
                 .map(|a| (a, last_surviving[&a], false))
         };
         let mut fused = false;
-        if let Some((a, pi, same_blk)) = parent_blk && !xchgs[pi].deleted {
-            if let Some(slice) = collect_hoist_slice(&roots, &blk_slices, &def_loc, ctx, &dom[a], a, xchgs[pi].barrier_at, &forbidden[&pi]) {
+        if let Some((a, pi, same_blk)) = parent_blk && !xchgs[pi].deleted
+            && let Some(slice) = collect_hoist_slice(&roots, &blk_slices, &def_loc, ctx, &dom[a], a, xchgs[pi].barrier_at, &forbidden[&pi]) {
                 let slot = fuse_children.get(&pi).map_or(1, |v| v.len() + 1);
                 xchgs[xi].slot = slot;
                 extra_slots_used = extra_slots_used.max(slot);
@@ -419,7 +419,6 @@ fn optimize_fn(fn_insts: &[Inst], ctx: &mut Ctx, deleted_ids: &mut HashSet<u32>)
                 }
                 fused = true;
             }
-        }
         if !fused { prev_by_blk.insert(bi, xi); }
     }
 

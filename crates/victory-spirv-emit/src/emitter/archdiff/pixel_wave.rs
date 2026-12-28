@@ -85,7 +85,7 @@ fn coverage(seed: u64, width: usize) -> (u64, usize) {
 
 /// x, y, depth and clip w of the pixel at `lane`.
 fn position(seed: u64, lane: usize) -> [f32; 4] {
-    let u = |k: u64| (mix(seed ^ k << 33 ^ lane as u64 / 4) >> 44) as f32 / (1u64 << 20) as f32;
+    let u = |k: u64| (mix(seed ^ (k << 33) ^ (lane as u64 / 4)) >> 44) as f32 / (1u64 << 20) as f32;
     let (x, y) = (lane & 1, lane >> 1 & 1);
     let quad = lane / 4;
     let slope = 0.001 * (x + 2 * y) as f32;
@@ -93,7 +93,7 @@ fn position(seed: u64, lane: usize) -> [f32; 4] {
 }
 
 fn front(seed: u64, lane: usize) -> bool {
-    mix(seed ^ 0xf0 << 40 ^ lane as u64 / 16) & 3 != 0
+    mix(seed ^ (0xf0 << 40) ^ (lane as u64 / 16)) & 3 != 0
 }
 
 /// `Location`s that hold integers, by the container's signature.
@@ -239,7 +239,7 @@ fn seed_wave(s: &mut Setup, p: &victory_shader::ir::Program, io: &io::Io, seed: 
     for (reg, value) in &p.inputs {
         let Some((_, input)) = io.inputs.iter().find(|(v, _)| v == value) else { continue };
         let Reg::V(v) = reg else { continue };
-        for lane in 0..lanes {
+        #[allow(clippy::needless_range_loop)] for lane in 0..lanes {
             let at = position(seed, lane);
             s.wave.vgpr[*v as usize][lane] = match input {
                 Input::Position(c) => at[*c as usize % 4].to_bits(),
@@ -403,7 +403,7 @@ fn exports_differ(r: &Ref, moved: &[Option<Ref>; 2], g: &group::Group, outputs: 
                         let v = f32::from_bits(other.bits().unwrap_or(0));
                         let want = channel(e, c).unwrap_or(0.0);
                         let near = moved.iter().map(|m| m.and_then(|m| channel(m, c))).collect::<Vec<_>>();
-                        let large = !((want - v).abs() <= 0.02 * (1.0 + want.abs()));
+                        let large = !matches!((want - v).abs().partial_cmp(&(0.02 * (1.0 + want.abs()))), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal));
                         (agrees(want, v, &near), format!("console {want} ours {v}"), large)
                     }
                 };

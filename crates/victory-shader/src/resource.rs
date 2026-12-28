@@ -685,7 +685,7 @@ impl<'a> Tracer<'a> {
         lo: Term,
         hi: Term,
         extra: Sum,
-        per_lane: bool,
+        _per_lane: bool,
     ) -> Result<Address, &'static str> {
         let s = self.sum(lo);
         if s.dynamic.is_some() && extra.dynamic.is_some() {
@@ -967,7 +967,7 @@ impl<'a> Tracer<'a> {
     /// register. An edge that is a root parameter, the program counter or a
     /// scalar load names a different place on each edge, so the join stays
     /// refused with its own reason.
-    fn joined_in_registers(&self, v: Value, seen: &mut Vec<Value>) -> bool {
+    #[allow(dead_code)] fn joined_in_registers(&self, v: Value, seen: &mut Vec<Value>) -> bool {
         if seen.contains(&v) {
             return true;
         }

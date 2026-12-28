@@ -61,11 +61,10 @@ pub(super) fn block_peaks(
     // Build dense id -> var_idx and label -> block tables when bound fits in `MAX_DENSE_ID`.
     let mut max_id = 0usize;
     for &(first, _) in blocks {
-        if let Some(lbl_i) = first.checked_sub(1).and_then(|k| body.get(k)) {
-            if let Some(&l) = lbl_i.operands().first() {
+        if let Some(lbl_i) = first.checked_sub(1).and_then(|k| body.get(k))
+            && let Some(&l) = lbl_i.operands().first() {
                 max_id = max_id.max(l as usize);
             }
-        }
     }
     for &id in index.keys() {
         max_id = max_id.max(id as usize);
@@ -76,11 +75,10 @@ pub(super) fn block_peaks(
     let id_len = max_id + 1;
     let mut lbl_to_blk = vec![NONE_U32; id_len];
     for (b, &(first, _)) in blocks.iter().enumerate() {
-        if let Some(lbl_i) = first.checked_sub(1).and_then(|k| body.get(k)) {
-            if let Some(&l) = lbl_i.operands().first() {
+        if let Some(lbl_i) = first.checked_sub(1).and_then(|k| body.get(k))
+            && let Some(&l) = lbl_i.operands().first() {
                 lbl_to_blk[l as usize] = b as u32;
             }
-        }
     }
     let mut id_to_idx = vec![NONE_U32; id_len];
     for (&id, &vi) in index {
@@ -153,7 +151,7 @@ pub(super) fn block_peaks(
             if let Some(&r) = o.get(1) {
                 def_val[k] = lookup(r);
             }
-            for pair in o[2..].chunks_exact(2) {
+            for pair in o[2..].as_chunks::<2>().0.iter() {
                 let v = lookup(pair[0]);
                 let p = lookup_lbl(pair[1]);
                 if v != NONE_U32 && p != NONE_U32 {

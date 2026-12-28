@@ -77,7 +77,7 @@ fn run(on: bool, slot: Slot) -> Vec<u32> {
     let m = with_switch(on, || compute_module_with(&program(), 8, layout()));
     let mut host = slot;
     let out = sim::run_hooked(&m, &[], &mut host);
-    out.vars.values().filter_map(|v| if let Val::Int(u) = v { Some(*u as u32) } else { None }).collect()
+    out.vars.values().filter_map(|v| if let Val::Int(u) = v { Some(*u) } else { None }).collect()
 }
 
 /// `[tag, i, generation, size, ...stride]` as our stamp leaves a slot.

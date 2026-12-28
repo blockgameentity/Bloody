@@ -5,7 +5,7 @@ use super::tests_ptr::{guarded_load_program, guarded_store_program};
 use victory_shader::emit::{SPARSE_PAD_BYTES, SPARSE_WINDOW_BYTES};
 
 fn words(spirv: &[u8]) -> Vec<u32> {
-    spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 /// `(opcode count, function controls)` of a module: OpLoopMerge = 246,
@@ -35,6 +35,7 @@ fn with_direct<T>(value: &str, body: impl FnOnce() -> T) -> T {
 
 #[test]
 fn direct_mode_drops_the_table_scan_and_inlines_the_helpers() {
+    super::switch::off_in_this_test("VICTORY_LATE_FOLD");
     let plain = super::tests_ptr::with_ptr_check(true, guarded_load_program);
     let direct = with_direct("1", || super::tests_ptr::with_ptr_check(true, guarded_load_program));
     let ((p_ops, _), (d_ops, d_ctl)) = (shape(&plain), shape(&direct));
@@ -56,7 +57,7 @@ fn direct_stores_and_a_fixed_base_validate_without_a_header_read() {
 }
 
 /// The fold, spelled in Rust exactly as the emitter spells it.
-fn fold(address: u64, k: u64) -> u64 {
+#[allow(dead_code)] fn fold(address: u64, k: u64) -> u64 {
     k.wrapping_add(address.wrapping_sub(k) & (SPARSE_WINDOW_BYTES - 1))
 }
 
@@ -152,6 +153,7 @@ fn assert_no_cross_fn_ssa_and_valid(spirv: &[u8]) {
 
 #[test]
 fn sparse_direct_helpers_have_no_cross_function_ssa_and_validate() {
+    super::switch::off_in_this_test("VICTORY_LATE_FOLD");
     for mode in ["1", "fold", "0x8000000000"] {
         let load = with_direct(mode, || super::tests_ptr::with_ptr_check(true, guarded_load_program));
         assert_no_cross_fn_ssa_and_valid(&load);

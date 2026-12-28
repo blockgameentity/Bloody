@@ -190,7 +190,7 @@ impl Native<'_> {
                 let keep = self.lane;
                 for l in (0..WAVE_LANES).filter(|l| exec >> l & 1 != 0) {
                     self.lane = l;
-                    self.write32(&d, result[l])?;
+                    self.write32(d, result[l])?;
                 }
                 self.lane = keep;
                 Ok(true)

@@ -294,15 +294,16 @@ fn float_order_and_no_contraction_are_preserved() {
 }
 
 #[test]
-fn switch_is_default_off() {
+fn switch_is_default_on() {
     let base = sibling_module();
     let mut untouched = base.clone();
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::remove_var("VICTORY_LCA_HOIST") };
-    assert!(!lca_hoist::enabled());
+    assert!(lca_hoist::enabled());
     lca_hoist::apply(&mut untouched);
-    assert_eq!(untouched, base);
+    assert_ne!(untouched, base);
 
+    untouched = base.clone();
     unsafe { std::env::set_var("VICTORY_LCA_HOIST", "0") };
     assert!(!lca_hoist::enabled());
     lca_hoist::apply(&mut untouched);

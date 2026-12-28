@@ -68,8 +68,8 @@ impl ModuleInsts {
             return None;
         }
         let words: Vec<u32> = bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let mut at = Vec::with_capacity(words.len() / 3);
         let mut p = 5;

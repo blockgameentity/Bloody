@@ -206,7 +206,7 @@ pub fn ps_as_cs(program: NativeProgram) -> NativeProgram {
             code[inst.offset..][..4].copy_from_slice(&new.to_le_bytes());
         }
     }
-    let users = program.layout.iter().map(|p| u32::from(p.user_data) + u32::from(p.sgprs)).max().unwrap_or(0).min(31);
+    let users = program.layout.iter().map(|p| u32::from(p.user_data) + p.sgprs).max().unwrap_or(0).min(31);
     // `ARCHDIFF_PS_THREADS` (default 32): 64 runs a wave64 pixel program as a whole wave, both
     // host halves at host wave 32.
     let threads = std::env::var("ARCHDIFF_PS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);

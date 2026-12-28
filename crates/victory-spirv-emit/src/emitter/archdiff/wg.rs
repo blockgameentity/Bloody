@@ -30,7 +30,7 @@ use crate::emitter::sim::{Val, group};
 /// The outcome of one (program, seed) workgroup.
 #[derive(Debug)]
 pub enum WgVerdict {
-    Match { invocations: usize, registers: usize, stores: usize },
+    #[allow(dead_code)] Match { invocations: usize, registers: usize, stores: usize },
     /// `(class, detail)`: class `kind:what`, detail names the host subgroups.
     Mismatch(Vec<(String, String)>),
     Skip(String),

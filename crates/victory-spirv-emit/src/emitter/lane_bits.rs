@@ -39,7 +39,7 @@ use super::Emitter;
 
 /// Emit-time counters for values in `LaneBits::fix` where `lane_bits_after` still got `None`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SkipCounts {
+#[allow(dead_code)] pub(crate) struct SkipCounts {
     pub wqm: u64,
     pub cselect: u64,
     pub word: u64,

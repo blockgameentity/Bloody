@@ -41,9 +41,6 @@ impl<'a> Emitter<'a> {
             // guessed, because a wrong permutation is a wrong picture.
             Some(victory_shader::gfx10::Dpp::Row {
                 ctrl,
-                row_mask: _,
-                bank_mask: _,
-                bound_ctrl: _,
                 ..
             }) if super::dpp::known(ctrl) => None,
             // Any other DPP16 control (an unknown shape) is refused by name.

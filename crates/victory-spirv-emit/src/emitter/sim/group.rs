@@ -234,7 +234,7 @@ fn collective(p: &Prep, invs: &mut [Inv], tangle: &[usize], subgroup: u32, solo_
         // `OpGroupNonUniformElect`.
         333 => tangle.iter().enumerate().map(|(n, _)| Val::Bool(n == 0)).collect(),
         // All, Any, AllEqual.
-        334 | 335 | 336 => {
+        334..=336 => {
             let vals: Vec<Val> = tangle.iter().map(|&k| arg(invs, k, 3)).collect();
             let r = match op {
                 334 => vals.iter().all(Val::b),

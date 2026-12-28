@@ -26,7 +26,7 @@ const IMPORT_SPAN: u64 = 64 << 20;
 pub(crate) const LDS_DWORDS: u32 = 16_384;
 
 /// Dwords a push constant block may hold: Vulkan's guaranteed 128 bytes.
-pub(crate) const PUSH_CONSTANT_DWORDS: u32 = 32;
+#[allow(dead_code)] pub(crate) const PUSH_CONSTANT_DWORDS: u32 = 32;
 
 impl<'a> Emitter<'a> {
     /// One memory instruction, dispatched by its encoding.
@@ -219,11 +219,10 @@ impl<'a> Emitter<'a> {
         if let Some(slot) = self.merged_slots.access(site) {
             return Ok(AccessBase::Table(slot));
         }
-        if let Some(d) = self.res.descriptors.iter().find(|d| d.site == site) {
-            if let Some(base) = first_access_base(&d.source, &self.res.scalar) {
+        if let Some(d) = self.res.descriptors.iter().find(|d| d.site == site)
+            && let Some(base) = first_access_base(&d.source, &self.res.scalar) {
                 return Ok(base);
             }
-        }
         Err(Error::Unsupported {
             offset: inst.machine.offset,
             what: "an access with no address the tracer found",
@@ -272,11 +271,10 @@ impl<'a> Emitter<'a> {
         // program computed, exactly as `flat.rs` builds one for a `global_*`
         // access. A console title's memory is one address space, so a typed or
         // scalar access through such a descriptor reads the same memory.
-        if address.param == REGISTER {
-            if let Some(base) = self.register_base_of(b, inst, address)? {
+        if address.param == REGISTER
+            && let Some(base) = self.register_base_of(b, inst, address)? {
                 return Ok(base);
             }
-        }
         self.parameter_value(b, address.param)
     }
 

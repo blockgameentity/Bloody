@@ -144,7 +144,7 @@ pub(super) fn module(on: bool, offset: u32, load: u32, root_off: u32) -> Vec<u8>
 }
 
 /// Instructions of opcode `op` in the module.
-fn ops(module: &[u8], op: victory_spirv::ops::Op) -> usize {
+#[allow(dead_code)] fn ops(module: &[u8], op: victory_spirv::ops::Op) -> usize {
     victory_spirv::parse::parse(module).expect("it parses").iter().filter(|i| i.op == op as u32).count()
 }
 

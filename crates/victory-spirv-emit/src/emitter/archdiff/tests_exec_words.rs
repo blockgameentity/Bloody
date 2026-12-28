@@ -333,6 +333,7 @@ fn saveexec_complement_under_wqm_keeps_source_lane_bit() {
 /// 2. compare word masked/shifted as bits
 /// 3. `v_writelane` / `v_readlane` spilled mask
 /// 4. ballot / computed mask (`v_cmp` + `s_ff1`/`s_lshl`, `v_readfirstlane` of a mask)
+///
 /// Checked against the console model on both wave 32 and wave 64.
 fn check_saveexec_real_wave_masks(include_dynamic: bool) {
     let sop1_lit = |op: u32, dst: u32, lit: u32| vec![sop1(op, dst, 255), lit];

@@ -108,11 +108,10 @@ impl<'a> Emitter<'a> {
         let f32_ = self.types.f32_;
         if lift == Lift::No {
             let zero = b.constant_f32(0.0);
-            if relation == Relation::Apart && legacy_facts::one_sided(self.stage()) {
-                if let Some(product) = self.one_sided(b, a, c, facts, zero) {
+            if relation == Relation::Apart && legacy_facts::one_sided(self.stage())
+                && let Some(product) = self.one_sided(b, a, c, facts, zero) {
                     return product;
                 }
-            }
             let zero_prod = self.zero_factor(b, a, c, facts, relation);
             let product = b.fmul(f32_, a, c);
             b.select(f32_, zero_prod, zero, product)

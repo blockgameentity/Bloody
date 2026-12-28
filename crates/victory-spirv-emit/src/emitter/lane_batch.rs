@@ -139,8 +139,8 @@ fn parse_module(bytes: &[u8]) -> Option<([u32; 5], Vec<Inst>)> {
         return None;
     }
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     if words[0] != victory_spirv::MAGIC {
         return None;
@@ -718,8 +718,8 @@ fn optimize_function(
                 .iter()
                 .filter(|i| i.op == OP_ACCESS_CHAIN && i.ops.get(2) == Some(&ctx.wg_array))
                 .count();
-            if total_barriers == xchgs.len() && wg_ops == xchgs.len() * 2 {
-                if let Some((new_blk, blk_reps)) =
+            if total_barriers == xchgs.len() && wg_ops == xchgs.len() * 2
+                && let Some((new_blk, blk_reps)) =
                     optimize_block(blk, xchgs, &fn_defs, &fn_uses, ctx, stats)
                 {
                     out.extend(new_blk);
@@ -728,7 +728,6 @@ fn optimize_function(
                     cursor = be;
                     continue;
                 }
-            }
         }
         out.extend_from_slice(blk);
         cursor = be;
@@ -963,7 +962,7 @@ fn match_reduce_combine(
     }
     // Check there are no stores or barriers between e1.load_at and e2.store_at except e2's plumbing.
     let e2_plumb: HashSet<usize> = e2.plumbing.iter().copied().collect();
-    for k in e1.load_at + 1..e2.store_at {
+    #[allow(clippy::needless_range_loop)] for k in e1.load_at + 1..e2.store_at {
         if e2_plumb.contains(&k) {
             continue;
         }
@@ -1087,13 +1086,7 @@ fn instantiate_template(
             ni.ops[1] = new_def;
         }
         // Rewrite source operands.
-        let start = if ni.op == OP_EXT_INST {
-            4
-        } else if ni.op == OP_COMPOSITE_EXTRACT {
-            2
-        } else {
-            2
-        };
+        let start = if ni.op == OP_EXT_INST { 4 } else { 2 };
         let end = if ni.op == OP_COMPOSITE_EXTRACT {
             3
         } else {
@@ -1160,7 +1153,7 @@ fn range_is_pure_or_local(
     input_vars: &HashSet<u32>,
 ) -> (bool, HashSet<u32>) {
     let mut stored_fn_vars: HashSet<u32> = HashSet::default();
-    for k in from..to {
+    #[allow(clippy::needless_range_loop)] for k in from..to {
         if ignored.contains(&k) {
             continue;
         }
@@ -1238,7 +1231,7 @@ fn is_batchable(e: &Exchange) -> bool {
 
 /// Checks if `val` is defined inside `blk` and safe to compute/load before the batch barrier
 /// without referencing any `forbidden` IDs or any `Function` variable stored in `stored_vars`.
-fn collect_hoist_slice(
+#[allow(clippy::too_many_arguments)] fn collect_hoist_slice(
     blk: &[Inst],
     roots: &[u32],
     from: usize,
@@ -1289,7 +1282,7 @@ fn collect_hoist_slice(
 }
 
 /// Optimizes a single basic block's exact exchanges (Rules 1, 2, and 3) and re-threads `xphase`.
-fn optimize_block(
+#[allow(clippy::too_many_arguments)] fn optimize_block(
     blk: &[Inst],
     mut xchgs: Vec<Exchange>,
     _fn_defs: &HashMap<u32, &Inst>,

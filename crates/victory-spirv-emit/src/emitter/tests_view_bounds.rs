@@ -68,7 +68,7 @@ impl Mem {
     /// A view slot of `len` bytes at [`DATA`] (tagged when `tag`), and data words 0x1111_1111 * (k + 1).
     fn new(len: u32, tag: bool) -> Mem {
         let mut m = Mem { bytes: BTreeMap::new(), stores: Vec::new() };
-        let mut set = |a: u64, n: u64, v: u64| (0..n).for_each(|k| drop(m.bytes.insert(a + k, (v >> (8 * k)) as u8)));
+        let mut set = |a: u64, n: u64, v: u64| (0..n).for_each(|k| { let _ = m.bytes.insert(a + k, (v >> (8 * k)) as u8); });
         set(TABLE, 4, if tag { 0x4549_5676 } else { 0 });
         set(TABLE + 12, 4, u64::from(len));
         set(TABLE + 16, 8, DATA);

@@ -383,7 +383,7 @@ impl Main {
                 let known = rewrite_values(code, ops, |id| follow(values, id));
                 debug_assert!(known, "opcode {code}");
                 if code == OP_PHI {
-                    for pair in ops[2..].chunks_exact_mut(2) {
+                    for pair in ops[2..].as_chunks_mut::<2>().0.iter_mut() {
                         pair[1] = follow(moved, pair[1]);
                     }
                 }
@@ -394,7 +394,7 @@ impl Main {
 
     /// `ok ? part : 0` over every part of a load becomes a load from `ok ? address : zeros`.
     fn mask_addresses(&mut self) -> bool {
-        let (mut defs, mut place, mut uses): (HashMap<u32, Vec<u32>>, HashMap<u32, usize>, HashMap<u32, Vec<usize>>) =
+        #[allow(clippy::type_complexity)] let (mut defs, mut place, mut uses): (HashMap<u32, Vec<u32>>, HashMap<u32, usize>, HashMap<u32, Vec<usize>>) =
             Default::default();
         for (k, i) in self.body.iter().enumerate() {
             if let Some(id) = result(i) {
@@ -516,7 +516,7 @@ fn predecessors(body: &[Vec<u32>]) -> HashMap<u32, Vec<u32>> {
             }
             OP_BRANCH => vec![i[1]],
             OP_BRANCH_CONDITIONAL => i[2..4].to_vec(),
-            OP_SWITCH => std::iter::once(i[2]).chain(i[3..].chunks_exact(2).map(|p| p[1])).collect(),
+            OP_SWITCH => std::iter::once(i[2]).chain(i[3..].as_chunks::<2>().0.iter().map(|p| p[1])).collect(),
             _ => continue,
         };
         for t in to {

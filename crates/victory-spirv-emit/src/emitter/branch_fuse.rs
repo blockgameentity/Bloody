@@ -250,7 +250,7 @@ impl Function<'_> {
     }
 
     fn incoming(&self, phi: Inst, parent: u32) -> Option<u32> {
-        self.ops(phi)[2..].chunks_exact(2).find(|p| p[1] == parent).map(|p| p[0])
+        self.ops(phi)[2..].as_chunks::<2>().0.iter().find(|p| p[1] == parent).map(|p| p[0])
     }
 
     fn rename_parent(&mut self, phi: Inst, from: u32, to: u32) {

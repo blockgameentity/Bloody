@@ -55,6 +55,8 @@ pub enum Corrupt {
     OtherKey,
 }
 
+type ParsedEntry = (Vec<u8>, Vec<(Vec<u8>, usize, usize)>);
+
 impl Entry {
     /// Whether this entry can be written: keys within the extension's size,
     /// at least one binary, no empty data.
@@ -121,7 +123,7 @@ impl Entry {
     }
 
     /// Checks `bytes` whole; the pipeline key and each binary's `(key, start, end)`.
-    fn parse(bytes: &[u8], want: &[u8]) -> Result<(Vec<u8>, Vec<(Vec<u8>, usize, usize)>), Corrupt> {
+    fn parse(bytes: &[u8], want: &[u8]) -> Result<ParsedEntry, Corrupt> {
         if bytes.len() < MAGIC.len() || &bytes[..MAGIC.len()] != MAGIC {
             return Err(Corrupt::Magic);
         }

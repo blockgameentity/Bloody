@@ -115,7 +115,7 @@ fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3
 
 /// The `Output` variables a module declares, in order.
 fn output_vars(module: &[u8]) -> Vec<u32> {
-    let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = module.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let (mut at, mut out) = (5, Vec::new());
     while at < w.len() && w[at] >> 16 != 0 {
         if w[at] & 0xffff == 59 && w[at + 3] == 3 {

@@ -32,7 +32,7 @@ pub(super) fn collect_and_atoms(
         out.extend_from_slice(cached);
         return;
     }
-    if let Some(&(_, ref iw)) = defs.get(&id)
+    if let Some((_, iw)) = defs.get(&id)
         && (iw[0] & 0xffff) == OP_LOGICAL_AND
         && iw.len() == 5
     {
@@ -86,7 +86,7 @@ pub(super) fn match_sel_zero_fallback(
     find_dom: &impl Fn(&HashMap<u32, Vec<(usize, u32)>>, u32, usize) -> Option<u32>,
     find_and: &impl Fn(&[u32], usize) -> Option<u32>,
 ) -> Option<(u32, u32, u32)> {
-    let &(_, ref cw) = defs.get(&cond)?;
+    let (_, cw) = defs.get(&cond)?;
     let cop = cw[0] & 0xffff;
     if cw.len() != 5 || !matches!(cop, OP_IEQUAL | OP_INOT_EQUAL) {
         return None;
@@ -102,7 +102,7 @@ pub(super) fn match_sel_zero_fallback(
     if cmp_s != s {
         return None;
     }
-    let &(_, ref sw) = defs.get(&s)?;
+    let (_, sw) = defs.get(&s)?;
     if (sw[0] & 0xffff) != OP_SELECT || sw.len() != 6 || !info.is_int_zero(sw[5]) {
         return None;
     }

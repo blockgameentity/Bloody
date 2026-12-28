@@ -53,7 +53,7 @@ impl Hooks for BufHooks {
 struct Ctx {
     bool_: Id,
     u32_: Id,
-    i32_: Id,
+    #[allow(dead_code)] i32_: Id,
     u64_: Id,
     v2u32: Id,
     sb_var: Id,

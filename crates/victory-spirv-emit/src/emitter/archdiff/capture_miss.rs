@@ -146,7 +146,7 @@ fn capture_stale_stamps() {
         .map(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).expect("hex"))
         .collect();
     let mut scan = |n: &mut [u64; 4], what: &str, title: u64, bytes: &[u8]| {
-        for (k, s) in bytes.chunks_exact(32).enumerate() {
+        for (k, s) in bytes.as_chunks::<32>().0.iter().enumerate() {
             if u32::from_le_bytes(s[0..4].try_into().unwrap()) != crate::emitter::memory_guard::VIEW_TAG {
                 continue;
             }
@@ -159,7 +159,7 @@ fn capture_stale_stamps() {
             // `ARCHDIFF_ADDRS`: the slots whose buffer holds one of these addresses.
             for a in &addrs {
                 if (dev..dev + u64::from(len).max(1)).contains(a) {
-                    println!("  {a:#x} is in the {what} slot at title {:#x}: words {:x?} (device {dev:#x}, len {len:#x}, head held {})", title + 32 * k as u64, s.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect::<Vec<_>>(), held(dev));
+                    println!("  {a:#x} is in the {what} slot at title {:#x}: words {:x?} (device {dev:#x}, len {len:#x}, head held {})", title + 32 * k as u64, s.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect::<Vec<_>>(), held(dev));
                 }
             }
             if held(dev) && (len == 0 || held(dev + u64::from(len) - 1)) {

@@ -48,7 +48,7 @@ fn expanded_skipping(spirv: &[u8], skip: &std::collections::HashSet<u32>) -> Opt
     if spirv.len() < 20 || spirv.len() % 4 != 0 {
         return None;
     }
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     // id -> (own instructions, callees)
     let mut funcs: HashMap<u32, (usize, Vec<u32>)> = HashMap::new();
     let (mut entry, mut cur) = (None, None::<u32>);

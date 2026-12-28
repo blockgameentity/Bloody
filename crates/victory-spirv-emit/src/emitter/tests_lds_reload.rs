@@ -64,7 +64,7 @@ impl Hooks for Mem {
     }
     fn store(&mut self, address: u64, bytes: u32, value: u64) {
         (0..u64::from(bytes))
-            .for_each(|k| drop(self.0.insert(address + k, (value >> (8 * k)) as u8)));
+            .for_each(|k| { let _ = self.0.insert(address + k, (value >> (8 * k)) as u8); });
     }
     fn lane(&self) -> u32 {
         0

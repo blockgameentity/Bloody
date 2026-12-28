@@ -33,7 +33,7 @@ pub struct Done {
     pub wave: Wave,
     /// The mnemonic that last wrote each register.
     pub writer: BTreeMap<Key, &'static str>,
-    pub steps: usize,
+    #[allow(dead_code)] pub steps: usize,
     pub taint: std::collections::BTreeSet<Key>,
     /// Position exports (`exp pos0..3`) of the lane, in order: target and the enabled channels.
     pub exports: Vec<(u8, [Option<u32>; 4])>,
@@ -414,7 +414,7 @@ impl Native<'_> {
                 if imm.is_some() && s.is_empty() {
                     s.extend(*dst);
                 }
-                (*dst, s, None, imm.map_or(0, |i| u32::from(i)))
+                (*dst, s, None, imm.map_or(0, u32::from))
             }
             Fields::Valu(v) => {
                 if v.opsel != 0 && name.contains("16") && !name.starts_with("v_permlane") && !name.starts_with("v_pk_") {
@@ -448,8 +448,8 @@ impl Native<'_> {
             _ => {}
         }
         // A read-modify-write scalar (`s_bitset*`) names its destination first.
-        if srcs.len() + 1 == info.sources as usize && dst.is_some() && matches!(f, Fields::Sop { .. }) {
-            srcs.insert(0, dst.expect("checked"));
+        if srcs.len() + 1 == info.sources as usize && let Some(d) = dst && matches!(f, Fields::Sop { .. }) {
+            srcs.insert(0, d);
         }
         let mut used = (info.sources as usize).min(3);
         if name == "v_readfirstlane_b32" {

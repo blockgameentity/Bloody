@@ -282,7 +282,7 @@ fn hoist_round(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let zero_page = find_zero_page(&w, &insts, &info, fs + 1, fe);
     let mut groups: BTreeMap<(u32, u32, Vec<u32>), Vec<Site>> = BTreeMap::new();
     for (k, &(_, bs, be)) in cfg.blocks.iter().enumerate().filter(|(k, _)| cfg.reachable[*k]) {
-        for idx in bs..be {
+        #[allow(clippy::needless_range_loop)] for idx in bs..be {
             let o = ops_of(&w, insts[idx]);
             if insts[idx].op == OP_LOAD && o.len() >= 3 && psb_ptrs.contains(&o[2]) && plain(&o[3..]) && !info.decorated.contains(&o[1]) {
                 groups.entry((o[0], o[2], o[3..].to_vec())).or_default()
@@ -359,7 +359,7 @@ fn hoist_round(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         }
     }
     if saved == 0 { return None; }
-    let mut splits: BTreeMap<usize, Vec<(u32, Vec<(u32, u32, Vec<u32>, u32)>)>> = BTreeMap::new();
+    #[allow(clippy::type_complexity)] let mut splits: BTreeMap<usize, Vec<(u32, Vec<(u32, u32, Vec<u32>, u32)>)>> = BTreeMap::new();
     for ((target, cond), loads) in guarded { splits.entry(target).or_default().push((cond, loads)); }
     let (mut phi_lbl_remap, mut split_tail) = (HashMap::new(), HashMap::new());
     for (target, cond_groups) in splits {
@@ -405,11 +405,11 @@ fn hoist_round(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         }
         let mut words = w[i.at..i.at + i.len].to_vec();
         if inside && i.op == OP_PHI && bk != usize::MAX {
-            for pair in words[3..].chunks_exact_mut(2) { pair[0] = map_id(pair[0]); if let Some(&nl) = phi_lbl_remap.get(&(bk, pair[1])) { pair[1] = nl; } }
+            for pair in words[3..].as_chunks_mut::<2>().0.iter_mut() { pair[0] = map_id(pair[0]); if let Some(&nl) = phi_lbl_remap.get(&(bk, pair[1])) { pair[1] = nl; } }
         } else if inside && i.op != OP_LABEL && i.op != OP_FUNCTION { let _ = rewrite_values(i.op, &mut words[1..], map_id); }
         out.extend_from_slice(&words);
         if i.op == OP_LABEL && let Some(phis) = merge_phis.get(&bk) {
-            for p in phis { let mut pw = p.clone(); for pair in pw[3..].chunks_exact_mut(2) { pair[0] = map_id(pair[0]); } out.extend_from_slice(&pw); }
+            for p in phis { let mut pw = p.clone(); for pair in pw[3..].as_chunks_mut::<2>().0.iter_mut() { pair[0] = map_id(pair[0]); } out.extend_from_slice(&pw); }
         }
     }
     Some((to_bytes(&out), saved))

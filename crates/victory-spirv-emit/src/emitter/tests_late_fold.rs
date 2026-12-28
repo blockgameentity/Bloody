@@ -66,7 +66,7 @@ pub(in super::super) fn module(body: impl FnOnce(&mut Builder, &T) -> Id) -> Vec
     let main = b.function("main", void, &[], 0);
     b.entry_point(ExecutionModel::GlCompute, main.id, "main", &[var]);
     b.execution_mode(main.id, ExecutionMode::LocalSize, &[1, 1, 1]);
-    let mut word = |b: &mut Builder, k: usize| {
+    let word = |b: &mut Builder, k: usize| {
         let p = b.access_chain(to_u64, var, &[at[0], at[k]]);
         b.load(u64_, p)
     };
@@ -251,13 +251,14 @@ fn a_value_of_another_type_is_not_the_same_value() {
 }
 
 #[test]
-fn off_by_default_and_uncalled_functions_go() {
+fn on_by_default_and_uncalled_functions_go() {
     let spv = module(|b, t| b.bitwise_xor(t.u32_, t.x, t.y));
     let mut kept = spv.clone();
-    super::apply(&mut kept);
-    assert!(kept == spv, "VICTORY_LATE_FOLD must be off unless set to 1");
     // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::set_var("VICTORY_LATE_FOLD", "1") };
+    unsafe { std::env::set_var("VICTORY_LATE_FOLD", "0") };
+    super::apply(&mut kept);
+    assert!(kept == spv, "VICTORY_LATE_FOLD=0 must disable the pass");
+    unsafe { std::env::remove_var("VICTORY_LATE_FOLD") };
     super::apply(&mut kept);
     assert_eq!((count(&spv, Op::Function), count(&kept, Op::Function)), (2, 1));
     assert_eq!(kept, same(&spv));

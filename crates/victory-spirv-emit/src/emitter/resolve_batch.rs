@@ -277,7 +277,7 @@ pub(super) fn batch(bytes: &[u8], dwords: usize, order: Option<&Order>) -> Optio
             values.insert(result, *id);
         }
     }
-    for k in fs..fe {
+    #[allow(clippy::needless_range_loop)] for k in fs..fe {
         let o = ops_of(&w, insts[k]);
         if insts[k].op == OP_COMPOSITE_EXTRACT
             && let Some(Val::Struct(members)) = answers.get(same.get(&o[2]).unwrap_or(&o[2]))

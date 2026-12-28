@@ -57,7 +57,7 @@ pub(super) fn def_of(words: &[u32]) -> Option<u32> {
 pub(super) fn for_each_use(words: &[u32], mut f: impl FnMut(u32)) {
     let op = words[0] & 0xffff;
     if op == OP_PHI {
-        for pair in words[3..].chunks_exact(2) {
+        for pair in words[3..].as_chunks::<2>().0.iter() {
             f(pair[0]);
         }
         return;
@@ -149,8 +149,8 @@ impl FnIr {
                         targets.push(term[3]);
                     }
                 }
-                OP_SWITCH => {
-                    if term.len() >= 3 {
+                OP_SWITCH
+                    if term.len() >= 3 => {
                         targets.push(term[2]);
                         let mut k = 4;
                         while k < term.len() {
@@ -158,7 +158,6 @@ impl FnIr {
                             k += 2;
                         }
                     }
-                }
                 _ => {}
             }
             for tg in targets {
@@ -271,7 +270,7 @@ impl FnIr {
             }
             for (k, inst) in blk.insts.iter().enumerate() {
                 if (inst[0] & 0xffff) == OP_PHI {
-                    for pair in inst[3..].chunks_exact(2) {
+                    for pair in inst[3..].as_chunks::<2>().0.iter() {
                         if self.def_pos.contains_key(&pair[0])
                             && let Some(&p) = self.label_to_b.get(&pair[1])
                             && self.reachable[p]

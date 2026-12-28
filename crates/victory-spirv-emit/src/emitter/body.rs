@@ -3,10 +3,9 @@
 //! Split out of [`super`] because a translation's hot path is here and the
 //! emitter's own types do not belong in the same file as them.
 
-use std::collections::HashMap;
 
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{Inst, Reg, Value};
+use victory_shader::ir::{Inst, Value};
 use victory_spirv::builder::Builder;
 
 use super::{Emitter, Error, emit_census};
@@ -165,7 +164,7 @@ impl<'a> Emitter<'a> {
 
 /// Whether an instruction has an effect, so a value it cannot express must
 /// fail the shader rather than silently do nothing.
-pub(crate) fn has_effect(inst: &Inst) -> bool {
+#[allow(dead_code)] pub(crate) fn has_effect(inst: &Inst) -> bool {
     matches!(
         inst.fields,
         Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Ds { .. }
@@ -173,7 +172,7 @@ pub(crate) fn has_effect(inst: &Inst) -> bool {
 }
 
 /// The values an instruction names, in encoded order.
-pub(crate) fn operands(fields: &Fields) -> Vec<Operand> {
+#[allow(dead_code)] pub(crate) fn operands(fields: &Fields) -> Vec<Operand> {
     match fields {
         Fields::Sop { dst, src, .. } => dst.iter().chain(src.iter()).copied().collect(),
         Fields::Valu(v) => v.dst.iter().chain(v.src.iter()).copied().collect(),

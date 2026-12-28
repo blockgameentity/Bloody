@@ -457,7 +457,7 @@ impl Index<'_> {
     }
 }
 
-fn why() -> bool {
+#[allow(dead_code)] fn why() -> bool {
     std::env::var_os("VICTORY_UDIV_WHY").is_some()
 }
 

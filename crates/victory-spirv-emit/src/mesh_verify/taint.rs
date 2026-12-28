@@ -79,11 +79,10 @@ impl<'a> Module<'a> {
             if let Some(r) = result(i) {
                 m.def.insert(r, *i);
             }
-            if i.op == Op::AccessChain as u32 || i.op == 66 {
-                if let Some(b) = m.base.get(&o[2]).copied() {
+            if (i.op == Op::AccessChain as u32 || i.op == 66)
+                && let Some(b) = m.base.get(&o[2]).copied() {
                     m.base.insert(o[1], b);
                 }
-            }
             if is(i, Op::Variable) {
                 m.class.insert(o[1], o[2]);
                 m.base.insert(o[1], o[1]);
@@ -116,7 +115,7 @@ pub(super) fn result(i: &Instruction) -> Option<u32> {
 }
 
 /// Value operands of an instruction (ids it reads).
-fn inputs<'x>(i: &'x Instruction) -> Vec<u32> {
+fn inputs(i: &Instruction) -> Vec<u32> {
     let o = i.operands();
     match i.op {
         x if x == Op::ExtInst as u32 => o[4..].to_vec(),

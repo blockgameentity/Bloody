@@ -33,7 +33,7 @@ fn module(stage: HwStage, op: u8, glc: bool, device: bool, switch: bool) -> Vec<
 }
 
 fn raw_ops(m: &[u8], op: u32) -> usize {
-    parse(m).expect("parses").iter().filter(|i| u32::from(i.op) == op).count()
+    parse(m).expect("parses").iter().filter(|i| i.op == op).count()
 }
 
 struct Host {
@@ -134,7 +134,7 @@ fn two_fragments_of_one_pixel_leave_the_nearest() {
         body.extend(atomic(UMAX, false));
         let m = with_supported(true, || super::tests_ptr::with_ptr_check(false, || translate_stage(HwStage::Ps, &body).0));
         // Every access of the texel lies between Begin and End.
-        let at = |op: u32| parse(&m).expect("parses").iter().enumerate().filter(|(_, i)| u32::from(i.op) == op).map(|(n, _)| n).collect::<Vec<_>>();
+        let at = |op: u32| parse(&m).expect("parses").iter().enumerate().filter(|(_, i)| i.op == op).map(|(n, _)| n).collect::<Vec<_>>();
         let (begin, end) = (at(5364), at(5365));
         assert_eq!((begin.len(), end.len()), (1, 1));
         for access in at(Op::ImageRead as u32).into_iter().chain(at(Op::ImageWrite as u32)) {

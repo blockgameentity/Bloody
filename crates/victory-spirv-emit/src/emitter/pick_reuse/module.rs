@@ -54,17 +54,19 @@ impl Module {
         let mut module =
             Module { settled: settled(w, insts, main, &classes), meta, main, classes, pure: HashSet::new(), quiet };
         // Callees may stand after their callers: until nothing is added.
-        while quiet {
-            let more: Vec<u32> = functions
-                .iter()
-                .filter(|&&(s, e)| (s, e) != main && module.repeatable(w, &insts[s..e]))
-                .map(|&(s, _)| ops_of(w, insts[s])[1])
-                .filter(|f| !module.pure.contains(f))
-                .collect();
-            if more.is_empty() {
-                break;
+        if quiet {
+            loop {
+                let more: Vec<u32> = functions
+                    .iter()
+                    .filter(|&&(s, e)| (s, e) != main && module.repeatable(w, &insts[s..e]))
+                    .map(|&(s, _)| ops_of(w, insts[s])[1])
+                    .filter(|f| !module.pure.contains(f))
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                module.pure.extend(more);
             }
-            module.pure.extend(more);
         }
         Some(module)
     }

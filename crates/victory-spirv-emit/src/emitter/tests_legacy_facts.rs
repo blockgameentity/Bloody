@@ -84,6 +84,7 @@ fn square_program(x: u32, m: Mods) -> Vec<Vec<u32>> {
 }
 
 fn check_square(m: Mods, rule: usize, plain: bool) {
+    super::switch::off_in_this_test("VICTORY_LEGACY_MUL_FINITE");
     let mut bad = Vec::new();
     for &x in &EDGES {
         let fx = times_one(x);
@@ -138,7 +139,7 @@ pub(super) fn module_of(code: &[u32]) -> Vec<u32> {
             .expect("it translates")
     });
     assert!(crate::validate::validate(&module).reason().is_none(), "the module validates");
-    module.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
+    module.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()
 }
 
 /// How many instructions of `op` (and, for `OpExtInst`, GLSL instruction `ext`) the module has.
@@ -177,6 +178,7 @@ fn legacy_code(m: Mods, same: bool) -> Vec<u32> {
 #[test]
 fn a_squared_value_costs_one_multiply() {
     super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
+    super::switch::off_in_this_test("VICTORY_LEGACY_MUL_FINITE");
     let code = legacy_code(Mods::default(), true);
     let facts = module_of(&code);
     off();
@@ -190,6 +192,7 @@ fn a_squared_value_costs_one_multiply() {
 #[test]
 fn x_times_minus_x_tests_one_magnitude_not_two() {
     super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
+    super::switch::off_in_this_test("VICTORY_LEGACY_MUL_FINITE");
     super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
     let code = legacy_code(Mods { neg: 2, ..Mods::default() }, true);
     let facts = module_of(&code);

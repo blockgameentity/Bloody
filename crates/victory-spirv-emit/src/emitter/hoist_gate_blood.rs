@@ -68,7 +68,7 @@ fn use_blk_word(u: u64) -> u32 {
 }
 
 /// Computes `idom` and Euler-tour half-open intervals `[start, end)` via Blood CSR kernel.
-pub(super) fn cfg_dom_intervals(
+#[allow(clippy::type_complexity)] pub(super) fn cfg_dom_intervals(
     reach: &[bool],
     preds: &[Vec<usize>],
 ) -> Option<(Vec<(usize, usize)>, Vec<usize>)> {
@@ -381,7 +381,7 @@ where
     for (_, insts) in blocks {
         for i in insts.clone() {
             if i[0] & 0xffff == OP_PHI {
-                for pair in i[3..].chunks_exact(2) {
+                for pair in i[3..].as_chunks::<2>().0.iter() {
                     let (vid, lid) = (pair[0] as usize, pair[1] as usize);
                     if vid < id_len && lid < id_len && lbl_to_blk[lid] != NONE_U32 && id_to_idx[vid] != NONE_U32 {
                         use_off[id_to_idx[vid] as usize + 1] += 1;
@@ -409,7 +409,7 @@ where
         let b32 = b as u32;
         for (k, i) in insts.clone().enumerate() {
             if i[0] & 0xffff == OP_PHI {
-                for pair in i[3..].chunks_exact(2) {
+                for pair in i[3..].as_chunks::<2>().0.iter() {
                     let (vid, lid) = (pair[0] as usize, pair[1] as usize);
                     if vid < id_len && lid < id_len {
                         let (idx, p) = (id_to_idx[vid], lbl_to_blk[lid]);

@@ -99,7 +99,7 @@ pub fn device_can_run_heap_form(extension: bool, uses_heap: bool) -> bool {
 pub fn module_uses_descriptor_heap(spirv: &[u8]) -> bool {
     const OP_CAPABILITY: u32 = 17;
     const DESCRIPTOR_HEAP_EXT: u32 = 5128;
-    let words = spirv.chunks_exact(4).skip(5);
+    let words = spirv.as_chunks::<4>().0.iter().skip(5);
     let words: Vec<u32> = words.map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let mut at = 0;
     while at < words.len() {
@@ -165,7 +165,7 @@ pub(crate) struct HeapImg {
     arrays: HashMap<u32, Id>,
     sampler_array: Id,
     sampler_ty: Id,
-    immediates: Vec<Id>,
+    #[allow(dead_code)] immediates: Vec<Id>,
 }
 
 impl HeapPlan {

@@ -12,7 +12,7 @@ use victory_shader::{Container, FourCC, ir, native_programs};
 use victory_shaders::{names, sources::sources};
 
 fn count_op(spirv: &[u8], wanted: u32) -> usize {
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let (mut at, mut n) = (5, 0);
     while at < w.len() {
         n += usize::from(w[at] & 0xffff == wanted);
@@ -24,7 +24,7 @@ fn count_op(spirv: &[u8], wanted: u32) -> usize {
 /// Instructions from the first Begin that is not an empty pair to the last End, of all in function bodies; and
 /// whether the section is unordered (`VICTORY_ATOMIC64_TIGHT`).
 fn section(spirv: &[u8]) -> (usize, usize, bool) {
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let (mut at, mut n, mut first, mut last, mut unordered, mut code) = (5, 0, None, 0, false, false);
     while at < w.len() {
         let len = ((w[at] >> 16) as usize).max(1);
@@ -44,7 +44,7 @@ fn section(spirv: &[u8]) -> (usize, usize, bool) {
 
 /// Returns and kills of the entry function; a kill in any other function is counted as 1000: no End precedes it.
 fn exits(spirv: &[u8]) -> usize {
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let (mut at, mut n, mut entry, mut here) = (5, 0, 0, 0);
     while at < w.len() {
         match w[at] & 0xffff {

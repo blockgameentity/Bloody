@@ -9,7 +9,7 @@ use super::capture::{Captured, open_draw};
 use super::capture_wg::env;
 
 fn words(b: &[u8]) -> Vec<u32> {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn trace_report(cap: &mut Captured) {
             continue;
         }
         let Some(b) = cap.bytes_at(ptr, 0x1000).or_else(|| cap.bytes_at(ptr, 0x400)).or_else(|| cap.bytes_at(ptr, 0x100)) else { continue };
-        for (k, d) in words(&b).chunks_exact(8).enumerate() {
+        for (k, d) in words(&b).as_chunks::<8>().0.iter().enumerate() {
             if d[0] == 0x4549_5676 {
                 views.push((format!("slot{slot}+{:#x}", k * 32), u64::from(d[4]) | u64::from(d[5]) << 32, u64::from(d[3]), d[6]));
             }

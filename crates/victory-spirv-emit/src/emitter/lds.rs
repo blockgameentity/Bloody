@@ -135,7 +135,7 @@ impl<'a> Emitter<'a> {
             let Some(Operand::Vector { reg: dst_reg, .. }) = *dst else {
                 return Err(unsupported(inst));
             };
-            let (u32_, i32_) = (self.types.u32_, self.types.i32_);
+            let (u32_, _i32_) = (self.types.u32_, self.types.i32_);
             let lane = self.lane_index(b)?;
             let lane = b.bitcast(u32_, lane);
             let Some(wanted) = self.load_i32(b, self.read_value(inst, Reg::V(address))) else {

@@ -157,7 +157,7 @@ pub(super) fn analyze(
     let (mut f_changes, mut v_changes): (HashMap<u32, u8>, HashMap<u32, u8>) = Default::default();
     let (mut f_idxs, mut v_idxs): (Vec<usize>, Vec<usize>) = Default::default();
 
-    for idx in fstart + 1..fend {
+    #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
         let (i, o) = (insts[idx], ops_of(w, insts[idx]));
         if o.len() < 2 {
             continue;
@@ -208,7 +208,7 @@ pub(super) fn analyze(
                 }
                 OP_PHI => {
                     for c in 0..n {
-                        nv[c] = o[2..].chunks_exact(2).fold(Domain::EMPTY, |acc, p| {
+                        nv[c] = o[2..].as_chunks::<2>().0.iter().fold(Domain::EMPTY, |acc, p| {
                             acc.join(vdom.get(&p[0]).map_or(Domain::TOP, |sv| sv[c]))
                         });
                     }
@@ -289,7 +289,7 @@ fn transfer_f32(
     facts: &ModFacts<'_>,
 ) -> Domain {
     match i.op {
-        OP_PHI => o[2..].chunks_exact(2).fold(Domain::EMPTY, |a, p| a.join(get_d(dom, p[0]))),
+        OP_PHI => o[2..].as_chunks::<2>().0.iter().fold(Domain::EMPTY, |a, p| a.join(get_d(dom, p[0]))),
         OP_COPY_OBJECT if o.len() == 3 => get_d(dom, o[2]),
         OP_BITCAST if o.len() == 3 => {
             let s = facts.resolve_f32(o[2]);
@@ -376,7 +376,7 @@ fn analyze_int(w: &[u32], insts: &[Inst], (fstart, fend): (usize, usize), facts:
     let mut int_dom: HashMap<u32, IntInfo> = facts.const_int.iter().map(|(&k, &b)| (k, IntInfo::exact(b))).collect();
     let mut changes: HashMap<u32, u8> = HashMap::new();
     let mut idxs: Vec<usize> = Vec::new();
-    for idx in fstart + 1..fend {
+    #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
         let (i, o) = (insts[idx], ops_of(w, insts[idx]));
         if o.len() >= 2
             && facts.is_int32_ty(o[0])
@@ -406,7 +406,7 @@ fn analyze_int(w: &[u32], insts: &[Inst], (fstart, fend): (usize, usize), facts:
             let (i, o) = (insts[idx], ops_of(w, insts[idx]));
             let res = o[1];
             let ni = match i.op {
-                OP_PHI => o[2..].chunks_exact(2).fold(IntInfo::EMPTY, |a, p| a.join(get_i(&int_dom, p[0]))),
+                OP_PHI => o[2..].as_chunks::<2>().0.iter().fold(IntInfo::EMPTY, |a, p| a.join(get_i(&int_dom, p[0]))),
                 OP_COPY_OBJECT | OP_BITCAST if o.len() == 3 => get_i(&int_dom, o[2]),
                 OP_SELECT if o.len() == 5 => {
                     if facts.false_id != 0 && o[2] == facts.false_id {
@@ -463,7 +463,7 @@ fn compute_no_subnorm(
         .filter_map(|(&id, &b)| bit_no_subnorm(b).then_some(id))
         .collect();
     let mut cands: Vec<usize> = Vec::new();
-    for idx in fstart + 1..fend {
+    #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
         let (i, o) = (insts[idx], ops_of(w, insts[idx]));
         if o.len() < 2 || o[0] != facts.f32_ty {
             continue;
@@ -511,7 +511,7 @@ fn compute_no_subnorm(
                 OP_SELECT if o.len() == 5 => ns.contains(&o[3]) && ns.contains(&o[4]),
                 OP_PHI if o.len() >= 4 => {
                     let mut any_other = false;
-                    let all_ok = o[2..].chunks_exact(2).all(|p| {
+                    let all_ok = o[2..].as_chunks::<2>().0.iter().all(|p| {
                         p[0] == res || {
                             any_other = true;
                             ns.contains(&p[0])

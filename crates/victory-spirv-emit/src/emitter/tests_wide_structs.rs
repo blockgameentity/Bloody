@@ -35,7 +35,7 @@ fn module(access: [u32; 2], scalar: bool, index: u32, n: u32, used: Vec<UsedReso
     }
     code.extend([0x7E20_0202, 0x7E22_0203]); // v[16:17] = s[2:3], the root buffer
     for k in 0..n {
-        code.extend([0xDC70_8000 | 4 * k, 0x007D_0010 | (4 + k) << 8, 0xBF8C_0000]); // global_store_dword v(4+k), v[16:17]
+        code.extend([0xDC70_8000 | (4 * k), 0x007D_0010 | (4 + k) << 8, 0xBF8C_0000]); // global_store_dword v(4+k), v[16:17]
     }
     code.push(0xBF81_0000);
     let program = NativeProgram {
@@ -177,6 +177,7 @@ fn a_typed_view_keeps_its_end_without_the_saturating_sum() {
     let code = 3u32 << 4;
     let word24 = 1 | (code & 0xf) << FORMAT_LOW_SHIFT | (code >> 4) << FORMAT_HIGH_SHIFT;
     set("VICTORY_TYPED_FORMAT", true);
+    set("VICTORY_SASS_SLIM", false);
     for index in [0, 1, 5] {
         let side = |on| {
             set("VICTORY_SAT_FORMS", on);

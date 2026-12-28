@@ -102,7 +102,7 @@ fn the_sampler_comes_from_the_s_sharp() {
     assert!(!entries[0].compare);
     assert_eq!(entries[0].canonical, victory_shader::sampler_state::canonical(sharp, false));
     let at = victory_shader::sampler_spec::values(&entries)[0].1;
-    assert!(at >= victory_shader::sampler_state::DENSE_BASE && at < victory_shader::sampler_state::COMPARE_HALF);
+    assert!((victory_shader::sampler_state::DENSE_BASE..victory_shader::sampler_state::COMPARE_HALF).contains(&at));
     assert_eq!(on.samplers, vec![sharp], "a literal S# is handed to the host");
     // Set 1, binding 1 carries the array.
     let insts = parse(&on.spirv).unwrap();

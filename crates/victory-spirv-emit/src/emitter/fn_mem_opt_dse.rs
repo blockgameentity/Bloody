@@ -21,7 +21,7 @@ pub(super) struct Stats {
     pub(super) dead_vars: usize,
 }
 
-pub(super) fn build_cfg(
+#[allow(clippy::type_complexity)] pub(super) fn build_cfg(
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
     spans: &[Span],
@@ -51,7 +51,7 @@ pub(super) fn build_cfg(
             add(ops[2]);
         } else if sp.op == OP_SWITCH && ops.len() >= 2 {
             add(ops[1]);
-            for pair in ops[2..].chunks_exact(2) {
+            for pair in ops[2..].as_chunks::<2>().0.iter() {
                 add(pair[1]);
             }
         }

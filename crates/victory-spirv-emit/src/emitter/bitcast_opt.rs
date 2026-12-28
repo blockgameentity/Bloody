@@ -792,7 +792,7 @@ fn dedup_bitcasts(
         }
         groups.entry((src, ty)).or_default().push((idx, res));
     }
-    let mut dup_groups: Vec<((u32, u32), Vec<(usize, u32)>)> =
+    #[allow(clippy::type_complexity)] let mut dup_groups: Vec<((u32, u32), Vec<(usize, u32)>)> =
         groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
     if dup_groups.is_empty() {
         return false;
@@ -1687,7 +1687,7 @@ fn retype_phis(
         let mut ok = true;
         let mut cands = [false; 3];
         let mut inc_cnt: HashMap<u32, usize> = HashMap::new();
-        for pair in body[idx].ops[2..].chunks_exact(2) {
+        for pair in body[idx].ops[2..].as_chunks::<2>().0.iter() {
             let (val, pred_lbl) = (pair[0], pair[1]);
             if ix.label_to_blk(pred_lbl).is_none() {
                 ok = false;
@@ -1716,7 +1716,7 @@ fn retype_phis(
                 && ix.inst_blk(ui) == bi
                 && body[ui].op == OP_PHI
                 && body[ui].ops[2..]
-                    .chunks_exact(2)
+                    .as_chunks::<2>().0.iter()
                     .any(|p| p[0] == res && p[1] == my_label)
         });
         ix.for_each_use(res, |ui| {
@@ -1748,7 +1748,7 @@ fn retype_phis(
             let mut gain: i64 = 0;
             let mut seen_bc_saved: HashSet<u32> = HashSet::new();
             let mut seen_edge_cast: HashSet<(u32, u32)> = HashSet::new();
-            for pair in body[idx].ops[2..].chunks_exact(2) {
+            for pair in body[idx].ops[2..].as_chunks::<2>().0.iter() {
                 let (val, pred_lbl) = (pair[0], pair[1]);
                 if val == res {
                     continue;

@@ -206,7 +206,7 @@ fn guarded_samples_merge_the_texel_without_function_storage() {
 }
 
 /// Basic blocks `(label, body_without_label)` of the entry function.
-fn main_blocks(insts: &[(u32, Vec<u32>)]) -> Vec<(u32, &[(u32, Vec<u32>)])> {
+#[allow(clippy::type_complexity)] fn main_blocks(insts: &[(u32, Vec<u32>)]) -> Vec<(u32, &[(u32, Vec<u32>)])> {
     let entry = insts
         .iter()
         .find(|(op, _)| *op == Op::EntryPoint as u32)

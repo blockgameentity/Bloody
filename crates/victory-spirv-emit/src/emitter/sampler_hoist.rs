@@ -199,7 +199,7 @@ fn hoist_spec_samplers(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut triples: Vec<(HoistKey, usize, usize, u32, u32, u32)> = Vec::new();
     // (key, bc_inst_idx, ld_inst_idx, bc_id, ac_id, ld_id)
 
-    for k in fstart + 1..fend {
+    #[allow(clippy::needless_range_loop)] for k in fstart + 1..fend {
         let i = insts[k];
         let o = ops_of(&w, i);
         match i.op {
@@ -388,7 +388,7 @@ fn cse_dom_uc_desc(bytes: &[u8]) -> Option<Vec<u8>> {
             }
             let marks = [ac_undo.len(), ld_undo.len(), ac_id_undo.len(), remap_undo.len()];
             let (_, bs, be) = cfg.blocks[bi];
-            for k in bs..be {
+            #[allow(clippy::needless_range_loop)] for k in bs..be {
                 let i = insts[k];
                 let o = ops_of(&w, i);
                 if i.op == OP_ACCESS_CHAIN && o.len() == 4 {

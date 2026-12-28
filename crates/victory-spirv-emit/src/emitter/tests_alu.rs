@@ -203,7 +203,7 @@ fn a_scalar_load_from_the_programs_own_table_reads_the_code() {
 fn double_arithmetic_works_on_register_pairs() {
     let pair = |reg: u32, value: f64| {
         let bits = value.to_bits();
-        vec![mov(reg, bits as u32), mov(reg + 1, (bits >> 32) as u32)].concat()
+        [mov(reg, bits as u32), mov(reg + 1, (bits >> 32) as u32)].concat()
     };
     let r = run(&[
         pair(0, 1.5),

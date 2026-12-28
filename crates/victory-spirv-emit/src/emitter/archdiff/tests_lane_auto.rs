@@ -21,6 +21,7 @@ fn auto_applies_to_the_program_of_many_mask_questions_only() {
     unsafe {
         std::env::set_var("ARCHDIFF_HASH", "3971f541,8301c3da");
         std::env::set_var("VICTORY_LDS_NO_SKIP", "0");
+        std::env::set_var("VICTORY_PTR_GUARD_HOIST", "0");
     }
     let programs = archive::compute(&data, "", usize::MAX);
     assert_eq!(programs.len(), 2, "both are in the archive");

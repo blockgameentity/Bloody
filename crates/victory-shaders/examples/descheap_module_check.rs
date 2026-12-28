@@ -34,7 +34,7 @@ fn main() {
                 continue;
             };
             let words: Vec<u32> =
-                t.spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                t.spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
             let uses = victory_spirv_emit::emitter::heap_image::module_uses_descriptor_heap(&t.spirv);
             let legacy = victory_vulkan::desc_heap::pipeline::needs_legacy(&words);
             let mut decos = BTreeSet::new();

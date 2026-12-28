@@ -325,8 +325,8 @@ impl Psv {
             n_out = byte(r, 29)? as usize;
             n_pc = byte(r, 30)? as usize;
             p.input_vectors = byte(r, 31)?;
-            for i in 0..4 {
-                p.output_vectors[i] = byte(r, 32 + i)?;
+            for (i, ov) in p.output_vectors.iter_mut().enumerate() {
+                *ov = byte(r, 32 + i)?;
             }
         }
         if info >= 48 {

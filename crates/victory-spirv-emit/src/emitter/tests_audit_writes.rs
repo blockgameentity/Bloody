@@ -110,7 +110,7 @@ pub(super) fn ir_writes(words: &[u32]) -> Option<(&'static str, Vec<Reg>)> {
 /// Every IR-written register of `words` that no sentinel run changed.
 fn unwritten(words: &[u32], writes: &[Reg]) -> Result<Vec<Reg>, &'static str> {
     let mut stuck: Vec<Reg> = writes.to_vec();
-    for round in 0..3 {
+    #[allow(clippy::needless_range_loop)] for round in 0..3 {
         let (mut v, mut s, mut x, mut c) = (vec![], vec![], vec![], vec![]);
         for (i, &val) in [0x4049_0fdb, 0x1234_5678, 7, 0x7f00_0003].iter().enumerate() {
             if !writes.contains(&Reg::S(i as u8)) {

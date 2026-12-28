@@ -49,38 +49,6 @@ fn derive_rem() -> bool {
     std::env::var_os("VICTORY_LIFT_UDIV").is_some_and(|v| v == "mul")
 }
 
-#[cfg(test)]
-pub(crate) mod test_force {
-    use std::cell::Cell;
-    use std::sync::atomic::{AtomicU8, Ordering};
-    static FORCE: AtomicU8 = AtomicU8::new(0);
-    thread_local! {
-        static LOCAL_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
-        static DERIVE_REM: Cell<Option<bool>> = const { Cell::new(None) };
-    }
-    pub fn set(v: Option<bool>) {
-        FORCE.store(v.map_or(0, |b| 1 + u8::from(b)), Ordering::SeqCst);
-    }
-    pub fn get() -> Option<bool> {
-        if let Some(v) = LOCAL_FORCE.with(Cell::get) {
-            return Some(v);
-        }
-        match FORCE.load(Ordering::SeqCst) {
-            0 => None,
-            v => Some(v == 2),
-        }
-    }
-    pub(super) fn set_local(v: Option<bool>) {
-        LOCAL_FORCE.with(|c| c.set(v));
-    }
-    pub(super) fn set_derive_rem(v: Option<bool>) {
-        DERIVE_REM.with(|c| c.set(v));
-    }
-    pub(super) fn get_derive_rem() -> Option<bool> {
-        DERIVE_REM.with(Cell::get)
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Lift {
     n: Arg,
@@ -260,7 +228,7 @@ impl<'a> Emitter<'a> {
 /// Positions `(block, index)` of every instruction of a lifted divide that the emitter does not
 /// write itself (the sequence's `skip` set), in `ir`: the lane reads of an estimate among them
 /// make no exchange.
-pub(crate) fn skipped_sites(ir: &Program, st: &Structured) -> HashSet<(usize, usize)> {
+#[allow(dead_code)] pub(crate) fn skipped_sites(ir: &Program, st: &Structured) -> HashSet<(usize, usize)> {
     Plan::build(ir, st).skip
 }
 
@@ -303,4 +271,36 @@ pub fn unmatched(ir: &Program) -> (Vec<usize>, usize) {
         offs.push(ir.blocks[p.0].insts[p.1].machine.offset);
     }
     (offs, refused)
+}
+
+#[cfg(test)]
+pub(crate) mod test_force {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static FORCE: AtomicU8 = AtomicU8::new(0);
+    thread_local! {
+        static LOCAL_FORCE: Cell<Option<bool>> = const { Cell::new(None) };
+        static DERIVE_REM: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    pub fn set(v: Option<bool>) {
+        FORCE.store(v.map_or(0, |b| 1 + u8::from(b)), Ordering::SeqCst);
+    }
+    pub fn get() -> Option<bool> {
+        if let Some(v) = LOCAL_FORCE.with(Cell::get) {
+            return Some(v);
+        }
+        match FORCE.load(Ordering::SeqCst) {
+            0 => None,
+            v => Some(v == 2),
+        }
+    }
+    pub(super) fn set_local(v: Option<bool>) {
+        LOCAL_FORCE.with(|c| c.set(v));
+    }
+    pub(super) fn set_derive_rem(v: Option<bool>) {
+        DERIVE_REM.with(|c| c.set(v));
+    }
+    pub(super) fn get_derive_rem() -> Option<bool> {
+        DERIVE_REM.with(Cell::get)
+    }
 }

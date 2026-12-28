@@ -74,7 +74,7 @@ pub(crate) fn apply(spirv: &mut Vec<u8>, formats: &[u32], extracts: &[(u32, u32)
 }
 
 /// Unswitches loops until none is left (at most eight rounds).
-pub(crate) fn run(spirv: &[u8], formats: &[u32]) -> (Vec<u8>, Report) {
+#[allow(dead_code)] pub(crate) fn run(spirv: &[u8], formats: &[u32]) -> (Vec<u8>, Report) {
     run_with_extracts(spirv, formats, &[])
 }
 
@@ -84,7 +84,7 @@ pub(crate) fn run_with_extracts(spirv: &[u8], formats: &[u32], extracts: &[(u32,
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return (spirv.to_vec(), report);
     }
-    let mut words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut done: HashSet<u32> = HashSet::new();
     for _ in 0..8 {
         match round(&words, formats, extracts, &mut done) {

@@ -156,7 +156,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         let mut remap: HashMap<u32, u32> = HashMap::new();
         let mut folded_here = 0usize;
 
-        fn assert_fact(
+        #[allow(clippy::too_many_arguments)] fn assert_fact(
             id: u32,
             val: bool,
             bdefs: &HashMap<u32, BoolDef>,
@@ -195,8 +195,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 }
                 (BoolDef::Eq(a, b), true) | (BoolDef::Ne(a, b), false) => {
                     if let Some(&(ty, c)) = cinfo.int_const.get(&b) {
-                        if !eq_const.contains_key(&a) {
-                            eq_const.insert(a, (ty, c));
+                        if let std::collections::hash_map::Entry::Vacant(e) = eq_const.entry(a) {
+                            e.insert((ty, c));
                             undo_eq.push(a);
                         }
                     } else if let Some(&(ty, c)) = cinfo.int_const.get(&a)
@@ -395,13 +395,13 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                                 } else {
                                     taken_lbl
                                 };
-                                for pk in cfg.blocks[mb].1 + 1..cfg.blocks[mb].2 {
+                                #[allow(clippy::needless_range_loop)] for pk in cfg.blocks[mb].1 + 1..cfg.blocks[mb].2 {
                                     let pi = insts[pk];
                                     if pi.op != OP_PHI {
                                         break;
                                     }
                                     let po = ops_of(&w, pi);
-                                    if let Some(pair) = po[2..].chunks_exact(2).find(|p| p[1] == taken_pred) {
+                                    if let Some(pair) = po[2..].as_chunks::<2>().0.iter().find(|p| p[1] == taken_pred) {
                                         remap.insert(po[1], pair[0]);
                                         drop_inst.insert(pk);
                                     }

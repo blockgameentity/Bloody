@@ -115,7 +115,7 @@ pub(super) struct Gate {
     inner: GateInner,
 }
 
-enum GateInner {
+#[allow(clippy::large_enum_variant)] enum GateInner {
     Blood(super::hoist_gate_blood::FastGate),
     Slow(SlowGate),
 }
@@ -237,7 +237,7 @@ impl SlowGate {
         for (b, (_, insts)) in blocks.iter().enumerate() {
             for (k, i) in insts.clone().enumerate() {
                 if i[0] & 0xffff == OP_PHI {
-                    for pair in i[3..].chunks_exact(2) {
+                    for pair in i[3..].as_chunks::<2>().0.iter() {
                         if let (true, Some(&p)) = (def.contains_key(&pair[0]), label.get(&pair[1])) {
                             uses.entry(pair[0]).or_default().push((p, END));
                         }

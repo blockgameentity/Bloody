@@ -394,7 +394,7 @@ impl<'a> Pass<'a> {
             },
             (OP_SELECT, &[_, _, _, a, b]) => of(a).min(of(b)),
             (OP_BITCAST | OP_COPY_OBJECT, &[_, _, a]) => of(a),
-            (OP_PHI, _) => o[2..].chunks_exact(2).map(|e| of(e[0])).min().unwrap_or(0),
+            (OP_PHI, _) => o[2..].as_chunks::<2>().0.iter().map(|e| of(e[0])).min().unwrap_or(0),
             _ => 0,
         }
     }

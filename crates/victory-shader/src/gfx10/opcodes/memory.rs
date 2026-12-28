@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) const DS: &[(u16, &str)] = &[
     (0x000, "ds_add_u32"),
     (0x001, "ds_sub_u32"),

@@ -19,6 +19,8 @@ fn set(name: &str, value: &str) {
 /// The module of `code` before the pass.
 fn module(code: &[u32]) -> Vec<u8> {
     set("VICTORY_GUARD_FLAT", "1");
+    set("VICTORY_GUARD_ROW_SHARE", "0");
+    set("VICTORY_GUARD_RANGE_COALESCE", "0");
     let program = NativeProgram {
         float_mode: None,
         stage: HwStage::Cs,
@@ -49,7 +51,7 @@ fn indexed(offset: u32) -> Vec<u32> {
         0x7E10_0202, 0x7E12_0203, // v[8:9] = s[2:3]
     ];
     for k in 0..4 {
-        code.extend([0xDC70_8000 | 4 * k, 0x007D_0008 | (4 + k) << 8]);
+        code.extend([0xDC70_8000 | (4 * k), 0x007D_0008 | (4 + k) << 8]);
     }
     code.push(0xBF81_0000);
     code
@@ -117,14 +119,15 @@ fn the_rows_of_a_descriptor_share_one_guarded_address() {
 }
 
 #[test]
-fn off_unless_asked_for() {
+fn on_unless_disabled() {
     let old = module(&indexed(0));
-    for (value, on) in [("0", false), ("", false), ("1", true)] {
+    for (value, on) in [("0", false), ("", true), ("1", true)] {
         set("VICTORY_GUARD_ROW_SHARE", value);
         let mut m = old.clone();
         apply(&mut m);
         assert_eq!(m != old, on, "{value:?}");
     }
+    unsafe { std::env::remove_var("VICTORY_GUARD_ROW_SHARE") };
 }
 
 /// `ROW_SHARE_SPV=<dir>`: before and after of every `.spv` in it, validated.

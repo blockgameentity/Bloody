@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) const VOP3: &[(u16, &str)] = &[
     (0x140, "v_mad_legacy_f32"),
     (0x141, "v_mad_f32"),

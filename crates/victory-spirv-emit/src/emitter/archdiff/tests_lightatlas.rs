@@ -51,7 +51,7 @@ pub(super) fn put(base: u64, words: impl Iterator<Item = u32>) {
 /// `n` pseudo-random floats in [0.25, 2.25) from `seed` (sprite records the b22d dump did not
 /// hold): `LA_REC=<seed>` lays them over table1's sprite buffer (+0xc0).
 fn floats(seed: u64, n: usize) -> impl Iterator<Item = u32> {
-    (0..n as u64).map(move |i| (0.25 + (super::fake::mix(seed ^ i * 0x9e37) % 2000) as f32 / 1000.0).to_bits())
+    (0..n as u64).map(move |i| (0.25 + (super::fake::mix(seed ^ (i * 0x9e37)) % 2000) as f32 / 1000.0).to_bits())
 }
 
 #[test]

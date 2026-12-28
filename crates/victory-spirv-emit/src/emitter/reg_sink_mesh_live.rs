@@ -79,7 +79,7 @@ impl Cfg {
                 }
                 OP_SWITCH if t.len() >= 3 => {
                     add(t[2]);
-                    for p in t[3..].chunks_exact(2) {
+                    for p in t[3..].as_chunks::<2>().0.iter() {
                         add(p[1]);
                     }
                 }
@@ -227,8 +227,8 @@ pub(super) struct Liveness {
     pub(super) def_pos: HashMap<u32, (usize, usize)>,
     pub(super) width: HashMap<u32, u32>,
     pub(super) uses: HashMap<u32, Vec<UseSite>>,
-    pub(super) top: Vec<u32>,
-    pub(super) end: Vec<u32>,
+    #[allow(dead_code)] pub(super) top: Vec<u32>,
+    #[allow(dead_code)] pub(super) end: Vec<u32>,
     pub(super) peak: Vec<u32>,
     pub(super) live_top: Vec<Vec<u32>>,
 }
@@ -268,7 +268,7 @@ impl Liveness {
             }
             for (ii, iw) in b.insts.iter().enumerate() {
                 if (iw[0] & 0xffff) == OP_PHI {
-                    for pair in iw[3..].chunks_exact(2) {
+                    for pair in iw[3..].as_chunks::<2>().0.iter() {
                         let (val, plbl) = (pair[0], pair[1]);
                         if def_pos.contains_key(&val)
                             && let Some(&pb) = lbl_to_bi.get(&plbl)
@@ -503,9 +503,7 @@ pub(super) fn choose_targets(
     for &u in late {
         let cu = cfg.clamp_to_depth(def_b, u.eff_blk);
         // Assign to the first root dominating `cu` (roots are mutually non-dominating).
-        let Some(g) = groups.iter_mut().find(|(r, _)| cfg.dominates(*r, cu)) else {
-            return None;
-        };
+        let g = groups.iter_mut().find(|(r, _)| cfg.dominates(*r, cu))?;
         g.1.push(u);
     }
     groups.retain(|(_, us)| !us.is_empty());

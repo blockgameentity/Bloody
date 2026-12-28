@@ -216,7 +216,7 @@ fn a_barrier_behind_a_word_the_program_stores_is_refused() {
 #[test]
 fn a_block_with_an_lds_barrier_is_not_copied() {
     let join = super::tests_lds_no_skip::shared_join();
-    let words: Vec<u32> = join.code.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = join.code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let p = behind(&[], &words[..words.len() - 1]);
     let (on, missed) = lifted(&p);
     assert!(missed.is_empty(), "{missed:?}");

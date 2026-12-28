@@ -36,7 +36,7 @@ use std::rc::Rc;
 
 use victory_shader::RootType;
 use victory_shader::io;
-use victory_shader::ir::{self, Reg};
+use victory_shader::ir::{self};
 use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use victory_vulkan::capture::Opened;
 use victory_vulkan::capture::model::memory_section;

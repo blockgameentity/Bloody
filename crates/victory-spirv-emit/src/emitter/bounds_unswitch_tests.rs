@@ -577,7 +577,7 @@ fn min_pct_skips_sparse_loops_and_keeps_dense_ones() {
     }
     let mut sparse = module(4, false, &pad);
     // Bump header bound past our padded IDs.
-    let mut w: Vec<u32> = sparse.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut w: Vec<u32> = sparse.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     w[3] = w[3].max(next);
     sparse = to_bytes(&w);
     assert_eq!(validate(&sparse), None);

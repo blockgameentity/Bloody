@@ -16,7 +16,7 @@ use victory_vulkan::capture::{CmdRec, Opened};
 /// The compute ring offset in force at `(sub, cmd)` (`ARCHDIFF_GRAPHICS=1`: the graphics one).
 fn ring_at(open: &Opened<File>, sub: usize, cmd: usize) -> Option<u64> {
     let meta = &open.meta;
-    let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
+    let _want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     let (mut ring, mut off, mut dynamic) = (None, None, None);
     let want = std::env::var_os("ARCHDIFF_GRAPHICS").is_none();
     for c in open.submissions.get(sub)?.iter().take(cmd) {
@@ -67,7 +67,7 @@ fn capture_slots() {
     }
     let ring = ring_at(&open, sub, cmd).expect("no ring offset before the command");
     let whole = open.blob(&meta.ring.first().expect("a ring in the capture").section).expect("ring blob");
-    let block: Vec<u64> = whole[ring as usize..(ring as usize + 1024).min(whole.len())].chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let block: Vec<u64> = whole[ring as usize..(ring as usize + 1024).min(whole.len())].as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     println!("submission {sub} command {cmd}: {}; ring offset {ring:#x}; block 0..8 {:x?}", open.submissions[sub][cmd].name(), &block[..8.min(block.len())]);
     // `ARCHDIFF_BLOCK=<i>,<j>,...`: more block slots (60 = the resource heap base, 64.. = packed root constants).
     for i in std::env::var("ARCHDIFF_BLOCK").unwrap_or_default().split(',').filter_map(|s| s.trim().parse::<usize>().ok()) {
@@ -110,7 +110,7 @@ fn capture_slots() {
         let n: usize = n.parse().expect("bytes");
         match read(at, n) {
             Some(b) => {
-                let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+                let w: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
                 for (i, row) in w.chunks(8).enumerate() {
                     println!("  raw {:#x}: {row:08x?}", at + i as u64 * 32);
                 }
@@ -130,7 +130,7 @@ fn capture_slots() {
             println!("  block[{slot}]={base:#x} +{off:#x}: not in a captured range");
             continue;
         };
-        let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let w: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let enc = w[6];
         let tex = enc % crate::emitter::SAMPLED_COUNT; // placed ring slots are 131072 and up
         let view = if uav { storage.get(&tex).map(|v| (*v, -1)) } else { sampled.get(&tex).copied() };
@@ -260,7 +260,7 @@ fn capture_slot_users() {
                 CmdRec::Dispatch { .. } | CmdRec::DispatchIndirect { .. } | CmdRec::Draw { .. } | CmdRec::DrawIndexed { .. } | CmdRec::DrawMeshTasksIndirect { .. } => {
                     let Some(r) = ring else { continue };
                     let Some(slice) = whole.get(r as usize..r as usize + 40) else { continue };
-                    for (bs, p) in slice.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).enumerate() {
+                    for (bs, p) in slice.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).enumerate() {
                         let Some(i) = ranges.partition_point(|x| x.0 <= p).checked_sub(1) else { continue };
                         let (base, len, section) = ranges[i].clone();
                         if p >= base + len {
@@ -435,7 +435,7 @@ fn capture_image_texels() {
             continue;
         };
         let bytes = open.blob(name).expect("blob");
-        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let nonzero = words.iter().filter(|&&x| x != 0).count();
         println!(": {} B, {nonzero} of {} words non-zero", bytes.len(), words.len());
         // `ARCHDIFF_RAW=<dir>`: the bytes as `<handle>-<fmt>.raw`, for `magick -size WxH gray:`.
@@ -452,7 +452,7 @@ fn capture_image_texels() {
                 *hist.entry(v).or_default() += 1;
             }
             let mut top: Vec<_> = hist.into_iter().collect();
-            top.sort_by(|a, b| b.1.cmp(&a.1));
+            top.sort_by_key(|a| std::cmp::Reverse(a.1));
             println!("  {} distinct; top {:x?}", top.len(), &top[..top.len().min(20)]);
         }
     }

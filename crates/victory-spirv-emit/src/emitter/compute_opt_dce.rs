@@ -50,7 +50,7 @@ pub(super) fn inst_slice_mut<'a>(
     }
 }
 
-pub(super) fn build_cfg(
+#[allow(clippy::too_many_arguments)] pub(super) fn build_cfg(
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
     words: &[u32],
@@ -126,7 +126,7 @@ pub(super) fn prune_folded_branches(
                 }
                 if op == OP_PHI && ops.len() >= 2 {
                     return !ops[2..]
-                        .chunks_exact(2)
+                        .as_chunks::<2>().0.iter()
                         .any(|p| label_to_blk.get(&p[1]).is_some_and(|&pb| nreach[pb] && nsucc[pb].contains(&bi)));
                 }
                 false
@@ -154,7 +154,7 @@ pub(super) fn prune_folded_branches(
             }
             let mut nphi = vec![0u32, ops[0], ops[1]];
             let orig_pairs = (ops.len() - 2) / 2;
-            for p in ops[2..].chunks_exact(2) {
+            for p in ops[2..].as_chunks::<2>().0.iter() {
                 if let Some(&pb) = label_to_blk.get(&p[1]) && nreach[pb] && nsucc[pb].contains(&bi) {
                     nphi.push(p[0]);
                     nphi.push(p[1]);
@@ -208,7 +208,7 @@ pub(super) fn run_dce(
     let mut changed = false;
     let (mut def_inst, mut use_count) = (vec![usize::MAX; orig_bound], vec![0u32; orig_bound]);
     for &(fs, fe) in safe_funcs {
-        for idx in fs + 1..fe {
+        #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
             if dead[idx] {
                 continue;
             }
@@ -219,7 +219,7 @@ pub(super) fn run_dce(
             visit_value_uses(op as u16, ops, |u| if (u as usize) < orig_bound { use_count[u as usize] += 1; });
         }
         let mut dce = VecDeque::new();
-        for idx in fs + 1..fe {
+        #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
             if dead[idx] {
                 continue;
             }
@@ -277,7 +277,7 @@ pub(super) fn assemble_module(
         }
     }
     let mut pending_used = HashSet::new();
-    for idx in first_fn..spans.len() {
+    #[allow(clippy::needless_range_loop)] for idx in first_fn..spans.len() {
         if dead[idx] {
             continue;
         }

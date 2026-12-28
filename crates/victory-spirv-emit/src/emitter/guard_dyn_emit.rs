@@ -220,7 +220,7 @@ pub(super) fn emit_chain(
         }
         let mut words = w[ins.at..ins.at + ins.len].to_vec();
         if idx == first_merge_phi_idx && ins.op == OP_PHI {
-            for pair in words[3..].chunks_exact_mut(2) {
+            for pair in words[3..].as_chunks_mut::<2>().0.iter_mut() {
                 if pair[1] == first_hdr_lbl {
                     pair[1] = slow_lbl;
                 }
@@ -229,7 +229,7 @@ pub(super) fn emit_chain(
             // The final merge tail can itself dispatch on a loaded value.
             // Rewrite its switch selector just like users in later blocks.
             if ins.op == OP_PHI {
-                for pair in words[3..].chunks_exact_mut(2) {
+                for pair in words[3..].as_chunks_mut::<2>().0.iter_mut() {
                     if pair[1] == last_merge_lbl {
                         pair[1] = done_lbl;
                     }

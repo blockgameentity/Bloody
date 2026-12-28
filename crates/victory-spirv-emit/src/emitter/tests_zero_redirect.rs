@@ -52,7 +52,7 @@ fn wide(offset: u32) -> Vec<u32> {
     ];
     for k in 0..4 {
         // global_store_dword v[8:9], v(4 + k) offset 4k; v10 = s(12 + k), stored at 16 + 4k.
-        code.extend([0xDC70_8000 | 4 * k, 0x007D_0008 | (4 + k) << 8]);
+        code.extend([0xDC70_8000 | (4 * k), 0x007D_0008 | (4 + k) << 8]);
         code.push(0x7E14_020C + k);
         code.extend([0xDC70_8010 + 4 * k, 0x007D_0A08]);
         code.push(0xBF8C_0000);

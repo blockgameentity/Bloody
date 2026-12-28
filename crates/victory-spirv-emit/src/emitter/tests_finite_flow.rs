@@ -80,7 +80,7 @@ fn bounded_arithmetic_and_sin_cos_lift_exact() {
 }
 
 trait FiniteBits {
-    fn is_finite_bits(self) -> bool;
+    #[allow(clippy::wrong_self_convention)] fn is_finite_bits(self) -> bool;
 }
 impl FiniteBits for u32 {
     fn is_finite_bits(self) -> bool {
@@ -106,7 +106,7 @@ fn min_max_and_med3_clamp_unknown_operands_and_lift() {
             assert_eq!(local_counts()[1] - before[1], 1, "clamped unknown pair must lift ({x:#x}, {y:#x})");
             let fx = f32::from_bits(x) * 1.0;
             let fy = f32::from_bits(y) * 1.0;
-            let a = fx.min(1.0).max(0.0);
+            #[allow(clippy::manual_clamp)] let a = fx.min(1.0).max(0.0);
             let c = if fy.is_nan() { 0.0 } else { fy.clamp(0.0, 1.0) };
             let denorm = (a != 0.0 && a.abs() < f32::MIN_POSITIVE) || (c != 0.0 && c.abs() < f32::MIN_POSITIVE);
             let want = if denorm { (a * c + 0.0).to_bits() } else { expansion(a, c).to_bits() };

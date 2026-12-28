@@ -27,7 +27,7 @@ struct Spv {
 
 impl Spv {
     fn parse(bytes: &[u8]) -> Option<Spv> {
-        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         if words.len() < 6 || words[0] != 0x0723_0203 {
             return None;
         }
@@ -181,13 +181,11 @@ fn facts(spirv: &[u8]) -> Option<Facts> {
     }
     for &(h, b) in &backs {
         for (id, d) in &def {
-            if *d < h {
-                if let Some(l) = last.get_mut(id) {
-                    if *l >= h && *l < b {
+            if *d < h
+                && let Some(l) = last.get_mut(id)
+                    && *l >= h && *l < b {
                         *l = b;
                     }
-                }
-            }
         }
     }
     let mut delta = vec![0i32; pos + 2];
@@ -273,8 +271,8 @@ fn main() {
         }
     }
     println!(
-        "{:<16} {:>6} {:<44} {:>4} {:>9} {:>6} {:>7} {:>5} {:>7} {:<14} {:<14} {:<16} {:>6} {:>5} {}",
-        "hash", "ms/fr", "name", "wave", "group", "ldsHdr", "ldsSpv", "vgpr", "estLive", "fold direct", "fold indirect", "fold subgroup", "KiB", "disp", "subgroup ops / barriers / atomics"
+        "{:<16} {:>6} {:<44} {:>4} {:>9} {:>6} {:>7} {:>5} {:>7} {:<14} {:<14} {:<16} {:>6} {:>5} subgroup ops / barriers / atomics",
+        "hash", "ms/fr", "name", "wave", "group", "ldsHdr", "ldsSpv", "vgpr", "estLive", "fold direct", "fold indirect", "fold subgroup", "KiB", "disp"
     );
     for (h, ms, name) in &want {
         let path = std::path::Path::new(&dir).join(&h[..2]).join(format!("{h}.zst"));

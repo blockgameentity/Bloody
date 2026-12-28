@@ -530,10 +530,7 @@ impl<'a> Emitter<'a> {
 
     fn dword_ok_strict(&mut self, b: &mut Builder, bound: &mut Bound, k: u8) -> Option<Id> {
         if k == 0 {
-            let raw = match bound.raw.as_mut() {
-                Some(raw) => Some(self.raw_ok(b, raw, DWORD)),
-                None => None,
-            };
+            let raw = bound.raw.as_mut().map(|raw| self.raw_ok(b, raw, DWORD));
             return self.join(b, bound.all, raw);
         }
         let raw = bound.raw.as_mut()?;

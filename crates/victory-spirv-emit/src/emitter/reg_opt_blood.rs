@@ -163,8 +163,8 @@ pub(super) fn cfg_forward(
                         e.2 = ops[1];
                     }
                 }
-            } else if sp.op == OP_LOAD && ops.len() >= 3 {
-                if let Some(&k) = var_dense.get(&ops[2]) {
+            } else if sp.op == OP_LOAD && ops.len() >= 3
+                && let Some(&k) = var_dense.get(&ops[2]) {
                     let ti = touch_idx[k];
                     if ti == NONE_U32 {
                         touch_idx[k] = blk_touch.len() as u32;
@@ -179,7 +179,6 @@ pub(super) fn cfg_forward(
                         var_qs[k].push(bi as u32);
                     }
                 }
-            }
         }
         for &(k, kill, gv) in &blk_touch {
             touch_idx[k] = NONE_U32;
@@ -278,12 +277,11 @@ pub(super) fn cfg_forward(
                     cur_val[k] = res;
                     cur_gen[k] = epoch;
                 }
-            } else if sp.op == OP_STORE && ops.len() >= 2 {
-                if let Some(&k) = var_dense.get(&ops[0]) {
+            } else if sp.op == OP_STORE && ops.len() >= 2
+                && let Some(&k) = var_dense.get(&ops[0]) {
                     cur_val[k] = resolve(alias, ops[1]);
                     cur_gen[k] = epoch;
                 }
-            }
         }
     }
     true
@@ -365,12 +363,11 @@ pub(super) fn cfg_dead_stores(
                     evt_kind_var.push(0x8000_0000 | d as u32);
                     evt_inst.push(idx as u32);
                 }
-            } else if sp.op == OP_LOAD && ops.len() >= 3 {
-                if let Some(&d) = var_dense.get(&ops[2]) {
+            } else if sp.op == OP_LOAD && ops.len() >= 3
+                && let Some(&d) = var_dense.get(&ops[2]) {
                     evt_kind_var.push(d as u32);
                     evt_inst.push(idx as u32);
                 }
-            }
         }
     }
     blk_evt_off.push(evt_kind_var.len() as u32);

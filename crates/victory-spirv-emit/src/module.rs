@@ -687,7 +687,7 @@ impl Module {
     /// push constant because Vulkan only guarantees 128 bytes of push
     /// constant, and the title's layouts are larger; a runtime array has no
     /// such limit and the host binds it once per pipeline.
-    pub fn parameters(&mut self, count: u32) -> Variable {
+    pub fn parameters(&mut self, _count: u32) -> Variable {
         // 64-bit dwords: a console address is turned into a host *device*
         // address, and a Vulkan device address is 64 bits wide. A block of
         // `u32` made every `OpConvertUToPtr` illegal under

@@ -11,11 +11,10 @@ fn main() {
         .par_iter()
         .filter_map(|s| {
             let bytes = s.bytes()?;
-            if let Ok(only) = std::env::var("ONLY") {
-                if names::hash16(&bytes) != only {
+            if let Ok(only) = std::env::var("ONLY")
+                && names::hash16(&bytes) != only {
                     return None;
                 }
-            }
             let c = Container::parse(&bytes).ok()?;
             if std::env::var_os("VICTORY_UDIV_WHY").is_some() { eprintln!("== {}", names::hash16(&bytes)); }
             let progs = native_programs(c.part(FourCC::DXIL)?.data).ok()?;

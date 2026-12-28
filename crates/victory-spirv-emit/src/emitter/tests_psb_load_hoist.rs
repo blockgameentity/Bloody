@@ -12,11 +12,10 @@ fn count_psb_loads(bytes: &[u8]) -> usize {
         let o = &w[i.at + 1..i.at + i.len];
         if i.op == op_ptr && o.len() == 3 && o[1] == 5349 {
             psb_tys.insert(o[0]);
-        } else if let Some(&ty) = o.first() && psb_tys.contains(&ty) {
-            if let Some(id) = o.get(1) {
+        } else if let Some(&ty) = o.first() && psb_tys.contains(&ty)
+            && let Some(id) = o.get(1) {
                 psb_ptrs.insert(*id);
             }
-        }
     }
     insts
         .iter()
@@ -54,9 +53,9 @@ fn validate(bytes: &[u8], label: &str) {
 }
 
 #[test]
-fn default_off() {
+fn default_on() {
     if std::env::var_os("VICTORY_PSB_LOAD_HOIST").is_none() {
-        assert!(!enabled());
+        assert!(enabled());
     }
 }
 

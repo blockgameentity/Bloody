@@ -45,7 +45,7 @@ fn module() -> Vec<u8> {
     ];
     for k in 0..4 {
         // v10 = s(20 + k); global_store_dword v[8:9], v10 offset 4k
-        code.extend([0x7E14_0214 + k, 0xDC70_8000 | 4 * k, 0x007D_0A08, 0xBF8C_0000]);
+        code.extend([0x7E14_0214 + k, 0xDC70_8000 | (4 * k), 0x007D_0A08, 0xBF8C_0000]);
     }
     code.push(0xBF81_0000);
     let program = NativeProgram {

@@ -86,7 +86,7 @@ const MAX_GROUP: u32 = 1024;
 /// (`waves_wanted`) a whole number of them, each console wave being 64 consecutive invocations
 /// of `LocalInvocationIndex` (two host subgroups) that exchange among themselves.
 fn group_size_ok(size: u32) -> bool {
-    size == wave::CONSOLE_WAVE || (waves_wanted() && size % wave::CONSOLE_WAVE == 0 && size <= MAX_GROUP)
+    size == wave::CONSOLE_WAVE || (waves_wanted() && size.is_multiple_of(wave::CONSOLE_WAVE) && size <= MAX_GROUP)
 }
 
 /// `VICTORY_LANE_EXACT_WAVES` (keyed, default on, `=0` = old): the exact plan also covers wave64

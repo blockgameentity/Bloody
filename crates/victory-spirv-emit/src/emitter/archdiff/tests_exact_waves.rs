@@ -249,7 +249,7 @@ fn the_far_skip_shadow_writers_get_their_exchanges() {
         if let Some(reason) = crate::validate::validate(&m.spirv).reason() {
             panic!("spirv-val: {reason}");
         }
-        let words: Vec<u32> = m.spirv.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let words: Vec<u32> = m.spirv.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
         let (mut at, mut n) = (5, 0);
         while at < words.len() {
             n += usize::from(words[at] & 0xFFFF == 224); // OpControlBarrier

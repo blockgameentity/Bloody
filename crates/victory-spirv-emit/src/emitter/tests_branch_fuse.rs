@@ -270,9 +270,9 @@ fn no_access_crosses_a_barrier() {
 }
 
 #[test]
-fn switch_is_default_off() {
+fn switch_is_default_on() {
     let base = (1..50).map(|s| chain(&mut Rng(s), PLAIN)).find(|m| run(m).is_some()).unwrap();
-    for (value, changes) in [(None, false), (Some("0"), false), (Some("1"), true)] {
+    for (value, changes) in [(None, true), (Some("0"), false), (Some("1"), true)] {
         // SAFETY: nextest runs each test in its own process.
         unsafe {
             match value {
@@ -284,6 +284,7 @@ fn switch_is_default_off() {
         branch_fuse::apply(&mut m);
         assert_eq!(m != base, changes, "{value:?}");
     }
+    unsafe { std::env::remove_var("VICTORY_BRANCH_FUSE") };
 }
 
 /// The module of a cache entry: its words up to the last `OpFunctionEnd`, before the entry's own fields.

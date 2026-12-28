@@ -63,7 +63,7 @@ fn main() {
                 folded += 1;
                 e.1 += 1;
                 // Atomics and loops: a spin on a flag another (folded-together) workgroup sets.
-                let words: Vec<u32> = c.spirv.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                let words: Vec<u32> = c.spirv.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
                 let (mut at, mut atomics, mut loops) = (5, 0, 0);
                 while at < words.len() {
                     let (op, n) = (words[at] & 0xffff, (words[at] >> 16) as usize);

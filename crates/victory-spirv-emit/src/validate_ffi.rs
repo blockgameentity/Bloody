@@ -163,8 +163,8 @@ pub(crate) fn validate(spirv: &[u8], version: u32) -> Option<Validity> {
     }
     // The words need 4-byte alignment, which a byte slice does not promise.
     let words: Vec<u32> = spirv
-        .chunks_exact(4)
-        .map(|w| u32::from_le_bytes(w.try_into().expect("four bytes")))
+        .as_chunks::<4>().0.iter()
+        .map(|w| u32::from_le_bytes(*w))
         .collect();
     let slot = match version {
         0x0001_0400..=0x0001_0500 => 1,

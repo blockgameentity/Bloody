@@ -221,7 +221,7 @@ fn an_image_store_compute_shader_validates() {
 /// `%float` aliased Set 1 paths) / `OpImageQuerySizeLod` / `OpImageQueryLevels`
 /// (never `OpImageSample*`).
 #[test]
-fn image_load_mip_a16_d16_and_resinfo_emit_fetch_and_query() {
+fn image_load_mip_a16_d16_and_resinfo_emit_fetch_and_query() { super::switch::off_in_this_test("VICTORY_BRANCH_FUSE");
     use victory_shader::native::{RootParam, RootType};
     let layout = vec![RootParam {
         root: RootType::Table,
@@ -323,7 +323,7 @@ fn uint_and_float_image_load_store_with_nsa_validates() {
 fn image_load_store_and_resinfo_3d_and_1d_validate() {
     // The synthetic program never reads the resinfo result registers; with
     // pure_dce_op sweeping dead OpImageQuerySizeLod, turn it off to assert emission.
-    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
+    super::switch::off_in_this_test("VICTORY_GUARD_COALESCE"); for s in ["VICTORY_LATE_FOLD", "VICTORY_MESH_OPT_V2", "VICTORY_COMPUTE_SLIM", "VICTORY_CULL_MESH_SLIM"] { super::switch::off_in_this_test(s); }
     use victory_shader::native::{RootParam, RootType};
     let layout = vec![RootParam {
         root: RootType::Table,

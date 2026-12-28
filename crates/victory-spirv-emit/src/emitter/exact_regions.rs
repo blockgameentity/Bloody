@@ -27,7 +27,6 @@
 use std::collections::{HashMap, HashSet};
 
 use victory_shader::ShaderError;
-use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::io::Io;
 use victory_shader::ir::{Program, Reg, Value};
 use victory_shader::native::NativeProgram;

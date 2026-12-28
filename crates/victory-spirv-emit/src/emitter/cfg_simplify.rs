@@ -63,7 +63,7 @@ fn switch_targets(o: &[u32]) -> Vec<u32> {
     }
     let mut out = Vec::with_capacity(1 + (o.len() - 2) / 2);
     out.push(o[1]);
-    for pair in o[2..].chunks_exact(2) {
+    for pair in o[2..].as_chunks::<2>().0.iter() {
         out.push(pair[1]);
     }
     out
@@ -120,7 +120,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
                         protected.insert(o[1]);
                     }
                     OP_PHI if o.len() >= 4 => {
-                        for pair in o[2..].chunks_exact(2) {
+                        for pair in o[2..].as_chunks::<2>().0.iter() {
                             phi_preds_of_lbl.insert(pair[1]);
                         }
                     }
@@ -244,7 +244,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
                             o[1] = nd;
                             threaded = true;
                         }
-                        for pair in o[2..].chunks_exact_mut(2) {
+                        for pair in o[2..].as_chunks_mut::<2>().0.iter_mut() {
                             let nc = chase(pair[1]);
                             if nc != pair[1] {
                                 pair[1] = nc;
@@ -295,7 +295,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
         let mut phi_lbl_owners: HashMap<u32, Vec<usize>> = HashMap::new(); // pred_lbl -> phi inst indices
         let mut phi_sets: HashMap<usize, HashSet<u32>> = HashMap::new();
         for &(_, bs, be) in &blocks {
-            for idx in bs + 1..be {
+            #[allow(clippy::needless_range_loop)] for idx in bs + 1..be {
                 let inst = insts[idx];
                 if inst.op != OP_PHI {
                     break;
@@ -303,7 +303,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
                 let o = ops_of(&w, inst);
                 if o.len() >= 4 {
                     let mut set = HashSet::new();
-                    for pair in o[2..].chunks_exact(2) {
+                    for pair in o[2..].as_chunks::<2>().0.iter() {
                         set.insert(pair[1]);
                         phi_lbl_owners.entry(pair[1]).or_default().push(idx);
                     }
@@ -353,7 +353,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
             // Single-pred OpPhis at top of B fold directly to their value operand.
             let mut local_phis: Vec<(usize, u32, u32)> = Vec::new();
             let mut phi_bad = false;
-            for idx in b_bs + 1..b_be {
+            #[allow(clippy::needless_range_loop)] for idx in b_bs + 1..b_be {
                 let inst = insts[idx];
                 if inst.op != OP_PHI {
                     break;
@@ -383,7 +383,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
                 for &pi in owners {
                     let pinst = insts[pi];
                     let po = &mut w[pinst.at + 1..pinst.at + pinst.len];
-                    for pair in po[2..].chunks_exact_mut(2) {
+                    for pair in po[2..].as_chunks_mut::<2>().0.iter_mut() {
                         if pair[1] == b_lbl {
                             pair[1] = a_lbl;
                         }

@@ -40,7 +40,7 @@ pub(super) fn inst_uses_sw(op: u32, ops: &[u32]) -> Option<Vec<u32>> {
         let mut out = Vec::with_capacity(2 + (ops.len() - 2) / 2);
         out.push(ops[0]);
         out.push(ops[1]);
-        for pair in ops[2..].chunks_exact(2) {
+        for pair in ops[2..].as_chunks::<2>().0.iter() {
             out.push(pair[1]);
         }
         return Some(out);
@@ -55,7 +55,7 @@ fn rewrite_uses_sw(op: u32, ops: &mut [u32], mut rewrite: impl FnMut(u32) -> u32
         }
         ops[0] = rewrite(ops[0]);
         ops[1] = rewrite(ops[1]);
-        for pair in ops[2..].chunks_exact_mut(2) {
+        for pair in ops[2..].as_chunks_mut::<2>().0.iter_mut() {
             pair[1] = rewrite(pair[1]);
         }
         return true;
@@ -102,8 +102,8 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
         return None;
     }
     let mut words: Vec<u32> = spirv
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     if words[0] != victory_spirv::MAGIC {
         return None;
@@ -298,7 +298,7 @@ fn opt_fn(
     let mut label_to_blk: HashMap<u32, usize> = HashMap::default();
     let mut vars: Vec<u32> = Vec::new();
     let mut var_dense: HashMap<u32, usize> = HashMap::default();
-    for idx in fs + 1..fe {
+    #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
         let sp = spans[idx];
         if sp.op == OP_LABEL {
             if let Some(last) = blocks.last_mut() {
@@ -384,9 +384,7 @@ fn opt_fn(
                 in_state(b, &entry_init, &preds[b], &visited, &state_out, &def_blk, &idom, &mut cur);
                 let off = b * nv;
                 for k in 0..nv {
-                    if blk_kill[off + k] {
-                        cur[k] = blk_gen[off + k];
-                    } else if cur[k] == BOT && blk_gen[off + k] != 0 {
+                    if blk_kill[off + k] || (cur[k] == BOT && blk_gen[off + k] != 0) {
                         cur[k] = blk_gen[off + k];
                     }
                 }

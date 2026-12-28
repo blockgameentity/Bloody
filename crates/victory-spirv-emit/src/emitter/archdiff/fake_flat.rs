@@ -25,7 +25,7 @@ fn word(page: u64) -> u32 {
     match holes() {
         _ if page == 0 => 0,
         0 => i32::MAX as u32,
-        n if mix % n == 0 => 0,
+        n if mix.is_multiple_of(n) => 0,
         n if mix % n == 1 => 256,
         _ => i32::MAX as u32,
     }

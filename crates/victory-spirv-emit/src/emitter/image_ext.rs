@@ -203,6 +203,12 @@ pub(super) fn cube_layer_ref(z: f32) -> f32 {
     z - 2.0 * (z * 0.125).floor()
 }
 
+/// Whether a plain 2D sample reads a 2D-array-stamped descriptor's first layer
+/// ([`Emitter::with_sample_alias`]); `VICTORY_ARRAY_AS_2D=0` = the stand-in, as before.
+pub(crate) fn array_as_2d() -> bool {
+    std::env::var_os("VICTORY_ARRAY_AS_2D").is_none_or(|v| v != "0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::cube_layer_ref;
@@ -222,10 +228,4 @@ mod tests {
             assert_eq!(cube_layer_ref(face as f32), face as f32);
         }
     }
-}
-
-/// Whether a plain 2D sample reads a 2D-array-stamped descriptor's first layer
-/// ([`Emitter::with_sample_alias`]); `VICTORY_ARRAY_AS_2D=0` = the stand-in, as before.
-pub(crate) fn array_as_2d() -> bool {
-    std::env::var_os("VICTORY_ARRAY_AS_2D").is_none_or(|v| v != "0")
 }

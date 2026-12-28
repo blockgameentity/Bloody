@@ -432,7 +432,7 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
 }
 
 /// Builds `(blocks, dom_children)` in strict O(N) time and memory (no O(N²) bitsets).
-pub(super) fn build_dom_children(
+#[allow(clippy::type_complexity)] pub(super) fn build_dom_children(
     w: &[u32],
     insts: &[Inst],
     start: usize,
@@ -480,7 +480,7 @@ pub(super) fn build_dom_children(
             }
             OP_SWITCH if o.len() >= 2 => {
                 add(o[1]);
-                for pair in o[2..].chunks_exact(2) {
+                for pair in o[2..].as_chunks::<2>().0.iter() {
                     add(pair[1]);
                 }
             }

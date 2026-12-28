@@ -130,7 +130,7 @@ pub(crate) fn count_enabled() -> bool {
 impl<'a> Emitter<'a> {
     /// Declares the guard into `module` when the switch is set, and leaves
     /// the emitter without one when it is not.
-    pub(crate) fn declare_ptr_check(&mut self, module: &mut Module) {
+    pub(crate) fn declare_ptr_check(&mut self, _module: &mut Module) {
         if !enabled() {
             self.ptr_check = None;
             return;
@@ -153,7 +153,7 @@ impl<'a> Emitter<'a> {
     /// `VICTORY_PTR_CHECK` is on, so an unguarded run's slot holds whatever the
     /// title left there — which is why the null test in `ptr_check_admits`
     /// matters: a zero table refuses every access instead of dereferencing.
-    pub(super) fn table_address(&mut self, b: &mut Builder, check: PtrCheck) -> Id {
+    pub(super) fn table_address(&mut self, b: &mut Builder, _check: PtrCheck) -> Id {
         let Some(block) = self.parameters else {
             // No parameter block in this program: nothing can have published a
             // table, so the guard's null test refuses everything.

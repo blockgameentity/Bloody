@@ -22,7 +22,7 @@ const ATOMIC_ISUB: u16 = 235;
 fn int(n: u32) -> u32 {
     128 + n
 }
-fn v(n: u32) -> u32 {
+#[allow(dead_code)] fn v(n: u32) -> u32 {
     256 + n
 }
 fn vop1_mov(dst: u32, src: u32) -> u32 {

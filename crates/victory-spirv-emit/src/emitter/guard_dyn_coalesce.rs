@@ -105,7 +105,7 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
                         *val_uses.entry(o[0]).or_default() += 1;
                     }
                     OP_PHI if o.len() >= 4 => {
-                        for pair in o[2..].chunks_exact(2) {
+                        for pair in o[2..].as_chunks::<2>().0.iter() {
                             *val_uses.entry(pair[0]).or_default() += 1;
                             *phi_refs.entry(pair[1]).or_default() += 1;
                             *refs.entry(pair[1]).or_default() += 1;
@@ -114,7 +114,7 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
                     OP_SWITCH if o.len() >= 2 => {
                         *val_uses.entry(o[0]).or_default() += 1;
                         pinned.insert(o[1]);
-                        for pair in o[2..].chunks_exact(2) {
+                        for pair in o[2..].as_chunks::<2>().0.iter() {
                             pinned.insert(pair[1]);
                         }
                     }
@@ -397,7 +397,7 @@ pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
                     let sep_end = m_be - 2;
                     let mut tmp_seps = Vec::new();
                     let mut ok_seps = true;
-                    for idx in cur_after..sep_end {
+                    #[allow(clippy::needless_range_loop)] for idx in cur_after..sep_end {
                         let ins = insts[idx];
                         if !is_hoistable_sep(ins.op) {
                             ok_seps = false;

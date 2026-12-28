@@ -170,7 +170,7 @@ fn a_table_cbv_is_read_through_a_heap_buffer() {
 #[test]
 fn heap_form_carries_sampler_state() {
     use super::heap_image::{SAMPLER_STATE_IN_HEAP_FORM, form_allowed};
-    assert!(SAMPLER_STATE_IN_HEAP_FORM);
+    const _: () = assert!(SAMPLER_STATE_IN_HEAP_FORM);
     assert!(form_allowed(true, true));
     assert!(!form_allowed(false, true));
 }
@@ -181,7 +181,7 @@ fn heap_form_carries_sampler_state() {
 fn a_literal_sharp_is_a_named_heap_slot_constant() {
     let spv = translate_with(program_with(1, true), true, true);
     assert!(module_uses_descriptor_heap(&spv));
-    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let e = victory_shader::sampler_spec::entries(&words);
     assert_eq!(e.len(), 1, "one literal S#");
     assert_eq!(e[0].spec_id, 0);
@@ -196,7 +196,7 @@ fn a_literal_sharp_is_a_named_heap_slot_constant() {
 fn a_table_sharp_is_hashed_to_a_sampler_heap_slot() {
     let spv = translate_with(program(1), true, true);
     assert!(module_uses_descriptor_heap(&spv));
-    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     assert!(victory_shader::sampler_spec::entries(&words).is_empty());
     assert!(count(&spv, Op::UMod) >= 1, "bucket % hashed slots");
 }

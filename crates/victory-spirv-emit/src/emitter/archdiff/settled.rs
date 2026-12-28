@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-pub(super) struct Settled {
+#[allow(dead_code)] pub(super) struct Settled {
     pub(super) known: HashSet<String>,
     log: Option<Mutex<std::fs::File>>,
     started: Instant,
@@ -15,7 +15,7 @@ pub(super) struct Settled {
     pause: Option<String>,
 }
 
-impl Settled {
+#[allow(dead_code)] impl Settled {
     pub(super) fn open() -> Self {
         let at = std::env::var("PIXEL_SETTLED").ok();
         let text = at.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();

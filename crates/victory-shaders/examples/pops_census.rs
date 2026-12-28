@@ -8,7 +8,7 @@ use victory_shader::{Container, FourCC, native_programs};
 use victory_shaders::sources::sources;
 
 fn count_op(spirv: &[u8], wanted: u32) -> usize {
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let (mut at, mut n) = (5, 0);
     while at < w.len() {
         let (op, len) = (w[at] & 0xffff, (w[at] >> 16) as usize);

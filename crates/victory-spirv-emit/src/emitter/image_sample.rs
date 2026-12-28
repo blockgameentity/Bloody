@@ -317,10 +317,7 @@ impl<'a> Emitter<'a> {
                 Some(super::gather::Gather { component: 0, offset: gather_offset, compare: Some((dref, func)), level: None, pcf: point });
         }
         if gather {
-            let compare = match gather_dref {
-                Some(dref) => Some((dref, self.gather_compare_func(b, inst, *sampler))),
-                None => None,
-            };
+            let compare = gather_dref.map(|dref| (dref, self.gather_compare_func(b, inst, *sampler)));
             let component = super::gather::component(*dmask);
             // `_l` (not `_lz`): the named level (`gather_level`).
             let level = if mods.lod && super::gather_level::on() { explicit_lod } else { None };
@@ -504,7 +501,7 @@ impl<'a> Emitter<'a> {
 
     /// Reads coordinates or derivatives shaped for `img_dim`: scalar `f32` (1D),
     /// `vec2<f32>` (2D), or `vec3<f32>` (3D).
-    pub(super) fn image_addr_for_dim(
+    #[allow(clippy::too_many_arguments)] pub(super) fn image_addr_for_dim(
         &mut self,
         b: &mut Builder,
         inst: &Inst,

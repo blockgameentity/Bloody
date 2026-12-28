@@ -41,9 +41,12 @@ fn surfaces_census() {
                 victory_shader::emit::with_host_max_wave(32, || victory_shader::emit::with_program(&e.hash, || crate::driver::translate_program(p)))
             }));
             let res = match tr {
-                Ok(Ok(t)) => match { if let Ok(d) = std::env::var("ARCHDIFF_SURF_SPV") { let _ = std::fs::write(format!("{d}/{}.spv", e.hash), &t.spirv); } crate::validate::validate(&t.spirv) } {
-                    crate::validate::Validity::Invalid(m) => format!("INVALID {m}"),
-                    _ => format!("ok {} words", t.spirv.len() / 4),
+                Ok(Ok(t)) => {
+                    if let Ok(d) = std::env::var("ARCHDIFF_SURF_SPV") { let _ = std::fs::write(format!("{d}/{}.spv", e.hash), &t.spirv); }
+                    match crate::validate::validate(&t.spirv) {
+                        crate::validate::Validity::Invalid(m) => format!("INVALID {m}"),
+                        _ => format!("ok {} words", t.spirv.len() / 4),
+                    }
                 },
                 Ok(Err(er)) => format!("REFUSED {}", er.to_string().lines().next().unwrap_or("")),
                 Err(_) => "PANIC".into(),

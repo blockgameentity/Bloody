@@ -46,7 +46,7 @@ fn width_in(get: impl Fn(&str) -> Option<String>) -> Option<f32> {
     }
     // An unusable size is off here as everywhere (`output::asked` says so in the log).
     let (w, h) = victory_core::output::parse_switch(get(OUTPUT).as_deref()).ok()??;
-    (w * 9 != h * 16).then(|| HEIGHT * w as f32 / h as f32)
+    (w * 9 != h * 16).then_some(HEIGHT * w as f32 / h as f32)
 }
 
 /// Whether `VICTORY_OUTPUT` asks for a usable size that is not 16:9.

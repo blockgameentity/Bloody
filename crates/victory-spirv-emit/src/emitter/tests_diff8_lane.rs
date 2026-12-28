@@ -86,7 +86,7 @@ fn eval_wave32(parts: &[Vec<u32>], target: Reg) -> [u32; 32] {
             249 => pc = labels[&o[0]],
             250 => pc = labels[&if consts[&o[0]][0] != 0 { o[1] } else { o[2] }],
             56 | 253 => break,
-            246 | 247 | 248 => continue,
+            246..=248 => continue,
             _ => {
                 let bin = |f: fn(u32, u32) -> u32| -> [u32; 32] {
                     let (a, b) = (consts[&o[2]], consts[&o[3]]);
@@ -149,7 +149,7 @@ fn eval_wave32(parts: &[Vec<u32>], target: Reg) -> [u32; 32] {
     vars[&id]
 }
 
-fn vop2_dpp16(
+#[allow(clippy::too_many_arguments)] fn vop2_dpp16(
     op: u32, vdst: u32, vsrc0: u32, vsrc1: u32,
     ctrl: u32, row_mask: u32, bank_mask: u32, bound_ctrl: bool,
 ) -> Vec<u32> {

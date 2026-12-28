@@ -250,9 +250,9 @@ fn all_zero_removes_typed_st_and_typed_enc() {
     let out = run(&spv).expect("should rewrite");
     validate_ok(&out);
     let names = fn_names(&out);
-    assert!(names.contains(&"typed_st_zero".to_string()), "names={names:?}");
-    assert!(!names.contains(&"typed_st".to_string()), "typed_st should be dropped: {names:?}");
-    assert!(!names.contains(&"typed_enc".to_string()), "typed_enc should be dropped: {names:?}");
+    assert!(names.iter().any(|i| i == "typed_st_zero"), "names={names:?}");
+    assert!(!names.iter().any(|i| i == "typed_st"), "typed_st should be dropped: {names:?}");
+    assert!(!names.iter().any(|i| i == "typed_enc"), "typed_enc should be dropped: {names:?}");
 }
 
 #[test]
@@ -262,9 +262,9 @@ fn mixed_zero_and_nonzero_keeps_typed_st_for_nonzero() {
     let out = run(&spv).expect("should rewrite");
     validate_ok(&out);
     let names = fn_names(&out);
-    assert!(names.contains(&"typed_st_zero".to_string()));
-    assert!(names.contains(&"typed_st".to_string()));
-    assert!(names.contains(&"typed_enc".to_string()));
+    assert!(names.iter().any(|i| i == "typed_st_zero"));
+    assert!(names.iter().any(|i| i == "typed_st"));
+    assert!(names.iter().any(|i| i == "typed_enc"));
 }
 
 #[test]

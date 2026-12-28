@@ -71,7 +71,7 @@ pub fn other_builds(root: &Path, current: &str) -> Vec<Build> {
             None => builds.push(Build { hash: hash.to_owned(), dirs: vec![path], newest: t }),
         }
     }
-    builds.sort_by(|a, b| b.newest.cmp(&a.newest));
+    builds.sort_by_key(|a| std::cmp::Reverse(a.newest));
     builds
 }
 

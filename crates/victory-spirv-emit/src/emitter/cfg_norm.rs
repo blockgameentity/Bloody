@@ -98,7 +98,7 @@ pub struct NormCfg {
 
 impl NormCfg {
     /// Builds and normalizes a virtual CFG from the IR blocks and lane exits.
-    pub fn build(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
+    #[allow(dead_code)] pub fn build(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
         Self::build_with(blocks, exits, 0, &[])
     }
 
@@ -443,7 +443,7 @@ impl NormCfg {
 
 /// Collects the acyclic dominated sub-region rooted at `x` stopping before
 /// `stop_at` (never cloning barriers or loop headers).
-fn collect_clone_region(
+#[allow(clippy::too_many_arguments)] fn collect_clone_region(
     nodes: &[NormNode],
     reach: &[bool],
     dom: &super::cfg_dom::Intervals,

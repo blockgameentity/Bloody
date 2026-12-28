@@ -47,7 +47,7 @@ fn program(words: &[u32]) -> NativeProgram {
 }
 
 fn count(spirv: &[u8], opcode: u16) -> usize {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
     let mut i = 5;
     let mut n = 0;
     while i < words.len() {
@@ -129,7 +129,7 @@ fn dont_inline_helpers_and_no_contraction_survive() {
     assert_eq!(count(&o, 57), 2, "both OpFunctionCall of the DontInline helper stay");
     assert_eq!(count(&o, 54), 2, "the helper stays a function");
     // OpDecorate ... NoContraction (decoration 42) on the multiply survives.
-    let words: Vec<u32> = o.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let words: Vec<u32> = o.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
     let mut i = 5;
     let mut no_contraction = 0;
     while i < words.len() {

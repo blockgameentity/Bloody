@@ -235,8 +235,8 @@ fn is_pure_op(op: u32) -> bool {
 
 fn run(spirv: &[u8], roles: &Roles) -> Option<(Vec<u8>, usize)> {
     let mut words: Vec<u32> = spirv
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     if words.len() < 5 {
         return None;
@@ -518,7 +518,7 @@ fn run(spirv: &[u8], roles: &Roles) -> Option<(Vec<u8>, usize)> {
         let mut intern: HashMap<Vec<u32>, u32> = HashMap::new();
         let mut memo: HashMap<u32, u32> = HashMap::new();
 
-        fn class_of(
+        #[allow(clippy::too_many_arguments)] fn class_of(
             id: u32,
             hdr: usize,
             spans: &[Span],
@@ -607,7 +607,7 @@ fn run(spirv: &[u8], roles: &Roles) -> Option<(Vec<u8>, usize)> {
         }
 
         // Helper: clone a small pure/invariant-load chain needed to materialize `arg` at `lca`.
-        fn clone_arg(
+        #[allow(clippy::too_many_arguments)] fn clone_arg(
             id: u32,
             hdr: usize,
             lca: usize,

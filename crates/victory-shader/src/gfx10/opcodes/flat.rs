@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) const FLAT: &[(u16, &str)] = &[
     (0x008, "flat_load_ubyte"),
     (0x009, "flat_load_sbyte"),

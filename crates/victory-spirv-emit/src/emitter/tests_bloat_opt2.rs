@@ -260,8 +260,8 @@ fn bench_real_gta6_top10_and_giant() {
     ];
     let extract_spv = |raw: &[u8]| -> Vec<u8> {
         let words: Vec<u32> = raw
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>().0.iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         let mut i = 5;
         let mut last_end = 5;

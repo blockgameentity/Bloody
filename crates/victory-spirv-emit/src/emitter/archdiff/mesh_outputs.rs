@@ -45,7 +45,7 @@ pub(super) fn compare(program: &NativeProgram, p: &ir::Program, runs: &[WaveRun]
     let prim_var = g.builtins.iter().find(|b| b.1 == 5296).and_then(|b| g.shared.get(&b.0));
     let vert_var = g.shared.values().find(|v| matches!(v, Val::Comp(items) if items.first().is_some_and(is_vertex_block)));
     if let Some(Val::Comp(verts)) = vert_var {
-        for t in 0..nv.min(verts.len()) {
+        #[allow(clippy::needless_range_loop)] for t in 0..nv.min(verts.len()) {
             let Some(want) = pos.get(&t) else { continue };
             compared += want.iter().flatten().count();
             let got = match &verts[t] {
@@ -60,7 +60,7 @@ pub(super) fn compare(program: &NativeProgram, p: &ir::Program, runs: &[WaveRun]
     }
     if let Some(Val::Comp(tris)) = prim_var {
         let written_limit = nv.min(g.mesh.len()).min(128) as u32;
-        for t in 0..np.min(tris.len()) {
+        #[allow(clippy::needless_range_loop)] for t in 0..np.min(tris.len()) {
             let Some(&raw) = prim.get(&t) else { continue };
             compared += 1;
             let indices = [0, 10, 20].map(|shift| (raw >> shift) & 0x1ffu32);

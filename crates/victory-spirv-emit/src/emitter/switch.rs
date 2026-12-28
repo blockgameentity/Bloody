@@ -44,7 +44,7 @@ mod tests {
             cfg_simplify, const_fold_late, finite_flow, flag_pack, guard_coalesce,
             image_query_cse, lane_batch, late_gvn, private_promote, sampler_hoist,
         };
-        let passes: [(&str, fn() -> bool); 10] = [
+        #[allow(clippy::type_complexity)] let passes: [(&str, fn() -> bool); 10] = [
             ("VICTORY_GUARD_COALESCE", guard_coalesce::enabled),
             ("VICTORY_FINITE_FLOW", finite_flow::enabled),
             ("VICTORY_IMAGE_QUERY_CSE", image_query_cse::enabled),

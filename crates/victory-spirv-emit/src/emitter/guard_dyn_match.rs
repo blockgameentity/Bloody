@@ -225,7 +225,7 @@ pub(super) fn match_dyn_cond(
     Some((off_id, lo[3], eo[3], width))
 }
 
-pub(super) fn is_tail_mask_for(
+#[allow(clippy::too_many_arguments)] pub(super) fn is_tail_mask_for(
     mask_id: u32,
     len_id: u32,
     off_id: u32,

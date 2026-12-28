@@ -8,7 +8,7 @@ use super::super::sim;
 use super::super::tests::{compute_module_with, count, validate};
 use super::super::typed_format::{r8_load, r8_store};
 use super::super::{tests_ptr, typed_format, typed_format_branch, typed_format_outline};
-use super::{DATA, ELEMENTS, Host, MARK, OUT, TABLE, formats, layout, load_op, program_at, store_op, word24};
+use super::{DATA, ELEMENTS, Host, MARK, TABLE, formats, layout, load_op, program_at, store_op, word24};
 
 /// A fixed-seed xorshift: the same "random" data on every run.
 struct Rng(u64);
@@ -217,7 +217,7 @@ fn the_dispatch_executes_fewer_instructions_per_access() {
 
 /// Count GLSL.std.450 `UnpackHalf2x16` (extinst opcode 58) and `OpVariable` instructions inside the named function.
 fn fn_op_counts(spirv: &[u8], name: &str) -> (usize, usize, usize, usize) {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut i = 5;
     let mut target_id = None;
     let mut in_fn = false;

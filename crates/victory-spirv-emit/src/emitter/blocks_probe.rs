@@ -26,8 +26,5 @@ fn two_blocks_validate() {
         b.end_function(function);
     });
     std::fs::write("/tmp/probe.spv", &words).unwrap();
-    match crate::validate::validate(&words) {
-        crate::validate::Validity::Invalid(why) => panic!("spirv-val: {why}"),
-        _ => {}
-    }
+    if let crate::validate::Validity::Invalid(why) = crate::validate::validate(&words) { panic!("spirv-val: {why}") }
 }

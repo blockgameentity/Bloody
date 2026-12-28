@@ -122,7 +122,7 @@ fn scan_meta(w: &[u32], insts: &[Inst]) -> ModMeta {
         let o = ops_of(w, i);
         match i.op {
             OP_FUNCTION => break,
-            OP_EXT_INST_IMPORT if o.len() >= 5 && &o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] => m.glsl_id = o[0],
+            OP_EXT_INST_IMPORT if o.len() >= 5 && o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] => m.glsl_id = o[0],
             OP_DECORATE if o.len() >= 2 => {
                 if o[1] == Decoration::Coherent as u32 || o[1] == Decoration::Volatile as u32 { m.bad_vars.insert(o[0]); }
                 let s = m.dec_state.entry(o[0]).or_insert(0);
@@ -197,8 +197,7 @@ fn optimize_fn(w: &[u32], slice: &[Inst], meta: &ModMeta, deleted: &mut HashSet<
     let cap = gate(&blocks, &cfg, meta, None).cap();
     let mut total = Stats::default();
     for _ in 0..MAX_ITERS {
-        let mut st = Stats::default();
-        st.minmax_folded = fold_nonneg_minmax(&mut blocks, meta, deleted);
+        let mut st = Stats { minmax_folded: fold_nonneg_minmax(&mut blocks, meta, deleted), ..Stats::default() };
         (st.gvn_elim, st.sb_loads_elim, st.psb_loads_elim) = dom_gvn(&mut blocks, &cfg, meta, deleted);
         st.lca_elim = hoist_lca_ext(&mut blocks, &cfg, meta, cap, deleted);
         st.dce_removed = sweep_dce(&mut blocks, meta, deleted);
@@ -259,7 +258,7 @@ fn fold_nonneg_minmax(blocks: &mut [Block], meta: &ModMeta, deleted: &mut HashSe
                 OP_SELECT if o.len() == 5 => nonneg.contains(&o[3]) && nonneg.contains(&o[4]),
                 OP_BITCAST if o.len() == 3 => nonneg.contains(&o[2]),
                 OP_UCONVERT if o.len() == 3 => def_ty.get(&o[2]).is_some_and(|t| meta.narrow_u_tys.contains(t)),
-                OP_PHI if o.len() >= 4 && (o.len() - 2) % 2 == 0 => o[2..].chunks_exact(2).all(|p| nonneg.contains(&p[0])),
+                OP_PHI if o.len() >= 4 && (o.len() - 2) % 2 == 0 => o[2..].as_chunks::<2>().0.iter().all(|p| nonneg.contains(&p[0])),
                 _ => false,
             };
             if ok && nonneg.insert(o[1]) { added = true; }
@@ -459,7 +458,7 @@ fn build_cfg(blocks: &[Block]) -> Cfg {
         match t[0] & 0xffff {
             OP_BRANCH if t.len() >= 2 => add(t[1]),
             OP_BRANCH_CONDITIONAL if t.len() >= 4 => { add(t[2]); add(t[3]); }
-            OP_SWITCH if t.len() >= 3 => { add(t[2]); for p in t[3..].chunks_exact(2) { add(p[1]); } }
+            OP_SWITCH if t.len() >= 3 => { add(t[2]); for p in t[3..].as_chunks::<2>().0.iter() { add(p[1]); } }
             _ => {}
         }
     }

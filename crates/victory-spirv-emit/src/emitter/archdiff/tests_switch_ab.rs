@@ -43,12 +43,11 @@ pub(super) fn cost(spirv: &[u8]) -> (usize, usize, usize) {
         if !matches!(i.op, 54 | 246 | 247 | 248 | 8 | 317) {
             insts += 1;
         }
-        if i.op == 248 {
-            if let Some(k) = open.iter().position(|(m, _)| *m == i.operands()[0]) {
+        if i.op == 248
+            && let Some(k) = open.iter().position(|(m, _)| *m == i.operands()[0]) {
                 best = best.max(open[k].1);
                 open.truncate(k);
             }
-        }
         if i.op == 246 {
             open.push((i.operands()[0], 0));
         }

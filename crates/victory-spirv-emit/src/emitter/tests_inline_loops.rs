@@ -113,7 +113,7 @@ fn a_module_with_no_call_in_a_loop_is_left_alone() {
 fn an_inline_helper_is_not_copied() {
     let mut spirv = module(true);
     // Make both helpers `Inline` in place: nothing outlined is left to copy.
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut at = 5;
     while at < words.len() {
         let n = (words[at] >> 16) as usize;

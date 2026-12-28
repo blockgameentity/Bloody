@@ -192,7 +192,7 @@ pub(super) fn fold_nonneg_minmax(blocks: &mut [Block], meta: &ModMeta, deleted: 
                 OP_SELECT if o.len() == 5 => nonneg.contains(&o[3]) && nonneg.contains(&o[4]),
                 OP_BITCAST if o.len() == 3 => nonneg.contains(&o[2]),
                 OP_UCONVERT if o.len() == 3 => def_ty.get(&o[2]).is_some_and(|t| meta.narrow_u_tys.contains(t)),
-                245 if o.len() >= 4 && (o.len() - 2) % 2 == 0 => o[2..].chunks_exact(2).all(|p| nonneg.contains(&p[0])),
+                245 if o.len() >= 4 && (o.len() - 2) % 2 == 0 => o[2..].as_chunks::<2>().0.iter().all(|p| nonneg.contains(&p[0])),
                 _ => false,
             };
             if ok && nonneg.insert(o[1]) { added = true; }

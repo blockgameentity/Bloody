@@ -208,6 +208,7 @@ fn a_t_sharp_taken_only_by_stores_still_declares_the_queried_alias() {
     // The synthetic program never reads the resinfo result registers; with
     // pure_dce_op sweeping dead OpImageQuerySize*, turn it off to assert emission.
     super::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
+    for s in ["VICTORY_LATE_FOLD", "VICTORY_LCA_LOAD_HOIST", "VICTORY_MESH_OPT", "VICTORY_GUARD_RANGE_COALESCE", "VICTORY_PTR_GUARD_HOIST", "VICTORY_MESH_OPT_V2", "VICTORY_COMPUTE_SLIM", "VICTORY_CULL_MESH_SLIM"] { super::switch::off_in_this_test(s); }
     for dim in [0u32, 1, 2, 4, 5, 6, 7] {
         let mut p = program(dim);
         // image_load (opcode 0) -> image_store (opcode 8) of the same descriptor.

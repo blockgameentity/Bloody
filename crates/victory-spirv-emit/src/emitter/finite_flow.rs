@@ -1525,7 +1525,7 @@ impl Flow {
         Some((coeff, lm.lo, lm.hi))
     }
 
-    fn sharpen_linear_fma(
+    #[allow(clippy::too_many_arguments)] fn sharpen_linear_fma(
         &self,
         inst: &Inst,
         v: &Valu,

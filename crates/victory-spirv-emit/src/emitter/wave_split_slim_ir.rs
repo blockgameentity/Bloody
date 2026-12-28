@@ -106,8 +106,8 @@ pub(super) fn parse_module(bytes: &[u8]) -> Option<([u32; 5], Vec<Inst>)> {
         return None;
     }
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     if words[0] != victory_spirv::MAGIC {
         return None;
@@ -422,7 +422,7 @@ pub(super) fn classify_ballot(val: u32, defs: &HashMap<u32, &Inst>, ctx: &Ctx) -
     BallotKind::None
 }
 
-pub(super) fn collect_hoist_slice(
+#[allow(clippy::too_many_arguments)] pub(super) fn collect_hoist_slice(
     roots: &[u32],
     blk_insts: &[&[Inst]],
     def_loc: &HashMap<u32, (usize, usize)>,

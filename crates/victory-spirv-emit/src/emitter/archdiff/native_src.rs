@@ -62,12 +62,9 @@ impl Native<'_> {
         if !name.ends_with("_f32") && !name.contains("_f32_") && name != "v_cndmask_b32" {
             return Err(format!("ref: neg/abs on {name}"));
         }
-        let f = |w: u32| {
-            let w = if abs { w & 0x7fff_ffff } else { w };
-            if neg { w ^ 0x8000_0000 } else { w }
-        };
-        s.scalar = f(s.scalar);
-        s.lanes = s.lanes.map(f);
+        let xf = |w: u32| { let w = if abs { w & 0x7fff_ffff } else { w }; if neg { w ^ 0x8000_0000 } else { w } };
+        #[allow(clippy::redundant_closure_call)] { s.scalar = xf(s.scalar); }
+        s.lanes = s.lanes.map(xf);
         Ok(s)
     }
 }

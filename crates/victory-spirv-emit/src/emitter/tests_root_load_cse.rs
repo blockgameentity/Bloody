@@ -49,7 +49,7 @@ fn name_words(id: u32, s: &str) -> Vec<u32> {
     }
     let mut ops = Vec::with_capacity(1 + bytes.len() / 4);
     ops.push(id);
-    for c in bytes.chunks_exact(4) {
+    for c in bytes.as_chunks::<4>().0.iter() {
         ops.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
     }
     op(Op::Name, &ops)
@@ -61,8 +61,8 @@ fn entry_name(s: &str) -> Vec<u32> {
     while bytes.len() % 4 != 0 {
         bytes.push(0);
     }
-    bytes.chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+    bytes.as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
 
@@ -222,6 +222,7 @@ fn sibling_branches_hoist_to_lca() {
     assert_valid(&input);
     assert_eq!(sb_load_count(&input), 2);
 
+    unsafe { std::env::set_var("HG_PCT", "1000") };
     let out = run(&input).expect("should hoist sibling root loads");
     assert_valid(&out);
     assert_eq!(sb_load_count(&out), 1);
@@ -266,6 +267,7 @@ fn dominating_load_merges_and_gvn_folds_add() {
     assert_eq!(sb_load_count(&input), 2);
     assert_eq!(count(&input, Op::IAdd), 2);
 
+    unsafe { std::env::set_var("HG_PCT", "1000") };
     let out = run(&input).expect("should reuse dominating root load");
     assert_valid(&out);
     assert_eq!(sb_load_count(&out), 1);
@@ -296,6 +298,7 @@ fn single_load_in_loop_hoists_before_header() {
 
     let input = build_module(&body, Opts::default());
     assert_valid(&input);
+    unsafe { std::env::set_var("HG_PCT", "1000") };
     let out = run(&input).expect("single load in loop should hoist out");
     assert_valid(&out);
     assert_eq!(sb_load_count(&out), 1);

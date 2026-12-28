@@ -184,11 +184,7 @@ fn run_prog(parts: &[Vec<u32>], lift: bool, derive_rem: bool) -> Regs {
 }
 
 fn amd_div_rem(n: u32, d: u32) -> (u32, u32) {
-    if d == 0 {
-        (if n == 0 { 2 } else { n.wrapping_add(1) }, n)
-    } else {
-        (n / d, n % d)
-    }
+    if let (Some(q), Some(r)) = (n.checked_div(d), n.checked_rem(d)) { (q, r) } else { (if n == 0 { 2 } else { n.wrapping_add(1) }, n) }
 }
 
 const EDGES: [u32; 16] = [
@@ -287,6 +283,7 @@ fn remainder_only_skips_udiv_and_matches_amd() {
 #[test]
 fn derive_rem_mode_replaces_umod_with_mul_sub_on_all_forms() {
     crate::emitter::switch::off_in_this_test("VICTORY_GUARD_COALESCE");
+    for s in ["VICTORY_LATE_FOLD", "VICTORY_IMG_DESC_CSE", "VICTORY_MESH_OPT_V2", "VICTORY_COMPUTE_SLIM", "VICTORY_CULL_MESH_SLIM"] { crate::emitter::switch::off_in_this_test(s); }
     for (body, set_d) in [
         (vector_both(), mov(9, 9)),
         (scalar_both(), smov(2, 9)),

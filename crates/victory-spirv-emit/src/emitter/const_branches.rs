@@ -79,7 +79,7 @@ pub(super) fn fold(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 24 || bytes.len() % 4 != 0 {
         return None;
     }
-    let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut insts = Vec::new();
     let mut at = 5;
     while at < w.len() {
@@ -288,7 +288,7 @@ impl Plan {
                 }
                 continue;
             }
-            for j in b.first..=b.term {
+            #[allow(clippy::needless_range_loop)] for j in b.first..=b.term {
                 let i = insts[j];
                 let before_term = j + 1 == b.term;
                 if before_term
@@ -301,13 +301,13 @@ impl Plan {
                 } else if i.op == OP_PHI {
                     let live = self.preds.get(&b.id);
                     let ops = &w[i.at + 1..i.at + i.len];
-                    let kept: Vec<&[u32]> = ops[2..].chunks_exact(2).filter(|p| live.is_some_and(|s| s.contains(&p[1]))).collect();
+                    let kept: Vec<&[u32; 2]> = ops[2..].as_chunks::<2>().0.iter().filter(|p| live.is_some_and(|s| s.contains(&p[1]))).collect();
                     if kept.is_empty() {
                         return None;
                     }
                     out.push((((3 + kept.len() * 2) as u32) << 16) | OP_PHI);
                     out.extend_from_slice(&ops[..2]);
-                    kept.iter().for_each(|p| out.extend_from_slice(p));
+                    kept.iter().for_each(|p| out.extend_from_slice(*p));
                 } else {
                     out.extend_from_slice(&w[i.at..i.at + i.len]);
                 }

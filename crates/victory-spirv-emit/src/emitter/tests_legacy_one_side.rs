@@ -97,6 +97,7 @@ fn a_factor_that_is_finite_is_the_only_one_tested() {
 #[test]
 fn the_tests_that_go_are_counted_and_two_sided_brings_them_back() {
     super::switch::off_in_this_test("VICTORY_FINITE_FLOW");
+    super::switch::off_in_this_test("VICTORY_LEGACY_MUL_FINITE");
     let tests = |p: &[Vec<u32>], v| {
         set(v);
         let m = module(p);

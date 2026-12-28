@@ -135,7 +135,7 @@ pub struct Structured {
 
 impl Structured {
     /// Computes the structured CFG plan from the IR blocks and lane exits.
-    pub fn of(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
+    #[allow(dead_code)] pub fn of(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
         Self::of_with(blocks, exits, 0, &[])
     }
 

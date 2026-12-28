@@ -461,7 +461,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             )
         };
         let mut modelled_int_idxs: Vec<usize> = Vec::new();
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             let i = insts[idx];
             let o = ops_of(&w, i);
             if is_modelled_int(i, o) {
@@ -487,7 +487,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                     let res = o[1];
                     let new_i = match i.op {
                         OP_PHI => o[2..]
-                            .chunks_exact(2)
+                            .as_chunks::<2>().0.iter()
                             .fold(IntInfo::EMPTY, |acc, pair| acc.join(get_i(&int_dom, pair[0]))),
                         OP_COPY_OBJECT | OP_BITCAST if o.len() == 3 => get_i(&int_dom, o[2]),
                         OP_SELECT if o.len() == 5 => {
@@ -595,7 +595,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         };
 
         let mut modelled_idxs: Vec<usize> = Vec::new();
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             let i = insts[idx];
             let o = ops_of(&w, i);
             if is_modelled(i, o) {
@@ -624,7 +624,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                 let res = o[1];
                 let new_d = match i.op {
                     OP_PHI => o[2..]
-                        .chunks_exact(2)
+                        .as_chunks::<2>().0.iter()
                         .fold(Domain::EMPTY, |acc, pair| acc.join(get_d(&dom, pair[0]))),
                     OP_COPY_OBJECT if o.len() == 3 => get_d(&dom, o[2]),
                     OP_BITCAST if o.len() == 3 => {
@@ -760,7 +760,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         // The three questions `trans.rs`' saturating float-to-int conversion asks that a range can answer:
         // `x >= 2^31 | 2^32` (never, NaN included), `x >= 0` and `x == x` (always). `x < -2^31` is the
         // `OpFOrdLessThan` rule below. Matched by their constants only, so no other comparison is touched.
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             let i = insts[idx];
             let o = ops_of(&w, i);
             if !matches!(i.op, OP_FORD_EQ | OP_FORD_GTE)
@@ -790,7 +790,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
 
         for _ in 0..4 {
             let mut round = false;
-            for idx in fstart + 1..fend {
+            #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
                 if drop_inst.contains(&idx) {
                     continue;
                 }
@@ -948,7 +948,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             }
         }
         let mut ns_cands: Vec<usize> = Vec::new();
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             if drop_inst.contains(&idx) || replaced.contains_key(&idx) {
                 continue;
             }
@@ -1010,7 +1010,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                     }
                     OP_PHI if o.len() >= 4 => {
                         let mut any_other = false;
-                        let all_ok = o[2..].chunks_exact(2).all(|p| {
+                        let all_ok = o[2..].as_chunks::<2>().0.iter().all(|p| {
                             if p[0] == res {
                                 true
                             } else {
@@ -1054,7 +1054,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             }
             zero_f32_id
         };
-        for idx in fstart + 1..fend {
+        #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
             if drop_inst.contains(&idx) || replaced.contains_key(&idx) {
                 continue;
             }
@@ -1169,7 +1169,7 @@ pub(super) fn drop_dead_fabs(bytes: &[u8]) -> Option<Vec<u8>> {
                 }
             }
             OP_PHI => {
-                for pair in o.get(2..).unwrap_or(&[]).chunks_exact(2) {
+                for pair in o.get(2..).unwrap_or(&[]).as_chunks::<2>().0.iter() {
                     bump(pair[0], &mut uses);
                 }
             }

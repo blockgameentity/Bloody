@@ -226,13 +226,14 @@ fn a_shared_product_stays() {
 }
 
 #[test]
-fn off_by_default() {
+fn on_by_default() {
     let spv = fetch(false);
     let mut kept = spv.clone();
-    super::apply(&mut kept);
-    assert!(kept == spv, "VICTORY_SASS_SLIM must be off unless set to 1");
     // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::set_var("VICTORY_SASS_SLIM", "1") };
+    unsafe { std::env::set_var("VICTORY_SASS_SLIM", "0") };
+    super::apply(&mut kept);
+    assert!(kept == spv, "VICTORY_SASS_SLIM=0 must disable the pass");
+    unsafe { std::env::remove_var("VICTORY_SASS_SLIM") };
     super::apply(&mut kept);
     assert!(kept != spv);
 }

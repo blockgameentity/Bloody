@@ -282,7 +282,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             }
         };
 
-        let mut offers: HashMap<(u32, u32, AddrKey, Vec<u32>), (usize, usize, u32, Diamond)> = HashMap::new();
+        #[allow(clippy::type_complexity)] let mut offers: HashMap<(u32, u32, AddrKey, Vec<u32>), (usize, usize, u32, Diamond)> = HashMap::new();
         let mut phi_for: HashMap<(usize, u32), u32> = HashMap::new();
         let mut remap: HashMap<u32, u32> = HashMap::new();
         let mut saved = 0usize;

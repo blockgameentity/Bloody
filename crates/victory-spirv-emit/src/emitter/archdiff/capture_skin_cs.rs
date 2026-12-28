@@ -15,7 +15,7 @@ use super::capture::Captured;
 use super::capture_cs::plan;
 
 fn words(b: &[u8]) -> Vec<u32> {
-    b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
 }
 
 /// A stamped view record: `(tag, length, device address)`.

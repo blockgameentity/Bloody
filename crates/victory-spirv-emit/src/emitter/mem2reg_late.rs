@@ -37,7 +37,7 @@ pub(super) fn run(spirv: &[u8]) -> Option<Vec<u8>> {
 /// Functions that write outside themselves or return a value. The locals of any other are its only visible
 /// result (the emitter's own unit tests read registers there), as for `reg_opt` and `fn_mem_opt`.
 fn functions_with_effect(spirv: &[u8]) -> Option<HashSet<u32>> {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let spans = parse_insts(&words)?;
     let mut meta = collect_meta(&words, &spans);
     let mut is_local = vec![false; meta.bound];

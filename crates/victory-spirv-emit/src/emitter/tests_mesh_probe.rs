@@ -93,7 +93,7 @@ fn the_counting_atomics_validate() {
         crate::driver::translate_program(&program([0.5, 0.5, 0.5, 1.0], true)).expect("translates")
     });
     assert!(crate::validate::validate(&tr.spirv).reason().is_none(), "invalid SPIR-V");
-    let words: Vec<u32> = tr.spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = tr.spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     // OpAtomicIAdd (234): one per counter.
     let adds = words.iter().filter(|w| **w & 0xffff == 234).count();
     assert!(adds >= 3, "{adds} OpAtomicIAdd");
@@ -173,7 +173,7 @@ const EXP_PRIM: [u32; 2] = [0xF800_0941, 0x0000_0004];
 /// of `(0, 1, 2)` when `prim`.
 fn naninit_program(export: bool, prim: bool, with_block: bool) -> NativeProgram {
     let mut p = program([0.5, -0.25, 0.5, 1.0], with_block);
-    let mut words: Vec<u32> = p.code.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let mut words: Vec<u32> = p.code.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     words.pop(); // s_endpgm
     if !export {
         words.truncate(words.len() - 2);
@@ -232,7 +232,7 @@ fn naninit_with_primitives_and_counters_validates() {
         if let Some(why) = crate::validate::validate(&tr.spirv).reason() {
             panic!("invalid SPIR-V (export {export}, prim {prim}): {why}");
         }
-        let words: Vec<u32> = tr.spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let words: Vec<u32> = tr.spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let adds = opcodes(&words).filter(|op| *op == 234).count();
         // At the allocation: 2 totals, 8 per subgroup, 1 histogram; per export 3 (reached, total, subgroup);
         // 2 in the pointer guard's refusal branch (count, cursor), which the entry's seed read calls.
@@ -253,7 +253,7 @@ fn opcodes(words: &[u32]) -> impl Iterator<Item = u32> + '_ {
 
 /// The function-control word of every `OpFunction` but the entry point's.
 fn helper_controls(spirv: &[u8]) -> Vec<u32> {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut at = 5;
     let mut out = Vec::new();
     while let Some(&w) = words.get(at) {
@@ -464,7 +464,7 @@ impl sim::mem::Hooks for Counters {
 
 /// Runs [`program`], allocating `(verts, prims)`, as one 64-thread workgroup of 32-lane subgroups:
 /// the counters it left by word of its bucket, its allocation and its positions.
-fn run_empty(alloc: (u32, u32), pos: [f32; 4]) -> (Vec<(u64, u32)>, Vec<Option<(u32, u32)>>, Vec<[u32; 4]>) {
+#[allow(clippy::type_complexity)] fn run_empty(alloc: (u32, u32), pos: [f32; 4]) -> (Vec<(u64, u32)>, Vec<Option<(u32, u32)>>, Vec<[u32; 4]>) {
     let mut p = program(pos, true);
     p.code[4..8].copy_from_slice(&(alloc.1 << 12 | alloc.0).to_le_bytes());
     let tr = victory_shader::emit::with_program(HASH, || {
@@ -496,7 +496,7 @@ fn empty_counts_a_workgroup_once_and_changes_no_output() {
     const LIVE: [f32; 4] = [0.5, -0.25, 0.5, 1.0];
     const KILLED: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     // Words: 0 groups, 1 nothing allocated, 2 no triangle possible, 3 vertices, 4 primitives, 5 killed.
-    let cases: [((u32, u32), [f32; 4], &[(u64, u32)]); 6] = [
+    #[allow(clippy::type_complexity)] let cases: [((u32, u32), [f32; 4], &[(u64, u32)]); 6] = [
         ((64, 20), LIVE, &[(0, 1), (3, 64), (4, 20)]),
         ((0, 0), LIVE, &[(0, 1), (1, 1)]),
         ((0, 5), LIVE, &[(0, 1), (1, 1), (4, 5)]),

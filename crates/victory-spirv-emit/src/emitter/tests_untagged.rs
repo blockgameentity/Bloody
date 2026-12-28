@@ -46,7 +46,7 @@ impl Mem {
     /// Slot 0 untagged and holding a V# (`records`, `stride`) over `DATA`, or all zero.
     fn new(vsharp: bool, records: u32, stride: u32) -> Mem {
         let mut m = Mem { bytes: BTreeMap::new(), stores: Vec::new() };
-        let mut set = |a: u64, n: u64, v: u64| (0..n).for_each(|k| drop(m.bytes.insert(a + k, (v >> (8 * k)) as u8)));
+        let mut set = |a: u64, n: u64, v: u64| (0..n).for_each(|k| { let _ = m.bytes.insert(a + k, (v >> (8 * k)) as u8); });
         if vsharp {
             set(TABLE, 4, DATA & 0xffff_ffff);
             set(TABLE + 4, 4, (DATA >> 32) | u64::from(stride) << 16);

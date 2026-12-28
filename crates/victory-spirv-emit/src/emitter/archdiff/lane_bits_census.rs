@@ -335,7 +335,7 @@ fn saveexec_census() {
                                 let lo = ii.saturating_sub(14);
                                 let hi = (ii + 8).min(b.insts.len());
                                 ptfx_dump.push_str(&format!("--- {hash} block {bi} around {:#x} (wave64={}) ---\n", inst.machine.offset, ir.wave64));
-                                for k in lo..hi {
+                                #[allow(clippy::needless_range_loop)] for k in lo..hi {
                                     let mark = if k == ii { ">>>" } else { "   " };
                                     let x = &b.insts[k];
                                     ptfx_dump.push_str(&format!(

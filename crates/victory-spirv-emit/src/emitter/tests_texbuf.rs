@@ -228,7 +228,7 @@ fn a_plain_dword_access_through_a_table_keeps_the_memory_path() {
 fn aliased_slot(w6: u32, len: u32) -> BTreeMap<u64, u8> {
     const DATA: u64 = 0x7200_0000;
     let mut m = BTreeMap::new();
-    let mut put = |at: u64, v: u32| (0..4).for_each(|k| drop(m.insert(at + k, (v >> (8 * k)) as u8)));
+    let mut put = |at: u64, v: u32| (0..4).for_each(|k| { let _ = m.insert(at + k, (v >> (8 * k)) as u8); });
     for (off, v) in [(0u64, 0x4549_5676u32), (12, len), (16, DATA as u32), (20, (DATA >> 32) as u32), (24, w6)] {
         put(TABLE + off, v);
     }

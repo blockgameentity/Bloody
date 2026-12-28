@@ -408,11 +408,10 @@ fn assemble<'a>(
         module.set_early_fragment_tests();
     }
     // `DB_SHADER_CONTROL.CONSERVATIVE_Z_EXPORT`: the exported depth is on one side of the fragment's own.
-    if let StageIo::Ps { db_shader_control, .. } = &program.io {
-        if program.stage == HwStage::Ps && victory_shader::depth_mode::enabled() {
+    if let StageIo::Ps { db_shader_control, .. } = &program.io
+        && program.stage == HwStage::Ps && victory_shader::depth_mode::enabled() {
             module.set_depth_mode(victory_shader::depth_mode::mode(*db_shader_control));
         }
-    }
     // A compute or mesh program's workgroup is the console's thread group.
     match &program.io {
         StageIo::Cs(cs) => {
@@ -525,14 +524,14 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
 /// variable that holds each register, for the tests that run it
 /// (`emitter::sim`).
 #[cfg(test)]
-pub(crate) fn translate_with_registers(
+#[allow(clippy::type_complexity)] pub(crate) fn translate_with_registers(
     program: &NativeProgram,
 ) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
     crate::emitter::lane_exact_retrying(|| crate::emitter::lds_falling_back(|| registers_once(program)))
 }
 
 #[cfg(test)]
-fn registers_once(
+#[allow(clippy::type_complexity)] fn registers_once(
     program: &NativeProgram,
 ) -> Result<(Vec<u8>, Vec<(victory_shader::ir::Reg, u32)>), Error> {
     let p = victory_shader::spill::build(program)?;

@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) const SOP2: &[(u16, &str)] = &[
     (0x000, "s_add_u32"),
     (0x001, "s_sub_u32"),

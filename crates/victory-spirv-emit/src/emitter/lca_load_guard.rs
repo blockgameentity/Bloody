@@ -304,7 +304,7 @@ pub(super) fn build_preds(blocks: &[Block]) -> Vec<Vec<usize>> {
             }
             OP_SWITCH if o.len() >= 2 => {
                 add(o[1]);
-                for pair in o[2..].chunks_exact(2) {
+                for pair in o[2..].as_chunks::<2>().0.iter() {
                     add(pair[1]);
                 }
             }

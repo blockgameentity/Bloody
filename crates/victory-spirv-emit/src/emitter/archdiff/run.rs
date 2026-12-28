@@ -16,7 +16,7 @@ use crate::emitter::sim::{self, Val, mem::Hooks};
 /// The outcome of one (program, seed, lane) case.
 #[derive(Debug)]
 pub enum Verdict {
-    Match { registers: usize, stores: usize, unmaterialised: usize },
+    #[allow(dead_code)] Match { registers: usize, stores: usize, unmaterialised: usize },
     /// Distinct classes, each `kind:opcode`, and one line of detail each.
     Mismatch(Vec<(String, String)>),
     /// Not compared, and why (`ref:`, `translate:`, `sim:`, `input:`, `bound:`).
@@ -436,14 +436,14 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
                 (None, Some(_)) => "store extra",
                 _ => "store value",
             };
-            classes.push((format!("mem:{kind}:{tag}"), format!("{addr:#x} native {x:?} translated {y:?}; native stores {:x?} translated stores {:x?}", &native_mem.log.iter().take(2).collect::<Vec<_>>(), &hooks.mem.log.iter().take(2).collect::<Vec<_>>())));
+            classes.push((format!("mem:{kind}:{tag}"), format!("{addr:#x} native {x:?} translated {y:?}; native stores {:x?} translated stores {:x?}", native_mem.log.iter().take(2).collect::<Vec<_>>(), hooks.mem.log.iter().take(2).collect::<Vec<_>>())));
             break;
         }
     }
     // Position exports: the native channels must appear as one `vec4` in the translated outputs.
     for (target, channels) in &done.exports {
         if std::env::var_os("ARCHDIFF_EXPORTS").is_some() {
-            let f = |c: &Option<u32>| c.map(|w| f32::from_bits(w));
+            let f = |c: &Option<u32>| c.map(f32::from_bits);
             eprintln!("export pos{} seed {seed} lane {lane}: {:?}", target - 12, channels.iter().map(f).collect::<Vec<_>>());
             let mut nz = Vec::new();
             for v in outcome.vars.values() {

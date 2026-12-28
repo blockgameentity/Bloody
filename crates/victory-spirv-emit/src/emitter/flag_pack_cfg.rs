@@ -57,8 +57,8 @@ pub(in crate::emitter) fn parse_module(bytes: &[u8]) -> Option<([u32; 5], Vec<In
         return None;
     }
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     if words[0] != victory_spirv::MAGIC {
         return None;
@@ -156,7 +156,7 @@ pub(super) fn is_terminator_or_merge(op: u32) -> bool {
     )
 }
 
-pub(super) fn assign_ffd(eligible: &[(u32, u32)]) -> (Vec<u32>, Vec<(u32, usize, u32, u32)>) {
+#[allow(clippy::type_complexity)] pub(super) fn assign_ffd(eligible: &[(u32, u32)]) -> (Vec<u32>, Vec<(u32, usize, u32, u32)>) {
     let mut sorted = eligible.to_vec();
     sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut bins: Vec<u32> = Vec::new();
@@ -174,7 +174,7 @@ pub(super) fn assign_ffd(eligible: &[(u32, u32)]) -> (Vec<u32>, Vec<(u32, usize,
     (bins, assign)
 }
 
-pub(super) fn assign_affinity(
+#[allow(clippy::type_complexity)] pub(super) fn assign_affinity(
     eligible: &[(u32, u32)],
     affinity: &HashMap<(u32, u32), u32>,
 ) -> (Vec<u32>, Vec<(u32, usize, u32, u32)>) {
@@ -285,7 +285,7 @@ pub(super) fn find_mask_cmp_loads(
         }
         let ops_start = match defined_id_index(i.op as u16) {
             Some(Some(1)) if i.ops.len() >= 2 => 2,
-            Some(Some(0)) if i.ops.len() >= 1 => 1,
+            Some(Some(0)) if !i.ops.is_empty() => 1,
             _ => 0,
         };
         for &id in &i.ops[ops_start..] {
@@ -297,7 +297,7 @@ pub(super) fn find_mask_cmp_loads(
     cands.into_iter().filter_map(|(id, (_, ok, used))| (ok && used).then_some(id)).collect()
 }
 
-pub(super) fn compute_dirty_words(
+#[allow(clippy::type_complexity)] pub(super) fn compute_dirty_words(
     body: &[Inst],
     entry_label: usize,
     slots: &HashMap<u32, Slot>,
@@ -341,7 +341,7 @@ pub(super) fn compute_dirty_words(
                 if cur_lbl != 0 {
                     succs.entry(cur_lbl).or_default().push(i.ops[1]);
                 }
-                for pair in i.ops[2..].chunks_exact(2) {
+                for pair in i.ops[2..].as_chunks::<2>().0.iter() {
                     *preds.entry(pair[1]).or_default() += 1;
                     if cur_lbl != 0 {
                         succs.entry(cur_lbl).or_default().push(pair[1]);

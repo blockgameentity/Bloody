@@ -497,10 +497,10 @@ impl<'a> Emitter<'a> {
                 let high_of =
                     |this: &mut Self,
                      b: &mut Builder,
-                     first: Id,
+                     _first: Id,
                      operand: victory_shader::gfx10::Operand| {
                         match operand {
-                            victory_shader::gfx10::Operand::Scalar { code, .. } => {
+                            victory_shader::gfx10::Operand::Scalar { .. } => {
                                 let reg = super::operands::register_of(operand);
                                 let next = match reg {
                                     Reg::S(code) => Reg::S(code.wrapping_add(1)),

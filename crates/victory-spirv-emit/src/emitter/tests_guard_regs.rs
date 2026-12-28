@@ -104,8 +104,7 @@ fn load_at(lane0: u32, snapshot: bool) -> bool {
 
 /// The same at `high + lane0 * 4` (`high` a multiple of 4 GiB) with `ranges` in the table.
 fn load_in(high: u64, ranges: &[(u64, u64)], lane0: u32, snapshot: bool) -> bool {
-    let parts = vec![
-        mov(2, (high >> 32) as u32),
+    let parts = [mov(2, (high >> 32) as u32),
         vec![0x3402_0082],
         {
             let mut w = vop2(0x25, 1, 255, super::tests_valu::V1);
@@ -113,8 +112,7 @@ fn load_in(high: u64, ranges: &[(u64, u64)], lane0: u32, snapshot: bool) -> bool
             w
         },
         vec![0xDC00_0000 | 2 << 14 | 0xc << 18, 1 | 0x7d << 16 | 4 << 24],
-        vec![0xBF81_0000],
-    ];
+        vec![0xBF81_0000]];
     let words: Vec<u32> = parts.iter().flatten().copied().collect();
     let program = NativeProgram {
         float_mode: None,

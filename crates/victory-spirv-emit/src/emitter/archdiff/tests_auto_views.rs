@@ -5,7 +5,7 @@ use super::{archive, auto_views, wg_ab};
 
 /// `module` without its `n`-th `OpImageWrite`.
 fn without_write(module: &[u8], n: usize) -> Vec<u8> {
-    let mut w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut w: Vec<u32> = module.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let (mut at, mut seen) = (5, 0);
     while at < w.len() {
         let len = (w[at] >> 16) as usize;

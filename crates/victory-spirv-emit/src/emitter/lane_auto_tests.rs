@@ -125,7 +125,7 @@ fn the_heaviest_path_ends_at_a_back_edge() {
 /// `0`, `1` and unset mean what they did; `auto` is on only for a program judged to have the shape.
 #[test]
 fn auto_is_on_only_inside_a_matched_program() {
-    let all: [(&str, fn() -> bool); 3] = [
+    #[allow(clippy::type_complexity)] let all: [(&str, fn() -> bool); 3] = [
         ("VICTORY_LANE_UNIFORM", crate::emitter::lane_uniform::enabled),
         ("VICTORY_INLOOP_RESOLVE_LCA", crate::emitter::inloop_lca::enabled),
         ("VICTORY_LANE_FF1_REUSE", crate::emitter::lane_ff1_reuse::enabled),

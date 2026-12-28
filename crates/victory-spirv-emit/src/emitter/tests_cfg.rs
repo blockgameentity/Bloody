@@ -574,7 +574,7 @@ fn shared_tail_selector_runs_only_the_chosen_tail() {
                 code.push(0);
             }
             let mut targets = [0; 3];
-            for index in 1..=2 {
+            #[allow(clippy::needless_range_loop)] for index in 1..=2 {
                 targets[index] = code.len();
                 code.extend(std::iter::repeat_n(s_add_imm(2, 2, index as u32), 200));
                 jumps.push((code.len(), 0));

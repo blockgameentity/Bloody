@@ -37,12 +37,12 @@ const OP_CONVERT_U_TO_F: u32 = Op::ConvertUToF as u32;
 const OP_BITWISE_AND: u32 = Op::BitwiseAnd as u32;
 const OP_BITWISE_OR: u32 = Op::BitwiseOr as u32;
 const OP_BITWISE_XOR: u32 = Op::BitwiseXor as u32;
-const OP_NOT: u32 = Op::Not as u32;
-const OP_SHL: u32 = Op::ShiftLeftLogical as u32;
-const OP_LSHR: u32 = Op::ShiftRightLogical as u32;
-const OP_ASHR: u32 = Op::ShiftRightArithmetic as u32;
-const OP_BF_UEXTRACT: u32 = Op::BitFieldUExtract as u32;
-const OP_BF_SEXTRACT: u32 = Op::BitFieldSExtract as u32;
+#[allow(dead_code)] const OP_NOT: u32 = Op::Not as u32;
+#[allow(dead_code)] const OP_SHL: u32 = Op::ShiftLeftLogical as u32;
+#[allow(dead_code)] const OP_LSHR: u32 = Op::ShiftRightLogical as u32;
+#[allow(dead_code)] const OP_ASHR: u32 = Op::ShiftRightArithmetic as u32;
+#[allow(dead_code)] const OP_BF_UEXTRACT: u32 = Op::BitFieldUExtract as u32;
+#[allow(dead_code)] const OP_BF_SEXTRACT: u32 = Op::BitFieldSExtract as u32;
 const OP_COMPOSITE_CONSTRUCT: u32 = Op::CompositeConstruct as u32;
 const OP_COMPOSITE_EXTRACT: u32 = Op::CompositeExtract as u32;
 
@@ -120,7 +120,7 @@ pub(super) struct FnAnalysis {
     pub(super) no_subnorm: HashSet<u32>,
 }
 
-fn bit_no_subnorm(bits: u32) -> bool {
+#[allow(dead_code)] fn bit_no_subnorm(bits: u32) -> bool {
     (bits & ABS_MASK) == 0 || (bits >> 23 & 0xff) != 0
 }
 
@@ -210,7 +210,7 @@ pub(super) fn analyze(
     let (mut f_changes, mut i_changes, mut v_changes): (HashMap<u32, u8>, HashMap<u32, u8>, HashMap<u32, u8>) = Default::default();
     let (mut f_idxs, mut i_idxs, mut v_idxs): (Vec<usize>, Vec<usize>, Vec<usize>) = Default::default();
 
-    for idx in fstart + 1..fend {
+    #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
         let (i, o) = (insts[idx], ops_of(w, insts[idx]));
         if o.len() < 2 {
             continue;
@@ -276,7 +276,7 @@ pub(super) fn analyze(
                 }
                 OP_PHI => {
                     for c in 0..n {
-                        nv[c] = o[2..].chunks_exact(2).fold(Domain::EMPTY, |acc, p| {
+                        nv[c] = o[2..].as_chunks::<2>().0.iter().fold(Domain::EMPTY, |acc, p| {
                             acc.join(vdom.get(&p[0]).map_or(Domain::TOP, |sv| sv[c]))
                         });
                     }
@@ -327,7 +327,7 @@ pub(super) fn analyze(
                         get_fi(&dom, &fdom_i, o[3]).join(get_fi(&dom, &fdom_i, o[4]))
                     }
                 }
-                OP_PHI => o[2..].chunks_exact(2).fold(Domain::EMPTY, |a, p| a.join(get_fi(&dom, &fdom_i, p[0]))),
+                OP_PHI => o[2..].as_chunks::<2>().0.iter().fold(Domain::EMPTY, |a, p| a.join(get_fi(&dom, &fdom_i, p[0]))),
                 _ => Domain::TOP,
             };
             let old = fdom_i.get(&res).copied().unwrap_or(Domain::TOP);
@@ -404,7 +404,7 @@ fn transfer_f32(
     facts: &ModFacts<'_>,
 ) -> Domain {
     match i.op {
-        OP_PHI => o[2..].chunks_exact(2).fold(Domain::EMPTY, |a, p| a.join(get_d(dom, p[0]))),
+        OP_PHI => o[2..].as_chunks::<2>().0.iter().fold(Domain::EMPTY, |a, p| a.join(get_d(dom, p[0]))),
         OP_COPY_OBJECT if o.len() == 3 => get_d(dom, o[2]),
         OP_BITCAST if o.len() == 3 => {
             if let Some(&d) = fdom_i.get(&o[2]) {

@@ -36,6 +36,7 @@ fn set(var: &str, value: &str) {
 fn module(on: bool, stage: HwStage, dim: u8, op: u8) -> (Vec<u8>, Vec<(Reg, u32)>) {
     set("VICTORY_ARRAY_AS_2D", "1");
     set("VICTORY_SAMPLED_ARRAYS", if on { "1" } else { "0" });
+    super::switch::off_in_this_test("VICTORY_MESH_OPT_V2");
     let dmask = if op == GATHER4_LZ || op == SAMPLE_C_LZ { 1 } else { 0xF };
     let body = mimg_dim(dim, op, 10, 0, dmask, false, false);
     super::tests_ptr::with_ptr_check(false, || translate_stage(stage, &body))

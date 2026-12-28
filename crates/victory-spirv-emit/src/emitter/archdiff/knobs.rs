@@ -203,6 +203,28 @@ pub(super) fn bool_mask(want: u32, got: u32) -> bool {
         && (want != 0) == (got & 1 != 0)
 }
 
+/// `ARCHDIFF_STAMP_LEN=<bytes>`: the byte length every stamped view has, instead of "unbounded" (`u32::MAX`). For an
+/// A/B of two translations' range checks (`tests_exact_ab`): the console side does not follow it.
+pub(super) fn stamp_len() -> u32 {
+    static LEN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEN.get_or_init(|| std::env::var("ARCHDIFF_STAMP_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX))
+}
+
+/// `ARCHDIFF_NEAREST=<size>`: every image is `size` x `size` with one level, and a sample reads the texel a nearest
+/// sampler takes, not a value of the coordinate's bits: for an A/B that moves a coordinate inside its texel
+/// (`VICTORY_POINT_SNAP_SKIP_OWN`).
+pub(super) fn nearest_image() -> Option<u32> {
+    static SIZE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| std::env::var("ARCHDIFF_NEAREST").ok().and_then(|v| v.parse().ok()))
+}
+
+/// `ARCHDIFF_GROUP=<x>,<y>,<z>`: the workgroup id of both sides, in place of the seed's small one.
+pub(super) fn group() -> Option<[u32; 3]> {
+    let v = std::env::var("ARCHDIFF_GROUP").ok()?;
+    let words: Vec<u32> = v.split(',').filter_map(|w| w.trim().parse().ok()).collect();
+    words.try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,26 +272,4 @@ mod tests {
         assert_eq!(stamped_slot_word(0x140 + 24), Some(4 | ImageDim::ThreeD.encoded_bits()));
         assert_eq!(stamped_slot_word(0x141 + 24), None);
     }
-}
-
-/// `ARCHDIFF_STAMP_LEN=<bytes>`: the byte length every stamped view has, instead of "unbounded" (`u32::MAX`). For an
-/// A/B of two translations' range checks (`tests_exact_ab`): the console side does not follow it.
-pub(super) fn stamp_len() -> u32 {
-    static LEN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LEN.get_or_init(|| std::env::var("ARCHDIFF_STAMP_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX))
-}
-
-/// `ARCHDIFF_NEAREST=<size>`: every image is `size` x `size` with one level, and a sample reads the texel a nearest
-/// sampler takes, not a value of the coordinate's bits: for an A/B that moves a coordinate inside its texel
-/// (`VICTORY_POINT_SNAP_SKIP_OWN`).
-pub(super) fn nearest_image() -> Option<u32> {
-    static SIZE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *SIZE.get_or_init(|| std::env::var("ARCHDIFF_NEAREST").ok().and_then(|v| v.parse().ok()))
-}
-
-/// `ARCHDIFF_GROUP=<x>,<y>,<z>`: the workgroup id of both sides, in place of the seed's small one.
-pub(super) fn group() -> Option<[u32; 3]> {
-    let v = std::env::var("ARCHDIFF_GROUP").ok()?;
-    let words: Vec<u32> = v.split(',').filter_map(|w| w.trim().parse().ok()).collect();
-    words.try_into().ok()
 }

@@ -53,7 +53,7 @@ impl Captured {
     pub(super) fn install_guard(&mut self, header: u64) {
         use super::super::ptr_check::{COUNT_AT, HOT0_AT};
         let table = header + 0x1_0000;
-        let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| drop(self.pokes.insert(at + k, (v >> (8 * k)) as u8)));
+        let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| { let _ = self.pokes.insert(at + k, (v >> (8 * k)) as u8); });
         poke(header, 8, table);
         for at in (table..table + u64::from(HOT0_AT) + 32).step_by(8) {
             poke(at, 8, 0);
@@ -71,7 +71,7 @@ impl Captured {
         use super::super::ptr_check::{COUNT_AT, HOT0_AT, MAX_RANGES};
         let table = header + 0x1_0000;
         self.header = header;
-        let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| drop(self.pokes.insert(at + k, (v >> (8 * k)) as u8)));
+        let mut poke = |at: u64, n: u64, v: u64| (0..n).for_each(|k| { let _ = self.pokes.insert(at + k, (v >> (8 * k)) as u8); });
         poke(header, 8, table);
         poke(header + 8, 8, 0);
         // No page directory: an exact table is checked by the scan alone.
@@ -268,7 +268,7 @@ pub(super) fn open_draw(path: &str, mesh: &str, want: usize) -> (Captured, Vec<u
         panic!("this capture holds no parameter ring (meta.ring empty): taken before the descriptor-offsets fix in framecap/collect.rs, capture again")
     };
     let bytes = whole[ring as usize..(ring as usize + 4096).min(whole.len())].to_vec();
-    let block: Vec<u64> = bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
+    let block: Vec<u64> = bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     println!("ring slice {} bytes; slots 0..16: {:x?}", bytes.len(), &block[..block.len().min(16)]);
     let stage = pipeline.stages.iter().find(|s| s.hash == *mesh).expect("mesh stage");
     let module = open.blob(&stage.spirv).expect("module");

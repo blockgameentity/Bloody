@@ -101,7 +101,7 @@ pub(super) fn compare_new(programs: &[(String, String, NativeProgram)], rows: &[
     }
     println!("compare tally {tally:?}");
     let mut s: Vec<_> = skips.into_iter().collect();
-    s.sort_by(|a, b| b.1.cmp(&a.1));
+    s.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (why, n) in s.iter().take(15) {
         println!("  skip {n:5}  {why}");
     }

@@ -1,5 +1,3 @@
-use super::*;
-
 pub(crate) const VOP2: &[(u16, &str)] = &[
     (0x001, "v_cndmask_b32"),
     (0x002, "v_dot2c_f32_f16"),

@@ -315,7 +315,7 @@ fn emit_clones(
                 if (inst[0] & 0xffff) != OP_PHI {
                     break;
                 }
-                for pair in inst[3..].chunks_exact_mut(2) {
+                for pair in inst[3..].as_chunks_mut::<2>().0.iter_mut() {
                     if pair[0] == root && pair[1] == ub_lbl {
                         pair[0] = new_root;
                     }

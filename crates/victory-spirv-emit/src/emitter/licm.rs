@@ -79,7 +79,7 @@ fn speculative() -> bool {
 /// Hoists until no loop changes (at most four rounds, one nesting level each). `VICTORY_LICM_VARS=auto`
 /// (the default) builds the module with the plain cap and with the variable-aware one and keeps the second
 /// where no loop pays more loads or calls per iteration for it ([`super::licm_cost::pick`]).
-pub(crate) fn run(spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
+#[allow(dead_code)] pub(crate) fn run(spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
     match variants(spirv, roles) {
         Hoisted::One(m) => m,
         // The driver finishes both builds before it compares them (`driver::assemble`); a caller with
@@ -567,7 +567,7 @@ fn invariant(
     }
     let i = &body[k];
     let o = i.operands();
-    let mut rec = |ids: &[u32], chain: &mut Vec<usize>, memo: &mut HashMap<u32, bool>| {
+    let rec = |ids: &[u32], chain: &mut Vec<usize>, memo: &mut HashMap<u32, bool>| {
         ids.iter().all(|w| invariant(*w, body, def, in_loop, block_of, moved, fvars, escaped, stored_in_loop, class_of, writes_sb, roles, smem_ok, memo, chain))
     };
     let ok = match i.op {

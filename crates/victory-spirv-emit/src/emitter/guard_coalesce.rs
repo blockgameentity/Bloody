@@ -213,8 +213,8 @@ fn to_words(bytes: &[u8]) -> Option<(Vec<u32>, Vec<Inst>)> {
         return None;
     }
     let w: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let mut insts = Vec::with_capacity(w.len() / 4);
     let mut at = 5usize;
@@ -238,7 +238,7 @@ fn enc(op: u32, ops: &[u32], out: &mut Vec<u32>) {
     out.extend_from_slice(ops);
 }
 
-fn ops_of<'a>(w: &'a [u32], i: Inst) -> &'a [u32] {
+fn ops_of(w: &[u32], i: Inst) -> &[u32] {
     &w[i.at + 1..i.at + i.len]
 }
 
@@ -342,7 +342,7 @@ fn label_info(w: &[u32], insts: &[Inst], bound: usize) -> LabelInfo {
                 }
             }
             OP_PHI if o.len() >= 2 => {
-                for pair in o[2..].chunks_exact(2) {
+                for pair in o[2..].as_chunks::<2>().0.iter() {
                     if let Some(r) = refs.get_mut(pair[1] as usize) {
                         *r = r.saturating_add(1);
                     }
@@ -521,13 +521,12 @@ pub(super) fn pure_dce_with(bytes: &[u8], more: impl Fn(u32, &[u32]) -> bool) ->
             && o[4] == 0
         {
             glsl_id = o[0];
-        } else if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING) {
-            if let Some(&id) = o.first()
+        } else if matches!(i.op, OP_NAME | OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING)
+            && let Some(&id) = o.first()
                 && (id as usize) < bound
             {
                 decorated[id as usize] = true;
             }
-        }
     }
     let is_dead_cand = |i: Inst| -> bool {
         if pure_dce_op(i.op) || more(i.op, ops_of(&w, i)) {
@@ -547,7 +546,7 @@ pub(super) fn pure_dce_with(bytes: &[u8], more: impl Fn(u32, &[u32]) -> bool) ->
             continue;
         }
         let end = (k..insts.len()).find(|&j| insts[j].op == OP_FUNCTION_END)?;
-        for j in k + 1..end {
+        #[allow(clippy::needless_range_loop)] for j in k + 1..end {
             let i = insts[j];
             if let Some(d) = def_id(&w, i)
                 && (d as usize) < bound
@@ -571,7 +570,7 @@ pub(super) fn pure_dce_with(bytes: &[u8], more: impl Fn(u32, &[u32]) -> bool) ->
             continue;
         }
         let end = (k..insts.len()).find(|&j| insts[j].op == OP_FUNCTION_END)?;
-        for j in k + 1..end {
+        #[allow(clippy::needless_range_loop)] for j in k + 1..end {
             let i = insts[j];
             if is_dead_cand(i)
                 && let Some(d) = def_id(&w, i)
@@ -624,7 +623,7 @@ fn operand_uses(w: &[u32], i: Inst) -> Vec<u32> {
         OP_LABEL | OP_LOOP_MERGE | OP_SELECTION_MERGE | OP_BRANCH | OP_NAME | OP_DECORATE
         | OP_DECORATE_ID | OP_DECORATE_STRING => Vec::new(),
         OP_SWITCH | OP_BRANCH_CONDITIONAL => o.first().copied().into_iter().collect(),
-        OP_PHI => o.get(2..).map_or(Vec::new(), |s| s.chunks_exact(2).map(|p| p[0]).collect()),
+        OP_PHI => o.get(2..).map_or(Vec::new(), |s| s.as_chunks::<2>().0.iter().map(|p| p[0]).collect()),
         OP_COMPOSITE_EXTRACT => o.get(2).copied().into_iter().collect(),
         OP_LOAD => o.get(2).copied().into_iter().collect(),
         OP_STORE => o.iter().take(2).copied().collect(),
@@ -871,13 +870,12 @@ impl ModInfo {
         if let Some(&(width, _)) = self.int_info.get(&ty) {
             return (width == 32).then_some((4, ty, 1));
         }
-        if let Some(&(elem, count)) = self.vec_info.get(&ty) {
-            if let Some(&(width, _)) = self.int_info.get(&elem)
+        if let Some(&(elem, count)) = self.vec_info.get(&ty)
+            && let Some(&(width, _)) = self.int_info.get(&elem)
                 && width == 32
             {
                 return Some((count * 4, elem, count));
             }
-        }
         None
     }
 }
@@ -907,7 +905,7 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
             continue;
         };
         let mut blocks: Vec<(u32, usize, usize)> = Vec::new();
-        for j in body..end {
+        #[allow(clippy::needless_range_loop)] for j in body..end {
             if insts[j].op == OP_LABEL {
                 blocks.push((ops_of(&w, insts[j])[0], j, j + 1));
             } else if let Some(last) = blocks.last_mut() {
@@ -1055,7 +1053,7 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
 
             // Simplify instructions inside block `bi`.
             let (_, bs, be) = blocks[bi];
-            for j in bs..be {
+            #[allow(clippy::needless_range_loop)] for j in bs..be {
                 let i = insts[j];
                 let o = ops_of(&w, i);
                 let resolve = |id: u32| -> u32 {
@@ -1229,14 +1227,12 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
                             }
                         } else if (known_false.contains(&c) || c == info.const_false)
                             && let Some(f_id) = info.ensure_false()
-                        {
-                            if o[0] != f_id {
+                            && o[0] != f_id {
                                 let mut rw = Vec::new();
                                 enc(OP_BRANCH_CONDITIONAL, &[f_id, o[1], o[2]], &mut rw);
                                 repl.insert(j, rw);
                                 changed = true;
                             }
-                        }
                     }
                     _ => {}
                 }
@@ -1680,7 +1676,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
 
         // Parse blocks of this function.
         let mut blocks: Vec<(u32, usize, usize)> = Vec::new();
-        for j in body..end {
+        #[allow(clippy::needless_range_loop)] for j in body..end {
             if insts[j].op == OP_LABEL {
                 blocks.push((ops_of(&w, insts[j])[0], j, j + 1));
             } else if let Some(last) = blocks.last_mut() {
@@ -1732,7 +1728,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
             if mbs + 1 + k_loads < mbe && insts[mbs + 1 + k_loads].op == OP_PHI {
                 return None;
             }
-            let mut by_res: HashMap<u32, (u32, u32, u32, u32, u32, u32, u32, bool)> =
+            #[allow(clippy::type_complexity)] let mut by_res: HashMap<u32, (u32, u32, u32, u32, u32, u32, u32, bool)> =
                 raw_loads.into_iter().map(|rl| (rl.5, rl)).collect();
             let mut out_loads = Vec::with_capacity(k_loads);
             for p_idx in 0..k_loads {
@@ -1838,7 +1834,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                 let (_, mbs, mbe) = blocks[m_bi];
                 let mut pure_ok = true;
                 let mut mid = Vec::new();
-                for j in mbs + 1 + prev_phi_cnt..mbe - 2 {
+                #[allow(clippy::needless_range_loop)] for j in mbs + 1 + prev_phi_cnt..mbe - 2 {
                     if !pure_value_op(insts[j].op, ops_of(&w, insts[j])) {
                         pure_ok = false;
                         break;
@@ -1908,7 +1904,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
             for pvec in &pure_between {
                 pure_check_ranges.extend(pvec.iter().copied());
             }
-            for j in lmbs + 1 + last_phi_cnt..lmbe {
+            #[allow(clippy::needless_range_loop)] for j in lmbs + 1 + last_phi_cnt..lmbe {
                 if insts[j].op == OP_SELECT || insts[j].op == OP_COMPOSITE_EXTRACT {
                     pure_check_ranges.push(j);
                 }
@@ -1975,7 +1971,7 @@ fn coalesce_chains(bytes: &[u8]) -> Option<Vec<u8>> {
                 let (_, tbs, tbe) = blocks[tbi];
                 let phi_lo = blocks[*lbl_to_bi.get(&m_lbl).unwrap()].1 + 1;
                 let phi_hi = phi_lo + phi_cnt;
-                for j in tbs + 1..tbe - 1 {
+                #[allow(clippy::needless_range_loop)] for j in tbs + 1..tbe - 1 {
                     if let Some(d) = def_id(&w, insts[j])
                         && let Some(ul) = all_uses.get(&d)
                     {

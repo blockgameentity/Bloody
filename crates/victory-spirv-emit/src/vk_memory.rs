@@ -150,7 +150,7 @@ impl Module {
         if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
             return None;
         }
-        let w: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let w: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         let mut at = Vec::new();
         let mut i = 5;
         while i < w.len() {
@@ -243,7 +243,8 @@ impl Module {
     }
 
     /// Whether `id` is an address made by adding to the guard header's.
-    fn from_header(&self, id: u32, depth: u32) -> bool {
+    #[allow(clippy::wrong_self_convention)]
+fn from_header(&self, id: u32, depth: u32) -> bool {
         let Some(i) = self.def(id) else { return false };
         match i[0] & 0xFFFF {
             OP_LOAD => self.header_read(id) || self.header_vars.get(&i[3]) == Some(&true),

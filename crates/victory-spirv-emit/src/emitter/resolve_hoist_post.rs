@@ -90,7 +90,7 @@ pub(super) fn hoist_root_loads(bytes: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut chains: HashMap<u32, (u32, Vec<u32>, u32)> = HashMap::new();
-    for idx in efs + 1..efe {
+    #[allow(clippy::needless_range_loop)] for idx in efs + 1..efe {
         let o = ops_of(&w, insts[idx]);
         if insts[idx].op != OP_ACCESS_CHAIN || o.len() < 4 {
             continue;

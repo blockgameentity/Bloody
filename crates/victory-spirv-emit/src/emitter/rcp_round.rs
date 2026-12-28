@@ -77,7 +77,7 @@ pub(crate) fn enabled() -> bool {
 /// (vodka's `rcp_rounded_bits`): `r`, a quotient within a few ULP of `1 / a`,
 /// moved to the reciprocal rounded to nearest; `r` itself for a zero,
 /// denormal, infinite, NaN or very large `a`.
-pub fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
+#[allow(dead_code)] pub fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
     let e = a >> 23 & 0xFF;
     if !(1..=RCP_EXP_MAX).contains(&e) {
         return r;

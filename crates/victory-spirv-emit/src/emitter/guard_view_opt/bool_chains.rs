@@ -117,7 +117,7 @@ pub(super) fn share(bytes: &[u8]) -> Option<Vec<u8>> {
             }
             stack.push((bi, Some(avail.len())));
             let (_, bs, be) = cfg.blocks[bi];
-            for idx in bs..be {
+            #[allow(clippy::needless_range_loop)] for idx in bs..be {
                 let i: Inst = insts[idx];
                 if i.op != OP_LOGICAL_AND && i.op != OP_LOGICAL_OR {
                     continue;

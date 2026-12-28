@@ -66,7 +66,7 @@ pub(super) struct ConstPool {
 }
 
 impl ConstPool {
-    pub(super) fn new(words: &[u32], spans: &[Span], res_type: &mut Vec<u32>) -> Self {
+    pub(super) fn new(words: &[u32], spans: &[Span], res_type: &mut [u32]) -> Self {
         let bound = (words[3] as usize).max(1) + 1;
         let first_new_id = words[3].max(1);
         let mut pool = Self {

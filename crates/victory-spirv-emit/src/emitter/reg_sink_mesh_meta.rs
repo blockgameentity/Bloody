@@ -83,7 +83,7 @@ pub(super) fn scan_meta(w: &[u32], insts: &[Inst]) -> ModMeta {
                 m.unsafe_mod = true;
             }
             OP_EXT_INST_IMPORT
-                if o.len() >= 5 && &o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] =>
+                if o.len() >= 5 && o[1..5] == [0x4c534c47, 0x6474732e, 0x3035342e, 0] =>
             {
                 m.glsl_id = o[0];
             }
@@ -307,7 +307,7 @@ pub(super) fn operands_of(iw: &[u32]) -> Vec<u32> {
     out
 }
 
-pub(super) fn cse_key(iw: &[u32], meta: &ModMeta, id: u32) -> CseKey {
+#[allow(dead_code)] pub(super) fn cse_key(iw: &[u32], meta: &ModMeta, id: u32) -> CseKey {
     CseKey {
         op: iw[0] & 0xffff,
         ty: iw[1],

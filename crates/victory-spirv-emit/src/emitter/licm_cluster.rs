@@ -142,7 +142,7 @@ impl Cfg {
 }
 
 fn run(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
-    let mut words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let spans = parse_spans(&words)?;
     let main = spans.iter().find(|s| s.op == Op::EntryPoint as u32).and_then(|s| words.get(s.start + 2).copied())?;
     let first = spans.iter().position(|s| s.op == Op::Function as u32 && words.get(s.start + 2) == Some(&main))?;

@@ -82,7 +82,7 @@ fn uf_to_f32(raw: u32, mbits: u32) -> f32 {
 fn reference_load(widths: &[u32], kind: K, bytes: u64, named: usize, d16_old: [u32; 4]) -> [u32; 4] {
     let mut out = d16_old;
     let mut at = 0;
-    for k in 0..named {
+    #[allow(clippy::needless_range_loop)] for k in 0..named {
         let bits = if let Some(&w) = widths.get(k) {
             let raw = read_bits(bytes, at, w);
             at += w;
@@ -212,7 +212,7 @@ fn loads_convert_by_the_stamped_format() {
                 let host = Host::view(word24(stride, code), element);
                 let (host, _) = run([MARK; 4], load_op(named), host, true);
                 let want = reference_load(&widths, kind, bytes, named as usize, [MARK; 4]);
-                for k in 0..4 {
+                #[allow(clippy::needless_range_loop)] for k in 0..4 {
                     let got = host.word(DATA + OUT + 4 * k as u64);
                     let ok = got == want[k] || (f32::from_bits(got).is_nan() && f32::from_bits(want[k]).is_nan());
                     assert!(ok, "dxgi {dxgi} named {named} element {element:02x?} ch {k}: got {got:#x} want {:#x}", want[k]);

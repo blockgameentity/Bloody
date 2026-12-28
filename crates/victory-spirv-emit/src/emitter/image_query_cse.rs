@@ -282,12 +282,11 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
     let mut children = dom_children(&idom);
     // Visit a block's selection arms before its merge block so offers exist when entering the merge.
     for v in 0..n {
-        if let Some(m) = blocks[v].sel_merge {
-            if let Some(pos) = children[v].iter().position(|&c| c == m) {
+        if let Some(m) = blocks[v].sel_merge
+            && let Some(pos) = children[v].iter().position(|&c| c == m) {
                 children[v].swap_remove(pos);
                 children[v].push(m);
             }
-        }
     }
     let is_dom = |a: usize, b: usize| -> bool {
         let word = a / 64;
@@ -534,7 +533,7 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
                 );
                 let full_pk = (chain.len() >= 2).then(|| super::image_query_nested::path_key(&chain));
 
-                for k in blocks[v].first..blocks[v].end {
+                #[allow(clippy::needless_range_loop)] for k in blocks[v].first..blocks[v].end {
                     let i = &body[k];
                     let o = i.operands();
 

@@ -33,7 +33,7 @@ impl<'a> Emitter<'a> {
             .iter()
             .find(|e| e.site == self.site)
             .cloned()
-            .ok_or_else(|| Error::Unsupported {
+            .ok_or(Error::Unsupported {
                 offset: inst.machine.offset,
                 what: "an export the tracer did not name",
             })?;
@@ -72,7 +72,7 @@ impl<'a> Emitter<'a> {
         {
             return self.export_int_color(b, &export, &row, kind);
         }
-        let n = u32::try_from(row.components).unwrap_or(1).clamp(1, 4);
+        let n = u32::from(row.components).clamp(1, 4);
         // What the export writes and where: the position's four components
         // are the whole of whether a vertex rasterises, and a wrong fourth
         // (`w`) is a vertex clipped away with no validation error.
@@ -185,8 +185,7 @@ impl<'a> Emitter<'a> {
         if vertex_test == "slots"
             && self.stage() == crate::module::Stage::Vertex
             && matches!(export.target, victory_shader::io::Target::Param { .. })
-        {
-            if let Some(block) = self.parameters {
+            && let Some(block) = self.parameters {
                 let u64_ = b.int(64, false);
                 let zero64 = b.constant_u64(0);
                 let one = b.constant_f32(1.0);
@@ -209,7 +208,6 @@ impl<'a> Emitter<'a> {
                 b.store(row.variable.id, vec);
                 return Ok(());
             }
-        }
         // `VICTORY_VERTEX_TEST=slice`: three states in one pixel.
         //
         // red   = 1 whenever this probe ran at all, so a black frame is "the
@@ -234,7 +232,7 @@ impl<'a> Emitter<'a> {
             let mut alpha = one;
             if declared {
                 let zero64 = b.constant_u64(0);
-                let u32_ = self.types.u32_;
+                let _u32_ = self.types.u32_;
                 if let Some(slot0) = self.block_word(b, 0) {
                     let anything = b.inotequal(self.types.bool_, slot0, zero64);
                     green = b.select(self.types.f32_, anything, one, none);
@@ -274,9 +272,8 @@ impl<'a> Emitter<'a> {
         if vertex_test == "gate"
             && self.stage() == crate::module::Stage::Vertex
             && matches!(export.target, victory_shader::io::Target::Param { .. })
-        {
-            if let Some(word) = self.block_word(b, 0) {
-                let u64_ = b.int(64, false);
+            && let Some(word) = self.block_word(b, 0) {
+                let _u64_ = b.int(64, false);
                 let zero64 = b.constant_u64(0);
                 let open = b.inotequal(self.types.bool_, word, zero64);
                 let one = b.constant_f32(1.0);
@@ -286,7 +283,6 @@ impl<'a> Emitter<'a> {
                 b.store(row.variable.id, vec);
                 return Ok(());
             }
-        }
         // `VICTORY_VERTEX_TEST=regs`: the parameter export's four values, each
         // `min(|v|, 1)` -- so a register the program never filled reads black and
         // one it did reads something. Types are never crossed: the value is read
@@ -363,8 +359,7 @@ impl<'a> Emitter<'a> {
             && self.stage() == crate::module::Stage::Vertex
             && matches!(export.target, victory_shader::io::Target::Param { .. })
             && n >= 3
-        {
-            if let Some(word) = self.block_word(b, 0) {
+            && let Some(word) = self.block_word(b, 0) {
                 // The low half of the address, as red: an address the host
                 // published is a host pointer, so its low 32 bits are large
                 // and its top bits are the region -- both are non-zero when
@@ -410,7 +405,6 @@ impl<'a> Emitter<'a> {
                 b.store(row.variable.id, vec);
                 return Ok(());
             }
-        }
         let mut parts: Vec<Id> = Vec::with_capacity(n as usize);
         if let Some(colour) = as_colour {
             for k in 0..n {

@@ -9,7 +9,7 @@
 /// A program whose guarded `s_load_dwordx4` is one of the physical reads the
 /// `VICTORY_PTR_CHECK` guard covers: the descriptor table `s[0:1]` names, read
 /// through the address `s[4:5]` holds.
-pub(crate) fn guarded_load_program() -> Vec<u8> {
+#[allow(dead_code)] pub(crate) fn guarded_load_program() -> Vec<u8> {
     let words: [u32; 6] = [
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -54,7 +54,7 @@ pub(crate) fn guarded_load_program() -> Vec<u8> {
 /// for `s_load_dwordx4` the value is the first SGPR, so `s[40:43]` is 40,
 /// which is `0xF4080A02` — `0xF4080202` is the same instruction writing
 /// `s[8:11]`.
-pub(crate) fn guarded_store_program() -> Vec<u8> {
+#[allow(dead_code)] pub(crate) fn guarded_store_program() -> Vec<u8> {
     let words: [u32; 8] = [
         0xBE84_0300, // s_mov_b32 s4, s0
         0xBE85_0380, // s_mov_b32 s5, 0
@@ -97,12 +97,12 @@ pub(crate) fn guarded_store_program() -> Vec<u8> {
 ///
 /// The emission validates its module on the way out, so a guard the validator
 /// refuses fails here rather than in a frame.
-pub(crate) fn with_ptr_check<T>(on: bool, body: impl FnOnce() -> T) -> T {
+#[allow(dead_code)] pub(crate) fn with_ptr_check<T>(on: bool, body: impl FnOnce() -> T) -> T {
     with_guard(on, on, body)
 }
 
 /// Emits with the guard set to `check` and the refusal count to `count`.
-pub(crate) fn with_guard<T>(check: bool, count: bool, body: impl FnOnce() -> T) -> T {
+#[allow(dead_code)] pub(crate) fn with_guard<T>(check: bool, count: bool, body: impl FnOnce() -> T) -> T {
     let vars = ["VICTORY_PTR_CHECK", "VICTORY_PTR_COUNT"];
     let before = vars.map(std::env::var_os);
     // SAFETY: the emitter only reads the variables, and the tests that set

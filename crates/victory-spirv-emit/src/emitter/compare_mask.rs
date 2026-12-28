@@ -45,7 +45,7 @@ impl Emitter<'_> {
         }
         let (ty, bool_) = (self.types.i32_, self.types.bool_);
         let zero = b.constant_i32(0);
-        let mut bit = |b: &mut Builder, mask: i32| {
+        let bit = |b: &mut Builder, mask: i32| {
             let m = b.constant_i32(mask);
             let and = b.bitwise_and(ty, func, m);
             b.inotequal(bool_, and, zero)

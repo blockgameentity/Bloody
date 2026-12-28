@@ -9,7 +9,7 @@ use victory_shader::{Container, FourCC, native_programs};
 use victory_shaders::{names, sources::sources};
 
 fn opcodes(spirv: &[u8]) -> BTreeMap<u16, usize> {
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut m = BTreeMap::new();
     let mut i = 5;
     while i < w.len() {

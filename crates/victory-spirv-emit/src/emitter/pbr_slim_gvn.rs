@@ -94,7 +94,7 @@ fn build_cfg(blocks: &[Block]) -> Cfg {
             OP_BRANCH_CONDITIONAL if term.len() >= 4 => vec![term[2], term[3]],
             OP_SWITCH if term.len() >= 3 => {
                 let mut t = vec![term[2]];
-                for pair in term[3..].chunks_exact(2) {
+                for pair in term[3..].as_chunks::<2>().0.iter() {
                     t.push(pair[1]);
                 }
                 t
@@ -212,11 +212,10 @@ pub(crate) fn max_peak_dwords(bytes: &[u8]) -> Option<u32> {
             if i.op == OP_LABEL {
                 in_body = true;
                 blocks.push(Block { label: words[1], label_words: words, insts: Vec::new() });
-            } else if in_body && i.op != Op::FunctionEnd as u32 {
-                if let Some(b) = blocks.last_mut() {
+            } else if in_body && i.op != Op::FunctionEnd as u32
+                && let Some(b) = blocks.last_mut() {
                     b.insts.push(words);
                 }
-            }
         }
         if blocks.is_empty() {
             continue;
@@ -288,7 +287,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         let mut alias: HashMap<u32, u32> = HashMap::new();
         let mut remove: HashSet<(usize, usize)> = HashSet::new();
         let mut tbl: HashMap<Key, (u32, usize, usize)> = HashMap::new();
-        let mut stack: Vec<(usize, Option<(Vec<Key>, Option<HashMap<Key, (u32, usize, usize)>>)>)> = vec![(0, None)];
+        #[allow(clippy::type_complexity)] let mut stack: Vec<(usize, Option<(Vec<Key>, Option<HashMap<Key, (u32, usize, usize)>>)>)> = vec![(0, None)];
 
         while let Some((bi, undo)) = stack.pop() {
             if let Some((added, saved)) = undo {

@@ -77,7 +77,7 @@ impl Emitter<'_> {
         b.selection_merge(join_at, 0);
         b.branch_conditional(byte, one_at, two_at);
         for (label, width, cap) in [(one, 8, Capability::StorageBuffer8BitAccess), (two, 16, Capability::StorageBuffer16BitAccess)] {
-            if !b.module.section(Section::Capability).chunks_exact(2).any(|x| x[1] == cap as u32) {
+            if !b.module.section(Section::Capability).as_chunks::<2>().0.iter().any(|x| x[1] == cap as u32) {
                 b.capability(cap);
                 if width == 8 {
                     // Modules targeting SPIR-V 1.3 need the extension declaration.

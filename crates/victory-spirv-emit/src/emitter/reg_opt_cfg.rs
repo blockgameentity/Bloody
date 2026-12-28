@@ -14,7 +14,7 @@ use super::reg_opt_meta::{
     is_pure_op, resolve,
 };
 
-fn build_cfg(
+#[allow(clippy::type_complexity)] fn build_cfg(
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
     spans: &[Span],
@@ -164,14 +164,13 @@ pub(super) fn cfg_forward(
                     blk_kill[bi * nv + k] = true;
                     blk_gen[bi * nv + k] = ops[1];
                 }
-            } else if sp.op == OP_LOAD && ops.len() >= 3 {
-                if let Some(&k) = var_dense.get(&ops[2])
+            } else if sp.op == OP_LOAD && ops.len() >= 3
+                && let Some(&k) = var_dense.get(&ops[2])
                     && !blk_kill[bi * nv + k]
                     && blk_gen[bi * nv + k] == 0
                 {
                     blk_gen[bi * nv + k] = ops[1];
                 }
-            }
         }
     }
 
@@ -185,9 +184,7 @@ pub(super) fn cfg_forward(
             compute_in_state(b, nv, &preds[b], &visited, &state_out, &def_blk, &idom, &mut cur);
             let off = b * nv;
             for k in 0..nv {
-                if blk_kill[off + k] {
-                    cur[k] = blk_gen[off + k];
-                } else if cur[k] == BOT && blk_gen[off + k] != 0 {
+                if blk_kill[off + k] || (cur[k] == BOT && blk_gen[off + k] != 0) {
                     cur[k] = blk_gen[off + k];
                 }
             }
@@ -226,11 +223,10 @@ pub(super) fn cfg_forward(
                     }
                     cur[k] = res;
                 }
-            } else if sp.op == OP_STORE && ops.len() >= 2 {
-                if let Some(&k) = var_dense.get(&ops[0]) {
+            } else if sp.op == OP_STORE && ops.len() >= 2
+                && let Some(&k) = var_dense.get(&ops[0]) {
                     cur[k] = resolve(alias, ops[1]);
                 }
-            }
         }
     }
 }
@@ -450,11 +446,10 @@ fn cfg_dead_stores(
                         gen_live[b * wlen + w] |= m;
                     }
                 }
-            } else if sp.op == OP_STORE && !ops.is_empty() {
-                if let Some(&d) = var_dense.get(&ops[0]) {
+            } else if sp.op == OP_STORE && !ops.is_empty()
+                && let Some(&d) = var_dense.get(&ops[0]) {
                     kill[b * wlen + d / 64] |= 1u64 << (d % 64);
                 }
-            }
         }
     }
     let mut live_in = vec![0u64; nb * wlen];
@@ -498,11 +493,10 @@ fn cfg_dead_stores(
                         live[d / 64] &= !(1u64 << (d % 64));
                     }
                 }
-            } else if sp.op == OP_LOAD && ops.len() >= 3 {
-                if let Some(&d) = var_dense.get(&ops[2]) {
+            } else if sp.op == OP_LOAD && ops.len() >= 3
+                && let Some(&d) = var_dense.get(&ops[2]) {
                     live[d / 64] |= 1u64 << (d % 64);
                 }
-            }
         }
     }
     out

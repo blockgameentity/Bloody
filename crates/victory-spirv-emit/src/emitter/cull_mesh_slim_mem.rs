@@ -406,17 +406,12 @@ pub(super) fn scoped_mem_gvn(
             let tbl = match kind { 1 => &mut sb_tbl, 2 => &mut psb_tbl, _ => &mut pure_tbl };
             if let Some(&(prev, prev_bi, prev_ii)) = tbl.get(&key) {
                 let same_blk = prev_bi == bi;
-                let admit = if same_blk {
+                let admit = if same_blk || (blocks.len() <= 200 && !bar_dirty[bi] && !has_bar) {
                     true
-                } else if blocks.len() <= 200 && !bar_dirty[bi] && !has_bar {
-                    true
-                } else if kind == 0 && meta.widths.cheap_address(op, o[0], &key.args) {
-                    false
-                } else if cfg.nests[prev_bi] != cfg.nests[bi] {
-                    false
-                } else if kind != 0 && meta.type_bytes.get(&o[0]).copied().unwrap_or(0) >= 8 && blocks.len() > 200 {
-                    // On huge multi-branch culling/mesh shaders, avoid keeping wide (>= 8 B) loads
-                    // live across distant blocks unless in the same block or gated strictly.
+                } else if (kind == 0 && meta.widths.cheap_address(op, o[0], &key.args))
+                    || (cfg.nests[prev_bi] != cfg.nests[bi])
+                    || (kind != 0 && meta.type_bytes.get(&o[0]).copied().unwrap_or(0) >= 8 && blocks.len() > 200)
+                {
                     false
                 } else {
                     g.admit(prev_bi, Some(prev), &[(prev_bi, prev_ii, prev), (bi, ii, o[1])], &[])

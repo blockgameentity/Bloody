@@ -85,7 +85,7 @@ pub(crate) fn mode() -> Option<Mode> {
 
 /// The address a shader dereferences, as a function of the window (pure
 /// model of what the emitter spells; `k` = the window base).
-pub(crate) fn model(form: Form, a: u64, k: u64) -> u64 {
+#[allow(dead_code)] pub(crate) fn model(form: Form, a: u64, k: u64) -> u64 {
     let off = a.wrapping_sub(k);
     match form {
         Form::Fold => k.wrapping_add(off & (SPARSE_WINDOW_BYTES - 1)),

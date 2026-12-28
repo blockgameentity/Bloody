@@ -498,7 +498,7 @@ fn reach_with_the_directory_matches_the_ranges() {
 #[test]
 fn reach_with_the_flat_table_matches_the_ranges() {
     // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::set_var("VICTORY_GUARD_FLAT", "1") };
+    unsafe { std::env::set_var("VICTORY_GUARD_FLAT", "1") }; super::super::switch::off_in_this_test("VICTORY_LATE_FOLD");
     let mut tables = Vec::new();
     for step in [0x4_0000, 0x28_0000, 0x80_0000, 0x1235_0000] {
         tables.extend([3, 9, 64, 200].map(|n| paged_ranges(n, step, false)));
@@ -585,7 +585,7 @@ fn reach_clamps_a_count_past_the_table() {
 
 /// `(name, function control)` of every function of `module`.
 fn function_controls(module: &[u8]) -> Vec<(String, u32)> {
-    let w: Vec<u32> = module.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    let w: Vec<u32> = module.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let (mut names, mut funcs) = (BTreeMap::new(), Vec::new());
     let mut at = 5;
     while at < w.len() {

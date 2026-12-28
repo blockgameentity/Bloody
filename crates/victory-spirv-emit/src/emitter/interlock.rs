@@ -86,7 +86,7 @@ pub(crate) fn wrap(spirv: &[u8]) -> Option<Vec<u8>> {
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return None;
     }
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let mut out: Vec<u32> = Vec::with_capacity(words.len() + 8);
     out.extend_from_slice(&words[..5]);
     let entry = entry_function(&words)?;

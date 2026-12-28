@@ -67,11 +67,9 @@ impl Native<'_> {
                 let h = if upper { w >> 16 } else { w & 0xffff };
                 if neg { h ^ 0x8000 } else { h }
             };
-            let f = |w: u32| {
-                pick(w, bit(v.opsel_hi), bit(v.neg_hi)) << 16 | pick(w, bit(v.opsel), bit(v.neg))
-            };
-            s.scalar = f(s.scalar);
-            s.lanes = s.lanes.map(f);
+            let opsel = |w: u32| pick(w, bit(v.opsel_hi), bit(v.neg_hi)) << 16 | pick(w, bit(v.opsel), bit(v.neg));
+            #[allow(clippy::redundant_closure_call)] { s.scalar = opsel(s.scalar); }
+            s.lanes = s.lanes.map(opsel);
         }
         Ok(())
     }

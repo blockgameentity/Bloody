@@ -49,7 +49,7 @@ impl<'a> Binding<'a> {
     ) -> (Traced, Vec<(u8, Id)>) {
         let site = self.site;
         let f = b.float(32);
-        let u = b.int(32, false);
+        let _u = b.int(32, false);
         let i = b.int(32, true);
         let mut float = |r| {
             let v = read(b, r);

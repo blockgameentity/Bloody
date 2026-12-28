@@ -3,7 +3,6 @@
 //! (`docs/fork-ray-tracing.md`), behind `VICTORY_REGISTER_ADDRESS`.
 
 use victory_spirv::ops::Op;
-use victory_spirv::parse::parse;
 
 use super::tests::{compute_module, count};
 

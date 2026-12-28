@@ -33,7 +33,6 @@ pub(crate) fn private_form() -> bool {
     // `VICTORY_GUARD_TABLE_REGS` (default on, `=0` = per-access reads; keyed): the table pointer,
     // count and hot ranges read once at entry.
     let setting = std::env::var_os("VICTORY_GUARD_TABLE_REGS");
-    let regs = setting.as_ref().is_none_or(|v| v != "0");
     // Unit tests keep the per-access form unless one asks for the snapshot
     // (`forced`) or sets the switch: a `Private` store is an external effect to
     // the optimiser, which would stop it pruning the register variables the
@@ -41,10 +40,11 @@ pub(crate) fn private_form() -> bool {
     #[cfg(test)]
     {
         // Tests keep the per-access form unless the switch is set to 1 explicitly.
-        return tests::FORCED.with(std::cell::Cell::get).unwrap_or(setting.is_some_and(|v| v == "1"));
+        tests::FORCED.with(std::cell::Cell::get).unwrap_or(setting.is_some_and(|v| v == "1"))
     }
     #[cfg(not(test))]
     {
+        let regs = setting.as_ref().is_none_or(|v| v != "0");
         regs || std::env::var_os("VICTORY_PTR_FORM").is_some_and(|v| v == "snap" || v == "hot")
     }
 }

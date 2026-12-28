@@ -164,7 +164,7 @@ fn fuzz_compare_f16_u16_i16() {
     let f16_vals: [u32; 10] = [
         0x0000, 0x8000, 0x0001, 0x8001, 0x3c00, 0xbc00, 0x7bff, 0x7c00, 0xfc00, 0x7e00,
     ];
-    let f16_ops: [(u32, fn(f32, f32) -> bool); 8] = [
+    #[allow(clippy::type_complexity)] let f16_ops: [(u32, fn(f32, f32) -> bool); 8] = [
         (0x0c8, |_, _| false),
         (0x0c9, |a, b| a < b),
         (0x0ca, |a, b| a == b),
@@ -256,7 +256,7 @@ fn fuzz_compare_i64_and_u64() {
             assert_eq!(got, want, "u64 cmp {rop:?} ({a:#x}, {b:#x})");
         }
     }
-    let i64_ops: [(u32, fn(i64, i64) -> bool); 10] = [
+    #[allow(clippy::type_complexity)] let i64_ops: [(u32, fn(i64, i64) -> bool); 10] = [
         (0x0a0, |_, _| false),
         (0x0a1, |a, b| a < b),
         (0x0a2, |a, b| a == b),

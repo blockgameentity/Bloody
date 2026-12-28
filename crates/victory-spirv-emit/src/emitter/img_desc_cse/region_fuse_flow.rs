@@ -173,7 +173,7 @@ impl<'a> FnState<'a> {
                 }
             }
             blocks.push(b);
-            let Some(&end) = self.blocks[b].insts.last() else { return None };
+            let &end = self.blocks[b].insts.last()?;
             if end.op == OP_BRANCH && self.ops(end)[0] == merge_lbl {
                 if exit.replace(b).is_some() {
                     return None;
@@ -198,7 +198,7 @@ impl<'a> FnState<'a> {
             if b == entry {
                 continue;
             }
-            let Some(ps) = self.preds.get(&self.blocks[b].label) else { return None };
+            let ps = self.preds.get(&self.blocks[b].label)?;
             if ps.iter().any(|p| !in_region.contains(p)) {
                 return None;
             }
@@ -288,8 +288,7 @@ impl<'a> FnState<'a> {
             if self.blocks[b].dead {
                 continue;
             }
-            loop {
-                let Some(&end) = self.blocks[b].insts.last() else { break };
+            while let Some(&end) = self.blocks[b].insts.last() {
                 if end.op != OP_BRANCH {
                     break;
                 }

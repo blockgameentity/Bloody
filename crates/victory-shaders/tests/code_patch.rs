@@ -234,7 +234,7 @@ fn the_taa_width_rule_matches_its_program_in_the_archive() {
         let sites: Vec<usize> = taa_width::SITES.iter().map(|s| s.0 + 4).collect();
         assert_eq!(differing(&p.code, &code), sites);
         // No other 2560.0 is left, and each has its 1440.0.
-        let count = |code: &[u8], w: f32| code.chunks_exact(4).filter(|c| **c == w.to_bits().to_le_bytes()).count();
+        let count = |code: &[u8], w: f32| code.as_chunks::<4>().0.iter().filter(|c| **c == w.to_bits().to_le_bytes()).count();
         assert_eq!([count(&code, 2560.0), count(&code, 3440.0), count(&code, 1440.0)], [0, 4, 4]);
         for host in [32, 64] {
             victory_shader::emit::with_host_max_wave(host, || translates(p, hash, host));

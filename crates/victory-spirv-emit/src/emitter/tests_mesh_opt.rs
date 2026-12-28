@@ -352,8 +352,8 @@ fn mesh_sync_forwarding_positive_and_negative() {
 }
 
 #[test]
-fn default_off_switch_contract() {
-    assert!(!mesh_opt::enabled());
+fn default_on_switch_contract() {
+    assert!(mesh_opt::enabled());
 }
 
 #[test]

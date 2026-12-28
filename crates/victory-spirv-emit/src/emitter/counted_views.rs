@@ -54,7 +54,7 @@ impl Emitter<'_> {
             && address.param != REGISTER
             && address.dynamic.is_none()
             && address.register.is_none()
-            && address.offset % SLOT_BYTES == 0
+            && address.offset.is_multiple_of(SLOT_BYTES)
             && self.program.layout.get(address.param).is_some_and(|p| p.root == RootType::Table)
     }
 

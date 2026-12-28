@@ -59,7 +59,7 @@ pub(crate) const SPIN_LIMIT: u32 = 1 << 12;
 pub(crate) const TOTAL_SPIN_LIMIT: u32 = 1 << 18;
 
 /// Arrivals that complete the publish and the read of exchange `n`.
-pub(crate) const fn targets(n: u32) -> (u32, u32) {
+#[allow(dead_code)] pub(crate) const fn targets(n: u32) -> (u32, u32) {
     (4 * n + 2, 4 * n + 4)
 }
 
@@ -384,7 +384,7 @@ impl Emitter<'_> {
     }
 
     /// `pred` for the active lanes only (a collective compare ran in all).
-    pub(crate) fn collective_pred(&mut self, b: &mut Builder, pred: Id) -> Id {
+    #[allow(dead_code)] pub(crate) fn collective_pred(&mut self, b: &mut Builder, pred: Id) -> Id {
         match self.lane_xchg.active.filter(|_| self.lane_xchg.collective) {
             Some(active) => b.logical_and(self.types.bool_, pred, active),
             None => pred,

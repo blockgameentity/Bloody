@@ -113,8 +113,8 @@ fn check(body: Vec<Vec<u32>>, set_d: impl Fn(u32) -> Vec<u32>) {
         let off = divide(&body, set_d(d), n, false);
         let on = divide(&body, set_d(d), n, true);
         assert_eq!(on, off, "lift on vs off, n={n:#x} d={d:#x}");
-        if d != 0 {
-            assert_eq!(on, (n / d, n % d), "n={n:#x} d={d:#x}");
+        if let (Some(q), Some(r)) = (n.checked_div(d), n.checked_rem(d)) {
+            assert_eq!(on, (q, r), "n={n:#x} d={d:#x}");
         } else {
             zero += 1;
             assert_eq!(on.1, n, "n % 0");
@@ -257,8 +257,8 @@ fn scalar_unit_division_lifts_bit_exact() {
             got[k] = (r.get(Reg::S(59)), r.get(Reg::S(0)));
         }
         assert_eq!(got[0], got[1], "lift on vs off, n={n:#x} d={d:#x}");
-        if d != 0 {
-            assert_eq!(got[1], (n / d, n % d), "n={n:#x} d={d:#x}");
+        if let (Some(q), Some(r)) = (n.checked_div(d), n.checked_rem(d)) {
+            assert_eq!(got[1], (q, r), "n={n:#x} d={d:#x}");
         }
     }
 }

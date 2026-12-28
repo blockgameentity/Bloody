@@ -114,22 +114,6 @@ pub(crate) fn wants(stage: Stage, name: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod switch_tests {
-    use std::ffi::OsStr;
-
-    use super::Mode;
-
-    #[test]
-    fn the_switch_selects_a_mode() {
-        assert_eq!(Mode::from_value(None), Mode::Exposure, "unset: the narrow default");
-        assert_eq!(Mode::from_value(Some(OsStr::new("exposure"))), Mode::Exposure);
-        assert_eq!(Mode::from_value(Some(OsStr::new("1"))), Mode::All);
-        assert_eq!(Mode::from_value(Some(OsStr::new("0"))), Mode::Off);
-        assert_eq!(Mode::from_value(Some(OsStr::new(""))), Mode::Exposure);
-    }
-}
-
 /// What the plain tail of a MUBUF/MTBUF access needs, computed before it.
 pub(super) struct Tail {
     pub storing: bool,
@@ -518,5 +502,21 @@ impl<'a> Emitter<'a> {
         let pair = b.composite_construct(pair_ty, &[a, c]);
         b.return_value(pair);
         b.end_function(function);
+    }
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use std::ffi::OsStr;
+
+    use super::Mode;
+
+    #[test]
+    fn the_switch_selects_a_mode() {
+        assert_eq!(Mode::from_value(None), Mode::Exposure, "unset: the narrow default");
+        assert_eq!(Mode::from_value(Some(OsStr::new("exposure"))), Mode::Exposure);
+        assert_eq!(Mode::from_value(Some(OsStr::new("1"))), Mode::All);
+        assert_eq!(Mode::from_value(Some(OsStr::new("0"))), Mode::Off);
+        assert_eq!(Mode::from_value(Some(OsStr::new(""))), Mode::Exposure);
     }
 }

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 
 use super::{
-    Blk, ModInfo, build_cfg_preds, def_id_w, rebuild_module, resolve, scan_info, split_blocks,
+    Blk, ModInfo, build_cfg_preds, def_id_w, rebuild_module, scan_info, split_blocks,
 };
 use crate::emitter::guard_spv::{
     OP_BRANCH, OP_COMPOSITE_EXTRACT, OP_COPY_OBJECT, OP_EXT_INST, OP_FNEGATE, OP_FORD_LT,
@@ -14,7 +14,7 @@ use crate::emitter::guard_spv::{
 };
 
 const OP_FADD: u32 = Op::FAdd as u32;
-const OP_FSUB: u32 = Op::FSub as u32;
+#[allow(dead_code)] const OP_FSUB: u32 = Op::FSub as u32;
 const OP_FMUL: u32 = Op::FMul as u32;
 const OP_FORD_EQ: u32 = Op::FOrdEqual as u32;
 const OP_PHI: u32 = Op::Phi as u32;
@@ -261,7 +261,7 @@ fn inst_refs(iw: &[u32]) -> impl Iterator<Item = u32> + '_ {
     let skip = if is_ext { 5 }
         else if victory_spirv::opt::defined_id_index(op as u16).is_some_and(|x| x.is_some()) { 3 }
         else { 1 };
-    let take = if is_bc { 1 } else if is_sw { 1 } else if is_merge || is_br { 0 } else { iw.len() };
+    let take = if is_bc || is_sw { 1 } else if is_merge || is_br { 0 } else { iw.len() };
     iw.iter().skip(skip).take(take).enumerate()
         .filter(move |&(k, _)| !is_phi || (k % 2 == 0))
         .map(|(_, &id)| id)

@@ -65,7 +65,7 @@ impl Hooks for Mem {
 
 fn stores(program: &[u32], pick: u32) -> Vec<(u64, u64)> {
     let mut mem = Mem { bytes: BTreeMap::new(), stores: Vec::new() };
-    let mut set = |a: u64, n: u64, v: u64| (0..n).for_each(|k| drop(mem.bytes.insert(a + k, (v >> (8 * k)) as u8)));
+    let mut set = |a: u64, n: u64, v: u64| (0..n).for_each(|k| { let _ = mem.bytes.insert(a + k, (v >> (8 * k)) as u8); });
     for (slot, pool) in POOLS.into_iter().enumerate() {
         let at = TABLE + 32 * slot as u64;
         set(at, 4, 0x4549_5676);

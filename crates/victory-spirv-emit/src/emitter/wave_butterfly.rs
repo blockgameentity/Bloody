@@ -153,7 +153,7 @@ fn inst_value_uses(w: &[u32], i: Inst, out: &mut Vec<u32>) {
         }
         OP_PHI => {
             if let Some(rest) = o.get(2..) {
-                for p in rest.chunks_exact(2) {
+                for p in rest.as_chunks::<2>().0.iter() {
                     out.push(p[0]);
                 }
             }
@@ -296,7 +296,7 @@ fn process_block(
     let mut chains: HashMap<u32, ChainState> = HashMap::new();
     let mut completed: HashSet<u32> = HashSet::new();
 
-    for idx in start..end {
+    #[allow(clippy::needless_range_loop)] for idx in start..end {
         let inst = insts[idx];
         let o = ops_of(w, inst);
         if inst.op == OP_LOAD && o.len() >= 3 && meta.lane_id_vars.contains(&o[2]) {

@@ -25,11 +25,10 @@ impl<'a> Emitter<'a> {
     }
 
     fn lane_bit_inner(&mut self, b: &mut Builder, diagram: Diagram) -> Option<Id> {
-        if let Some(&known) = self.diagrams.get(&diagram) {
-            if known.is_some() {
+        if let Some(&known) = self.diagrams.get(&diagram)
+            && known.is_some() {
                 return known;
             }
-        }
         let atom_at = self.st.bools.node(diagram);
         let result = match atom_at {
             // A constant: SPIR-V has a boolean constant for it. `Bool`

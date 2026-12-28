@@ -40,7 +40,7 @@ fn cache_of(program: &Program) -> Cache {
 }
 
 /// Each load without cache bits, and the bits (dword 0, dword 1) that are its `glc` and `slc`.
-const LOADS: [(&str, [u32; 2], [u32; 2], Option<[u32; 2]>); 5] = [
+#[allow(clippy::type_complexity)] const LOADS: [(&str, [u32; 2], [u32; 2], Option<[u32; 2]>); 5] = [
     // s12, s[8:11], 0; the encoding has no slc.
     ("s_buffer_load_dword", [0xF420_0304, 0xFA00_0000], [1 << 16, 0], None),
     // v1, v0, s[8:11], 0 offen

@@ -322,10 +322,7 @@ fn reverse_tree(succs: &[Vec<usize>], reachable: &[bool], sets_needed: bool) -> 
     let mut post: Vec<Vec<u64>> = vec![Vec::new(); n];
     let mut exit = vec![0u64; words];
     set_bit(&mut exit, n);
-    let mut sets: Vec<Vec<u64>> = Vec::new();
-    // `sets` holds the exit's set at the position of node `n`; the rest go
-    // straight into `post`.
-    sets.push(exit);
+    let sets: Vec<Vec<u64>> = vec![exit];
     let get = |post: &Vec<Vec<u64>>, sets: &Vec<Vec<u64>>, v: usize| -> Vec<u64> {
         if v == n { sets[0].clone() } else { post[v].clone() }
     };
@@ -364,7 +361,7 @@ mod tests {
         for round in 0..2000 {
             let n = 1 + (next(&mut seed) % 90) as usize;
             let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-            for u in 0..n {
+            #[allow(clippy::needless_range_loop)] for u in 0..n {
                 for _ in 0..(next(&mut seed) % 3) {
                     // Back edges, entry edges, self loops and unreachable
                     // nodes all occur; `round % 4` thins the graph out.

@@ -164,7 +164,7 @@ impl Cone<'_> {
         }
         let from_src = |me: &mut Self, upto: usize| {
             let mut acc = 0;
-            for at in 0..upto.min(v.src.len()) {
+            #[allow(clippy::needless_range_loop)] for at in 0..upto.min(v.src.len()) {
                 acc |= match v.src[at] {
                     Operand::Literal(_) | Operand::Const(_) => C_BOUNDED,
                     o @ (Operand::Vector { .. } | Operand::Scalar { .. }) => {

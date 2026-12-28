@@ -11,7 +11,7 @@ use victory_shaders::sources::sources;
 
 /// `OpExecutionMode` (16) operands' mode words of a module.
 fn exec_modes(spirv: &[u8]) -> Vec<u32> {
-    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let (mut at, mut out) = (5, Vec::new());
     while at < w.len() {
         let (op, len) = (w[at] & 0xffff, (w[at] >> 16) as usize);

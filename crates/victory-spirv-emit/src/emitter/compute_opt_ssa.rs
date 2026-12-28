@@ -57,8 +57,8 @@ pub(crate) fn run_with(spirv: &[u8], prune: bool) -> Option<Vec<u8>> {
         return None;
     }
     let mut words: Vec<u32> = spirv
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>().0.iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
     let mut any = false;
     for _ in 0..3 {
@@ -229,7 +229,7 @@ fn run_round(words: &[u32]) -> Option<Vec<u32>> {
         }
         safe_funcs.push((fs, fe));
         let (mut blocks, mut label_to_blk, mut cur) = (Vec::new(), HashMap::new(), None);
-        for idx in fs + 1..fe {
+        #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
             let sp = spans[idx];
             if sp.op == OP_LABEL {
                 if let Some(bs) = cur.take() {
@@ -289,7 +289,7 @@ fn run_round(words: &[u32]) -> Option<Vec<u32>> {
                         if op == OP_PHI && l >= 3 {
                             let res = out_words[s + 2];
                             let (mut same, mut uniform) = (None, true);
-                            for p in out_words[s + 3..s + l].chunks_exact_mut(2) {
+                            for p in out_words[s + 3..s + l].as_chunks_mut::<2>().0.iter_mut() {
                                 let v = resolve_alias(&mut alias, p[0]);
                                 if v != p[0] { p[0] = v; changed = true; }
                                 let pb = label_to_blk.get(&p[1]).copied().unwrap_or(usize::MAX);
@@ -414,7 +414,7 @@ fn run_round(words: &[u32]) -> Option<Vec<u32>> {
         ) {
             changed = true;
         }
-        for idx in fs + 1..fe {
+        #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
             if !dead[idx] {
                 let (op, ops) = inst_slice_mut(idx, &mut out_words, &mut repl, &spans);
                 rewrite_value_uses(op, ops, |u| {

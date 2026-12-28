@@ -237,7 +237,8 @@ impl<'a> Emitter<'a> {
 
     /// `value` as an `i32` dword: bitcast when its result type is another
     /// 32-bit type, unchanged when it already is (or is unknown).
-    pub(crate) fn to_dword(&mut self, b: &mut Builder, value: Id) -> Id {
+    #[allow(clippy::wrong_self_convention)]
+pub(crate) fn to_dword(&mut self, b: &mut Builder, value: Id) -> Id {
         match b.type_of(value) {
             Some(ty) if ty != self.types.i32_ => b.bitcast(self.types.i32_, value),
             _ => value,

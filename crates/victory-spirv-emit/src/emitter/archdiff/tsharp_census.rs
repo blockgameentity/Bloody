@@ -109,13 +109,13 @@ fn tsharp_census_archive() {
     }
     println!("by read shape:");
     let mut shapes: Vec<_> = by_shape.into_iter().collect();
-    shapes.sort_by(|a, b| b.1.cmp(&a.1));
+    shapes.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (k, v) in shapes.iter().take(60) {
         println!("  {v:6}  {k}");
     }
     println!("by program name (first 80):");
     let mut ns: Vec<_> = names.into_iter().collect();
-    ns.sort_by(|a, b| b.1.cmp(&a.1));
+    ns.sort_by_key(|a| std::cmp::Reverse(a.1));
     for (k, v) in ns.iter().take(80) {
         println!("  {v:6}  {k}");
     }

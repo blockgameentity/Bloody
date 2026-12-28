@@ -78,7 +78,7 @@ fn old_path_rounds_subnormal_ties_up_and_new_path_matches_ieee_rtne() {
         let want_new = ref_pack_r11g11b10(r_tie, g_tie, b_tie);
         assert_eq!(got_old, want_old, "branch={branch} old should reproduce half-up bug");
         assert_eq!(got_new, want_new, "branch={branch} new should match IEEE RTNE");
-        assert_eq!(want_new, 0 | (62 << 11) | (0 << 22));
+        assert_eq!(want_new, (62 << 11));
     }
 }
 

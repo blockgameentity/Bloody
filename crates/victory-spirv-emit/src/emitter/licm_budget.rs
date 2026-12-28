@@ -101,11 +101,10 @@ impl Uses {
     /// for a value used whole (`exact`: its members' widths, once per member; its whole type).
     pub(crate) fn words(&self, body: &[Instruction<'_>], r: u32) -> usize {
         let Some(us) = self.users.get(&r) else { return 0 };
-        if let Some(x) = &self.exact {
-            if let Some(n) = self.exact_words(body, us, r, x) {
+        if let Some(x) = &self.exact
+            && let Some(n) = self.exact_words(body, us, r, x) {
                 return n;
             }
-        }
         let mut n = 0;
         for &u in us {
             let i = &body[u];
@@ -269,7 +268,7 @@ fn parse_peak(v: Option<&str>) -> (Option<&str>, Option<(usize, usize)>) {
 fn parse_regs(v: Option<&str>) -> (Option<usize>, bool) {
     let v = parse_peak(v).0;
     let (exact, cap) = match v {
-        Some(s) if s == "exact" => (true, ""),
+        Some("exact") => (true, ""),
         Some(s) if s.starts_with("exact:") => (true, &s["exact:".len()..]),
         Some(s) => (false, s),
         None => (false, ""),
@@ -351,7 +350,7 @@ mod tests {
     #[test]
     fn the_peak_part_is_split_off_the_cap() {
         let default = Some((DEFAULT_PEAK, DEFAULT_SPARE));
-        let cases: [(Option<&str>, Option<&str>, Option<(usize, usize)>); 7] = [
+        #[allow(clippy::type_complexity)] let cases: [(Option<&str>, Option<&str>, Option<(usize, usize)>); 7] = [
             (None, None, default),
             (Some("40"), Some("40"), default),
             (Some("40,peak:200"), Some("40"), Some((200, DEFAULT_SPARE))),

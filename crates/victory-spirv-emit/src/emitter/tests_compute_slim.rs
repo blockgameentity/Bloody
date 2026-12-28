@@ -8,7 +8,7 @@ use victory_spirv::enums::{Decoration, StorageClass};
 use victory_spirv::ops::{AddressingModel, Capability, ExecutionMode, ExecutionModel, MemoryModel, Op};
 
 use super::super::guard_spv::{find_functions, to_words};
-use super::super::late_fold::tests::{EDGES, T, count, module, same_by};
+use super::super::late_fold::tests::{EDGES, count, module, same_by};
 
 struct TRaw {
     u32_: Id,
@@ -41,7 +41,7 @@ fn module_raw(body: impl FnOnce(&mut Builder, &TRaw) -> Id) -> Vec<u8> {
     let main = b.function("main", void, &[], 0);
     b.entry_point(ExecutionModel::GlCompute, main.id, "main", &[var]);
     b.execution_mode(main.id, ExecutionMode::LocalSize, &[1, 1, 1]);
-    let mut word = |b: &mut Builder, k: usize| {
+    let word = |b: &mut Builder, k: usize| {
         let p = b.access_chain(to_u64, var, &[at[0], at[k]]);
         b.load(u64_, p)
     };

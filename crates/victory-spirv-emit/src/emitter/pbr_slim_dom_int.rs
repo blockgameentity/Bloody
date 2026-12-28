@@ -54,7 +54,7 @@ pub(super) fn analyze_int(
     let mut int_dom: HashMap<u32, IntInfo> = facts.const_int.iter().map(|(&k, &b)| (k, IntInfo::exact(b))).collect();
     let mut changes: HashMap<u32, u8> = HashMap::new();
     let mut idxs: Vec<usize> = Vec::new();
-    for idx in fstart + 1..fend {
+    #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
         let (i, o) = (insts[idx], ops_of(w, insts[idx]));
         if o.len() >= 2
             && facts.is_int32_ty(o[0])
@@ -84,7 +84,7 @@ pub(super) fn analyze_int(
             let (i, o) = (insts[idx], ops_of(w, insts[idx]));
             let res = o[1];
             let ni = match i.op {
-                OP_PHI => o[2..].chunks_exact(2).fold(IntInfo::EMPTY, |a, p| a.join(get_i(&int_dom, p[0]))),
+                OP_PHI => o[2..].as_chunks::<2>().0.iter().fold(IntInfo::EMPTY, |a, p| a.join(get_i(&int_dom, p[0]))),
                 OP_COPY_OBJECT | OP_BITCAST if o.len() == 3 => get_i(&int_dom, o[2]),
                 OP_SELECT if o.len() == 5 => {
                     if facts.false_id != 0 && o[2] == facts.false_id {
@@ -146,7 +146,7 @@ pub(super) fn compute_no_subnorm(
         }
     }
     let mut cands: Vec<usize> = Vec::new();
-    for idx in fstart + 1..fend {
+    #[allow(clippy::needless_range_loop)] for idx in fstart + 1..fend {
         let (i, o) = (insts[idx], ops_of(w, insts[idx]));
         if o.len() < 2 {
             continue;
@@ -209,7 +209,7 @@ pub(super) fn compute_no_subnorm(
                 OP_SELECT if o.len() == 5 => ns.contains(&o[3]) && ns.contains(&o[4]),
                 OP_PHI if o.len() >= 4 => {
                     let mut any_other = false;
-                    let all_ok = o[2..].chunks_exact(2).all(|p| {
+                    let all_ok = o[2..].as_chunks::<2>().0.iter().all(|p| {
                         p[0] == res || {
                             any_other = true;
                             ns.contains(&p[0])

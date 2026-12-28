@@ -141,13 +141,12 @@ pub(super) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             total.add(st);
             changed = true;
         }
-        if let Some(g) = super::late_gvn::run_extended(&cur) {
-            if max_fn_peak(&g) <= max_fn_peak(&cur) {
+        if let Some(g) = super::late_gvn::run_extended(&cur)
+            && max_fn_peak(&g) <= max_fn_peak(&cur) {
                 cur = g;
                 total.post_gvn_dce += 1;
                 changed = true;
             }
-        }
         if let Some(d) = super::guard_coalesce::pure_dce(&cur) {
             cur = d;
             total.post_gvn_dce += 1;
@@ -363,13 +362,12 @@ fn optimize_fn(
                 && mems.len() == 2 && mems[0] == mems[1] && info.int_width.get(&mems[0]) == Some(&32)
             {
                 umul_in_blk.insert((mems[0], iw[3].min(iw[4]), iw[3].max(iw[4])), iw[2]);
-            } else if op == OP_IMUL && iw.len() == 5 && info.int_width.get(&iw[1]) == Some(&32) {
-                if let Some(&ext) = umul_in_blk.get(&(iw[1], iw[3].min(iw[4]), iw[3].max(iw[4]))) {
+            } else if op == OP_IMUL && iw.len() == 5 && info.int_width.get(&iw[1]) == Some(&32)
+                && let Some(&ext) = umul_in_blk.get(&(iw[1], iw[3].min(iw[4]), iw[3].max(iw[4]))) {
                     *iw = encode(OP_COMPOSITE_EXTRACT, &[iw[1], iw[2], ext, 0]);
                     st.umul_lo_reused += 1;
                     continue;
                 }
-            }
             if matches!(op, OP_ULT | OP_ULE | OP_UGT | OP_UGT_EQ | OP_IEQUAL | OP_INOT_EQUAL)
                 && iw.len() == 5 && iw[1] == info.bool_ty && !info.dec_other.contains(&iw[2])
                 && let Some(rep) = try_narrow_u64_cmp(iw, op, &u2l_src, info, bound, new_consts)

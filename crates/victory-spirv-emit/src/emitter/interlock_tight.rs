@@ -132,7 +132,7 @@ fn after(succs: &[Vec<usize>], from: usize) -> Vec<bool> {
 
 /// `wrapped` (by `interlock::wrap`) with the small section in place of the whole-program one, where it fits.
 pub(crate) fn tighten(wrapped: Vec<u8>) -> Vec<u8> {
-    let words: Vec<u32> = wrapped.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = wrapped.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let Some(all) = insts(&words) else { return wrapped };
     let mut bare: Vec<u8> = wrapped[..20].to_vec();
     for (at, _, a) in all.iter().filter(|i| !matches!(i.1, 5364 | 5365)) {
@@ -146,7 +146,7 @@ pub(crate) fn place(spirv: &[u8]) -> Option<Vec<u8>> {
     if spirv.len() % 4 != 0 || spirv.len() < 20 {
         return None;
     }
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let words: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
     let all = insts(&words)?;
     let blocks = blocks(&all)?;
     let succs = successors(&blocks);

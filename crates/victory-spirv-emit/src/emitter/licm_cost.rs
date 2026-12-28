@@ -76,11 +76,10 @@ pub(crate) fn profile(spirv: &[u8]) -> Option<Profile> {
         .collect();
     for i in &all[first_fn..] {
         let o = i.operands();
-        if i.word_count() >= 3 && i.op != Op::Label as u32 && o.len() >= 2 {
-            if let Some(&c) = ptr_class.get(&o[0]) {
+        if i.word_count() >= 3 && i.op != Op::Label as u32 && o.len() >= 2
+            && let Some(&c) = ptr_class.get(&o[0]) {
                 class_of.insert(o[1], c);
             }
-        }
     }
 
     // Blocks, as `licm::round` makes them.
