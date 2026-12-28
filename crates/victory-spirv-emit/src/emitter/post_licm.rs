@@ -145,6 +145,7 @@ fn finish(
     super::compute_slim::apply(&mut spirv);
     super::cull_mesh_slim::apply(stage, &mut spirv, protected);
     super::compute_slim_v2::apply(&mut spirv);
+    super::pbr_slim::apply(&mut spirv);
     super::reg_sink_mesh::apply(stage, &mut spirv);
     super::reg_sink_compute::apply(stage, &mut spirv);
     if interlock {

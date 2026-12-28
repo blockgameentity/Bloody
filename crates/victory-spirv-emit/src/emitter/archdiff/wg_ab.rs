@@ -161,7 +161,7 @@ pub(super) fn run_stats(program: &NativeProgram, seed: u64, host: u32, module: &
     Ok((s.steps.iter().sum(), s.steps.iter().copied().max().unwrap_or(0), s.callees))
 }
 
-pub(super) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool), modules: [Option<&[u8]>; 2]) -> WgVerdict {
+pub(in crate::emitter) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool), modules: [Option<&[u8]>; 2]) -> WgVerdict {
     compare_made(program, seed, host, set, modules.map(|m| m.map(|m| (m, &[][..]))))
 }
 

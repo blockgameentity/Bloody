@@ -32,7 +32,7 @@ use victory_spirv::opt::{defined_id_index, rewrite_uses};
 #[path = "legacy_mul_finite_dom.rs"]
 mod dom;
 #[path = "legacy_mul_finite_match.rs"]
-mod matcher;
+pub(super) mod matcher;
 
 use self::dom::{ModFacts, analyze};
 use self::matcher::{Ctx, GLSL_FMA, LegacyProduct};

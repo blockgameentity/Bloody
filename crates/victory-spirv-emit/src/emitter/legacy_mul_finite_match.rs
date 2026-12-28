@@ -17,27 +17,27 @@ const OP_FORD_GTE: u32 = Op::FOrdGreaterThanEqual as u32;
 const OP_FORD_LTE: u32 = Op::FOrdLessThanEqual as u32;
 
 const GLSL_FABS: u32 = 4;
-pub(super) const GLSL_FMA: u32 = 50;
+pub(crate) const GLSL_FMA: u32 = 50;
 const GLSL_NMAX: u32 = 80;
 const GLSL_NCLAMP: u32 = 81;
 
-pub(super) struct LegacyProduct {
-    pub(super) prod_id: u32,
-    pub(super) prod_is_fmul: bool,
-    pub(super) factors: [u32; 2],
-    pub(super) zero: u32,
-    pub(super) tests: Vec<(u32, u32)>,
+pub(crate) struct LegacyProduct {
+    pub(crate) prod_id: u32,
+    pub(crate) prod_is_fmul: bool,
+    pub(crate) factors: [u32; 2],
+    pub(crate) zero: u32,
+    pub(crate) tests: Vec<(u32, u32)>,
 }
 
-pub(super) struct Ctx<'a> {
-    pub(super) w: &'a [u32],
-    pub(super) insts: &'a [Inst],
-    pub(super) f32_ty: u32,
-    pub(super) bool_ty: u32,
-    pub(super) glsl_id: u32,
-    pub(super) const_f32: &'a HashMap<u32, u32>,
-    pub(super) def: &'a HashMap<u32, usize>,
-    pub(super) users: &'a HashMap<u32, Vec<usize>>,
+pub(crate) struct Ctx<'a> {
+    pub(crate) w: &'a [u32],
+    pub(crate) insts: &'a [Inst],
+    pub(crate) f32_ty: u32,
+    pub(crate) bool_ty: u32,
+    pub(crate) glsl_id: u32,
+    pub(crate) const_f32: &'a HashMap<u32, u32>,
+    pub(crate) def: &'a HashMap<u32, usize>,
+    pub(crate) users: &'a HashMap<u32, Vec<usize>>,
 }
 
 impl Ctx<'_> {
@@ -58,7 +58,7 @@ impl Ctx<'_> {
             .then(|| ([o[4], o[5]], false))
     }
 
-    pub(super) fn match_product(&self, i: Inst, o: &[u32]) -> Option<LegacyProduct> {
+    pub(crate) fn match_product(&self, i: Inst, o: &[u32]) -> Option<LegacyProduct> {
         if i.op != OP_SELECT || o[0] != self.f32_ty || self.const_f32.get(&o[3]) != Some(&0) {
             return None;
         }
@@ -76,7 +76,7 @@ impl Ctx<'_> {
         })
     }
 
-    pub(super) fn magnitude(&self, mut x: u32) -> u32 {
+    pub(crate) fn magnitude(&self, mut x: u32) -> u32 {
         while let Some((i, o)) = self.of(x) {
             x = if i.op == OP_FNEGATE && o.len() == 3 {
                 o[2]
@@ -108,7 +108,7 @@ impl Ctx<'_> {
         }
     }
 
-    pub(super) fn zero_test_arg(&self, i: Inst, o: &[u32], fabs_src: &HashMap<u32, u32>) -> Option<u32> {
+    pub(crate) fn zero_test_arg(&self, i: Inst, o: &[u32], fabs_src: &HashMap<u32, u32>) -> Option<u32> {
         if i.op == OP_FORD_LT && self.const_f32.get(&o[3]) == Some(&f32::MIN_POSITIVE.to_bits()) {
             return fabs_src.get(&o[2]).copied();
         }
@@ -120,7 +120,7 @@ impl Ctx<'_> {
 
     /// If `x = OpSelect(c, a, b)` where one arm is `±0.0` and the other is never zero/denormal,
     /// returns `Some((c, negate))` such that `zero_test(x) == (if negate { !c } else { c })`.
-    pub(super) fn select_zero_test(
+    pub(crate) fn select_zero_test(
         &self,
         x: u32,
         domain: &impl Fn(u32) -> Domain,
@@ -142,7 +142,7 @@ impl Ctx<'_> {
         }
     }
 
-    pub(super) fn floored(
+    pub(crate) fn floored(
         &self,
         x: u32,
         products: &HashMap<u32, LegacyProduct>,
