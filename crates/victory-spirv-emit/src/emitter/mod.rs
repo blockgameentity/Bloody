@@ -168,6 +168,8 @@ pub(crate) mod legacy_mul_finite;
 #[cfg(test)]
 mod tests_legacy_mul_finite;
 pub(crate) mod sass_slim;
+pub(crate) mod compute_slim;
+mod compute_slim_fold;
 pub(crate) mod uncalled;
 mod hoist_gate;
 mod hoist_gate_blood;

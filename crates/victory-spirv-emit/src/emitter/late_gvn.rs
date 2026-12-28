@@ -116,6 +116,11 @@ fn is_pure_glsl(ext_op: u32) -> bool {
 
 #[inline]
 pub(super) fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
+    is_cse_eligible_mode(op, operands, glsl_id, false)
+}
+
+#[inline]
+fn is_cse_eligible_mode(op: u32, operands: &[u32], glsl_id: u32, extended: bool) -> bool {
     if op == OP_EXT_INST {
         return glsl_id != 0
             && operands.len() >= 2
@@ -123,7 +128,11 @@ pub(super) fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
             && is_pure_glsl(operands[1]);
     }
     if op == OP_UMUL_EXTENDED {
-        return super::resolve_hoist::enabled();
+        return extended || super::resolve_hoist::enabled();
+    }
+    if extended && matches!(op, 65 | 66) {
+        // `OpAccessChain` (65) / `OpInBoundsAccessChain` (66): pure pointer math.
+        return true;
     }
     matches!(
         op,
@@ -198,8 +207,13 @@ pub(super) fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
 
 #[inline]
 pub(super) fn is_commutative_exact(op: u32) -> bool {
+    is_commutative_exact_mode(op, false)
+}
+
+#[inline]
+fn is_commutative_exact_mode(op: u32, extended: bool) -> bool {
     if op == OP_UMUL_EXTENDED {
-        return super::resolve_hoist::enabled();
+        return extended || super::resolve_hoist::enabled();
     }
     matches!(
         op,
@@ -238,6 +252,16 @@ struct ExprKey {
 
 /// Runs strict-O(N) dominator-tree GVN/CSE followed by pure DCE.
 pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
+    run_impl(bytes, false)
+}
+
+/// Extended variant used by `compute_slim`: unconditionally enables `OpUMulExtended`,
+/// `OpAccessChain`, and `OpInBoundsAccessChain` CSE.
+pub(super) fn run_extended(bytes: &[u8]) -> Option<Vec<u8>> {
+    run_impl(bytes, true)
+}
+
+fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
     let (mut w, insts) = to_words(bytes)?;
     let fns = find_functions(&insts);
     if fns.is_empty() {
@@ -310,7 +334,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             for idx in bs..be {
                 let inst = insts[idx];
                 let o = ops_of(&w, inst);
-                if o.len() < 2 || !is_cse_eligible(inst.op, &o[2..], glsl_id) {
+                if o.len() < 2 || !is_cse_eligible_mode(inst.op, &o[2..], glsl_id, extended) {
                     continue;
                 }
                 let (ty, res) = (o[0], o[1]);
@@ -329,7 +353,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                         }
                     })
                     .collect();
-                if is_commutative_exact(inst.op) && args.len() == 2 && args[0] > args[1] {
+                if is_commutative_exact_mode(inst.op, extended) && args.len() == 2 && args[0] > args[1] {
                     args.swap(0, 1);
                 }
                 let key = ExprKey { op: inst.op, ty, dec, args };

@@ -174,6 +174,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_LATE_DCE",
         "VICTORY_LATE_FOLD",
         "VICTORY_SASS_SLIM",
+        "VICTORY_COMPUTE_SLIM",
     ] {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }

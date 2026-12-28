@@ -220,6 +220,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LATE_FOLD",
     // `1`: spellings the NVIDIA compiler expands badly, written another way (`emitter/sass_slim.rs`).
     "VICTORY_SASS_SLIM",
+    // `1`: post-emit compute/mesh slimming (const dedup, root_load_cse, nonneg SMax, const/id/not/copy fold, extended GVN).
+    "VICTORY_COMPUTE_SLIM",
     "VICTORY_KNOWN_RANGE",
     "VICTORY_MOVREL_NARROW",
     "VICTORY_ATOMIC_FOLD",

@@ -301,7 +301,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     // Track `arr = OpAccessChain(var, const_0)` and `slot_ptr = OpAccessChain(arr, const_slot)`
     // in `main` (for clean DCE afterwards too).
     let mut arr_acs: HashMap<u32, (u32, u32, u32)> = HashMap::new(); // id -> (var, arr_ptr_ty, const_0_id)
-    let mut slot_acs: HashMap<u32, (u32, u32, u32, u32)> = HashMap::new(); // id -> (arr_id, slot_ptr_ty, slot_val, const_slot_id)
+    let mut slot_acs: HashMap<u32, (u32, u32, u32, u32, u32, u32)> = HashMap::new(); // id -> (var, arr_ptr_ty, const_0_id, slot_ptr_ty, slot_val, const_slot_id)
     let mut ro_ac_ids: HashSet<u32> = HashSet::new();
     let mut groups: BTreeMap<GroupKey, Vec<LoadSite>> = BTreeMap::new();
 
@@ -316,10 +316,22 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                     if meta.int_consts.get(&idx_id) == Some(&0) {
                         arr_acs.insert(res, (base, ptr_ty, idx_id));
                     }
-                } else if arr_acs.contains_key(&base) {
+                } else if let Some(&(var, arr_ptr_ty, const_0_id)) = arr_acs.get(&base) {
                     ro_ac_ids.insert(res);
                     if let Some(&slot_val) = meta.int_consts.get(&idx_id) {
-                        slot_acs.insert(res, (base, ptr_ty, slot_val, idx_id));
+                        slot_acs.insert(res, (var, arr_ptr_ty, const_0_id, ptr_ty, slot_val, idx_id));
+                    }
+                }
+            }
+            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if o.len() == 5 => {
+                let (ptr_ty, res, base, idx0, idx1) = (o[0], o[1], o[2], o[3], o[4]);
+                if meta.ro_vars.contains(&base) {
+                    ro_ac_ids.insert(res);
+                    if meta.int_consts.get(&idx0) == Some(&0)
+                        && let Some(&slot_val) = meta.int_consts.get(&idx1)
+                    {
+                        // `arr_ptr_ty == 0` marks a folded single-step `AccessChain(var, 0, slot)`.
+                        slot_acs.insert(res, (base, 0, idx0, ptr_ty, slot_val, idx1));
                     }
                 }
             }
@@ -329,8 +341,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
                 if !plain(mem) || meta.decorated_ids.contains(&load_id) {
                     continue;
                 }
-                if let Some(&(arr_id, slot_ptr_ty, slot_val, const_slot_id)) = slot_acs.get(&ptr_id)
-                    && let Some(&(var, arr_ptr_ty, const_0_id)) = arr_acs.get(&arr_id)
+                if let Some(&(var, arr_ptr_ty, const_0_id, slot_ptr_ty, slot_val, const_slot_id)) =
+                    slot_acs.get(&ptr_id)
                 {
                     let key = GroupKey {
                         var,
@@ -397,6 +409,28 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
             let (_, bs, be) = cfg.blocks[home];
             let pos = merge_insert_pos(&insts, bs, be);
             let out_at = inserts.entry(pos).or_default();
+            if key.arr_ptr_ty == 0 {
+                let slot_id = bound;
+                let load_id = bound + 1;
+                bound += 2;
+                out_at.push(encode(
+                    OP_ACCESS_CHAIN,
+                    &[key.slot_ptr_ty, slot_id, key.var, sites[0].const_0_id, sites[0].const_slot_id],
+                ));
+                ro_ac_ids.insert(slot_id);
+                let mut load_ops = Vec::with_capacity(3 + key.mem.len());
+                load_ops.push(key.load_ty);
+                load_ops.push(load_id);
+                load_ops.push(slot_id);
+                load_ops.extend_from_slice(&key.mem);
+                out_at.push(encode(OP_LOAD, &load_ops));
+                hoisted_count += 1;
+                for s in sites {
+                    replace.insert(s.load_id, load_id);
+                    dropped_loads.insert(s.load_id);
+                }
+                continue;
+            }
             let arr_id = *hoisted_arr
                 .entry((key.var, key.arr_ptr_ty, home))
                 .or_insert_with(|| {
