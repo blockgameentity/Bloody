@@ -386,6 +386,12 @@ impl BloodStampMemo {
         self.len == 0
     }
 
+    /// Raw slice references for sibling Blood kernels (e.g. [`crate::stamp_hot`]).
+    #[inline]
+    pub(crate) fn raw_parts(&self) -> (&[u8], &[StampHot], &[StampCold], u64) {
+        (&self.ctrl, &self.hot, &self.cold, self.mask)
+    }
+
     /// Bytes allocated for `ctrl + hot + cold`.
     pub fn allocated_bytes(&self) -> usize {
         self.ctrl.len()

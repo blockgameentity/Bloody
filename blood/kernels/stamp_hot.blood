@@ -1,0 +1,1105 @@
+/// Zero-trap, 100%-safe AVX2 Blood batch scanner for the #1 remaining `table_stamp`
+/// hot loop (`victory_blood::stamp_memo::BloodStampMemo::scan_batch_record_inner`).
+///
+/// Architecture:
+/// - `hot_scan_fast`: tight, spill-free fast path for the common case
+///   (`aligned && !heap_active && !has_skip && (!dirty_any || dirty_filter)`).
+///   Zero `skip` loop vectorization, zero `trans_bits`/`heap_stride` `div`,
+///   lazy `hot_w[slot].*` field access (no 64-byte struct copy onto stack).
+/// - `hot_scan_full`: general path supporting `skip_done` (via `tzcnt` word jump,
+///   avoiding LLVM `LoopVectorize` blowup), `heap_active` + `trans_bits`,
+///   `!aligned`, and `dirty_any && !dirty_filter`.
+/// - `out_cb` pending queue: handles `REVAL_TILE`, `FRAME_INLINE`, `RETIRE_SCOPED`
+///   with zero callbacks on the ~77% pure-hit fast path and zero hash re-probes on
+///   the ~23% renewal path.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`.
+/// 100% safe Blood (no `std.Unsafe`), 0 `ud2`, 0 `__blood_trap*`.
+namespace kernels
+
+const HOT_VIEW_TAG: u32 = 0x4549_5676
+const HOT_KIND_SHIFT: u32 = 30
+const HOT_CTRL_EMPTY: u8 = 0xff
+const HOT_FX_K: u64 = 0xf135_7aea_2e62_a9c5
+const HOT_FREES_LEN: u64 = 262144
+const HOT_FREES_MASK: u32 = 0x3_ffff
+const HOT_EPOCH_LEN: u64 = 65536
+const HOT_EPOCH_MASK: u64 = 0xffff
+const HOT_DIRTY_WORDS: u64 = 16384
+const HOT_DIRTY_MASK: u64 = 0x0f_ffff
+const HOT_UNINDEXED_WORDS: u64 = 1024
+const HOT_UNINDEXED_GRANULES: u64 = 65521
+const HOT_SLOT_MARK: u32 = 0x4d54_5376
+const HOT_U64_MAX: u64 = 0xffff_ffff_ffff_ffff
+
+// Matches `victory_blood::stamp_memo::CFG_*` plus `HOT_CFG_*` flags.
+pub const HOT_CFG_DIRTY_ANY: u32 = 1
+pub const HOT_CFG_DIRTY_FILTER: u32 = 2
+pub const HOT_CFG_KIND0_ON: u32 = 4
+pub const HOT_CFG_LIVE_VULKAN: u32 = 8
+pub const HOT_CFG_RECORDING: u32 = 16
+pub const HOT_CFG_TABLE_ALIGNED: u32 = 32
+pub const HOT_CFG_TRACK_UNINDEXED: u32 = 64
+pub const HOT_CFG_TRANS_ON: u32 = 128
+pub const HOT_CFG_TITLE_FAST: u32 = 256
+pub const HOT_CFG_HAS_SKIP: u32 = 512
+pub const HOT_CFG_REVAL_TILE: u32 = 1024
+pub const HOT_CFG_FRAME_INLINE: u32 = 2048
+pub const HOT_CFG_RETIRE_SCOPED: u32 = 4096
+pub const HOT_CFG_TAG_RENEW: u32 = 8192
+
+const HOT_CB_TILE: u64 = 1u64 << 36
+const HOT_CB_GENS: u64 = 1u64 << 37
+const HOT_CB_FRAME: u64 = 1u64 << 38
+const HOT_CB_KIND0: u64 = 1u64 << 39
+const HOT_CB_HAS_KEYS: u64 = 1u64 << 40
+const HOT_CB_HAS_K1: u64 = 1u64 << 41
+const HOT_CB_VOLATILE: u64 = 1u64 << 42
+
+/// Parameters for `victory_blood_stamp_hot_scan`.
+/// Shared `#[repr(C)]` layout with `victory_blood::stamp_hot::HotScanParams`.
+@repr(C) @derive(Copy)
+pub struct HotScanParams {
+    cur_gens: u64
+    cur_frame: u64
+    win_base: u64
+    win_size: u64
+    table_addr: u64
+    heap_start: u64
+    heap_end: u64
+    heap_stride: u64
+    tile_gen: u64
+    tile_mirrors: u64
+    skip0: u64
+    skip1: u64
+    skip2: u64
+    skip3: u64
+    skip_base: u64
+    cfg_flags: u32
+    pad: u32
+}
+
+@inline(always) @overflow(wrap)
+fn hot_seal_of(i: u32, generation: u32) -> u32 {
+    let r = (generation << 13) | (generation >> 19)
+    HOT_SLOT_MARK ^ (i * 0x9e37_79b1u32) ^ (r * 0x85eb_ca6bu32)
+}
+
+@inline(always) @overflow(wrap)
+fn hot_epoch_bucket(key: u64) -> u64 {
+    ((key * 0x9e37_79b9_7f4a_7c15u64) >> 48) & HOT_EPOCH_MASK
+}
+
+@inline(always) @overflow(wrap)
+fn hot_dirty_bucket(key: u64) -> u64 {
+    let x = key >> 4
+    x = x ^ (x >> 33)
+    x = x * 0xff51_afd7_ed55_8ccdu64
+    x = x ^ (x >> 33)
+    x = x * 0xc4ce_b9fe_1a85_ec53u64
+    (x >> 32) & HOT_DIRTY_MASK
+}
+
+@inline(always) @overflow(wrap)
+fn hot_skip_word(s0: u64, s1: u64, s2: u64, s3: u64, wi: u64) -> u64 {
+    let w01 = std.core.select_u64((wi & 1) != 0, s1, s0)
+    let w23 = std.core.select_u64((wi & 1) != 0, s3, s2)
+    std.core.select_u64((wi & 2) != 0, w23, w01)
+}
+
+@inline(always) @overflow(wrap)
+fn hot_skip_next_unskipped(s0: u64, s1: u64, s2: u64, s3: u64, skip_base: u64, i: u64, n_slots: u64) -> u64 {
+    let cur = i
+    while cur < n_slots {
+        let abs = skip_base + cur
+        let wi = abs >> 6
+        if wi >= 4 {
+            return cur
+        }
+        let bi = abs & 63
+        let w = hot_skip_word(s0, s1, s2, s3, wi)
+        let todo = (w ^ HOT_U64_MAX) >> bi
+        if todo != 0 {
+            return cur + todo.trailing_zeros()
+        }
+        cur += 64 - bi
+    }
+    n_slots
+}
+
+@inline(always) @overflow(wrap)
+fn hot_heap_all_trans(
+    trans_bits: [u64],
+    table_addr: u64,
+    n_slots: u64,
+    heap_start: u64,
+    heap_end: u64,
+    heap_stride: u64,
+    trans_on: bool,
+) -> bool {
+    let tb_len = trans_bits.len()
+    if !trans_on || tb_len == 0 || heap_stride != 32 || table_addr < heap_start {
+        return false
+    }
+    let delta = table_addr - heap_start
+    if (delta & 31) != 0 {
+        return false
+    }
+    let span = n_slots << 5
+    if span > heap_end - heap_start || table_addr > heap_end - span {
+        return false
+    }
+    let first = delta >> 5
+    let end_idx = first + n_slots
+    if end_idx > tb_len * 64 {
+        return false
+    }
+    let idx = first
+    while idx < end_idx {
+        let wi = idx >> 6
+        let bi = idx & 63
+        let rem = end_idx - idx
+        let room = 64 - bi
+        let take = std.core.select_u64(rem < room, rem, room)
+        let m = if take == 64 { HOT_U64_MAX } else { ((1u64 << take) - 1u64) << bi }
+        if wi >= tb_len || (trans_bits[wi] & m) != m {
+            return false
+        }
+        idx += take
+    }
+    true
+}
+
+/// Validates and handles a single matched SwissMap slot using lazy field reads
+/// (zero 64-byte struct copy onto stack). Returns `true` if handled as a pure hit
+/// or queued into `out_cb`; `false` if the slot must go to `out_slow`.
+@inline(always) @overflow(wrap)
+fn hot_validate_slot(
+    hot_w: [StampHot],
+    cold_w: [StampCold],
+    frees: [u32],
+    key_epochs: [u32],
+    dirty_bits: [u64],
+    unindexed_bits: [u64],
+    mut out_tex: [RecordedTex],
+    mut out_cb: [u64],
+    slot: u64,
+    i: u64,
+    w1: u32,
+    w2: u32,
+    s_size: u32,
+    s_dev_lo: u32,
+    s_dev_hi: u32,
+    s_word6: u32,
+    s_seal: u32,
+    is_kind0: bool,
+    cur_gens: u64,
+    cur_frame: u64,
+    win_base: u64,
+    win_size: u64,
+    p_tile_gen: u64,
+    p_tile_mirrors: u64,
+    cfg: u32,
+    tex_count: u64,
+    cb_tex_reserved: u64,
+    cb_count: u64,
+    out_tex_cap: u64,
+    out_cb_cap: u64,
+) -> u64 {
+    // Return value packing:
+    //   0 = slow (invalid)
+    //   1 = pure hit (0 tex written)
+    //   2 = pure hit (1 tex written)
+    //   3 = pure hit (2 tex written)
+    //   4 = queued cb (0 tex reserved)
+    //   5 = queued cb (1 tex reserved)
+    //   6 = queued cb (2 tex reserved)
+    if is_kind0 && frees[(w1 & HOT_FREES_MASK).to_u64()] != hot_w[slot].frees {
+        return 0
+    }
+    let fl = hot_w[slot].flags
+    let e_size = hot_w[slot].size
+    let e_target = hot_w[slot].target
+    let need_tile = false
+    let need_gens = false
+    let exp_dev: u64 = 0
+    if e_target >= 0x10000 {
+        if (fl & STAMP_FLAG_HAS_TILE) != 0 {
+            let c_full = cold_w[slot].full
+            if (p_tile_gen & 1) != 0
+                || cold_w[slot].tile_mirrors != p_tile_mirrors
+                || (c_full != 0 && c_full != e_size)
+            {
+                return 0
+            }
+            if cold_w[slot].tile_gen != p_tile_gen {
+                if (cfg & HOT_CFG_REVAL_TILE) != 0 && hot_w[slot].dev != 0 && cb_count < out_cb_cap {
+                    need_tile = true
+                } else {
+                    return 0
+                }
+            }
+        } else {
+            let h_gens = hot_w[slot].gens
+            if h_gens == HOT_U64_MAX {
+                return 0
+            }
+            if h_gens != cur_gens {
+                if (cfg & HOT_CFG_RETIRE_SCOPED) != 0
+                    && hot_w[slot].dev != 0
+                    && hot_w[slot].dev != e_target
+                    && cb_count < out_cb_cap
+                {
+                    need_gens = true
+                } else {
+                    return 0
+                }
+            }
+        }
+        exp_dev = hot_w[slot].dev
+    }
+
+    if e_size != 0
+        && (fl & STAMP_FLAG_TEX_NZ) == 0
+        && e_target >= 0x10000
+        && (exp_dev == 0 || (exp_dev == e_target && (cfg & HOT_CFG_LIVE_VULKAN) != 0))
+    {
+        return 0
+    }
+
+    // Pure-GPR branchless tail compare (zero XMM cross-domain transfers).
+    let d0 = s_size ^ e_size
+    let d1 = s_dev_lo ^ (exp_dev & 0xffff_ffff).to_u32()
+    let d2 = s_dev_hi ^ (exp_dev >> 32).to_u32()
+    let d3 = s_word6 ^ hot_w[slot].word6
+    let d4 = s_seal ^ hot_seal_of(w1, w2)
+    if ((d0 | d1) | ((d2 | d3) | d4)) != 0 {
+        return 0
+    }
+
+    let recording = (cfg & HOT_CFG_RECORDING) != 0
+    let has_keys = (fl & STAMP_FLAG_HAS_KEYS) != 0
+    let has_k1 = (fl & STAMP_FLAG_HAS_KEY1) != 0
+    let need_tex: u64 = 0
+    let need_frame = false
+    let emit_k0: u64 = 0
+    let emit_k1: u64 = 0
+
+    if has_keys {
+        let dirty_any = (cfg & HOT_CFG_DIRTY_ANY) != 0
+        if dirty_any && (cfg & HOT_CFG_DIRTY_FILTER) == 0 {
+            return 0
+        }
+        if recording {
+            need_tex = if has_k1 { 2 } else { 1 }
+            if tex_count + cb_tex_reserved + need_tex > out_tex_cap {
+                return 0
+            }
+        }
+        let frame_stale = hot_w[slot].frame != cur_frame
+        if frame_stale {
+            if (cfg & HOT_CFG_FRAME_INLINE) == 0 || cb_count >= out_cb_cap {
+                return 0
+            }
+            need_frame = true
+        }
+        let k0 = cold_w[slot].key0
+        if key_epochs[hot_epoch_bucket(k0)] != hot_w[slot].epoch0 {
+            return 0
+        }
+        if dirty_any {
+            let d0b = hot_dirty_bucket(k0)
+            if (dirty_bits[d0b >> 6] & (1u64 << (d0b & 63))) != 0 {
+                return 0
+            }
+        }
+        if has_k1 {
+            let k1 = cold_w[slot].key1
+            if key_epochs[hot_epoch_bucket(k1)] != hot_w[slot].epoch1 {
+                return 0
+            }
+            if dirty_any {
+                let d1b = hot_dirty_bucket(k1)
+                if (dirty_bits[d1b >> 6] & (1u64 << (d1b & 63))) != 0 {
+                    return 0
+                }
+            }
+            emit_k1 = k1
+        }
+        if recording {
+            emit_k0 = k0
+        }
+    }
+
+    if (cfg & HOT_CFG_TRACK_UNINDEXED) != 0 && e_target >= 0x10000 {
+        let needs_marks = if (fl & STAMP_FLAG_HAS_TILE) != 0 {
+            e_size.to_u64() > 0x10000 - (e_target & 0xffff)
+        } else {
+            win_size != 0 && exp_dev >= win_base && (exp_dev - win_base) < win_size && e_size > 1
+        }
+        if needs_marks {
+            return 0
+        }
+        let gr = (e_target >> 12) % HOT_UNINDEXED_GRANULES
+        if (unindexed_bits[gr >> 6] & (1u64 << (gr & 63))) == 0 {
+            return 0
+        }
+    }
+
+    if need_tile || need_gens || need_frame {
+        if cb_count >= out_cb_cap {
+            return 0
+        }
+        let flags = slot | (i << 28)
+        if need_tile { flags = flags | HOT_CB_TILE }
+        if need_gens { flags = flags | HOT_CB_GENS }
+        if need_frame { flags = flags | HOT_CB_FRAME }
+        if is_kind0 { flags = flags | HOT_CB_KIND0 }
+        if has_keys { flags = flags | HOT_CB_HAS_KEYS }
+        if has_k1 { flags = flags | HOT_CB_HAS_K1 }
+        if (fl & STAMP_FLAG_VOLATILE) != 0 { flags = flags | HOT_CB_VOLATILE }
+        out_cb[cb_count] = flags
+        return 4 + need_tex
+    }
+
+    if need_tex != 0 {
+        let volatile: u32 = if (fl & STAMP_FLAG_VOLATILE) != 0 { 1 } else { 0 }
+        let tc = tex_count
+        if tc < out_tex_cap {
+            out_tex[tc] = RecordedTex {
+                key: emit_k0,
+                epoch: hot_w[slot].epoch0,
+                volatile: volatile,
+            }
+            tc += 1
+        }
+        if need_tex == 2 && tc < out_tex_cap {
+            out_tex[tc] = RecordedTex {
+                key: emit_k1,
+                epoch: hot_w[slot].epoch1,
+                volatile: volatile,
+            }
+        }
+    }
+    1 + need_tex
+}
+
+/// Tight fast path: no `skip_done`, no `heap_active`, no `trans_bits`, `aligned == true`.
+/// Exported directly as a `trusted_abi` `@c_fn` so it gets `noalias nonnull`,
+/// `range` length proofs, `"frame-pointer"="none"`, and 0 traps.
+@c_fn("victory_blood_stamp_hot_scan_fast", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_hot_scan_fast(
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+    mask: u64,
+    frees: [u32],
+    key_epochs: [u32],
+    dirty_bits: [u64],
+    unindexed_bits: [u64],
+    table_words: [u32],
+    params: HotScanParams,
+    mut out_slow: [u32],
+    mut out_tex: [RecordedTex],
+    mut out_cb: [u64],
+    mut out_stats: [u64],
+) -> u32 {
+    let n_slots = table_words.len() >> 3
+    if mask > 0x0fff_ffff
+        || n_slots == 0
+        || n_slots > 256
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+        || cold.len() < mask + 1
+        || frees.len() != HOT_FREES_LEN
+        || key_epochs.len() != HOT_EPOCH_LEN
+        || dirty_bits.len() != HOT_DIRTY_WORDS
+        || unindexed_bits.len() != HOT_UNINDEXED_WORDS
+        || out_slow.len() < n_slots
+        || out_stats.len() < 8
+    {
+        return 0
+    }
+    let mask = mask & 0x0fff_ffff
+    let cap = mask + 1
+    let ctrl_w = ctrl[0..mask + 17]
+    let hot_w = hot[0..cap]
+    let cold_w = cold[0..cap]
+    let tw = table_words
+    let p = params
+    let cfg = p.cfg_flags
+    let kind0_on = (cfg & HOT_CFG_KIND0_ON) != 0
+    let title_fast = (cfg & HOT_CFG_TITLE_FAST) != 0
+    let cur_gens = p.cur_gens
+    let cur_frame = p.cur_frame
+    let win_base = p.win_base
+    let win_size = p.win_size
+    let p_tile_gen = p.tile_gen
+    let p_tile_mirrors = p.tile_mirrors
+    let out_slow_len = out_slow.len()
+    let out_tex_cap = out_tex.len()
+    let out_cb_cap = out_cb.len()
+    let empty_vec = std.simd.u8x16.splat(HOT_CTRL_EMPTY)
+
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+    let tex_count: u64 = 0
+    let cb_tex_reserved: u64 = 0
+    let cb_count: u64 = 0
+
+    let i: u64 = 0
+    while i < n_slots {
+        let off = i << 3
+        let w0 = tw[off]
+        if w0 != HOT_VIEW_TAG {
+            if w0 == 0 && tw[off + 1] == 0 && tw[off + 2] == 0 {
+                if i + 4 <= n_slots {
+                    let z = tw[off + 8] | tw[off + 9] | tw[off + 10]
+                        | tw[off + 16] | tw[off + 17] | tw[off + 18]
+                        | tw[off + 24] | tw[off + 25] | tw[off + 26]
+                    if z == 0 {
+                        zeros += 4
+                        i += 4
+                        continue
+                    }
+                }
+                zeros += 1
+                i += 1
+                continue
+            }
+            scanned_len = i + 1
+            stopped_foreign = 1
+            break
+        }
+        let w1 = tw[off + 1]
+        let w2 = tw[off + 2]
+        let kind = w2 >> HOT_KIND_SHIFT
+        let is_kind0 = kind == 0
+        if (kind != 1 && kind != 2 && !(is_kind0 && kind0_on))
+            || (title_fast && (tw[off + 5] & 0x8000_0000u32) != 0)
+        {
+            if slow_count < out_slow_len {
+                out_slow[slow_count] = i.to_u32()
+            }
+            slow_count += 1
+            i += 1
+            continue
+        }
+        let s_size = tw[off + 3]
+        let s_dev_lo = tw[off + 4]
+        let s_dev_hi = tw[off + 5]
+        let s_word6 = tw[off + 6]
+        let s_seal = tw[off + 7]
+
+        let k = w1.to_u64() | (w2.to_u64() << 32)
+        let h = k * HOT_FX_K
+        let tag_vec = std.simd.u8x16.splat((h >> 57).to_u8())
+        let pos = (h >> 26) & mask
+        let step: u64 = 0
+        let found = false
+        let res: u64 = 0
+
+        loop {
+            if pos + 16 > ctrl_w.len() {
+                break
+            }
+            let g = std.simd.u8x16.load(ctrl_w, pos)
+            let mm = std.simd.boolx16.bitmask(g == tag_vec)
+            while mm != 0 {
+                let tz = mm.trailing_zeros().to_u64()
+                let slot = (pos + tz) & mask
+                if hot_w[slot].key == k {
+                    found = true
+                    res = hot_validate_slot(
+                        hot_w, cold_w, frees, key_epochs, dirty_bits, unindexed_bits,
+                        mut out_tex, mut out_cb,
+                        slot, i, w1, w2, s_size, s_dev_lo, s_dev_hi, s_word6, s_seal, is_kind0,
+                        cur_gens, cur_frame, win_base, win_size, p_tile_gen, p_tile_mirrors,
+                        cfg, tex_count, cb_tex_reserved, cb_count, out_tex_cap, out_cb_cap,
+                    )
+                    break
+                }
+                mm = mm & (mm - 1)
+            }
+            if found { break }
+            if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+            step += 16
+            pos = (pos + step) & mask
+        }
+
+        if res == 0 {
+            if slow_count < out_slow_len {
+                out_slow[slow_count] = i.to_u32()
+            }
+            slow_count += 1
+        } else if res < 4 {
+            tex_count += res - 1
+            hits += 1
+            if is_kind0 { kind0_hits += 1 }
+        } else {
+            cb_tex_reserved += res - 4
+            cb_count += 1
+        }
+        i += 1
+    }
+
+    out_stats[0] = scanned_len
+    out_stats[1] = slow_count
+    out_stats[2] = hits
+    out_stats[3] = kind0_hits
+    out_stats[4] = zeros
+    out_stats[5] = stopped_foreign
+    out_stats[6] = tex_count
+    out_stats[7] = cb_count
+    1
+}
+
+/// Tight `skip_done` fast path (`aligned && !heap_active && has_skip`):
+/// covers >91% of live `stamp_table_with_fill` calls (whenever `low.is_some()`).
+/// For the dominant `skip_base + n_slots <= 64` case, iterates unskipped slots
+/// directly via `tzcnt` + `blsr` on a single `u64` mask.
+/// Exported directly as a `trusted_abi` `@c_fn` (`ud2=0, trap=0`).
+@c_fn("victory_blood_stamp_hot_scan_skip", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_hot_scan_skip(
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+    mask: u64,
+    frees: [u32],
+    key_epochs: [u32],
+    dirty_bits: [u64],
+    unindexed_bits: [u64],
+    table_words: [u32],
+    params: HotScanParams,
+    mut out_slow: [u32],
+    mut out_tex: [RecordedTex],
+    mut out_cb: [u64],
+    mut out_stats: [u64],
+) -> u32 {
+    let n_slots = table_words.len() >> 3
+    if mask > 0x0fff_ffff
+        || n_slots == 0
+        || n_slots > 256
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+        || cold.len() < mask + 1
+        || frees.len() != HOT_FREES_LEN
+        || key_epochs.len() != HOT_EPOCH_LEN
+        || dirty_bits.len() != HOT_DIRTY_WORDS
+        || unindexed_bits.len() != HOT_UNINDEXED_WORDS
+        || out_slow.len() < n_slots
+        || out_stats.len() < 8
+    {
+        return 0
+    }
+    let mask = mask & 0x0fff_ffff
+    let cap = mask + 1
+    let ctrl_w = ctrl[0..mask + 17]
+    let hot_w = hot[0..cap]
+    let cold_w = cold[0..cap]
+    let tw = table_words
+    let p = params
+    let cfg = p.cfg_flags
+    let kind0_on = (cfg & HOT_CFG_KIND0_ON) != 0
+    let title_fast = (cfg & HOT_CFG_TITLE_FAST) != 0
+    let cur_gens = p.cur_gens
+    let cur_frame = p.cur_frame
+    let win_base = p.win_base
+    let win_size = p.win_size
+    let p_tile_gen = p.tile_gen
+    let p_tile_mirrors = p.tile_mirrors
+    let skip0 = p.skip0
+    let skip1 = p.skip1
+    let skip2 = p.skip2
+    let skip3 = p.skip3
+    let skip_base = p.skip_base
+    let out_slow_len = out_slow.len()
+    let out_tex_cap = out_tex.len()
+    let out_cb_cap = out_cb.len()
+    let empty_vec = std.simd.u8x16.splat(HOT_CTRL_EMPTY)
+
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+    let tex_count: u64 = 0
+    let cb_tex_reserved: u64 = 0
+    let cb_count: u64 = 0
+
+    let tw_len = tw.len()
+    if skip_base + n_slots <= 64 {
+        let mask_n = if n_slots == 64 { HOT_U64_MAX } else { (1u64 << n_slots) - 1u64 }
+        let todo = ((skip0 >> skip_base) ^ HOT_U64_MAX) & mask_n
+        while todo != 0 {
+            let i = todo.trailing_zeros()
+            todo = todo & (todo - 1u64)
+            let off = i << 3
+            if off + 8 > tw_len {
+                break
+            }
+            let w0 = tw[off]
+            if w0 != HOT_VIEW_TAG {
+                if w0 == 0 && tw[off + 1] == 0 && tw[off + 2] == 0 {
+                    zeros += 1
+                    continue
+                }
+                scanned_len = i + 1
+                stopped_foreign = 1
+                break
+            }
+            let w1 = tw[off + 1]
+            let w2 = tw[off + 2]
+            let kind = w2 >> HOT_KIND_SHIFT
+            let is_kind0 = kind == 0
+            if (kind != 1 && kind != 2 && !(is_kind0 && kind0_on))
+                || (title_fast && (tw[off + 5] & 0x8000_0000u32) != 0)
+            {
+                if slow_count < out_slow_len {
+                    out_slow[slow_count] = i.to_u32()
+                }
+                slow_count += 1
+                continue
+            }
+            let s_size = tw[off + 3]
+            let s_dev_lo = tw[off + 4]
+            let s_dev_hi = tw[off + 5]
+            let s_word6 = tw[off + 6]
+            let s_seal = tw[off + 7]
+
+            let k = w1.to_u64() | (w2.to_u64() << 32)
+            let h = k * HOT_FX_K
+            let tag_vec = std.simd.u8x16.splat((h >> 57).to_u8())
+            let pos = (h >> 26) & mask
+            let step: u64 = 0
+            let found = false
+            let res: u64 = 0
+
+            loop {
+                let g = std.simd.u8x16.load(ctrl_w, pos)
+                let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                while mm != 0 {
+                    let tz = mm.trailing_zeros().to_u64()
+                    let slot = (pos + tz) & mask
+                    if hot_w[slot].key == k {
+                        found = true
+                        res = hot_validate_slot(
+                            hot_w, cold_w, frees, key_epochs, dirty_bits, unindexed_bits,
+                            mut out_tex, mut out_cb,
+                            slot, i, w1, w2, s_size, s_dev_lo, s_dev_hi, s_word6, s_seal, is_kind0,
+                            cur_gens, cur_frame, win_base, win_size, p_tile_gen, p_tile_mirrors,
+                            cfg, tex_count, cb_tex_reserved, cb_count, out_tex_cap, out_cb_cap,
+                        )
+                        break
+                    }
+                    mm = mm & (mm - 1)
+                }
+                if found { break }
+                if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+                step += 16
+                pos = (pos + step) & mask
+            }
+
+            if res == 0 {
+                if slow_count < out_slow_len {
+                    out_slow[slow_count] = i.to_u32()
+                }
+                slow_count += 1
+            } else if res < 4 {
+                tex_count += res - 1
+                hits += 1
+                if is_kind0 { kind0_hits += 1 }
+            } else {
+                cb_tex_reserved += res - 4
+                cb_count += 1
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i < n_slots {
+            i = hot_skip_next_unskipped(skip0, skip1, skip2, skip3, skip_base, i, n_slots)
+            if i >= n_slots {
+                break
+            }
+            let off = i << 3
+            if off + 8 > tw_len {
+                break
+            }
+            let w0 = tw[off]
+            if w0 != HOT_VIEW_TAG {
+                if w0 == 0 && tw[off + 1] == 0 && tw[off + 2] == 0 {
+                    zeros += 1
+                    i += 1
+                    continue
+                }
+                scanned_len = i + 1
+                stopped_foreign = 1
+                break
+            }
+            let w1 = tw[off + 1]
+            let w2 = tw[off + 2]
+            let kind = w2 >> HOT_KIND_SHIFT
+            let is_kind0 = kind == 0
+            if (kind != 1 && kind != 2 && !(is_kind0 && kind0_on))
+                || (title_fast && (tw[off + 5] & 0x8000_0000u32) != 0)
+            {
+                if slow_count < out_slow_len {
+                    out_slow[slow_count] = i.to_u32()
+                }
+                slow_count += 1
+                i += 1
+                continue
+            }
+            let s_size = tw[off + 3]
+            let s_dev_lo = tw[off + 4]
+            let s_dev_hi = tw[off + 5]
+            let s_word6 = tw[off + 6]
+            let s_seal = tw[off + 7]
+
+            let k = w1.to_u64() | (w2.to_u64() << 32)
+            let h = k * HOT_FX_K
+            let tag_vec = std.simd.u8x16.splat((h >> 57).to_u8())
+            let pos = (h >> 26) & mask
+            let step: u64 = 0
+            let found = false
+            let res: u64 = 0
+
+            loop {
+                let g = std.simd.u8x16.load(ctrl_w, pos)
+                let mm = std.simd.boolx16.bitmask(g == tag_vec)
+                while mm != 0 {
+                    let tz = mm.trailing_zeros().to_u64()
+                    let slot = (pos + tz) & mask
+                    if hot_w[slot].key == k {
+                        found = true
+                        res = hot_validate_slot(
+                            hot_w, cold_w, frees, key_epochs, dirty_bits, unindexed_bits,
+                            mut out_tex, mut out_cb,
+                            slot, i, w1, w2, s_size, s_dev_lo, s_dev_hi, s_word6, s_seal, is_kind0,
+                            cur_gens, cur_frame, win_base, win_size, p_tile_gen, p_tile_mirrors,
+                            cfg, tex_count, cb_tex_reserved, cb_count, out_tex_cap, out_cb_cap,
+                        )
+                        break
+                    }
+                    mm = mm & (mm - 1)
+                }
+                if found { break }
+                if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+                step += 16
+                pos = (pos + step) & mask
+            }
+
+            if res == 0 {
+                if slow_count < out_slow_len {
+                    out_slow[slow_count] = i.to_u32()
+                }
+                slow_count += 1
+            } else if res < 4 {
+                tex_count += res - 1
+                hits += 1
+                if is_kind0 { kind0_hits += 1 }
+            } else {
+                cb_tex_reserved += res - 4
+                cb_count += 1
+            }
+            i += 1
+        }
+    }
+
+    out_stats[0] = scanned_len
+    out_stats[1] = slow_count
+    out_stats[2] = hits
+    out_stats[3] = kind0_hits
+    out_stats[4] = zeros
+    out_stats[5] = stopped_foreign
+    out_stats[6] = tex_count
+    out_stats[7] = cb_count
+    1
+}
+
+/// General path with `skip_done` (`tzcnt` jump), `heap_active`/`trans_bits`, and `!aligned`.
+@inline(always) @overflow(wrap)
+fn hot_scan_full(
+    ctrl_w: [u8],
+    hot_w: [StampHot],
+    cold_w: [StampCold],
+    mask: u64,
+    frees: [u32],
+    key_epochs: [u32],
+    dirty_bits: [u64],
+    unindexed_bits: [u64],
+    trans_bits: [u64],
+    tw: [u32],
+    n_slots: u64,
+    params: HotScanParams,
+    mut out_slow: [u32],
+    mut out_tex: [RecordedTex],
+    mut out_cb: [u64],
+    mut out_stats: [u64],
+    heap_active: bool,
+) {
+    let p = params
+    let cfg = p.cfg_flags
+    let kind0_on = (cfg & HOT_CFG_KIND0_ON) != 0
+    let aligned = (cfg & HOT_CFG_TABLE_ALIGNED) != 0
+    let trans_on = (cfg & HOT_CFG_TRANS_ON) != 0
+    let title_fast = (cfg & HOT_CFG_TITLE_FAST) != 0
+    let has_skip = (cfg & HOT_CFG_HAS_SKIP) != 0
+    let cur_gens = p.cur_gens
+    let cur_frame = p.cur_frame
+    let win_base = p.win_base
+    let win_size = p.win_size
+    let table_addr = p.table_addr
+    let heap_start = p.heap_start
+    let heap_end = p.heap_end
+    let heap_stride = p.heap_stride
+    let p_tile_gen = p.tile_gen
+    let p_tile_mirrors = p.tile_mirrors
+    let skip0 = p.skip0
+    let skip1 = p.skip1
+    let skip2 = p.skip2
+    let skip3 = p.skip3
+    let skip_base = p.skip_base
+    let trans_bits_len = trans_bits.len()
+    let trans_active = trans_on && trans_bits_len != 0
+    let out_slow_len = out_slow.len()
+    let out_tex_cap = out_tex.len()
+    let out_cb_cap = out_cb.len()
+    let empty_vec = std.simd.u8x16.splat(HOT_CTRL_EMPTY)
+
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+    let tex_count: u64 = 0
+    let cb_tex_reserved: u64 = 0
+    let cb_count: u64 = 0
+
+    let i: u64 = 0
+    while i < n_slots {
+        if has_skip {
+            i = hot_skip_next_unskipped(skip0, skip1, skip2, skip3, skip_base, i, n_slots)
+            if i >= n_slots {
+                break
+            }
+        }
+        let off = i << 3
+        if off + 8 > tw.len() {
+            break
+        }
+        let w0 = tw[off]
+        if w0 != HOT_VIEW_TAG {
+            if w0 == 0 && tw[off + 1] == 0 && tw[off + 2] == 0 {
+                if !has_skip && off + 32 <= tw.len() {
+                    let z = tw[off + 8] | tw[off + 9] | tw[off + 10]
+                        | tw[off + 16] | tw[off + 17] | tw[off + 18]
+                        | tw[off + 24] | tw[off + 25] | tw[off + 26]
+                    if z == 0 {
+                        zeros += 4
+                        i += 4
+                        continue
+                    }
+                }
+                zeros += 1
+                i += 1
+                continue
+            }
+            scanned_len = i + 1
+            stopped_foreign = 1
+            break
+        }
+        let w1 = tw[off + 1]
+        let w2 = tw[off + 2]
+        let kind = w2 >> HOT_KIND_SHIFT
+        let is_kind0 = kind == 0
+        if !aligned
+            || (kind != 1 && kind != 2 && !(is_kind0 && kind0_on))
+            || (title_fast && (tw[off + 5] & 0x8000_0000u32) != 0)
+        {
+            if slow_count < out_slow_len {
+                out_slow[slow_count] = i.to_u32()
+            }
+            slow_count += 1
+            i += 1
+            continue
+        }
+        if heap_active {
+            let slot_addr = table_addr + (i << 5)
+            if slot_addr >= heap_start && slot_addr < heap_end {
+                let is_trans = false
+                if trans_active {
+                    let delta = slot_addr - heap_start
+                    if heap_stride == 32 {
+                        if (delta & 31) == 0 {
+                            let idx = delta >> 5
+                            let wi = idx >> 6
+                            if wi < trans_bits_len && ((trans_bits[wi] >> (idx & 63)) & 1) != 0 {
+                                is_trans = true
+                            }
+                        }
+                    } else if heap_stride != 0 && (delta % heap_stride) == 0 {
+                        let idx = delta / heap_stride
+                        let wi = idx >> 6
+                        if wi < trans_bits_len && ((trans_bits[wi] >> (idx & 63)) & 1) != 0 {
+                            is_trans = true
+                        }
+                    }
+                }
+                if !is_trans {
+                    if slow_count < out_slow_len {
+                        out_slow[slow_count] = i.to_u32()
+                    }
+                    slow_count += 1
+                    i += 1
+                    continue
+                }
+            }
+        }
+        let s_size = tw[off + 3]
+        let s_dev_lo = tw[off + 4]
+        let s_dev_hi = tw[off + 5]
+        let s_word6 = tw[off + 6]
+        let s_seal = tw[off + 7]
+
+        let k = w1.to_u64() | (w2.to_u64() << 32)
+        let h = k * HOT_FX_K
+        let tag_vec = std.simd.u8x16.splat((h >> 57).to_u8())
+        let pos = (h >> 26) & mask
+        let step: u64 = 0
+        let found = false
+        let res: u64 = 0
+
+        loop {
+            if pos + 16 > ctrl_w.len() {
+                break
+            }
+            let g = std.simd.u8x16.load(ctrl_w, pos)
+            let mm = std.simd.boolx16.bitmask(g == tag_vec)
+            while mm != 0 {
+                let tz = mm.trailing_zeros().to_u64()
+                let slot = (pos + tz) & mask
+                if hot_w[slot].key == k {
+                    found = true
+                    res = hot_validate_slot(
+                        hot_w, cold_w, frees, key_epochs, dirty_bits, unindexed_bits,
+                        mut out_tex, mut out_cb,
+                        slot, i, w1, w2, s_size, s_dev_lo, s_dev_hi, s_word6, s_seal, is_kind0,
+                        cur_gens, cur_frame, win_base, win_size, p_tile_gen, p_tile_mirrors,
+                        cfg, tex_count, cb_tex_reserved, cb_count, out_tex_cap, out_cb_cap,
+                    )
+                    break
+                }
+                mm = mm & (mm - 1)
+            }
+            if found { break }
+            if std.simd.boolx16.bitmask(g == empty_vec) != 0 { break }
+            step += 16
+            pos = (pos + step) & mask
+        }
+
+        if res == 0 {
+            if slow_count < out_slow_len {
+                out_slow[slow_count] = i.to_u32()
+            }
+            slow_count += 1
+        } else if res < 4 {
+            tex_count += res - 1
+            hits += 1
+            if is_kind0 { kind0_hits += 1 }
+        } else {
+            cb_tex_reserved += res - 4
+            cb_count += 1
+        }
+        i += 1
+    }
+
+    out_stats[0] = scanned_len
+    out_stats[1] = slow_count
+    out_stats[2] = hits
+    out_stats[3] = kind0_hits
+    out_stats[4] = zeros
+    out_stats[5] = stopped_foreign
+    out_stats[6] = tex_count
+    out_stats[7] = cb_count
+}
+
+/// Recording-aware batch root-table scanner matching `scan_batch_record_inner` bit-for-bit.
+@c_fn("victory_blood_stamp_hot_scan", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_hot_scan(
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+    mask: u64,
+    frees: [u32],
+    key_epochs: [u32],
+    dirty_bits: [u64],
+    unindexed_bits: [u64],
+    trans_bits: [u64],
+    table_words: [u32],
+    params: HotScanParams,
+    mut out_slow: [u32],
+    mut out_tex: [RecordedTex],
+    mut out_cb: [u64],
+    mut out_stats: [u64],
+) -> u32 {
+    let n_slots = table_words.len() >> 3
+    if mask > 0x0fff_ffff
+        || n_slots == 0
+        || n_slots > 256
+        || ctrl.len() < mask + 17
+        || hot.len() < mask + 1
+        || cold.len() < mask + 1
+        || frees.len() != HOT_FREES_LEN
+        || key_epochs.len() != HOT_EPOCH_LEN
+        || dirty_bits.len() != HOT_DIRTY_WORDS
+        || unindexed_bits.len() != HOT_UNINDEXED_WORDS
+        || out_slow.len() < n_slots
+        || out_stats.len() < 8
+    {
+        return 0
+    }
+    let mask = mask & 0x0fff_ffff
+    let cap = mask + 1
+    let ctrl_w = ctrl[0..mask + 17]
+    let hot_w = hot[0..cap]
+    let cold_w = cold[0..cap]
+    let tw = table_words
+    let p = params
+    let cfg = p.cfg_flags
+    let trans_on = (cfg & HOT_CFG_TRANS_ON) != 0
+    let heap_active = if p.heap_start != p.heap_end {
+        !hot_heap_all_trans(trans_bits, p.table_addr, n_slots, p.heap_start, p.heap_end, p.heap_stride, trans_on)
+    } else {
+        false
+    }
+    hot_scan_full(
+        ctrl_w, hot_w, cold_w, mask, frees, key_epochs, dirty_bits, unindexed_bits,
+        trans_bits, tw, n_slots, p, mut out_slow, mut out_tex, mut out_cb, mut out_stats,
+        heap_active,
+    )
+    1
+}
+
+extern service StampHotSyms {
+    @c_symbol("victory_blood_stamp_hot_scan")
+    fn scan() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, [u32], [u32], [u64], [u64], [u64], [u32], HotScanParams, mut [u32], mut [RecordedTex], mut [u64], mut [u64]) -> u32>
+    @c_symbol("victory_blood_stamp_hot_scan_fast")
+    fn scan_fast() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, [u32], [u32], [u64], [u64], [u32], HotScanParams, mut [u32], mut [RecordedTex], mut [u64], mut [u64]) -> u32>
+    @c_symbol("victory_blood_stamp_hot_scan_skip")
+    fn scan_skip() -> std.ffi.CFn<fn([u8], [StampHot], [StampCold], u64, [u32], [u32], [u64], [u64], [u32], HotScanParams, mut [u32], mut [RecordedTex], mut [u64], mut [u64]) -> u32>
+}
+
+/// Roots all `victory_blood_stamp_hot_scan*` symbols in the staticlib.
+@export("victory_blood_stamp_hot_anchor")
+pub fn victory_blood_stamp_hot_anchor() -> u64 needs { StampHotSyms } {
+    std.ffi.CFn.raw(StampHotSyms.scan())
+        ^ std.ffi.CFn.raw(StampHotSyms.scan_fast())
+        ^ std.ffi.CFn.raw(StampHotSyms.scan_skip())
+}

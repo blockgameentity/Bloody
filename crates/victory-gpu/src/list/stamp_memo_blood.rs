@@ -16,6 +16,9 @@ use victory_blood::stamp_memo::{
     RENEW_TILE, RecordedTex, ScanParams, ScanStats, StampCold, StampHot, record_key,
 };
 
+#[path = "stamp_memo_blood_v2.rs"]
+pub(in crate::list) mod v2;
+
 use super::{Memo, address};
 
 #[cfg(test)]
@@ -690,66 +693,41 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
             }
         };
         // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
-        let stats = if super::super::table_stamp_v2::enabled() {
-            unsafe {
-                table.scan_batch_record_fast_skip_v2_raw(
-                    crate::descriptor::frees_ptr(),
-                    super::super::table_shared::key_epochs_ptr(),
-                    ctx.dirty_bits_ptr,
-                    super::unindexed::unindexed_bits_ptr(),
-                    ctx.tb_ptr,
-                    ctx.tb_len,
-                    table_host as *const u32,
-                    n_slots,
-                    &ctx.params,
-                    out_slow_ptr,
-                    out_slow_cap,
-                    tex_buf.as_mut_ptr(),
-                    tex_buf.len(),
-                    renew_buf.as_mut_ptr(),
-                    renew_buf.len(),
-                    skip_done,
-                    use_reval,
-                    reval_tile,
-                    use_frame,
-                    renew_frame,
-                    |h: &StampHot, c: &StampCold| {
-                        address::renew_scoped_batch(
-                            h.target,
-                            h.size,
-                            c.full,
-                            h.dev,
-                            h.gens,
-                            (h.flags & FLAG_HAS_KEYS) != 0,
-                        )
-                    },
-                )
-            }
-        } else {
-            unsafe {
-                table.scan_batch_record_fast_skip_raw(
-                    crate::descriptor::frees_ptr(),
-                    super::super::table_shared::key_epochs_ptr(),
-                    ctx.dirty_bits_ptr,
-                    super::unindexed::unindexed_bits_ptr(),
-                    ctx.tb_ptr,
-                    ctx.tb_len,
-                    table_host as *const u32,
-                    n_slots,
-                    &ctx.params,
-                    out_slow_ptr,
-                    out_slow_cap,
-                    tex_buf.as_mut_ptr(),
-                    tex_buf.len(),
-                    renew_buf.as_mut_ptr(),
-                    renew_buf.len(),
-                    skip_done,
-                    use_reval,
-                    reval_tile,
-                    use_frame,
-                    renew_frame,
-                )
-            }
+        let stats = unsafe {
+            v2::scan_record_dispatch(
+                table,
+                crate::descriptor::frees_ptr(),
+                super::super::table_shared::key_epochs_ptr(),
+                ctx.dirty_bits_ptr,
+                super::unindexed::unindexed_bits_ptr(),
+                ctx.tb_ptr,
+                ctx.tb_len,
+                table_host as *const u32,
+                n_slots,
+                &ctx.params,
+                out_slow_ptr,
+                out_slow_cap,
+                tex_buf.as_mut_ptr(),
+                tex_buf.len(),
+                renew_buf.as_mut_ptr(),
+                renew_buf.len(),
+                skip_done,
+                use_reval,
+                reval_tile,
+                use_frame,
+                renew_frame,
+                super::super::table_stamp_v2::enabled(),
+                |h: &StampHot, c: &StampCold| {
+                    address::renew_scoped_batch(
+                        h.target,
+                        h.size,
+                        c.full,
+                        h.dev,
+                        h.gens,
+                        (h.flags & FLAG_HAS_KEYS) != 0,
+                    )
+                },
+            )
         }?;
         if scan_raced(&ctx) {
             return None;

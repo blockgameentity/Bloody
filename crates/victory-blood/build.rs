@@ -22,6 +22,7 @@ fn main() {
         "view_memo.blood",
         "table_hash.blood",
         "stamp_memo.blood",
+        "stamp_hot.blood",
         "range_scan.blood",
         "table_shared.blood",
         "table_shared_ops.blood",

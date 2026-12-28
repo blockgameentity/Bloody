@@ -12,6 +12,7 @@ pub mod tuned;
 pub mod win64;
 pub mod view_memo;
 pub mod stamp_memo;
+pub mod stamp_hot;
 pub mod table_shared;
 pub mod table_shared_ops;
 pub mod low_stamp;

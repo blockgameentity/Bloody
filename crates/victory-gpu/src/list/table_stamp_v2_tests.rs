@@ -9,6 +9,7 @@ impl Drop for Guard {
         TEST_ON.with(|t| t.set(None));
         stamp_memo::blood::TEST_ON.with(|t| t.set(None));
         stamp_memo::blood::TEST_BATCH.with(|t| t.set(None));
+        stamp_memo::blood::v2::TEST_ON.with(|t| t.set(None));
         stamp_memo::TEST_ON.with(|t| t.set(None));
         stamp_memo::retired::TEST_ON.with(|t| t.set(None));
         stamp_witness::TEST_ON.with(|t| t.set(None));
@@ -135,6 +136,49 @@ fn v2_zero_size_or_mixed_words_match_legacy() {
     let sc = table_cache::stamp_table_with_fill(table_addr, n_slots as u64, true, None);
     assert_eq!(sc.len, 9, "must stop at foreign slot 8");
     assert_eq!(table[8][0], 0x1234_5678, "foreign slot untouched");
+
+    for &(buf, _) in &bufs {
+        retire_imports(buf, 0x1000);
+    }
+}
+
+#[test]
+fn blood_stamp_v2_matches_rust_on_and_off() {
+    let _serial = crate::test_serial::lock();
+    let base = 0x6fa0_0000_0000u64;
+    let unrelated = 0x6fe0_0000_0000u64;
+    let n_slots = 16usize;
+    let mut table = vec![[0u32; 8]; n_slots];
+    let table_addr = table.as_mut_ptr() as u64;
+    let dev0 = 0xe400_0000_0000u64;
+    let bufs: Vec<(u64, u32)> = (0..n_slots)
+        .map(|i| (base + (i as u64) * 0x20_0000, 128 + (i as u32) * 8))
+        .collect();
+    for (i, &(buf, _)) in bufs.iter().enumerate() {
+        hold_import(buf, 0x1000, 8, dev0 + (i as u64) * 0x10000);
+    }
+
+    let run = |blood_v2: bool| {
+        let _g = setup(true);
+        stamp_memo::blood::v2::TEST_ON.with(|t| t.set(Some(blood_v2)));
+        crate::frame::test_advance();
+        for (i, &(buf, sz)) in bufs.iter().enumerate() {
+            write_cbv(table_addr + (i as u64) * 32, buf, sz);
+        }
+        assert!(table_cache::stamp_table_with_fill(table_addr, n_slots as u64, true, None).settled);
+        stamp_memo::retired::note_ranges(&[(unrelated, unrelated + 0x1000)]);
+        let before = stamp_memo::totals()[stamp_memo::counts_retire_scoped_idx()];
+        assert!(table_cache::stamp_table_with_fill(table_addr, n_slots as u64, true, None).settled);
+        let scoped = stamp_memo::totals()[stamp_memo::counts_retire_scoped_idx()] - before;
+        let out: Vec<[u32; 8]> = (0..n_slots).map(|i| read_slot(table_addr + (i as u64) * 32)).collect();
+        (out, scoped)
+    };
+
+    let (off_words, off_scoped) = run(false);
+    let (on_words, on_scoped) = run(true);
+    assert_eq!(on_words, off_words, "Blood STAMP_V2 words must match Rust bit-for-bit");
+    assert_eq!(on_scoped, off_scoped, "Blood STAMP_V2 retire_scoped count must match Rust");
+    assert_eq!(on_scoped, n_slots as u64);
 
     for &(buf, _) in &bufs {
         retire_imports(buf, 0x1000);
