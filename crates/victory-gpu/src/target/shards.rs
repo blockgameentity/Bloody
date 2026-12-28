@@ -44,7 +44,7 @@ impl HasImage for Target {
 /// The keys holding one image. `rest` allocates only for a shared image.
 struct Keys {
     first: usize,
-    rest: Vec<usize>,
+    rest: Option<Box<Vec<usize>>>,
 }
 
 #[repr(align(64))]
@@ -64,9 +64,9 @@ impl ImageIndex {
         let mut guard = self.shards[shard_of(raw)].0.write();
         match guard.get_or_insert_with(FxHashMap::default).entry(raw) {
             Entry::Vacant(slot) => {
-                slot.insert(Keys { first: key, rest: Vec::new() });
+                slot.insert(Keys { first: key, rest: None });
             }
-            Entry::Occupied(mut slot) => slot.get_mut().rest.push(key),
+            Entry::Occupied(mut slot) => slot.get_mut().rest.get_or_insert_with(Default::default).push(key),
         }
     }
 
@@ -76,9 +76,17 @@ impl ImageIndex {
         let Entry::Occupied(mut slot) = map.entry(raw) else { return };
         let keys = slot.get_mut();
         if keys.first != key {
-            keys.rest.retain(|&other| other != key);
-        } else if let Some(next) = keys.rest.pop() {
+            if let Some(rest) = keys.rest.as_mut() {
+                rest.retain(|&other| other != key);
+                if rest.is_empty() {
+                    keys.rest = None;
+                }
+            }
+        } else if let Some(next) = keys.rest.as_deref_mut().and_then(Vec::pop) {
             keys.first = next;
+            if keys.rest.as_deref().is_some_and(Vec::is_empty) {
+                keys.rest = None;
+            }
         } else {
             slot.remove();
         }
@@ -90,7 +98,7 @@ impl ImageIndex {
         let guard = self.shards[shard_of(raw)].0.read();
         let keys = guard.as_ref()?.get(&raw)?;
         std::iter::once(keys.first)
-            .chain(keys.rest.iter().copied())
+            .chain(keys.rest.iter().flat_map(|v| v.iter().copied()))
             .min_by_key(|&key| (shard_of(key as u64), key))
     }
 
@@ -463,12 +471,14 @@ mod image_index_tests {
 mod size_tests {
     use super::*;
 
-    /// 624 bytes with the two depth twins inline (184 each), which a handful of targets have.
+    /// Down from 624 B (inline depth twins) -> 272 B (boxed depth twins) -> 112 B (boxed `ExtraViews`).
     #[test]
-    fn a_target_is_272_bytes() {
-        assert_eq!(size_of::<Target>(), 272);
-        // A map slot holds the key beside it. The 48,314 live images of the 2026-12-27 load (`image.live`):
-        let slots = 48_314 * (624 - size_of::<Target>());
-        assert_eq!(slots, 17_006_528, "bytes saved in full slots alone; the maps' empty slots come on top");
+    fn a_target_is_compact_and_keys_are_16_bytes() {
+        assert_eq!(size_of::<Target>(), 112);
+        assert_eq!(size_of::<Keys>(), 16);
+        let vs_old_272 = 47_978 * (272 - size_of::<Target>());
+        assert_eq!(vs_old_272, 7_676_480, "bytes saved vs 272 B Target across 47,978 live images (full slots alone)");
+        let vs_old_624 = 48_314 * (624 - size_of::<Target>());
+        assert_eq!(vs_old_624, 24_736_768, "total bytes saved vs original 624 B Target");
     }
 }

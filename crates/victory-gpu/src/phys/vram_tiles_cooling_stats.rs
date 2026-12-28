@@ -24,7 +24,9 @@ use super::{REG, lease, mixedq};
 /// Pages probed at a time: the hard bound of a tick, 8 MiB read and hashed a second (`observe` reads kept samples, never more).
 const SAMPLES: usize = 128;
 /// Keys remembered per reason; past it the count stops growing.
-const MOST_KEYS: usize = 1 << 17;
+/// Capped at 16,384 (down from 131,072) to bound read-only diagnostic sets to ~3 MiB worst-case
+/// instead of ~25 MiB (`s60-emit-slim-v2` peaked at 9,123 distinct pages on `mixed`).
+const MOST_KEYS: usize = 1 << 14;
 /// The slots of `DemotePolicy::slot`.
 const REASONS: [&str; 8] = ["no_ban", "written", "mark_host", "fault", "mixed", "mixed_hold", "texture", "host_viewed"];
 

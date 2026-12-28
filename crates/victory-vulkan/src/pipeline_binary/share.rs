@@ -32,6 +32,21 @@ fn wanted_in(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
+/// Whether this run asks to share any binary >= [`MIN_BYTES`], not only driver dictionaries
+/// (`VICTORY_BINARY_SHARE_ALL=1`). Off by default: under `__GL_SHADER_DISK_CACHE=0` (no `NVDICT`),
+/// shelving every >= 512 KiB code blob held 38 unique `VkPipelineBinaryKHR` handles forever in
+/// driver host memory with 0 reuses (`s60-emit-slim-v2`).
+fn share_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("VICTORY_BINARY_SHARE_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether `binary` looks like a shared driver dictionary (`..._NVDICT_...` or zstd dict magic).
+pub(super) fn is_dictionary(b: &Binary) -> bool {
+    b.data.len() >= MIN_BYTES
+        && (b.key.windows(6).any(|w| w == b"NVDICT") || b.data.starts_with(&[0x37, 0xa4, 0x30, 0xec]))
+}
+
 /// What makes two binaries the same object: the driver's key and the data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Id {
@@ -40,12 +55,17 @@ pub(super) struct Id {
     hash: victory_core::hash::Hash,
 }
 
-/// The identity of each of `binaries` that is big enough to share.
+/// The identity of each of `binaries` that should be shared on the shelf.
 pub(super) fn ids(binaries: &[Binary]) -> smallvec::SmallVec<[Option<Id>; 4]> {
+    ids_with(binaries, share_all())
+}
+
+pub(super) fn ids_with(binaries: &[Binary], all_large: bool) -> smallvec::SmallVec<[Option<Id>; 4]> {
     binaries
         .iter()
         .map(|b| {
-            (b.data.len() >= MIN_BYTES).then(|| Id {
+            let keep = if all_large { b.data.len() >= MIN_BYTES } else { is_dictionary(b) };
+            keep.then(|| Id {
                 key: b.key.clone(),
                 len: b.data.len(),
                 hash: victory_core::hash::hash(&b.data),
@@ -178,6 +198,14 @@ mod tests {
         Binary { key: vec![key; 20], data: vec![byte; len] }
     }
 
+    fn dict_binary(key: &[u8], byte: u8, len: usize) -> Binary {
+        let mut data = vec![byte; len];
+        if data.len() >= 4 {
+            data[..4].copy_from_slice(&[0x37, 0xa4, 0x30, 0xec]);
+        }
+        Binary { key: key.to_vec(), data }
+    }
+
     #[test]
     fn only_a_zero_turns_it_off() {
         assert!(!wanted_in(Some("0")));
@@ -188,14 +216,29 @@ mod tests {
     }
 
     #[test]
+    fn only_shared_dictionaries_are_shelved_by_default() {
+        let code = binary(1, 0xaa, MIN_BYTES * 2);
+        let nvdict = Binary { key: b"x_NVDICT_y".to_vec(), data: vec![0xbb; MIN_BYTES] };
+        let zstd_dict = dict_binary(b"plain_key", 0xcc, MIN_BYTES);
+        let small_dict = dict_binary(b"x_NVDICT_y", 0xcc, MIN_BYTES - 1);
+        let default_ids = ids_with(&[code.clone(), nvdict, zstd_dict, small_dict], false);
+        assert!(default_ids[0].is_none(), "unique large shader code must not be pinned on the shelf");
+        assert!(default_ids[1].is_some(), "NVDICT key must still be shared");
+        assert!(default_ids[2].is_some(), "zstd dictionary magic must still be shared");
+        assert!(default_ids[3].is_none(), "below MIN_BYTES stays per-create");
+        let all_ids = ids_with(&[code], true);
+        assert!(all_ids[0].is_some(), "VICTORY_BINARY_SHARE_ALL=1 preserves old behavior");
+    }
+
+    #[test]
     fn only_large_binaries_have_an_identity_and_contents_decide_it() {
-        let ids = ids(&[
+        let ids = ids_with(&[
             binary(1, 1, MIN_BYTES - 1),
             binary(1, 1, MIN_BYTES),
             binary(1, 1, MIN_BYTES),
             binary(1, 2, MIN_BYTES),
             binary(2, 1, MIN_BYTES),
-        ]);
+        ], true);
         assert!(ids[0].is_none());
         assert_eq!(ids[1], ids[2]);
         assert_ne!(ids[1], ids[3], "the same key over other bytes is another binary");
@@ -210,7 +253,7 @@ mod tests {
         let mut next = 0u32;
         let mut made = Vec::new();
         for code in 0..3u8 {
-            let ids = ids(&[binary(1, code, 4096), binary(9, 9, MIN_BYTES)]);
+            let ids = ids_with(&[binary(1, code, 4096), dict_binary(b"x_NVDICT_y", 9, MIN_BYTES)], false);
             let set = shelf
                 .assemble(&ids, |missing| {
                     made.push(missing.to_vec());
@@ -231,11 +274,11 @@ mod tests {
     #[test]
     fn the_shelf_is_bounded_and_a_failed_make_keeps_nothing() {
         let shelf = Shelf::<u32>::default();
-        let failed = shelf.assemble(&ids(&[binary(1, 1, MIN_BYTES)]), |_| Err("no".to_owned()));
+        let failed = shelf.assemble(&ids_with(&[binary(1, 1, MIN_BYTES)], true), |_| Err("no".to_owned()));
         assert_eq!(failed.unwrap_err(), "no");
         assert_eq!(shelf.counts().0, 0);
         for i in 0..MOST as u8 + 3 {
-            let set = shelf.assemble(&ids(&[binary(i, i, MIN_BYTES)]), |_| Ok(smallvec::smallvec![u32::from(i)])).unwrap();
+            let set = shelf.assemble(&ids_with(&[binary(i, i, MIN_BYTES)], true), |_| Ok(smallvec::smallvec![u32::from(i)])).unwrap();
             assert_eq!(set.owned.is_empty(), usize::from(i) < MOST);
         }
         assert_eq!(shelf.counts().0, MOST as u64);

@@ -35,8 +35,8 @@ impl Drop for RetiredTarget {
     fn drop(&mut self) {
         super::super::twin_stencil::plane_gone(&self.0.image);
         let whole_raw = self.0.view.raw();
-        let depth_raw = self.0.depth_view.as_ref().map(|v| v.raw());
-        let stencil_raw = self.0.stencil_view.as_ref().map(|v| v.raw());
+        let depth_raw = self.0.depth_view().map(|v| v.raw());
+        let stencil_raw = self.0.stencil_view().map(|v| v.raw());
         for &slot in &self.0.bound_slots {
             crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, whole_raw);
             if let Some(raw) = depth_raw {
@@ -45,15 +45,15 @@ impl Drop for RetiredTarget {
             if let Some(raw) = stencil_raw {
                 crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, raw);
             }
-            for &(_, _, ref view) in &self.0.firsts {
+            for &(_, _, ref view) in self.0.firsts() {
                 crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
             }
-            for (key, view) in &self.0.shaped {
+            for (key, view) in self.0.shaped() {
                 if !key.2 {
                     crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
                 }
             }
-            for &(_, storage, _, ref view) in &self.0.format_views {
+            for &(_, storage, _, ref view) in self.0.format_views() {
                 if !storage {
                     crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
                 }
@@ -62,17 +62,17 @@ impl Drop for RetiredTarget {
                 crate::pipeline::vulkan::clear_sampled_slot_retired_if(slot, view.raw());
             }
         }
-        for &slot in &self.0.bound_storage_slots {
+        for &slot in self.0.bound_storage_slots() {
             crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, whole_raw);
-            for &(_, _, ref view) in &self.0.firsts {
+            for &(_, _, ref view) in self.0.firsts() {
                 crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, view.raw());
             }
-            for (key, view) in &self.0.shaped {
+            for (key, view) in self.0.shaped() {
                 if key.2 {
                     crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, view.raw());
                 }
             }
-            for &(_, storage, _, ref view) in &self.0.format_views {
+            for &(_, storage, _, ref view) in self.0.format_views() {
                 if storage {
                     crate::pipeline::vulkan::clear_storage_slot_retired_if(slot, view.raw());
                 }
@@ -159,7 +159,7 @@ pub(crate) fn note_bound_storage_slot(key: usize, slot: u32, view_raw: u64) -> b
     match TARGETS.with_ref(key, |target| {
         if !target.owns_view(view_raw) {
             Some(false)
-        } else if target.bound_storage_slots.contains(&slot) {
+        } else if target.bound_storage_slots().contains(&slot) {
             Some(true)
         } else {
             None
@@ -174,8 +174,9 @@ pub(crate) fn note_bound_storage_slot(key: usize, slot: u32, view_raw: u64) -> b
             if !target.owns_view(view_raw) {
                 return false;
             }
-            if !target.bound_storage_slots.contains(&slot) {
-                target.bound_storage_slots.push(slot);
+            let slots = &mut target.extra_mut().bound_storage_slots;
+            if !slots.contains(&slot) {
+                slots.push(slot);
             }
             true
         })

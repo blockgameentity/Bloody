@@ -34,7 +34,11 @@ pub(super) mod parts;
 pub mod precompile;
 pub(super) mod store_part;
 mod evict;
+mod retire;
 pub(crate) use evict::counts as evict_counts;
+use retire::drop_part;
+#[cfg(test)]
+use retire::{drop_part_from, drop_part_from_with};
 
 use parts::{Part, cache};
 
@@ -64,68 +68,6 @@ fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
     let on = !std::env::var_os("VICTORY_GPL").is_some_and(|v| v == "0");
     cell.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
     on
-}
-
-/// Deferred destructor wrapper sent to [`crate::remap::retire`].
-/// Measures glibc host memory released when the driver finally executes
-/// `vkDestroyPipeline` after the timeline-safe retire margin.
-struct RetiredPart {
-    kind: usize,
-    slot: Option<Slot>,
-}
-
-impl Drop for RetiredPart {
-    fn drop(&mut self) {
-        if let Some(slot) = self.slot.take() {
-            let around = crate::counters::driver_mem::Around::begin();
-            drop(slot);
-            let (freed, grew) = around.end();
-            evict::note_part_drop_mem(self.kind, freed, grew);
-        }
-    }
-}
-
-/// Removes a finished, unreferenced part from `map` and queues it for
-/// timeline-safe deferred destruction via `retire`.
-fn drop_part_from_with(
-    kind: usize,
-    map: &Parts,
-    key: &str,
-    retire: impl FnOnce(RetiredPart),
-) -> bool {
-    let removed = {
-        let mut map = map.lock();
-        let can_drop = map.get(key).is_some_and(|slot| {
-            Arc::strong_count(slot) == 1
-                && matches!(slot.get(), Some(Some(part)) if Arc::strong_count(part) == 1)
-        });
-        if can_drop { map.remove(key) } else { None }
-    };
-    let Some(slot) = removed else {
-        return false;
-    };
-    retire(RetiredPart { kind, slot: Some(slot) });
-    true
-}
-
-/// Removes a finished, unreferenced part from `map`, retiring it through
-/// [`crate::remap::retire`] after releasing the map lock so `vkDestroyPipeline`
-/// never runs synchronously under an active link or in-flight command buffer.
-#[cfg(test)]
-fn drop_part_from(map: &Parts, key: &str) -> bool {
-    drop_part_from_with(0, map, key, |retired| {
-        crate::remap::retire(Box::new(retired));
-    })
-}
-
-/// Removes a finished, unreferenced part from its map (`evict`): `kind` 0
-/// pre-rasterization, 1 fragment. Parts still being made or referenced by a
-/// live `Linked` / `prelink::Ready` / concurrent `gather` stay.
-fn drop_part(kind: usize, key: &str) -> bool {
-    let Some(map) = [&PRE, &FRAGMENT][kind].get() else { return false };
-    drop_part_from_with(kind, map, key, |retired| {
-        crate::remap::retire(Box::new(retired));
-    })
 }
 
 fn slot(parts: &'static OnceLock<Parts>, key: String) -> Slot {
@@ -404,10 +346,7 @@ struct StackBuf {
 
 impl StackBuf {
     #[inline]
-    const fn new() -> Self {
-        Self { buf: [0; 64], len: 0 }
-    }
-
+    const fn new() -> Self { Self { buf: [0; 64], len: 0 } }
     #[inline]
     fn as_str(&self) -> &str {
         // SAFETY: only written via `fmt::Write::write_str` from valid UTF-8.
@@ -419,9 +358,7 @@ impl std::fmt::Write for StackBuf {
     #[inline]
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
-        if end > self.buf.len() {
-            return Err(std::fmt::Error);
-        }
+        if end > self.buf.len() { return Err(std::fmt::Error); }
         self.buf[self.len..end].copy_from_slice(s.as_bytes());
         self.len = end;
         Ok(())
@@ -611,15 +548,24 @@ fn link_parts(
         evict::keep(),
         super::cold_evict::binary_store_active(),
     );
+    // Only retain the `Arc<Part>` vector when optimised relinks are active; otherwise
+    // `Linked::optimized` is never called, so keeping `parts` only allocates a Vec and
+    // pins `Arc<Part>` strong counts across all ~1,842 prelinked graphics pipelines.
+    let kept_parts = if keep_parts_for_relink(relinks()) { parts } else { Vec::new() };
     Some((
         pipeline,
         Linked {
             stages,
-            parts,
+            parts: kept_parts,
             big,
             store_backed,
         },
     ))
+}
+
+#[inline]
+fn keep_parts_for_relink(relinks_on: bool) -> bool {
+    relinks_on
 }
 
 #[inline]
@@ -636,105 +582,4 @@ pub(super) fn relinks() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn shaders(vs_stage: &'static str) -> Vec<Arc<Shader>> {
-        vec![
-            super::super::test_shader_with_hash(vs_stage, "aaaaaaaaaaaaaaaa"),
-            super::super::test_shader_with_hash("pixel", "bbbbbbbbbbbbbbbb"),
-        ]
-    }
-
-    #[test]
-    fn part_keys_name_the_shader_rects_and_the_dual_variant() {
-        let _serial = crate::test_serial::lock();
-        let plain = super::super::topology::of(4);
-        let (pre, frag) = shader_part_keys(&shaders("vertex"), &plain, &[], false).unwrap();
-        assert_eq!((pre.as_str(), frag.as_str()), ("aaaaaaaaaaaaaaaa|false|0|0", "bbbbbbbbbbbbbbbb"));
-        let (_, dual) = shader_part_keys(&shaders("vertex"), &plain, &[], true).unwrap();
-        assert_eq!(dual, "bbbbbbbbbbbbbbbb|dual");
-        let (mesh, _) = shader_part_keys(&shaders("mesh"), &plain, &[], false).unwrap();
-        assert_eq!(mesh, "mesh|aaaaaaaaaaaaaaaa");
-    }
-
-    #[test]
-    fn a_shape_that_is_not_linked_has_no_part_keys_and_is_never_ready() {
-        let _serial = crate::test_serial::lock();
-        let plain = super::super::topology::of(4);
-        let one = vec![super::super::test_shader_with_hash("pixel", "bbbbbbbbbbbbbbbb")];
-        assert!(shader_part_keys(&one, &plain, &[], false).is_none());
-        assert!(!parts_ready(&one, &plain, &[], false));
-        assert!(!parts_ready(&shaders("vertex"), &plain, &[], false), "nothing made yet");
-    }
-
-    #[test]
-    fn a_refused_or_untouched_slot_is_not_a_ready_part() {
-        let _serial = crate::test_serial::lock();
-        let plain = super::super::topology::of(4);
-        let pair = vec![
-            super::super::test_shader_with_hash("vertex", "cccccccccccccccc"),
-            super::super::test_shader_with_hash("pixel", "dddddddddddddddd"),
-        ];
-        let (pre, frag) = shader_part_keys(&pair, &plain, &[], false).unwrap();
-        // A refused part (`None`) is an initialised slot and not a ready part.
-        let _ = slot(&PRE, pre).set(None);
-        let _ = slot(&FRAGMENT, frag).set(None);
-        assert!(!parts_ready(&pair, &plain, &[], false));
-        // A slot a prefetch left alone (a store miss) is empty, not ready either.
-        let other = vec![
-            super::super::test_shader_with_hash("vertex", "eeeeeeeeeeeeeeee"),
-            super::super::test_shader_with_hash("pixel", "ffffffffffffffff"),
-        ];
-        let (pre, frag) = shader_part_keys(&other, &plain, &[], false).unwrap();
-        slot(&PRE, pre);
-        slot(&FRAGMENT, frag);
-        assert!(!parts_ready(&other, &plain, &[], false));
-    }
-
-    #[test]
-    fn drop_part_from_leaves_missing_empty_and_refused_slots_alone() {
-        let map: Parts = Default::default();
-        assert!(!drop_part_from(&map, "missing"));
-
-        let empty_slot: Slot = Arc::default();
-        map.lock().insert("empty".to_owned(), empty_slot);
-        assert!(!drop_part_from(&map, "empty"));
-        assert!(map.lock().contains_key("empty"));
-
-        let refused_slot: Slot = Arc::default();
-        let _ = refused_slot.set(None);
-        map.lock().insert("refused".to_owned(), refused_slot);
-        assert!(!drop_part_from(&map, "refused"));
-        assert!(map.lock().contains_key("refused"));
-    }
-
-    #[test]
-    fn drop_part_from_with_checks_retire_callback_contract() {
-        let map: Parts = Default::default();
-        let mut retired = Vec::new();
-        assert!(!drop_part_from_with(1, &map, "missing", |r| retired.push(r)));
-        assert!(retired.is_empty());
-
-        let refused_slot: Slot = Arc::default();
-        let _ = refused_slot.set(None);
-        map.lock().insert("refused".to_owned(), refused_slot);
-        assert!(!drop_part_from_with(1, &map, "refused", |r| retired.push(r)));
-        assert!(retired.is_empty());
-        assert!(map.lock().contains_key("refused"));
-    }
-
-    #[test]
-    fn linked_store_backed_requires_parts_or_pinned_binary_store() {
-        assert!(linked_store_backed(true, true, 128, false));
-        assert!(linked_store_backed(true, true, 0, false));
-        assert!(!linked_store_backed(true, false, 128, true));
-        assert!(!linked_store_backed(false, true, 128, true));
-        assert!(!linked_store_backed(false, false, 0, false));
-        // When GPL parts are kept (default keep == 0) and binary store is active,
-        // the linked pipeline is fast-relinkable from live parts / store.
-        assert!(linked_store_backed(true, false, 0, true));
-        assert!(linked_store_backed(false, true, 0, true));
-        assert!(linked_store_backed(false, false, 0, true));
-    }
-}
+mod tests;

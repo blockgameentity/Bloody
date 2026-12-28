@@ -41,7 +41,7 @@ pub(super) fn cached_shaped_view(
     shape: ViewShape,
 ) -> Option<u64> {
     let (_, key) = shaped_key_for(rel, plane, view_dxgi, storage, shape);
-    cached_shaped_lookup(target.shaped.iter().map(|(k, v)| (*k, v.raw())), key)
+    cached_shaped_lookup(target.shaped().iter().map(|(k, v)| (*k, v.raw())), key)
 }
 
 pub(super) fn cached_shaped_lookup(
@@ -66,7 +66,7 @@ pub(super) fn shaped_view(
     shape: ViewShape,
 ) -> Option<u64> {
     let (shape, key) = shaped_key_for(rel, plane, view_dxgi, storage, shape);
-    if let Some(raw) = cached_shaped_lookup(target.shaped.iter().map(|(k, v)| (*k, v.raw())), key) {
+    if let Some(raw) = cached_shaped_lookup(target.shaped().iter().map(|(k, v)| (*k, v.raw())), key) {
         return Some(raw);
     }
     let sel = match plane {
@@ -78,7 +78,7 @@ pub(super) fn shaped_view(
         .map_err(|why| tracing::warn!(%why, ?shape, "an array or mapped view of a title texture was refused"))
         .ok()??;
     let raw = view.raw();
-    target.shaped.push((key, view));
+    target.extra_mut().shaped.push((key, view));
     Some(raw)
 }
 

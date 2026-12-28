@@ -317,7 +317,7 @@ pub(in crate::target) fn cached_view_from_rel(target: &Target, rel: u32, plane: 
     cached_view_from_rel_iter(
         target.image.description().mips,
         0,
-        target.firsts.iter().map(|(b, p, v)| (*b, *p, v.raw())),
+        target.firsts().iter().map(|(b, p, v)| (*b, *p, v.raw())),
         rel,
         plane,
     )
@@ -372,7 +372,7 @@ pub(in crate::target) fn view_from_rel(
     if rel == 0 {
         return Some(target.view_for_plane(plane));
     }
-    if let Some((_, _, view)) = target.firsts.iter().find(|(b, p, _)| *b == rel && *p == plane) {
+    if let Some((_, _, view)) = target.firsts().iter().find(|(b, p, _)| *b == rel && *p == plane) {
         return Some(view.raw());
     }
     let d = target.image.description();
@@ -391,6 +391,6 @@ pub(in crate::target) fn view_from_rel(
         ImageView::with_range(device, &target.image, range, d.format).ok()?
     };
     let raw = view.raw();
-    target.firsts.push((rel, plane, view));
+    target.extra_mut().firsts.push((rel, plane, view));
     Some(raw)
 }

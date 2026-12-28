@@ -52,9 +52,9 @@ pub(super) fn cached_cast_or_default_view(
         d.linear_uav_dxgi(),
         default_view,
         default_sampled_view,
-        target.firsts.iter().map(|(m, p, v)| (*m, *p, v.raw())),
-        target.format_views.iter().map(|(m, s, f, v)| (*m, *s, *f, v.raw())),
-        target.shaped.iter().map(|(k, v)| (*k, v.raw())),
+        target.firsts().iter().map(|(m, p, v)| (*m, *p, v.raw())),
+        target.format_views().iter().map(|(m, s, f, v)| (*m, *s, *f, v.raw())),
+        target.shaped().iter().map(|(k, v)| (*k, v.raw())),
         rel_mip,
         view_dxgi,
         storage,
@@ -144,7 +144,7 @@ pub(super) fn cast_or_default_view(
     }
     if view_dxgi != 0 {
         if let Some((_, _, _, view)) = target
-            .format_views
+            .format_views()
             .iter()
             .find(|(m, s, f, _)| *m == rel_mip && *s == storage && *f == view_dxgi)
         {
@@ -163,7 +163,7 @@ pub(super) fn cast_or_default_view(
                 ImageView::cast_for_dxgi(device, &target.image, rel_mip, view_dxgi, storage)
             {
                 let raw = view.raw();
-                target.format_views.push((rel_mip, storage, view_dxgi, view));
+                target.extra_mut().format_views.push((rel_mip, storage, view_dxgi, view));
                 return Some(raw);
             }
             // The default sRGB view excludes STORAGE and cannot serve as a fallback.

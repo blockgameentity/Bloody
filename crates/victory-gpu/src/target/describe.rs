@@ -17,16 +17,16 @@ pub(crate) fn describe(images: &BTreeSet<u64>, views: &BTreeSet<u64>) -> (Vec<Im
             twin_records(key, image_raw, twin, images, views, &mut out_images, &mut out_views);
         }
         let mut mine: Vec<(u64, String, i32)> = vec![(t.view.raw(), "whole".into(), t.image.format_bits())];
-        if let Some(v) = &t.depth_view {
+        if let Some(v) = t.depth_view() {
             mine.push((v.raw(), "depth".into(), t.image.format_bits()));
         }
-        if let Some(v) = &t.stencil_view {
+        if let Some(v) = t.stencil_view() {
             mine.push((v.raw(), "stencil".into(), t.image.format_bits()));
         }
-        for (mip, plane, v) in &t.firsts {
+        for (mip, plane, v) in t.firsts() {
             mine.push((v.raw(), format!("first:{mip}:{plane:?}"), t.image.format_bits()));
         }
-        for (mip, _storage, _dxgi, v) in &t.format_views {
+        for (mip, _storage, _dxgi, v) in t.format_views() {
             mine.push((v.raw(), format!("other:cast-from-mip-{mip}"), 0));
         }
         if !images.contains(&image_raw) && !mine.iter().any(|(v, _, _)| views.contains(v)) {

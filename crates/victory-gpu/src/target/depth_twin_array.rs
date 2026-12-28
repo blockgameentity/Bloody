@@ -213,7 +213,7 @@ pub(crate) fn cross_format_depth_copy(
     let cached_attach_view = |target: &super::Target, sub: (u32, u32), depth_plane: bool| {
         let fmt = target.image.format_bits();
         target
-            .attach
+            .attach()
             .iter()
             .find(|(m, l, p, f, _)| (*m, *l, *p, *f) == (sub.0, sub.1, depth_plane, fmt))
             .map(|(_, _, _, _, v)| v.raw())
@@ -223,7 +223,7 @@ pub(crate) fn cross_format_depth_copy(
             return Some(None);
         }
         let view = if src_sub == (0, 0) {
-            from.depth_view.as_ref().unwrap_or(&from.view).raw()
+            from.depth_view().unwrap_or(&from.view).raw()
         } else {
             let Some(view) = cached_attach_view(from, src_sub, true) else {
                 return None;
@@ -240,7 +240,7 @@ pub(crate) fn cross_format_depth_copy(
                     return None;
                 }
                 let view = if src_sub == (0, 0) {
-                    from.depth_view.as_ref().unwrap_or(&from.view).raw()
+                    from.depth_view().unwrap_or(&from.view).raw()
                 } else {
                     super::attach::sub_view(queue.device(), from, src_sub.0, src_sub.1, true)?
                 };

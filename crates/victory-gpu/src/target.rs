@@ -24,6 +24,7 @@ use crate::resource::ResourceDesc;
 pub(crate) mod attach;
 pub(crate) mod counted;
 pub(crate) mod detile;
+mod extra;
 pub(crate) mod gpu_detile;
 mod meta_shards;
 mod shards;
@@ -38,19 +39,8 @@ pub(crate) struct Target {
     /// A view of every mip and layer, in the image's own format: what a
     /// rendering pass's attachment names (`DEPTH | STENCIL` for combined targets).
     pub(crate) view: ImageView,
-    /// Depth-only sampled view (`VK_IMAGE_ASPECT_DEPTH_BIT`) for combined depth-stencil targets.
-    pub(crate) depth_view: Option<ImageView>,
-    /// Stencil-only sampled view (`VK_IMAGE_ASPECT_STENCIL_BIT`, `g: R`) for combined depth-stencil targets.
-    pub(crate) stencil_view: Option<ImageView>,
-    /// Views that start at a later mip, by `(mip, plane)`: what a streamed
-    /// texture's view names (`placed::sampled_placed_view`).
-    pub(crate) firsts: Vec<(u32, Plane, ImageView)>,
-    /// Format-cast views for typeless color targets, by `(rel_mip, storage, view_dxgi)`.
-    pub(crate) format_views: Vec<(u32, bool, u32, ImageView)>,
-    /// Array and cube views (`shaped::shaped_view`), by `ShapedKey`.
-    pub(crate) shaped: Vec<(shaped::ShapedKey, ImageView)>,
-    /// Pass attachment views of one mip, slice, and view format, by `(mip, slice, depth_plane, vk_format)` (`attach::attachment`).
-    pub(crate) attach: Vec<(u32, u32, bool, i32, ImageView)>,
+    /// Cold aspect/mip/format/shaped/attachment views and storage descriptor slots.
+    pub(crate) extra: Option<Box<extra::ExtraViews>>,
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
@@ -61,10 +51,8 @@ pub(crate) struct Target {
     pub(crate) last_used_frame: AtomicU64,
     /// Estimated VRAM footprint in bytes (for P6 LRU eviction).
     pub(crate) vram_bytes: u64,
-    /// Set 1 descriptor slots that point to views of this target.
-    pub(crate) bound_slots: Vec<u32>,
-    /// Set 2 (`STORAGE_IMAGE`) descriptor slots that point to views of this target.
-    pub(crate) bound_storage_slots: Vec<u32>,
+    /// Set 1 descriptor slots that point to views of this target (2 inline: zero heap alloc for common targets).
+    pub(crate) bound_slots: smallvec::SmallVec<[u32; 2]>,
     /// Colour storage twins of a depth target bound as a UAV: depth plane, stencil plane.
     /// Boxed: a handful of targets have one, and two of them inline were 368 bytes in each of 50,000.
     pub(crate) depth_uav_twin: Option<Box<depth_twin::DepthUavTwin>>,
@@ -258,18 +246,12 @@ fn insert_reused_target(
         image: std::sync::Arc::clone(&tracked.image),
         _tracked: std::sync::Arc::clone(tracked),
         view,
-        depth_view,
-        stencil_view,
-        firsts: Vec::new(),
-        format_views: Vec::new(),
-        shaped: Vec::new(),
-        attach: Vec::new(),
+        extra: extra::ExtraViews::from_planes(depth_view, stencil_view),
         from,
         mip_shift,
         last_used_frame: AtomicU64::new(frame),
         vram_bytes: tracked.vram_bytes,
-        bound_slots: Vec::new(),
-        bound_storage_slots: Vec::new(),
+        bound_slots: smallvec::SmallVec::new(),
         depth_uav_twin: None,
         stencil_uav_twin: None,
     };
@@ -491,18 +473,12 @@ fn create_or_reuse_image(
             image: std::sync::Arc::clone(&tracked.image),
             _tracked: std::sync::Arc::clone(&tracked),
             view,
-            depth_view,
-            stencil_view,
-            firsts: Vec::new(),
-            format_views: Vec::new(),
-            shaped: Vec::new(),
-            attach: Vec::new(),
+            extra: extra::ExtraViews::from_planes(depth_view, stencil_view),
             from,
             mip_shift,
             last_used_frame: AtomicU64::new(frame),
             vram_bytes,
-            bound_slots: Vec::new(),
-            bound_storage_slots: Vec::new(),
+            bound_slots: smallvec::SmallVec::new(),
             depth_uav_twin: None,
             stencil_uav_twin: None,
         },

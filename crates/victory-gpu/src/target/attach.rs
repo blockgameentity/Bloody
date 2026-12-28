@@ -213,7 +213,7 @@ fn resolve_read(target: &super::Target, sub: ViewSub) -> (Option<Attach>, Attach
     };
     let vk_fmt = cast.unwrap_or(d.format);
     let key = (mip, layer, false, vk_fmt.as_raw());
-    let Some((_, _, _, _, v)) = target.attach.iter().find(|(m, l, p, f, _)| (*m, *l, *p, *f) == key) else {
+    let Some((_, _, _, _, v)) = target.attach().iter().find(|(m, l, p, f, _)| (*m, *l, *p, *f) == key) else {
         return (None, AttachHit::MissingSubView);
     };
     let extent = mip_extent(d.width, d.height, mip);
@@ -254,7 +254,7 @@ fn sub_view_with_format(
     format: ash::vk::Format,
 ) -> Option<u64> {
     let key = (mip, layer, depth_plane, format.as_raw());
-    if let Some((_, _, _, _, v)) = target.attach.iter().find(|(m, l, p, f, _)| (*m, *l, *p, *f) == key) {
+    if let Some((_, _, _, _, v)) = target.attach().iter().find(|(m, l, p, f, _)| (*m, *l, *p, *f) == key) {
         return Some(v.raw());
     }
     let image = std::sync::Arc::clone(&target.image);
@@ -281,7 +281,7 @@ fn sub_view_with_format(
     }
     let view = ImageView::of_subresource_with_format(device, &image, mip, layer, depth_plane, format).ok()?;
     let raw = view.raw();
-    target.attach.push((mip, layer, depth_plane, format.as_raw(), view));
+    target.extra_mut().attach.push((mip, layer, depth_plane, format.as_raw(), view));
     if d.mip_levels() > 1 || d.array_layers() > 1 {
         // Every transition of this image must now cover all its subresources.
         victory_vulkan::target_layout::widen_barriers(image.handle(), d.mip_levels(), d.array_layers());

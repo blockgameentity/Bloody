@@ -413,9 +413,11 @@ pub(crate) fn from_store_only(
     let Some(shared) = shared(device) else { return Ok(None) };
     let key = import::pipeline_key(device, &shared.api, create_info)?;
     let Lookup::Hit(entry) = shared.store.read(&shared.driver, &key) else { return Ok(None) };
+    let bytes = entry.data_bytes();
     match import::create_from(device, shared, entry, p_next, &mut make) {
         Ok(pipelines) => {
             shared.stats.hits.fetch_add(1, Relaxed);
+            shared.stats.bytes_read.fetch_add(bytes, Relaxed);
             Ok(Some(pipelines))
         }
         Err(why) => {

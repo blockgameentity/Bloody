@@ -55,13 +55,12 @@ impl super::Target {
     pub(crate) fn view_for_plane(&self, plane: Plane) -> u64 {
         match plane {
             Plane::Stencil => self
-                .stencil_view
-                .as_ref()
-                .or(self.depth_view.as_ref())
+                .stencil_view()
+                .or_else(|| self.depth_view())
                 .unwrap_or(&self.view)
                 .raw(),
             Plane::Depth | Plane::Default => {
-                self.depth_view.as_ref().unwrap_or(&self.view).raw()
+                self.depth_view().unwrap_or(&self.view).raw()
             }
         }
     }
@@ -69,12 +68,14 @@ impl super::Target {
     /// Whether `view_raw` matches any `ImageView` owned by this target.
     pub(crate) fn owns_view(&self, view_raw: u64) -> bool {
         self.view.raw() == view_raw
-            || self.depth_view.as_ref().is_some_and(|v| v.raw() == view_raw)
-            || self.stencil_view.as_ref().is_some_and(|v| v.raw() == view_raw)
-            || self.firsts.iter().any(|(_, _, v)| v.raw() == view_raw)
-            || self.shaped.iter().any(|(_, v)| v.raw() == view_raw)
-            || self.attach.iter().any(|(_, _, _, _, v)| v.raw() == view_raw)
-            || self.format_views.iter().any(|(_, _, _, v)| v.raw() == view_raw)
+            || self.extra.as_deref().is_some_and(|e| {
+                e.depth_view.as_ref().is_some_and(|v| v.raw() == view_raw)
+                    || e.stencil_view.as_ref().is_some_and(|v| v.raw() == view_raw)
+                    || e.firsts.iter().any(|(_, _, v)| v.raw() == view_raw)
+                    || e.shaped.iter().any(|(_, v)| v.raw() == view_raw)
+                    || e.attach.iter().any(|(_, _, _, _, v)| v.raw() == view_raw)
+                    || e.format_views.iter().any(|(_, _, _, v)| v.raw() == view_raw)
+            })
             // A depth or stencil plane UAV is a storage view of its twin, not of this image:
             // without these a twin's bind was refused and its descriptor kept slot 0, so
             // `CS_GenerateMaterialMasks` wrote the material mask into whatever slot 0 held.

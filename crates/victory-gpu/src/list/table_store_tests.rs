@@ -450,23 +450,36 @@ fn bench_table_store_lookup() {
     clear();
 }
 
-/// `VICTORY_TABLE_STORE_SMALL`: 35,000 tables the big array holds without a loss lose about 2 % of themselves in the
-/// small one in this layout (random addresses: 0.4 %, one row: none); both keep what they hold whole.
+/// `VICTORY_TABLE_STORE_SMALL`: the default 96 MiB array holds 35,000 tables without loss, and the 1.5 MiB small array
+/// (`SMALL_LOG2 = 13`, 8,192 slots) keeps 4,000 narrow non-filled tables with < 3% loss (`s60-emit-slim-v2` used 2 slots).
 #[test]
 fn the_small_array_keeps_the_tables_the_big_one_held() {
-    const TABLES: u64 = 35_000;
+    assert_eq!(std::mem::size_of::<Slot>(), 192);
+    assert_eq!((1usize << SMALL_LOG2) * std::mem::size_of::<Slot>(), 1_572_864, "small array is 1.5 MiB");
+    assert_eq!((1usize << 17) * std::mem::size_of::<Slot>() - (1usize << SMALL_LOG2) * std::mem::size_of::<Slot>(), 23_592_960, "saves 22.5 MiB vs old SMALL_LOG2=17");
+    const BIG_TABLES: u64 = 35_000;
+    const SMALL_TABLES: u64 = 4_000;
     let at = |n: u64| 0xf4_7000_0000 + n * 0x2_0000 % 0x260_0000 + n / 0x130 * 0x160;
-    let left = [DEFAULT_LOG2, SMALL_LOG2].map(|log2| {
-        let arr = zeroed_slots(1 << log2);
-        for n in 0..TABLES {
-            let (e, fill) = entry_of(at(n), n, 3);
-            put_slot_aged(&arr, at(n), &e, fill, false, false);
-        }
-        (0..TABLES)
-            .filter(|&n| get_slot(&arr, at(n), false).inspect(|(e, fill, _)| assert_whole(at(n), e, *fill)).is_some())
-            .count() as u64
-    });
-    assert!(TABLES - left[0] <= 5 && TABLES - left[1] < TABLES * 3 / 100, "{left:?}");
+    let big_arr = zeroed_slots(1 << DEFAULT_LOG2);
+    for n in 0..BIG_TABLES {
+        let (e, fill) = entry_of(at(n), n, 3);
+        put_slot_aged(&big_arr, at(n), &e, fill, false, false);
+    }
+    let big_left = (0..BIG_TABLES)
+        .filter(|&n| get_slot(&big_arr, at(n), false).inspect(|(e, fill, _)| assert_whole(at(n), e, *fill)).is_some())
+        .count() as u64;
+    let small_arr = zeroed_slots(1 << SMALL_LOG2);
+    for n in 0..SMALL_TABLES {
+        let (e, fill) = entry_of(at(n), n, 3);
+        put_slot_aged(&small_arr, at(n), &e, fill, false, false);
+    }
+    let small_left = (0..SMALL_TABLES)
+        .filter(|&n| get_slot(&small_arr, at(n), false).inspect(|(e, fill, _)| assert_whole(at(n), e, *fill)).is_some())
+        .count() as u64;
+    assert!(
+        BIG_TABLES - big_left <= 5 && SMALL_TABLES - small_left < SMALL_TABLES * 3 / 100,
+        "big={big_left}/{BIG_TABLES}, small={small_left}/{SMALL_TABLES}"
+    );
 }
 
 /// `table_store.used` counts the slots that hold a table.

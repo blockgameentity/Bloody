@@ -31,11 +31,12 @@ pub(super) mod recent;
 /// 4-way set associativity over `2^19` total slots (131,072 sets).
 const WAYS: usize = 4;
 const DEFAULT_LOG2: u32 = 19;
-/// `VICTORY_TABLE_STORE_SMALL` (runtime, default on, `=0` = 96 MiB, no warm; part of `VICTORY_HOST_SLIM`): 24 MiB instead of 96 while
-/// [`recent`] holds the filled tables. With them gone from here no run evicted one entry (w347, w348, w352). How
-/// many it held is not known (evenly spread, 0 evictions mean under ~35,000; regular layouts allow more): judge it by
-/// `table_store.used` and `.evicted`. A lost entry is stamped again, never answered wrongly.
-const SMALL_LOG2: u32 = 17;
+/// `VICTORY_TABLE_STORE_SMALL` (runtime, default on, `=0` = 96 MiB, no warm; part of `VICTORY_HOST_SLIM`): 1.5 MiB instead of 96
+/// (down from 24 MiB) while [`recent`] holds the filled tables. In `s60-emit-slim-v2` only 2 slots were used with 0 evictions
+/// because filled tables go to [`recent`] and wide (>8 tex) tables go to [`maps`] (`14,716` entries). 8,192 slots gives
+/// 4,096x headroom over measured use and saves 22.5 MiB. Judge it by `table_store.used` and `.evicted`.
+/// A lost entry is stamped again, never answered wrongly.
+const SMALL_LOG2: u32 = 13;
 
 #[inline]
 fn log2_slots() -> u32 {
