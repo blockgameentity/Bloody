@@ -52,6 +52,7 @@ fn main() {
         "dirty_fold.blood",
         "xma_imdct.blood",
         "hazard_scan.blood",
+        "barrier_plan.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

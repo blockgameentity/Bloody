@@ -241,6 +241,23 @@ pub(crate) fn enhanced_memory_barrier_full(
     sync_none: bool,
     exact_indirect: bool,
 ) -> (Option<Barrier>, bool) {
+    if let Some(res) = super::super::barrier_plan_blood::translate_enhanced(
+        barriers,
+        drop_cross_r2r,
+        sync_none,
+        exact_indirect,
+    ) {
+        return res;
+    }
+    enhanced_memory_barrier_full_rust(barriers, drop_cross_r2r, sync_none, exact_indirect)
+}
+
+pub(crate) fn enhanced_memory_barrier_full_rust(
+    barriers: &[[u32; 4]],
+    drop_cross_r2r: bool,
+    sync_none: bool,
+    exact_indirect: bool,
+) -> (Option<Barrier>, bool) {
     use super::super::{ALL_READS, ALL_WRITES};
     use crate::frame_graph::stages::expand_stages;
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};

@@ -64,6 +64,18 @@ pub(super) fn same_layout_images_tight(
     drop_r2r: bool,
     tight: bool,
 ) -> usize {
+    if let Some(dropped) = super::barrier_plan_blood::same_layout_images(memory, images, drop_r2r, tight) {
+        return dropped;
+    }
+    same_layout_images_tight_rust(memory, images, drop_r2r, tight)
+}
+
+pub(super) fn same_layout_images_tight_rust(
+    memory: &[MemoryBarrier2<'_>],
+    images: &mut smallvec::SmallVec<[ash::vk::ImageMemoryBarrier2<'_>; 4]>,
+    drop_r2r: bool,
+    tight: bool,
+) -> usize {
     use crate::frame_graph::stages::{expand_access, expand_stages, logically_earlier, logically_later};
     if images.is_empty() {
         return 0;

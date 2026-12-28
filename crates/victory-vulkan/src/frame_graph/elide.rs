@@ -428,6 +428,12 @@ pub fn plan_with_clamp(
     const MAX_WINDOW: usize = 8;
     let max_win = if window_enabled() { MAX_WINDOW } else { 1 };
     let mut flags = vec![0u8; ev.len()];
+    let mut drop_count = 0usize;
+    if let Some((judged, by_later, drops)) = super::elide_blood::scan(&ev, max_win, &mut flags) {
+        plan.judged = judged;
+        plan.by_later = by_later;
+        drop_count = drops;
+    } else {
     // Covered before: recent kept global barriers and the stages worked or produced
     // by a dependency barrier since each one.
     let mut prev: smallvec::SmallVec<[(usize, Scope, S); MAX_WINDOW]> = smallvec::SmallVec::new();
@@ -492,7 +498,6 @@ pub fn plan_with_clamp(
     // Covered after, from the end: recent kept global barriers and the stages worked
     // or consumed by a dependency barrier before each one.
     let mut next: smallvec::SmallVec<[(Scope, S); MAX_WINDOW]> = smallvec::SmallVec::new();
-    let mut drop_count = 0usize;
     for (i, e) in ev.iter().enumerate().rev() {
         match *e {
             Event::Work(s) | Event::Edge(s) => {
@@ -556,6 +561,7 @@ pub fn plan_with_clamp(
                 }
             }
         }
+    }
     }
     if drop_count > 0 {
         plan.dropped = Vec::with_capacity(drop_count);

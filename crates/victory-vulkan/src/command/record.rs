@@ -17,7 +17,7 @@ use crate::device::Device;
 mod enhanced;
 pub use enhanced::{d3d12_access_to_vk, d3d12_sync_to_stage, drop_r2r_enabled, enhanced_memory_barrier, enhanced_memory_barrier_info};
 #[cfg(test)]
-pub(crate) use enhanced::enhanced_memory_barrier_full;
+pub(crate) use enhanced::{enhanced_memory_barrier_full, enhanced_memory_barrier_full_rust};
 #[cfg(test)]
 pub(crate) use enhanced::enhanced_memory_barrier_with;
 #[cfg(test)]
@@ -25,7 +25,7 @@ use enhanced::enhanced_memory_barrier_opts;
 mod dedup;
 use dedup::{dedup_same_layout_images, reduce_memory_barriers};
 #[cfg(test)]
-pub(crate) use dedup::{reduce_memory_barriers_v2, reduce_memory_barriers_with};
+pub(crate) use dedup::{reduce_memory_barriers_v2, reduce_memory_barriers_v2_rust, reduce_memory_barriers_with};
 mod bind;
 pub(crate) use bind::next_bind_state;
 pub(super) use bind::{invalidate_compute_raw_state, should_defer_fold_bind};

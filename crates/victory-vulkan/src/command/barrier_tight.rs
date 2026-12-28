@@ -295,6 +295,13 @@ pub(crate) fn note_mem_subsumed(n: usize) {
     }
 }
 
+#[inline]
+pub(crate) fn note_mem_merged(n: usize) {
+    if n != 0 {
+        MEM_MERGED.fetch_add(n as u64, Relaxed);
+    }
+}
+
 /// Whether `BeginTarget`'s hoisted `front` barriers may be emitted in the same
 /// `vkCmdPipelineBarrier2` as its attachment transitions `opens`.
 ///

@@ -40,6 +40,17 @@ pub(crate) fn reduce_memory_barriers_v2(
     tight: bool,
     tight_v2: bool,
 ) {
+    if super::super::barrier_plan_blood::reduce_memory_barriers(memory, tight, tight_v2) {
+        return;
+    }
+    reduce_memory_barriers_v2_rust(memory, tight, tight_v2);
+}
+
+pub(crate) fn reduce_memory_barriers_v2_rust(
+    memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
+    tight: bool,
+    tight_v2: bool,
+) {
     if memory.is_empty() {
         return;
     }

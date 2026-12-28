@@ -75,6 +75,7 @@ pub fn guard_range_wanted() -> bool {
 
 pub mod ahead;
 pub(crate) mod attach_general;
+pub(crate) mod barrier_plan_blood;
 pub mod barrier_tight;
 pub mod barrier_tight_v2;
 #[cfg(test)]

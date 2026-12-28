@@ -22,6 +22,7 @@ pub mod analysis;
 mod batch;
 pub mod capture_shaders;
 pub mod elide;
+mod elide_blood;
 pub mod graph;
 pub mod spirv_scan;
 pub mod stages;

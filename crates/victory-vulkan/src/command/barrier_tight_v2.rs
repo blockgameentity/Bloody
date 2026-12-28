@@ -84,6 +84,13 @@ pub fn note_mem_subsumed(n: usize) {
 }
 
 #[inline]
+pub(crate) fn note_mem_merged(n: usize) {
+    if n != 0 {
+        MEM_MERGED.fetch_add(n as u64, Relaxed);
+    }
+}
+
+#[inline]
 pub fn note_r2r_img_dropped(n: usize) {
     if n != 0 {
         R2R_IMG_DROPPED.fetch_add(n as u64, Relaxed);
