@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use victory_spirv::enums::memory_access;
 
 use super::cfg_dom::Intervals;
+use super::hoist_gate::{Gate, loop_nests};
 use super::guard_spv::{
     Inst, OP_LABEL, find_functions, is_id_annotation, ops_of, rewrite_values, to_bytes, to_words,
 };
@@ -184,12 +185,14 @@ fn optimize_fn(
             }
         }
     }
+    let nests = loop_nests(&views(&blocks), &iv, &idom);
+    let mut cap = None;
     let mut stats = Stats::default();
     let mut alias: HashMap<u32, u32> = HashMap::new();
     for _ in 0..MAX_OUTER_ROUNDS {
         for _ in 0..MAX_PURE_ROUNDS {
             let (elim, rnd_alias) =
-                pure_round(&mut blocks, &iv, &idom, &mut def_blk, &alias, info, deleted);
+                pure_round(&mut blocks, &iv, &idom, &nests, &mut cap, &mut def_blk, &alias, info, deleted);
             if elim == 0 {
                 break;
             }
@@ -202,7 +205,7 @@ fn optimize_fn(
             break;
         }
         let (elim, hoisted, rnd_alias) = load_round(
-            &mut blocks, &iv, &idom, &mut def_blk, &ptr_cls, &alias, info, deleted,
+            &mut blocks, &iv, &idom, &nests, &mut cap, &mut def_blk, &ptr_cls, &alias, info, deleted,
         );
         if elim == 0 {
             break;
@@ -230,10 +233,18 @@ fn optimize_fn(
     Some((out, stats))
 }
 
+/// Label and instructions of each block, as [`Gate`] reads them.
+fn views(blocks: &[Block]) -> Vec<(u32, impl Clone + DoubleEndedIterator<Item = &[u32]> + ExactSizeIterator)> {
+    blocks.iter().map(|b| (b.label, b.insts.iter().map(Vec::as_slice))).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pure_round(
     blocks: &mut [Block],
     iv: &Intervals,
     idom: &[usize],
+    nests: &[Vec<usize>],
+    cap: &mut Option<u32>,
     def_blk: &mut HashMap<u32, usize>,
     alias: &HashMap<u32, u32>,
     info: &ModInfo,
@@ -278,6 +289,8 @@ fn pure_round(
     let mut hoisted_ids: HashSet<u32> = HashSet::new();
     let mut round_alias: HashMap<u32, u32> = HashMap::new();
     let mut elim = 0usize;
+    let mut gate = Gate::new(&info.widths, &views(blocks), build_preds(blocks), *cap);
+    *cap = Some(gate.cap());
     for key in order {
         let list = &occ[&key];
         if list.len() < 2 {
@@ -311,7 +324,14 @@ fn pure_round(
             if def_after {
                 continue;
             }
-        } else {
+        }
+        if list.iter().any(|&(b, _, _)| nests[b] != nests[cur])
+            || (cb != cur && info.widths.cheap_address(key.op, key.ty, &key.args))
+            || !gate.admit(cur, (cb == cur).then_some(cid), list, &key.args)
+        {
+            continue;
+        }
+        if cb != cur {
             remove.insert((cb, ci));
             insert.entry(cur).or_default().push(blocks[cb].insts[ci].clone());
             def_blk.insert(cid, cur);
@@ -337,6 +357,8 @@ fn load_round(
     blocks: &mut [Block],
     iv: &Intervals,
     idom: &[usize],
+    nests: &[Vec<usize>],
+    cap: &mut Option<u32>,
     def_blk: &mut HashMap<u32, usize>,
     ptr_cls: &HashMap<u32, u32>,
     alias: &HashMap<u32, u32>,
@@ -385,6 +407,8 @@ fn load_round(
     let mut insert: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
     let mut round_alias: HashMap<u32, u32> = HashMap::new();
     let (mut elim, mut hoisted) = (0usize, 0usize);
+    let mut gate = Gate::new(&info.widths, &views(blocks), preds.clone(), *cap);
+    *cap = Some(gate.cap());
     for key in order {
         let list = &occ[&key];
         if list.len() < 2 {
@@ -413,7 +437,8 @@ fn load_round(
         }
         if list.iter().any(|&(b, ii, _)| b != cur && blocks[b].insts[..ii].iter().any(clob))
             || path_has_clobber(cur, list, &preds, &blk_clob)
-            || list.iter().any(|&(b, ii, _)| remove.contains(&(b, ii)))
+            || list.iter().any(|&(b, ii, _)| remove.contains(&(b, ii)) || nests[b] != nests[cur])
+            || !gate.admit(cur, in_cur.map(|_| cid), list, &[key.ptr])
         {
             continue;
         }

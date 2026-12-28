@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use victory_spirv::enums::{Decoration, StorageClass, memory_access};
 use victory_spirv::ops::Op;
 
+use super::hoist_gate::{Gate, Widths};
 use super::guard_spv::{
     FnCfg, Inst, OP_CONSTANT, OP_COPY_OBJECT, OP_DECORATE, OP_DECORATE_ID, OP_DECORATE_STRING,
     OP_FUNCTION, OP_FUNCTION_END, build_cfg, def_id, encode, find_functions, is_id_annotation,
@@ -240,19 +241,18 @@ fn scan_module(w: &[u32], insts: &[Inst]) -> Option<Meta> {
     Some(meta)
 }
 
-fn in_loop_blocks(cfg: &FnCfg) -> Vec<bool> {
-    let n = cfg.blocks.len();
-    let mut preds = vec![Vec::new(); n];
-    for (u, to) in cfg.succs.iter().enumerate() {
-        if !cfg.reachable[u] {
-            continue;
-        }
-        for &v in to {
-            if cfg.reachable[v] {
-                preds[v].push(u);
-            }
+fn predecessors(cfg: &FnCfg) -> Vec<Vec<usize>> {
+    let mut preds = vec![Vec::new(); cfg.blocks.len()];
+    for (u, to) in cfg.succs.iter().enumerate().filter(|(u, _)| cfg.reachable[*u]) {
+        for &v in to.iter().filter(|&&v| cfg.reachable[v]) {
+            preds[v].push(u);
         }
     }
+    preds
+}
+
+fn in_loop_blocks(cfg: &FnCfg, preds: &[Vec<usize>]) -> Vec<bool> {
+    let n = cfg.blocks.len();
     let mut in_loop = vec![false; n];
     for (h, from) in preds.iter().enumerate() {
         if !cfg.reachable[h] {
@@ -288,7 +288,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         .into_iter()
         .find(|&(s, _)| ops_of(&w, insts[s])[1] == entry)?;
     let cfg = build_cfg(&w, &insts, ms, me)?;
-    let in_loop = in_loop_blocks(&cfg);
+    let preds = predecessors(&cfg);
+    let in_loop = in_loop_blocks(&cfg, &preds);
 
     let mut block_of = HashMap::with_capacity(me - ms);
     for (bi, &(_, bs, be)) in cfg.blocks.iter().enumerate() {
@@ -359,6 +360,13 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     // Cache inserted `(var, arr_ptr_ty)` -> `(block, arr_id)` so one hoisted array chain serves all slots in a block.
     let mut hoisted_arr: HashMap<(u32, u32, usize), u32> = HashMap::new();
     let mut hoisted_count = 0usize;
+    let mut gate = {
+        let words = |&(label, bs, be): &(u32, usize, usize)| {
+            (label, insts[bs..be].iter().map(|i| &w[i.at..i.at + i.len]))
+        };
+        let blocks: Vec<_> = cfg.blocks.iter().map(words).collect();
+        Gate::new(&Widths::of(&w, &insts), &blocks, preds, None)
+    };
 
     for (key, sites) in &groups {
         let needs_hoist = sites.len() >= 2 || sites.iter().any(|s| in_loop[s.block]);
@@ -372,11 +380,13 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
         while in_loop[home] && home != 0 {
             home = cfg.idom[home];
         }
-        if let Some(keep) = sites
-            .iter()
-            .filter(|s| s.block == home)
-            .min_by_key(|s| s.inst_idx)
-        {
+        let keep = sites.iter().filter(|s| s.block == home).min_by_key(|s| s.inst_idx);
+        let copies: Vec<_> = sites.iter().map(|s| (s.block, s.inst_idx - cfg.blocks[s.block].1, s.load_id)).collect();
+        // A root slot is one cheap load: not worth a register where the program has none to spare.
+        if !gate.admit(home, keep.map(|k| k.load_id), &copies, &[]) {
+            continue;
+        }
+        if let Some(keep) = keep {
             for s in sites {
                 if s.load_id != keep.load_id {
                     replace.insert(s.load_id, keep.load_id);

@@ -21,6 +21,7 @@ use victory_spirv::ops::{ExecutionModel, Op};
 use victory_spirv::opt::defined_id_index;
 
 use super::cfg_dom::Intervals;
+use super::hoist_gate::{Gate, Widths, loop_nests};
 use super::guard_spv::{
     Inst, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CONSTANT, OP_DECORATE, OP_DECORATE_ID,
     OP_DECORATE_STRING, OP_EXT_INST_IMPORT, OP_FUNCTION, OP_LABEL, OP_LOOP_MERGE,
@@ -49,12 +50,12 @@ impl Stats {
 struct ModMeta {
     glsl_id: u32, dec_state: HashMap<u32, u8>, has_group_dec: bool,
     ptr_sc: HashMap<u32, u32>, wg_vars: HashSet<u32>, const_u32: HashMap<u32, u32>,
-    mesh_entry: Option<u32>,
+    mesh_entry: Option<u32>, widths: Widths,
 }
 struct Block { label: u32, label_words: Vec<u32>, insts: Vec<Vec<u32>> }
 struct Cfg {
     preds: Vec<Vec<usize>>, succs: Vec<Vec<usize>>, reachable: Vec<bool>,
-    iv: Intervals, idom: Vec<usize>, lbl_to_bi: HashMap<u32, usize>,
+    iv: Intervals, idom: Vec<usize>, lbl_to_bi: HashMap<u32, usize>, nests: Vec<Vec<usize>>,
 }
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ExprKey { op: u32, ty: u32, dec: u8, args: Vec<u32> }
@@ -98,7 +99,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
 }
 
 fn scan_meta(w: &[u32], insts: &[Inst]) -> ModMeta {
-    let (mut m, mut i32_tys) = (ModMeta::default(), HashSet::new());
+    let (mut m, mut i32_tys) = (ModMeta { widths: Widths::of(w, insts), ..ModMeta::default() }, HashSet::new());
     for &i in insts {
         let o = ops_of(w, i);
         match i.op {
@@ -171,13 +172,14 @@ fn optimize_fn(
     let cfg = build_cfg(&blocks);
     let mut st = Stats::default();
     if is_mesh { st.mesh_sync_loads = forward_mesh_sync(&mut blocks, &cfg, meta, wg_clean, deleted); }
-    (st.lca_elim, st.lca_hoisted) = hoist_lca_deep(&mut blocks, &cfg, meta, deleted);
-    st.licm_hoisted = hoist_pure_licm(&mut blocks, &cfg, meta);
+    let cap = gate(&blocks, &cfg, meta, None).cap();
+    (st.lca_elim, st.lca_hoisted) = hoist_lca_deep(&mut blocks, &cfg, meta, cap, deleted);
+    st.licm_hoisted = hoist_pure_licm(&mut blocks, &cfg, meta, cap);
     if st.licm_hoisted > 0 {
-        let (e2, h2) = hoist_lca_deep(&mut blocks, &cfg, meta, deleted);
+        let (e2, h2) = hoist_lca_deep(&mut blocks, &cfg, meta, cap, deleted);
         st.lca_elim += e2; st.lca_hoisted += h2;
     }
-    st.sunk = sink_pure_into_branch(&mut blocks, &cfg, meta);
+    st.sunk = sink_pure_into_branch(&mut blocks, &cfg, meta, cap);
     if !st.any() { return None; }
     let mut out = Vec::new();
     for p in prefix { out.extend_from_slice(&p); }
@@ -240,7 +242,15 @@ fn forward_mesh_sync(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, wg_clean: 
     replaced
 }
 
-fn hoist_lca_deep(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, deleted: &mut HashSet<u32>) -> (usize, usize) {
+/// Label and instructions of each block, as [`Gate`] reads them.
+fn views(blocks: &[Block]) -> Vec<(u32, impl Clone + DoubleEndedIterator<Item = &[u32]> + ExactSizeIterator)> {
+    blocks.iter().map(|b| (b.label, b.insts.iter().map(Vec::as_slice))).collect()
+}
+fn gate(blocks: &[Block], cfg: &Cfg, meta: &ModMeta, cap: Option<u32>) -> Gate {
+    Gate::new(&meta.widths, &views(blocks), cfg.preds.clone(), cap)
+}
+
+fn hoist_lca_deep(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u32, deleted: &mut HashSet<u32>) -> (usize, usize) {
     let (mut elim, mut hoisted, mut alias) = (0usize, 0usize, HashMap::new());
     for _ in 0..MAX_LCA_ROUNDS {
         let (mut def_blk, mut groups) = (HashMap::new(), HashMap::<ExprKey, Vec<(usize, usize, u32)>>::new());
@@ -261,12 +271,17 @@ fn hoist_lca_deep(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, deleted: &mut
         order.sort_by_key(|(b, i, _, _)| (*b, *i));
         let (mut remove, mut insert, mut r_alias) = (HashSet::new(), HashMap::<usize, Vec<Vec<u32>>>::new(), HashMap::new());
         let (mut r_elim, mut r_hoist) = (0usize, 0usize);
+        let mut gate = gate(blocks, cfg, meta, Some(cap));
         for (_, _, key, list) in order {
             let cur = list[1..].iter().fold(list[0].0, |a, &(bi, _, _)| lca(cfg, a, bi));
             if !key.args.iter().enumerate().all(|(p, &a)| is_literal_tail(key.op, p) || def_blk.get(&a).is_none_or(|&db| cfg.iv.contains(db, cur))) { continue; }
             let chosen = list.iter().position(|&(bi, _, _)| bi == cur)
                 .unwrap_or_else(|| list.iter().enumerate().min_by_key(|(_, (_, ii, _))| *ii).unwrap().0);
             let (cbi, cii, cid) = list[chosen];
+            if list.iter().any(|&(bi, _, _)| cfg.nests[bi] != cfg.nests[cur])
+                || (cbi != cur && meta.widths.cheap_address(key.op, key.ty, &key.args))
+                || !gate.admit(cur, (cbi == cur).then_some(cid), &list, &key.args)
+            { continue; }
             if cbi != cur { remove.insert((cbi, cii)); insert.entry(cur).or_default().push(blocks[cbi].insts[cii].clone()); def_blk.insert(cid, cur); r_hoist += 1; }
             for (k, &(bi, ii, res)) in list.iter().enumerate() {
                 if k != chosen { remove.insert((bi, ii)); r_alias.insert(res, cid); deleted.insert(res); r_elim += 1; }
@@ -280,7 +295,7 @@ fn hoist_lca_deep(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, deleted: &mut
     (elim, hoisted)
 }
 
-fn hoist_pure_licm(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta) -> usize {
+fn hoist_pure_licm(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u32) -> usize {
     let mut moved = 0usize;
     for _ in 0..MAX_LICM_ROUNDS {
         let mut r_moved = 0usize;
@@ -303,6 +318,7 @@ fn hoist_pure_licm(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta) -> usize {
                 }
             }
             let (mut inv, mut remove, mut hoists) = (HashSet::new(), HashSet::new(), Vec::new());
+            let mut gate = gate(blocks, cfg, meta, Some(cap));
             loop {
                 let mut added = false;
                 for &bi in &guaranteed {
@@ -311,7 +327,7 @@ fn hoist_pure_licm(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta) -> usize {
                         let (op, o) = (iw[0] & 0xffff, &iw[1..]);
                         if !is_cse_eligible(op, o, meta.glsl_id) || o.len() < 2 || meta.dec_state.get(&o[1]).copied().unwrap_or(0) == 2 { continue; }
                         let ok = o[2..].iter().enumerate().all(|(p, &a)| is_literal_tail(op, p) || inv.contains(&a) || (!loop_defs.contains(&a) && def_blk.get(&a).is_none_or(|&db| cfg.iv.contains(db, pre))));
-                        if ok { inv.insert(o[1]); remove.insert((bi, ii)); hoists.push(iw.clone()); added = true; }
+                        if ok && !meta.widths.cheap_address(op, o[0], &o[2..]) && gate.admit(pre, None, &[(bi, ii, o[1])], &o[2..]) { inv.insert(o[1]); remove.insert((bi, ii)); hoists.push(iw.clone()); added = true; }
                     }
                 }
                 if !added { break; }
@@ -352,7 +368,7 @@ fn reaches_only_via(cfg: &Cfg, start: usize, merge: usize, loop_blks: &HashSet<u
     true
 }
 
-fn sink_pure_into_branch(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta) -> usize {
+fn sink_pure_into_branch(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u32) -> usize {
     let mut uses: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
     for (bi, b) in blocks.iter_mut().enumerate() {
         for (ii, iw) in b.insts.iter_mut().enumerate() {
@@ -360,6 +376,7 @@ fn sink_pure_into_branch(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta) -> usi
         }
     }
     let mut sunk = 0usize;
+    let mut gate = gate(blocks, cfg, meta, Some(cap));
     for bi in 0..blocks.len() {
         let len = blocks[bi].insts.len();
         if !cfg.reachable[bi] || len < 2 || (blocks[bi].insts[len - 2][0] & 0xffff) != OP_SELECTION_MERGE || (blocks[bi].insts[len - 1][0] & 0xffff) != OP_BRANCH_CONDITIONAL { continue; }
@@ -374,6 +391,7 @@ fn sink_pure_into_branch(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta) -> usi
             if !is_cse_eligible(op, &iw[1..], meta.glsl_id) || iw.len() < 3 || meta.dec_state.get(&iw[2]).copied().unwrap_or(0) == 2 { continue; }
             let Some(us) = uses.get(&iw[2]).filter(|u| !u.is_empty()) else { continue };
             let Some(&tgt) = cands.iter().find(|&&t| us.iter().all(|&(ub, _)| ub != bi && cfg.iv.contains(t, ub))) else { continue };
+            if !gate.admit(tgt, None, &[(bi, ii, iw[2])], &iw[3..]) { continue; }
             remove.insert((bi, ii)); prepend.entry(tgt).or_default().push(iw.clone());
             rewrite_values(op, &mut iw[1..], |a| {
                 if let Some(list) = uses.get_mut(&a) { for l in list.iter_mut() { if *l == (bi, ii) { *l = (tgt, 0); } } }
@@ -409,7 +427,8 @@ fn build_cfg(blocks: &[Block]) -> Cfg {
     reachable[0] = true;
     while let Some(u) = q.pop_front() { for &v in &succs[u] { if !reachable[v] { reachable[v] = true; q.push_back(v); } } }
     let (iv, _, idom) = Intervals::build(&reachable, &preds);
-    Cfg { preds, succs, reachable, iv, idom, lbl_to_bi }
+    let nests = loop_nests(&views(blocks), &iv, &idom);
+    Cfg { preds, succs, reachable, iv, idom, lbl_to_bi, nests }
 }
 
 fn apply_moves(blocks: &mut [Block], remove: &HashSet<(usize, usize)>, insert: &mut HashMap<usize, Vec<Vec<u32>>>) {

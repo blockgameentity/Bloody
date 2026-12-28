@@ -60,6 +60,7 @@ pub(super) struct ModInfo {
     pub(super) u64_consts: HashMap<u32, u64>,
     pub(super) loads_ok: bool,
     pub(super) ro_fns: HashSet<u32>,
+    pub(super) widths: super::hoist_gate::Widths,
 }
 
 pub(super) fn scan_module(
@@ -125,7 +126,7 @@ pub(super) fn scan_module(
     } else {
         HashSet::new()
     };
-    Some(ModInfo { glsl_id, dec_state, ptr_class, u64_types, u64_consts, loads_ok, ro_fns })
+    Some(ModInfo { glsl_id, dec_state, ptr_class, u64_types, u64_consts, loads_ok, ro_fns, widths: super::hoist_gate::Widths::of(w, insts) })
 }
 
 fn read_only_functions(

@@ -26,10 +26,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::cfg_dom::Intervals;
+use super::hoist_gate::{Gate, Widths, loop_nests};
 use super::guard_spv::{
-    Inst, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CONSTANT, OP_DECORATE, OP_DECORATE_ID,
-    OP_DECORATE_STRING, OP_EXT_INST_IMPORT, OP_FUNCTION, OP_ISUB, OP_LABEL, OP_LOOP_MERGE,
-    OP_SELECTION_MERGE, OP_SWITCH, OP_TYPE_INT, find_functions, is_id_annotation, ops_of,
+    Inst, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_DECORATE, OP_DECORATE_ID,
+    OP_DECORATE_STRING, OP_EXT_INST_IMPORT, OP_FUNCTION, OP_LABEL, OP_LOOP_MERGE,
+    OP_SELECTION_MERGE, OP_SWITCH, find_functions, is_id_annotation, ops_of,
     rewrite_values, to_bytes, to_words,
 };
 use super::late_gvn::{is_commutative_exact, is_cse_eligible, is_literal_tail};
@@ -42,22 +43,12 @@ const OP_RETURN_VALUE: u32 = victory_spirv::ops::Op::ReturnValue as u32;
 const OP_UNREACHABLE: u32 = victory_spirv::ops::Op::Unreachable as u32;
 const OP_KILL: u32 = victory_spirv::ops::Op::Kill as u32;
 const OP_TERMINATE_INVOCATION: u32 = 4416;
-const OP_SPEC_CONSTANT: u32 = victory_spirv::ops::Op::SpecConstant as u32;
-const OP_CONSTANT_NULL: u32 = victory_spirv::ops::Op::ConstantNull as u32;
-const OP_IADD: u32 = victory_spirv::ops::Op::IAdd as u32;
-const OP_BITWISE_AND: u32 = victory_spirv::ops::Op::BitwiseAnd as u32;
-const OP_BITWISE_OR: u32 = victory_spirv::ops::Op::BitwiseOr as u32;
-const OP_BITWISE_XOR: u32 = victory_spirv::ops::Op::BitwiseXor as u32;
-const OP_SHL: u32 = victory_spirv::ops::Op::ShiftLeftLogical as u32;
-const OP_SHR_L: u32 = victory_spirv::ops::Op::ShiftRightLogical as u32;
-const OP_SHR_A: u32 = victory_spirv::ops::Op::ShiftRightArithmetic as u32;
 
-/// Global metadata needed by `lca_hoist` to avoid cross-loop register-pressure blowups.
+/// What the pass knows of the module.
 struct Globals {
     glsl_id: u32,
     dec_state: HashMap<u32, u8>,
-    u64_types: HashSet<u32>,
-    const_ids: HashSet<u32>,
+    widths: Widths,
 }
 
 /// Fixed-point iteration bound (each round unlocks parent expressions whose
@@ -169,8 +160,6 @@ pub(super) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
 fn scan_globals(w: &[u32], insts: &[Inst]) -> Option<Globals> {
     let mut glsl_id = 0u32;
     let mut dec_state: HashMap<u32, u8> = HashMap::new();
-    let mut u64_types: HashSet<u32> = HashSet::new();
-    let mut const_ids: HashSet<u32> = HashSet::new();
     for &inst in insts {
         let o = ops_of(w, inst);
         match inst.op {
@@ -183,12 +172,6 @@ fn scan_globals(w: &[u32], insts: &[Inst]) -> Option<Globals> {
                 {
                     glsl_id = o[0];
                 }
-            }
-            OP_TYPE_INT if o.len() >= 3 && o[1] == 64 => {
-                u64_types.insert(o[0]);
-            }
-            OP_CONSTANT | OP_SPEC_CONSTANT | OP_CONSTANT_NULL if o.len() >= 2 => {
-                const_ids.insert(o[1]);
             }
             OP_DECORATE if o.len() >= 2 => {
                 let entry = dec_state.entry(o[0]).or_insert(0);
@@ -205,7 +188,7 @@ fn scan_globals(w: &[u32], insts: &[Inst]) -> Option<Globals> {
             _ => {}
         }
     }
-    Some(Globals { glsl_id, dec_state, u64_types, const_ids })
+    Some(Globals { glsl_id, dec_state, widths: Widths::of(w, insts) })
 }
 
 fn optimize_function(
@@ -242,8 +225,9 @@ fn optimize_function(
     }
     let fn_end_words = w[insts[fe].at..insts[fe].at + insts[fe].len].to_vec();
 
-    let (iv, idom) = build_dominators(&blocks)?;
-    let loop_stack = compute_loop_stacks(&blocks, &iv, &idom);
+    let (iv, idom, preds) = build_dominators(&blocks)?;
+    let loop_stack = loop_nests(&views(&blocks), &iv, &idom);
+    let mut cap = None;
     let mut def_blk: HashMap<u32, usize> = HashMap::new();
     for (bi, blk) in blocks.iter().enumerate() {
         if idom[bi] == usize::MAX {
@@ -300,6 +284,8 @@ fn optimize_function(
         let mut round_alias: HashMap<u32, u32> = HashMap::new();
         let mut round_elim = 0usize;
         let mut round_hoist = 0usize;
+        let mut gate = Gate::new(&globals.widths, &views(&blocks), preds.clone(), cap);
+        cap = Some(gate.cap());
 
         for key in order {
             let list = &occ[&key];
@@ -345,7 +331,11 @@ fn optimize_function(
             // Cheap 64-bit immediate address arithmetic (`base + const`, `base & mask`, ...)
             // folds into load addressing modes on NVIDIA/RDNA2; hoisting it across sibling
             // branches even within one loop inflates 64-bit register pressure.
-            if canon_bi != cur && is_cheap_u64_addr(key.op, key.ty, &key.args, globals) {
+            if canon_bi != cur && globals.widths.cheap_address(key.op, key.ty, &key.args) {
+                continue;
+            }
+            // Nor where it would raise the function's worst register pressure.
+            if !gate.admit(cur, (canon_bi == cur).then_some(canon_id), list, &key.args) {
                 continue;
             }
             if canon_bi != cur {
@@ -414,7 +404,12 @@ fn optimize_function(
     Some((out, stats))
 }
 
-fn build_dominators(blocks: &[Block]) -> Option<(Intervals, Vec<usize>)> {
+/// Label and instructions of each block, as [`Gate`] reads them.
+fn views(blocks: &[Block]) -> Vec<(u32, impl Clone + DoubleEndedIterator<Item = &[u32]> + ExactSizeIterator)> {
+    blocks.iter().map(|b| (b.label, b.insts.iter().map(Vec::as_slice))).collect()
+}
+
+fn build_dominators(blocks: &[Block]) -> Option<(Intervals, Vec<usize>, Vec<Vec<usize>>)> {
     let n = blocks.len();
     let lbl_to_bi: HashMap<u32, usize> = blocks.iter().enumerate().map(|(k, b)| (b.label, k)).collect();
     let mut preds = vec![Vec::new(); n];
@@ -459,44 +454,7 @@ fn build_dominators(blocks: &[Block]) -> Option<(Intervals, Vec<usize>)> {
         }
     }
     let (iv, _, idom) = Intervals::build(&reachable, &preds);
-    Some((iv, idom))
-}
-
-fn compute_loop_stacks(blocks: &[Block], iv: &Intervals, idom: &[usize]) -> Vec<Vec<usize>> {
-    let n = blocks.len();
-    let lbl_to_bi: HashMap<u32, usize> =
-        blocks.iter().enumerate().map(|(k, b)| (b.label, k)).collect();
-    let mut stacks: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (k, blk) in blocks.iter().enumerate() {
-        if idom[k] == usize::MAX {
-            continue;
-        }
-        let Some(merge_inst) = blk.insts.iter().find(|w| (w[0] & 0xffff) == OP_LOOP_MERGE) else {
-            continue;
-        };
-        let Some(&after_lbl) = merge_inst.get(1) else {
-            continue;
-        };
-        let after = lbl_to_bi.get(&after_lbl).copied().filter(|&a| idom[a] != usize::MAX);
-        for (b, stack) in stacks.iter_mut().enumerate() {
-            if idom[b] != usize::MAX
-                && iv.contains(k, b)
-                && !after.is_some_and(|a| iv.contains(a, b))
-            {
-                stack.push(k);
-            }
-        }
-    }
-    stacks
-}
-
-#[inline]
-fn is_cheap_u64_addr(op: u32, ty: u32, args: &[u32], globals: &Globals) -> bool {
-    matches!(
-        op,
-        OP_IADD | OP_ISUB | OP_BITWISE_AND | OP_BITWISE_OR | OP_BITWISE_XOR | OP_SHL | OP_SHR_L | OP_SHR_A
-    ) && globals.u64_types.contains(&ty)
-        && args.iter().any(|a| globals.const_ids.contains(a))
+    Some((iv, idom, preds))
 }
 
 #[inline]

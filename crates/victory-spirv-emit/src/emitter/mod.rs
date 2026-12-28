@@ -161,6 +161,7 @@ pub(crate) mod late_gvn;
 pub(crate) mod late_fold;
 mod late_fold_parts;
 pub(crate) mod uncalled;
+mod hoist_gate;
 pub(crate) mod lca_hoist;
 #[cfg(test)]
 mod tests_lca_hoist;
