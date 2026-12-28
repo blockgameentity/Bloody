@@ -302,16 +302,18 @@ impl LedgerSoa {
 
     #[inline]
     pub(super) fn forget_fits(&self, cols: u16) -> bool {
-        let mut need_add = 0usize;
-        for c in 0..COLS {
-            if cols & (1 << c) != 0 {
-                let p = VIRTUAL + c as u8;
-                if !(0..self.len).any(|i| ((self.soa[blood::SOA_META_OFF + i] >> 32) & 0xff) as u8 == p) {
-                    need_add += 1;
-                }
+        let needed = cols.count_ones() as usize;
+        if self.len + needed <= blood::SOA_CAP {
+            return true;
+        }
+        let mut present = 0u16;
+        for i in 0..self.len {
+            let p = ((self.soa[blood::SOA_META_OFF + i] >> 32) & 0xff) as u8;
+            if p >= VIRTUAL {
+                present |= 1u16 << (p - VIRTUAL);
             }
         }
-        self.len + need_add <= blood::SOA_CAP
+        self.len + (cols & !present).count_ones() as usize <= blood::SOA_CAP
     }
 
     #[inline]

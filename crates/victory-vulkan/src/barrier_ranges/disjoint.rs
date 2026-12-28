@@ -499,21 +499,22 @@ struct Totals {
 
 impl Totals {
     fn add(&self, s: &Stats, dropped: u64, v2: bool) {
+        let bump = |c: &AtomicU64, v: u64| { if v != 0 { c.fetch_add(v, Relaxed); } };
         self.streams.fetch_add(1, Relaxed);
         for (t, v) in self.verdicts.iter().zip(s.verdicts) {
-            t.fetch_add(v, Relaxed);
+            bump(t, v);
         }
-        self.dropped.fetch_add(dropped, Relaxed);
+        bump(&self.dropped, dropped);
         if v2 {
-            self.v2_dropped.fetch_add(dropped, Relaxed);
+            bump(&self.v2_dropped, dropped);
         }
-        self.keep_uncovered.fetch_add(s.keep_uncovered, Relaxed);
-        self.promoted_from_wide.fetch_add(s.promoted_from_wide, Relaxed);
-        self.dispatch_known.fetch_add(s.dispatch_known, Relaxed);
-        self.dispatch_read_only_all.fetch_add(s.dispatch_read_only_all, Relaxed);
-        self.dispatch_reads_unknown_rw.fetch_add(s.dispatch_reads_unknown_rw, Relaxed);
-        self.dispatch_unknown.fetch_add(s.dispatch_unknown, Relaxed);
-        self.ledger_dropped_skipped.fetch_add(s.ledger_dropped_skipped, Relaxed);
+        bump(&self.keep_uncovered, s.keep_uncovered);
+        bump(&self.promoted_from_wide, s.promoted_from_wide);
+        bump(&self.dispatch_known, s.dispatch_known);
+        bump(&self.dispatch_read_only_all, s.dispatch_read_only_all);
+        bump(&self.dispatch_reads_unknown_rw, s.dispatch_reads_unknown_rw);
+        bump(&self.dispatch_unknown, s.dispatch_unknown);
+        bump(&self.ledger_dropped_skipped, s.ledger_dropped_skipped);
     }
 }
 

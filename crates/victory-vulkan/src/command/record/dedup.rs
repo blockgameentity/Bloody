@@ -173,8 +173,20 @@ fn exec_stage_covers(sup: &vk::ImageMemoryBarrier2<'_>, sub: &vk::ImageMemoryBar
 pub(super) fn dedup_same_layout_images(
     images: &mut smallvec::SmallVec<[vk::ImageMemoryBarrier2<'_>; 4]>,
 ) -> usize {
-    if images.is_empty() {
+    if images.len() < 2 {
+        if let Some(img) = images.first()
+            && is_plain_same_layout(img)
+            && img.src_access_mask.is_empty()
+            && img.dst_access_mask.is_empty()
+            && (img.src_stage_mask.is_empty() || img.dst_stage_mask.is_empty())
+        {
+            images.clear();
+            return 1;
+        }
         return 0;
+    }
+    if let Some(dropped) = super::super::record_fast_blood::dedup_same_layout_images(images) {
+        return dropped;
     }
     let before = images.len();
     images.retain(|img| {

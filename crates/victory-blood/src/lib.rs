@@ -54,6 +54,7 @@ pub mod indirect_plan;
 pub mod cmd_replay;
 pub mod root_args;
 pub mod hooks_fast;
+pub mod record_fast;
 
 pub use tile_fast::tile_fast;
 

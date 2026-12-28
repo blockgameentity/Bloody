@@ -190,32 +190,25 @@ impl Set {
     }
 
     fn merge(&mut self, other: &Set) {
-        if other.full {
-            self.v.clear();
-            self.full = true;
-        } else {
-            other.v.iter().for_each(|&r| self.add(r));
+        if other.full { self.v.clear(); self.full = true; return; }
+        if self.full || other.v.is_empty() { return; }
+        if let Some(ok) = crate::command::record_fast_blood::ranges_merge_into(&mut self.v, &other.v, MAX_INTERVALS) {
+            if !ok { self.full = true; }
+            return;
         }
+        other.v.iter().for_each(|&r| self.add(r));
     }
 
     fn intersects(&self, other: &Set) -> bool {
-        if self.is_empty() || other.is_empty() {
-            return false;
-        }
-        if self.full || other.full {
-            return true;
+        if self.is_empty() || other.is_empty() { return false; }
+        if self.full || other.full { return true; }
+        if let Some(hit) = crate::command::record_fast_blood::ranges_intersect(&self.v, &other.v) {
+            return hit;
         }
         let (mut i, mut j) = (0, 0);
         while i < self.v.len() && j < other.v.len() {
-            if overlap(self.v[i], other.v[j]) {
-                return true;
-            }
-            // Advance the one that ends first.
-            if self.v[i].0.saturating_add(self.v[i].1) <= other.v[j].0.saturating_add(other.v[j].1) {
-                i += 1;
-            } else {
-                j += 1;
-            }
+            if overlap(self.v[i], other.v[j]) { return true; }
+            if self.v[i].0.saturating_add(self.v[i].1) <= other.v[j].0.saturating_add(other.v[j].1) { i += 1; } else { j += 1; }
         }
         false
     }
@@ -554,10 +547,10 @@ impl Totals {
     fn add(&self, s: &Stats) {
         self.streams.fetch_add(1, Relaxed);
         for (t, v) in self.verdicts.iter().zip(s.verdicts) {
-            t.fetch_add(v, Relaxed);
+            if v != 0 { t.fetch_add(v, Relaxed); }
         }
-        self.known.fetch_add(s.known, Relaxed);
-        self.unknown.fetch_add(s.unknown, Relaxed);
+        if s.known != 0 { self.known.fetch_add(s.known, Relaxed); }
+        if s.unknown != 0 { self.unknown.fetch_add(s.unknown, Relaxed); }
     }
 }
 

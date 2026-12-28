@@ -21,6 +21,9 @@ pub(super) fn globals(memory: &mut smallvec::SmallVec<[MemoryBarrier2<'_>; 4]>) 
     if !(2..=16).contains(&memory.len()) {
         return;
     }
+    if super::record_fast_blood::reduce_globals(memory) {
+        return;
+    }
     let mut i = 0;
     while i < memory.len() {
         if (0..memory.len()).any(|j| i != j && covers(&memory[j], &memory[i])) {

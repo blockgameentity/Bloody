@@ -99,13 +99,37 @@ pub(in crate::list::roots) fn add_slice(pending: &mut Samples, key: Slice, new: 
         Entry::Occupied(mut e) => {
             let slots = e.get_mut();
             let before = slots.len();
-            for (i, &sample) in new.iter().enumerate() {
-                if let Some(s) = slots[..before].iter_mut().find(|s| (s.at, s.root) == (sample.at, sample.root)) {
-                    *s = sample;
-                } else if slots.len() < most {
-                    slots.push(sample);
-                } else if dropped == Dropped::Nothing {
-                    dropped = Dropped::From(i);
+            if before >= 16 && before <= SAMPLES_MOST && new.len() >= 2 && victory_blood::record_fast::enabled() {
+                let mut ats = [0u64; SAMPLES_MOST];
+                let mut roots = [0u8; SAMPLES_MOST];
+                for (k, s) in slots[..before].iter().enumerate() {
+                    ats[k] = s.at;
+                    roots[k] = u8::from(s.root);
+                }
+                for (i, &sample) in new.iter().enumerate() {
+                    if let Some(pos) = victory_blood::record_fast::trace_pending_find(
+                        &ats[..before],
+                        &roots[..before],
+                        before,
+                        sample.at,
+                        u8::from(sample.root),
+                    ) {
+                        slots[pos] = sample;
+                    } else if slots.len() < most {
+                        slots.push(sample);
+                    } else if dropped == Dropped::Nothing {
+                        dropped = Dropped::From(i);
+                    }
+                }
+            } else {
+                for (i, &sample) in new.iter().enumerate() {
+                    if let Some(s) = slots[..before].iter_mut().find(|s| (s.at, s.root) == (sample.at, sample.root)) {
+                        *s = sample;
+                    } else if slots.len() < most {
+                        slots.push(sample);
+                    } else if dropped == Dropped::Nothing {
+                        dropped = Dropped::From(i);
+                    }
                 }
             }
         }

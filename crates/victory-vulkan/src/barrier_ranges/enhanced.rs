@@ -132,47 +132,26 @@ impl EnhancedMeta {
 
 /// Returns `true` if `sup` (sorted, disjoint) completely covers every byte in `sub` (sorted, disjoint).
 fn ranges_cover(sup: &[Range], sub: &[Range]) -> bool {
+    if let Some(ok) = crate::command::record_fast_blood::ranges_cover(sup, sub) { return ok; }
     let mut i = 0;
     for &(bs, bl) in sub {
-        if bl == 0 {
-            continue;
-        }
+        if bl == 0 { continue; }
         let be = bs.saturating_add(bl);
-        while i < sup.len() && sup[i].0.saturating_add(sup[i].1) <= bs {
-            i += 1;
-        }
-        if i >= sup.len() {
-            return false;
-        }
-        let (ss, sl) = sup[i];
-        let se = ss.saturating_add(sl);
-        if ss > bs || se < be {
-            return false;
-        }
+        while i < sup.len() && sup[i].0.saturating_add(sup[i].1) <= bs { i += 1; }
+        if i >= sup.len() || sup[i].0 > bs || sup[i].0.saturating_add(sup[i].1) < be { return false; }
     }
     true
 }
 
 /// Returns `true` if any range in `ranges` overlaps any range in `set`.
 fn ranges_intersect_set(ranges: &[Range], set: &Set) -> bool {
-    if ranges.is_empty() || set.is_empty() {
-        return false;
-    }
-    if set.full {
-        return true;
-    }
+    if ranges.is_empty() || set.is_empty() { return false; }
+    if set.full { return true; }
+    if let Some(hit) = crate::command::record_fast_blood::ranges_intersect(ranges, &set.v) { return hit; }
     let (mut i, mut j) = (0, 0);
     while i < ranges.len() && j < set.v.len() {
-        if overlap(ranges[i], set.v[j]) {
-            return true;
-        }
-        let re = ranges[i].0.saturating_add(ranges[i].1);
-        let se = set.v[j].0.saturating_add(set.v[j].1);
-        if re <= se {
-            i += 1;
-        } else {
-            j += 1;
-        }
+        if overlap(ranges[i], set.v[j]) { return true; }
+        if ranges[i].0.saturating_add(ranges[i].1) <= set.v[j].0.saturating_add(set.v[j].1) { i += 1; } else { j += 1; }
     }
     false
 }
