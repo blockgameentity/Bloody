@@ -348,3 +348,31 @@ fn a_collateral_view_waits_for_its_cause_and_leaves_no_history() {
     admit(start, len, Cause::Until(730), Some(730), 700).expect("held");
     assert_eq!(TABLE.lock()[slot].hash, view_hash(start, len), "the CPU's is");
 }
+
+#[test]
+fn v2_caps_transient_until_quarantine_but_preserves_cause_hold_and_permanent() {
+    let mut slot = EMPTY;
+    let hash = view_hash(0x73_760b_df00, 6 << 20);
+    let (v2_base, v2_max) = (super::super::seam::v2_quarantine_first(), super::super::seam::v2_quarantine_max());
+    // Transient relapsing view starts at 30 frames and caps at 240 (grid-rounded), never 19,200.
+    let mut now = 100u64;
+    let mut holds = Vec::new();
+    for _ in 0..6 {
+        let (_, until) = book(&mut slot, hash, now, (v2_base, v2_max), None, false, Some(Cause::Until(now + 10)));
+        let until = until.unwrap();
+        holds.push(until - now);
+        now = until + 1;
+    }
+    assert!(holds[0] >= 30 && holds[0] <= 46, "first hold {holds:?}");
+    assert!(holds.iter().all(|&h| h <= 240 + 64), "capped holds {holds:?}");
+
+    // Longer cause_hold (e.g. a hot page held by seam_adapt for 600 frames) is never shortened.
+    let mut adapt_slot = EMPTY;
+    let (_, until) = book(&mut adapt_slot, hash, 100, (v2_base, v2_max), Some(700), false, Some(Cause::Until(700)));
+    assert_eq!(until, Some(700));
+
+    // Permanent views keep LONG_HOLD (600+).
+    let mut perm_slot = EMPTY;
+    let (_, until) = book(&mut perm_slot, hash, 100, (60, MAX), None, false, Some(Cause::Permanent));
+    assert!(until.unwrap() >= 700);
+}

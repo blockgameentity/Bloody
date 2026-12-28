@@ -120,6 +120,44 @@ fn a_cooling_view_is_told_by_its_most_lasting_page() {
 }
 
 #[test]
+fn seam_v2_precheck_allows_unheld_boundary_pages_and_skips_doomed_gaps() {
+    let mut reg: TileRegistry<u32> = TileRegistry::default();
+    reg.set_seam_yields(true);
+    let start = VA + 0x100;
+    let len = 4 * G; // touches pages 0..=4; pages 0 and 4 are seam pages, 1..=3 are interior.
+    let v = view(5);
+    let no = |_| false;
+    let no_key = |_| false;
+
+    // Boundary page 0 is cooling (or banned): seam::cover_view can still seal it.
+    reg.insert_tile((1, 0), 0, &[VA], false);
+    reg.demote_page_cooldown((1, 0), 10, 30, 3, false);
+    assert!(!gap_refused_seam_v2(&reg, start, len, &v, 10, no, no, no_key));
+    reg.mark_host((1, 0));
+    assert!(!gap_refused_seam_v2(&reg, start, len, &v, 10, no, no, no_key));
+
+    // Held by adapt -> doomed, do not promote interior pages just to demote them.
+    assert!(gap_refused_seam_v2(&reg, start, len, &v, 10, no, no, |k| k == (1, 0)));
+    // In descriptor heap -> doomed.
+    assert!(gap_refused_seam_v2(&reg, start, len, &v, 10, |va| va == VA, no, no_key));
+    // Refused elsewhere (e.g. indirect_args) -> doomed.
+    assert!(gap_refused_seam_v2(&reg, start, len, &v, 10, no, |va| va == VA, no_key));
+
+    // Vetoed by quarantine -> doomed.
+    let mut qreg: TileRegistry<u32> = TileRegistry::default();
+    qreg.set_seam_yields(true);
+    qreg.quarantine_pages(&[(1, 4)], 100, 10, 10, 64);
+    assert!(gap_refused_seam_v2(&qreg, start, len, &v, 20, no, no, no_key));
+
+    // Interior page cooling -> doomed (seam mode cannot cover interior pages).
+    let mut ireg: TileRegistry<u32> = TileRegistry::default();
+    ireg.set_seam_yields(true);
+    ireg.insert_tile((1, 2), 0, &[VA + 2 * G], false);
+    ireg.demote_page_hold((1, 2), 100);
+    assert!(gap_refused_seam_v2(&ireg, start, len, &v, 20, no, no, no_key));
+}
+
+#[test]
 fn a_view_held_back_only_by_the_pages_it_shares_is_told_from_one_with_a_hard_page_inside() {
     let p = GRANULE;
     let pages = |s: [Page; 4]| -> Vec<(u64, Page)> { s.iter().enumerate().map(|(i, &s)| (i as u64 * p, s)).collect() };

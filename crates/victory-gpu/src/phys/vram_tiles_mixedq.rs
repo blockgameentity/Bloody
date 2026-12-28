@@ -205,9 +205,34 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
         _ => {
             let hash = view_hash(start, len);
             let split = backoff::enabled().then_some(cause);
-            let (prev, until) =
-                book(&mut TABLE.lock()[slot_of(hash)], hash, now, (super::super::pool_promote::cooling_base_frames(base_frames()), max_frames()), cause_hold, repeat_only(), split);
+            let raw_base = super::super::pool_promote::cooling_base_frames(base_frames());
+            let raw_max = max_frames();
+            let (base, max, v2_capped) = if super::seam::adapt_v2_active() && matches!(cause, Cause::Until(_)) {
+                (super::seam::v2_quarantine_first().min(raw_base), super::seam::v2_quarantine_max().min(raw_max), true)
+            } else {
+                (raw_base, raw_max, false)
+            };
+            let mut table = TABLE.lock();
+            let slot = &mut table[slot_of(hash)];
+            let prev_snapshot = (slot.hash == hash).then_some(*slot);
+            let (prev, until) = book(slot, hash, now, (base, max), cause_hold, repeat_only(), split);
+            drop(table);
             let until = until?;
+            if v2_capped {
+                let un_capped = match split {
+                    Some(_) => backoff::next(
+                        prev_snapshot.map(|p| Episode { last: p.last, until: p.until, repeats: p.repeats }),
+                        now,
+                        raw_base,
+                        raw_max,
+                    )
+                    .until,
+                    None => plan(prev_snapshot, now, raw_base, raw_max).0,
+                };
+                if un_capped.max(cause_hold.unwrap_or(0)) > until {
+                    super::seam::note_v2_cool_cap();
+                }
+            }
             VIEWS.fetch_add(1, Relaxed);
             if let Some(p) = prev {
                 let cell = if p.until > now { &RELAPSE_ACTIVE } else { &RELAPSE_EXPIRED };

@@ -40,6 +40,13 @@ fn precheck_enabled() -> bool {
     on(&ON, "VICTORY_KEEP_WHOLE_PRECHECK") && !super::seam::enabled() && super::hostbind::mode() == super::hostbind::Mode::Off
 }
 
+fn seam_v2_precheck_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    on(&ON, "VICTORY_KEEP_WHOLE_PRECHECK")
+        && super::seam::adapt_v2_active()
+        && super::hostbind::mode() == super::hostbind::Mode::Off
+}
+
 fn census_enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
     on(&ON, "VICTORY_COOLING_CENSUS")
@@ -73,9 +80,44 @@ fn gap_refused<T>(reg: &TileRegistry<T>, pages: &[(u64, Option<PageKey>)], now: 
     pages.iter().any(|&(va, key)| reg.owner(va).is_none() && (refused(reg, va, key, now) || elsewhere(va)))
 }
 
+/// Seam-aware version of [`gap_refused`] for `VICTORY_SEAM_ADAPT_V2`: a cooling/banned boundary page
+/// can still close through `seam::cover_view` unless it is held by `adapt`, vetoed by quarantine,
+/// inside the descriptor heap, or refused elsewhere (`indirect_args`, pinned, shadow-excluded).
+fn gap_refused_seam_v2<T>(
+    reg: &TileRegistry<T>,
+    start: u64,
+    len: u64,
+    pages: &[(u64, Option<PageKey>)],
+    now: u64,
+    in_heap: impl Fn(u64) -> bool,
+    elsewhere: impl Fn(u64) -> bool,
+    adapt_held: impl Fn(PageKey) -> bool,
+) -> bool {
+    pages.iter().any(|&(va, key)| {
+        if reg.owner(va).is_some() {
+            return false;
+        }
+        let Some(k) = key else { return true };
+        if reg.is_va_excluded(va) || elsewhere(va) {
+            return true;
+        }
+        if !reg.is_host_or_cooling(k, now) && !reg.is_view_rejected(k) {
+            return false;
+        }
+        !(super::hostbind::is_seam(start, len, va)
+            && !in_heap(va)
+            && !reg.seam_vetoed(k, now)
+            && !adapt_held(k))
+    })
+}
+
 /// The view is mixed and promoting its gap cannot make it whole: a page of the gap is one the promoter refuses now.
 pub(super) fn gap_cannot_close(start: u64, len: u64) -> bool {
-    if !precheck_enabled() || !super::fast::fast_enabled() {
+    if !super::fast::fast_enabled() {
+        return false;
+    }
+    let seam_v2 = seam_v2_precheck_enabled();
+    if !seam_v2 && !precheck_enabled() {
         return false;
     }
     let pages = pages(start, len, super::super::run_at);
@@ -83,7 +125,28 @@ pub(super) fn gap_cannot_close(start: u64, len: u64) -> bool {
     let elsewhere = |va: u64| {
         super::pin::overlaps_va(va) || super::written::reason(va).is_some() || super::super::vram_shadow::keep_off_tiles(va)
     };
-    let doomed = pages.chunks(PAGES_PER_SCOPE).any(|c| gap_refused(&REG.lock_for(Inflight::None), c, now, elsewhere));
+    let doomed = if seam_v2 {
+        let heap = crate::list::heap_roots::geometry()
+            .map(|(s, c, st)| (s, s.saturating_add(u64::from(c).saturating_mul(st))));
+        let in_heap = |va: u64| heap.is_some_and(|(s, e)| va < e && va.saturating_add(GRANULE) > s);
+        pages.chunks(PAGES_PER_SCOPE).any(|c| {
+            gap_refused_seam_v2(
+                &REG.lock_for(Inflight::None),
+                start,
+                len,
+                c,
+                now,
+                in_heap,
+                elsewhere,
+                |k| super::seam::adapt_is_held(k, now),
+            )
+        })
+    } else {
+        pages.chunks(PAGES_PER_SCOPE).any(|c| gap_refused(&REG.lock_for(Inflight::None), c, now, elsewhere))
+    };
+    if doomed && seam_v2 {
+        super::seam::note_v2_precheck_skip();
+    }
     DOOMED.fetch_add(u64::from(doomed), Relaxed);
     doomed
 }

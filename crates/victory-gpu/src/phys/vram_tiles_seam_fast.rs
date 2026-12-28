@@ -80,6 +80,11 @@ pub(super) fn enter_write(key: PageKey, tile: &Arc<TileState>, keep: bool) -> Op
         let rearms = e.rearms;
         let gpu_writable = tile.gpu_writable.load(SeqCst);
         if !e.prot_none {
+            // Under V2, a `gpu_writable` seam page exposed to `PROT_READ` by a snapshot will be closed
+            // back to `PROT_NONE` on the next flush, so repeated read->write ping-pongs must count.
+            if !keep && gpu_writable && adapt::v2_active() && adapt::trapped_exposed(&mut reg, key) {
+                return None;
+            }
             return if open_exposed_locked(key, tile, &ranges, gpu_writable) {
                 if keep {
                     super::super::rare::kept();
@@ -143,6 +148,10 @@ pub(super) fn enter_write(key: PageKey, tile: &Arc<TileState>, keep: bool) -> Op
     if e.rearms != rearms || (crate::devmem::issued() != issued && !fault::stale_accept(key)) {
         readback::STALE.fetch_add(1, Relaxed);
         FAST_STALE_RETRIES.fetch_add(1, Relaxed);
+        if !keep && gpu_writable && adapt::v2_active() {
+            adapt::yield_stale(&mut reg, key);
+            return None;
+        }
         fault::outcome(Outcome::StaleRetry);
         return Some(true);
     }

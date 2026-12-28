@@ -57,7 +57,34 @@ use super::{POOL, REG, TileState, fast, hostbind, publish_prot};
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_WT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_VRAM_TILES_SEAM_WT") {
+        Some(v) => v == "1",
+        None => adapt::v2_enabled(),
+    })
+}
+
+pub(super) fn adapt_v2_active() -> bool {
+    adapt::v2_active()
+}
+
+pub(super) fn adapt_is_held(key: PageKey, now: u64) -> bool {
+    adapt::is_held(key, now)
+}
+
+pub(super) fn note_v2_precheck_skip() {
+    adapt::note_precheck_skip();
+}
+
+pub(super) fn note_v2_cool_cap() {
+    adapt::note_cool_cap();
+}
+
+pub(super) fn v2_quarantine_first() -> u64 {
+    adapt::V2_QUARANTINE_FIRST
+}
+
+pub(super) fn v2_quarantine_max() -> u64 {
+    adapt::V2_QUARANTINE_MAX
 }
 
 pub(super) fn fast_enabled() -> bool {

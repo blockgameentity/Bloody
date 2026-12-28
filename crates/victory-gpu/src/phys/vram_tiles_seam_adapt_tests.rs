@@ -300,3 +300,58 @@ fn a_store_during_the_readback_of_an_open_page_is_not_lost() {
         SEAMS.lock().remove(&key);
     }
 }
+
+#[test]
+fn v2_switch_parses_1_on_true_and_stays_off_otherwise() {
+    for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("2"), Some("yes")] {
+        assert!(!parse_v2(off), "{off:?}");
+    }
+    for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("True")] {
+        assert!(parse_v2(on), "{on:?}");
+    }
+}
+
+#[test]
+fn v2_yields_on_second_trapped_access_and_keeps_cold_pages_resident() {
+    let (mut book, mut reg) = (Book::new(), registry(&[KEY]));
+    // First trapped access is allowed so a one-off write keeps its seam tile.
+    assert!(!trapped_with(&mut book, &mut reg, KEY, 10, V2_POLICY));
+    assert!(reg.is_seam(KEY));
+    // Second trapped access inside V2_LEAK yields immediately before another GPU wait.
+    assert!(trapped_with(&mut book, &mut reg, KEY, 20, V2_POLICY));
+    assert!(!reg.is_seam(KEY));
+    assert_eq!(book.held_until(KEY, 20), Some(20 + V2_HOLD));
+    assert!(reg.demote_page_cooldown(KEY, 20, 30, 1000, false).is_some());
+    demoted_in(&book, &mut reg, KEY, 20);
+    assert!(reg.is_host_or_cooling(KEY, 20 + V2_HOLD - 1) && reg.is_cpu_hostile(KEY, 20 + V2_HOLD - 1));
+    assert!(!reg.is_host_or_cooling(KEY, 20 + V2_HOLD));
+
+    // A cold page touched once every V2_LEAK frames stays a seam tile forever.
+    let cold = (1, 99);
+    promote(&mut reg, cold);
+    let mut cold_book = Book::new();
+    for i in 0..20u64 {
+        assert!(!trapped_with(&mut cold_book, &mut reg, cold, i * V2_LEAK, V2_POLICY), "step {i}");
+        assert!(reg.is_seam(cold));
+    }
+}
+
+#[test]
+fn v2_holds_escalate_4x_and_stale_yield_unmarks_immediately() {
+    let mut book = Book::new();
+    let mut at = 0u64;
+    for want in [600u64, 2400, 9600, 9600] {
+        let until = book.yield_now(KEY, at, V2_POLICY);
+        assert_eq!(until - at, want);
+        at = until;
+    }
+    assert_eq!(book.yield_now(KEY, at + 4 * V2_HOLD_MOST, V2_POLICY) - (at + 4 * V2_HOLD_MOST), V2_HOLD);
+
+    let (mut book2, mut reg) = (Book::new(), registry(&[KEY]));
+    assert!(yield_now_in(&mut book2, &mut reg, KEY, 100, V2_POLICY));
+    assert!(!reg.is_seam(KEY));
+    assert_eq!(book2.held_until(KEY, 100), Some(100 + V2_HOLD));
+    // A second thread arriving after yield sees the mark gone and does not extend the hold.
+    assert!(yield_now_in(&mut book2, &mut reg, KEY, 105, V2_POLICY));
+    assert_eq!(book2.held_until(KEY, 105), Some(100 + V2_HOLD));
+}
