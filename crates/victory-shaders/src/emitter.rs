@@ -177,6 +177,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LANE_UNIFORM",
     // `1`: wave64-on-wave32 barrier/ballot optimizations (`emitter/wave_barrier_opt.rs`).
     "VICTORY_WAVE_BARRIER_OPT",
+    // `1`: wave64-on-wave32 split-half ballot reuse and barrier fusion (`emitter/wave_split_slim.rs`).
+    "VICTORY_WAVE_SPLIT_SLIM",
     // `1`: nested-guard sibling CSE for `OpImageQuery*` and derived ops (`emitter/image_query_nested.rs`).
     "VICTORY_IMAGE_QUERY_NESTED",
     // `1`: in-loop per-cluster dedup/hoist of speculable resolves before `inline_loops` (`emitter/inloop_lca.rs`).

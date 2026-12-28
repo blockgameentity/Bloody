@@ -280,6 +280,8 @@ pub(crate) mod lane_auto;
 pub(crate) mod lane_ff1_reuse;
 mod lane_uniform;
 pub(crate) mod wave_barrier_opt;
+pub(crate) mod wave_split_slim;
+mod wave_split_slim_ir;
 mod wave_reduce;
 mod wave_butterfly;
 mod wave_butterfly_sym;
