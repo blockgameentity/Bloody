@@ -57,6 +57,7 @@ fn main() {
         "hazard_scan.blood",
         "barrier_plan.blood",
         "indirect_plan.blood",
+        "cmd_replay.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

@@ -1,0 +1,800 @@
+/// Zero-`setjmp`, 100%-safe AVX2/branchless kernels for `victory-vulkan`'s
+/// hottest per-command-list replay loops (`title_barrier::ledger` and
+/// `title_barrier::later::back`).
+///
+/// Compact `Ledger` SoA layout (`soa: [u64]`, length >= 128):
+/// - `soa[0..64]`   = `states`: `exec` in bits `0..12`, `avail` in `12..24`, `vis` in `24..63`
+/// - `soa[64..128]` = `meta`:   `col` (12 bits) | `(direct_bit (13 bits) << 16)` | `(producer (8 bits) << 32)`
+///
+/// Packed `Dep` (2 x `u64`):
+/// - `d_packed`:  `src_exec | (dst_exec << 16) | (writes << 32) | (src << 48)`
+/// - `d_vis_dst`: `vis (bits 24..63) | dst (bits 0..12)`
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)` with zero
+/// `std.Unsafe`, zero `setjmp`, zero `ud2`, and zero inner-loop bounds traps.
+namespace kernels
+
+const CR_CAP: u64 = 64u64
+const CR_META_OFF: u64 = 64u64
+const CR_SOA_LEN: u64 = 128u64
+
+const CR_COLS: u64 = 12u64
+const CR_ALL_COLS: u64 = 0xfffu64
+const CR_AS_WRITER: u64 = 12u64
+const CR_VIRTUAL: u64 = 13u64
+const CR_PIPE: u64 = 0xffu64
+const CR_CS: u64 = 1u64 << 8
+const CR_PRE: u64 = 1u64 << 9
+const CR_XFER: u64 = 1u64 << 10
+const CR_OTHER: u64 = 1u64 << 11
+const CR_IND: u64 = 1u64 << 0
+const CR_AVAIL: u64 = 12u64
+const CR_VIS: u64 = 24u64
+const CR_EXEC_MASK: u64 = 0xfffu64
+const CR_AVAIL_MASK: u64 = 0xfffu64 << 12
+const CR_COL_MASK: u64 = 0xfffu64
+const CR_DBIT_MASK: u64 = 0x1fffu64
+const CR_MAX_EPOCHS: u64 = 4u64
+
+const CR_JUDGE_DROP: u64 = 0u64
+const CR_JUDGE_KEEP: u64 = 0xffff_ffff_ffff_ffffu64
+const CR_DEP_NONE: u64 = 0xffff_ffff_ffff_ffffu64
+
+@inline(always) @overflow(wrap)
+fn cr_bit_mask_u64(nonzero: u64, mask: u64) -> u64 {
+    let b = (nonzero | (0u64 - nonzero)) >> 63
+    (0u64 - b) & mask
+}
+
+@inline(always) @overflow(wrap)
+fn cr_global_scalar(
+    state: u64,
+    meta: u64,
+    src_exec: u64,
+    dst_exec: u64,
+    writes: u64,
+    avail_vis: u64,
+) -> u64 {
+    let col = meta & CR_COL_MASK
+    let dbit = (meta >> 16) & CR_DBIT_MASK
+    let exec_hit = src_exec & (col | state)
+    let avail_hit = (writes & dbit) | (src_exec & (state >> 12))
+    cr_bit_mask_u64(exec_hit, dst_exec) | cr_bit_mask_u64(avail_hit, avail_vis)
+}
+
+@inline(always) @overflow(wrap)
+fn cr_earlier(c: u64) -> u64 {
+    let pipe = c & CR_PIPE
+    let out = c
+    if pipe != 0u64 {
+        let hi = 64u64 - pipe.leading_zeros()
+        out = out | ((1u64 << hi) - 1u64)
+    }
+    if (c & CR_CS) != 0u64 {
+        out = out | CR_IND
+    }
+    out & CR_ALL_COLS
+}
+
+@inline(always) @overflow(wrap)
+fn cr_later(c: u64) -> u64 {
+    let pipe = c & CR_PIPE
+    let out = c
+    if pipe != 0u64 {
+        let lo = pipe.trailing_zeros()
+        out = out | (CR_PIPE & ~((1u64 << lo) - 1u64))
+    }
+    if (c & CR_IND) != 0u64 {
+        out = out | CR_CS
+    }
+    out & CR_ALL_COLS
+}
+
+/// Exact `PAIRS` column lookup replaced by 12 branchless bit tests.
+@inline(always) @overflow(wrap)
+fn cr_pairs_cols(need_vis: u64) -> u64 {
+    cr_bit_mask_u64(need_vis & 0x0000_0001_0000u64, 1u64 << 0)
+        | cr_bit_mask_u64(need_vis & 0x0000_0002_0000u64, 1u64 << 1)
+        | cr_bit_mask_u64(need_vis & 0x0000_0004_0000u64, 1u64 << 2)
+        | cr_bit_mask_u64(need_vis & 0x0000_1000_000fu64, 1u64 << 3)
+        | cr_bit_mask_u64(need_vis & 0x0000_0018_0000u64, 1u64 << 4)
+        | cr_bit_mask_u64(need_vis & 0x0000_2800_0f00u64, 1u64 << 5)
+        | cr_bit_mask_u64(need_vis & 0x0000_0060_0000u64, 1u64 << 6)
+        | cr_bit_mask_u64(need_vis & 0x0000_0180_0000u64, 1u64 << 7)
+        | cr_bit_mask_u64(need_vis & 0x0000_4000_f000u64, 1u64 << 8)
+        | cr_bit_mask_u64(need_vis & 0x0000_0000_00f0u64, 1u64 << 9)
+        | cr_bit_mask_u64(need_vis & 0x0000_0600_0000u64, 1u64 << 10)
+        | cr_bit_mask_u64(need_vis & 0x007f_8000_0000u64, 1u64 << 11)
+}
+
+/// Exact `PAIRS_OF[c]` shifted to bits `24..63`.
+@inline(always) @overflow(wrap)
+fn cr_pairs_of(col_idx: u64) -> u64 {
+    if col_idx == 0u64 { return 0x0000_0001_0000u64 << 24 }
+    if col_idx == 1u64 { return 0x0000_0002_0000u64 << 24 }
+    if col_idx == 2u64 { return 0x0000_0004_0000u64 << 24 }
+    if col_idx == 3u64 { return 0x0000_1000_000fu64 << 24 }
+    if col_idx == 4u64 { return 0x0000_0018_0000u64 << 24 }
+    if col_idx == 5u64 { return 0x0000_2800_0f00u64 << 24 }
+    if col_idx == 6u64 { return 0x0000_0060_0000u64 << 24 }
+    if col_idx == 7u64 { return 0x0000_0180_0000u64 << 24 }
+    if col_idx == 8u64 { return 0x0000_4000_f000u64 << 24 }
+    if col_idx == 9u64 { return 0x0000_0000_00f0u64 << 24 }
+    if col_idx == 10u64 { return 0x0000_0600_0000u64 << 24 }
+    if col_idx == 11u64 { return 0x007f_8000_0000u64 << 24 }
+    0u64
+}
+
+@inline(always) @overflow(wrap)
+fn cr_dedup_inner(mut soa: [u64], n: u64) -> u64 {
+    if n <= 1u64 || n > CR_CAP || soa.len() < CR_SOA_LEN {
+        return n
+    }
+    let seen: [u64; 52] = [0u64; 52]
+    let lens: [u8; 13] = [0u8; 13]
+    let write_i: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && i < CR_CAP {
+        let st = soa[i]
+        let meta = soa[CR_META_OFF + i]
+        let p = (meta >> 32) & 0xffu64
+        let keep = true
+        if p <= CR_AS_WRITER {
+            let cnt = lens[p].to_u64()
+            let base = p * CR_MAX_EPOCHS
+            let dup = false
+            let k: u64 = 0u64
+            while k < cnt && k < CR_MAX_EPOCHS {
+                if seen[base + k] == st {
+                    dup = true
+                }
+                k += 1u64
+            }
+            if dup {
+                keep = false
+            } else if cnt < CR_MAX_EPOCHS {
+                seen[base + cnt] = st
+                lens[p] = (cnt + 1u64).to_u8()
+            }
+        }
+        if keep {
+            if write_i != i {
+                soa[write_i] = st
+                soa[CR_META_OFF + write_i] = meta
+            }
+            write_i += 1u64
+        }
+        i += 1u64
+    }
+    write_i
+}
+
+/// Anchor symbol proving `cmd_replay.blood` is linked.
+@c_fn("victory_blood_cr_anchor", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_anchor() -> u64 {
+    0x4352_504c_4159_0001u64
+}
+
+/// Single-global-barrier `Ledger::flush` fast path in 4-wide AVX2.
+/// Returns `1` if any epoch state changed (caller runs dedup), else `0`.
+@c_fn("victory_blood_cr_ledger_flush_single", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_ledger_flush_single(
+    mut soa: [u64],
+    n: u64,
+    d_packed: u64,
+    d_vis: u64,
+) -> u32 {
+    if n == 0u64 || n > CR_CAP || soa.len() < CR_SOA_LEN {
+        return 0u32
+    }
+    let src_exec = d_packed & 0xffffu64
+    let dst_exec = (d_packed >> 16) & 0xffffu64
+    let writes = (d_packed >> 32) & 0xffffu64
+    let avail_vis = (dst_exec << CR_AVAIL) | d_vis
+
+    let v_src_exec = std.simd.u64x4.splat(src_exec)
+    let v_dst_exec = std.simd.u64x4.splat(dst_exec)
+    let v_writes = std.simd.u64x4.splat(writes)
+    let v_avail_vis = std.simd.u64x4.splat(avail_vis)
+    let v_col_mask = std.simd.u64x4.splat(CR_COL_MASK)
+    let v_dbit_mask = std.simd.u64x4.splat(CR_DBIT_MASK)
+    let v_zero = std.simd.u64x4.splat(0u64)
+    let v_changed = std.simd.u64x4.splat(0u64)
+
+    let i: u64 = 0u64
+    while i + 4u64 <= n && i + 4u64 <= CR_CAP {
+        let st = std.simd.u64x4.load_slice(soa, i)
+        let meta = std.simd.u64x4.load_slice(soa, CR_META_OFF + i)
+        let col = meta & v_col_mask
+        let dbit = (meta >> 16) & v_dbit_mask
+        let exec_hit = (v_src_exec & (col | st)) != v_zero
+        let avail_hit = ((v_writes & dbit) | (v_src_exec & (st >> 12))) != v_zero
+        let add = std.simd.u64x4.select(exec_hit, v_dst_exec, v_zero)
+            | std.simd.u64x4.select(avail_hit, v_avail_vis, v_zero)
+        let diff = add & ~st
+        v_changed = v_changed | diff
+        std.simd.u64x4.store_slice(st | add, mut soa, i)
+        i += 4u64
+    }
+    let changed_scalar: u64 = 0u64
+    while i < n && i < CR_CAP {
+        let st = soa[i]
+        let meta = soa[CR_META_OFF + i]
+        let add = cr_global_scalar(st, meta, src_exec, dst_exec, writes, avail_vis)
+        changed_scalar = changed_scalar | (add & ~st)
+        soa[i] = st | add
+        i += 1u64
+    }
+    if changed_scalar != 0u64 || std.simd.boolx4.any(v_changed != v_zero) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// In-place `Ledger::dedup` keeping up to 4 distinct states per producer `0..=12`.
+@c_fn("victory_blood_cr_ledger_dedup", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_ledger_dedup(mut soa: [u64], n: u64) -> u64 {
+    cr_dedup_inner(mut soa, n)
+}
+
+/// Single-call `Ledger::flush_single` + `dedup` returning the new length.
+@c_fn("victory_blood_cr_ledger_flush_single_dedup", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_ledger_flush_single_dedup(
+    mut soa: [u64],
+    n: u64,
+    d_packed: u64,
+    d_vis: u64,
+) -> u64 {
+    let ch = victory_blood_cr_ledger_flush_single(mut soa, n, d_packed, d_vis)
+    if ch != 0u32 {
+        cr_dedup_inner(mut soa, n)
+    } else {
+        n
+    }
+}
+
+/// Single-pass `Ledger::work_in` census over `soa[0..n]`.
+/// Returns `push_mask | (merge_mask << 16)` (13-bit producer masks for `0..=12`).
+@c_fn("victory_blood_cr_ledger_work_in", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_ledger_work_in(soa: [u64], n: u64, cols: u64) -> u64 {
+    if n > CR_CAP || soa.len() < CR_SOA_LEN {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let has_zero: u64 = 0u64
+    let counts: [u8; 13] = [0u8; 13]
+    let i: u64 = 0u64
+    while i < n && i < CR_CAP {
+        let meta = soa[CR_META_OFF + i]
+        let p = (meta >> 32) & 0xffu64
+        if p <= CR_AS_WRITER {
+            counts[p] = counts[p] + 1u8
+            if soa[i] == 0u64 {
+                has_zero = has_zero | (1u64 << p)
+            }
+        }
+        i += 1u64
+    }
+    let push_mask: u64 = 0u64
+    let merge_mask: u64 = 0u64
+    let p: u64 = 0u64
+    while p <= CR_AS_WRITER {
+        let col = if p == CR_AS_WRITER { CR_OTHER } else { 1u64 << p }
+        if (col & cols) != 0u64 && (has_zero & (1u64 << p)) == 0u64 {
+            let bit = 1u64 << p
+            push_mask = push_mask | bit
+            if counts[p].to_u64() >= CR_MAX_EPOCHS {
+                merge_mask = merge_mask | bit
+            }
+        }
+        p += 1u64
+    }
+    push_mask | (merge_mask << 16)
+}
+
+@inline(always) @overflow(wrap)
+fn cr_judge_pick(
+    src_in: u64,
+    need: u64,
+    d_src: u64,
+    d_dst: u64,
+    d_writes: u64,
+    d_vis: u64,
+    open_mask: u64,
+    soa: [u64],
+    n: u64,
+    batch_soa: [u64],
+    bn: u64,
+    d_src_exec: u64,
+    d_dst_exec: u64,
+    d_avail_vis: u64,
+    wanted: u64,
+    lean: bool,
+) -> u64 {
+    let src = src_in
+    let m = open_mask
+    while m != 0u64 {
+        let idx = m.trailing_zeros()
+        m = m & (m - 1u64)
+        if idx >= n || idx >= CR_CAP {
+            return CR_JUDGE_KEEP
+        }
+        let st = soa[idx]
+        let meta = soa[CR_META_OFF + idx]
+        let add = cr_global_scalar(st, meta, d_src_exec, d_dst_exec, d_writes, d_avail_vis)
+        let have = st
+        if bn != 0u64 && (add & ~have) != 0u64 {
+            let bi: u64 = 0u64
+            while bi < bn && 2u64 * bi + 1u64 < batch_soa.len() {
+                let bp = batch_soa[2u64 * bi]
+                let bv = batch_soa[2u64 * bi + 1u64]
+                let bs = bp & 0xffffu64
+                let bd = (bp >> 16) & 0xffffu64
+                let bw = (bp >> 32) & 0xffffu64
+                have = have | cr_global_scalar(st, meta, bs, bd, bw, (bd << CR_AVAIL) | bv)
+                bi += 1u64
+            }
+        }
+        let miss = (add & ~have) & wanted
+        let ok_src = cr_global_scalar(
+            st,
+            meta,
+            cr_earlier(src),
+            d_dst_exec,
+            d_writes & (src | cr_bit_mask_u64(src & CR_OTHER, 1u64 << CR_AS_WRITER)),
+            d_avail_vis,
+        )
+        if (miss & ~ok_src) != 0u64 {
+            let cls =
+                  cr_bit_mask_u64(src & CR_CS, CR_CS)
+                | cr_bit_mask_u64(src & CR_XFER, CR_XFER)
+                | cr_bit_mask_u64(src & (CR_PIPE | CR_PRE), CR_PIPE | CR_PRE)
+                | cr_bit_mask_u64(src & CR_OTHER, CR_OTHER)
+            let picked: u64 = 0u64
+            let c: u64 = 0u64
+            while c < CR_COLS && picked == 0u64 {
+                let bit = 1u64 << c
+                if (d_src & bit) != 0u64 && (bit & cls) != 0u64 {
+                    let cand = src | bit
+                    let cand_add = cr_global_scalar(
+                        st,
+                        meta,
+                        cr_earlier(cand),
+                        d_dst_exec,
+                        d_writes & (cand | cr_bit_mask_u64(cand & CR_OTHER, 1u64 << CR_AS_WRITER)),
+                        d_avail_vis,
+                    )
+                    if (miss & ~cand_add) == 0u64 {
+                        picked = bit
+                    }
+                }
+                c += 1u64
+            }
+            if picked == 0u64 {
+                let c2: u64 = 0u64
+                while c2 < CR_COLS && picked == 0u64 {
+                    let bit = 1u64 << c2
+                    if (d_src & bit) != 0u64 && (bit & cls) == 0u64 {
+                        let cand = src | bit
+                        let cand_add = cr_global_scalar(
+                            st,
+                            meta,
+                            cr_earlier(cand),
+                            d_dst_exec,
+                            d_writes & (cand | cr_bit_mask_u64(cand & CR_OTHER, 1u64 << CR_AS_WRITER)),
+                            d_avail_vis,
+                        )
+                        if (miss & ~cand_add) == 0u64 {
+                            picked = bit
+                        }
+                    }
+                    c2 += 1u64
+                }
+            }
+            if picked == 0u64 {
+                return CR_JUDGE_KEEP
+            }
+            let _unused = lean
+            src = src | picked
+        }
+    }
+    let need_exec = (need & CR_EXEC_MASK) | ((need & CR_AVAIL_MASK) >> CR_AVAIL)
+    let dst = (cr_pairs_cols(need >> CR_VIS) & d_dst) | (need_exec & d_dst)
+    let need_exec_left = need_exec & ~cr_later(dst)
+    if need_exec_left != 0u64 {
+        let i: u64 = 0u64
+        while i < CR_COLS {
+            let c = 1u64 << i
+            if (need_exec_left & c) != 0u64 {
+                let found: u64 = 0u64
+                let k: u64 = 0u64
+                while k < CR_COLS && found == 0u64 {
+                    let kc = 1u64 << k
+                    if (d_dst & kc) != 0u64 && (cr_later(kc) & c) != 0u64 {
+                        found = kc
+                    }
+                    k += 1u64
+                }
+                dst = dst | found
+            }
+            i += 1u64
+        }
+    }
+    if src == d_src && dst == d_dst {
+        return CR_JUDGE_KEEP
+    }
+    1u64 | (src << 16) | (dst << 32)
+}
+
+/// Zero-stack-arg AVX2 `Ledger::judge` fast path when `batch` has no global entries.
+/// Returns: `0` = Drop, `u64::MAX` = Keep, `1 | (src << 16) | (dst << 32)` = Narrow candidate.
+@c_fn("victory_blood_cr_ledger_judge_nobatch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_ledger_judge_nobatch(
+    soa: [u64],
+    n_lean: u64,
+    d_packed: u64,
+    d_vis_dst: u64,
+    wanted: u64,
+) -> u64 {
+    let n = n_lean & 0xffu64
+    let lean = ((n_lean >> 8) & 1u64) != 0u64
+    if n > CR_CAP || soa.len() < CR_SOA_LEN {
+        return CR_JUDGE_KEEP
+    }
+    if n == 0u64 {
+        return CR_JUDGE_DROP
+    }
+    let src_exec = d_packed & 0xffffu64
+    let dst_exec = (d_packed >> 16) & 0xffffu64
+    let writes = (d_packed >> 32) & 0xffffu64
+    let d_src = (d_packed >> 48) & 0xffffu64
+    let d_dst = d_vis_dst & 0xfffu64
+    let d_vis = d_vis_dst & ~0xffffffu64
+    let avail_vis = (dst_exec << CR_AVAIL) | d_vis
+
+    let v_src_exec = std.simd.u64x4.splat(src_exec)
+    let v_dst_exec = std.simd.u64x4.splat(dst_exec)
+    let v_writes = std.simd.u64x4.splat(writes)
+    let v_avail_vis = std.simd.u64x4.splat(avail_vis)
+    let v_wanted = std.simd.u64x4.splat(wanted)
+    let v_col_mask = std.simd.u64x4.splat(CR_COL_MASK)
+    let v_dbit_mask = std.simd.u64x4.splat(CR_DBIT_MASK)
+    let v_zero = std.simd.u64x4.splat(0u64)
+
+    let open_mask: u64 = 0u64
+    let src: u64 = 0u64
+    let need: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= n && i + 4u64 <= CR_CAP {
+        let st = std.simd.u64x4.load_slice(soa, i)
+        let meta = std.simd.u64x4.load_slice(soa, CR_META_OFF + i)
+        let col = meta & v_col_mask
+        let dbit = (meta >> 16) & v_dbit_mask
+        let exec_hit = (v_src_exec & (col | st)) != v_zero
+        let avail_hit = ((v_writes & dbit) | (v_src_exec & (st >> 12))) != v_zero
+        let add = std.simd.u64x4.select(exec_hit, v_dst_exec, v_zero)
+            | std.simd.u64x4.select(avail_hit, v_avail_vis, v_zero)
+        let miss = (add & ~st) & v_wanted
+        let bm = (miss != v_zero).bitmask()
+        if bm != 0u32 {
+            open_mask = open_mask | (bm.to_u64() << i)
+            let ma = std.simd.u64x4.to_array(miss)
+            let meta_a = std.simd.u64x4.to_array(meta)
+            let l: u64 = 0u64
+            while l < 4u64 {
+                let ml = ma[l]
+                if ml != 0u64 {
+                    need = need | ml
+                    let ecol = meta_a[l] & CR_COL_MASK
+                    let edbit = (meta_a[l] >> 16) & CR_DBIT_MASK
+                    let direct = if (ml & ~CR_EXEC_MASK) != 0u64 {
+                        (writes & edbit) != 0u64
+                    } else {
+                        (d_src & ecol) != 0u64
+                    }
+                    if direct {
+                        src = src | (ecol & d_src)
+                    }
+                }
+                l += 1u64
+            }
+        }
+        i += 4u64
+    }
+    while i < n && i < CR_CAP {
+        let st = soa[i]
+        let meta = soa[CR_META_OFF + i]
+        let add = cr_global_scalar(st, meta, src_exec, dst_exec, writes, avail_vis)
+        let miss = (add & ~st) & wanted
+        if miss != 0u64 {
+            open_mask = open_mask | (1u64 << i)
+            need = need | miss
+            let ecol = meta & CR_COL_MASK
+            let edbit = (meta >> 16) & CR_DBIT_MASK
+            let direct = if (miss & ~CR_EXEC_MASK) != 0u64 {
+                (writes & edbit) != 0u64
+            } else {
+                (d_src & ecol) != 0u64
+            }
+            if direct {
+                src = src | (ecol & d_src)
+            }
+        }
+        i += 1u64
+    }
+    if open_mask == 0u64 {
+        return CR_JUDGE_DROP
+    }
+    let empty_batch: [u64; 0] = []
+    cr_judge_pick(
+        src, need, d_src, d_dst, writes, d_vis, open_mask,
+        soa, n, empty_batch, 0u64, src_exec, dst_exec, avail_vis, wanted, lean,
+    )
+}
+
+/// General AVX2 `Ledger::judge` path when `batch` has pending global barriers.
+@c_fn("victory_blood_cr_ledger_judge_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_ledger_judge_batch(
+    soa: [u64],
+    n_lean: u64,
+    batch_soa: [u64],
+    bn: u64,
+    d_packed: u64,
+    d_vis_dst: u64,
+    wanted: u64,
+) -> u64 {
+    let n = n_lean & 0xffu64
+    let lean = ((n_lean >> 8) & 1u64) != 0u64
+    if bn == 0u64 {
+        return victory_blood_cr_ledger_judge_nobatch(soa, n_lean, d_packed, d_vis_dst, wanted)
+    }
+    if n > CR_CAP || soa.len() < CR_SOA_LEN || batch_soa.len() < 2u64 * bn {
+        return CR_JUDGE_KEEP
+    }
+    if n == 0u64 {
+        return CR_JUDGE_DROP
+    }
+    let src_exec = d_packed & 0xffffu64
+    let dst_exec = (d_packed >> 16) & 0xffffu64
+    let writes = (d_packed >> 32) & 0xffffu64
+    let d_src = (d_packed >> 48) & 0xffffu64
+    let d_dst = d_vis_dst & 0xfffu64
+    let d_vis = d_vis_dst & ~0xffffffu64
+    let avail_vis = (dst_exec << CR_AVAIL) | d_vis
+
+    let open_mask: u64 = 0u64
+    let src: u64 = 0u64
+    let need: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n && i < CR_CAP {
+        let st = soa[i]
+        let meta = soa[CR_META_OFF + i]
+        let add = cr_global_scalar(st, meta, src_exec, dst_exec, writes, avail_vis)
+        let have = st
+        if (add & ~have) != 0u64 {
+            let bi: u64 = 0u64
+            while bi < bn && 2u64 * bi + 1u64 < batch_soa.len() {
+                let bp = batch_soa[2u64 * bi]
+                let bv = batch_soa[2u64 * bi + 1u64]
+                let bs = bp & 0xffffu64
+                let bd = (bp >> 16) & 0xffffu64
+                let bw = (bp >> 32) & 0xffffu64
+                have = have | cr_global_scalar(st, meta, bs, bd, bw, (bd << CR_AVAIL) | bv)
+                bi += 1u64
+            }
+        }
+        let miss = (add & ~have) & wanted
+        if miss != 0u64 {
+            open_mask = open_mask | (1u64 << i)
+            need = need | miss
+            let ecol = meta & CR_COL_MASK
+            let edbit = (meta >> 16) & CR_DBIT_MASK
+            let direct = if (miss & ~CR_EXEC_MASK) != 0u64 {
+                (writes & edbit) != 0u64
+            } else {
+                (d_src & ecol) != 0u64
+            }
+            if direct {
+                src = src | (ecol & d_src)
+            }
+        }
+        i += 1u64
+    }
+    if open_mask == 0u64 {
+        return CR_JUDGE_DROP
+    }
+    cr_judge_pick(
+        src, need, d_src, d_dst, writes, d_vis, open_mask,
+        soa, n, batch_soa, bn, src_exec, dst_exec, avail_vis, wanted, lean,
+    )
+}
+
+/// Exact `title_barrier::later::back` backward scan.
+/// - `ev_kind[i]`: `0 = Work(parts=false)`, `1 = Work(parts=true)`, `2 = Barrier`
+/// - `ev_arg[i]`: `cols` for Work, `command | (first << 32)` for Barrier
+/// - `deps_packed[i]`: `src_exec | (dst_exec << 16) | (writes << 32) | (exact << 48)`, or `u64::MAX` for `None`
+/// Returns the number of entries written into `out_at_cmd` / `out_at_first` (already ascending).
+@c_fn("victory_blood_cr_later_back", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_cr_later_back(
+    ev_kind: [u8],
+    ev_arg: [u64],
+    ev_n: u64,
+    deps_packed: [u64],
+    deps_vis: [u64],
+    deps_n: u64,
+    mut out_at_cmd: [u32],
+    mut out_at_first: [u32],
+    mut out_cols: [u16],
+) -> u64 {
+    if ev_n == 0u64
+        || ev_kind.len() < ev_n
+        || ev_arg.len() < ev_n
+        || deps_packed.len() < deps_n
+        || deps_vis.len() < deps_n
+        || out_cols.len() < deps_n
+        || out_at_cmd.len() < ev_n
+        || out_at_first.len() < ev_n
+    {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    let k: u64 = 0u64
+    while k < deps_n {
+        out_cols[k] = 0u16
+        k += 1u64
+    }
+    let cov_src: [u64; 12] = [0u64; 12]
+    let cov_writes: [u64; 12] = [0u64; 12]
+    let cov_vis: [u64; 12] = [0u64; 12]
+    let live: u64 = 0u64
+    let at: u64 = ev_n
+    let end: u64 = deps_n
+    let at_cnt: u64 = 0u64
+
+    while at > 0u64 {
+        let prev_k = ev_kind[at - 1u64]
+        if prev_k != 2u8 {
+            live = live & ~(ev_arg[at - 1u64] & CR_ALL_COLS)
+            at -= 1u64
+            continue
+        }
+        // Find the last Work event with parts=true before `at`.
+        let from: u64 = 0u64
+        let scan = at
+        while scan > 0u64 {
+            scan -= 1u64
+            if ev_kind[scan] == 1u8 {
+                from = scan + 1u64
+                break
+            }
+        }
+        let group_end = end
+        let outer = live
+        let p1 = at
+        while p1 > from {
+            p1 -= 1u64
+            let pk = ev_kind[p1]
+            let pa = ev_arg[p1]
+            if pk != 2u8 {
+                outer = outer & ~(pa & CR_ALL_COLS)
+            } else {
+                let cmd = (pa & 0xffff_ffffu64).to_u32()
+                let first_u32 = ((pa >> 32) & 0xffff_ffffu64).to_u32()
+                let first = first_u32.to_u64()
+                out_at_cmd[at_cnt] = cmd
+                out_at_first[at_cnt] = first_u32
+                at_cnt += 1u64
+                let di = first
+                while di < end && di < deps_n {
+                    let dp = deps_packed[di]
+                    if dp != CR_DEP_NONE && ((dp >> 48) & 1u64) != 0u64 {
+                        let d_se = dp & 0xffffu64
+                        let d_de = (dp >> 16) & 0xffffu64
+                        let d_wr = (dp >> 32) & 0xffffu64
+                        let d_v = deps_vis[di]
+                        let cols_mask = outer & d_de
+                        let acc: u64 = 0u64
+                        while cols_mask != 0u64 {
+                            let c = cols_mask.trailing_zeros()
+                            cols_mask = cols_mask & (cols_mask - 1u64)
+                            if c < CR_COLS
+                                && (d_se & ~cov_src[c]) == 0u64
+                                && (d_wr & ~cov_writes[c]) == 0u64
+                                && (d_v & cr_pairs_of(c) & ~cov_vis[c]) == 0u64
+                            {
+                                acc = acc | (1u64 << c)
+                            }
+                        }
+                        out_cols[di] = acc.to_u16()
+                    }
+                    di += 1u64
+                }
+                end = first
+            }
+        }
+        let upto = group_end
+        let p2 = at
+        while p2 > from {
+            p2 -= 1u64
+            let pk = ev_kind[p2]
+            let pa = ev_arg[p2]
+            if pk != 2u8 {
+                live = live & ~(pa & CR_ALL_COLS)
+            } else {
+                let first = (pa >> 32) & 0xffff_ffffu64
+                let di = first
+                while di < upto && di < deps_n {
+                    let dp = deps_packed[di]
+                    if dp != CR_DEP_NONE {
+                        let d_se = dp & 0xffffu64
+                        let d_de = (dp >> 16) & 0xffffu64
+                        let d_wr = (dp >> 32) & 0xffffu64
+                        let d_v = deps_vis[di]
+                        let cm = d_de
+                        while cm != 0u64 {
+                            let c = cm.trailing_zeros()
+                            cm = cm & (cm - 1u64)
+                            if c < CR_COLS {
+                                let holds = (d_se & ~cov_src[c]) == 0u64
+                                    && (d_wr & ~cov_writes[c]) == 0u64
+                                    && (d_v & cr_pairs_of(c) & ~cov_vis[c]) == 0u64
+                                if (live & (1u64 << c)) == 0u64 || !holds {
+                                    cov_src[c] = d_se
+                                    cov_writes[c] = d_wr
+                                    cov_vis[c] = d_v
+                                }
+                            }
+                        }
+                        live = live | d_de
+                    }
+                    di += 1u64
+                }
+                upto = first
+            }
+        }
+        let any_inexact = false
+        let ei = end
+        while ei < group_end && ei < deps_n {
+            let dp = deps_packed[ei]
+            if dp == CR_DEP_NONE || ((dp >> 48) & 1u64) == 0u64 {
+                any_inexact = true
+            }
+            ei += 1u64
+        }
+        if any_inexact {
+            live = 0u64
+        }
+        let ei2 = end
+        while ei2 < group_end && ei2 < deps_n {
+            let dp = deps_packed[ei2]
+            if dp != CR_DEP_NONE {
+                let d_se = dp & 0xffffu64
+                let d_wr = (dp >> 32) & 0xffffu64
+                let cm = live & d_se
+                while cm != 0u64 {
+                    let c = cm.trailing_zeros()
+                    cm = cm & (cm - 1u64)
+                    if c < CR_COLS {
+                        cov_src[c] = cov_src[c] & d_se
+                        cov_writes[c] = cov_writes[c] & d_wr
+                    }
+                }
+            }
+            ei2 += 1u64
+        }
+        at = from
+    }
+    // Reverse out_at_{cmd,first}[0..at_cnt] in place so caller gets ascending order.
+    let lo: u64 = 0u64
+    let hi = at_cnt
+    while lo + 1u64 < hi {
+        hi -= 1u64
+        let tc = out_at_cmd[lo]
+        let tf = out_at_first[lo]
+        out_at_cmd[lo] = out_at_cmd[hi]
+        out_at_first[lo] = out_at_first[hi]
+        out_at_cmd[hi] = tc
+        out_at_first[hi] = tf
+        lo += 1u64
+    }
+    at_cnt
+}

@@ -44,6 +44,7 @@ pub mod hazard_scan;
 pub mod xma;
 pub mod barrier_plan;
 pub mod indirect_plan;
+pub mod cmd_replay;
 
 pub use tile_fast::tile_fast;
 

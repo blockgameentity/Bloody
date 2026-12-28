@@ -121,7 +121,7 @@ impl Cover {
     }
 }
 
-enum Event {
+pub(super) enum Event {
     /// `.1`: whatever barriers wait are recorded in front of it, whichever way the recorder takes.
     Work(u16, bool),
     /// Entries of barrier command `.0` from `.1` on in `deps`.
@@ -221,6 +221,11 @@ impl Later {
         Some(back(&events, &deps))
     }
 
+    #[inline]
+    pub(super) fn from_parts(at: SmallVec<[(u32, u32); 16]>, cols: SmallVec<[u16; 32]>) -> Self {
+        Self { at, cols }
+    }
+
     /// The covered columns of each entry of barrier command `index` (empty: not planned).
     pub fn of(&self, index: usize) -> &[u16] {
         let Ok(k) = self.at.binary_search_by_key(&(index as u32), |a| a.0) else { return &[] };
@@ -230,6 +235,9 @@ impl Later {
 }
 
 fn back(events: &[Event], deps: &[Option<Dep>]) -> Later {
+    if let Some(out) = super::cmd_replay_blood::later_back(events, deps) {
+        return out;
+    }
     let mut out = Later { at: SmallVec::new(), cols: SmallVec::from_elem(0, deps.len()) };
     let (mut covers, mut live) = ([Cover::default(); COLS], 0u16);
     // The entries of an event's barrier command end where the next one's begin.
