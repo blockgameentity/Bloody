@@ -211,11 +211,12 @@ pub(crate) fn cross_format_depth_copy(
     }
     let queue = crate::record::shared()?;
     let cached_attach_view = |target: &super::Target, sub: (u32, u32), depth_plane: bool| {
+        let fmt = target.image.format_bits();
         target
             .attach
             .iter()
-            .find(|(m, l, p, _)| (*m, *l, *p) == (sub.0, sub.1, depth_plane))
-            .map(|(_, _, _, v)| v.raw())
+            .find(|(m, l, p, f, _)| (*m, *l, *p, *f) == (sub.0, sub.1, depth_plane, fmt))
+            .map(|(_, _, _, _, v)| v.raw())
     };
     let src_probed = TARGETS.with_ref(src as usize, |from| {
         if !from.image.is_depth() {

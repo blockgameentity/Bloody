@@ -473,7 +473,7 @@ pub(super) fn clear_target_captured(this: This, op: ClearOp) {
     let depth = matches!(value, victory_vulkan::stream::ClearValue::DepthStencil { .. });
     let sub = record
         .desc_words()
-        .map_or(crate::target::attach::ViewSub { mip: 0, first: 0, size: 1 }, |w| {
+        .map_or(crate::target::attach::ViewSub::BASE, |w| {
             crate::target::attach::view_sub(w, depth)
         });
     let Some(at) = crate::target::attach::attachment(queue.device(), record.resource, sub) else {
@@ -583,7 +583,7 @@ pub(super) fn targets_captured(this: This, op: TargetsOp) {
         // (`target::attach`; `VICTORY_TARGET_SUBVIEWS=0` = the whole-resource view).
         let sub = record
             .desc_words()
-            .map_or(crate::target::attach::ViewSub { mip: 0, first: 0, size: 1 }, |w| {
+            .map_or(crate::target::attach::ViewSub::BASE, |w| {
                 crate::target::attach::view_sub(w, is_depth)
             });
         let Some(attached) =

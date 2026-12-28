@@ -114,6 +114,35 @@ impl ImageView {
         Ok(Some(view))
     }
 
+    /// Like [`ImageView::of_subresource`], with an explicit compatible view format
+    /// (for D3D12 RTV format casts such as `R8G8B8A8_UNORM` on an `R8G8B8A8_SRGB` target).
+    pub fn of_subresource_with_format(
+        device: &Device,
+        image: &Image,
+        mip: u32,
+        layer: u32,
+        depth_only: bool,
+        format: vk::Format,
+    ) -> Result<ImageView, String> {
+        let aspect = if depth_only { vk::ImageAspectFlags::DEPTH } else { crate::format::aspect(format) };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(aspect)
+            .base_mip_level(mip)
+            .level_count(1)
+            .base_array_layer(layer)
+            .layer_count(1);
+        if format != image.description().format && !depth_only {
+            return ImageView::with_range_and_usage(
+                device,
+                image,
+                range,
+                format,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            );
+        }
+        ImageView::with_range(device, image, range, format)
+    }
+
     /// Creates `(storage_float_view, storage_uint_view)` typed as `TYPE_2D_ARRAY`
     /// over `twin.whole()` so a single-layer depth twin can satisfy a shader
     /// declaring a 2D-array UAV with matching descriptor tag.

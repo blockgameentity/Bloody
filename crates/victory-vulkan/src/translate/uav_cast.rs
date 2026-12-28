@@ -54,7 +54,10 @@ mod tests {
             assert!(format::view_format_compatible(d.format, format::from_console(linear).unwrap()));
             let flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
             assert!(d.create_info().flags.contains(flags));
-            assert!(!texture.image_with_flags(1).unwrap().create_info().flags.intersects(flags));
+            let rtv_only = texture.image_with_flags_mode(1, true).unwrap().create_info().flags;
+            assert!(rtv_only.contains(vk::ImageCreateFlags::MUTABLE_FORMAT));
+            assert!(!rtv_only.contains(vk::ImageCreateFlags::EXTENDED_USAGE));
+            assert!(!texture.image_with_flags(0).unwrap().create_info().flags.intersects(flags));
         }
     }
 

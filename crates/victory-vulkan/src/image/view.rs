@@ -155,15 +155,7 @@ impl ImageView {
         layer: u32,
         depth_only: bool,
     ) -> Result<ImageView, String> {
-        let format = image.description().format;
-        let aspect = if depth_only { vk::ImageAspectFlags::DEPTH } else { crate::format::aspect(format) };
-        let range = vk::ImageSubresourceRange::default()
-            .aspect_mask(aspect)
-            .base_mip_level(mip)
-            .level_count(1)
-            .base_array_layer(layer)
-            .layer_count(1);
-        ImageView::with_range(device, image, range, format)
+        Self::of_subresource_with_format(device, image, mip, layer, depth_only, image.description().format)
     }
 
     /// A view with an explicit range, format, and component swizzle.

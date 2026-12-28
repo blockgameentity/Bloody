@@ -144,6 +144,12 @@ impl Content {
         {
             description.mutable_format = true;
         }
+        // D3D12/Xbox allows UNORM <-> SRGB render-target views and SRVs on sRGB
+        // attachments (e.g. Bink writing sRGB bytes via an R8G8B8A8_UNORM RTV
+        // onto an R8G8B8A8_SRGB target, then sampling it as R8G8B8A8_SRGB).
+        if flags & 0x1 != 0 && description.linear_uav_dxgi().is_some() {
+            description.mutable_format = true;
+        }
         Ok(description)
     }
 

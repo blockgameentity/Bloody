@@ -16,13 +16,29 @@ use victory_vulkan::image::ImageView;
 
 use super::{TARGETS, This};
 
-/// The mip and array range a view description names.
+/// The mip, array range, and optional DXGI view format a view description names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ViewSub {
     pub(crate) mip: u32,
     pub(crate) first: u32,
     /// `ArraySize` (`u32::MAX` = to the end).
     pub(crate) size: u32,
+    /// `D3D12_RENDER_TARGET_VIEW_DESC::Format` (`0` = resource's own format, or depth).
+    pub(crate) format: u32,
+}
+
+impl ViewSub {
+    pub(crate) const BASE: Self = Self { mip: 0, first: 0, size: 1, format: 0 };
+}
+
+fn rtv_view_format_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_RTV_VIEW_FORMAT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        )
+    })
 }
 
 /// Decodes the six words of a `D3D12_RENDER_TARGET_VIEW_DESC` (`depth` false:
@@ -46,7 +62,7 @@ pub(crate) fn view_sub(w: [u32; 6], depth: bool) -> ViewSub {
             _ => (0, 0, 1),
         }
     };
-    ViewSub { mip, first, size }
+    ViewSub { mip, first, size, format: if depth { 0 } else { w[0] } }
 }
 
 impl ViewSub {
@@ -141,10 +157,42 @@ fn record_hit(kind: AttachHit, sub: ViewSub) {
     }
 }
 
+/// Target view format for a color RTV when `sub.format` casts the image's own
+/// format (for example `DXGI 28` `R8G8B8A8_UNORM` on a `DXGI 29` `R8G8B8A8_SRGB` target).
+fn cast_format(target: &super::Target, sub: ViewSub) -> Option<ash::vk::Format> {
+    if !rtv_view_format_enabled() || sub.format == 0 {
+        return None;
+    }
+    let d = target.image.description();
+    let vf = victory_vulkan::format::from_console(sub.format)?;
+    if vf == d.format {
+        return None;
+    }
+    if !(d.mutable_format || d.block_view_compatible)
+        || !victory_vulkan::format::view_format_compatible(d.format, vf)
+    {
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 {
+            tracing::warn!(
+                n,
+                rtv_dxgi = sub.format,
+                want = ?vf,
+                image_format = ?d.format,
+                mutable = d.mutable_format,
+                "an RTV format cast was refused: rendering with the image's own format"
+            );
+        }
+        return None;
+    }
+    Some(vf)
+}
+
 fn resolve_read(target: &super::Target, sub: ViewSub) -> (Option<Attach>, AttachHit) {
     touch_frame(target);
     let d = target.image.description();
-    if !victory_vulkan::clear_area::subviews_enabled() {
+    let cast = cast_format(target, sub);
+    if cast.is_none() && !victory_vulkan::clear_area::subviews_enabled() {
         let kind = if sub.is_base(d.array_layers()) {
             AttachHit::QuietBase
         } else {
@@ -152,14 +200,20 @@ fn resolve_read(target: &super::Target, sub: ViewSub) -> (Option<Attach>, Attach
         };
         return (Some(base_attach(target)), kind);
     }
-    if sub.is_base(d.array_layers()) {
+    if cast.is_none() && sub.is_base(d.array_layers()) {
         return (Some(base_attach(target)), AttachHit::Base);
     }
-    let Some((mip, layer)) = sub.resolve(d.mip_levels(), d.array_layers()) else {
-        return (Some(base_attach(target)), AttachHit::FallbackOutOfRange);
+    let (mip, layer) = if victory_vulkan::clear_area::subviews_enabled() {
+        let Some(pair) = sub.resolve(d.mip_levels(), d.array_layers()) else {
+            return (Some(base_attach(target)), AttachHit::FallbackOutOfRange);
+        };
+        pair
+    } else {
+        (0, 0)
     };
-    let key = (mip, layer, false);
-    let Some((_, _, _, v)) = target.attach.iter().find(|(m, l, p, _)| (*m, *l, *p) == key) else {
+    let vk_fmt = cast.unwrap_or(d.format);
+    let key = (mip, layer, false, vk_fmt.as_raw());
+    let Some((_, _, _, _, v)) = target.attach.iter().find(|(m, l, p, f, _)| (*m, *l, *p, *f) == key) else {
         return (None, AttachHit::MissingSubView);
     };
     let extent = mip_extent(d.width, d.height, mip);
@@ -167,7 +221,7 @@ fn resolve_read(target: &super::Target, sub: ViewSub) -> (Option<Attach>, Attach
         Some(Attach {
             image: target.image.raw(),
             view: v.raw(),
-            format: target.image.format_bits(),
+            format: vk_fmt.as_raw(),
             width: extent.width,
             height: extent.height,
             mip,
@@ -188,17 +242,50 @@ pub(super) fn sub_view(
     layer: u32,
     depth_plane: bool,
 ) -> Option<u64> {
-    let key = (mip, layer, depth_plane);
-    if let Some((_, _, _, v)) = target.attach.iter().find(|(m, l, p, _)| (*m, *l, *p) == key) {
+    sub_view_with_format(device, target, mip, layer, depth_plane, target.image.description().format)
+}
+
+fn sub_view_with_format(
+    device: &Device,
+    target: &mut super::Target,
+    mip: u32,
+    layer: u32,
+    depth_plane: bool,
+    format: ash::vk::Format,
+) -> Option<u64> {
+    let key = (mip, layer, depth_plane, format.as_raw());
+    if let Some((_, _, _, _, v)) = target.attach.iter().find(|(m, l, p, f, _)| (*m, *l, *p, *f) == key) {
         return Some(v.raw());
     }
     let image = std::sync::Arc::clone(&target.image);
     let d = image.description();
-    let view = ImageView::of_subresource(device, &image, mip, layer, depth_plane).ok()?;
+    if format != d.format {
+        let features = device.optimal_format_features(format);
+        if !features.contains(ash::vk::FormatFeatureFlags2::COLOR_ATTACHMENT) {
+            return None;
+        }
+        static CASTS: AtomicU64 = AtomicU64::new(0);
+        let n = CASTS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 16 {
+            tracing::info!(
+                n,
+                image_format = ?d.format,
+                view_format = ?format,
+                width = d.width,
+                height = d.height,
+                mip,
+                layer,
+                "RTV format cast view created"
+            );
+        }
+    }
+    let view = ImageView::of_subresource_with_format(device, &image, mip, layer, depth_plane, format).ok()?;
     let raw = view.raw();
-    target.attach.push((mip, layer, depth_plane, view));
-    // Every transition of this image must now cover all its subresources.
-    victory_vulkan::target_layout::widen_barriers(image.handle(), d.mip_levels(), d.array_layers());
+    target.attach.push((mip, layer, depth_plane, format.as_raw(), view));
+    if d.mip_levels() > 1 || d.array_layers() > 1 {
+        // Every transition of this image must now cover all its subresources.
+        victory_vulkan::target_layout::widen_barriers(image.handle(), d.mip_levels(), d.array_layers());
+    }
     Some(raw)
 }
 
@@ -291,21 +378,28 @@ fn attachment_write(device: &Device, resource: This, sub: ViewSub) -> Option<Att
         .with_mut(resource as usize, |target| {
             touch_frame(target);
             let d = target.image.description();
-            if !victory_vulkan::clear_area::subviews_enabled() {
+            let cast = cast_format(target, sub);
+            if cast.is_none() && !victory_vulkan::clear_area::subviews_enabled() {
                 if !sub.is_base(d.array_layers()) {
                     record_hit(AttachHit::FallbackDisabled, sub);
                 }
                 return base_attach(target);
             }
-            if sub.is_base(d.array_layers()) {
+            if cast.is_none() && sub.is_base(d.array_layers()) {
                 BASE.add(1);
                 return base_attach(target);
             }
-            let Some((mip, layer)) = sub.resolve(d.mip_levels(), d.array_layers()) else {
-                FALLBACK.fetch_add(1, Ordering::Relaxed);
-                return base_attach(target);
+            let (mip, layer) = if victory_vulkan::clear_area::subviews_enabled() {
+                let Some(pair) = sub.resolve(d.mip_levels(), d.array_layers()) else {
+                    FALLBACK.fetch_add(1, Ordering::Relaxed);
+                    return base_attach(target);
+                };
+                pair
+            } else {
+                (0, 0)
             };
-            let Some(view) = sub_view(device, target, mip, layer, false) else {
+            let vk_fmt = cast.unwrap_or(d.format);
+            let Some(view) = sub_view_with_format(device, target, mip, layer, false, vk_fmt) else {
                 FALLBACK.fetch_add(1, Ordering::Relaxed);
                 return base_attach(target);
             };
@@ -314,7 +408,7 @@ fn attachment_write(device: &Device, resource: This, sub: ViewSub) -> Option<Att
             Attach {
                 image: target.image.raw(),
                 view,
-                format: target.image.format_bits(),
+                format: vk_fmt.as_raw(),
                 width: extent.width,
                 height: extent.height,
                 mip,
@@ -330,37 +424,37 @@ mod tests {
     #[test]
     fn colour_views_decode_by_dimension() {
         // TEXTURE2D: mip, plane.
-        assert_eq!(view_sub([37, 4, 3, 0, 0, 0], false), ViewSub { mip: 3, first: 0, size: 1 });
+        assert_eq!(view_sub([28, 4, 3, 0, 0, 0], false), ViewSub { mip: 3, first: 0, size: 1, format: 28 });
         // TEXTURE2DARRAY: mip, first slice, size, plane.
-        assert_eq!(view_sub([37, 5, 1, 2, 4, 0], false), ViewSub { mip: 1, first: 2, size: 4 });
+        assert_eq!(view_sub([29, 5, 1, 2, 4, 0], false), ViewSub { mip: 1, first: 2, size: 4, format: 29 });
         // TEXTURE2DMSARRAY: first slice, size.
-        assert_eq!(view_sub([37, 7, 5, 2, 0, 0], false), ViewSub { mip: 0, first: 5, size: 2 });
+        assert_eq!(view_sub([28, 7, 5, 2, 0, 0], false), ViewSub { mip: 0, first: 5, size: 2, format: 28 });
         // Unknown / buffer: the base.
-        assert_eq!(view_sub([37, 0, 9, 9, 9, 9], false), ViewSub { mip: 0, first: 0, size: 1 });
+        assert_eq!(view_sub([28, 0, 9, 9, 9, 9], false), ViewSub { mip: 0, first: 0, size: 1, format: 28 });
     }
 
     #[test]
     fn depth_views_decode_by_dimension_after_the_flags_word() {
         // TEXTURE2D (3): flags, mip.
-        assert_eq!(view_sub([45, 3, 0, 2, 0, 0], true), ViewSub { mip: 2, first: 0, size: 1 });
+        assert_eq!(view_sub([45, 3, 0, 2, 0, 0], true), ViewSub { mip: 2, first: 0, size: 1, format: 0 });
         // TEXTURE2DARRAY (4): flags, mip, first slice, size: a cascade.
-        assert_eq!(view_sub([45, 4, 0, 0, 3, 1], true), ViewSub { mip: 0, first: 3, size: 1 });
+        assert_eq!(view_sub([45, 4, 0, 0, 3, 1], true), ViewSub { mip: 0, first: 3, size: 1, format: 0 });
         // TEXTURE2DMSARRAY (6): first slice, size.
-        assert_eq!(view_sub([45, 6, 0, 4, 2, 0], true), ViewSub { mip: 0, first: 4, size: 2 });
+        assert_eq!(view_sub([45, 6, 0, 4, 2, 0], true), ViewSub { mip: 0, first: 4, size: 2, format: 0 });
     }
 
     #[test]
     fn the_base_range_is_the_whole_resource_view() {
-        assert!(ViewSub { mip: 0, first: 0, size: 1 }.is_base(1));
-        assert!(ViewSub { mip: 0, first: 0, size: u32::MAX }.is_base(6));
-        assert!(ViewSub { mip: 0, first: 0, size: 1 }.is_base(6), "slice 0, mip 0 is what the whole view shows");
-        assert!(!ViewSub { mip: 1, first: 0, size: 1 }.is_base(1));
-        assert!(!ViewSub { mip: 0, first: 2, size: 1 }.is_base(6));
+        assert!(ViewSub { mip: 0, first: 0, size: 1, format: 0 }.is_base(1));
+        assert!(ViewSub { mip: 0, first: 0, size: u32::MAX, format: 0 }.is_base(6));
+        assert!(ViewSub { mip: 0, first: 0, size: 1, format: 0 }.is_base(6), "slice 0, mip 0 is what the whole view shows");
+        assert!(!ViewSub { mip: 1, first: 0, size: 1, format: 0 }.is_base(1));
+        assert!(!ViewSub { mip: 0, first: 2, size: 1, format: 0 }.is_base(6));
     }
 
     #[test]
     fn resolve_refuses_ranges_outside_the_image() {
-        let s = ViewSub { mip: 2, first: 3, size: 1 };
+        let s = ViewSub { mip: 2, first: 3, size: 1, format: 0 };
         assert_eq!(s.resolve(4, 6), Some((2, 3)));
         assert_eq!(s.resolve(2, 6), None);
         assert_eq!(s.resolve(4, 3), None);

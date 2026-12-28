@@ -49,8 +49,8 @@ pub(crate) struct Target {
     pub(crate) format_views: Vec<(u32, bool, u32, ImageView)>,
     /// Array and cube views (`shaped::shaped_view`), by `ShapedKey`.
     pub(crate) shaped: Vec<(shaped::ShapedKey, ImageView)>,
-    /// Pass attachment views of one mip and slice, by `(mip, slice)` (`attach::attachment`).
-    pub(crate) attach: Vec<(u32, u32, bool, ImageView)>,
+    /// Pass attachment views of one mip, slice, and view format, by `(mip, slice, depth_plane, vk_format)` (`attach::attachment`).
+    pub(crate) attach: Vec<(u32, u32, bool, i32, ImageView)>,
     /// The first level whose content came from memory; the ones before it
     /// hold nothing (a streamed texture made before they were resident).
     pub(crate) from: u32,
