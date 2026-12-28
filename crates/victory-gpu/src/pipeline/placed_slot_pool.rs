@@ -1,26 +1,26 @@
 //! Fence-ordered, generational free-list for Set 1 / Set 2 placed texture slots
 //! (`PLACED_BASE..SAMPLED_COUNT`, 131,072 slots).
 //!
-//! Gated behind `VICTORY_PLACED_SLOT_REUSE=1` (default OFF).
+//! Gated behind `VICTORY_PLACED_SLOT_REUSE` (default ON; `=0` disables).
 //!
 //! Why this exists:
 //! - `counters::PLACED_RING` counted total binds minus 131,072 as "overwrites"
 //!   (33,292–38,095 in live r200 runs).
-//! - The legacy `texture_slots::Pool` monotonically bumped `next` all the way to
-//!   `262,144` before ever reusing a retired slot, doubling descriptor working-set
-//!   footprint and hiding whether retired slots were reclaimed in time.
 //! - With `VICTORY_UAV_READ_ALIAS=0`, `reserve_placed_slot` fell back to a raw
 //!   modulo ring that overwrote live visible textures with no fence check.
 //!
 //! With `VICTORY_PLACED_SLOT_REUSE=1`:
 //! - Every placed slot (`[PLACED_BASE, SAMPLED_COUNT)`) has a generation and
-//!   lifecycle state (`Free` | `Live` | `Deferred`).
+//!   lifecycle state (`NeverUsed` | `Free` | `Live` | `Deferred`).
 //! - Released slots enter either `deferred` (waiting for `(due_gfx, due_compute)`
-//!   GPU fence completion) or `free` (when released from `RetiredTarget::drop`,
-//!   which already waited `remap::MARGIN` + compute + `xqueue` gate).
-//! - Allocation prefers FIFO `free` slots (after draining ready `deferred` ones)
-//!   before bumping `next`, keeping high-water near the live working set while
-//!   maximizing cooldown before a slot index is reused.
+//!   GPU fence completion and any open `xqueue` wait gate) or `free` (when
+//!   released from `RetiredTarget::drop`, which already waited `remap::MARGIN`
+//!   + compute + `xqueue` gate).
+//! - Allocation exhausts fresh `next..end` slots FIRST, then FIFO-recycles `free`
+//!   slots (after draining ready `deferred` ones) to maximize cooldown before
+//!   a slot index is reused.
+//! - Handing out a recycled slot bumps `table_cache::bump_generation()` so
+//!   cached root tables never alias the old texture's slot.
 //! - Live slots are NEVER overwritten; exhaustion returns `None` (caller falls
 //!   back to stand-in slot `0`).
 //! - Both placed SRVs (`textures.rs`) and placed UAVs (`storage_textures.rs`)
@@ -74,6 +74,7 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct SlotHandle {
     pub(crate) slot: u32,
     pub(crate) generation: u32,
+    pub(crate) reused: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +97,8 @@ struct DeferredSlot {
     generation: u32,
     due_gfx: u64,
     due_compute: u64,
+    /// `crate::record::xqueue::gate()` when retired (0 = none held).
+    gate: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,13 +176,39 @@ impl Pool {
         if next == 0 { 1 } else { next }
     }
 
-    /// Moves all deferred slots whose `(due_gfx, due_compute)` fences have
-    /// completed into `free`. Because retirement pushes monotonically growing
-    /// fence pairs, this stops at the first still-pending entry in O(1) when
-    /// nothing is ready. Returns how many slots became free.
-    pub(crate) fn drain(&mut self, gfx_done: u64, comp_done: u64) -> usize {
+    /// Moves all deferred slots whose `xqueue` gate and `(due_gfx, due_compute)`
+    /// fences have completed into `free`. When an entry's gate passes, its due
+    /// pair is bumped via `bump_due` and rotated to the back so held command
+    /// lists must finish plus `margin()` before reuse.
+    pub(crate) fn drain_with(
+        &mut self,
+        gfx_done: u64,
+        comp_done: u64,
+        gate_passed: impl Fn(u64) -> bool,
+        bump_due: impl Fn(u64, u64) -> (u64, u64),
+    ) -> usize {
         let mut moved = 0usize;
-        while let Some(&entry) = self.deferred.front() {
+        let limit = self.deferred.len();
+        for _ in 0..limit {
+            let Some(&entry) = self.deferred.front() else { break };
+            if entry.gate != 0 {
+                if !gate_passed(entry.gate) {
+                    break;
+                }
+                self.deferred.pop_front();
+                let (ng, nc) = bump_due(entry.due_gfx, entry.due_compute);
+                let (dg, dc) = match self.deferred.back() {
+                    Some(back) => (ng.max(back.due_gfx), nc.max(back.due_compute)),
+                    None => (ng, nc),
+                };
+                self.deferred.push_back(DeferredSlot {
+                    gate: 0,
+                    due_gfx: dg,
+                    due_compute: dc,
+                    ..entry
+                });
+                continue;
+            }
             if entry.due_gfx > gfx_done || entry.due_compute > comp_done {
                 break;
             }
@@ -199,21 +228,34 @@ impl Pool {
         moved
     }
 
+    #[cfg(test)]
+    pub(crate) fn drain(&mut self, gfx_done: u64, comp_done: u64) -> usize {
+        self.drain_with(gfx_done, comp_done, |_| true, |g, c| (g, c))
+    }
+
     /// Reserves a slot without ever overwriting a live slot.
     ///
-    /// Drains any fence-complete deferred slots first, prefers FIFO `free`
-    /// reuse to keep descriptor working set tight and maximize slot cooldown,
-    /// and bumps `next` only when no reclaimed slot is free.
-    pub(crate) fn acquire(&mut self, gfx_done: u64, comp_done: u64) -> Option<SlotHandle> {
+    /// Exhausts fresh `next..end` slots FIRST for maximum cooldown (no table
+    /// cache invalidation while untouched slots remain), then drains ready
+    /// `deferred` slots (respecting `xqueue` gates) and FIFO-recycles `free`.
+    pub(crate) fn acquire_with(
+        &mut self,
+        gfx_done: u64,
+        comp_done: u64,
+        gate_passed: impl Fn(u64) -> bool,
+        bump_due: impl Fn(u64, u64) -> (u64, u64),
+    ) -> Option<SlotHandle> {
+        // Keep `deferred` drained into `free` even while fresh slots remain so
+        // ready deferred slots stay in FIFO order ahead of later `release_ready`s.
         if !self.deferred.is_empty() {
-            self.drain(gfx_done, comp_done);
+            self.drain_with(gfx_done, comp_done, gate_passed, bump_due);
         }
-        let (slot, was_reused) = if let Some(slot) = self.free.pop_front() {
-            (slot, true)
-        } else if self.next < self.end {
+        let (slot, was_reused) = if self.next < self.end {
             let slot = self.next;
             self.next += 1;
             (slot, false)
+        } else if let Some(slot) = self.free.pop_front() {
+            (slot, true)
         } else {
             self.exhausted += 1;
             return None;
@@ -233,7 +275,12 @@ impl Pool {
         } else {
             self.fresh += 1;
         }
-        Some(SlotHandle { slot, generation })
+        Some(SlotHandle { slot, generation, reused: was_reused })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn acquire(&mut self, gfx_done: u64, comp_done: u64) -> Option<SlotHandle> {
+        self.acquire_with(gfx_done, comp_done, |_| true, |g, c| (g, c))
     }
 
     /// Releases a live slot that is ALREADY known safe (e.g. `RetiredTarget::drop`,
@@ -257,13 +304,14 @@ impl Pool {
     }
 
     /// Releases a live slot into the fence-ordered deferred queue until
-    /// `(gfx_done >= due_gfx && comp_done >= due_compute)`.
-    pub(crate) fn release_deferred(
+    /// `gate` (if non-zero) has passed and `(gfx_done >= due_gfx && comp_done >= due_compute)`.
+    pub(crate) fn release_deferred_gated(
         &mut self,
         slot: u32,
         expected_gen: Option<u32>,
         due_gfx: u64,
         due_compute: u64,
+        gate: u64,
     ) -> bool {
         let Some(i) = self.idx(slot) else {
             self.stale_release += 1;
@@ -288,8 +336,20 @@ impl Pool {
             generation,
             due_gfx: dg,
             due_compute: dc,
+            gate,
         });
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_deferred(
+        &mut self,
+        slot: u32,
+        expected_gen: Option<u32>,
+        due_gfx: u64,
+        due_compute: u64,
+    ) -> bool {
+        self.release_deferred_gated(slot, expected_gen, due_gfx, due_compute, 0)
     }
 
     #[cfg(test)]
@@ -328,13 +388,18 @@ static LAST_COMP_DONE: AtomicU64 = AtomicU64::new(0);
 static DUP_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Reserves a placed slot from the global fence-ordered pool.
+/// Bumps `table_cache::bump_generation()` whenever a recycled slot is handed out
+/// so cached root tables and `table_shared` entries referencing the old slot go stale.
 pub(crate) fn reserve() -> Option<u32> {
     let gfx = LAST_GFX_DONE.load(Relaxed);
     let comp = LAST_COMP_DONE.load(Relaxed);
-    let mut pool = GLOBAL.lock();
-    let handle = pool.acquire(gfx, comp);
-    DEFERRED_LEN.store(pool.deferred.len(), Relaxed);
-    if handle.is_none() {
+    let handle = {
+        let mut pool = GLOBAL.lock();
+        let h = pool.acquire_with(gfx, comp, crate::record::xqueue::passed, crate::remap::bump_after_gate);
+        DEFERRED_LEN.store(pool.deferred.len(), Relaxed);
+        h
+    };
+    let Some(handle) = handle else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -342,8 +407,12 @@ pub(crate) fn reserve() -> Option<u32> {
                 "placed texture slot pool exhausted; returning stand-in slot 0 instead of overwriting a live texture"
             );
         });
+        return None;
+    };
+    if handle.reused {
+        crate::list::table_cache::bump_generation();
     }
-    handle.map(|h| h.slot)
+    Some(handle.slot)
 }
 
 /// Releases a placed slot whose `RetiredTarget` already passed `remap::MARGIN`
@@ -355,16 +424,16 @@ pub(crate) fn release_ready(slot: u32) {
 }
 
 /// Releases a placed slot into the fence-ordered deferred queue using the
-/// current `remap::retire_due()` `(due_gfx, due_compute)` values.
+/// current `remap::retire_due_with_gate()` `(due_gfx, due_compute, gate)` values.
 pub(crate) fn release_deferred(slot: u32) {
-    let (due_gfx, due_compute) = crate::remap::retire_due();
+    let (due_gfx, due_compute, gate) = crate::remap::retire_due_with_gate();
     let mut pool = GLOBAL.lock();
-    pool.release_deferred(slot, None, due_gfx, due_compute);
+    pool.release_deferred_gated(slot, None, due_gfx, due_compute, gate);
     DEFERRED_LEN.store(pool.deferred.len(), Relaxed);
 }
 
 /// Records completed `(gfx_done, comp_done)` timeline values and moves any
-/// fence-complete deferred slots into `free`. Fast no-op when disabled or empty.
+/// gate-passed, fence-complete deferred slots into `free`. Fast no-op when disabled or empty.
 #[inline]
 pub(crate) fn drain(gfx_done: u64, comp_done: u64) {
     if !enabled() {
@@ -376,7 +445,7 @@ pub(crate) fn drain(gfx_done: u64, comp_done: u64) {
         return;
     }
     let mut pool = GLOBAL.lock();
-    pool.drain(gfx_done, comp_done);
+    pool.drain_with(gfx_done, comp_done, crate::record::xqueue::passed, crate::remap::bump_after_gate);
     DEFERRED_LEN.store(pool.deferred.len(), Relaxed);
 }
 
@@ -406,6 +475,14 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("ring.placed.dup_skipped".to_owned(), s.dup_skipped));
     out.push(("ring.placed.stale_release".to_owned(), s.stale_release));
     out.push(("ring.placed.exhausted".to_owned(), s.exhausted));
+}
+
+#[cfg(test)]
+pub(super) fn test_with_pool<R>(pool: Pool, f: impl FnOnce() -> R) -> R {
+    let prev = std::mem::replace(&mut *GLOBAL.lock(), pool);
+    let r = f();
+    *GLOBAL.lock() = prev;
+    r
 }
 
 #[cfg(test)]

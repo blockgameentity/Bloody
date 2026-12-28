@@ -391,6 +391,17 @@ fn the_first_publish_waits_for_a_write_made_while_the_worker_stamped_the_slot() 
 }
 
 #[test]
+fn publish_smooth_defaults_off_so_bindless_slots_are_not_left_unstamped() {
+    assert!(!parse_enabled(None));
+    assert!(!parse_enabled(Some("0")));
+    assert!(!parse_enabled(Some("off")));
+    assert!(!parse_enabled(Some("false")));
+    assert!(parse_enabled(Some("1")));
+    assert!(parse_enabled(Some("on")));
+    assert!(parse_enabled(Some("true")));
+}
+
+#[test]
 fn a_stuck_slot_from_an_earlier_publish_does_not_burn_budget_on_later_fast_publishes() {
     let _serial = crate::test_serial::lock();
     let s = Setup::new(64, true);

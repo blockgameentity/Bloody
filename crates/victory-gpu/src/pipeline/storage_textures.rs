@@ -48,7 +48,11 @@ fn storage_slot_views() -> &'static [AtomicU64] {
 
 fn record_storage_slot_view(slot: u32, view_raw: u64) {
     if let Some(cell) = storage_slot_views().get(slot as usize) {
-        cell.store(view_raw, Ordering::Release);
+        let was = cell.swap(view_raw, Ordering::AcqRel);
+        // A ring slot handed to another UAV: cached root tables naming it go stale.
+        if was != 0 && was != view_raw {
+            crate::list::table_cache::bump_generation();
+        }
     }
 }
 
@@ -327,6 +331,18 @@ mod tests {
         assert_eq!(storage_slot_views()[slot as usize].load(Ordering::Acquire), 0xAAAA_BBBB);
         clear_storage_slot_if(slot, 0xAAAA_BBBB);
         assert_eq!(storage_slot_views()[slot as usize].load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn storage_slot_view_replacement_bumps_table_cache_generation() {
+        let _serial = crate::test_serial::lock();
+        let slot = STORAGE_PLACED_BASE + 10;
+        record_storage_slot_view(slot, 0x1111_0001);
+        let mg_before = crate::list::table_cache::meaning_generation();
+        record_storage_slot_view(slot, 0x2222_0002);
+        let mg_after = crate::list::table_cache::meaning_generation();
+        assert!(mg_after > mg_before, "overwriting a live storage slot must invalidate cached root tables");
+        clear_storage_slot_if(slot, 0x2222_0002);
     }
 
     #[test]

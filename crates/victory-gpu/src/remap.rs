@@ -299,6 +299,25 @@ pub(crate) fn retire(thing: Box<dyn Send>) {
     push(Deferred::Plain(thing), 0);
 }
 
+/// Current `(due_gfx, due_compute, gate)` for a newly deferred retirement.
+/// Captures `xqueue::gate()` after reading the issued timelines so command
+/// lists still held behind a queue `Wait` must be issued and pass `margin()`.
+#[inline]
+pub(crate) fn retire_due_with_gate() -> (u64, u64, u64) {
+    let (due_gfx, due_compute) = retire_due();
+    let gate = crate::record::xqueue::gate();
+    (due_gfx, due_compute, gate)
+}
+
+/// Extends a deferred retirement's `(due_gfx, due_compute)` once its `xqueue`
+/// gate has passed, matching [`take_due`].
+#[inline]
+pub(crate) fn bump_after_gate(due_gfx: u64, due_compute: u64) -> (u64, u64) {
+    let issued_gfx = ISSUED.load(Relaxed);
+    let issued_compute = COMPUTE_ISSUED.load(Relaxed);
+    (due_gfx.max(issued_gfx + margin()), due_compute.max(issued_compute))
+}
+
 /// Current `(due_gfx, due_compute)` fence pair for a newly deferred retirement.
 #[inline]
 pub(crate) fn retire_due() -> (u64, u64) {

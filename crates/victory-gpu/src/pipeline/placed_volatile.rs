@@ -271,14 +271,14 @@ pub(crate) fn ordered() -> bool {
     *ON.get_or_init(|| ordered_from(std::env::var("VICTORY_PLACED_VOLATILE_ORDERED").ok().as_deref()))
 }
 
-/// `VICTORY_PLACED_VOLATILE_UNREAD=1` (module docs).
+/// `VICTORY_PLACED_VOLATILE_UNREAD` (module docs; default on since `s60-v2-main` hit 34 unread images; `=0` disables).
 fn keep_unread() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_UNREAD.with(std::cell::Cell::get) {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_VOLATILE_UNREAD").is_ok_and(|v| v == "1"))
+    *ON.get_or_init(|| !matches!(std::env::var("VICTORY_PLACED_VOLATILE_UNREAD").ok().as_deref().map(str::trim), Some("0" | "off" | "false")))
 }
 
 /// The largest texture checked, in bytes (`0` = off).

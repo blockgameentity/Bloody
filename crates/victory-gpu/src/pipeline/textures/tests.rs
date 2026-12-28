@@ -28,6 +28,32 @@ fn clear_sampled_slot_if_only_clears_matching_view_raw() {
 }
 
 #[test]
+fn cleared_then_recycled_placed_slot_invalidates_table_cache() {
+    let _serial = crate::test_serial::lock();
+    super::super::placed_slot_pool::TEST_ON.with(|c| c.set(Some(true)));
+    let slot = PLACED_BASE + 8;
+    record_slot_view(slot, 0xAAAA_1111);
+    clear_sampled_slot_if(slot, 0xAAAA_1111);
+    assert_eq!(slot_views()[slot as usize].load(Ordering::Acquire), 0);
+    // Use a tiny global pool where `slot` is already recycled into `free`.
+    let mut small = super::super::placed_slot_pool::Pool::new(slot, slot + 1);
+    let h = small.acquire(0, 0).unwrap();
+    assert!(small.release_ready(h.slot, Some(h.generation)));
+    let mg_before = crate::list::table_cache::meaning_generation();
+    let table_addr = 0x5000_0000u64;
+    let recycled = super::super::placed_slot_pool::test_with_pool(small, || {
+        super::super::placed_slot_pool::reserve()
+    });
+    assert_eq!(recycled, Some(slot));
+    // Even though SLOT_VIEWS[slot] was 0 before `record_slot_view`, table_cache
+    // was invalidated when `reserve()` handed out the recycled slot.
+    record_slot_view(slot, 0xBBBB_2222);
+    assert!(!crate::list::table_cache::meaning_untouched(table_addr, 256, mg_before));
+    clear_sampled_slot_if(slot, 0xBBBB_2222);
+    super::super::placed_slot_pool::TEST_ON.with(|c| c.set(None));
+}
+
+#[test]
 fn placed_slots_hold_multiple_first_views_and_forget_clears_them() {
     let _serial = crate::test_serial::lock();
     let addr = 0x4000_0000u64;

@@ -40,7 +40,14 @@ const COMMIT: usize = 32;
 #[cfg(test)]
 pub(super) static TEST_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Whether publishes hand their slots over. Needs the worker and the light path.
+fn parse_enabled(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1" | "on" | "true"))
+}
+
+/// Whether publishes hand their slots over. Off by default: bindless shaders
+/// read `ResourceDescriptorHeap` directly without waiting on `heap-late`, so
+/// deferring ready slots left 122k+ slots unstamped for up to 1.59 s (`s60-v2-main`).
+/// Needs the worker and the light path.
 pub(super) fn on() -> bool {
     #[cfg(test)]
     match TEST_ON.load(Ordering::Relaxed) {
@@ -50,7 +57,7 @@ pub(super) fn on() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !matches!(std::env::var("VICTORY_PUBLISH_SMOOTH").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))
+        let on = parse_enabled(std::env::var("VICTORY_PUBLISH_SMOOTH").ok().as_deref())
             && fast_scan()
             && async_publish()
             && light::enabled();
