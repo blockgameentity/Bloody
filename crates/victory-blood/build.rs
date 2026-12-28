@@ -45,6 +45,7 @@ fn main() {
         "spirv_cost.blood",
         "vk_sanitize.blood",
         "bcpack.blood",
+        "bcpack_blocks.blood",
         "spirv_dce.blood",
         "spirv_opt.blood",
         "core_fast.blood",

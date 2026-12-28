@@ -130,6 +130,44 @@ impl Tables {
         self.ctrl7[code] != 0
     }
 
+    /// Raw rank tables `(rank1, rank3a, rank3c, rank4, rank5)` for external block assemblers.
+    #[doc(hidden)]
+    pub fn ranks(&self) -> (&[u8; 256], &[u8; 64], &[u8; 256], &[u8; 64], &[u8; 64]) {
+        (&self.rank1, &self.rank3a, &self.rank3c, &self.rank4, &self.rank5)
+    }
+
+    /// Raw BC7 control table (512 entries).
+    #[doc(hidden)]
+    pub fn ctrl7_table(&self) -> &[u16; 512] {
+        &self.ctrl7
+    }
+
+    /// Raw plain-format dictionary entry `i` (`0..255`) for BC1/3/4/5 as `(ep[8], ix[32])`.
+    #[doc(hidden)]
+    pub fn plain_dict(&self, bc: u8, i: usize) -> (&[u8; 8], &[u8; 32]) {
+        let p = match bc {
+            1 => &self.bc1[i],
+            3 => &self.bc3[i],
+            4 => &self.bc4[i],
+            _ => &self.bc5[i],
+        };
+        (&p.ep, &p.ix)
+    }
+
+    /// Raw BC6H dictionary entry `i` (`0..255`) as `(ep[4][3], ix_mode, ix[16])`.
+    #[doc(hidden)]
+    pub fn bc6_dict(&self, i: usize) -> (&[[u16; 3]; 4], u8, &[i16; 16]) {
+        let (ep, ix) = &self.bc6[i];
+        (&ep.e, ix.mode, &ix.ix)
+    }
+
+    /// Raw BC7 dictionary entry `i` (`0..255`) as `(ctrl, rows[3][8], bits[2], ix[2][16])`.
+    #[doc(hidden)]
+    pub fn bc7_dict(&self, i: usize) -> (u16, &[[u16; 8]; 3], &[u8; 2], &[[i16; 16]; 2]) {
+        let (ep, ix) = &self.bc7[i];
+        (ep.ctrl, &ep.rows, &ix.bits, &ix.ix)
+    }
+
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::parse(include_bytes!("bcpack-tables.bin"))
@@ -295,6 +333,23 @@ pub fn decode_with(
         return Err(Error("the stream ends early or is corrupt"));
     }
     unpack_records(bc, &records, stride, dst, tables)
+}
+
+/// [`unpack_records`] exposed for external block-assembler tests and benches.
+#[doc(hidden)]
+pub fn unpack_records_ref(
+    bc: u8,
+    records: &[u8],
+    stride: usize,
+    dst: &mut [u8],
+    tables: &Tables,
+) -> Result<(), Error> {
+    let layout = Layout::of(bc, dst.len())?;
+    let need = dst.len() / layout.block;
+    if stride < layout.widths.len() * layout.per || records.len() < need * stride {
+        return Err(Error("records buffer too short"));
+    }
+    unpack_records(bc, records, stride, dst, tables)
 }
 
 /// A format's lanes.

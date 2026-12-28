@@ -4,6 +4,7 @@
 use std::sync::OnceLock;
 
 use victory_blood::bcpack::{LaneTables, supported};
+use victory_blood::bcpack_blocks::BlockTables;
 use victory_formats::bcpack::{self, Tables};
 
 use super::{E_NOTIMPL, INVALID_DATA};
@@ -83,11 +84,40 @@ fn bcpack_lanes(tables: &Tables) -> Option<&'static LaneTables> {
         .as_deref()
 }
 
+/// Precomputed tables for the Blood BC1-BC7 block assemblers; `None` where Rust assembles blocks:
+/// `VICTORY_BLOOD_BCPACK_BLOCKS=0`, or a processor without AVX2.
+fn bcpack_blocks(tables: &Tables) -> Option<&'static BlockTables> {
+    static BLOCKS: OnceLock<Option<Box<BlockTables>>> = OnceLock::new();
+    #[cfg(test)]
+    static TEST_BLOCKS: OnceLock<Option<Box<BlockTables>>> = OnceLock::new();
+    #[cfg(test)]
+    let blocks = if TEST_TABLES.get().is_some_and(|t| std::ptr::eq(t, tables)) { &TEST_BLOCKS } else { &BLOCKS };
+    #[cfg(not(test))]
+    let blocks = &BLOCKS;
+    blocks
+        .get_or_init(|| {
+            let on = std::env::var_os("VICTORY_BLOOD_BCPACK_BLOCKS").is_none_or(|v| v != "0") && supported();
+            on.then(|| BlockTables::new(tables))
+        })
+        .as_deref()
+}
+
 pub(super) fn unpack_bcpack(source: &[u8], fmt: u8, out: &mut [u8]) -> Result<(), i32> {
     let tables = bcpack_tables()?;
-    match bcpack_lanes(tables) {
-        Some(lanes) => victory_blood::bcpack::decode(fmt, source, out, tables, lanes),
-        None => bcpack::decode(fmt, source, out, tables),
+    match (bcpack_lanes(tables), bcpack_blocks(tables)) {
+        (Some(lanes), Some(blocks)) => victory_blood::bcpack_blocks::decode_with_blocks(fmt, source, out, lanes, blocks),
+        (Some(lanes), None) => victory_blood::bcpack::decode(fmt, source, out, tables, lanes),
+        (None, Some(blocks)) => {
+            let layout = bcpack::Layout::of(fmt, out.len()).map_err(|_| INVALID_DATA)?;
+            let stride = layout.widths.len() * layout.per;
+            let mut records = vec![0u8; (out.len() / layout.block) * stride];
+            let mut next = source.iter().copied();
+            bcpack::schedule(tables, layout.widths, layout.per, out.len() / layout.block, |_| next.next(), &mut records)
+                .map_err(|_| INVALID_DATA)?;
+            return victory_blood::bcpack_blocks::unpack_records(fmt, &records, stride, out, blocks)
+                .map_err(|_| INVALID_DATA);
+        }
+        (None, None) => bcpack::decode(fmt, source, out, tables),
     }
     .map_err(|_| INVALID_DATA)
 }
@@ -97,7 +127,9 @@ pub(super) fn unpack_bcpack(source: &[u8], fmt: u8, out: &mut [u8]) -> Result<()
 fn the_switch_decides_who_decodes_and_not_what_comes_out() {
     let tables = bcpack_tables().unwrap();
     let off = std::env::var_os("VICTORY_BLOOD_BCPACK").is_some_and(|v| v == "0");
+    let blocks_off = std::env::var_os("VICTORY_BLOOD_BCPACK_BLOCKS").is_some_and(|v| v == "0");
     assert_eq!(bcpack_lanes(tables).is_some(), !off && supported());
+    assert_eq!(bcpack_blocks(tables).is_some(), !blocks_off && supported());
     let mut word = 0x9e37_79b9_7f4a_7c15u64;
     let mut decoded = 0;
     for round in 0..2000usize {

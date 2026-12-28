@@ -434,6 +434,263 @@ priv fn emit_vec_lit_step(
     done
 }
 
+priv struct EntryLenFact {
+    param: u64,
+    min_len: u64,
+}
+
+priv struct EntryLenPlan {
+    post_block: u64 = 0u64,
+    facts: Vec<EntryLenFact> = Vec.new(),
+}
+
+priv fn entry_guard_returns(blocks: Vec<BirBlock>, target: u32) -> bool {
+    let Option.Some(idx) = find_bir_block(blocks, target) else { return false }
+    match blocks[idx].term {
+        BirTerminator.Return { .. } => true
+        BirTerminator.Jump { target: t2 } => match find_bir_block(blocks, t2) {
+            Option.Some(idx2) => blocks[idx2].term is BirTerminator.Return
+            Option.None => false
+        }
+        _ => false
+    }
+}
+
+priv fn record_entry_len_fact(mut facts: Vec<EntryLenFact>, param: u64, min_len: u64) {
+    if min_len == 0u64 { return }
+    for i in 0u64..facts.len() {
+        if facts[i].param == param {
+            if min_len > facts[i].min_len { facts[i].min_len = min_len }
+            return
+        }
+    }
+    facts.push(EntryLenFact { param, min_len })
+}
+
+priv fn collect_entry_or_facts(
+    reg: u64,
+    nr: u64,
+    reg_cmp_param: Vec<i64>,
+    reg_cmp_min: Vec<u64>,
+    reg_or_l: Vec<i64>,
+    reg_or_r: Vec<i64>,
+    mut facts: Vec<EntryLenFact>,
+) {
+    let stack: Vec<u64> = Vec.new()
+    stack.push(reg)
+    let pos: u64 = 0u64
+    while pos < stack.len() && pos < 64u64 {
+        let cur = stack[pos]
+        pos += 1u64
+        if cur >= nr { continue }
+        if reg_cmp_param[cur] >= 0i64 {
+            record_entry_len_fact(mut facts, reg_cmp_param[cur].to_u64(), reg_cmp_min[cur])
+        } else if reg_or_l[cur] >= 0i64 && reg_or_r[cur] >= 0i64 {
+            stack.push(reg_or_l[cur].to_u64())
+            stack.push(reg_or_r[cur].to_u64())
+        }
+    }
+}
+
+/// Walks a single-entry linear chain of early-return guards starting at block 0 and collects
+/// lower bounds proved on `ParamAbi.UnpackedSlice` lengths (`if s.len() < C { return ... }`,
+/// including `BitOr`-combined `||` guard chains).
+/// Emitting `@llvm.assume(icmp uge %arg_i_len, C)` at `post_block` preserves those facts past
+/// LLVM's `SimplifyCFG` folding chains of early-return branches into `select i1` (which
+/// LLVM 23's SCCP/CVP/GVN otherwise drop, leaving dead bounds checks in loops).
+priv fn plan_entry_guard_slice_assumes(f: BirFunction, abi: FnAbi) -> EntryLenPlan {
+    let nb = f.blocks.len()
+    let np = abi.params.len()
+    if nb < 2u64 || np == 0u64 { return EntryLenPlan {} }
+    let has_slice = false
+    for i in 0u64..np {
+        if abi.params[i] is ParamAbi.UnpackedSlice { has_slice = true }
+    }
+    if !has_slice { return EntryLenPlan {} }
+    let preds: Vec<u32> = Vec.new()
+    for _ in 0u64..nb { preds.push(0u32) }
+    for bi in 0u64..nb {
+        match f.blocks[bi].term {
+            BirTerminator.Jump { target } => {
+                if find_bir_block(f.blocks, target) is Option.Some(ti) { preds[ti] = preds[ti] + 1u32 }
+            }
+            BirTerminator.Branch { then_bb, else_bb, .. } => {
+                if find_bir_block(f.blocks, then_bb) is Option.Some(ti) { preds[ti] = preds[ti] + 1u32 }
+                if find_bir_block(f.blocks, else_bb) is Option.Some(ei) { preds[ei] = preds[ei] + 1u32 }
+            }
+            BirTerminator.Switch { default_bb, cases, .. } => {
+                if find_bir_block(f.blocks, default_bb) is Option.Some(di) { preds[di] = preds[di] + 1u32 }
+                for ci in 0u64..cases.len() {
+                    if find_bir_block(f.blocks, cases[ci].block) is Option.Some(si) { preds[si] = preds[si] + 1u32 }
+                }
+            }
+            _ => ()
+        }
+    }
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    let slot_param: Vec<i64> = Vec.new()
+    for _ in 0u64..ns { slot_param.push(-1i64) }
+    for pi in 0u64..f.params.len() {
+        if pi < np && abi.params[pi] is ParamAbi.UnpackedSlice {
+            let s = f.params[pi].slot.to_u64()
+            if s < ns { slot_param[s] = pi.to_i64() }
+        }
+    }
+    let reg_param: Vec<i64> = Vec.new()
+    let reg_const: Vec<u64> = Vec.new()
+    let reg_has_const: Vec<bool> = Vec.new()
+    let reg_cmp_param: Vec<i64> = Vec.new()
+    let reg_cmp_min: Vec<u64> = Vec.new()
+    let reg_or_l: Vec<i64> = Vec.new()
+    let reg_or_r: Vec<i64> = Vec.new()
+    for _ in 0u64..nr {
+        reg_param.push(-1i64)
+        reg_const.push(0u64)
+        reg_has_const.push(false)
+        reg_cmp_param.push(-1i64)
+        reg_cmp_min.push(0u64)
+        reg_or_l.push(-1i64)
+        reg_or_r.push(-1i64)
+    }
+    let facts: Vec<EntryLenFact> = Vec.new()
+    let b: u64 = 0u64
+    let post_b: u64 = 0u64
+    let steps: u64 = 0u64
+    while steps < nb {
+        steps += 1u64
+        let blk = f.blocks[b]
+        for j in 0u64..blk.insts.len() {
+            let op = blk.insts[j].op
+            match op {
+                BirOp.SliceLen { dst, place } => {
+                    let di = dst.to_u64()
+                    let root = place.root.to_u64()
+                    if di < nr {
+                        reg_param[di] = if place.projections.len() == 0u64 && root < ns { slot_param[root] } else { -1i64 }
+                        reg_has_const[di] = false
+                        reg_cmp_param[di] = -1i64
+                        reg_or_l[di] = -1i64
+                        reg_or_r[di] = -1i64
+                    }
+                }
+                BirOp.Const { dst, value } => {
+                    let di = dst.to_u64()
+                    if di < nr {
+                        reg_param[di] = -1i64
+                        reg_cmp_param[di] = -1i64
+                        reg_or_l[di] = -1i64
+                        reg_or_r[di] = -1i64
+                        match value {
+                            BirLiteral.Scalar { scalar: BirScalar.U64, bits } => {
+                                reg_const[di] = bits
+                                reg_has_const[di] = true
+                            }
+                            _ => { reg_has_const[di] = false }
+                        }
+                    }
+                }
+                BirOp.Copy { dst, src } => {
+                    let di = dst.to_u64()
+                    let si = src.to_u64()
+                    if di < nr && si < nr {
+                        reg_param[di] = reg_param[si]
+                        reg_const[di] = reg_const[si]
+                        reg_has_const[di] = reg_has_const[si]
+                        reg_cmp_param[di] = reg_cmp_param[si]
+                        reg_cmp_min[di] = reg_cmp_min[si]
+                        reg_or_l[di] = reg_or_l[si]
+                        reg_or_r[di] = reg_or_r[si]
+                    }
+                }
+                BirOp.StorePlace { place, src } => {
+                    let root = place.root.to_u64()
+                    let si = src.to_u64()
+                    if place.projections.len() == 0u64 && root < ns {
+                        slot_param[root] = if si < nr { reg_param[si] } else { -1i64 }
+                    }
+                }
+                BirOp.LoadPlace { dst, place } => {
+                    let di = dst.to_u64()
+                    let root = place.root.to_u64()
+                    if di < nr {
+                        reg_param[di] = if place.projections.len() == 0u64 && root < ns { slot_param[root] } else { -1i64 }
+                        reg_has_const[di] = false
+                        reg_cmp_param[di] = -1i64
+                        reg_or_l[di] = -1i64
+                        reg_or_r[di] = -1i64
+                    }
+                }
+                BirOp.Binary { dst, op: bop, lhs, rhs, .. } => {
+                    let di = dst.to_u64()
+                    let li = lhs.to_u64()
+                    let ri = rhs.to_u64()
+                    if di < nr {
+                        reg_param[di] = -1i64
+                        reg_has_const[di] = false
+                        reg_cmp_param[di] = -1i64
+                        reg_or_l[di] = -1i64
+                        reg_or_r[di] = -1i64
+                        if bop is BirBinOp.BitOr && li < nr && ri < nr {
+                            reg_or_l[di] = li.to_i64()
+                            reg_or_r[di] = ri.to_i64()
+                        } else if li < nr && ri < nr && reg_param[li] >= 0i64 && reg_has_const[ri] {
+                            match bop {
+                                BirBinOp.Lt => {
+                                    reg_cmp_param[di] = reg_param[li]
+                                    reg_cmp_min[di] = reg_const[ri]
+                                }
+                                BirBinOp.Le if reg_const[ri] < std.u64.MAX => {
+                                    reg_cmp_param[di] = reg_param[li]
+                                    reg_cmp_min[di] = reg_const[ri] + 1u64
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        match blk.term {
+            BirTerminator.Branch { cond, then_bb, else_bb, .. } => {
+                if entry_guard_returns(f.blocks, then_bb) {
+                    if find_bir_block(f.blocks, else_bb) is Option.Some(next_b) && next_b > b && preds[next_b] == 1u32 {
+                        let ci = cond.to_u64()
+                        if ci < nr {
+                            collect_entry_or_facts(ci, nr, reg_cmp_param, reg_cmp_min, reg_or_l, reg_or_r, mut facts)
+                        }
+                        b = next_b
+                        post_b = next_b
+                    } else {
+                        break
+                    }
+                } else if entry_guard_returns(f.blocks, else_bb) {
+                    if find_bir_block(f.blocks, then_bb) is Option.Some(next_b) && next_b > b && preds[next_b] == 1u32 {
+                        b = next_b
+                        post_b = next_b
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            BirTerminator.Jump { target } => {
+                if find_bir_block(f.blocks, target) is Option.Some(next_b) && next_b > b && preds[next_b] == 1u32 {
+                    b = next_b
+                    post_b = next_b
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    if post_b == 0u64 || facts.len() == 0u64 { return EntryLenPlan {} }
+    EntryLenPlan { post_block: post_b, facts }
+}
+
 pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap } {
     let next: u64 = 0
     let marker: u64 = 0
@@ -494,6 +751,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let cow_defs: Vec<u32> = Vec.new()
     let cow_reads: Vec<u32> = Vec.new()
     let cow_slots: Vec<u32> = Vec.new()
+    let entry_assumes = plan_entry_guard_slice_assumes(run.ctx.f, run.ctx.abi)
     let dbg_on = e.md.debug; let last_line: u64 = 18446744073709551615u64; let last_col: u64 = 18446744073709551615u64; let last_loc: u64 = 0
     for b in 0..run.ctx.f.blocks.len() {
         if tail_fail.active && tail_fail.skip_blocks[b] {
@@ -522,6 +780,18 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         }
         if seeded_bb { seeded_bb = false } else { e.out.push("bb_") }; e.out.push_u64(id.to_u64()); e.out.push(":\n")
         for k in 0..run.ctx.ownership.blocks[b].dead_on_entry.len() { drop_reg(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].dead_on_entry[k])? }
+        if entry_assumes.facts.len() > 0u64 && b == entry_assumes.post_block {
+            for ai in 0u64..entry_assumes.facts.len() {
+                let fact = entry_assumes.facts[ai]
+                let len_name: str = "%arg_"
+                len_name.push_u64(fact.param)
+                len_name.push("_len")
+                let an = fresh_tmp(mut run.state)
+                let aname = ir_id("%eg_len_", an)
+                inst_ir3(mut e.out, run.state, "  ~0 = icmp uge i64 ~1, ~2", aname, len_name, ir_id("", fact.min_len))
+                inst_ir1(mut e.out, run.state, "  call void @llvm.assume(i1 ~0)", aname)
+            }
+        }
         while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx < b {
             tri_pre_cursor += 1u64
         }

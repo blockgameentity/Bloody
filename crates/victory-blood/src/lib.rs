@@ -32,6 +32,7 @@ pub mod pixel_conv;
 pub mod spirv_cost;
 pub mod vk_sanitize;
 pub mod bcpack;
+pub mod bcpack_blocks;
 pub mod spirv_dce;
 pub mod spirv_opt;
 pub mod core_fast;
