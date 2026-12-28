@@ -27,9 +27,9 @@ static DRAW_BINDS: Mutex<Option<(u64, u64, u32)>> = Mutex::new(None);
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(crate) struct VertexView {
-    address: u64,
-    size: u32,
-    stride: u32,
+    pub(super) address: u64,
+    pub(super) size: u32,
+    pub(super) stride: u32,
 }
 
 /// A `D3D12_INDEX_BUFFER_VIEW`: the same, with a format instead of a stride.
@@ -140,12 +140,14 @@ pub(crate) extern "win64" fn vertex_buffers(
             }
         }
     }
-    // The stride is the pipeline's, not the command's: it becomes a vertex
-    // input binding description, so it is recorded here before the bind. A
-    // title states it once per view and the pipeline is made on first bind,
-    // which is why this is state rather than an argument.
-    let first_stride = views.first().map(|v| v.stride).unwrap_or(0);
-    if let Some(view) = views.first() {
+    // The stride is the pipeline's binding 0, not the command's: it becomes a
+    // vertex input binding description for slot 0, so secondary slots
+    // (`start > 0`) must not overwrite binding 0's stride or trigger the
+    // 16-byte alpha-blend fallback.
+    let first_stride = binding_zero_stride(start, views);
+    if start == 0
+        && let Some(view) = views.first()
+    {
         if DRAW_HOST_VB.load(std::sync::atomic::Ordering::Relaxed) != view.address {
             DRAW_HOST_VB.store(view.address, std::sync::atomic::Ordering::Relaxed);
         }
@@ -299,6 +301,17 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
         return;
     };
     list.stream_mut().push(command);
+}
+
+/// The stride to record for binding 0 from `IASetVertexBuffers(start, views)`.
+/// Secondary slots (`start > 0`) must not overwrite binding 0's stride.
+#[inline]
+pub(crate) fn binding_zero_stride(start: u32, views: &[VertexView]) -> u32 {
+    if start == 0 {
+        views.first().map(|v| v.stride).unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 /// The vertex/index addresses and stride in force *now*, at a draw's record

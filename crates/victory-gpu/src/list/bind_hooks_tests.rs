@@ -308,3 +308,15 @@ fn the_hooks_reach_the_reuse_census() {
     assert_eq!(graphics_between, [0, 0, 0, 0, 1, 0, 0]);
     assert_eq!(reset_between, [0, 0, 0, 0, 1, 0, 0]);
 }
+
+#[test]
+fn secondary_vertex_buffer_slot_does_not_overwrite_binding_zero_stride() {
+    let _serial = crate::test_serial::lock();
+    let v24 = crate::list::views::VertexView { address: 0x1000, size: 256, stride: 24 };
+    let v16 = crate::list::views::VertexView { address: 0x2000, size: 256, stride: 16 };
+    assert_eq!(crate::list::views::binding_zero_stride(0, &[v24]), 24);
+    assert_eq!(crate::list::views::binding_zero_stride(0, &[v24, v16]), 24);
+    assert_eq!(crate::list::views::binding_zero_stride(1, &[v16]), 0);
+    assert_eq!(crate::list::views::binding_zero_stride(2, &[v16, v24]), 0);
+    assert_eq!(crate::list::views::binding_zero_stride(0, &[]), 0);
+}

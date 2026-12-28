@@ -165,7 +165,7 @@ mod settled_movie;
 mod skin_alloc;
 mod skin_order;
 mod value_hold;
-pub use settled_movie::set_skip_all_movies;
+pub use settled_movie::{set_skip_all_movies, skip_all_movies};
 pub mod target;
 pub mod window;
 mod root_portable;

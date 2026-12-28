@@ -228,11 +228,15 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
-        let skip = m.frames > 0 && skips(mode, looping, first);
+        let skip = if m.frames > 0 {
+            let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
+            skips(mode, looping, first)
+        } else {
+            false
+        };
         // The conversion draws of a skipped movie are left out (its planes were never
         // decoded); those of a movie that plays must run.
-        if mode == Mode::Boot as u8 {
+        if mode == Mode::Boot as u8 && m.frames > 0 {
             victory_gpu::set_skip_all_movies(skip);
         }
         // The movie is on screen from the first player call until BinkClose,
@@ -269,10 +273,20 @@ fn skipped(movie: *mut Movie) -> bool {
 }
 
 extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-    if movies()
-        .as_mut()
-        .is_some_and(|movies| movies.remove(&(movie as usize)).is_some())
-    {
+    let closed = {
+        let mut guard = movies();
+        if let Some(map) = guard.as_mut() {
+            let was_skipped = map.remove(&(movie as usize));
+            let any_skipped = map.values().any(|&s| s);
+            (was_skipped, any_skipped)
+        } else {
+            (None, false)
+        }
+    };
+    if let (Some(was_skipped), any_skipped) = closed {
+        if was_skipped && !any_skipped && MODE.load(Ordering::Relaxed) == Mode::Boot as u8 {
+            victory_gpu::set_skip_all_movies(false);
+        }
         #[cfg(windows)]
         victory_gpu::streamline::bink_movie_closed();
     }

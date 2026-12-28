@@ -117,12 +117,37 @@ fn skips_movies_and_passes_the_rest_through() {
     assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
     assert_eq!(menu.frame_num, 120);
     close(menu_ptr, 0, 0, 0);
-    // With `boot`, a movie after the first one plays through the DLL.
+    // With `boot`, a zero-frame open must not consume the first-movie slot,
+    // skipping the first real movie sets skip_all_movies, and closing it clears it.
+    FIRST_SEEN.store(false, Ordering::Relaxed);
     bind(Mode::Boot, dll, "BinkWait", dll_wait);
+    let mut empty = movie(0, 0);
+    let empty_ptr: *mut Movie = &mut *empty;
+    assert_eq!(wait(empty_ptr, 0, 0, 0), 7);
+    assert!(!victory_gpu::skip_all_movies());
+    close(empty_ptr, 0, 0, 0);
+
+    let mut boot_logo = movie(450, 0);
+    let boot_ptr: *mut Movie = &mut *boot_logo;
+    assert_eq!(wait(boot_ptr, 0, 0, 0), 0);
+    assert_eq!(boot_logo.frame_num, 450);
+    assert!(victory_gpu::skip_all_movies());
+    // A zero-frame open while the boot logo is open must not clobber skip_all_movies.
+    let mut empty2 = movie(0, 0);
+    let empty2_ptr: *mut Movie = &mut *empty2;
+    assert_eq!(wait(empty2_ptr, 0, 0, 0), 7);
+    assert!(victory_gpu::skip_all_movies());
+    close(empty2_ptr, 0, 0, 0);
+    assert!(victory_gpu::skip_all_movies());
+    // Closing the skipped boot movie restores conversion draws before the next movie opens.
+    close(boot_ptr, 0, 0, 0);
+    assert!(!victory_gpu::skip_all_movies());
+
     let mut overlay = movie(217, 0);
     let overlay_ptr: *mut Movie = &mut *overlay;
     assert_eq!(wait(overlay_ptr, 0, 0, 0), 7);
     assert_eq!(overlay.frame_num, 1);
+    assert!(!victory_gpu::skip_all_movies());
     close(overlay_ptr, 0, 0, 0);
     // A null handle (a failed open) goes to the DLL.
     assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);

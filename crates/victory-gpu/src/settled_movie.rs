@@ -21,7 +21,7 @@ pub fn set_skip_all_movies(all: bool) {
 }
 
 /// Whether the process-wide skip-all-movies policy is enabled.
-pub(crate) fn skip_all_movies() -> bool {
+pub fn skip_all_movies() -> bool {
     SKIP_ALL_MOVIES.load(Ordering::Relaxed)
 }
 
