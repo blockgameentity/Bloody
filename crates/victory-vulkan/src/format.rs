@@ -165,6 +165,22 @@ pub fn view_format_compatible(image_format: vk::Format, view_format: vk::Format)
     }
 }
 
+/// Whether sampling a depth-only image in `image_format` with its `DEPTH`
+/// aspect returns the same normalized/float value in `.r` as the color SRV
+/// `view_format` (`D16_UNORM` <-> `R16_UNORM`, `D32_SFLOAT` <-> `R32_SFLOAT`).
+///
+/// Vulkan forbids creating an `R16_UNORM` or `R32_SFLOAT` color `VkImageView`
+/// on a depth image (`VUID-VkImageViewCreateInfo-image-01762`), so SRVs use
+/// the image's own `DEPTH`-aspect view directly. Storage views (`UAV`) on
+/// depth images are routed through `target::depth_twin` instead.
+pub fn depth_sampled_as_color(image_format: vk::Format, view_format: vk::Format) -> bool {
+    matches!(
+        (image_format, view_format),
+        (vk::Format::D16_UNORM, vk::Format::R16_UNORM)
+            | (vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT)
+    )
+}
+
 /// Whether `format` is an unsigned integer colour format (`*_UINT`), which
 /// Vulkan requires shaders to access through `OpTypeImage(%uint, ...)`.
 pub fn is_uint(format: vk::Format) -> bool {
@@ -382,6 +398,24 @@ mod tests {
             );
         }
         assert_eq!(from_console(u32::MAX), None);
+    }
+
+    #[test]
+    fn depth_sampled_as_color_allows_matching_float_unorm_srvs_only() {
+        assert!(depth_sampled_as_color(vk::Format::D16_UNORM, vk::Format::R16_UNORM));
+        assert!(depth_sampled_as_color(vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT));
+        // Integer reinterpretations, mismatched widths, and combined depth-stencil
+        // formats cannot be served by a plain DEPTH-aspect float/unorm sample.
+        assert!(!depth_sampled_as_color(vk::Format::D16_UNORM, vk::Format::R16_UINT));
+        assert!(!depth_sampled_as_color(vk::Format::D16_UNORM, vk::Format::R16_SFLOAT));
+        assert!(!depth_sampled_as_color(vk::Format::D16_UNORM, vk::Format::R32_SFLOAT));
+        assert!(!depth_sampled_as_color(vk::Format::D32_SFLOAT, vk::Format::R32_UINT));
+        assert!(!depth_sampled_as_color(vk::Format::D32_SFLOAT, vk::Format::R16_UNORM));
+        assert!(!depth_sampled_as_color(vk::Format::D24_UNORM_S8_UINT, vk::Format::R32_SFLOAT));
+        assert!(!depth_sampled_as_color(vk::Format::R16_UNORM, vk::Format::D16_UNORM));
+        // Direct color-cast compatibility stays false (VUID-VkImageViewCreateInfo-image-01762).
+        assert!(!view_format_compatible(vk::Format::D16_UNORM, vk::Format::R16_UNORM));
+        assert!(!view_format_compatible(vk::Format::D32_SFLOAT, vk::Format::R32_SFLOAT));
     }
 
     /// DXGI's numbers, from `dxgiformat.h`: the table is checked against the
