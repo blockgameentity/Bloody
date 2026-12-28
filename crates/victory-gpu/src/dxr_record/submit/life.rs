@@ -81,6 +81,70 @@ pub(in crate::dxr_record) fn due<F>(flights: &mut VecDeque<(u64, F)>, done: u64)
     gone
 }
 
+/// Summary of host structures detached from the live map by a release call.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct Released {
+    pub count: usize,
+    pub bytes: u64,
+    pub top_keys: Vec<u64>,
+}
+
+/// Removes structures in `start..end`, keeping their `Arc`s in `keep` until a
+/// subsequent submission retires and returning top-level keys whose GPU cells
+/// must be zeroed before `named` can drop them.
+pub(super) fn release_range<T>(
+    objects: &mut BTreeMap<u64, Arc<T>>,
+    start: u64,
+    end: u64,
+    keep: &mut Vec<Arc<T>>,
+    is_top: impl Fn(&T) -> bool,
+    bytes_of: impl Fn(&T) -> u64,
+) -> Released {
+    if start >= end {
+        return Released::default();
+    }
+    let keys: Vec<u64> = objects.range(start..end).map(|(&k, _)| k).collect();
+    detach_keys(objects, &keys, keep, is_top, bytes_of)
+}
+
+/// Removes structures matching `drop_key`, keeping their `Arc`s in `keep` until
+/// a subsequent submission retires.
+pub(super) fn release_where<T>(
+    objects: &mut BTreeMap<u64, Arc<T>>,
+    mut drop_key: impl FnMut(u64, &T) -> bool,
+    keep: &mut Vec<Arc<T>>,
+    is_top: impl Fn(&T) -> bool,
+    bytes_of: impl Fn(&T) -> u64,
+) -> Released {
+    let keys: Vec<u64> = objects
+        .iter()
+        .filter(|&(&k, o)| drop_key(k, o))
+        .map(|(&k, _)| k)
+        .collect();
+    detach_keys(objects, &keys, keep, is_top, bytes_of)
+}
+
+fn detach_keys<T>(
+    objects: &mut BTreeMap<u64, Arc<T>>,
+    keys: &[u64],
+    keep: &mut Vec<Arc<T>>,
+    is_top: impl Fn(&T) -> bool,
+    bytes_of: impl Fn(&T) -> u64,
+) -> Released {
+    let mut out = Released::default();
+    for &key in keys {
+        if let Some(obj) = objects.remove(&key) {
+            out.count += 1;
+            out.bytes = out.bytes.saturating_add(bytes_of(&obj));
+            if is_top(&obj) {
+                out.top_keys.push(key);
+            }
+            keep.push(obj);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +243,69 @@ mod tests {
         assert_eq!(objects[&2].0.len(), 1);
         objects.clear();
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn releasing_a_range_defers_drop_and_keeps_named_top_levels_until_cleared() {
+        struct Obj {
+            top: bool,
+            bytes: u64,
+        }
+        let blas = Arc::new(Obj { top: false, bytes: 1024 });
+        let tlas = Arc::new(Obj { top: true, bytes: 2048 });
+        let neighbor = Arc::new(Obj { top: false, bytes: 512 });
+        let (w_blas, w_tlas, w_neighbor) = (
+            Arc::downgrade(&blas),
+            Arc::downgrade(&tlas),
+            Arc::downgrade(&neighbor),
+        );
+        let mut objects = BTreeMap::from([
+            (0x1000u64, blas),
+            (0x2000u64, tlas.clone()),
+            (0x4000u64, neighbor),
+        ]);
+        let mut named = BTreeMap::from([(0x2000u64, tlas)]);
+        let mut keep = Vec::new();
+
+        // Empty/inverted range is a no-op.
+        assert_eq!(
+            release_range(&mut objects, 0x3000, 0x3000, &mut keep, |o| o.top, |o| o.bytes),
+            Released::default()
+        );
+        let rel = release_range(&mut objects, 0x1000, 0x3000, &mut keep, |o| o.top, |o| o.bytes);
+        assert_eq!(rel, Released { count: 2, bytes: 3072, top_keys: vec![0x2000] });
+        assert_eq!(objects.keys().copied().collect::<Vec<_>>(), [0x4000]);
+        assert!(w_blas.upgrade().is_some() && w_tlas.upgrade().is_some());
+
+        // Dropping the pending-release flight frees the BLAS, while the TLAS stays
+        // alive until its GPU cell clear is recorded.
+        keep.clear();
+        assert!(w_blas.upgrade().is_none());
+        assert!(w_tlas.upgrade().is_some());
+        assert!(w_neighbor.upgrade().is_some());
+
+        let clear = Arc::new(Publication::new(0x2000, None));
+        clear.written(false);
+        rename(&mut named, &[clear], &mut keep);
+        keep.clear();
+        assert!(w_tlas.upgrade().is_none() && named.is_empty());
+    }
+
+    #[test]
+    fn release_where_detaches_only_matching_entries() {
+        let mut objects = BTreeMap::from([
+            (0x100u64, Arc::new((false, 256u64))),
+            (0x200u64, Arc::new((true, 512u64))),
+        ]);
+        let mut keep = Vec::new();
+        let rel = release_where(
+            &mut objects,
+            |k, _| k == 0x100,
+            &mut keep,
+            |o| o.0,
+            |o| o.1,
+        );
+        assert_eq!(rel, Released { count: 1, bytes: 256, top_keys: Vec::new() });
+        assert_eq!(objects.keys().copied().collect::<Vec<_>>(), [0x200]);
     }
 }

@@ -168,6 +168,41 @@ impl Store {
         self.slabs.iter().map(Suballoc::used).sum()
     }
 
+    /// Removes the structure at `title` and retires its storage after `at` (or
+    /// its last recorded use, whichever is later).
+    pub fn release(&mut self, title: u64, at: u64) -> bool {
+        let Some(old) = self.structures.remove(&title) else { return false };
+        self.give_back(old.place, old.used_at.max(at));
+        true
+    }
+
+    /// Removes every structure whose title address lies in `start..end` and
+    /// retires its storage after `at` (or its last recorded use).
+    pub fn release_range(&mut self, start: u64, end: u64, at: u64) -> usize {
+        if start >= end {
+            return 0;
+        }
+        let keys: Vec<u64> = self.structures.range(start..end).map(|(&k, _)| k).collect();
+        for &k in &keys {
+            if let Some(old) = self.structures.remove(&k) {
+                self.give_back(old.place, old.used_at.max(at));
+            }
+        }
+        keys.len()
+    }
+
+    /// Removes every structure whose title address is no longer live according
+    /// to `is_live` and retires its storage after `at`.
+    pub fn release_stale(&mut self, is_live: impl Fn(u64) -> bool, at: u64) -> usize {
+        let keys: Vec<u64> = self.structures.keys().copied().filter(|&k| !is_live(k)).collect();
+        for &k in &keys {
+            if let Some(old) = self.structures.remove(&k) {
+                self.give_back(old.place, old.used_at.max(at));
+            }
+        }
+        keys.len()
+    }
+
     /// Decides and places the build of `job` (its host result size `size`),
     /// recorded under timeline value `at`.
     pub fn build(&mut self, job: &Job, size: u64, at: u64) -> Option<(BuildKind, Place)> {
@@ -279,7 +314,7 @@ fn answer_compacted(element: &Element, size: u64) {
         return;
     }
     let Some(posts) = dxr::title_bytes(element.postbuild_descs, dxr::POSTBUILD_DESC_BYTES * n) else { return };
-    for post in posts.chunks_exact(dxr::POSTBUILD_DESC_BYTES) {
+    for post in posts.as_chunks::<{ dxr::POSTBUILD_DESC_BYTES }>().0 {
         let slot = u64::from_le_bytes(post[0..8].try_into().unwrap());
         let kind = u32::from_le_bytes(post[8..12].try_into().unwrap());
         if kind == dxr::COMPACTED_SIZE && dxr::title_bytes(slot, 8).is_some() {

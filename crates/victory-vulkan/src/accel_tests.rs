@@ -155,3 +155,25 @@ fn a_trace_is_ordered_after_the_build_and_the_build_after_its_inputs() {
     assert!(!orders(&broken(BEFORE, |_, a| *a = Access::ACCELERATION_STRUCTURE_WRITE_KHR),
         (Stage::COMPUTE_SHADER, Access::SHADER_STORAGE_WRITE), input));
 }
+
+/// Copies execute in `ACCELERATION_STRUCTURE_COPY_KHR`, not `BUILD_KHR`:
+/// prove build -> copy -> shader trace and copy -> compacted-size query are
+/// ordered in the same submission.
+#[test]
+fn a_copy_is_ordered_between_build_and_shader_reads() {
+    let built = (Stage::ACCELERATION_STRUCTURE_BUILD_KHR, Access::ACCELERATION_STRUCTURE_WRITE_KHR);
+    let copied = (Stage::ACCELERATION_STRUCTURE_COPY_KHR, Access::ACCELERATION_STRUCTURE_WRITE_KHR);
+    let copy_read = (Stage::ACCELERATION_STRUCTURE_COPY_KHR, Access::ACCELERATION_STRUCTURE_READ_KHR);
+    assert!(orders(&BEFORE_COPY, built, copy_read));
+    assert!(orders(&BEFORE_COPY, copied, copy_read));
+    for stage in [Stage::COMPUTE_SHADER, Stage::FRAGMENT_SHADER, Stage::ACCELERATION_STRUCTURE_BUILD_KHR] {
+        let read = (stage, Access::ACCELERATION_STRUCTURE_READ_KHR);
+        assert!(orders(&AFTER_COPY, copied, read), "{stage:?}");
+        assert!(orders(&AFTER_BUILD_OR_COPY, built, read), "{stage:?}");
+        assert!(orders(&AFTER_BUILD_OR_COPY, copied, read), "{stage:?}");
+    }
+    // `AFTER` alone must NOT claim to cover a `COPY_KHR` source.
+    assert!(!orders(&AFTER, copied, (Stage::COMPUTE_SHADER, Access::ACCELERATION_STRUCTURE_READ_KHR)));
+    // `BEFORE` alone must NOT claim to cover a `COPY_KHR` destination.
+    assert!(!orders(&BEFORE, built, copy_read));
+}

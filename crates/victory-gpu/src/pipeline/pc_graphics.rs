@@ -198,15 +198,158 @@ fn effective_shaders_slice(
     swapped_any.then_some(out)
 }
 
-/// Returns `true` if Ray Tracing is disabled and `shaders` contains an RT compute shader.
-pub(crate) fn is_rt_shader_skipped(shaders: &[Arc<Shader>]) -> bool {
-    if raytracing_enabled() {
+/// `VICTORY_RT_FAMILIES` family filter bits (`docs/rt-plan.md` section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtFamily {
+    Shadows,
+    Gi,
+    Reflections,
+    Particles,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RtFamilies(u8);
+
+impl RtFamilies {
+    pub const NONE: Self = Self(0);
+    pub const SHADOWS: Self = Self(1 << 0);
+    pub const GI: Self = Self(1 << 1);
+    pub const REFLECTIONS: Self = Self(1 << 2);
+    pub const PARTICLES: Self = Self(1 << 3);
+    pub const ALL: Self = Self(0b1111);
+
+    pub const fn contains(self, family: RtFamily) -> bool {
+        let bit = match family {
+            RtFamily::Shadows => Self::SHADOWS.0,
+            RtFamily::Gi => Self::GI.0,
+            RtFamily::Reflections => Self::REFLECTIONS.0,
+            RtFamily::Particles => Self::PARTICLES.0,
+        };
+        self.0 & bit != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Parses `VICTORY_RT_FAMILIES=shadows,gi,reflections,particles` (unset or
+/// empty enables all families when host RT is active).
+pub fn parse_rt_families(value: Option<&str>) -> RtFamilies {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return RtFamilies::ALL;
+    };
+    let mut bits = 0u8;
+    for token in raw.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        match token.as_str() {
+            "" => {}
+            "all" => bits |= RtFamilies::ALL.0,
+            "none" | "off" | "0" => return RtFamilies::NONE,
+            "shadows" => bits |= RtFamilies::SHADOWS.0,
+            "gi" => bits |= RtFamilies::GI.0,
+            "reflections" => bits |= RtFamilies::REFLECTIONS.0,
+            "particles" => bits |= RtFamilies::PARTICLES.0,
+            other => tracing::warn!(family = other, "unknown VICTORY_RT_FAMILIES entry ignored"),
+        }
+    }
+    RtFamilies(bits)
+}
+
+/// Active `VICTORY_RT_FAMILIES` filter (default all when host RT is active).
+pub fn rt_families() -> RtFamilies {
+    static FAMILIES: std::sync::OnceLock<RtFamilies> = std::sync::OnceLock::new();
+    *FAMILIES.get_or_init(|| parse_rt_families(std::env::var("VICTORY_RT_FAMILIES").ok().as_deref()))
+}
+
+/// Classifies an RT compute shader name into its `VICTORY_RT_FAMILIES` bucket.
+pub fn rt_family_of(name: &str) -> Option<RtFamily> {
+    if name.contains("CS_RTShadowTrace")
+        || name.contains("CS_RTDistantShadowTrace")
+        || name.contains("CS_TraceShadowRays")
+        || name.contains("CS_RaytraceShadows")
+        || name.contains("CS_LaserLightShadowRaytracing")
+        || name.contains("IrradianceCache_ShadowTrace")
+    {
+        Some(RtFamily::Shadows)
+    } else if name.contains("CS_ScreenProbes_TraceRays")
+        || name.contains("CS_DeferredGather")
+        || name.contains("CS_FinalGather")
+        || name.contains("GatherVBuffer")
+        || name.contains("GatherAlphaVBuffer")
+    {
+        Some(RtFamily::Gi)
+    } else if name.contains("CS_PPR_Raytrace") || name.contains("CS_RaytracingResolve") {
+        Some(RtFamily::Reflections)
+    } else if name.contains("CS_CollisionRaytraced") {
+        Some(RtFamily::Particles)
+    } else {
+        None
+    }
+}
+
+/// Whether `hash` (16 hex digits) has a ray-query substitution table
+/// (`rt_sites::SHADOW32` or `rt_sites::cut::listed::VERIFIED`).
+pub fn is_tabled_rt_shader(hash: &str) -> bool {
+    let Ok(ours) = u64::from_str_radix(hash, 16) else {
+        return false;
+    };
+    victory_shader::rt_sites::of(ours).is_some()
+        || victory_shader::rt_sites::cut::listed::VERIFIED
+            .iter()
+            .any(|&(_, _, h)| h == ours)
+}
+
+/// Whether host RT ray-query execution is active on this device (tier T0):
+/// `VICTORY_HOST_RT=1`, `VICTORY_BVH_RAY_QUERY=1`, and the device exposes both
+/// `VK_KHR_acceleration_structure` and `VK_KHR_ray_query`.
+pub fn host_rt_query_active() -> bool {
+    if !crate::dxr_host::enabled() || !victory_shader::emit::bvh_ray_query() {
         return false;
     }
+    crate::record::shared_if_open().is_some_and(|q| {
+        let rt = q.device().extensions.ray_tracing;
+        rt.acceleration_structure && rt.ray_query
+    })
+}
+
+fn rt_shader_skipped_with(
+    hash: &str,
+    name: &str,
+    rt_on: bool,
+    host_rt_query: bool,
+    families: RtFamilies,
+) -> bool {
+    if !host_rt_query {
+        return !rt_on && is_skipped_when_rt_off(name);
+    }
+    if is_bvh_skinning_name(name) {
+        return families.is_empty();
+    }
+    if let Some(family) = rt_family_of(name)
+        && !families.contains(family)
+    {
+        return true;
+    }
+    if is_tabled_rt_shader(hash) {
+        return false;
+    }
+    !rt_on && is_skipped_when_rt_off(name)
+}
+
+/// Returns `true` if `shaders` contains an RT compute shader that should be
+/// skipped under the active RT policy. When `VICTORY_HOST_RT` is off (or the
+/// device/switch lacks ray query), preserves the exact legacy skip behavior.
+pub(crate) fn is_rt_shader_skipped(shaders: &[Arc<Shader>]) -> bool {
+    let rt_on = raytracing_enabled();
+    let host_rt_query = host_rt_query_active();
+    if rt_on && !host_rt_query {
+        return false;
+    }
+    let families = if host_rt_query { rt_families() } else { RtFamilies::ALL };
     shaders.iter().any(|s| {
         s.stage == "compute"
             && victory_shaders::names::name_of(s.hash())
-                .is_some_and(|name| is_skipped_when_rt_off(&name))
+                .is_some_and(|name| rt_shader_skipped_with(s.hash(), &name, rt_on, host_rt_query, families))
     })
 }
 
@@ -316,5 +459,64 @@ mod tests {
         assert!(!raytracing_enabled());
         set_raytracing_enabled(true);
         assert!(raytracing_enabled());
+    }
+
+    #[test]
+    fn rt_families_and_host_rt_query_lift_tabled_shaders() {
+        let _serial = crate::test_serial::lock();
+        assert_eq!(parse_rt_families(None), RtFamilies::ALL);
+        assert_eq!(parse_rt_families(Some("")), RtFamilies::ALL);
+        assert_eq!(parse_rt_families(Some("all")), RtFamilies::ALL);
+        assert_eq!(parse_rt_families(Some("none")), RtFamilies::NONE);
+        assert_eq!(parse_rt_families(Some("off")), RtFamilies::NONE);
+        assert_eq!(parse_rt_families(Some("0")), RtFamilies::NONE);
+        let subset = parse_rt_families(Some("Shadows, gi, unknown"));
+        assert!(subset.contains(RtFamily::Shadows));
+        assert!(subset.contains(RtFamily::Gi));
+        assert!(!subset.contains(RtFamily::Reflections));
+        assert!(!subset.contains(RtFamily::Particles));
+
+        assert_eq!(rt_family_of("rtdirectionalshadows:CS_RTShadowTrace32HQ"), Some(RtFamily::Shadows));
+        assert_eq!(rt_family_of("indirect_light_probes:CS_IrradianceCache_ShadowTrace"), Some(RtFamily::Shadows));
+        assert_eq!(rt_family_of("indirect_diffuse_lighting:CS_ScreenProbes_TraceRays_BVH_Shared"), Some(RtFamily::Gi));
+        assert_eq!(rt_family_of("indirect_diffuse_lighting:CS_DeferredGather_Shared"), Some(RtFamily::Gi));
+        assert_eq!(rt_family_of("indirect_diffuse_lighting:CS_PPR_Raytrace"), Some(RtFamily::Reflections));
+        assert_eq!(rt_family_of("standard_vehicle:CS_RaytracingResolve"), Some(RtFamily::Reflections));
+        assert_eq!(rt_family_of("GpuParticleCollision:CS_CollisionRaytraced"), Some(RtFamily::Particles));
+        assert_eq!(rt_family_of("CS_Lighting_Tiled"), None);
+
+        // One real tabled hash from `rt_sites::SHADOW32[0]` and one from `listed::VERIFIED[0]`.
+        let shadow_hash = format!("{:016x}", victory_shader::rt_sites::SHADOW32[0].ours);
+        let gi_hash = format!("{:016x}", victory_shader::rt_sites::cut::listed::VERIFIED[1].2);
+        let untabled_hash = "000000000000dead";
+        assert!(is_tabled_rt_shader(&shadow_hash));
+        assert!(is_tabled_rt_shader(&gi_hash));
+        assert!(!is_tabled_rt_shader(untabled_hash));
+        assert!(!is_tabled_rt_shader("not-hex"));
+
+        let shadow_name = "rtdirectionalshadows:CS_RTShadowTrace32HQ";
+        let gi_name = "indirect_diffuse_lighting:CS_DeferredGather_Shared";
+        let resolve_name = "standard_vehicle:CS_RaytracingResolve";
+        let skin_name = "bvh_skinning:CSComputeSkinningRigidVelocity";
+
+        // Host RT off: exact legacy behavior regardless of `families`.
+        assert!(rt_shader_skipped_with(&shadow_hash, shadow_name, false, false, RtFamilies::ALL));
+        assert!(!rt_shader_skipped_with(&shadow_hash, shadow_name, true, false, RtFamilies::NONE));
+
+        // Host RT + ray query active: tabled shaders un-skipped when their family is on.
+        assert!(!rt_shader_skipped_with(&shadow_hash, shadow_name, false, true, RtFamilies::ALL));
+        assert!(rt_shader_skipped_with(&shadow_hash, shadow_name, false, true, parse_rt_families(Some("gi"))));
+        assert!(rt_shader_skipped_with(&shadow_hash, shadow_name, true, true, parse_rt_families(Some("gi"))));
+        assert!(!rt_shader_skipped_with(&gi_hash, gi_name, false, true, parse_rt_families(Some("gi"))));
+        assert!(rt_shader_skipped_with(&gi_hash, gi_name, true, true, parse_rt_families(Some("shadows"))));
+
+        // Non-tabled resolve shader respects family filter and legacy rt_on gate.
+        assert!(rt_shader_skipped_with(untabled_hash, resolve_name, false, true, RtFamilies::ALL));
+        assert!(!rt_shader_skipped_with(untabled_hash, resolve_name, true, true, RtFamilies::ALL));
+        assert!(rt_shader_skipped_with(untabled_hash, resolve_name, true, true, parse_rt_families(Some("shadows"))));
+
+        // BVH skinning stays active while any RT family is enabled under host RT.
+        assert!(!rt_shader_skipped_with(untabled_hash, skin_name, false, true, parse_rt_families(Some("shadows"))));
+        assert!(rt_shader_skipped_with(untabled_hash, skin_name, false, true, RtFamilies::NONE));
     }
 }

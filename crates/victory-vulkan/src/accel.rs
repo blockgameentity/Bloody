@@ -236,7 +236,10 @@ pub fn build_sizes(
 const BEFORE: Barrier = Barrier::MemoryScoped {
     src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
     dst_stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
-    src_access: vk::AccessFlags2::MEMORY_WRITE,
+    src_access: vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::MEMORY_WRITE.as_raw()
+            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+    ),
     dst_access: vk::AccessFlags2::from_raw(
         vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw()
             | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw()
@@ -244,10 +247,50 @@ const BEFORE: Barrier = Barrier::MemoryScoped {
     ),
 };
 
+/// Earlier builds, copies, and memory writes made visible to an
+/// acceleration-structure copy (`ACCELERATION_STRUCTURE_COPY_KHR`).
+const BEFORE_COPY: Barrier = Barrier::MemoryScoped {
+    src_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+    dst_stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
+    src_access: vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::MEMORY_WRITE.as_raw()
+            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+    ),
+    dst_access: vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw()
+            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+    ),
+};
+
 /// The structures written, made visible to a ray query, a later build or copy
 /// that reads them, and the compacted-size write.
 const AFTER: Barrier = Barrier::MemoryScoped {
     src_stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR,
+    dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+    src_access: vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+    dst_access: vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw() | vk::AccessFlags2::MEMORY_READ.as_raw(),
+    ),
+};
+
+/// A copied structure made visible to ray queries in compute/graphics shaders,
+/// later builds/copies, and compacted-size queries.
+const AFTER_COPY: Barrier = Barrier::MemoryScoped {
+    src_stage: vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR,
+    dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
+    src_access: vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+    dst_access: vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR.as_raw() | vk::AccessFlags2::MEMORY_READ.as_raw(),
+    ),
+};
+
+/// Structures written by either a build or a copy, made visible to
+/// compacted-size property writes and subsequent shaders.
+const AFTER_BUILD_OR_COPY: Barrier = Barrier::MemoryScoped {
+    src_stage: vk::PipelineStageFlags2::from_raw(
+        vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
+            | vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_COPY_KHR.as_raw(),
+    ),
     dst_stage: vk::PipelineStageFlags2::ALL_COMMANDS,
     src_access: vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
     dst_access: vk::AccessFlags2::from_raw(
@@ -370,10 +413,10 @@ pub fn record(commands: &CommandBuffer<'_>, command: &AccelCommand) -> bool {
         }
         AccelCommand::Copy { src, dst, mode } => {
             let info = vk::CopyAccelerationStructureInfoKHR::default().src(*src).dst(*dst).mode(*mode);
-            commands.barrier(&[BEFORE]);
+            commands.barrier(&[BEFORE_COPY]);
             // SAFETY: as above; both structures are the caller's.
             unsafe { loader.cmd_copy_acceleration_structure(raw, &info) };
-            commands.barrier(&[AFTER]);
+            commands.barrier(&[AFTER_COPY]);
         }
         AccelCommand::CompactedSizes { structures, pool, first, dst, offset, stride } => {
             if structures.is_empty() {
@@ -381,7 +424,7 @@ pub fn record(commands: &CommandBuffer<'_>, command: &AccelCommand) -> bool {
             }
             let n = structures.len() as u32;
             let device = commands.device();
-            commands.barrier(&[AFTER]);
+            commands.barrier(&[AFTER_BUILD_OR_COPY]);
             // SAFETY: a pool of `ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR`
             // queries with `first + n` slots (the caller's), reset before it
             // is written, outside a pass; `dst` holds `n` results at `offset`.
@@ -465,8 +508,10 @@ impl Device {
     pub fn accel_scratch_alignment(&self) -> Option<u64> {
         self.accel()?;
         let mut props = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-        let mut info = vk::PhysicalDeviceProperties2::default();
-        info.p_next = std::ptr::from_mut(&mut props).cast();
+        let mut info = vk::PhysicalDeviceProperties2 {
+            p_next: std::ptr::from_mut(&mut props).cast(),
+            ..Default::default()
+        };
         // SAFETY: live adapter and a local chain of output structures.
         unsafe {
             self.instance()

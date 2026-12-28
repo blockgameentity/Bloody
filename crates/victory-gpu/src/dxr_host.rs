@@ -192,8 +192,12 @@ pub(crate) enum C {
     InstanceBuildsRead,
     InstanceFrames,
     InstanceTallyBad,
+    /// Host structures retired due to title allocation release tracking, and
+    /// their storage bytes queued for reclamation.
+    Released,
+    ReleasedBytes,
 }
-const NAMES: [&str; 28] = [
+const NAMES: [&str; 30] = [
     "prebuild_top",
     "prebuild_bottom",
     "prebuild_refused",
@@ -222,8 +226,10 @@ const NAMES: [&str; 28] = [
     "instance_builds_read",
     "instance_frames",
     "instance_tally_bad",
+    "released",
+    "released_bytes",
 ];
-static COUNTS: [AtomicU64; 28] = [const { AtomicU64::new(0) }; 28];
+static COUNTS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
 
 pub(crate) fn count(c: C, n: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -314,7 +320,12 @@ extern "win64" fn build(this: *mut c_void, list: *mut c_void, n: u32, descs: *co
         count(C::Unreadable, 1);
         return;
     };
-    let elements: Vec<dxr::Element> = bytes.chunks_exact(dxr::ELEMENT_BYTES).filter_map(dxr::Element::parse).collect();
+    let elements: Vec<dxr::Element> = bytes
+        .as_chunks::<{ dxr::ELEMENT_BYTES }>()
+        .0
+        .iter()
+        .filter_map(|b| dxr::Element::parse(b))
+        .collect();
     count(C::BuildElements, elements.len() as u64);
     let jobs = elements
         .iter()
@@ -335,7 +346,12 @@ extern "win64" fn rehydrate(this: *mut c_void, list: *mut c_void, n: u32, descs:
         count(C::Unreadable, 1);
         return 0;
     };
-    let elements: Vec<Rehydrate> = bytes.chunks_exact(REHYDRATE_BYTES).filter_map(Rehydrate::parse).collect();
+    let elements: Vec<Rehydrate> = bytes
+        .as_chunks::<REHYDRATE_BYTES>()
+        .0
+        .iter()
+        .filter_map(|b| Rehydrate::parse(b))
+        .collect();
     count(C::RehydrateElements, elements.len() as u64);
     let jobs = elements.iter().filter(|e| e.dest != 0).map(|e| (e.dest, job(e.dest, &e.inputs, 0, 0, true))).collect();
     crate::dxr_record::builds(list as usize, jobs, &[]);

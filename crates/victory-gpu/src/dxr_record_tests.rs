@@ -139,3 +139,33 @@ fn top_level_lookup_keeps_the_device_address_through_updates_only() {
     s.build(&make(vk::BuildAccelerationStructureModeKHR::BUILD), 4096, 3).unwrap();
     assert_eq!(s.top_level(0x3000_0000).map(|t| t.device), Some(0), "a new build is a new object");
 }
+
+#[test]
+fn releasing_title_ranges_defers_free_until_retire() {
+    let mut s = Store::default();
+    s.build(&job(0x1000_0000, 0, 3, 0), 1024, 3).unwrap();
+    s.build(&job(0x1000_1000, 0, 3, 0), 2048, 5).unwrap();
+    s.build(&job(0x1000_4000, 0, 3, 0), 512, 2).unwrap();
+    assert_eq!(s.used(), 1024 + 2048 + 512);
+    // Range is half-open: [0x1000_0000, 0x1000_4000) drops first two, keeps third.
+    assert_eq!(s.release_range(0x1000_4000, 0x1000_4000, 10), 0);
+    assert_eq!(s.release_range(0x1000_0000, 0x1000_4000, 4), 2);
+    assert!(!s.structures.contains_key(&0x1000_0000));
+    assert!(!s.structures.contains_key(&0x1000_1000));
+    assert!(s.structures.contains_key(&0x1000_4000));
+    // First used_at 3, released at 4 -> still held at 3, freed at 4.
+    s.retire(3);
+    assert_eq!(s.used(), 1024 + 2048 + 512);
+    s.retire(4);
+    assert_eq!(s.used(), 2048 + 512);
+    // Second had used_at 5 > release at 4 -> freed only at 5.
+    s.retire(5);
+    assert_eq!(s.used(), 512);
+    // Single release and stale sweep.
+    assert!(!s.release(0x9999_0000, 6));
+    assert_eq!(s.release_stale(|a| a == 0x1000_4000, 6), 0);
+    assert_eq!(s.release_stale(|_| false, 7), 1);
+    assert!(s.structures.is_empty());
+    s.retire(7);
+    assert_eq!(s.used(), 0);
+}

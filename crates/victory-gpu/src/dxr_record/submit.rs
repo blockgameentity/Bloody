@@ -7,7 +7,7 @@ use super::tally::{Holds, REASONS, Tally, Totals};
 use super::{BuildPlan, C, CopyMode, count};
 use ash::vk;
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use victory_vulkan::{
     accel::{self, AccelCommand, Build, Operation, PlacedStructure, Work},
@@ -41,8 +41,11 @@ impl Pending {
 
 mod compact;
 mod prepared;
+mod release;
 use prepared::Prepared;
 pub(super) mod life;
+#[allow(unused_imports)] // Re-exported for `heap_roots::on_import_retired` (outside SW-03 scope) and tests.
+pub(crate) use release::{release_range, release_ranges, release_unmapped};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 struct Object {
     built: AtomicBool,
@@ -72,6 +75,11 @@ struct State {
     named: BTreeMap<u64, Arc<Object>>,
     /// Never freed: an abandoned submission may have written a cell.
     pinned: Vec<Arc<Object>>,
+    /// Detached by title release tracking; drained into the next submission's flight.
+    pending_release: Vec<Arc<Object>>,
+    /// Released top-level keys waiting for a GPU `Publish { value: 0 }` cell clear.
+    pending_clears: BTreeSet<u64>,
+    last_unmaps_seen: u64,
     flights: VecDeque<(u64, Flight)>,
     totals: Totals,
     pipelines: Option<Arc<Decoders<'static>>>,
@@ -125,6 +133,7 @@ pub(crate) fn retire(done: u64) {
                 }
             }
         }
+        release::sweep_unmapped(s);
         s.totals.report(&before);
         s.pool.trim();
     }
@@ -429,6 +438,7 @@ impl Submission {
             }
         }
         life::drop_unbuilt(&mut self.changes, |o| o.built.load(Ordering::Relaxed));
+        self.flight.keep.append(&mut state.pending_release);
         life::replace(&mut state.objects, self.changes, &mut self.flight.keep);
         life::rename(&mut state.named, &self.publications, &mut self.flight.keep);
         count(C::InstanceBuilds, self.flight.tallies.iter().filter(|t| t.was_recorded()).count() as u64);
@@ -456,6 +466,14 @@ fn pending(command: &Command) -> Option<&Pending> {
 pub(crate) fn prepare(d: &'static Device, streams: &mut [Stream]) -> Option<Submission> {
     let mut batch = Submission::default();
     let mut touched = false;
+    if let Some(first) = streams.first_mut() {
+        let mut clears = release::take_clears(d, &mut batch);
+        if !clears.is_empty() {
+            touched = true;
+            clears.extend(std::mem::take(first).into_commands());
+            *first = Stream::from_commands(clears);
+        }
+    }
     for stream in streams {
         if !stream.commands().iter().any(|c| pending(c).is_some()) {
             continue;
