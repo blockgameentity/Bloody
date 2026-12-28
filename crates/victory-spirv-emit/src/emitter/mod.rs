@@ -105,6 +105,8 @@ mod guard_dyn_match;
 pub(crate) mod guard_dyn_coalesce;
 mod guard_row_share;
 pub(crate) mod guard_range_coalesce;
+pub(crate) mod ptr_guard_hoist;
+mod ptr_guard_hoist_cfg;
 mod guard_range_facts;
 mod guard_range_share;
 mod guard_spv;

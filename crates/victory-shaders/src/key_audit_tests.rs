@@ -152,6 +152,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_PSB_LOAD_HOIST",
         "VICTORY_GUARD_ROW_SHARE",
         "VICTORY_GUARD_RANGE_COALESCE",
+        "VICTORY_PTR_GUARD_HOIST",
         "VICTORY_RESOLVE_HOIST",
         "VICTORY_LCA_HOIST",
         "VICTORY_LCA_LOAD_HOIST",

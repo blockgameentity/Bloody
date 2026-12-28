@@ -252,7 +252,6 @@ impl FastGate {
     pub(super) fn top_slice(&self) -> &[u32] { &self.top }
     #[cfg(test)]
     pub(super) fn end_slice(&self) -> &[u32] { &self.end }
-    #[cfg(test)]
     pub(super) fn peak_slice(&self) -> &[u32] { &self.peak }
 
     #[inline]

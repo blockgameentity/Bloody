@@ -67,30 +67,41 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
 pub(super) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let mut cur = bytes.to_vec();
     let mut stats = Stats::default();
+    let base_peak = region_fuse::module_peak_dwords(&cur);
+    let within_cap = |cand: Vec<u8>| -> Option<Vec<u8>> {
+        let cleaned = super::guard_coalesce::pure_dce(&cand).unwrap_or(cand);
+        (base_peak == 0 || region_fuse::module_peak_dwords(&cleaned) <= base_peak).then_some(cleaned)
+    };
     for _ in 0..MAX_ROUNDS {
         let before = stats.total();
         if let Some((next, n)) = uc_cse::fold_op_image_sampled(&cur) {
             cur = next;
             stats.op_image_folded += n;
         }
-        if let Some((next, n)) = uc_cse::hoist_both_arms(&cur) {
-            cur = next;
+        if let Some((next, n)) = uc_cse::hoist_both_arms(&cur)
+            && let Some(ok) = within_cap(next)
+        {
+            cur = ok;
             stats.both_arms_hoisted += n;
         }
         if let Some((next, n)) = dom_facts::run(&cur) {
             cur = next;
             stats.facts_folded += n;
         }
-        if let Some((next, n)) = region_fuse::run(&cur) {
+        if let Some((next, n)) = region_fuse::run(&cur, base_peak) {
             cur = next;
             stats.regions_fused += n;
         }
-        if let Some((next, n)) = uc_cse::cse_dom_uc_and_image(&cur) {
-            cur = next;
+        if let Some((next, n)) = uc_cse::cse_dom_uc_and_image(&cur)
+            && let Some(ok) = within_cap(next)
+        {
+            cur = ok;
             stats.dom_uc_eliminated += n;
         }
-        if let Some((next, n)) = guarded_psb::run(&cur) {
-            cur = next;
+        if let Some((next, n)) = guarded_psb::run(&cur)
+            && let Some(ok) = within_cap(next)
+        {
+            cur = ok;
             stats.guarded_psb_saved += n;
         }
         if stats.total() == before {

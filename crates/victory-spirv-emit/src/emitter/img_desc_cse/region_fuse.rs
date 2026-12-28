@@ -16,6 +16,7 @@ use super::super::guard_spv::{
     OP_SWITCH, def_id, find_functions, is_id_annotation, ops_of, rewrite_values, scan_meta,
     to_bytes, to_words,
 };
+use super::super::hoist_gate::{Gate, Widths};
 use super::region_fuse_flow::{
     Effect, FnState, OP_ACCESS_CHAIN, OP_CONVERT_U_TO_PTR, OP_IN_BOUNDS_ACCESS_CHAIN, OP_PHI,
     OP_SAMPLED_IMAGE, OP_TYPE_POINTER, OP_VARIABLE, Selection, commute,
@@ -23,10 +24,50 @@ use super::region_fuse_flow::{
 
 const MAX_BETWEEN: usize = 160;
 
-pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+fn is_image_sample_op(op: u32) -> bool {
+    // OpImageSample{,Dref,Proj*}{Implicit,Explicit}Lod (87..=94),
+    // OpImageFetch (95), OpImageGather (96), OpImageDrefGather (97).
+    matches!(op, 87..=97)
+}
+
+pub(super) fn module_peak_dwords(bytes: &[u8]) -> u32 {
+    let Some((w, insts)) = to_words(bytes) else { return 0 };
+    let widths = Widths::of(&w, &insts);
+    let mut best = 0u32;
+    for (fs, fe) in find_functions(&insts) {
+        let Some(cfg) = super::super::guard_spv::build_cfg(&w, &insts, fs + 1, fe) else {
+            continue;
+        };
+        let n = cfg.blocks.len();
+        let mut preds = vec![Vec::new(); n];
+        for u in 0..n {
+            if cfg.reachable[u] {
+                for &v in &cfg.succs[u] {
+                    preds[v].push(u);
+                }
+            }
+        }
+        let blocks: Vec<(u32, Vec<&[u32]>)> = cfg
+            .blocks
+            .iter()
+            .map(|&(lbl, bs, be)| {
+                let s = insts[bs + 1..be].iter().map(|i| &w[i.at..i.at + i.len]).collect();
+                (lbl, s)
+            })
+            .collect();
+        let views: Vec<(u32, _)> = blocks.iter().map(|(l, s)| (*l, s.iter().copied())).collect();
+        let gate = Gate::new(&widths, &views, preds, None);
+        best = best.max(gate.cap());
+    }
+    best
+}
+
+pub(super) fn run(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8>, usize)> {
     let (mut w, insts) = to_words(bytes)?;
     let meta = scan_meta(&w, &insts);
+    let widths = Widths::of(&w, &insts);
     let (mut classes, mut pointers) = (HashMap::new(), HashMap::new());
+    let mut type_words: HashMap<u32, u32> = HashMap::new();
     for &i in &insts {
         let o = ops_of(&w, i);
         match i.op {
@@ -36,6 +77,23 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 _ = pointers.insert(o[1], (o[0], Some(o[2])));
             }
             OP_CONVERT_U_TO_PTR if o.len() >= 2 => _ = pointers.insert(o[1], (o[0], None)),
+            x if x == victory_spirv::ops::Op::TypeBool as u32 && !o.is_empty() => {
+                type_words.insert(o[0], 1);
+            }
+            x if (x == victory_spirv::ops::Op::TypeInt as u32
+                || x == victory_spirv::ops::Op::TypeFloat as u32)
+                && o.len() >= 2 =>
+            {
+                type_words.insert(o[0], o[1].div_ceil(32));
+            }
+            x if x == victory_spirv::ops::Op::TypeVector as u32 && o.len() >= 3 => {
+                let elem = type_words.get(&o[1]).copied().unwrap_or(1);
+                type_words.insert(o[0], elem * o[2]);
+            }
+            x if x == victory_spirv::ops::Op::TypeStruct as u32 && o.len() >= 2 => {
+                let sum = o[1..].iter().map(|t| type_words.get(t).copied().unwrap_or(0)).sum();
+                type_words.insert(o[0], sum);
+            }
             _ => {}
         }
     }
@@ -44,7 +102,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut lost = HashSet::new();
     for (start, end) in find_functions(&insts) {
         let mut f = FnState::read(&mut w, &insts[start..end], meta.glsl_id, &classes, &pointers);
-        let n = f.fuse_all();
+        let n = f.fuse_all(&widths, &type_words);
         if n == 0 || f.failed {
             continue;
         }
@@ -66,16 +124,78 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             cleaned.extend_from_slice(&fw[i.at..i.at + i.len]);
         }
     }
-    Some((to_bytes(&cleaned), fused))
+    let out_bytes = to_bytes(&cleaned);
+    if max_peak > 0 && module_peak_dwords(&out_bytes) > max_peak {
+        return None;
+    }
+    Some((out_bytes, fused))
 }
 
 impl FnState<'_> {
-    fn fuse_all(&mut self) -> usize {
+    fn compute_peaks(&self, widths: &Widths) -> Option<(Vec<u32>, u32)> {
+        let n = self.blocks.len();
+        if n == 0 {
+            return None;
+        }
+        let mut live_idx = vec![usize::MAX; n];
+        let mut live_blocks = Vec::with_capacity(n);
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            if !blk.dead {
+                live_idx[bi] = live_blocks.len();
+                live_blocks.push(bi);
+            }
+        }
+        let m = live_blocks.len();
+        if m == 0 {
+            return None;
+        }
+        let mut preds = vec![Vec::new(); m];
+        for (li, &bi) in live_blocks.iter().enumerate() {
+            if let Some(ps) = self.preds.get(&self.blocks[bi].label) {
+                for &p in ps {
+                    if p < n && live_idx[p] != usize::MAX {
+                        preds[li].push(live_idx[p]);
+                    }
+                }
+            }
+        }
+        let views_data: Vec<(u32, Vec<&[u32]>)> = live_blocks
+            .iter()
+            .map(|&bi| {
+                let blk = &self.blocks[bi];
+                let insts: Vec<&[u32]> =
+                    blk.insts.iter().map(|i| &self.w[i.at..i.at + i.len]).collect();
+                (blk.label, insts)
+            })
+            .collect();
+        let views: Vec<(u32, _)> = views_data.iter().map(|(l, v)| (*l, v.iter().copied())).collect();
+        let gate = Gate::new(widths, &views, preds, None);
+        let mut peaks = vec![0u32; n];
+        for (li, &bi) in live_blocks.iter().enumerate() {
+            peaks[bi] = gate.peak()[li];
+        }
+        Some((peaks, gate.cap()))
+    }
+
+    fn has_image_sample(&self, sel: &Selection) -> bool {
+        sel.arms.iter().any(|arm| {
+            arm.blocks
+                .iter()
+                .any(|&b| self.blocks[b].insts.iter().any(|i| is_image_sample_op(i.op)))
+        })
+    }
+
+    fn fuse_all(&mut self, widths: &Widths, type_words: &HashMap<u32, u32>) -> usize {
+        let Some((mut peaks, cap)) = self.compute_peaks(widths) else {
+            return 0;
+        };
         let mut fused = 0usize;
         loop {
             let mut round = 0usize;
             for h in 0..self.blocks.len() {
-                while !self.blocks[h].dead && self.fuse_one(h).is_some() {
+                while !self.blocks[h].dead
+                    && self.fuse_one(h, widths, type_words, &mut peaks, cap).is_some()
+                {
                     round += 1;
                 }
             }
@@ -84,11 +204,21 @@ impl FnState<'_> {
             }
             fused += round;
             self.merge_trivials();
+            if let Some((next_peaks, _)) = self.compute_peaks(widths) {
+                peaks = next_peaks;
+            }
         }
         fused
     }
 
-    fn fuse_one(&mut self, h: usize) -> Option<()> {
+    fn fuse_one(
+        &mut self,
+        h: usize,
+        widths: &Widths,
+        type_words: &HashMap<u32, u32>,
+        peaks: &mut [u32],
+        cap: u32,
+    ) -> Option<()> {
         let one = self.selection(h)?;
         let m = one.merge;
         let two = self.selection(m)?;
@@ -167,6 +297,55 @@ impl FnState<'_> {
                 }
             }
         }
+
+        // Register-pressure gate: account for `body` values hoisted across `one.arms`
+        // and `one`'s merge `OpPhi`s (plus `tail_phis` fed across `two.arms`) kept live
+        // across `two.arms`. Refuse sequential image-sample fusions (`dref_shared` taps)
+        // that keep values live across the next tap, and never let any block pass `cap`.
+        let inst_dw = |i: Inst| -> u32 {
+            self.ops(i)
+                .first()
+                .and_then(|ty| type_words.get(ty))
+                .copied()
+                .unwrap_or(0)
+        };
+        let moved_dw: u32 = body
+            .iter()
+            .zip(&moves)
+            .filter(|(_, mv)| **mv)
+            .map(|(&i, _)| inst_dw(i))
+            .sum();
+        let kept_phi_dw: u32 = self.blocks[m].insts[..phis].iter().map(|&i| inst_dw(i)).sum();
+        let tail_phi_dw: u32 = tail_phis.iter().map(|&i| inst_dw(i)).sum();
+        if (moved_dw > 0 || kept_phi_dw > 0 || tail_phi_dw > 0)
+            && self.has_image_sample(&one)
+            && self.has_image_sample(&two)
+        {
+            return None;
+        }
+        let one_peak = one.arms[0]
+            .blocks
+            .iter()
+            .chain(&one.arms[1].blocks)
+            .map(|&b| peaks[b])
+            .max()
+            .unwrap_or(peaks[h]);
+        let two_peak = two.arms[0]
+            .blocks
+            .iter()
+            .chain(&two.arms[1].blocks)
+            .map(|&b| peaks[b])
+            .max()
+            .unwrap_or(peaks[m]);
+        if moved_dw > 0 && one_peak.saturating_add(moved_dw) > cap {
+            return None;
+        }
+        if (kept_phi_dw > 0 || tail_phi_dw > 0)
+            && two_peak.saturating_add(kept_phi_dw.saturating_add(tail_phi_dw)) > cap
+        {
+            return None;
+        }
+        let _ = widths;
 
         // Commit the fusion.
         let end_h = self.blocks[h].insts.len() - 2;
@@ -274,6 +453,22 @@ impl FnState<'_> {
                 }
             }
         }
+        if moved_dw > 0 {
+            for side in 0..2 {
+                for &b in &one.arms[side].blocks {
+                    peaks[b] = peaks[b].saturating_add(moved_dw);
+                }
+            }
+        }
+        if kept_phi_dw > 0 {
+            for side in 0..2 {
+                for &b in &two.arms[side].blocks {
+                    peaks[b] = peaks[b].saturating_add(kept_phi_dw);
+                }
+            }
+        }
+        peaks[m] = peaks[m].max(peaks[r]).saturating_add(moved_dw);
+        peaks[r] = 0;
         Some(())
     }
 

@@ -178,8 +178,7 @@ impl Gate {
         }
     }
 
-    #[cfg(test)]
-    fn peak(&self) -> &[u32] {
+    pub(super) fn peak(&self) -> &[u32] {
         match &self.inner {
             GateInner::Blood(g) => g.peak_slice(),
             GateInner::Slow(g) => &g.peak,

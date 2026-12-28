@@ -130,6 +130,7 @@ fn finish(
     super::mesh_opt_v2::apply(stage, &mut spirv);
     super::guard_row_share::apply(&mut spirv);
     super::guard_range_coalesce::apply(&mut spirv);
+    super::ptr_guard_hoist::apply(&mut spirv);
     super::branch_fuse::apply(&mut spirv);
     super::img_desc_cse::apply(&mut spirv);
     if std::env::var_os("VICTORY_LATE_DCE").is_some_and(|v| v == "1")
