@@ -362,6 +362,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_MESH_OPT_V2",
     // `1`: const dedup/fold, nonneg SMax/UMin, scalar Function-var fwd+DSE, scoped SB/PSB GVN, zero-redir PSB hoist (`emitter/cull_mesh_slim.rs`).
     "VICTORY_CULL_MESH_SLIM",
+    // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
+    "VICTORY_REG_SINK_MESH",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.
