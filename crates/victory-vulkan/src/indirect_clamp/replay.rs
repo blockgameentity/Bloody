@@ -68,9 +68,7 @@ fn plan_dedup<'p>(
         let mut has_hit = false;
         let mut has_miss = false;
         for g in &batch.groups {
-            if let Some(hit) = dedup.lookup(batch.kind, g, |eepoch, edst| {
-                cur.is_live(eepoch, edst, RING_BYTES, upper_bound, RING_MARGIN)
-            }) {
+            if let Some(hit) = dedup.lookup_cursor(batch.kind, g, cur, RING_BYTES, upper_bound, RING_MARGIN) {
                 resolved.push(Resolved::Cached(hit.abs_dst, hit.abs_count_dst, hit.epoch));
                 has_hit = true;
                 dedup_groups += 1;

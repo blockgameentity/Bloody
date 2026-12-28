@@ -12,7 +12,7 @@
 
 use crate::stream::Command;
 
-use super::{Kind, Plan};
+use super::{Kind, Plan, blood};
 
 /// Batches that share an index are all recorded before any of their draws; their ring space
 /// together stays well under the ring, so a lap cannot overwrite one of them.
@@ -53,6 +53,42 @@ fn anchor(commands: &[Command], start: usize) -> usize {
 
 /// Moves the graphics batches of `plan` to their anchors.
 pub(crate) fn apply(plan: &mut Plan, commands: &[Command]) {
+    if plan.batches.iter().all(|b| b.kind == Kind::Dispatch) {
+        return;
+    }
+    if blood::enabled() {
+        blood::with_hoist_tags(commands, |tags, first_bt| {
+            let Some(first_bt) = first_bt else { return };
+            for b in 0..plan.batches.len() {
+                let batch = &plan.batches[b];
+                if batch.kind == Kind::Dispatch {
+                    continue;
+                }
+                let (start, bytes) = (batch.start, batch.bytes);
+                if start <= first_bt {
+                    continue;
+                }
+                let to = victory_blood::indirect_plan::hoist_anchor(tags, start);
+                if to == start || !victory_blood::indirect_plan::hoist_has_opens(tags, to, start) {
+                    continue;
+                }
+                let shared: u64 =
+                    plan.at.get(&to).map_or(0, |v| v.iter().map(|&o| plan.batches[o].bytes).sum());
+                if shared + bytes > MAX_SHARED_BYTES {
+                    continue;
+                }
+                if let Some(v) = plan.at.get_mut(&start) {
+                    v.retain(|&o| o != b);
+                    if v.is_empty() {
+                        plan.at.remove(&start);
+                    }
+                }
+                plan.at.entry(to).or_default().push(b);
+                plan.batches[b].start = to;
+            }
+        });
+        return;
+    }
     for b in 0..plan.batches.len() {
         let batch = &plan.batches[b];
         if batch.kind == Kind::Dispatch {
@@ -142,7 +178,7 @@ pub(crate) fn merge_with(
                         batch
                             .records
                             .as_deref()
-                            .is_some_and(|recs| recs.iter().all(|r| !wr.may_hold(Some(r))))
+                            .is_some_and(|recs| !wr.may_hold_all(recs))
                     };
                     if safe {
                         anchor_bytes += batch.bytes;

@@ -1,0 +1,892 @@
+/// Zero-`setjmp`, 100%-safe AVX2 kernels for `victory-vulkan::indirect_clamp`.
+///
+/// Compact SoA ABI (all hot-path parameters in GPRs, zero stack spills, zero heap allocs):
+/// - Writers SoA (`w_soa: [u64]`, len >= 192):
+///     `[0..96]`   = `starts`
+///     `[96..192]` = `ends` (precomputed `start.saturating_add(len)`)
+///     `n_flags`   = `n | (has_high_bit << 63)`
+/// - Dedup SoA (stride 128):
+///     `d_u64[0..128]`     = `srcs`
+///     `d_u64[128..256]`   = `offsets`
+///     `d_u64[256..384]`   = `count_bufs`
+///     `d_u64[384..512]`   = `count_offs`
+///     `d_u64[512..640]`   = `abs_dsts`
+///     `d_u64[640..768]`   = `epochs`
+///     `d_u64[768..896]`   = `rec_starts`
+///     `d_u64[896..1024]`  = `rec_ends`
+///     `d_u32[0..128]`     = `records`
+///     `d_u32[128..256]`   = `kw` (`kind | (has_count << 2) | (words << 3)`)
+/// - Hoist tags (`tags: [u8]`):
+///     bit 0 (`0x01`): `skips_batch_check` (`ClearTarget`, `CopyMemory`)
+///     bit 1 (`0x02`): NOT transparent
+///     bit 2 (`0x04`): `BeginTarget` (also has bit 1 set)
+///     bit 3 (`0x08`): `opens` (draw, `BeginTarget`, `BeginQuery`)
+/// - SPIR-V write scan: single-pass optimistic fast path with exact 3-pass fallback.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)` with zero `std.Unsafe`,
+/// zero `setjmp`, zero `ud2`, and zero inner-loop bounds-check traps.
+namespace kernels
+
+const IP_MISS: u64 = 0xffff_ffff_ffff_ffff
+const IP_OVERFLOW: u32 = 0xffff_ffffu32
+const IP_W_CAP: u64 = 96
+const IP_W_ENDS: u64 = 96
+const IP_W_LEN: u64 = 192
+const IP_D_CAP: u64 = 128
+const IP_D_OFF: u64 = 128
+const IP_D_CB: u64 = 256
+const IP_D_CO: u64 = 384
+const IP_D_DST: u64 = 512
+const IP_D_EPOCH: u64 = 640
+const IP_D_RS: u64 = 768
+const IP_D_RE: u64 = 896
+const IP_D_U64_LEN: u64 = 1024
+const IP_D_KW: u64 = 128
+const IP_D_U32_LEN: u64 = 256
+const IP_SIGN_BIT: u64 = 0x8000_0000_0000_0000
+const IP_COUNT_MASK: u64 = 0x7fff_ffff_ffff_ffff
+const IP_SPIRV_MAGIC: u32 = 0x0723_0203u32
+
+@inline(always) @overflow(wrap)
+fn ip_ov1_inner(w_soa: [u64], n: u64, has_hi: u64, qs: u64, qe: u64) -> u32 {
+    if n > IP_W_CAP || w_soa.len() < IP_W_LEN {
+        return 0u32
+    }
+    if ((has_hi | qs | qe) & IP_SIGN_BIT) == 0 {
+        let vqs = std.simd.u64x4.splat(qs)
+        let vqe = std.simd.u64x4.splat(qe)
+        let sign = std.simd.u64x4.splat(IP_SIGN_BIT)
+        let zero = std.simd.u64x4.splat(0u64)
+        let i: u64 = 0
+        while i + 8 <= n && i + 8 <= IP_W_CAP {
+            let s0 = std.simd.u64x4.load_slice(w_soa, i)
+            let e0 = std.simd.u64x4.load_slice(w_soa, IP_W_ENDS + i)
+            let s1 = std.simd.u64x4.load_slice(w_soa, i + 4)
+            let e1 = std.simd.u64x4.load_slice(w_soa, IP_W_ENDS + i + 4)
+            let h0 = (s0 - vqe) & (vqs - e0)
+            let h1 = (s1 - vqe) & (vqs - e1)
+            if std.simd.boolx4.any(((h0 | h1) & sign) != zero) {
+                return 1u32
+            }
+            i += 8
+        }
+        while i + 4 <= n && i + 4 <= IP_W_CAP {
+            let s0 = std.simd.u64x4.load_slice(w_soa, i)
+            let e0 = std.simd.u64x4.load_slice(w_soa, IP_W_ENDS + i)
+            let h0 = (s0 - vqe) & (vqs - e0)
+            if std.simd.boolx4.any((h0 & sign) != zero) {
+                return 1u32
+            }
+            i += 4
+        }
+        while i < n && i < IP_W_CAP {
+            if w_soa[i] < qe && qs < w_soa[IP_W_ENDS + i] {
+                return 1u32
+            }
+            i += 1
+        }
+        return 0u32
+    }
+    let vqs = std.simd.u64x4.splat(qs)
+    let vqe = std.simd.u64x4.splat(qe)
+    let i: u64 = 0
+    while i + 4 <= n && i + 4 <= IP_W_CAP {
+        let vs = std.simd.u64x4.load_slice(w_soa, i)
+        let ve = std.simd.u64x4.load_slice(w_soa, IP_W_ENDS + i)
+        if std.simd.boolx4.any((vs < vqe) & (vqs < ve)) {
+            return 1u32
+        }
+        i += 4
+    }
+    while i < n && i < IP_W_CAP {
+        if w_soa[i] < qe && qs < w_soa[IP_W_ENDS + i] {
+            return 1u32
+        }
+        i += 1
+    }
+    0u32
+}
+
+/// Checks whether `[qs, qe)` overlaps any range in compact `w_soa` (5 GPR args, zero stack loads).
+@c_fn("victory_blood_ip_writers_overlap_1", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_writers_overlap_1(
+    w_soa: [u64],
+    n_flags: u64,
+    qs: u64,
+    qe: u64,
+) -> u32 {
+    let n = n_flags & IP_COUNT_MASK
+    if n == 0 || n > IP_W_CAP || qs >= qe || w_soa.len() < IP_W_LEN {
+        return 0u32
+    }
+    ip_ov1_inner(w_soa, n, n_flags & IP_SIGN_BIT, qs, qe)
+}
+
+/// Checks a slice of `Record`-shaped `(start, len, in_uav)` triples (stride 3 `u64`s)
+/// against compact `w_soa` and `heap_flag` (`n_flags`: bit 63 = has_hi, bit 62 = heap).
+@c_fn("victory_blood_ip_writers_may_hold_records", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_writers_may_hold_records(
+    w_soa: [u64],
+    n_flags: u64,
+    recs_flat: [u64],
+    rec_n: u64,
+) -> u32 {
+    if rec_n == 0 || recs_flat.len() < rec_n * 3 {
+        return 0u32
+    }
+    let n = n_flags & 0x3fff_ffff_ffff_ffff
+    let heap = (n_flags & 0x4000_0000_0000_0000) != 0
+    let has_hi = n_flags & IP_SIGN_BIT
+    if n == 0 {
+        if !heap {
+            return 0u32
+        }
+        let q: u64 = 0
+        while q < rec_n {
+            if (recs_flat[q * 3 + 2] & 0xff) != 0 {
+                return 1u32
+            }
+            q += 1
+        }
+        return 0u32
+    }
+    if n > IP_W_CAP || w_soa.len() < IP_W_LEN {
+        return 1u32
+    }
+    let q: u64 = 0
+    while q < rec_n {
+        let base = q * 3
+        if heap && (recs_flat[base + 2] & 0xff) != 0 {
+            return 1u32
+        }
+        let qs = recs_flat[base]
+        let qlen = recs_flat[base + 1]
+        if qlen != 0 {
+            let qe = qs + qlen
+            if qe < qs {
+                qe = 0xffff_ffff_ffff_ffff
+            }
+            if ip_ov1_inner(w_soa, n, has_hi, qs, qe) != 0 {
+                return 1u32
+            }
+        }
+        q += 1
+    }
+    0u32
+}
+
+/// Inserts deduplicated non-empty `(start, len)` pairs from `in_pairs` into compact `w_soa`.
+/// `n_flags` carries `cur_n | (has_hi << 63)`. Returns updated `new_n | (has_hi << 63)`,
+/// or `0x7fff_ffff_ffff_ffff` on overflow (`> 96` unique ranges).
+@c_fn("victory_blood_ip_writers_note_pairs", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_writers_note_pairs(
+    mut w_soa: [u64],
+    n_flags: u64,
+    in_pairs: [u64],
+    in_n: u64,
+) -> u64 {
+    if in_n == 0 {
+        return n_flags
+    }
+    let n = n_flags & IP_COUNT_MASK
+    let or_hi = n_flags & IP_SIGN_BIT
+    if n > IP_W_CAP || w_soa.len() < IP_W_LEN || in_pairs.len() < in_n * 2 {
+        return 0x7fff_ffff_ffff_ffff
+    }
+    let p: u64 = 0
+    while p < in_n {
+        let off = p * 2
+        if off + 2 > in_pairs.len() {
+            return 0x7fff_ffff_ffff_ffff
+        }
+        let s = in_pairs[off]
+        let rlen = in_pairs[off + 1]
+        p += 1
+        if rlen == 0 {
+            continue
+        }
+        let e = s + rlen
+        if e < s {
+            e = 0xffff_ffff_ffff_ffff
+        }
+        let vs = std.simd.u64x4.splat(s)
+        let ve = std.simd.u64x4.splat(e)
+        let dup = false
+        let i: u64 = 0
+        while i + 4 <= n && i + 4 <= IP_W_CAP {
+            let ms = std.simd.u64x4.load_slice(w_soa, i) == vs
+            let me = std.simd.u64x4.load_slice(w_soa, IP_W_ENDS + i) == ve
+            if std.simd.boolx4.any(ms & me) {
+                dup = true
+                break
+            }
+            i += 4
+        }
+        if !dup {
+            while i < n && i < IP_W_CAP {
+                if w_soa[i] == s && w_soa[IP_W_ENDS + i] == e {
+                    dup = true
+                    break
+                }
+                i += 1
+            }
+        }
+        if dup {
+            continue
+        }
+        if n >= IP_W_CAP {
+            return 0x7fff_ffff_ffff_ffff
+        }
+        w_soa[n] = s
+        w_soa[IP_W_ENDS + n] = e
+        or_hi = or_hi | ((s | e) & IP_SIGN_BIT)
+        n += 1
+    }
+    n | or_hi
+}
+
+@inline(always) @overflow(wrap)
+fn ip_cursor_is_live(
+    cur_off: u64,
+    cur_epoch: u64,
+    entry_epoch: u64,
+    entry_dst: u64,
+    ring_bytes: u64,
+    reserve: u64,
+    margin: u64,
+) -> bool {
+    if cur_epoch == entry_epoch {
+        let cr = cur_off + reserve
+        if cr < cur_off {
+            cr = 0xffff_ffff_ffff_ffff
+        }
+        if cr <= ring_bytes {
+            return true
+        }
+        let rm = reserve + margin
+        if rm < reserve {
+            rm = 0xffff_ffff_ffff_ffff
+        }
+        return rm <= entry_dst
+    }
+    if cur_epoch == entry_epoch + 1 {
+        let cr = cur_off + reserve
+        if cr < cur_off {
+            cr = 0xffff_ffff_ffff_ffff
+        }
+        let crm = cr + margin
+        if crm < cr {
+            crm = 0xffff_ffff_ffff_ffff
+        }
+        return crm <= entry_dst
+    }
+    false
+}
+
+/// Reverse AVX2 `u64x4` lookup in compact SoA `dedup::Cache` (ZERO stack args!).
+/// `q`: `[q_src, q_off, q_records, q_kw, q_has_count, q_count_buf, q_count_off,
+///       cur_off, cur_epoch, ring_bytes, reserve, margin, rec_bytes, q_end]`.
+@c_fn("victory_blood_ip_dedup_lookup", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_dedup_lookup(
+    d_u64: [u64],
+    d_u32: [u32],
+    len: u64,
+    q: [u64],
+) -> u64 {
+    if len == 0 || len > IP_D_CAP || d_u64.len() < IP_D_U64_LEN || d_u32.len() < IP_D_U32_LEN || q.len() < 14 {
+        return IP_MISS
+    }
+    let q_src = q[0]
+    let q_off = q[1]
+    let q_records = q[2].to_u32()
+    let q_kw = q[3].to_u32()
+    let q_has_count = q[4]
+    let q_count_buf = q[5]
+    let q_count_off = q[6]
+    let cur_off = q[7]
+    let cur_epoch = q[8]
+    let ring_bytes = q[9]
+    let reserve = q[10]
+    let margin = q[11]
+    let rec_bytes = q[12]
+    let q_end = q[13]
+    let v_src = std.simd.u64x4.splat(q_src)
+    let i = len
+    while i >= 4 {
+        let base = i - 4
+        let m = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(d_u64, base) == v_src)
+        while m != 0 {
+            let bit: u32 = 31 - m.leading_zeros()
+            m = m ^ (1u32 << bit)
+            let idx = base + bit.to_u64()
+            if idx >= IP_D_CAP {
+                break
+            }
+            if d_u32[IP_D_KW + idx] != q_kw {
+                continue
+            }
+            if q_has_count != 0 {
+                if d_u64[IP_D_CB + idx] == q_count_buf
+                    && d_u64[IP_D_CO + idx] == q_count_off
+                    && d_u64[IP_D_OFF + idx] == q_off
+                    && d_u32[idx] == q_records
+                    && ip_cursor_is_live(cur_off, cur_epoch, d_u64[IP_D_EPOCH + idx], d_u64[IP_D_DST + idx], ring_bytes, reserve, margin)
+                {
+                    return idx
+                }
+            } else {
+                let e_off = d_u64[IP_D_OFF + idx]
+                let e_span = d_u32[idx].to_u64() * rec_bytes
+                let e_end = e_off + e_span
+                if e_end < e_off {
+                    e_end = 0xffff_ffff_ffff_ffff
+                }
+                if q_off >= e_off
+                    && q_end <= e_end
+                    && ((q_off - e_off) % rec_bytes) == 0
+                    && ip_cursor_is_live(cur_off, cur_epoch, d_u64[IP_D_EPOCH + idx], d_u64[IP_D_DST + idx], ring_bytes, reserve, margin)
+                {
+                    return idx
+                }
+            }
+        }
+        i = base
+    }
+    while i > 0 {
+        i -= 1
+        if d_u64[i] != q_src || d_u32[IP_D_KW + i] != q_kw {
+            continue
+        }
+        if q_has_count != 0 {
+            if d_u64[IP_D_CB + i] == q_count_buf
+                && d_u64[IP_D_CO + i] == q_count_off
+                && d_u64[IP_D_OFF + i] == q_off
+                && d_u32[i] == q_records
+                && ip_cursor_is_live(cur_off, cur_epoch, d_u64[IP_D_EPOCH + i], d_u64[IP_D_DST + i], ring_bytes, reserve, margin)
+            {
+                return i
+            }
+        } else {
+            let e_off = d_u64[IP_D_OFF + i]
+            let e_span = d_u32[i].to_u64() * rec_bytes
+            let e_end = e_off + e_span
+            if e_end < e_off {
+                e_end = 0xffff_ffff_ffff_ffff
+            }
+            if q_off >= e_off
+                && q_end <= e_end
+                && ((q_off - e_off) % rec_bytes) == 0
+                && ip_cursor_is_live(cur_off, cur_epoch, d_u64[IP_D_EPOCH + i], d_u64[IP_D_DST + i], ring_bytes, reserve, margin)
+            {
+                return i
+            }
+        }
+    }
+    IP_MISS
+}
+
+/// Forward AVX2 `u64x4` intra-pass subrange search over compact SoA `missing` groups.
+/// `q`: `[q_src, q_off, q_records, q_kw, q_has_count, q_count_buf, q_count_off, rec_bytes, q_end]`.
+@c_fn("victory_blood_ip_dedup_find_subrange", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_dedup_find_subrange(
+    d_u64: [u64],
+    d_u32: [u32],
+    len: u64,
+    q: [u64],
+) -> u64 {
+    if len == 0 || len > IP_D_CAP || d_u64.len() < IP_D_U64_LEN || d_u32.len() < IP_D_U32_LEN || q.len() < 9 {
+        return IP_MISS
+    }
+    let q_src = q[0]
+    let q_off = q[1]
+    let q_records = q[2].to_u32()
+    let q_kw = q[3].to_u32()
+    let q_has_count = q[4]
+    let q_count_buf = q[5]
+    let q_count_off = q[6]
+    let rec_bytes = q[7]
+    let q_end = q[8]
+    let v_src = std.simd.u64x4.splat(q_src)
+    let i: u64 = 0
+    while i + 4 <= len {
+        let m = std.simd.boolx4.bitmask(std.simd.u64x4.load_slice(d_u64, i) == v_src)
+        while m != 0 {
+            let bit: u32 = m.trailing_zeros()
+            m = m & (m - 1u32)
+            let idx = i + bit.to_u64()
+            if idx >= IP_D_CAP {
+                break
+            }
+            if d_u32[IP_D_KW + idx] != q_kw {
+                continue
+            }
+            if q_has_count != 0 {
+                if d_u64[IP_D_CB + idx] == q_count_buf
+                    && d_u64[IP_D_CO + idx] == q_count_off
+                    && d_u64[IP_D_OFF + idx] == q_off
+                    && d_u32[idx] == q_records
+                {
+                    return idx
+                }
+            } else {
+                let e_off = d_u64[IP_D_OFF + idx]
+                let e_span = d_u32[idx].to_u64() * rec_bytes
+                let e_end = e_off + e_span
+                if e_end < e_off {
+                    e_end = 0xffff_ffff_ffff_ffff
+                }
+                if q_off >= e_off
+                    && q_end <= e_end
+                    && ((q_off - e_off) % rec_bytes) == 0
+                {
+                    return idx
+                }
+            }
+        }
+        i += 4
+    }
+    while i < len {
+        if d_u64[i] == q_src && d_u32[IP_D_KW + i] == q_kw {
+            if q_has_count != 0 {
+                if d_u64[IP_D_CB + i] == q_count_buf
+                    && d_u64[IP_D_CO + i] == q_count_off
+                    && d_u64[IP_D_OFF + i] == q_off
+                    && d_u32[i] == q_records
+                {
+                    return i
+                }
+            } else {
+                let e_off = d_u64[IP_D_OFF + i]
+                let e_span = d_u32[i].to_u64() * rec_bytes
+                let e_end = e_off + e_span
+                if e_end < e_off {
+                    e_end = 0xffff_ffff_ffff_ffff
+                }
+                if q_off >= e_off
+                    && q_end <= e_end
+                    && ((q_off - e_off) % rec_bytes) == 0
+                {
+                    return i
+                }
+            }
+        }
+        i += 1
+    }
+    IP_MISS
+}
+
+/// Computes the 128-bit keep mask (`keep_out[0..2]`) for `dedup::Cache::note_hinted`
+/// using compact SoA `d_u64` (`[768..896]` = rec_starts, `[896..1024]` = rec_ends).
+/// `flags[i]`: bit 0 = `has_record`, bit 1 = `in_uav`.
+/// Loop-inverted: each write range is loaded/broadcast once and scanned across all live
+/// entries with 2x unrolled AVX2 `u64x4` sign-bit subtraction (`vtestpd`/`vmovmskpd`).
+/// Returns kept entry count (`== len` means no-op, `== 0` means clear all).
+@c_fn("victory_blood_ip_dedup_invalidate", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_dedup_invalidate(
+    d_u64: [u64],
+    flags: [u8],
+    len: u64,
+    w_pairs: [u64],
+    w_n: u64,
+    is_heap: u32,
+    mut keep_out: [u64],
+) -> u32 {
+    if len == 0 || len > IP_D_CAP {
+        return 0u32
+    }
+    let words = (len + 63) >> 6
+    if d_u64.len() < IP_D_U64_LEN
+        || flags.len() < IP_D_CAP
+        || w_pairs.len() < w_n * 2
+        || keep_out.len() < words
+    {
+        return 0u32
+    }
+    let drop_mask: u8 = if is_heap != 0u32 { 3u8 } else { 1u8 }
+    let need_flag: u8 = 1u8
+    let k0: u64 = 0
+    let k1: u64 = 0
+    let e_hi: u64 = 0
+    // Build initial 128-bit alive mask from flags and compute entry high-bit flag.
+    let i: u64 = 0
+    while i < len && i < IP_D_CAP {
+        if (flags[i] & drop_mask) == need_flag {
+            let bit = 1u64 << (i & 63)
+            if i < 64 {
+                k0 = k0 | bit
+            } else {
+                k1 = k1 | bit
+            }
+            e_hi = e_hi | d_u64[IP_D_RS + i] | d_u64[IP_D_RE + i]
+        }
+        i += 1
+    }
+    if (k0 | k1) != 0 && w_n != 0 {
+        let sign = std.simd.u64x4.splat(IP_SIGN_BIT)
+        let zero = std.simd.u64x4.splat(0u64)
+        let e_has_hi = (e_hi & IP_SIGN_BIT) != 0
+        let w: u64 = 0
+        while w < w_n && (k0 | k1) != 0 {
+            let off = w * 2
+            if off + 2 > w_pairs.len() {
+                break
+            }
+            let ws = w_pairs[off]
+            let wl = w_pairs[off + 1]
+            w += 1
+            if wl == 0 {
+                continue
+            }
+            let we = ws + wl
+            if we < ws {
+                we = 0xffff_ffff_ffff_ffff
+            }
+            let vws = std.simd.u64x4.splat(ws)
+            let vwe = std.simd.u64x4.splat(we)
+            if !e_has_hi && ((ws | we) & IP_SIGN_BIT) == 0 {
+                // Scan entries 0..64 (4 at a time, skipping dead chunks).
+                let j: u64 = 0
+                while j < len && j < 64 && k0 != 0 {
+                    let chunk = (k0 >> j) & 0xf
+                    if chunk != 0 {
+                        if j + 4 <= IP_D_CAP {
+                            let rs = std.simd.u64x4.load_slice(d_u64, IP_D_RS + j)
+                            let re = std.simd.u64x4.load_slice(d_u64, IP_D_RE + j)
+                            let h = (vws - re) & (rs - vwe)
+                            let hit = std.simd.boolx4.bitmask((h & sign) != zero).to_u64()
+                            k0 = k0 & ((hit << j) ^ 0xffff_ffff_ffff_ffff)
+                        }
+                    }
+                    j += 4
+                }
+                // Scan entries 64..128 (4 at a time, skipping dead chunks).
+                let j2: u64 = 64
+                while j2 < len && j2 < 128 && k1 != 0 {
+                    let sh = j2 - 64
+                    let chunk = (k1 >> sh) & 0xf
+                    if chunk != 0 {
+                        if j2 + 4 <= IP_D_CAP {
+                            let rs = std.simd.u64x4.load_slice(d_u64, IP_D_RS + j2)
+                            let re = std.simd.u64x4.load_slice(d_u64, IP_D_RE + j2)
+                            let h = (vws - re) & (rs - vwe)
+                            let hit = std.simd.boolx4.bitmask((h & sign) != zero).to_u64()
+                            k1 = k1 & ((hit << sh) ^ 0xffff_ffff_ffff_ffff)
+                        }
+                    }
+                    j2 += 4
+                }
+            } else {
+                // Exact unsigned fallback for high-bit addresses.
+                let j: u64 = 0
+                while j < len && j < IP_D_CAP {
+                    let rs = d_u64[IP_D_RS + j]
+                    let re = d_u64[IP_D_RE + j]
+                    if rs < re && ws < re && rs < we {
+                        let bit = 1u64 << (j & 63)
+                        if j < 64 {
+                            k0 = k0 & (bit ^ 0xffff_ffff_ffff_ffff)
+                        } else {
+                            k1 = k1 & (bit ^ 0xffff_ffff_ffff_ffff)
+                        }
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    keep_out[0] = k0
+    if words > 1 {
+        keep_out[1] = k1
+    }
+    k0.popcount().to_u32() + k1.popcount().to_u32()
+}
+
+/// Computes `hoist::anchor` over 1-byte command class tags using AVX2 `u8x32`.
+@c_fn("victory_blood_ip_hoist_anchor", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_hoist_anchor(tags: [u8], start: u64) -> u64 {
+    if start == 0 || start > tags.len() {
+        return start
+    }
+    let at = start
+    let found = false
+    let stop_mask = std.simd.u8x32.splat(0x02u8)
+    let zero = std.simd.u8x32.splat(0u8)
+    while at >= 32 {
+        let base = at - 32
+        let v = std.simd.u8x32.load_slice(tags, base)
+        let m = std.simd.boolx32.bitmask((v & stop_mask) != zero)
+        if m != 0u32 {
+            at = base + (32u32 - m.leading_zeros()).to_u64()
+            found = true
+            break
+        }
+        at = base
+    }
+    if !found {
+        while at > 0 && (tags[at - 1] & 0x02u8) == 0u8 {
+            at -= 1
+        }
+    }
+    if at > 0 && (tags[at - 1] & 0x04u8) != 0u8 {
+        return at - 1
+    }
+    let skip_mask = std.simd.u8x32.splat(0x01u8)
+    while at + 32 <= start {
+        let v = std.simd.u8x32.load_slice(tags, at)
+        let m = std.simd.boolx32.bitmask((v & skip_mask) == zero)
+        if m != 0u32 {
+            return at + m.trailing_zeros().to_u64()
+        }
+        at += 32
+    }
+    while at < start && (tags[at] & 0x01u8) != 0u8 {
+        at += 1
+    }
+    at
+}
+
+/// Returns 1 if any command in `tags[from..to]` has bit 3 (`opens`) set, 0 otherwise.
+@c_fn("victory_blood_ip_hoist_has_opens", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_hoist_has_opens(tags: [u8], from: u64, to: u64) -> u32 {
+    if from >= to || to > tags.len() {
+        return 0u32
+    }
+    let open_mask = std.simd.u8x32.splat(0x08u8)
+    let zero = std.simd.u8x32.splat(0u8)
+    let i = from
+    while i + 32 <= to {
+        let v = std.simd.u8x32.load_slice(tags, i)
+        if std.simd.boolx32.any((v & open_mask) != zero) {
+            return 1u32
+        }
+        i += 32
+    }
+    while i < to {
+        if (tags[i] & 0x08u8) != 0u8 {
+            return 1u32
+        }
+        i += 1
+    }
+    0u32
+}
+
+@inline(never) @overflow(wrap)
+fn ip_spirv_writes_3pass(words: [u32], mut id_class: [u8], bound: u64) -> u32 {
+    let n = words.len()
+    let c: u64 = 0
+    while c < bound && c < id_class.len() {
+        id_class[c] = 0u8
+        c += 1
+    }
+    let texel_buffers = false
+    let i: u64 = 5
+    while i < n {
+        let head = words[i]
+        let count = (head >> 16).to_u64()
+        let op = head & 0xffffu32
+        if count == 0 || count > n - i {
+            return 3u32
+        }
+        if op == 32u32 && count >= 4 && i + 3 < n {
+            let id = words[i + 1].to_u64()
+            if id >= bound {
+                return 3u32
+            }
+            let sc = words[i + 2]
+            let is_buf = if sc <= 12u32 {
+                sc == 2u32 || sc == 5u32 || sc == 12u32
+            } else {
+                sc == 5349u32
+            }
+            id_class[id] = if is_buf { 1u8 } else { 2u8 }
+        } else if op == 25u32 && count >= 4 && i + 3 < n && words[i + 3] == 5u32 {
+            texel_buffers = true
+        } else if op == 17u32 && count >= 2 && i + 1 < n && (words[i + 1] == 53u32 || words[i + 1] == 4473u32) {
+            return 3u32
+        }
+        i += count
+    }
+    i = 5
+    while i < n {
+        let count = (words[i] >> 16).to_u64()
+        if count >= 3 && i + 2 < n {
+            let ty = words[i + 1].to_u64()
+            if ty < bound {
+                let pc = id_class[ty] & 3u8
+                if pc != 0u8 {
+                    let rid = words[i + 2].to_u64()
+                    if rid < bound {
+                        id_class[rid] = (id_class[rid] & 3u8) | (pc << 2)
+                    } else {
+                        return 3u32
+                    }
+                }
+            }
+        }
+        i += count
+    }
+    let ptr_write: u32 = 0u32
+    let img_write: u32 = 0u32
+    i = 5
+    while i < n {
+        let head = words[i]
+        let count = (head >> 16).to_u64()
+        let op = head & 0xffffu32
+        if (op == 62u32 || op == 63u32 || op == 64u32 || op == 228u32) && count >= 2 && i + 1 < n {
+            let target = words[i + 1].to_u64()
+            if target >= bound || (id_class[target] >> 2) != 2u8 {
+                ptr_write = 1u32
+            }
+        } else if op >= 229u32 && op <= 242u32 && count >= 4 && i + 3 < n {
+            let target = words[i + 3].to_u64()
+            if target >= bound || (id_class[target] >> 2) != 2u8 {
+                ptr_write = 1u32
+            }
+        } else if (op == 60u32 || op == 99u32) && texel_buffers {
+            img_write = 2u32
+        } else if (op >= 6032u32 && op <= 6040u32) || (op >= 5334u32 && op <= 5350u32) {
+            ptr_write = 1u32
+        }
+        i += count
+    }
+    ptr_write | img_write
+}
+
+/// Zero-allocation SPIR-V write-classification scan matching `writes::scan`.
+/// Single-pass optimistic scan (in valid SPIR-V, types precede variables which precede
+/// stores/atomics); falls back to the exact 3-pass scanner if any forward pointer reference
+/// is encountered.
+/// Return value: bit 0 = `pointer`, bit 1 = `image`, bit 2 = scratch too small.
+@c_fn("victory_blood_ip_spirv_writes", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ip_spirv_writes(words: [u32], mut id_class: [u8]) -> u32 {
+    let n = words.len()
+    if n < 5 || words[0] != IP_SPIRV_MAGIC {
+        return 3u32
+    }
+    let bound = words[3].to_u64()
+    if bound > id_class.len() {
+        return 4u32
+    }
+    // Single memset zero-fill.
+    let c: u64 = 0
+    while c < bound {
+        id_class[c] = 0u8
+        c += 1
+    }
+    let texel_buffers = false
+    let saw_img_write = false
+    let ptr_write: u32 = 0u32
+    let need_rescan = false
+    let i: u64 = 5
+    while i < n {
+        let head = words[i]
+        let count = (head >> 16).to_u64()
+        let op = head & 0xffffu32
+        if count == 0 || count > n - i {
+            return 3u32
+        }
+        if count >= 3 && i + 2 < n {
+            // Track result IDs whose result type is a known pointer type (SSA order).
+            let ty = words[i + 1].to_u64()
+            if ty < bound {
+                let pc = id_class[ty] & 3u8
+                if pc != 0u8 {
+                    let rid = words[i + 2].to_u64()
+                    if rid >= bound {
+                        return 3u32
+                    }
+                    id_class[rid] = (id_class[rid] & 3u8) | (pc << 2)
+                }
+            }
+        }
+        // Fast filter: skip the vast majority of arithmetic/control opcodes cleanly.
+        if op <= 242u32 {
+            if op == 32u32 && count >= 4 && i + 3 < n {
+                let id = words[i + 1].to_u64()
+                if id >= bound {
+                    return 3u32
+                }
+                let sc = words[i + 2]
+                let is_buf = if sc <= 12u32 {
+                    sc == 2u32 || sc == 5u32 || sc == 12u32
+                } else {
+                    sc == 5349u32
+                }
+                id_class[id] = (id_class[id] & 0xfcu8) | (if is_buf { 1u8 } else { 2u8 })
+            } else if op == 25u32 && count >= 4 && i + 3 < n && words[i + 3] == 5u32 {
+                texel_buffers = true
+            } else if op == 17u32 && count >= 2 && i + 1 < n && (words[i + 1] == 53u32 || words[i + 1] == 4473u32) {
+                return 3u32
+            } else if (op == 62u32 || op == 63u32 || op == 64u32 || op == 228u32) && count >= 2 && i + 1 < n {
+                let target = words[i + 1].to_u64()
+                if target >= bound {
+                    ptr_write = 1u32
+                } else {
+                    let vc = id_class[target] >> 2
+                    if vc == 1u8 {
+                        ptr_write = 1u32
+                    } else if vc == 0u8 {
+                        need_rescan = true
+                    }
+                }
+            } else if op >= 229u32 && count >= 4 && i + 3 < n {
+                let target = words[i + 3].to_u64()
+                if target >= bound {
+                    ptr_write = 1u32
+                } else {
+                    let vc = id_class[target] >> 2
+                    if vc == 1u8 {
+                        ptr_write = 1u32
+                    } else if vc == 0u8 {
+                        need_rescan = true
+                    }
+                }
+            } else if op == 60u32 || op == 99u32 {
+                saw_img_write = true
+            }
+        } else if (op >= 5334u32 && op <= 5350u32) || (op >= 6032u32 && op <= 6040u32) {
+            ptr_write = 1u32
+        }
+        i += count
+    }
+    if need_rescan {
+        return ip_spirv_writes_3pass(words, mut id_class, bound)
+    }
+    let img_write: u32 = if texel_buffers && saw_img_write { 2u32 } else { 0u32 }
+    ptr_write | img_write
+}
+
+extern service IndirectPlanSyms {
+    @c_symbol("victory_blood_ip_writers_overlap_1")
+    fn w_ov1() -> std.ffi.CFn<fn([u64], u64, u64, u64) -> u32>
+    @c_symbol("victory_blood_ip_writers_may_hold_records")
+    fn w_hold() -> std.ffi.CFn<fn([u64], u64, [u64], u64) -> u32>
+    @c_symbol("victory_blood_ip_writers_note_pairs")
+    fn w_note() -> std.ffi.CFn<fn(mut [u64], u64, [u64], u64) -> u64>
+    @c_symbol("victory_blood_ip_dedup_lookup")
+    fn d_lu() -> std.ffi.CFn<fn([u64], [u32], u64, [u64]) -> u64>
+    @c_symbol("victory_blood_ip_dedup_find_subrange")
+    fn d_sub() -> std.ffi.CFn<fn([u64], [u32], u64, [u64]) -> u64>
+    @c_symbol("victory_blood_ip_dedup_invalidate")
+    fn d_inv() -> std.ffi.CFn<fn([u64], [u8], u64, [u64], u64, u32, mut [u64]) -> u32>
+    @c_symbol("victory_blood_ip_hoist_anchor")
+    fn h_anc() -> std.ffi.CFn<fn([u8], u64) -> u64>
+    @c_symbol("victory_blood_ip_hoist_has_opens")
+    fn h_open() -> std.ffi.CFn<fn([u8], u64, u64) -> u32>
+    @c_symbol("victory_blood_ip_spirv_writes")
+    fn spv_w() -> std.ffi.CFn<fn([u32], mut [u8]) -> u32>
+}
+
+/// Roots all `indirect_plan` `@c_fn` symbols in the staticlib.
+@export("victory_blood_ip_anchor")
+pub fn victory_blood_ip_anchor() -> u64 needs { IndirectPlanSyms } {
+    std.ffi.CFn.raw(IndirectPlanSyms.w_ov1())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.w_hold())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.w_note())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.d_lu())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.d_sub())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.d_inv())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.h_anc())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.h_open())
+        ^ std.ffi.CFn.raw(IndirectPlanSyms.spv_w())
+}

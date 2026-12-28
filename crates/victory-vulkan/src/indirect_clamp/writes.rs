@@ -40,6 +40,15 @@ fn buffer_class(class: u32) -> bool {
 
 /// What the module's instructions can write. A malformed module may write everything.
 pub fn scan(words: &[u32]) -> Writes {
+    if super::blood::enabled()
+        && let Some((pointer, image)) = super::blood::spirv_writes(words)
+    {
+        return Writes { pointer, image };
+    }
+    scan_rust(words)
+}
+
+fn scan_rust(words: &[u32]) -> Writes {
     let all = Writes { pointer: true, image: true };
     if words.len() < 5 || words[0] != MAGIC {
         return all;

@@ -274,7 +274,7 @@ impl Ahead {
     pub fn drain(&mut self, records: Option<&[Record]>, wrapped: bool) -> Option<Barrier> {
         let written = !self.ranged.is_empty()
             && match records {
-                Some(r) => r.iter().any(|r| self.ranged.may_hold(Some(r))),
+                Some(r) => self.ranged.may_hold_all(r),
                 None => self.ranged.may_hold(None),
             };
         if !written && !self.ranged.is_empty() {

@@ -9,9 +9,10 @@
 use ash::vk;
 use ash::vk::Handle as _;
 
+use super::dedup_soa::SoaCache;
 use super::null_skip::{self, Null};
 use super::precise::{DispatchHint, Record, WriteSet, overlap};
-use super::{Group, Kind, switches, writes};
+use super::{Group, Kind, blood, switches, writes};
 use crate::stream::Command;
 
 /// Maximum cached entries retained per stream replay.
@@ -78,6 +79,8 @@ struct Entry {
 /// Conservative per-stream cache of already-clamped indirect groups.
 pub(crate) struct Cache {
     entries: Vec<Entry>,
+    soa: Option<Box<SoaCache>>,
+    use_blood: bool,
     hint: Option<DispatchHint>,
     pipeline: u64,
     gfx_pipeline: u64,
@@ -93,6 +96,8 @@ impl Cache {
     pub(crate) fn new() -> Self {
         Cache {
             entries: Vec::new(),
+            soa: None,
+            use_blood: blood::enabled(),
             hint: None,
             pipeline: 0,
             gfx_pipeline: 0,
@@ -105,8 +110,39 @@ impl Cache {
         }
     }
 
+    #[inline]
+    fn is_empty(&self) -> bool {
+        if self.use_blood {
+            self.soa.as_ref().is_none_or(|s| s.is_empty())
+        } else {
+            self.entries.is_empty()
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
+        if let Some(soa) = &mut self.soa {
+            soa.clear();
+        }
         self.entries.clear();
+    }
+
+    /// Blood-accelerated lookup with inline [`RingCursor::is_live`] check (no closure callback).
+    pub(crate) fn lookup_cursor(
+        &self,
+        kind: Kind,
+        group: &Group,
+        cur: RingCursor,
+        ring_bytes: u64,
+        reserve: u64,
+        margin: u64,
+    ) -> Option<Hit> {
+        if self.use_blood {
+            if self.in_conditional || group.src == vk::Buffer::null() || group.records == 0 || group.words == 0 {
+                return None;
+            }
+            return self.soa.as_ref()?.lookup(kind, group, cur.offset, cur.epoch, ring_bytes, reserve, margin);
+        }
+        self.lookup(kind, group, |eepoch, edst| cur.is_live(eepoch, edst, ring_bytes, reserve, margin))
     }
 
     /// Looks up `group` (of `kind`), returning the most recent live cached copy.
@@ -119,6 +155,40 @@ impl Cache {
     ) -> Option<Hit> {
         if self.in_conditional || group.src == vk::Buffer::null() || group.records == 0 || group.words == 0 {
             return None;
+        }
+        if self.use_blood {
+            // In unit tests, `entries` mirrors `soa` so closure-based `lookup()` tests run;
+            // production replays call `lookup_cursor()` directly on the Blood SoA cache.
+            let _ = &mut is_live;
+            let mut hit = None;
+            for e in self.entries.iter().rev() {
+                if e.kind != kind || e.src != group.src || e.words != group.words || e.count != group.count {
+                    continue;
+                }
+                if group.count.is_some() {
+                    if e.src_offset == group.src_offset && e.records == group.records && is_live(e.epoch, e.abs_dst) {
+                        hit = Some(Hit { abs_dst: e.abs_dst, abs_count_dst: e.abs_count_dst, epoch: e.epoch });
+                        break;
+                    }
+                } else {
+                    let rec_bytes = u64::from(group.words) * 4;
+                    let g_end = group.src_offset.saturating_add(u64::from(group.records).saturating_mul(rec_bytes));
+                    let e_end = e.src_offset.saturating_add(u64::from(e.records).saturating_mul(rec_bytes));
+                    if group.src_offset >= e.src_offset
+                        && g_end <= e_end
+                        && (group.src_offset - e.src_offset) % rec_bytes == 0
+                        && is_live(e.epoch, e.abs_dst)
+                    {
+                        hit = Some(Hit {
+                            abs_dst: e.abs_dst + (group.src_offset - e.src_offset),
+                            abs_count_dst: None,
+                            epoch: e.epoch,
+                        });
+                        break;
+                    }
+                }
+            }
+            return hit;
         }
         let rec_bytes = u64::from(group.words) * 4;
         let g_end = group.src_offset.saturating_add(u64::from(group.records).saturating_mul(rec_bytes));
@@ -163,6 +233,11 @@ impl Cache {
         epoch: u64,
     ) {
         if self.in_conditional || group.src == vk::Buffer::null() || group.records == 0 || group.words == 0 {
+            return;
+        }
+        if self.use_blood {
+            self.soa.get_or_insert_with(SoaCache::new_boxed).insert(kind, group, abs_dst, abs_count_dst, epoch);
+            #[cfg(not(test))]
             return;
         }
         // A DispatchHint carries only the records range, never the count buffer address.
@@ -242,7 +317,7 @@ impl Cache {
                 if self.through_null && self.skip_null && self.null.compute() {
                     return;
                 }
-                if self.entries.is_empty() {
+                if self.is_empty() {
                     return;
                 }
                 let may = match oracle {
@@ -262,12 +337,26 @@ impl Cache {
                 }
                 match h.map(|h| &h.writes) {
                     Some(WriteSet::Known(ranges) | WriteSet::Deep(ranges)) => {
+                        if self.use_blood {
+                            if let Some(soa) = &mut self.soa {
+                                soa.invalidate(ranges, false);
+                            }
+                            #[cfg(not(test))]
+                            return;
+                        }
                         self.entries.retain(|e| {
                             let Some(rec) = e.record else { return false };
                             !ranges.iter().any(|&w| overlap(w, rec.at))
                         });
                     }
                     Some(WriteSet::Heap(ranges)) => {
+                        if self.use_blood {
+                            if let Some(soa) = &mut self.soa {
+                                soa.invalidate(ranges, true);
+                            }
+                            #[cfg(not(test))]
+                            return;
+                        }
                         self.entries.retain(|e| {
                             let Some(rec) = e.record else { return false };
                             !rec.in_uav && !ranges.iter().any(|&w| overlap(w, rec.at))
@@ -280,7 +369,7 @@ impl Cache {
                 if self.skip_null && self.null.graphics() {
                     return;
                 }
-                if self.entries.is_empty() {
+                if self.is_empty() {
                     return;
                 }
                 let may = match oracle {

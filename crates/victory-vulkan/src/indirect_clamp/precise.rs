@@ -12,6 +12,10 @@
 
 use std::sync::Arc;
 
+use victory_blood::indirect_plan as bp;
+
+use super::blood;
+
 /// A byte range of title memory: `(start, length)`, in the address space of the title.
 pub type Range = (u64, u64);
 
@@ -70,22 +74,74 @@ impl DispatchHint {
 }
 
 /// What the dispatches of the open span may have written.
-#[derive(Default)]
 pub struct Writers {
     unknown: bool,
     /// A dispatch of the span writes through heap-indexed UAVs.
     heap: bool,
     /// A dispatch of the span is a [`WriteSet::Deep`] writer, and no batch was counted as spared since.
     deep: bool,
+    /// Flat SoA `(starts[0..96], ends[96..192])` used when Blood acceleration is enabled (zero alloc).
+    use_blood: bool,
+    n_flags: u64,
+    soa: [u64; bp::W_LEN],
+    /// Original AoS storage used when `VICTORY_BLOOD_INDIRECT_PLAN=0`.
     ranges: Vec<Range>,
 }
 
+impl Default for Writers {
+    fn default() -> Self {
+        Self {
+            unknown: false,
+            heap: false,
+            deep: false,
+            use_blood: blood::enabled(),
+            n_flags: 0,
+            soa: [0; bp::W_LEN],
+            ranges: Vec::new(),
+        }
+    }
+}
+
 impl Writers {
+    #[inline]
+    fn soa_len(&self) -> usize {
+        (self.n_flags & 0x3fff_ffff_ffff_ffff) as usize
+    }
+
+    #[inline]
+    fn soa_has_hi(&self) -> bool {
+        (self.n_flags >> 63) != 0
+    }
+
+    #[inline]
+    fn overlap_soa(&self, qs: u64, qe: u64) -> bool {
+        let n = self.soa_len();
+        if n == 0 || qs >= qe {
+            return false;
+        }
+        // For tiny sets (<= 4), inline check beats the FFI + vzeroupper boundary.
+        if n <= 4 {
+            for i in 0..n {
+                if self.soa[i] < qe && qs < self.soa[bp::W_ENDS + i] {
+                    return true;
+                }
+            }
+            return false;
+        }
+        bp::writers_overlap_1(&self.soa, self.n_flags, qs, qe)
+    }
+
+    #[cfg(test)]
+    fn range_count(&self) -> usize {
+        if self.use_blood { self.soa_len() } else { self.ranges.len() }
+    }
+
     /// A new span.
     pub fn clear(&mut self) {
         self.unknown = false;
         self.heap = false;
         self.deep = false;
+        self.n_flags = 0;
         self.ranges.clear();
     }
 
@@ -101,9 +157,41 @@ impl Writers {
             return true;
         }
         match record {
-            Some(r) => (self.heap && r.in_uav) || self.ranges.iter().any(|&w| overlap(w, r.at)),
+            Some(r) => {
+                if self.heap && r.in_uav {
+                    return true;
+                }
+                if self.use_blood {
+                    if r.at.1 == 0 {
+                        return false;
+                    }
+                    let qe = r.at.0.saturating_add(r.at.1);
+                    self.overlap_soa(r.at.0, qe)
+                } else {
+                    self.ranges.iter().any(|&w| overlap(w, r.at))
+                }
+            }
             None => !self.is_empty(),
         }
+    }
+
+    /// Whether any record in `records` may have been written (batched Blood scan when enabled).
+    pub(crate) fn may_hold_all(&self, records: &[Record]) -> bool {
+        if self.unknown {
+            return true;
+        }
+        if records.is_empty() {
+            return false;
+        }
+        if self.use_blood && self.soa_len() > 4 && records.len() >= 2 {
+            let n = self.soa_len();
+            let has_hi = self.soa_has_hi();
+            let heap = self.heap;
+            return blood::with_records(records, |flat| {
+                bp::writers_may_hold_records(&self.soa, n, has_hi, heap, flat, records.len())
+            });
+        }
+        records.iter().any(|r| self.may_hold(Some(r)))
     }
 
     /// Whether a batch for `record` is saved only because a writer is [`WriteSet::Deep`]: as a heap writer it would
@@ -116,7 +204,8 @@ impl Writers {
 
     /// Whether nothing was written.
     pub fn is_empty(&self) -> bool {
-        !self.unknown && !self.heap && self.ranges.is_empty()
+        let empty_ranges = if self.use_blood { self.soa_len() == 0 } else { self.ranges.is_empty() };
+        !self.unknown && !self.heap && empty_ranges
     }
 
     /// A dispatch joined the span. `may_write`: its pipeline's module can write memory at all
@@ -129,17 +218,30 @@ impl Writers {
             Some(WriteSet::Known(ranges) | WriteSet::Heap(ranges) | WriteSet::Deep(ranges)) => {
                 self.heap |= matches!(hint.map(|h| &h.writes), Some(WriteSet::Heap(_)));
                 self.deep |= matches!(hint.map(|h| &h.writes), Some(WriteSet::Deep(_)));
-                for &range in ranges.iter().filter(|r| r.1 != 0) {
-                    // Repeated indirect dispatches often share a whole UAV
-                    // table. Count its coverage once, even across heap hints.
-                    if self.ranges.contains(&range) {
-                        continue;
+                if self.use_blood {
+                    if ranges.is_empty() {
+                        return;
                     }
-                    if self.ranges.len() == MAX_RANGES {
-                        self.unknown = true;
-                        break;
+                    let res = blood::with_pairs(ranges, |pairs| {
+                        bp::writers_note_pairs(&mut self.soa, self.n_flags, pairs, ranges.len())
+                    });
+                    match res {
+                        Some(nf) => self.n_flags = nf,
+                        None => self.unknown = true,
                     }
-                    self.ranges.push(range);
+                } else {
+                    for &range in ranges.iter().filter(|r| r.1 != 0) {
+                        // Repeated indirect dispatches often share a whole UAV
+                        // table. Count its coverage once, even across heap hints.
+                        if self.ranges.contains(&range) {
+                            continue;
+                        }
+                        if self.ranges.len() == MAX_RANGES {
+                            self.unknown = true;
+                            break;
+                        }
+                        self.ranges.push(range);
+                    }
                 }
             }
             _ => self.unknown = true,
@@ -167,7 +269,7 @@ mod tests {
         let WriteSet::Known(ref ranges) = hint.writes else { unreachable!() };
         hint.writes = WriteSet::Heap(ranges.clone());
         w.note(true, Some(&hint));
-        assert_eq!(w.ranges.len(), 4);
+        assert_eq!(w.range_count(), 4);
         assert!(w.conflicts(Some(&hint)));
         hint.args_in_uav = false;
         assert!(!w.conflicts(Some(&hint)));
