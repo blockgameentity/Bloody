@@ -34,7 +34,7 @@ static COALESCED_LISTS: AtomicU64 = AtomicU64::new(0);
 static COALESCED_EMPTY: AtomicU64 = AtomicU64::new(0);
 static COALESCED_WAITS: AtomicU64 = AtomicU64::new(0);
 
-/// Whether `VICTORY_XQUEUE_DRAIN_COALESCE` is opted in (default OFF).
+/// Whether `VICTORY_XQUEUE_DRAIN_COALESCE` is enabled (default ON; `0|off|false` disables).
 #[inline]
 pub(crate) fn wanted() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -53,7 +53,7 @@ fn init_wanted(slot: &AtomicU8) -> bool {
 }
 
 pub(super) fn setting(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on" | "true"))
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
 }
 
 /// Active only when opted in and no call-time diagnostic is enabled.

@@ -63,8 +63,10 @@ fn cs_uav_barrier() -> Command {
 }
 
 #[test]
-fn switch_defaults_off() {
-    assert!(!enabled());
+fn switch_defaults_on() {
+    if std::env::var_os("VICTORY_BARRIER_TIGHT").is_none() {
+        assert!(enabled());
+    }
 }
 
 #[test]

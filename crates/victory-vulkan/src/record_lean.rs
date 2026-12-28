@@ -30,7 +30,8 @@ pub(crate) fn enabled() -> bool {
 
 #[cold]
 fn init() -> bool {
-    let on = std::env::var("VICTORY_RECORD_LEAN").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    let on = std::env::var("VICTORY_RECORD_LEAN")
+        .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"));
     ON.store(if on { 2 } else { 1 }, Relaxed);
     on
 }

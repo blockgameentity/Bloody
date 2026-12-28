@@ -74,13 +74,12 @@ fn dispatch_tags(p: &Pending) -> Vec<(u32, u32)> {
 }
 
 #[test]
-fn switch_defaults_off_and_opts_in_explicitly() {
-    assert!(!setting(None));
-    assert!(!setting(Some("")));
+fn switch_defaults_on_and_opts_out_explicitly() {
+    assert!(setting(None));
+    assert!(setting(Some("")));
     assert!(!setting(Some("0")));
     assert!(!setting(Some("off")));
     assert!(!setting(Some("false")));
-    assert!(!setting(Some("2")));
     assert!(setting(Some("1")));
     assert!(setting(Some(" 1 ")));
     assert!(setting(Some("on")));

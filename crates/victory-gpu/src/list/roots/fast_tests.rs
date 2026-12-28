@@ -24,10 +24,10 @@ impl Drop for FastGuard {
 }
 
 #[test]
-fn root_dispatch_fast_defaults_off() {
+fn root_dispatch_fast_defaults_on() {
     if std::env::var_os("VICTORY_ROOT_DISPATCH_FAST").is_none() {
         victory_vulkan::pipeline::force_root_dispatch_fast(0);
-        assert!(!victory_vulkan::pipeline::root_dispatch_fast());
+        assert!(victory_vulkan::pipeline::root_dispatch_fast());
     }
 }
 

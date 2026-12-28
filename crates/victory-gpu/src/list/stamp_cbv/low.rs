@@ -48,7 +48,8 @@ pub(in crate::list) fn stamp_fast_enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_STAMP_FAST").is_some_and(|v| v == "1");
+            let on = std::env::var("VICTORY_STAMP_FAST")
+                .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"));
             ON.store(if on { 2 } else { 1 }, Relaxed);
             on
         }

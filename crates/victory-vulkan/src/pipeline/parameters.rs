@@ -329,7 +329,8 @@ fn init_slice_compose() -> bool {
 }
 
 fn init_root_dispatch_fast() -> bool {
-    std::env::var_os("VICTORY_ROOT_DISPATCH_FAST").is_some_and(|v| v == "1")
+    std::env::var("VICTORY_ROOT_DISPATCH_FAST")
+        .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
 }
 
 /// `VICTORY_ROOT_DISPATCH_FAST=1` (default OFF, runtime, no warm): enables the streamlined

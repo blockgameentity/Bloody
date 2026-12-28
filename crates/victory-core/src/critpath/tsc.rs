@@ -81,7 +81,9 @@ fn on() -> bool {
 
 #[cold]
 fn init() -> bool {
-    let on = std::env::var("VICTORY_CRIT_TSC").is_ok_and(|v| matches!(v.trim(), "1" | "on")) && usable();
+    let on = std::env::var("VICTORY_CRIT_TSC")
+        .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"))
+        && usable();
     ON.store(if on { 2 } else { 1 }, Relaxed);
     on
 }

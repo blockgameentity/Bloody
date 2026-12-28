@@ -20,7 +20,7 @@ use super::{MAX_DYN_OFFSETS, MAX_SETS};
 
 const MAX_VB_SLOTS: usize = 16;
 
-/// `VICTORY_CMD_STATE_DEDUP_EXT=1|on|true` enables extended state-cache dedup (default OFF).
+/// `VICTORY_CMD_STATE_DEDUP_EXT` enables extended state-cache dedup (default ON; `0|off|false` disables).
 #[inline]
 pub(crate) fn ext_enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -39,7 +39,7 @@ fn init_ext_enabled(slot: &AtomicU8) -> bool {
 }
 
 pub(crate) fn ext_enabled_with(val: Option<&str>) -> bool {
-    matches!(val.map(str::trim), Some("1" | "on" | "true"))
+    !matches!(val.map(str::trim), Some("0" | "off" | "false"))
 }
 
 #[derive(Clone, Copy)]

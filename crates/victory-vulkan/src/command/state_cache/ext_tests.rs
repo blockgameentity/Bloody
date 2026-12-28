@@ -5,13 +5,12 @@ use ash::vk::{self, Handle as _};
 use super::*;
 
 #[test]
-fn ext_dedup_defaults_off_and_opts_in_explicitly() {
-    assert!(!ext_enabled_with(None));
-    assert!(!ext_enabled_with(Some("")));
+fn ext_dedup_defaults_on_and_opts_out_explicitly() {
+    assert!(ext_enabled_with(None));
+    assert!(ext_enabled_with(Some("")));
     assert!(!ext_enabled_with(Some("0")));
     assert!(!ext_enabled_with(Some("off")));
     assert!(!ext_enabled_with(Some("false")));
-    assert!(!ext_enabled_with(Some("2")));
     assert!(ext_enabled_with(Some("1")));
     assert!(ext_enabled_with(Some(" 1 ")));
     assert!(ext_enabled_with(Some("on")));

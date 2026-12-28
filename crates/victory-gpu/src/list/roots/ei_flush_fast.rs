@@ -22,7 +22,8 @@ pub(crate) static TEST_FORCE: AtomicU8 = AtomicU8::new(0);
 
 #[cold]
 fn init() -> bool {
-    let on = std::env::var_os("VICTORY_EI_FLUSH_FAST").is_some_and(|v| v == "1");
+    let on = std::env::var("VICTORY_EI_FLUSH_FAST")
+        .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "false"));
     ON.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
