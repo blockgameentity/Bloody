@@ -42,13 +42,15 @@ pub(crate) struct Policy {
     pub order: Order,
     /// Small images share 64 KiB classes ([`slab`]).
     pub slabs: bool,
+    /// Medium images in `[64 KiB, 512 KiB)` also use exact-aligned slabs (`VICTORY_IMAGE_SLABS_MEDIUM=1`).
+    pub medium_slabs: bool,
 }
 
 impl Policy {
     /// One block size, tightest hole first: what every run did until 2026-12-26.
     #[cfg(test)]
-    pub const OLD: Policy = Policy { small: BLOCK, after: 0, order: Order::Tightest, slabs: false };
-    pub const DEFAULT: Policy = Policy { small: 64 * MIB, after: 4096 * MIB, order: Order::Tightest, slabs: false };
+    pub const OLD: Policy = Policy { small: BLOCK, after: 0, order: Order::Tightest, slabs: false, medium_slabs: false };
+    pub const DEFAULT: Policy = Policy { small: 64 * MIB, after: 4096 * MIB, order: Order::Tightest, slabs: false, medium_slabs: false };
 
     /// Bytes of the next block of a memory type whose blocks reserve `reserved` bytes, for an image
     /// of `want`.
@@ -59,12 +61,12 @@ impl Policy {
 
     /// The slot `request` takes in a slab, `None` when it gets a range of the block.
     pub fn slot(&self, request: &Request) -> Option<u64> {
-        if self.slabs { slab::slot_size(request) } else { None }
+        if self.slabs { slab::slot_size_with(request, self.medium_slabs) } else { None }
     }
 
     /// What is asked of a block for `request`: a slab, or the image itself.
     pub fn ask(&self, request: &Request) -> Request {
-        self.slot(request).map_or(*request, |_| slab::request(request))
+        self.slot(request).map_or(*request, |slot| slab::request_for_slot(request, slot))
     }
 
     /// [`Policy::slabs`] is on unless `VICTORY_IMAGE_SLABS=0`. The images then need about half the bytes and would
@@ -75,6 +77,19 @@ impl Policy {
         }
         let after = if self.after == Policy::DEFAULT.after { 1024 * MIB } else { self.after };
         Policy { slabs: true, after, ..self }
+    }
+
+    /// Opt-in medium-image slabs (`VICTORY_IMAGE_SLABS_MEDIUM=1`, or `VICTORY_VRAM_TRIM=1` unless `=0`).
+    pub fn with_medium_slabs(self, medium: Option<&str>, trim: Option<&str>) -> Policy {
+        if !self.slabs {
+            return Policy { medium_slabs: false, ..self };
+        }
+        let on = match medium.map(str::trim) {
+            Some("1" | "on" | "true") => true,
+            Some("0" | "off" | "false") => false,
+            _ => trim.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")),
+        };
+        Policy { medium_slabs: on, ..self }
     }
 
     /// `VICTORY_IMAGE_BLOCK_SMALL_MIB` (`0` = one size, 256 MiB), `_SMALL_AFTER_MIB`, `_ORDER`.
@@ -109,7 +124,11 @@ pub(crate) fn current() -> Policy {
             var("VICTORY_IMAGE_BLOCK_SMALL_AFTER_MIB").as_deref(),
             var("VICTORY_IMAGE_BLOCK_ORDER").as_deref(),
         )
-        .with_slabs(var("VICTORY_IMAGE_SLABS").as_deref());
+        .with_slabs(var("VICTORY_IMAGE_SLABS").as_deref())
+        .with_medium_slabs(
+            var("VICTORY_IMAGE_SLABS_MEDIUM").as_deref(),
+            var("VICTORY_VRAM_TRIM").as_deref(),
+        );
         tracing::info!(?policy, "image blocks (VICTORY_IMAGE_BLOCK_SMALL_MIB=0: every block is 256 MiB)");
         policy
     })

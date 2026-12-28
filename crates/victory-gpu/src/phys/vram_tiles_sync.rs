@@ -701,6 +701,7 @@ pub(super) fn tick() {
         crate::list::heap_roots::on_imports_retired(&ranges);
     }
     super::punch::punch_tiles(&punch_candidates);
+    super::evict::tick_idle_drain(now);
     victory_vulkan::budget::refresh();
     if victory_vulkan::budget::current()
         .is_some_and(|s| s.exact && victory_devmem::vram::under_pressure(s.budget, s.usage, cfg.pressure_margin_pct))

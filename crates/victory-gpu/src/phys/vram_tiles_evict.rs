@@ -231,12 +231,129 @@ struct Cand {
     writable: bool,
 }
 
-fn victims(reg: &super::reglock::Registry, count: usize, writable: bool) -> Vec<PageKey> {
-    let Some(min_age) = slab_drain_age() else {
-        return reg.coldest_n(count, &|t| t.ready.is_ready() && t.gpu_writable.load(SeqCst) == writable);
+#[path = "vram_tiles_evict_idle.rs"]
+mod idle;
+
+/// Periodic 1 s hook from `sync::tick()`.
+pub(super) fn tick_idle_drain(now: u64) {
+    idle::tick(now);
+}
+
+pub(super) fn counts(out: &mut Vec<(String, u64)>) {
+    idle::counts(out);
+}
+
+/// Evicts an explicit list of clean (non-writable) candidate keys, re-checking `is_gpu_writable`
+/// under `tile.gate` before demoting so a tile that gained a writable alias is skipped safely.
+fn evict_clean_keys(
+    keys: Vec<PageKey>,
+    pool: std::sync::Arc<victory_vulkan::sparse_window::slabs::TileSlabPool>,
+    fast: bool,
+) -> usize {
+    let mut attempt = 0usize;
+    let use_smooth = super::smooth::enabled();
+    let (retired, evicted_ranges) = loop {
+        let reg = REG.lock_for(super::remap_fast::Inflight::None);
+        let mut cands = Vec::with_capacity(keys.len());
+        for &key in &keys {
+            let Some(e) = reg.get(key) else { continue };
+            let tile = e.tile.clone();
+            if e.aliases.iter().any(|&va| crate::devmem::pool::is_gpu_writable(va)) {
+                tile.gpu_writable.store(true, SeqCst);
+                continue;
+            }
+            if tile.gpu_writable.load(SeqCst) || !tile.ready.is_ready() {
+                continue;
+            }
+            let aliases: smallvec::SmallVec<[u64; 4]> = e.aliases.iter().copied().collect();
+            cands.push((key, tile, aliases));
+        }
+        let mut held = Vec::with_capacity(cands.len());
+        let mut picked_idx = Vec::with_capacity(cands.len());
+        let mut unprotect_vas = Vec::new();
+        for (i, (_, tile, aliases)) in cands.iter().enumerate() {
+            let Some(gate) = tile.gate.try_lock() else { continue };
+            unprotect_vas.extend(aliases.iter().copied());
+            picked_idx.push(i);
+            held.push(gate);
+        }
+        let evicted_ranges = if unprotect_vas.is_empty() {
+            Vec::new()
+        } else {
+            fast::coalesce_page_ranges(unprotect_vas)
+        };
+        let opening = if use_smooth && !evicted_ranges.is_empty() {
+            match super::phase::open::try_open(&evicted_ranges) {
+                Some(o) => Some(o),
+                None if attempt < 2 => {
+                    attempt += 1;
+                    super::smooth::note_remap_wait();
+                    drop(reg);
+                    super::phase::open::wait_remaps(&evicted_ranges);
+                    drop(held);
+                    continue;
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let mut reg = if let Some(ref o) = opening {
+            for &i in &picked_idx {
+                cands[i].1.dead.store(true, SeqCst);
+            }
+            super::smooth::note_protect_outside_reg();
+            o.run(reg, || unprotect(&evicted_ranges), || REG.lock_for(super::remap_fast::Inflight::None))
+        } else {
+            if !evicted_ranges.is_empty() {
+                unprotect(&evicted_ranges);
+            }
+            reg
+        };
+        let mark = unbind_mark();
+        let mut retired = Vec::with_capacity(picked_idx.len());
+        for &i in &picked_idx {
+            let (key, ref tile, _) = cands[i];
+            let matches = reg.get(key).is_some_and(|e| std::sync::Arc::ptr_eq(&e.tile, tile));
+            if matches
+                && !tile.gpu_writable.load(SeqCst)
+                && let Some((_, aliases)) = reg.demote_page(key, false, false)
+            {
+                tile.dead.store(true, SeqCst);
+                for &va in &aliases {
+                    victory_vulkan::sparse_window::demote_tile(va, GRANULE, tile.slot.memory, mark);
+                }
+                retired.push(TileLease { pool: pool.clone(), slab_id: tile.slot.slab_id, slot_idx: tile.slot.slot_idx });
+            }
+        }
+        if !retired.is_empty() {
+            publish_prot(&reg);
+            crate::list::stamp_memo::note_import_retired();
+        }
+        drop(reg);
+        drop(opening);
+        drop(held);
+        break (retired, evicted_ranges);
     };
-    let all: Vec<Cand> = reg
-        .keys_and_tiles()
+    let count = retired.len();
+    if count != 0 {
+        if fast {
+            fast::bump_skip_epoch();
+        }
+        let ranges: Vec<(u64, u64)> = evicted_ranges.into_iter().map(|(va, l)| (va, va + l)).collect();
+        if !ranges.is_empty() {
+            crate::list::heap_roots::on_imports_retired(&ranges);
+        }
+    }
+    EVICTED.fetch_add(count as u64, Relaxed);
+    for lease in retired {
+        crate::remap::retire(Box::new(lease));
+    }
+    count
+}
+
+fn collect_cands(reg: &super::reglock::Registry) -> Vec<Cand> {
+    reg.keys_and_tiles()
         .into_iter()
         .map(|(key, t)| Cand {
             key,
@@ -245,7 +362,14 @@ fn victims(reg: &super::reglock::Registry, count: usize, writable: bool) -> Vec<
             ready: t.ready.is_ready(),
             writable: t.gpu_writable.load(SeqCst),
         })
-        .collect();
+        .collect()
+}
+
+fn victims(reg: &super::reglock::Registry, count: usize, writable: bool) -> Vec<PageKey> {
+    let Some(min_age) = slab_drain_age() else {
+        return reg.coldest_n(count, &|t| t.ready.is_ready() && t.gpu_writable.load(SeqCst) == writable);
+    };
+    let all = collect_cands(reg);
     pick_victims(&all, count, writable, crate::frame::current(), min_age)
 }
 

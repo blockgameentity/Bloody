@@ -319,12 +319,16 @@ impl Pool {
     }
 
     fn stats(&self) -> Stats {
+        let bytes = self.bytes();
         let placed: u64 = self.blocks.values().map(|block| block.allocation.used()).sum();
+        let slab_free = self.slabs.free_bytes();
         Stats {
             blocks: self.blocks.len(),
-            bytes: self.bytes(),
-            used: placed - self.slabs.free_bytes(),
+            bytes,
+            used: placed - slab_free,
             needed: self.needed,
+            slab_free,
+            block_holes: bytes.saturating_sub(placed),
             slabs: self.slabs.count(),
             slab_images: self.slabs.live(),
             small: self.blocks.values().filter(|block| block.size < BLOCK).count(),
@@ -343,6 +347,10 @@ pub struct Stats {
     pub used: u64,
     /// Bytes the live images asked the driver for: `used` less this is what rounding to a class costs.
     pub needed: u64,
+    /// Free slot bytes inside open slabs (part of `bytes - used` slack).
+    pub slab_free: u64,
+    /// Unallocated hole bytes inside blocks (part of `bytes - used` slack).
+    pub block_holes: u64,
     /// Slabs ([`slab`]) and the images in them.
     pub slabs: usize,
     pub slab_images: u64,

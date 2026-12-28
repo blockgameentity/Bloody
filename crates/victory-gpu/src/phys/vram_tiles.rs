@@ -773,10 +773,13 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out); remap_fast::push_stats(out); kw::push(out);
     fault::push_stats(out);
     smooth::counts(out);
+    evict::counts(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
+        let live = LIVE.load(Relaxed);
         out.push(("vram_tiles.slabs_live".into(), slabs as u64));
         out.push(("vram_tiles.slab_tiles_in_use".into(), tiles as u64));
+        out.push(("vram_tiles.retiring_tiles".into(), (tiles as u64).saturating_sub(live)));
         out.push(("vram_tiles.slab_bytes".into(), bytes));
         out.push(("vram_tiles.slabs_made".into(), made));
         out.push(("vram_tiles.slabs_freed".into(), freed));

@@ -4,49 +4,107 @@
 //! of 64x64 to 256x256 texels: nine of ten need under 52 KiB, a 128x128 BC1 with its mips 12 KiB. At
 //! ~50k live images the rounding is over 2 GiB (`image_block_rounding_bytes`), counted as used.
 //!
-//! A slab is one [`SLAB`] range of a block, placed there like any image, and split into equal slots of
-//! one size. An image gets a slot whose offset keeps the alignment the driver asked for, and at least the
-//! bytes it asked for; one that asks for 64 KiB alignment, or needs more than the largest slot, takes the old
-//! path. A slot goes back when its image is destroyed (`Image::drop`, behind `remap::retire`'s wait for the
-//! GPU), a slab when its last slot does. Nothing is moved.
+//! A slab is one range of a block, placed there like any image, and split into equal slots of one
+//! size. An image gets a slot whose offset keeps the alignment the driver asked for, and at least
+//! the bytes it asked for; one that asks for 64 KiB alignment, or needs more than the largest slot,
+//! takes the old path. A slot goes back when its image is destroyed (`Image::drop`, behind
+//! `remap::retire`'s wait for the GPU), a slab when its last slot does. Nothing is moved.
+//!
+//! With `VICTORY_IMAGE_SLABS_MEDIUM=1` (or `VICTORY_VRAM_TRIM=1`), optimal non-dedicated images in
+//! `[64 KiB, 512 KiB)` whose driver alignment is below 64 KiB also use slabs sized to an exact
+//! multiple of 64 KiB (0 % slab tail waste for 8 KiB / 16 KiB steps), cutting the remaining
+//! `image_block_rounding_bytes` from 64 KiB-multiple rounding.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{CLASS, Key, Kind, Placed, Request, size_class};
 
-/// Bytes of a slab: sixteen classes, so a slot size leaves at most 6 % of it over.
+/// Bytes of a small-image slab: sixteen classes, so a slot size leaves at most 6 % of it over.
 pub(super) const SLAB: u64 = 16 * CLASS;
-/// Slot sizes are multiples of this, or of the image's alignment where that is larger.
+/// Slot sizes under `CLASS` are multiples of this, or of the image's alignment where larger.
 const STEP: u64 = 4096;
+/// Upper bound (exclusive) for opt-in medium-image slabs (`VICTORY_IMAGE_SLABS_MEDIUM=1`).
+pub(super) const MEDIUM_MAX: u64 = 512 << 10;
+/// Step for medium images in `[CLASS, 256 KiB)`.
+const MEDIUM_STEP_LO: u64 = 8 << 10;
+/// Step for medium images in `[256 KiB, MEDIUM_MAX)`.
+const MEDIUM_STEP_HI: u64 = 16 << 10;
+/// Cap on a single medium slab's span (4 MiB = 64 classes).
+const MEDIUM_SLAB_MAX: u64 = 64 * CLASS;
 const WORDS: usize = (SLAB / STEP / 64) as usize;
 
-/// The slot size `request` takes, or `None` when it belongs in the block itself.
+/// The slot size `request` takes in a small-image slab, or `None` when it belongs in the block.
+#[cfg(test)]
 pub(super) fn slot_size(request: &Request) -> Option<u64> {
+    slot_size_with(request, false)
+}
+
+/// The slot size `request` takes, optionally including medium images in `[CLASS, MEDIUM_MAX)`.
+pub(super) fn slot_size_with(request: &Request, medium: bool) -> Option<u64> {
     let alignment = request.alignment.max(1);
     if request.kind != Kind::Optimal || !alignment.is_power_of_two() || request.dedicated() {
         return None;
     }
-    // A multiple of the alignment: slot `n` starts at `n` times this from a 64 KiB boundary.
-    let slot = size_class(request.size, STEP.max(alignment));
-    (slot < CLASS).then_some(slot)
+    if request.size < CLASS {
+        // A multiple of the alignment: slot `n` starts at `n` times this from a 64 KiB boundary.
+        let slot = size_class(request.size, STEP.max(alignment));
+        return (slot < CLASS).then_some(slot);
+    }
+    if !medium || request.size >= MEDIUM_MAX || alignment >= CLASS {
+        return None;
+    }
+    let base_step = if request.size < (256 << 10) { MEDIUM_STEP_LO } else { MEDIUM_STEP_HI };
+    let slot = size_class(request.size, base_step.max(alignment));
+    // If rounding already lands on a 64 KiB class (or reaches MEDIUM_MAX), the block itself matches it.
+    (slot < MEDIUM_MAX && slot % CLASS != 0).then_some(slot)
 }
 
-/// What a slab asks of a block, for images like `request`.
-pub(super) fn request(request: &Request) -> Request {
-    Request { size: SLAB, alignment: CLASS, ..*request }
+/// Block span for a slab of `slot`-byte slots. Small slots keep the fixed [`SLAB`] (1 MiB).
+/// Medium slots pick the smallest multiple of `slot` (4..=16 slots, <= [`MEDIUM_SLAB_MAX`]) that
+/// aligns exactly to `CLASS` (0 % tail waste); if none matches, the lowest-waste span <= 6 %.
+pub(super) fn slab_span_for(slot: u64) -> u64 {
+    if slot < CLASS {
+        return SLAB;
+    }
+    let mut best: Option<(u64, u64)> = None; // (waste, span)
+    for count in 4..=16u64 {
+        let Some(used) = count.checked_mul(slot) else { break };
+        let span = size_class(used, CLASS);
+        if span > MEDIUM_SLAB_MAX || count > (WORDS * 64) as u64 {
+            break;
+        }
+        let waste = span - used;
+        if waste == 0 {
+            return span;
+        }
+        let better = match best {
+            None => true,
+            Some((bw, bs)) => u128::from(waste) * u128::from(bs) < u128::from(bw) * u128::from(span),
+        };
+        if better {
+            best = Some((waste, span));
+        }
+    }
+    best.map_or_else(|| size_class(slot, CLASS), |(_, span)| span)
+}
+
+/// What a slab asks of a block, for images like `request` with slot size `slot`.
+pub(super) fn request_for_slot(request: &Request, slot: u64) -> Request {
+    Request { size: slab_span_for(slot), alignment: CLASS, ..*request }
 }
 
 struct Slab {
-    /// The range of the block, as the block gave it.
+    /// The range of the block, as the block gave it (`range.size == span`).
     range: Placed,
     slot: u64,
+    span: u64,
     live: u32,
     taken: [u64; WORDS],
 }
 
 impl Slab {
     fn slots(&self) -> u32 {
-        (SLAB / self.slot) as u32
+        (self.span / self.slot) as u32
     }
 
     fn take(&mut self) -> Option<u64> {
@@ -94,6 +152,7 @@ pub(super) struct Slabs {
     open: BTreeMap<(u32, u64), BTreeSet<(u32, Key, u64)>>,
     live: u64,
     live_bytes: u64,
+    reserved_bytes: u64,
 }
 
 impl Slabs {
@@ -111,10 +170,12 @@ impl Slabs {
         Some(Placed { offset, size: slot, need, ..slab.range })
     }
 
-    /// Splits `range`, [`SLAB`] bytes a block just gave, into slots of `slot` bytes.
+    /// Splits `range` (`range.size` bytes a block just gave) into slots of `slot` bytes.
     pub fn open(&mut self, range: Placed, slot: u64) {
-        let slab = Slab { range, slot, live: 0, taken: [0; WORDS] };
+        let span = range.size;
+        let slab = Slab { range, slot, span, live: 0, taken: [0; WORDS] };
         self.open.entry((range.key.memory_type, slot)).or_default().insert((slab.slots(), range.key, range.offset));
+        self.reserved_bytes += span;
         self.all.insert((range.key, range.offset), slab);
     }
 
@@ -123,7 +184,7 @@ impl Slabs {
         let Some((&at, slab)) = self.all.range_mut(..=(placed.key, placed.offset)).next_back() else {
             return Ok(Back::NotASlot);
         };
-        if at.0 != placed.key || placed.offset >= at.1 + SLAB {
+        if at.0 != placed.key || placed.offset >= at.1 + slab.span {
             return Ok(Back::NotASlot);
         }
         let free = slab.slots() - slab.live;
@@ -132,11 +193,12 @@ impl Slabs {
         }
         self.live -= 1;
         self.live_bytes -= slab.slot;
-        let (range, slot, empty) = (slab.range, slab.slot, slab.live == 0);
+        let (range, slot, span, empty) = (slab.range, slab.slot, slab.span, slab.live == 0);
         let open = self.open.entry((at.0.memory_type, slot)).or_default();
         open.remove(&(free, at.0, at.1));
         if empty {
             self.all.remove(&at);
+            self.reserved_bytes -= span;
             return Ok(Back::Emptied(range));
         }
         open.insert((free + 1, at.0, at.1));
@@ -154,6 +216,6 @@ impl Slabs {
 
     /// Bytes of the slabs no image holds.
     pub fn free_bytes(&self) -> u64 {
-        self.all.len() as u64 * SLAB - self.live_bytes
+        self.reserved_bytes - self.live_bytes
     }
 }

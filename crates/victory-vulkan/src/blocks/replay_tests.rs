@@ -155,7 +155,7 @@ fn replay(ops: &[Op], loaded: usize, policy: Policy, alignment: u64) -> Cost {
 }
 
 fn with(small: u64, after: u64, order: Order) -> Policy {
-    Policy { small: small * MIB, after: after * MIB, order, slabs: false }
+    Policy { small: small * MIB, after: after * MIB, order, slabs: false, medium_slabs: false }
 }
 
 /// `--no-capture` prints the table the default was chosen from.
@@ -239,5 +239,12 @@ fn slabs_hold_the_logged_textures_with_a_tenth_of_rounding() {
         // A driver that wants 64 KiB alignment for everything: nothing gained, nothing lost.
         let (off, on) = (run("off, 64 KiB aligned", Policy::DEFAULT, CLASS), run("slabs, 64 KiB aligned", Policy { slabs: true, ..Policy::DEFAULT }, CLASS));
         assert_eq!((on.made, on.used_end, on.dead_end), (off.made, off.used_end, off.dead_end));
+        // Medium slabs cut the remaining rounding waste on [64 KiB, 512 KiB) textures sharply.
+        let med_policy = slabs.with_medium_slabs(Some("1"), None);
+        let med = run("slabs+medium", med_policy, 1024);
+        let round_small = new.used_end - new.needed_end;
+        let round_med = med.used_end - med.needed_end;
+        assert_eq!(med.needed_end, new.needed_end, "the same images");
+        assert!(round_med < round_small / 2, "medium rounding {round_med} should beat half of {round_small}");
     }
 }

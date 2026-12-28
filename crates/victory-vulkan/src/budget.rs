@@ -236,12 +236,14 @@ pub fn admits_for_frame(frame: u64, bytes: u64) -> bool {
 
 /// The shared image blocks (`crate::blocks`) beside the driver's usage figure: what they reserve,
 /// what images hold of it, and the difference, which no per-image ledger sees.
-fn block_fields(stats: crate::blocks::Stats) -> [(&'static str, u64); 11] {
+fn block_fields(stats: crate::blocks::Stats) -> [(&'static str, u64); 13] {
     [
         ("image_block_count", stats.blocks as u64),
         ("image_block_bytes", stats.bytes),
         ("image_block_used_bytes", stats.used),
         ("image_block_slack_bytes", stats.bytes.saturating_sub(stats.used)),
+        ("image_block_slab_free_bytes", stats.slab_free),
+        ("image_block_hole_bytes", stats.block_holes),
         ("image_block_small_count", stats.small as u64),
         ("image_block_made", stats.made),
         ("image_block_freed", stats.freed),
@@ -304,9 +306,18 @@ mod tests {
 
     #[test]
     fn block_slack_is_what_is_reserved_and_not_held() {
-        let fields = block_fields(crate::blocks::Stats { blocks: 2, bytes: 512 << 20, used: 300 << 20, ..Default::default() });
+        let fields = block_fields(crate::blocks::Stats {
+            blocks: 2,
+            bytes: 512 << 20,
+            used: 300 << 20,
+            slab_free: 12 << 20,
+            block_holes: 200 << 20,
+            ..Default::default()
+        });
         assert_eq!(fields[0], ("image_block_count", 2));
         assert_eq!(fields[3], ("image_block_slack_bytes", 212 << 20));
+        assert_eq!(fields[4], ("image_block_slab_free_bytes", 12 << 20));
+        assert_eq!(fields[5], ("image_block_hole_bytes", 200 << 20));
     }
 
     #[test]

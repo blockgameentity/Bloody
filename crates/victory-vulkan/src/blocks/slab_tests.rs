@@ -3,10 +3,11 @@
 use ash::vk;
 use ash::vk::Handle as _;
 
-use super::slab::{SLAB, slot_size};
+use super::slab::{MEDIUM_MAX, SLAB, slab_span_for, slot_size, slot_size_with};
 use super::*;
 
 const SLABS: Policy = Policy { slabs: true, ..Policy::DEFAULT };
+const MEDIUM_SLABS: Policy = Policy { slabs: true, medium_slabs: true, ..Policy::DEFAULT };
 
 fn request(size: u64, alignment: u64) -> Request {
     Request {
@@ -59,8 +60,66 @@ fn only_a_small_loosely_aligned_optimal_image_takes_a_slot() {
 }
 
 #[test]
+fn medium_slabs_cover_64k_to_512k_with_exact_alignment_and_zero_tail() {
+    assert_eq!(slot_size_with(&request(88 << 10, 1024), false), None);
+    assert_eq!(slot_size_with(&request(64 << 10, 1024), true), None, "exact 64 KiB lands in block");
+    assert_eq!(slot_size_with(&request(128 << 10, 1024), true), None, "exact 128 KiB lands in block");
+    assert_eq!(slot_size_with(&request(68 << 10, 1024), true), Some(72 << 10));
+    assert_eq!(slot_size_with(&request(88 << 10, 1024), true), Some(88 << 10));
+    assert_eq!(slot_size_with(&request(132 << 10, 1024), true), Some(136 << 10));
+    assert_eq!(slot_size_with(&request(176 << 10, 1024), true), Some(176 << 10));
+    assert_eq!(slot_size_with(&request(344 << 10, 1024), true), Some(352 << 10));
+    assert_eq!(slot_size_with(&request(MEDIUM_MAX, 1024), true), None);
+    assert_eq!(slot_size_with(&request(70 << 10, 16 << 10), true), Some(80 << 10));
+    assert_eq!(slot_size_with(&request(70 << 10, CLASS), true), None);
+    assert_eq!(slot_size_with(&Request { dedicated_allocation: true, ..request(88 << 10, 1024) }, true), None);
+    assert_eq!(slot_size_with(&Request { kind: Kind::Linear, ..request(88 << 10, 1024) }, true), None);
+
+    // Every 8 KiB step in [64 KiB, 256 KiB) and 16 KiB step in [256 KiB, 512 KiB) has 0 % tail waste.
+    for slot in ((CLASS + (8 << 10))..(256 << 10)).step_by(8 << 10).filter(|s| s % CLASS != 0) {
+        let span = slab_span_for(slot);
+        assert_eq!(span % CLASS, 0, "64 KiB aligned block span for {slot}");
+        assert_eq!(span % slot, 0, "zero tail waste for {slot} (span={span})");
+    }
+    for slot in ((256 << 10)..MEDIUM_MAX).step_by(16 << 10).filter(|s| s % CLASS != 0) {
+        let span = slab_span_for(slot);
+        assert_eq!(span % CLASS, 0, "64 KiB aligned block span for {slot}");
+        assert_eq!(span % slot, 0, "zero tail waste for {slot} (span={span})");
+    }
+
+    assert!(!Policy::DEFAULT.with_slabs(None).with_medium_slabs(None, None).medium_slabs);
+    assert!(Policy::DEFAULT.with_slabs(None).with_medium_slabs(Some("1"), None).medium_slabs);
+    assert!(Policy::DEFAULT.with_slabs(None).with_medium_slabs(None, Some("1")).medium_slabs);
+    assert!(!Policy::DEFAULT.with_slabs(None).with_medium_slabs(Some("0"), Some("1")).medium_slabs);
+    assert!(!Policy::DEFAULT.with_slabs(Some("0")).with_medium_slabs(Some("1"), Some("1")).medium_slabs);
+}
+
+#[test]
+fn medium_slab_variable_span_never_aliases_and_frees_cleanly() {
+    let mut pool = Pool::default();
+    let ask88 = request(88 << 10, 1024);
+    let span88 = slab_span_for(88 << 10);
+    let count88 = span88 / (88 << 10);
+    let images: Vec<Placed> = (0..count88).map(|_| place_cpu(&mut pool, 0, &ask88, &MEDIUM_SLABS)).collect();
+    assert_eq!(pool.stats().slabs, 1);
+    assert_eq!(pool.stats().slab_free, 0);
+    let next = place_cpu(&mut pool, 0, &request(176 << 10, 1024), &MEDIUM_SLABS);
+    assert!(next.offset >= span88, "second slab must not overlap first variable-span slab");
+    let before = pool.stats();
+    assert_eq!(before.slab_free + before.block_holes, before.bytes - before.used);
+    assert!(pool.give_back(&Placed { offset: images[0].offset + 4096, ..images[0] }).is_err());
+    for img in images {
+        pool.give_back(&img).expect("live");
+    }
+    assert_eq!(pool.stats().slabs, 1);
+    pool.give_back(&next).expect("live");
+    let end = pool.stats();
+    assert_eq!((end.blocks, end.slabs, end.used, end.slab_free, end.block_holes), (0, 0, 0, 0, 0));
+}
+
+#[test]
 fn a_random_run_never_shares_a_byte_and_ends_with_nothing() {
-    for (seed, policy) in [(1u64, SLABS), (77, SLABS), (3, Policy::DEFAULT)] {
+    for (seed, policy) in [(1u64, SLABS), (77, SLABS), (99, MEDIUM_SLABS), (3, Policy::DEFAULT)] {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut pool = Pool::default();
         // Every live range by memory and offset: images in use, and images in flight, are both just live.
@@ -104,6 +163,7 @@ fn a_random_run_never_shares_a_byte_and_ends_with_nothing() {
                 let s = pool.stats();
                 assert_eq!(s.used, live.values().map(|(p, _)| p.size).sum::<u64>());
                 assert_eq!(s.needed, needed);
+                assert_eq!(s.slab_free + s.block_holes, s.bytes - s.used);
                 assert_eq!(s.slabs > 0, s.slab_images > 0);
             }
         }

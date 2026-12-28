@@ -16,6 +16,8 @@ use super::{DESCRIPTIONS, TARGETS, UPLOADED};
 pub(crate) struct Sample {
     pub image_key: u64,
     pub vram_bytes: u64,
+    /// Driver `VkMemoryRequirements::size` for dedicated images (0 when `in_block`).
+    pub alloc_bytes: u64,
     pub uploaded: bool,
     pub writable: bool,
     pub gpu_written: bool,
@@ -28,6 +30,7 @@ pub(crate) struct Sample {
 #[derive(Default, Clone, Copy, Debug)]
 struct UniqueImage {
     vram_bytes: u64,
+    alloc_bytes: u64,
     uploaded: bool,
     writable: bool,
     gpu_written: bool,
@@ -65,6 +68,13 @@ pub(crate) struct Ledger {
     /// Unique images backed by dedicated `vkAllocateMemory` (`Memory::Dedicated`).
     pub dedicated_n: u64,
     pub dedicated_bytes: u64,
+    /// Driver `VkMemoryRequirements::size` summed over unique dedicated images.
+    pub dedicated_alloc_bytes: u64,
+    /// Dedicated images idle under every key for [`IDLE_FRAMES`] (diagnostic only).
+    pub dedicated_idle_n: u64,
+    pub dedicated_idle_bytes: u64,
+    /// Dedicated images >= 64 MiB (forced dedicated by `DEDICATED_ABOVE`).
+    pub dedicated_big_bytes: u64,
     /// Writable images idle under every key. Only a bind, stamp or draw is seen: a view stamped once and
     /// sampled through the heap since looks idle too, and the image may hold the only copy of its texels.
     /// A figure to look into, not bytes that may be freed.
@@ -73,6 +83,7 @@ pub(crate) struct Ledger {
 }
 
 const BIG: u64 = 16 << 20;
+const DEDICATED_BIG: u64 = 64 << 20;
 const IDLE_FRAMES: u64 = 600;
 
 /// Adds one unique image: `uploaded` (made from title memory), `writable` (the GPU
@@ -104,6 +115,7 @@ pub(crate) fn summarize(samples: impl IntoIterator<Item = Sample>) -> Ledger {
             Entry::Vacant(slot) => {
                 slot.insert(UniqueImage {
                     vram_bytes: s.vram_bytes,
+                    alloc_bytes: s.alloc_bytes,
                     uploaded: s.uploaded,
                     writable: s.writable,
                     gpu_written: s.gpu_written,
@@ -116,6 +128,7 @@ pub(crate) fn summarize(samples: impl IntoIterator<Item = Sample>) -> Ledger {
                 aliases_deduped_n += 1;
                 let u = slot.get_mut();
                 u.vram_bytes = u.vram_bytes.max(s.vram_bytes);
+                u.alloc_bytes = u.alloc_bytes.max(s.alloc_bytes);
                 u.uploaded |= s.uploaded;
                 u.writable |= s.writable;
                 u.gpu_written |= s.gpu_written;
@@ -153,6 +166,15 @@ pub(crate) fn summarize(samples: impl IntoIterator<Item = Sample>) -> Ledger {
         } else {
             l.dedicated_n += 1;
             l.dedicated_bytes += u.vram_bytes;
+            let alloc = u.alloc_bytes.max(u.vram_bytes);
+            l.dedicated_alloc_bytes += alloc;
+            if u.idle {
+                l.dedicated_idle_n += 1;
+                l.dedicated_idle_bytes += alloc;
+            }
+            if alloc >= DEDICATED_BIG {
+                l.dedicated_big_bytes += alloc;
+            }
         }
     }
     l
@@ -170,12 +192,14 @@ fn scan() -> Ledger {
         };
         let last = t.last_used_frame.load(std::sync::atomic::Ordering::Relaxed);
         let idle = now.saturating_sub(last) >= IDLE_FRAMES;
-        entries.push((key, image_key, t.vram_bytes, t.image.memory().is_block(), idle));
+        let in_block = t.image.memory().is_block();
+        let alloc_bytes = if in_block { 0 } else { t.image.allocated_bytes() };
+        entries.push((key, image_key, t.vram_bytes, alloc_bytes, in_block, idle));
     });
     if entries.is_empty() {
         return Ledger::default();
     }
-    let samples = entries.into_iter().map(|(key, image_key, vram_bytes, in_block, idle)| {
+    let samples = entries.into_iter().map(|(key, image_key, vram_bytes, alloc_bytes, in_block, idle)| {
         let uploaded = UPLOADED.contains(key);
         let desc = DESCRIPTIONS.get(key);
         let writable = desc.is_some_and(|d| d.gpu_writable());
@@ -184,6 +208,7 @@ fn scan() -> Ledger {
         Sample {
             image_key,
             vram_bytes,
+            alloc_bytes,
             uploaded,
             writable,
             gpu_written,
@@ -218,6 +243,11 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("block_bytes", l.block_bytes),
         ("dedicated_n", l.dedicated_n),
         ("dedicated_bytes", l.dedicated_bytes),
+        ("dedicated_alloc_bytes", l.dedicated_alloc_bytes),
+        ("dedicated_overhead_bytes", l.dedicated_alloc_bytes.saturating_sub(l.dedicated_bytes)),
+        ("dedicated_idle_n", l.dedicated_idle_n),
+        ("dedicated_idle_bytes", l.dedicated_idle_bytes),
+        ("dedicated_big_bytes", l.dedicated_big_bytes),
         ("writable_idle_n", l.writable_idle_n),
         ("writable_idle_bytes", l.writable_idle_bytes),
         ("evict_reopened_slots", super::residency::reopened_slots()),
@@ -257,6 +287,7 @@ mod tests {
             Sample {
                 image_key: 0x10,
                 vram_bytes: 16 << 20,
+                alloc_bytes: 0,
                 uploaded: true,
                 writable: false,
                 gpu_written: false,
@@ -267,6 +298,7 @@ mod tests {
             Sample {
                 image_key: 0x10,
                 vram_bytes: 16 << 20,
+                alloc_bytes: 0,
                 uploaded: false,
                 writable: true,
                 gpu_written: false,
@@ -278,6 +310,7 @@ mod tests {
             Sample {
                 image_key: 0x20,
                 vram_bytes: 4 << 20,
+                alloc_bytes: 0,
                 uploaded: true,
                 writable: false,
                 gpu_written: true,
@@ -285,10 +318,11 @@ mod tests {
                 o14_eligible: true,
                 idle: false,
             },
-            // Two aliases sharing dedicated writable+uploaded image 0x30 (32 MiB).
+            // Two aliases sharing dedicated writable+uploaded image 0x30 (32 MiB texels, 40 MiB alloc).
             Sample {
                 image_key: 0x30,
                 vram_bytes: 32 << 20,
+                alloc_bytes: 40 << 20,
                 uploaded: true,
                 writable: true,
                 gpu_written: true,
@@ -299,6 +333,7 @@ mod tests {
             Sample {
                 image_key: 0x30,
                 vram_bytes: 32 << 20,
+                alloc_bytes: 40 << 20,
                 uploaded: true,
                 writable: true,
                 gpu_written: false,
@@ -306,16 +341,17 @@ mod tests {
                 o14_eligible: false,
                 idle: false,
             },
-            // Other (neither uploaded nor writable) dedicated image.
+            // Other (neither uploaded nor writable) dedicated image (72 MiB alloc, idle).
             Sample {
                 image_key: 0x40,
                 vram_bytes: 2 << 20,
+                alloc_bytes: 72 << 20,
                 uploaded: false,
                 writable: false,
                 gpu_written: false,
                 in_block: false,
                 o14_eligible: false,
-                idle: false,
+                idle: true,
             },
         ]);
         assert_eq!(l.aliases_deduped_n, 2);
@@ -329,6 +365,9 @@ mod tests {
         assert_eq!((l.writable_uploaded_n, l.writable_uploaded_bytes), (2, 48 << 20));
         assert_eq!((l.block_n, l.block_bytes), (2, 20 << 20));
         assert_eq!((l.dedicated_n, l.dedicated_bytes), (2, 34 << 20));
+        assert_eq!(l.dedicated_alloc_bytes, 112 << 20);
+        assert_eq!((l.dedicated_idle_n, l.dedicated_idle_bytes), (1, 72 << 20));
+        assert_eq!(l.dedicated_big_bytes, 72 << 20);
     }
 
     #[test]
@@ -336,6 +375,7 @@ mod tests {
         let sample = |image_key, writable: bool, idle| Sample {
             image_key,
             vram_bytes: 1 << 20,
+            alloc_bytes: 1 << 20,
             uploaded: !writable,
             writable,
             gpu_written: false,
