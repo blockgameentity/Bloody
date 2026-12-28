@@ -27,7 +27,7 @@ static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const NAMES: [&str; 6] = ["waited", "served", "handed", "late", "longest_us", "kept_asked"];
 
 fn asked(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| !matches!(v.trim(), "" | "0"))
+    !matches!(raw.map(str::trim), Some("0" | "off" | "false"))
 }
 
 fn enabled() -> bool {

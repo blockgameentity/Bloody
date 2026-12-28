@@ -4,8 +4,8 @@ use super::*;
 use std::collections::HashMap;
 
 #[test]
-fn env_switch_is_default_off() {
-    assert!(!parse_env(None));
+fn env_switch_is_default_on() {
+    assert!(parse_env(None));
     assert!(!parse_env(Some("0")));
     assert!(!parse_env(Some("off")));
     assert!(!parse_env(Some("false")));

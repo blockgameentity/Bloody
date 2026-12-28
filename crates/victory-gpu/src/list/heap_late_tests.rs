@@ -90,7 +90,7 @@ impl Setup {
 }
 
 fn switch(on: bool) {
-    TEST_ON.with(|t| t.set(Some(on)));
+    TEST_ON.store(if on { 2 } else { 1 }, Ordering::Relaxed);
     light::TEST_ON.with(|t| t.set(Some(true)));
 }
 
@@ -108,7 +108,7 @@ impl Drop for Setup {
         invalidate_import();
         light::reset();
         test_published(0);
-        TEST_ON.with(|t| t.set(None));
+        TEST_ON.store(0, Ordering::Relaxed);
         light::TEST_ON.with(|t| t.set(None));
         DIRTY_PENDING.lock().clear();
         heap_pending::clear_all();
@@ -128,6 +128,12 @@ fn soon(what: &str, mut ready: impl FnMut() -> bool) {
 struct Stuck {
     open: Arc<AtomicBool>,
     met: Arc<AtomicUsize>,
+}
+
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
 }
 
 fn stick(slot: u64) -> Stuck {
@@ -382,4 +388,28 @@ fn the_first_publish_waits_for_a_write_made_while_the_worker_stamped_the_slot() 
     assert!(title.join().unwrap().0.is_some());
     assert_eq!(met.load(Ordering::SeqCst), 1);
     assert!(s.stamped(7, 2), "the title got the address before its last write was stamped");
+}
+
+#[test]
+fn a_stuck_slot_from_an_earlier_publish_does_not_burn_budget_on_later_fast_publishes() {
+    let _serial = crate::test_serial::lock();
+    let s = Setup::new(64, true);
+    assert!(s.publish(true).join().unwrap().0.is_some());
+    let stuck = stick(s.slot(5));
+    s.write(5, 1);
+    s.publish(false).join().unwrap();
+    soon("slot 5 started", || stuck.met.load(Ordering::SeqCst) == 1);
+    let mut fast_total = Duration::ZERO;
+    for k in 0..8usize {
+        s.write(20 + k, (k + 1) as u64);
+        let (got, took) = s.publish(false).join().unwrap();
+        assert!(got.is_some());
+        fast_total += took;
+        soon("fast slot", || s.stamped(20 + k, (k + 1) as u64));
+    }
+    // Without per-publish range waiting, 8 publishes would each sleep the full 8 ms BUDGET (>= 64 ms).
+    assert!(fast_total < BUDGET * 4, "8 fast publishes stalled behind ancient stuck slot: {fast_total:?}");
+    stuck.open.store(true, Ordering::SeqCst);
+    s.settle();
+    assert!(s.stamped(5, 1));
 }

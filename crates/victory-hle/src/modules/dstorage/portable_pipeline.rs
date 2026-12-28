@@ -38,7 +38,7 @@ use super::S_OK;
 pub(super) const MAX_INFLIGHT: usize = 8;
 const MAX_POOLED_VECS: usize = 8;
 
-/// Whether `VICTORY_DSTORAGE_PIPELINE=1` is set (default **off**, read once).
+/// Whether `VICTORY_DSTORAGE_PIPELINE` is enabled (default **ON**, `=0` disables; read once).
 #[inline]
 pub(super) fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -51,7 +51,7 @@ pub(super) fn enabled() -> bool {
 
 #[cold]
 fn init_enabled(state: &AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_DSTORAGE_PIPELINE").is_ok_and(|v| v.trim() == "1");
+    let on = !matches!(std::env::var("VICTORY_DSTORAGE_PIPELINE").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
     state.store(if on { 1 } else { 2 }, Ordering::Relaxed);
     if on {
         tracing::info!(
@@ -106,7 +106,15 @@ pub(super) fn ranges_overlap(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         let (sa, ea) = a[i];
+        if sa >= ea {
+            i += 1;
+            continue;
+        }
         let (sb, eb) = b[j];
+        if sb >= eb {
+            j += 1;
+            continue;
+        }
         if sa < eb && sb < ea {
             return true;
         }

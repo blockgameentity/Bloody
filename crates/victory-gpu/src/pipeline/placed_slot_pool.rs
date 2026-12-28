@@ -45,7 +45,7 @@ thread_local! {
 }
 
 fn parse_env(val: Option<&str>) -> bool {
-    matches!(val, Some("1" | "on" | "true" | "yes"))
+    !matches!(val.map(str::trim), Some("0" | "off" | "false" | "no"))
 }
 
 #[cold]
@@ -55,7 +55,7 @@ fn init_switch() -> bool {
     on
 }
 
-/// Whether `VICTORY_PLACED_SLOT_REUSE=1` is active (default OFF).
+/// Whether `VICTORY_PLACED_SLOT_REUSE` is active (default ON; `=0` disables).
 #[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]

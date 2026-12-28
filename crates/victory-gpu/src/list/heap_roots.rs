@@ -1010,7 +1010,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     let _publish = crate::counters::time(crate::counters::Stage::Publish);
     let mut imported = None;
     let mut tried_import_for: Option<(u64, u32)> = None;
-    let (start, count, step, mut jobs, deferred, settled, looked) = loop {
+    let (start, count, step, mut jobs, deferred, settled, looked, late_range) = loop {
         let mut heap = HEAP_LOCK.lock(&HEAP);
         if heap.start == 0 || heap.count == 0 {
             FAST_NEEDS_WORK.store(false, Ordering::Release);
@@ -1033,8 +1033,8 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
         let skip_empty = heap_stamp::skip_non_view();
         let (mut jobs, later, looked) = heap.gather_inner(std::time::Instant::now(), heap_sweep::enabled() && !smooth, skip_empty);
         let (deferred, settled) = heap_stamp::prepare_jobs(&mut heap, &mut jobs, later, skip_empty);
-        if smooth { late::LATE.submit(&mut heap, &jobs); }
-        break (heap.start, heap.count, heap.step, jobs, deferred, settled, looked);
+        let late_range = if smooth { late::LATE.submit(&mut heap, &jobs) } else { None };
+        break (heap.start, heap.count, heap.step, jobs, deferred, settled, looked, late_range);
     };
     let deferred_n = deferred.len();
     if deferred_n > 0 && let Err(back) = heap_sweep::submit(start, count, step, deferred) {
@@ -1049,7 +1049,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     light::early(&mut serial, start, allow_cached);
     let _watch = super::stamp_stall::enter(super::stamp_stall::Kind::Publish, start);
     let (owed, stamped) = if smooth {
-        let left = late::end(&mut serial, late::LATE.mark(), jobs.len(), allow_cached);
+        let left = late::end(&mut serial, late_range, allow_cached);
         (left, settled + jobs.len() - left.min(jobs.len()))
     } else if jobs.is_empty() {
         (0, settled)

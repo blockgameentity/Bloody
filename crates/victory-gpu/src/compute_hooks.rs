@@ -164,8 +164,8 @@ pub(crate) static BOOK_LEAN: Switch = Switch::new("VICTORY_CH_BOOK_LEAN", Some(L
 pub(crate) static PARAMS_ONCE: Switch = Switch::new("VICTORY_CH_PARAMS_ONCE", Some(Live::ChParamsOnce));
 /// `VICTORY_CH_NOTE_GROUP=1` (off: no gain in w362): a dispatch's shadow and tile notes have one memo (`taint::note_group`).
 pub(crate) static NOTE_GROUP: Switch = Switch::new("VICTORY_CH_NOTE_GROUP", Some(Live::ChNoteGroup)).opt_in();
-/// `VICTORY_LIST_HOOKS_V2=1`: a table's constant buffer views are no part of its walk's key (`taint::walk::split`), the shadow notes of a
+/// `VICTORY_LIST_HOOKS_V2` (default ON; `=0` disables): a table's constant buffer views are no part of its walk's key (`taint::walk::split`), the shadow notes of a
 /// dispatch have one memo (`taint::note_group`), and what the kernel lists say of a program is kept (`vram_shadow::admit`).
-pub(crate) static LIST_HOOKS_V2: Switch = Switch::new("VICTORY_LIST_HOOKS_V2", None).opt_in();
+pub(crate) static LIST_HOOKS_V2: Switch = Switch::new("VICTORY_LIST_HOOKS_V2", None);
 /// `VICTORY_CH_END_MEMO`: how far a root table is readable is asked once a stretch (`readable_memo`).
 pub(crate) static END_MEMO: Switch = Switch::new("VICTORY_CH_END_MEMO", Some(Live::ChEndMemo));

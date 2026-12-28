@@ -37,12 +37,12 @@ static RELIEF_APPLIED: AtomicU64 = AtomicU64::new(0);
 
 #[cold]
 fn init_enabled(cell: &AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_VRAM_TILES_SMOOTH").is_ok_and(|v| v.trim() == "1");
+    let on = !matches!(std::env::var("VICTORY_VRAM_TILES_SMOOTH").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
     cell.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
 
-/// Whether `VICTORY_VRAM_TILES_SMOOTH=1` is enabled (default off).
+/// Whether `VICTORY_VRAM_TILES_SMOOTH` is enabled (default ON; `=0` disables).
 #[inline]
 pub(super) fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);

@@ -30,13 +30,12 @@ thread_local! {
 
 #[cold]
 fn init_enabled(slot: &AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_TABLE_STAMP_V2")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "on"));
+    let on = !matches!(std::env::var("VICTORY_TABLE_STAMP_V2").ok().as_deref().map(str::trim), Some("0" | "false" | "off"));
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
 
-/// Whether `VICTORY_TABLE_STAMP_V2=1` is enabled (default OFF).
+/// Whether `VICTORY_TABLE_STAMP_V2` is enabled (default ON; `=0` disables).
 #[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]

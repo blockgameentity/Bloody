@@ -20,10 +20,10 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 static ON: AtomicU8 = AtomicU8::new(0);
 
-/// Parses `VICTORY_XQUEUE_FAST` (`1|on|true` enables; unset or anything else keeps OFF).
+/// Parses `VICTORY_XQUEUE_FAST` (default ON; `0|off|false` disables).
 #[inline]
 pub fn setting(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on" | "true"))
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
 }
 
 /// Whether `VICTORY_XQUEUE_FAST=1` is enabled.
@@ -66,9 +66,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_off_and_parses_opt_in_values() {
-        assert!(!setting(None));
-        assert!(!setting(Some("")));
+    fn defaults_on_and_parses_opt_out_values() {
+        assert!(setting(None));
+        assert!(setting(Some("")));
         assert!(!setting(Some("0")));
         assert!(!setting(Some("off")));
         assert!(!setting(Some("false")));

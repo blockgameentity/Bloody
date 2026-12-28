@@ -6,9 +6,9 @@ use std::sync::Barrier;
 const LONG: Duration = Duration::from_secs(20);
 
 #[test]
-fn off_unless_asked_for() {
-    assert!(!asked(None) && !asked(Some("")) && !asked(Some(" 0 ")));
-    assert!(asked(Some("1")));
+fn on_unless_opted_out() {
+    assert!(asked(None) && asked(Some("")) && asked(Some("1")));
+    assert!(!asked(Some(" 0 ")) && !asked(Some("off")) && !asked(Some("false")));
 }
 
 /// The race of `r200-base`: threads bind one known pipeline for the first time together. All of them find it made.

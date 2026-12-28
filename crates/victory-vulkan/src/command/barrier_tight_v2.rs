@@ -48,7 +48,7 @@ static COPY_MERGED: AtomicU64 = AtomicU64::new(0);
 static SCOPED_RANGES_DROPPED: AtomicU64 = AtomicU64::new(0);
 static CLAMP_PRE_HELD_PENDING: AtomicU64 = AtomicU64::new(0);
 
-/// Default OFF (`VICTORY_BARRIER_TIGHT_V2=1|on|true` enables).
+/// Default ON (`VICTORY_BARRIER_TIGHT_V2=0|off|false` disables).
 #[inline]
 pub fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -61,8 +61,10 @@ pub fn enabled() -> bool {
 
 #[cold]
 fn init_enabled(slot: &AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_BARRIER_TIGHT_V2")
-        .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    let on = !matches!(
+        std::env::var("VICTORY_BARRIER_TIGHT_V2").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false")
+    );
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on
 }

@@ -38,19 +38,22 @@ const MORE: usize = 32;
 const COMMIT: usize = 32;
 
 #[cfg(test)]
-thread_local! {
-    pub(super) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
+pub(super) static TEST_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether publishes hand their slots over. Needs the worker and the light path.
 pub(super) fn on() -> bool {
     #[cfg(test)]
-    if let Some(on) = TEST_ON.with(std::cell::Cell::get) {
-        return on;
+    match TEST_ON.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_PUBLISH_SMOOTH").is_some_and(|v| v == "1") && fast_scan() && async_publish() && light::enabled();
+        let on = !matches!(std::env::var("VICTORY_PUBLISH_SMOOTH").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))
+            && fast_scan()
+            && async_publish()
+            && light::enabled();
         if on {
             crate::counters::register_provider(fields);
         }
@@ -194,35 +197,42 @@ impl Inner {
 
 impl Late {
     /// Takes `jobs`, whose slots `heap` marks as deferred. The caller holds `HEAP`, so a result of an older stamp is recorded either before
-    /// the slot was read again or not at all.
-    pub(super) fn submit(&self, heap: &mut Heap, jobs: &[Job]) {
+    /// the slot was read again or not at all. Returns the sequence range newly queued by this call.
+    pub(super) fn submit(&self, heap: &mut Heap, jobs: &[Job]) -> Option<(u64, u64)> {
+        if jobs.is_empty() {
+            return None;
+        }
         let of = Of { start: heap.start, count: heap.count, step: heap.step };
         let mut inner = self.inner.lock();
+        let from = inner.seq + 1;
         for job in jobs {
             heap.seen[job.i] = Seen(job.words, State::Deferred);
             inner.put(of.start + job.i as u64 * of.step, of, job.i, job.words);
         }
+        let to = inner.seq;
         drop(inner);
         tally::slots.fetch_add(jobs.len() as u64, Ordering::Relaxed);
         let _ = start_threads();
         self.work.notify_all();
+        (from <= to).then_some((from, to))
     }
 
-    /// Everything handed over so far, for [`Self::wait`] and [`Self::finish`].
+    /// Everything handed over so far, for [`Self::finish`].
     pub(super) fn mark(&self) -> u64 {
         self.inner.lock().seq
     }
 
-    /// Waits until what was handed over before `mark` is stamped, `limit` at most. How many slots of it are left.
-    pub(super) fn wait(&self, mark: u64, limit: Duration) -> usize {
+    /// Waits until slots queued in `from..=to` are stamped, `limit` at most.
+    /// Does not sleep behind an unrelated slow slot left over from an earlier publish.
+    pub(super) fn wait_range(&self, from: u64, to: u64, limit: Duration) -> usize {
         let until = Instant::now() + limit;
         let mut inner = self.inner.lock();
-        while inner.first_active() <= mark {
+        while inner.active.range(from..=to).next().is_some() {
             if self.stamped.wait_until(&mut inner, until).timed_out() {
                 break;
             }
         }
-        inner.active.range(..=mark).count()
+        inner.active.range(from..=to).count()
     }
 
     /// Stamps on this thread too until what was handed over before `mark` is stamped.
@@ -251,8 +261,11 @@ impl Late {
         let began = Instant::now();
         let result = std::panic::catch_unwind(|| {
             #[cfg(test)]
-            if let Some(f) = TEST_STAMP.lock().clone() {
-                f(t.slot);
+            {
+                let f = TEST_STAMP.lock().clone();
+                if let Some(f) = f {
+                    f(t.slot);
+                }
             }
             let _scan = crate::list::stamp_cbv::ScanGuard::enter();
             stamp_one(t.of.start, t.of.step, &t.job)
@@ -342,12 +355,12 @@ fn start_threads() -> bool {
 }
 
 /// The end of a publish whose slots were handed over. `title`: the title waits for it, so all must be stamped.
-pub(super) fn end(serial: &mut Option<parking_lot::MutexGuard<'static, ()>>, mark: u64, slots: usize, title: bool) -> usize {
+pub(super) fn end(serial: &mut Option<parking_lot::MutexGuard<'static, ()>>, range: Option<(u64, u64)>, title: bool) -> usize {
     tally::publishes.fetch_add(1, Ordering::Relaxed);
     if title {
         let began = Instant::now();
         let left = LATE.active().len();
-        LATE.finish(mark);
+        LATE.finish(LATE.mark());
         if !light::active() {
             tally::first_slots.fetch_max(left as u64, Ordering::Relaxed);
             tally::first_us.fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -357,9 +370,9 @@ pub(super) fn end(serial: &mut Option<parking_lot::MutexGuard<'static, ()>>, mar
     // Nothing below needs it, and the title may be waiting for it.
     *serial = None;
     if !start_threads() {
-        LATE.finish(mark);
+        LATE.finish(LATE.mark());
     }
-    let left = if slots == 0 { 0 } else { LATE.wait(mark, BUDGET) };
+    let left = range.map_or(0, |(from, to)| LATE.wait_range(from, to, BUDGET));
     LATE.commit();
     tally::left_over.fetch_add(left as u64, Ordering::Relaxed);
     left

@@ -78,9 +78,9 @@ fn clamp_post() -> Barrier {
 }
 
 #[test]
-fn switch_defaults_off() {
+fn switch_defaults_on() {
     if std::env::var_os("VICTORY_BARRIER_TIGHT_V2").is_none() {
-        assert!(!enabled());
+        assert!(enabled());
     }
 }
 

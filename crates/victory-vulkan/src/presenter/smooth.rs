@@ -33,7 +33,7 @@ use crate::swapchain::object::PresentHandle;
 /// Maximum time `drain()` waits for an in-flight `vkQueuePresentKHR` before giving up.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Whether `VICTORY_PACING_SMOOTH` is enabled (default OFF; `1|on|true` enables).
+/// Whether `VICTORY_PACING_SMOOTH` is enabled (default ON; `0|off|false` disables).
 #[inline]
 pub fn pacing_smooth_on() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -55,7 +55,7 @@ fn init_pacing_smooth(slot: &AtomicU8) -> bool {
 }
 
 pub(crate) fn pacing_smooth_setting(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "on" | "true"))
+    !matches!(value.map(str::trim), Some("0" | "off" | "false"))
 }
 
 /// Only non-VSync modes may drop redundant frames instead of pacing on the display.
@@ -463,8 +463,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
     #[test]
-    fn pacing_smooth_defaults_off_and_accepts_truthy_values() {
-        assert!(!pacing_smooth_setting(None));
+    fn pacing_smooth_defaults_on_and_accepts_opt_out_values() {
+        assert!(pacing_smooth_setting(None));
         assert!(!pacing_smooth_setting(Some("0")));
         assert!(!pacing_smooth_setting(Some("false")));
         assert!(!pacing_smooth_setting(Some("off")));
