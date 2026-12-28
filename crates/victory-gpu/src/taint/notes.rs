@@ -3,7 +3,7 @@
 
 use super::note_group::{self, Lists};
 use super::walk;
-use crate::compute_hooks::{NOTE_GROUP, SKIP_EMPTY};
+use crate::compute_hooks::{LIST_HOOKS_V2, NOTE_GROUP, SKIP_EMPTY};
 use crate::compute_phase::{Phase as P, mark};
 use crate::phys::vram_shadow::{self, quiet::Quiet};
 use crate::phys::vram_tiles::written;
@@ -41,15 +41,18 @@ pub(crate) fn tell(list: usize, lists: &Lists, shadows: bool, tracking: bool) ->
     let some = |v: &[(u64, u64)]| !skip || !v.is_empty();
     let written_through = [lists.uav, lists.placed, lists.extra];
     let any = written_through.iter().any(|v| !v.is_empty());
-    let group = ((any || !lists.raw_full.is_empty()) && NOTE_GROUP.on()).then(|| {
+    let fast = victory_vulkan::pipeline::root_dispatch_fast();
+    // `VICTORY_LIST_HOOKS_V2`: the shadow half alone; the tile notes go on in one batch.
+    let shadow_only = fast && !NOTE_GROUP.on() && LIST_HOOKS_V2.on();
+    let grouped = if shadow_only { any && shadows } else { (any || !lists.raw_full.is_empty()) && NOTE_GROUP.on() };
+    let group = grouped.then(|| {
         if shadows && any {
             // Before the memo is asked: it may add to the ring or send tiles home, and then no answer stands.
             crate::skin_alloc::keep_ring_host(list);
         }
-        note_group::ask(lists, note_group::bound_word(list), shadows && any, tracking)
+        note_group::ask(lists, note_group::bound_word(list), shadows && any, tracking && !shadow_only)
     });
     let mut quiet = None;
-    let fast = victory_vulkan::pipeline::root_dispatch_fast();
     if shadows {
         // The exact extents of the buffers a dispatch writes (`VICTORY_VRAM_SHADOW`).
         match &group {
@@ -101,7 +104,7 @@ pub(crate) fn tell(list: usize, lists: &Lists, shadows: bool, tracking: bool) ->
         }
     }
     if let Some(g) = &group {
-        note_group::learn(g, quiet, settled);
+        note_group::learn(g, quiet, settled.filter(|_| !shadow_only));
     }
     demoted
 }

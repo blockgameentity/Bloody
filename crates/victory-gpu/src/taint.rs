@@ -57,6 +57,8 @@ mod extra_memo;
 #[cfg(test)]
 mod walk_memo_tests;
 #[cfg(test)]
+mod walk_split_tests;
+#[cfg(test)]
 mod quick_tests;
 #[cfg(test)]
 mod fast_tests;

@@ -138,6 +138,18 @@ pub(crate) fn kind0_entry(w: &[u32; 3]) -> Option<u32> {
     (w[0] == VIEW_TAG && w[2] >> KIND_SHIFT == 0).then_some(w[1])
 }
 
+/// The range a constant buffer record names (`None`: another record): it says so itself, whatever happens to the table of views.
+#[inline]
+pub(crate) fn constant_range(w: &[u32; 3]) -> Option<(u64, u32)> {
+    if w[0] != VIEW_TAG || w[2] >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    match constant_of(w[1], w[2]) {
+        View::Constant(at, len) => Some((at, len)),
+        _ => None,
+    }
+}
+
 /// [`Slim`] of each record and what `bufs_of` says of it, `None` for a record that names no view; the
 /// same answers as [`slim_records_with`] followed by `bufs_of` of each, whichever way [`enabled`] says.
 /// `bufs_of` runs under the lock of [`VIEWS`], so it may read the resources it is given; it must take no lock.

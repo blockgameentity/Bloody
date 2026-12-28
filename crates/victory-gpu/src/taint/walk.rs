@@ -12,6 +12,7 @@ use crate::descriptor::batch::{CHUNK, Slim, enabled};
 use crate::descriptor::batch_memo::resolve_records_each;
 
 mod cache;
+mod split;
 pub(super) use cache::{Cache, hand_off, peek_handoff, take_handoff_box};
 #[cfg(test)]
 pub(super) use cache::handoff_enabled;
@@ -47,6 +48,46 @@ fn roots_of_params_box(params: &[(u32, u64)], compute: bool) -> Box<Roots> {
     out
 }
 
+/// What the records of one table were, while they are added to a [`Roots`].
+struct Seen {
+    any_view: bool,
+    all_valid: bool,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self { any_view: false, all_valid: true }
+    }
+}
+
+impl Seen {
+    #[inline]
+    fn add(&mut self, item: Option<(Slim, crate::descriptor::batch_memo::Bufs)>, out: &mut Roots) {
+        let Some((view, bufs)) = item else {
+            self.all_valid = false;
+            return;
+        };
+        self.any_view = true;
+        match view {
+            Slim::Unordered(res, counter) => {
+                for (r, buf) in [res, counter].into_iter().zip(bufs) {
+                    if let Some(b) = buf {
+                        out.uav.push(b);
+                        out.tables.push(b);
+                    } else if r != 0 {
+                        out.uav_other += 1;
+                    }
+                }
+            }
+            Slim::Shader(_) => out.tables.extend(bufs[0]),
+            Slim::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
+            Slim::PlacedUav(Some(range)) => out.uav_placed.push(range),
+            Slim::PlacedUav(None) => out.uav_other += 1,
+            _ => {}
+        }
+    }
+}
+
 /// Walks `params` into `out`, and when `extra_out` is `Some`, also scans slots `16..256` of each
 /// table in the same pass reusing the single `readable_end(addr)` probe and head-table check.
 fn walk_params_into(
@@ -59,6 +100,7 @@ fn walk_params_into(
         && crate::descriptor::batch_memo::enabled()
         && crate::descriptor::batch_memo_blood::enabled();
     let walk_memo_on = super::walk_memo::enabled();
+    let split_on = walk_memo_on && crate::compute_hooks::LIST_HOOKS_V2.on();
     for &(slot, addr) in params {
         if addr < 0x10000 {
             continue;
@@ -130,6 +172,26 @@ fn walk_params_into(
                 }
                 break 'roots;
             }
+            if split_on
+                && split::table(addr, words, out, |out| {
+                    use_blood
+                        && (addr & 3) == 0
+                        // SAFETY: as for the call below: `max_slots` readable records, 4-byte aligned.
+                        && unsafe {
+                            crate::descriptor::batch_memo_blood::taint_walk_table(
+                                addr as *const u32,
+                                max_slots as usize,
+                                &mut out.uav,
+                                &mut out.tables,
+                                &mut out.uav_placed,
+                                &mut out.uav_other,
+                            )
+                        }
+                        .is_some()
+                })
+            {
+                break 'roots;
+            }
             // A table whose records were walked before (`VICTORY_TABLE_WALK_MEMO`, backed by L0 + Blood
             // `walk_memo.blood`) adds what it added then in one probe.
             let learn = match super::walk_memo::apply_at(addr, words, out) {
@@ -168,35 +230,11 @@ fn walk_params_into(
             };
             let frees = learn.map(|_| super::walk_memo::frees_of(words));
             let marks = super::walk_memo::Marks::of(out);
-            let mut any_view = false;
-            let mut all_valid = true;
-            resolve_records_each(words, bufs_of, |item| {
-                let Some((view, bufs)) = item else {
-                    all_valid = false;
-                    return;
-                };
-                any_view = true;
-                match view {
-                    Slim::Unordered(res, counter) => {
-                        for (r, buf) in [res, counter].into_iter().zip(bufs) {
-                            if let Some(b) = buf {
-                                out.uav.push(b);
-                                out.tables.push(b);
-                            } else if r != 0 {
-                                out.uav_other += 1;
-                            }
-                        }
-                    }
-                    Slim::Shader(_) => out.tables.extend(bufs[0]),
-                    Slim::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
-                    Slim::PlacedUav(Some(range)) => out.uav_placed.push(range),
-                    Slim::PlacedUav(None) => out.uav_other += 1,
-                    _ => {}
-                }
-            });
-            if any_view {
+            let mut seen = Seen::default();
+            resolve_records_each(words, bufs_of, |item| seen.add(item, out));
+            if seen.any_view {
                 if let (Some(h), Some(frees)) = (learn, frees) {
-                    super::walk_memo::store_if_valid_at(addr, words, h, frees, out, marks, all_valid);
+                    super::walk_memo::store_if_valid_at(addr, words, h, frees, out, marks, seen.all_valid);
                 }
             } else if let Some((_, _, room)) = crate::resource::device_span(addr) {
                 let span = (addr, room.min(RAW_SPAN));

@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use super::*;
-use crate::compute_hooks::NOTE_GROUP;
+use crate::compute_hooks::{LIST_HOOKS_V2, NOTE_GROUP};
 use crate::phys::vram_tiles::{self, written};
 use crate::taint::note_group::Lists;
 use crate::taint::notes::tell;
@@ -59,10 +59,20 @@ fn books(base: u64, ranges: &[(u64, u64)], unshadowed: u64) -> Books {
     }
 }
 
+/// Which memo the shadow notes of a side ask.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Single,
+    Group,
+    /// `VICTORY_LIST_HOOKS_V2`.
+    V2,
+}
+
 /// One scripted run in a thread of its own (the memos are per thread); the books after every step that may have changed them.
-fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
+fn script(side: Side, arm: u64, seed: u64) -> Vec<Books> {
     std::thread::spawn(move || {
-        NOTE_GROUP.force(Some(group));
+        NOTE_GROUP.force(Some(side == Side::Group));
+        LIST_HOOKS_V2.force(Some(side == Side::V2));
         // The bounded books of the process start empty: a full one refuses every range, on whichever side it fills.
         written::test_state(true);
         written::ring::test_reset();
@@ -138,6 +148,7 @@ fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
             }
         }
         NOTE_GROUP.force(None);
+        LIST_HOOKS_V2.force(None);
         out
     })
     .join()
@@ -156,12 +167,14 @@ fn one_memo_for_all_notes_leaves_the_books_the_single_memos_leave() {
     let mut total = Books::default();
     let mut asked_again = 0;
     for seed in 1..=6u64 {
-        let old = script(false, seed * 3, seed * 0x9e37_79b9);
-        let again = script(false, seed * 3 + 1, seed * 0x9e37_79b9);
+        let old = script(Side::Single, seed * 4, seed * 0x9e37_79b9);
+        let again = script(Side::Single, seed * 4 + 1, seed * 0x9e37_79b9);
         assert!(old == again, "seed {seed}: the script itself does not repeat, so it cannot compare the two sides");
-        let new = script(true, seed * 3 + 2, seed * 0x9e37_79b9);
-        for (i, (a, b)) in old.iter().zip(&new).enumerate() {
-            assert_eq!(a, b, "seed {seed}, after step {}", i * 7);
+        for (side, arm) in [(Side::Group, 2), (Side::V2, 3)] {
+            let new = script(side, seed * 4 + arm, seed * 0x9e37_79b9);
+            for (i, (a, b)) in old.iter().zip(&new).enumerate() {
+                assert_eq!(a, b, "seed {seed}, after step {}", i * 7);
+            }
         }
         // Marking a range for the first time asks too; many more asks than ranges are of live tiles.
         let asked: usize = old.iter().map(|b| b.asked.len()).sum();
