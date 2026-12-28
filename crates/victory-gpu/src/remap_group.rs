@@ -184,7 +184,7 @@ mod tests {
     fn a_sibling_that_is_not_due_unlists_when_it_is_the_last() {
         run(true, || {
             let (m, log) = memory();
-            let mgn = crate::remap::MARGIN;
+            let mgn = crate::remap::margin();
             retire_unlisted(Arc::clone(&m), 1); // retired at issued 0: due MARGIN
             note_issued(mgn + 244);
             retire_unlisted(Arc::clone(&m), 1); // retired at issued MARGIN + 244: due 2*MARGIN + 244

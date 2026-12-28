@@ -21,13 +21,14 @@ fn a_retired_thing_waits_for_the_queue() {
     retire(Box::new(Flag(Arc::clone(&dropped_a))));
     note_issued(150);
     retire(Box::new(Flag(Arc::clone(&dropped_b))));
-    release(100 + MARGIN - 1);
+    let m = margin();
+    release(100 + m - 1);
     assert!(!dropped_a.load(Relaxed), "a still in flight");
     assert!(!dropped_b.load(Relaxed), "b still in flight");
-    release(100 + MARGIN);
+    release(100 + m);
     assert!(dropped_a.load(Relaxed), "a released");
     assert!(!dropped_b.load(Relaxed), "b waits for its own margin");
-    release(150 + MARGIN);
+    release(150 + m);
     assert!(dropped_b.load(Relaxed), "b released");
 }
 
@@ -46,7 +47,7 @@ fn taking_the_due_things_frees_nothing_until_free_and_frees_what_release_would()
         retire(Box::new(Flag(Arc::clone(&flags[2]))));
         let before = counts().2;
         // The queue is past the first two (issued 100 + margin) but not the third (500 + margin).
-        let past = 100 + MARGIN;
+        let past = 100 + margin();
         if take {
             let gone = Gone(take_due(past, u64::MAX, true));
             assert_eq!(gone.len(), 2);
@@ -117,27 +118,28 @@ fn a_free_waits_for_both_timelines_and_the_published_table() {
     let _serial = crate::test_serial::lock();
     reset_for_test();
     let (log, frees) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicU64::new(0)));
+    let m = margin();
     note_issued(10);
     note_compute_issued(7);
     retire_unlisted(import(&log, &frees), 1);
-    release_when(10 + MARGIN - 1, 7, true);
+    release_when(10 + m - 1, 7, true);
     assert!(log.lock().is_empty(), "graphics lane not past retire margin");
-    release_when(10 + MARGIN, 6, true);
+    release_when(10 + m, 6, true);
     assert!(log.lock().is_empty(), "compute lane not past retire value");
     // Pre-retirement work is now done: unlist happens here, even before publish.
-    note_issued(10 + MARGIN + 5);
+    note_issued(10 + m + 5);
     note_compute_issued(9);
-    release_when(10 + MARGIN, 7, true);
+    release_when(10 + m, 7, true);
     assert_eq!(*log.lock(), ["unlist"]);
     assert_eq!(frees.load(Relaxed), 0, "must wait for publish + post-unlist drain");
     // Post-unlist: must wait for both the new issued timelines and published == true.
-    release_when(10 + MARGIN + 4, 9, true);
+    release_when(10 + m + 4, 9, true);
     assert_eq!(frees.load(Relaxed), 0, "graphics lane not past post-unlist submission");
-    release_when(10 + MARGIN + 5, 8, true);
+    release_when(10 + m + 5, 8, true);
     assert_eq!(frees.load(Relaxed), 0, "compute lane not past post-unlist submission");
-    release_when(10 + MARGIN + 5, 9, false);
+    release_when(10 + m + 5, 9, false);
     assert_eq!(frees.load(Relaxed), 0, "table still admits the range");
-    release_when(10 + MARGIN + 5, 9, true);
+    release_when(10 + m + 5, 9, true);
     assert_eq!(frees.load(Relaxed), 1);
     assert_eq!(*log.lock(), ["unlist", "free"]);
 }
@@ -241,8 +243,9 @@ fn a_retire_during_a_compute_issue_waits_for_that_submission() {
     let guard = begin_guard_submit(true);
     retire(Box::new(Flag(Arc::clone(&dropped))));
     guard.finish_issued(6);
-    release_with_compute(MARGIN, 5);
+    let m = margin();
+    release_with_compute(m, 5);
     assert!(!dropped.load(Relaxed), "compute submission 6 may name it");
-    release_with_compute(MARGIN, 6);
+    release_with_compute(m, 6);
     assert!(dropped.load(Relaxed));
 }

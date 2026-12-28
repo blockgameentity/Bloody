@@ -92,7 +92,7 @@ fn what_an_issue_found_due_is_freed_once_and_the_rest_waits() {
     super::super::note_issued(900);
     super::super::retire(Box::new(thing(1, &tx)));
     // The GPU is past the first retire only.
-    super::super::take_due_with_compute(100 + super::super::MARGIN, u64::MAX).free_later();
+    super::super::take_due_with_compute(100 + super::super::margin(), u64::MAX).free_later();
     super::drain();
     assert_eq!(rx.try_iter().map(|g| g.0).collect::<Vec<_>>(), [0]);
     assert_eq!(super::super::deferred().2, 1);
@@ -169,7 +169,7 @@ fn nothing_is_freed_while_the_gpu_may_still_read_it() {
             }
             2 => {
                 // The rule: the margin past what was issued (lists recorded and not yet submitted), and all compute.
-                let need = (super::super::ISSUED.load(SeqCst) + super::super::MARGIN, super::super::COMPUTE_ISSUED.load(SeqCst));
+                let need = (super::super::ISSUED.load(SeqCst) + super::super::margin(), super::super::COMPUTE_ISSUED.load(SeqCst));
                 let listed = pick(2) == 0;
                 let memory = Memory { need, unlisted: Arc::default(), listed, freed: freed.clone(), early: early.clone() };
                 made += 1;
@@ -200,7 +200,7 @@ fn nothing_is_freed_while_the_gpu_may_still_read_it() {
     assert_eq!(early.load(SeqCst), 0);
     // The queues go on until everything is due: each thing is freed exactly once.
     for _ in 0..3 {
-        let end = (super::super::ISSUED.load(SeqCst) + super::super::MARGIN + 1, super::super::COMPUTE_ISSUED.load(SeqCst));
+        let end = (super::super::ISSUED.load(SeqCst) + super::super::margin() + 1, super::super::COMPUTE_ISSUED.load(SeqCst));
         super::super::note_issued(end.0);
         DONE_GFX.store(end.0, SeqCst);
         DONE_COMPUTE.store(end.1, SeqCst);
@@ -227,10 +227,10 @@ fn a_shared_owner_is_let_go_by_the_caller_even_while_the_free_thread_is_busy() {
     let (tx, _rx) = mpsc::channel();
     let (open, gate) = mpsc::channel();
     super::super::retire(Box::new(Thing { gate: Some(gate), dropped: tx.clone(), id: 0 }));
-    super::super::take_due_with_compute(super::super::MARGIN, u64::MAX).free_later();
+    super::super::take_due_with_compute(super::super::margin(), u64::MAX).free_later();
     let live = Arc::new(());
     super::super::retire_unlisted(SharedImport(Arc::clone(&live)), 1);
-    super::super::take_due_with_compute(super::super::MARGIN, u64::MAX).free_later();
+    super::super::take_due_with_compute(super::super::margin(), u64::MAX).free_later();
     assert_eq!(Arc::strong_count(&live), 1);
     open.send(()).unwrap();
     super::drain();
@@ -260,7 +260,7 @@ fn one_step_short_of_any_bound_frees_nothing() {
         super::drain();
         freed.load(SeqCst)
     };
-    let margin = super::super::MARGIN;
+    let margin = super::super::margin();
 
     super::super::reset_for_test();
     super::super::note_issued(100);

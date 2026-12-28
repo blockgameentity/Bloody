@@ -41,7 +41,7 @@ pub(crate) const MARGIN: u64 = 512;
 /// Effective retire margin: [`MARGIN`] by default, scaled to `32 * depth` when `VICTORY_RING_DEEP`
 /// raises the ring depth above 16.
 #[inline]
-fn margin() -> u64 {
+pub(crate) fn margin() -> u64 {
     static M: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *M.get_or_init(|| MARGIN.max(32 * crate::overlap::policy().depth as u64))
 }
@@ -535,20 +535,21 @@ fn staggered_pieces_wait_for_the_last_margin_and_republish() {
         }
     }
 
+    let m = margin();
     let memory = Arc::new(());
     retire_unlisted(Piece(memory.clone()), 1);
     note_issued(500);
     retire_unlisted(Piece(memory), 1);
-    release_when(MARGIN - 1, u64::MAX, true);
+    release_when(m - 1, u64::MAX, true);
     assert_eq!(deferred().0, 2);
-    release_when(MARGIN, u64::MAX, true);
+    release_when(m, u64::MAX, true);
     assert_eq!(deferred().0, 1, "only the first piece can give up its count");
-    release_when(500 + MARGIN - 1, u64::MAX, true);
+    release_when(500 + m - 1, u64::MAX, true);
     assert!(matches!(RETIRED.lock()[0].thing, Deferred::PendingUnlist(_)));
-    release_when(500 + MARGIN, u64::MAX, true);
+    release_when(500 + m, u64::MAX, true);
     assert!(matches!(RETIRED.lock()[0].thing, Deferred::Unlisted(_)));
-    release_when(500 + MARGIN, u64::MAX, false);
+    release_when(500 + m, u64::MAX, false);
     assert_eq!(deferred().0, 1);
-    release_when(500 + MARGIN, u64::MAX, true);
+    release_when(500 + m, u64::MAX, true);
     assert_eq!(deferred().0, 0);
 }
