@@ -13,6 +13,7 @@
 
 #[path = "vram_tiles_async.rs"]
 mod promote;
+pub(super) use promote::reask_quiet;
 #[path = "vram_tiles_written.rs"]
 pub(crate) mod written;
 #[path = "vram_tiles_batch.rs"] mod batch;
@@ -775,6 +776,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     smooth::counts(out);
     evict::counts(out);
     super::pool_promote::counts(out);
+    super::pcie_slim_v3::counts(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
         let live = LIVE.load(Relaxed);

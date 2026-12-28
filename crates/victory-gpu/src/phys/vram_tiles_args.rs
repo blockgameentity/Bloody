@@ -183,7 +183,7 @@ pub(crate) fn note(start: u64, len: u64) {
 
 /// Puts the pages of `[start, start + len)` in the set; how many were new.
 fn mark(start: u64, len: u64) -> u64 {
-    if crate::phys::pool_promote::enabled() {
+    if crate::phys::pool_promote::enabled() || crate::phys::pcie_slim_v3::enabled() {
         record_byte_range(start, len);
     }
     let (lo, hi) = pages_of(start, len);
@@ -238,6 +238,17 @@ pub(crate) fn overlaps_bytes(start: u64, len: u64) -> bool {
     }
     let end = start.saturating_add(len.max(1));
     BYTE_RANGES.read().iter().any(|&(a, b)| a < end && start < b)
+}
+
+/// Whether `[start, start + len)` shares a 64 KiB page with an `indirect_args` range while its
+/// exact bytes remain disjoint from every recorded `indirect_args` range.
+#[inline]
+pub(crate) fn edge_only_disjoint(start: u64, len: u64) -> bool {
+    if !PAGES_NONEMPTY.load(Acquire) || overlaps_bytes(start, len) {
+        return false;
+    }
+    let (lo, hi) = pages_of(start, len);
+    PAGES.read().as_ref().is_some_and(|s| (lo..=hi).any(|p| s.contains(&p)))
 }
 
 #[cfg(test)]

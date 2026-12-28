@@ -335,6 +335,9 @@ pub(crate) fn classify(address: u64, len: u64) -> Class {
     }
     let (reason, page) = crate::phys::vram_tiles::uncovered_reason_at(address, len);
     let why = Why::from_reason(reason);
+    if reason == "indirect_args" {
+        crate::phys::pcie_slim_v3::note_args_view(address, len);
+    }
     if why == Why::NotPromoted {
         // Which queue state keeps it on the host, and a sighting for hot-first promotion.
         crate::placement_np::record(address, len, page);

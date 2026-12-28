@@ -191,7 +191,17 @@ fn alone(r: Range) {
 /// The short ones first. w421: 8 s of ranges of 37 to 4 MB, the longest first, left the GPU at 80-90 ms a frame; `19f092b5` went from 23 ms a dispatch to 0.1 when those
 /// of 2 to 4 MB had their turn (its ray lists have 3.7 MB). All ranges up to 4 MB are ~70 MB of the 600.
 fn in_turn(shared: &mut [Range]) {
-    shared.sort_by_key(|r| (!crate::phys::pool_promote::is_priority(r.0, r.1), r.1, r.0));
+    let v3 = crate::phys::pcie_slim_v3::enabled();
+    if v3 {
+        let prio = shared.iter().filter(|r| crate::phys::pool_promote::is_priority(r.0, r.1)).count() as u64;
+        if prio > 1 {
+            crate::phys::pcie_slim_v3::note_pool_batch_reordered(prio);
+        }
+    }
+    shared.sort_by_key(|r| {
+        let prio = crate::phys::pool_promote::is_priority(r.0, r.1);
+        crate::phys::pcie_slim_v3::pool_batch_sort_key(v3, prio, r.1, r.0)
+    });
 }
 
 /// The ripe ranges of this tick.

@@ -200,6 +200,9 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
         // relapses. A hold of its own would make the next view over its pages mixed, and that one the next.
         Cause::Collateral(until) if backoff::enabled() => {
             backoff::COLLATERAL_VIEWS.fetch_add(1, Relaxed);
+            if crate::phys::pcie_slim_v3::enabled() {
+                crate::phys::pcie_slim_v3::note_cool_collateral(until.saturating_sub(now));
+            }
             until
         }
         _ => {
@@ -217,7 +220,23 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             let prev_snapshot = (slot.hash == hash).then_some(*slot);
             let (prev, until) = book(slot, hash, now, (base, max), cause_hold, repeat_only(), split);
             drop(table);
-            let until = until?;
+            let mut until = until?;
+            if crate::phys::pcie_slim_v3::enabled()
+                && matches!(cause, Cause::Until(_))
+                && let Some(ch) = cause_hold
+            {
+                let (capped, saved) = crate::phys::pcie_slim_v3::cap_until_hold(until, ch);
+                if saved != 0 {
+                    until = capped;
+                    let mut table = TABLE.lock();
+                    let slot = &mut table[slot_of(hash)];
+                    if slot.hash == hash {
+                        slot.until = capped;
+                    }
+                    drop(table);
+                    crate::phys::pcie_slim_v3::note_cool_capped(saved);
+                }
+            }
             if v2_capped {
                 let un_capped = match split {
                     Some(_) => backoff::next(

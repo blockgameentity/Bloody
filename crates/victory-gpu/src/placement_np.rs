@@ -40,8 +40,11 @@ pub(crate) fn reset() {
 
 /// `[address, address + len)` was classified `not_promoted`; `page` is its first uncovered page.
 pub(crate) fn record(address: u64, len: u64, page: u64) {
-    let s = index(ask_state(page));
-    STATE.with(|m| m.borrow_mut().insert((address, len), s));
+    let state = ask_state(page);
+    if state == AskState::Quiet && crate::phys::pcie_slim_v3::enabled() {
+        crate::phys::pcie_slim_v3::diagnose_quiet(page, len);
+    }
+    STATE.with(|m| m.borrow_mut().insert((address, len), index(state)));
 }
 
 /// Adds the bytes of the census' views that were recorded `not_promoted`, `weight` times.
