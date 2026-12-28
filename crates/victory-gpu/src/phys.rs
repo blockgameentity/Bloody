@@ -360,6 +360,7 @@ pub(crate) mod vram_tiles_wait;
 pub(crate) mod vram_seam;
 pub(crate) mod vram_shadow;
 pub(crate) mod note_repeat;
+pub(crate) mod pool_promote;
 pub(crate) mod vram_grow;
 mod prewarm;
 pub(crate) mod ahead;

@@ -206,7 +206,7 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             let hash = view_hash(start, len);
             let split = backoff::enabled().then_some(cause);
             let (prev, until) =
-                book(&mut TABLE.lock()[slot_of(hash)], hash, now, (base_frames(), max_frames()), cause_hold, repeat_only(), split);
+                book(&mut TABLE.lock()[slot_of(hash)], hash, now, (super::super::pool_promote::cooling_base_frames(base_frames()), max_frames()), cause_hold, repeat_only(), split);
             let until = until?;
             VIEWS.fetch_add(1, Relaxed);
             if let Some(p) = prev {

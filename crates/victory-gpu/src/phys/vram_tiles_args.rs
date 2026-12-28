@@ -47,6 +47,10 @@ const LOG_FIRST: u64 = 16;
 
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
 static PAGES_NONEMPTY: AtomicBool = AtomicBool::new(false);
+/// Exact `[start, end)` byte ranges recorded when `VICTORY_POOL_VRAM_PROMOTE=1` (bounded).
+static BYTE_RANGES: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+static BYTE_RANGES_NONEMPTY: AtomicBool = AtomicBool::new(false);
+const BYTE_RANGES_MOST: usize = 4096;
 static NOTES: AtomicU64 = AtomicU64::new(0);
 static MARKED: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
@@ -179,6 +183,9 @@ pub(crate) fn note(start: u64, len: u64) {
 
 /// Puts the pages of `[start, start + len)` in the set; how many were new.
 fn mark(start: u64, len: u64) -> u64 {
+    if crate::phys::pool_promote::enabled() {
+        record_byte_range(start, len);
+    }
     let (lo, hi) = pages_of(start, len);
     if PAGES_NONEMPTY.load(Acquire)
         && hi.saturating_sub(lo) < 64
@@ -207,6 +214,47 @@ fn mark(start: u64, len: u64) -> u64 {
         PAGES_NONEMPTY.store(true, Release);
     }
     fresh
+}
+
+fn record_byte_range(start: u64, len: u64) {
+    let end = start.saturating_add(len.max(1));
+    let mut ranges = BYTE_RANGES.write();
+    if ranges.iter().any(|&(a, b)| a <= start && end <= b) {
+        return;
+    }
+    if ranges.len() >= BYTE_RANGES_MOST {
+        return;
+    }
+    ranges.push((start, end));
+    BYTE_RANGES_NONEMPTY.store(true, Release);
+}
+
+/// Whether `[start, start + len)` overlaps an exact recorded indirect-argument byte range.
+/// Sparse tiles still use page-wide [`contains`] / [`any`] so split-brain cannot return.
+#[inline]
+pub(crate) fn overlaps_bytes(start: u64, len: u64) -> bool {
+    if !BYTE_RANGES_NONEMPTY.load(Acquire) {
+        return false;
+    }
+    let end = start.saturating_add(len.max(1));
+    BYTE_RANGES.read().iter().any(|&(a, b)| a < end && start < b)
+}
+
+#[cfg(test)]
+pub(crate) fn test_mark_range(start: u64, len: u64) {
+    mark(start, len);
+}
+
+#[cfg(test)]
+pub(crate) fn test_forget_page(start: u64, pages: u64) {
+    forget(start, pages);
+    let lo = start & !(GRANULE - 1);
+    let hi = lo.saturating_add(pages.saturating_mul(GRANULE));
+    let mut ranges = BYTE_RANGES.write();
+    ranges.retain(|&(a, b)| !(a < hi && lo < b));
+    if ranges.is_empty() {
+        BYTE_RANGES_NONEMPTY.store(false, Release);
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +294,12 @@ fn fields(out: &mut Vec<(String, u64)>) {
     } else {
         0
     };
+    let byte_ranges = if BYTE_RANGES_NONEMPTY.load(Acquire) {
+        BYTE_RANGES.read().len() as u64
+    } else {
+        0
+    };
+    out.push(("vram_tiles.args_host.byte_ranges".into(), byte_ranges));
     for (n, v) in [
         ("pages", pages),
         ("notes", NOTES.load(Relaxed)),

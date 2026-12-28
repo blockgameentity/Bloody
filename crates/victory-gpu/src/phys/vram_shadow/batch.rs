@@ -162,6 +162,9 @@ fn ended((start, len, _): Range, moved: bool, result: &Result<(), Why>) {
     if moved && large_move::watches(len) {
         large_move::ended(start, len, result.is_ok());
     }
+    if !matches!(result, Err(Why::Later)) {
+        crate::phys::pool_promote::finish_priority(start, len, false);
+    }
     verdict::attempt(start, len, result);
     match result {
         Ok(()) => counters::moving(),
@@ -188,14 +191,18 @@ fn alone(r: Range) {
 /// The short ones first. w421: 8 s of ranges of 37 to 4 MB, the longest first, left the GPU at 80-90 ms a frame; `19f092b5` went from 23 ms a dispatch to 0.1 when those
 /// of 2 to 4 MB had their turn (its ray lists have 3.7 MB). All ranges up to 4 MB are ~70 MB of the 600.
 fn in_turn(shared: &mut [Range]) {
-    shared.sort_by_key(|r| (r.1, r.0));
+    shared.sort_by_key(|r| (!crate::phys::pool_promote::is_priority(r.0, r.1), r.1, r.0));
 }
 
 /// The ripe ranges of this tick.
 pub(super) fn take(ripe: Vec<Range>) {
     let (mut shared, single): (Vec<Range>, Vec<Range>) = ripe.into_iter().partition(|r| members() > 0 && may_share(*r));
     in_turn(&mut shared);
-    let large = shared.iter().any(|r| large_move::watches(r.1) || crate::phys::vram_tiles::written::ring::fast_track(r.0, r.1));
+    let large = shared.iter().any(|r| {
+        large_move::watches(r.1)
+            || crate::phys::pool_promote::is_priority(r.0, r.1)
+            || crate::phys::vram_tiles::written::ring::fast_track(r.0, r.1)
+    });
     if waits_for_more(&mut FEW_SINCE.lock(), shared.len(), large, Instant::now()) {
         GATHERED.fetch_add(shared.len() as u64, Relaxed);
         shared.drain(..).for_each(again);

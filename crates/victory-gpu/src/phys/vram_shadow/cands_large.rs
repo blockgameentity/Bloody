@@ -92,7 +92,7 @@ impl Cands {
             *large += usize::from(is_large(range.1));
             fresh()
         });
-        if !room && is(range) {
+        if !room && is(range) && !crate::phys::pool_promote::skip_late_penalty(range.0, range.1, super::max_bytes()) {
             TAKEN.fetch_add(1, Relaxed);
             // One that is ripe already waits for the worker only.
             e.late |= e.hits < super::min_hits();

@@ -218,6 +218,7 @@ impl Member for Arc<Shadow> {
         let (start, len) = (self.plan.start, self.plan.len());
         let n_created = C_CREATED.fetch_add(1, Relaxed) + 1;
         super::named::made(start, len);
+        crate::phys::pool_promote::finish_priority(start, len, true);
         crate::phys::vram_tiles::written::ring::note_shadow(start, len);
         if self.plan.is_small() {
             C_SMALL_CREATED.fetch_add(1, Relaxed);

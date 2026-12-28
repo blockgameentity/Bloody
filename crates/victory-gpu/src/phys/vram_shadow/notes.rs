@@ -368,11 +368,25 @@ pub(super) fn keep_as(start: u64, len: u64, wide: bool) {
 /// said once (`verdict::unripe`): the answer to "why was no shadow tried".
 pub(super) fn ripe() -> Vec<(u64, u64, bool)> {
     let mut c = CANDS.lock();
-    let (hits, delay) = (min_hits(), std::time::Duration::from_millis(delay_ms()));
-    // The skinning ring does not wait out the delay: every frame before its shadow is a frame of PCIe writes.
+    let (hits, delay, max) = (min_hits(), std::time::Duration::from_millis(delay_ms()), max_bytes());
+    // The skinning ring (and fast-tracked page-aligned pool buffers under `VICTORY_POOL_VRAM_PROMOTE=1`)
+    // skip the age delay: every frame before their shadow is a frame of PCIe writes.
     let ring = crate::phys::vram_tiles::written::ring::fast_track;
-    let out: Vec<(u64, u64, bool)> =
-        c.seen.iter().filter(|(k, e)| e.due || e.hits >= e.need(hits) && (e.first.elapsed() >= delay || ring(k.0, k.1))).map(|(k, e)| (k.0, k.1, e.wide)).collect();
+    let out: Vec<(u64, u64, bool)> = c
+        .seen
+        .iter()
+        .filter(|(k, e)| {
+            if e.due {
+                return true;
+            }
+            if e.hits < e.need(hits) {
+                return false;
+            }
+            let pool_fast = crate::phys::pool_promote::fast_track(k.0, k.1, max);
+            pool_fast || ring(k.0, k.1) || e.first.elapsed() >= delay
+        })
+        .map(|(k, e)| (k.0, k.1, e.wide))
+        .collect();
     for k in &out {
         let late = c.seen.remove(&(k.0, k.1)).is_some_and(|e| e.late);
         cands_large::moved(late);

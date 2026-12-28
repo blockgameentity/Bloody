@@ -774,6 +774,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     fault::push_stats(out);
     smooth::counts(out);
     evict::counts(out);
+    super::pool_promote::counts(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
         let live = LIVE.load(Relaxed);
