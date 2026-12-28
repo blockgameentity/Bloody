@@ -121,8 +121,19 @@ pub(in super::super) fn ensure_span(address: u64, byte_size: u64) {
         // offsets) so scattered backing runs from one pool memfd share one `protect_batch` (`mprotect`)
         // and one `REG` lock pair instead of stalling `mmap_lock` per run.
         if first_off % GRANULE == 0 {
+            let cross_owned = super::super::smooth::coalesce_across_owned();
             while cursor < end_page && total_tiles < BATCH_TILES && batch_runs.len() < MAX_COALESCED_RUNS {
-                if snap.device_room(cursor).is_some() || !geom.contains_range(cursor, GRANULE) {
+                if let Some(room) = snap.device_room(cursor) {
+                    if !cross_owned {
+                        break;
+                    }
+                    can_cache = false;
+                    super::super::smooth::note_owned_span_crossed();
+                    let next = cursor.saturating_add(room) & !(GRANULE - 1);
+                    cursor = next.max(cursor + GRANULE);
+                    continue;
+                }
+                if !geom.contains_range(cursor, GRANULE) {
                     break;
                 }
                 let Some(next) = crate::phys::run_at(cursor) else { break };

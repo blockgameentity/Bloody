@@ -57,6 +57,7 @@ pub(crate) use walk::tiles_among;
 #[path = "vram_tiles_hot.rs"] pub(crate) mod hot;
 #[path = "vram_tiles_mixedq.rs"] mod mixedq;
 #[path = "vram_tiles_backoff.rs"] mod backoff;
+#[path = "vram_tiles_smooth.rs"] pub(in crate::phys) mod smooth;
 #[path = "vram_tiles_lease.rs"] mod lease;
 #[path = "vram_tiles_reglock.rs"] mod reglock;
 #[path = "vram_tiles_remap.rs"] mod remap_fast;
@@ -771,6 +772,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     punch::counts(out);
     readback::counts(out); super::vram_tiles_wait::counts(out); reglock::push(out); remap_fast::push_stats(out); kw::push(out);
     fault::push_stats(out);
+    smooth::counts(out);
     if let Some(pool) = POOL.get() {
         let (slabs, tiles, bytes, made, freed) = pool.stats();
         out.push(("vram_tiles.slabs_live".into(), slabs as u64));

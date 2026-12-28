@@ -399,7 +399,7 @@ fn cooled_enabled() -> bool {
 
 /// The tick found a cooldown or a hold over ([`Queue::lift_backoff`]). Every promotion still passes the books' own checks.
 pub(super) fn cooled() {
-    if !cooled_enabled() {
+    if !cooled_enabled() || !super::smooth::should_lift_backoff() {
         return;
     }
     let lifted = QUEUE.lock().as_mut().map_or(0, |q| q.lift_backoff(Instant::now()));

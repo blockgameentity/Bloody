@@ -31,7 +31,9 @@ const FLOOR_US: u64 = 500;
 const FAULTS_S: u64 = 100;
 /// How often the price is looked at.
 const WINDOW: Duration = Duration::from_millis(500);
+#[cfg(test)]
 const RELIEF_US: u64 = 2_000;
+#[cfg(test)]
 const RELIEF_MAX_US: u64 = 20_000;
 
 static PRICE_US: AtomicU64 = AtomicU64::new(0);
@@ -154,17 +156,22 @@ pub(in super::super) fn settle(owed: Duration, work: Duration) -> Duration {
     if !enabled() {
         return owed;
     }
-    let (sleep, relief) = settled(owed, work, protect_us);
+    let (sleep, relief) = settled_with(owed, work, super::super::smooth::relief(protect_us));
     CREDIT_US.fetch_add(owed.min(work).as_micros() as u64, Relaxed);
     RELIEF_SLEPT_US.fetch_add(relief.as_micros() as u64, Relaxed);
     sleep + relief
 }
 
 /// `(the debt left after the work, what the lock wait adds to it)`.
-fn settled(owed: Duration, work: Duration, protect_us: u64) -> (Duration, Duration) {
+fn settled_with(owed: Duration, work: Duration, relief: Duration) -> (Duration, Duration) {
     let rest = owed.saturating_sub(work);
-    let relief = if protect_us > RELIEF_US { Duration::from_micros(protect_us.min(RELIEF_MAX_US)) } else { Duration::ZERO };
     (rest, relief.saturating_sub(rest))
+}
+
+#[cfg(test)]
+fn settled(owed: Duration, work: Duration, protect_us: u64) -> (Duration, Duration) {
+    let relief = if protect_us > RELIEF_US { Duration::from_micros(protect_us.min(RELIEF_MAX_US)) } else { Duration::ZERO };
+    settled_with(owed, work, relief)
 }
 
 pub(in super::super) fn push(out: &mut Vec<(String, u64)>) {

@@ -235,6 +235,54 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
     let written = written?;
     READBACK_BYTES.fetch_add(written, Relaxed);
     tile.punched.store(false, SeqCst);
+    if super::smooth::enabled() {
+        let accept = crate::devmem::issued() == issued || fault::stale_accept(key);
+        let fast_on = fast::fast_enabled();
+        return super::smooth::run_booked_outside_reg(
+            |reg| {
+                if tile.dead.load(SeqCst) { return Err(Ok(false)); }
+                let Some(entry) = reg.get(key) else { return Err(Ok(false)); };
+                if !(entry.prot_none && Some(entry.rearms) == rearms && accept) {
+                    readback::STALE.fetch_add(1, Relaxed);
+                    fault::outcome(Outcome::StaleRetry);
+                    return Err(Ok(true));
+                }
+                let ranges: Vec<(u64, u64)> = if fast_on {
+                    fast::coalesce_page_ranges(entry.aliases.iter().copied().collect())
+                } else {
+                    entry.aliases.iter().map(|&va| (va, GRANULE)).collect()
+                };
+                if ranges.is_empty() {
+                    reg.set_prot_none(key, false);
+                    reg.mark_exposed(key);
+                    super::snapshots::note();
+                    publish_prot(reg);
+                    SNAPSHOT_READS.fetch_add(1, Relaxed);
+                    fault::exposed(key);
+                    fault::outcome(Outcome::Snapshot);
+                    return Err(Ok(true));
+                }
+                Ok((ranges, ()))
+            },
+            |_, _| tile.snapshot_started.store(true, SeqCst),
+            |ranges| reprotect_read(ranges),
+            |reg, _, res| {
+                res?;
+                if !tile.dead.load(SeqCst)
+                    && reg.get(key).is_some_and(|e| Arc::ptr_eq(&e.tile, tile) && e.prot_none && Some(e.rearms) == rearms)
+                {
+                    reg.set_prot_none(key, false);
+                    reg.mark_exposed(key);
+                    super::snapshots::note();
+                    publish_prot(reg);
+                    SNAPSHOT_READS.fetch_add(1, Relaxed);
+                    fault::exposed(key);
+                    fault::outcome(Outcome::Snapshot);
+                }
+                Ok(true)
+            },
+        );
+    }
     let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     if tile.dead.load(SeqCst) {
         return Ok(false);
@@ -295,7 +343,76 @@ pub(super) fn snapshot_batch(start: u64, len: u64) -> bool {
     // (`w36-tiles7`: heap-scan threads in `sampled::make` -> here, one tile at a time).
     let issued = crate::devmem::issued();
     wait_for_tiles(&keys.iter().map(|(k, t, _)| (*k, t)).collect::<Vec<_>>());
-    let read = if readback::batching() { read_tiles_batched(keys) } else { read_tiles_each(keys) };
+    let mut read = if readback::batching() { read_tiles_batched(keys) } else { read_tiles_each(keys) };
+    if super::smooth::enabled() && !read.is_empty() {
+        read.sort_unstable_by_key(|(k, _, _)| *k);
+        let _gates: Vec<_> = read.iter().map(|(_, t, _)| t.gate.lock()).collect();
+        let stale_ok: Vec<bool> = read.iter().map(|(k, _, _)| crate::devmem::issued() == issued || fault::stale_accept(*k)).collect();
+        return super::smooth::run_booked_outside_reg(
+            |reg| {
+                let mut vas = Vec::new();
+                let mut flip = Vec::new();
+                let mut stale = false;
+                for ((key, tile, rearms), &ok_stale) in read.iter().zip(&stale_ok) {
+                    if tile.dead.load(SeqCst) { continue; }
+                    let Some(entry) = reg.get(*key) else { continue };
+                    if entry.pending || !entry.prot_none || !Arc::ptr_eq(&entry.tile, tile) { continue; }
+                    if entry.rearms != *rearms || !super::punch::may_expose(tile) || !ok_stale {
+                        stale = true;
+                        readback::STALE.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                    if !entry.aliases.is_empty() {
+                        vas.extend(entry.aliases.iter().copied());
+                    }
+                    flip.push((*key, tile.clone(), *rearms));
+                }
+                if vas.is_empty() {
+                    if !flip.is_empty() {
+                        for (key, _, _) in &flip {
+                            reg.set_prot_none(*key, false);
+                            reg.mark_exposed(*key);
+                            fault::exposed(*key);
+                        }
+                        super::snapshots::note();
+                        publish_prot(reg);
+                        SNAPSHOT_READS.fetch_add(flip.len() as u64, Relaxed);
+                    }
+                    return Err(stale);
+                }
+                Ok((fast::coalesce_page_ranges(vas), (flip, stale)))
+            },
+            |_, (flip, _)| {
+                for (_, tile, _) in flip {
+                    tile.snapshot_started.store(true, SeqCst);
+                }
+            },
+            |ranges| reprotect_read(ranges),
+            |reg, (flip, stale), res| {
+                if let Err(why) = res {
+                    tracing::warn!(why, "CPU tile snapshot: reprotect failed");
+                    return false;
+                }
+                let mut flipped = 0u64;
+                for (key, tile, rearms) in &flip {
+                    if !tile.dead.load(SeqCst)
+                        && reg.get(*key).is_some_and(|e| Arc::ptr_eq(&e.tile, tile) && e.prot_none && e.rearms == *rearms)
+                    {
+                        reg.set_prot_none(*key, false);
+                        reg.mark_exposed(*key);
+                        fault::exposed(*key);
+                        flipped += 1;
+                    }
+                }
+                if flipped != 0 {
+                    super::snapshots::note();
+                    publish_prot(reg);
+                    SNAPSHOT_READS.fetch_add(flipped, Relaxed);
+                }
+                stale
+            },
+        );
+    }
     let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     let mut vas = Vec::new();
     let mut flip = Vec::new();

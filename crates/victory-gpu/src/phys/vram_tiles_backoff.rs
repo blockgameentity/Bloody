@@ -148,13 +148,14 @@ type Demoted<T> = Option<(TileEntry<T>, Vec<u64>)>;
 pub(super) fn cpu_touch<T>(
     reg: &mut TileRegistry<T>, key: PageKey, born: u64, now: u64, fast: bool, limits: (u64, u32),
 ) -> Demoted<T> {
-    cpu_touch_with(reg, key, born, now, fast, limits, first_probation())
+    let first = super::smooth::first_probation(first_probation());
+    cpu_touch_with(reg, key, born, now, fast, limits, first)
 }
 
 fn cpu_touch_with<T>(
-    reg: &mut TileRegistry<T>, key: PageKey, born: u64, now: u64, fast: bool, (base, strikes): (u64, u32), first: Option<u64>,
+    reg: &mut TileRegistry<T>, key: PageKey, born: u64, now: u64, fast: bool, limits: (u64, u32), first: Option<u64>,
 ) -> Demoted<T> {
-    let forgive = forgive_frames();
+    let ((base, strikes), forgive) = super::smooth::fault_params(limits, forgive_frames());
     let had = reg.strikes_at(key, born, now, 0);
     let had_now = reg.strikes_at(key, born, now, forgive);
     if had_now < had {

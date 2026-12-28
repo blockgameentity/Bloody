@@ -105,6 +105,56 @@ pub(super) fn finish_batch(
 
 fn roll_back(made: Vec<Made>, pool: &TileSlabPool, now: u64, fast: bool) {
     let mut to_free = Vec::with_capacity(made.len());
+    if super::smooth::enabled() {
+        let (opening, mut reg) = loop {
+            let reg = REG.lock_for(super::remap_fast::Inflight::None);
+            let mut vas = Vec::new();
+            let mut live = Vec::new();
+            for m in &made {
+                if let Some(e) = reg.get(m.key)
+                    && Arc::ptr_eq(&e.tile, &m.tile)
+                {
+                    vas.extend(e.aliases.iter().copied());
+                    live.push(m.tile.clone());
+                }
+            }
+            let ranges = fast::coalesce_page_ranges(vas);
+            if ranges.is_empty() {
+                break (None, reg);
+            }
+            match phase::open::try_open(&ranges) {
+                Some(opening) => {
+                    for t in &live {
+                        t.dead.store(true, SeqCst);
+                    }
+                    super::smooth::note_protect_outside_reg();
+                    let reg = opening.run(reg, || unprotect(&ranges), || REG.lock_for(super::remap_fast::Inflight::None));
+                    break (Some(opening), reg);
+                }
+                None => {
+                    super::smooth::note_remap_wait();
+                    drop(reg);
+                    phase::open::wait_remaps(&ranges);
+                }
+            }
+        };
+        for m in made {
+            let _ = if fast {
+                reg.demote_page_cooldown(m.key, now, 30, 3, false)
+            } else {
+                reg.demote_page(m.key, true, false)
+            };
+            m.tile.ready.set(false);
+            to_free.push(m.tile);
+        }
+        publish_prot(&reg);
+        drop(reg);
+        drop(opening);
+        for t in to_free {
+            pool.free_tile(t.slot.slab_id, t.slot.slot_idx);
+        }
+        return;
+    }
     {
         let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
         let mut demoted_vas = Vec::new();

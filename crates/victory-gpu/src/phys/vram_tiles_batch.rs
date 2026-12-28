@@ -68,7 +68,11 @@ fn fast_precheck(
     let mut saw_live = false;
     let mut walked = 0u64;
     let mut all_full = true;
+    let mut prev_end: Option<u64> = None;
     for seg in batch_runs {
+        if super::smooth::has_va_gap(prev_end, seg.start_va) {
+            saw_live = true;
+        }
         let mut va = seg.start_va;
         while va < seg.end_va {
             let off = seg.run.offset + (va - seg.run.va);
@@ -116,6 +120,7 @@ fn fast_precheck(
             return Precheck::NeedsMake;
         }
         walked = va.saturating_sub(start_va);
+        prev_end = Some(seg.end_va);
         if !all_full {
             break;
         }
@@ -185,7 +190,11 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
         super::remap_fast::drain_pending_clear_rejected(&mut reg);
         let held = phase::Held::now();
         let mut pre_views = pre_views.into_iter();
+        let mut prev_end: Option<u64> = None;
         'runs: for (run_idx, seg) in batch_runs.iter().enumerate() {
+            if super::smooth::has_va_gap(prev_end, seg.start_va) {
+                saw_live = true;
+            }
             let mut va = seg.start_va;
             while va < seg.end_va && cands.len() < BATCH_TILES {
                 let off = seg.run.offset + (va - seg.run.va);
@@ -289,6 +298,7 @@ fn promote_batch(batch_runs: &[BatchRun]) -> (u64, bool) {
                 va += GRANULE;
             }
             walked = va.saturating_sub(start_va);
+            prev_end = Some(seg.end_va);
             if va < seg.end_va {
                 all_full = false;
                 break 'runs;
