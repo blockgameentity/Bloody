@@ -134,6 +134,8 @@ fn finish(
         spirv = pruned;
     }
     super::late_fold::apply(&mut spirv);
+    // After it: `late_fold` would make a minimum or a maximum of some of these spellings again.
+    super::sass_slim::apply(&mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,

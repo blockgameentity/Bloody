@@ -214,6 +214,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LATE_DCE",
     // `1`: uncalled helpers dropped and range algebra folded in the finished module (`emitter/late_fold.rs`).
     "VICTORY_LATE_FOLD",
+    // `1`: spellings the NVIDIA compiler expands badly, written another way (`emitter/sass_slim.rs`).
+    "VICTORY_SASS_SLIM",
     "VICTORY_KNOWN_RANGE",
     "VICTORY_MOVREL_NARROW",
     "VICTORY_ATOMIC_FOLD",

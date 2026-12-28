@@ -30,19 +30,19 @@ impl Hooks for Mem {
 }
 
 /// The types and values a rule's test builds from: `x`, `y`, `z` are unknown words, `out` takes the result.
-struct T {
-    u32_: Id,
-    i32_: Id,
+pub(in super::super) struct T {
+    pub(in super::super) u32_: Id,
+    pub(in super::super) i32_: Id,
     u64_: Id,
-    f32_: Id,
-    bool_: Id,
-    x: Id,
-    y: Id,
-    z: Id,
+    pub(in super::super) f32_: Id,
+    pub(in super::super) bool_: Id,
+    pub(in super::super) x: Id,
+    pub(in super::super) y: Id,
+    pub(in super::super) z: Id,
 }
 
 /// A compute module that stores what `body` makes of three words.
-fn module(body: impl FnOnce(&mut Builder, &T) -> Id) -> Vec<u8> {
+pub(in super::super) fn module(body: impl FnOnce(&mut Builder, &T) -> Id) -> Vec<u8> {
     let mut b = Builder::new();
     for c in [Capability::Shader, Capability::Int64, Capability::PhysicalStorageBufferAddresses] {
         b.capability(c);
@@ -86,7 +86,7 @@ fn module(body: impl FnOnce(&mut Builder, &T) -> Id) -> Vec<u8> {
     b.finish()
 }
 
-fn count(spv: &[u8], op: Op) -> usize {
+pub(in super::super) fn count(spv: &[u8], op: Op) -> usize {
     to_words(spv).unwrap().1.iter().filter(|i| i.op == op as u32).count()
 }
 
@@ -98,19 +98,24 @@ fn body_len(spv: &[u8]) -> usize {
     find_functions(&insts).iter().map(counted).sum()
 }
 
-const EDGES: [u32; 16] = [
+pub(in super::super) const EDGES: [u32; 16] = [
     0, 1, 2, 15, 16, 63, 64, 127, 128, 0xffff, 0x1_0000, 0x3c00_7e01, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, u32::MAX,
 ];
 
 /// The folded module, after it said the same as `spv` for every pair of edge words (`z` runs along).
 fn same(spv: &[u8]) -> Vec<u8> {
-    let new = super::run(spv).expect("the pass has something to do");
+    same_by(spv, super::run, &EDGES)
+}
+
+/// The module `run` makes of `spv`, compared for every pair of `words` ([`same`]).
+pub(in super::super) fn same_by(spv: &[u8], run: fn(&[u8]) -> Option<Vec<u8>>, words: &[u32]) -> Vec<u8> {
+    let new = run(spv).expect("the pass has something to do");
     for m in [spv, &new] {
         assert_eq!(crate::validate::validate(m).reason(), None);
     }
-    for (k, &x) in EDGES.iter().enumerate() {
-        for (j, &y) in EDGES.iter().enumerate() {
-            let z = EDGES[(k + 3 * j) % EDGES.len()];
+    for (k, &x) in words.iter().enumerate() {
+        for (j, &y) in words.iter().enumerate() {
+            let z = words[(k + 3 * j) % words.len()];
             let say = |m: &[u8]| {
                 let mut mem = Mem { storage: vec![0x2000_0000, x.into(), y.into(), z.into()], out: [0xdead; 4] };
                 sim::run_hooked(m, &[], &mut mem);

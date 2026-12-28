@@ -102,6 +102,7 @@ pub(super) struct Folder {
     pub(super) meta: ModMeta,
     true_id: u32,
     pub(super) u64_of: HashMap<u32, u64>,
+    /// Every value so far, and the scalar constants.
     pub(super) defs: HashMap<u32, Def>,
     /// Uses at the start of the round: what a rule may count on to die. Never a condition of correctness.
     uses: HashMap<u32, u32>,
@@ -115,6 +116,11 @@ pub(super) struct Folder {
 
 /// One round of the rules over every function; `None` when nothing applied.
 pub(super) fn fold(bytes: &[u8]) -> Option<Vec<u8>> {
+    rewrite(bytes, |f, id, d| if f.meta.decorated.contains(&id) { None } else { f.fold(d) })
+}
+
+/// One walk over every value of every function, in the order written; `rule` says what becomes of it. `None` when nothing did.
+pub(super) fn rewrite(bytes: &[u8], mut rule: impl FnMut(&mut Folder, u32, &Def) -> Option<Now>) -> Option<Vec<u8>> {
     let (mut w, insts) = to_words(bytes)?;
     if insts.iter().any(|i| GROUPS.contains(&i.op)) {
         return None;
@@ -164,7 +170,7 @@ pub(super) fn fold(bytes: &[u8]) -> Option<Vec<u8>> {
             continue;
         };
         let id = whole[2];
-        let now = if f.meta.decorated.contains(&id) { None } else { f.fold(&d) };
+        let now = rule(&mut f, id, &d);
         for made in std::mem::take(&mut f.before) {
             f.note(&made);
             body.extend(made);
@@ -397,4 +403,4 @@ impl Folder {
 
 #[cfg(test)]
 #[path = "tests_late_fold.rs"]
-mod tests;
+pub(super) mod tests;
