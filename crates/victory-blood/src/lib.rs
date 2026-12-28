@@ -39,6 +39,7 @@ pub mod core_fast;
 pub mod spirv_scan;
 pub mod mapped_diff;
 pub mod dirty_fold;
+pub mod devmem_ops;
 pub mod hazard_scan;
 pub mod xma;
 pub mod barrier_plan;

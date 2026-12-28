@@ -1,0 +1,631 @@
+/// Zero-trap, 100%-safe AVX2/GPR kernels for `victory-devmem` and `victory-gpu::phys::vram_tiles*`:
+/// - `victory_blood_seam_delta_ranges`: exact diff ranges of a 64 KiB seam page (`vram_tiles_seam_model.rs`)
+/// - `victory_blood_zero_blocks`: AVX2 all-zero block scan for VRAM readbacks (`vram.rs::blocks_to_write`)
+/// - `victory_blood_spans_union`: merged union of two sorted interval lists (`vram_tiles_hostbound.rs`)
+/// - `victory_blood_upload_segments`: single-pass clip + coalesce (`vram.rs::upload_segments`)
+/// - `victory_blood_gap_in_spans`: branchless binary-search gap lookup (`vram_tiles.rs::gap_in_spans`)
+///
+/// No `std.Unsafe`, `@c_fn(..., signal_safe: true, trusted_abi: true)`, zero traps in loops.
+namespace kernels
+
+const DEVMEM_ERR: u64 = 0xffff_ffff_ffff_ffff
+const DEVMEM_UNSORTED: u64 = 0xffff_ffff_ffff_fffe
+
+@inline(always) @overflow(wrap)
+fn dm_sat_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    std.core.select_u64(s < a, DEVMEM_ERR, s)
+}
+
+@inline(always) @overflow(wrap)
+fn dm_max(a: u64, b: u64) -> u64 {
+    std.core.select_u64(a > b, a, b)
+}
+
+@inline(always) @overflow(wrap)
+fn dm_min(a: u64, b: u64) -> u64 {
+    std.core.select_u64(a < b, a, b)
+}
+
+/// Copies `words` u64 elements from `src[src_at..]` to `out[dst_at..]` using 2x-unrolled
+/// AVX2 `u64x4` loads/stores (64 B per iteration).
+@inline(always) @overflow(wrap)
+fn dm_copy_u64x4(src: [u64], src_at: u64, mut out: [u64], dst_at: u64, words: u64) {
+    let s_len = src.len()
+    let d_len = out.len()
+    if words == 0 || src_at > s_len || words > s_len - src_at || dst_at > d_len || words > d_len - dst_at {
+        return
+    }
+    let s = src_at
+    let d = dst_at
+    let s_end = src_at + words
+    let d_end = dst_at + words
+    while s + 8 <= s_end && d + 8 <= d_end {
+        let v0 = std.simd.u64x4.load_slice(src, s)
+        let v1 = std.simd.u64x4.load_slice(src, s + 4)
+        std.simd.u64x4.store_slice(v0, mut out, d)
+        std.simd.u64x4.store_slice(v1, mut out, d + 4)
+        s += 8
+        d += 8
+    }
+    while s + 4 <= s_end && d + 4 <= d_end {
+        let v = std.simd.u64x4.load_slice(src, s)
+        std.simd.u64x4.store_slice(v, mut out, d)
+        s += 4
+        d += 4
+    }
+    while s < s_end && d < d_end {
+        out[d] = src[s]
+        s += 1
+        d += 1
+    }
+}
+
+/// Computes the 32-bit diff mask for 32 bytes at `at` (bit `i` = byte differs).
+/// Returns 0 when out of bounds (all callers pre-validate `at + 32 <= n`).
+@inline(always) @overflow(wrap)
+fn dm_diff_mask32(a: [u8], b: [u8], at: u64) -> u32 {
+    let n = a.len()
+    if n < 32 || b.len() < n || at > n - 32 {
+        return 0
+    }
+    let same = std.simd.u8x32.load_slice(a, at) == std.simd.u8x32.load_slice(b, at)
+    std.simd.boolx32.bitmask(same) ^ 0xffff_ffff
+}
+
+/// Exact `(start, end)` byte ranges where `shadow[i] != mem[i]` (no merging across equal bytes).
+/// Writes start offsets to `out_starts`, end offsets to `out_ends`, and returns range count.
+/// Returns `u64::MAX` on mismatched lengths or insufficient output capacity.
+@c_fn("victory_blood_seam_delta_ranges", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_seam_delta_ranges(
+    shadow: [u8],
+    mem: [u8],
+    mut out_starts: [u64],
+    mut out_ends: [u64],
+) -> u64 {
+    let n = shadow.len()
+    if mem.len() != n {
+        return DEVMEM_ERR
+    }
+    let cap = dm_min(out_starts.len(), out_ends.len())
+    let zero = std.simd.u8x32.splat(0u8)
+    let k: u64 = 0
+    let in_run: u64 = 0
+    let run_start: u64 = 0
+    let i: u64 = 0
+
+    // Fast path: 128 bytes/iter (4 x u8x32) XOR+OR skip, then two 64-bit masks (zero mux loop).
+    while i + 128 <= n {
+        let x0 = std.simd.u8x32.load_slice(shadow, i) ^ std.simd.u8x32.load_slice(mem, i)
+        let x1 = std.simd.u8x32.load_slice(shadow, i + 32) ^ std.simd.u8x32.load_slice(mem, i + 32)
+        let x2 = std.simd.u8x32.load_slice(shadow, i + 64) ^ std.simd.u8x32.load_slice(mem, i + 64)
+        let x3 = std.simd.u8x32.load_slice(shadow, i + 96) ^ std.simd.u8x32.load_slice(mem, i + 96)
+        let any = (x0 | x1) | (x2 | x3)
+        if std.simd.boolx32.any(any != zero) {
+            let m0 = std.simd.boolx32.bitmask(x0 != zero).to_u64()
+            let m1 = std.simd.boolx32.bitmask(x1 != zero).to_u64()
+            let m2 = std.simd.boolx32.bitmask(x2 != zero).to_u64()
+            let m3 = std.simd.boolx32.bitmask(x3 != zero).to_u64()
+            let half: u64 = 0
+            while half < 2 {
+                let base = i + (half << 6)
+                let m = if half == 0 { m0 | (m1 << 32) } else { m2 | (m3 << 32) }
+                if m == 0 {
+                    if in_run != 0 {
+                        if k >= cap {
+                            return DEVMEM_ERR
+                        }
+                        out_starts[k] = run_start
+                        out_ends[k] = base
+                        k += 1
+                        in_run = 0
+                    }
+                } else if m == DEVMEM_ERR {
+                    if in_run == 0 {
+                        run_start = base
+                        in_run = 1
+                    }
+                } else {
+                    if in_run != 0 {
+                        if (m & 1) == 0 {
+                            if k >= cap {
+                                return DEVMEM_ERR
+                            }
+                            out_starts[k] = run_start
+                            out_ends[k] = base
+                            k += 1
+                            in_run = 0
+                        } else {
+                            let rlen = (m ^ DEVMEM_ERR).trailing_zeros()
+                            if rlen >= 64 {
+                                half += 1
+                                continue
+                            }
+                            if k >= cap {
+                                return DEVMEM_ERR
+                            }
+                            out_starts[k] = run_start
+                            out_ends[k] = base + rlen
+                            k += 1
+                            in_run = 0
+                            m = m & (DEVMEM_ERR << rlen)
+                        }
+                    }
+                    while m != 0 {
+                        let tz = m.trailing_zeros()
+                        let s = base + tz
+                        let inv = (m ^ DEVMEM_ERR) >> tz
+                        let rlen = inv.trailing_zeros()
+                        let e_bit = tz + rlen
+                        if e_bit >= 64 {
+                            run_start = s
+                            in_run = 1
+                            break
+                        }
+                        if k >= cap {
+                            return DEVMEM_ERR
+                        }
+                        out_starts[k] = s
+                        out_ends[k] = base + e_bit
+                        k += 1
+                        m = m & (DEVMEM_ERR << e_bit)
+                    }
+                }
+                half += 1
+            }
+        } else if in_run != 0 {
+            if k >= cap {
+                return DEVMEM_ERR
+            }
+            out_starts[k] = run_start
+            out_ends[k] = i
+            k += 1
+            in_run = 0
+        }
+        i += 128
+    }
+
+    // 32-byte chunks.
+    while i + 32 <= n {
+        let m32 = dm_diff_mask32(shadow, mem, i)
+        if m32 == 0 {
+            if in_run != 0 {
+                if k >= cap {
+                    return DEVMEM_ERR
+                }
+                out_starts[k] = run_start
+                out_ends[k] = i
+                k += 1
+                in_run = 0
+            }
+        } else if m32 == 0xffff_ffff {
+            if in_run == 0 {
+                run_start = i
+                in_run = 1
+            }
+        } else {
+            let m64 = m32.to_u64()
+            if in_run != 0 {
+                if (m64 & 1) == 0 {
+                    if k >= cap {
+                        return DEVMEM_ERR
+                    }
+                    out_starts[k] = run_start
+                    out_ends[k] = i
+                    k += 1
+                    in_run = 0
+                } else {
+                    let rlen = (m64 ^ DEVMEM_ERR).trailing_zeros()
+                    if rlen < 32 {
+                        if k >= cap {
+                            return DEVMEM_ERR
+                        }
+                        out_starts[k] = run_start
+                        out_ends[k] = i + rlen
+                        k += 1
+                        in_run = 0
+                        m64 = m64 & (DEVMEM_ERR << rlen)
+                    } else {
+                        m64 = 0
+                    }
+                }
+            }
+            while m64 != 0 {
+                let tz = m64.trailing_zeros()
+                let s = i + tz
+                let inv = (m64 ^ DEVMEM_ERR) >> tz
+                let rlen = inv.trailing_zeros()
+                let e_bit = tz + rlen
+                if e_bit >= 32 {
+                    run_start = s
+                    in_run = 1
+                    break
+                }
+                if k >= cap {
+                    return DEVMEM_ERR
+                }
+                out_starts[k] = s
+                out_ends[k] = i + e_bit
+                k += 1
+                m64 = m64 & (DEVMEM_ERR << e_bit)
+            }
+        }
+        i += 32
+    }
+
+    // Tail (< 32 bytes).
+    while i < n {
+        if shadow[i] != mem[i] {
+            if in_run == 0 {
+                run_start = i
+                in_run = 1
+            }
+        } else if in_run != 0 {
+            if k >= cap {
+                return DEVMEM_ERR
+            }
+            out_starts[k] = run_start
+            out_ends[k] = i
+            k += 1
+            in_run = 0
+        }
+        i += 1
+    }
+    if in_run != 0 {
+        if k >= cap {
+            return DEVMEM_ERR
+        }
+        out_starts[k] = run_start
+        out_ends[k] = n
+        k += 1
+    }
+    k
+}
+
+/// Checks whether `[start, start + len)` in `buf` is all zero using 4x-unrolled AVX2 `u8x32` OR
+/// with `vptest` early exit. Returns `1` if all zero, `0` otherwise.
+@inline(always) @overflow(wrap)
+fn dm_is_zero_slice(buf: [u8], start: u64, end: u64) -> u8 {
+    let n = buf.len()
+    if start >= end || end > n {
+        return 1
+    }
+    let zero = std.simd.u8x32.splat(0u8)
+    let i = start
+    while i + 128 <= end {
+        let v0 = std.simd.u8x32.load_slice(buf, i)
+        let v1 = std.simd.u8x32.load_slice(buf, i + 32)
+        let v2 = std.simd.u8x32.load_slice(buf, i + 64)
+        let v3 = std.simd.u8x32.load_slice(buf, i + 96)
+        let any = (v0 | v1) | (v2 | v3)
+        if std.simd.boolx32.any(any != zero) {
+            return 0
+        }
+        i += 128
+    }
+    while i + 32 <= end {
+        let v = std.simd.u8x32.load_slice(buf, i)
+        if std.simd.boolx32.any(v != zero) {
+            return 0
+        }
+        i += 32
+    }
+    while i < end {
+        if buf[i] != 0u8 {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+/// Scans `vram` in `block`-byte chunks (last chunk may be shorter), writing `1` to `out_is_zero[i]`
+/// when chunk `i` is all zero and `0` otherwise. Returns the number of chunks written, or
+/// `u64::MAX` when `block == 0` or `out_is_zero` is too short.
+@c_fn("victory_blood_zero_blocks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_zero_blocks(vram: [u8], block: u64, mut out_is_zero: [u8]) -> u64 {
+    if block == 0 {
+        return DEVMEM_ERR
+    }
+    let n = vram.len()
+    if n == 0 {
+        return 0
+    }
+    let blocks = (n - 1) / block + 1
+    if out_is_zero.len() < blocks {
+        return DEVMEM_ERR
+    }
+    let i: u64 = 0
+    let bi: u64 = 0
+    while bi < blocks {
+        let rem = n - i
+        let end = i + dm_min(rem, block)
+        out_is_zero[bi] = dm_is_zero_slice(vram, i, end)
+        i = end
+        bi += 1
+    }
+    blocks
+}
+
+/// Merged union of two sorted, merged `[lo, hi)` interval lists interleaved as `[lo0, hi0, ...]`.
+/// Returns output **span** count (writes `2 * count` u64 words to `out`), or `u64::MAX` on odd
+/// input lengths or insufficient `out` capacity.
+@c_fn("victory_blood_spans_union", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_spans_union(a: [u64], b: [u64], mut out: [u64]) -> u64 {
+    let al = a.len()
+    let bl = b.len()
+    let ol = out.len()
+    if (al & 1) != 0 || (bl & 1) != 0 {
+        return DEVMEM_ERR
+    }
+    let na = al >> 1
+    let nb = bl >> 1
+    if na > 0x3fff_ffff_ffff_ffff || nb > 0x3fff_ffff_ffff_ffff - na {
+        return DEVMEM_ERR
+    }
+    if (ol >> 1) < na + nb {
+        return DEVMEM_ERR
+    }
+    if na == 0 {
+        dm_copy_u64x4(b, 0, mut out, 0, bl)
+        return nb
+    }
+    if nb == 0 {
+        dm_copy_u64x4(a, 0, mut out, 0, al)
+        return na
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let k: u64 = 0
+    // Peel first span to keep `has_cur` completely out of the hot merge loop.
+    let cur_lo: u64 = 0
+    let cur_hi: u64 = 0
+    if a[0] <= b[0] {
+        cur_lo = a[0]
+        cur_hi = a[1]
+        ia = 1
+    } else {
+        cur_lo = b[0]
+        cur_hi = b[1]
+        ib = 1
+    }
+    while ia < na && ib < nb {
+        let a_idx = ia << 1
+        let b_idx = ib << 1
+        let a_lo = a[a_idx]
+        let b_lo = b[b_idx]
+        let n_lo: u64 = 0
+        let n_hi: u64 = 0
+        if a_lo <= b_lo {
+            n_lo = a_lo
+            n_hi = a[a_idx + 1]
+            ia += 1
+        } else {
+            n_lo = b_lo
+            n_hi = b[b_idx + 1]
+            ib += 1
+        }
+        if n_lo <= cur_hi {
+            cur_hi = dm_max(cur_hi, n_hi)
+        } else {
+            let d = k << 1
+            if d + 1 >= ol {
+                return DEVMEM_ERR
+            }
+            out[d] = cur_lo
+            out[d + 1] = cur_hi
+            k += 1
+            cur_lo = n_lo
+            cur_hi = n_hi
+        }
+    }
+    let has_cur: u64 = 1
+    while ia < na {
+        let a_idx = ia << 1
+        let n_lo = a[a_idx]
+        let n_hi = a[a_idx + 1]
+        if n_lo <= cur_hi {
+            cur_hi = dm_max(cur_hi, n_hi)
+            ia += 1
+        } else {
+            let d = k << 1
+            if d + 1 >= ol {
+                return DEVMEM_ERR
+            }
+            out[d] = cur_lo
+            out[d + 1] = cur_hi
+            k += 1
+            let rem = (na - ia) << 1
+            dm_copy_u64x4(a, a_idx, mut out, k << 1, rem)
+            k += na - ia
+            return k
+        }
+    }
+    while ib < nb {
+        let b_idx = ib << 1
+        let n_lo = b[b_idx]
+        let n_hi = b[b_idx + 1]
+        if n_lo <= cur_hi {
+            cur_hi = dm_max(cur_hi, n_hi)
+            ib += 1
+        } else {
+            let d = k << 1
+            if d + 1 >= ol {
+                return DEVMEM_ERR
+            }
+            out[d] = cur_lo
+            out[d + 1] = cur_hi
+            k += 1
+            let rem = (nb - ib) << 1
+            dm_copy_u64x4(b, b_idx, mut out, k << 1, rem)
+            k += nb - ib
+            return k
+        }
+    }
+    if has_cur != 0 {
+        let d = k << 1
+        if d + 1 >= ol {
+            return DEVMEM_ERR
+        }
+        out[d] = cur_lo
+        out[d + 1] = cur_hi
+        k += 1
+    }
+    k
+}
+
+/// Clips `[start, start + len)` against `data` (`[off0, len0, off1, len1, ...]`), shifting into
+/// chunk-relative `[offset, len]` pairs and coalescing overlapping/adjacent segments into `out`.
+/// Returns output segment count, `DEVMEM_UNSORTED` if clipped offsets are not ascending (caller
+/// sorts and retries), or `DEVMEM_ERR` on odd lengths or insufficient `out` capacity.
+@c_fn("victory_blood_upload_segments", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_upload_segments(
+    data: [u64],
+    start: u64,
+    len: u64,
+    mut out: [u64],
+) -> u64 {
+    let dl = data.len()
+    let ol = out.len()
+    if (dl & 1) != 0 {
+        return DEVMEM_ERR
+    }
+    let end = dm_sat_add(start, len)
+    let k: u64 = 0
+    let has_cur: u64 = 0
+    let cur_s: u64 = 0
+    let cur_l: u64 = 0
+    let i: u64 = 0
+    while i + 1 < dl {
+        let s = data[i]
+        let l = data[i + 1]
+        i += 2
+        let s_end = dm_sat_add(s, l)
+        let a = dm_max(s, start)
+        let b = dm_min(s_end, end)
+        if a < b {
+            let rs = a - start
+            let rl = b - a
+            if has_cur == 0 {
+                cur_s = rs
+                cur_l = rl
+                has_cur = 1
+            } else if rs < cur_s {
+                return DEVMEM_UNSORTED
+            } else if rs <= dm_sat_add(cur_s, cur_l) {
+                let ne = dm_sat_add(rs, rl)
+                let ce = dm_sat_add(cur_s, cur_l)
+                cur_l = dm_max(ce, ne) - cur_s
+            } else {
+                let d = k << 1
+                if d + 1 >= ol {
+                    return DEVMEM_ERR
+                }
+                out[d] = cur_s
+                out[d + 1] = cur_l
+                k += 1
+                cur_s = rs
+                cur_l = rl
+            }
+        }
+    }
+    if has_cur != 0 {
+        let d = k << 1
+        if d + 1 >= ol {
+            return DEVMEM_ERR
+        }
+        out[d] = cur_s
+        out[d + 1] = cur_l
+        k += 1
+    }
+    k
+}
+
+/// Branchless binary search over interleaved sorted disjoint `[lo, hi)` spans for the uncovered
+/// sub-interval of `[lo, hi)` containing `address`.
+/// Writes `out[0] = gap_lo`, `out[1] = gap_hi` and returns `1` on gap found, else `0`.
+@c_fn("victory_blood_gap_in_spans", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_gap_in_spans(
+    spans: [u64],
+    address: u64,
+    lo: u64,
+    hi: u64,
+    mut out: [u64],
+) -> u32 {
+    if hi <= lo || address < lo || address >= hi || out.len() < 2 {
+        return 0
+    }
+    let sl = spans.len()
+    if (sl & 1) != 0 {
+        return 0
+    }
+    let ns = sl >> 1
+    let a: u64 = 0
+    if ns > 0 {
+        // Single-cmov branchless binary search (`size -= half` is unconditional, matching
+        // `core::slice::binary_search_by` with true `!unpredictable` cmov via Patch 10).
+        let size = ns
+        while size > 1 {
+            let half = size >> 1
+            let mid = a + half
+            let hi_idx = (mid << 1) + 1
+            if hi_idx >= sl {
+                break
+            }
+            a = std.core.select_u64(spans[hi_idx] <= address, mid, a)
+            size = size - half
+        }
+        let check_idx = (a << 1) + 1
+        if check_idx < sl && spans[check_idx] <= address {
+            a += 1
+        }
+    }
+    let prev_hi = lo
+    if a > 0 {
+        let p_hi_idx = ((a - 1) << 1) + 1
+        if p_hi_idx < sl {
+            prev_hi = spans[p_hi_idx]
+        }
+    }
+    let gap_lo = dm_max(lo, prev_hi)
+    let gap_hi = hi
+    if a < ns {
+        let s_lo_idx = a << 1
+        if s_lo_idx < sl {
+            let s_lo = spans[s_lo_idx]
+            if s_lo <= address {
+                return 0
+            }
+            gap_hi = dm_min(hi, s_lo)
+        }
+    }
+    if address >= gap_lo && address < gap_hi {
+        out[0] = gap_lo
+        out[1] = gap_hi
+        return 1
+    }
+    0
+}
+
+extern service DevmemOpsSyms {
+    @c_symbol("victory_blood_seam_delta_ranges")
+    fn seam_delta_ranges() -> std.ffi.CFn<fn([u8], [u8], mut [u64], mut [u64]) -> u64>
+    @c_symbol("victory_blood_zero_blocks")
+    fn zero_blocks() -> std.ffi.CFn<fn([u8], u64, mut [u8]) -> u64>
+    @c_symbol("victory_blood_spans_union")
+    fn spans_union() -> std.ffi.CFn<fn([u64], [u64], mut [u64]) -> u64>
+    @c_symbol("victory_blood_upload_segments")
+    fn upload_segments() -> std.ffi.CFn<fn([u64], u64, u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_gap_in_spans")
+    fn gap_in_spans() -> std.ffi.CFn<fn([u64], u64, u64, u64, mut [u64]) -> u32>
+}
+
+/// Roots the `@c_fn` symbols in the staticlib.
+@export("victory_blood_devmem_ops_anchor")
+pub fn victory_blood_devmem_ops_anchor() -> u64 needs { DevmemOpsSyms } {
+    std.ffi.CFn.raw(DevmemOpsSyms.seam_delta_ranges())
+        ^ std.ffi.CFn.raw(DevmemOpsSyms.zero_blocks())
+        ^ std.ffi.CFn.raw(DevmemOpsSyms.spans_union())
+        ^ std.ffi.CFn.raw(DevmemOpsSyms.upload_segments())
+        ^ std.ffi.CFn.raw(DevmemOpsSyms.gap_in_spans())
+}

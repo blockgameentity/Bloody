@@ -45,6 +45,17 @@ pub(super) fn union_arc(a: &[(u64, u64)], b: &[(u64, u64)]) -> Arc<Vec<(u64, u64
 
 /// Merged union of two sorted, merged interval lists.
 fn union(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if victory_blood::devmem_ops::enabled() {
+        let mut out = vec![(0u64, 0u64); a.len() + b.len()];
+        if let Some(n) = victory_blood::devmem_ops::spans_union(a, b, &mut out) {
+            out.truncate(n);
+            return out;
+        }
+    }
+    union_rust(a, b)
+}
+
+fn union_rust(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(a.len() + b.len());
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
@@ -248,5 +259,15 @@ mod tests {
                 assert!(live.iter().all(|k| !bound.values().any(|b| b == k)), "a page is a tile and host-bound");
             }
         }
+    }
+
+    #[test]
+    fn union_matches_rust_reference_across_overlaps_and_tails() {
+        let a: Vec<(u64, u64)> = (0..32u64).map(|i| (i * 4 * P, (i * 4 + 2) * P)).collect();
+        let b: Vec<(u64, u64)> = (0..12u64).map(|i| (i * 8 * P + P, i * 8 * P + 5 * P)).collect();
+        assert_eq!(union(&a, &b), union_rust(&a, &b));
+        assert_eq!(union(&b, &a), union_rust(&b, &a));
+        assert_eq!(union(&[], &b), union_rust(&[], &b));
+        assert_eq!(union(&a, &[]), union_rust(&a, &[]));
     }
 }

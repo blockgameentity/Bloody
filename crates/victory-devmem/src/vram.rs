@@ -471,8 +471,37 @@ pub fn under_pressure(budget: u64, usage: u64, margin_pct: u64) -> bool {
 /// VRAM bytes are all zero *and* the backing holds a hole there (a hole reads zero already, and
 /// writing would commit host pages for nothing). `hole(offset, len)` is relative to the chunk.
 pub fn blocks_to_write(vram: &[u8], base: u64, block: usize, hole: &dyn Fn(u64, u64) -> bool) -> Vec<(usize, usize)> {
+    let blk = block.max(1);
+    if vram.is_empty() {
+        return Vec::new();
+    }
+    if victory_blood::devmem_ops::enabled() {
+        let n_blocks = vram.len().div_ceil(blk);
+        let mut flags = vec![0u8; n_blocks];
+        if victory_blood::devmem_ops::zero_blocks(vram, blk, &mut flags).is_some() {
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            for (i, &is_zero) in flags.iter().enumerate() {
+                let at = i * blk;
+                let len = (vram.len() - at).min(blk);
+                if is_zero != 0 && hole(base + at as u64, len as u64) {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some((s, l)) if *s + *l == at => *l += len,
+                    _ => out.push((at, len)),
+                }
+            }
+            return out;
+        }
+    }
+    blocks_to_write_rust(vram, base, blk, hole)
+}
+
+/// Scalar Rust reference for [`blocks_to_write`] (`VICTORY_BLOOD_DEVMEM_OPS=0`).
+pub fn blocks_to_write_rust(vram: &[u8], base: u64, block: usize, hole: &dyn Fn(u64, u64) -> bool) -> Vec<(usize, usize)> {
+    let block = block.max(1);
     let mut out: Vec<(usize, usize)> = Vec::new();
-    for (i, b) in vram.chunks(block.max(1)).enumerate() {
+    for (i, b) in vram.chunks(block).enumerate() {
         let at = i * block;
         if b.iter().all(|&x| x == 0) && hole(base + at as u64, b.len() as u64) {
             continue;
@@ -488,6 +517,23 @@ pub fn blocks_to_write(vram: &[u8], base: u64, block: usize, hole: &dyn Fn(u64, 
 /// The data ranges (backing offsets, from `SEEK_DATA`/`SEEK_HOLE`) clipped to the chunk
 /// `start..start+len`, as chunk-relative `(offset, len)`, coalesced and sorted.
 pub fn upload_segments(data: &[(u64, u64)], start: u64, len: u64) -> Vec<(u64, u64)> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    if victory_blood::devmem_ops::enabled() {
+        let mut out = vec![(0u64, 0u64); data.len()];
+        if let victory_blood::devmem_ops::UploadSegsResult::Ok(n) =
+            victory_blood::devmem_ops::upload_segments(data, start, len, &mut out)
+        {
+            out.truncate(n);
+            return out;
+        }
+    }
+    upload_segments_rust(data, start, len)
+}
+
+/// Scalar Rust reference for [`upload_segments`] (`VICTORY_BLOOD_DEVMEM_OPS=0`).
+pub fn upload_segments_rust(data: &[(u64, u64)], start: u64, len: u64) -> Vec<(u64, u64)> {
     let end = start + len;
     let mut v: Vec<(u64, u64)> = data
         .iter()

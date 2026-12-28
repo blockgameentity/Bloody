@@ -51,3 +51,7 @@ blood/build-toolchain.sh
 9. **Entry-guard slice-length `@llvm.assume` preservation** (`compiler/llvm/body/function.blood`)
    - Adds `plan_entry_guard_slice_assumes` + `collect_entry_or_facts` to emit `@llvm.assume(icmp uge %arg_i_len, C)` at the post-guard block of linear early-return slice-length guard chains (including `BitOr`-combined guards).
    - Preserves length invariants across LLVM 23's `SimplifyCFG` folding of guard chains into `select i1`, eliminating bounds traps across `bcpack_blocks.blood` (BC1/BC4/BC5 traps `4/4/7 -> 0/0/0`).
+
+10. **True branchless `!unpredictable` metadata on `std.core.select_*`** (`compiler/llvm/calls.blood`)
+    - Attaches inline `, !unpredictable !{}` to `select i1` emitted for `std.core.select_{u64,i64,u32,i32}`, preventing LLVM 23's `x86-cmov-conversion` from silently lowering explicitly branchless selects back into conditional branches (`ja`/`jb`) inside loops.
+    - Matches `std.core.select_*`'s documented contract (`cmov`/`csel` with zero control-flow branches). Lifted `victory_blood_spans_union` from `1.09×` to `1.28×` vs matched safe Rust and turned `victory_blood_gap_in_spans`'s binary-search loop into pure `cmovbe`/`cmova` (`1.37–1.59×` vs matched safe Rust on unpredicted random queries).

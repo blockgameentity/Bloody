@@ -294,3 +294,26 @@ fn initial_data_segments_are_clipped_to_the_chunk() {
     assert_eq!(upload_segments(&data, 0x2000, 0x6000), vec![(0x1000, 0x2000)]);
     assert!(upload_segments(&[], 0, 0x1000).is_empty(), "a fresh backing is all holes: zero fill only");
 }
+
+#[test]
+fn blood_devmem_ops_match_rust_for_blocks_and_upload_segments() {
+    let mut vram = vec![0u8; 4 * 4096 + 37];
+    vram[4096 + 1024] = 0x42;
+    vram[3 * 4096 + 4095] = 1;
+    let hole = |off: u64, _len: u64| off != 0x2000;
+    assert_eq!(
+        blocks_to_write(&vram, 0, 4096, &hole),
+        blocks_to_write_rust(&vram, 0, 4096, &hole)
+    );
+    let data = [(0, 0x1000), (0x2000, 0x1000), (0x3000, 0x2000), (0x4800, 0x1000), (0x9000, 0x1000)];
+    assert_eq!(
+        upload_segments(&data, 0x1800, 0x8000),
+        upload_segments_rust(&data, 0x1800, 0x8000)
+    );
+    // Unsorted falls back and still matches Rust.
+    let unsorted = [(0x5000, 0x1000), (0x2000, 0x1000), (0x2800, 0x1000)];
+    assert_eq!(
+        upload_segments(&unsorted, 0x1000, 0x8000),
+        upload_segments_rust(&unsorted, 0x1000, 0x8000)
+    );
+}

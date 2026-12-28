@@ -22,6 +22,37 @@
 /// an equal byte may have been changed in VRAM by the GPU, writing it back would undo that).
 pub(super) fn delta_ranges(shadow: &[u8], mem: &[u8]) -> Vec<(usize, usize)> {
     debug_assert_eq!(shadow.len(), mem.len());
+    if victory_blood::devmem_ops::enabled() && shadow.len() == mem.len() && !shadow.is_empty() {
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<(Vec<u64>, Vec<u64>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        let max_runs = shadow.len() / 2 + 1;
+        let res = SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            if sc.0.len() < max_runs {
+                let cap = max_runs.max(32_769);
+                sc.0.resize(cap, 0);
+                sc.1.resize(cap, 0);
+            }
+            let (s, e) = &mut *sc;
+            let n = victory_blood::devmem_ops::seam_delta_ranges(shadow, mem, s, e)?;
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push((s[i] as usize, e[i] as usize));
+            }
+            Some(out)
+        });
+        if let Some(out) = res {
+            return out;
+        }
+    }
+    delta_ranges_rust(shadow, mem)
+}
+
+/// Scalar Rust reference for [`delta_ranges`] (`VICTORY_BLOOD_DEVMEM_OPS=0`).
+pub(super) fn delta_ranges_rust(shadow: &[u8], mem: &[u8]) -> Vec<(usize, usize)> {
+    debug_assert_eq!(shadow.len(), mem.len());
     let mut out = Vec::new();
     let mut i = 0;
     let n = shadow.len().min(mem.len());

@@ -52,6 +52,7 @@ fn main() {
         "spirv_scan.blood",
         "mapped_diff.blood",
         "dirty_fold.blood",
+        "devmem_ops.blood",
         "xma_imdct.blood",
         "hazard_scan.blood",
         "barrier_plan.blood",

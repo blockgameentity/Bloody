@@ -517,3 +517,22 @@ fn seam_budget_triggers_only_inside_window_and_resets_after_quiet() {
     b.forget(k);
     assert!(!b.record_trapped_write(k, 201, 1));
 }
+
+#[test]
+fn blood_delta_ranges_matches_scalar_rust_reference() {
+    let mut rng = Rng(0xDEAD_BEEF_1234_5678);
+    for &size in &[0usize, 1, 17, 31, 32, 33, 127, 128, 129, 4096, 65536] {
+        let shadow = vec![0x5Au8; size];
+        let mut mem = shadow.clone();
+        for _ in 0..(size / 32).min(200) {
+            let a = rng.below(size.max(1));
+            let len = 1 + rng.below((size - a).min(48).max(1));
+            if a < size {
+                for b in &mut mem[a..(a + len).min(size)] {
+                    *b ^= 0xFF;
+                }
+            }
+        }
+        assert_eq!(delta_ranges(&shadow, &mem), delta_ranges_rust(&shadow, &mem), "size={size}");
+    }
+}
