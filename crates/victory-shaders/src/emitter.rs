@@ -228,6 +228,8 @@ const KEYED: &[&str] = &[
     "VICTORY_ROOT_LOAD_CSE",
     // `1`: the rows of a record behind one check share its guarded address (`emitter/guard_row_share.rs`).
     "VICTORY_GUARD_ROW_SHARE",
+    // `1`: pointer-guard range coalescing, SMax(nonneg, 0) folding, dom-range implication, and same-nest address sharing (`emitter/guard_range_coalesce.rs`).
+    "VICTORY_GUARD_RANGE_COALESCE",
     "VICTORY_SAMPLER_PICK_REUSE",
     "VICTORY_QUAD_SWIZZLE",
     "VICTORY_RESOLVE_BATCH",

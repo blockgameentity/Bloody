@@ -104,6 +104,9 @@ mod guard_dyn_emit;
 mod guard_dyn_match;
 pub(crate) mod guard_dyn_coalesce;
 mod guard_row_share;
+pub(crate) mod guard_range_coalesce;
+mod guard_range_facts;
+mod guard_range_share;
 mod guard_spv;
 pub(crate) mod guard_view_opt;
 #[cfg(test)]
