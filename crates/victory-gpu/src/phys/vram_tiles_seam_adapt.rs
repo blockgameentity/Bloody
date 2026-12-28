@@ -43,8 +43,8 @@ pub(super) const V2_LEAK: u64 = 600;
 pub(super) const V2_HOLD: u64 = 600;
 pub(super) const V2_HOLD_MOST: u64 = 9600;
 pub(super) const V2_HOLD_SHIFT: u32 = 2;
-pub(super) const V2_QUARANTINE_FIRST: u64 = 30;
-pub(super) const V2_QUARANTINE_MAX: u64 = 240;
+pub(super) const V2_QUARANTINE_FIRST: u64 = 120;
+pub(super) const V2_QUARANTINE_MAX: u64 = 960;
 const PAGES_MOST: usize = 16_384;
 
 /// Parameters controlling seam-adapt charging and hold escalation.
@@ -67,13 +67,13 @@ pub(super) const V2_POLICY: Policy = Policy {
 };
 
 pub(super) fn parse_v2(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        let v = v.trim();
-        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-    })
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")),
+    }
 }
 
-/// `VICTORY_SEAM_ADAPT_V2=1|on|true` (default off; no warm needed).
+/// `VICTORY_SEAM_ADAPT_V2` (default on; `=0|off|false` disables; no warm needed).
 pub(super) fn v2_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_v2(std::env::var("VICTORY_SEAM_ADAPT_V2").ok().as_deref()))

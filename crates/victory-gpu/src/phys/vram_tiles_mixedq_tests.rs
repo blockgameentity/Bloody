@@ -363,8 +363,8 @@ fn v2_caps_transient_until_quarantine_but_preserves_cause_hold_and_permanent() {
         holds.push(until - now);
         now = until + 1;
     }
-    assert!(holds[0] >= 30 && holds[0] <= 46, "first hold {holds:?}");
-    assert!(holds.iter().all(|&h| h <= 240 + 64), "capped holds {holds:?}");
+    assert!(holds[0] >= 120 && holds[0] <= 120 + 64, "first hold {holds:?}");
+    assert!(holds.iter().all(|&h| h <= 960 + 64), "capped holds {holds:?}");
 
     // Longer cause_hold (e.g. a hot page held by seam_adapt for 600 frames) is never shortened.
     let mut adapt_slot = EMPTY;

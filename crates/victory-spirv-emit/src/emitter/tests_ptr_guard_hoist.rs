@@ -91,11 +91,11 @@ fn peak_live_dwords(spv: &[u8]) -> u32 {
 }
 
 #[test]
-fn switch_is_default_off() {
+fn switch_is_default_on() {
     let prev = std::env::var_os("VICTORY_PTR_GUARD_HOIST");
     unsafe {
         std::env::remove_var("VICTORY_PTR_GUARD_HOIST");
-        assert!(!enabled());
+        assert!(enabled());
         std::env::set_var("VICTORY_PTR_GUARD_HOIST", "0");
         assert!(!enabled());
         std::env::set_var("VICTORY_PTR_GUARD_HOIST", "1");

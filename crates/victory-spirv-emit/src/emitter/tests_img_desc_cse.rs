@@ -74,11 +74,11 @@ fn make_module(bound: u32, caps: &[u32], exts: &[&str], body: Vec<Vec<u32>>) -> 
 }
 
 #[test]
-fn switch_is_default_off() {
+fn switch_is_default_on() {
     let prev = std::env::var_os("VICTORY_IMG_DESC_CSE");
     unsafe {
         std::env::remove_var("VICTORY_IMG_DESC_CSE");
-        assert!(!enabled());
+        assert!(enabled());
         std::env::set_var("VICTORY_IMG_DESC_CSE", "0");
         assert!(!enabled());
         std::env::set_var("VICTORY_IMG_DESC_CSE", "1");

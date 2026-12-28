@@ -54,9 +54,12 @@ struct ExprKey {
     args: Vec<u32>,
 }
 
-/// Default OFF; enabled only when `VICTORY_PTR_GUARD_HOIST=1`.
+/// Default ON; `VICTORY_PTR_GUARD_HOIST=0|off|false` disables.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_PTR_GUARD_HOIST").is_some_and(|v| v == "1")
+    !std::env::var_os("VICTORY_PTR_GUARD_HOIST").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim(), "0" | "off" | "false" | "OFF" | "FALSE")
+    })
 }
 
 /// Applies [`run`] in place when `VICTORY_PTR_GUARD_HOIST=1`.

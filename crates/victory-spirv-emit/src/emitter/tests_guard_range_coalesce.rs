@@ -114,10 +114,10 @@ fn count_ext(bytes: &[u8], ext: u32) -> usize {
 }
 
 #[test]
-fn switch_is_default_off() {
+fn switch_is_default_on() {
     // SAFETY: nextest isolates each test in its own process.
     unsafe { std::env::remove_var("VICTORY_GUARD_RANGE_COALESCE") };
-    assert!(!enabled());
+    assert!(enabled());
     unsafe { std::env::set_var("VICTORY_GUARD_RANGE_COALESCE", "0") };
     assert!(!enabled());
     unsafe { std::env::set_var("VICTORY_GUARD_RANGE_COALESCE", "1") };

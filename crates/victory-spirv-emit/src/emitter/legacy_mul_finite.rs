@@ -55,9 +55,12 @@ const OP_LOGICAL_NOT: u32 = Op::LogicalNot as u32;
 const GLSL_FABS: u32 = 4;
 const GLSL_UNPACK_HALF2X16: u32 = 62;
 
-/// Whether `VICTORY_LEGACY_MUL_FINITE=1` is enabled (default off).
+/// Whether `VICTORY_LEGACY_MUL_FINITE` is enabled (default on; `=0|off|false` disables).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_LEGACY_MUL_FINITE").is_some_and(|v| v == "1")
+    !std::env::var_os("VICTORY_LEGACY_MUL_FINITE").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim(), "0" | "off" | "false" | "OFF" | "FALSE")
+    })
 }
 
 /// Applies [`run`] in place when `VICTORY_LEGACY_MUL_FINITE=1`.

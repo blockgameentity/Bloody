@@ -45,9 +45,12 @@ impl Stats {
     }
 }
 
-/// Default OFF; enabled only when `VICTORY_IMG_DESC_CSE=1`.
+/// Default ON; `VICTORY_IMG_DESC_CSE=0|off|false` disables.
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_IMG_DESC_CSE").is_some_and(|v| v == "1")
+    !std::env::var_os("VICTORY_IMG_DESC_CSE").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim(), "0" | "off" | "false" | "OFF" | "FALSE")
+    })
 }
 
 /// Applies [`run`] in place when `VICTORY_IMG_DESC_CSE=1`.

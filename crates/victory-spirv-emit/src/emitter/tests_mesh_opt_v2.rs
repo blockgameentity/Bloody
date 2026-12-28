@@ -131,8 +131,8 @@ fn store_out(b: &mut Builder, c: &ComputeCtx, off: u64, val: Id) {
 }
 
 #[test]
-fn default_off_switch_contract() {
-    assert!(!mesh_opt_v2::enabled());
+fn default_on_switch_contract() {
+    assert!(mesh_opt_v2::enabled());
 }
 
 #[test]

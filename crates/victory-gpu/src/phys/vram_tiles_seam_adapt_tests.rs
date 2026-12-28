@@ -287,8 +287,9 @@ fn a_store_during_the_readback_of_an_open_page_is_not_lost() {
             close_for_merge(key, &tile);
         }
         let merged = super::super::merge_readback(key, &tile, &vram).expect("a delta");
-        let landed = store(20, 5 + u8::from(closes));
-        assert_eq!(landed, !closes, "the closed page faults the store, which then waits for the gate");
+        let closed = closes || enabled();
+        let landed = store(20, 5 + u8::from(closed));
+        assert_eq!(landed, !closed, "the closed page faults the store, which then waits for the gate");
         assert!(backing_io::write(fd, 0, &merged));
         crate::phys::vram_host::open_pages(&[(base, GRANULE)]).unwrap();
         if !landed {
@@ -296,17 +297,17 @@ fn a_store_during_the_readback_of_an_open_page_is_not_lost() {
         }
         let h = host();
         assert_eq!((h[10], h[G - 1]), (1 + u8::from(closes), 77));
-        assert_eq!(h[20], if closes { 6 } else { 0 }, "without the close the store is overwritten");
+        assert_eq!(h[20], if closed { 6 } else { 0 }, "without the close the store is overwritten");
         SEAMS.lock().remove(&key);
     }
 }
 
 #[test]
-fn v2_switch_parses_1_on_true_and_stays_off_otherwise() {
-    for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("2"), Some("yes")] {
+fn v2_switch_defaults_on_and_honors_opt_out() {
+    for off in [Some("0"), Some(" 0 "), Some("false"), Some("FALSE"), Some("off"), Some("OFF")] {
         assert!(!parse_v2(off), "{off:?}");
     }
-    for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("True")] {
+    for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("True")] {
         assert!(parse_v2(on), "{on:?}");
     }
 }

@@ -24,7 +24,7 @@ pub fn asked(name: &str) -> bool {
     decide_asked(std::env::var(name).ok().as_deref(), std::env::var("VICTORY_HOST_SLIM").ok().as_deref())
 }
 
-/// `VICTORY_HOST_TRIM_V2=1` (runtime, default off, no warm): opt-in W2-10 host/VRAM trim bundle:
+/// `VICTORY_HOST_TRIM_V2` (runtime, default on, `=0|off|false` = old, no warm): W2-10 host/VRAM trim bundle:
 /// caps deferred read-once page-cache retention at 256 MiB, purges thread-local mimalloc heaps on
 /// heavy-churn background workers (`tex-make`, `tex-prep`, `heap-fresh`, `heap-publish`,
 /// `retire-free`), and places driver `prefers_dedicated`-only images (<= 64 MiB) in shared
@@ -36,7 +36,10 @@ pub fn host_trim_v2() -> bool {
 }
 
 fn parse_on(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("1" | "true" | "on"))
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")),
+    }
 }
 
 fn decide_asked(own: Option<&str>, all: Option<&str>) -> bool {
@@ -66,11 +69,12 @@ mod tests {
     }
 
     #[test]
-    fn host_trim_v2_parses_default_off() {
-        assert!(!super::parse_on(None));
-        assert!(!super::parse_on(Some("")));
+    fn host_trim_v2_parses_default_on() {
+        assert!(super::parse_on(None));
+        assert!(super::parse_on(Some("")));
         assert!(!super::parse_on(Some("0")));
         assert!(!super::parse_on(Some("false")));
+        assert!(!super::parse_on(Some("off")));
         assert!(super::parse_on(Some("1")));
         assert!(super::parse_on(Some(" 1 ")));
         assert!(super::parse_on(Some("true")));

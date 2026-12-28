@@ -142,9 +142,9 @@ fn return_f32(b: &mut Builder, t: &T, v: Id) -> Id {
 }
 
 #[test]
-fn switch_is_off_by_default() {
+fn switch_is_on_by_default() {
     // SAFETY: nextest runs each test in its own process.
-    unsafe { std::env::remove_var("VICTORY_LEGACY_MUL_FINITE") };
+    unsafe { std::env::set_var("VICTORY_LEGACY_MUL_FINITE", "0") };
     assert!(!super::legacy_mul_finite::enabled());
     let mut spv = module(|b, t| {
         let glsl = glsl_id(b);
@@ -155,11 +155,11 @@ fn switch_is_off_by_default() {
     });
     let orig = spv.clone();
     super::legacy_mul_finite::apply(&mut spv);
-    assert_eq!(spv, orig, "must not modify when unset");
-    unsafe { std::env::set_var("VICTORY_LEGACY_MUL_FINITE", "1") };
+    assert_eq!(spv, orig, "must not modify when =0");
+    unsafe { std::env::remove_var("VICTORY_LEGACY_MUL_FINITE") };
     assert!(super::legacy_mul_finite::enabled());
     super::legacy_mul_finite::apply(&mut spv);
-    assert_ne!(spv, orig, "must modify when =1");
+    assert_ne!(spv, orig, "must modify when unset");
 }
 
 #[test]

@@ -54,10 +54,13 @@ fn body_ops(bytes: &[u8]) -> usize {
 }
 
 #[test]
-fn switch_is_default_off() {
+fn switch_is_default_on() {
     // SAFETY: nextest runs each test in its own process.
     unsafe { std::env::remove_var("VICTORY_CULL_MESH_SLIM") };
+    assert!(enabled());
+    unsafe { std::env::set_var("VICTORY_CULL_MESH_SLIM", "0") };
     assert!(!enabled());
+    unsafe { std::env::remove_var("VICTORY_CULL_MESH_SLIM") };
 }
 
 #[test]

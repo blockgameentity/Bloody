@@ -53,10 +53,12 @@ impl Stats {
     }
 }
 
-/// Whether `VICTORY_GUARD_RANGE_COALESCE` is enabled (default off; `=1` enables).
+/// Whether `VICTORY_GUARD_RANGE_COALESCE` is enabled (default on; `=0|off|false` disables).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_GUARD_RANGE_COALESCE")
-        .is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"))
+    !std::env::var_os("VICTORY_GUARD_RANGE_COALESCE").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim(), "0" | "off" | "false" | "OFF" | "FALSE")
+    })
 }
 
 /// Applies [`run`] in place when `VICTORY_GUARD_RANGE_COALESCE=1`.

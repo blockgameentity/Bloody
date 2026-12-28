@@ -50,9 +50,12 @@ const GLSL_UCLAMP: u32 = 44;
 const GLSL_SCLAMP: u32 = 45;
 const ROUNDS: usize = 4;
 
-/// Whether `VICTORY_COMPUTE_SLIM=1` is enabled (default off).
+/// Whether `VICTORY_COMPUTE_SLIM` is enabled (default on; `=0|off|false` disables).
 pub(crate) fn enabled() -> bool {
-    std::env::var_os("VICTORY_COMPUTE_SLIM").is_some_and(|v| v == "1")
+    !std::env::var_os("VICTORY_COMPUTE_SLIM").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim(), "0" | "off" | "false" | "OFF" | "FALSE")
+    })
 }
 
 /// Applies [`run`] in place when `VICTORY_COMPUTE_SLIM=1`.

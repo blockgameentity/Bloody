@@ -118,8 +118,13 @@ pub(super) struct Cfg {
     pub(super) children: Vec<Vec<usize>>, pub(super) nests: Vec<Vec<usize>>,
 }
 
-/// Whether `VICTORY_CULL_MESH_SLIM=1` is enabled (default off).
-pub(crate) fn enabled() -> bool { std::env::var_os("VICTORY_CULL_MESH_SLIM").is_some_and(|v| v == "1") }
+/// Whether `VICTORY_CULL_MESH_SLIM` is enabled (default on; `=0|off|false` disables).
+pub(crate) fn enabled() -> bool {
+    !std::env::var_os("VICTORY_CULL_MESH_SLIM").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim(), "0" | "off" | "false" | "OFF" | "FALSE")
+    })
+}
 
 /// Applies [`run`] in place when `VICTORY_CULL_MESH_SLIM=1`.
 /// Variables in `protected` (e.g. guest register variables observed directly by `archdiff`)
