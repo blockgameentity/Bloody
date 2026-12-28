@@ -365,6 +365,7 @@ pub(crate) fn device() -> Device {
         transfer: None,
         compute: None,
         transfer_sync: queue::TransferSync::default(),
+        lane_order: Default::default(),
         device_cache: DeviceCache {
             memory_properties: Default::default(),
             buffer_image_granularity: 1,

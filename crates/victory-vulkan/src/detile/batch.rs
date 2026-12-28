@@ -107,33 +107,24 @@ static WAITED_US: AtomicU64 = AtomicU64::new(0);
 static TOTAL_BATCHES: AtomicU64 = AtomicU64::new(0);
 static TOTAL_TEXTURES: AtomicU64 = AtomicU64::new(0);
 
+/// One thread's recorded batch.
+pub(super) struct Recorded {
+    cb: vk::CommandBuffer,
+    /// One of its jobs writes an image that already holds texels.
+    rewrites: bool,
+}
+
 struct QueueSubmitter<'a> {
     device: &'a Device,
     timeline: vk::Semaphore,
 }
 
-impl Submitter<vk::CommandBuffer> for QueueSubmitter<'_> {
-    fn submit(&self, items: &[vk::CommandBuffer], value: u64) -> Result<(), String> {
-        let sparse_wait = crate::sparse_window::flush_for_submit(self.device);
-        let waits_buf;
-        let waits: &[Sem] = if let Some((sem, s_val)) = sparse_wait {
-            waits_buf = [Sem::timeline(sem, s_val)];
-            &waits_buf
-        } else {
-            &[]
-        };
-        let sent = {
-            let _queue = self.device.queue_access();
-            submit2::submit(
-                self.device,
-                items,
-                waits,
-                &[Sem::timeline(self.timeline, value)],
-                vk::Fence::null(),
-            )
-        };
-        sent?;
-        self.device.note_primary_image_work(self.timeline, value);
+impl Submitter<Recorded> for QueueSubmitter<'_> {
+    fn submit(&self, items: &[Recorded], value: u64) -> Result<(), String> {
+        let sparse = crate::sparse_window::flush_for_submit(self.device);
+        let buffers: SmallVec<[vk::CommandBuffer; 32]> = items.iter().map(|r| r.cb).collect();
+        let rewrites = items.iter().any(|r| r.rewrites);
+        submit2::submit_detiles(self.device, &buffers, sparse, Sem::timeline(self.timeline, value), rewrites)?;
         TOTAL_BATCHES.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -259,7 +250,7 @@ pub fn flush_batch(device: &Device) -> Result<(), String> {
         device,
         timeline: st.timeline.handle(),
     };
-    match st.combiner.submit(&submitter, cb) {
+    match st.combiner.submit(&submitter, Recorded { cb, rewrites: work.jobs.iter().any(|j| j.in_place) }) {
         Ok(value) => {
             release(work, Some(cb), Some(value));
             let n = TOTAL_TEXTURES.fetch_add(textures, Relaxed) + textures;

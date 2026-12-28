@@ -141,27 +141,10 @@ pub(super) fn run(
     }
 
     let value = runner.next + 1;
-    let sparse_wait = crate::sparse_window::flush_for_submit(device);
-    let waits_buf;
-    let waits: &[Sem] = if let Some((sem, s_val)) = sparse_wait {
-        waits_buf = [Sem::timeline(sem, s_val)];
-        &waits_buf
-    } else {
-        &[]
-    };
-    let sent = {
-        let _queue = device.queue_access();
-        submit2::submit(
-            device,
-            &[cb],
-            waits,
-            &[Sem::timeline(st.timeline.handle(), value)],
-            vk::Fence::null(),
-        )
-    };
-    match sent {
+    let sparse = crate::sparse_window::flush_for_submit(device);
+    let signal = Sem::timeline(st.timeline.handle(), value);
+    match submit2::submit_detiles(device, &[cb], sparse, signal, in_place) {
         Ok(()) => {
-            device.note_primary_image_work(st.timeline.handle(), value);
             let writer = if buffered.is_some() {
                 crate::target_layout::TargetWriter::COMPUTE
                     .union(crate::target_layout::TargetWriter::TRANSFER)

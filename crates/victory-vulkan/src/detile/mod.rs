@@ -94,7 +94,7 @@ pub(in crate::detile) struct DetileStatic {
     /// CPU and GPU share one memory: a storage view saves the scratch copy ([`scratch`]).
     pub(in crate::detile) unified: bool,
     pub(in crate::detile) timeline: Arc<Timeline>,
-    pub(in crate::detile) combiner: Arc<combine::Combiner<vk::CommandBuffer>>,
+    pub(in crate::detile) combiner: Arc<combine::Combiner<batch::Recorded>>,
 }
 
 impl DetileStatic {
@@ -181,7 +181,8 @@ pub fn run_detile(
 
 /// [`run_detile`] into an image that already holds texels (it is in
 /// `SHADER_READ_ONLY_OPTIMAL`, the last detile or upload of it done): its first
-/// barrier waits for every earlier submission (they may still sample it) and
+/// barrier waits for every earlier submission of the primary queue (they may still sample it), its
+/// submission for those of the async compute queue (`device/lane_order.rs`); it
 /// keeps the layout, and the image ends as before. The remake of a stale
 /// texture without a new `VkImage`.
 #[allow(clippy::too_many_arguments)]

@@ -692,6 +692,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   timeouts at 08:11:01 were the age of a queue's run of holds (`403e0a49a`); the compute ring held one submission, so the release worker of
   both queues waited for each to finish (28.7 ms/frame of `slot_wait`). The compute ring is now as deep as graphics (only with
   `VICTORY_ASYNC_COMPUTE=1`; `VICTORY_ASYNC_COMPUTE_DEPTH=1` = old). The next load is a test for faults first.
+  **Textures are remade in place beside it (2026-12-28, `VICTORY_ASYNC_REMAKE_IN_PLACE`, default on, `=0` = old; runtime, no warm, CPU-proved only, never loaded).** `VICTORY_REMAKE_IN_PLACE`
+  was off with async compute, as a barrier does not reach the other queue: in `ab-rt-winners` each rewritten texture was a new image (171 GB made against 8.6) and the old one waited ~1,000 submissions, 12.3 -> 22.9 GiB of VRAM and
+  `bind_placed` 6 -> 60 ms a frame. Now the rewrite waits on the GPU for the newest compute submission and later compute work waits for it (`device/lane_order.rs`). Read `remake_in_place.{done,compute_waits}` (`done` was 0), `image.made_bytes`,
+  `placed_cache.stale` (near 0) and the graphics lane's idle time: many `compute_waits` cost overlap. Still open: rows of a CPU-mapped texture written again through staging (`staging/mod.rs`) do not wait for the compute queue.
 - **Async compute** (`VICTORY_ASYNC_COMPUTE=1`, off; CPU-proved only, 2026-12-12): title queue `Signal`/`Wait` go
   through `record::xqueue` (per-lane timeline points; a `Wait` before its `Signal` holds that queue's later calls in a
   backlog, issued by `xqueue-release`; fences told when the GPU passes the signal's point while the compute lane runs).

@@ -117,27 +117,44 @@ pub fn submit_compute(
     signals: &[Sem],
     fence: vk::Fence,
 ) -> Result<(), String> {
-    let transfer = device.pending_transfer_wait_compute();
-    let primary = device.pending_primary_image_work();
-    if transfer.is_none() && primary.is_empty() {
-        return submit_raw(device, device.compute_queue(), buffers, waits, signals, fence);
+    device.order_compute(signals, |primary| {
+        let transfer = device.pending_transfer_wait_compute();
+        let mut all_waits = SmallVec::<[Sem; 4]>::new();
+        for &w in waits.iter().chain(primary) {
+            push_wait(&mut all_waits, w);
+        }
+        if let Some((sem, val)) = transfer {
+            push_wait(&mut all_waits, Sem::timeline(sem, val));
+        }
+        submit_raw(device, device.compute_queue(), buffers, &all_waits, signals, fence)?;
+        if let Some((_, val)) = transfer {
+            device.mark_transfer_waited_compute(val);
+        }
+        Ok(())
+    })
+}
+
+/// Submits detiles of ours on the primary queue, signalling `signal`, and notes them as image work the compute
+/// queue has to wait for. `rewrites`: one of them writes an image that may be in use, so it waits for what the
+/// compute queue was given before it (`device/lane_order.rs`).
+pub(crate) fn submit_detiles(
+    device: &Device,
+    buffers: &[vk::CommandBuffer],
+    sparse: Option<(vk::Semaphore, u64)>,
+    signal: Sem,
+    rewrites: bool,
+) -> Result<(), String> {
+    let mut waits: SmallVec<[Sem; 2]> = sparse.map(|(sem, value)| Sem::timeline(sem, value)).into_iter().collect();
+    let _queue = device.queue_access();
+    if !rewrites {
+        submit(device, buffers, &waits, &[signal], vk::Fence::null())?;
+        device.note_primary_image_work(signal.semaphore, signal.value);
+        return Ok(());
     }
-    let mut all_waits = SmallVec::<[Sem; 4]>::new();
-    for &w in waits {
-        push_wait(&mut all_waits, w);
-    }
-    if let Some((sem, val)) = transfer {
-        push_wait(&mut all_waits, Sem::timeline(sem, val));
-    }
-    for &(sem, val) in &primary {
-        push_wait(&mut all_waits, Sem::timeline(vk::Semaphore::from_raw(sem), val));
-    }
-    submit_raw(device, device.compute_queue(), buffers, &all_waits, signals, fence)?;
-    if let Some((_, val)) = transfer {
-        device.mark_transfer_waited_compute(val);
-    }
-    device.mark_primary_image_work_waited(&primary);
-    Ok(())
+    device.order_rewrite(signal, |compute| {
+        waits.extend(compute);
+        submit(device, buffers, &waits, &[signal], vk::Fence::null())
+    })
 }
 
 fn submit_raw(

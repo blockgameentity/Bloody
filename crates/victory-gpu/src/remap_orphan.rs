@@ -78,23 +78,22 @@ mod tests {
     fn memory_let_go_while_listed_waits_for_both_lanes_and_for_the_table() {
         let _serial = crate::test_serial::lock();
         reset_for_test();
-        let m = margin();
         note_issued(10);
         note_compute_issued(7);
         let log = Arc::new(Mutex::new(Vec::new()));
         take(Box::new(Memory(Arc::clone(&log))));
         assert!(log.lock().is_empty(), "nothing is freed by the drop itself");
-        release_when(10 + m, 6, true);
+        release_when(10 + margin(), 6, true);
         assert!(log.lock().is_empty(), "compute submission 7 still runs");
-        note_issued(10 + m);
+        note_issued(10 + margin());
         note_compute_issued(9);
-        release_when(10 + m, 7, true);
+        release_when(10 + margin(), 7, true);
         assert_eq!(*log.lock(), ["unlist"]);
-        release_when(10 + m, 8, true);
+        release_when(10 + margin(), 8, true);
         assert_eq!(*log.lock(), ["unlist"], "9 was issued with the old table");
-        release_when(10 + m, 9, false);
+        release_when(10 + margin(), 9, false);
         assert_eq!(*log.lock(), ["unlist"], "the table without it is not on the GPU");
-        release_when(10 + m, 9, true);
+        release_when(10 + margin(), 9, true);
         assert_eq!(*log.lock(), ["unlist", "free"]);
         reset_for_test();
     }

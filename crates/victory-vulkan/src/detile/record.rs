@@ -66,7 +66,7 @@ pub(super) struct Job {
     layout: vk::PipelineLayout,
     /// The image already holds texels (`SHADER_READ_ONLY_OPTIMAL`) that earlier
     /// submissions may still sample: wait for them, then overwrite in place.
-    in_place: bool,
+    pub(super) in_place: bool,
     /// Its range in the batch's dispatch list.
     dispatches: Range<usize>,
     /// The scratch buffer it is copied out of; null for a viewed job.

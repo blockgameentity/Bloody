@@ -538,16 +538,6 @@ impl super::create::Device {
         self.transfer_sync.note_primary(semaphore.as_raw(), value);
     }
 
-    /// [`note_primary_image_work`](Self::note_primary_image_work) the compute queue has not waited for yet.
-    pub(crate) fn pending_primary_image_work(&self) -> smallvec::SmallVec<[(u64, u64); 4]> {
-        self.transfer_sync.primary_pending()
-    }
-
-    /// The compute queue submitted a wait for each of `waited`.
-    pub(crate) fn mark_primary_image_work_waited(&self, waited: &[(u64, u64)]) {
-        self.transfer_sync.primary_waited(waited);
-    }
-
     /// Cached physical-device memory properties.
     pub fn memory_properties(&self) -> &vk::PhysicalDeviceMemoryProperties {
         &self.device_cache.memory_properties

@@ -21,6 +21,8 @@ pub mod float_controls;
 pub mod interlock;
 mod memory;
 mod device_cache;
+mod lane_order;
+pub use lane_order::rewrite_waits;
 mod queue;
 mod tile_queue;
 mod ray_tracing;

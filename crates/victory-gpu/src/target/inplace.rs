@@ -9,12 +9,15 @@
 //! is unchanged, nothing shares the image, and the GPU detile can write it,
 //! the same compute dispatches write the same image instead:
 //! [`run_detile_in_place`] starts with a barrier that waits for every earlier
-//! submission (write after read) and keeps the layout, so frames still in
+//! submission of the graphics queue (write after read) and keeps the layout; with
+//! an async compute lane its submission also waits for what that queue was given
+//! before it, and later compute work waits for it (`device/lane_order.rs`). So frames still in
 //! flight finish with the old texels and lists recorded later see the new
 //! ones. The slots, views and root tables stay valid: nothing is stamped again.
 //!
 //! Refused (the caller then retires and makes a new image, as before):
-//! `VICTORY_REMAKE_IN_PLACE=0`, `VICTORY_ASYNC_COMPUTE=1`, GPU-writable
+//! `VICTORY_REMAKE_IN_PLACE=0`, `VICTORY_ASYNC_REMAKE_IN_PLACE=0` with an async
+//! compute lane, GPU-writable
 //! texture, another key shares the image (`phys_cache`), a view of a later mip
 //! or a depth twin exists in a way the plain image would not survive
 //! (`from`/`mip_shift` differ from the request), no block-view image (the CPU
@@ -30,9 +33,10 @@ use victory_vulkan::device::Device;
 use super::{DESCRIPTIONS, TARGETS, gpu_detile, made, phys_cache, prep, shared_bytes};
 use crate::resource::ResourceDesc;
 
-fn enabled_with(var: Option<&str>, async_compute: bool) -> bool {
-    // Its first barrier covers the graphics queue only: not with an async compute lane that may sample the image.
-    var != Some("0") && !async_compute
+/// `with_async`: `VICTORY_ASYNC_REMAKE_IN_PLACE` (`0` = no remake in place beside an async compute lane, as before
+/// 2026-12-28: every rewritten texture was a new image and the old one waited ~1,000 submissions, +10.6 GiB).
+fn enabled_with(var: Option<&str>, async_compute: bool, with_async: Option<&str>) -> bool {
+    var != Some("0") && !(async_compute && with_async == Some("0"))
 }
 
 #[cold]
@@ -40,12 +44,13 @@ fn init_enabled(slot: &std::sync::atomic::AtomicU8) -> bool {
     let on = enabled_with(
         std::env::var("VICTORY_REMAKE_IN_PLACE").ok().as_deref(),
         crate::record::submit2::async_compute_enabled(),
+        std::env::var("VICTORY_ASYNC_REMAKE_IN_PLACE").ok().as_deref(),
     );
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
 
-/// On by default unless `VICTORY_REMAKE_IN_PLACE=0` or `VICTORY_ASYNC_COMPUTE=1`.
+/// On by default unless `VICTORY_REMAKE_IN_PLACE=0`.
 #[inline]
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -145,6 +150,7 @@ fn refuse(why: usize) -> bool {
 
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("remake_in_place.done".to_owned(), DONE.load(Relaxed)));
+    out.push(("remake_in_place.compute_waits".to_owned(), victory_vulkan::device::rewrite_waits()));
     for (name, n) in WHY.iter().zip(&REFUSED) {
         out.push((format!("remake_in_place.refused.{name}"), n.load(Relaxed)));
     }
@@ -318,12 +324,14 @@ mod tests {
     }
 
     #[test]
-    fn defaults_on_unless_disabled_or_async_compute() {
-        assert!(enabled_with(None, false));
-        assert!(enabled_with(Some("1"), false));
-        assert!(!enabled_with(Some("0"), false));
-        assert!(!enabled_with(None, true));
-        assert!(!enabled_with(Some("1"), true));
+    fn an_async_compute_lane_does_not_turn_it_off() {
+        for async_compute in [false, true] {
+            assert!(enabled_with(None, async_compute, None));
+            assert!(enabled_with(Some("1"), async_compute, Some("1")));
+            assert!(!enabled_with(Some("0"), async_compute, None));
+        }
+        assert!(enabled_with(None, false, Some("0")), "the switch is about the compute lane alone");
+        assert!(!enabled_with(None, true, Some("0")));
     }
 
     #[test]

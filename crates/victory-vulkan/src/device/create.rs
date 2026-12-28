@@ -44,6 +44,7 @@ pub struct Device {
     pub(super) transfer: Option<queue::TransferQueue>,
     pub(super) compute: Option<queue::ComputeQueue>,
     pub(super) transfer_sync: queue::TransferSync,
+    pub(super) lane_order: super::lane_order::LaneOrder,
     pub(super) device_cache: queue::DeviceCache,
     ngx: ngx::Offered,
     /// `VK_KHR_acceleration_structure`'s functions, loaded at the first ask
@@ -202,6 +203,7 @@ pub fn create(request: &CStr, required: &[&CStr]) -> Result<Option<Device>, Stri
         transfer,
         compute,
         transfer_sync: queue::TransferSync::default(),
+        lane_order: Default::default(),
         device_cache,
         ngx,
         accel: std::sync::OnceLock::new(),
