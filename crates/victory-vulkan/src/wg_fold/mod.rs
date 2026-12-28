@@ -51,6 +51,9 @@ mod registry;
 mod rewrite;
 #[cfg(test)]
 mod tests;
+mod v2;
+#[cfg(test)]
+mod v2_tests;
 
 pub use registry::{
     Binding, Bound, finish_pending, forget, lookup, lookup_bound, note_direct_used, queue_pending,
@@ -82,17 +85,50 @@ pub(crate) fn push_range() -> vk::PushConstantRange {
 /// The largest module worth a second compile (bytes of SPIR-V) unless `VICTORY_WG_FOLD_MAX_KIB` says more.
 pub const MAX_SPIRV_BYTES: usize = 512 * 1024;
 
-/// The module size cap: `VICTORY_WG_FOLD_MAX_KIB` (default 512). The 32-thread skinning, ray-bin and
-/// shadow kernels are 0.7-1.6 MiB of SPIR-V and were left unfolded by the default cap
-/// (`wg_fold_survey` on the w88 book: 89 pipelines, 63 ms/frame of the GPU time); a second compile of
-/// such a module costs seconds on the async worker, once, then the pipeline cache.
+/// Default module size cap when `VICTORY_WG_FOLD_V2=1` (covers `e93df671`, `394150c6`, `19f092b5`, `PedStandardSkinning_8/9`).
+pub const MAX_SPIRV_BYTES_V2: usize = 2048 * 1024;
+
+/// The module size cap: `VICTORY_WG_FOLD_MAX_KIB` (default 512, or 2048 under `VICTORY_WG_FOLD_V2=1`).
 pub fn max_spirv_bytes() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| max_spirv_bytes_from(std::env::var("VICTORY_WG_FOLD_MAX_KIB").ok().as_deref()))
+    *CAP.get_or_init(|| {
+        max_spirv_bytes_for(std::env::var("VICTORY_WG_FOLD_MAX_KIB").ok().as_deref(), v2_enabled())
+    })
 }
 
-fn max_spirv_bytes_from(var: Option<&str>) -> usize {
-    var.and_then(|v| v.trim().parse::<usize>().ok()).map_or(MAX_SPIRV_BYTES, |k| k * 1024)
+pub(crate) fn max_spirv_bytes_for(var: Option<&str>, v2: bool) -> usize {
+    let default = if v2 { MAX_SPIRV_BYTES_V2 } else { MAX_SPIRV_BYTES };
+    var.and_then(|v| v.trim().parse::<usize>().ok()).map_or(default, |k| k * 1024)
+}
+
+pub(crate) fn v2_from(var: Option<&str>) -> bool {
+    var.is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true")
+    })
+}
+
+/// `VICTORY_WG_FOLD_V2=1` (`1|on|true`, default off): enables flattened N-D whole-subgroup folding,
+/// barrier-free `Workgroup` (LDS) slice partitioning, `LocalInvocationIndex` remapping, a 2048 KiB
+/// default module cap (unless `VICTORY_WG_FOLD_MAX_KIB` overrides it), and indirect-capable folding
+/// by default (unless `VICTORY_WG_FOLD_INDIRECT=0` or a prefix list overrides it).
+pub fn v2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| v2_from(std::env::var("VICTORY_WG_FOLD_V2").ok().as_deref()))
+}
+
+/// Whether indirect-capable folding is enabled for `hash` under the current environment.
+pub fn indirect_enabled_for(hash: &str, v2: bool) -> bool {
+    indirect_from(std::env::var("VICTORY_WG_FOLD_INDIRECT").ok().as_deref(), hash, v2)
+}
+
+pub(crate) fn indirect_from(var: Option<&str>, hash: &str, v2: bool) -> bool {
+    match var.map(str::trim) {
+        None | Some("") => v2,
+        Some(s) if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => false,
+        Some(s) if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => true,
+        Some(list) => list.split(',').map(str::trim).any(|p| p.len() >= 4 && hash.starts_with(p)),
+    }
 }
 
 /// `VICTORY_FOLD_LAZY_BIND=1` (default off): a bind of a pipeline that has a folded sibling is not recorded; the
@@ -131,9 +167,14 @@ fn subgroup_fold_from(var: Option<&str>) -> bool {
 /// bytes and the subgroup fold. Effective values, so a default spelled out is the default.
 pub fn warm_word(get: impl Fn(&str) -> Option<String>) -> String {
     let Some(threads) = target_from(get("VICTORY_WG_FOLD").as_deref()) else { return "wg-fold=off".to_owned() };
-    let cap = max_spirv_bytes_from(get("VICTORY_WG_FOLD_MAX_KIB").as_deref());
+    let v2 = v2_from(get("VICTORY_WG_FOLD_V2").as_deref());
+    let cap = max_spirv_bytes_for(get("VICTORY_WG_FOLD_MAX_KIB").as_deref(), v2);
     let subgroup = subgroup_fold_from(get("VICTORY_WG_FOLD_SUBGROUP").as_deref());
-    format!("wg-fold={threads}/{cap}/{}", u8::from(subgroup))
+    if v2 {
+        format!("wg-fold={threads}/{cap}/{}/v2", u8::from(subgroup))
+    } else {
+        format!("wg-fold={threads}/{cap}/{}", u8::from(subgroup))
+    }
 }
 
 /// What the device allows a folded workgroup to be.
@@ -145,11 +186,13 @@ pub struct Limits {
     pub invocations: u32,
     /// The width of a subgroup, 0 = unknown (no module with subgroup operations folds).
     pub subgroup: u32,
+    /// `maxComputeSharedMemorySize` (bytes).
+    pub shared_memory: u32,
 }
 
 impl Limits {
     /// Without a device (offline tools): the RTX 4090's.
-    pub const OFFLINE: Limits = Limits { size_x: 1024, invocations: 1024, subgroup: 32 };
+    pub const OFFLINE: Limits = Limits { size_x: 1024, invocations: 1024, subgroup: 32, shared_memory: 49152 };
 
     /// From a device's own numbers.
     pub fn of(limits: &vk::PhysicalDeviceLimits, subgroup: u32) -> Limits {
@@ -157,6 +200,7 @@ impl Limits {
             size_x: limits.max_compute_work_group_size[0],
             invocations: limits.max_compute_work_group_invocations,
             subgroup,
+            shared_memory: limits.max_compute_shared_memory_size,
         }
     }
 }
@@ -191,6 +235,26 @@ pub fn enabled() -> bool {
     target().is_some()
 }
 
+/// V2 fold characteristics enabled for a folded sibling (for logging, warm keys, and counters).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FoldFeatures {
+    pub v2: bool,
+    pub flattened: bool,
+    pub lds_partitioned: bool,
+    pub local_index_remapped: bool,
+    pub large_module: bool,
+}
+
+impl FoldFeatures {
+    pub fn bits(self) -> u32 {
+        u32::from(self.v2)
+            | (u32::from(self.flattened) << 1)
+            | (u32::from(self.lds_partitioned) << 2)
+            | (u32::from(self.local_index_remapped) << 3)
+            | (u32::from(self.large_module) << 4)
+    }
+}
+
 /// A folded module.
 #[derive(Debug, Clone)]
 pub struct Folded {
@@ -199,6 +263,10 @@ pub struct Folded {
     pub k: u32,
     /// The program's own `LocalSize`.
     pub local: [u32; 3],
+    /// Folded `LocalSize`.
+    pub folded_local: [u32; 3],
+    /// V2 features actually used by this fold.
+    pub features: FoldFeatures,
 }
 
 /// Why a module is left as it is: a short fixed reason (the survey groups by it).
@@ -225,20 +293,73 @@ pub fn fold_subgroup(spirv: &[u8], threads: u32, indirect: bool, subgroup_size: 
     fold_within(spirv, threads, indirect, Limits { subgroup: subgroup_size, ..limits() })
 }
 
+/// Fold with V2 extensions (`VICTORY_WG_FOLD_V2=1`): flattened N-D whole-subgroup folding,
+/// barrier-free `Workgroup` slice partitioning, and `LocalInvocationIndex` remapping.
+pub fn fold_v2(spirv: &[u8], threads: u32, indirect: bool, subgroup_size: u32) -> Result<Folded, Skip> {
+    fold_v2_within(spirv, threads, indirect, Limits { subgroup: subgroup_size, ..limits() })
+}
+
+/// [`fold_v2`] for explicit device `limits` (no module size cap check; callers check their cap).
+pub fn fold_v2_within(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -> Result<Folded, Skip> {
+    let mut f = rewrite::fold(spirv, threads, indirect, limits, true)?;
+    f.features.large_module = spirv.len() > MAX_SPIRV_BYTES;
+    Ok(f)
+}
+
 /// [`fold_subgroup`] for a device of `limits`.
 fn fold_within(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -> Result<Folded, Skip> {
-    rewrite::fold(spirv, threads, indirect, limits)
+    rewrite::fold(spirv, threads, indirect, limits, false)
+}
+
+/// [`fold_v2`] or [`fold_subgroup`] according to `v2`, respecting the effective module size cap.
+pub fn fold_selected(spirv: &[u8], threads: u32, indirect: bool, subgroup_size: u32, v2: bool) -> Result<Folded, Skip> {
+    if spirv.len() > max_spirv_bytes() {
+        return Err("module too large to compile twice");
+    }
+    if v2 {
+        fold_v2(spirv, threads, indirect, subgroup_size)
+    } else {
+        fold_subgroup(spirv, threads, indirect, subgroup_size)
+    }
 }
 
 /// [`fold`] at the asked-for width; `None` when off or not foldable.
 pub fn folded(spirv: &[u8]) -> Option<Folded> {
-    let subgroup = if subgroup_fold_enabled() { limits().subgroup } else { 0 };
-    fold_subgroup(spirv, target()?, false, subgroup).ok()
+    let v2 = v2_enabled();
+    let subgroup = if v2 || subgroup_fold_enabled() { limits().subgroup } else { 0 };
+    let indirect = if v2 { indirect_enabled_for("", true) } else { false };
+    fold_selected(spirv, target()?, indirect, subgroup, v2).ok()
 }
 
 pub(crate) static FOLDED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDIRECT_FOLDED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDIRECT_UNFOLDED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static V2_PIPELINES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static V2_FLATTENED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static V2_LDS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static V2_LOCAL_INDEX: AtomicU64 = AtomicU64::new(0);
+pub(crate) static V2_LARGE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static V2_INDIRECT_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// Records the V2 features used by a built folded sibling.
+pub fn note_v2_features(features: FoldFeatures) {
+    if !features.v2 {
+        return;
+    }
+    V2_PIPELINES.fetch_add(1, Ordering::Relaxed);
+    if features.flattened {
+        V2_FLATTENED.fetch_add(1, Ordering::Relaxed);
+    }
+    if features.lds_partitioned {
+        V2_LDS.fetch_add(1, Ordering::Relaxed);
+    }
+    if features.local_index_remapped {
+        V2_LOCAL_INDEX.fetch_add(1, Ordering::Relaxed);
+    }
+    if features.large_module {
+        V2_LARGE.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// The `LocalSize` of the module's entry point (the survey's column).
 pub fn local_size(spirv: &[u8]) -> Option<[u32; 3]> {
@@ -255,5 +376,11 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("wg_fold_indirect_unfolded", INDIRECT_UNFOLDED.load(Ordering::Relaxed)),
         ("wg_fold_used", used),
         ("wg_fold_never_used", made.saturating_sub(used)),
+        ("wg_fold_v2_pipelines", V2_PIPELINES.load(Ordering::Relaxed)),
+        ("wg_fold_v2_flattened", V2_FLATTENED.load(Ordering::Relaxed)),
+        ("wg_fold_v2_lds", V2_LDS.load(Ordering::Relaxed)),
+        ("wg_fold_v2_local_index", V2_LOCAL_INDEX.load(Ordering::Relaxed)),
+        ("wg_fold_v2_large", V2_LARGE.load(Ordering::Relaxed)),
+        ("wg_fold_v2_indirect_queued", V2_INDIRECT_QUEUED.load(Ordering::Relaxed)),
     ]
 }

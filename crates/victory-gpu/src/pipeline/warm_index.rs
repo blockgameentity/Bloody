@@ -125,7 +125,11 @@ pub fn key(salt: &str, state: &str, stages: &[Stage<'_>]) -> String {
         if s.stage == "compute"
             && let Some(f) = victory_vulkan::wg_fold::folded(s.spirv)
         {
-            put(&mut h, format!("wg-fold-v1 k={}", f.k).as_bytes());
+            if f.features.v2 {
+                put(&mut h, format!("wg-fold-v2 k={} f={:x}", f.k, f.features.bits()).as_bytes());
+            } else {
+                put(&mut h, format!("wg-fold-v1 k={}", f.k).as_bytes());
+            }
         }
     }
     hex_of(&h)

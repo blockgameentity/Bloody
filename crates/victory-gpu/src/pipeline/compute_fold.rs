@@ -56,11 +56,18 @@ fn build_sibling(
                 sibling.handle(),
                 &format!("wgfold-k{}-{}:{hash}", folded.k, if indirect { "indirect" } else { "direct" }),
             );
+            victory_vulkan::wg_fold::note_v2_features(folded.features);
             tracing::info!(
                 hash,
                 k = folded.k,
                 indirect,
+                v2 = folded.features.v2,
+                flattened = folded.features.flattened,
+                lds = folded.features.lds_partitioned,
+                local_idx = folded.features.local_index_remapped,
+                large = folded.features.large_module,
                 local = ?folded.local,
+                folded_local = ?folded.folded_local,
                 ms = began.elapsed().as_secs_f64() * 1e3,
                 "wg fold: a folded compute pipeline is made"
             );
@@ -106,15 +113,17 @@ pub(super) fn attach(
         tracing::debug!(hash, "wg fold: layout lacks dispatch-X push range, left unfolded");
         return;
     }
-    let indirect = std::env::var("VICTORY_WG_FOLD_INDIRECT").is_ok_and(|s| {
-        s == "1" || s.split(',').map(str::trim).any(|p| p.len() >= 4 && hash.starts_with(p))
-    });
-    // `VICTORY_WG_FOLD_SUBGROUP=1`: a module with subgroup ops folds when its group is whole subgroups
-    // of the device's width along x (a module translated for another width is the translator's cache
-    // folder's business: this device's `subgroup_size` is the width the title's modules were made for
-    // on every NVIDIA run, wave 32).
-    let subgroup = if victory_vulkan::wg_fold::subgroup_fold_enabled() { device.subgroup_size() } else { 0 };
-    let folded = match victory_vulkan::wg_fold::fold_subgroup(spirv, threads, indirect, subgroup) {
+    let v2 = victory_vulkan::wg_fold::v2_enabled();
+    let indirect = victory_vulkan::wg_fold::indirect_enabled_for(hash, v2);
+    // `VICTORY_WG_FOLD_SUBGROUP=1` (or `VICTORY_WG_FOLD_V2=1`): a module with subgroup ops folds when
+    // its group is whole subgroups of the device's width (`subgroup_size` is the width the title's
+    // modules were made for on every NVIDIA run, wave 32).
+    let subgroup = if v2 || victory_vulkan::wg_fold::subgroup_fold_enabled() {
+        device.subgroup_size()
+    } else {
+        0
+    };
+    let folded = match victory_vulkan::wg_fold::fold_selected(spirv, threads, indirect, subgroup, v2) {
         Ok(f) => f,
         Err(why) => {
             tracing::debug!(hash, why, "wg fold: left as it is");

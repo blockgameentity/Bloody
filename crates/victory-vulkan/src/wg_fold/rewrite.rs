@@ -3,7 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use super::{Folded, Limits, Skip, X_PUSH_OFFSET};
+use super::v2::{self, BUILTIN_LOCAL_INVOCATION_INDEX, OP_IN_BOUNDS_ACCESS_CHAIN, OP_STORE};
+use super::{FoldFeatures, Folded, Limits, Skip, X_PUSH_OFFSET};
 
 const MAGIC: u32 = 0x0723_0203;
 
@@ -147,7 +148,7 @@ fn scope_of_op(text: &[u32], consts: &HashMap<u32, u32>) -> Option<u32> {
 
 /// `limits.subgroup`: the device's subgroup width when ops on subgroups may be folded (see
 /// `subgroup_ok_shape`), 0 refuses any module with one.
-pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -> Res<Folded> {
+pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits, v2: bool) -> Res<Folded> {
     let m = parse(spirv)?;
     let w = &m.words;
     let entries: Vec<&Span> = m.spans.iter().filter(|s| m.op(s) == OP_ENTRY_POINT).collect();
@@ -175,8 +176,9 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
     if volume == 0 || volume >= u64::from(threads) {
         return Err("workgroup already wide");
     }
-    let mut k = threads.div_ceil(volume as u32);
-    k = k.min(limits.size_x / local[0].max(1)).min(limits.invocations / volume as u32);
+    let vol32 = volume as u32;
+    let mut k = threads.div_ceil(vol32);
+    k = k.min(limits.size_x / local[0].max(1)).min(limits.invocations / vol32);
     if k < 2 {
         return Err("no room to fold");
     }
@@ -194,53 +196,73 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
             return Err("a member built-in");
         }
     }
-    let mut var_type: HashMap<u32, u32> = HashMap::new();
-    for s in &m.spans[..first_fn] {
-        if m.op(s) == OP_VARIABLE {
-            match w[s.start + 3] {
-                STORAGE_WORKGROUP => return Err("workgroup memory"),
-                STORAGE_PUSH_CONSTANT => return Err("a push constant block already"),
-                _ => {}
-            }
-            var_type.insert(w[s.start + 2], w[s.start + 1]);
-        }
-    }
-    let builtin_vars: HashSet<u32> = builtin_of.keys().copied().collect();
-    // Subgroup ops fold only when an original group is a whole number of the device's subgroups laid
-    // out along x (then invocation `i` of the folded group is lane `i % width` of the same group's
-    // subgroup as before, and a surplus group's subgroups return together).
-    let subgroup_ok_shape = limits.subgroup > 0 && local[1] == 1 && local[2] == 1 && local[0] % limits.subgroup == 0;
     let mut uint_consts: HashMap<u32, u32> = HashMap::new();
     for s in &m.spans[..first_fn] {
         if m.op(s) == OP_CONSTANT && s.len() == 4 {
             uint_consts.insert(w[s.start + 2], w[s.start + 3]);
         }
     }
+    let mut var_type: HashMap<u32, u32> = HashMap::new();
+    for s in &m.spans[..first_fn] {
+        if m.op(s) == OP_VARIABLE {
+            match w[s.start + 3] {
+                STORAGE_WORKGROUP if !v2 => return Err("workgroup memory"),
+                STORAGE_PUSH_CONSTANT => return Err("a push constant block already"),
+                _ => {}
+            }
+            var_type.insert(w[s.start + 2], w[s.start + 1]);
+        }
+    }
+    let wg_plan = if v2 {
+        v2::plan_workgroup_vars(w, &m.spans, first_fn, k, limits.shared_memory, &uint_consts)?
+    } else {
+        v2::WgPlan::default()
+    };
+    if !wg_plan.is_empty() {
+        v2::check_wg_only_in_main(w, &m.spans, first_fn, main_fn, &wg_plan.var_set)?;
+    }
+    let builtin_vars: HashSet<u32> = builtin_of.keys().copied().collect();
+    // Subgroup ops fold only when an original group is a whole number of the device's subgroups.
+    // Under V1 that requires 1D along x; under V2 any [lx, ly, lz] with vol % subgroup == 0 folds
+    // by flattening to [vol * k, 1, 1].
+    let subgroup_ok_1d = limits.subgroup > 0 && local[1] == 1 && local[2] == 1 && local[0] % limits.subgroup == 0;
+    let subgroup_ok_nd = v2 && limits.subgroup > 0 && vol32 % limits.subgroup == 0;
+    let subgroup_ok_shape = subgroup_ok_1d || subgroup_ok_nd;
     let var_of = |b: u32| builtin_of.iter().find(|(v, x)| **x == b && var_type.contains_key(v)).map(|(v, _)| *v);
     let (lid, wid) = (var_of(BUILTIN_LOCAL_INVOCATION_ID), var_of(BUILTIN_WORKGROUP_ID));
+    let mut uses_subgroup = false;
+    let mut uses_local_index = false;
     for s in &m.spans[first_fn..] {
         let op = m.op(s);
         if op == OP_CONTROL_BARRIER {
             return Err("a workgroup barrier");
         }
         if is_subgroup_op(op) {
-            // Subgroup-aware fold: each original group must be whole subgroups, so the ops see the
-            // lanes they saw before and a surplus group's subgroups exit as a whole.
+            uses_subgroup = true;
             let scope_ok = !scoped_op(op) || scope_of_op(&w[s.clone()], &uint_consts) == Some(SCOPE_SUBGROUP);
             if !(subgroup_ok_shape && scope_ok) {
                 return Err("a subgroup operation");
             }
         }
         // An atomic load, exchange or compare-exchange is what a spin on another workgroup's flag
-        // reads with; folded together the two would share a warp. Counters (add, min, ...) are fine.
+        // reads with; folded together the two would share a warp. Under V2, an atomic on a provably
+        // partitioned `Workgroup` pointer stays strictly inside the slice and is safe.
         if matches!(op, OP_ATOMIC_LOAD | OP_ATOMIC_EXCHANGE | OP_ATOMIC_CMPXCHG | OP_ATOMIC_CMPXCHG_WEAK) {
-            return Err("an atomic load, exchange or compare-exchange (a possible spin)");
+            let on_partitioned_wg = v2 && !wg_plan.is_empty() && s.len() >= 4 && wg_plan.derived_ptrs.contains(&w[s.start + 3]);
+            if !on_partitioned_wg {
+                return Err("an atomic load, exchange or compare-exchange (a possible spin)");
+            }
         }
         if op == OP_LOAD {
             let ptr = w[s.start + 3];
             if let Some(&b) = builtin_of.get(&ptr) {
                 let lane_builtin = matches!(b, BUILTIN_SUBGROUP_SIZE | BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID);
-                if b != BUILTIN_LOCAL_INVOCATION_ID && b != BUILTIN_WORKGROUP_ID && !(lane_builtin && subgroup_ok_shape) {
+                if lane_builtin {
+                    uses_subgroup = true;
+                }
+                if b == BUILTIN_LOCAL_INVOCATION_INDEX && v2 {
+                    uses_local_index = true;
+                } else if b != BUILTIN_LOCAL_INVOCATION_ID && b != BUILTIN_WORKGROUP_ID && !(lane_builtin && subgroup_ok_shape) {
                     return Err(if b == BUILTIN_NUM_WORKGROUPS { "NumWorkgroups" } else { "a built-in other than the ids" });
                 }
             }
@@ -248,6 +270,19 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
             return Err("a built-in used through a derived pointer");
         }
     }
+    if v2 {
+        v2::check_subgroup_mode(w, &m.spans, main_fn, limits.subgroup, uses_subgroup)?;
+    }
+    let is_1d = local[1] == 1 && local[2] == 1;
+    let flattened = v2 && !is_1d && (uses_subgroup || uses_local_index || !wg_plan.is_empty());
+    let stride_x = if flattened { vol32 } else { local[0] };
+    if flattened {
+        k = k.min(limits.size_x / vol32.max(1));
+        if k < 2 {
+            return Err("no room to fold");
+        }
+    }
+    let folded_local = if flattened { [vol32 * k, 1, 1] } else { [local[0] * k, local[1], local[2]] };
     // Declared types.
     let mut types = Types { uint: 0, boolean: None, uvec3: 0 };
     for s in &m.spans[..first_fn] {
@@ -315,7 +350,16 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
             id
         })
     };
-    let (c_lx, c_k, c_zero) = (constant(&mut g, local[0]), constant(&mut g, k), constant(&mut g, 0));
+    let (c_lx, c_k, c_zero) = (constant(&mut g, stride_x), constant(&mut g, k), constant(&mut g, 0));
+    let (c_orig_lx, c_orig_ly) = (constant(&mut g, local[0]), constant(&mut g, local[1]));
+    let wg_old_ptr = {
+        let mut next_id = || {
+            let id = g.bound;
+            g.bound += 1;
+            id
+        };
+        v2::emit_wg_globals(&wg_plan, &mut g.globals, &mut next_id, inst, c_k)
+    };
     let mut ensure = |g: &mut Gen, existing: Option<u32>, builtin: u32| -> u32 {
         if let Some(v) = existing {
             return v;
@@ -365,6 +409,8 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
     let mut stage = 2u8;
     let mut entry_label = 0;
     let mut continuation = 0;
+    let mut main_slice = 0;
+    let mut in_main = false;
     for (i, s) in m.spans.iter().enumerate() {
         if i == annot_at {
             out.extend_from_slice(&g.annots);
@@ -374,15 +420,22 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
         }
         let op = m.op(s);
         let text = &w[s.clone()];
+        // Original Workgroup OpVariables are re-emitted at `first_fn` with `[K] x T`.
+        if i < first_fn && op == OP_VARIABLE && wg_plan.var_set.contains(&text[2]) {
+            continue;
+        }
         if i >= first_fn {
             if op == OP_FUNCTION {
-                stage = if text[2] == main_fn { 0 } else { 2 };
+                in_main = text[2] == main_fn;
+                stage = if in_main { 0 } else { 2 };
             } else if stage == 0 && op == OP_LABEL {
                 entry_label = text[1];
                 stage = 1;
             } else if stage == 1 && op != OP_VARIABLE {
                 stage = 2;
-                continuation = guard(&mut out, &mut g, [v3, u, boolean], [lid, wid], [c_lx, c_k, c_zero], [pc, p_uint], grid);
+                let (cont, slice_id) = guard(&mut out, &mut g, [v3, u, boolean], [lid, wid], [c_lx, c_k, c_zero], [pc, p_uint], grid);
+                continuation = cont;
+                main_slice = slice_id;
             }
         }
         match op {
@@ -405,21 +458,40 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
             }
             OP_EXECUTION_MODE if s.start + 3 == ls => {
                 let mut v = text.to_vec();
-                v[3] *= k;
+                v[3] = folded_local[0];
+                v[4] = folded_local[1];
+                v[5] = folded_local[2];
                 out.extend(v);
             }
+            op if i >= first_fn
+                && in_main
+                && matches!(op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_LOAD | OP_STORE)
+                && v2::try_rewrite_wg_op(op, text, &wg_plan, &wg_old_ptr, main_slice, &mut out, &mut || g.id(), inst) => {}
             OP_LOAD if i >= first_fn && builtin_of.get(&text[3]) == Some(&BUILTIN_LOCAL_INVOCATION_ID) => {
                 let (ty, res) = (text[1], text[2]);
                 if ty != v3 {
                     return Err("an id loaded as another type");
                 }
-                let (t, x, mx) = (g.id(), g.id(), g.id());
-                let mut load_ops = vec![ty, t, text[3]];
-                load_ops.extend_from_slice(&text[4..]);
-                out.extend(inst(OP_LOAD, &load_ops));
-                out.extend(inst(OP_COMPOSITE_EXTRACT, &[u, x, t, 0]));
-                out.extend(inst(OP_UMOD, &[u, mx, x, c_lx]));
-                out.extend(inst(OP_COMPOSITE_INSERT, &[ty, res, mx, t, 0]));
+                if flattened {
+                    let mut next_id = || g.id();
+                    v2::emit_flattened_lid(&mut out, &mut next_id, inst, v3, u, lid, res, local, [c_lx, c_orig_lx, c_orig_ly, c_zero], &text[4..]);
+                } else {
+                    let (t, x, mx) = (g.id(), g.id(), g.id());
+                    let mut load_ops = vec![ty, t, text[3]];
+                    load_ops.extend_from_slice(&text[4..]);
+                    out.extend(inst(OP_LOAD, &load_ops));
+                    out.extend(inst(OP_COMPOSITE_EXTRACT, &[u, x, t, 0]));
+                    out.extend(inst(OP_UMOD, &[u, mx, x, c_lx]));
+                    out.extend(inst(OP_COMPOSITE_INSERT, &[ty, res, mx, t, 0]));
+                }
+            }
+            OP_LOAD if i >= first_fn && v2 && builtin_of.get(&text[3]) == Some(&BUILTIN_LOCAL_INVOCATION_INDEX) => {
+                let (ty, res) = (text[1], text[2]);
+                if ty != u {
+                    return Err("an id loaded as another type");
+                }
+                let mut next_id = || g.id();
+                v2::emit_local_index(&mut out, &mut next_id, inst, v3, u, lid, res, c_lx);
             }
             OP_LOAD if i >= first_fn && builtin_of.get(&text[3]) == Some(&BUILTIN_WORKGROUP_ID) => {
                 let (ty, res) = (text[1], text[2]);
@@ -442,7 +514,14 @@ pub(super) fn fold(spirv: &[u8], threads: u32, indirect: bool, limits: Limits) -
         }
     }
     out[3] = g.bound;
-    Ok(Folded { spirv: out.iter().flat_map(|x| x.to_le_bytes()).collect(), k, local })
+    let features = FoldFeatures {
+        v2,
+        flattened,
+        lds_partitioned: !wg_plan.is_empty(),
+        local_index_remapped: uses_local_index,
+        large_module: false,
+    };
+    Ok(Folded { spirv: out.iter().flat_map(|x| x.to_le_bytes()).collect(), k, local, folded_local, features })
 }
 
 /// `LocalSize` of the first `OpExecutionMode`.
@@ -461,7 +540,7 @@ fn is_literal_heavy(op: u32) -> bool {
 
 /// The tail guard at the start of `main`: `if (folded group x >= X) return`, then the original
 /// entry block goes on in a block of its own.
-fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 3], pc: [u32; 2], grid: Option<u32>) -> u32 {
+fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 3], pc: [u32; 2], grid: Option<u32>) -> (u32, u32) {
     let [v3, u, boolean] = ty;
     let [lid, wid] = var;
     let [c_lx, c_k, c_zero] = c;
@@ -498,5 +577,5 @@ fn guard(out: &mut Vec<u32>, g: &mut Gen, ty: [u32; 3], var: [u32; 2], c: [u32; 
     out.extend(inst(OP_LABEL, &[exit]));
     out.extend(inst(OP_RETURN, &[]));
     out.extend(inst(OP_LABEL, &[cont]));
-    cont
+    (cont, sub)
 }

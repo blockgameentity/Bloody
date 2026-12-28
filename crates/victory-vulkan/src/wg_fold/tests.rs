@@ -110,7 +110,7 @@ fn k_follows_the_threads_and_the_shape() {
 #[test]
 fn a_fold_stays_within_the_devices_limits() {
     let k = |local, threads, limits| fold_within(&module(local, None, &[]), threads, false, limits).map(|f| f.k);
-    let small = Limits { size_x: 128, invocations: 128, subgroup: 0 };
+    let small = Limits { size_x: 128, invocations: 128, subgroup: 0, shared_memory: 49152 };
     assert_eq!(k([8, 1, 1], 64, small), Ok(8));
     assert_eq!(k([8, 1, 1], 512, small), Ok(16), "128 invocations, not 512");
     assert_eq!(k([4, 8, 1], 512, small), Ok(4), "the invocations of all three axes");
@@ -121,6 +121,7 @@ fn a_fold_stays_within_the_devices_limits() {
     let mut vk_limits = vk::PhysicalDeviceLimits::default();
     vk_limits.max_compute_work_group_size = [1024; 3];
     vk_limits.max_compute_work_group_invocations = 1024;
+    vk_limits.max_compute_shared_memory_size = 49152;
     assert_eq!(Limits::of(&vk_limits, 32), Limits::OFFLINE);
 }
 
