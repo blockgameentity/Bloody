@@ -34,6 +34,9 @@ use smallvec::SmallVec;
 use victory_vulkan::barrier_ranges::Access;
 use victory_vulkan::indirect_clamp::precise::Range;
 
+mod prove;
+mod v2;
+
 /// A table slot at or past this index is not looked at.
 const SCAN_VIEWS: u64 = 16;
 
@@ -48,6 +51,8 @@ pub(crate) struct Prog {
     pub read_only: bool,
     /// Read-only program whose reads may touch the resource heap or table slots >= `SCAN_VIEWS`.
     pub heap_reads: bool,
+    /// Asynchronous IR proof slot (`VICTORY_BARRIER_DISJOINT_V2=1`).
+    pub proof: Option<prove::ProofRef>,
 }
 
 impl Prog {
@@ -56,19 +61,44 @@ impl Prog {
         root_uav: true,
         read_only: false,
         heap_reads: false,
+        proof: None,
     };
+
+    /// Whether a dispatch with this program should call [`access`] on the lean fast path.
+    #[inline]
+    pub(crate) fn can_resolve(self, disjoint_elide: bool, disjoint_v2: bool) -> bool {
+        if disjoint_v2 {
+            if let Some(proof) = self.proof {
+                return match proof.get() {
+                    Some(prove::Proven::Unknown) => false,
+                    Some(_) => true,
+                    None => self.ok,
+                };
+            }
+            return self.ok;
+        }
+        self.ok || (self.read_only && self.heap_reads && disjoint_elide)
+    }
 }
 
 const UNRESOLVABLE: Prog = Prog::UNRESOLVABLE;
 
 /// The [`Prog`] of a compute container (its first compute program).
 pub(crate) fn summarize(container: &[u8]) -> Prog {
-    use victory_shader::native::{HwStage, ResourceType, RootType};
+    summarize_with_v2(container, false)
+}
+
+fn summarize_with_v2(container: &[u8], enqueue_proof: bool) -> Prog {
+    use victory_shader::native::HwStage;
     let Ok(c) = victory_shader::Container::parse(container) else { return UNRESOLVABLE };
     let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return UNRESOLVABLE };
     let Ok(programs) = victory_shader::native::native_programs(part.data) else { return UNRESOLVABLE };
     let Some(p) = programs.iter().find(|p| p.stage == HwStage::Cs) else { return UNRESOLVABLE };
-    summarize_program(p)
+    let mut prog = summarize_program(p);
+    if enqueue_proof {
+        prog.proof = Some(prove::enqueue(p.clone()));
+    }
+    prog
 }
 
 pub(crate) fn summarize_program(p: &victory_shader::native::NativeProgram) -> Prog {
@@ -123,7 +153,7 @@ pub(crate) fn summarize_program(p: &victory_shader::native::NativeProgram) -> Pr
     }
     let read_only = !has_uav && !has_other_res && !has_other_layout;
     let heap_reads = read_only && (has_heap_layout || has_heap_or_wide_read);
-    Prog { ok: layout_ok && used_ok, root_uav, read_only, heap_reads }
+    Prog { ok: layout_ok && used_ok, root_uav, read_only, heap_reads, proof: None }
 }
 
 /// Why a dispatch's access is not known.
@@ -158,6 +188,7 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     for (name, n) in Bail::NAMES.iter().zip(&BAILS) {
         out.push((format!("dispatch_access.bail_{name}"), n.load(Relaxed)));
     }
+    v2::fields(out);
 }
 
 /// The access of the dispatch `list` is about to record; `args` is an indirect record's address
@@ -165,8 +196,18 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
 pub(crate) fn access(list: usize, prog: Prog, args: Option<u64>) -> Option<Access> {
     let lean = crate::list::dispatch_lean::enabled();
     let allow_read_only = victory_vulkan::barrier_ranges::disjoint_elide_enabled();
+    let v2_on = victory_vulkan::barrier_ranges::disjoint_v2_enabled();
     let start = (!lean).then(std::time::Instant::now);
-    let found = if lean {
+    let found = if v2_on {
+        if lean {
+            let mut params: SmallVec<[(u32, u64); 16]> = SmallVec::new();
+            crate::list::roots::parameters_into(list as crate::object::This, true, &mut params);
+            v2::resolve(&params, prog, args)
+        } else {
+            let params = crate::list::roots::parameters_in(list as crate::object::This, true);
+            v2::resolve(&params, prog, args)
+        }
+    } else if lean {
         resolve_lean_with(list, prog, args, allow_read_only)
     } else {
         resolve_with(list, prog, args, allow_read_only)
@@ -348,7 +389,12 @@ static PROGS: Mutex<Option<HashMap<String, Prog>>> = Mutex::new(None);
 
 /// The [`Prog`] of the compute program `hash`, summarised once.
 pub(crate) fn program(hash: &str, container: &[u8]) -> Prog {
-    *PROGS.lock().get_or_insert_with(Default::default).entry(hash.to_owned()).or_insert_with(|| summarize(container))
+    let v2 = victory_vulkan::barrier_ranges::disjoint_v2_enabled();
+    *PROGS
+        .lock()
+        .get_or_insert_with(Default::default)
+        .entry(hash.to_owned())
+        .or_insert_with(|| summarize_with_v2(container, v2))
 }
 
 #[cfg(test)]
@@ -368,7 +414,7 @@ mod tests {
 
     #[test]
     fn a_list_with_no_roots_resolves_to_its_args_only() {
-        let prog = Prog { ok: true, root_uav: false, read_only: true, heap_reads: false };
+        let prog = Prog { ok: true, root_uav: false, read_only: true, heap_reads: false, proof: None };
         let a = access(0xdead_0000, prog, Some(0x8000_0000)).expect("no roots, nothing unresolved");
         assert_eq!(&*a.reads, &[(0x8000_0000, 12)]);
         assert!(a.writes.is_empty());

@@ -85,7 +85,7 @@ fn dispatch_access_lean_matches_standard_normalization_and_results() {
     crate::descriptor::test_record(base + 32, crate::descriptor::View::Constant(0x7000_0000, 256));
     let list = 0x7e10usize;
     roots::set_for(list as This, true, 0, base, true);
-    let prog = crate::dispatch_access::Prog { ok: true, root_uav: false, read_only: true, heap_reads: false };
+    let prog = crate::dispatch_access::Prog { ok: true, root_uav: false, read_only: true, heap_reads: false, proof: None };
 
     force_for_test(Some(false));
     let off = crate::dispatch_access::access(list, prog, Some(0x8000_0000));
@@ -200,7 +200,7 @@ fn bench_dispatch_lean() {
     let this = raw as This;
     let id = this as usize;
     roots::set_for(this, true, 0, table, true);
-    let prog = crate::dispatch_access::Prog { ok: true, root_uav: false, read_only: true, heap_reads: false };
+    let prog = crate::dispatch_access::Prog { ok: true, root_uav: false, read_only: true, heap_reads: false, proof: None };
     let empty_prog = crate::dispatch_access::Prog::UNRESOLVABLE;
     let empty_lists = crate::taint::note_group::Lists {
         uav: &[],

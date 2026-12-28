@@ -406,7 +406,7 @@ fn bench_pipeline_desc_fast() {
     let comp_parts: crate::dispatch_hint::Bound = (
         crate::dispatch_hint::Info { class: crate::dispatch_hint::Class::Roots, root_uav: false },
         Arc::clone(&comp_hash),
-        crate::dispatch_access::Prog { ok: true, root_uav: false, read_only: false, heap_reads: false },
+        crate::dispatch_access::Prog { ok: true, root_uav: false, read_only: false, heap_reads: false, proof: None },
     );
 
     for threads in [1usize, 5] {

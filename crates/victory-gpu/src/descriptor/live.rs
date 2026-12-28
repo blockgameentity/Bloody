@@ -77,6 +77,20 @@ pub(crate) fn view_and_buffers(handle: u64) -> Option<(View, Bufs)> {
     record_at(handle).and_then(view_and_buffers_of_record)
 }
 
+/// [`view`], its buffers `[resource, counter]`, and any texture resource's `(address, desc)`.
+/// Takes no nested lock (copies `ResourceDesc` out before releasing `VIEWS`).
+pub(crate) fn view_and_resources(handle: u64) -> Option<(View, Bufs, [Option<(u64, ResourceDesc)>; 2])> {
+    let words = record_at(handle)?;
+    let (view, (bufs, texs)) = read_live(words, |v| {
+        let bufs = read_buffers(v);
+        let texs = v.resources().map(|r| {
+            crate::resource::texture_memory(r as This).map(|(at, desc)| (at as u64, desc))
+        });
+        (bufs, texs)
+    })?;
+    Some((view, bufs, texs))
+}
+
 /// The buffers of a view looked up earlier, none if its resources were released since. Hashes the view: for the
 /// dumps and traces; a hot path asks [`view_and_buffers`].
 pub(crate) fn buffers_of(view: &View) -> Bufs {

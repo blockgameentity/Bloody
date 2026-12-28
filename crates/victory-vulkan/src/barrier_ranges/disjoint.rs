@@ -65,6 +65,35 @@ fn init_enabled(slot: &AtomicU8) -> bool {
     on
 }
 
+/// Whether `VICTORY_BARRIER_DISJOINT_V2` is enabled (default OFF; `=1|on|true` enables).
+#[inline]
+pub fn v2_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_v2_enabled(&ON),
+    }
+}
+
+/// Parses a `VICTORY_BARRIER_DISJOINT_V2` value (`1|on|true`, case-insensitive).
+#[inline]
+pub fn parse_v2(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
+
+#[cold]
+fn init_v2_enabled(slot: &AtomicU8) -> bool {
+    let on = parse_v2(std::env::var("VICTORY_BARRIER_DISJOINT_V2").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 /// Verdict counts plus safety/promotion diagnostics for one plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -73,6 +102,7 @@ pub struct Stats {
     pub promoted_from_wide: u64,
     pub dispatch_known: u64,
     pub dispatch_read_only_all: u64,
+    pub dispatch_reads_unknown_rw: u64,
     pub dispatch_unknown: u64,
     pub ledger_dropped_skipped: u64,
 }
@@ -346,8 +376,12 @@ pub(crate) fn plan_stream(
                 match resolve_dispatch_hint(command, h) {
                     Some((a, extra_args)) => {
                         plan.stats.dispatch_known += 1;
-                        if a.reads_unknown && a.writes.is_empty() {
-                            plan.stats.dispatch_read_only_all += 1;
+                        if a.reads_unknown {
+                            if a.writes.is_empty() {
+                                plan.stats.dispatch_read_only_all += 1;
+                            } else {
+                                plan.stats.dispatch_reads_unknown_rw += 1;
+                            }
                         }
                         side.add_access(a);
                         if let Some(r) = extra_args {
@@ -416,7 +450,7 @@ pub(crate) fn plan_for(
         ledger_on,
         crate::command::barrier_tight_v2::enabled(),
     );
-    TOTALS.add(&p.stats, p.dropped.len() as u64);
+    TOTALS.add(&p.stats, p.dropped.len() as u64, v2_enabled());
     Some(p)
 }
 
@@ -424,26 +458,32 @@ struct Totals {
     streams: AtomicU64,
     verdicts: [AtomicU64; 9],
     dropped: AtomicU64,
+    v2_dropped: AtomicU64,
     keep_uncovered: AtomicU64,
     promoted_from_wide: AtomicU64,
     dispatch_known: AtomicU64,
     dispatch_read_only_all: AtomicU64,
+    dispatch_reads_unknown_rw: AtomicU64,
     dispatch_unknown: AtomicU64,
     ledger_dropped_skipped: AtomicU64,
     runtime_refused: AtomicU64,
 }
 
 impl Totals {
-    fn add(&self, s: &Stats, dropped: u64) {
+    fn add(&self, s: &Stats, dropped: u64, v2: bool) {
         self.streams.fetch_add(1, Relaxed);
         for (t, v) in self.verdicts.iter().zip(s.verdicts) {
             t.fetch_add(v, Relaxed);
         }
         self.dropped.fetch_add(dropped, Relaxed);
+        if v2 {
+            self.v2_dropped.fetch_add(dropped, Relaxed);
+        }
         self.keep_uncovered.fetch_add(s.keep_uncovered, Relaxed);
         self.promoted_from_wide.fetch_add(s.promoted_from_wide, Relaxed);
         self.dispatch_known.fetch_add(s.dispatch_known, Relaxed);
         self.dispatch_read_only_all.fetch_add(s.dispatch_read_only_all, Relaxed);
+        self.dispatch_reads_unknown_rw.fetch_add(s.dispatch_reads_unknown_rw, Relaxed);
         self.dispatch_unknown.fetch_add(s.dispatch_unknown, Relaxed);
         self.ledger_dropped_skipped.fetch_add(s.ledger_dropped_skipped, Relaxed);
     }
@@ -453,10 +493,12 @@ static TOTALS: Totals = Totals {
     streams: AtomicU64::new(0),
     verdicts: [const { AtomicU64::new(0) }; 9],
     dropped: AtomicU64::new(0),
+    v2_dropped: AtomicU64::new(0),
     keep_uncovered: AtomicU64::new(0),
     promoted_from_wide: AtomicU64::new(0),
     dispatch_known: AtomicU64::new(0),
     dispatch_read_only_all: AtomicU64::new(0),
+    dispatch_reads_unknown_rw: AtomicU64::new(0),
     dispatch_unknown: AtomicU64::new(0),
     ledger_dropped_skipped: AtomicU64::new(0),
     runtime_refused: AtomicU64::new(0),
@@ -489,6 +531,13 @@ pub fn fields() -> Vec<(String, u64)> {
         let n = TOTALS.verdicts[i].load(Relaxed);
         judged += n;
         out.push((format!("barrier_disjoint_{name}"), n));
+    }
+    if v2_enabled() {
+        out.push(("barrier_disjoint_v2_dropped".to_owned(), TOTALS.v2_dropped.load(Relaxed)));
+        out.push((
+            "barrier_disjoint_v2_dispatch_reads_unknown_rw".to_owned(),
+            TOTALS.dispatch_reads_unknown_rw.load(Relaxed),
+        ));
     }
     out.push(("barrier_disjoint_judged".to_owned(), judged));
     out

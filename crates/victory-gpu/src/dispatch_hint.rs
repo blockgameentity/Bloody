@@ -388,8 +388,7 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
             .as_ref()
             .and_then(|m| m.get(&list).map(|(_, _, prog)| *prog))
             .unwrap_or(crate::dispatch_access::Prog::UNRESOLVABLE);
-        let can_resolve = prog.ok
-            || (prog.read_only && prog.heap_reads && victory_vulkan::barrier_ranges::disjoint_elide_enabled());
+        let can_resolve = prog.can_resolve(victory_vulkan::barrier_ranges::disjoint_elide_enabled(), victory_vulkan::barrier_ranges::disjoint_v2_enabled());
         let access = can_resolve.then(|| crate::dispatch_access::access(list, prog, args)).flatten();
         return Some(Command::DispatchHint(DispatchHint {
             writes: WriteSet::Unknown,

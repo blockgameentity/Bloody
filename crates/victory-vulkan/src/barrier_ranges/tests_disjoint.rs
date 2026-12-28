@@ -415,6 +415,105 @@ fn random_streams_oracle_finds_zero_unguarded_hazards() {
 }
 
 #[test]
+fn v2_switch_parser_and_reads_unknown_with_writes_hazard_matrix() {
+    for v in [None, Some("0"), Some("off"), Some("false")] {
+        assert!(!parse_v2(v), "{v:?}");
+    }
+    for v in [Some("1"), Some("on"), Some("TRUE"), Some(" true ")] {
+        assert!(parse_v2(v), "{v:?}");
+    }
+
+    let r_unk_w = |w: &[Range]| [hint(Some(Access::new_with_unknown_reads(vec![], w.to_vec(), true)), None), dispatch()];
+    let case = |first: [Command; 2], second: [Command; 2]| {
+        let mut cmds = vec![full_fence()];
+        cmds.extend(first);
+        let b = cmds.len();
+        cmds.push(cs_uav());
+        cmds.extend(second);
+        cmds.push(full_fence());
+        (b, run_plan(&cmds))
+    };
+    let (b, p) = case(r_unk_w(&[A_BUF]), r_unk_w(&[B_BUF]));
+    assert!(!p.drops(b) && p.stats.count(Verdict::KeepRaw) == 1);
+    let (b, p) = case(r_unk_w(&[A_BUF]), known(&[B_BUF], &[]));
+    assert!(p.drops(b), "disjoint exact reader after reads_unknown writer drops");
+    let (b, p) = case(r_unk_w(&[A_BUF]), known(&[A_BUF], &[]));
+    assert!(!p.drops(b) && p.stats.count(Verdict::KeepRaw) == 1);
+    let (b, p) = case(r_unk_w(&[A_BUF]), known(&[], &[B_BUF]));
+    assert!(!p.drops(b) && p.stats.count(Verdict::KeepWar) == 1);
+    let (b, p) = case(known(&[A_BUF], &[]), r_unk_w(&[B_BUF]));
+    assert!(p.drops(b), "reads_unknown writer after disjoint exact reader drops");
+    let (b, p) = case(known(&[A_BUF], &[]), r_unk_w(&[A_BUF]));
+    assert!(!p.drops(b) && p.stats.count(Verdict::KeepWar) == 1);
+    let (b, p) = case(known(&[], &[A_BUF]), r_unk_w(&[B_BUF]));
+    assert!(!p.drops(b) && p.stats.count(Verdict::KeepRaw) == 1);
+    let (b, p) = case(r_unk_w(&[A_BUF]), ro_all());
+    assert!(!p.drops(b) && p.stats.count(Verdict::KeepRaw) == 1);
+    let (b, p) = case(ro_all(), r_unk_w(&[A_BUF]));
+    assert!(!p.drops(b) && p.stats.count(Verdict::KeepWar) == 1);
+    assert_eq!((p.stats.dispatch_reads_unknown_rw, p.stats.dispatch_read_only_all), (1, 1));
+}
+
+#[test]
+fn v2_oracle_fuzz_with_reads_unknown_writers_has_zero_hazards() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let (mut total_bars, mut total_dropped) = (0usize, 0usize);
+    for _ in 0..2000 {
+        let pool = 4 + rng.below(10);
+        let len = 5 + rng.below(40) as usize;
+        let mut cmds = Vec::new();
+        let mut items = Vec::new();
+        let mut bars = Vec::new();
+        for _ in 0..len {
+            match rng.below(12) {
+                0..=3 => {
+                    let r = rand_ranges(&mut rng, pool);
+                    let w = rand_ranges(&mut rng, pool);
+                    cmds.push(hint(Some(Access::new(r.clone(), w.clone())), None));
+                    items.push((cmds.len(), Item::Known { reads: r, reads_all: false, writes: w }));
+                    cmds.push(dispatch());
+                }
+                4..=6 => {
+                    let w = rand_ranges(&mut rng, pool);
+                    cmds.push(hint(Some(Access::new_with_unknown_reads(vec![], w.clone(), true)), None));
+                    items.push((cmds.len(), Item::Known { reads: vec![], reads_all: true, writes: w }));
+                    cmds.push(dispatch());
+                }
+                7..=9 => {
+                    bars.push(cmds.len());
+                    cmds.push(if rng.below(2) == 0 { wide_shading() } else { cs_uav() });
+                }
+                _ => {
+                    cmds.push(hint(None, None));
+                    items.push((cmds.len(), Item::Opaque));
+                    cmds.push(dispatch());
+                }
+            }
+        }
+        let p = run_plan(&cmds);
+        total_bars += bars.len();
+        total_dropped += p.dropped.len();
+        let kept: Vec<usize> = bars.iter().copied().filter(|b| !p.drops(*b)).collect();
+        let between = |s: &[usize], lo: usize, hi: usize| s.iter().any(|&b| b > lo && b < hi);
+        let mut all = vec![(0usize, Item::Opaque)];
+        all.extend(items.into_iter().map(|(i, it)| (i + 1, it)));
+        all.push((cmds.len() + 2, Item::Opaque));
+        let bars_s: Vec<usize> = bars.iter().map(|b| b + 1).collect();
+        let kept_s: Vec<usize> = kept.iter().map(|b| b + 1).collect();
+        for (xi, (x, xit)) in all.iter().enumerate() {
+            for (y, yit) in &all[xi + 1..] {
+                assert!(
+                    !(conflicts(xit, yit) && between(&bars_s, *x, *y) && !between(&kept_s, *x, *y)),
+                    "V2 HAZARD: {xit:?}@{x} vs {yit:?}@{y}, dropped={:?}",
+                    p.dropped
+                );
+            }
+        }
+    }
+    assert!(total_bars > 3000 && total_dropped > 100);
+}
+
+#[test]
 fn mock_gta6_compute_frame_barrier_reduction_comparison() {
     // Representative compute-heavy frame section modeled on `s60-seam-only`:
     // - wide `ALL_SHADING` barriers between compute dispatches (invisible to old `plan_v2`)
