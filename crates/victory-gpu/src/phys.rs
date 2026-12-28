@@ -362,6 +362,7 @@ pub(crate) mod vram_shadow;
 pub(crate) mod note_repeat;
 pub(crate) mod vram_grow;
 mod prewarm;
+pub(crate) mod ahead;
 pub(crate) use backing::{PhysBacking, backing_of, pages_in_range};
 pub use prewarm::prewarm_physical_backing;
 

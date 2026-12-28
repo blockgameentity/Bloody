@@ -21,6 +21,10 @@ pub(crate) struct Switch {
 /// `.delta`) and `descriptor.{create,copy}`.
 pub(crate) static BIND_DESC_FAST: Switch = Switch::new("VICTORY_BIND_DESC_FAST");
 
+/// `VICTORY_TEX_PREP_SMOOTH=1`: no lost hints, no chunk import and no compiler under a texture (`target::prep`,
+/// `phys::ahead`, `gpu_detile::ready`), and the bake witness compares a copy with its source.
+pub(crate) static TEX_PREP_SMOOTH: Switch = Switch::opt_in("VICTORY_TEX_PREP_SMOOTH");
+
 impl Switch {
     pub(crate) const fn new(env: &'static str) -> Switch {
         Switch::with(env, true)

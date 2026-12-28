@@ -151,6 +151,11 @@ pub(in crate::detile) fn get_static(
     Ok(st)
 }
 
+/// Makes the pipelines and tables' memory now, on this thread.
+pub fn warm_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<(), String> {
+    get_static(device, shaders).map(drop)
+}
+
 /// `(batches, textures, pool wait us)` of the batched path (`VICTORY_DETILE_BATCH=1`).
 pub fn batch_stats() -> (u64, u64, u64) {
     let (b, t) = batch::batch_stats();

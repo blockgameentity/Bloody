@@ -138,9 +138,9 @@ fn a_dying_key_waits_for_its_maker_and_refuses_new_ones() {
 fn slots_are_newest_first_and_bounded() {
     let mut q = Slots::new(3);
     for slot in [10, 20, 20, 30] {
-        assert_eq!(q.push(slot), 0);
+        assert_eq!(q.push(slot, false), 0);
     }
-    assert_eq!(q.push(40), 1, "the oldest goes");
+    assert_eq!(q.push(40, false), 1, "the oldest goes");
     assert_eq!(q.pop(), Some(40));
     assert_eq!(q.pop(), Some(30));
     assert_eq!(q.pop(), Some(20));

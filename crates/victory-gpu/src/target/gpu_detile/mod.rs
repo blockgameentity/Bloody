@@ -8,6 +8,7 @@
 //! `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`).
 
 mod pending;
+pub(crate) mod ready;
 mod shader;
 mod source;
 
@@ -273,6 +274,9 @@ pub(super) fn try_detile_layout(
     let count = orig_mips.saturating_sub(base) as usize * d.layers as usize;
     if addr < 0x10000 || reads == 0 || count == 0 {
         FALLBACK_UNCOVERED.fetch_add(1, Relaxed);
+        return false;
+    }
+    if !ready::ready() {
         return false;
     }
     let tables = layout.pattern_tables();

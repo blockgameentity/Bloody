@@ -68,6 +68,10 @@ fn max_batch_jobs() -> usize {
 /// Recording and submitting one thread's batch (`dur.detile_flush.*`). It is outside the
 /// `detile_run` timer when a batch ends on its own, so read the two together.
 static FLUSH: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("detile_flush");
+/// Parts of it: sending the sparse binds still queued, and the queue's lock with `vkQueueSubmit2`; the rest is
+/// recording and waiting for another thread's combined submission.
+static FLUSH_SPARSE: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("detile_flush_sparse");
+static FLUSH_SUBMIT: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("detile_flush_submit");
 
 /// `VICTORY_DETILE_MERGE=0` records a barrier pair per texture instead of one pair for a batch.
 fn merge_barriers() -> bool {
@@ -121,9 +125,13 @@ struct QueueSubmitter<'a> {
 
 impl Submitter<Recorded> for QueueSubmitter<'_> {
     fn submit(&self, items: &[Recorded], value: u64) -> Result<(), String> {
-        let sparse = crate::sparse_window::flush_for_submit(self.device);
+        let sparse = {
+            let _timed = FLUSH_SPARSE.time();
+            crate::sparse_window::flush_for_submit(self.device)
+        };
         let buffers: SmallVec<[vk::CommandBuffer; 32]> = items.iter().map(|r| r.cb).collect();
         let rewrites = items.iter().any(|r| r.rewrites);
+        let _timed = FLUSH_SUBMIT.time();
         submit2::submit_detiles(self.device, &buffers, sparse, Sem::timeline(self.timeline, value), rewrites)?;
         TOTAL_BATCHES.fetch_add(1, Relaxed);
         Ok(())

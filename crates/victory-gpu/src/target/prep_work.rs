@@ -9,10 +9,10 @@ use victory_core::ab::live::Live;
 use victory_vulkan::view_shape::ViewShape;
 
 use super::queue::{Queue, Worker};
-use super::{CLAIMS, PREPARED, PREPARED_N, enabled, fingerprint};
+use super::{CLAIMS, PREPARED, PREPARED_N, enabled, fingerprint, place_of};
 use crate::descriptor::View;
 use crate::object::This;
-use crate::pipeline::hook_switch::Switch;
+use crate::pipeline::hook_switch::{Switch, TEX_PREP_SMOOTH};
 use crate::target::Plane;
 
 /// `tex_prep.*` in `counters-*.json`.
@@ -21,6 +21,8 @@ pub(in crate::target) struct Counters {
     /// Writes that woke a worker.
     pub(in crate::target) wakes: crate::sharded::Sharded,
     pub(in crate::target) dropped: AtomicU64,
+    /// Set aside instead of dropped (`VICTORY_TEX_PREP_SMOOTH`).
+    pub(in crate::target) spilled: AtomicU64,
     pub(in crate::target) looked: AtomicU64,
     pub(in crate::target) skipped_made: AtomicU64,
     pub(in crate::target) skipped_claimed: AtomicU64,
@@ -47,6 +49,7 @@ pub(in crate::target) static C: Counters = Counters {
     queued: crate::sharded::Sharded::new(),
     wakes: crate::sharded::Sharded::new(),
     dropped: ZERO,
+    spilled: ZERO,
     looked: ZERO,
     skipped_made: ZERO,
     skipped_claimed: ZERO,
@@ -78,6 +81,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
     let c = &C;
     for (name, v) in [
         ("dropped", &c.dropped),
+        ("spilled", &c.spilled),
         ("looked", &c.looked),
         ("skipped_made", &c.skipped_made),
         ("skipped_claimed", &c.skipped_claimed),
@@ -103,6 +107,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         out.push((format!("tex_prep.{name}"), v.get()));
     }
     out.push(("tex_prep.queue_now".to_owned(), QUEUE.len() as u64));
+    crate::phys::ahead::fields(out);
 }
 
 /// Slots kept: a publish stamps what was written since the last one, a few
@@ -121,7 +126,9 @@ pub(crate) fn wrote(at: u64, count: u32, step: u64) {
         return;
     }
     start();
-    let n = (count as usize).min(CAP) as u64;
+    let smooth = TEX_PREP_SMOOTH.on();
+    // The slots past `CAP` of one write were left out, uncounted.
+    let n = if smooth { u64::from(count) } else { (count as usize).min(CAP) as u64 };
     // Most slots written name no texture (constants, placed views, samplers: `names` says `None` to each,
     // 2.2M of 3.25M queued in w148). Those are left out here, from the record the hook just wrote, and the
     // rest go in under one lock a call. `VICTORY_TEX_PREP_FILTER=0`: every slot, one lock acquisition each.
@@ -133,7 +140,7 @@ pub(crate) fn wrote(at: u64, count: u32, step: u64) {
         if slots.is_empty() {
             return;
         }
-        let (gone, asleep) = QUEUE.put(slots);
+        let (gone, asleep) = if smooth { QUEUE.put_all(slots) } else { QUEUE.put(slots) };
         dropped += gone;
         unwatched = asleep;
         queued += slots.len() as u64;
@@ -159,7 +166,7 @@ pub(crate) fn wrote(at: u64, count: u32, step: u64) {
     if queued != 0 {
         C.queued.add(queued);
         if dropped != 0 {
-            C.dropped.fetch_add(dropped, Relaxed);
+            if smooth { &C.spilled } else { &C.dropped }.fetch_add(dropped, Relaxed);
         }
         if unwatched || !LINGER.on() {
             C.wakes.add(1);
@@ -194,6 +201,7 @@ fn start() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         crate::counters::register_provider(fields);
+        crate::target::gpu_detile::ready::start();
         let n = workers();
         for i in 0..n {
             let spawned = std::thread::Builder::new().name(format!("tex-prep-{i}")).spawn(run);
@@ -221,6 +229,19 @@ fn names(slot: u64) -> Option<usize> {
     }
 }
 
+/// Imports the chunks under the texture `slot` names, unclaimed: the import reads the backing, which it keeps, not the
+/// title's address, so a release meanwhile takes nothing from under it.
+fn import_ahead(slot: u64, me: &mut Worker<'_>) {
+    let named = crate::descriptor::record_at(slot).and_then(crate::descriptor::live::pinned_view_of_record);
+    let Some((_, _, Some(pin))) = named else { return };
+    if pin.desc().gpu_writable() {
+        return;
+    }
+    if let Some((at, len)) = pin.texture_memory().and_then(|(ptr, desc)| place_of(ptr, &desc)) {
+        crate::phys::ahead::warm(at, len, || QUEUE.hand_over(me));
+    }
+}
+
 fn look(slot: u64, me: &mut Worker<'_>) {
     let Some(res) = names(slot) else {
         C.skipped_unnamed.fetch_add(1, Relaxed);
@@ -230,6 +251,9 @@ fn look(slot: u64, me: &mut Worker<'_>) {
     if crate::target::has(res as This) {
         C.skipped_made.fetch_add(1, Relaxed);
         return;
+    }
+    if TEX_PREP_SMOOTH.on() {
+        import_ahead(slot, me);
     }
     let Some(_held) = CLAIMS.try_claim(res) else {
         C.skipped_claimed.fetch_add(1, Relaxed);

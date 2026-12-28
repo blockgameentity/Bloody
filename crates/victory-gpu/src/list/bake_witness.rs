@@ -8,6 +8,7 @@
 //! - `what="copy"`: a level of the compressed texture right behind the copy. Zero with a good target = the compressor or the copy;
 //! - `what="later"`: every level again 1, 5 and 20 s later. Zero with a good copy = overwritten; a level never copied is zero here only;
 //! - `holds a picture`, `hash=`: the content of the middle of level 0, the same in two runs if they baked the same map;
+//! - `a copy holds none of its target's picture`: with `VICTORY_TEX_PREP_SMOOTH=1`, see `pair`;
 //! - `another image shows it`, `its image is retired`, `filled from memory that a baked texture covers`: replaced, by whom, when.
 //!
 //! A read is a few KiB at most (the middle 64x64 texels of a level, or 16x16 texels spread over a target) into a ring made once, looked at
@@ -41,7 +42,7 @@ const UNREAD: u8 = 0xA5;
 macro_rules! tallies {
     ($($name:ident),*) => {
         #[allow(non_upper_case_globals)]
-        mod tally { $(pub(super) static $name: super::AtomicU64 = super::AtomicU64::new(0);)* }
+        pub(super) mod tally { $(pub(super) static $name: super::AtomicU64 = super::AtomicU64::new(0);)* }
         fn fields(out: &mut Vec<(String, u64)>) {
             $(out.push((concat!("bake_witness.", stringify!($name)).to_owned(), tally::$name.load(Relaxed)));)*
         }
@@ -52,12 +53,15 @@ macro_rules! tallies {
 // replaced: the baked resource's own image changed or vanished. mem_other: a different placed image sits at its memory address.
 tallies!(textures, reads, zero, flat, source_zero, unread, full, replaced, mem_other, retired, covered, first_empty, lower_empty);
 
+mod pair;
+
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_BAKE_WITNESS").is_none_or(|v| v != "0");
         if on {
             crate::counters::register_provider(fields);
+            crate::counters::register_provider(pair::fields);
         }
         on
     })
@@ -99,6 +103,8 @@ struct Read {
     shown: Shown,
     frame: u64,
     at: Instant,
+    /// The read it is compared with ([`pair`]), 0 = none.
+    pair: u64,
 }
 
 struct Ring {
@@ -164,6 +170,20 @@ fn part_in(s: &Shown, level: u32, rect: Option<(u32, u32, u32, u32)>) -> Option<
 
 /// Reads level `level` of the image `s` of `key` (inside `rect` when given) at the end of `stream` as it is now.
 fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, rect: Option<(u32, u32, u32, u32)>, what: &'static str, program: &'static str) {
+    read_paired(stream, key, s, level, rect, what, program, 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_paired(
+    stream: &mut Stream,
+    key: usize,
+    s: Shown,
+    level: u32,
+    rect: Option<(u32, u32, u32, u32)>,
+    what: &'static str,
+    program: &'static str,
+    pair: u64,
+) {
     let Some((offset, extent, grid, len, block)) = part_in(&s, level, rect) else { return };
     let mut ring = RING.lock();
     let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return };
@@ -177,7 +197,7 @@ fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, rect: Option<(u32
         .at(offset.0, offset.1)
         .grid(grid.0, grid.1);
     stream.push(Command::CopyImageToBuffer(copy));
-    ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now() });
+    ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now(), pair });
 }
 
 /// A copy into rectangle `rect = (x, y, w, h)` of level `level` of texture `to` (memory `memory`) was just recorded into `list`.
@@ -200,7 +220,12 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     let targets = if level == 0 { super::bake::compressed(list) } else { Vec::new() };
     let Some(mut recorded) = super::vulkan(list) else { return };
     let stream = recorded.stream_mut();
-    read(stream, key, s, level, Some(rect), "copy", program);
+    let source = pair::source(level, rect, s.size, targets.iter().filter_map(|&t| shown(t).map(|s| (t, s))));
+    let id = if source.is_some() { pair::next() } else { 0 };
+    read_paired(stream, key, s, level, Some(rect), "copy", program, id);
+    if let Some((target, t, at)) = source {
+        read_paired(stream, target, t, at, Some(rect), pair::BESIDE, program, id);
+    }
     for target in targets {
         if let Some(t) = shown(target) {
             // The title bakes a map into the level of a shared target that has the map's size.
@@ -406,6 +431,12 @@ fn look() {
     }
     for (r, ((held, common), hash)) in out {
         tally::reads.fetch_add(1, Relaxed);
+        if r.pair != 0 {
+            pair::judged(&r, held);
+        }
+        if r.what == pair::BESIDE {
+            continue;
+        }
         let source = r.what == "source";
         if r.what == "copy" && (held == Held::Flat || held == Held::Zero && r.len >= 16 * r.block) {
             if r.level == 0 { &tally::first_empty } else { &tally::lower_empty }.fetch_add(1, Relaxed);

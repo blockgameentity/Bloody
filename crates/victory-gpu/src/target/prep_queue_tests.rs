@@ -159,3 +159,112 @@ fn the_watch_is_given_back_before_slow_work_and_by_a_dying_worker() {
     assert_eq!(queue.take(&mut me, || false), 1);
     assert!(!queue.watched(), "switched off: no watch");
 }
+
+/// Both workers sit in a slow import while a level's descriptors are written: four caps of slots, some twice.
+fn burst(put: fn(&Queue, &[u64]) -> (u64, bool)) -> (u64, Vec<u64>) {
+    const CAP: usize = 256;
+    let queue = Queue::new(CAP);
+    let (lost, busy, go) = (AtomicU64::new(0), AtomicU64::new(0), AtomicBool::new(false));
+    let seen = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut me = queue.worker();
+                    loop {
+                        let slot = queue.take(&mut me, || true);
+                        if slot == STOP {
+                            return;
+                        }
+                        if slot < 2 {
+                            queue.hand_over(&mut me);
+                            busy.fetch_add(1, SeqCst);
+                            while !go.load(SeqCst) {
+                                std::thread::sleep(Duration::from_micros(100));
+                            }
+                        }
+                        seen.lock().push(slot);
+                    }
+                })
+            })
+            .collect();
+        for first in 0..2 {
+            put(&queue, &[first]);
+            queue.wake();
+            until("a worker is stuck", || busy.load(SeqCst) == first + 1);
+        }
+        std::thread::scope(|w| {
+            for t in 0..4u64 {
+                let (queue, lost) = (&queue, &lost);
+                w.spawn(move || {
+                    let slots: Vec<u64> = (0..CAP as u64).map(|i| 100 + t * 1000 + i).collect();
+                    for piece in slots.chunks(7) {
+                        lost.fetch_add(put(queue, piece).0, SeqCst);
+                    }
+                    lost.fetch_add(put(queue, &slots[..CAP / 8]).0, SeqCst);
+                });
+            }
+        });
+        go.store(true, SeqCst);
+        queue.wake();
+        until("all is looked at", || queue.len() == 0);
+        for w in workers {
+            while !w.is_finished() {
+                queue.put(&[STOP]);
+                queue.wake();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            w.join().unwrap();
+        }
+    });
+    let mut seen = seen.into_inner();
+    seen.sort_unstable();
+    (lost.into_inner(), seen)
+}
+
+#[test]
+fn a_burst_past_the_cap_loses_no_slot_that_is_kept() {
+    let (lost, seen) = burst(Queue::put);
+    assert_eq!(lost, 4 * (256 + 32) - 256, "the old queue");
+    assert_eq!(seen.len(), 2 + 256);
+    for _ in 0..8 {
+        let (_, mut seen) = burst(Queue::put_all);
+        seen.dedup();
+        let all: Vec<u64> = (0..2).chain((0..4).flat_map(|t| (0..256).map(move |i| 100 + t * 1000 + i))).collect();
+        assert_eq!(seen, all);
+    }
+}
+
+#[test]
+fn a_kept_queue_is_the_old_one_below_its_cap_and_looks_at_each_last_write_above_it() {
+    let mut x = 1u64;
+    let mut rand = move |n: u64| {
+        x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+        (x >> 33) % n
+    };
+    for cap in [4usize, 64, 4096] {
+        let (mut old, mut kept) = (Slots::new(cap), Slots::new(cap));
+        // Slots written since they were last looked at.
+        let mut open = std::collections::HashSet::new();
+        for _ in 0..4000 {
+            if rand(3) != 0 {
+                let slot = rand(300);
+                let gone = (old.push(slot, false), kept.push(slot, true));
+                assert_eq!(gone.0, gone.1);
+                open.insert(slot);
+            } else {
+                let (a, b) = (old.pop(), kept.pop());
+                assert!(a.is_none() || a == b, "newest first, as before");
+                assert!(cap < 4000 || a == b);
+                assert_eq!(b.is_none(), kept.len() == 0);
+                b.inspect(|slot| _ = open.remove(slot));
+            }
+            assert!(kept.len() <= cap + 300, "each slot is set aside once");
+        }
+        while let Some(slot) = kept.pop() {
+            open.remove(&slot);
+        }
+        assert!(open.is_empty(), "cap {cap}: {open:?}");
+        assert!(kept.is_aside.is_none_or(|s| s.is_empty()));
+    }
+}

@@ -277,6 +277,9 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
 }
 
 fn resolve_gpu_source_pinned(addr: u64, cover_len: u64) -> Option<GpuSource> {
+    if crate::phys::ahead::defer(addr, cover_len) {
+        return None;
+    }
     let _time = PINNED.time();
     // Batched detile runs on its own timeline (not tracked by `sparse_window::ORDER`), so reading
     // an unpinned `vram_tiles` sparse-window BDA can race with tile demotion and read zeros.

@@ -30,6 +30,9 @@
 //!   it since: the image is retired (and its physical-backing cache entry
 //!   dropped) and made again inline (`tex_prep.stale`).
 //!
+//! `VICTORY_TEX_PREP_SMOOTH=1` (off): the queue loses no slot (`tex_prep.dropped` 0, `spilled` = set aside), and a
+//! worker imports the memory's 256 MiB chunks before it claims the texture, so nobody waits for that (`phys::ahead`).
+//!
 //! `VICTORY_TEX_PREP=0`: no workers (claims stay); `VICTORY_TEX_PREP_WORKERS=<n>`
 //! (default 2, E-cores). `VICTORY_TEX_PREP_LINGER=0`: every write wakes one ([`queue`]). `VICTORY_TEX_CLAIM=0`: no claims either (the old races).
 //! Counters: `tex_prep.*` (`made`, `hit`, `stale`, `waits`/`wait_us`, `wait_expired`,
@@ -303,17 +306,23 @@ pub(super) struct Fingerprint {
 /// (`made::span`), cut where the memory stops being readable.
 pub(super) fn fingerprint(resource: This) -> Option<Fingerprint> {
     let (ptr, desc) = crate::resource::texture_memory(resource)?;
+    let (at, span) = place_of(ptr, &desc)?;
+    let end = crate::resource::readable_end(at)?;
+    let len = span.min(end.saturating_sub(at));
+    // SAFETY: `at..at + len` lies in readable memory (`readable_end`).
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    Some(Fingerprint { at, len, desc, hash: hash_of(bytes) })
+}
+
+/// Where a texture's bytes are and how many; reads none of them.
+fn place_of(ptr: *const u8, desc: &ResourceDesc) -> Option<(u64, u64)> {
     let at = ptr as u64;
     if at < 0x10000 {
         return None;
     }
     let vk = desc.vulkan_image().ok()?;
     let needed = victory_vulkan::upload::byte_size_3d(vk.format, vk.width, vk.height, vk.depth)?;
-    let end = crate::resource::readable_end(at)?;
-    let len = super::span(&desc, needed).min(end.saturating_sub(at));
-    // SAFETY: `at..at + len` lies in readable memory (`readable_end`).
-    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-    Some(Fingerprint { at, len, desc, hash: hash_of(bytes) })
+    Some((at, super::span(desc, needed)))
 }
 
 pub(super) fn hash_of(bytes: &[u8]) -> u64 {
