@@ -374,6 +374,9 @@ pub enum Command {
     /// A build, copy or compacted-size read back of acceleration structures
     /// (`accel.rs`): outside any pass, like a dispatch.
     Accel(crate::accel::AccelCommand),
+    /// Indirect-light fallback compute pass (`VICTORY_AMBIENT`, `ambient.rs`):
+    /// outside any pass, like a dispatch.
+    Ambient(crate::ambient::AmbientOp),
     /// A rectangle of an image subresource into a title buffer: a read back.
     CopyImageToBuffer(crate::copy_memory::ImageToBuffer),
     /// Clears an image to one colour.
@@ -1067,6 +1070,7 @@ impl Stream {
                 Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
                     | Command::Accel(_)
+                    | Command::Ambient(_)
                     | Command::CopyImageRegion(_)
                     | Command::CopyDepthFromImage(_)
                     | Command::CopyImageToBuffer(_)
@@ -1142,7 +1146,7 @@ impl Stream {
                 } else {
                     work.record_with_desc_state(commands, &mut desc_state)?;
                 }
-                if matches!(command, Command::CopyDepthFromImage(_)) {
+                if matches!(command, Command::CopyDepthFromImage(_) | Command::Ambient(_)) {
                     desc_state.invalidate_all();
                 }
                 if matches!(

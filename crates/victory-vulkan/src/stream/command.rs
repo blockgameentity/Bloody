@@ -320,6 +320,9 @@ impl Command {
             Command::Accel(accel) => {
                 crate::accel::record(commands, accel);
             }
+            Command::Ambient(op) => {
+                crate::ambient::record(commands, op);
+            }
             Command::CopyImageToBuffer(copy) => {
                 crate::copy_memory::record_to_buffer(commands, copy)
             }
@@ -380,6 +383,7 @@ impl Command {
                 | Command::CopyDepthFromImage(_)
                 | Command::CopyMemory(_)
                 | Command::Accel(_)
+                | Command::Ambient(_)
                 | Command::CopyImageToBuffer(_)
                 | Command::ClearColorImage { .. }
         )
@@ -427,6 +431,7 @@ pub(crate) fn name_of(command: &Command) -> &'static str {
         Command::CopyDepthFromImage(_) => "copy_depth_from_image",
         Command::CopyMemory(_) => "copy_memory",
         Command::Accel(a) => a.name(),
+        Command::Ambient(op) => op.name(),
         Command::CopyImageToBuffer(_) => "copy_image_to_buffer",
         Command::ClearColorImage { .. } => "clear_color_image",
         Command::BeginConditional { .. } => "begin_conditional",

@@ -104,6 +104,7 @@ mod taint;
 mod work_books;
 mod compute_phase;
 mod compute_hooks;
+mod ambient_gi;
 mod reuse_census;
 mod readable_memo;
 /// In-run paired A/B (`victory-soak --ab-variants` / `--ab-switches`).

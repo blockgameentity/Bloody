@@ -162,6 +162,7 @@ impl OpenTracker {
             | Command::CopyImage { .. }
             | Command::ClearColorImage { .. }
             | Command::Accel(_)
+            | Command::Ambient(_)
             | Command::BeginRendering { .. }
             | Command::BeginConditional { .. }
             | Command::EndConditional => {

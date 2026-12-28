@@ -112,6 +112,7 @@ fn class(command: &Command) -> Class {
         | Command::CopyImageRegion(_)
         | Command::CopyMemory(_)
         | Command::Accel(_)
+        | Command::Ambient(_)
         | Command::CopyImageToBuffer(_)
         | Command::ClearColorImage { .. }
         | Command::BeginConditional { .. }

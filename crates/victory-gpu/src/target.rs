@@ -98,7 +98,10 @@ static UPLOADED: meta_shards::ShardedKeys = meta_shards::ShardedKeys::new("uploa
 
 pub(crate) mod copied;
 mod describe;
-pub(crate) use describe::{Candidate, ImageInfo, candidates, describe, image_of_key, info_of_key, twin_info_of_key};
+pub(crate) use describe::{
+    Candidate, ImageInfo, ambient_depth_image, ambient_storage_image, candidates, describe,
+    image_of_key, info_of_key, twin_info_of_key,
+};
 #[cfg(test)]
 pub(crate) use describe::TwinParts;
 mod depth_twin;

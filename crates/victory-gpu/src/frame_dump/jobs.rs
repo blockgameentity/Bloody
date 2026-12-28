@@ -136,6 +136,7 @@ fn walk(commands: &[Command], out: &mut Vec<Line>) {
             Command::CopyBuffer { size, .. } => format!("C\tbuffer\t?\t?\t{size}"),
             Command::CopyMemory(m) => format!("C\tbuffer\t?\t?\t{}", m.size),
             Command::Accel(_) => "C\taccel\t?\t?".to_owned(),
+            Command::Ambient(op) => format!("C\t{}\t?\t?", op.name()),
             _ => continue,
         };
         out.push(Line::Text(text));

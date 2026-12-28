@@ -198,6 +198,7 @@ pub fn command_work_stages(command: &Command) -> WorkStages {
         | Command::WriteTimestamp { .. }
         | Command::CopyQueryResults { .. }
         | Command::Accel(_) => WorkStages::ALL,
+        Command::Ambient(_) => WorkStages::COMPUTE,
         _ => WorkStages::EMPTY,
     }
 }

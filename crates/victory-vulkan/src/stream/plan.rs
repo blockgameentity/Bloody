@@ -131,6 +131,21 @@ impl Stream {
                         TargetWriter::TRANSFER,
                     );
                 }
+                Command::Ambient(op) => {
+                    if op.depth_image != vk::Image::null() {
+                        snapshot.peek(seed, op.depth_image);
+                    }
+                    if op.kind == crate::ambient::AmbientKind::Keep {
+                        snapshot.peek(seed, op.image);
+                    } else {
+                        snapshot.touch_writer(
+                            seed,
+                            op.image,
+                            vk::ImageLayout::GENERAL,
+                            TargetWriter::COMPUTE,
+                        );
+                    }
+                }
                 _ => {}
             };
 
@@ -212,6 +227,7 @@ impl Stream {
                 Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
                     | Command::Accel(_)
+                    | Command::Ambient(_)
                     | Command::CopyImageRegion(_)
                     | Command::CopyDepthFromImage(_)
                     | Command::CopyImageToBuffer(_)

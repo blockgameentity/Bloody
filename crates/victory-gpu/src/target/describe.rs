@@ -115,6 +115,67 @@ pub(crate) fn image_of_key(key: usize) -> Option<u64> {
     TARGETS.with_ref(key, |t| t.image.raw())
 }
 
+/// Live storage image handle, view, and `[width, height, depth]` for `VICTORY_AMBIENT`.
+/// When `require_r32ui` is true, returns an `R32_UINT` storage view (matching `uimage2D r32ui`
+/// over `R9G9B9E5` aliases) or `None` if no compatible view exists.
+pub(crate) fn ambient_storage_image(
+    key: usize,
+    view_dxgi: u32,
+    require_r32ui: bool,
+) -> Option<(u64, u64, [u32; 3])> {
+    TARGETS
+        .with_ref(key, |t| {
+            if !t.image.supports_storage() {
+                return None;
+            }
+            let d = t.image.description();
+            let extent = [d.width, d.height, slices_of(&d)];
+            let r32ui = victory_vulkan::format::numbers::r32_uint();
+            let view = if require_r32ui {
+                if t.image.format_bits() == r32ui {
+                    t.view.raw()
+                } else {
+                    t.extra.as_deref().and_then(|e| {
+                        e.format_views
+                            .iter()
+                            .find(|&&(mip, storage, fmt, _)| mip == 0 && storage && fmt == 42)
+                            .map(|v| v.3.raw())
+                    })?
+                }
+            } else if view_dxgi != 0 {
+                t.extra
+                    .as_deref()
+                    .and_then(|e| {
+                        e.format_views
+                            .iter()
+                            .find(|&&(mip, storage, fmt, _)| mip == 0 && storage && fmt == view_dxgi)
+                            .map(|v| v.3.raw())
+                    })
+                    .unwrap_or_else(|| t.view.raw())
+            } else {
+                t.view.raw()
+            };
+            Some((t.image.raw(), view, extent))
+        })
+        .flatten()
+}
+
+/// Live sampled depth image handle, depth-aspect view, and `[width, height, depth]` for `VICTORY_AMBIENT`.
+pub(crate) fn ambient_depth_image(key: usize) -> Option<(u64, u64, [u32; 3])> {
+    TARGETS.with_ref(key, |t| {
+        let d = t.image.description();
+        let extent = [d.width, d.height, slices_of(&d)];
+        let view = t
+            .extra
+            .as_deref()
+            .and_then(|e| e.depth_view.as_ref())
+            .unwrap_or(&t.view)
+            .raw();
+        Some((t.image.raw(), view, extent))
+    })
+    .flatten()
+}
+
 /// An image a capture may read back.
 pub(crate) struct Candidate {
     pub raw: u64,

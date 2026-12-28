@@ -102,6 +102,7 @@ fn is_state_only(stream: &Stream) -> bool {
         | Command::CopyDepthFromImage(_)
         | Command::CopyMemory(_)
         | Command::Accel(_)
+        | Command::Ambient(_)
         | Command::CopyImageToBuffer(_)
         | Command::ClearColorImage { .. }
         | Command::BeginConditional { .. }

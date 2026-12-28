@@ -99,6 +99,7 @@ pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
         }
         stream.push(Command::Dispatch { x, y, z });
     }
+    crate::ambient_gi::after_dispatch(this, x, y, z);
     crate::img_dump::after_work(this, true, record);
 }
 
