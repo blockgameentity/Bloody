@@ -455,7 +455,7 @@ fn queue_twin_if_first(
     dual: bool,
 ) -> Option<Command> {
     if !slot.begin() {
-        return None;
+        return slot.join_first_bind().flatten();
     }
     super::counters::miss(draw, shaders, color, depth, topology);
     if let Some(command) = prelink::consume(slot, topology, shaders) {
@@ -463,6 +463,7 @@ fn queue_twin_if_first(
         let _ = super::hot_pipelines::Entry::graphics(shaders, color, depth, topology, &draw.elements, dual);
         return Some(command);
     }
+    slot.hand_over();
     // Its warm-book line is logged by `Entry::graphics` when the build starts.
     let shaders = shaders.to_vec();
     let color = color.to_vec();
@@ -519,6 +520,9 @@ fn bind_or_queue_plain(
                 {
                     return Some(command);
                 }
+                slot.hand_over();
+            } else if let Some(cmd) = slot.join_first_bind() {
+                return cmd;
             }
             PENDING.fetch_add(1, Ordering::Relaxed);
             let non_mesh = shaders

@@ -16,6 +16,9 @@ use super::super::draw_wait;
 use super::super::cold_evict::{STATE_EMPTY, STATE_EVICTING, STATE_READY, STATE_REFUSED};
 use super::{COUNTS, MADE_US, layout_with_sets};
 
+mod smooth;
+pub(super) use smooth::Complete;
+
 /// A pipeline's place in [`MADE`]: what it came to, and whether a worker has
 /// been started for it (`super::async_make`).
 #[derive(Default)]
@@ -37,6 +40,8 @@ pub(super) struct Slot {
     /// `true` once this slot has been actually bound since creation or eviction.
     ever_bound: AtomicBool,
     pub(super) started: AtomicBool,
+    /// A worker has the build, not the thread that began it ([`smooth`]).
+    handed: AtomicBool,
     /// Weighted count of binds that found this pipeline not made
     /// (`async_queue::note_blocked`): what its compile job is scored by.
     pub(super) blocked: Arc<AtomicU64>,
@@ -204,25 +209,19 @@ impl Slot {
         if !self.store_backed.load(Ordering::Acquire) || self.better.get().is_some() {
             return None;
         }
-        let reload_count = self.reload_count.load(Ordering::Acquire);
-        let last_frame = self.last_used_frame.load(Ordering::Acquire);
-        let last_ms = self.last_used_ms.load(Ordering::Acquire);
         let ever_bound = self.ever_bound.load(Ordering::Acquire);
         if ever_bound && super::super::cold_evict::keep_used() {
             return None;
         }
-        if !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
+        if !self.is_cold(policy) {
             return None;
         }
         self.state
             .compare_exchange(STATE_READY, STATE_EVICTING, Ordering::AcqRel, Ordering::Relaxed)
             .ok()?;
-        let reload_count = self.reload_count.load(Ordering::Acquire);
-        let last_frame = self.last_used_frame.load(Ordering::Acquire);
-        let last_ms = self.last_used_ms.load(Ordering::Acquire);
         let ever_bound = self.ever_bound.load(Ordering::Acquire);
         // Asked again: a bind may have used it since.
-        if (ever_bound && super::super::cold_evict::keep_used()) || !policy.is_cold_with_backoff(last_frame, last_ms, ever_bound, reload_count) {
+        if (ever_bound && super::super::cold_evict::keep_used()) || !self.is_cold(policy) {
             self.state.store(STATE_READY, Ordering::Release);
             return None;
         }
@@ -236,6 +235,7 @@ impl Slot {
         self.skipped_queued.store(false, Ordering::Release);
         *self.done.lock() = false;
         self.evicted.store(true, Ordering::Release);
+        self.handed.store(false, Ordering::Release);
         self.started.store(false, Ordering::Release);
         self.state.store(STATE_EMPTY, Ordering::Release);
         Some((old, !ever_bound))
@@ -266,6 +266,7 @@ impl Slot {
     pub(super) fn retry_later(&self, wait: std::time::Duration) {
         self.attempts.fetch_add(1, Ordering::AcqRel);
         self.retry_at_ms.store(now_ms() + wait.as_millis() as u64, Ordering::Release);
+        self.handed.store(false, Ordering::Release);
         self.started.store(false, Ordering::Release);
     }
 
@@ -381,18 +382,6 @@ impl Slot {
     /// worker catches the panic after this guard has released the waiters.
     pub(super) fn completion(self: &Arc<Self>) -> Complete {
         Complete(Arc::clone(self))
-    }
-}
-
-/// Drop guard that releases [`Slot::wait`] callers when a compile finishes or unwinds.
-pub(super) struct Complete(Arc<Slot>);
-
-impl Drop for Complete {
-    fn drop(&mut self) {
-        let mut done = self.0.done.lock();
-        *done = true;
-        self.0.open.end();
-        self.0.finished.notify_all();
     }
 }
 
