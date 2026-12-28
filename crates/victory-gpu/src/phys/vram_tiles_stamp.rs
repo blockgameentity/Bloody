@@ -19,6 +19,7 @@ const MISS_SLOTS: usize = 64;
 const MISS_SLOTS_V2: usize = 1024;
 const REQUESTED_BIT: u64 = 1 << 63;
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct TileEntry {
     tiles_gen: u64,
@@ -27,10 +28,13 @@ struct TileEntry {
     base_dev: u64,
 }
 
+const _: () = assert!(std::mem::size_of::<TileEntry>() == std::mem::size_of::<victory_blood::stamp_v3::V3TileEntry>());
+
 impl TileEntry {
     const EMPTY: Self = Self { tiles_gen: u64::MAX, lo: 0, end: 0, base_dev: 0 };
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct MissEntry {
     page: u64,
@@ -38,6 +42,8 @@ struct MissEntry {
     frame_tagged: u64, // bit 63 = skip_cached / promote::request already ran in this frame
     skip_epoch: u64, // 0 = promote::request ran; nonzero = skip_cache_hit matched at this epoch
 }
+
+const _: () = assert!(std::mem::size_of::<MissEntry>() == std::mem::size_of::<victory_blood::stamp_v3::V3MissEntry>());
 
 impl MissEntry {
     const EMPTY: Self = Self { page: 0, tiles_gen: u64::MAX, frame_tagged: 0, skip_epoch: 0 };
@@ -492,6 +498,30 @@ pub(crate) fn stamp_device_span(address: u64, byte_size: u64) -> Option<(u64, u6
     batch::ensure_span(address, want);
     let snap = PUBLISHED.load();
     snap.device_span(address, want)
+}
+
+/// Read-only pointers to TLS `TileEntry[8]` / `MissEntry[1024]` caches for `stamp_v3`.
+#[inline]
+pub(crate) fn with_stamp_v3_caches<R>(
+    f: impl FnOnce(*const victory_blood::stamp_v3::V3TileEntry, *const victory_blood::stamp_v3::V3MissEntry, u64, bool, bool) -> R,
+) -> R {
+    let tiles_on = enabled();
+    let promote_off = !tiles_on || promotion_off() || !promote::enabled();
+    let v2_on = !promote_off && crate::list::table_stamp_v2::enabled();
+    let front_epoch = if v2_on { promote::front_epoch() } else { 0 };
+    STAMP_CACHE.with(|c| {
+        let Some(cell) = c.get() else {
+            return f(std::ptr::null(), std::ptr::null(), front_epoch, promote_off, false);
+        };
+        let cache = cell.borrow();
+        let tile_ptr = if tiles_on { cache.tiles.as_ptr().cast() } else { std::ptr::null() };
+        let miss_ptr = if v2_on {
+            cache.misses_v2.as_deref().filter(|t| t.len() == MISS_SLOTS_V2).map_or(std::ptr::null(), |t| t.as_ptr().cast())
+        } else {
+            std::ptr::null()
+        };
+        f(tile_ptr, miss_ptr, front_epoch, promote_off, v2_on && !miss_ptr.is_null())
+    })
 }
 
 /// Fast-path BDA lookup + lazy promotion for `[address, address + byte_size)` across any eligible

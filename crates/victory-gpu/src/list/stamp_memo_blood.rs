@@ -18,6 +18,8 @@ use victory_blood::stamp_memo::{
 
 #[path = "stamp_memo_blood_v2.rs"]
 pub(in crate::list) mod v2;
+#[path = "stamp_memo_blood_v3.rs"]
+pub(in crate::list) mod v3;
 
 use super::{Memo, address};
 
@@ -693,8 +695,8 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
             }
         };
         // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
-        let stats = unsafe {
-            v2::scan_record_dispatch(
+        let (stats, v3_noted) = unsafe {
+            v3::scan_record_dispatch_v3(
                 table,
                 crate::descriptor::frees_ptr(),
                 super::super::table_shared::key_epochs_ptr(),
@@ -728,7 +730,8 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
                     )
                 },
             )
-        }?;
+        };
+        let stats = stats?;
         if scan_raced(&ctx) {
             return None;
         }
@@ -740,7 +743,7 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
                     table.set_cold_tile_gen(slot, ctx.params.tile_gen);
                 } else if (entry & RENEW_GENS) != 0 {
                     table.set_hot_gens(slot, ctx.params.cur_gens);
-                    if let Some((h, _)) = table.get_hot_cold(slot) {
+                    if !v3_noted && let Some((h, _)) = table.get_hot_cold(slot) {
                         crate::placement::note_stamp(false, u64::from(h.size));
                     }
                 } else if (entry & RENEW_FRAME_REFRESH) != 0 {

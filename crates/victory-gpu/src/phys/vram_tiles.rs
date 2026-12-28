@@ -72,7 +72,7 @@ pub(crate) use cause::{Exclusion, cpu_census, granule_census, range_exclusion};
 pub(crate) use cause::exclusion_with;
 pub(crate) use whole::keep_whole;
 use whole::mixed;
-pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, owns_generation, stamp_device_address, stamp_device_span};
+pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, owns_generation, stamp_device_address, stamp_device_span, with_stamp_v3_caches};
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};

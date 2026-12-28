@@ -55,3 +55,8 @@ blood/build-toolchain.sh
 10. **True branchless `!unpredictable` metadata on `std.core.select_*`** (`compiler/llvm/calls.blood`)
     - Attaches inline `, !unpredictable !{}` to `select i1` emitted for `std.core.select_{u64,i64,u32,i32}`, preventing LLVM 23's `x86-cmov-conversion` from silently lowering explicitly branchless selects back into conditional branches (`ja`/`jb`) inside loops.
     - Matches `std.core.select_*`'s documented contract (`cmov`/`csel` with zero control-flow branches). Lifted `victory_blood_spans_union` from `1.09×` to `1.28×` vs matched safe Rust and turned `victory_blood_gap_in_spans`'s binary-search loop into pure `cmovbe`/`cmova` (`1.37–1.59×` vs matched safe Rust on unpredicted random queries).
+
+11. **Dynamic `SliceLen` entry-guard `@llvm.assume` & acyclic block walk fix** (`compiler/llvm/body/function.blood`)
+    - Extends `plan_entry_guard_slice_assumes` with `EntryDynLenFact { len_reg, rhs_reg, strict_gt }` to emit `@llvm.assume(icmp uge/ugt i64 %len_ssa, %rhs_ssa)` for single-def dynamic `SliceLen` entry guards (`Lt`/`Le`, including `mut [T]` slices and `BitOr` chains).
+    - Fixes a pre-existing bug where the linear walk required `next_b > b`, which stopped after guard #1 on Blood's AST-to-BIR block order `[bb_0, bb_1 (merge), bb_2 (then), bb_3 (else)]` (where `else_bb (3) -> merge (1)` has `1 < 3`). Replaced with acyclic `!visited[next_b]`.
+    - Verified via `llvm-dis` emitting `%eg_dyn_5/6/7` assumptions on `stamp_v3_scan_fast` (`ctrl.len() >= mask + 17`, `hot.len() > mask`, `cold.len() > mask`). Built & sealed into isolated `$PWD/target/blood-dev/` (installed `~/.blood/toolchains/v0.0.25-bloody/` untouched).

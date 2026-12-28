@@ -58,6 +58,12 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
+/// Raw pointer to the fixed 16,384-entry `AtomicU64` table (Acquire loads only).
+#[inline]
+pub(in crate::list) fn changed_ptr() -> *const u64 {
+    CHANGED.as_ptr().cast::<u64>()
+}
+
 /// The entry of an area. Heaps lie at round distances from each other: each 16 GiB is shifted, or their starts share entries.
 #[inline]
 fn entry(area: u64) -> &'static AtomicU64 {

@@ -228,11 +228,42 @@ thread_local! {
 const UNOWNED_BITS: u32 = 10;
 const UNOWNED_LEN: usize = 1 << UNOWNED_BITS;
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Unowned {
     target: u64,
     want: u64,
     tiles_gen: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<Unowned>() == std::mem::size_of::<victory_blood::stamp_v3::V3UnownedEntry>());
+
+/// Calls `f` with a read-only pointer to this thread's 1,024-entry `UNOWNED` cache
+/// and the sampled even `tiles_gen` (null when disabled, unpublished, or unallocated).
+#[inline]
+pub(super) fn with_unowned_snapshot<R>(
+    f: impl FnOnce(*const victory_blood::stamp_v3::V3UnownedEntry, u64) -> R,
+) -> R {
+    if !vram_tiles::enabled() {
+        return f(std::ptr::null(), u64::MAX);
+    }
+    let g = vram_tiles::generation();
+    if g & 1 != 0 {
+        return f(std::ptr::null(), u64::MAX);
+    }
+    UNOWNED.with(|c| {
+        let guard = c.borrow();
+        let ptr = guard
+            .as_deref()
+            .filter(|tab| tab.len() == UNOWNED_LEN)
+            .map_or(std::ptr::null(), |tab| tab.as_ptr().cast());
+        f(ptr, g)
+    })
+}
+
+#[inline]
+pub(super) fn host_reval_enabled() -> bool {
+    host_on()
 }
 
 impl Unowned {

@@ -24,6 +24,7 @@ fn main() {
         "table_hash.blood",
         "stamp_memo.blood",
         "stamp_hot.blood",
+        "stamp_v3.blood",
         "range_scan.blood",
         "table_shared.blood",
         "table_shared_ops.blood",

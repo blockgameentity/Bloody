@@ -392,6 +392,20 @@ impl BloodStampMemo {
         (&self.ctrl, &self.hot, &self.cold, self.mask)
     }
 
+    pub fn raw_parts_mut(
+        &mut self,
+    ) -> (*const u8, usize, *mut StampHot, usize, *mut StampCold, usize, u64) {
+        (
+            self.ctrl.as_ptr(),
+            self.ctrl.len(),
+            self.hot.as_mut_ptr(),
+            self.hot.len(),
+            self.cold.as_mut_ptr(),
+            self.cold.len(),
+            self.mask,
+        )
+    }
+
     /// Bytes allocated for `ctrl + hot + cold`.
     pub fn allocated_bytes(&self) -> usize {
         self.ctrl.len()
