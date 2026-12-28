@@ -89,13 +89,15 @@ pub(super) fn get_or(
     // Both before anything they vouch for.
     let (gens, tiles) = (gens_now(), vram_tiles::generation());
     let set = set_of(address);
-    let hit = MEMO.with(|m| {
+    let (hit, known_owned) = MEMO.with(|m| {
         let mut m = m.borrow_mut();
         let Memo { sets, clear } = &mut *m;
-        let e = sets.get_mut(set)?.iter_mut().find(|e| e.address == address && e.size == size)?;
+        let Some(e) = sets.get_mut(set).and_then(|p| p.iter_mut().find(|e| e.address == address && e.size == size)) else {
+            return (None, false);
+        };
         if e.gens != gens {
             if !retired::unchanged_since(address, size, e.gens) {
-                return None;
+                return (None, false);
             }
             e.gens = gens;
         }
@@ -106,17 +108,31 @@ pub(super) fn get_or(
                 vram_tiles::owns(address, size)
             };
             if owned {
-                return None;
+                return (None, true);
             }
             e.tiles = tiles;
         }
-        Some(e.value)
+        (Some(e.value), false)
     });
     if hit.is_some() {
         return hit;
     }
     let found = lookup(address, size)?;
-    if address != 0 && !vram_tiles::owns(address, size) && !vram_tiles::window_buffer(found.0) && gens_now() == gens && vram_tiles::generation() == tiles {
+    let can_cache = if crate::list::dispatch_lean::enabled() {
+        address != 0
+            && !known_owned
+            && !vram_tiles::window_buffer(found.0)
+            && !vram_tiles::owns(address, size)
+            && gens_now() == gens
+            && vram_tiles::generation() == tiles
+    } else {
+        address != 0
+            && !vram_tiles::owns(address, size)
+            && !vram_tiles::window_buffer(found.0)
+            && gens_now() == gens
+            && vram_tiles::generation() == tiles
+    };
+    if can_cache {
         MEMO.with(|m| {
             let mut m = m.borrow_mut();
             let sets = &mut m.sets;

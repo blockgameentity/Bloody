@@ -636,6 +636,31 @@ fn write_and_record_same_last(
     #[cfg(test)]
     record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
     let need_key = !(victory_vulkan::pipeline::root_dispatch_fast() && !slice_same::enabled());
+    if super::dispatch_lean::enabled() {
+        if let Some(at) = LAST_LIST.with_borrow(|last| {
+            let (k, meta) = last.as_ref()?;
+            if *k != id {
+                return None;
+            }
+            let key = need_key.then(|| (id, meta.history.recording()));
+            let samplers = meta.samplers();
+            let (at, lap, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers, key);
+            match lap {
+                Some(l) => carry::note_cached_lap(at, l, meta),
+                None => carry::note_cached(at, meta),
+            }
+            meta.set_offset(w, at);
+            meta.set_heap_dev(w, heap_dev);
+            sampler_heap::note(meta, w, sampler_dev);
+            meta.clean[w].store(true, std::sync::atomic::Ordering::Release);
+            Some(at)
+        }) {
+            if super::table_mirror::takes(compute) && let Some(roots) = roots {
+                mirror_tables(at, roots, table_mask, compute);
+            }
+            return at;
+        }
+    }
     let (key, samplers) = if ei_flush_fast::enabled() {
         LAST_LIST.with_borrow(|last| {
             last.as_ref().filter(|l| l.0 == id).map_or((None, 0), |(_, meta)| {

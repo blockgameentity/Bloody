@@ -21,6 +21,7 @@ use crate::resource::PAGEABLE_IIDS;
 pub(crate) mod heap_owners;
 pub(crate) mod heap_index;
 pub(crate) mod heap_roots;
+pub(crate) mod dispatch_lean;
 pub(crate) mod ei_notes;
 pub(crate) mod ei_phase;
 pub(crate) mod indirect_stats;

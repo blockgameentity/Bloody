@@ -51,8 +51,17 @@ static HIT: AtomicU64 = AtomicU64::new(0);
 static MISS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TRACE_TABLES").is_ok_and(|v| v.trim() == "1"))
+    static EXPLICIT: OnceLock<Option<bool>> = OnceLock::new();
+    match *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_TRACE_TABLES").ok().map(|v| match v.trim() {
+            "0" | "off" | "false" => false,
+            "1" | "on" | "true" => true,
+            _ => false,
+        })
+    }) {
+        Some(on) => on,
+        None => crate::list::dispatch_lean::enabled(),
+    }
 }
 
 pub(super) fn counts() -> [(&'static str, u64); 2] {

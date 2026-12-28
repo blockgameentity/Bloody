@@ -169,6 +169,11 @@ impl Watch {
         self.names
     }
 
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.large.is_empty()
+    }
+
     /// Whether `[start, start + len)` lies in a watched range.
     #[inline]
     pub(crate) fn holds(&self, start: u64, len: u64) -> bool {

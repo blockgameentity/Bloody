@@ -26,9 +26,11 @@
 //! two title addresses of the same pages (`xmem` aliases): the limits `precise` has too.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use victory_vulkan::barrier_ranges::Access;
 use victory_vulkan::indirect_clamp::precise::Range;
 
@@ -161,10 +163,17 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
 /// The access of the dispatch `list` is about to record; `args` is an indirect record's address
 /// (`None`: a direct dispatch). `None` when anything cannot be placed.
 pub(crate) fn access(list: usize, prog: Prog, args: Option<u64>) -> Option<Access> {
-    let start = std::time::Instant::now();
+    let lean = crate::list::dispatch_lean::enabled();
     let allow_read_only = victory_vulkan::barrier_ranges::disjoint_elide_enabled();
-    let found = resolve_with(list, prog, args, allow_read_only);
-    NS.fetch_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
+    let start = (!lean).then(std::time::Instant::now);
+    let found = if lean {
+        resolve_lean_with(list, prog, args, allow_read_only)
+    } else {
+        resolve_with(list, prog, args, allow_read_only)
+    };
+    if let Some(start) = start {
+        NS.fetch_add(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX), Relaxed);
+    }
     match found {
         Ok(access) => {
             RESOLVED.fetch_add(1, Relaxed);
@@ -180,8 +189,65 @@ pub(crate) fn access(list: usize, prog: Prog, args: Option<u64>) -> Option<Acces
     }
 }
 
+fn normalize_into_arc(v: &mut SmallVec<[Range; 16]>) -> Arc<[Range]> {
+    static EMPTY: std::sync::LazyLock<Arc<[Range]>> = std::sync::LazyLock::new(|| Arc::from(&[][..]));
+    v.retain(|r| r.1 != 0);
+    if v.is_empty() {
+        return Arc::clone(&EMPTY);
+    }
+    if v.len() == 1 {
+        let (s, l) = v[0];
+        return Arc::from([(s, s.saturating_add(l) - s)]);
+    }
+    v.sort_unstable();
+    let mut write = 0usize;
+    for read in 0..v.len() {
+        let (s, l) = v[read];
+        let e = s.saturating_add(l);
+        if write > 0 {
+            let last = &mut v[write - 1];
+            let last_end = last.0.saturating_add(last.1);
+            if s <= last_end {
+                last.1 = e.max(last_end) - last.0;
+                continue;
+            }
+        }
+        v[write] = (s, e - s);
+        write += 1;
+    }
+    Arc::from(&v[..write])
+}
+
+#[cfg(test)]
+pub(crate) fn normalize_into_arc_for_test(v: &mut SmallVec<[Range; 16]>) -> Arc<[Range]> {
+    normalize_into_arc(v)
+}
+
+fn resolve_lean_with(list: usize, prog: Prog, args: Option<u64>, allow_read_only: bool) -> Result<Access, Bail> {
+    if allow_read_only && prog.read_only && prog.heap_reads {
+        return Ok(Access::read_only_all());
+    }
+    if !prog.ok {
+        return Err(Bail::Program);
+    }
+    let mut params: SmallVec<[(u32, u64); 16]> = SmallVec::new();
+    crate::list::roots::parameters_into(list as crate::object::This, true, &mut params);
+    let mut reads: SmallVec<[Range; 16]> = SmallVec::new();
+    let mut writes: SmallVec<[Range; 16]> = SmallVec::new();
+    if resolve_params(&params, prog, args, allow_read_only, &mut reads, &mut writes)? {
+        return Ok(Access::read_only_all());
+    }
+    if reads.is_empty() && writes.is_empty() {
+        return Ok(Access::default());
+    }
+    Ok(Access {
+        reads: normalize_into_arc(&mut reads),
+        writes: normalize_into_arc(&mut writes),
+        reads_unknown: false,
+    })
+}
+
 fn resolve_with(list: usize, prog: Prog, args: Option<u64>, allow_read_only: bool) -> Result<Access, Bail> {
-    use crate::descriptor::View;
     if allow_read_only && prog.read_only && prog.heap_reads {
         // Provably zero UAVs, reads may come from bindless heap or deep table slots:
         // conflicts with any write (RAW/WAR), never with another read-only dispatch (RAR).
@@ -190,15 +256,33 @@ fn resolve_with(list: usize, prog: Prog, args: Option<u64>, allow_read_only: boo
     if !prog.ok {
         return Err(Bail::Program);
     }
-    let degrade_ro = |why: Bail| -> Result<Access, Bail> {
+    let params = crate::list::roots::parameters_in(list as crate::object::This, true);
+    let mut reads: SmallVec<[Range; 16]> = SmallVec::new();
+    let mut writes: SmallVec<[Range; 16]> = SmallVec::new();
+    if resolve_params(&params, prog, args, allow_read_only, &mut reads, &mut writes)? {
+        return Ok(Access::read_only_all());
+    }
+    Ok(Access::new(reads.into_vec(), writes.into_vec()))
+}
+
+fn resolve_params(
+    params: &[(u32, u64)],
+    prog: Prog,
+    args: Option<u64>,
+    allow_read_only: bool,
+    reads: &mut SmallVec<[Range; 16]>,
+    writes: &mut SmallVec<[Range; 16]>,
+) -> Result<bool, Bail> {
+    use crate::descriptor::View;
+    let degrade_ro = |why: Bail| -> Result<bool, Bail> {
         if allow_read_only && prog.read_only {
-            Ok(Access::read_only_all())
+            Ok(true)
         } else {
             Err(why)
         }
     };
-    let (mut reads, mut writes): (Vec<Range>, Vec<Range>) = (Vec::new(), Vec::new());
-    for (_, addr) in crate::list::roots::parameters_in(list as crate::object::This, true) {
+    for &(_, addr) in params {
+>>>>>>> 3184d3690 (perf(gpu): add VICTORY_DISPATCH_LEAN=1 fast paths for execute_indirect and dispatch)
         if addr < 0x10000 {
             continue;
         }
@@ -258,7 +342,7 @@ fn resolve_with(list: usize, prog: Prog, args: Option<u64>, allow_read_only: boo
     if let Some(a) = args {
         reads.push((a, 12));
     }
-    Ok(Access::new(reads, writes))
+    Ok(false)
 }
 
 static PROGS: Mutex<Option<HashMap<String, Prog>>> = Mutex::new(None);

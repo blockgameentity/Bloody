@@ -41,6 +41,13 @@ pub(crate) fn tell(list: usize, lists: &Lists, shadows: bool, tracking: bool) ->
     let some = |v: &[(u64, u64)]| !skip || !v.is_empty();
     let written_through = [lists.uav, lists.placed, lists.extra];
     let any = written_through.iter().any(|v| !v.is_empty());
+    if crate::list::dispatch_lean::enabled() && !any && lists.raw_full.is_empty() {
+        if shadows {
+            vram_shadow::named::note(list);
+            mark(P::Shadow);
+        }
+        return 0;
+    }
     let fast = victory_vulkan::pipeline::root_dispatch_fast();
     // `VICTORY_LIST_HOOKS_V2`: the shadow half alone; the tile notes go on in one batch.
     let shadow_only = fast && !NOTE_GROUP.on() && LIST_HOOKS_V2.on();

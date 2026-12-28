@@ -382,6 +382,22 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     if mode == HINT_INIT {
         return None;
     }
+    if mode == (HINT_INIT | HINT_RANGES) && crate::list::dispatch_lean::enabled() {
+        let prog = bound_shard(list)
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&list).map(|(_, _, prog)| *prog))
+            .unwrap_or(crate::dispatch_access::Prog::UNRESOLVABLE);
+        let can_resolve = prog.ok
+            || (prog.read_only && prog.heap_reads && victory_vulkan::barrier_ranges::disjoint_elide_enabled());
+        let access = can_resolve.then(|| crate::dispatch_access::access(list, prog, args)).flatten();
+        return Some(Command::DispatchHint(DispatchHint {
+            writes: WriteSet::Unknown,
+            args: args.map(|a| (a, 12)),
+            args_in_uav: true,
+            access,
+        }));
+    }
     let fast = victory_vulkan::pipeline::root_dispatch_fast();
     let bounded_cfg = bound_on();
     // Clone `hash` only for `Class::Heap` and a refused `Class::Deep` (which record into `BY_HASH`); `Class::Roots`

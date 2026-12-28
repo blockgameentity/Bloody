@@ -25,6 +25,16 @@ pub(super) fn once() -> bool {
     trace_once::enabled()
 }
 
+#[cfg(test)]
+pub(crate) fn once_enabled_for_test() -> bool {
+    trace_once::enabled()
+}
+
+#[cfg(test)]
+pub(crate) fn tables_enabled_for_test() -> bool {
+    trace_tables::enabled()
+}
+
 use trace_pending::{PENDING, Sample, Slice, take};
 pub(crate) use trace_pending::locked;
 
@@ -119,6 +129,11 @@ pub(super) fn after_flush_with(
         let Some(found) = crate::indirect_audit::matching_compute(id, &filter.kernels, filter.trace) else { return };
         found
     };
+    let lean = crate::list::dispatch_lean::enabled();
+    let watch = (filter.watched && !filter.trace && lean).then(counters::watching);
+    if watch.as_ref().is_some_and(|w| w.is_empty()) {
+        return;
+    }
     // The words below are the stamps'. With `once` they are waited for only where a table is looked at.
     let mut unsettled = filter.watched && once();
     if !unsettled {
@@ -142,7 +157,7 @@ pub(super) fn after_flush_with(
     };
     let slice = offset.map(super::carry::slice_at);
     // One snapshot for all slots: a range watched from now on asks for lists recorded later (`counters::LOOK_MS`).
-    let watch = counters::watching();
+    let watch = watch.unwrap_or_else(counters::watching);
     let resolve = if filter.watched && trace_memo::enabled() { trace_memo::resolve } else { trace_memo::look_up };
     let most = if filter.watched { watch.most() } else { filter.bytes };
     // A sample needs a slice, and the list hands in those of its history.
