@@ -154,8 +154,10 @@ impl<W: Work> Drop for Claim<'_, W> {
 
 impl Batch {
     fn new(mut slots: Vec<u64>) -> Arc<Self> {
-        slots.sort_unstable();
-        slots.dedup();
+        if slots.len() > 1 {
+            slots.sort_unstable();
+            slots.dedup();
+        }
         Self::from(slots, Vec::new())
     }
 
@@ -267,13 +269,18 @@ impl Urgent {
     /// Every slot queued before this call is stamped, or handed over, when it returns.
     #[inline]
     pub(super) fn flush<W: Work>(&self, help: bool, work: impl FnOnce() -> W) {
+        self.flush_with(help, victory_vulkan::xqueue_fast::enabled(), work);
+    }
+
+    #[inline]
+    pub(super) fn flush_with<W: Work>(&self, help: bool, fast: bool, work: impl FnOnce() -> W) {
         if self.pending() {
-            self.flush_pending(help, &work());
+            self.flush_pending(help, fast, &work());
         }
     }
 
     #[cold]
-    fn flush_pending<W: Work>(&self, help: bool, work: &W) {
+    fn flush_pending<W: Work>(&self, help: bool, fast: bool, work: &W) {
         if FLUSHING.replace(true) {
             NESTED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -287,9 +294,19 @@ impl Urgent {
             if batches.is_empty() {
                 return;
             }
+            // Under `VICTORY_XQUEUE_FAST=1`, claim ready, uncontended slots first so fast
+            // descriptors finish before any thread blocks on a slow tile-seam slot.
+            if fast {
+                for (i, batch) in batches.iter().rev().enumerate() {
+                    let n = self.stamp_ready_claims(batch, work);
+                    if !(own && i == 0) {
+                        HELPED.fetch_add(n, Ordering::Relaxed);
+                    }
+                }
+            }
             // The newest first: nobody is on it yet. The others only have what their threads left unclaimed.
             for (i, batch) in batches.iter().rev().enumerate() {
-                let n = self.stamp_claims(batch, work);
+                let n = self.stamp_claims(batch, work, fast);
                 if !(own && i == 0) {
                     HELPED.fetch_add(n, Ordering::Relaxed);
                 }
@@ -344,7 +361,7 @@ impl Urgent {
                 break;
             }
             if batch.next.compare_exchange(at, end, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                self.stamp_claim(batch, work, at, end);
+                self.stamp_claim(batch, work, at, end, false);
                 done += (end - at) as u64;
             }
         }
@@ -393,7 +410,7 @@ impl Urgent {
     }
 
     /// Stamps slots of `batch` until all are claimed; answers how many this thread did.
-    fn stamp_claims<W: Work>(&self, batch: &Arc<Batch>, work: &W) -> u64 {
+    fn stamp_claims<W: Work>(&self, batch: &Arc<Batch>, work: &W, fast: bool) -> u64 {
         let len = batch.slots.len();
         let mut done = 0;
         while batch.next.load(Ordering::Relaxed) < len {
@@ -402,23 +419,68 @@ impl Urgent {
                 break;
             }
             let end = (at + CLAIM).min(len);
-            self.stamp_claim(batch, work, at, end);
+            self.stamp_claim(batch, work, at, end, fast);
             done += (end - at) as u64;
         }
         STAMPED.fetch_add(done, Ordering::Relaxed);
         done
     }
 
-    /// Stamps the claimed slots `at..end`.
-    fn stamp_claim<W: Work>(&self, batch: &Arc<Batch>, work: &W, at: usize, end: usize) {
+    /// Stamps the claimed slots `at..end`. Under `VICTORY_XQUEUE_FAST=1`, slots whose
+    /// stripe is currently held are deferred to the end of the same claim so uncontended
+    /// slots finish first (all slots in the claim are still stamped before returning).
+    fn stamp_claim<W: Work>(&self, batch: &Arc<Batch>, work: &W, at: usize, end: usize, fast: bool) {
         let mut claim = Claim { urgent: self, batch, work, at, end, n: end - at };
+        if !fast || end - at <= 1 {
+            while claim.at < end {
+                let slot = batch.slots[claim.at];
+                let ok = {
+                    let _one = stripe(slot).lock();
+                    work.stamp(slot)
+                };
+                claim.at += 1;
+                if !ok {
+                    batch.refused.lock().push(slot);
+                }
+            }
+            return;
+        }
+        let mut deferred = smallvec::SmallVec::<[u64; CLAIM]>::new();
         while claim.at < end {
             let slot = batch.slots[claim.at];
+            if let Some(_one) = stripe(slot).try_lock() {
+                let ok = work.stamp(slot);
+                drop(_one);
+                claim.at += 1;
+                if !ok {
+                    batch.refused.lock().push(slot);
+                }
+            } else {
+                deferred.push(slot);
+                claim.at += 1;
+            }
+        }
+        // Keep un-stamped deferred slots covered if `work.stamp` panics.
+        struct Deferred<'a> {
+            batch: &'a Arc<Batch>,
+            slots: smallvec::SmallVec<[u64; CLAIM]>,
+            at: usize,
+        }
+        impl Drop for Deferred<'_> {
+            fn drop(&mut self) {
+                if self.at < self.slots.len() {
+                    self.batch.refused.lock().extend_from_slice(&self.slots[self.at..]);
+                }
+            }
+        }
+        let mut rest = Deferred { batch, slots: deferred, at: 0 };
+        while rest.at < rest.slots.len() {
+            let slot = rest.slots[rest.at];
             let ok = {
                 let _one = stripe(slot).lock();
                 work.stamp(slot)
             };
-            claim.at += 1;
+            rest.at += 1;
             if !ok {
                 batch.refused.lock().push(slot);
             }

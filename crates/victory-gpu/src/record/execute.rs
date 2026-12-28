@@ -225,7 +225,7 @@ impl Recorder {
             } else {
                 None
             };
-            let mut tasks: Vec<RecordTask<'_>> = match timing_slots.as_deref_mut() {
+            let mut tasks: smallvec::SmallVec<[RecordTask<'_>; 8]> = match timing_slots.as_deref_mut() {
                 Some(slice) => active_streams
                     .iter()
                     .copied()

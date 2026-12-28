@@ -22,6 +22,9 @@ use super::order::Mark;
 use super::pending::{FlushPlan, PendingQueue};
 
 const OVERDUE: u32 = 64;
+/// Fallback threshold under `VICTORY_XQUEUE_FAST=1`: soft overdue wakes `sparse-ahead`
+/// without blocking `xqueue-release`, and hard overdue covers a wedged worker.
+const HARD_OVERDUE: u32 = OVERDUE * 8;
 /// Between two looks at unbinds that wait for the GPU.
 const POLL: Duration = Duration::from_millis(2);
 /// With nothing queued: a wake-up that got lost costs no more than this.
@@ -39,6 +42,9 @@ pub(super) enum Take {
     All,
     /// What a submission needs: the queued binds, and unbinds that must precede them.
     Binds,
+    /// Only queued binds (and ordered unbinds for reused memory handles), leaving plain
+    /// `queued_unbinds` for `sparse-ahead` (`VICTORY_XQUEUE_FAST=1`).
+    BindsOnly,
     /// What needs no order against submissions: ready unbinds, and the queued binds if none replaces a live page.
     Ahead,
 }
@@ -93,6 +99,7 @@ impl Gate<'_> {
             let plan = match take {
                 Take::All => st.prepare_flush(completed, issued),
                 Take::Binds => st.prepare_flush(None, issued),
+                Take::BindsOnly => st.prepare_binds_only(issued),
                 Take::Ahead => {
                     let (plan, left) = st.prepare_ahead(completed);
                     add(WORKER_LEFT, u64::from(left));
@@ -102,6 +109,9 @@ impl Gate<'_> {
             repeat(plan.repeats);
             if plan.is_empty() {
                 if st.is_idle() {
+                    if crate::xqueue_fast::enabled() {
+                        st.shrink_if_idle();
+                    }
                     self.hint.store(false, Release);
                 }
                 return Ok(None);
@@ -115,21 +125,41 @@ impl Gate<'_> {
         if sent.is_ok() {
             st.commit_flush(&plan);
         }
-        self.hint.store(!st.is_idle(), Release);
+        let idle = st.is_idle();
+        if idle && crate::xqueue_fast::enabled() {
+            st.shrink_if_idle();
+        }
+        self.hint.store(!idle, Release);
         sent
     }
 
     /// Before a submission is issued: every bind queued so far is with the driver when this returns. `flush` is
     /// [`Self::flush`] with the caller's way to send, called with `queue` held.
     pub(super) fn before_submit<T>(&self, flush: impl FnOnce(Take) -> Option<T>) -> Option<T> {
+        self.before_submit_inner(false, flush, || {})
+    }
+
+    /// Fast variant (`VICTORY_XQUEUE_FAST=1`): never locks `queue` or flushes plain
+    /// `queued_unbinds` on the submitter thread; wakes `sparse-ahead` on soft overdue
+    /// and only falls back to `Take::All` after [`HARD_OVERDUE`] submissions without a pass.
+    pub(super) fn before_submit_fast<T>(&self, flush: impl FnOnce(Take) -> Option<T>, wake: impl FnOnce()) -> Option<T> {
+        self.before_submit_inner(true, flush, wake)
+    }
+
+    fn before_submit_inner<T>(&self, fast: bool, flush: impl FnOnce(Take) -> Option<T>, wake: impl FnOnce()) -> Option<T> {
         if !self.hint.load(Acquire) {
             return None;
         }
         let (queued, sending) = {
             let st = self.inner.lock();
-            (st.has_queued(), st.sending)
+            let queued = if fast { st.has_queued_binds() } else { st.has_queued() };
+            (queued, st.sending)
         };
-        let overdue = self.since.fetch_add(1, Relaxed) >= OVERDUE;
+        let since = self.since.fetch_add(1, Relaxed);
+        let overdue = if fast { since >= HARD_OVERDUE } else { since >= OVERDUE };
+        if fast && !overdue && since >= OVERDUE {
+            wake();
+        }
         if !(queued || sending || overdue) {
             return None;
         }
@@ -147,7 +177,8 @@ impl Gate<'_> {
             add(SUBMIT_OVERDUE, 1);
         }
         let began = Instant::now();
-        let sent = flush(if overdue { Take::All } else { Take::Binds });
+        let take = if overdue { Take::All } else if fast { Take::BindsOnly } else { Take::Binds };
+        let sent = flush(take);
         if sent.is_some() {
             add(SUBMIT_SENT, 1);
             add(SUBMIT_SEND_US, us(began));

@@ -143,6 +143,7 @@ pub mod waitstat;
 pub mod warm;
 pub mod vram_ledger;
 pub mod wg_fold;
+pub mod xqueue_fast;
 
 #[cfg(test)]
 mod blocks_tests;

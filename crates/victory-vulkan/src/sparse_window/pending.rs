@@ -87,6 +87,42 @@ impl PendingQueue {
         !self.queued_binds.is_empty() || !self.queued_unbinds.is_empty()
     }
 
+    /// Whether binds are queued that a submission must see before issuing.
+    /// Plain `queued_unbinds` are always disjoint from `queued_binds` (`push_bind`
+    /// strips overlaps) and may be applied asynchronously by `sparse-ahead`.
+    #[inline]
+    pub fn has_queued_binds(&self) -> bool {
+        !self.queued_binds.is_empty()
+    }
+
+    /// Shrinks empty spike-grown queue vectors so burst allocations are returned to the OS.
+    pub(super) fn shrink_if_idle(&mut self) {
+        const MAX_CAP: usize = 4096;
+        const KEEP_CAP: usize = 1024;
+        if self.queued_binds.is_empty() && self.queued_binds.capacity() > MAX_CAP {
+            self.queued_binds.shrink_to(KEEP_CAP);
+        }
+        if self.queued_unbinds.is_empty() && self.queued_unbinds.capacity() > MAX_CAP {
+            self.queued_unbinds.shrink_to(KEEP_CAP);
+        }
+        if self.deferred_ranges.is_empty() && self.deferred_ranges.capacity() > MAX_CAP {
+            self.deferred_ranges.shrink_to(KEEP_CAP);
+        }
+    }
+
+    /// Prepares only `queued_binds` (plus any `ordered_unbinds` for memory handles
+    /// reused by those binds), leaving `queued_unbinds` and `deferred_ranges` for
+    /// `sparse-ahead`.
+    pub fn prepare_binds_only(&mut self, cur_mark: Option<Mark>) -> FlushPlan {
+        let mut plan = FlushPlan::default();
+        if self.queued_binds.is_empty() {
+            return plan;
+        }
+        let reqs = std::mem::take(&mut self.queued_binds);
+        Self::fill_binds(&self.books, &mut self.deferred_mem, reqs, &[], &[], cur_mark, &mut plan);
+        plan
+    }
+
     /// [`Self::prepare_flush`] for a thread that submits nothing: the plan holds no bind that needs an order. If a queued bind
     /// replaces a live page, or its memory has a release pending, all queued binds stay (`true`).
     pub fn prepare_ahead(&mut self, completed: Option<Mark>) -> (FlushPlan, bool) {
@@ -243,12 +279,34 @@ impl PendingQueue {
         }
 
         let reqs = std::mem::take(&mut self.queued_binds);
+        Self::fill_binds(
+            &self.books,
+            &mut self.deferred_mem,
+            reqs,
+            &unbound_ranges,
+            &removed_mem_owners,
+            cur_mark,
+            &mut plan,
+        );
+        plan.unbind_ranges = merge_ranges(unbound_ranges);
+        plan
+    }
+
+    fn fill_binds(
+        books: &Books,
+        deferred_mem: &mut Unbinds,
+        reqs: Vec<PendingBind>,
+        unbound_ranges: &[Range<u64>],
+        removed_mem_owners: &[u64],
+        cur_mark: Option<Mark>,
+        plan: &mut FlushPlan,
+    ) {
         // If any queued bind reuses a memory handle with a pending deferred release, unbind its old
         // pages first after its retract mark so the deferred release won't later wipe new pages.
         let owners: BTreeSet<u64> = reqs.iter().map(|r| r.owner).collect();
         for owner in owners {
-            if let Some(mark) = self.deferred_mem.take(owner) {
-                let ranges = peek_owner_ranges(&self.books, owner);
+            if let Some(mark) = deferred_mem.take(owner) {
+                let ranges = peek_owner_ranges(books, owner);
                 if !ranges.is_empty() {
                     plan.ordered_unbinds.push(OrderedUnbind { owner, mark, ranges });
                 }
@@ -262,26 +320,22 @@ impl PendingQueue {
             .chain(removed_mem_owners.iter().copied())
             .collect();
 
-        let total_reqs = reqs.len() as u64;
         for r in reqs {
-            let cleared = overlaps_any(&unbound_ranges, r.off, r.off + r.len)
+            let cleared = overlaps_any(unbound_ranges, r.off, r.off + r.len)
                 || ordered_removed_owners.contains(&r.owner);
-            if r.typed && !cleared && self.books.is_bound(r.off, r.len, r.owner, r.memory_offset) {
+            if r.typed && !cleared && books.is_bound(r.off, r.len, r.owner, r.memory_offset) {
                 plan.repeats += 1;
                 continue;
             }
-            if !cleared && self.books.would_replace(r.off, r.len, r.owner, r.memory_offset) {
+            if !cleared && books.would_replace(r.off, r.len, r.owner, r.memory_offset) {
                 plan.hazard = true;
             }
             plan.binds.push(r);
         }
-        let _ = total_reqs;
 
         if plan.hazard {
             plan.mark = cur_mark;
         }
-        plan.unbind_ranges = merge_ranges(unbound_ranges);
-        plan
     }
 
     /// Commits a succeeded [`FlushPlan`] to `self.books`.

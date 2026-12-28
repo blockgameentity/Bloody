@@ -56,14 +56,10 @@ impl Window {
         let signal_val = self.next_signal.fetch_add(1, Relaxed) + 1;
         let timeline_sem = self.timeline.handle();
         let started = Instant::now();
-        let mut any_ordered = false;
-        let mut chunk_global = 0usize;
-
+        let (mut any_ordered, mut chunk_global) = (false, 0usize);
         for step in steps {
-            if step.binds.is_empty() {
-                continue;
-            }
-            let (mut wait_sems, mut wait_vals) = (Vec::new(), Vec::new());
+            if step.binds.is_empty() { continue; }
+            let (mut wait_sems, mut wait_vals) = (smallvec::SmallVec::<[vk::Semaphore; 2]>::new(), smallvec::SmallVec::<[u64; 2]>::new());
             if let (Some(mark), Some(o)) = (step.mark, super::ORDER.get()) {
                 for (lane, value) in order::waits(mark, (o.completed)(), (o.semaphores)()) {
                     wait_sems.push(vk::Semaphore::from_raw((o.semaphores)()[lane]));
@@ -71,23 +67,23 @@ impl Window {
                 }
             }
             let step_ordered = !wait_sems.is_empty();
-            if step_ordered {
-                any_ordered = true;
-            }
+            any_ordered |= step_ordered;
             for part in step.binds.chunks(PER_CALL) {
                 chunk_global += 1;
                 let is_last = chunk_global == total_chunks;
-                // Every vkQueueBindSparse call must observe the prior users of
-                // these pages. The timeline waits can be repeated across calls.
-                let use_wait = step_ordered;
                 let sig_sems = if is_last { [timeline_sem] } else { [vk::Semaphore::null()] };
                 let sig_vals = [signal_val];
-                let part: Vec<_> = part.iter().map(|b| b.resource_offset(b.resource_offset + self.lead)).collect();
-                let buffer_binds =
-                    [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&part)];
+                let shifted: Vec<_>;
+                let binds = if self.lead == 0 {
+                    part
+                } else {
+                    shifted = part.iter().map(|b| b.resource_offset(b.resource_offset + self.lead)).collect();
+                    &shifted
+                };
+                let buffer_binds = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(binds)];
                 let mut tl = vk::TimelineSemaphoreSubmitInfo::default();
                 let mut one = vk::BindSparseInfo::default().buffer_binds(&buffer_binds);
-                if use_wait {
+                if step_ordered {
                     one = one.wait_semaphores(&wait_sems);
                     tl = tl.wait_semaphore_values(&wait_vals);
                 }
@@ -95,7 +91,7 @@ impl Window {
                     one = one.signal_semaphores(&sig_sems[..1]);
                     tl = tl.signal_semaphore_values(&sig_vals);
                 }
-                if use_wait || is_last {
+                if step_ordered || is_last {
                     one.p_next = std::ptr::from_ref(&tl).cast();
                 }
                 // SAFETY: `queue` is protected by `self.queue_lock`; all arrays outlive the call;
@@ -263,29 +259,17 @@ impl Window {
 
 /// Returns `(sparse_buffer_raw, geometry, lead)` if the window exists: window offset `o` is byte `lead + o` of the buffer.
 pub fn buffer_info(device: &Device) -> Option<(u64, Geometry, u64)> {
-    if !requested() {
-        return None;
-    }
-    let w = window(device)?;
-    Some((w.buffer.as_raw(), w.geometry, w.lead))
+    requested().then(|| window(device)).flatten().map(|w| (w.buffer.as_raw(), w.geometry, w.lead))
 }
 
 /// Whether `[va, va + len)` lies completely inside the sparse window geometry.
 pub fn covers_va(device: &Device, va: u64, len: u64) -> bool {
-    if !requested() {
-        return false;
-    }
-    let Some(w) = window(device) else { return false };
-    w.geometry.contains_range(va, len)
+    requested() && window(device).is_some_and(|w| w.geometry.contains_range(va, len))
 }
 
 /// Returns `(window_base_bda, geometry, memory_type_bits)` if the window exists.
 pub fn window_info(device: &Device) -> Option<(u64, Geometry, u32)> {
-    if !requested() {
-        return None;
-    }
-    let w = window(device)?;
-    Some((w.base, w.geometry, w.type_bits))
+    requested().then(|| window(device)).flatten().map(|w| (w.base, w.geometry, w.type_bits))
 }
 
 /// Returns the sparse buffer's `memoryTypeBits`, initializing the window if needed.
@@ -351,7 +335,12 @@ pub fn enqueue_binds(
 pub fn flush_for_submit(_device: &Device) -> Option<(vk::Semaphore, u64)> {
     let Some(Some(w)) = super::WINDOW.get() else { return None };
     if ahead::on() {
-        return w.gate().before_submit(|take| w.flush_nonblocking(take).ok().flatten()).or_else(|| w.in_flight_signal());
+        let sig = if crate::xqueue_fast::enabled() {
+            w.gate().before_submit_fast(|t| w.flush_nonblocking(t).ok().flatten(), || ahead::queued(true))
+        } else {
+            w.gate().before_submit(|t| w.flush_nonblocking(t).ok().flatten())
+        };
+        return sig.or_else(|| w.in_flight_signal());
     }
     let completed = super::ORDER.get().map(|o| (o.completed)());
     let sig = if w.pending_hint.load(Acquire) {

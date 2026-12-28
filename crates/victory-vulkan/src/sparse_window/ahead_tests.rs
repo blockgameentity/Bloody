@@ -305,3 +305,155 @@ fn submitter_cost() {
         }
     }
 }
+
+#[test]
+fn fast_before_submit_skips_plain_unbinds_wakes_on_soft_overdue_and_covers_hard_overdue() {
+    let f = Fake::default();
+    f.queue(|q| q.push_tile(bind(3, 1, 0)));
+    assert!(f.gate().before_submit_fast(|take| f.flush(take, [0; 2], [1, 0], |_, _| {}), || {}).is_some());
+    // Queue a plain unbind (and a ready deferred unbind); fast path leaves both to sparse-ahead.
+    f.queue(|q| q.end_tile(3 * P, P, 1, [5, 0], false));
+    f.queue(|q| q.queued_unbinds.push((4 * P, P, 1)));
+    let woke = AtomicU32::new(0);
+    // Even if `queue` lock is held by `sparse-ahead` sending unbinds, fast submitter never blocks on it.
+    let _worker_guard = f.queue.lock();
+    for _ in 0..OVERDUE {
+        let out = f.gate().before_submit_fast(|_| -> Option<()> { panic!("must not lock or flush unbinds") }, || {
+            woke.fetch_add(1, SeqCst);
+        });
+        assert!(out.is_none());
+    }
+    assert!(woke.load(SeqCst) >= 1, "soft overdue must wake sparse-ahead");
+    drop(_worker_guard);
+    // At HARD_OVERDUE, fallback runs Take::All and covers a wedged worker.
+    for _ in OVERDUE..=HARD_OVERDUE {
+        let _ = f.gate().before_submit_fast(|take| f.flush(take, [5, 0], [6, 0], |_, _| {}), || {
+            woke.fetch_add(1, SeqCst);
+        });
+    }
+    assert!(f.table.lock().is_empty(), "hard overdue must drain unbinds");
+}
+
+#[test]
+fn fast_binds_only_preserves_page_table_and_leaves_unbinds_for_worker() {
+    let f = Fake::default();
+    f.queue(|q| q.push_tile(bind(1, 1, 0)));
+    assert!(f.gate().before_submit_fast(|take| f.flush(take, [0; 2], [1, 0], |_, _| {}), || {}).is_some());
+    // Queue both a plain unbind of page 1 and a new bind of page 2.
+    f.queue(|q| q.queued_unbinds.push((1 * P, P, 1)));
+    f.queue(|q| q.push_tile(bind(2, 2, 7)));
+    let sent = f.gate().before_submit_fast(|take| {
+        assert_eq!(take, Take::BindsOnly);
+        f.flush(take, [1, 0], [2, 0], |plan, _| {
+            assert!(plan.unbind_ranges.is_empty(), "BindsOnly must not flush plain unbinds");
+            assert_eq!(plan.binds.len(), 1);
+            assert_eq!(plan.binds[0].off, 2 * P);
+        })
+    }, || {});
+    assert!(sent.is_some());
+    assert!(f.table.lock().contains_key(&2));
+    assert!(f.table.lock().contains_key(&1), "unbind remains queued for worker");
+    f.gate().pass(|take| f.flush(take, [2, 0], [2, 0], |_, _| {}));
+    assert!(!f.table.lock().contains_key(&1));
+    assert!(f.table.lock().contains_key(&2));
+}
+
+#[test]
+fn fast_path_randomized_matches_old_route() {
+    for seed in 1..=200u64 {
+        let mut seed = seed.wrapping_mul(0x517c_c1b7_2722_0a95);
+        let (old, new) = (Fake::default(), Fake::default());
+        let mut wanted: BTreeMap<u64, Option<(u64, u64)>> = BTreeMap::new();
+        let (mut issued, mut completed): (Mark, Mark) = ([0; 2], [0; 2]);
+        for step in 0..200u64 {
+            let page = random(&mut seed) % 16;
+            let owner = 1 + random(&mut seed) % 4;
+            match random(&mut seed) % 10 {
+                0..=3 => {
+                    let b = bind(page, owner, step);
+                    let _ = [&old, &new].map(|f| f.queue(|q| q.push_tile(b)));
+                    wanted.insert(page, Some((owner, step)));
+                }
+                4..=5 => {
+                    if let Some(Some((o, _))) = wanted.get(&page).copied() {
+                        let _ = [&old, &new].map(|f| f.queue(|q| q.end_tile(page * P, P, o, issued, false)));
+                        wanted.insert(page, None);
+                    }
+                }
+                6 => completed[0] = (completed[0] + 1 + random(&mut seed) % 3).min(issued[0]),
+                7..=8 => {
+                    new.gate().pass(|take| new.flush(take, completed, issued, |_, _| {}));
+                }
+                _ => {
+                    let _queue = old.queue.lock();
+                    old.flush(Take::All, completed, issued, |_, _| {});
+                    drop(_queue);
+                    let _ = new.gate().before_submit_fast(
+                        |take| new.flush(take, completed, issued, |plan, _| assert!(!plan.hazard || plan.mark == Some(issued))),
+                        || {},
+                    );
+                    let (ot, nt) = (old.table.lock(), new.table.lock());
+                    for (page, want) in &wanted {
+                        if let Some(want) = want {
+                            assert_eq!(ot.get(page), Some(want));
+                            assert_eq!(nt.get(page), Some(want));
+                        }
+                    }
+                    issued[0] += 1;
+                }
+            }
+        }
+        old.flush(Take::All, issued, issued, |_, _| {});
+        let _ = new.gate().before_submit_fast(|take| new.flush(take, issued, issued, |_, _| {}), || {});
+        new.gate().pass(|take| new.flush(take, issued, issued, |_, _| {}));
+        assert_eq!(*old.table.lock(), *new.table.lock());
+    }
+}
+
+/// Measures submitter wall time and max latency when `sparse-ahead` submits plain unbinds
+/// while the submitter issues 2400 submissions (`old` vs `VICTORY_XQUEUE_FAST=1`).
+/// `cargo test --release -p victory-vulkan --lib bench_before_submit_fast_unbind_stall -- --ignored --nocapture`
+#[test]
+#[ignore = "a bench"]
+fn bench_before_submit_fast_unbind_stall() {
+    for fast in [false, true] {
+        let f = Arc::new(Fake::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut lats = Vec::with_capacity(2400);
+        std::thread::scope(|s| {
+            let f_w = Arc::clone(&f);
+            let stop_w = Arc::clone(&stop);
+            s.spawn(move || {
+                let mut page = 0u64;
+                while !stop_w.load(SeqCst) {
+                    f_w.queue(|q| {
+                        q.queued_unbinds.push((page * P, P, 1));
+                        page += 1;
+                    });
+                    let _q = f_w.queue.lock();
+                    spin(400);
+                    let _ = f_w.flush(Take::Ahead, [0; 2], [0; 2], |_, _| {});
+                    drop(_q);
+                    spin(200);
+                }
+            });
+            for _ in 0..2400 {
+                let t0 = Instant::now();
+                let flush = |take| f.flush(take, [0; 2], [0; 2], |_, _| {});
+                if fast {
+                    let _ = f.gate().before_submit_fast(flush, || {});
+                } else {
+                    let _ = f.gate().before_submit(flush);
+                }
+                lats.push(t0.elapsed().as_micros() as u64);
+                spin(50);
+            }
+            stop.store(true, SeqCst);
+        });
+        lats.sort_unstable();
+        let sum: u64 = lats.iter().sum();
+        let p99 = lats[lats.len() * 99 / 100];
+        let max = *lats.last().unwrap();
+        println!("SPARSE_BEFORE_SUBMIT fast={fast:<5} total={sum:>7} us  p99={p99:>5} us  max={max:>5} us");
+    }
+}

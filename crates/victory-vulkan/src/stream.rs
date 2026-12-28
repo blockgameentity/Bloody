@@ -643,13 +643,13 @@ impl Stream {
         let mut draws_in_pass: usize = 0;
         let mut has_draw_in_pass = false;
         let mut stencil_reference = 0u32;
-        let mut run: Vec<&crate::copy_memory::MemoryCopy> = Vec::new();
+        let mut run: smallvec::SmallVec<[&crate::copy_memory::MemoryCopy; 4]> = smallvec::SmallVec::new();
         let mut pending = crate::stream_opt::PendingBarriers::default();
         let mut deferred_pass_barriers: Vec<Barrier> = Vec::new();
         let mut dirty = crate::stream_opt::WorkStages::ALL;
         let mut domains = crate::title_barrier::narrow::DomainState::default();
         let mut skipped_clears: Vec<usize> = Vec::new();
-        let mut early_clamps: Vec<usize> = Vec::new();
+        let mut early_clamps: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
         let mut skip_cursor: usize = 0;
         let mut last_cond: Option<Option<usize>> = None;
         let coalesce = barrier_coalesce_enabled();
@@ -719,7 +719,7 @@ impl Stream {
         }
 
         let flush_copies = |commands: &CommandBuffer<'_>,
-                            run: &mut Vec<&crate::copy_memory::MemoryCopy>,
+                            run: &mut smallvec::SmallVec<[&crate::copy_memory::MemoryCopy; 4]>,
                             pending: &mut crate::stream_opt::PendingBarriers,
                             dirty: &mut crate::stream_opt::WorkStages,
                             domains: &mut crate::title_barrier::narrow::DomainState,

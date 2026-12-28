@@ -395,6 +395,113 @@ fn clearing_forgets_queued_slots() {
     u.flush(true, || Fns(|_| panic!("nothing is queued"), |_: &[u64]| {}));
 }
 
+#[test]
+fn fast_flush_completes_every_slot_and_defers_contended_stripes() {
+    let u = Urgent::new();
+    let mut m = Model::new(64);
+    m.spin = Duration::from_nanos(200);
+    std::thread::scope(|s| {
+        for t in 0..5u64 {
+            let (u, m) = (&u, &m);
+            s.spawn(move || {
+                let mut x = t + 1;
+                for _ in 0..3000 {
+                    let mut mine = Vec::new();
+                    for _ in 0..6 {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let i = (x >> 40) % 64;
+                        let v = m.want[i as usize].fetch_add(1, Ordering::SeqCst) + 1;
+                        mine.push((i, v));
+                    }
+                    u.enqueue(mine.iter().map(|&(i, _)| i * 32));
+                    u.flush_with(true, true, || m);
+                    for (i, v) in mine {
+                        let have = m.have[i as usize].load(Ordering::SeqCst);
+                        assert!(have >= v, "slot {i} holds {have}, retired at {v}");
+                    }
+                }
+            });
+        }
+    });
+    assert!(!u.pending());
+    assert!(u.queue.lock().active.is_empty());
+}
+
+#[test]
+fn fast_flush_deferred_stripe_runs_after_uncontended_slots_and_is_panic_safe() {
+    let u = Urgent::new();
+    let order = Mutex::new(Vec::new());
+    let handed = Mutex::new(Vec::new());
+    let ready = AtomicBool::new(false);
+    let release = AtomicBool::new(false);
+    let batch = Batch::new((0..4).map(|i| i * 32).collect());
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _guard = stripe(0).lock();
+            ready.store(true, Ordering::SeqCst);
+            while !release.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+        });
+        while !ready.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let release_ref = &release;
+        let order_ref = &order;
+        let work = Fns(
+            |slot| {
+                order_ref.lock().push(slot);
+                if slot == 96 {
+                    release_ref.store(true, Ordering::SeqCst);
+                }
+                true
+            },
+            |s: &[u64]| handed.lock().extend_from_slice(s),
+        );
+        u.stamp_claim(&batch, &work, 0, 4, true);
+    });
+    let got = order.into_inner();
+    assert_eq!(got.len(), 4);
+    assert_eq!(*got.last().unwrap(), 0, "contended slot 0 must be deferred after uncontended slots: {got:?}");
+    assert!(handed.lock().is_empty());
+
+    // Panic during deferred slot 0 hands over remaining deferred slot 32.
+    let handed2 = Mutex::new(Vec::new());
+    let batch2 = Batch::new(vec![0, 32]);
+    let hit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ready2 = AtomicBool::new(false);
+        let release2 = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g0 = stripe(0).lock();
+                let _g1 = stripe(32).lock();
+                ready2.store(true, Ordering::SeqCst);
+                while !release2.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            });
+            while !ready2.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            release2.store(true, Ordering::SeqCst);
+            let work = Fns(
+                |slot| {
+                    if slot == 0 {
+                        panic!("deferred boom");
+                    }
+                    true
+                },
+                |s: &[u64]| handed2.lock().extend_from_slice(s),
+            );
+            u.stamp_claim(&batch2, &work, 0, 2, true);
+        });
+    }));
+    assert!(hit.is_err());
+    let mut h = handed2.into_inner();
+    h.sort_unstable();
+    assert!(h.contains(&32), "un-stamped deferred slot 32 must be handed over: {h:?}");
+}
+
 /// Time a thread spends in a flush: five threads, a batch of 200 slots of 300 ns, one of them 2 ms (a tile that goes home).
 ///
 /// `cargo nextest run -p victory-gpu --release --run-ignored only bench_urgent_flush --no-capture`
