@@ -364,6 +364,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_CULL_MESH_SLIM",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
+    // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).
+    "VICTORY_REG_SINK_COMPUTE",
 ];
 
 /// Cached SPIR-V module + interface metadata needed to build a Vulkan pipeline.

@@ -68,6 +68,11 @@ impl Widths {
         self.words.get(&ty).copied().unwrap_or(0)
     }
 
+    #[inline]
+    pub(super) fn type_width(&self, ty: u32) -> u32 {
+        self.word_of(ty)
+    }
+
     /// 64-bit address arithmetic with a constant: it folds into the addressing mode of the load that uses it, so
     /// moving it away from there costs two registers and saves nothing.
     pub(super) fn cheap_address(&self, op: u32, ty: u32, args: &[u32]) -> bool {

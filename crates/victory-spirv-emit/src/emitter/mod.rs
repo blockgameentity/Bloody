@@ -196,6 +196,10 @@ pub(crate) mod reg_sink_mesh;
 mod reg_sink_mesh_live;
 mod reg_sink_mesh_meta;
 mod reg_sink_mesh_plan;
+pub(crate) mod reg_sink_compute;
+mod reg_sink_compute_live;
+mod reg_sink_compute_remat;
+mod reg_sink_compute_sink;
 #[cfg(test)]
 mod tests_mesh_opt_v2;
 pub(crate) mod private_promote;
