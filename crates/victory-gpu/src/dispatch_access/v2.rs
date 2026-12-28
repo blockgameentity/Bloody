@@ -45,7 +45,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 }
 
 #[inline]
-fn tex_range(addr: u64, desc: &crate::resource::ResourceDesc) -> Option<Range> {
+pub(super) fn tex_range(addr: u64, desc: &crate::resource::ResourceDesc) -> Option<Range> {
     if addr < 0x10000 {
         return None;
     }
@@ -187,7 +187,7 @@ pub(super) fn resolve_proven(
             RESOLVED_PROVEN.fetch_add(1, Relaxed);
             return Ok(Access::read_only_all());
         }
-        Proven::ReadOnlyExact { reads: r_slots } => {
+        Proven::ReadOnlyExact { reads: r_slots, .. } => {
             for &(root, slot) in r_slots {
                 match resolve_slot(params, root, slot, &mut reads, false) {
                     Ok((_, upg)) => reads_unknown |= upg,
@@ -198,7 +198,7 @@ pub(super) fn resolve_proven(
                 }
             }
         }
-        Proven::Exact { reads: r_slots, writes: w_slots } => {
+        Proven::Exact { reads: r_slots, writes: w_slots, .. } => {
             for &(root, slot) in w_slots {
                 let (tex_uav, _) = resolve_slot(params, root, slot, &mut writes, true)?;
                 saw_tex_uav |= tex_uav;

@@ -36,6 +36,7 @@ use victory_vulkan::indirect_clamp::precise::Range;
 
 mod prove;
 mod v2;
+mod v3;
 
 /// A table slot at or past this index is not looked at.
 const SCAN_VIEWS: u64 = 16;
@@ -189,6 +190,7 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         out.push((format!("dispatch_access.bail_{name}"), n.load(Relaxed)));
     }
     v2::fields(out);
+    v3::fields(out);
 }
 
 /// The access of the dispatch `list` is about to record; `args` is an indirect record's address
@@ -196,9 +198,14 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
 pub(crate) fn access(list: usize, prog: Prog, args: Option<u64>) -> Option<Access> {
     let lean = crate::list::dispatch_lean::enabled();
     let allow_read_only = victory_vulkan::barrier_ranges::disjoint_elide_enabled();
+    let v3_on = victory_vulkan::barrier_ranges::disjoint_v3_enabled();
     let v2_on = victory_vulkan::barrier_ranges::disjoint_v2_enabled();
     let start = (!lean).then(std::time::Instant::now);
-    let found = if v2_on {
+    let found = if v3_on {
+        let mut params: SmallVec<[(u32, u64); 16]> = SmallVec::new();
+        crate::list::roots::parameters_into(list as crate::object::This, true, &mut params);
+        v3::resolve(&params, prog, args)
+    } else if v2_on {
         if lean {
             let mut params: SmallVec<[(u32, u64); 16]> = SmallVec::new();
             crate::list::roots::parameters_into(list as crate::object::This, true, &mut params);

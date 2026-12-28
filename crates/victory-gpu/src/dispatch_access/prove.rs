@@ -22,7 +22,7 @@ use parking_lot::{Condvar, Mutex};
 use victory_shader::gfx10::Fields;
 use victory_shader::ir::Exit;
 use victory_shader::native::{NativeProgram, RootType};
-use victory_shader::resource::{Address, Site, Source};
+use victory_shader::resource::{Address, CODE, Role, Site, Source};
 
 /// Descriptor slot stride in bytes (D3D12 / Xbox table slots are 8 dwords = 32 bytes).
 const SLOT_BYTES: u32 = 32;
@@ -30,12 +30,14 @@ const SLOT_BYTES: u32 = 32;
 /// Proven memory-access contract for one compute shader program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Proven {
-    /// Zero memory writes; every read comes from one of `reads` (`(root_slot, table_slot)`).
-    ReadOnlyExact { reads: Vec<(u32, u32)> },
+    /// Zero memory writes; every read comes from one of `reads` (`(root_slot, table_slot)`)
+    /// or `root_reads` (root CBV/SRV `RootType::Descriptor` slots).
+    ReadOnlyExact { reads: Vec<(u32, u32)>, root_reads: Vec<u32> },
     /// Zero memory writes; reads may touch `ResourceHeap`, flat/global loads, or dynamic slots.
     ReadOnlyHeap,
-    /// Every write is a fixed `(root_slot, table_slot)` in `writes`; every read is in `reads`.
-    Exact { reads: Vec<(u32, u32)>, writes: Vec<(u32, u32)> },
+    /// Every write is a fixed `(root_slot, table_slot)` in `writes`; every read is in `reads`
+    /// or `root_reads`.
+    Exact { reads: Vec<(u32, u32)>, root_reads: Vec<u32>, writes: Vec<(u32, u32)> },
     /// Every write is a fixed `(root_slot, table_slot)` in `writes`; reads may be unknown/heap.
     ExactWritesHeapReads { writes: Vec<(u32, u32)> },
     /// Cannot prove complete write bounds (heap write, raw/flat/GDS write, dynamic write, etc.).
@@ -52,8 +54,8 @@ impl ProofSlot {
         self.0.get()
     }
 
-    pub(super) fn settle(&self, p: &NativeProgram) {
-        let proven = prove_program(p);
+    pub(super) fn settle(&self, p: &NativeProgram, v3: bool) {
+        let proven = if v3 { prove_program_v3(p) } else { prove_program(p) };
         note_proven(&proven);
         let _ = self.0.set(proven);
     }
@@ -153,14 +155,31 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 
 /// Allocates a permanent proof slot for `p` and queues it on the background proof worker.
 pub(super) fn enqueue(p: NativeProgram) -> ProofRef {
+    let v3 = victory_vulkan::barrier_ranges::disjoint_v3_enabled();
     let slot: &'static ProofSlot = Box::leak(Box::default());
-    worker::ask(p, slot);
+    worker::ask(p, slot, v3);
     ProofRef(slot)
 }
 
-/// Proves `p`'s complete memory-access contract from its decoded IR.
+/// Proves `p`'s complete memory-access contract from its decoded IR (V2 rules).
 pub(super) fn prove_program(p: &NativeProgram) -> Proven {
-    match prove_inner(p) {
+    match prove_inner(p, false) {
+        Ok(proven) => proven,
+        Err(why) => {
+            note_fail(why);
+            Proven::Unknown
+        }
+    }
+}
+
+/// Proves `p`'s complete memory-access contract from its decoded IR (V3 rules):
+/// - Pure register/ALU ops (`Valu`/`Sop`/`Sopp`/`Vintrp`, e.g. `v_writelane_b32`, `v_swap_b32`)
+///   are never mistaken for memory writes.
+/// - `Role::Sampler` descriptors (immediate `Source::Constant` samplers) do not taint reads.
+/// - Scalar loads from `CODE` (`s_getpc_b64` immutable constant table) do not taint reads.
+/// - `RootType::Descriptor` root CBV/SRV reads are tracked explicitly in `root_reads`.
+pub(super) fn prove_program_v3(p: &NativeProgram) -> Proven {
+    match prove_inner(p, true) {
         Ok(proven) => proven,
         Err(why) => {
             note_fail(why);
@@ -214,7 +233,7 @@ fn fixed_table_slot(
     Ok((u32::from(param.slot), offset / SLOT_BYTES))
 }
 
-fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
+fn prove_inner(p: &NativeProgram, v3: bool) -> Result<Proven, Fail> {
     if p.layout.iter().any(|l| {
         !matches!(
             l.root,
@@ -237,8 +256,46 @@ fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
         .map_err(|_| Fail::Decode)?;
 
     let mut reads = BTreeSet::new();
+    let mut root_reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
     let mut reads_unknown = false;
+
+    let record_read_leaf = |leaf: &Source,
+                            reads: &mut BTreeSet<(u32, u32)>,
+                            root_reads: &mut BTreeSet<u32>,
+                            reads_unknown: &mut bool| {
+        match fixed_table_slot(leaf, &found.scalar, p) {
+            Ok(slot) => {
+                reads.insert(slot);
+            }
+            Err(RootType::ImmediateSampler | RootType::SamplerHeap) => {}
+            Err(RootType::Descriptor) if v3 => match leaf {
+                Source::Loaded { load, .. } => {
+                    if let Some((_, at)) = found.scalar.iter().find(|s| s.0 == *load)
+                        && let Some(param) = p.layout.get(at.param)
+                        && param.root == RootType::Descriptor
+                    {
+                        root_reads.insert(u32::from(param.slot));
+                    } else {
+                        *reads_unknown = true;
+                    }
+                }
+                _ => *reads_unknown = true,
+            },
+            Err(_) if v3 => {
+                if let Source::Built { address, .. } = leaf
+                    && address.register.is_none()
+                    && let Some(param) = p.layout.get(address.param)
+                    && param.root == RootType::Descriptor
+                {
+                    root_reads.insert(u32::from(param.slot));
+                } else {
+                    *reads_unknown = true;
+                }
+            }
+            Err(_) => *reads_unknown = true,
+        }
+    };
 
     for (b, block) in ir.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -248,11 +305,14 @@ fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
             match &inst.fields {
                 Fields::Ds { gds: false, .. } => {}
                 Fields::Ds { gds: true, .. } => return Err(Fail::RawWrite),
+                // Pure register/ALU/branch ops never write memory (e.g. `v_writelane_b32`, `v_swap_b32`).
+                Fields::Valu(_) | Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Vintrp { .. }
+                    if v3 => {}
                 Fields::Buffer { .. } | Fields::Image { .. } if is_w => {
                     let mut srcs = found
                         .descriptors
                         .iter()
-                        .filter(|d| d.site == (b, i))
+                        .filter(|d| d.site == (b, i) && (!v3 || d.role == Role::Resource))
                         .map(|d| &d.source)
                         .peekable();
                     if srcs.peek().is_none() {
@@ -278,7 +338,7 @@ fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
                     let mut srcs = found
                         .descriptors
                         .iter()
-                        .filter(|d| d.site == (b, i))
+                        .filter(|d| d.site == (b, i) && (!v3 || d.role == Role::Resource))
                         .map(|d| &d.source)
                         .peekable();
                     if srcs.peek().is_none() {
@@ -286,13 +346,7 @@ fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
                         continue;
                     }
                     for leaf in srcs.flat_map(Source::leaves) {
-                        match fixed_table_slot(leaf, &found.scalar, p) {
-                            Ok(slot) => {
-                                reads.insert(slot);
-                            }
-                            Err(RootType::ImmediateSampler | RootType::SamplerHeap) => {}
-                            Err(_) => reads_unknown = true,
-                        }
+                        record_read_leaf(leaf, &mut reads, &mut root_reads, &mut reads_unknown);
                     }
                 }
                 Fields::Smem { .. } if is_w => return Err(Fail::RawWrite),
@@ -301,33 +355,35 @@ fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
                         let mut srcs = found
                             .descriptors
                             .iter()
-                            .filter(|d| d.site == (b, i))
+                            .filter(|d| d.site == (b, i) && (!v3 || d.role == Role::Resource))
                             .map(|d| &d.source)
                             .peekable();
                         if srcs.peek().is_none() {
                             reads_unknown = true;
                         } else {
                             for leaf in srcs.flat_map(Source::leaves) {
-                                match fixed_table_slot(leaf, &found.scalar, p) {
-                                    Ok(slot) => {
-                                        reads.insert(slot);
-                                    }
-                                    Err(_) => reads_unknown = true,
-                                }
+                                record_read_leaf(leaf, &mut reads, &mut root_reads, &mut reads_unknown);
                             }
                         }
                     } else if let Some((_, at)) = found.scalar.iter().find(|s| s.0 == (b, i)) {
-                        let root = p.layout.get(at.param).map(|l| l.root);
-                        if !matches!(
-                            root,
-                            Some(
-                                RootType::Table
-                                    | RootType::Constants
-                                    | RootType::ResourceHeap
-                                    | RootType::SamplerHeap
-                            )
-                        ) {
-                            reads_unknown = true;
+                        if v3 && at.param == CODE {
+                            // Shader's own immutable constant table after `.text` (`s_getpc_b64`).
+                        } else {
+                            let param = p.layout.get(at.param);
+                            let root = param.map(|l| l.root);
+                            if v3 && root == Some(RootType::Descriptor) {
+                                root_reads.insert(u32::from(param.unwrap().slot));
+                            } else if !matches!(
+                                root,
+                                Some(
+                                    RootType::Table
+                                        | RootType::Constants
+                                        | RootType::ResourceHeap
+                                        | RootType::SamplerHeap
+                                )
+                            ) {
+                                reads_unknown = true;
+                            }
                         }
                     } else {
                         reads_unknown = true;
@@ -345,10 +401,11 @@ fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
 
     let writes: Vec<(u32, u32)> = writes.into_iter().collect();
     let reads: Vec<(u32, u32)> = if reads_unknown { Vec::new() } else { reads.into_iter().collect() };
+    let root_reads: Vec<u32> = if reads_unknown { Vec::new() } else { root_reads.into_iter().collect() };
     Ok(match (writes.is_empty(), reads_unknown) {
-        (true, false) => Proven::ReadOnlyExact { reads },
+        (true, false) => Proven::ReadOnlyExact { reads, root_reads },
         (true, true) => Proven::ReadOnlyHeap,
-        (false, false) => Proven::Exact { reads, writes },
+        (false, false) => Proven::Exact { reads, root_reads, writes },
         (false, true) => Proven::ExactWritesHeapReads { writes },
     })
 }
@@ -357,7 +414,7 @@ fn prove_inner(p: &NativeProgram) -> Result<Proven, Fail> {
 mod worker {
     use super::*;
 
-    type Job = (NativeProgram, &'static ProofSlot);
+    type Job = (NativeProgram, &'static ProofSlot, bool);
 
     struct Queue {
         jobs: VecDeque<Job>,
@@ -368,9 +425,9 @@ mod worker {
     static WAKE: Condvar = Condvar::new();
     static STOPPING: AtomicBool = AtomicBool::new(false);
 
-    pub(super) fn ask(p: NativeProgram, slot: &'static ProofSlot) {
+    pub(super) fn ask(p: NativeProgram, slot: &'static ProofSlot, v3: bool) {
         let mut q = QUEUE.lock();
-        q.jobs.push_back((p, slot));
+        q.jobs.push_back((p, slot, v3));
         if !q.started && !STOPPING.load(Relaxed) {
             q.started = true;
             let _ = std::thread::Builder::new()
@@ -389,8 +446,8 @@ mod worker {
                 }
                 q.jobs.pop_front()
             };
-            if let Some((p, slot)) = job {
-                slot.settle(&p);
+            if let Some((p, slot, v3)) = job {
+                slot.settle(&p, v3);
             }
         }
     }

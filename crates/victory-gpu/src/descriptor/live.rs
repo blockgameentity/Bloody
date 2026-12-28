@@ -91,6 +91,95 @@ pub(crate) fn view_and_resources(handle: u64) -> Option<(View, Bufs, [Option<(u6
     Some((view, bufs, texs))
 }
 
+/// One resource slot's resolved range (or texture descriptor to size outside `VIEWS`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SlotRes {
+    None,
+    Range { range: (u64, u64), tex_uav: bool },
+    Texture { addr: u64, desc: ResourceDesc, tex_uav: bool },
+    /// Texture/placed resource missing address or desc (`is_uav`: must bail on write).
+    Unknown { is_uav: bool },
+}
+
+#[inline]
+fn slot_res_for_view(view: &View) -> [SlotRes; 2] {
+    match *view {
+        View::Constant(buf, size) => {
+            if buf >= 0x10000 {
+                [SlotRes::Range { range: (buf, u64::from(size)), tex_uav: false }, SlotRes::None]
+            } else {
+                [SlotRes::None, SlotRes::None]
+            }
+        }
+        View::Shader(res, _) => {
+            if res == 0 {
+                [SlotRes::None, SlotRes::None]
+            } else if let Some((at, len)) = crate::resource::buffer_bytes(res as This) {
+                [SlotRes::Range { range: (at as u64, len), tex_uav: false }, SlotRes::None]
+            } else if let Some((at, desc)) = crate::resource::texture_memory(res as This) {
+                [SlotRes::Texture { addr: at as u64, desc, tex_uav: false }, SlotRes::None]
+            } else {
+                [SlotRes::Unknown { is_uav: false }, SlotRes::None]
+            }
+        }
+        View::Unordered(res, counter, _) => {
+            let one = |r: usize| -> SlotRes {
+                if r == 0 {
+                    SlotRes::None
+                } else if let Some((at, len)) = crate::resource::buffer_bytes(r as This) {
+                    SlotRes::Range { range: (at as u64, len), tex_uav: false }
+                } else if let Some((at, desc)) = crate::resource::texture_memory(r as This) {
+                    SlotRes::Texture { addr: at as u64, desc, tex_uav: true }
+                } else {
+                    SlotRes::Unknown { is_uav: true }
+                }
+            };
+            [one(res), one(counter)]
+        }
+        View::Placed(uav, res, d) => {
+            let base = u64::from(d[10]) | u64::from(d[11]) << 32;
+            if base < 0x10000 {
+                return [SlotRes::Unknown { is_uav: uav }, SlotRes::None];
+            }
+            if res[0] == 1 {
+                let size = (u64::from(res[4]) | u64::from(res[5]) << 32).max(1);
+                [SlotRes::Range { range: (base, size), tex_uav: false }, SlotRes::None]
+            } else {
+                let desc = ResourceDesc::from_words(res);
+                [SlotRes::Texture { addr: base, desc, tex_uav: uav }, SlotRes::None]
+            }
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => [SlotRes::None, SlotRes::None],
+    }
+}
+
+/// Zero-clone readout of up to 2 resources for descriptor record `words` (`[tag, i, gen]`).
+/// Skips `VIEWS` lock entirely for `RecordKind::Constant`, avoids `View::clone()`, and never
+/// calls `texture_memory()` when `buffer_bytes()` succeeds.
+#[inline]
+pub(crate) fn slot_res_of_record(words: [u32; 3]) -> Option<[SlotRes; 2]> {
+    let [tag, i, generation] = words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    match generation >> KIND_SHIFT {
+        0 => {
+            let views = views_read();
+            let (view, current) = views.list.get(i as usize)?;
+            if *current != generation {
+                return None;
+            }
+            Some(slot_res_for_view(view))
+        }
+        CONSTANT => Some(slot_res_for_view(&constant_of(i, generation))),
+        PLACED => {
+            let view = views_read().placed_of(i, generation)?;
+            Some(slot_res_for_view(&view))
+        }
+        _ => None,
+    }
+}
+
 /// The buffers of a view looked up earlier, none if its resources were released since. Hashes the view: for the
 /// dumps and traces; a hot path asks [`view_and_buffers`].
 pub(crate) fn buffers_of(view: &View) -> Bufs {

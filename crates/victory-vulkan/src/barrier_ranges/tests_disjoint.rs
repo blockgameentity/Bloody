@@ -579,3 +579,13 @@ fn mock_gta6_compute_frame_barrier_reduction_comparison() {
     }
     assert_eq!(raw_checked, 8);
 }
+
+#[test]
+fn v3_switch_parser_matches_v2_semantics() {
+    for v in [None, Some("0"), Some("off"), Some("false")] {
+        assert!(!parse_v3(v), "{v:?}");
+    }
+    for v in [Some("1"), Some("on"), Some("TRUE"), Some(" true ")] {
+        assert!(parse_v3(v), "{v:?}");
+    }
+}

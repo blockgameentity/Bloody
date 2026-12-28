@@ -47,8 +47,7 @@ use crate::stream::Command;
 pub mod disjoint;
 pub mod enhanced;
 
-pub use disjoint::enabled as disjoint_elide_enabled;
-pub use disjoint::v2_enabled as disjoint_v2_enabled;
+pub use disjoint::{enabled as disjoint_elide_enabled, v2_enabled as disjoint_v2_enabled, v3_enabled as disjoint_v3_enabled};
 pub use enhanced::enabled as enhanced_ranges_enabled;
 
 /// What `VICTORY_BARRIER_RANGES` asks for.

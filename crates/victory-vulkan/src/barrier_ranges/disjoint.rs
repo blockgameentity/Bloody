@@ -65,10 +65,14 @@ fn init_enabled(slot: &AtomicU8) -> bool {
     on
 }
 
-/// Whether `VICTORY_BARRIER_DISJOINT_V2` is enabled (default OFF; `=1|on|true` enables).
+/// Whether `VICTORY_BARRIER_DISJOINT_V2` is enabled (default OFF; `=1|on|true` enables;
+/// also enabled automatically by `VICTORY_BARRIER_DISJOINT_V3=1`).
 #[inline]
 pub fn v2_enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
+    if v3_enabled() {
+        return true;
+    }
     match ON.load(Relaxed) {
         2 => true,
         1 => false,
@@ -90,6 +94,30 @@ pub fn parse_v2(value: Option<&str>) -> bool {
 #[cold]
 fn init_v2_enabled(slot: &AtomicU8) -> bool {
     let on = parse_v2(std::env::var("VICTORY_BARRIER_DISJOINT_V2").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Whether `VICTORY_BARRIER_DISJOINT_V3` is enabled (default OFF; `=1|on|true` enables V2 + V3).
+#[inline]
+pub fn v3_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_v3_enabled(&ON),
+    }
+}
+
+/// Parses a `VICTORY_BARRIER_DISJOINT_V3` value (`1|on|true`, case-insensitive).
+#[inline]
+pub fn parse_v3(value: Option<&str>) -> bool {
+    parse_v2(value)
+}
+
+#[cold]
+fn init_v3_enabled(slot: &AtomicU8) -> bool {
+    let on = parse_v3(std::env::var("VICTORY_BARRIER_DISJOINT_V3").ok().as_deref());
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
@@ -536,6 +564,13 @@ pub fn fields() -> Vec<(String, u64)> {
         out.push(("barrier_disjoint_v2_dropped".to_owned(), TOTALS.v2_dropped.load(Relaxed)));
         out.push((
             "barrier_disjoint_v2_dispatch_reads_unknown_rw".to_owned(),
+            TOTALS.dispatch_reads_unknown_rw.load(Relaxed),
+        ));
+    }
+    if v3_enabled() {
+        out.push(("barrier_disjoint_v3_dropped".to_owned(), TOTALS.dropped.load(Relaxed)));
+        out.push((
+            "barrier_disjoint_v3_dispatch_reads_unknown_rw".to_owned(),
             TOTALS.dispatch_reads_unknown_rw.load(Relaxed),
         ));
     }

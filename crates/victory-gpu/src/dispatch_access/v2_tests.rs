@@ -128,7 +128,7 @@ fn texture_uav_and_texture_srv_both_resolve_with_exact_console_ranges() {
     crate::descriptor::test_record(srv_at, crate::descriptor::View::Shader(tex_r as usize, None));
 
     let params = [(0u32, base)];
-    let proven = Proven::Exact { reads: vec![(0, 19)], writes: vec![(0, 18)] };
+    let proven = Proven::Exact { reads: vec![(0, 19)], root_reads: vec![], writes: vec![(0, 18)] };
     let access = resolve_proven(&params, &proven, Some(0x8000_0000)).expect("wide tex slots resolve");
     assert!(!access.reads_unknown);
     assert_eq!(&*access.writes, &[(w_ptr as u64, w_size.max(1))]);
@@ -190,10 +190,10 @@ fn dead_write_slot_bails_and_dead_read_slot_upgrades_to_reads_unknown() {
     let params = [(0u32, base)];
 
     // Dead write slot MUST bail!
-    assert!(resolve_proven(&params, &Proven::Exact { reads: vec![], writes: vec![(0, 0)] }, None).is_err());
+    assert!(resolve_proven(&params, &Proven::Exact { reads: vec![], root_reads: vec![], writes: vec![(0, 0)] }, None).is_err());
 
     // Dead read slot MUST upgrade to reads_unknown=true (sound)!
-    let a = resolve_proven(&params, &Proven::ReadOnlyExact { reads: vec![(0, 0)] }, None)
+    let a = resolve_proven(&params, &Proven::ReadOnlyExact { reads: vec![(0, 0)], root_reads: vec![] }, None)
         .expect("dead read slot upgrades soundly");
     assert!(a.reads_unknown);
     assert!(a.writes.is_empty());
@@ -268,4 +268,161 @@ fn real_gta6_shaders_prove_ro_heap_bug_and_wide_table_wins() {
     assert!(rw_heap_proved * 2 >= rw_heap_checked, "majority of rw_heap programs must prove exact writes");
     // Keep helper imports used cleanly on all configs.
     let _ = (table_param(0, 0), heap_param(1, 1));
+}
+
+#[test]
+fn v3_matches_v2_on_exact_textures_and_reuses_memo_and_arcs() {
+    let tex_w = crate::resource::test_texture_2d(64, 64, 28);
+    let tex_r = crate::resource::test_texture_2d(32, 32, 28);
+    let mut table = vec![0u8; 32 * 24];
+    let base = (table.as_mut_ptr() as u64 + 31) & !31;
+    let uav_at = base + 18 * 32;
+    let srv_at = base + 19 * 32;
+    crate::descriptor::test_record(uav_at, crate::descriptor::View::Unordered(tex_w as usize, 0, None));
+    crate::descriptor::test_record(srv_at, crate::descriptor::View::Shader(tex_r as usize, None));
+
+    let params = [(0u32, base)];
+    let proven = Proven::Exact { reads: vec![(0, 19)], root_reads: vec![], writes: vec![(0, 18)] };
+
+    super::super::v3::clear_memo_for_test();
+    let a_v2 = resolve_proven(&params, &proven, Some(0x8000_0000)).expect("v2");
+    let a_v3_miss = super::super::v3::resolve_proven_v3(&params, &proven, Some(0x8000_0000)).expect("v3 miss");
+    let a_v3_hit = super::super::v3::resolve_proven_v3(&params, &proven, Some(0x8000_0000)).expect("v3 hit");
+
+    assert_eq!(a_v2, a_v3_miss);
+    assert_eq!(a_v2, a_v3_hit);
+    assert!(std::sync::Arc::ptr_eq(&a_v3_miss.reads, &a_v3_hit.reads), "reads Arc reused on repeat dispatch");
+    assert!(std::sync::Arc::ptr_eq(&a_v3_miss.writes, &a_v3_hit.writes), "writes Arc reused on repeat dispatch");
+
+    // Release `tex_w`: `entry_frees` bumps, so V3 MUST detect the dead write slot and bail (never serve stale memo!).
+    let _ = crate::resource::test_release(tex_w);
+    assert!(super::super::v3::resolve_proven_v3(&params, &proven, Some(0x8000_0000)).is_err(),
+        "stale slot memo MUST invalidate on resource release!");
+
+    let _ = tex_r;
+}
+
+#[test]
+fn v3_dead_read_slot_and_unbound_root_read_upgrade_to_reads_unknown() {
+    let mut table = vec![0u8; 32 * 4];
+    let base = (table.as_mut_ptr() as u64 + 31) & !31;
+    let dead: [u32; 3] = [u32::from_le_bytes(*b"vVIE"), 0x00ff_ffff, 1];
+    // SAFETY: `base` is aligned inside `table`.
+    unsafe { (base as *mut [u32; 3]).write_unaligned(dead) };
+    let params = [(0u32, base)];
+
+    // Dead write slot MUST bail in V3.
+    assert!(super::super::v3::resolve_proven_v3(
+        &params,
+        &Proven::Exact { reads: vec![], root_reads: vec![], writes: vec![(0, 0)] },
+        None,
+    ).is_err());
+
+    // Dead read slot upgrades to reads_unknown.
+    let a = super::super::v3::resolve_proven_v3(
+        &params,
+        &Proven::ReadOnlyExact { reads: vec![(0, 0)], root_reads: vec![] },
+        None,
+    ).expect("dead read upgrades");
+    assert!(a.reads_unknown && a.writes.is_empty());
+
+    // Unbound RootType::Descriptor read slot upgrades to reads_unknown.
+    let b = super::super::v3::resolve_proven_v3(
+        &params,
+        &Proven::ReadOnlyExact { reads: vec![], root_reads: vec![7] },
+        None,
+    ).expect("unbound root read upgrades");
+    assert!(b.reads_unknown && b.writes.is_empty());
+
+    // Null RootType::Descriptor (0) reads nothing (pointer guard returns 0).
+    let c = super::super::v3::resolve_proven_v3(
+        &[(7u32, 0u64)],
+        &Proven::ReadOnlyExact { reads: vec![], root_reads: vec![7] },
+        None,
+    ).expect("null root read is exact empty");
+    assert!(!c.reads_unknown && c.reads.is_empty() && c.writes.is_empty());
+}
+
+#[test]
+fn v3_cpu_overhead_microbench_and_real_shader_coverage() {
+    let tex_w = crate::resource::test_texture_2d(64, 64, 28);
+    let tex_r = crate::resource::test_texture_2d(32, 32, 28);
+    let mut table = vec![0u8; 32 * 24];
+    let base = (table.as_mut_ptr() as u64 + 31) & !31;
+    crate::descriptor::test_record(base + 0 * 32, crate::descriptor::View::Constant(0x4000_0000, 256));
+    crate::descriptor::test_record(base + 1 * 32, crate::descriptor::View::Constant(0x4000_1000, 256));
+    crate::descriptor::test_record(base + 2 * 32, crate::descriptor::View::Constant(0x4000_2000, 256));
+    crate::descriptor::test_record(base + 18 * 32, crate::descriptor::View::Unordered(tex_w as usize, 0, None));
+    crate::descriptor::test_record(base + 19 * 32, crate::descriptor::View::Shader(tex_r as usize, None));
+
+    let params = [(0u32, base)];
+    let proven = Proven::Exact {
+        reads: vec![(0, 0), (0, 1), (0, 2), (0, 19)],
+        root_reads: vec![],
+        writes: vec![(0, 18)],
+    };
+    const ITERS: usize = 20_000;
+    let t2 = std::time::Instant::now();
+    for _ in 0..ITERS {
+        std::hint::black_box(resolve_proven(&params, &proven, Some(0x8000_0000)).unwrap());
+    }
+    let d2 = t2.elapsed();
+
+    super::super::v3::clear_memo_for_test();
+    let _ = super::super::v3::resolve_proven_v3(&params, &proven, Some(0x8000_0000)).unwrap();
+    let t3 = std::time::Instant::now();
+    for _ in 0..ITERS {
+        std::hint::black_box(super::super::v3::resolve_proven_v3(&params, &proven, Some(0x8000_0000)).unwrap());
+    }
+    let d3 = t3.elapsed();
+    eprintln!(
+        "microbench ({ITERS} dispatches, 5 slots): v2={:.1} ns/dispatch  v3={:.1} ns/dispatch  speedup={:.2}x",
+        d2.as_nanos() as f64 / ITERS as f64,
+        d3.as_nanos() as f64 / ITERS as f64,
+        d2.as_nanos() as f64 / d3.as_nanos().max(1) as f64,
+    );
+    let _ = (tex_w, tex_r);
+
+    // Compare V2 vs V3 proof coverage on real GTA VI compute shaders when present on disk.
+    let path = "/home/desu/.cache/victory/cache/native-index/shaders.rpf.containers";
+    let Ok(data) = std::fs::read(path) else { return };
+    if data.len() < 28 || &data[0..4] != b"VNCC" {
+        return;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
+    let u64_at = |o: usize| u64::from_le_bytes(data[o..o + 8].try_into().unwrap());
+    let count = u32_at(24) as usize;
+    let body = 28 + count * 20;
+
+    let (mut v2_exact, mut v2_heap_r, mut v2_unk) = (0usize, 0usize, 0usize);
+    let (mut v3_exact, mut v3_heap_r, mut v3_unk) = (0usize, 0usize, 0usize);
+    let mut sample = 0usize;
+    for i in (0..count).step_by(25) {
+        let e = 28 + i * 20;
+        let start = body + u64_at(e + 8) as usize;
+        let len = u32_at(e + 16) as usize;
+        let Some(bytes) = data.get(start..start + len) else { continue };
+        let Ok(c) = victory_shader::Container::parse(bytes) else { continue };
+        let Some(part) = c.part(victory_shader::FourCC::DXIL) else { continue };
+        let Ok(progs) = victory_shader::native::native_programs(part.data) else { continue };
+        let Some(p) = progs.iter().find(|p| p.stage == HwStage::Cs) else { continue };
+        sample += 1;
+        match prove_program(p) {
+            Proven::Exact { .. } | Proven::ReadOnlyExact { .. } => v2_exact += 1,
+            Proven::ExactWritesHeapReads { .. } | Proven::ReadOnlyHeap => v2_heap_r += 1,
+            Proven::Unknown => v2_unk += 1,
+        }
+        match super::prove::prove_program_v3(p) {
+            Proven::Exact { .. } | Proven::ReadOnlyExact { .. } => v3_exact += 1,
+            Proven::ExactWritesHeapReads { .. } | Proven::ReadOnlyHeap => v3_heap_r += 1,
+            Proven::Unknown => v3_unk += 1,
+        }
+    }
+    eprintln!(
+        "real_gta6_v2_vs_v3 (sample={sample}): \
+         v2 exact={v2_exact} heap_r={v2_heap_r} unk={v2_unk} | \
+         v3 exact={v3_exact} heap_r={v3_heap_r} unk={v3_unk}"
+    );
+    assert!(v3_exact > v2_exact, "V3 must prove strictly more exact programs than V2");
+    assert!(v3_unk < v2_unk, "V3 must eliminate false raw_write unknowns");
 }
