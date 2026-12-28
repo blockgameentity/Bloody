@@ -59,7 +59,7 @@ pub(crate) fn record_begin_target(
     // Title barriers recorded after the attachment transitions, before the pass begins.
     front: Vec<crate::command::Barrier>,
 ) -> Vec<usize> {
-    record_begin_target_prepared(
+    let (skipped, _) = record_begin_target_prepared(
         command,
         commands,
         stream_cmds,
@@ -74,7 +74,8 @@ pub(crate) fn record_begin_target(
         front,
         |_| Ok(()),
     )
-    .unwrap_or_default()
+    .unwrap_or_default();
+    skipped
 }
 
 /// Hands the transitions of the pass that just ended to the pending set.
@@ -116,7 +117,7 @@ pub(super) fn record_begin_target_prepared(
     coalesce: bool,
     front: Vec<crate::command::Barrier>,
     mut before_begin: impl FnMut(&CommandBuffer<'_>) -> Result<(), String>,
-) -> Result<Vec<usize>, String> {
+) -> Result<(Vec<usize>, bool), String> {
     let Command::BeginTarget {
         color,
         depth,
@@ -124,7 +125,7 @@ pub(super) fn record_begin_target_prepared(
         clear,
     } = command
     else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let (barriers, color_from, depth_from, mut fused) = match prepared {
         Some(p) => p,
@@ -193,6 +194,7 @@ pub(super) fn record_begin_target_prepared(
                 .iter()
                 .all(|b| matches!(b, crate::command::Barrier::Image { src, .. } if src.is_empty()))
         };
+    let front_merged = merge_front && !barriers.is_empty();
     pending.push(commands, barriers, coalesce);
     if merge_front {
         pending.push(commands, front, coalesce);
@@ -237,5 +239,5 @@ pub(super) fn record_begin_target_prepared(
         },
     );
     commands.begin_rendering_loads_split(&views, depth_view, *extent, &clears);
-    Ok(fused.skipped_indices)
+    Ok((fused.skipped_indices, front_merged))
 }

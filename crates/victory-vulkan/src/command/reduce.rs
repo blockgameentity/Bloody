@@ -104,6 +104,9 @@ pub(super) fn same_layout_images_tight(
         }
         if tight && super::barrier_tight::is_cross_stage_r2r_image(img) {
             super::barrier_tight::note_r2r_img_dropped(1);
+            if super::barrier_tight_v2::enabled() {
+                super::barrier_tight_v2::note_r2r_img_dropped(1);
+            }
             return false;
         }
         // Same-stage concrete read-to-read with no layout transition or queue transfer is a no-op.

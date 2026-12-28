@@ -370,7 +370,7 @@ pub(crate) fn is_scoped_compute_barrier(b: &Barrier) -> bool {
 
 /// Stats fields exported into `gpu-stats-*.json` via `barrier_census::fields`.
 pub(crate) fn fields() -> Vec<(String, u64)> {
-    [
+    let mut out: Vec<(String, u64)> = [
         ("barrier_tight_r2r_img_dropped", &R2R_IMG_DROPPED),
         ("barrier_tight_mem_merged", &MEM_MERGED),
         ("barrier_tight_mem_subsumed", &MEM_SUBSUMED),
@@ -381,7 +381,9 @@ pub(crate) fn fields() -> Vec<(String, u64)> {
     ]
     .into_iter()
     .map(|(n, c)| (n.to_owned(), c.load(Relaxed)))
-    .collect()
+    .collect();
+    out.extend(super::barrier_tight_v2::fields());
+    out
 }
 
 #[cfg(test)]

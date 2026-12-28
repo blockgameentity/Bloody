@@ -108,6 +108,13 @@ impl LazyPost {
         true
     }
 
+    /// Records that a previously taken `POST` was in fact merged into a
+    /// pass-opening attachment barrier (`BeginTarget` `merge_front`).
+    #[inline]
+    pub(crate) fn record_merged(&self) {
+        POST_MERGED.fetch_add(1, Relaxed);
+    }
+
     /// Called at stream end: any unconsumed `POST` has no redirected reader in this stream.
     #[inline]
     pub(crate) fn finish(&mut self) {

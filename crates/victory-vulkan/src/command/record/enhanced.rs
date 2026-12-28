@@ -194,7 +194,7 @@ pub fn enhanced_memory_barrier_info(barriers: &[[u32; 4]]) -> (Option<Barrier>, 
     let (barrier, widened) = enhanced_memory_barrier_full(
         barriers,
         drop_r2r_enabled(),
-        sync_none_enabled(),
+        sync_none_enabled() || super::super::barrier_tight_v2::enabled(),
         super::super::indirect_exact::indirect_read_exact_enabled(),
     );
     let counted = widened && super::super::indirect_exact::indirect_census_enabled();
@@ -235,7 +235,7 @@ pub(super) fn enhanced_memory_barrier_opts(
 
 /// Innermost form of [`enhanced_memory_barrier_info`] taking all barrier switches.
 /// Returns `(barrier, widened_without_indirect_bit)`.
-pub(super) fn enhanced_memory_barrier_full(
+pub(crate) fn enhanced_memory_barrier_full(
     barriers: &[[u32; 4]],
     drop_cross_r2r: bool,
     sync_none: bool,
@@ -337,6 +337,9 @@ pub(super) fn enhanced_memory_barrier_full(
         if any_whole && !any_half {
             let narrower = !src_stage.contains(half_src) || !dst_stage.contains(half_dst);
             crate::barrier_ask::note_sync_none(half_reads, narrower);
+            if super::super::barrier_tight_v2::enabled() {
+                super::super::barrier_tight_v2::note_sync_none_dropped(half_reads);
+            }
         } else {
             src_stage |= half_src;
             dst_stage |= half_dst;

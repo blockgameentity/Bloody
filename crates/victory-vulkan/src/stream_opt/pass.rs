@@ -63,6 +63,14 @@ impl PendingBarriers {
         self.barriers.is_empty()
     }
 
+    /// Whether every queued barrier has zero interaction with an indirect clamp
+    /// compute pass and may remain pending across it (`VICTORY_BARRIER_TIGHT_V2`).
+    pub(crate) fn can_hold_across_clamp(&self) -> bool {
+        self.barriers
+            .iter()
+            .all(crate::command::barrier_tight_v2::can_hold_across_clamp)
+    }
+
     /// Pushes `next` into the pending batch. If an image already has a pending
     /// transition whose `to == next.from` and same `aspect` (zero GPU work ran
     /// in between!), collapses the two transitions in place (e.g.

@@ -294,8 +294,17 @@ impl<'p> Replay<'p> {
             (Some((p, coalesce)), pre) => {
                 if let Some(pre) = pre {
                     p.push_slice(commands, &[pre], *coalesce);
+                    p.flush(commands);
+                } else if crate::command::barrier_tight_v2::enabled()
+                    && !p.is_empty()
+                    && p.can_hold_across_clamp()
+                {
+                    // Zero interaction with the clamp pass: keep pending barriers
+                    // so `clamp.POST` merges into them into one `vkCmdPipelineBarrier2`.
+                    crate::command::barrier_tight_v2::note_clamp_pre_held_pending();
+                } else {
+                    p.flush(commands);
                 }
-                p.flush(commands);
             }
             (None, Some(pre)) => commands.barrier(&[pre]),
             (None, None) => {}
@@ -312,6 +321,12 @@ impl<'p> Replay<'p> {
     #[inline]
     pub fn take_lazy_post(&mut self, merged: bool) -> bool {
         self.lazy_post.take_for(merged)
+    }
+
+    /// Records that a taken `POST` was merged into `BeginTarget`'s pass-open barrier.
+    #[inline]
+    pub fn note_post_merged(&self) {
+        self.lazy_post.record_merged();
     }
 
     /// Whether `VICTORY_CLAMP_LAZY_POST=1` is active (caller must not assume `POST` ran in `run`).

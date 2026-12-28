@@ -94,7 +94,8 @@ pub(crate) fn merge(
     may_write: &dyn Fn(u64) -> bool,
     through_null: bool,
 ) {
-    merge_with(plan, commands, mode, may_write, through_null, super::switches::pre_tight());
+    let tight = super::switches::pre_tight() || crate::command::barrier_tight_v2::enabled();
+    merge_with(plan, commands, mode, may_write, through_null, tight);
 }
 
 pub(crate) fn merge_with(
@@ -257,6 +258,7 @@ pub(crate) fn merge_with(
             | Command::CopyImage { .. }
             | Command::ClearColorImage { .. }
             | Command::BeginRendering { .. }
+            | Command::WriteTimestamp { .. }
                 if tight =>
             {
                 saw_tight = true;

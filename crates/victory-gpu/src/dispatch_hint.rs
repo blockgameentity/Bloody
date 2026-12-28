@@ -93,7 +93,7 @@ fn init_hint_mode(cell: &std::sync::atomic::AtomicU8) -> u8 {
     if enabled() {
         m |= HINT_ENABLED;
     }
-    if victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off {
+    if victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off {
         m |= HINT_RANGES;
     }
     cell.store(m, std::sync::atomic::Ordering::Relaxed);

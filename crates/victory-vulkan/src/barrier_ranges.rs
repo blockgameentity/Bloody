@@ -64,10 +64,28 @@ pub fn parse(value: Option<&str>) -> Mode {
     }
 }
 
-/// The mode of this process.
+/// The mode of this process (explicit `VICTORY_BARRIER_RANGES` value).
 pub fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| parse(std::env::var("VICTORY_BARRIER_RANGES").ok().as_deref()))
+}
+
+/// Active mode including `VICTORY_BARRIER_TIGHT_V2=1` (explicit
+/// `VICTORY_BARRIER_RANGES=0|off|census` still wins).
+#[inline]
+pub fn active_mode() -> Mode {
+    let explicit = mode();
+    if explicit != Mode::Off {
+        return explicit;
+    }
+    if crate::command::barrier_tight_v2::enabled()
+        && !std::env::var("VICTORY_BARRIER_RANGES")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    {
+        Mode::On
+    } else {
+        Mode::Off
+    }
 }
 
 /// Everything one dispatch reads and writes, as sorted disjoint byte ranges of title memory.
@@ -295,14 +313,30 @@ fn verdict(before: &Summary, seg: &Summary) -> Verdict {
 /// `Barrier::Memory` entries only (or, under `VICTORY_BARRIER_TIGHT=1`, compute-only
 /// `Barrier::MemoryScoped` entries as well).
 pub fn is_judged(command: &Command) -> bool {
-    is_judged_with(command, crate::command::barrier_tight::enabled())
+    is_judged_v2(
+        command,
+        crate::command::barrier_tight::enabled(),
+        crate::command::barrier_tight_v2::enabled(),
+    )
 }
 
 pub(crate) fn is_judged_with(command: &Command, tight: bool) -> bool {
+    is_judged_v2(command, tight, false)
+}
+
+pub(crate) fn is_judged_v2(command: &Command, tight: bool, tight_v2: bool) -> bool {
+    let has_mem = |b: &[Barrier]| {
+        b.iter().any(|e| {
+            (matches!(e, Barrier::Memory { .. }) && crate::stream_opt::is_generic_memory_barrier(e))
+                || ((tight || tight_v2) && crate::command::barrier_tight::is_scoped_compute_barrier(e))
+        })
+    };
     matches!(command, Command::Barrier(b) if !b.is_empty()
+        && has_mem(b)
         && b.iter().all(|e| {
             (matches!(e, Barrier::Memory { .. }) && crate::stream_opt::is_generic_memory_barrier(e))
-                || (tight && crate::command::barrier_tight::is_scoped_compute_barrier(e))
+                || ((tight || tight_v2) && crate::command::barrier_tight::is_scoped_compute_barrier(e))
+                || (tight_v2 && crate::command::barrier_tight_v2::is_droppable_r2r_image_barrier(e))
         }))
 }
 
@@ -367,13 +401,27 @@ fn settle(plan: &mut Plan, p: usize, last: bool, before: &mut Summary, seg: &mut
 /// The plan for `commands`; `enabled(command, index)` says whether the recorder records a command
 /// at all (`crate::bisect`).
 pub fn plan(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Plan {
-    plan_with(commands, enabled, crate::command::barrier_tight::enabled())
+    plan_v2(
+        commands,
+        enabled,
+        crate::command::barrier_tight::enabled(),
+        crate::command::barrier_tight_v2::enabled(),
+    )
 }
 
 pub(crate) fn plan_with(
     commands: &[Command],
     enabled: impl Fn(&Command, usize) -> bool,
     tight: bool,
+) -> Plan {
+    plan_v2(commands, enabled, tight, false)
+}
+
+pub(crate) fn plan_v2(
+    commands: &[Command],
+    enabled: impl Fn(&Command, usize) -> bool,
+    tight: bool,
+    tight_v2: bool,
 ) -> Plan {
     let mut plan = Plan::default();
     let mut before = Summary::initial();
@@ -390,19 +438,25 @@ pub(crate) fn plan_with(
             hint = Some(h.access.as_ref());
             continue;
         }
-        if crate::stream_opt::is_pure_state(command) || matches!(command, Command::Barrier(b) if b.is_empty()) {
+        if crate::stream_opt::is_pure_state(command)
+            || (tight_v2 && matches!(command, Command::WriteTimestamp { .. }))
+            || matches!(command, Command::Barrier(b) if b.is_empty())
+        {
             continue;
         }
-        if is_judged_with(command, tight) {
+        if is_judged_v2(command, tight, tight_v2) {
             hint = None;
             if let Some(p) = candidate.replace(index) {
                 let prev_len = plan.dropped.len();
                 settle(&mut plan, p, false, &mut before, &mut seg);
-                if tight && candidate_scoped && plan.dropped.len() > prev_len {
+                if (tight || tight_v2) && candidate_scoped && plan.dropped.len() > prev_len {
                     crate::command::barrier_tight::note_scoped_ranges_dropped(1);
+                    if tight_v2 {
+                        crate::command::barrier_tight_v2::note_scoped_ranges_dropped(1);
+                    }
                 }
             }
-            candidate_scoped = !is_judged_with(command, false);
+            candidate_scoped = !is_judged_v2(command, false, false);
             continue;
         }
         let side = if candidate.is_some() { &mut seg } else { &mut before };
@@ -426,8 +480,11 @@ pub(crate) fn plan_with(
     if let Some(p) = candidate {
         let prev_len = plan.dropped.len();
         settle(&mut plan, p, true, &mut before, &mut seg);
-        if tight && candidate_scoped && plan.dropped.len() > prev_len {
+        if (tight || tight_v2) && candidate_scoped && plan.dropped.len() > prev_len {
             crate::command::barrier_tight::note_scoped_ranges_dropped(1);
+            if tight_v2 {
+                crate::command::barrier_tight_v2::note_scoped_ranges_dropped(1);
+            }
         }
     }
     plan
@@ -435,7 +492,7 @@ pub(crate) fn plan_with(
 
 /// The plan for a stream, when the switch is on: counted into the process totals.
 pub fn plan_for(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Option<Plan> {
-    let mode = mode();
+    let mode = active_mode();
     if mode == Mode::Off {
         return None;
     }
@@ -473,7 +530,7 @@ static TOTALS: Totals = Totals {
 /// The totals as `(name, value)` fields of the stats file (`barrier_ranges_*`); nothing when the
 /// switch is off.
 pub fn fields() -> Vec<(String, u64)> {
-    if mode() == Mode::Off {
+    if active_mode() == Mode::Off {
         return Vec::new();
     }
     let mut out = vec![

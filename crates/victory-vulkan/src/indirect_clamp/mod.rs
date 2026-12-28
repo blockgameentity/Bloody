@@ -64,6 +64,8 @@ pub mod writes;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
+pub(crate) use hoist::merge_with;
+#[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
 mod tests_null;

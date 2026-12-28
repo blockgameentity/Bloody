@@ -1048,6 +1048,22 @@ impl Stream {
                     crate::barrier_census::clamp_post();
                     ledger.issued(&crate::indirect_clamp::POST);
                 }
+                if let Command::CopyImageToBuffer(copy) = command
+                    && crate::command::barrier_tight_v2::enabled()
+                {
+                    if redirected.is_some()
+                        && clamp.take_lazy_post(!pending.is_empty())
+                    {
+                        pending.push_slice(commands, &[crate::indirect_clamp::POST], coalesce);
+                        crate::barrier_census::clamp_post();
+                        ledger.issued(&crate::indirect_clamp::POST);
+                    }
+                    crate::copy_memory::record_to_buffer_into(commands, copy, &mut pending, coalesce);
+                    dirty = dirty.union(crate::stream_opt::command_work_stages(command));
+                    domains.note_command(command);
+                    ledger.command(command, null_binds.drops(command));
+                    continue;
+                }
                 if !commands.pass_is_open()
                     && let Some(b) = indirect_exact.before_work(command, redirected.is_some(), &mut ledger)
                 {
@@ -1258,7 +1274,9 @@ impl Stream {
                 {
                     crate::stream_opt::coalesce_one(&mut front, b);
                 }
-                if clamp.take_lazy_post(!front.is_empty() || !pending.is_empty()) {
+                let post_already_merged = !front.is_empty() || !pending.is_empty();
+                let took_lazy_post = clamp.take_lazy_post(post_already_merged);
+                if took_lazy_post {
                     crate::stream_opt::coalesce_one(&mut front, crate::indirect_clamp::POST);
                     crate::barrier_census::clamp_post();
                     ledger.issued(&crate::indirect_clamp::POST);
@@ -1267,7 +1285,7 @@ impl Stream {
                     early_clamps.push(batch_idx);
                     crate::title_barrier::note_before_pass_clamp();
                 }
-                skipped_clears = record_begin_target_prepared(
+                let (skips, front_merged) = record_begin_target_prepared(
                     command,
                     commands,
                     &self.commands,
@@ -1300,6 +1318,10 @@ impl Stream {
                         Ok(())
                     },
                 )?;
+                skipped_clears = skips;
+                if took_lazy_post && !post_already_merged && front_merged {
+                    clamp.note_post_merged();
+                }
                 ledger.graphics();
                 crate::title_barrier::merge_skips(&mut skipped_clears, &early);
                 skip_cursor = 0;
@@ -1429,11 +1451,23 @@ impl Stream {
             if needs_pass {
                 has_draw_in_pass = true;
             }
-            if !crate::stream_opt::is_pure_state(command) && !commands.pass_is_open() {
+            let tight_v2 = crate::command::barrier_tight_v2::enabled();
+            let non_flushing = if tight_v2 {
+                crate::command::barrier_tight_v2::is_non_flushing_state(command)
+            } else {
+                crate::stream_opt::is_pure_state(command)
+            };
+            if !non_flushing && !commands.pass_is_open() {
                 if let Some(b) = indirect_exact.before_work(command, redirected.is_some(), &mut ledger) {
                     pending.push_slice(commands, &[b], coalesce);
                 }
                 pending.flush(commands);
+            } else if tight_v2
+                && matches!(command, Command::WriteTimestamp { .. })
+                && !pending.is_empty()
+                && !commands.pass_is_open()
+            {
+                crate::command::barrier_tight_v2::note_timestamp_kept_pending();
             }
             match command {
                 Command::BindPipeline {
@@ -1511,10 +1545,12 @@ impl Stream {
             ) {
                 crate::target_layout::note_compute_dispatch();
             }
-            dirty = dirty.union(crate::stream_opt::command_work_stages(command));
-            domains.note_command(command);
-            null_binds.note(command);
-            ledger.command(command, null_binds.drops(command));
+            if !(tight_v2 && matches!(command, Command::WriteTimestamp { .. })) {
+                dirty = dirty.union(crate::stream_opt::command_work_stages(command));
+                domains.note_command(command);
+                null_binds.note(command);
+                ledger.command(command, null_binds.drops(command));
+            }
             match command {
                 Command::BindPipeline {
                     point: vk::PipelineBindPoint::GRAPHICS,

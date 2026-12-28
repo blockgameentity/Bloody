@@ -20,12 +20,25 @@ fn expanded_access_covers(sup: vk::AccessFlags2, sub: vk::AccessFlags2) -> bool 
 /// `(src_stage_mask, dst_stage_mask)` (including batches > 16), and drops any entry
 /// covered on all four expanded masks by a single witness.
 pub(super) fn reduce_memory_barriers(memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>) {
-    reduce_memory_barriers_with(memory, super::super::barrier_tight::enabled());
+    reduce_memory_barriers_v2(
+        memory,
+        super::super::barrier_tight::enabled(),
+        super::super::barrier_tight_v2::enabled(),
+    );
 }
 
+#[cfg(test)]
 pub(crate) fn reduce_memory_barriers_with(
     memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
     tight: bool,
+) {
+    reduce_memory_barriers_v2(memory, tight, false);
+}
+
+pub(crate) fn reduce_memory_barriers_v2(
+    memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
+    tight: bool,
+    tight_v2: bool,
 ) {
     if memory.is_empty() {
         return;
@@ -68,7 +81,7 @@ pub(crate) fn reduce_memory_barriers_with(
         }
         i += 1;
     }
-    let max_subsume = if tight {
+    let max_subsume = if tight || tight_v2 {
         super::super::barrier_tight::MAX_SUBSUME_LEN
     } else {
         64
@@ -97,8 +110,13 @@ pub(crate) fn reduce_memory_barriers_with(
         if tight && subsumed > 0 {
             super::super::barrier_tight::note_mem_subsumed(subsumed);
         }
+        if tight_v2 && subsumed > 0 {
+            super::super::barrier_tight_v2::note_mem_subsumed(subsumed);
+        }
     }
-    if tight {
+    if tight_v2 {
+        super::super::barrier_tight_v2::merge_memory_same_side_v2(memory);
+    } else if tight {
         super::super::barrier_tight::merge_memory_same_side(memory);
     }
 }
