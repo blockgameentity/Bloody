@@ -16,6 +16,7 @@ pub(crate) static OWNS_GEN_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomi
 
 const TILE_SLOTS: usize = 8;
 const MISS_SLOTS: usize = 64;
+const MISS_SLOTS_V2: usize = 1024;
 const REQUESTED_BIT: u64 = 1 << 63;
 
 #[derive(Clone, Copy)]
@@ -61,6 +62,10 @@ struct StampCache {
     tile_next: usize,
     misses: [MissEntry; MISS_SLOTS],
     last_miss: LastMiss,
+    /// Lazy 1,024-slot cache used only when `VICTORY_TABLE_STAMP_V2=1`, keyed on
+    /// `promote::front_epoch()` so unrelated tile-map remaps do not wipe it.
+    misses_v2: Option<Box<[MissEntry]>>,
+    last_miss_v2: LastMiss,
 }
 
 impl StampCache {
@@ -71,6 +76,8 @@ impl StampCache {
             tile_next: 0,
             misses: [MissEntry::EMPTY; MISS_SLOTS],
             last_miss: LastMiss::EMPTY,
+            misses_v2: None,
+            last_miss_v2: LastMiss::EMPTY,
         }))
     }
 
@@ -155,11 +162,54 @@ impl StampCache {
             *slot = MissEntry { page, tiles_gen, frame_tagged, skip_epoch };
         }
     }
+    #[inline]
+    fn miss_hit_page_v2(&self, page: u64, front_epoch: u64, frame: u64) -> bool {
+        let Some(tab) = self.misses_v2.as_deref() else { return false };
+        let e = tab[miss_slot_v2(page)];
+        if e.page != page || e.tiles_gen != front_epoch || e.frame_tagged != (frame | REQUESTED_BIT) {
+            return false;
+        }
+        e.skip_epoch == 0 || (fast::fast_enabled() && e.skip_epoch == fast::skip_epoch())
+    }
+
+    #[inline]
+    fn miss_hit_last_v2(&self, address: u64, want: u64, front_epoch: u64, frame: u64) -> bool {
+        let l = self.last_miss_v2;
+        if l.address != address || l.want != want || l.tiles_gen != front_epoch || l.frame_tagged != (frame | REQUESTED_BIT) {
+            return false;
+        }
+        l.skip_epoch == 0 || (fast::fast_enabled() && l.skip_epoch == fast::skip_epoch())
+    }
+
+    #[inline]
+    fn record_miss_v2(
+        &mut self,
+        address: u64,
+        want: u64,
+        front_epoch: u64,
+        single_page: bool,
+        page: u64,
+        frame_tagged: u64,
+        skip_epoch: u64,
+    ) {
+        self.last_miss_v2 = LastMiss { address, want, tiles_gen: front_epoch, frame_tagged, skip_epoch };
+        if single_page {
+            let tab = self
+                .misses_v2
+                .get_or_insert_with(|| vec![MissEntry::EMPTY; MISS_SLOTS_V2].into_boxed_slice());
+            tab[miss_slot_v2(page)] = MissEntry { page, tiles_gen: front_epoch, frame_tagged, skip_epoch };
+        }
+    }
 }
 
 #[inline]
 fn miss_slot(page: u64) -> usize {
     (((page >> 16).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 58) as usize
+}
+
+#[inline]
+fn miss_slot_v2(page: u64) -> usize {
+    (((page >> 16).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 54) as usize
 }
 
 thread_local! {
@@ -264,13 +314,45 @@ pub(crate) fn maybe_request_promote(address: u64, byte_size: u64) {
         return;
     }
     let want = byte_size.max(1);
-    let tiles_gen = TILES_GEN.load(Acquire);
-    let tiles_even = tiles_gen & 1 == 0;
     let start_page = address & !(GRANULE - 1);
     let single_page = address
         .checked_add(want)
         .is_some_and(|end| (end.saturating_sub(1) & !(GRANULE - 1)) == start_page);
     let frame = crate::frame::current();
+    if crate::list::table_stamp_v2::enabled() {
+        let front_epoch = promote::front_epoch();
+        let already = STAMP_CACHE.with(|c| {
+            let Some(cell) = c.get() else { return false };
+            let cache = cell.borrow();
+            (single_page && cache.miss_hit_page_v2(start_page, front_epoch, frame))
+                || cache.miss_hit_last_v2(address, want, front_epoch, frame)
+        });
+        if already {
+            return;
+        }
+        let skip_epoch = if let Some(epoch) = skip_cached_epoch(address, want) {
+            epoch
+        } else {
+            promote::request(address, want);
+            0
+        };
+        if promote::front_epoch() == front_epoch {
+            STAMP_CACHE.with(|c| {
+                c.get_or_init(StampCache::new).borrow_mut().record_miss_v2(
+                    address,
+                    want,
+                    front_epoch,
+                    single_page,
+                    start_page,
+                    frame | REQUESTED_BIT,
+                    skip_epoch,
+                );
+            });
+        }
+        return;
+    }
+    let tiles_gen = TILES_GEN.load(Acquire);
+    let tiles_even = tiles_gen & 1 == 0;
     if tiles_even {
         let already = STAMP_CACHE.with(|c| {
             let Some(cell) = c.get() else { return false };
@@ -452,6 +534,29 @@ mod tests {
         c.record_miss(multi, 0x2_0000, 4, false, multi, 7 | REQUESTED_BIT, 0);
         assert!(c.miss_hit_last(multi, 0x2_0000, 4, false, 7));
         assert!(!c.miss_hit_last(multi, 0x3_0000, 4, false, 7));
+    }
+
+    #[test]
+    fn stamp_cache_v2_holds_512_pages_across_tiles_gen_and_invalidates_on_epoch_or_frame() {
+        let cell = StampCache::new();
+        let mut c = cell.borrow_mut();
+        let front_epoch = (1u64 << 63) | 5;
+        for i in 0..512u64 {
+            let page = 0x100_0000 + i * GRANULE;
+            c.record_miss_v2(page, 64, front_epoch, true, page, 9 | REQUESTED_BIT, 0);
+        }
+        for i in 0..512u64 {
+            let page = 0x100_0000 + i * GRANULE;
+            assert!(c.miss_hit_page_v2(page, front_epoch, 9), "page {i} must hit 1024-slot misses_v2");
+            assert!(!c.miss_hit_page_v2(page, front_epoch + 1, 9), "answers_shortened epoch bump must miss");
+            assert!(!c.miss_hit_page_v2(page, front_epoch, 10), "new frame must miss");
+        }
+        // Multi-page last_miss_v2 is isolated from legacy last_miss.
+        let multi = 0x800_0000u64;
+        c.record_miss_v2(multi, 0x2_0000, front_epoch, false, multi, 9 | REQUESTED_BIT, 0);
+        assert!(c.miss_hit_last_v2(multi, 0x2_0000, front_epoch, 9));
+        assert!(!c.miss_hit_last_v2(multi, 0x2_0000, front_epoch + 1, 9));
+        assert!(!c.miss_hit_last(multi, 0x2_0000, front_epoch, false, 9));
     }
 }
 

@@ -255,7 +255,7 @@ pub(super) fn clear_unowned_cache() {
 /// Caches negative answers per `(target, want, tiles_gen)` while `tiles_gen` is even,
 /// avoiding `arc_swap` + `EytzRanges::overlaps_one` on repeated `revalidate_host` calls.
 #[inline]
-fn owns_none_cached(target: u64, want: u64) -> bool {
+pub(super) fn owns_none_cached(target: u64, want: u64) -> bool {
     if want == 0 || !vram_tiles::enabled() {
         return true;
     }
@@ -338,6 +338,39 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
     }
     renew(s, w, m, gens);
     count(C::HostRevalidated);
+    true
+}
+
+/// Inline scoped-retire validation for `VICTORY_TABLE_STAMP_V2=1` batch scans.
+///
+/// Matches the `retire_scoped` fast path of [`revalidate_host`]: caller MUST have loaded
+/// `cur_gens` with `Acquire` before invoking this so `retired::unchanged_since` strictly
+/// happens-after `cur_gens` was sampled.
+#[inline]
+pub(super) fn renew_scoped_batch(
+    target: u64,
+    size: u32,
+    full: u32,
+    dev: u64,
+    gens: u64,
+    has_keys: bool,
+) -> bool {
+    let full_len = if full == 0 { size } else { full };
+    if gens == u64::MAX || size != full_len || dev == 0 || dev == target || !host_on() {
+        return false;
+    }
+    let len = u64::from(full_len);
+    let want = len.max(1);
+    if !super::retired::enabled()
+        || !super::retired::unchanged_since(target, want, gens)
+        || vram_tiles::is_window_bda(dev)
+        || !owns_none_cached(target, want)
+    {
+        return false;
+    }
+    if !has_keys {
+        vram_tiles::maybe_request_promote(target, len);
+    }
     true
 }
 

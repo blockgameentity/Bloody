@@ -91,7 +91,8 @@ pub struct RecordedTex {
 
 /// Action bits packed in the high bits of `out_renew_ptr` entries returned by
 /// [`BloodStampMemo::scan_batch_record_fast_raw`].
-pub const RENEW_SLOT_MASK: u32 = (1 << 29) - 1;
+pub const RENEW_SLOT_MASK: u32 = (1 << 28) - 1;
+pub const RENEW_GENS: u32 = 1 << 28;
 pub const RENEW_FRAME_SHARED: u32 = 1 << 29;
 pub const RENEW_TILE: u32 = 1 << 30;
 pub const RENEW_FRAME_REFRESH: u32 = 1 << 31;
@@ -119,6 +120,7 @@ pub struct ScanStats {
     pub tex_count: usize,
     pub renew_count: usize,
     pub tile_revalidated: u64,
+    pub retire_scoped: u64,
     pub frame_refreshed: u64,
     pub frame_shared: u64,
 }

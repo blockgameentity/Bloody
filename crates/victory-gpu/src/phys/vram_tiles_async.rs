@@ -459,6 +459,12 @@ pub(super) fn enabled() -> bool {
     }
 }
 
+/// Current epoch for the per-thread promote-request front table.
+#[inline]
+pub(super) fn front_epoch() -> u64 {
+    front::epoch()
+}
+
 /// Queues `[address, address + span)` for promotion; never waits.
 pub(super) fn request(address: u64, span: u64) {
     let (lo, hi) = pages(address, span);

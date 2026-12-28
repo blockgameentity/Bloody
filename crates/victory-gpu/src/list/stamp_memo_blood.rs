@@ -12,7 +12,7 @@ use victory_blood::stamp_memo::{
     BloodStampMemo, CFG_DIRTY_ANY, CFG_DIRTY_FILTER, CFG_KIND0_ON, CFG_LIVE_VULKAN,
     CFG_RECORDING, CFG_TABLE_ALIGNED, CFG_TITLE_FAST, CFG_TRACK_UNINDEXED, CFG_TRANS_ON, FLAG_HAS_KEY1,
     FLAG_HAS_KEYS, FLAG_HAS_OWNER, FLAG_HAS_TARGET, FLAG_HAS_TILE, FLAG_KIND0, FLAG_TEX_NZ,
-    FLAG_VOLATILE, FrameRenewal, RENEW_FRAME_REFRESH, RENEW_FRAME_SHARED, RENEW_SLOT_MASK,
+    FLAG_VOLATILE, FrameRenewal, RENEW_FRAME_REFRESH, RENEW_FRAME_SHARED, RENEW_GENS, RENEW_SLOT_MASK,
     RENEW_TILE, RecordedTex, ScanParams, ScanStats, StampCold, StampHot, record_key,
 };
 
@@ -659,58 +659,97 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
         let table = &mut tls.memo;
         let tex_buf = &mut tls.tex_scratch;
         let renew_buf = &mut tls.renew_scratch;
+        let reval_tile = |target: u64, size: u64, dev: u64| {
+            crate::phys::vram_tiles::device_address_for(target, size) == Some(dev)
+        };
+        let renew_frame = |h: &StampHot, c: &StampCold, cur_frame: u64| {
+            let keys = [c.key0 as usize, c.key1 as usize];
+            let volatile = (h.flags & FLAG_VOLATILE) != 0;
+            if super::refresh_keys(volatile, keys) {
+                FrameRenewal::Refresh
+            } else if super::frame_share::matches_shared_raw(
+                [h.key as u32, (h.key >> 32) as u32],
+                cur_frame,
+                h.frees,
+                keys,
+                [h.epoch0, h.epoch1],
+                (h.flags & FLAG_HAS_TARGET) != 0,
+                h.target,
+                h.dev,
+                h.gens,
+                h.size,
+                h.word6,
+                volatile,
+                c.tex,
+                c.owner_note,
+                c.full,
+            ) {
+                FrameRenewal::Shared
+            } else {
+                FrameRenewal::None
+            }
+        };
         // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
-        let stats = unsafe {
-            table.scan_batch_record_fast_skip_raw(
-                crate::descriptor::frees_ptr(),
-                super::super::table_shared::key_epochs_ptr(),
-                ctx.dirty_bits_ptr,
-                super::unindexed::unindexed_bits_ptr(),
-                ctx.tb_ptr,
-                ctx.tb_len,
-                table_host as *const u32,
-                n_slots,
-                &ctx.params,
-                out_slow_ptr,
-                out_slow_cap,
-                tex_buf.as_mut_ptr(),
-                tex_buf.len(),
-                renew_buf.as_mut_ptr(),
-                renew_buf.len(),
-                skip_done,
-                use_reval,
-                |target: u64, size: u64, dev: u64| {
-                    crate::phys::vram_tiles::device_address_for(target, size) == Some(dev)
-                },
-                use_frame,
-                |h: &StampHot, c: &StampCold, cur_frame: u64| {
-                    let keys = [c.key0 as usize, c.key1 as usize];
-                    let volatile = (h.flags & FLAG_VOLATILE) != 0;
-                    if super::refresh_keys(volatile, keys) {
-                        FrameRenewal::Refresh
-                    } else if super::frame_share::matches_shared_raw(
-                        [h.key as u32, (h.key >> 32) as u32],
-                        cur_frame,
-                        h.frees,
-                        keys,
-                        [h.epoch0, h.epoch1],
-                        (h.flags & FLAG_HAS_TARGET) != 0,
-                        h.target,
-                        h.dev,
-                        h.gens,
-                        h.size,
-                        h.word6,
-                        volatile,
-                        c.tex,
-                        c.owner_note,
-                        c.full,
-                    ) {
-                        FrameRenewal::Shared
-                    } else {
-                        FrameRenewal::None
-                    }
-                },
-            )
+        let stats = if super::super::table_stamp_v2::enabled() {
+            unsafe {
+                table.scan_batch_record_fast_skip_v2_raw(
+                    crate::descriptor::frees_ptr(),
+                    super::super::table_shared::key_epochs_ptr(),
+                    ctx.dirty_bits_ptr,
+                    super::unindexed::unindexed_bits_ptr(),
+                    ctx.tb_ptr,
+                    ctx.tb_len,
+                    table_host as *const u32,
+                    n_slots,
+                    &ctx.params,
+                    out_slow_ptr,
+                    out_slow_cap,
+                    tex_buf.as_mut_ptr(),
+                    tex_buf.len(),
+                    renew_buf.as_mut_ptr(),
+                    renew_buf.len(),
+                    skip_done,
+                    use_reval,
+                    reval_tile,
+                    use_frame,
+                    renew_frame,
+                    |h: &StampHot, c: &StampCold| {
+                        address::renew_scoped_batch(
+                            h.target,
+                            h.size,
+                            c.full,
+                            h.dev,
+                            h.gens,
+                            (h.flags & FLAG_HAS_KEYS) != 0,
+                        )
+                    },
+                )
+            }
+        } else {
+            unsafe {
+                table.scan_batch_record_fast_skip_raw(
+                    crate::descriptor::frees_ptr(),
+                    super::super::table_shared::key_epochs_ptr(),
+                    ctx.dirty_bits_ptr,
+                    super::unindexed::unindexed_bits_ptr(),
+                    ctx.tb_ptr,
+                    ctx.tb_len,
+                    table_host as *const u32,
+                    n_slots,
+                    &ctx.params,
+                    out_slow_ptr,
+                    out_slow_cap,
+                    tex_buf.as_mut_ptr(),
+                    tex_buf.len(),
+                    renew_buf.as_mut_ptr(),
+                    renew_buf.len(),
+                    skip_done,
+                    use_reval,
+                    reval_tile,
+                    use_frame,
+                    renew_frame,
+                )
+            }
         }?;
         if scan_raced(&ctx) {
             return None;
@@ -721,6 +760,11 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
                 let slot = (entry & RENEW_SLOT_MASK) as usize;
                 if (entry & RENEW_TILE) != 0 {
                     table.set_cold_tile_gen(slot, ctx.params.tile_gen);
+                } else if (entry & RENEW_GENS) != 0 {
+                    table.set_hot_gens(slot, ctx.params.cur_gens);
+                    if let Some((h, _)) = table.get_hot_cold(slot) {
+                        crate::placement::note_stamp(false, u64::from(h.size));
+                    }
                 } else if (entry & RENEW_FRAME_REFRESH) != 0 {
                     table.set_hot_frame(slot, ctx.params.cur_frame);
                     if shared_on && let Some((h, c)) = table.get_hot_cold(slot) {
@@ -744,6 +788,7 @@ pub(in crate::list) fn note_batch_hits(
     hits: u64,
     kind0_hits: u64,
     tile_revalidated: u64,
+    retire_scoped: u64,
     frame_refreshed: u64,
     frame_shared: u64,
 ) {
@@ -756,6 +801,9 @@ pub(in crate::list) fn note_batch_hits(
     }
     if tile_revalidated != 0 {
         super::count_add(super::C::TileRevalidated, tile_revalidated as u32);
+    }
+    if retire_scoped != 0 {
+        super::count_add(super::C::RetireScoped, retire_scoped as u32);
     }
     if frame_refreshed != 0 {
         super::count_add(super::C::Refreshed, frame_refreshed as u32);

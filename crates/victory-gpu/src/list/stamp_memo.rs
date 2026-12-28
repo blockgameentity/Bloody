@@ -52,6 +52,11 @@ use counts::{C, count, count_add};
 #[cfg(test)]
 pub(super) use counts::{N, totals};
 
+#[cfg(test)]
+pub(super) const fn counts_retire_scoped_idx() -> usize {
+    C::RetireScoped as usize
+}
+
 #[path = "stamp_memo_blood.rs"]
 pub(in crate::list) mod blood;
 

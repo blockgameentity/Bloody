@@ -505,6 +505,7 @@ pub(crate) fn stamp_table_with_fill(
                 stats.hits,
                 stats.kind0_hits,
                 stats.tile_revalidated,
+                stats.retire_scoped,
                 stats.frame_refreshed,
                 stats.frame_shared,
             );

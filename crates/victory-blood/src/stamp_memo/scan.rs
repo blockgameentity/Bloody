@@ -153,6 +153,7 @@ impl BloodStampMemo {
                 tex_count: 0,
                 renew_count: 0,
                 tile_revalidated: 0,
+                retire_scoped: 0,
                 frame_refreshed: 0,
                 frame_shared: 0,
             })
@@ -190,7 +191,7 @@ impl BloodStampMemo {
         out_tex_cap: usize,
     ) -> Option<ScanStats> {
         unsafe {
-            self.scan_batch_record_inner::<false, false, false, false, _, _>(
+            self.scan_batch_record_inner::<false, false, false, false, false, _, _, _>(
                 frees_ptr,
                 key_epochs_ptr,
                 dirty_bits_ptr,
@@ -210,6 +211,7 @@ impl BloodStampMemo {
                 0,
                 |_, _, _| false,
                 |_, _, _| FrameRenewal::None,
+                |_, _| false,
             )
         }
     }
@@ -296,6 +298,7 @@ impl BloodStampMemo {
                 tex_count: stats[6] as usize,
                 renew_count: 0,
                 tile_revalidated: 0,
+                retire_scoped: 0,
                 frame_refreshed: 0,
                 frame_shared: 0,
             })
@@ -325,6 +328,7 @@ impl BloodStampMemo {
                 tex_count: args.out_tex_count as usize,
                 renew_count: 0,
                 tile_revalidated: 0,
+                retire_scoped: 0,
                 frame_refreshed: 0,
                 frame_shared: 0,
             })
@@ -415,6 +419,15 @@ impl BloodStampMemo {
         }
     }
 
+    /// Updates `hot[slot].gens` for a slot index returned with [`RENEW_GENS`] in `out_renew_ptr`
+    /// by [`Self::scan_batch_record_fast_skip_v2_raw`], strictly after verifying no race occurred.
+    #[inline]
+    pub fn set_hot_gens(&mut self, slot: usize, gens: u64) {
+        if let Some(h) = self.hot.get_mut(slot) {
+            h.gens = gens;
+        }
+    }
+
     /// Borrows `(hot, cold)` for `slot` directly (no key hash lookup).
     #[inline]
     pub fn get_hot_cold(&self, slot: usize) -> Option<(&StampHot, &StampCold)> {
@@ -451,7 +464,7 @@ impl BloodStampMemo {
     ) -> Option<ScanStats> {
         match reval_tile {
             Some(f) => unsafe {
-                self.scan_batch_record_inner::<true, false, false, false, _, _>(
+                self.scan_batch_record_inner::<true, false, false, false, false, _, _, _>(
                     frees_ptr,
                     key_epochs_ptr,
                     dirty_bits_ptr,
@@ -471,6 +484,7 @@ impl BloodStampMemo {
                     0,
                     |t, s, d| f(t, s, d),
                     |_, _, _| FrameRenewal::None,
+                    |_, _| false,
                 )
             },
             None => unsafe {
@@ -597,67 +611,175 @@ impl BloodStampMemo {
         };
         match (skip_done.is_some(), reval_on, frame_on) {
             (false, false, false) => unsafe {
-                self.scan_batch_record_inner::<false, false, true, false, _, _>(
+                self.scan_batch_record_inner::<false, false, true, false, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
                 )
             },
             (false, true, false) => unsafe {
-                self.scan_batch_record_inner::<true, false, true, false, _, _>(
+                self.scan_batch_record_inner::<true, false, true, false, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
                 )
             },
             (false, false, true) => unsafe {
-                self.scan_batch_record_inner::<false, true, true, false, _, _>(
+                self.scan_batch_record_inner::<false, true, true, false, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
                 )
             },
             (false, true, true) => unsafe {
-                self.scan_batch_record_inner::<true, true, true, false, _, _>(
+                self.scan_batch_record_inner::<true, true, true, false, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
                 )
             },
             (true, false, false) => unsafe {
-                self.scan_batch_record_inner::<false, false, true, true, _, _>(
+                self.scan_batch_record_inner::<false, false, true, true, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
                 )
             },
             (true, true, false) => unsafe {
-                self.scan_batch_record_inner::<true, false, true, true, _, _>(
+                self.scan_batch_record_inner::<true, false, true, true, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
                 )
             },
             (true, false, true) => unsafe {
-                self.scan_batch_record_inner::<false, true, true, true, _, _>(
+                self.scan_batch_record_inner::<false, true, true, true, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
                 )
             },
             (true, true, true) => unsafe {
-                self.scan_batch_record_inner::<true, true, true, true, _, _>(
+                self.scan_batch_record_inner::<true, true, true, true, false, _, _, _>(
                     frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
                     trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
                     out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
-                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, |_, _| false,
+                )
+            },
+        }
+    }
+
+    /// [`Self::scan_batch_record_fast_skip_raw`] with inline scoped-retire renewal (`RENEW_GENS`),
+    /// avoiding `stamp_slot_with` slow-path fallback when an unrelated import bumped `RETIRED_GEN`.
+    ///
+    /// # Safety
+    /// Same as [`Self::scan_batch_record_fast_skip_raw`].
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn scan_batch_record_fast_skip_v2_raw<F, G, H>(
+        &self,
+        frees_ptr: *const u32,
+        key_epochs_ptr: *const u32,
+        dirty_bits_ptr: *const u64,
+        unindexed_bits_ptr: *const u64,
+        trans_bits_ptr: *const u64,
+        trans_bits_len: usize,
+        table_words_ptr: *const u32,
+        n_slots: usize,
+        params: &ScanParams,
+        out_slow_ptr: *mut u32,
+        out_slow_cap: usize,
+        out_tex_ptr: *mut RecordedTex,
+        out_tex_cap: usize,
+        out_renew_ptr: *mut u32,
+        out_renew_cap: usize,
+        skip_done: Option<(&[u64; 4], usize)>,
+        reval_on: bool,
+        reval_tile: F,
+        frame_on: bool,
+        renew_frame: G,
+        reval_gens: H,
+    ) -> Option<ScanStats>
+    where
+        F: FnMut(u64, u64, u64) -> bool,
+        G: FnMut(&StampHot, &StampCold, u64) -> FrameRenewal,
+        H: FnMut(&StampHot, &StampCold) -> bool,
+    {
+        let (skip_ptr, skip_base) = match skip_done {
+            Some((bits, base)) => (bits.as_ptr(), base),
+            None => (std::ptr::null(), 0),
+        };
+        match (skip_done.is_some(), reval_on, frame_on) {
+            (false, false, false) => unsafe {
+                self.scan_batch_record_inner::<false, false, true, false, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
+                )
+            },
+            (false, true, false) => unsafe {
+                self.scan_batch_record_inner::<true, false, true, false, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
+                )
+            },
+            (false, false, true) => unsafe {
+                self.scan_batch_record_inner::<false, true, true, false, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
+                )
+            },
+            (false, true, true) => unsafe {
+                self.scan_batch_record_inner::<true, true, true, false, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
+                )
+            },
+            (true, false, false) => unsafe {
+                self.scan_batch_record_inner::<false, false, true, true, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
+                )
+            },
+            (true, true, false) => unsafe {
+                self.scan_batch_record_inner::<true, false, true, true, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
+                )
+            },
+            (true, false, true) => unsafe {
+                self.scan_batch_record_inner::<false, true, true, true, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
+                )
+            },
+            (true, true, true) => unsafe {
+                self.scan_batch_record_inner::<true, true, true, true, true, _, _, _>(
+                    frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                    trans_bits_ptr, trans_bits_len, table_words_ptr, n_slots, params,
+                    out_slow_ptr, out_slow_cap, out_tex_ptr, out_tex_cap,
+                    out_renew_ptr, out_renew_cap, skip_ptr, skip_base, reval_tile, renew_frame, reval_gens,
                 )
             },
         }
@@ -670,8 +792,10 @@ impl BloodStampMemo {
         const FRAME: bool,
         const TAG_RENEW: bool,
         const HAS_SKIP: bool,
+        const RETIRE_SCOPED: bool,
         F,
         G,
+        H,
     >(
         &self,
         frees_ptr: *const u32,
@@ -693,10 +817,12 @@ impl BloodStampMemo {
         skip_base: usize,
         mut reval_tile: F,
         mut renew_frame: G,
+        mut reval_gens: H,
     ) -> Option<ScanStats>
     where
         F: FnMut(u64, u64, u64) -> bool,
         G: FnMut(&StampHot, &StampCold, u64) -> FrameRenewal,
+        H: FnMut(&StampHot, &StampCold) -> bool,
     {
         const FX_K: u64 = 0xf135_7aea_2e62_a9c5;
         const SLOT_MARK: u32 = 0x4d54_5376;
@@ -808,6 +934,7 @@ impl BloodStampMemo {
         let mut tex_count = 0usize;
         let mut renew_count = 0usize;
         let mut tile_revalidated = 0u64;
+        let mut retire_scoped = 0u64;
         let mut frame_refreshed = 0u64;
         let mut frame_shared = 0u64;
 
@@ -946,6 +1073,7 @@ impl BloodStampMemo {
                         let fl = e.flags;
                         let mut valid = true;
                         let mut needs_tile_reval = false;
+                        let mut needs_gens_reval = false;
                         let mut needs_frame_reval = false;
 
                         if is_kind0 && unsafe { *frees_ptr.add((w1 & FREES_MASK) as usize) } != e.frees {
@@ -974,8 +1102,18 @@ impl BloodStampMemo {
                                         valid = false;
                                     }
                                 }
+                            } else if e.gens != u64::MAX && e.gens == cur_gens {
+                                valid = true;
+                            } else if RETIRE_SCOPED
+                                && e.gens != u64::MAX
+                                && e.dev != 0
+                                && e.dev != target
+                                && !out_renew_ptr.is_null()
+                                && renew_count < out_renew_cap
+                            {
+                                needs_gens_reval = true;
                             } else {
-                                valid = e.gens != u64::MAX && e.gens == cur_gens;
+                                valid = false;
                             }
                             exp_dev = e.dev;
                         }
@@ -1010,7 +1148,10 @@ impl BloodStampMemo {
                                 || (frame_stale
                                     && (!FRAME
                                         || out_renew_ptr.is_null()
-                                        || renew_count + usize::from(needs_tile_reval) >= out_renew_cap))
+                                        || renew_count
+                                            + usize::from(needs_tile_reval)
+                                            + usize::from(needs_gens_reval)
+                                            >= out_renew_cap))
                             {
                                 valid = false;
                             } else {
@@ -1085,6 +1226,13 @@ impl BloodStampMemo {
                             }
                         }
 
+                        if RETIRE_SCOPED && valid && needs_gens_reval {
+                            let c = unsafe { &*cold_ptr.add(slot) };
+                            if !reval_gens(e, c) {
+                                valid = false;
+                            }
+                        }
+
                         if valid {
                             if REVAL && tile_ok {
                                 let tag = if TAG_RENEW { RENEW_TILE } else { 0 };
@@ -1092,6 +1240,12 @@ impl BloodStampMemo {
                                 unsafe { *out_renew_ptr.add(renew_count) = (slot as u32) | tag };
                                 renew_count += 1;
                                 tile_revalidated += 1;
+                            }
+                            if RETIRE_SCOPED && needs_gens_reval {
+                                // SAFETY: `out_renew_ptr` non-null and capacity verified above.
+                                unsafe { *out_renew_ptr.add(renew_count) = (slot as u32) | RENEW_GENS };
+                                renew_count += 1;
+                                retire_scoped += 1;
                             }
                             if FRAME && frame_action != FrameRenewal::None {
                                 let tag = match frame_action {
@@ -1163,6 +1317,7 @@ impl BloodStampMemo {
             tex_count,
             renew_count,
             tile_revalidated,
+            retire_scoped,
             frame_refreshed,
             frame_shared,
         })

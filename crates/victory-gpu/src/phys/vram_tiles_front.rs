@@ -51,10 +51,13 @@ fn init_keep(cell: &AtomicU8) -> bool {
 #[inline]
 pub(super) fn epoch() -> u64 {
     static ON: AtomicU8 = AtomicU8::new(0);
-    let keep = live::get(Live::PromoteFrontKeep).unwrap_or_else(|| match ON.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_keep(&ON),
+    let keep = live::get(Live::PromoteFrontKeep).unwrap_or_else(|| {
+        crate::list::table_stamp_v2::enabled()
+            || match ON.load(Relaxed) {
+                2 => true,
+                1 => false,
+                _ => init_keep(&ON),
+            }
     });
     if keep { KEPT | SHORTENED.load(Acquire) } else { super::super::fast::skip_epoch() }
 }
