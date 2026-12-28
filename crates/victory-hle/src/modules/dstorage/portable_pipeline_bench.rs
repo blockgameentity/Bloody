@@ -25,8 +25,9 @@ fn bench_pipeline_vs_pool() {
                 .collect()
         })
         .collect();
+    let chunks = &pack.chunks;
     let bytes_in: u64 = (0..QUEUES * SUBS_PER_QUEUE)
-        .flat_map(|s| (0..READS_PER_SUB).map(move |k| pack.chunks[(s * 7 + k) % pack.chunks.len()].1 as u64))
+        .flat_map(|s| (0..READS_PER_SUB).map(move |k| chunks[(s * 7 + k) % chunks.len()].1 as u64))
         .sum();
 
     for mode in ["pool_serial", "pipeline"] {

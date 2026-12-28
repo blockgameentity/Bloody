@@ -35,7 +35,7 @@ static WRITER: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 thread_local! {
     /// Tests: `Some(on)` overrides the switch on this thread.
-    pub(super) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(in crate::list) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[inline]

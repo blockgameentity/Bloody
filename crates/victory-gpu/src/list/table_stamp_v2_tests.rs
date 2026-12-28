@@ -28,13 +28,8 @@ fn setup(v2: bool) -> Guard {
     Guard
 }
 
-fn write_cbv(slot: u64, buf: u64, size: u32) -> [u32; 3] {
-    let words = crate::descriptor::record_constant(buf, size);
-    // SAFETY: test-allocated descriptor buffer.
-    unsafe {
-        (slot as *mut [u32; 8]).write([words[0], words[1], words[2], 0, 0, 0, 0, 0]);
-    }
-    words
+fn write_cbv(slot: u64, buf: u64, size: u32) {
+    crate::descriptor::test_record(slot, crate::descriptor::View::Constant(buf, size));
 }
 
 fn read_slot(slot: u64) -> [u32; 8] {
@@ -44,7 +39,7 @@ fn read_slot(slot: u64) -> [u32; 8] {
 
 fn stamp_words(v2: bool, table_host: u64, n_slots: usize, bufs: &[(u64, u32)], unrelated: u64, moved_idx: Option<(usize, u64)>) -> (Vec<[u32; 8]>, u64) {
     let _g = setup(v2);
-    let _ = crate::frame::advance();
+    crate::frame::test_advance();
     for (i, &(buf, sz)) in bufs.iter().enumerate() {
         write_cbv(table_host + (i as u64) * 32, buf, sz);
     }
@@ -176,7 +171,7 @@ fn bench_table_stamp_v2_6896_tables() {
 
     for (label, v2) in [("v1 (default off)", false), ("v2 (VICTORY_TABLE_STAMP_V2=1)", true)] {
         let _g = setup(v2);
-        let _ = crate::frame::advance();
+        crate::frame::test_advance();
         // Warmup frame: populate memo and stamp tails.
         for t in 0..n_tables {
             let addr = table_base + (t * n_slots) as u64 * 32;
@@ -186,7 +181,7 @@ fn bench_table_stamp_v2_6896_tables() {
         let scoped_before = stamp_memo::totals()[stamp_memo::counts_retire_scoped_idx()];
         let start = std::time::Instant::now();
         for f in 0..n_frames {
-            let _ = crate::frame::advance();
+            crate::frame::test_advance();
             for t in 0..n_tables {
                 if t % retire_every == 0 {
                     let off = ((f * n_tables + t) % 512) as u64 * 0x10_0000;

@@ -452,17 +452,7 @@ fn init_enabled(cell: &AtomicU8) -> bool {
 #[inline]
 pub(super) fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
-    match ON.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_enabled(&ON),
-    }
-}
-
-/// Current epoch for the per-thread promote-request front table.
-#[inline]
-pub(super) fn front_epoch() -> u64 {
-    front::epoch()
+    match ON.load(Relaxed) { 2 => true, 1 => false, _ => init_enabled(&ON) }
 }
 
 /// Queues `[address, address + span)` for promotion; never waits.
@@ -582,25 +572,13 @@ fn worker() {
     }
 }
 
-/// `vram_tiles.async.*` counters and the worker's own timers (wall and thread CPU, so a spin in
-/// a fence wait shows as CPU beside the wall time of the walk).
 #[path = "vram_tiles_async_stats.rs"]
 mod stats;
-
-/// What this thread remembers of its own requests (`VICTORY_PROMOTE_FRONT`).
 #[path = "vram_tiles_front.rs"]
 mod front;
-
+#[inline] pub(super) fn front_epoch() -> u64 { front::epoch() }
 pub(super) use stats::push as push_stats;
 
-#[cfg(test)]
-#[path = "vram_tiles_async_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "vram_tiles_hot_queue_tests.rs"]
-mod hot_tests;
-
-#[cfg(test)]
-#[path = "vram_tiles_hot_order_tests.rs"]
-mod order_tests;
+#[cfg(test)] #[path = "vram_tiles_async_tests.rs"] mod tests;
+#[cfg(test)] #[path = "vram_tiles_hot_queue_tests.rs"] mod hot_tests;
+#[cfg(test)] #[path = "vram_tiles_hot_order_tests.rs"] mod order_tests;
