@@ -160,6 +160,9 @@ pub(crate) mod const_fold_late;
 pub(crate) mod late_gvn;
 pub(crate) mod late_fold;
 mod late_fold_parts;
+pub(crate) mod legacy_mul_finite;
+#[cfg(test)]
+mod tests_legacy_mul_finite;
 pub(crate) mod sass_slim;
 pub(crate) mod uncalled;
 mod hoist_gate;

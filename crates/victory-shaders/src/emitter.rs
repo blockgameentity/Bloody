@@ -111,6 +111,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LEGACY_MUL_FACTS",
     // `1`: pixel and vertex programs drop the zero test beside a finite factor too (`emitter/legacy_facts.rs`).
     "VICTORY_LEGACY_MUL_OPT",
+    // `1`: late SPIR-V finiteness pass removing provably-redundant legacy-mul guards (`emitter/legacy_mul_finite.rs`).
+    "VICTORY_LEGACY_MUL_FINITE",
     "VICTORY_FINITE_FLOW",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",

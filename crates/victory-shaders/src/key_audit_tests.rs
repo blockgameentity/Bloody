@@ -92,6 +92,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_GVN_SMEM",
         "VICTORY_LIFT_LEGACY_WIDE",
         "VICTORY_LEGACY_MUL_OPT",
+        "VICTORY_LEGACY_MUL_FINITE",
         "VICTORY_BARRIER_SCALAR_CMP",
         "VICTORY_BARRIER_UNIFORM_VALU",
         "VICTORY_BARRIER_NO_SKIP",

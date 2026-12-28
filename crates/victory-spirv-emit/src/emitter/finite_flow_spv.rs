@@ -100,7 +100,7 @@ const GLSL_NCLAMP: u32 = 81;
 const MAX_ITERS: usize = 24;
 const WIDEN_AFTER: u8 = 4;
 
-fn int_and(a: IntInfo, b: IntInfo) -> IntInfo {
+pub(super) fn int_and(a: IntInfo, b: IntInfo) -> IntInfo {
     if a.empty || b.empty {
         return IntInfo::EMPTY;
     }
@@ -118,7 +118,7 @@ fn int_and(a: IntInfo, b: IntInfo) -> IntInfo {
     .normalize()
 }
 
-fn int_or(a: IntInfo, b: IntInfo) -> IntInfo {
+pub(super) fn int_or(a: IntInfo, b: IntInfo) -> IntInfo {
     if a.empty || b.empty {
         return IntInfo::EMPTY;
     }
@@ -136,7 +136,7 @@ fn int_or(a: IntInfo, b: IntInfo) -> IntInfo {
     .normalize()
 }
 
-fn int_xor(a: IntInfo, b: IntInfo) -> IntInfo {
+pub(super) fn int_xor(a: IntInfo, b: IntInfo) -> IntInfo {
     if a.empty || b.empty {
         return IntInfo::EMPTY;
     }
@@ -146,7 +146,7 @@ fn int_xor(a: IntInfo, b: IntInfo) -> IntInfo {
         .normalize()
 }
 
-fn int_not(a: IntInfo) -> IntInfo {
+pub(super) fn int_not(a: IntInfo) -> IntInfo {
     if a.empty {
         return IntInfo::EMPTY;
     }
@@ -162,7 +162,7 @@ fn int_not(a: IntInfo) -> IntInfo {
     .normalize()
 }
 
-fn int_shl(a: IntInfo, s: u32) -> IntInfo {
+pub(super) fn int_shl(a: IntInfo, s: u32) -> IntInfo {
     if a.empty {
         return IntInfo::EMPTY;
     }
@@ -182,7 +182,7 @@ fn int_shl(a: IntInfo, s: u32) -> IntInfo {
     IntInfo { u_lo, u_hi, s_lo: i32::MIN, s_hi: i32::MAX, zeros, ones, empty: false }.normalize()
 }
 
-fn int_lshr(a: IntInfo, s: u32) -> IntInfo {
+pub(super) fn int_lshr(a: IntInfo, s: u32) -> IntInfo {
     if a.empty {
         return IntInfo::EMPTY;
     }
@@ -206,7 +206,7 @@ fn int_lshr(a: IntInfo, s: u32) -> IntInfo {
     .normalize()
 }
 
-fn int_ashr(a: IntInfo, s: u32) -> IntInfo {
+pub(super) fn int_ashr(a: IntInfo, s: u32) -> IntInfo {
     if a.empty {
         return IntInfo::EMPTY;
     }
@@ -231,7 +231,7 @@ fn int_ashr(a: IntInfo, s: u32) -> IntInfo {
     .normalize()
 }
 
-fn int_bf_uextract(a: IntInfo, off: u32, count: u32) -> IntInfo {
+pub(super) fn int_bf_uextract(a: IntInfo, off: u32, count: u32) -> IntInfo {
     if a.empty {
         return IntInfo::EMPTY;
     }
@@ -249,7 +249,7 @@ fn int_bf_uextract(a: IntInfo, off: u32, count: u32) -> IntInfo {
     }
 }
 
-fn int_bf_sextract(a: IntInfo, off: u32, count: u32) -> IntInfo {
+pub(super) fn int_bf_sextract(a: IntInfo, off: u32, count: u32) -> IntInfo {
     if a.empty {
         return IntInfo::EMPTY;
     }
@@ -1136,7 +1136,7 @@ fn saturation_compare(op: u32, same: bool, x: Domain, y: Option<u32>) -> Option<
 
 /// Drops dead undecorated `GLSL FAbs` instructions (which `guard_coalesce::pure_dce`
 /// does not handle because `OpExtInst` is generally excluded).
-fn drop_dead_fabs(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn drop_dead_fabs(bytes: &[u8]) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let meta = scan_meta(&w, &insts);
     if meta.glsl_id == 0 {
