@@ -123,6 +123,9 @@ pub(crate) fn block_peaks(
             cost.push(words);
         }
     }
+    if let Some(peaks) = super::licm_pressure_blood::block_peaks(body, blocks, succ, &index, &cost) {
+        return peaks;
+    }
     let set_words = cost.len().div_ceil(64);
     let block_of_label: HashMap<u32, usize> = blocks
         .iter()

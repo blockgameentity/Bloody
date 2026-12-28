@@ -297,8 +297,18 @@ fn hoist_lca_deep(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u32, del
 
 fn hoist_pure_licm(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u32) -> usize {
     let mut moved = 0usize;
+    let reuse_gate = super::licm_pressure_blood::enabled();
     for _ in 0..MAX_LICM_ROUNDS {
         let mut r_moved = 0usize;
+        let mut def_blk: HashMap<u32, usize> = HashMap::new();
+        if reuse_gate {
+            for (bi, b) in blocks.iter().enumerate() {
+                for iw in &b.insts {
+                    if let Some(id) = def_id_w(iw) { def_blk.insert(id, bi); }
+                }
+            }
+        }
+        let mut cached_gate: Option<Gate> = None;
         for hdr in 0..blocks.len() {
             if !cfg.reachable[hdr] { continue; }
             let Some(m) = blocks[hdr].insts.iter().find(|i| (i[0] & 0xffff) == OP_LOOP_MERGE) else { continue };
@@ -311,14 +321,24 @@ fn hoist_pure_licm(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u32) ->
             if blocks[pre].insts.last().is_none_or(|t| (t[0] & 0xffff) != OP_BRANCH || t.get(1).copied() != Some(blocks[hdr].label)) { continue; }
             if cfg.preds[hdr].iter().any(|&p| !loop_blks.contains(&p) && p != pre) { continue; }
             let guaranteed = guaranteed_loop_blocks(blocks, cfg, hdr, &loop_blks);
-            let (mut loop_defs, mut def_blk) = (HashSet::new(), HashMap::new());
-            for (bi, b) in blocks.iter().enumerate() {
-                for iw in &b.insts {
-                    if let Some(id) = def_id_w(iw) { def_blk.insert(id, bi); if loop_blks.contains(&bi) { loop_defs.insert(id); } }
+            let mut loop_defs = HashSet::new();
+            let mut local_def_blk = HashMap::new();
+            if reuse_gate {
+                for &bi in &loop_blks {
+                    for iw in &blocks[bi].insts {
+                        if let Some(id) = def_id_w(iw) { loop_defs.insert(id); }
+                    }
+                }
+            } else {
+                for (bi, b) in blocks.iter().enumerate() {
+                    for iw in &b.insts {
+                        if let Some(id) = def_id_w(iw) { local_def_blk.insert(id, bi); if loop_blks.contains(&bi) { loop_defs.insert(id); } }
+                    }
                 }
             }
+            let defs_ref = if reuse_gate { &def_blk } else { &local_def_blk };
             let (mut inv, mut remove, mut hoists) = (HashSet::new(), HashSet::new(), Vec::new());
-            let mut gate = gate(blocks, cfg, meta, Some(cap));
+            let mut own_gate = (!reuse_gate).then(|| gate(blocks, cfg, meta, Some(cap)));
             loop {
                 let mut added = false;
                 for &bi in &guaranteed {
@@ -326,13 +346,28 @@ fn hoist_pure_licm(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u32) ->
                         if remove.contains(&(bi, ii)) { continue; }
                         let (op, o) = (iw[0] & 0xffff, &iw[1..]);
                         if !is_cse_eligible(op, o, meta.glsl_id) || o.len() < 2 || meta.dec_state.get(&o[1]).copied().unwrap_or(0) == 2 { continue; }
-                        let ok = o[2..].iter().enumerate().all(|(p, &a)| is_literal_tail(op, p) || inv.contains(&a) || (!loop_defs.contains(&a) && def_blk.get(&a).is_none_or(|&db| cfg.iv.contains(db, pre))));
-                        if ok && !meta.widths.cheap_address(op, o[0], &o[2..]) && gate.admit(pre, None, &[(bi, ii, o[1])], &o[2..]) { inv.insert(o[1]); remove.insert((bi, ii)); hoists.push(iw.clone()); added = true; }
+                        let ok = o[2..].iter().enumerate().all(|(p, &a)| is_literal_tail(op, p) || inv.contains(&a) || (!loop_defs.contains(&a) && defs_ref.get(&a).is_none_or(|&db| cfg.iv.contains(db, pre))));
+                        if !ok || meta.widths.cheap_address(op, o[0], &o[2..]) { continue; }
+                        let g = if reuse_gate {
+                            cached_gate.get_or_insert_with(|| gate(blocks, cfg, meta, Some(cap)))
+                        } else {
+                            own_gate.as_mut().unwrap()
+                        };
+                        if g.admit(pre, None, &[(bi, ii, o[1])], &o[2..]) { inv.insert(o[1]); remove.insert((bi, ii)); hoists.push(iw.clone()); added = true; }
                     }
                 }
                 if !added { break; }
             }
-            if !hoists.is_empty() { r_moved += hoists.len(); apply_moves(blocks, &remove, &mut HashMap::from([(pre, hoists)])); }
+            if !hoists.is_empty() {
+                r_moved += hoists.len();
+                if reuse_gate {
+                    for iw in &hoists {
+                        if let Some(id) = def_id_w(iw) { def_blk.insert(id, pre); }
+                    }
+                    cached_gate = None;
+                }
+                apply_moves(blocks, &remove, &mut HashMap::from([(pre, hoists)]));
+            }
         }
         if r_moved == 0 { break; }
         moved += r_moved;
