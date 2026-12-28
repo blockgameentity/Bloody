@@ -66,8 +66,26 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 /// The rewritten module; `None` when no rule applied.
 pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut rules = Rules::read(bytes)?;
-    let out = rewrite(bytes, |f, id, d| rules.apply(f, id, d))?;
+    let mut out = rewrite(bytes, |f, id, d| rules.apply(f, id, d))?;
+    if !rules.drop_nc.is_empty() {
+        out = strip_nc(&out, &rules.drop_nc);
+    }
     Some(super::guard_coalesce::pure_dce(&out).unwrap_or(out))
+}
+
+/// Drops `OpDecorate %id NoContraction` for dead single-use `FMul`s folded into `Fma` so `pure_dce` removes them.
+fn strip_nc(bytes: &[u8], ids: &HashSet<u32>) -> Vec<u8> {
+    let Some((w, insts)) = to_words(bytes) else { return bytes.to_vec() };
+    let mut out = Vec::with_capacity(w.len());
+    out.extend_from_slice(&w[..5]);
+    for &i in &insts {
+        let o = ops_of(&w, i);
+        if i.op == OP_DECORATE && o.len() >= 2 && o[1] == Decoration::NoContraction as u32 && ids.contains(&o[0]) {
+            continue;
+        }
+        out.extend_from_slice(&w[i.at..i.at + i.len]);
+    }
+    super::guard_spv::to_bytes(&out)
 }
 
 /// A field width as a function of a 2-bit selector.
@@ -82,6 +100,10 @@ struct Rules {
     true_id: u32,
     /// Values with a decoration other than `NoContraction`: left alone.
     pinned: HashSet<u32>,
+    /// Branch operands of another `OpSelect` (skip inner selects so `width` fires on the root).
+    select_children: HashSet<u32>,
+    /// Single-use `OpFMul` results folded into `Fma`, whose `NoContraction` should be dropped before `pure_dce`.
+    drop_nc: HashSet<u32>,
     /// The widths seen so far, newest last.
     widths: Vec<Width>,
 }
@@ -89,12 +111,23 @@ struct Rules {
 impl Rules {
     fn read(bytes: &[u8]) -> Option<Self> {
         let (w, insts) = to_words(bytes)?;
-        let mut r = Self { f32_ty: 0, true_id: 0, pinned: HashSet::new(), widths: Vec::new() };
+        let mut r = Self {
+            f32_ty: 0,
+            true_id: 0,
+            pinned: HashSet::new(),
+            select_children: HashSet::new(),
+            drop_nc: HashSet::new(),
+            widths: Vec::new(),
+        };
         for &i in &insts {
             let o = ops_of(&w, i);
             match i.op {
                 op if op == Op::TypeFloat as u32 && o.len() == 2 && o[1] == 32 => r.f32_ty = o[0],
                 op if op == Op::ConstantTrue as u32 => r.true_id = o[1],
+                OP_SELECT if o.len() >= 5 => {
+                    r.select_children.insert(o[3]);
+                    r.select_children.insert(o[4]);
+                }
                 OP_DECORATE if o[1] == Decoration::NoContraction as u32 => {}
                 OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING => _ = r.pinned.insert(o[0]),
                 _ => {}
@@ -119,6 +152,9 @@ impl Rules {
 
     /// A choice between more than two widths by one 2-bit selector: a byte of a constant.
     fn width(&mut self, f: &mut Folder, id: u32, d: &Def) -> Option<Now> {
+        if self.select_children.contains(&id) {
+            return None;
+        }
         // Cheap look first: this runs for every select of the module.
         widths_of(f, d.ops[1])?;
         widths_of(f, d.ops[2])?;
@@ -175,7 +211,7 @@ impl Rules {
     }
 
     /// `a * b + c` with a product no rounding touches is `Fma(a, b, c)`.
-    fn exact_product(&self, f: &Folder, d: &Def) -> Option<Now> {
+    fn exact_product(&mut self, f: &Folder, d: &Def) -> Option<Now> {
         if d.ty != self.f32_ty || d.ty == 0 || f.meta.glsl_id == 0 {
             return None;
         }
@@ -183,6 +219,9 @@ impl Rules {
             let Some(m) = f.def(p, OP_FMUL).filter(|m| f.once(p) && m.ops.len() == 2) else { continue };
             for (a, b) in [(m.ops[0], m.ops[1]), (m.ops[1], m.ops[0])] {
                 if unit(f, a) || (power_of_two(f, b) && reciprocal(f, a, 0)) {
+                    if !self.pinned.contains(&p) {
+                        self.drop_nc.insert(p);
+                    }
                     return Some(Now::Made(OP_EXT_INST, vec![f.meta.glsl_id, GLSL_FMA, a, b, c]));
                 }
             }

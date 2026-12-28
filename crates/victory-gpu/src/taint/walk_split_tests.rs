@@ -73,7 +73,7 @@ fn random_tables_answer_as_the_plain_walk_while_buffers_are_released() {
         walk_memo::BLOOD_FORCE.store(backend, Relaxed);
         let t = tables(0x7a00 + usize::from(backend) * 0x10, 3);
         let mut buffers: Vec<usize> = (0..6).map(|k| crate::resource::test_buffer(0x1000 * (k + 1)) as usize).collect();
-        let hits = walk_memo::thread_counts()[0];
+        let hits = walk_memo::total_hits();
         for step in 0..4000u64 {
             // One slot changes a step, most often a constant: the live shape.
             let at = t.slot(below(3), below(16));
@@ -103,7 +103,7 @@ fn random_tables_answer_as_the_plain_walk_while_buffers_are_released() {
             let each = parts(&roots_of_each(t.list, true));
             assert_eq!(parts(&walk::roots_of(t.list, true)), each, "backend {backend}, step {step}");
         }
-        assert!(walk_memo::thread_counts()[0] - hits > 1000, "the memo answered");
+        assert!(walk_memo::total_hits() - hits > 1000, "the memo answered");
         crate::list::roots::clear_list(t.list as crate::object::This);
     }
 }

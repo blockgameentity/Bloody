@@ -545,3 +545,9 @@ pub(super) fn store_if_valid_at(addr: u64, words: &[[u32; 3]], hash: u64, frees:
 pub(super) fn thread_counts() -> [u32; 3] {
     MEMO.with(|m| m.borrow().batch)
 }
+
+/// Test hook: total hits across global flushed counter + this thread's batch.
+#[cfg(test)]
+pub(super) fn total_hits() -> u64 {
+    HITS.load(Relaxed) + MEMO.with(|m| u64::from(m.borrow().batch[0]))
+}
