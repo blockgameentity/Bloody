@@ -319,33 +319,27 @@ fn optimize_fn(fn_insts: &[Inst], ctx: &mut Ctx, deleted_ids: &mut HashSet<u32>)
     }
     for xi in 0..xchgs.len() {
         if !xchgs[xi].loads.iter().all(|l| is_peer_lane(l.lane, &defs, ctx)) { continue; }
-        let strictly_doms = |p: usize| {
-            p != xi && !xchgs[p].deleted && {
-                let pb = xchgs[p].blk;
-                (pb == xchgs[xi].blk && xchgs[p].barrier_at < xchgs[xi].store_at)
-                    || (pb != xchgs[xi].blk && bit_is_set(&dom[xchgs[xi].blk], pb))
-            }
+        // Soundness: `OpGroupNonUniformBallot` returns the *currently active* subgroup lane mask,
+        // so cross-block reuse across divergent control flow or replacing `Ballot(true)` with
+        // `u32::MAX` is unsound (caused 16x16 black hair tiles + 9x loop slowdown in `0c9f3d9e`).
+        // Restrict Rule A strictly to same-block reuse where the active lane mask cannot change.
+        let same_block_before = |p: usize| {
+            p != xi && !xchgs[p].deleted && xchgs[p].blk == xchgs[xi].blk && xchgs[p].barrier_at < xchgs[xi].store_at
         };
         match xchgs[xi].kind.clone() {
-            BallotKind::Raw(pred) if ctx.const_true.contains(&pred) => {
-                let all_ones = ctx.u32_const(u32::MAX);
-                for l in &xchgs[xi].loads { reps.insert(l.res, all_ones); }
-                xchgs[xi].deleted = true;
-                stats.const_ballots += 1;
-            }
-            BallotKind::Raw(pred) => {
-                if let Some(&(_, peer)) = dom_raw.get(&pred).and_then(|c| c.iter().find(|&&(p, _)| strictly_doms(p))) {
+            BallotKind::Raw(pred) if !ctx.const_true.contains(&pred) => {
+                if let Some(&(_, peer)) = dom_raw.get(&pred).and_then(|c| c.iter().find(|&&(p, _)| same_block_before(p))) {
                     for l in &xchgs[xi].loads { reps.insert(l.res, peer); }
                     xchgs[xi].deleted = true;
                     stats.dup_ballots += 1;
                 }
             }
             BallotKind::Ff1(pred) => {
-                if let Some(&(_, peer)) = dom_ff1.get(&pred).and_then(|c| c.iter().find(|&&(p, _)| strictly_doms(p))) {
+                if let Some(&(_, peer)) = dom_ff1.get(&pred).and_then(|c| c.iter().find(|&&(p, _)| same_block_before(p))) {
                     for l in &xchgs[xi].loads { reps.insert(l.res, peer); }
                     xchgs[xi].deleted = true;
                     stats.dup_ballots += 1;
-                } else if let Some(&(_, pb)) = dom_raw.get(&pred).and_then(|c| c.iter().find(|&&(p, _)| strictly_doms(p))) {
+                } else if let Some(&(_, pb)) = dom_raw.get(&pred).and_then(|c| c.iter().find(|&&(p, _)| same_block_before(p))) {
                     let (c0, c32, cmax) = (ctx.u32_const(0), ctx.u32_const(32), ctx.u32_const(u32::MAX));
                     let (li, i_li) = ctx.emit(OP_LOAD, ctx.u32_ty, &[ctx.local_idx_var]);
                     let (hbit, i_hb) = ctx.emit(OP_BITWISE_AND, ctx.u32_ty, &[li, c32]);
@@ -364,7 +358,7 @@ fn optimize_fn(fn_insts: &[Inst], ctx: &mut Ctx, deleted_ids: &mut HashSet<u32>)
                     stats.dup_ballots += 1;
                 }
             }
-            BallotKind::None => {}
+            BallotKind::None | BallotKind::Raw(_) => {}
         }
     }
 

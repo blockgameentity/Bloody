@@ -50,11 +50,12 @@ static STOP_WAIT: AtomicU64 = AtomicU64::new(0);
 static STOP_RUN: AtomicU64 = AtomicU64::new(0);
 static STOP_OTHER: AtomicU64 = AtomicU64::new(0);
 
-/// Parses `VICTORY_SUBMIT_FUSE`: default OFF; `1|on|true` (case-insensitive) enables.
+/// Parses `VICTORY_SUBMIT_FUSE`: default ON (live-proven in `r200-w1-rt-clean`: submits 34.3->21.9/f,
+/// `slot_wait` 8.1->0.0 ms/f); `0|off|false` (case-insensitive) disables.
 pub(super) fn setting(value: Option<&str>) -> bool {
-    matches!(
+    !matches!(
         value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true")
+        Some("0" | "off" | "false")
     )
 }
 

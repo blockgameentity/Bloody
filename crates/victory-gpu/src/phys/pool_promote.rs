@@ -75,12 +75,19 @@ pub(crate) fn set_test_override(val: Option<bool>) {
 
 #[cold]
 fn init_enabled(cell: &AtomicU8) -> bool {
-    let on = std::env::var_os("VICTORY_POOL_VRAM_PROMOTE").is_some_and(|v| v == "1");
+    let on = !matches!(
+        std::env::var("VICTORY_POOL_VRAM_PROMOTE")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false")
+    );
     cell.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
 
-/// Whether `VICTORY_POOL_VRAM_PROMOTE=1` is active (default OFF).
+/// Whether `VICTORY_POOL_VRAM_PROMOTE` is active (default ON since `r200-w1-rt-clean`; `=0|off|false` disables).
 #[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]

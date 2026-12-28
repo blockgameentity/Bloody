@@ -26,8 +26,7 @@ pub(super) fn parse_idle_drain_frames(frames: Option<&str>, trim: Option<&str>) 
     match frames.map(str::trim) {
         Some("0" | "off" | "false") => None,
         Some(v) => v.parse::<u64>().ok().filter(|&n| n > 0),
-        None => trim
-            .is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        None => (!trim.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false")))
             .then_some(DEFAULT_IDLE_DRAIN_FRAMES),
     }
 }
@@ -119,8 +118,8 @@ mod tests {
     }
 
     #[test]
-    fn idle_drain_switch_defaults_off_and_respects_explicit_zero() {
-        assert_eq!(parse_idle_drain_frames(None, None), None);
+    fn idle_drain_switch_defaults_on_and_respects_explicit_zero() {
+        assert_eq!(parse_idle_drain_frames(None, None), Some(DEFAULT_IDLE_DRAIN_FRAMES));
         assert_eq!(parse_idle_drain_frames(None, Some("0")), None);
         assert_eq!(parse_idle_drain_frames(None, Some("1")), Some(DEFAULT_IDLE_DRAIN_FRAMES));
         assert_eq!(parse_idle_drain_frames(Some("300"), None), Some(300));

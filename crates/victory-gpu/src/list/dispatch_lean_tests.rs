@@ -5,18 +5,17 @@ use crate::list::{record_call, roots, vulkan_stream};
 use crate::object::This;
 
 #[test]
-fn parse_flag_accepts_only_explicit_truthy_values() {
-    assert!(!parse_flag(None));
-    assert!(!parse_flag(Some("")));
+fn parse_flag_defaults_on_and_respects_explicit_off() {
+    assert!(parse_flag(None));
+    assert!(parse_flag(Some("")));
     assert!(!parse_flag(Some("0")));
     assert!(!parse_flag(Some("off")));
     assert!(!parse_flag(Some("false")));
-    assert!(!parse_flag(Some("no")));
+    assert!(!parse_flag(Some(" OFF ")));
+    assert!(!parse_flag(Some("False")));
     assert!(parse_flag(Some("1")));
     assert!(parse_flag(Some("on")));
     assert!(parse_flag(Some("true")));
-    assert!(parse_flag(Some(" ON ")));
-    assert!(parse_flag(Some("True")));
 }
 
 #[test]

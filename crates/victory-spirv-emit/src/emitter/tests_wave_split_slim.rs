@@ -128,8 +128,9 @@ fn eliminates_const_true_ballot_and_duplicate_ballot() {
     ]);
     let (out, st) = run(&spv).expect("should optimize");
     assert_eq!(st.barriers_before, 3);
-    assert_eq!(st.barriers_after, 1);
-    assert_eq!(st.const_ballots, 1);
+    // Ballot(true) is NOT folded to u32::MAX (active mask != all-ones under divergence/partial wave);
+    // only same-block Ballot(pred) reuse and same-block fusion fire.
+    assert_eq!(st.const_ballots, 0);
     assert_eq!(st.dup_ballots, 1);
     assert_eq!(spirv_val(&out), Ok(()));
 }

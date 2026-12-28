@@ -29,12 +29,10 @@ static TEST_FORCE: AtomicU8 = AtomicU8::new(0);
 
 #[inline]
 pub(crate) fn parse_flag(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true"
-        )
-    })
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
 }
 
 #[cold]
@@ -44,7 +42,7 @@ fn init() -> bool {
     on
 }
 
-/// Whether `VICTORY_DISPATCH_LEAN` is enabled (`=1|on|true`, default OFF).
+/// Whether `VICTORY_DISPATCH_LEAN` is enabled (default ON since `r200-w1-rt-clean`; `=0|off|false` disables).
 #[inline]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]

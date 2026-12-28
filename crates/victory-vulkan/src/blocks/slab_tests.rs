@@ -87,7 +87,8 @@ fn medium_slabs_cover_64k_to_512k_with_exact_alignment_and_zero_tail() {
         assert_eq!(span % slot, 0, "zero tail waste for {slot} (span={span})");
     }
 
-    assert!(!Policy::DEFAULT.with_slabs(None).with_medium_slabs(None, None).medium_slabs);
+    assert!(Policy::DEFAULT.with_slabs(None).with_medium_slabs(None, None).medium_slabs);
+    assert!(!Policy::DEFAULT.with_slabs(None).with_medium_slabs(None, Some("0")).medium_slabs);
     assert!(Policy::DEFAULT.with_slabs(None).with_medium_slabs(Some("1"), None).medium_slabs);
     assert!(Policy::DEFAULT.with_slabs(None).with_medium_slabs(None, Some("1")).medium_slabs);
     assert!(!Policy::DEFAULT.with_slabs(None).with_medium_slabs(Some("0"), Some("1")).medium_slabs);

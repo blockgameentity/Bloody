@@ -100,12 +100,12 @@ fn write_values(p: &Pending) -> Vec<(u64, u64)> {
 }
 
 #[test]
-fn switch_defaults_off_and_accepts_only_explicit_on() {
-    for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("2"), Some("yes")] {
+fn switch_defaults_on_and_accepts_explicit_off() {
+    for off in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some(" False ")] {
         assert!(!setting(off), "expected OFF for {off:?}");
     }
-    for on in ["1", " 1 ", "on", "ON", "true", " True "] {
-        assert!(setting(Some(on)), "expected ON for {on:?}");
+    for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some(" True ")] {
+        assert!(setting(on), "expected ON for {on:?}");
     }
 }
 

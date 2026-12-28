@@ -79,7 +79,8 @@ impl Policy {
         Policy { slabs: true, after, ..self }
     }
 
-    /// Opt-in medium-image slabs (`VICTORY_IMAGE_SLABS_MEDIUM=1`, or `VICTORY_VRAM_TRIM=1` unless `=0`).
+    /// Medium-image slabs (`VICTORY_IMAGE_SLABS_MEDIUM` / `VICTORY_VRAM_TRIM`, default ON since
+    /// `r200-w1-rt-clean`: -46.5% image_block rounding; `=0|off|false` disables).
     pub fn with_medium_slabs(self, medium: Option<&str>, trim: Option<&str>) -> Policy {
         if !self.slabs {
             return Policy { medium_slabs: false, ..self };
@@ -87,7 +88,7 @@ impl Policy {
         let on = match medium.map(str::trim) {
             Some("1" | "on" | "true") => true,
             Some("0" | "off" | "false") => false,
-            _ => trim.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")),
+            _ => !trim.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false")),
         };
         Policy { medium_slabs: on, ..self }
     }

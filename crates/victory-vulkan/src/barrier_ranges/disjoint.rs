@@ -40,7 +40,7 @@ use crate::stream::Command;
 use crate::title_barrier::later::Later;
 use crate::title_barrier::ledger::{Ledger, Verdict as LedgerVerdict};
 
-/// Whether `VICTORY_BARRIER_DISJOINT_ELIDE=1` is enabled (default OFF).
+/// Whether `VICTORY_BARRIER_DISJOINT_ELIDE` is enabled (default ON since `r200-w1-rt-clean`; `=0|off|false` disables).
 #[inline]
 pub fn enabled() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -53,9 +53,13 @@ pub fn enabled() -> bool {
 
 #[cold]
 fn init_enabled(slot: &AtomicU8) -> bool {
-    let on = matches!(
-        std::env::var("VICTORY_BARRIER_DISJOINT_ELIDE").ok().as_deref().map(str::trim),
-        Some("1" | "on" | "true")
+    let on = !matches!(
+        std::env::var("VICTORY_BARRIER_DISJOINT_ELIDE")
+            .ok()
+            .as_deref()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("0" | "off" | "false")
     );
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on

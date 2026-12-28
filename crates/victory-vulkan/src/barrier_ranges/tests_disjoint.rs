@@ -111,9 +111,9 @@ fn run_plan(cmds: &[Command]) -> Plan {
 }
 
 #[test]
-fn switch_defaults_off_and_wide_shading_promoted_post_ledger() {
+fn switch_defaults_on_and_wide_shading_promoted_post_ledger() {
     if std::env::var_os("VICTORY_BARRIER_DISJOINT_ELIDE").is_none() {
-        assert!(!enabled());
+        assert!(enabled());
     }
     // Old `barrier_ranges::plan_v2` cannot judge `ALL_SHADING -> ALL_SHADING` barriers at all!
     // Post-ledger `disjoint::plan_stream` sees `ledger`+`later` narrow them to `CS -> CS`
