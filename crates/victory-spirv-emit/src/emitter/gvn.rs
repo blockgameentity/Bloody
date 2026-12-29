@@ -30,7 +30,32 @@ use std::collections::HashMap;
 use victory_spirv::ops::Op;
 use victory_spirv::parse::{Instruction, parse};
 
-use super::cfg_dom::{dom_children, dominators_with_idom};
+use super::cfg_dom::Intervals;
+use std::cell::RefCell;
+
+#[derive(Default)]
+struct GvnV9Scratch {
+    dom: victory_blood::spirv_opt_v9::DomGvnScratch,
+    words: Vec<u32>,
+    inst_op: Vec<u32>,
+    inst_at: Vec<u32>,
+    inst_len: Vec<u32>,
+    role_flag: Vec<u8>,
+    neutral_flag: Vec<u8>,
+    store_flag: Vec<u8>,
+    ptr_ty_class: Vec<u32>,
+    res_ty: Vec<u32>,
+    class_of_ptr: Vec<u32>,
+    lbl_to_bi: Vec<u32>,
+    touched_roles: Vec<u32>,
+    touched_ptrs: Vec<u32>,
+    touched_res: Vec<u32>,
+    touched_lbls: Vec<u32>,
+}
+
+thread_local! {
+    static V9_GVN_SC: RefCell<GvnV9Scratch> = RefCell::new(GvnV9Scratch::default());
+}
 
 const STORAGE_BUFFER: u32 = 12;
 const PHYSICAL_STORAGE_BUFFER: u32 = 5364;
@@ -76,10 +101,156 @@ struct Block {
 /// Rewrites `spirv`'s entry function, or returns it unchanged when it is not
 /// a module this pass understands.
 pub(crate) fn run(spirv: Vec<u8>, roles: &Roles) -> Vec<u8> {
-    match numbered(&spirv, roles) {
+    let out = if victory_blood::spirv_opt_v9::enabled() {
+        numbered_v9(&spirv, roles)
+    } else {
+        numbered(&spirv, roles)
+    };
+    match out {
         Some(out) => out,
         None => spirv,
     }
+}
+
+/// Zero-alloc Blood fast path (`spirv_opt_v9::gvn_dom` + O(N) `Intervals::build_with_idom`).
+fn numbered_v9(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
+    if spirv.len() < 24 || spirv.len() % 4 != 0 { return None; }
+    let nw = spirv.len() / 4;
+    let bound = (u32::from_le_bytes(spirv[12..16].try_into().ok()?) as usize).max(1) + 1;
+    if bound > 2_000_000 { return numbered(spirv, roles); }
+    V9_GVN_SC.with(|cell| {
+        let sc = &mut *cell.borrow_mut();
+        sc.words.clear();
+        sc.words.extend(spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)));
+        let cap = nw / 2 + 16;
+        if sc.inst_op.len() < cap { sc.inst_op.resize(cap, 0); sc.inst_at.resize(cap, 0); sc.inst_len.resize(cap, 0); }
+        let mut meta = [0u32; 5];
+        let n_insts = victory_blood::spirv_opt_v9::classify_words(&sc.words, &mut sc.inst_op, &mut sc.inst_at, &mut sc.inst_len, &mut meta)?;
+        let (words, iop, iat, ilen) = (&sc.words[..], &sc.inst_op[..n_insts], &sc.inst_at[..n_insts], &sc.inst_len[..n_insts]);
+        let ops = |k: usize| &words[iat[k] as usize + 1..iat[k] as usize + ilen[k] as usize];
+        let main = (0..n_insts).find(|&k| iop[k] == Op::EntryPoint as u32).map(|k| ops(k)[1])?;
+        let start = (0..n_insts).position(|k| iop[k] == Op::Function as u32 && ops(k)[1] == main)?;
+        let stop = start + (start..n_insts).position(|k| iop[k] == Op::FunctionEnd as u32)?;
+        let (body_start, body_len) = (start + 1, stop - start - 1);
+
+        if sc.role_flag.len() < bound {
+            sc.role_flag.resize(bound, 0); sc.neutral_flag.resize(bound, 0); sc.store_flag.resize(bound, 0);
+            sc.ptr_ty_class.resize(bound, u32::MAX); sc.res_ty.resize(bound, 0);
+            sc.class_of_ptr.resize(bound, u32::MAX); sc.lbl_to_bi.resize(bound, u32::MAX);
+        }
+        sc.touched_roles.clear();
+        for &id in &roles.table { if (id as usize) < bound { sc.role_flag[id as usize] |= victory_blood::spirv_opt_v9::ROLE_TABLE; sc.touched_roles.push(id); } }
+        for &id in &roles.loads { if (id as usize) < bound { sc.role_flag[id as usize] |= victory_blood::spirv_opt_v9::ROLE_LOAD; sc.touched_roles.push(id); } }
+        for &id in &roles.neutral { if (id as usize) < bound { sc.neutral_flag[id as usize] = 1; sc.touched_roles.push(id); } }
+        for &id in &roles.stores { if (id as usize) < bound { sc.store_flag[id as usize] = 1; sc.touched_roles.push(id); } }
+
+        sc.touched_ptrs.clear(); sc.touched_res.clear();
+        for (k, &op) in iop.iter().enumerate().take(n_insts) {
+            let o = ops(k);
+            if op == Op::TypePointer as u32 && o.len() >= 2 && (o[0] as usize) < bound { sc.ptr_ty_class[o[0] as usize] = o[1]; sc.touched_ptrs.push(o[0]); }
+            else if matches!(op, 59 | 65 | 66 | 83 | 120) && o.len() >= 2 && (o[1] as usize) < bound { sc.res_ty[o[1] as usize] = o[0]; sc.touched_res.push(o[1]); }
+        }
+        for &id in &sc.touched_res {
+            let t = sc.res_ty[id as usize] as usize;
+            if t < bound { sc.class_of_ptr[id as usize] = sc.ptr_ty_class[t]; }
+        }
+        let root_ro = root_block_read_only();
+        let (mut writes_sb, mut writes_mem) = (false, false);
+        for (k, &op) in iop.iter().enumerate().take(stop).skip(body_start) {
+            let o = ops(k);
+            let tgt = if matches!(op, 62 | 63 | 228) { Some(o[0]) }
+                else if (Op::AtomicExchange as u32..=Op::AtomicXor as u32).contains(&op) || (6035..=6038).contains(&op) { Some(o[2]) }
+                else { None };
+            if let Some(t) = tgt {
+                let c = sc.class_of_ptr.get(t as usize).copied().unwrap_or(u32::MAX);
+                if !matches!(c, 7 | 6 | 3 | 4) { writes_mem = true; writes_sb |= c == u32::MAX || c == STORAGE_BUFFER; }
+            }
+            if op == Op::ImageWrite as u32 { writes_mem = true; writes_sb |= !root_ro; }
+            if op == Op::FunctionCall as u32 {
+                let f = o[2] as usize;
+                if root_ro && f < bound && sc.store_flag[f] != 0 { writes_mem = true; }
+                else if !(f < bound && (sc.role_flag[f] != 0 || sc.neutral_flag[f] != 0)) { writes_mem = true; writes_sb = true; }
+            }
+        }
+
+        let (mut blk_first, mut blk_end) = (Vec::with_capacity(meta[2] as usize + 1), Vec::with_capacity(meta[2] as usize + 1));
+        sc.touched_lbls.clear();
+        for k in 0..body_len {
+            if iop[body_start + k] == Op::Label as u32 {
+                if let Some(last) = blk_end.last_mut() { *last = k as u32; }
+                let lbl = ops(body_start + k)[0];
+                if (lbl as usize) < bound { sc.lbl_to_bi[lbl as usize] = blk_first.len() as u32; sc.touched_lbls.push(lbl); }
+                blk_first.push((k + 1) as u32); blk_end.push(body_len as u32);
+            }
+        }
+        let nb = blk_first.len();
+        let mut out = None;
+        if nb > 0 {
+            let mut succ: Vec<Vec<usize>> = Vec::with_capacity(nb);
+            let mut ok_cfg = true;
+            for &ek in &blk_end {
+                let Some(tk) = (ek as usize).checked_sub(1) else { ok_cfg = false; break; };
+                let (o, op) = (ops(body_start + tk), iop[body_start + tk]);
+                let mut s = Vec::new();
+                let mut push_l = |l: u32| { if let Some(&bi) = sc.lbl_to_bi.get(l as usize) && bi != u32::MAX { s.push(bi as usize); } };
+                if op == Op::Branch as u32 { push_l(o[0]); }
+                else if op == Op::BranchConditional as u32 { push_l(o[1]); push_l(o[2]); }
+                else if op == Op::Switch as u32 { push_l(o[1]); for c in o[2..].as_chunks::<2>().0 { push_l(c[1]); } }
+                succ.push(s);
+            }
+            if ok_cfg {
+                let (mut reachable, mut stack) = (vec![false; nb], vec![0usize]);
+                reachable[0] = true;
+                while let Some(v) = stack.pop() {
+                    for &s in &succ[v] { if !reachable[s] { reachable[s] = true; stack.push(s); } }
+                }
+                let mut preds: Vec<Vec<usize>> = vec![Vec::new(); nb];
+                for (v, ss) in succ.iter().enumerate() { if reachable[v] { for &s in ss { preds[s].push(v); } } }
+                let (_, idom) = Intervals::build_with_idom(&reachable, &preds);
+                let mut child_cnt = vec![0u32; nb];
+                for &p in idom.iter().skip(1) { if p < nb { child_cnt[p] += 1; } }
+                let mut child_off = vec![0u32; nb + 1];
+                for i in 0..nb { child_off[i + 1] = child_off[i] + child_cnt[i]; }
+                let (mut child_cur, mut child_dst) = (child_off[..nb].to_vec(), vec![0u32; child_off[nb] as usize]);
+                for (v, &p) in idom.iter().enumerate().skip(1) {
+                    if p < nb { child_dst[child_cur[p] as usize] = v as u32; child_cur[p] += 1; }
+                }
+                let smem_lo: Vec<u32> = roles.smem.iter().map(|&(lo, _)| lo).collect();
+                let smem_hi: Vec<u32> = roles.smem.iter().map(|&(_, hi)| hi).collect();
+                sc.dom.ensure(bound, body_len, nb, body_len.max(64), body_len.saturating_mul(6).max(256));
+                out = match victory_blood::spirv_opt_v9::gvn_dom(
+                    &sc.words, &sc.inst_op[..n_insts], &sc.inst_at[..n_insts], &sc.inst_len[..n_insts],
+                    body_start, body_len, nb, bound, writes_sb, writes_mem,
+                    &sc.class_of_ptr, &sc.role_flag, &smem_lo, &smem_hi,
+                    &blk_first, &blk_end, &child_off, &child_dst, &mut sc.dom,
+                ) {
+                    None => numbered(spirv, roles),
+                    Some(0) => None,
+                    Some(_) => {
+                        let mut buf = Vec::with_capacity(spirv.len());
+                        buf.extend_from_slice(&spirv[..20]);
+                        for k in 0..n_insts {
+                            let rep = if k >= body_start && k < stop { sc.dom.replaced[k - body_start] } else { 0 };
+                            if rep != 0 {
+                                let o = ops(k);
+                                buf.extend_from_slice(&(4u32 << 16 | Op::CopyObject as u32).to_le_bytes());
+                                for w in [o[0], o[1], rep] { buf.extend_from_slice(&w.to_le_bytes()); }
+                            } else {
+                                for &w in &sc.words[sc.inst_at[k] as usize..sc.inst_at[k] as usize + sc.inst_len[k] as usize] { buf.extend_from_slice(&w.to_le_bytes()); }
+                            }
+                        }
+                        Some(buf)
+                    }
+                };
+            }
+        }
+        // O(touched) cleanup for next call.
+        for &id in &sc.touched_roles { sc.role_flag[id as usize] = 0; sc.neutral_flag[id as usize] = 0; sc.store_flag[id as usize] = 0; }
+        for &id in &sc.touched_ptrs { sc.ptr_ty_class[id as usize] = u32::MAX; }
+        for &id in &sc.touched_res { sc.res_ty[id as usize] = 0; sc.class_of_ptr[id as usize] = u32::MAX; }
+        for &lbl in &sc.touched_lbls { sc.lbl_to_bi[lbl as usize] = u32::MAX; }
+        out
+    })
 }
 
 fn numbered(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
@@ -203,8 +374,8 @@ fn numbered(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             }
         }
     }
-    let (_, idom) = dominators_with_idom(&reachable, &preds);
-    let children = dom_children(&idom);
+    let (_, idom) = Intervals::build_with_idom(&reachable, &preds);
+    let children = super::cfg_dom::dom_children(&idom);
 
     // Walk the dominator tree with a scoped table.
     let mut table: HashMap<Key, u32> = HashMap::new();

@@ -61,6 +61,7 @@ const KERNEL_FILES: &[&str] = &[
     "spirv_opt_v6.blood",
     "spirv_opt_v7.blood",
     "spirv_opt_v8.blood",
+    "spirv_opt_v9.blood",
     "core_fast.blood",
     "spirv_scan.blood",
     "mapped_diff.blood",

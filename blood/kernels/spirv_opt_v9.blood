@@ -1,0 +1,1306 @@
+/// Zero-allocation, zero-trap AVX2 SPIR-V kernels for W10-02 (`spirv_opt_v9`):
+/// Accelerates `gvn.rs`, `late_gvn.rs`, `mem2reg.rs`, and `mem2reg_late.rs`:
+/// 1. `victory_blood_v9_u8_any_nz`: 4x-unrolled Patch #13 `u8x32.movemask` (`vpmovmskb`)
+///    nonzero detector (128 B/iter).
+/// 2. `victory_blood_v9_u8_collect_nz`: Patch #13 `u8x32.movemask` (`vpmovmskb`) + `tzcnt` +
+///    `blsr` collector of nonzero indices (used for `mem2reg_late::functions_with_effect`).
+/// 3. `victory_blood_v9_u32_any_nz`: 4x-unrolled AVX2 `u32x8` OR-reduction nonzero detector.
+/// 4. `victory_blood_v9_classify_words`: single-pass raw-word SPIR-V instruction header
+///    scanner (`inst_op`, `inst_at`, `inst_len` + counts).
+/// 5. `victory_blood_v9_gvn_dom`: zero-alloc dominator-tree GVN over raw `words` for `gvn.rs`
+///    (scoped chained table with pooled `args`, LIFO undo, flat `vn[bound]`, flat `replaced[]`,
+///    exact match to `gvn::key_of` including `smem` sentinel tag).
+/// 6. `victory_blood_v9_late_gvn_dom`: zero-alloc dominator-tree GVN/CSE over raw `words` for
+///    `late_gvn.rs` (normal & extended mode, `op_cls` LUT, `dec_state`, iterative alias chase,
+///    commutative exact swap, FX hash, scoped chained table with LIFO undo).
+/// 7. `victory_blood_v9_m2r_liveness_avx2`: multi-local packed backward liveness bitset
+///    fixpoint (`AVX2 u64x4` = 256 locals/op + Patch #13 `u8x32.movemask` dirty-block skip).
+/// 8. `victory_blood_v9_m2r_sweep_check`: pure-DCE mark-sweep detector over flat CSR deps +
+///    Patch #13 `u8x32.movemask` dead-pure scan (`pure & (mark ^ 1)`).
+///
+/// 100% safe Blood (ZERO `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+/// `@overflow(wrap)`, zero traps (`bad=0`).
+namespace kernels
+
+const V9_NONE: u32 = 0xffff_ffffu32
+const V9_ERR: u32 = 0xffff_ffffu32
+const V9_FX_K: u64 = 0x517c_c1b7_2722_0a95u64
+
+const V9_SC_STORAGE_BUFFER: u32 = 12u32
+const V9_SC_FUNCTION: u32 = 7u32
+
+const V9_OP_EXT_INST_IMPORT: u32 = 11u32
+const V9_OP_EXT_INST: u32 = 12u32
+const V9_OP_FUNCTION: u32 = 54u32
+const V9_OP_FUNCTION_END: u32 = 56u32
+const V9_OP_FUNCTION_CALL: u32 = 57u32
+const V9_OP_VARIABLE: u32 = 59u32
+const V9_OP_LOAD: u32 = 61u32
+const V9_OP_ACCESS_CHAIN: u32 = 65u32
+const V9_OP_DECORATE: u32 = 71u32
+const V9_OP_VECTOR_SHUFFLE: u32 = 79u32
+const V9_OP_COMPOSITE_EXTRACT: u32 = 81u32
+const V9_OP_COMPOSITE_INSERT: u32 = 82u32
+const V9_OP_LABEL: u32 = 248u32
+
+// gvn role_flag bits
+const V9_ROLE_TABLE: u8 = 0x01u8
+const V9_ROLE_LOAD: u8 = 0x02u8
+
+// late_gvn op_cls bits
+const V9_LCLS_CSE: u8 = 0x01u8
+const V9_LCLS_COMM: u8 = 0x02u8
+const V9_LCLS_UMUL_EXT: u8 = 0x04u8
+const V9_LCLS_AC: u8 = 0x08u8
+const V9_LCLS_EXT: u8 = 0x10u8
+
+@inline(always) @overflow(wrap)
+fn v9_g32(arr: [u32], at: u64) -> u32 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u32
+}
+
+@inline(always) @overflow(wrap)
+fn v9_gnone(arr: [u32], at: u64) -> u32 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    V9_NONE
+}
+
+@inline(always) @overflow(wrap)
+fn v9_g8(arr: [u8], at: u64) -> u8 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u8
+}
+
+@inline(always) @overflow(wrap)
+fn v9_g64(arr: [u64], at: u64) -> u64 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u64
+}
+
+@inline(always) @overflow(wrap)
+fn v9_s32(mut arr: [u32], at: u64, v: u32) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v9_s8(mut arr: [u8], at: u64, v: u8) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v9_s64(mut arr: [u64], at: u64, v: u64) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v9_hash_step(h: u64, v: u64) -> u64 {
+    (((h << 5u64) | (h >> 59u64)) ^ v) * V9_FX_K
+}
+
+/// Bit `i` set iff byte `i` of `v` is nonzero using explicit `u8x32.movemask` (`vpmovmskb`).
+@inline(always) @overflow(wrap)
+fn v9_nz_movemask_u8x32(v: simd<u8, 32>) -> u32 {
+    let one = std.simd.u8x32.splat(1u8)
+    let ff = std.simd.u8x32.splat(0xffu8)
+    let zm = std.simd.u8x32.movemask(std.simd.u8x32.wrapping_sub(v, one) & (v ^ ff))
+    zm ^ 0xffff_ffffu32
+}
+
+@inline(always) @overflow(wrap)
+fn v9_u8_fill(mut dst: [u8], val: u8, n: u64) {
+    let lim = if n < dst.len() { n } else { dst.len() }
+    let v = std.simd.u8x32.splat(val)
+    let i: u64 = 0
+    while i + 64 <= lim {
+        std.simd.u8x32.store_slice(v, mut dst, i)
+        std.simd.u8x32.store_slice(v, mut dst, i + 32)
+        i = i + 64
+    }
+    while i + 32 <= lim {
+        std.simd.u8x32.store_slice(v, mut dst, i)
+        i = i + 32
+    }
+    while i < lim {
+        dst[i] = val
+        i = i + 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v9_u32_fill(mut dst: [u32], val: u32, n: u64) {
+    let lim = if n < dst.len() { n } else { dst.len() }
+    let v = std.simd.u32x8.splat(val)
+    let i: u64 = 0
+    while i + 32 <= lim {
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        std.simd.u32x8.store_slice(v, mut dst, i + 8)
+        std.simd.u32x8.store_slice(v, mut dst, i + 16)
+        std.simd.u32x8.store_slice(v, mut dst, i + 24)
+        i = i + 32
+    }
+    while i + 8 <= lim {
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i = i + 8
+    }
+    while i < lim {
+        dst[i] = val
+        i = i + 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v9_u64_fill(mut dst: [u64], val: u64, n: u64) {
+    let lim = if n < dst.len() { n } else { dst.len() }
+    let v = std.simd.u64x4.splat(val)
+    let i: u64 = 0
+    while i + 16 <= lim {
+        std.simd.u64x4.store_slice(v, mut dst, i)
+        std.simd.u64x4.store_slice(v, mut dst, i + 4)
+        std.simd.u64x4.store_slice(v, mut dst, i + 8)
+        std.simd.u64x4.store_slice(v, mut dst, i + 12)
+        i = i + 16
+    }
+    while i + 4 <= lim {
+        std.simd.u64x4.store_slice(v, mut dst, i)
+        i = i + 4
+    }
+    while i < lim {
+        dst[i] = val
+        i = i + 1
+    }
+}
+
+/// 1. 4x-unrolled Patch #13 `u8x32.movemask` nonzero detector (128 B/iter).
+@c_fn("victory_blood_v9_u8_any_nz", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_u8_any_nz(src: [u8], n_u: u32) -> u32 {
+    let n = n_u.to_u64()
+    if n > src.len() {
+        return V9_ERR
+    }
+    let i: u64 = 0
+    while i + 128 <= n {
+        let v0 = std.simd.u8x32.load_slice(src, i)
+        let v1 = std.simd.u8x32.load_slice(src, i + 32)
+        let v2 = std.simd.u8x32.load_slice(src, i + 64)
+        let v3 = std.simd.u8x32.load_slice(src, i + 96)
+        let any = (v0 | v1) | (v2 | v3)
+        if v9_nz_movemask_u8x32(any) != 0u32 {
+            return 1u32
+        }
+        i = i + 128
+    }
+    while i + 32 <= n {
+        let v0 = std.simd.u8x32.load_slice(src, i)
+        if v9_nz_movemask_u8x32(v0) != 0u32 {
+            return 1u32
+        }
+        i = i + 32
+    }
+    while i < n {
+        if v9_g8(src, i) != 0u8 {
+            return 1u32
+        }
+        i = i + 1
+    }
+    0u32
+}
+
+/// 2. Patch #13 `u8x32.movemask` + `tzcnt` + `blsr` collector of nonzero byte indices.
+/// Returns count written, or `V9_ERR` if `out_idx` is too small.
+@c_fn("victory_blood_v9_u8_collect_nz", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_u8_collect_nz(src: [u8], n_u: u32, mut out_idx: [u32]) -> u32 {
+    let n = n_u.to_u64()
+    if n > src.len() {
+        return V9_ERR
+    }
+    let cap = out_idx.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v = std.simd.u8x32.load_slice(src, i)
+        let mask = v9_nz_movemask_u8x32(v)
+        while mask != 0u32 {
+            if count >= cap {
+                return V9_ERR
+            }
+            let bit = std.u32.trailing_zeros(mask)
+            v9_s32(mut out_idx, count, (i + bit.to_u64()).to_u32())
+            count = count + 1
+            mask = mask & (mask - 1u32)
+        }
+        i = i + 32
+    }
+    while i < n {
+        if v9_g8(src, i) != 0u8 {
+            if count >= cap {
+                return V9_ERR
+            }
+            v9_s32(mut out_idx, count, i.to_u32())
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count.to_u32()
+}
+
+/// 3. 4x-unrolled AVX2 `u32x8` OR-reduction nonzero detector.
+@c_fn("victory_blood_v9_u32_any_nz", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_u32_any_nz(src: [u32], n_u: u32) -> u32 {
+    let n = n_u.to_u64()
+    if n > src.len() {
+        return V9_ERR
+    }
+    let zero = std.simd.u32x8.splat(0u32)
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v0 = std.simd.u32x8.load_slice(src, i)
+        let v1 = std.simd.u32x8.load_slice(src, i + 8)
+        let v2 = std.simd.u32x8.load_slice(src, i + 16)
+        let v3 = std.simd.u32x8.load_slice(src, i + 24)
+        let any = (v0 | v1) | (v2 | v3)
+        if std.simd.boolx8.bitmask(any == zero) != 0xffu32 {
+            return 1u32
+        }
+        i = i + 32
+    }
+    while i + 8 <= n {
+        let v0 = std.simd.u32x8.load_slice(src, i)
+        if std.simd.boolx8.bitmask(v0 == zero) != 0xffu32 {
+            return 1u32
+        }
+        i = i + 8
+    }
+    while i < n {
+        if v9_g32(src, i) != 0u32 {
+            return 1u32
+        }
+        i = i + 1
+    }
+    0u32
+}
+
+/// 4. Single-pass raw-word SPIR-V instruction header scanner.
+/// Writes `inst_op`, `inst_at`, `inst_len`, and `out_meta[0..5] = [n_insts, n_fns, n_lbls, n_fn_vars, n_decs]`.
+@c_fn("victory_blood_v9_classify_words", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_classify_words(
+    words: [u32],
+    n_words_u: u32,
+    mut inst_op: [u32],
+    mut inst_at: [u32],
+    mut inst_len: [u32],
+    mut out_meta: [u32],
+) -> u32 {
+    let nw = n_words_u.to_u64()
+    if nw < 6 || nw > words.len() || out_meta.len() < 5 {
+        return V9_ERR
+    }
+    let cap = inst_op.len()
+    if inst_at.len() < cap { cap = inst_at.len() }
+    if inst_len.len() < cap { cap = inst_len.len() }
+
+    let at: u64 = 5
+    let ni: u64 = 0
+    let n_fns: u32 = 0u32
+    let n_lbls: u32 = 0u32
+    let n_fn_vars: u32 = 0u32
+    let n_decs: u32 = 0u32
+
+    while at < nw {
+        let hdr = v9_g32(words, at)
+        let wc = (hdr >> 16u32).to_u64()
+        let op = hdr & 0xffffu32
+        if wc == 0 || at + wc > nw || ni >= cap {
+            return V9_ERR
+        }
+        v9_s32(mut inst_op, ni, op)
+        v9_s32(mut inst_at, ni, at.to_u32())
+        v9_s32(mut inst_len, ni, wc.to_u32())
+        if op == V9_OP_FUNCTION {
+            n_fns = n_fns + 1u32
+        } else if op == V9_OP_LABEL {
+            n_lbls = n_lbls + 1u32
+        } else if op == V9_OP_VARIABLE {
+            if wc >= 4 && v9_g32(words, at + 3) == V9_SC_FUNCTION {
+                n_fn_vars = n_fn_vars + 1u32
+            }
+        } else if op == V9_OP_DECORATE {
+            n_decs = n_decs + 1u32
+        }
+        ni = ni + 1
+        at = at + wc
+    }
+    v9_s32(mut out_meta, 0, ni.to_u32())
+    v9_s32(mut out_meta, 1, n_fns)
+    v9_s32(mut out_meta, 2, n_lbls)
+    v9_s32(mut out_meta, 3, n_fn_vars)
+    v9_s32(mut out_meta, 4, n_decs)
+    ni.to_u32()
+}
+
+@inline(always) @overflow(wrap)
+fn v9_resolve_alias(alias: [u32], id_in: u32) -> u32 {
+    let id = id_in
+    let alen = alias.len()
+    let guard: u32 = 0u32
+    while id.to_u64() < alen && guard < 1024u32 {
+        let nxt = v9_g32(alias, id.to_u64())
+        if nxt == 0u32 || nxt == id {
+            break
+        }
+        id = nxt
+        guard = guard + 1u32
+    }
+    id
+}
+
+@inline(always) @overflow(wrap)
+fn v9_is_smem(smem_lo: [u32], smem_hi: [u32], n_smem: u64, id: u32) -> bool {
+    let i: u64 = 0
+    while i < n_smem {
+        let lo = v9_g32(smem_lo, i)
+        let hi = v9_g32(smem_hi, i)
+        if id >= lo && id < hi {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// 5. Zero-alloc dominator-tree GVN over raw `words` for `gvn.rs`.
+/// Returns number of replaced instructions, or `V9_ERR` if scratch capacity is insufficient.
+@c_fn("victory_blood_v9_gvn_dom", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_gvn_dom(
+    words: [u32],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    body_start_u: u32,
+    body_len_u: u32,
+    nb_u: u32,
+    bound_u: u32,
+    writes_sb_u: u32,
+    writes_mem_u: u32,
+    class_of_ptr: [u32],
+    role_flag: [u8],
+    smem_lo: [u32],
+    smem_hi: [u32],
+    blk_first: [u32],
+    blk_end: [u32],
+    child_off: [u32],
+    child_dst: [u32],
+    mut vn: [u32],
+    mut replaced: [u32],
+    mut buckets: [u32],
+    mut e_hash: [u64],
+    mut e_op: [u32],
+    mut e_ty: [u32],
+    mut e_aoff: [u32],
+    mut e_alen: [u32],
+    mut e_val: [u32],
+    mut e_bkt: [u32],
+    mut e_next: [u32],
+    mut args_pool: [u32],
+    mut stk_blk: [u32],
+    mut stk_leave: [u8],
+    mut stk_emark: [u32],
+    mut stk_amark: [u32],
+) -> u32 {
+    let body_start = body_start_u.to_u64()
+    let body_len = body_len_u.to_u64()
+    let nb = nb_u.to_u64()
+    let bound = bound_u.to_u64()
+    let nbkt = buckets.len()
+    let ecap = e_hash.len()
+    let acap = args_pool.len()
+    let scap = stk_blk.len()
+    if nb == 0 || body_len == 0 {
+        return 0u32
+    }
+    if nbkt < 16 || (nbkt & (nbkt - 1)) != 0 {
+        return V9_ERR
+    }
+    if vn.len() < bound || replaced.len() < body_len || child_off.len() < nb + 1 {
+        return V9_ERR
+    }
+    if blk_first.len() < nb || blk_end.len() < nb || class_of_ptr.len() < bound {
+        return V9_ERR
+    }
+    if e_op.len() < ecap || e_ty.len() < ecap || e_aoff.len() < ecap || e_alen.len() < ecap {
+        return V9_ERR
+    }
+    if e_val.len() < ecap || e_bkt.len() < ecap || e_next.len() < ecap {
+        return V9_ERR
+    }
+    if stk_leave.len() < scap || stk_emark.len() < scap || stk_amark.len() < scap {
+        return V9_ERR
+    }
+
+    let n_smem = smem_lo.len()
+    if smem_hi.len() < n_smem { n_smem = smem_hi.len() }
+    let rlen = role_flag.len()
+    let bmask = nbkt - 1
+
+    v9_u32_fill(mut vn, 0u32, bound)
+    v9_u32_fill(mut replaced, 0u32, body_len)
+    v9_u32_fill(mut buckets, V9_NONE, nbkt)
+
+    let n_ent: u64 = 0
+    let n_arg: u64 = 0
+    let n_rep: u32 = 0u32
+    let sp: u64 = 0
+
+    v9_s32(mut stk_blk, 0, 0u32)
+    v9_s8(mut stk_leave, 0, 0u8)
+    sp = 1
+
+    while sp > 0 {
+        sp = sp - 1
+        let is_leave = v9_g8(stk_leave, sp)
+        if is_leave != 0u8 {
+            let emark = v9_g32(stk_emark, sp).to_u64()
+            let amark = v9_g32(stk_amark, sp).to_u64()
+            while n_ent > emark {
+                n_ent = n_ent - 1
+                let bkt = v9_g32(e_bkt, n_ent).to_u64()
+                let nxt = v9_g32(e_next, n_ent)
+                v9_s32(mut buckets, bkt, nxt)
+            }
+            n_arg = amark
+            continue
+        }
+
+        let v = v9_g32(stk_blk, sp).to_u64()
+        let emark = n_ent.to_u32()
+        let amark = n_arg.to_u32()
+        let k = v9_g32(blk_first, v).to_u64()
+        let kend = v9_g32(blk_end, v).to_u64()
+        if kend > body_len {
+            return V9_ERR
+        }
+        while k < kend {
+            let gi = body_start + k
+            let op = v9_g32(inst_op, gi)
+            let at = v9_g32(inst_at, gi).to_u64()
+            let wc = v9_g32(inst_len, gi).to_u64()
+            let olen = if wc > 0 { wc - 1 } else { 0 }
+
+            let eligible: u32 = 0u32
+            let aoff = n_arg
+            let alen: u64 = 0
+            let ty: u32 = 0u32
+            let res: u32 = 0u32
+
+            if op == V9_OP_ACCESS_CHAIN {
+                if olen >= 2 {
+                    ty = v9_g32(words, at + 1)
+                    res = v9_g32(words, at + 2)
+                    if res.to_u64() < bound && v9_g32(class_of_ptr, res.to_u64()) == V9_SC_STORAGE_BUFFER {
+                        let m = olen - 2
+                        if n_arg + m > acap {
+                            return V9_ERR
+                        }
+                        let p: u64 = 0
+                        while p < m {
+                            let w = v9_g32(words, at + 3 + p)
+                            let mw = if w.to_u64() < bound {
+                                let mv = v9_g32(vn, w.to_u64())
+                                if mv != 0u32 { mv } else { w }
+                            } else { w }
+                            v9_s32(mut args_pool, n_arg + p, mw)
+                            p = p + 1
+                        }
+                        alen = m
+                        eligible = 1u32
+                    }
+                }
+            } else if op == V9_OP_LOAD {
+                if olen == 3 && writes_sb_u == 0u32 {
+                    ty = v9_g32(words, at + 1)
+                    res = v9_g32(words, at + 2)
+                    let ptr = v9_g32(words, at + 3)
+                    if ptr.to_u64() < bound && v9_g32(class_of_ptr, ptr.to_u64()) == V9_SC_STORAGE_BUFFER {
+                        if n_arg + 1 > acap {
+                            return V9_ERR
+                        }
+                        let mv = v9_g32(vn, ptr.to_u64())
+                        v9_s32(mut args_pool, n_arg, if mv != 0u32 { mv } else { ptr })
+                        alen = 1
+                        eligible = 1u32
+                    }
+                }
+            } else if op == V9_OP_COMPOSITE_EXTRACT {
+                if olen >= 3 {
+                    ty = v9_g32(words, at + 1)
+                    res = v9_g32(words, at + 2)
+                    let m = olen - 2
+                    if n_arg + m > acap {
+                        return V9_ERR
+                    }
+                    let w0 = v9_g32(words, at + 3)
+                    let m0 = if w0.to_u64() < bound {
+                        let mv = v9_g32(vn, w0.to_u64())
+                        if mv != 0u32 { mv } else { w0 }
+                    } else { w0 }
+                    v9_s32(mut args_pool, n_arg, m0)
+                    let p: u64 = 1
+                    while p < m {
+                        v9_s32(mut args_pool, n_arg + p, v9_g32(words, at + 3 + p))
+                        p = p + 1
+                    }
+                    alen = m
+                    eligible = 1u32
+                }
+            } else if op == V9_OP_FUNCTION_CALL {
+                if olen >= 3 {
+                    ty = v9_g32(words, at + 1)
+                    res = v9_g32(words, at + 2)
+                    let f = v9_g32(words, at + 3)
+                    let rf = if f.to_u64() < rlen { v9_g8(role_flag, f.to_u64()) } else { 0u8 }
+                    let is_tbl = (rf & V9_ROLE_TABLE) != 0u8
+                    let is_ld = (rf & V9_ROLE_LOAD) != 0u8
+                    let ok = is_tbl || (is_ld && writes_mem_u == 0u32)
+                    let tag_smem: u32 = 0u32
+                    if !ok && writes_mem_u != 0u32 && is_ld && v9_is_smem(smem_lo, smem_hi, n_smem, res) {
+                        ok = true
+                        tag_smem = 1u32
+                    }
+                    if ok {
+                        let m = olen - 2
+                        let extra: u64 = if tag_smem != 0u32 { 1 } else { 0 }
+                        if n_arg + m + extra > acap {
+                            return V9_ERR
+                        }
+                        let p: u64 = 0
+                        while p < m {
+                            let w = v9_g32(words, at + 3 + p)
+                            let mw = if w.to_u64() < bound {
+                                let mv = v9_g32(vn, w.to_u64())
+                                if mv != 0u32 { mv } else { w }
+                            } else { w }
+                            v9_s32(mut args_pool, n_arg + p, mw)
+                            p = p + 1
+                        }
+                        if tag_smem != 0u32 {
+                            v9_s32(mut args_pool, n_arg + m, V9_NONE)
+                        }
+                        alen = m + extra
+                        eligible = 1u32
+                    }
+                }
+            }
+
+            if eligible != 0u32 {
+                let h = op.to_u64() * V9_FX_K
+                h = v9_hash_step(h, ty.to_u64())
+                h = v9_hash_step(h, alen)
+                let hi: u64 = 0
+                while hi < alen {
+                    h = v9_hash_step(h, v9_g32(args_pool, aoff + hi).to_u64())
+                    hi = hi + 1
+                }
+                let bkt = h & bmask
+                let idx = v9_gnone(buckets, bkt)
+                let found: u32 = 0u32
+                while idx != V9_NONE {
+                    let iu = idx.to_u64()
+                    if v9_g64(e_hash, iu) == h
+                        && v9_g32(e_op, iu) == op
+                        && v9_g32(e_ty, iu) == ty
+                        && v9_g32(e_alen, iu).to_u64() == alen
+                    {
+                        let eo = v9_g32(e_aoff, iu).to_u64()
+                        let eq: u32 = 1u32
+                        let q: u64 = 0
+                        while q < alen {
+                            if v9_g32(args_pool, eo + q) != v9_g32(args_pool, aoff + q) {
+                                eq = 0u32
+                                break
+                            }
+                            q = q + 1
+                        }
+                        if eq != 0u32 {
+                            found = v9_g32(e_val, iu)
+                            break
+                        }
+                    }
+                    idx = v9_gnone(e_next, iu)
+                }
+                if found != 0u32 {
+                    if res.to_u64() < bound {
+                        v9_s32(mut vn, res.to_u64(), found)
+                    }
+                    v9_s32(mut replaced, k, found)
+                    n_rep = n_rep + 1u32
+                } else {
+                    if n_ent >= ecap {
+                        return V9_ERR
+                    }
+                    v9_s64(mut e_hash, n_ent, h)
+                    v9_s32(mut e_op, n_ent, op)
+                    v9_s32(mut e_ty, n_ent, ty)
+                    v9_s32(mut e_aoff, n_ent, aoff.to_u32())
+                    v9_s32(mut e_alen, n_ent, alen.to_u32())
+                    v9_s32(mut e_val, n_ent, res)
+                    v9_s32(mut e_bkt, n_ent, bkt.to_u32())
+                    v9_s32(mut e_next, n_ent, v9_gnone(buckets, bkt))
+                    v9_s32(mut buckets, bkt, n_ent.to_u32())
+                    n_ent = n_ent + 1
+                    n_arg = n_arg + alen
+                }
+            }
+            k = k + 1
+        }
+
+        // Push Leave frame, then children in reverse order so first child is popped first.
+        if sp >= scap {
+            return V9_ERR
+        }
+        v9_s8(mut stk_leave, sp, 1u8)
+        v9_s32(mut stk_emark, sp, emark)
+        v9_s32(mut stk_amark, sp, amark)
+        sp = sp + 1
+
+        let cs = v9_g32(child_off, v).to_u64()
+        let ce = v9_g32(child_off, v + 1).to_u64()
+        if ce > child_dst.len() || cs > ce {
+            return V9_ERR
+        }
+        let ci = ce
+        while ci > cs {
+            ci = ci - 1
+            if sp >= scap {
+                return V9_ERR
+            }
+            v9_s32(mut stk_blk, sp, v9_g32(child_dst, ci))
+            v9_s8(mut stk_leave, sp, 0u8)
+            sp = sp + 1
+        }
+    }
+    n_rep
+}
+
+@inline(always) @overflow(wrap)
+fn v9_is_pure_glsl(ext_op: u32) -> bool {
+    (ext_op >= 1u32 && ext_op <= 5u32)
+        || (ext_op >= 8u32 && ext_op <= 15u32)
+        || (ext_op >= 27u32 && ext_op <= 32u32)
+        || (ext_op >= 37u32 && ext_op <= 46u32)
+        || ext_op == 50u32
+        || (ext_op >= 56u32 && ext_op <= 65u32)
+        || (ext_op >= 73u32 && ext_op <= 75u32)
+        || (ext_op >= 79u32 && ext_op <= 81u32)
+}
+
+@inline(always) @overflow(wrap)
+fn v9_is_literal_tail(op: u32, pos: u64) -> bool {
+    if op == V9_OP_EXT_INST {
+        return pos == 1
+    }
+    if op == V9_OP_COMPOSITE_EXTRACT {
+        return pos >= 1
+    }
+    if op == V9_OP_COMPOSITE_INSERT || op == V9_OP_VECTOR_SHUFFLE {
+        return pos >= 2
+    }
+    false
+}
+
+/// 6. Zero-alloc dominator-tree GVN/CSE over raw `words` for `late_gvn.rs`.
+/// Returns number of dead (aliased) instructions in this function, or `V9_ERR` if capacity exceeded.
+@c_fn("victory_blood_v9_late_gvn_dom", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_late_gvn_dom(
+    words: [u32],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    op_cls: [u8],
+    dec_state: [u8],
+    glsl_id: u32,
+    extended_u: u32,
+    allow_umul_u: u32,
+    nb_u: u32,
+    bound_u: u32,
+    blk_bs: [u32],
+    blk_be: [u32],
+    child_off: [u32],
+    child_dst: [u32],
+    mut dead: [u8],
+    mut alias: [u32],
+    mut buckets: [u32],
+    mut e_hash: [u64],
+    mut e_op: [u32],
+    mut e_ty: [u32],
+    mut e_dec: [u8],
+    mut e_aoff: [u32],
+    mut e_alen: [u32],
+    mut e_val: [u32],
+    mut e_bkt: [u32],
+    mut e_next: [u32],
+    mut args_pool: [u32],
+    mut stk_blk: [u32],
+    mut stk_leave: [u8],
+    mut stk_emark: [u32],
+    mut stk_amark: [u32],
+) -> u32 {
+    let nb = nb_u.to_u64()
+    let bound = bound_u.to_u64()
+    let nbkt = buckets.len()
+    let ecap = e_hash.len()
+    let acap = args_pool.len()
+    let scap = stk_blk.len()
+    let cls_len = op_cls.len()
+    if nb == 0 {
+        return 0u32
+    }
+    if nbkt < 16 || (nbkt & (nbkt - 1)) != 0 {
+        return V9_ERR
+    }
+    if dec_state.len() < bound || alias.len() < bound || child_off.len() < nb + 1 {
+        return V9_ERR
+    }
+    if blk_bs.len() < nb || blk_be.len() < nb {
+        return V9_ERR
+    }
+    if e_op.len() < ecap || e_ty.len() < ecap || e_dec.len() < ecap {
+        return V9_ERR
+    }
+    if e_aoff.len() < ecap || e_alen.len() < ecap || e_val.len() < ecap {
+        return V9_ERR
+    }
+    if e_bkt.len() < ecap || e_next.len() < ecap {
+        return V9_ERR
+    }
+    if stk_leave.len() < scap || stk_emark.len() < scap || stk_amark.len() < scap {
+        return V9_ERR
+    }
+
+    let bmask = nbkt - 1
+    let n_ent: u64 = 0
+    let n_arg: u64 = 0
+    let n_dead: u32 = 0u32
+    let sp: u64 = 0
+
+    v9_u32_fill(mut buckets, V9_NONE, nbkt)
+    v9_s32(mut stk_blk, 0, 0u32)
+    v9_s8(mut stk_leave, 0, 0u8)
+    sp = 1
+
+    while sp > 0 {
+        sp = sp - 1
+        let is_leave = v9_g8(stk_leave, sp)
+        if is_leave != 0u8 {
+            let emark = v9_g32(stk_emark, sp).to_u64()
+            let amark = v9_g32(stk_amark, sp).to_u64()
+            while n_ent > emark {
+                n_ent = n_ent - 1
+                let bkt = v9_g32(e_bkt, n_ent).to_u64()
+                v9_s32(mut buckets, bkt, v9_g32(e_next, n_ent))
+            }
+            n_arg = amark
+            continue
+        }
+
+        let bi = v9_g32(stk_blk, sp).to_u64()
+        let emark = n_ent.to_u32()
+        let amark = n_arg.to_u32()
+        let bs = v9_g32(blk_bs, bi).to_u64()
+        let be = v9_g32(blk_be, bi).to_u64()
+        if be > dead.len() || be > inst_op.len() {
+            return V9_ERR
+        }
+
+        let idx = bs
+        while idx < be {
+            let op = v9_g32(inst_op, idx)
+            if op.to_u64() < cls_len {
+                let cls = v9_g8(op_cls, op.to_u64())
+                if cls != 0u8 {
+                    let at = v9_g32(inst_at, idx).to_u64()
+                    let wc = v9_g32(inst_len, idx).to_u64()
+                    if wc >= 3 {
+                        let olen = wc - 1
+                        let n_args = olen - 2
+                        let eligible: u32 = 0u32
+                        let comm: u32 = 0u32
+                        if (cls & V9_LCLS_EXT) != 0u8 {
+                            if glsl_id != 0u32 && n_args >= 2
+                                && v9_g32(words, at + 3) == glsl_id
+                                && v9_is_pure_glsl(v9_g32(words, at + 4))
+                            {
+                                eligible = 1u32
+                            }
+                        } else if (cls & V9_LCLS_UMUL_EXT) != 0u8 {
+                            if extended_u != 0u32 || allow_umul_u != 0u32 {
+                                eligible = 1u32
+                                comm = 1u32
+                            }
+                        } else if (cls & V9_LCLS_AC) != 0u8 {
+                            if extended_u != 0u32 {
+                                eligible = 1u32
+                            }
+                        } else if (cls & V9_LCLS_CSE) != 0u8 {
+                            eligible = 1u32
+                            if (cls & V9_LCLS_COMM) != 0u8 {
+                                comm = 1u32
+                            }
+                        }
+
+                        if eligible != 0u32 {
+                            let ty = v9_g32(words, at + 1)
+                            let res = v9_g32(words, at + 2)
+                            let res_u = res.to_u64()
+                            if res_u < bound {
+                                let dec = v9_g8(dec_state, res_u)
+                                if dec < 2u8 {
+                                    if n_arg + n_args > acap {
+                                        return V9_ERR
+                                    }
+                                    let aoff = n_arg
+                                    let p: u64 = 0
+                                    while p < n_args {
+                                        let raw_a = v9_g32(words, at + 3 + p)
+                                        let ra = if v9_is_literal_tail(op, p) {
+                                            raw_a
+                                        } else {
+                                            v9_resolve_alias(alias, raw_a)
+                                        }
+                                        v9_s32(mut args_pool, aoff + p, ra)
+                                        p = p + 1
+                                    }
+                                    if comm != 0u32 && n_args == 2 {
+                                        let a0 = v9_g32(args_pool, aoff)
+                                        let a1 = v9_g32(args_pool, aoff + 1)
+                                        if a0 > a1 {
+                                            v9_s32(mut args_pool, aoff, a1)
+                                            v9_s32(mut args_pool, aoff + 1, a0)
+                                        }
+                                    }
+                                    let h = op.to_u64() * V9_FX_K
+                                    h = v9_hash_step(h, ty.to_u64())
+                                    h = v9_hash_step(h, dec.to_u64())
+                                    let hp: u64 = 0
+                                    while hp < n_args {
+                                        h = v9_hash_step(h, v9_g32(args_pool, aoff + hp).to_u64())
+                                        hp = hp + 1
+                                    }
+                                    let bkt = h & bmask
+                                    let ei = v9_gnone(buckets, bkt)
+                                    let found: u32 = V9_NONE
+                                    while ei != V9_NONE {
+                                        let eu = ei.to_u64()
+                                        if v9_g64(e_hash, eu) == h
+                                            && v9_g32(e_op, eu) == op
+                                            && v9_g32(e_ty, eu) == ty
+                                            && v9_g8(e_dec, eu) == dec
+                                            && v9_g32(e_alen, eu).to_u64() == n_args
+                                        {
+                                            let eo = v9_g32(e_aoff, eu).to_u64()
+                                            let eq: u32 = 1u32
+                                            let q: u64 = 0
+                                            while q < n_args {
+                                                if v9_g32(args_pool, eo + q) != v9_g32(args_pool, aoff + q) {
+                                                    eq = 0u32
+                                                    break
+                                                }
+                                                q = q + 1
+                                            }
+                                            if eq != 0u32 {
+                                                found = v9_g32(e_val, eu)
+                                                break
+                                            }
+                                        }
+                                        ei = v9_gnone(e_next, eu)
+                                    }
+                                    if found != V9_NONE {
+                                        v9_s32(mut alias, res_u, found)
+                                        v9_s8(mut dead, idx, 1u8)
+                                        n_dead = n_dead + 1u32
+                                    } else {
+                                        if n_ent >= ecap {
+                                            return V9_ERR
+                                        }
+                                        v9_s64(mut e_hash, n_ent, h)
+                                        v9_s32(mut e_op, n_ent, op)
+                                        v9_s32(mut e_ty, n_ent, ty)
+                                        v9_s8(mut e_dec, n_ent, dec)
+                                        v9_s32(mut e_aoff, n_ent, aoff.to_u32())
+                                        v9_s32(mut e_alen, n_ent, n_args.to_u32())
+                                        v9_s32(mut e_val, n_ent, res)
+                                        v9_s32(mut e_bkt, n_ent, bkt.to_u32())
+                                        v9_s32(mut e_next, n_ent, v9_gnone(buckets, bkt))
+                                        v9_s32(mut buckets, bkt, n_ent.to_u32())
+                                        n_ent = n_ent + 1
+                                        n_arg = n_arg + n_args
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            idx = idx + 1
+        }
+
+        if sp >= scap {
+            return V9_ERR
+        }
+        v9_s8(mut stk_leave, sp, 1u8)
+        v9_s32(mut stk_emark, sp, emark)
+        v9_s32(mut stk_amark, sp, amark)
+        sp = sp + 1
+
+        let cs = v9_g32(child_off, bi).to_u64()
+        let ce = v9_g32(child_off, bi + 1).to_u64()
+        if ce > child_dst.len() || cs > ce {
+            return V9_ERR
+        }
+        let ci = ce
+        while ci > cs {
+            ci = ci - 1
+            if sp >= scap {
+                return V9_ERR
+            }
+            v9_s32(mut stk_blk, sp, v9_g32(child_dst, ci))
+            v9_s8(mut stk_leave, sp, 0u8)
+            sp = sp + 1
+        }
+    }
+    n_dead
+}
+
+/// 7. Multi-local packed backward liveness bitset fixpoint (`AVX2 u64x4` + Patch #13 `u8x32.movemask`).
+/// Computes `live_in[b * wlen + w] = gen[b, w] | ((OR_{s in succs[b]} live_in[s, w]) & !kill[b, w])`
+/// simultaneously for `wlen * 64` locals, skipping clean blocks 32 at a time via `vpmovmskb`.
+@c_fn("victory_blood_v9_m2r_liveness_avx2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_m2r_liveness_avx2(
+    nb_u: u32,
+    wlen_u: u32,
+    succ_off: [u32],
+    succ_dst: [u32],
+    pred_off: [u32],
+    pred_dst: [u32],
+    gen_live: [u64],
+    kill: [u64],
+    mut live_in: [u64],
+    mut dirty: [u8],
+    mut next_dirty: [u8],
+) -> u32 {
+    let nb = nb_u.to_u64()
+    let wlen = wlen_u.to_u64()
+    if nb == 0 || wlen == 0 {
+        return 1u32
+    }
+    let mat = nb * wlen
+    if mat / wlen != nb {
+        return V9_ERR
+    }
+    if succ_off.len() < nb + 1 || pred_off.len() < nb + 1 {
+        return V9_ERR
+    }
+    if gen_live.len() < mat || kill.len() < mat || live_in.len() < mat {
+        return V9_ERR
+    }
+    if dirty.len() < nb || next_dirty.len() < nb {
+        return V9_ERR
+    }
+
+    v9_u64_fill(mut live_in, 0u64, mat)
+    v9_u8_fill(mut dirty, 1u8, nb)
+
+    let all_ones = std.simd.u64x4.splat(0xffff_ffff_ffff_ffffu64)
+    let zero_v = std.simd.u64x4.splat(0u64)
+    let chg: u32 = 1u32
+    while chg != 0u32 {
+        chg = 0u32
+        v9_u8_fill(mut next_dirty, 0u8, nb)
+        let base = nb
+        // Walk backwards in 32-block chunks using Patch #13 u8x32.movemask to skip clean blocks.
+        while base >= 32 {
+            base = base - 32
+            if base + 32 > dirty.len() {
+                break
+            }
+            let dvec = std.simd.u8x32.load_slice(dirty, base)
+            let dm = v9_nz_movemask_u8x32(dvec)
+            while dm != 0u32 {
+                // Process highest set bit first (reverse block order for faster convergence).
+                let bit = 31u32 - std.u32.leading_zeros(dm)
+                dm = dm ^ (1u32 << bit)
+                let b = base + bit.to_u64()
+                let off = b * wlen
+                let ss = v9_g32(succ_off, b).to_u64()
+                let se = v9_g32(succ_off, b + 1).to_u64()
+                if se > succ_dst.len() || ss > se {
+                    return V9_ERR
+                }
+                let b_chg: u32 = 0u32
+                let w: u64 = 0
+                while w + 4 <= wlen {
+                    let ow = off + w
+                    let out_v = zero_v
+                    let si = ss
+                    while si < se {
+                        let s = v9_g32(succ_dst, si).to_u64()
+                        if s < nb {
+                            let sw = s * wlen + w
+                            if sw + 4 <= live_in.len() {
+                                out_v = out_v | std.simd.u64x4.load_slice(live_in, sw)
+                            }
+                        }
+                        si = si + 1
+                    }
+                    if ow + 4 <= gen_live.len() && ow + 4 <= kill.len() && ow + 4 <= live_in.len() {
+                        let gv = std.simd.u64x4.load_slice(gen_live, ow)
+                        let kv = std.simd.u64x4.load_slice(kill, ow)
+                        let nv = gv | (out_v & (kv ^ all_ones))
+                        let ov = std.simd.u64x4.load_slice(live_in, ow)
+                        if std.simd.boolx4.bitmask(nv == ov) != 0xfu32 {
+                            std.simd.u64x4.store_slice(nv, mut live_in, ow)
+                            b_chg = 1u32
+                        }
+                    }
+                    w = w + 4
+                }
+                while w < wlen {
+                    let ow = off + w
+                    let out_w: u64 = 0u64
+                    let si = ss
+                    while si < se {
+                        let s = v9_g32(succ_dst, si).to_u64()
+                        if s < nb {
+                            out_w = out_w | v9_g64(live_in, s * wlen + w)
+                        }
+                        si = si + 1
+                    }
+                    let gv = v9_g64(gen_live, ow)
+                    let kv = v9_g64(kill, ow)
+                    let nv = gv | (out_w & (kv ^ 0xffff_ffff_ffff_ffffu64))
+                    if nv != v9_g64(live_in, ow) {
+                        v9_s64(mut live_in, ow, nv)
+                        b_chg = 1u32
+                    }
+                    w = w + 1
+                }
+                if b_chg != 0u32 {
+                    chg = 1u32
+                    let ps = v9_g32(pred_off, b).to_u64()
+                    let pe = v9_g32(pred_off, b + 1).to_u64()
+                    if pe > pred_dst.len() || ps > pe {
+                        return V9_ERR
+                    }
+                    let pi = ps
+                    while pi < pe {
+                        let p = v9_g32(pred_dst, pi).to_u64()
+                        if p < nb {
+                            v9_s8(mut next_dirty, p, 1u8)
+                        }
+                        pi = pi + 1
+                    }
+                }
+            }
+        }
+        // Tail blocks (0..base where base < 32).
+        while base > 0 {
+            base = base - 1
+            if v9_g8(dirty, base) == 0u8 {
+                continue
+            }
+            let off = base * wlen
+            let ss = v9_g32(succ_off, base).to_u64()
+            let se = v9_g32(succ_off, base + 1).to_u64()
+            if se > succ_dst.len() || ss > se {
+                return V9_ERR
+            }
+            let b_chg: u32 = 0u32
+            let w: u64 = 0
+            while w + 4 <= wlen {
+                let ow = off + w
+                let out_v = zero_v
+                let si = ss
+                while si < se {
+                    let s = v9_g32(succ_dst, si).to_u64()
+                    if s < nb {
+                        let sw = s * wlen + w
+                        if sw + 4 <= live_in.len() {
+                            out_v = out_v | std.simd.u64x4.load_slice(live_in, sw)
+                        }
+                    }
+                    si = si + 1
+                }
+                if ow + 4 <= gen_live.len() && ow + 4 <= kill.len() && ow + 4 <= live_in.len() {
+                    let gv = std.simd.u64x4.load_slice(gen_live, ow)
+                    let kv = std.simd.u64x4.load_slice(kill, ow)
+                    let nv = gv | (out_v & (kv ^ all_ones))
+                    let ov = std.simd.u64x4.load_slice(live_in, ow)
+                    if std.simd.boolx4.bitmask(nv == ov) != 0xfu32 {
+                        std.simd.u64x4.store_slice(nv, mut live_in, ow)
+                        b_chg = 1u32
+                    }
+                }
+                w = w + 4
+            }
+            while w < wlen {
+                let ow = off + w
+                let out_w: u64 = 0u64
+                let si = ss
+                while si < se {
+                    let s = v9_g32(succ_dst, si).to_u64()
+                    if s < nb {
+                        out_w = out_w | v9_g64(live_in, s * wlen + w)
+                    }
+                    si = si + 1
+                }
+                let gv = v9_g64(gen_live, ow)
+                let kv = v9_g64(kill, ow)
+                let nv = gv | (out_w & (kv ^ 0xffff_ffff_ffff_ffffu64))
+                if nv != v9_g64(live_in, ow) {
+                    v9_s64(mut live_in, ow, nv)
+                    b_chg = 1u32
+                }
+                w = w + 1
+            }
+            if b_chg != 0u32 {
+                chg = 1u32
+                let ps = v9_g32(pred_off, base).to_u64()
+                let pe = v9_g32(pred_off, base + 1).to_u64()
+                if pe > pred_dst.len() || ps > pe {
+                    return V9_ERR
+                }
+                let pi = ps
+                while pi < pe {
+                    let p = v9_g32(pred_dst, pi).to_u64()
+                    if p < nb {
+                        v9_s8(mut next_dirty, p, 1u8)
+                    }
+                    pi = pi + 1
+                }
+            }
+        }
+        // Swap dirty / next_dirty contents via AVX2 copy (actually just copy next_dirty -> dirty).
+        let ci: u64 = 0
+        while ci + 32 <= nb && ci + 32 <= dirty.len() && ci + 32 <= next_dirty.len() {
+            let v = std.simd.u8x32.load_slice(next_dirty, ci)
+            std.simd.u8x32.store_slice(v, mut dirty, ci)
+            ci = ci + 32
+        }
+        while ci < nb {
+            v9_s8(mut dirty, ci, v9_g8(next_dirty, ci))
+            ci = ci + 1
+        }
+    }
+    1u32
+}
+
+/// 8. Pure-DCE mark-sweep check over flat CSR operand lists.
+/// `pure_flag[id] == 1` iff `id` is defined by a sweep-pure opcode and not protected.
+/// `mark[id] == 1` initially for all IDs referenced by observable instructions.
+/// Propagates liveness through `dep_off`/`dep_dst`, then checks `pure_flag & (mark ^ 1)`
+/// 32 bytes at a time via Patch #13 `u8x32.movemask` (`vpmovmskb`).
+/// Returns `0` if NO pure ID is dead, `1` if at least one IS dead, or `V9_ERR` on bad bounds.
+@c_fn("victory_blood_v9_m2r_sweep_check", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v9_m2r_sweep_check(
+    n_pure_u: u32,
+    pure_ids: [u32],
+    dep_off: [u32],
+    dep_dst: [u32],
+    bound_u: u32,
+    mut pure_flag: [u8],
+    mut mark: [u8],
+    mut work: [u32],
+) -> u32 {
+    let n_pure = n_pure_u.to_u64()
+    let bound = bound_u.to_u64()
+    if n_pure == 0 {
+        return 0u32
+    }
+    if pure_ids.len() < n_pure || dep_off.len() < n_pure + 1 {
+        return V9_ERR
+    }
+    if pure_flag.len() < n_pure || mark.len() < n_pure || work.len() < n_pure {
+        return V9_ERR
+    }
+    // Wait: we use `pure_slot[id]` via direct scan or `work` seeded by callers;
+    // here `work` is seeded with `pure_idx`? Wait: caller maps id -> pure slot via `dep_dst` holding pure indices!
+    // Even simpler: `dep_dst` holds *pure indices* `0..n_pure` (only pure-to-pure edges matter for mark propagation!).
+    let sp: u64 = 0
+    // Seed worklist from pure entries whose `pure_flag[i] == 1` (already marked by observable ops).
+    let i: u64 = 0
+    while i + 32 <= n_pure {
+        let mv = std.simd.u8x32.load_slice(mark, i)
+        let mm = v9_nz_movemask_u8x32(mv)
+        while mm != 0u32 {
+            let bit = std.u32.trailing_zeros(mm)
+            let p = i + bit.to_u64()
+            v9_s32(mut work, sp, p.to_u32())
+            sp = sp + 1
+            mm = mm & (mm - 1u32)
+        }
+        i = i + 32
+    }
+    while i < n_pure {
+        if v9_g8(mark, i) != 0u8 {
+            v9_s32(mut work, sp, i.to_u32())
+            sp = sp + 1
+        }
+        i = i + 1
+    }
+
+    while sp > 0 {
+        sp = sp - 1
+        let p = v9_g32(work, sp).to_u64()
+        let ds = v9_g32(dep_off, p).to_u64()
+        let de = v9_g32(dep_off, p + 1).to_u64()
+        if de > dep_dst.len() || ds > de {
+            return V9_ERR
+        }
+        let k = ds
+        while k < de {
+            let q = v9_g32(dep_dst, k).to_u64()
+            if q < n_pure && v9_g8(mark, q) == 0u8 {
+                v9_s8(mut mark, q, 1u8)
+                if sp >= work.len() {
+                    return V9_ERR
+                }
+                v9_s32(mut work, sp, q.to_u32())
+                sp = sp + 1
+            }
+            k = k + 1
+        }
+    }
+
+    // Check if any `pure_flag[i] == 1 && mark[i] == 0` using Patch #13 u8x32.movemask.
+    let one = std.simd.u8x32.splat(1u8)
+    let j: u64 = 0
+    while j + 32 <= n_pure {
+        let pf = std.simd.u8x32.load_slice(pure_flag, j)
+        let mk = std.simd.u8x32.load_slice(mark, j)
+        let dead = pf & (mk ^ one)
+        if v9_nz_movemask_u8x32(dead) != 0u32 {
+            return 1u32
+        }
+        j = j + 32
+    }
+    while j < n_pure {
+        if v9_g8(pure_flag, j) != 0u8 && v9_g8(mark, j) == 0u8 {
+            return 1u32
+        }
+        j = j + 1
+    }
+    0u32
+}

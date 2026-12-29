@@ -60,5 +60,19 @@ fn functions_with_effect(spirv: &[u8]) -> Option<HashSet<u32>> {
         }
     }
     let effect = fn_has_external_effect(&meta, &words, &spans, &funcs, &is_local);
+    if victory_blood::spirv_opt_v9::enabled() {
+        thread_local! {
+            static FWE_SC: std::cell::RefCell<(Vec<u8>, Vec<u32>)> =
+                const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+        }
+        return FWE_SC.with(|cell| {
+            let (flags, idx) = &mut *cell.borrow_mut();
+            flags.clear();
+            flags.extend(effect.iter().map(|&b| u8::from(b)));
+            if idx.len() < meta.bound { idx.resize(meta.bound, 0); }
+            victory_blood::spirv_opt_v9::u8_collect_nz(flags, idx)
+                .map(|n| idx[..n].iter().copied().collect())
+        });
+    }
     Some((0..meta.bound as u32).filter(|&id| effect[id as usize]).collect())
 }

@@ -277,6 +277,54 @@ fn compute_liveness(
 ) -> HashMap<usize, Vec<bool>> {
     let nb = cfg.preds.len();
     let mut out = HashMap::default();
+    if victory_blood::spirv_opt_v9::enabled() && nb > 0 {
+        let elig: Vec<usize> = order.iter().enumerate()
+            .filter_map(|(vi, var)| locals.contains_key(var).then_some(vi))
+            .collect();
+        if elig.is_empty() { return out; }
+        let wlen = elig.len().div_ceil(64);
+        let mut gen_live = vec![0u64; nb * wlen];
+        let mut kill = vec![0u64; nb * wlen];
+        for (slot, &vi) in elig.iter().enumerate() {
+            let local = &locals[&order[vi]];
+            let (wi, bit) = (slot / 64, 1u64 << (slot % 64));
+            if local.init.is_some() { kill[wi] |= bit; }
+            for (&b, evs) in &local.events {
+                let mut killed = b == 0 && local.init.is_some();
+                for &(is_store, _) in evs {
+                    if is_store { killed = true; kill[b * wlen + wi] |= bit; }
+                    else if !killed { gen_live[b * wlen + wi] |= bit; }
+                }
+            }
+        }
+        let mut succ_off = Vec::with_capacity(nb + 1);
+        let mut pred_off = Vec::with_capacity(nb + 1);
+        succ_off.push(0u32); pred_off.push(0u32);
+        for b in 0..nb {
+            succ_off.push(succ_off[b] + cfg.succs[b].len() as u32);
+            pred_off.push(pred_off[b] + cfg.preds[b].len() as u32);
+        }
+        let mut succ_dst = Vec::with_capacity(succ_off[nb] as usize);
+        let mut pred_dst = Vec::with_capacity(pred_off[nb] as usize);
+        for b in 0..nb {
+            for &s in &cfg.succs[b] { succ_dst.push(s as u32); }
+            for &p in &cfg.preds[b] { pred_dst.push(p as u32); }
+        }
+        let mut live_in = vec![0u64; nb * wlen];
+        let mut dirty = vec![0u8; nb];
+        let mut next_dirty = vec![0u8; nb];
+        if victory_blood::spirv_opt_v9::m2r_liveness_avx2(
+            nb, wlen, &succ_off, &succ_dst, &pred_off, &pred_dst,
+            &gen_live, &kill, &mut live_in, &mut dirty, &mut next_dirty,
+        ) {
+            for (slot, &vi) in elig.iter().enumerate() {
+                let (wi, bit) = (slot / 64, 1u64 << (slot % 64));
+                let lv: Vec<bool> = (0..nb).map(|b| (live_in[b * wlen + wi] & bit) != 0).collect();
+                out.insert(vi, lv);
+            }
+            return out;
+        }
+    }
     for (vi, var) in order.iter().enumerate() {
         let Some(local) = locals.get(var) else {
             continue;
