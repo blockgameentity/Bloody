@@ -76,6 +76,7 @@ const KERNEL_FILES: &[&str] = &[
     "stream_dsp.blood",
     "roots_flush_v2.blood",
     "vk_replay_v2.blood",
+    "barrier_v2.blood",
     "placed_fast.blood",
 ];
 
