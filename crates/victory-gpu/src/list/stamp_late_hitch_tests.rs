@@ -167,6 +167,7 @@ fn hitch_free_eliminates_head_of_line_blocking_and_parks() {
             "every ring 0..4 must receive queued tables: before={before_tails:?} after={after_tails:?}"
         );
         let t0 = Instant::now();
+        let limit = if hf { Duration::from_millis(50) } else { Duration::from_millis(12) };
         let drained_before_unlock = std::thread::scope(|s| {
             let waiter = s.spawn(move || {
                 hitch_mode(Some(hf));
@@ -174,12 +175,16 @@ fn hitch_free_eliminates_head_of_line_blocking_and_parks() {
                 hitch_mode(None);
             });
             let mut others_done = false;
-            while t0.elapsed() < Duration::from_millis(12) {
+            while t0.elapsed() < limit {
                 if (1..4).all(|r| queue::hitch::test_ring_done(r) >= after_tails[r]) {
                     others_done = true;
-                    break;
+                    if !hf || queue::hitch::test_settle_parks() > before_parks {
+                        break;
+                    }
                 }
-                std::thread::sleep(Duration::from_micros(200));
+                // Yield instead of `sleep(200 us)`: Windows' default 15.6 ms timer tick
+                // would sleep past the entire 12 ms window on the first iteration.
+                std::thread::yield_now();
             }
             let elapsed_us = t0.elapsed().as_micros() as u64;
             drop(ring0_guard);

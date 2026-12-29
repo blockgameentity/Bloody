@@ -284,6 +284,8 @@ mod tests {
     fn default_opts() -> Options {
         cli::parse(
             [
+                std::ffi::OsString::from("--max-rss"),
+                std::ffi::OsString::from("0"),
                 std::ffi::OsString::from("--"),
                 std::ffi::OsString::from("true"),
             ]

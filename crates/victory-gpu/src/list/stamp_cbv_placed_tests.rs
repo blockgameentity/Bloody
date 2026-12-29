@@ -55,8 +55,14 @@ fn place_view(spec: usize, addr: u64) -> View {
     View::Placed(unordered, buffer_res(width), buffer_view(unordered, addr, first, count, stride, raw))
 }
 
+fn disable_dxr_host() {
+    // SAFETY: called before `dxr_host::enabled()` initializes its `OnceLock` (each nextest test runs in its own process).
+    unsafe { std::env::set_var("VICTORY_HOST_RT", "0") };
+}
+
 /// What one run of the sequence left behind: per stamp, its answer and the 32 bytes of its slot.
 fn transcript(mode: Mode, seed: u64, memo_on: bool, steps: usize, round: u64) -> Vec<(Stamp, [u8; 32])> {
+    disable_dxr_host();
     TEST_MODE.with(|m| m.set(Some(mode)));
     TEST_PLACED.with(|m| m.set(Some(mode)));
     stamp_memo::TEST_ON.with(|t| t.set(Some(memo_on)));
@@ -162,6 +168,7 @@ fn a_texture_shape_is_left_to_the_whole_stamp_and_a_buffer_shape_is_read_once() 
 fn only_a_heap_slot_is_remembered_as_an_owner() {
     use crate::list::heap_roots::tests::TestRangeGuard;
     let _serial = crate::test_serial::lock();
+    disable_dxr_host();
     const CB: u64 = PBASE + 0x4000_0000;
     crate::resource::hold_import(CB, 1 << 20, 11, 0xd800_0000_0000);
     let mem = vec![[0u64; 4]; 9];

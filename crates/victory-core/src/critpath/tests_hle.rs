@@ -64,13 +64,22 @@ fn short_calls_to_one_import_from_one_site_are_one_run_and_a_wait_cuts_it() {
     assert!(fam >= event::FAMILY_HLE);
     hle::add_image(0x1_4000_0000, 0x100_0000).unwrap();
     let site = 0x1_4000_0000 + 0x1234;
+    let wait_tick = |after: u64| {
+        while now_ns() <= after {
+            std::hint::spin_loop();
+        }
+    };
     for _ in 0..5 {
         let b = hle_begin(false);
         std::hint::black_box(0);
+        // Windows QPC can return equal timestamps for back-to-back empty calls;
+        // `hle::record` drops zero-duration calls (`end <= from`).
+        wait_tick(b.ns);
         hle_end(fam, b, site);
     }
     // Another site of the same import is its own entry.
     let b = hle_begin(false);
+    wait_tick(b.ns);
     hle_end(fam, b, 0x1_4000_0000 + 0x99);
     let b = wait_begin();
     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -108,10 +117,13 @@ fn a_slow_call_is_a_span_of_its_own_and_an_exact_call_splits_into_run_and_blocke
     let slow = hle[0];
     assert_eq!((slow.c, slow.flags & span_flags::APPORTION != 0, slow.d >= 24_000_000), (1, true, true));
     let exact = hle[1];
-    assert_eq!(exact.flags & span_flags::APPORTION, 0);
     if sched::thread_sched().is_some() {
+        assert_eq!(exact.flags & span_flags::APPORTION, 0);
         assert_eq!(exact.flags & (span_flags::CPU | span_flags::CUM), span_flags::CPU | span_flags::CUM);
         assert!(exact.e >= 7_000_000 && exact.e < 20_000_000, "{}", exact.e);
+    } else {
+        // Without per-thread scheduler accounting (non-Unix), long calls fall back to apportioned spans.
+        assert_ne!(exact.flags & span_flags::APPORTION, 0);
     }
 }
 

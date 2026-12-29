@@ -591,6 +591,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn thread_state_reads_this_thread() {
         let s = thread_state(tid());
         assert!(s.starts_with("state=R") || s.starts_with("state=S"), "{s}");

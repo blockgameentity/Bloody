@@ -176,6 +176,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn this_process_reads_its_own_thread_state() {
         let os = os_tid();
         assert!(os != 0);

@@ -82,8 +82,14 @@ fn low_address(rng: &mut Rng) -> u64 {
 
 type Row = (bool, u64, Vec<[u8; 32]>, Vec<usize>);
 
+fn disable_dxr_host() {
+    // SAFETY: called before `dxr_host::enabled()` initializes its `OnceLock` (each nextest test runs in its own process).
+    unsafe { std::env::set_var("VICTORY_HOST_RT", "0") };
+}
+
 /// One run of the sequence: per bind its answers, its bytes and the texture keys it told the table cache.
 fn transcript(low: bool, record: bool, seed: u64, round: u64, objects: &[usize]) -> Vec<Row> {
+    disable_dxr_host();
     TEST_ON.with(|t| t.set(Some(low)));
     TEST_MODE.with(|m| m.set(Some(Mode::Front)));
     TEST_PLACED.with(|m| m.set(Some(Mode::Front)));
@@ -204,6 +210,7 @@ fn a_table_stamped_with_the_low_pass_is_the_table_stamped_without_it() {
 }
 
 fn on() {
+    disable_dxr_host();
     TEST_ON.with(|t| t.set(Some(true)));
     TEST_MODE.with(|m| m.set(Some(Mode::Front)));
     TEST_PLACED.with(|m| m.set(Some(Mode::Front)));

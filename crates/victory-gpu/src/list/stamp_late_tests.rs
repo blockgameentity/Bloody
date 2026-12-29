@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use super::super::super::stamp_late::{self, RAN, Why, counter, queue};
 use super::super::super::{stamp_defer, table_cache, table_fill, table_shared, table_store};
-use super::super::bench::{PAGE, Rng, Slots, TEXTURES};
+use super::super::bench::{HEAP, PAGE, Rng, Slots, TEXTURES};
 use super::super::contention_bench::world;
 use super::{CB, CELL, TABLES, TEX, bytes, fill, filled, first_difference, unstamped};
 use crate::resource::{hold_import, retire_imports};
@@ -168,27 +168,122 @@ fn a_wait_returns_with_every_table_set_before_it_stamped_in_the_order_they_were_
     done(heap);
 }
 
+/// Page mapped below `2^40` so `table_fill::pack` accepts every table address on Windows too
+/// (`Slots::low` falls back to a heap `Vec` outside Unix, which Windows HEASLR places >= `2^40`).
+struct LowPage {
+    #[cfg(unix)]
+    slots: Slots,
+    #[cfg(windows)]
+    ptr: *mut u8,
+}
+
+impl LowPage {
+    fn new(n: usize, hint: u64) -> Self {
+        #[cfg(unix)]
+        {
+            Self { slots: Slots::low(n, hint) }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let bytes = n * 32;
+            let mut at = hint;
+            while at + bytes as u64 <= (1u64 << 40) {
+                // SAFETY: fresh private read-write reservation below `2^40` for this test.
+                let p = unsafe { VirtualAlloc(at as *const _, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                if !p.is_null() {
+                    return Self { ptr: p.cast() };
+                }
+                at = at.saturating_add(0x0400_0000);
+            }
+            panic!("could not reserve {bytes} bytes below 2^40 (hint {hint:#x})");
+        }
+    }
+
+    fn at(&self, i: usize) -> u64 {
+        #[cfg(unix)]
+        {
+            self.slots.at(i)
+        }
+        #[cfg(windows)]
+        {
+            self.ptr as u64 + i as u64 * 32
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LowPage {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned by `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT, ...)`.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                self.ptr.cast(),
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            );
+        }
+    }
+}
+
+fn fill_at(rng: &mut Rng, heap: &Slots, page: &LowPage, t: usize) {
+    let len = 2 + rng.below(9) as usize;
+    for k in 0..CELL {
+        // SAFETY: slots of the test's own buffers.
+        unsafe {
+            if k < len {
+                let from = rng.below(HEAP as u64) as usize;
+                std::ptr::copy_nonoverlapping(heap.at(from) as *const u8, page.at(t * CELL + k) as *mut u8, 32);
+                std::ptr::write_bytes((page.at(t * CELL + k) + 12) as *mut u8, 0, 16);
+            } else {
+                std::ptr::write_bytes(page.at(t * CELL + k) as *mut u8, 0, 32);
+            }
+        }
+    }
+    super::super::super::table_cache::bump_range(page.at(t * CELL), page.at((t + 1) * CELL));
+    super::super::super::table_fill::note_count(page.at(t * CELL), len as u64);
+}
+
+fn filled_at(heap: &Slots, page: &LowPage, tables: usize) {
+    let mut rng = Rng(0x77);
+    table_store::clear();
+    table_fill::clear();
+    for t in 0..tables {
+        fill_at(&mut rng, heap, page, t);
+    }
+}
+
+fn unstamped_at(page: &LowPage, tables: usize) -> usize {
+    let mut n = 0;
+    for i in 0..tables * CELL {
+        // SAFETY: slots of the page the test made.
+        let (tag, dev) = unsafe { ((page.at(i) as *const u32).read_unaligned(), ((page.at(i) + 16) as *const u64).read_unaligned()) };
+        n += usize::from(tag == 0x4549_5676 && dev == 0);
+    }
+    n
+}
+
 #[test]
 fn a_table_filled_again_is_stamped_at_the_join_and_vouched_for_by_nobody() {
     let _serial = crate::test_serial::lock();
     let (heap, _) = world(CB, TEX);
-    let page = Slots::low(PAGE + 1, 0x7b_0c00_0000);
-    filled(&heap, &page, 2);
+    let page = LowPage::new(PAGE + 1, 0x7b_0c00_0000);
+    filled_at(&heap, &page, 2);
     late(Some(true));
     queue::HOLD.store(true, SeqCst);
     stamp_late::ensure(page.at(0));
     stamp_late::ensure(page.at(CELL));
     // The hook of the second fill has come, its records may not have.
-    fill(&mut Rng(5), &heap, &page, 0);
-    let (conflicts, bare) = (counter("conflict_refilled"), unstamped(&page, 1));
+    fill_at(&mut Rng(5), &heap, &page, 0);
+    let (conflicts, bare) = (counter("conflict_refilled"), unstamped_at(&page, 1));
     assert!(bare > 0);
     stamp_late::settle(Why::Copy);
     assert_eq!(counter("conflict_refilled"), conflicts + 1);
-    assert_eq!(unstamped(&page, 1), bare, "the helper writes nothing into a fill that may go on");
-    assert_eq!(unstamped(&page, 2), bare, "the other table is stamped");
+    assert_eq!(unstamped_at(&page, 1), bare, "the helper writes nothing into a fill that may go on");
+    assert_eq!(unstamped_at(&page, 2), bare, "the other table is stamped");
     // A list may read the new fill without another set.
     stamp_late::join();
-    assert_eq!(unstamped(&page, 1), 0, "the submission does");
+    assert_eq!(unstamped_at(&page, 1), 0, "the submission does");
     let kept = || matches!(table_shared::lookup(page.at(0), crate::frame::current()), table_shared::Lookup::Done);
     assert!(!kept(), "no entry vouches for slots still to be written");
     // The rest of the fill comes, with no hook of its own, and then its set.
@@ -196,7 +291,7 @@ fn a_table_filled_again_is_stamped_at_the_join_and_vouched_for_by_nobody() {
     unsafe { std::ptr::write_bytes((page.at(0) + 12) as *mut u8, 0, 16) };
     stamp_late::ensure(page.at(0));
     stamp_late::join();
-    assert_eq!(unstamped(&page, 1), 0);
+    assert_eq!(unstamped_at(&page, 1), 0);
     assert!(kept());
     queue::HOLD.store(false, SeqCst);
     done(heap);

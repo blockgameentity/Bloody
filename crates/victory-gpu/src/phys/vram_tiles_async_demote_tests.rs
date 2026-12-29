@@ -27,7 +27,9 @@ fn make_tile(born: [u64; 2], gpu_writable: bool, wrote: bool, punched: bool) -> 
         (raw, Arc::new(f))
     };
     #[cfg(not(unix))]
-    let (fd_num, keep): (i32, Arc<dyn std::any::Any + Send + Sync>) = (-1, Arc::new(()));
+    // `devmem::backing::Held::of` only requires a non-negative sentinel handle on Windows;
+    // these unit tests never map or close `tile.fd`.
+    let (fd_num, keep): (i32, Arc<dyn std::any::Any + Send + Sync>) = (1, Arc::new(()));
     let run = crate::phys_run::PhysRun {
         va: 0,
         offset: 0,

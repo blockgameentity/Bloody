@@ -25,6 +25,9 @@ fn two_blocks_validate() {
         let _: Id = a.label;
         b.end_function(function);
     });
-    std::fs::write("/tmp/probe.spv", &words).unwrap();
-    if let crate::validate::Validity::Invalid(why) = crate::validate::validate(&words) { panic!("spirv-val: {why}") }
+    let path = std::env::temp_dir().join(format!("probe-{}.spv", std::process::id()));
+    std::fs::write(&path, &words).unwrap();
+    let verdict = crate::validate::validate(&words);
+    let _ = std::fs::remove_file(&path);
+    if let crate::validate::Validity::Invalid(why) = verdict { panic!("spirv-val: {why}") }
 }

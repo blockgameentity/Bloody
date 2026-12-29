@@ -192,16 +192,18 @@ mod tests {
             std::fs::write(d.join(format!("{hash}.zst")), b"x").unwrap();
         }
         let now = mtime(&root.join("spirv-aaaaaaaaaaaaaaaa-w32/34").join(format!("{hash}.zst"))).unwrap();
+        let norm = |p: &Path| p.to_string_lossy().replace('\\', "/");
         // Both plain w32 entries are older than a run ending now + 10 s: either is a candidate.
         let facts = LogFacts { wave: Some(32), end: Some(now + 10.0), ..LogFacts::default() };
         let got = spirv_file(&facts, &root, hash).unwrap();
-        assert!(got.to_string_lossy().contains("-w32/") && !got.to_string_lossy().contains("-p"), "{got:?}");
+        let got_s = norm(&got);
+        assert!(got_s.contains("-w32/") && !got_s.contains("-p"), "{got:?}");
         // A run that ended an hour before any entry was written loaded none of them.
         let early = LogFacts { wave: Some(32), end: Some(now - 3600.0), ..LogFacts::default() };
         assert!(spirv_file(&early, &root, hash).is_none());
         // Wave 64: the folder without a suffix.
         let w64 = LogFacts { wave: Some(64), ..LogFacts::default() };
-        assert!(spirv_file(&w64, &root, hash).unwrap().to_string_lossy().contains("spirv-dddddddddddddddd/"));
+        assert!(norm(&spirv_file(&w64, &root, hash).unwrap()).contains("spirv-dddddddddddddddd/"));
         // A named folder wins; a missing entry there falls back to the same build's suffixed folders.
         let named = LogFacts { spirv_dir: Some(root.join("spirv-bbbbbbbbbbbbbbbb-w32")), ..LogFacts::default() };
         assert!(spirv_file(&named, &root, hash).unwrap().starts_with(root.join("spirv-bbbbbbbbbbbbbbbb-w32")));
@@ -210,7 +212,7 @@ mod tests {
         std::fs::create_dir_all(&fc).unwrap();
         std::fs::write(fc.join(format!("{hash}.zst")), b"x").unwrap();
         let plain = LogFacts { wave: Some(32), spirv_dir: Some(root.join("spirv-eeeeeeeeeeeeeeee")), ..LogFacts::default() };
-        assert!(spirv_file(&plain, &root, hash).unwrap().to_string_lossy().contains("eeeeeeeeeeeeeeee-w32-fc88/"));
+        assert!(norm(&spirv_file(&plain, &root, hash).unwrap()).contains("eeeeeeeeeeeeeeee-w32-fc88/"));
         assert!(spirv_cost(&got).is_none(), "not a cache entry");
         std::fs::remove_dir_all(&root).ok();
     }

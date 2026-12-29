@@ -28,7 +28,7 @@ fn file_vtable_drops_dstorage_file_cleanly() {
     let slots = file_vtable();
     // The slots are called below, not compared: a function may have a copy, and an address, in each codegen unit.
 
-    let file = std::fs::File::open("/dev/null").expect("/dev/null");
+    let file = tempfile::tempfile().expect("temp file");
     let obj = Instance::create(
         slots,
         DStorageFile {

@@ -64,8 +64,14 @@ pub(super) fn mutate_at(rng: &mut Rng, base: u64, round: u64) {
     }
 }
 
+fn disable_dxr_host() {
+    // SAFETY: called before `dxr_host::enabled()` initializes its `OnceLock` (each nextest test runs in its own process).
+    unsafe { std::env::set_var("VICTORY_HOST_RT", "0") };
+}
+
 /// What one run of the sequence left behind: per stamp, its answer and the 32 bytes of its slot.
 fn transcript(mode: Mode, seed: u64, memo_on: bool, steps: usize, round: u64) -> Vec<(Stamp, [u8; 32])> {
+    disable_dxr_host();
     TEST_MODE.with(|m| m.set(Some(mode)));
     stamp_memo::TEST_ON.with(|t| t.set(Some(memo_on)));
     stamp_memo::clear();
@@ -150,6 +156,7 @@ fn flush_here() {
 #[test]
 fn a_run_ends_with_the_import_the_room_and_every_table_write() {
     let _serial = crate::test_serial::lock();
+    disable_dxr_host();
     TEST_MODE.with(|m| m.set(Some(Mode::Front)));
     stamp_memo::TEST_ON.with(|t| t.set(Some(false)));
     clear();
@@ -200,6 +207,7 @@ fn a_run_ends_with_the_import_the_room_and_every_table_write() {
 #[test]
 fn eight_runs_stay_resident_and_scan_guard_invalidates_on_slow_path() {
     let _serial = crate::test_serial::lock();
+    disable_dxr_host();
     TEST_MODE.with(|m| m.set(Some(Mode::Front)));
     stamp_memo::TEST_ON.with(|t| t.set(Some(false)));
     clear();

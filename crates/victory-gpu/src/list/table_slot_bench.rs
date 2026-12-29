@@ -13,9 +13,67 @@ const TABLES: usize = 3_000;
 const LEN: usize = 12;
 const FRAMES: usize = 4;
 
+/// Page mapped below `2^40` so `table_fill::pack` accepts every table address on Windows too
+/// (`Slots::low` falls back to a heap `Vec` outside Unix, which Windows HEASLR places >= `2^40`).
+struct LowPage {
+    #[cfg(unix)]
+    slots: Slots,
+    #[cfg(windows)]
+    ptr: *mut u8,
+}
+
+impl LowPage {
+    fn new(n: usize, hint: u64) -> Self {
+        #[cfg(unix)]
+        {
+            Self { slots: Slots::low(n, hint) }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+            let bytes = n * 32;
+            let mut at = hint;
+            while at + bytes as u64 <= (1u64 << 40) {
+                // SAFETY: fresh private read-write reservation below `2^40` for this test.
+                let p = unsafe { VirtualAlloc(at as *const _, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                if !p.is_null() {
+                    return Self { ptr: p.cast() };
+                }
+                at = at.saturating_add(0x0400_0000);
+            }
+            panic!("could not reserve {bytes} bytes below 2^40 (hint {hint:#x})");
+        }
+    }
+
+    fn at(&self, i: usize) -> u64 {
+        #[cfg(unix)]
+        {
+            self.slots.at(i)
+        }
+        #[cfg(windows)]
+        {
+            self.ptr as u64 + i as u64 * 32
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LowPage {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned by `VirtualAlloc(..., MEM_RESERVE | MEM_COMMIT, ...)`.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                self.ptr.cast(),
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            );
+        }
+    }
+}
+
 /// ns per table (the slowest 1 % left out) of the frames after the first; `fresh` records per table are new
 /// every frame, the rest come from the heap.
-fn run(heap: &Slots, page: &Slots, cb: u64, fresh: usize, skip: bool) -> f64 {
+fn run(heap: &Slots, page: &LowPage, cb: u64, fresh: usize, skip: bool) -> f64 {
     super::super::table_slots::TEST_ON.with(|t| t.set(Some(skip)));
     super::super::table_shared::TEST_REFILL.with(|t| t.set(Some(false)));
     super::TEST_ON.with(|t| t.set(Some(true)));
@@ -62,7 +120,7 @@ fn bench_table_slot_skip() {
     let _serial = crate::test_serial::lock();
     let (cb, tex) = (0x6600_0000_0000u64, 0x72_0000_0000u64);
     let (heap, _) = world(cb, tex);
-    let page = Slots::low(super::bench::PAGE + 1, 0x7a_0000_0000);
+    let page = LowPage::new(super::bench::PAGE + 1, 0x7a_0000_0000);
     for (mib, name) in [(0usize, "warm"), (4, "cold 4 MiB")] {
         COLD_MIB.with(|c| c.set(mib));
         for fresh in [1usize, 2] {
@@ -84,7 +142,7 @@ fn the_bench_tables_skip_their_unchanged_slots() {
     let _serial = crate::test_serial::lock();
     let (cb, tex) = (0x6600_0000_0000u64, 0x72_0000_0000u64);
     let (heap, _) = world(cb, tex);
-    let page = Slots::low(super::bench::PAGE + 1, 0x7a_0000_0000);
+    let page = LowPage::new(super::bench::PAGE + 1, 0x7a_0000_0000);
     let skipped = super::super::table_slots::SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
     run(&heap, &page, cb, 1, true);
     let d = super::super::table_slots::SKIPPED.load(std::sync::atomic::Ordering::Relaxed) - skipped;

@@ -123,6 +123,11 @@ struct ModeCfg {
     memo: bool,
 }
 
+fn disable_dxr_host() {
+    // SAFETY: called before `dxr_host::enabled()` initializes its `OnceLock` (each nextest test runs in its own process).
+    unsafe { std::env::set_var("VICTORY_HOST_RT", "0") };
+}
+
 fn run_stream(
     cfg: ModeCfg,
     seed: u64,
@@ -131,6 +136,7 @@ fn run_stream(
     textures: &[usize],
     buffers: &[usize],
 ) -> (Vec<(bool, Vec<(u32, u64, u32, u32)>)>, u64, u64) {
+    disable_dxr_host();
     let table: &'static TitleTable = Box::leak(Box::new(table_for_test(0x7a00_0000)));
     title_stamp::set_test_table(if cfg.table { Some(table) } else { None });
     title_stamp::set_test_fast(Some(cfg.fast));
