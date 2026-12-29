@@ -1,0 +1,761 @@
+/// Zero-trap, 100%-safe AVX2 Blood kernels for DXR ray-tracing CPU hot loops (W8-14):
+///
+/// - `victory_blood_dxr_fast_anchor`: link-retention anchor.
+/// - `victory_blood_dxr_resolve_instances`: batch 64-byte D3D12
+///   `D3D12_RAYTRACING_INSTANCE_DESC` -> Vulkan `VkAccelerationStructureInstanceKHR`
+///   translation, exact IEEE-754 f32 3x3 determinant & finiteness validation,
+///   flag masking (`dword[13] &= 0x0fff_ffff`), sorted `(title, host)` BLAS binary
+///   search with 1-entry register run cache, degenerate/missed/empty masking,
+///   per-TLAS stats `[seen, missed, degenerate, empty, missed_kept]`, and first-8
+///   distinct missed title addresses.
+/// - `victory_blood_dxr_diff_instances`: AVX2 256-bit (2x32B per 64B instance)
+///   dirty-instance diffing emitting compact `u32` dirty indices and/or packed
+///   64-bit dirty bitset, with 4-instance (256B) clean-skip fast path.
+/// - `victory_blood_dxr_refused_overlaps`: exact `dxr_bounds::refused` pairwise
+///   overlap check with AVX2 `u64x4` 4-wide scanning over kept `(dest, end)` spans.
+/// - `victory_blood_dxr_extract_build_dests`: batch extraction/validation of
+///   plausible build destinations from 80-byte `Element` descriptors.
+/// - `victory_blood_dxr_extract_rehydrate_dests`: batch extraction/validation of
+///   plausible rehydrate destinations from 48-byte `Rehydrate` descriptors.
+/// - `victory_blood_dxr_scratch_stats`: saturating sum and peak scratch bytes
+///   across 80-byte `Element` descriptors.
+/// - `victory_blood_dxr_packed_index_max_base`: 4-wide unrolled max base index
+///   scan for console format-53 packed index buffers (`dxr_vk::packed_index_bytes`).
+/// - `victory_blood_dxr_pack_blas_table`: packs parallel `(titles, hosts)` arrays
+///   into interleaved 16-byte `(title, host)` GPU lookup table entries.
+///
+/// 100% safe Blood (ZERO `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+/// `@overflow(wrap)`, zero `ud2`, zero `__blood_trap*`, zero allocations.
+namespace kernels
+
+const DXR_FAIL: u64 = 0xffff_ffff_ffff_ffffu64
+const DXR_EXP_MASK: u32 = 0x7f80_0000u32
+const DXR_F32_ONE: u32 = 0x3f80_0000u32
+const DXR_FLAGS_MASK: u32 = 0x0fff_ffffu32
+const DXR_MASK_CLEAR: u32 = 0x00ff_ffffu32
+const DXR_ADDR_LIMIT: u64 = 1u64 << 40
+const DXR_MISSED_KEPT: u64 = 8u64
+
+@inline(always) @overflow(wrap)
+fn dxr_plausible(dest: u64) -> bool {
+    dest != 0u64 && dest < DXR_ADDR_LIMIT && (dest & 0xffu64) == 0u64
+}
+
+@inline(always) @overflow(wrap)
+fn dxr_lookup_blas(table: [u64], title: u64) -> u64 {
+    let tlen: u64 = table.len()
+    let lo: u64 = 0u64
+    let hi: u64 = tlen >> 1
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1)
+        let idx: u64 = mid * 2u64
+        if idx >= tlen {
+            return 0u64
+        }
+        if table[idx] < title {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let fidx: u64 = lo * 2u64
+    if fidx + 1u64 < tlen && table[fidx] == title {
+        table[fidx + 1u64]
+    } else {
+        0u64
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn dxr_record_missed(title: u64, mut out_missed: [u64], cap: u64, kept: u64) -> u64 {
+    let mlen: u64 = out_missed.len()
+    let limit: u64 = if cap < mlen { cap } else { mlen }
+    let k: u64 = 0u64
+    while k < kept && k < mlen {
+        if out_missed[k] == title {
+            return kept
+        }
+        k += 1u64
+    }
+    if kept < limit && kept < mlen {
+        out_missed[kept] = title
+        return kept + 1u64
+    }
+    kept
+}
+
+@inline(always) @overflow(wrap)
+fn dxr_write_identity(mut dst: [u8], base: u64) {
+    std.bytes.store_u32_le_slice(mut dst, base, DXR_F32_ONE)
+    std.bytes.store_u32_le_slice(mut dst, base + 4, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 8, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 12, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 16, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 20, DXR_F32_ONE)
+    std.bytes.store_u32_le_slice(mut dst, base + 24, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 28, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 32, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 36, 0u32)
+    std.bytes.store_u32_le_slice(mut dst, base + 40, DXR_F32_ONE)
+    std.bytes.store_u32_le_slice(mut dst, base + 44, 0u32)
+}
+
+@inline(always) @overflow(wrap)
+fn dxr_transform_usable(
+    r0: u32, r1: u32, r2: u32, r3: u32,
+    r4: u32, r5: u32, r6: u32, r7: u32,
+    r8: u32, r9: u32, r10: u32, r11: u32,
+) -> bool {
+    // Reject any Inf or NaN in all 12 matrix entries (exponent == 0xff).
+    let b0: bool = (r0 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b1: bool = (r1 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b2: bool = (r2 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b3: bool = (r3 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b4: bool = (r4 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b5: bool = (r5 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b6: bool = (r6 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b7: bool = (r7 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b8: bool = (r8 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b9: bool = (r9 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b10: bool = (r10 & DXR_EXP_MASK) == DXR_EXP_MASK
+    let b11: bool = (r11 & DXR_EXP_MASK) == DXR_EXP_MASK
+    if b0 || b1 || b2 || b3 || b4 || b5 || b6 || b7 || b8 || b9 || b10 || b11 {
+        return false
+    }
+    let m0: f32 = std.f32.from_bits(r0)
+    let m1: f32 = std.f32.from_bits(r1)
+    let m2: f32 = std.f32.from_bits(r2)
+    let m4: f32 = std.f32.from_bits(r4)
+    let m5: f32 = std.f32.from_bits(r5)
+    let m6: f32 = std.f32.from_bits(r6)
+    let m8: f32 = std.f32.from_bits(r8)
+    let m9: f32 = std.f32.from_bits(r9)
+    let m10: f32 = std.f32.from_bits(r10)
+    // Exact parenthesized order matching `victory_vulkan::accel_passes::transform_usable`.
+    let c0: f32 = m5 * m10 - m6 * m9
+    let c1: f32 = m4 * m10 - m6 * m8
+    let c2: f32 = m4 * m9 - m5 * m8
+    let det: f32 = m0 * c0 - m1 * c1 + m2 * c2
+    let e: u32 = det.to_bits() & DXR_EXP_MASK
+    e != 0u32 && e != DXR_EXP_MASK
+}
+
+/// Translates `count` 64-byte D3D12 instance records from `src` into Vulkan
+/// records in `dst`, resolving BLAS addresses via sorted `(title, host)` pairs
+/// in `table` (`entries * 2` u64s).
+///
+/// `out_stats` receives `[seen, missed, degenerate, empty]` (and `missed_kept`
+/// at index 4 if `out_stats.len() >= 5`). `out_missed` receives up to
+/// `min(out_missed.len(), 8)` distinct missed title addresses.
+/// Returns `1` on success, `0` on invalid slice lengths / overflow.
+@c_fn("victory_blood_dxr_resolve_instances", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_resolve_instances(
+    src: [u8],
+    mut dst: [u8],
+    table: [u64],
+    count: u64,
+    entries: u64,
+    mut out_stats: [u32],
+    mut out_missed: [u64],
+) -> u32 {
+    if out_stats.len() < 4 {
+        return 0u32
+    }
+    if count > 0x03ff_ffffu64 || entries > 0x0fff_ffffu64 {
+        return 0u32
+    }
+    let need_bytes: u64 = count * 64u64
+    let need_table: u64 = entries * 2u64
+    if src.len() < need_bytes || dst.len() < need_bytes || table.len() < need_table {
+        return 0u32
+    }
+    let s_slice = src[0..need_bytes]
+    let t_slice = table[0..need_table]
+    let missed_cap: u64 = if out_missed.len() < DXR_MISSED_KEPT {
+        out_missed.len()
+    } else {
+        DXR_MISSED_KEPT
+    }
+
+    let missed: u32 = 0u32
+    let degenerate: u32 = 0u32
+    let empty: u32 = 0u32
+    let missed_kept: u64 = 0u64
+    let last_title: u64 = 0u64
+    let last_host: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < count {
+        let base: u64 = i * 64u64
+        let r0: u32 = std.bytes.load_u32_le(s_slice, base)
+        let r1: u32 = std.bytes.load_u32_le(s_slice, base + 4)
+        let r2: u32 = std.bytes.load_u32_le(s_slice, base + 8)
+        let r3: u32 = std.bytes.load_u32_le(s_slice, base + 12)
+        let r4: u32 = std.bytes.load_u32_le(s_slice, base + 16)
+        let r5: u32 = std.bytes.load_u32_le(s_slice, base + 20)
+        let r6: u32 = std.bytes.load_u32_le(s_slice, base + 24)
+        let r7: u32 = std.bytes.load_u32_le(s_slice, base + 28)
+        let r8: u32 = std.bytes.load_u32_le(s_slice, base + 32)
+        let r9: u32 = std.bytes.load_u32_le(s_slice, base + 36)
+        let r10: u32 = std.bytes.load_u32_le(s_slice, base + 40)
+        let r11: u32 = std.bytes.load_u32_le(s_slice, base + 44)
+        let r12: u32 = std.bytes.load_u32_le(s_slice, base + 48)
+        let r13: u32 = std.bytes.load_u32_le(s_slice, base + 52) & DXR_FLAGS_MASK
+        let title: u64 = std.bytes.load_u64_le(s_slice, base + 56)
+
+        if dxr_transform_usable(r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11) {
+            // Copy 3x4 transform as two 16B+32B unaligned chunks (or 32B + 16B).
+            let v0 = std.simd.u8x32.load_slice(s_slice, base)
+            std.simd.u8x32.store_slice(v0, mut dst, base)
+            let q4: u64 = std.bytes.load_u64_le(s_slice, base + 32)
+            let q5: u64 = std.bytes.load_u64_le(s_slice, base + 40)
+            std.bytes.store_u64_le_slice(mut dst, base + 32, q4)
+            std.bytes.store_u64_le_slice(mut dst, base + 40, q5)
+
+            if title == 0u64 {
+                std.bytes.store_u32_le_slice(mut dst, base + 48, r12)
+                std.bytes.store_u32_le_slice(mut dst, base + 52, r13)
+                std.bytes.store_u64_le_slice(mut dst, base + 56, 0u64)
+                empty += 1u32
+            } else {
+                let host: u64 = if title == last_title {
+                    last_host
+                } else {
+                    let h: u64 = dxr_lookup_blas(t_slice, title)
+                    last_title = title
+                    last_host = h
+                    h
+                }
+                if host != 0u64 {
+                    std.bytes.store_u32_le_slice(mut dst, base + 48, r12)
+                    std.bytes.store_u32_le_slice(mut dst, base + 52, r13)
+                    std.bytes.store_u64_le_slice(mut dst, base + 56, host)
+                } else {
+                    std.bytes.store_u32_le_slice(mut dst, base + 48, r12 & DXR_MASK_CLEAR)
+                    std.bytes.store_u32_le_slice(mut dst, base + 52, r13)
+                    std.bytes.store_u64_le_slice(mut dst, base + 56, 0u64)
+                    missed += 1u32
+                    if missed_cap != 0u64 {
+                        missed_kept = dxr_record_missed(title, mut out_missed, missed_cap, missed_kept)
+                    }
+                }
+            }
+        } else {
+            dxr_write_identity(mut dst, base)
+            std.bytes.store_u32_le_slice(mut dst, base + 48, r12 & DXR_MASK_CLEAR)
+            std.bytes.store_u32_le_slice(mut dst, base + 52, r13)
+            std.bytes.store_u64_le_slice(mut dst, base + 56, 0u64)
+            degenerate += 1u32
+        }
+        i += 1u64
+    }
+
+    out_stats[0] = count.to_u32()
+    out_stats[1] = missed
+    out_stats[2] = degenerate
+    out_stats[3] = empty
+    if out_stats.len() >= 5 {
+        out_stats[4] = missed_kept.to_u32()
+    }
+    1u32
+}
+
+/// AVX2 256-bit dirty-instance differ across `count` 64-byte instance records.
+///
+/// If `out_bits` is non-empty, it must have at least `(count + 63) / 64` words.
+/// If `out_indices` is non-empty, it must have at least `count` entries.
+/// Returns the total dirty instance count, or `DXR_FAIL` on invalid bounds.
+@c_fn("victory_blood_dxr_diff_instances", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_diff_instances(
+    prev: [u8],
+    curr: [u8],
+    count: u64,
+    mut out_indices: [u32],
+    mut out_bits: [u64],
+) -> u64 {
+    if count > 0x03ff_ffffu64 {
+        return DXR_FAIL
+    }
+    let need_bytes: u64 = count * 64u64
+    if prev.len() < need_bytes || curr.len() < need_bytes {
+        return DXR_FAIL
+    }
+    let write_bits: bool = out_bits.len() != 0
+    let write_idx: bool = out_indices.len() != 0
+    let out_idx_len: u64 = out_indices.len()
+    let out_bits_len: u64 = out_bits.len()
+    let need_bits: u64 = (count + 63u64) >> 6
+    if write_bits && out_bits_len < need_bits {
+        return DXR_FAIL
+    }
+    if write_idx && out_idx_len < count {
+        return DXR_FAIL
+    }
+    let p_slice = prev[0..need_bytes]
+    let c_slice = curr[0..need_bytes]
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let dirty: u64 = 0u64
+
+    let w_idx: u64 = 0u64
+    let full_words: u64 = count >> 6
+    while w_idx < full_words {
+        let base_inst: u64 = w_idx << 6
+        let word: u64 = 0u64
+        let sub: u64 = 0u64
+        while sub < 64u64 {
+            let b: u64 = (base_inst + sub) * 64u64
+            let d0 = (std.simd.u8x32.load_slice(p_slice, b) ^ std.simd.u8x32.load_slice(c_slice, b))
+                | (std.simd.u8x32.load_slice(p_slice, b + 32) ^ std.simd.u8x32.load_slice(c_slice, b + 32))
+            let d1 = (std.simd.u8x32.load_slice(p_slice, b + 64) ^ std.simd.u8x32.load_slice(c_slice, b + 64))
+                | (std.simd.u8x32.load_slice(p_slice, b + 96) ^ std.simd.u8x32.load_slice(c_slice, b + 96))
+            let d2 = (std.simd.u8x32.load_slice(p_slice, b + 128) ^ std.simd.u8x32.load_slice(c_slice, b + 128))
+                | (std.simd.u8x32.load_slice(p_slice, b + 160) ^ std.simd.u8x32.load_slice(c_slice, b + 160))
+            let d3 = (std.simd.u8x32.load_slice(p_slice, b + 192) ^ std.simd.u8x32.load_slice(c_slice, b + 192))
+                | (std.simd.u8x32.load_slice(p_slice, b + 224) ^ std.simd.u8x32.load_slice(c_slice, b + 224))
+            let any4 = (d0 | d1) | (d2 | d3)
+            if std.simd.boolx32.any(any4 != zero32) {
+                if std.simd.boolx32.any(d0 != zero32) {
+                    word = word | (1u64 << sub)
+                    if write_idx && dirty < out_idx_len {
+                        out_indices[dirty] = (base_inst + sub).to_u32()
+                    }
+                    dirty += 1u64
+                }
+                if std.simd.boolx32.any(d1 != zero32) {
+                    word = word | (1u64 << (sub + 1u64))
+                    if write_idx && dirty < out_idx_len {
+                        out_indices[dirty] = (base_inst + sub + 1u64).to_u32()
+                    }
+                    dirty += 1u64
+                }
+                if std.simd.boolx32.any(d2 != zero32) {
+                    word = word | (1u64 << (sub + 2u64))
+                    if write_idx && dirty < out_idx_len {
+                        out_indices[dirty] = (base_inst + sub + 2u64).to_u32()
+                    }
+                    dirty += 1u64
+                }
+                if std.simd.boolx32.any(d3 != zero32) {
+                    word = word | (1u64 << (sub + 3u64))
+                    if write_idx && dirty < out_idx_len {
+                        out_indices[dirty] = (base_inst + sub + 3u64).to_u32()
+                    }
+                    dirty += 1u64
+                }
+            }
+            sub += 4u64
+        }
+        if write_bits && w_idx < out_bits_len {
+            out_bits[w_idx] = word
+        }
+        w_idx += 1u64
+    }
+
+    let rem_start: u64 = full_words << 6
+    if rem_start < count {
+        let word: u64 = 0u64
+        let i: u64 = rem_start
+        while i < count {
+            let b: u64 = i * 64u64
+            let d = (std.simd.u8x32.load_slice(p_slice, b) ^ std.simd.u8x32.load_slice(c_slice, b))
+                | (std.simd.u8x32.load_slice(p_slice, b + 32) ^ std.simd.u8x32.load_slice(c_slice, b + 32))
+            if std.simd.boolx32.any(d != zero32) {
+                word = word | (1u64 << (i - rem_start))
+                if write_idx && dirty < out_idx_len {
+                    out_indices[dirty] = i.to_u32()
+                }
+                dirty += 1u64
+            }
+            i += 1u64
+        }
+        if write_bits && full_words < out_bits_len {
+            out_bits[full_words] = word
+        }
+    }
+    dirty
+}
+
+/// Exact `dxr_bounds::refused` with AVX2 `u64x4` pairwise overlap scanning.
+///
+/// For each `k` in `0..count` where `has_size[k] != 0`, checks whether any
+/// previously kept `(d, e)` satisfies `d != dest && dest < e && d < end`.
+/// Returns number of refused indices written to `out_refused`, or `DXR_FAIL`.
+@c_fn("victory_blood_dxr_refused_overlaps", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_refused_overlaps(
+    dests: [u64],
+    ends: [u64],
+    has_size: [u8],
+    count: u64,
+    mut kept_dests: [u64],
+    mut kept_ends: [u64],
+    mut out_refused: [u32],
+) -> u64 {
+    if dests.len() < count || ends.len() < count || has_size.len() < count {
+        return DXR_FAIL
+    }
+    if kept_dests.len() < count || kept_ends.len() < count || out_refused.len() < count {
+        return DXR_FAIL
+    }
+    let kept_n: u64 = 0u64
+    let ref_n: u64 = 0u64
+    let k: u64 = 0u64
+    while k < count {
+        if has_size[k] != 0u8 {
+            let dest: u64 = dests[k]
+            let end: u64 = ends[k]
+            let v_dest = std.simd.u64x4.splat(dest)
+            let v_end = std.simd.u64x4.splat(end)
+            let overlaps: bool = false
+            let j: u64 = 0u64
+            while j + 4u64 <= kept_n {
+                let kd = std.simd.u64x4.load_slice(kept_dests, j)
+                let ke = std.simd.u64x4.load_slice(kept_ends, j)
+                let hit = (kd != v_dest) & (v_dest < ke) & (kd < v_end)
+                if std.simd.boolx4.any(hit) {
+                    overlaps = true
+                    break
+                }
+                j += 4u64
+            }
+            if !overlaps {
+                while j < kept_n {
+                    let kd: u64 = kept_dests[j]
+                    let ke: u64 = kept_ends[j]
+                    if kd != dest && dest < ke && kd < end {
+                        overlaps = true
+                        break
+                    }
+                    j += 1u64
+                }
+            }
+            if overlaps {
+                out_refused[ref_n] = k.to_u32()
+                ref_n += 1u64
+            } else {
+                kept_dests[kept_n] = dest
+                kept_ends[kept_n] = end
+                kept_n += 1u64
+            }
+        }
+        k += 1u64
+    }
+    ref_n
+}
+
+/// Extracts plausible build destinations from `count` 80-byte `Element` records.
+/// Matches `dxr::Element::parse` (`kind <= 1 && layout <= 1`) + `dxr_zero::plausible`.
+/// Returns emitted count, or `DXR_FAIL` on invalid lengths.
+@c_fn("victory_blood_dxr_extract_build_dests", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_extract_build_dests(
+    raw: [u8],
+    count: u64,
+    mut out_dests: [u64],
+) -> u64 {
+    if count > 0x01ff_ffffu64 {
+        return DXR_FAIL
+    }
+    let need_bytes: u64 = count * 80u64
+    if raw.len() < need_bytes || out_dests.len() < count {
+        return DXR_FAIL
+    }
+    let r_slice = raw[0..need_bytes]
+    let out_len: u64 = out_dests.len()
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let b0: u64 = i * 80u64
+        let d0: u64 = std.bytes.load_u64_le(r_slice, b0)
+        let k0: u32 = std.bytes.load_u32_le(r_slice, b0 + 8)
+        let l0: u32 = std.bytes.load_u32_le(r_slice, b0 + 20)
+        let d1: u64 = std.bytes.load_u64_le(r_slice, b0 + 80)
+        let k1: u32 = std.bytes.load_u32_le(r_slice, b0 + 88)
+        let l1: u32 = std.bytes.load_u32_le(r_slice, b0 + 100)
+        let d2: u64 = std.bytes.load_u64_le(r_slice, b0 + 160)
+        let k2: u32 = std.bytes.load_u32_le(r_slice, b0 + 168)
+        let l2: u32 = std.bytes.load_u32_le(r_slice, b0 + 180)
+        let d3: u64 = std.bytes.load_u64_le(r_slice, b0 + 240)
+        let k3: u32 = std.bytes.load_u32_le(r_slice, b0 + 248)
+        let l3: u32 = std.bytes.load_u32_le(r_slice, b0 + 260)
+        if k0 <= 1u32 && l0 <= 1u32 && dxr_plausible(d0) && emitted < out_len {
+            out_dests[emitted] = d0
+            emitted += 1u64
+        }
+        if k1 <= 1u32 && l1 <= 1u32 && dxr_plausible(d1) && emitted < out_len {
+            out_dests[emitted] = d1
+            emitted += 1u64
+        }
+        if k2 <= 1u32 && l2 <= 1u32 && dxr_plausible(d2) && emitted < out_len {
+            out_dests[emitted] = d2
+            emitted += 1u64
+        }
+        if k3 <= 1u32 && l3 <= 1u32 && dxr_plausible(d3) && emitted < out_len {
+            out_dests[emitted] = d3
+            emitted += 1u64
+        }
+        i += 4u64
+    }
+    while i < count {
+        let base: u64 = i * 80u64
+        let dest: u64 = std.bytes.load_u64_le(r_slice, base)
+        let kind: u32 = std.bytes.load_u32_le(r_slice, base + 8)
+        let layout: u32 = std.bytes.load_u32_le(r_slice, base + 20)
+        if kind <= 1u32 && layout <= 1u32 && dxr_plausible(dest) && emitted < out_len {
+            out_dests[emitted] = dest
+            emitted += 1u64
+        }
+        i += 1u64
+    }
+    emitted
+}
+
+/// Extracts plausible rehydrate destinations from `count` 48-byte `Rehydrate` records.
+/// Matches `dxr_host::Rehydrate::parse` (`kind <= 1 && layout <= 1`) + `dxr_zero::plausible`.
+/// Returns emitted count, or `DXR_FAIL` on invalid lengths.
+@c_fn("victory_blood_dxr_extract_rehydrate_dests", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_extract_rehydrate_dests(
+    raw: [u8],
+    count: u64,
+    mut out_dests: [u64],
+) -> u64 {
+    if count > 0x03ff_ffffu64 {
+        return DXR_FAIL
+    }
+    let need_bytes: u64 = count * 48u64
+    if raw.len() < need_bytes || out_dests.len() < count {
+        return DXR_FAIL
+    }
+    let r_slice = raw[0..need_bytes]
+    let out_len: u64 = out_dests.len()
+    let emitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let b0: u64 = i * 48u64
+        let d0: u64 = std.bytes.load_u64_le(r_slice, b0)
+        let k0: u32 = std.bytes.load_u32_le(r_slice, b0 + 8)
+        let l0: u32 = std.bytes.load_u32_le(r_slice, b0 + 20)
+        let d1: u64 = std.bytes.load_u64_le(r_slice, b0 + 48)
+        let k1: u32 = std.bytes.load_u32_le(r_slice, b0 + 56)
+        let l1: u32 = std.bytes.load_u32_le(r_slice, b0 + 68)
+        let d2: u64 = std.bytes.load_u64_le(r_slice, b0 + 96)
+        let k2: u32 = std.bytes.load_u32_le(r_slice, b0 + 104)
+        let l2: u32 = std.bytes.load_u32_le(r_slice, b0 + 116)
+        let d3: u64 = std.bytes.load_u64_le(r_slice, b0 + 144)
+        let k3: u32 = std.bytes.load_u32_le(r_slice, b0 + 152)
+        let l3: u32 = std.bytes.load_u32_le(r_slice, b0 + 164)
+        if k0 <= 1u32 && l0 <= 1u32 && dxr_plausible(d0) && emitted < out_len {
+            out_dests[emitted] = d0
+            emitted += 1u64
+        }
+        if k1 <= 1u32 && l1 <= 1u32 && dxr_plausible(d1) && emitted < out_len {
+            out_dests[emitted] = d1
+            emitted += 1u64
+        }
+        if k2 <= 1u32 && l2 <= 1u32 && dxr_plausible(d2) && emitted < out_len {
+            out_dests[emitted] = d2
+            emitted += 1u64
+        }
+        if k3 <= 1u32 && l3 <= 1u32 && dxr_plausible(d3) && emitted < out_len {
+            out_dests[emitted] = d3
+            emitted += 1u64
+        }
+        i += 4u64
+    }
+    while i < count {
+        let base: u64 = i * 48u64
+        let dest: u64 = std.bytes.load_u64_le(r_slice, base)
+        let kind: u32 = std.bytes.load_u32_le(r_slice, base + 8)
+        let layout: u32 = std.bytes.load_u32_le(r_slice, base + 20)
+        if kind <= 1u32 && layout <= 1u32 && dxr_plausible(dest) && emitted < out_len {
+            out_dests[emitted] = dest
+            emitted += 1u64
+        }
+        i += 1u64
+    }
+    emitted
+}
+
+/// Accumulates saturating `sum` and `peak` of `scratch` (`u64` at byte offset 40)
+/// across `count` 80-byte `Element` records. Writes `[sum, peak]` to `out_stats`.
+/// Returns `1` on success, `0` on invalid lengths.
+@c_fn("victory_blood_dxr_scratch_stats", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_scratch_stats(
+    raw: [u8],
+    count: u64,
+    mut out_stats: [u64],
+) -> u32 {
+    if out_stats.len() < 2 || count > 0x01ff_ffffu64 {
+        return 0u32
+    }
+    let need_bytes: u64 = count * 80u64
+    if raw.len() < need_bytes {
+        return 0u32
+    }
+    let r_slice = raw[0..need_bytes]
+    let sum: u64 = 0u64
+    let peak: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let b: u64 = i * 80u64
+        let s0: u64 = std.bytes.load_u64_le(r_slice, b + 40)
+        let s1: u64 = std.bytes.load_u64_le(r_slice, b + 120)
+        let s2: u64 = std.bytes.load_u64_le(r_slice, b + 200)
+        let s3: u64 = std.bytes.load_u64_le(r_slice, b + 280)
+        let t0: u64 = sum + s0
+        sum = if t0 < sum { DXR_FAIL } else { t0 }
+        let t1: u64 = sum + s1
+        sum = if t1 < sum { DXR_FAIL } else { t1 }
+        let t2: u64 = sum + s2
+        sum = if t2 < sum { DXR_FAIL } else { t2 }
+        let t3: u64 = sum + s3
+        sum = if t3 < sum { DXR_FAIL } else { t3 }
+        if s0 > peak { peak = s0 }
+        if s1 > peak { peak = s1 }
+        if s2 > peak { peak = s2 }
+        if s3 > peak { peak = s3 }
+        i += 4u64
+    }
+    while i < count {
+        let s: u64 = std.bytes.load_u64_le(r_slice, i * 80u64 + 40)
+        let t: u64 = sum + s
+        sum = if t < sum { DXR_FAIL } else { t }
+        if s > peak { peak = s }
+        i += 1u64
+    }
+    out_stats[0] = sum
+    out_stats[1] = peak
+    1u32
+}
+
+/// Scans `blocks` 16-byte packed-index block records in `raw` (starting at byte 0,
+/// i.e. offset 12 of the packed index buffer) for the maximum base index:
+/// `(((x << 2) & 0x1_0000) | (y & 0xffff))`.
+/// Writes `furthest` to `out_max[0]`. Returns `1` on success, `0` on invalid lengths.
+@c_fn("victory_blood_dxr_packed_index_max_base", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_packed_index_max_base(
+    raw: [u8],
+    blocks: u64,
+    mut out_max: [u64],
+) -> u32 {
+    if out_max.len() < 1 || blocks > 0x07ff_ffffu64 {
+        return 0u32
+    }
+    let need_bytes: u64 = blocks * 16u64
+    if raw.len() < need_bytes {
+        return 0u32
+    }
+    let r_slice = raw[0..need_bytes]
+    let furthest: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 4u64 <= blocks {
+        let b: u64 = i * 16u64
+        let x0: u32 = std.bytes.load_u32_le(r_slice, b)
+        let y0: u32 = std.bytes.load_u32_le(r_slice, b + 4)
+        let x1: u32 = std.bytes.load_u32_le(r_slice, b + 16)
+        let y1: u32 = std.bytes.load_u32_le(r_slice, b + 20)
+        let x2: u32 = std.bytes.load_u32_le(r_slice, b + 32)
+        let y2: u32 = std.bytes.load_u32_le(r_slice, b + 36)
+        let x3: u32 = std.bytes.load_u32_le(r_slice, b + 48)
+        let y3: u32 = std.bytes.load_u32_le(r_slice, b + 52)
+        let v0: u32 = ((x0 << 2) & 0x1_0000u32) | (y0 & 0xffffu32)
+        let v1: u32 = ((x1 << 2) & 0x1_0000u32) | (y1 & 0xffffu32)
+        let v2: u32 = ((x2 << 2) & 0x1_0000u32) | (y2 & 0xffffu32)
+        let v3: u32 = ((x3 << 2) & 0x1_0000u32) | (y3 & 0xffffu32)
+        let m01: u32 = if v0 > v1 { v0 } else { v1 }
+        let m23: u32 = if v2 > v3 { v2 } else { v3 }
+        let m: u32 = if m01 > m23 { m01 } else { m23 }
+        if m > furthest {
+            furthest = m
+        }
+        i += 4u64
+    }
+    while i < blocks {
+        let b: u64 = i * 16u64
+        let x: u32 = std.bytes.load_u32_le(r_slice, b)
+        let y: u32 = std.bytes.load_u32_le(r_slice, b + 4)
+        let v: u32 = ((x << 2) & 0x1_0000u32) | (y & 0xffffu32)
+        if v > furthest {
+            furthest = v
+        }
+        i += 1u64
+    }
+    out_max[0] = furthest.to_u64()
+    1u32
+}
+
+/// Packs parallel `(titles, hosts)` slices into interleaved `[title, host]` u64 pairs.
+/// Returns `1` on success, `0` on invalid lengths.
+@c_fn("victory_blood_dxr_pack_blas_table", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dxr_pack_blas_table(
+    titles: [u64],
+    hosts: [u64],
+    count: u64,
+    mut out: [u64],
+) -> u32 {
+    if count > 0x0fff_ffffu64 {
+        return 0u32
+    }
+    let need_out: u64 = count * 2u64
+    if titles.len() < count || hosts.len() < count || out.len() < need_out {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let o: u64 = i * 2u64
+        let t0: u64 = titles[i]
+        let h0: u64 = hosts[i]
+        let t1: u64 = titles[i + 1]
+        let h1: u64 = hosts[i + 1]
+        let t2: u64 = titles[i + 2]
+        let h2: u64 = hosts[i + 2]
+        let t3: u64 = titles[i + 3]
+        let h3: u64 = hosts[i + 3]
+        out[o] = t0
+        out[o + 1] = h0
+        out[o + 2] = t1
+        out[o + 3] = h1
+        out[o + 4] = t2
+        out[o + 5] = h2
+        out[o + 6] = t3
+        out[o + 7] = h3
+        i += 4u64
+    }
+    while i < count {
+        let o: u64 = i * 2u64
+        out[o] = titles[i]
+        out[o + 1] = hosts[i]
+        i += 1u64
+    }
+    1u32
+}
+
+extern service DxrFastSyms {
+    @c_symbol("victory_blood_dxr_resolve_instances")
+    fn resolve_instances() -> std.ffi.CFn<fn([u8], mut [u8], [u64], u64, u64, mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_dxr_diff_instances")
+    fn diff_instances() -> std.ffi.CFn<fn([u8], [u8], u64, mut [u32], mut [u64]) -> u64>
+    @c_symbol("victory_blood_dxr_refused_overlaps")
+    fn refused_overlaps() -> std.ffi.CFn<fn([u64], [u64], [u8], u64, mut [u64], mut [u64], mut [u32]) -> u64>
+    @c_symbol("victory_blood_dxr_extract_build_dests")
+    fn extract_build_dests() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_dxr_extract_rehydrate_dests")
+    fn extract_rehydrate_dests() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_dxr_scratch_stats")
+    fn scratch_stats() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_dxr_packed_index_max_base")
+    fn packed_index_max_base() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_dxr_pack_blas_table")
+    fn pack_blas_table() -> std.ffi.CFn<fn([u64], [u64], u64, mut [u64]) -> u32>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_dxr_fast_anchor")
+pub fn victory_blood_dxr_fast_anchor() -> u64 needs { DxrFastSyms } {
+    std.ffi.CFn.raw(DxrFastSyms.resolve_instances())
+        ^ std.ffi.CFn.raw(DxrFastSyms.diff_instances())
+        ^ std.ffi.CFn.raw(DxrFastSyms.refused_overlaps())
+        ^ std.ffi.CFn.raw(DxrFastSyms.extract_build_dests())
+        ^ std.ffi.CFn.raw(DxrFastSyms.extract_rehydrate_dests())
+        ^ std.ffi.CFn.raw(DxrFastSyms.scratch_stats())
+        ^ std.ffi.CFn.raw(DxrFastSyms.packed_index_max_base())
+        ^ std.ffi.CFn.raw(DxrFastSyms.pack_blas_table())
+}

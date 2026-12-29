@@ -425,9 +425,16 @@ pub fn packed_index_bytes(head: &[u8]) -> Option<u64> {
     let words = u64::from(dword(head, 4)?);
     let indices = 12 + 16 * blocks + 4 * words;
     let mut furthest = 0u64;
-    for b in 0..blocks as usize {
-        let (x, y) = (dword(head, 12 + 16 * b)?, dword(head, 16 + 16 * b)?);
-        furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xffff)));
+    let b_count = blocks as usize;
+    let block_bytes = b_count.checked_mul(16)?;
+    let body = head.get(12..12usize.checked_add(block_bytes)?)?;
+    if b_count >= 32 && victory_blood::dxr_fast::enabled() {
+        furthest = victory_blood::dxr_fast::packed_index_max_base(body, b_count)?;
+    } else {
+        for b in 0..b_count {
+            let (x, y) = (dword(body, 16 * b)?, dword(body, 16 * b + 4)?);
+            furthest = furthest.max(u64::from(((x << 2) & 0x1_0000) | (y & 0xffff)));
+        }
     }
     // vodka's slack: 127 corners of 2 bytes, rounded up, and a dword.
     Some(indices + 2 * furthest + 256 + 4)

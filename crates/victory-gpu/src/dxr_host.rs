@@ -98,18 +98,20 @@ impl CompactSet {
 
 static COMPACT_SET: Mutex<Option<CompactSet>> = Mutex::new(None);
 
-/// Records batch scratch demand (`sum` vs `max` single element) so W5-14 can
-/// measure pooled/ringed scratch savings against per-build allocations.
-fn record_batch_scratch_stats(elements: &[dxr::Element]) {
-    let mut sum = 0u64;
-    let mut peak = 0u64;
-    for e in elements {
-        let s = e.desc.scratch;
-        if s != 0 {
-            sum = sum.saturating_add(s);
-            peak = peak.max(s);
-        }
-    }
+/// Records batch scratch demand (`sum` vs `max` single element) directly from
+/// raw 80-byte element bytes via Blood `dxr_fast::scratch_stats` when enabled.
+fn record_batch_scratch_stats(bytes: &[u8], n: usize) {
+    let scalar = || {
+        bytes.as_chunks::<{ dxr::ELEMENT_BYTES }>().0.iter().take(n).fold((0u64, 0u64), |(s, p), b| {
+            let v = u64::from_le_bytes(b[40..48].try_into().unwrap());
+            (s.saturating_add(v), p.max(v))
+        })
+    };
+    let (sum, peak) = if n >= 8 && victory_blood::dxr_fast::enabled() {
+        victory_blood::dxr_fast::scratch_stats(bytes, n).unwrap_or_else(scalar)
+    } else {
+        scalar()
+    };
     if sum > peak {
         count(C::ScratchSumBytes, sum);
         count(C::ScratchPeakBytes, peak);
@@ -439,6 +441,8 @@ extern "win64" fn build(this: *mut c_void, list: *mut c_void, n: u32, descs: *co
         count(C::Unreadable, 1);
         return;
     };
+    let raw_count = bytes.len() / dxr::ELEMENT_BYTES;
+    record_batch_scratch_stats(&bytes, raw_count);
     let elements: Vec<dxr::Element> = bytes
         .as_chunks::<{ dxr::ELEMENT_BYTES }>()
         .0
@@ -446,7 +450,6 @@ extern "win64" fn build(this: *mut c_void, list: *mut c_void, n: u32, descs: *co
         .filter_map(|b| dxr::Element::parse(b))
         .collect();
     count(C::BuildElements, elements.len() as u64);
-    record_batch_scratch_stats(&elements);
     let jobs = elements
         .iter()
         .map(|e| (e.desc.dest, job(e.desc.dest, &e.desc.inputs, e.desc.source, e.desc.scratch, false)))
