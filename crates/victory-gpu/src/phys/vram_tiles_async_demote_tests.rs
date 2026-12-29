@@ -92,12 +92,11 @@ fn coherency_clean_vs_gpu_dirty_demote_matrix() {
     assert!(!needs_readback(false, DemotePolicy::FaultCooldown, false, false, false, false, false, born, gfx_newer));
     assert!(!needs_readback(true, DemotePolicy::FaultCooldown, false, false, false, false, false, born, gfx_newer));
 
-    // Pool / gpu_writable / prot_none tile with NO submission since born:
-    // OFF still reads back conservatively; ON skips readback soundly.
+    // Pool / gpu_writable / prot_none tile must ALWAYS read back even when `issued == born`
+    // because an already-in-flight GPU submission (`<= born`) can write after `vkQueueBindSparse`.
     for (gw, pn, pool) in [(true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
         assert!(needs_readback(false, DemotePolicy::FaultCooldown, false, false, gw, pn, pool, born, same));
-        assert!(!needs_readback(true, DemotePolicy::FaultCooldown, false, false, gw, pn, pool, born, same));
-        // Any submission on EITHER lane since born MUST read back!
+        assert!(needs_readback(true, DemotePolicy::FaultCooldown, false, false, gw, pn, pool, born, same));
         assert!(needs_readback(true, DemotePolicy::FaultCooldown, false, false, gw, pn, pool, born, gfx_newer));
         assert!(needs_readback(true, DemotePolicy::FaultCooldown, false, false, gw, pn, pool, born, cmp_newer));
     }
@@ -106,9 +105,9 @@ fn coherency_clean_vs_gpu_dirty_demote_matrix() {
     assert!(needs_readback(true, DemotePolicy::FaultCooldown, true, false, false, false, false, born, same));
     assert!(needs_readback(true, DemotePolicy::HostViewed, true, false, false, false, false, born, same));
 
-        // Explicitly GPU-written tile or policy ALWAYS reads back (W6-04 invariant).
-        assert!(needs_readback(true, DemotePolicy::FaultCooldown, false, true, false, false, false, born, same));
-        assert!(needs_readback(true, DemotePolicy::Written, false, false, false, false, false, born, same));
+    // Explicitly GPU-written tile or policy ALWAYS reads back (W6-04 invariant).
+    assert!(needs_readback(true, DemotePolicy::FaultCooldown, false, true, false, false, false, born, same));
+    assert!(needs_readback(true, DemotePolicy::Written, false, false, false, false, false, born, same));
     assert!(!needs_readback(true, DemotePolicy::HostViewed, false, false, true, true, true, born, gfx_newer));
 }
 
@@ -120,19 +119,16 @@ fn coherency_snapshot_needs_readback_honors_born_wrote_and_punched() {
     let wrote_gw = make_tile(born, true, true, false);
     let punched_clean = make_tile(born, false, false, true);
 
-    with_force(2, || {
-        assert!(snapshot_needs_readback(&clean, [20, 9]));
-        assert!(snapshot_needs_readback(&unborn_gw, [20, 9]));
-    });
-    with_force(1, || {
-        assert!(!snapshot_needs_readback(&clean, [25, 12]));
-        assert!(!snapshot_needs_readback(&unborn_gw, [20, 9]));
-        assert!(!snapshot_needs_readback(&unborn_gw, [19, 9]));
-        assert!(snapshot_needs_readback(&unborn_gw, [21, 9]));
-        assert!(snapshot_needs_readback(&unborn_gw, [20, 10]));
-        assert!(snapshot_needs_readback(&wrote_gw, [20, 9]));
-        assert!(snapshot_needs_readback(&punched_clean, [20, 9]));
-    });
+    for mode in [1u8, 2u8] {
+        with_force(mode, || {
+            assert!(snapshot_needs_readback(&clean, [20, 9]));
+            assert!(snapshot_needs_readback(&clean, [25, 12]));
+            assert!(snapshot_needs_readback(&unborn_gw, [20, 9]));
+            assert!(snapshot_needs_readback(&unborn_gw, [21, 9]));
+            assert!(snapshot_needs_readback(&wrote_gw, [20, 9]));
+            assert!(snapshot_needs_readback(&punched_clean, [20, 9]));
+        });
+    }
 }
 
 #[test]
@@ -248,8 +244,8 @@ fn cpu_latency_bench_async_demote_fast_paths() {
         let mut skip_count = 0usize;
         for i in 0..ITERS {
             let born = [i as u64, (i / 2) as u64];
-            let issued = if i % 8 == 0 { [born[0] + 1, born[1]] } else { born };
-            if !needs_readback(true, DemotePolicy::FaultCooldown, false, false, true, true, true, born, issued) {
+            let dirty = i.is_multiple_of(8);
+            if !needs_readback(true, DemotePolicy::FaultCooldown, false, false, dirty, dirty, dirty, born, born) {
                 skip_count += 1;
             }
         }

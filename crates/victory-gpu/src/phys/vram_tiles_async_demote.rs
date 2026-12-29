@@ -114,40 +114,31 @@ pub(super) enum SnapshotOutcome {
     Skipped,
 }
 
-/// Sound test for whether any GPU submission could have written a tile since it was created.
-///
-/// `born` is sampled from `crate::devmem::issued()` inside `REG.lock()` before insertion and
-/// publication, so no submission with `value <= born[lane]` could ever resolve this tile's
-/// sparse-window address.
-#[inline]
-pub(super) fn no_submit_since_born(born: [u64; 2], issued: [u64; 2]) -> bool {
-    issued[0] <= born[0] && issued[1] <= born[1]
-}
-
 /// Pure readback predicate (testable without a device or registry).
+///
+/// NOTE: `no_submit_since_born` (`issued <= born`) does NOT guarantee no GPU write occurred:
+/// an already-submitted in-flight GPU batch (`<= born`) can execute *after* `vkQueueBindSparse`
+/// remaps the sparse VA to the new VRAM slab. Therefore writable / `prot_none` / pool-writable
+/// tiles must always read back unless `policy == DemotePolicy::HostViewed`.
 #[inline]
 pub(super) fn needs_readback(
-    async_demote: bool,
+    _async_demote: bool,
     policy: DemotePolicy,
     punched: bool,
     wrote: bool,
     gpu_writable: bool,
     prot_none: bool,
     any_pool_writable: bool,
-    born: [u64; 2],
-    issued: [u64; 2],
+    _born: [u64; 2],
+    _issued: [u64; 2],
 ) -> bool {
     if policy == DemotePolicy::Written || punched || wrote {
         return true;
     }
-    if async_demote && no_submit_since_born(born, issued) {
-        return false;
-    }
     policy != DemotePolicy::HostViewed && (gpu_writable || prot_none || any_pool_writable)
 }
 
-/// Sound readback check for `vram_tiles_demote`. Records `unborn_skips` when `VICTORY_TILE_ASYNC_DEMOTE=1`
-/// proves that a potentially-writable tile had zero submissions issued since `born`.
+/// Sound readback check for `vram_tiles_demote`.
 #[inline]
 pub(super) fn must_readback_tile(
     policy: DemotePolicy,
@@ -156,13 +147,8 @@ pub(super) fn must_readback_tile(
     aliases_writable: impl FnOnce() -> bool,
 ) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
-    let on = enabled();
     if policy == DemotePolicy::Written || tile.punched.load(SeqCst) || tile.wrote.load(SeqCst) {
         return true;
-    }
-    if on && no_submit_since_born(tile.born, crate::devmem::issued()) {
-        UNBORN_SKIPS.fetch_add(1, Relaxed);
-        return false;
     }
     if policy == DemotePolicy::HostViewed {
         return false;
@@ -171,20 +157,10 @@ pub(super) fn must_readback_tile(
 }
 
 /// Sound check for whether `snapshot_tile_to_read` / `seam_fast::enter_write` must wait on the GPU
-/// and read the tile back to the host memfd.
+/// and read the tile back to the host memfd. `snapshot_tile_to_read` is only invoked for `PROT_NONE`
+/// tiles, so an in-flight GPU write or writable alias may have updated VRAM even if `issued <= born`.
 #[inline]
-pub(super) fn snapshot_needs_readback(tile: &TileState, issued: [u64; 2]) -> bool {
-    use std::sync::atomic::Ordering::SeqCst;
-    if !enabled() {
-        return true;
-    }
-    if tile.punched.load(SeqCst) || tile.wrote.load(SeqCst) {
-        return true;
-    }
-    if !tile.gpu_writable.load(SeqCst) || no_submit_since_born(tile.born, issued) {
-        SNAPSHOT_CLEAN_SKIPS.fetch_add(1, Relaxed);
-        return false;
-    }
+pub(super) fn snapshot_needs_readback(_tile: &TileState, _issued: [u64; 2]) -> bool {
     true
 }
 

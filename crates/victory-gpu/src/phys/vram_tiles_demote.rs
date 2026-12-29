@@ -383,7 +383,10 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
                     drop(gpu);
                     pre_waited = Some(t);
                     _gate = lock_gate(&tile);
-                    if !tile.dead.load(SeqCst) && !super::pool_fast::wait_covered(pre_waited, crate::devmem::issued()) {
+                    if tile.dead.load(SeqCst) {
+                        return true;
+                    }
+                    if !super::pool_fast::wait_covered(pre_waited, crate::devmem::issued()) {
                         let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
                         super::sync::wait_for_tiles(&[(key, &tile)]);
                         drop(gpu);
