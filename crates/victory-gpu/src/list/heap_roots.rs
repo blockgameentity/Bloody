@@ -42,6 +42,8 @@ pub(crate) use heap_stamp::uav_ranges;
 mod heap_sweep;
 #[path = "heap_settle.rs"]
 pub(crate) mod settle;
+#[path = "publish_detile_fast.rs"]
+mod publish_detile_fast;
 
 use heap_stamp::{commit_slice, stamp_jobs_into};
 #[cfg(test)]
@@ -325,7 +327,10 @@ fn worker_loop() {
                 else { WORKER_CV.wait_for(&mut g, sweep_interval()); }
             }
         }
-        if (FAST_DEV_ADDR.load(Ordering::Acquire) != 0 || late::on()) && !heap_stamp::urgent_pending() {
+        if (FAST_DEV_ADDR.load(Ordering::Acquire) != 0 || late::on())
+            && !heap_stamp::urgent_pending()
+            && !publish_detile_fast::has_leftover()
+        {
             let until = LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(publish_coalesce_ms());
             let now = fast_now_ms();
             if now < until {
@@ -341,6 +346,7 @@ fn worker_loop() {
         if fast_scan() && async_publish() && RANGE.1.load(Ordering::Acquire) > 0
             && (FAST_DEV_ADDR.load(Ordering::Acquire) == 0
                 || FAST_NEEDS_WORK.load(Ordering::Acquire)
+                || publish_detile_fast::has_leftover()
                 || fast_now_ms() >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed))
         {
             let _ = publish_once(false);
@@ -455,6 +461,8 @@ pub(crate) fn set_geometry(start: u64, count: u32, step: u64) {
     *heap = Heap::empty(start, count, step, true);
     *GEOMETRY.write() = (start != 0).then_some((start, count, step));
     super::heap_transient::reset();
+    publish_detile_fast::clear_leftover();
+    publish_detile_fast::clear_clean_blocks();
     {
         heap_pending::clear_all_and(|| {
             let mut pending = DIRTY_PENDING.lock();
@@ -483,6 +491,8 @@ pub(crate) fn retire(start: u64, count: u32) {
         *heap = Heap::empty(0, 0, 32, false);
         *GEOMETRY.write() = None;
         super::heap_transient::reset();
+        publish_detile_fast::clear_leftover();
+        publish_detile_fast::clear_clean_blocks();
         {
             heap_pending::clear_all_and(|| {
                 let mut pending = DIRTY_PENDING.lock();
@@ -631,6 +641,9 @@ pub(crate) fn wrote_kind(at: u64, count: u32, may_be_table_entry: bool) {
         return;
     };
     crate::counters::heap_written(end);
+    if publish_detile_fast::enabled() {
+        publish_detile_fast::note_dirty_addr(lo, step, at, count);
+    }
     if may_be_table_entry {
         crate::target::prep::wrote(at, count, step);
     }
@@ -770,7 +783,14 @@ impl Heap {
                 std::mem::swap(&mut retry_slots, &mut *q);
             }
         }
+        let pdf_on = publish_detile_fast::enabled();
+        let pdf_now_ms = if pdf_on { fast_now_ms() } else { 0 };
+        let mut pure_sweep = false;
         if std::mem::take(&mut self.rescan) {
+            if pdf_on {
+                publish_detile_fast::clear_clean_blocks();
+                publish_detile_fast::clear_leftover();
+            }
             self.dirty.clear();
             self.reopen_into(&retry_slots, readable, &mut ranges);
             ranges.clear();
@@ -784,6 +804,15 @@ impl Heap {
                     if first < end { ranges.push((first, end)); }
                 }
                 self.dirty.clear();
+            }
+            if pdf_on {
+                publish_detile_fast::drain_leftover_ranges(
+                    self.start,
+                    self.count,
+                    self.step,
+                    readable,
+                    &mut ranges,
+                );
             }
             if !retry_slots.is_empty() {
                 self.reopen_into(&retry_slots, readable, &mut ranges);
@@ -809,6 +838,9 @@ impl Heap {
                 self.next_retry_due = next_due;
                 self.retry_bounds = bounds;
             }
+            if pdf_on && !split && ranges.is_empty() && retry_slots.is_empty() && self.retry_bounds.is_none() {
+                pure_sweep = true;
+            }
             if fast_scan() {
                 let due = self
                     .last_sweep
@@ -821,16 +853,29 @@ impl Heap {
             } else {
                 push_wrapped_window(if split { &mut sweep } else { &mut ranges }, &mut self.cursor, readable, WINDOW);
             }
+            if pdf_on && pure_sweep && !ranges.is_empty() {
+                publish_detile_fast::filter_sweep_ranges(&mut ranges, pdf_now_ms);
+            }
         }
         retry_slots.clear();
         let mut ranges = heap_scan::merge_ranges(ranges);
         let (jobs, high, looked) =
             heap_scan::scan_ranges_skip(&self.seen, self.start, self.step, &ranges, skip_bits, |i, words| Job { i, words });
+        if pdf_on && pure_sweep && jobs.is_empty() && !ranges.is_empty() {
+            publish_detile_fast::mark_sweep_ranges_clean(&ranges, pdf_now_ms);
+        }
         let (later, high_later, looked_later) = if sweep.is_empty() {
             (Vec::new(), 0, 0)
         } else {
             sweep = heap_scan::subtract_ranges(heap_scan::merge_ranges(sweep), &ranges);
-            heap_scan::scan_ranges_skip(&self.seen, self.start, self.step, &sweep, skip_bits, |i, words| Job { i, words })
+            if pdf_on {
+                publish_detile_fast::filter_sweep_ranges(&mut sweep, pdf_now_ms);
+            }
+            let out = heap_scan::scan_ranges_skip(&self.seen, self.start, self.step, &sweep, skip_bits, |i, words| Job { i, words });
+            if pdf_on && out.0.is_empty() && self.retry_bounds.is_none() && !sweep.is_empty() {
+                publish_detile_fast::mark_sweep_ranges_clean(&sweep, pdf_now_ms);
+            }
+            out
         };
         ranges.clear();
         sweep.clear();
@@ -864,6 +909,9 @@ impl Heap {
             if i < readable && let Some(seen) = self.seen.get_mut(i) {
                 seen.1 = State::Open;
                 out.push((i, i + 1));
+                if publish_detile_fast::enabled() {
+                    publish_detile_fast::note_dirty_indices(i, i + 1);
+                }
             }
         }
     }
@@ -1054,6 +1102,40 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
         (left, settled + jobs.len() - left.min(jobs.len()))
     } else if jobs.is_empty() {
         (0, settled)
+    } else if publish_detile_fast::enabled() {
+        let budget_us = if allow_cached {
+            u64::MAX
+        } else {
+            publish_detile_fast::PUBLISH_BUDGET_US
+        };
+        STAMP_RESULTS.with(|cell| {
+            let mut results = cell.borrow_mut();
+            let (mut owed, mut stamped) = (0usize, settled);
+            let (_processed, _yielded) = publish_detile_fast::stamp_chunked_with(
+                &jobs,
+                publish_detile_fast::PUBLISH_CHUNK_JOBS,
+                budget_us,
+                &mut results,
+                |slice, out| stamp_jobs_into(start, step, slice, out),
+                |chunk| {
+                    for r in chunk {
+                        if r.2 == State::Deferred { owed += 1; }
+                        if r.2 != State::Open { stamped += 1; }
+                    }
+                    commit_slice(start, count, step, chunk, false);
+                },
+                |rest| {
+                    publish_detile_fast::push_leftover(
+                        start,
+                        count,
+                        step,
+                        rest.iter().map(|j| j.i),
+                    );
+                    FAST_NEEDS_WORK.store(true, Ordering::Release);
+                },
+            );
+            (owed, stamped)
+        })
     } else {
         STAMP_RESULTS.with(|cell| {
             let mut results = cell.borrow_mut();

@@ -15,6 +15,7 @@
 mod batch;
 mod buffers;
 mod combine;
+mod fast;
 mod gens;
 mod page;
 mod plan;
@@ -37,6 +38,10 @@ use crate::sync::Timeline;
 
 use serial::{DetileRunner, get_or_init};
 
+pub use fast::{
+    PublishDetileFastStats, enabled as publish_detile_fast_enabled,
+    parse_switch as parse_publish_detile_fast_switch, stats as publish_detile_fast_stats,
+};
 pub use scratch::{BufferStats, buffer_path_enabled, buffer_stats, set_buffer_path};
 
 /// Push-constant payload size (matches `PushParams` in `victory-gpu`: 72 bytes).

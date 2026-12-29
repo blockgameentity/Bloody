@@ -30,6 +30,7 @@ use ash::vk;
 use smallvec::SmallVec;
 
 use super::combine::Submitter;
+use super::fast;
 use super::page;
 use super::scratch;
 use ctx::{ThreadCtx, Used};
@@ -170,6 +171,8 @@ struct BatchBuf {
     depth: u32,
     pending_sets: u32,
     pending_pages: u32,
+    pending_bytes: u64,
+    oldest_at: Option<std::time::Instant>,
     work: Work,
 }
 
@@ -213,6 +216,8 @@ pub fn abort_batch() {
 fn take_work(b: &mut BatchBuf) -> Work {
     b.pending_sets = 0;
     b.pending_pages = 0;
+    b.pending_bytes = 0;
+    b.oldest_at = None;
     std::mem::take(&mut b.work)
 }
 
@@ -225,6 +230,8 @@ pub fn flush_batch(device: &Device) -> Result<(), String> {
     };
     let _timed = FLUSH.time();
     let textures = work.items.len() as u64;
+    let fast_on = fast::enabled();
+    let prep_began = fast_on.then(std::time::Instant::now);
     let recorded = CTX.with(|c| {
         let mut c = c.borrow_mut();
         let ctx = c
@@ -247,6 +254,9 @@ pub fn flush_batch(device: &Device) -> Result<(), String> {
             }
         }
     });
+    if let Some(t) = prep_began {
+        fast::record_prep_unlocked_us(t.elapsed().as_micros() as u64);
+    }
     let cb = match recorded {
         Ok(cb) => cb,
         Err(e) => {
@@ -372,23 +382,39 @@ pub(super) fn run(
     }
     let st = get_static(device, shaders)?;
     let n = dispatches.len() as u32;
+    let fast_on = fast::enabled();
+    let est_bytes = if fast_on { fast::estimate_dispatch_bytes(dispatches) } else { 0 };
     // Jobs of one command buffer are not ordered against each other: an image already queued
     // goes out first.
-    let need_flush = BATCH.with(|b| {
+    let (need_flush, capped) = BATCH.with(|b| {
         let b = b.borrow();
-        b.depth > 0
-            && b.work.st.as_ref().is_some_and(|queued| {
-                b.work.items.len() >= max_batch_jobs()
-                    || b.pending_sets + n > MAX_BATCH_SETS
-                    || queued.device_raw != st.device_raw
-                    || (!page_bdas.is_empty() && b.pending_pages >= 8)
-                    || b.work.jobs.iter().any(|j| j.image == image.handle())
-            })
+        let Some(queued) = b.work.st.as_ref().filter(|_| b.depth > 0) else {
+            return (false, false);
+        };
+        let early = fast_on
+            && fast::should_flush_early(
+                b.work.items.len(),
+                b.pending_bytes,
+                est_bytes,
+                b.oldest_at,
+                std::time::Instant::now(),
+            );
+        let flush = early
+            || b.work.items.len() >= max_batch_jobs()
+            || b.pending_sets + n > MAX_BATCH_SETS
+            || queued.device_raw != st.device_raw
+            || (!page_bdas.is_empty() && b.pending_pages >= 8)
+            || b.work.jobs.iter().any(|j| j.image == image.handle());
+        (flush, early)
     });
     if need_flush {
+        if capped {
+            fast::record_flush_capped();
+        }
         flush_batch(device)?;
     }
     let page_slot = page::take_slot(device, &st.timeline, page_bdas)?;
+    let prep_began = fast_on.then(std::time::Instant::now);
     let prepared = CTX.with(|c| {
         let mut c = c.borrow_mut();
         if c.as_ref().is_none_or(|x| x.device_raw != st.device_raw) {
@@ -421,11 +447,18 @@ pub(super) fn run(
             let mut b = b.borrow_mut();
             b.work = work;
             added?;
+            if b.oldest_at.is_none() {
+                b.oldest_at = Some(std::time::Instant::now());
+            }
             b.pending_sets += n;
             b.pending_pages += u32::from(page_slot.is_some());
+            b.pending_bytes = b.pending_bytes.saturating_add(est_bytes);
             Ok::<_, String>(b.depth == 0)
         })
     });
+    if let Some(t) = prep_began {
+        fast::record_prep_unlocked_us(t.elapsed().as_micros() as u64);
+    }
     match prepared {
         Ok(true) => flush_batch(device),
         Ok(false) => Ok(()),

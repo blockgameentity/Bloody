@@ -13,12 +13,14 @@
 //! never wait on the value, which is not consumed). `shutdown` fails what is
 //! queued and everything after.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
+
+use super::fast;
 
 const DEFAULT_COALESCE_US: u64 = 50;
 const COALESCE_TARGET: usize = 24;
@@ -76,11 +78,11 @@ pub(super) trait Submitter<I> {
 }
 
 struct State<I> {
-    // Each non-empty submit_many appends all its items under the lock.
-    // The entire queue always drains together, so its callers are exactly
-    // the contiguous ticket range queued_from..next_ticket.
+    // Each non-empty submit_many appends its items to `queue` and its
+    // `(ticket, item_count)` span to `spans` under the lock, preserving exact
+    // FIFO order whether drained wholly (legacy) or capped (`VICTORY_PUBLISH_DETILE_FAST`).
     queue: Vec<I>,
-    queued_from: u64,
+    spans: VecDeque<(u64, usize)>,
     leader: bool,
     collecting: bool,
     done: HashMap<u64, Result<u64, String>>,
@@ -101,7 +103,7 @@ impl<I> Combiner<I> {
         Combiner {
             st: Mutex::new(State {
                 queue: Vec::new(),
-                queued_from: 0,
+                spans: VecDeque::new(),
                 leader: false,
                 collecting: false,
                 done: HashMap::new(),
@@ -134,9 +136,8 @@ impl<I> Combiner<I> {
         let mut g = self.st.lock();
         g.shutdown = true;
         g.queue.clear();
-        let tickets = g.queued_from..g.next_ticket;
-        g.queued_from = g.next_ticket;
-        for t in tickets {
+        let spans = std::mem::take(&mut g.spans);
+        for (t, _) in spans {
             g.done.insert(t, Err("detile combiner shut down".to_owned()));
         }
         self.cv.notify_all();
@@ -144,15 +145,28 @@ impl<I> Combiner<I> {
 
     /// Queues `item`, returns the timeline value its batch signals.
     pub(super) fn submit<S: Submitter<I>>(&self, sub: &S, item: I) -> Result<u64, String> {
-        self.submit_many(sub, std::iter::once(item))
+        let cap = fast::enabled().then_some(fast::FAST_MAX_COMBINE_ITEMS);
+        self.submit_many_capped(sub, std::iter::once(item), cap)
     }
 
     /// Queues all `items` atomically into one queue pass, coalescing briefly
     /// when multiple workers are active, and returns the signalled timeline value.
+    #[allow(dead_code)]
     pub(super) fn submit_many<S: Submitter<I>>(
         &self,
         sub: &S,
         items: impl IntoIterator<Item = I>,
+    ) -> Result<u64, String> {
+        let cap = fast::enabled().then_some(fast::FAST_MAX_COMBINE_ITEMS);
+        self.submit_many_capped(sub, items, cap)
+    }
+
+    /// Like [`Self::submit_many`] with an explicit per-`submit` item cap (`None` = drain all).
+    pub(super) fn submit_many_capped<S: Submitter<I>>(
+        &self,
+        sub: &S,
+        items: impl IntoIterator<Item = I>,
+        cap: Option<usize>,
     ) -> Result<u64, String> {
         let mut iter = items.into_iter().peekable();
         if iter.peek().is_none() {
@@ -164,8 +178,12 @@ impl<I> Combiner<I> {
         }
         let ticket = g.next_ticket;
         g.next_ticket += 1;
+        let before = g.queue.len();
         g.queue.extend(iter);
-        if g.queue.len() >= COALESCE_TARGET && (g.collecting || g.leader) {
+        let added = g.queue.len() - before;
+        g.spans.push_back((ticket, added));
+        let wake_target = cap.map_or(COALESCE_TARGET, |c| c.min(COALESCE_TARGET));
+        if g.queue.len() >= wake_target && (g.collecting || g.leader) {
             self.cv.notify_all();
         }
         loop {
@@ -179,12 +197,12 @@ impl<I> Combiner<I> {
             let window = coalesce_window();
             if !window.is_zero()
                 && ACTIVE_PRODUCERS.load(Relaxed) > 1
-                && g.queue.len() < COALESCE_TARGET
+                && g.queue.len() < wake_target
                 && !g.shutdown
             {
                 g.collecting = true;
                 let deadline = std::time::Instant::now() + window;
-                while !g.shutdown && g.queue.len() < COALESCE_TARGET {
+                while !g.shutdown && g.queue.len() < wake_target {
                     let rem = deadline.saturating_duration_since(std::time::Instant::now());
                     if rem.is_zero() {
                         break;
@@ -200,13 +218,14 @@ impl<I> Combiner<I> {
             }
             g.leader = true;
             while !g.done.contains_key(&ticket) {
-                let mut batch_items = std::mem::take(&mut g.queue);
+                let (mut batch_items, tickets, capped_more) = take_batch(&mut g, cap);
                 if batch_items.is_empty() {
                     break;
                 }
+                if capped_more {
+                    fast::record_flush_capped();
+                }
                 let value = g.next_value + 1;
-                let tickets = g.queued_from..g.next_ticket;
-                g.queued_from = g.next_ticket;
                 let res = parking_lot::MutexGuard::unlocked(&mut g, || {
                     std::panic::catch_unwind(AssertUnwindSafe(|| sub.submit(&batch_items, value)))
                         .unwrap_or_else(|_| Err("detile batch submit panicked".to_owned()))
@@ -230,6 +249,29 @@ impl<I> Combiner<I> {
             self.cv.notify_all();
         }
     }
+}
+
+/// Takes either the whole queue (`cap == None`) or a FIFO prefix of complete
+/// ticket spans holding at most `max_items` items (always at least one span).
+fn take_batch<I>(g: &mut State<I>, cap: Option<usize>) -> (Vec<I>, Vec<u64>, bool) {
+    let Some(max_items) = cap.filter(|&c| c > 0 && g.queue.len() > c) else {
+        let items = std::mem::take(&mut g.queue);
+        let tickets = g.spans.drain(..).map(|(t, _)| t).collect();
+        return (items, tickets, false);
+    };
+    let mut take_items = 0usize;
+    let mut tickets = Vec::new();
+    while let Some(&(t, n)) = g.spans.front() {
+        if !tickets.is_empty() && take_items + n > max_items {
+            break;
+        }
+        g.spans.pop_front();
+        tickets.push(t);
+        take_items += n;
+    }
+    let items: Vec<I> = g.queue.drain(..take_items).collect();
+    let capped_more = !g.queue.is_empty();
+    (items, tickets, capped_more)
 }
 
 #[cfg(test)]
@@ -387,8 +429,8 @@ mod tests {
         assert_eq!(c.submit_many(&f, [10, 11, 12, 13]), Ok(1));
         assert_eq!(c.stats(), (1, 4));
         let g = c.st.lock();
-        assert_eq!((g.queued_from, g.next_ticket), (2, 2));
-        assert!(g.done.is_empty() && g.queue.is_empty());
+        assert_eq!(g.next_ticket, 2);
+        assert!(g.done.is_empty() && g.queue.is_empty() && g.spans.is_empty());
         assert!(g.queue.capacity() >= 4);
     }
 
@@ -411,5 +453,131 @@ mod tests {
         assert_eq!(coalesce_us_with(Some("200")), 200);
         assert_eq!(coalesce_us_with(Some("99999")), 5000);
         assert_eq!(coalesce_us_with(Some("bogus")), DEFAULT_COALESCE_US);
+    }
+
+    #[test]
+    fn capped_combiner_limits_each_submit_and_preserves_fifo_values() {
+        let c = Arc::new(Combiner::new());
+        let f = Arc::new(Fake {
+            gate: Some(std::sync::Barrier::new(2)),
+            ..Default::default()
+        });
+        let before_capped = fast::stats().detile_flushes_capped;
+        // Start a leader held inside batch #1.
+        let (c0, f0) = (c.clone(), f.clone());
+        let leader = std::thread::spawn(move || c0.submit_many_capped(&*f0, [0u32], Some(4)));
+        loop {
+            let g = c.st.lock();
+            if g.leader && g.queue.is_empty() {
+                break;
+            }
+            drop(g);
+            std::thread::yield_now();
+        }
+        // Queue 11 items (3 + 3 + 3 + 2) while the leader is submitting batch #1.
+        let mut followers = Vec::new();
+        for (start, len) in [(1u32, 3usize), (4, 3), (7, 3), (10, 2)] {
+            let (cf, ff) = (c.clone(), f.clone());
+            let items: Vec<u32> = (start..start + len as u32).collect();
+            followers.push((
+                items.clone(),
+                std::thread::spawn(move || cf.submit_many_capped(&*ff, items, Some(4))),
+            ));
+            while c.st.lock().spans.len() < followers.len() {
+                std::thread::yield_now();
+            }
+        }
+        // Release batch #1: [0] -> value 1.
+        f.gate.as_ref().unwrap().wait();
+        assert_eq!(leader.join().unwrap(), Ok(1));
+        // With cap=4, 11 items split cleanly into [1..4] (len 3, val 2),
+        // [4..7] (len 3, val 3), [7..10] (len 3, val 4), [10..12] (len 2, val 5).
+        for _ in 0..4 {
+            f.gate.as_ref().unwrap().wait();
+        }
+        let mut vals = Vec::new();
+        for (items, h) in followers {
+            vals.push((items, h.join().unwrap().unwrap()));
+        }
+        assert_eq!(vals.iter().map(|v| v.1).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+        let log = f.log.lock();
+        assert!(log.iter().all(|(items, _)| items.len() <= 4), "cap=4 violated: {log:?}");
+        assert!(log.windows(2).all(|w| w[0].1 < w[1].1), "timeline values strictly increase");
+        assert!(fast::stats().detile_flushes_capped > before_capped);
+        let flattened: Vec<u32> = log.iter().flat_map(|(items, _)| items.iter().copied()).collect();
+        assert_eq!(flattened, (0..12u32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn capped_combiner_never_deadlocks_on_oversized_single_span() {
+        let c = Combiner::new();
+        let f = Fake::default();
+        assert_eq!(c.submit_many_capped(&f, [1, 2, 3, 4, 5, 6], Some(2)), Ok(1));
+        assert_eq!(*f.log.lock(), vec![(vec![1, 2, 3, 4, 5, 6], 1)]);
+    }
+
+    #[test]
+    fn uncapped_combiner_preserves_legacy_drain_all_behavior() {
+        let c = Arc::new(Combiner::new());
+        let f = Arc::new(Fake {
+            gate: Some(std::sync::Barrier::new(2)),
+            ..Default::default()
+        });
+        let (c0, f0) = (c.clone(), f.clone());
+        let leader = std::thread::spawn(move || c0.submit_many_capped(&*f0, [0u32], None));
+        loop {
+            let g = c.st.lock();
+            if g.leader && g.queue.is_empty() {
+                break;
+            }
+            drop(g);
+            std::thread::yield_now();
+        }
+        let mut hs = Vec::new();
+        for i in 1..=12u32 {
+            let (cf, ff) = (c.clone(), f.clone());
+            hs.push(std::thread::spawn(move || cf.submit_many_capped(&*ff, [i], None)));
+        }
+        while c.st.lock().queue.len() < 12 {
+            std::thread::yield_now();
+        }
+        f.gate.as_ref().unwrap().wait(); // release [0]
+        assert_eq!(leader.join().unwrap(), Ok(1));
+        f.gate.as_ref().unwrap().wait(); // release all 12 in one legacy batch
+        for h in hs {
+            assert_eq!(h.join().unwrap(), Ok(2));
+        }
+        let log = f.log.lock();
+        assert_eq!(log.len(), 2);
+        assert_eq!(log[1].0.len(), 12);
+    }
+
+    #[test]
+    fn capped_combiner_handles_failure_without_consuming_timeline_value() {
+        let c = Arc::new(Combiner::new());
+        let f = Arc::new(Fake {
+            gate: Some(std::sync::Barrier::new(2)),
+            ..Default::default()
+        });
+        *f.fail_on.lock() = Some(1);
+        let (c0, f0) = (c.clone(), f.clone());
+        let t0 = std::thread::spawn(move || c0.submit_many_capped(&*f0, [1u32, 2], Some(2)));
+        loop {
+            let g = c.st.lock();
+            if g.leader && g.queue.is_empty() {
+                break;
+            }
+            drop(g);
+            std::thread::yield_now();
+        }
+        let (c1, f1) = (c.clone(), f.clone());
+        let t1 = std::thread::spawn(move || c1.submit_many_capped(&*f1, [3u32, 4], Some(2)));
+        while c.st.lock().spans.is_empty() {
+            std::thread::yield_now();
+        }
+        f.gate.as_ref().unwrap().wait();
+        assert_eq!(t0.join().unwrap(), Err("rejected".to_owned()));
+        f.gate.as_ref().unwrap().wait();
+        assert_eq!(t1.join().unwrap(), Ok(1));
     }
 }
