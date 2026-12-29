@@ -1,16 +1,12 @@
 //! Pure-read `PhysicalStorageBuffer` waterfall loop unwrapping for
 //! [`super::rt_resolve_slim`].
 //!
-//! Many `CS_RaytracingResolve` shaders (`64bcafb8` #1 shader: 21 loops,
-//! `5cfa847a`: 49 loops) wrap descriptor-table loads from `PhysicalStorageBuffer`
-//! in `OpGroupNonUniformBroadcastFirst` waterfall loops even though Vulkan 1.4
+//! Many `CS_RaytracingResolve` shaders (`64bcafb8`: 21 pure loops, `8b87b774`: 3)
+//! wrap descriptor-table loads from `PhysicalStorageBuffer` in
+//! `OpGroupNonUniformBroadcastFirst` waterfall loops even though Vulkan 1.4
 //! `PhysicalStorageBuffer` loads are natively valid per-lane with non-uniform
-//! 64-bit addresses. When a waterfall loop body executes strictly pure ops plus
-//! `PhysicalStorageBuffer` / `Function` / `Private` / `Input` loads (zero
-//! barriers, atomics, calls, image/sampled ops, other subgroup ops, or
-//! non-`Function` stores), and loop fuel is provably sufficient for wave64,
-//! replacing `BroadcastFirst(k)` with `k` and removing the loop backedge is
-//! strictly bit-exact across wave32 and wave64.
+//! 64-bit addresses. Supports both `Function`-variable fuel/result patterns and
+//! SSA-promoted multi-`OpPhi` headers (via [`wf_phi`]).
 
 use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::enums::StorageClass;
@@ -21,14 +17,17 @@ use super::super::guard_spv::{
 };
 use super::ir::{
     FnIr, ModIr, OP_ACCESS_CHAIN, OP_CONTROL_BARRIER, OP_CONVERT_UTOPTR, OP_FUNCTION_CALL,
-    OP_GROUP_BCAST_FIRST, OP_IADD, OP_IEQ, OP_INEQ, OP_KILL, OP_LOAD, OP_LOG_AND, OP_MEMORY_BARRIER,
-    OP_PHI, OP_SELECT, OP_STORE, OP_ULE, OP_VARIABLE, build_cfg, enc, inst_def, inst_op,
-    rewrite_map, term_succs, visit_inst_values,
+    OP_GROUP_BCAST_FIRST, OP_IEQ, OP_KILL, OP_LOAD, OP_MEMORY_BARRIER, OP_PHI, OP_STORE,
+    OP_VARIABLE, build_cfg, enc, inst_def, inst_op, rewrite_map, visit_inst_values,
 };
 
+#[path = "rt_resolve_slim_wf_phi.rs"]
+mod wf_phi;
+use wf_phi::{HdrPhi, LatchInfo, LatchQuery, parse_hdr_phis, parse_latch, ssa_fuel_origin_bounded};
+
 const WAVE64_MAX_ITERS: u64 = 64;
-const OP_DEMOTE: u32 = 5380; // OpDemoteToHelperInvocation (SPV_EXT_demote_to_helper_invocation)
-const OP_IMAGE_DREF_GATHER: u32 = 97; // OpImageDrefGather
+const OP_DEMOTE: u32 = 5380;
+const OP_IMAGE_DREF_GATHER: u32 = 97;
 const OP_GROUP_NONUNIFORM_START: u32 = Op::GroupNonUniformElect as u32;
 const OP_GROUP_NONUNIFORM_END: u32 = Op::GroupNonUniformQuadSwap as u32;
 const OP_ATOMIC_MIN_OP: u32 = Op::AtomicLoad as u32;
@@ -40,20 +39,19 @@ const OP_IMAGE_OP: u32 = Op::Image as u32;
 const OP_IMAGE_TEXEL_PTR: u32 = Op::ImageTexelPointer as u32;
 
 struct Candidate {
-    pre: usize,
     header: usize,
     body: usize,
     then_bi: usize,
     latch: usize,
     exit: usize,
-    iter_phi: Option<u32>,
+    hdr_phis: Vec<HdrPhi>,
     bc_res: u32,
     eq_res: u32,
-    neq_res: Option<u32>,
+    neq_res: u32,
     src_val: u32,
-    /// Shared `Function` fuel variable and its upper bound if present in latch.
     shared_fuel: Option<(u32, u64)>,
-    /// Per-loop fuel limit checked against `iter_phi + 1 <= limit`.
+    ssa_fuel: Option<(u32, u32, u64)>,
+    fuel_next_remaps: Vec<(u32, u32)>,
     local_limit: Option<u64>,
     loop_blks: HashSet<usize>,
 }
@@ -68,13 +66,12 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, WfStats)> {
     let mut stats = WfStats::default();
     let true_id = m.ensure_bool_const(true)?;
     let false_id = m.ensure_bool_const(false)?;
-    let i32_ty = m.i32_ty;
-    let zero_i32 = if i32_ty != 0 { m.ensure_int_const(i32_ty, 0) } else { None };
     for f in &mut m.funcs {
         if f.blocks.len() < 5 {
             continue;
         }
-        stats.loops_unwrapped += unwrap_fn(f, &m.ptr_tys, &m.var_ptr_ty, &m.const_u64, true_id, false_id, zero_i32);
+        stats.loops_unwrapped +=
+            unwrap_fn(f, &m.ptr_tys, &m.var_ptr_ty, &m.const_u64, true_id, false_id);
     }
     (stats.loops_unwrapped > 0).then(|| (m.finish(), stats))
 }
@@ -127,13 +124,10 @@ fn is_forbidden_in_body(op: u32) -> bool {
     ) {
         return true;
     }
-    if (OP_GROUP_NONUNIFORM_START..=OP_GROUP_NONUNIFORM_END).contains(&op) {
-        return true;
-    }
-    if (OP_ATOMIC_MIN_OP..=OP_ATOMIC_MAX_OP).contains(&op) {
-        return true;
-    }
-    if (OP_IMAGE_SAMPLE_MIN..=OP_IMAGE_QUERY_MAX).contains(&op) {
+    if (OP_GROUP_NONUNIFORM_START..=OP_GROUP_NONUNIFORM_END).contains(&op)
+        || (OP_ATOMIC_MIN_OP..=OP_ATOMIC_MAX_OP).contains(&op)
+        || (OP_IMAGE_SAMPLE_MIN..=OP_IMAGE_QUERY_MAX).contains(&op)
+    {
         return true;
     }
     matches!(
@@ -146,107 +140,6 @@ fn is_forbidden_in_body(op: u32) -> bool {
     )
 }
 
-struct LatchInfo {
-    neq_res: u32,
-    local_limit: Option<u64>,
-    shared_fuel: Option<(u32, u64)>,
-}
-
-struct LatchQuery<'a> {
-    f: &'a FnIr,
-    header_lbl: u32,
-    exit_lbl: u32,
-    bc_res: u32,
-    src_val: u32,
-    iter_phi: Option<u32>,
-    ptr_sc: &'a HashMap<u32, u32>,
-    const_u64: &'a HashMap<u32, (u32, u64)>,
-}
-
-fn parse_latch(q: LatchQuery<'_>, latch: usize) -> Option<LatchInfo> {
-    let body = &q.f.blocks[latch].1;
-    let term = body.last()?;
-    if inst_op(term) != OP_BRANCH_CONDITIONAL || term.len() < 4 {
-        return None;
-    }
-    if term[2] != q.header_lbl || term[3] != q.exit_lbl {
-        return None;
-    }
-    let (bc_res, src_val, iter_phi, ptr_sc, const_u64) =
-        (q.bc_res, q.src_val, q.iter_phi, q.ptr_sc, q.const_u64);
-    // Find `neq = OpINotEqual bc_res src_val` (either operand order).
-    let mut neq_res = None;
-    let mut local_limit = None;
-    let mut shared_fuel = None;
-    let mut fuel_load_to_var: HashMap<u32, u32> = HashMap::default();
-    let mut fuel_add_to_var: HashMap<u32, u32> = HashMap::default();
-    for inst in body {
-        let op = inst_op(inst);
-        if op == OP_INEQ
-            && inst.len() == 5
-            && ((inst[3] == bc_res && inst[4] == src_val)
-                || (inst[3] == src_val && inst[4] == bc_res))
-        {
-            neq_res = Some(inst[2]);
-        } else if op == OP_LOAD
-            && inst.len() >= 4
-            && ptr_sc.get(&inst[3]).copied() == Some(StorageClass::Function as u32)
-        {
-            fuel_load_to_var.insert(inst[2], inst[3]);
-        } else if op == OP_IADD && inst.len() == 5 {
-            if let Some(&v) = fuel_load_to_var.get(&inst[3]) {
-                fuel_add_to_var.insert(inst[2], v);
-            } else if let Some(&v) = fuel_load_to_var.get(&inst[4]) {
-                fuel_add_to_var.insert(inst[2], v);
-            }
-            if let Some(phi) = iter_phi
-                && (inst[3] == phi || inst[4] == phi)
-            {
-                let add_id = inst[2];
-                for chk in body {
-                    if inst_op(chk) == OP_ULE && chk.len() == 5 && chk[3] == add_id
-                        && let Some(&(_, lim)) = const_u64.get(&chk[4])
-                    {
-                        local_limit = Some(lim);
-                    }
-                }
-            }
-        } else if op == OP_ULE && inst.len() == 5 {
-            if let Some(&v) = fuel_add_to_var.get(&inst[3])
-                && let Some(&(_, lim)) = const_u64.get(&inst[4])
-            {
-                shared_fuel = Some((v, lim));
-            }
-        } else if !matches!(op, OP_PHI | OP_SELECT | OP_LOG_AND | OP_STORE | OP_BRANCH_CONDITIONAL) {
-            return None;
-        }
-    }
-    let neq = neq_res?;
-    // Ensure the branch condition is either `neq` directly or an AND tree containing `neq`.
-    let cond = term[1];
-    let mut cond_ok = cond == neq;
-    if !cond_ok {
-        let mut stack = vec![cond];
-        while let Some(id) = stack.pop() {
-            if id == neq {
-                cond_ok = true;
-                break;
-            }
-            if let Some(def) = body.iter().find(|i| inst_def(i) == Some(id))
-                && inst_op(def) == OP_LOG_AND
-                && def.len() == 5
-            {
-                stack.push(def[3]);
-                stack.push(def[4]);
-            }
-        }
-    }
-    if !cond_ok {
-        return None;
-    }
-    Some(LatchInfo { neq_res: neq, local_limit, shared_fuel })
-}
-
 fn unwrap_fn(
     f: &mut FnIr,
     ptr_tys: &HashMap<u32, (u32, u32)>,
@@ -254,30 +147,24 @@ fn unwrap_fn(
     const_u64: &HashMap<u32, (u32, u64)>,
     true_id: u32,
     false_id: u32,
-    zero_i32: Option<u32>,
 ) -> usize {
     let n = f.blocks.len();
     let ptr_sc = collect_ptr_sc(f, ptr_tys, var_ptr_ty);
     let (succs, preds) = build_cfg(&f.blocks);
     let l2i: HashMap<u32, usize> = f.blocks.iter().enumerate().map(|(i, (l, _))| (*l, i)).collect();
 
-    // Index all defs & uses once (O(N)) to verify zero escaping values.
+    let mut defs: HashMap<u32, Vec<u32>> = HashMap::default();
     let mut def_blk: HashMap<u32, usize> = HashMap::default();
     let mut use_blks: HashMap<u32, Vec<usize>> = HashMap::default();
-    let mut fn_var_reads: HashMap<u32, usize> = HashMap::default();
-    let mut fn_var_latch_writes: HashMap<u32, usize> = HashMap::default();
-    let mut all_wf_fuel_users: HashMap<u32, usize> = HashMap::default();
-
+    let mut total_bf_ops = 0usize;
     for (bi, (_, body)) in f.blocks.iter().enumerate() {
         for inst in body {
+            if inst_op(inst) == OP_GROUP_BCAST_FIRST {
+                total_bf_ops += 1;
+            }
             if let Some(d) = inst_def(inst) {
                 def_blk.insert(d, bi);
-            }
-            if inst_op(inst) == OP_LOAD
-                && inst.len() >= 4
-                && ptr_sc.get(&inst[3]).copied() == Some(StorageClass::Function as u32)
-            {
-                *fn_var_reads.entry(inst[3]).or_insert(0) += 1;
+                defs.insert(d, inst.clone());
             }
             visit_inst_values(inst, |u| {
                 use_blks.entry(u).or_default().push(bi);
@@ -285,10 +172,10 @@ fn unwrap_fn(
         }
     }
 
-    // Also count EVERY `BroadcastFirst` loop sharing a fuel variable (even non-pure image ones)
-    // so our fuel budget bound `total_wf_loops * 64 <= limit` is strictly sound across the function.
-    let mut bf_header_count = 0usize;
     let mut cands = Vec::new();
+    let mut wf_fuel_phi_pre: HashMap<u32, u32> = HashMap::default();
+    let mut wf_fuel_next_to_phi: HashMap<u32, u32> = HashMap::default();
+
     for h in 0..n {
         let hbody = &f.blocks[h].1;
         let Some(lm) = hbody.iter().find(|i| inst_op(i) == OP_LOOP_MERGE) else { continue };
@@ -324,7 +211,6 @@ fn unwrap_fn(
         {
             continue;
         }
-        bf_header_count += 1;
         let (bc_res, src_val, eq_res) = (bc_i[2], bc_i[4], eq_i[2]);
         if !((eq_i[3] == bc_res && eq_i[4] == src_val) || (eq_i[3] == src_val && eq_i[4] == bc_res)) {
             continue;
@@ -340,46 +226,41 @@ fn unwrap_fn(
         if pre == h || latch <= body || exit <= latch {
             continue;
         }
-        // Check header has only optional iter_phi + LoopMerge + Branch.
-        let mut iter_phi = None;
-        let mut hdr_ok = true;
-        for inst in hbody {
-            match inst_op(inst) {
-                OP_PHI if iter_phi.is_none() => iter_phi = Some(inst[2]),
-                OP_LOOP_MERGE | OP_BRANCH => {}
-                _ => {
-                    hdr_ok = false;
-                    break;
-                }
-            }
-        }
-        if !hdr_ok {
+        let Some(hdr_phis) = parse_hdr_phis(hbody, f.blocks[pre].0, f.blocks[latch].0) else {
             continue;
-        }
-        let Some(LatchInfo { neq_res, local_limit, shared_fuel }) = parse_latch(
+        };
+        let Some(LatchInfo {
+            neq_res,
+            local_limit,
+            shared_fuel,
+            ssa_fuel,
+            fuel_next_remaps,
+        }) = parse_latch(
             LatchQuery {
                 f,
                 header_lbl: f.blocks[h].0,
                 exit_lbl,
                 bc_res,
+                eq_res,
                 src_val,
-                iter_phi,
+                hdr_phis: &hdr_phis,
                 ptr_sc: &ptr_sc,
                 const_u64,
             },
             latch,
-        ) else {
+        )
+        else {
             continue;
         };
-        if let Some((fv, _)) = shared_fuel {
-            *all_wf_fuel_users.entry(fv).or_insert(0) += 1;
-            for inst in &f.blocks[latch].1 {
-                if inst_op(inst) == OP_STORE && inst.len() >= 2 && inst[1] == fv {
-                    *fn_var_latch_writes.entry(fv).or_insert(0) += 1;
-                }
-            }
+        // Record SSA fuel chain links for multi-loop origin proof.
+        if let Some((phi_res, next_res, _)) = ssa_fuel
+            && let Some(hp) = hdr_phis.iter().find(|p| p.res == phi_res)
+        {
+            wf_fuel_phi_pre.insert(phi_res, hp.pre_val);
+            wf_fuel_next_to_phi.insert(next_res, phi_res);
         }
-        // Gather all blocks inside [then_bi .. latch) and verify strictly pure + PSB-only reads.
+
+        // Verify strictly pure + PSB/local-only reads across [then_bi..latch).
         let mut loop_blks = HashSet::default();
         loop_blks.insert(h);
         loop_blks.insert(body);
@@ -387,14 +268,8 @@ fn unwrap_fn(
         let mut body_ok = true;
         for bi in then_bi..latch {
             loop_blks.insert(bi);
-            // No block in [then_bi..latch) may jump outside [then_bi..=latch].
-            for &s in &succs[bi] {
-                if s < then_bi || s > latch {
-                    body_ok = false;
-                    break;
-                }
-            }
-            if !body_ok {
+            if succs[bi].iter().any(|&s| s < then_bi || s > latch) {
+                body_ok = false;
                 break;
             }
             for inst in &f.blocks[bi].1 {
@@ -430,46 +305,57 @@ fn unwrap_fn(
         if !body_ok {
             continue;
         }
-        // Check latch is only reached from `body` and blocks in [then_bi..latch).
         if preds[latch].iter().any(|&p| p != body && (p < then_bi || p >= latch)) {
             continue;
         }
-        // Check no value defined inside loop escapes outside (except iter_phi replaced by 0).
-        let mut escapes = false;
+        // Reject escaping defs UNLESS they are:
+        // - header OpPhis (remapped to pre_val),
+        // - latch fuel_next (remapped to phi.pre_val), or
+        // - defined in `{h, body, then_bi, latch}` (all dominate `exit` after unwrap).
+        let hdr_phi_set: HashSet<u32> = hdr_phis.iter().map(|p| p.res).collect();
+        let fuel_next_set: HashSet<u32> = fuel_next_remaps.iter().map(|&(n, _)| n).collect();
+        let mut escapes_bad = false;
+        let then_dom = preds[then_bi].len() == 1 && preds[then_bi][0] == body;
         for &bi in &loop_blks {
+            let dom_exit = bi == h || bi == body || (bi == then_bi && then_dom) || bi == latch;
             for inst in &f.blocks[bi].1 {
                 if let Some(d) = inst_def(inst) {
-                    if Some(d) == iter_phi {
+                    if hdr_phi_set.contains(&d) || fuel_next_set.contains(&d) || dom_exit {
                         continue;
                     }
                     if let Some(us) = use_blks.get(&d)
                         && us.iter().any(|&ub| !loop_blks.contains(&ub))
                     {
-                        escapes = true;
+                        escapes_bad = true;
                         break;
                     }
                 }
             }
-            if escapes {
+            if escapes_bad {
                 break;
             }
         }
-        if escapes {
+        if escapes_bad {
+            continue;
+        }
+        // Reject if any header OpPhi's `pre_val` is defined inside this loop.
+        if hdr_phis.iter().any(|p| def_blk.get(&p.pre_val).is_some_and(|b| loop_blks.contains(b))) {
             continue;
         }
         cands.push(Candidate {
-            pre,
             header: h,
             body,
             then_bi,
             latch,
             exit,
-            iter_phi,
+            hdr_phis,
             bc_res,
             eq_res,
-            neq_res: Some(neq_res),
+            neq_res,
             src_val,
             shared_fuel,
+            ssa_fuel,
+            fuel_next_remaps,
             local_limit,
             loop_blks,
         });
@@ -478,25 +364,20 @@ fn unwrap_fn(
         return 0;
     }
 
-    // Check shared fuel budget is provably safe for wave64 across ALL `BroadcastFirst` loops.
+    // Verify shared Function-var fuel budgets.
     let mut safe_fuel_vars: HashSet<u32> = HashSet::default();
     let mut min_lim_by_var: HashMap<u32, u64> = HashMap::default();
     for c in &cands {
         if let Some((fv, lim)) = c.shared_fuel {
-            min_lim_by_var
-                .entry(fv)
-                .and_modify(|m| *m = (*m).min(lim))
-                .or_insert(lim);
+            min_lim_by_var.entry(fv).and_modify(|m| *m = (*m).min(lim)).or_insert(lim);
         }
     }
     for (&fv, &lim) in &min_lim_by_var {
-        if (bf_header_count as u64).saturating_mul(WAVE64_MAX_ITERS) <= lim {
+        if (total_bf_ops as u64).saturating_mul(WAVE64_MAX_ITERS) <= lim {
             safe_fuel_vars.insert(fv);
         }
     }
-    let _ = (fn_var_reads, fn_var_latch_writes);
 
-    // Apply unwraps in one clean pass.
     let mut remap: HashMap<u32, u32> = HashMap::default();
     let mut unwrapped = 0usize;
     let mut used_blks: HashSet<usize> = HashSet::default();
@@ -509,29 +390,42 @@ fn unwrap_fn(
         {
             continue;
         }
+        if let Some((phi_res, _, lim)) = c.ssa_fuel {
+            let Some(&pre) = wf_fuel_phi_pre.get(&phi_res) else {
+                continue;
+            };
+            if !ssa_fuel_origin_bounded(
+                pre,
+                lim,
+                total_bf_ops,
+                &defs,
+                const_u64,
+                &wf_fuel_phi_pre,
+                &wf_fuel_next_to_phi,
+            ) {
+                continue;
+            }
+        }
         if c.loop_blks.iter().any(|b| used_blks.contains(b)) {
             continue;
         }
-        let _ = (c.pre, c.then_bi, c.exit);
         for &b in &c.loop_blks {
             used_blks.insert(b);
         }
         remap.insert(c.bc_res, c.src_val);
         remap.insert(c.eq_res, true_id);
-        if let Some(nr) = c.neq_res {
-            remap.insert(nr, false_id);
+        remap.insert(c.neq_res, false_id);
+        for hp in &c.hdr_phis {
+            remap.insert(hp.res, hp.pre_val);
         }
-        if let Some(phi) = c.iter_phi {
-            if let Some(z) = zero_i32 {
-                remap.insert(phi, z);
-            } else {
-                continue;
-            }
+        for &(next_id, pre_val) in &c.fuel_next_remaps {
+            remap.insert(next_id, pre_val);
         }
-        // Rewrite header: drop iter_phi and OpLoopMerge, keep OpBranch %body.
+
+        // Rewrite header -> OpBranch %body.
         let body_lbl = f.blocks[c.body].0;
         f.blocks[c.header].1 = vec![enc(OP_BRANCH, &[body_lbl])];
-        // Rewrite body: keep optional leading OpLoad, replace SelectionMerge+BranchCond -> OpBranch %then.
+        // Rewrite body -> optional leading Function load + OpBranch %then.
         let then_lbl = f.blocks[c.then_bi].0;
         let bbody = &mut f.blocks[c.body].1;
         let leading_load = (bbody.len() == 5).then(|| bbody[0].clone());
@@ -540,7 +434,7 @@ fn unwrap_fn(
             bbody.push(ld);
         }
         bbody.push(enc(OP_BRANCH, &[then_lbl]));
-        // Rewrite latch: drop body's incoming entry from any OpPhi in latch, drop fuel ops, Branch %exit.
+        // Rewrite latch: drop body edge from OpPhis, drop fuel ops, OpBranch %exit.
         let body_lbl_id = f.blocks[c.body].0;
         let exit_lbl = f.blocks[c.exit].0;
         let mut new_latch = Vec::new();
@@ -579,7 +473,5 @@ fn unwrap_fn(
             rewrite_map(inst, &remap);
         }
     }
-    // Note: header/body/latch labels stay valid for any OpPhi in exit referencing latch.
-    let _ = term_succs;
     unwrapped
 }

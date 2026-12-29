@@ -102,6 +102,7 @@ fn is_gvn_eligible(inst: &[u32], glsl: u32, mode: GvnMode) -> bool {
                 || op == Op::FOrdGreaterThanEqual as u32
                 || op == Op::FOrdEqual as u32
                 || op == Op::FOrdNotEqual as u32
+                || op == Op::FDiv as u32
                 || (op == OP_EXT_INST && inst.len() >= 5 && inst[3] == glsl && is_pure_ext_id(inst[4]));
         }
         GvnMode::Full | GvnMode::Local => {}
@@ -150,6 +151,7 @@ fn is_gvn_eligible(inst: &[u32], glsl: u32, mode: GvnMode) -> bool {
         || op == Op::FMul as u32
         || op == Op::FAdd as u32
         || op == Op::FSub as u32
+        || op == Op::FDiv as u32
         || op == Op::FNegate as u32
     {
         return true;

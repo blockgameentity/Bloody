@@ -10,7 +10,10 @@
 //! - Plus siblings (`390928c0`, `994d219f`, `276aff95`, `70882439`).
 //!
 //! Iterates three complementary sub-passes to fixpoint (up to `MAX_ROUNDS`):
-//! 1. [`alg::run`]:
+//! 1. [`psb_narrow::run`]:
+//!    - Narrows single-lane-only `PhysicalStorageBuffer` vector `OpLoad`s (`v2`/`v3`/`v4`)
+//!      to 32-bit scalar `OpLoad`s, freeing 3 dwords per load and unblocking LICM/GVN.
+//! 2. [`alg::run`]:
 //!    - 64-bit sign-extend shift-truncate collapse (`11 -> 2` instructions).
 //!    - De Morgan `FOrd*`/`FUnord*` complement reuse (`OpFUnordGe -> !OpFOrdLt`, etc.)
 //!      and `(!a && !b) -> !(a || b)` / `(!!x) -> x` / `Select(!c, a, b) -> Select(c, b, a)`.
@@ -47,6 +50,8 @@ mod gvn;
 mod ir;
 #[path = "volumetrics_v2_loop.rs"]
 mod loop_opt;
+#[path = "volumetrics_v2_psb_narrow.rs"]
+mod psb_narrow;
 
 const MAX_ROUNDS: usize = 4;
 
@@ -64,6 +69,7 @@ pub(crate) struct Stats {
     pub(crate) gvn_pure: usize,
     pub(crate) gvn_uc_desc: usize,
     pub(crate) gvn_psb_load: usize,
+    pub(crate) psb_narrowed: usize,
     pub(crate) dce_rounds: usize,
     pub(crate) initial_peak: u32,
     pub(crate) after_peak: u32,
@@ -82,6 +88,7 @@ impl Stats {
             + self.gvn_pure
             + self.gvn_uc_desc
             + self.gvn_psb_load
+            + self.psb_narrowed
             + self.dce_rounds
             > 0
     }
@@ -111,6 +118,11 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let initial_peak = super::pbr_slim::max_peak_dwords(bytes)?;
     let mut cur = bytes.to_vec();
     let mut total = Stats { initial_peak, after_peak: initial_peak, ..Stats::default() };
+
+    if let Some((next, nst)) = psb_narrow::run(&cur) {
+        total.psb_narrowed += nst.loads_narrowed;
+        cur = next;
+    }
 
     for round in 0..MAX_ROUNDS {
         let mut changed = false;

@@ -155,7 +155,10 @@ pub(super) fn hoist_bracketed_psb(
             let Some(sz) = type_byte_size(ty, meta, &vec_info) else {
                 continue;
             };
-            let Some(end) = off.checked_add(sz) else {
+            let Some(end) = off.checked_add(sz).or_else(|| {
+                let last = off.wrapping_add(sz - 1);
+                ((off >> 12) == (last >> 12)).then_some(last.wrapping_add(1))
+            }) else {
                 continue;
             };
             blk_ranges.entry((bi, base)).or_default().push((off, end));
@@ -200,11 +203,14 @@ pub(super) fn hoist_bracketed_psb(
             continue;
         }
         // Require `sites` to be in distinct blocks (if two are in same block, GVN handles them).
-        let Some(end) = key.off.checked_add(sz) else {
+        let Some(end) = key.off.checked_add(sz).or_else(|| {
+            let last = key.off.wrapping_add(sz - 1);
+            ((key.off >> 12) == (last >> 12)).then_some(last.wrapping_add(1))
+        }) else {
             continue;
         };
         let pg = key.off >> 12;
-        let end_pg = (end - 1) >> 12;
+        let end_pg = (end.wrapping_sub(1)) >> 12;
         if pg != end_pg {
             continue;
         }

@@ -154,9 +154,10 @@ pub(super) fn is_pure_val_op(op: u32) -> bool {
 #[inline]
 pub(super) fn is_pure_ext_id(ext_op: u32) -> bool {
     // GLSL.std.450: RoundEven(2), Trunc(3), FAbs(4), Floor(8), Ceil(9), Fract(10),
-    // Sqrt(31), InverseSqrt(32), FMin(37), UMin(38), SMin(39), FMax(40), UMax(41),
-    // SMax(42), UnpackHalf2x16(58), NMin(79), NMax(80).
-    matches!(ext_op, 2..=4 | 8..=10 | 31 | 32 | 37..=42 | 58 | 79 | 80)
+    // Exp2(27), Log2(28), Sqrt(31), InverseSqrt(32), FMin(37), UMin(38), SMin(39),
+    // FMax(40), UMax(41), SMax(42), FClamp(43), UClamp(44), SClamp(45), Fma(50),
+    // PackHalf2x16(58), UnpackHalf2x16(62), FindILsb(73), FindUMsb(75), NMin(79), NMax(80).
+    matches!(ext_op, 2..=4 | 8..=10 | 27 | 28 | 31 | 32 | 37..=45 | 50 | 58 | 62 | 73 | 75 | 79 | 80)
 }
 
 pub(super) fn is_pure_inst(inst: &[u32], glsl_ext: u32) -> bool {
@@ -236,7 +237,7 @@ pub(super) fn rewrite_map(inst: &mut [u32], map: &HashMap<u32, u32>) -> bool {
 pub(super) fn resolve_id(map: &HashMap<u32, u32>, mut id: u32) -> u32 {
     let mut hops = 0;
     while let Some(&r) = map.get(&id) {
-        if r == id || hops >= 16 {
+        if r == id || hops >= 256 {
             break;
         }
         id = r;
