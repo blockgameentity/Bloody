@@ -241,6 +241,7 @@ fn finish_with(
     super::guard_range_coalesce::apply(&mut spirv);
     super::ptr_guard_hoist::apply(&mut spirv);
     super::guard_coalesce_v2::apply(&mut spirv);
+    super::guard_slim_v3::apply(&mut spirv);
     super::branch_fuse::apply(&mut spirv);
     super::img_desc_cse::apply(&mut spirv);
     if std::env::var_os("VICTORY_LATE_DCE").is_some_and(|v| v == "1")
