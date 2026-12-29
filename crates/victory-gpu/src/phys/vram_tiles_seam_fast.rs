@@ -109,19 +109,21 @@ pub(super) fn enter_write(key: PageKey, tile: &Arc<TileState>, keep: bool) -> Op
     };
     debug_assert!(prot_none);
     let issued = crate::devmem::issued();
-    super::super::sync::wait_for_tiles(&[(key, tile)]);
-    svc::phase(Phase::Readback);
-    let written = super::super::sync::readback_tile_to_fd(key, tile);
-    svc::phase(Phase::Answer);
-    let written = match written {
-        Ok(n) => n,
-        Err(why) => {
-            tracing::warn!(why, backing = key.0, page = key.1, "seam write-through (fast): snapshot readback failed");
-            return None;
-        }
-    };
-    READBACK_BYTES.fetch_add(written, Relaxed);
-    tile.punched.store(false, SeqCst);
+    if super::super::async_demote::snapshot_needs_readback(tile, issued) {
+        super::super::sync::wait_for_tiles(&[(key, tile)]);
+        svc::phase(Phase::Readback);
+        let written = super::super::sync::readback_tile_to_fd(key, tile);
+        svc::phase(Phase::Answer);
+        let written = match written {
+            Ok(n) => n,
+            Err(why) => {
+                tracing::warn!(why, backing = key.0, page = key.1, "seam write-through (fast): snapshot readback failed");
+                return None;
+            }
+        };
+        READBACK_BYTES.fetch_add(written, Relaxed);
+        tile.punched.store(false, SeqCst);
+    }
 
     let mut reg = REG.lock();
     if tile.dead.load(SeqCst) {

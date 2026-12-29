@@ -65,7 +65,8 @@ static EVICTED: AtomicU64 = AtomicU64::new(0);
 /// Frames of a first lease; 0 = off.
 pub(super) fn frames() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_QUARANTINE_LEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180))
+    let base = *N.get_or_init(|| std::env::var("VICTORY_QUARANTINE_LEASE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(180));
+    super::async_demote::lease_frames(base)
 }
 
 pub(super) fn join_enabled() -> bool {

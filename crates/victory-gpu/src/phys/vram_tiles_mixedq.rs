@@ -203,12 +203,12 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             if crate::phys::pcie_slim_v3::enabled() {
                 crate::phys::pcie_slim_v3::note_cool_collateral(until.saturating_sub(now));
             }
-            until
+            super::async_demote::cap_collateral_hold(until, now)
         }
         _ => {
             let hash = view_hash(start, len);
             let split = backoff::enabled().then_some(cause);
-            let raw_base = super::super::pool_promote::cooling_base_frames(base_frames());
+            let raw_base = super::async_demote::mixedq_first_hold(super::super::pool_promote::cooling_base_frames(base_frames()));
             let raw_max = max_frames();
             let (base, max, v2_capped) = if super::seam::adapt_v2_active() && matches!(cause, Cause::Until(_)) {
                 (super::seam::v2_quarantine_first().min(raw_base), super::seam::v2_quarantine_max().min(raw_max), true)

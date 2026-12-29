@@ -32,6 +32,8 @@ mod fault;
 mod sync;
 #[path = "vram_tiles_demote.rs"]
 mod demote;
+#[path = "vram_tiles_async_demote.rs"]
+pub(crate) mod async_demote;
 #[path = "vram_tiles_cause.rs"]
 mod cause;
 #[path = "vram_tiles_blocker.rs"] mod blocker;
@@ -775,6 +777,7 @@ fn counts_provider(out: &mut Vec<(String, u64)>) {
     fault::push_stats(out);
     smooth::counts(out);
     evict::counts(out);
+    async_demote::counts(out);
     super::pool_promote::counts(out);
     super::pcie_slim_v3::counts(out);
     if let Some(pool) = POOL.get() {

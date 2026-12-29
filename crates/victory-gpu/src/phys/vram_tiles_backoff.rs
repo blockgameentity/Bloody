@@ -153,6 +153,7 @@ pub(super) fn cpu_touch<T>(
     } else {
         super::smooth::first_probation(first_probation())
     };
+    let first = super::async_demote::first_probation(first);
     cpu_touch_with(reg, key, born, now, fast, limits, first)
 }
 

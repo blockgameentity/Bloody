@@ -218,34 +218,41 @@ pub(super) fn wait_for_tiles(items: &[(PageKey, &Arc<TileState>)]) {
 /// so future CPU reads succeed without trapping (keeping the tile in VRAM until CPU write).
 /// Lock order: `tile.gate` -> `REG`.
 pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Result<bool, String> {
+    snapshot_tile_to_read_status(key, tile).map(|s| s != super::async_demote::SnapshotOutcome::Skipped)
+}
+
+pub(super) fn snapshot_tile_to_read_status(key: PageKey, tile: &Arc<TileState>) -> Result<super::async_demote::SnapshotOutcome, String> {
+    use super::async_demote::SnapshotOutcome;
     // A service thread waits for the gate only so long (`None`: busy, the access faults again).
     let Some(_gate) = fault::lock_gate(tile) else {
         fault::outcome(Outcome::Gate);
-        return Ok(false);
+        return Ok(SnapshotOutcome::Skipped);
     };
     if tile.dead.load(SeqCst) {
-        return Ok(false);
+        return Ok(SnapshotOutcome::Skipped);
     }
     let rearms = REG.lock_for(super::remap_fast::Inflight::None).get(key).map(|e| e.rearms);
     let issued = crate::devmem::issued();
-    wait_for_tiles(&[(key, tile)]);
-    svc::phase(Phase::Readback);
-    let written = readback_tile_to_fd(key, tile);
-    svc::phase(Phase::Answer);
-    let written = written?;
-    READBACK_BYTES.fetch_add(written, Relaxed);
-    tile.punched.store(false, SeqCst);
+    if super::async_demote::snapshot_needs_readback(tile, issued) {
+        wait_for_tiles(&[(key, tile)]);
+        svc::phase(Phase::Readback);
+        let written = readback_tile_to_fd(key, tile);
+        svc::phase(Phase::Answer);
+        let written = written?;
+        READBACK_BYTES.fetch_add(written, Relaxed);
+        tile.punched.store(false, SeqCst);
+    }
     if super::smooth::enabled() {
         let accept = crate::devmem::issued() == issued || fault::stale_accept(key);
         let fast_on = fast::fast_enabled();
         return super::smooth::run_booked_outside_reg(
             |reg| {
-                if tile.dead.load(SeqCst) { return Err(Ok(false)); }
-                let Some(entry) = reg.get(key) else { return Err(Ok(false)); };
+                if tile.dead.load(SeqCst) { return Err(Ok(SnapshotOutcome::Skipped)); }
+                let Some(entry) = reg.get(key) else { return Err(Ok(SnapshotOutcome::Skipped)); };
                 if !(entry.prot_none && Some(entry.rearms) == rearms && accept) {
                     readback::STALE.fetch_add(1, Relaxed);
                     fault::outcome(Outcome::StaleRetry);
-                    return Err(Ok(true));
+                    return Err(Ok(SnapshotOutcome::StaleRetry));
                 }
                 let ranges: Vec<(u64, u64)> = if fast_on {
                     fast::coalesce_page_ranges(entry.aliases.iter().copied().collect())
@@ -260,7 +267,7 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
                     SNAPSHOT_READS.fetch_add(1, Relaxed);
                     fault::exposed(key);
                     fault::outcome(Outcome::Snapshot);
-                    return Err(Ok(true));
+                    return Err(Ok(SnapshotOutcome::Exposed));
                 }
                 Ok((ranges, ()))
             },
@@ -278,17 +285,18 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
                     SNAPSHOT_READS.fetch_add(1, Relaxed);
                     fault::exposed(key);
                     fault::outcome(Outcome::Snapshot);
+                    return Ok(SnapshotOutcome::Exposed);
                 }
-                Ok(true)
+                Ok(SnapshotOutcome::Skipped)
             },
         );
     }
     let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
     if tile.dead.load(SeqCst) {
-        return Ok(false);
+        return Ok(SnapshotOutcome::Skipped);
     }
     let Some(entry) = reg.get(key) else {
-        return Ok(false);
+        return Ok(SnapshotOutcome::Skipped);
     };
     // Rearmed meanwhile: stay trapped, the faulting read retries with a new snapshot. A submission issued
     // meanwhile makes it stale (`vram_tiles_fault.rs`), unless this tile has gone stale too often in a row.
@@ -311,11 +319,12 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
         super::snapshots::note();
         publish_prot(&reg);
         SNAPSHOT_READS.fetch_add(1, Relaxed);
+        Ok(SnapshotOutcome::Exposed)
     } else {
         readback::STALE.fetch_add(1, Relaxed);
         fault::outcome(Outcome::StaleRetry);
+        Ok(SnapshotOutcome::StaleRetry)
     }
-    Ok(true)
 }
 
 pub(super) fn prepare_cpu_read(start: u64, len: u64) {
@@ -614,9 +623,11 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     // Internal reads always snapshot to PROT_READ; guest reads snapshot once, then cooldown-demote (a seam page: `guest_read_yields`).
     let seam = if prot_none && !f.write && !ours && !keep { super::seam::guest_read_yields(key) } else { None };
     if prot_none && !f.write && seam != Some(true) && (ours || keep || seam.is_some() || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
-        match snapshot_tile_to_read(key, &tile) {
-            Ok(_) => {
-                fault::read_ahead(addr, f);
+        match snapshot_tile_to_read_status(key, &tile) {
+            Ok(outcome) => {
+                if super::async_demote::should_read_ahead(super::async_demote::enabled(), outcome) {
+                    fault::read_ahead(addr, f);
+                }
                 return Some(true);
             }
             Err(why) => tracing::warn!(why, address = format_args!("{addr:#x}"), "VICTORY_VRAM_TILES: snapshot-to-read failed; demoting"),
