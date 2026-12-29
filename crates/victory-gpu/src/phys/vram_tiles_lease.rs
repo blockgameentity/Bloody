@@ -39,6 +39,8 @@ use smallvec::SmallVec;
 use victory_devmem::GRANULE;
 use victory_devmem::vram_tiles::PageKey;
 
+#[path = "cooling_lease_v3.rs"]
+pub(super) mod cooling_lease_v3;
 #[path = "vram_tiles_lease_sweep.rs"]
 mod sweep;
 pub(super) use sweep::tick;
@@ -99,6 +101,14 @@ struct View {
     asked: usize,
     /// When the last reason for its hold ends, a neighbour's included, by the last settling.
     blocked: u64,
+    /// Frame when this view's current hold episode started (anchored cap for `cooling_lease_v3`).
+    admitted_at: u64,
+    /// Initial planned end frame at admission (never grows via extension).
+    initial_until: u64,
+    /// Lease extensions already granted during this hold episode.
+    ext_count: u16,
+    /// True if admitted as a genuine root fallback (`root == true`), not a collateral/joined view.
+    root_owned: bool,
 }
 
 impl View {
@@ -248,14 +258,45 @@ impl Leases {
             Some(_) => _ = EVICTED.fetch_add(1, Relaxed),
             None => {}
         }
+        let until = if cooling_lease_v3::enabled() && !root {
+            cooling_lease_v3::cap_collateral_admit(until, now)
+        } else {
+            until
+        };
         let mut extra = Vec::new();
         if keys.len() <= MAX_VIEW_PAGES && book.pages + keys.len() <= MAX_PAGES {
             if join {
-                extra = self.join(book, keys, until, now, lease);
+                if cooling_lease_v3::enabled() {
+                    if !root || cooling_lease_v3::MAX_JOIN_PAGES == 0 {
+                        cooling_lease_v3::note_join_skipped();
+                    } else {
+                        extra = self.join(book, keys, until, now, lease);
+                    }
+                } else {
+                    extra = self.join(book, keys, until, now, lease);
+                }
             }
             let own = if root { until } else { 0 };
             book.insert(slot, View {
-                id, lo, hi, keys: keys.into(), next_to: SmallVec::new(), until, own, dropped: false, shift, cools: 0, looked: 0, struck: 0, hard: false, asked: 0, blocked: until,
+                id,
+                lo,
+                hi,
+                keys: keys.into(),
+                next_to: SmallVec::new(),
+                until,
+                own,
+                dropped: false,
+                shift,
+                cools: 0,
+                looked: 0,
+                struck: 0,
+                hard: false,
+                asked: 0,
+                blocked: until,
+                admitted_at: now,
+                initial_until: until,
+                ext_count: 0,
+                root_owned: root,
             });
             self.seats[slot].id.store(id, Relaxed);
             self.seats[slot].seen.store(now, Relaxed);
@@ -347,6 +388,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     {
         out.push((format!("vram_tiles.lease.{name}"), v));
     }
+    cooling_lease_v3::counts(out);
 }
 
 #[cfg(test)]

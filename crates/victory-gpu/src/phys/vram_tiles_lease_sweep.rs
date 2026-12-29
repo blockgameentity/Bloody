@@ -39,8 +39,20 @@ pub(super) struct Swept {
     pub freed: usize,
 }
 
-/// Pages to hold until a frame, or (`None`) only as long as the views still held need them; `.2` of them are done.
-type Work = (Arc<[PageKey]>, Option<u64>, usize);
+/// Action queued for a view's pages in [`drain`].
+#[derive(Clone, Copy, Debug)]
+pub(super) enum WorkKind {
+    /// Extend quarantine on all pages (legacy behavior).
+    ExtendAll(u64),
+    /// `cooling_lease_v3`: extend quarantine only on pages with a live strike or own cooldown;
+    /// clean collateral pages are never re-quarantined.
+    ExtendFaultedOnly(u64),
+    /// Shorten/release pages to what still-held views need.
+    Release,
+}
+
+/// Pages queued for [`drain`]; `.2` of them are done.
+type Work = (Arc<[PageKey]>, WorkKind, usize);
 
 /// Where the sweep of `frame` is.
 pub(super) struct State {
@@ -81,7 +93,7 @@ impl Leases {
             if v.held(now) {
                 if !self.in_use(slot, v, now, lease) {
                     v.dropped = true;
-                    book.sweep.work.push_back((v.keys.clone(), None, 0));
+                    book.sweep.work.push_back((v.keys.clone(), WorkKind::Release, 0));
                     out.dropped += 1;
                     settle = true;
                 } else {
@@ -136,6 +148,11 @@ fn look<T>(
             return false;
         }
         let pages = ((v.hi - v.lo) / GRANULE) as usize;
+        if cooling_lease_v3::enabled() && !v.root_owned {
+            // Never let a collateral view promote itself into an infinite hard root during `look`.
+            v.asked = pages;
+            continue;
+        }
         while v.until <= near && v.asked < pages {
             if *left == 0 {
                 return false;
@@ -145,7 +162,15 @@ fn look<T>(
             *left -= 1;
             // Banned, excluded, or nothing the tiles can take behind it.
             if reg.owner(va).is_none() && (reg.is_va_excluded(va) || key_of(va).is_none_or(|k| reg.is_host(k))) {
-                (v.own, v.asked, v.hard) = (renewed, pages, true);
+                if cooling_lease_v3::enabled() {
+                    if let Some(capped) = cooling_lease_v3::cap_hard_renew(v.root_owned, v.admitted_at, v.own, v.ext_count, renewed) {
+                        (v.own, v.asked, v.hard) = (capped, pages, true);
+                    } else {
+                        (v.asked, v.hard) = (pages, true);
+                    }
+                } else {
+                    (v.own, v.asked, v.hard) = (renewed, pages, true);
+                }
             }
         }
     }
@@ -184,6 +209,10 @@ fn justified(book: &Book, now: u64) -> [u64; 3] {
 
 /// Works out until when each group of views is blocked, holds views on, and drops or shortens the ones held for a neighbour that is gone.
 fn settle_groups(book: &mut Book, now: u64, out: &mut Swept) {
+    if cooling_lease_v3::enabled() {
+        settle_v3(book, now, out);
+        return;
+    }
     if crate::phys::pool_promote::cooling_slim_v2::enabled() {
         settle_direct(book, now, out);
         return;
@@ -218,15 +247,15 @@ fn settle_groups(book: &mut Book, now: u64, out: &mut Swept) {
             if blocked <= now {
                 v.dropped = true;
                 out.unrooted += 1;
-                book.sweep.work.push_back((v.keys.clone(), None, 0));
+                book.sweep.work.push_back((v.keys.clone(), WorkKind::Release, 0));
             } else if v.until <= near && blocked > v.until {
                 (v.until, v.asked) = (blocked, 0);
                 out.extended += 1;
-                book.sweep.work.push_back((v.keys.clone(), Some(blocked), 0));
+                book.sweep.work.push_back((v.keys.clone(), WorkKind::ExtendAll(blocked), 0));
             } else if blocked < v.until {
                 // It was held on for a neighbour that is gone: back to what still blocks it.
                 v.until = blocked;
-                book.sweep.work.push_back((v.keys.clone(), None, 0));
+                book.sweep.work.push_back((v.keys.clone(), WorkKind::Release, 0));
             }
         }
     }
@@ -265,35 +294,126 @@ fn settle_direct(book: &mut Book, now: u64, out: &mut Swept) {
         if blocked <= now {
             v.dropped = true;
             out.unrooted += 1;
-            book.sweep.work.push_back((v.keys.clone(), None, 0));
+            book.sweep.work.push_back((v.keys.clone(), WorkKind::Release, 0));
         } else if v.until <= near && blocked > v.until {
             (v.until, v.asked) = (blocked, 0);
             out.extended += 1;
-            book.sweep.work.push_back((v.keys.clone(), Some(blocked), 0));
+            book.sweep.work.push_back((v.keys.clone(), WorkKind::ExtendAll(blocked), 0));
         } else if blocked < v.until {
             v.until = blocked;
-            book.sweep.work.push_back((v.keys.clone(), None, 0));
+            book.sweep.work.push_back((v.keys.clone(), WorkKind::Release, 0));
+        }
+    }
+}
+
+/// `VICTORY_COOLING_LEASE_V3=1` settling: non-sliding anchored caps, immediate exit for clean
+/// collateral views once their faulted root settles, and faulted-only extensions.
+fn settle_v3(book: &mut Book, now: u64, out: &mut Swept) {
+    let near = book.sweep.near;
+    let decisions: Vec<(cooling_lease_v3::SettleDecision, cooling_lease_v3::SettleNotes)> = (0..book.views.len())
+        .map(|s| {
+            let Some(v) = book.views[s].as_ref().filter(|v| v.held(now)) else {
+                return (cooling_lease_v3::SettleDecision::Keep { blocked: 0 }, cooling_lease_v3::SettleNotes::default());
+            };
+            let mut neigh_root_block = 0u64;
+            for &n in &v.next_to {
+                if let Some(nv) = book.views[usize::from(n)].as_ref().filter(|v| v.held(now) && v.root_owned) {
+                    neigh_root_block = neigh_root_block.max(nv.own).max(nv.cools);
+                }
+            }
+            cooling_lease_v3::decide_settle(cooling_lease_v3::ViewInput {
+                now,
+                near,
+                admitted_at: v.admitted_at,
+                initial_until: v.initial_until,
+                until: v.until,
+                own: v.own,
+                cools: v.cools,
+                struck: v.struck,
+                hard: v.hard,
+                root_owned: v.root_owned,
+                ext_count: v.ext_count,
+                neigh_root_block,
+            })
+        })
+        .collect();
+    cooling_lease_v3::note_settle();
+    for (s, (decision, notes)) in decisions.into_iter().enumerate() {
+        let Some(v) = book.views[s].as_mut().filter(|v| v.held(now)) else {
+            continue;
+        };
+        cooling_lease_v3::record_settle_notes(notes);
+        match decision {
+            cooling_lease_v3::SettleDecision::Keep { blocked } => {
+                v.blocked = blocked;
+            }
+            cooling_lease_v3::SettleDecision::Shorten { new_until } => {
+                v.blocked = new_until;
+                v.until = new_until;
+                book.sweep.work.push_back((v.keys.clone(), WorkKind::Release, 0));
+            }
+            cooling_lease_v3::SettleDecision::ExtendFaulted { new_until } => {
+                v.blocked = new_until;
+                v.until = new_until;
+                v.asked = 0;
+                v.ext_count = v.ext_count.saturating_add(1);
+                out.extended += 1;
+                book.sweep.work.push_back((v.keys.clone(), WorkKind::ExtendFaultedOnly(new_until), 0));
+            }
+            cooling_lease_v3::SettleDecision::Drop { .. } => {
+                v.blocked = 0;
+                v.dropped = true;
+                out.unrooted += 1;
+                book.sweep.work.push_back((v.keys.clone(), WorkKind::Release, 0));
+            }
         }
     }
 }
 
 /// Does `left` pages of the queued work; returns the pages freed.
 fn drain<T>(reg: &mut TileRegistry<T>, book: &mut Book, now: u64, max_pages: usize, mut left: usize) -> usize {
+    let v3 = cooling_lease_v3::enabled();
     let mut freed = 0;
     while left != 0
-        && let Some((keys, hold, done)) = book.sweep.work.front_mut()
+        && let Some((keys, kind, done)) = book.sweep.work.front_mut()
     {
         let part = &keys[*done..keys.len().min(*done + left)];
         left -= part.len();
         *done += part.len();
-        match *hold {
-            Some(until) => _ = reg.quarantine_pages(part, until, now, now, max_pages),
-            None => {
+        match *kind {
+            WorkKind::ExtendAll(until) => _ = reg.quarantine_pages(part, until, now, now, max_pages),
+            WorkKind::ExtendFaultedOnly(until) => {
+                for &k in part {
+                    if reg.is_host(k) {
+                        cooling_lease_v3::note_faulted_ext_kept();
+                        continue;
+                    }
+                    if reg.is_struck_at(k, now) || reg.own_cooldown(k, now) > now {
+                        _ = reg.quarantine_pages(&[k], until, now, now, max_pages);
+                        cooling_lease_v3::note_faulted_ext_kept();
+                    } else {
+                        cooling_lease_v3::note_clean_ext_skipped();
+                    }
+                }
+            }
+            WorkKind::Release => {
                 for k in part {
+                    let own_faulted = v3 && (reg.is_host(*k) || reg.is_struck_at(*k, now) || reg.own_cooldown(*k, now) > now);
                     let over = book.index.get(k).into_iter().flatten();
-                    let need = over.filter_map(|&s| book.views[usize::from(s)].as_ref().filter(|v| v.held(now)));
-                    let need = need.map(|v| v.blocked.min(v.until)).max().unwrap_or(0);
-                    freed += usize::from(reg.shorten_quarantine(*k, need, now));
+                    let need = over.filter_map(|&s| {
+                        let v = book.views[usize::from(s)].as_ref().filter(|v| v.held(now))?;
+                        if v3 && !own_faulted && !v.root_owned {
+                            return None;
+                        }
+                        Some(v.blocked.min(v.until))
+                    });
+                    let need = need.max().unwrap_or(0);
+                    if reg.shorten_quarantine(*k, need, now) {
+                        freed += 1;
+                        if v3 && !own_faulted {
+                            cooling_lease_v3::note_collateral_pages_freed(1);
+                        }
+                    }
                 }
             }
         }
