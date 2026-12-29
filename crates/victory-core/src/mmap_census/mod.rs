@@ -269,6 +269,7 @@ impl Drop for Guard {
 
 /// Tests: the tags work without the env switch (and without a sampler).
 #[cfg(test)]
+#[cfg_attr(not(all(target_os = "linux", target_env = "gnu")), allow(dead_code))]
 pub(crate) fn force_on() {
     STATE.store(2, Relaxed);
 }

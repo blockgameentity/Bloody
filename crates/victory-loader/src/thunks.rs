@@ -277,7 +277,7 @@ unsafe extern "C" {
 /// The template's placeholders are chosen so they cannot appear as part of an
 /// instruction: 0x1111_1111_1111_1111 and its siblings are immediate values
 /// nothing else in the stub uses.
-fn patch(code: &mut [u8], from: u64, to: u64) {
+#[cfg(all(target_arch = "x86_64", not(target_os = "windows")))] fn patch(code: &mut [u8], from: u64, to: u64) {
     let needle = from.to_le_bytes();
     let Some(at) = code.windows(8).position(|w| w == needle) else {
         return;

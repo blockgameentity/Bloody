@@ -141,10 +141,10 @@ pub(super) fn open(record: [u32; 3], size: u64, holds: impl Fn(u64, u64) -> bool
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "trace_once_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "trace_burst_bench.rs"]
 mod burst_bench;

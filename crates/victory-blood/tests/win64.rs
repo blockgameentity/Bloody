@@ -137,6 +137,7 @@ fn the_registers_the_title_keeps_survive() {
 }
 
 /// The title's threads are not Blood's: a small stack, and a GS base that is the thread block.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_titles_threads_can_call() {
     std::thread::scope(|s| {

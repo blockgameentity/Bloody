@@ -35,6 +35,7 @@ impl Rng {
 }
 
 fn pin_p_core() {
+    #[cfg(target_os = "linux")]
     // SAFETY: valid CPU set pinned to logical CPU 0 (P-core on i7-14700K).
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

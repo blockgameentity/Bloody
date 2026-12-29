@@ -905,7 +905,7 @@ pub(in crate::list) mod tests;
 
 #[cfg(test)]
 pub(in crate::list) mod bench;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod flush_bench;
 #[cfg(test)]
 mod fast_tests;

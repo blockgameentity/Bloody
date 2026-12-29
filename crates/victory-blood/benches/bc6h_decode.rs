@@ -471,6 +471,7 @@ fn fast_safe_rust_decode(blocks: &[u8], out: &mut [f32], signed: bool) {
 }
 
 fn pin_p_core(cpu: usize) {
+    let _ = cpu;
     #[cfg(target_os = "linux")]
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

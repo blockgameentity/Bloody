@@ -239,6 +239,6 @@ pub(super) fn clear_here() {
     LEVEL.with(|l| *l.borrow_mut() = None);
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "table_shared_wide_tests.rs"]
 mod tests;

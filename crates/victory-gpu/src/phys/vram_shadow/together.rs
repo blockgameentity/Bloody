@@ -367,6 +367,6 @@ fn copy<L: Load>(members: &[L], ship: &mut dyn Ship, crew: &rayon::ThreadPool, m
     fates.0.into_iter().map(AtomicU8::into_inner).map(|f| if f == FINE { Ok(()) } else { Err(why(f)) }).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "tests_together.rs"]
 mod tests;

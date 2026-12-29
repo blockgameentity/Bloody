@@ -1,6 +1,7 @@
 //! Tests of `portable_exec` (split out for the line cap).
 
 use super::*;
+#[cfg(target_os = "linux")]
 use victory_formats::bcpack::{self, Tables};
 
 fn deflate(bytes: &[u8]) -> Vec<u8> {
@@ -184,6 +185,7 @@ fn zlib_decodes_sequentially_into_scattered_pages_without_touching_guards() {
     assert_eq!(dstorage_writes(), writes_after, "no empty write event");
 }
 
+#[cfg(target_os = "linux")]
 fn install_test_tables() {
     TEST_TABLES.get_or_init(|| {
         let mut raw = Vec::new();
@@ -206,6 +208,7 @@ fn install_test_tables() {
 }
 
 // Two BC4 blocks from the format decoder's test encoder.
+#[cfg(target_os = "linux")]
 const BC4_STREAM: [u8; 88] = [
     0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
     0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,

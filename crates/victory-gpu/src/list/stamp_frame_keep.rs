@@ -267,6 +267,6 @@ pub(super) fn clear() {
 #[cfg(test)]
 #[path = "stamp_frame_keep_tests.rs"]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "stamp_frame_keep_bench.rs"]
 mod bench;

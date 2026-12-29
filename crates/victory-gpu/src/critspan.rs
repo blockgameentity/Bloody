@@ -155,6 +155,7 @@ mod trace_tests {
     /// A lock that really blocked leaves a `lock.<name>` span carrying the thread's scheduler accounting, an
     /// uncontended one leaves nothing, and a span guard of our own family is named in the file. One process per
     /// test (nextest), so the recorder can be switched on through the environment before its first use.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_contended_lock_leaves_a_named_span_that_says_it_was_blocked() {
         static STAT: LockStat = LockStat::new("critspan_test");

@@ -91,6 +91,6 @@ pub(super) unsafe fn table_skip(table_host: u64, n_slots: usize, skip_done: Opti
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "stamp_memo_ahead_tests.rs"]
 mod tests;

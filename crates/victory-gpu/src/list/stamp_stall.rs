@@ -256,9 +256,13 @@ fn next_seq() -> u32 {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn tid() -> u32 { unsafe { libc::gettid() as u32 } }
+#[cfg(not(target_os = "linux"))]
 fn tid() -> u32 {
-    // SAFETY: `gettid` takes no arguments and cannot fail.
-    unsafe { libc::gettid() as u32 }
+    static NEXT_TID: AtomicU32 = AtomicU32::new(1);
+    thread_local! { static MY_TID: u32 = NEXT_TID.fetch_add(1, Relaxed); }
+    MY_TID.with(|t| *t)
 }
 
 fn my_entry() -> Option<&'static Entry> {

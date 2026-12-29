@@ -7,6 +7,7 @@
 //! it nothing counts the title's frames, so the entry is refused by name (one
 //! warn per entry, once per run) and skipped, and the rest of the script runs.
 //! A script of time entries parses and behaves the same either way.
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::time::Duration;
 

@@ -1078,15 +1078,15 @@ fn note_texture_bloom_dedups_and_empty_used_textures_resets() {
 #[path = "table_shared_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "table_shared_fill_tests.rs"]
 mod fill_gen_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "table_shared_refill_tests.rs"]
 mod refill_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "table_slots_tests.rs"]
 mod slot_tests;
 

@@ -104,14 +104,12 @@ thread_local! {
     static LOCAL: Cell<LocalStats> = const { Cell::new(LocalStats { calls: 0, l1: 0, l2: 0, l3: 0, dirty: 0, null_def: 0 }) };
 }
 
-fn env_is_one(name: &std::ffi::CStr, slot: &AtomicU8) -> bool {
+fn env_is_one(name: &str, slot: &AtomicU8) -> bool {
     match slot.load(Relaxed) {
         1 => true,
         2 => false,
         _ => {
-            // SAFETY: `getenv` reads process env; result is NUL-terminated when non-null.
-            let raw = unsafe { libc::getenv(name.as_ptr()) };
-            let on = !raw.is_null() && unsafe { std::ffi::CStr::from_ptr(raw) }.to_bytes() == b"1";
+            let on = std::env::var_os(name).is_some_and(|v| v == "1");
             slot.store(if on { 1 } else { 2 }, Relaxed);
             on
         }
@@ -120,12 +118,12 @@ fn env_is_one(name: &std::ffi::CStr, slot: &AtomicU8) -> bool {
 
 /// Whether `VICTORY_TABLE_FILL_STATS=1` is set (off by default).
 pub fn stats_enabled() -> bool {
-    env_is_one(c"VICTORY_TABLE_FILL_STATS", &STATS_STATE)
+    env_is_one("VICTORY_TABLE_FILL_STATS", &STATS_STATE)
 }
 
 /// Whether `VICTORY_FAST_TABLE_FILL=1` is set and the CPU supports AVX2 + BMI1 (off by default).
 pub fn fast_enabled() -> bool {
-    env_is_one(c"VICTORY_FAST_TABLE_FILL", &FAST_STATE) && cpu_supported()
+    env_is_one("VICTORY_FAST_TABLE_FILL", &FAST_STATE) && cpu_supported()
 }
 
 /// Runtime ISA check required by the fast replacement; falls back to the original otherwise.

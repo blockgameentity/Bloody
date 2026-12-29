@@ -46,6 +46,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn pin_pcore() {
+    #[cfg(target_os = "linux")]
     // SAFETY: zeroed cpu_set_t, pin to CPU 0 (first P-core).
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

@@ -368,7 +368,7 @@ pub(super) fn allocated_bytes_per_thread() -> usize {
     L1.with(|c| c.borrow().as_deref().map_or(0, |t| t.map.allocated_bytes()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::descriptor::View;

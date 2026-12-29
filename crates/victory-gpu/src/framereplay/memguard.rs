@@ -51,13 +51,15 @@ pub(crate) fn watch() {
                 tracing::error!(available_mib = now, floor_mib = floor, "host memory under the replay's floor: stopping the replay");
                 eprintln!("STOPPED: host memory available {now} MiB, under the {floor} MiB floor (VICTORY_REPLAY_MIN_AVAIL_MIB)");
                 #[cfg(unix)]
-                // SAFETY: signalling our own process; the installed handler is async-signal-safe.
-                unsafe {
-                    libc::kill(libc::getpid(), libc::SIGTERM);
+                {
+                    // SAFETY: signalling our own process; the installed handler is async-signal-safe.
+                    unsafe {
+                        libc::kill(libc::getpid(), libc::SIGTERM);
+                    }
+                    return;
                 }
                 #[cfg(not(unix))]
                 crate::pipeline::vk_cache_term::exit_now(4);
-                return;
             }
         }
     });

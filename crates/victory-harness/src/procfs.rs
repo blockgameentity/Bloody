@@ -190,7 +190,7 @@ impl MemReader {
                 self.mem = crate::winhost::proc::ProcMem::open(self.pid);
             }
             let mut word = [0u8; 8];
-            return (self.mem.as_ref()?.read_at(&mut word, address).ok()? == 8).then(|| u64::from_le_bytes(word));
+            (self.mem.as_ref()?.read_at(&mut word, address).ok()? == 8).then_some(u64::from_le_bytes(word))
         }
         #[cfg(unix)]
         {

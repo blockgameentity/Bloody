@@ -27,15 +27,20 @@ fn probe(a: u64) -> crate::maps::Probe {
 fn arena_alloc(bytes: u64) -> u64 {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
-        // Below 2^40 where the title's own heap is, so `table_fill`'s count words (40-bit tables) can name these tables.
-        // SAFETY: an anonymous private mapping at a hint; the kernel picks another place when the hint is taken.
-        let at = unsafe { libc::mmap(0x40_0000_0000usize as *mut _, 64 << 20, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
-        let mem: &'static mut [u8] = if at == libc::MAP_FAILED {
-            Box::leak(vec![0u8; 64 << 20].into_boxed_slice())
-        } else {
-            // SAFETY: 64 MiB just mapped, never unmapped.
-            unsafe { std::slice::from_raw_parts_mut(at.cast(), 64 << 20) }
+        #[cfg(unix)]
+        let mem: &'static mut [u8] = {
+            // Below 2^40 where the title's own heap is, so `table_fill`'s count words (40-bit tables) can name these tables.
+            // SAFETY: an anonymous private mapping at a hint; the kernel picks another place when the hint is taken.
+            let at = unsafe { libc::mmap(0x40_0000_0000usize as *mut _, 64 << 20, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+            if at == libc::MAP_FAILED {
+                Box::leak(vec![0u8; 64 << 20].into_boxed_slice())
+            } else {
+                // SAFETY: 64 MiB just mapped, never unmapped.
+                unsafe { std::slice::from_raw_parts_mut(at.cast(), 64 << 20) }
+            }
         };
+        #[cfg(not(unix))]
+        let mem: &'static mut [u8] = Box::leak(vec![0u8; 64 << 20].into_boxed_slice());
         let lo = (mem.as_mut_ptr() as u64 + 4095) & !4095;
         ARENA_LO.store(lo, Relaxed);
         ARENA_AT.store(lo, Relaxed);

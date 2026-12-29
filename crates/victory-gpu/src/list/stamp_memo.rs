@@ -499,7 +499,7 @@ mod tests;
 #[path = "stamp_memo_kind0_tests.rs"]
 mod kind0_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "stamp_kind0_bench.rs"]
 mod kind0_bench;
 
@@ -549,7 +549,7 @@ mod shared_tests;
 #[path = "stamp_defer_tests.rs"]
 mod defer_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "stamp_defer_bench.rs"]
 mod defer_bench;
 
@@ -557,7 +557,7 @@ mod defer_bench;
 #[path = "stamp_memo_stale_tests.rs"]
 mod stale_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "stamp_memo_blood_bench.rs"]
 mod blood_bench;
 #[cfg(test)]

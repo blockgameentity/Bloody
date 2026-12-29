@@ -481,7 +481,7 @@ unsafe impl Sync for TitleArgv {}
 /// The title's arguments as text: the program, then what was given after
 /// `--`. This is what `GetCommandLineW` and `CommandLineToArgvW` report, so it
 /// has to be the same list `__p___argv` hands out.
-pub(crate) fn title_argv_strings() -> Vec<String> {
+#[cfg_attr(windows, allow(dead_code))] pub(crate) fn title_argv_strings() -> Vec<String> {
     let program = std::env::args_os()
         .next()
         .unwrap_or_default()

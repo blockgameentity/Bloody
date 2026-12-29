@@ -31,7 +31,7 @@ mod import;
 mod share;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod device_tests;
 
 use std::ffi::c_void;
@@ -154,7 +154,7 @@ impl Shared {
     }
 
     /// The same store with shared binaries on or off (tests; a run uses `VICTORY_BINARY_SHARE`).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn sharing(mut self, on: bool) -> Shared {
         self.destroy_shelf();
         self.shelf = on.then(share::Shelf::default);

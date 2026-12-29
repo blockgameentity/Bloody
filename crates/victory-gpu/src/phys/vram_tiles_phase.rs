@@ -531,6 +531,6 @@ pub(crate) fn push(out: &mut Vec<(String, u64)>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "vram_tiles_phase_tests.rs"]
 mod tests;

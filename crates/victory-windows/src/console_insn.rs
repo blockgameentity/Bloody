@@ -323,7 +323,7 @@ mod sites {
             i = (i + 1) % SITES.len();
         }
         // Now and then: is a line due? Never waited for.
-        if let Ok(mut last) = LAST.try_lock() {
+        if let Some(mut last) = LAST.try_lock() {
             let since = *last.get_or_insert_with(std::time::Instant::now);
             if since.elapsed().as_secs() >= 5 {
                 let s = since.elapsed().as_secs_f64();

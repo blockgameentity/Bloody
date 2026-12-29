@@ -78,7 +78,7 @@ const LEFT_SHOULDER: u32 = 0x400;
 const RIGHT_SHOULDER: u32 = 0x800;
 /// The first of `VICTORY_PAD`'s stick and trigger bits (above every button):
 /// left stick up, down, left, right, the right stick's four, LT, RT.
-const STICK: u32 = 1 << 20;
+#[cfg_attr(windows, allow(dead_code))] const STICK: u32 = 1 << 20;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
@@ -898,7 +898,7 @@ pub const LEGAL_PAD: &str = "2.8:A,3.5:A,4.2:A,4.9:A,5.6:A,6.3:A,7.0:A,7.7:A,8.4
 
 /// The script `VICTORY_PAD` (`value`) asks for: unset is [`DEFAULT_PAD`];
 /// `legal` is [`LEGAL_PAD`]; empty, `0`, `off` or `none` is no pad at all.
-pub(crate) fn pad_script(value: Option<&str>) -> Option<String> {
+#[cfg_attr(windows, allow(dead_code))] pub(crate) fn pad_script(value: Option<&str>) -> Option<String> {
     match value.map(str::trim) {
         None => Some(DEFAULT_PAD.to_owned()),
         Some("legal") => Some(LEGAL_PAD.to_owned()),
@@ -1887,7 +1887,7 @@ mod host {
     /// stand-in pad's table maps them to buttons). Also the keys of
     /// [`live`] (`VICTORY_KEYS_FILE`).
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
+        #[allow(clippy::type_complexity)] static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;

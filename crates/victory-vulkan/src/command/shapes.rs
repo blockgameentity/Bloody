@@ -26,6 +26,7 @@ const COMPUTE: u64 = 0x7e00_0050;
 const KINDS: u64 = 64;
 
 /// What a run has registered by the time the world is drawn: its mesh pipelines.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn register() {
     for i in 0..2000 {
         crate::pipeline::register_mesh_pipeline(vk::Pipeline::from_raw(MESH + i * 0x40));

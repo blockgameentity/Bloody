@@ -11,6 +11,7 @@
 //!   uncached prefix) fall back to buffered `pread` + `drop_range_pressed` per file;
 //! * bytes served from `O_DIRECT` and bytes served from fallback are counted separately and logged on the
 //!   `reads so far` line (`direct_mib`, `direct_fallback_mib`, `direct_reads`, `direct_fallback_reads`).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};

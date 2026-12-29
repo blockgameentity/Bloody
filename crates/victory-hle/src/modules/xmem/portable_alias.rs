@@ -444,7 +444,7 @@ thread_local! {
     static TEST_FORGET_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) fn thread_forget_calls() -> u64 {
     TEST_FORGET_CALLS.get()
 }
@@ -502,7 +502,7 @@ pub(super) fn shown_ranges(slices: &[PageSlice]) -> Vec<(usize, usize)> {
 #[path = "alias_map.rs"]
 pub(super) mod alias_map;
 pub use alias_map::{map_alias, map_aliases};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(super) use alias_map::{alias_locked, alias_runs, alias_runs_unordered};
 
 /// The pages shown now, for the counters dump: distinct physical pages by the

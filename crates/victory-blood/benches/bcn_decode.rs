@@ -17,6 +17,7 @@ const TURNS: usize = 31;
 
 #[inline(always)]
 fn pin_to_core0() {
+    #[cfg(target_os = "linux")]
     // SAFETY: valid cpu_set_t for current thread.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

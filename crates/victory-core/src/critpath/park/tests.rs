@@ -1,9 +1,12 @@
 //! The futex park of a spinning fence wait. One process per test (nextest): the switch is read once, from the environment.
 
 use super::*;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 use std::sync::atomic::AtomicBool;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 use std::time::{Duration, Instant};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn switched_on() {
     // SAFETY: first thing in a single-threaded test process, before any thread reads the environment.
     unsafe { std::env::set_var("VICTORY_FENCE_SPIN_PARK", "1") };

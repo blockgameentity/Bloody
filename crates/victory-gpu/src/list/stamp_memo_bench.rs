@@ -27,6 +27,7 @@ pub(super) struct Slots(Vec<[u64; 4]>, u64, usize);
 
 impl Drop for Slots {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if self.2 != 0 {
             // SAFETY: low() owns this exact mapping until the bench finishes.
             let rc = unsafe { libc::munmap(self.1 as *mut libc::c_void, self.2) };
@@ -42,6 +43,7 @@ impl Slots {
         Slots(v, base, 0)
     }
     /// At a fixed address below 2^40, as the title's transient page is (`table_fill` notes only those).
+    #[cfg(unix)]
     pub(super) fn low(n: usize, at: u64) -> Self {
         // SAFETY: a fresh anonymous mapping at an address nothing else holds.
         let p = unsafe {
@@ -49,6 +51,10 @@ impl Slots {
         };
         assert_eq!(p as u64, at);
         Slots(Vec::new(), at, n * 32)
+    }
+    #[cfg(not(unix))]
+    pub(super) fn low(n: usize, _at: u64) -> Self {
+        Self::new(n)
     }
     pub(super) fn at(&self, i: usize) -> u64 {
         self.1 + i as u64 * 32

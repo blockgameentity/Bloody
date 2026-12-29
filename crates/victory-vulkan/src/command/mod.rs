@@ -81,7 +81,7 @@ pub mod barrier_tight;
 pub mod barrier_tight_v2;
 mod same_layout_open;
 pub mod same_layout_v2;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod record_bench;
 #[cfg(test)]
 pub(crate) mod shapes;

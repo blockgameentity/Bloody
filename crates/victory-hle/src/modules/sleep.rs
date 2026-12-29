@@ -19,6 +19,7 @@ use crate::{HleModule, hle_export};
 const INFINITE: u32 = u32::MAX;
 
 /// `Sleep(ms)`.
+#[allow(non_snake_case)]
 pub extern "win64" fn Sleep(ms: u32) {
     if ms == 0 || ms == INFINITE {
         // SAFETY: the title's own arguments.
@@ -28,6 +29,7 @@ pub extern "win64" fn Sleep(ms: u32) {
 }
 
 /// `SleepEx(ms, alertable)`: returns 0 (`WAIT_IO_COMPLETION` only from the host's wait).
+#[allow(non_snake_case)]
 pub extern "win64" fn SleepEx(ms: u32, alertable: i32) -> u32 {
     if alertable != 0 || ms == 0 || ms == INFINITE {
         // SAFETY: the title's own arguments.

@@ -71,7 +71,7 @@ pub(crate) mod tex_lazy;
 pub(crate) mod views;
 mod write_gen;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "list/table_stamp_rand_tests.rs"]
 mod table_stamp_rand_tests;
 
@@ -604,7 +604,7 @@ mod tests;
 mod dead_dispatch_tests;
 #[cfg(test)]
 mod ei_early_dead_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod hook_benches;
 #[cfg(test)]
 mod hook_opt_tests;

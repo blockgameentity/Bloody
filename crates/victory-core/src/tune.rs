@@ -157,6 +157,7 @@ pub struct Core {
 
 /// Parses a Linux sysfs CPU list like `"0-15"` or `"0-3,8,10-11"`.
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_cpu_list(text: &str) -> Vec<u32> {
     let mut out = Vec::new();
     for part in text.trim().split(',') {

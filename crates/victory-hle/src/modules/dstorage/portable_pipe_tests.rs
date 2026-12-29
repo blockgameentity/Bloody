@@ -163,5 +163,6 @@ fn decoding_goes_first_and_submissions_take_turns() {
     assert!(lanes.take().is_none());
 }
 
+#[cfg(target_os = "linux")]
 #[path = "portable_pipe_bench.rs"]
 mod bench;

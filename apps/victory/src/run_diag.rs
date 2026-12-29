@@ -1,7 +1,7 @@
 /// The debugging aids (README): scheduled stack dumps, watched values and
 /// memory saved on a crash.
 #[cfg(all(windows, feature = "diagnostics"))]
-fn diagnostics(image: &victory_windows::LoadedImage, cfg: &victory_core::Config) {
+pub(crate) fn diagnostics(image: &victory_windows::LoadedImage, cfg: &victory_core::Config) {
     victory_windows::dump_stacks_on_schedule();
     victory_windows::profile_on_schedule(|| 0);
     victory_hle::modules::audio::capture::start();

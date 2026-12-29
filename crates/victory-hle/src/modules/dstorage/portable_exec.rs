@@ -527,7 +527,7 @@ mod codec;
 #[path = "portable_spans.rs"]
 pub(super) mod spans;
 use spans::{Prefetched, prefetch_coalesced};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use codec::TEST_TABLES;
 pub(super) use codec::inflate_zlib;
 use codec::unpack_bcpack;

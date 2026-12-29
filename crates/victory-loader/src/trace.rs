@@ -254,10 +254,9 @@ pub extern "C" fn trace_enter(
     if !ring && crit.ns == 0 {
         return orig_ret;
     }
-    let mut at = NO_SLOT;
-    if ring {
+    let at = if ring {
         let slot = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        at = slot & (TRACE_DEPTH - 1);
+        let at = slot & (TRACE_DEPTH - 1);
         let entry = &SLOTS[at];
         entry.has_ret.store(false, std::sync::atomic::Ordering::Relaxed);
         entry.site.store(
@@ -272,7 +271,12 @@ pub extern "C" fn trace_enter(
         if site.preview != crate::trace_args::PreviewKind::None {
             crate::trace_args::capture(at, site.preview, a, b, c);
         }
-    }
+        at
+    } else {
+        NO_SLOT
+    };
+    #[cfg(not(all(target_arch = "x86_64", not(target_os = "windows"))))]
+    let _ = at;
     #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
     {
         let pushed = RET_STACK.with(|cell| {

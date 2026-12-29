@@ -210,6 +210,7 @@ pub fn translate(path: &[u16]) -> Option<Vec<u16>> {
 /// with backslashes names a file called `saves\x.dat`, so the rewrite is
 /// where the two conventions have to meet. On Windows this is the spelling
 /// the title already used and nothing changes.
+#[cfg_attr(windows, allow(unused_mut))]
 fn host_separators(mut path: Vec<u16>) -> Vec<u16> {
     #[cfg(not(windows))]
     {

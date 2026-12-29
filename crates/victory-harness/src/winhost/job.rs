@@ -184,8 +184,10 @@ pub fn memory_limit(pid: u32) -> Option<u64> {
             std::ptr::null_mut(),
         )
     };
-    (ok != 0).then(|| {
-        if info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 { info.JobMemoryLimit as u64 } else { 0 }
+    (ok != 0).then_some(if info.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 {
+        info.JobMemoryLimit as u64
+    } else {
+        0
     })
 }
 
@@ -243,7 +245,7 @@ mod tests {
         let mut cmd = pinger(60);
         prepare(&mut cmd);
         let name = cmd.get_envs().find(|(k, _)| *k == STOP_EVENT_VAR).and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned())).unwrap();
-        let child = cmd.spawn().unwrap();
+        let mut child = cmd.spawn().unwrap();
         adopt(&child, 0).unwrap();
         let w = wide(&name);
         // SAFETY: name is NUL-terminated.
@@ -255,6 +257,7 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(ev.raw(), 0) }, WAIT_OBJECT_0);
         assert_eq!(memory_limit(child.id()), Some(0));
         assert!(kill_tree(child.id()));
+        let _ = child.wait();
         release(child.id());
     }
 

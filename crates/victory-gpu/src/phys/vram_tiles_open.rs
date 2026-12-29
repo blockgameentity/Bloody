@@ -127,6 +127,6 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "vram_tiles_open_tests.rs"]
 mod tests;

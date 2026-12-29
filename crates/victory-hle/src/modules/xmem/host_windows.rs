@@ -78,6 +78,7 @@ impl Backing {
 
     /// The section's handle.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn handle(&self) -> HANDLE {
         self.handle as HANDLE
     }
@@ -315,6 +316,7 @@ pub(super) fn release(addr: usize, len: usize) {
 
 /// What is shown at `addr`, for tests: `(base, len, section handle, offset)`.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn piece_at(addr: usize) -> Option<(usize, usize, Option<usize>, usize)> {
     let pieces = PIECES.lock();
     let (at, p) = pieces.range(..=addr).next_back().filter(|(at, p)| **at + p.len > addr)?;
@@ -351,4 +353,5 @@ impl Window {
 }
 
 /// Freed pages stay in their section until it goes (a view cannot be punched).
+#[allow(dead_code)]
 pub(super) fn punch(_backing: &Backing, _index: usize, _run: usize) {}

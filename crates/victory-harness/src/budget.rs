@@ -160,7 +160,7 @@ fn windows_ram_mib() -> Option<(u64, u64)> {
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: valid out pointer.
-    (unsafe { GlobalMemoryStatusEx(&raw mut m) } != 0).then(|| (m.ullTotalPhys >> 20, m.ullAvailPhys >> 20))
+    (unsafe { GlobalMemoryStatusEx(&raw mut m) } != 0).then_some((m.ullTotalPhys >> 20, m.ullAvailPhys >> 20))
 }
 
 #[cfg(not(windows))]

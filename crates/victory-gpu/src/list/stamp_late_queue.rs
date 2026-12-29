@@ -337,6 +337,8 @@ fn e_cores() -> bool {
 
 #[cfg(test)]
 pub(in crate::list) fn pin(cpus: &[u32]) {
+    let _ = cpus;
+    #[cfg(target_os = "linux")]
     // SAFETY: a CPU mask of this thread, from a local.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

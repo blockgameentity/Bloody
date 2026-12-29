@@ -12,6 +12,7 @@ use crate::trace_crit::SpinImport;
 
 /// The yield kind of `dll!symbol` that stays out of the ring, [`SpinImport::None`] with the switch off. Call it at bind
 /// time: it reads the environment.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn of(name: &str) -> SpinImport {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_QUIET_YIELD").is_none_or(|v| v != "0"));

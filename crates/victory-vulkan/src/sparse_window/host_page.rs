@@ -67,6 +67,7 @@ impl Drop for HostPage {
         // for the GPU; the mapping is ours alone.
         unsafe {
             self.device.free_counted(self.memory);
+            #[cfg(unix)]
             libc::munmap(self.map, self.len);
         }
     }
@@ -74,6 +75,7 @@ impl Drop for HostPage {
 
 /// Maps `len` bytes of `fd` at `offset` (page aligned) shared and imports them. A fresh mapping, not the
 /// title's view: its protection is ours (read-write), whatever the title's page is doing.
+#[cfg(unix)]
 pub fn import_page(device: &Device, fd: i32, offset: u64, len: u64) -> Result<HostPage, String> {
     let Some(w) = window(device) else { return Err("no sparse window".into()) };
     if !device.extensions.external_memory_host || len == 0 || offset % 4096 != 0 || len % 4096 != 0 {
@@ -125,6 +127,12 @@ pub fn import_page(device: &Device, fd: i32, offset: u64, len: u64) -> Result<Ho
         Ok(memory) => Ok(HostPage { memory, device: crate::device::DeviceTable::of(device.device()), map, len: len as usize, memory_type: ty, conforming }),
         Err(e) => unmap(format!("vkAllocateMemory(import {len}): {e}")),
     }
+}
+
+/// Non-Unix hosts cannot `mmap` a memfd descriptor for `VK_EXT_external_memory_host`.
+#[cfg(not(unix))]
+pub fn import_page(_device: &Device, _fd: i32, _offset: u64, _len: u64) -> Result<HostPage, String> {
+    Err("host import via memfd is Unix-only".into())
 }
 
 /// Queues the binds of `pages` (`(title va of the page, page)`) into the window. A page whose memory

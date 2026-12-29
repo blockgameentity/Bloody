@@ -40,3 +40,9 @@ impl Span {
 pub fn span(_name: &'static str) -> Span {
     Span
 }
+
+/// Passthrough stub for import wrapping when full timeline hooks are absent.
+#[inline(always)]
+pub fn import(_name: &str, address: usize) -> usize {
+    address
+}

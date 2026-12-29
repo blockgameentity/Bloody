@@ -98,7 +98,7 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
 #[path = "hook_env_probe.rs"]
 mod hook_env_probe;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "bind_hooks_bench.rs"]
 mod bind_hooks_bench;
 
@@ -106,6 +106,6 @@ mod bind_hooks_bench;
 #[path = "bind_hooks_tests.rs"]
 mod bind_hooks_tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "bind_desc_fast_tests.rs"]
 mod bind_desc_fast_tests;

@@ -265,5 +265,6 @@ fn rings_are_given_back_and_threads_past_the_last_ring_stamp_here() {
     done(heap);
 }
 
+#[cfg(target_os = "linux")]
 #[path = "stamp_late_wait_tests.rs"]
 mod wait_tests;

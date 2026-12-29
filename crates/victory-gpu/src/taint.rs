@@ -74,7 +74,7 @@ mod hook_bench;
 mod chain_bench;
 #[cfg(test)]
 mod ch_tests;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod note_group_bench;
 
 pub(crate) use book::{Book, Bound, Extra};

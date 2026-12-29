@@ -82,7 +82,7 @@ mod tests {
         std::thread::spawn(|| {
             let (g, status) = enter_mmcss("No Such Victory Task");
             // MMCSS silently maps unknown names to its default task on some builds.
-            assert_eq!(status.enabled, true);
+            assert!(status.enabled);
             assert_eq!(g.is_some(), status.applied);
         })
         .join()

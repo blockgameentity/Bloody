@@ -206,6 +206,8 @@ fn bench_root_constants_threads() {
 /// The calling bench thread stays on performance core `t` of this machine's hybrid CPU (two hardware threads each, first in the
 /// numbering): an efficiency core runs the same code 1.4-1.9 times as long, and which one a thread gets changes from run to run.
 pub(in crate::list) fn pin(t: usize) {
+    let _ = t;
+    #[cfg(target_os = "linux")]
     // SAFETY: a zeroed set is an empty one, and the call only reads it.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();

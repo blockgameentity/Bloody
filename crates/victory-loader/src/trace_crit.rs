@@ -59,6 +59,7 @@ impl SpinImport {
 }
 
 /// The file name of an image path, for the trace's image table.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub fn image_file_name(path: &std::path::Path) -> String {
     path.file_name().and_then(|n| n.to_str()).unwrap_or("image").to_owned()
 }

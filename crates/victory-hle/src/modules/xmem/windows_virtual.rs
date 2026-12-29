@@ -38,6 +38,7 @@ const MIB: usize = 1 << 20;
 const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
+#[allow(dead_code)]
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -408,12 +409,18 @@ pub extern "win64" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
         return 0;
     };
     let standard = victory_gpu::console::current().title_memory().1;
-    let moved = kind == TITLE_TO_SYSTEM
-        && TRANSFERRED
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                t.checked_add(size).filter(|&t| t <= standard)
-            })
-            .is_ok();
+    let moved = kind == TITLE_TO_SYSTEM && loop {
+        let cur = TRANSFERRED.load(Ordering::Relaxed);
+        let Some(next) = cur.checked_add(size).filter(|&t| t <= standard) else {
+            break false;
+        };
+        if TRANSFERRED
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break true;
+        }
+    };
     moved.into()
 }
 

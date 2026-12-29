@@ -6,6 +6,7 @@
 //! its screens; this one is pressed after looking at the picture. Lines
 //! already in the file when the run starts are skipped; it is read at most
 //! every 50 ms.
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU8, Ordering};
