@@ -88,10 +88,34 @@ pub(crate) fn enabled() -> bool {
     live::get(live::Live::StampLate).unwrap_or_else(|| *ON) && possible()
 }
 
+#[inline]
+pub(crate) fn hitch_free() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HITCH_FREE.with(std::cell::Cell::get) {
+        return on;
+    }
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init(slot: &AtomicU8) -> bool {
+        let on = std::env::var("VICTORY_STAMP_HITCH_FREE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        slot.store(if on { 2 } else { 1 }, Relaxed);
+        on
+    }
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init(&ON),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: `Some(on)` overrides [`enabled`] on this thread.
     pub(super) static TEST_ON: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: `Some(on)` overrides [`hitch_free`] on this thread.
+    pub(crate) static TEST_HITCH_FREE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tests: the tables stamped late, in order, while it is `Some`.

@@ -120,6 +120,10 @@ trait HoldItem {
     fn is_met(&self) -> bool;
     fn hold_now(&self) -> (usize, u64, u64);
     fn holds_for_written(&self, value: u64) -> bool;
+    /// Single-read check used under `VICTORY_STAMP_HITCH_FREE=1`: `None` if already met/unmapped.
+    fn check_hold(&self) -> Option<(usize, u64, u64)> {
+        if self.is_met() { None } else { Some(self.hold_now()) }
+    }
 }
 
 impl HoldItem for ValueWait {
@@ -134,6 +138,9 @@ impl HoldItem for ValueWait {
     }
     fn holds_for_written(&self, value: u64) -> bool {
         self.holds_for(value)
+    }
+    fn check_hold(&self) -> Option<(usize, u64, u64)> {
+        self.check_hold()
     }
 }
 
@@ -272,6 +279,22 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
     enter_us: Option<u64>,
     between_us: u64,
 ) -> usize {
+    submit_planned_with_opts(sink, lane, queue_kind, skip_empty, inputs, slices, heap_writes, enter_us, between_us, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_planned_with_opts<W: HoldItem, S: SegmentSink>(
+    sink: &mut S,
+    lane: QueueLane,
+    queue_kind: u32,
+    skip_empty: bool,
+    inputs: Vec<ListInput<W>>,
+    slices: Vec<(u32, u64)>,
+    heap_writes: crate::gpu_writes::uses::Set,
+    enter_us: Option<u64>,
+    between_us: u64,
+    hitch_free: bool,
+) -> usize {
     let mut cuts = 0usize;
     let mut slices = Some(slices);
     let mut segment: Vec<Stream> = Vec::new();
@@ -376,6 +399,17 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                     continue;
                 }
                 (fence, value, now)
+            } else if hitch_free {
+                let Some((fence, value, now)) = wait.check_hold() else {
+                    continue;
+                };
+                let (wait_addr, _) = label_addr_and_bytes(fence);
+                if met_in_writes(&writes, wait_addr, wait)
+                    || active_waits.iter().any(|&(f, v)| f == fence && v >= value)
+                {
+                    continue;
+                }
+                (fence, value, now)
             } else {
                 if wait.is_met() {
                     continue;
@@ -411,6 +445,11 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
                         continue;
                     }
                     wait.hold_now()
+                } else if hitch_free {
+                    let Some(hold) = wait.check_hold() else {
+                        continue;
+                    };
+                    hold
                 } else if wait.is_met() {
                     continue;
                 } else {
@@ -461,7 +500,7 @@ pub(crate) fn submit(shared: &'static Shared, s: Submission<'_>) {
         })
         .collect();
     let mut sink = LiveSink { shared, queue, lane, value_wait };
-    let cuts = submit_planned(
+    let cuts = submit_planned_with_opts(
         &mut sink,
         lane,
         queue_kind,
@@ -471,6 +510,7 @@ pub(crate) fn submit(shared: &'static Shared, s: Submission<'_>) {
         crate::gpu_writes::uses::of_lists(lists.iter().map(|&l| l as usize)),
         enter_us,
         between_us,
+        crate::list::stamp_late::hitch_free(),
     );
     if cuts > 0 {
         crate::list::value_wait_diag::cut(cuts);

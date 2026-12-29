@@ -423,30 +423,32 @@ fn watch() {
             REPORTED.fetch_add(1, Relaxed);
             let kind = KINDS[(kind_id as usize).min(KINDS.len() - 1)];
             let tid = e.tid.load(Relaxed);
-            let mem = memory_note();
             let phase = PHASES[e.phase.load(Relaxed) as usize];
             let subject = e.subject.load(Relaxed);
-            if kind_id == Kind::JobRoots as u32 {
-                tracing::warn!(
-                    list = format_args!("{:#x}", e.addr.load(Relaxed)), phase, tid, wall_ms,
-                    thread = %thread_state(tid), memory = %mem, "a pipeline root bind has run past the stall limit"
-                );
-            } else if kind_id == Kind::JobTable as u32 {
+            if kind_id == Kind::JobTable as u32 {
                 // `syscall` ends in the stack pointer and user pc: with the thread's wchan, who a stuck table stamp waits on.
                 tracing::warn!(
                     phase, subject = format_args!("{subject:#x}"), table = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms,
                     thread = %thread_state(tid), "a table stamp has run past the table stall limit"
                 );
-            } else if kind_id >= FIRST_EXEC {
-                tracing::warn!(
-                    kind, value = e.addr.load(Relaxed), tid, wall_ms,
-                    thread = %thread_state(tid), memory = %mem, "a submission step has run past the stall limit"
-                );
             } else {
-                tracing::warn!(
-                    kind, slot = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms,
-                    thread = %thread_state(tid), memory = %mem, "a heap stamp job has run past the stall limit"
-                );
+                let mem = memory_note();
+                if kind_id == Kind::JobRoots as u32 {
+                    tracing::warn!(
+                        list = format_args!("{:#x}", e.addr.load(Relaxed)), phase, tid, wall_ms,
+                        thread = %thread_state(tid), memory = %mem, "a pipeline root bind has run past the stall limit"
+                    );
+                } else if kind_id >= FIRST_EXEC {
+                    tracing::warn!(
+                        kind, value = e.addr.load(Relaxed), tid, wall_ms,
+                        thread = %thread_state(tid), memory = %mem, "a submission step has run past the stall limit"
+                    );
+                } else {
+                    tracing::warn!(
+                        kind, slot = format_args!("{:#x}", e.addr.load(Relaxed)), tid, wall_ms,
+                        thread = %thread_state(tid), memory = %mem, "a heap stamp job has run past the stall limit"
+                    );
+                }
             }
         }
     }

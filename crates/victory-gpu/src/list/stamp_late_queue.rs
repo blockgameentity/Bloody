@@ -16,6 +16,8 @@ use victory_core::ab::live;
 
 use super::Why;
 
+#[path = "stamp_late_hitch.rs"]
+pub(in crate::list) mod hitch;
 #[path = "stamp_late_order.rs"]
 pub(in crate::list) mod order;
 
@@ -156,6 +158,10 @@ impl Ring {
             order::left_over();
         }
         self.done.0.store(n + 1, Release);
+        if super::hitch_free() {
+            fence(SeqCst);
+            hitch::notify_settle();
+        }
         true
     }
 
@@ -199,24 +205,42 @@ impl Ring {
         }
     }
 
-    fn help(&self) {
+    fn help(&self, my_idx: usize) {
         loop {
             let mut idle: Option<Instant> = None;
             loop {
-                if !held() && self.open() != 0 && let Some(_claim) = self.claim.0.try_lock() {
-                    let started = Instant::now();
-                    let done = self.done.0.load(Relaxed);
-                    let tail = self.tail.0.load(Acquire);
-                    if tail - done > self.behind_most.load(Relaxed) {
-                        self.behind_most.store(tail - done, Relaxed);
+                let hf = super::hitch_free();
+                if !held() {
+                    if self.open() != 0 && let Some(claim) = self.claim.0.try_lock() {
+                        let started = Instant::now();
+                        let done = self.done.0.load(Relaxed);
+                        let tail = self.tail.0.load(Acquire);
+                        if tail - done > self.behind_most.load(Relaxed) {
+                            self.behind_most.store(tail - done, Relaxed);
+                        }
+                        self.fetch(done + 1, tail);
+                        if hf {
+                            self.run_chunk(tail, hitch::HF_CHUNK);
+                        } else {
+                            self.run_one(tail);
+                        }
+                        drop(claim);
+                        if hf {
+                            fence(SeqCst);
+                            hitch::notify_settle();
+                        }
+                        add(&self.helper_ns, started.elapsed().as_nanos() as u64);
+                        idle = None;
+                        continue;
                     }
-                    self.fetch(done + 1, tail);
-                    self.run_one(tail);
-                    add(&self.helper_ns, started.elapsed().as_nanos() as u64);
-                    idle = None;
-                    continue;
+                    if hf && let Some(stolen_ns) = self.steal_from_others(my_idx) {
+                        add(&self.helper_ns, stolen_ns);
+                        idle = None;
+                        continue;
+                    }
                 }
-                if idle.get_or_insert_with(Instant::now).elapsed() > SPIN {
+                let spin_limit = if hf { hitch::HF_SPIN } else { SPIN };
+                if idle.get_or_insert_with(Instant::now).elapsed() > spin_limit {
                     break;
                 }
                 std::hint::spin_loop();
@@ -224,7 +248,8 @@ impl Ring {
             self.helper_cpu_ns.store(thread_cpu_ns(), Relaxed);
             self.parked.0.store(true, SeqCst);
             fence(SeqCst);
-            if self.open() >= WAKE && !held() {
+            let wake_at = if super::hitch_free() { hitch::HF_WAKE } else { WAKE };
+            if self.open() >= wake_at && !held() {
                 self.parked.0.store(false, Relaxed);
                 continue;
             }
@@ -317,7 +342,7 @@ fn seat() -> Seat {
         if e_cores() {
             victory_core::topology::pin_background_worker();
         }
-        ring.help();
+        ring.help(n);
     });
     let Ok(made) = made else { return Seat::None };
     let _ = ring.helper.set(made.thread().clone());
@@ -395,7 +420,7 @@ pub(super) fn push(table: u64, noted: Option<u64>) -> Result<(), Refused> {
         job.time.store(order::now(), Relaxed);
         job.view.store(live::current());
         ring.tail.0.store(tail + 1, Release);
-        ring.wake(WAKE);
+        ring.wake(if super::hitch_free() { hitch::HF_WAKE } else { WAKE });
         Ok(())
     })
 }
@@ -416,7 +441,11 @@ pub(super) fn settle_all(why: Why) {
         }
     }
     if !open.is_empty() {
-        wait(why, &open);
+        if super::hitch_free() {
+            hitch::wait_hitch_free(why, &mut open);
+        } else {
+            wait(why, &open);
+        }
     }
 }
 
@@ -434,7 +463,7 @@ fn wait(why: Why, open: &[(&'static Ring, u64)]) {
 }
 
 /// The rings' counters, added up.
-pub(super) fn totals() -> [(&'static str, u64); 8] {
+pub(super) fn totals() -> [(&'static str, u64); 10] {
     let sum = |f: fn(&Ring) -> &AtomicU64| rings().map(|r| f(r).load(Relaxed)).sum::<u64>();
     [
         ("queued", sum(|r| &r.tail.0)),
@@ -445,5 +474,7 @@ pub(super) fn totals() -> [(&'static str, u64); 8] {
         ("helper_cpu_us", sum(|r| &r.helper_cpu_ns) / 1000),
         ("threads", rings().count() as u64),
         ("behind_most", rings().map(|r| r.behind_most.load(Relaxed)).max().unwrap_or(0)),
+        ("stolen", hitch::STOLEN.load(Relaxed)),
+        ("settle_parks", hitch::SETTLE_PARKS.load(Relaxed)),
     ]
 }

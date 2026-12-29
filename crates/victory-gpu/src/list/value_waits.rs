@@ -130,16 +130,52 @@ fn read_unlocked() -> bool {
 /// Takes the waits of `lists` out of [`VALUE_WAITS`] (whether there were any, then them in recorded
 /// order), reading their labels only after the lock is released unless [`read_unlocked`] is off.
 fn take_waits_of(lists: &[This]) -> (bool, Vec<Taken>) {
+    let hf = super::stamp_late::hitch_free();
+    let any_may_wait = if hf {
+        lists.iter().any(|&l| {
+            // SAFETY: `l` is null or a live `List`; `wait_for_op` stores `has_value_wait=true`
+            // with `Release` before pushing to `VALUE_WAITS`.
+            l.is_null() || unsafe { (*l.cast::<List>()).has_value_wait.load(std::sync::atomic::Ordering::Acquire) }
+        })
+    } else {
+        true
+    };
+    if !any_may_wait {
+        return (false, Vec::new());
+    }
+    let candidates: smallvec::SmallVec<[(usize, usize); 8]> = if hf {
+        lists
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &l)| {
+                let may_wait = l.is_null()
+                    || unsafe { (*l.cast::<List>()).has_value_wait.load(std::sync::atomic::Ordering::Relaxed) };
+                may_wait.then_some((l as usize, i))
+            })
+            .collect()
+    } else {
+        smallvec::SmallVec::new()
+    };
     let unlocked = read_unlocked();
     let mut taken = Vec::new();
     let mut waits = VALUE_WAITS.lock();
-    waits.retain(|&(list, wait)| match lists.iter().position(|&l| l as usize == list) {
-        Some(index) => {
-            taken.push(Taken { index, wait, read_locked: (!unlocked).then(|| wait.met()) });
-            false
-        }
-        None => true,
-    });
+    if hf {
+        waits.retain(|&(list, wait)| match candidates.iter().find(|&&(ptr, _)| ptr == list) {
+            Some(&(_, index)) => {
+                taken.push(Taken { index, wait, read_locked: (!unlocked).then(|| wait.met()) });
+                false
+            }
+            None => true,
+        });
+    } else {
+        waits.retain(|&(list, wait)| match lists.iter().position(|&l| l as usize == list) {
+            Some(index) => {
+                taken.push(Taken { index, wait, read_locked: (!unlocked).then(|| wait.met()) });
+                false
+            }
+            None => true,
+        });
+    }
     VALUE_WAITS_COUNT.store(waits.len(), std::sync::atomic::Ordering::Release);
     drop(waits);
     (!taken.is_empty(), taken)
@@ -196,6 +232,20 @@ impl ValueWait {
         let mask = if self.wide { u64::MAX } else { 0xFFFF_FFFF };
         (label_fence(self.address, self.wide), self.reference & mask, self.current().unwrap_or(0) & mask)
     }
+
+    /// Reads memory at most once: returns `None` when the wait is already met (or unmapped),
+    /// else `Some((fence, reference, now))` ready for `xqueue::wait`.
+    pub(crate) fn check_hold(&self) -> Option<(usize, u64, u64)> {
+        if self.address == 0 {
+            return None;
+        }
+        let now = self.current()?;
+        if self.holds_for(now) {
+            return None;
+        }
+        let mask = if self.wide { u64::MAX } else { 0xFFFF_FFFF };
+        Some((label_fence(self.address, self.wide), self.reference & mask, now & mask))
+    }
 }
 
 /// Drains any console `WaitOnValue` records attached to `lists` and returns
@@ -217,13 +267,39 @@ pub(crate) fn take_value_waits(queue: usize, lists: &[This]) -> (bool, Vec<Vec<V
     let unmet: Vec<(usize, ValueWait)> = taken.into_iter().filter(|t| !t.met_now()).map(|t| (t.index, t.wait)).collect();
     if !unmet.is_empty() {
         let all: Vec<ValueWait> = unmet.iter().map(|u| u.1).collect();
-        value_wait_diag::unmet_at_submit(queue, lists, &all);
-        for (i, wait) in unmet {
-            let own = crate::fence_serial::held_values_at(wait.address)
-                .iter()
-                .any(|&(l, v)| l == lists[i] as usize && wait.holds_for(v));
-            if wait.comparison == 7 && !own {
-                per[i].push(wait);
+        let diag_holds = value_wait_diag::unmet_at_submit(queue, lists, &all);
+        if super::stamp_late::hitch_free() {
+            let ge_count = unmet.iter().filter(|(_, w)| w.comparison == 7).count();
+            if diag_holds.len() == ge_count {
+                // Every `>=` wait is class `other` or `none`: no list in `lists` holds a meeting write.
+                for (i, wait) in unmet {
+                    if wait.comparison == 7 {
+                        per[i].push(wait);
+                    }
+                }
+            } else {
+                for (i, wait) in unmet {
+                    if wait.comparison != 7 {
+                        continue;
+                    }
+                    let known_not_same = diag_holds.iter().any(|h| h.seq == wait.seq && h.address == wait.address);
+                    let own = !known_not_same
+                        && crate::fence_serial::held_values_at(wait.address)
+                            .iter()
+                            .any(|&(l, v)| l == lists[i] as usize && wait.holds_for(v));
+                    if !own {
+                        per[i].push(wait);
+                    }
+                }
+            }
+        } else {
+            for (i, wait) in unmet {
+                let own = crate::fence_serial::held_values_at(wait.address)
+                    .iter()
+                    .any(|&(l, v)| l == lists[i] as usize && wait.holds_for(v));
+                if wait.comparison == 7 && !own {
+                    per[i].push(wait);
+                }
             }
         }
     }

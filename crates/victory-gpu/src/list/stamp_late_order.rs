@@ -73,6 +73,10 @@ pub(in crate::list) fn before_first_write() {
     if mine == 0 {
         return;
     }
+    if super::super::hitch_free() {
+        before_first_write_hitch_free(mine);
+        return;
+    }
     let mut started: Option<Instant> = None;
     for ring in rings() {
         loop {
@@ -94,6 +98,83 @@ pub(in crate::list) fn before_first_write() {
         FIRST[0].fetch_add(1, Relaxed);
         FIRST[1].fetch_add(at.elapsed().as_micros() as u64, Relaxed);
     }
+}
+
+/// Hitch-free `before_first_write`: shares one `FIRST_WRITE_WAIT` budget across all rings,
+/// wakes earlier rings together, helps uncontended ones directly via `try_lock`, and parks
+/// briefly instead of spinning in `yield_now()`.
+fn before_first_write_hitch_free(mine: u64) {
+    let mut pending = smallvec::SmallVec::<[&'static super::Ring; MOST]>::new();
+    for ring in rings() {
+        let done = ring.done.0.load(Acquire);
+        if done < ring.tail.0.load(Acquire) && ring.at(done).time.load(Relaxed) < mine {
+            ring.wake(1);
+            pending.push(ring);
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let started = Instant::now();
+    let mut spin_since: Option<Instant> = None;
+    let mut yields = 0u32;
+    let mut gave_up = false;
+    while !pending.is_empty() {
+        let mut progressed = false;
+        let mut i = 0;
+        while i < pending.len() {
+            let ring = pending[i];
+            let done = ring.done.0.load(Acquire);
+            if done >= ring.tail.0.load(Acquire) || ring.at(done).time.load(Relaxed) >= mine {
+                pending.swap_remove(i);
+                progressed = true;
+                continue;
+            }
+            if ring.try_help_before(mine).is_some() {
+                progressed = true;
+                let done = ring.done.0.load(Acquire);
+                if done >= ring.tail.0.load(Acquire) || ring.at(done).time.load(Relaxed) >= mine {
+                    pending.swap_remove(i);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let elapsed = started.elapsed();
+        if elapsed > FIRST_WRITE_WAIT {
+            gave_up = true;
+            break;
+        }
+        if progressed {
+            spin_since = None;
+            yields = 0;
+            continue;
+        }
+        if spin_since.get_or_insert_with(Instant::now).elapsed() < Duration::from_micros(10) {
+            std::hint::spin_loop();
+        } else if yields < 2 {
+            yields += 1;
+            std::thread::yield_now();
+        } else {
+            let cap = FIRST_WRITE_WAIT.saturating_sub(elapsed).min(Duration::from_micros(200));
+            super::hitch::wait_settle_briefly(cap, || {
+                pending.iter().any(|ring| {
+                    let done = ring.done.0.load(Acquire);
+                    done >= ring.tail.0.load(Acquire)
+                        || ring.at(done).time.load(Relaxed) >= mine
+                        || !ring.claim.0.is_locked()
+                })
+            });
+        }
+    }
+    if gave_up {
+        FIRST[2].fetch_add(1, Relaxed);
+    }
+    FIRST[0].fetch_add(1, Relaxed);
+    FIRST[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
 }
 
 fn tails() -> [u64; MOST] {
