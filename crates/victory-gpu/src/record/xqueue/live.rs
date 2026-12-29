@@ -22,6 +22,7 @@ mod poll;
 mod present;
 mod release;
 mod submit;
+mod wait_slim_v3;
 
 pub(crate) use dual::note_async_fast_empty;
 
@@ -442,13 +443,21 @@ impl<P: Send + 'static> Live<P> {
             self.worker_dual(super::model::WorkerLane::Graphics);
             return;
         }
+        let batched = wait_slim_v3::enabled();
         loop {
             let mut ahead = None;
+            let mut batch = None;
             let next = {
                 let mut st = self.st();
                 let mut trimmed = false;
                 loop {
-                    if let Some(mut n) = st.model.next() {
+                    if batched {
+                        let drained = self.drain_batch_single(&mut st);
+                        if !drained.items.is_empty() {
+                            batch = Some(drained);
+                            break None;
+                        }
+                    } else if let Some(mut n) = st.model.next() {
                         if let (Some(coalesce), Next::Issue(t)) = (self.coalesce.get(), &mut n) {
                             coalesce(&mut st.model, t);
                         }
@@ -457,7 +466,7 @@ impl<P: Send + 'static> Live<P> {
                         }
                         self.publish(&mut st);
                         picked_up();
-                        break n;
+                        break Some(n);
                     }
                     if st.drained_waiters > 0 {
                         self.drained.notify_all();
@@ -499,6 +508,11 @@ impl<P: Send + 'static> Live<P> {
                     }
                 }
             };
+            if let Some(batch) = batch {
+                self.execute_batch_single(batch);
+                continue;
+            }
+            let Some(next) = next else { continue };
             release::WORKER_BUSY.store(true, Relaxed);
             if let Some(begin) = ahead {
                 begin();

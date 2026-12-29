@@ -12,6 +12,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+#[path = "wait_slim_v3.rs"]
+mod wait_slim_v3;
+
 const DEFAULT_BASE_US: u64 = 25;
 const MAX_BASE_US: u64 = 500;
 const FREE_YIELDS: u32 = 16;
@@ -88,9 +91,14 @@ thread_local! {
     static THREAD_STATE: Cell<State> = const { Cell::new(State { streak: 0, last_ns: 0 }) };
 }
 
-/// Yields or sleeps briefly for `Sleep(0)` depending on `VICTORY_SLEEP0_BACKOFF`.
+/// Yields or sleeps briefly for `Sleep(0)` depending on `VICTORY_WAIT_SLIM_V3`
+/// or `VICTORY_SLEEP0_BACKOFF`.
 #[inline]
 pub(super) fn yield_or_backoff() {
+    if wait_slim_v3::enabled() {
+        wait_slim_v3::yield_or_backoff(base_us());
+        return;
+    }
     let base = base_us();
     if base == 0 {
         std::thread::yield_now();

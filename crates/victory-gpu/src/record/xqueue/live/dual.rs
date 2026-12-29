@@ -106,7 +106,7 @@ impl<P: Send + 'static> Live<P> {
         }
     }
 
-    fn finish_run(&'static self, queue: QueueId) {
+    pub(super) fn finish_run(&'static self, queue: QueueId) {
         let mut st = self.st();
         st.model.finish_run(queue);
         if st.drained_waiters > 0 {
@@ -117,13 +117,21 @@ impl<P: Send + 'static> Live<P> {
 
     pub(super) fn worker_dual(&'static self, want: WorkerLane) {
         let is_compute = matches!(want, WorkerLane::Compute);
+        let batched = super::wait_slim_v3::enabled();
         loop {
             let mut ahead = None;
-            let (next, run_queue) = {
+            let mut batch = None;
+            let next_single = {
                 let mut st = self.st();
                 let mut trimmed = false;
                 loop {
-                    if let Some(mut popped) = st.model.next_for(want) {
+                    if batched {
+                        let drained = self.drain_batch_dual(&mut st, want);
+                        if !drained.items.is_empty() {
+                            batch = Some(drained);
+                            break None;
+                        }
+                    } else if let Some(mut popped) = st.model.next_for(want) {
                         if let (Some(coalesce), Next::Issue(t)) = (self.coalesce.get(), &mut popped.next) {
                             coalesce(&mut st.model, t);
                         }
@@ -135,7 +143,7 @@ impl<P: Send + 'static> Live<P> {
                         // A `Signal` or resolved `Wait` may unblock work for the other worker.
                         self.kick(&mut st);
                         picked_up();
-                        break (popped.next, popped.run_queue);
+                        break Some((popped.next, popped.run_queue));
                     }
                     if st.drained_waiters > 0 {
                         self.drained.notify_all();
@@ -201,6 +209,13 @@ impl<P: Send + 'static> Live<P> {
                         wait_dec(&mut st);
                     }
                 }
+            };
+            if let Some(batch) = batch {
+                self.execute_batch_dual(batch, is_compute);
+                continue;
+            }
+            let Some((next, run_queue)) = next_single else {
+                continue;
             };
             if !is_compute {
                 super::release::WORKER_BUSY.store(true, Relaxed);
