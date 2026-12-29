@@ -19,6 +19,8 @@ use crate::{HleModule, hle_export};
 mod direct;
 #[path = "portable_exec.rs"]
 mod exec;
+#[path = "portable_fast_v2.rs"]
+mod fast_v2;
 #[path = "inflate_cache.rs"]
 mod inflate_cache;
 #[path = "portable_latency.rs"]

@@ -86,8 +86,15 @@ pub(in crate::modules::dstorage) fn pool_totals() -> (u64, u64, u64, u64) {
 static VEC_POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 static ALIGNED_POOL: Mutex<Vec<AlignedBuf>> = Mutex::new(Vec::new());
 
+/// Whether pooled `SpanBuf`s, wider coalescing, and skipping `WILLNEED` are active.
+/// True when either W5-02 `VICTORY_IMPORT_BATCH=1` or W6-11 `VICTORY_DSTORAGE_FAST_V2=1` is set.
+#[inline]
+fn pool_or_fast_v2() -> bool {
+    batch_enabled() || super::super::fast_v2::enabled()
+}
+
 fn take_vec(len: usize) -> Vec<u8> {
-    if !batch_enabled() {
+    if !pool_or_fast_v2() {
         return Vec::with_capacity(len);
     }
     let recycled = {
@@ -118,7 +125,7 @@ fn take_vec(len: usize) -> Vec<u8> {
 }
 
 fn return_vec(mut buf: Vec<u8>) {
-    if !batch_enabled() || buf.capacity() == 0 {
+    if !pool_or_fast_v2() || buf.capacity() == 0 {
         return;
     }
     if buf.capacity() > MAX_POOLED_BYTES {
@@ -136,7 +143,7 @@ fn return_vec(mut buf: Vec<u8>) {
 }
 
 fn take_aligned() -> AlignedBuf {
-    if !batch_enabled() {
+    if !pool_or_fast_v2() {
         return AlignedBuf::new();
     }
     match ALIGNED_POOL.lock().pop() {
@@ -153,7 +160,7 @@ fn take_aligned() -> AlignedBuf {
 }
 
 fn return_aligned(mut buf: AlignedBuf) {
-    if !batch_enabled() || buf.cap() == 0 {
+    if !pool_or_fast_v2() || buf.cap() == 0 {
         return;
     }
     if buf.cap() > MAX_POOLED_BYTES {
@@ -186,7 +193,7 @@ impl SpanBuf {
 
 impl Drop for SpanBuf {
     fn drop(&mut self) {
-        if !batch_enabled() {
+        if !pool_or_fast_v2() {
             return;
         }
         match self {
@@ -244,7 +251,7 @@ pub(in crate::modules::dstorage) struct Plan {
 /// `VICTORY_IMPORT_BATCH=1`: gap <= 64 KiB always, up to 128 KiB when amortized
 /// (`gap <= prev_len + next_len`), span <= 4 MiB.
 pub(in crate::modules::dstorage) fn plan(reads: &[Request]) -> Plan {
-    if batch_enabled() {
+    if pool_or_fast_v2() {
         plan_with_limits(reads, MAX_GAP, BATCH_MAX_GAP, BATCH_MAX_SPAN, true)
     } else {
         plan_with_limits(reads, MAX_GAP, MAX_GAP, MAX_SPAN, false)
@@ -334,10 +341,11 @@ pub(in crate::modules::dstorage) fn read_span(span: &Span) -> Option<RawSpan> {
         super::super::direct::note_fallback(len);
     }
     let mut buf = take_vec(len);
-    if read_exact_at_into(file, span.start, len, &mut buf).is_err() {
+    if read_exact_at_into_raw(file, span.start, len, &mut buf).is_err() {
         return_vec(buf);
         return None;
     }
+    super::super::fast_v2::maybe_drop_range(Some(span.file as *const c_void), file, span.start, len as u64);
     lap(Phase::Read, started);
     Some(RawSpan { buf: Arc::new(SpanBuf::Vec(buf)), head: 0 })
 }
@@ -357,8 +365,8 @@ pub(super) fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
     if spans.is_empty() {
         return Vec::new();
     }
-    // `posix_fadvise(WILLNEED)` stalls 12-79 ms in btrfs metadata mutexes; skip in batch mode.
-    if !batch_enabled() && spans.len() > 2 {
+    // `posix_fadvise(WILLNEED)` stalls 12-79 ms in btrfs metadata mutexes; skip in batch / fast_v2 mode.
+    if !pool_or_fast_v2() && spans.len() > 2 {
         for span in &spans {
             advise_willneed(file_of(span.file as *const c_void), span.start, (span.end - span.start) as usize);
         }
@@ -385,8 +393,24 @@ pub(in crate::modules::dstorage) fn read_exact_at_vec(file: &DStorageFile, offse
     Ok(buf)
 }
 
-/// Reads `len` bytes from `file` at `offset` into `buf` without pre-zeroing on Linux.
+/// Reads `len` bytes from `file` at `offset` into `buf` without pre-zeroing on Linux,
+/// then advises page-cache drop through `fast_v2::maybe_drop_range`.
+#[cfg(test)]
 pub(in crate::modules::dstorage) fn read_exact_at_into(
+    file: &DStorageFile,
+    offset: u64,
+    len: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    read_exact_at_into_raw(file, offset, len, buf)?;
+    // The bytes are ours now and go to title memory: under cgroup pressure the file cache is a second copy.
+    super::super::fast_v2::maybe_drop_range(None, file, offset, len as u64);
+    Ok(())
+}
+
+/// Reads `len` bytes from `file` at `offset` into `buf` without pre-zeroing on Linux
+/// and without issuing a page-cache drop hint (caller handles `maybe_drop_range`).
+pub(in crate::modules::dstorage) fn read_exact_at_into_raw(
     file: &DStorageFile,
     offset: u64,
     len: usize,
@@ -425,8 +449,6 @@ pub(in crate::modules::dstorage) fn read_exact_at_into(
         }
         // SAFETY: `pread` initialized all `len` bytes.
         unsafe { buf.set_len(len) };
-        // The bytes are ours now and go to title memory: under cgroup pressure the file cache is a second copy.
-        victory_core::pagecache::drop_range_pressed(&file.file, offset, len as u64);
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]

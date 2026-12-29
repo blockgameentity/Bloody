@@ -231,6 +231,10 @@ pub(super) fn unsubmitted(n: i64) {
 /// how much is enqueued and never submitted: a title that waits for work it
 /// has not submitted looks exactly like a slow load.
 pub(super) fn polled_pending(array: usize, index: u32) {
+    if super::fast_v2::enabled() {
+        super::fast_v2::note_pending_poll(array, index, &PENDING_POLLS.0, &UNSUBMITTED, &DONE.0);
+        return;
+    }
     let polls = PENDING_POLLS.0.fetch_add(1, Ordering::Relaxed) + 1;
     if polls.is_power_of_two() && polls >= 64 {
         tracing::info!(
@@ -249,6 +253,7 @@ pub(super) fn polled_pending(array: usize, index: u32) {
 /// of the fault our handler demotes on): reads into a bounce buffer, then stores by hand, and
 /// that store faults like any title write.
 pub(super) fn bounce_read(
+    source: Option<*const std::ffi::c_void>,
     file: &super::queue::DStorageFile,
     offset: u64,
     out: &mut [u8],
@@ -268,7 +273,7 @@ pub(super) fn bounce_read(
             }
         }
     }
-    victory_core::pagecache::drop_range_pressed(&file.file, offset, buf.len() as u64);
+    super::fast_v2::maybe_drop_range(source, file, offset, buf.len() as u64);
     out.copy_from_slice(&buf);
     let k = BOUNCED.0.fetch_add(1, Ordering::Relaxed) + 1;
     if k <= 4 || k.is_power_of_two() {

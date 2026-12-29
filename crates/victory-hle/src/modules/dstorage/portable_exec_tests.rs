@@ -254,7 +254,12 @@ fn scratch_shrinks_only_above_one_mib_threshold() {
     let mut spike = Vec::with_capacity(8 << 20);
     spike.resize(8 << 20, 1);
     shrink_scratch(&mut spike);
-    assert_eq!(spike.capacity(), 256 << 10);
+    let expected = if super::super::fast_v2::enabled() {
+        2 << 20
+    } else {
+        256 << 10
+    };
+    assert_eq!(spike.capacity(), expected);
 }
 
 #[test]

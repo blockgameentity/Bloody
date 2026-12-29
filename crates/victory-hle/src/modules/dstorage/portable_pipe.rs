@@ -163,7 +163,7 @@ impl Pipe {
                 let buf = job.marks.around(|| catch_unwind(|| read_span(span)).ok().flatten());
                 let items = &job.plan.items[span.first..span.first + span.count];
                 // Take the first item for this worker directly; queue the rest in file order.
-                let (own, rest) = if super::exec::spans::batch_enabled() {
+                let (own, rest) = if super::exec::spans::batch_enabled() || super::fast_v2::enabled() {
                     let (first, tail) = items.split_first().map_or((None, &[][..]), |(f, t)| (Some(f), t));
                     (first.map(|i| (i.idx, buf.as_ref().map(|b| part(span, i, b)))), tail)
                 } else {

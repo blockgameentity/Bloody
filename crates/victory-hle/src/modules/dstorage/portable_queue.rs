@@ -158,6 +158,8 @@ extern "win64" fn status_result(this: StatusRef, index: u32) -> i32 {
         .map_or(E_INVALIDARG, |e| e.load(Ordering::Acquire));
     if result == E_PENDING {
         super::portable_reads::polled_pending(this as usize, index);
+    } else if super::fast_v2::enabled() {
+        super::fast_v2::note_poll_complete();
     }
     result
 }

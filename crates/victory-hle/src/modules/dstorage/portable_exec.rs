@@ -212,10 +212,14 @@ fn with_source<R>(
     }
     SRC_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
-        if buf.len() < src_len {
-            buf.resize(src_len, 0);
-        }
-        let read_res = read_source(req, &mut buf[..src_len]);
+        let read_res = if super::fast_v2::enabled() && req.options & MEMORY_SOURCE == 0 {
+            read_source_into_vec(req, src_len, &mut buf)
+        } else {
+            if buf.len() < src_len {
+                buf.resize(src_len, 0);
+            }
+            read_source(req, &mut buf[..src_len])
+        };
         let res = match read_res {
             Ok(()) => f(&buf[..src_len]),
             Err(e) => Err(e),
@@ -258,7 +262,7 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
         let out = unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), src_len) };
         if let Some(pre) = prefetched {
             out.copy_from_slice(pre.slice());
-        } else if super::pipe::on_worker() && req.options & MEMORY_SOURCE == 0 {
+        } else if (super::pipe::on_worker() || super::fast_v2::enabled()) && req.options & MEMORY_SOURCE == 0 {
             read_buffered(req, out)?;
             lap(Phase::Read, started);
         } else {
@@ -367,10 +371,14 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
 }
 
 fn shrink_scratch(out: &mut Vec<u8>) {
-    const MAX_RETAINED_SCRATCH: usize = 256 << 10;
-    if out.capacity() > (1 << 20) {
-        out.truncate(MAX_RETAINED_SCRATCH);
-        out.shrink_to(MAX_RETAINED_SCRATCH);
+    let (max_cap, keep_cap) = if super::fast_v2::enabled() {
+        (4 << 20, 2 << 20)
+    } else {
+        (1 << 20, 256 << 10)
+    };
+    if out.capacity() > max_cap {
+        out.truncate(keep_cap);
+        out.shrink_to(keep_cap);
     }
 }
 
@@ -409,6 +417,26 @@ fn destination_window(req: &Request, len: usize) -> Option<crate::modules::xmem:
     crate::modules::xmem::page_window(pages, offset, len)
 }
 
+fn map_io_err(err: std::io::Error) -> i32 {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        END_OF_FILE
+    } else {
+        E_INVALIDARG
+    }
+}
+
+/// Reads `len` bytes from a file request into `buf` without pre-zeroing on Linux,
+/// then queues a non-blocking coalesced page-cache drop under `FAST_V2`.
+fn read_source_into_vec(req: &Request, len: usize, buf: &mut Vec<u8>) -> Result<(), i32> {
+    if !plausible_object(req.source) {
+        return Err(E_INVALIDARG);
+    }
+    let file = file_of(req.source);
+    spans::read_exact_at_into_raw(file, req.offset, len, buf).map_err(map_io_err)?;
+    super::fast_v2::maybe_drop_range(Some(req.source), file, req.offset, len as u64);
+    Ok(())
+}
+
 fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
     if req.options & MEMORY_SOURCE != 0 {
         if req.source.is_null() {
@@ -436,12 +464,12 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
             // with `EFAULT` instead of raising the fault our handler demotes on. Read into a
             // bounce buffer and store by hand: that store faults like any title write.
             Err(e) => {
-                super::portable_reads::bounce_read(file, req.offset + done as u64, &mut out[done..], &e)?;
+                super::portable_reads::bounce_read(Some(req.source), file, req.offset + done as u64, &mut out[done..], &e)?;
                 break;
             }
         }
     }
-    victory_core::pagecache::drop_range_pressed(&file.file, req.offset, out.len() as u64);
+    super::fast_v2::maybe_drop_range(Some(req.source), file, req.offset, out.len() as u64);
     Ok(())
 }
 
@@ -449,23 +477,28 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
 /// memory takes the address-space lock (`mmap_lock`), which mapping threads hold for milliseconds (w381:
 /// 287 samples of workers waiting there); a fault of our own copy takes only the lock of its mapping.
 fn read_buffered(req: &Request, out: &mut [u8]) -> Result<(), i32> {
-    const PIECE: usize = 256 << 10;
+    let fast_v2 = super::fast_v2::enabled();
+    let piece_size = if fast_v2 { 1 << 20 } else { 256 << 10 };
     if super::direct::enabled() && plausible_object(req.source) {
         let dfile = file_of(req.source);
         return ALIGNED_SCRATCH.with(|cell| {
             let mut abuf = cell.borrow_mut();
             let mut offset = req.offset;
-            for part in out.chunks_mut(PIECE) {
+            for part in out.chunks_mut(piece_size) {
                 if let Some(head) = super::direct::read_direct(dfile, offset, part.len(), &mut abuf) {
                     part.copy_from_slice(&abuf.as_slice()[head..head + part.len()]);
                 } else {
                     super::direct::note_fallback(part.len());
                     SRC_SCRATCH.with(|scell| {
                         let mut buf = scell.borrow_mut();
-                        if buf.len() < part.len() {
-                            buf.resize(part.len(), 0);
-                        }
-                        let res = read_source(&Request { offset, ..*req }, &mut buf[..part.len()]);
+                        let res = if fast_v2 {
+                            read_source_into_vec(&Request { offset, ..*req }, part.len(), &mut buf)
+                        } else {
+                            if buf.len() < part.len() {
+                                buf.resize(part.len(), 0);
+                            }
+                            read_source(&Request { offset, ..*req }, &mut buf[..part.len()])
+                        };
                         if res.is_ok() {
                             part.copy_from_slice(&buf[..part.len()]);
                         }
@@ -478,14 +511,32 @@ fn read_buffered(req: &Request, out: &mut [u8]) -> Result<(), i32> {
             Ok(())
         });
     }
+    if fast_v2 {
+        if !plausible_object(req.source) {
+            return Err(E_INVALIDARG);
+        }
+        let file = file_of(req.source);
+        return SRC_SCRATCH.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            let mut offset = req.offset;
+            for part in out.chunks_mut(piece_size) {
+                spans::read_exact_at_into_raw(file, offset, part.len(), &mut buf).map_err(map_io_err)?;
+                part.copy_from_slice(&buf[..part.len()]);
+                offset += part.len() as u64;
+            }
+            shrink_scratch(&mut buf);
+            super::fast_v2::maybe_drop_range(Some(req.source), file, req.offset, out.len() as u64);
+            Ok(())
+        });
+    }
     SRC_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
-        let piece = PIECE.min(out.len());
+        let piece = piece_size.min(out.len());
         if buf.len() < piece {
             buf.resize(piece, 0);
         }
         let mut offset = req.offset;
-        for part in out.chunks_mut(PIECE) {
+        for part in out.chunks_mut(piece_size) {
             let from = &mut buf[..part.len()];
             read_source(&Request { offset, ..*req }, from)?;
             part.copy_from_slice(from);
