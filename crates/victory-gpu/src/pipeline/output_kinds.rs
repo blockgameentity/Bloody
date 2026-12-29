@@ -210,6 +210,31 @@ pub(crate) fn note(hash: &str, spirv: &[u8]) {
     map.lock().insert(hash.to_owned(), kinds);
 }
 
+/// Returns a distinct fragment-part key (`<hash>|ok:<classes>`) when `hash`
+/// (noted via [`note`]) has outputs mismatching `color` and rewriting is on.
+pub(crate) fn mismatch_part_key(hash: &str, color: &[i32]) -> Option<String> {
+    if !rewrite_enabled() {
+        return None;
+    }
+    let kinds = KINDS.get().and_then(|m| m.lock().get(hash).cloned())?;
+    if mismatches(&kinds, color).is_empty() {
+        return None;
+    }
+    let mut key = format!("{hash}|ok:");
+    for (i, &fmt) in color.iter().enumerate() {
+        if i > 0 { key.push(','); }
+        key.push(match class(fmt) { Kind::Float => 'F', Kind::Uint => 'U', Kind::Sint => 'S' });
+    }
+    Some(key)
+}
+
+/// Counts a GPL pipeline whose fragment part was rewritten to match `color`.
+pub(crate) fn note_rewritten_checked() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    CHECKED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Checks pixel shader `hash` (read by [`note`] before) against a pipeline's
 /// attachment formats: counted, and each mismatching (shader, location, format) warned once.
 pub(crate) fn check(hash: &str, color: &[i32]) {

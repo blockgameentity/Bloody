@@ -233,12 +233,6 @@ pub(super) fn visit_inst_uses(op: u32, ops: &[u32], f: impl FnMut(u32)) -> bool 
     visit_uses(op as u16, ops, f)
 }
 
-/// Collects operand IDs read by `op` (kept for callers outside `reg_opt*`).
-pub(super) fn inst_uses(op: u32, ops: &[u32]) -> Option<Vec<u32>> {
-    let mut out = Vec::with_capacity(ops.len());
-    visit_uses(op as u16, ops, |id| out.push(id)).then_some(out)
-}
-
 #[cfg(test)]
 thread_local! {
     static KEEP_REGISTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

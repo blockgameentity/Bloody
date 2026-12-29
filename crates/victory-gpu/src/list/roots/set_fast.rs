@@ -237,6 +237,13 @@ pub(super) fn ensure_table_stamped(address: u64) {
         super::owed::stamp(address);
         return;
     };
+    ensure_table_stamped_with(address, fg);
+}
+
+#[inline]
+pub(super) fn ensure_table_stamped_with(address: u64, fg: u64) {
+    use crate::list::table_shared;
+
     let write_gen = table_cache::write_gen_for(address, TABLE_BYTES);
     let meaning_gen = table_cache::meaning_generation();
     let keys_gen = table_shared::keys_generation();

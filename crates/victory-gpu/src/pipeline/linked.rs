@@ -1,22 +1,11 @@
 //! Pipelines made as linked libraries (the default; `VICTORY_GPL=0` off,
 //! `docs/vulkan-dynamic-state.md`, step 8).
 //!
-//! The monolithic pipeline of `vulkan::make` compiles a vertex shader and a
-//! pixel shader together, once per key. With every per-draw state dynamic the
-//! key is {VS, PS, rectangle stage, pass formats}, and the same VS appears in
-//! many keys. Here the four parts are separate objects, each made once for what
-//! it depends on, and a pipeline is their link:
-//!
-//! | part | depends on |
-//! |---|---|
-//! | vertex-input interface | the topology's class |
-//! | pre-rasterization shaders | the vertex shader, its integer attributes, and whether a rectangle stage completes it |
-//! | fragment shader | the pixel shader |
-//! | fragment-output interface | the pass's colour and depth formats |
-//!
-//! The shader parts depend on nothing a draw states, so `victory precompile`
-//! makes them ahead of a run ([`precompile`]) into the pipeline cache a run
-//! reads; the report's `gpl_*_cached` counters say how many a run found there.
+//! Each pipeline links up to four cached library parts: vertex-input interface
+//! (topology class), pre-rasterization shaders (VS/MS, integer attributes,
+//! rectangle stage), fragment shader (PS), and fragment-output interface (pass
+//! colour/depth formats). `victory precompile` warms the shader parts ahead of
+//! a run (`gpl_*_cached` counters).
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -477,11 +466,18 @@ fn gather(
         (pre, fragment)
     };
     let (vertex_input, pre) = made_pre?;
-    let fragment = made_fragment?;
-    // Its outputs against this pipeline's attachment formats (`super::output_kinds`); the
-    // dual-source variant's `mrt1` blends into target 0, not target 1.
+    let mut fragment = made_fragment?;
     if !dual {
-        super::output_kinds::check(ps.hash(), color);
+        if let Some(key) = super::output_kinds::mismatch_part_key(ps.hash(), color) {
+            fragment = part_for(mode, &FRAGMENT, key, || {
+                let mut t = fragment_translation(ps, false)?;
+                t.spirv = super::output_kinds::rewrite_module(ps.hash(), &t.spirv, color)?;
+                made("fragment-shader", ps.hash(), parts::fragment(device, layout, ps.hash(), &t))
+            })?;
+            super::output_kinds::note_rewritten_checked();
+        } else {
+            super::output_kinds::check(ps.hash(), color);
+        }
     }
     let formats: Vec<_> = color
         .iter()

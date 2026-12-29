@@ -119,23 +119,21 @@ fn stamp_hit_cache_matches_baseline_and_invalidates_on_fill_or_write_gen() {
     force_for_test(Some(true));
     let buf = vec![0u8; 4096];
     let table = buf.as_ptr() as u64;
-    crate::list::table_fill::note_count(table, 4);
     let before = crate::list::table_shared::counts_for_tests()[0];
-    set_fast::ensure_table_stamped(table);
+    set_fast::ensure_table_stamped_with(table, 1);
     let after_first = crate::list::table_shared::counts_for_tests()[0];
     // Second call with identical `(fg, write_gen, meaning_gen, keys_gen, frame)` hits `STAMP_HITS`
     // without touching `table_shared::lookup` (so `HITS` counter does not advance).
-    set_fast::ensure_table_stamped(table);
+    set_fast::ensure_table_stamped_with(table, 1);
     let after_second = crate::list::table_shared::counts_for_tests()[0];
     assert_eq!(after_second, after_first, "second call should hit StampHitCache");
     let _ = before;
 
-    // A write bump invalidates the cached table immediately.
+    // A write bump invalidates the cached table immediately (re-entering `table_shared::lookup`).
     crate::list::table_cache::bump_range(table, table + 32);
-    set_fast::ensure_table_stamped(table);
-    // And a refill (`table_fill::note_count`) invalidates too.
-    crate::list::table_fill::note_count(table, 4);
-    set_fast::ensure_table_stamped(table);
+    set_fast::ensure_table_stamped_with(table, 1);
+    // And a refill (`fg` increment) invalidates too.
+    set_fast::ensure_table_stamped_with(table, 2);
     set_fast::invalidate_tables();
 }
 

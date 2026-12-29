@@ -335,6 +335,7 @@ pub(crate) fn build_schedule(entries: &[Entry], bakes: usize) -> PrefetchSchedul
         } else {
             part_dups_avoided += 1;
             if let Some(h) = pix {
+                seen_pix.insert(h);
                 phase2_groups.entry(h).or_default().push(idx);
             } else {
                 phase2_ungrouped.push(idx);
