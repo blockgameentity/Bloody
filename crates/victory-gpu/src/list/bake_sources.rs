@@ -173,16 +173,57 @@ fn restamp_slots(slots: &[(u64, [u32; 3])], deadline: Instant) -> (usize, bool) 
     )
 }
 
+/// Returns the unique `(slot, words)` pairs whose source key is in `gone` and whose slot
+/// still holds `words`, preventing a late restamp from clobbering a slot the guest reused.
+fn filter_matching_gone_slots(
+    sources: &[Source],
+    gone: &FxHashSet<usize>,
+    mut current_slot: impl FnMut(u64) -> Option<([u32; 3], u32)>,
+) -> Vec<(u64, [u32; 3])> {
+    let mut seen_slots = FxHashSet::default();
+    let mut out = Vec::new();
+    for s in sources {
+        if gone.contains(&s.key)
+            && seen_slots.insert(s.slot)
+            && current_slot(s.slot).is_some_and(|(words, _)| words == s.words)
+        {
+            out.push((s.slot, s.words));
+        }
+    }
+    out
+}
+
+/// Decides whether source `key` should be checked against memory under the unique-source
+/// `unreported` cap (`limit`), ignoring duplicates and keeping dirty keys always eligible.
+fn should_refresh_source(
+    key: usize,
+    is_dirty: bool,
+    limit: usize,
+    seen: &mut FxHashSet<usize>,
+) -> bool {
+    if !seen.insert(key) {
+        return false;
+    }
+    is_dirty || seen.len() <= limit
+}
+
 /// Makes the images of `sources` that are older than their memory again.
 /// Returns `(old_count, done)`.
 pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool) {
+    static LOG_GONE: super::AtomicU64 = super::AtomicU64::new(0);
+    static LOG_UNREPORTED: super::AtomicU64 = super::AtomicU64::new(0);
     let mut seen = FxHashSet::default();
     let mut bytes = UNREPORTED_BYTES;
-    let mut gone = Vec::new();
+    let mut gone = FxHashSet::default();
     let mut old = 0;
     let mut timed_out = false;
-    for (i, s) in sources.iter().enumerate() {
-        if !seen.insert(s.key) || (i >= AGAIN && !crate::target::is_dirty(s.key)) {
+    for s in sources.iter() {
+        // Verify the descriptor slot still names `s.words` before recording `s.key` in `seen`
+        // so a reused slot neither triggers a stale remake nor shadows a live alias of `s.key`.
+        if !super::look(s.slot).is_some_and(|(words, _)| words == s.words) {
+            continue;
+        }
+        if !should_refresh_source(s.key, crate::target::is_dirty(s.key), AGAIN, &mut seen) {
             continue;
         }
         if Instant::now() >= deadline {
@@ -197,23 +238,38 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool
         }
         old += 1;
         tally::source_unreported.fetch_add(u64::from(unreported), Relaxed);
-        if tally::source_old.fetch_add(1, Relaxed) < LOGGED {
-            tracing::warn!(
+        tally::source_old.fetch_add(1, Relaxed);
+        if fresh == Fresh::Gone {
+            gone.insert(s.key);
+            if LOG_GONE.fetch_add(1, Relaxed) < LOGGED {
+                tracing::warn!(
+                    program = s.program, frame = crate::frame::current(), slot = format_args!("{:#x}", s.slot),
+                    memory = format_args!("{:#x}", s.at), placed = s.placed, unreported, ?fresh,
+                    "a bake's source had an image older than its memory: evicted and queued for restamp"
+                );
+            }
+        } else if unreported {
+            if LOG_UNREPORTED.fetch_add(1, Relaxed) < LOGGED {
+                tracing::warn!(
+                    program = s.program, frame = crate::frame::current(), slot = format_args!("{:#x}", s.slot),
+                    memory = format_args!("{:#x}", s.at), placed = s.placed, unreported, ?fresh,
+                    "a bake's source had an unreported write: made again in place before the bake"
+                );
+            }
+        } else {
+            tracing::debug!(
                 program = s.program, frame = crate::frame::current(), slot = format_args!("{:#x}", s.slot),
                 memory = format_args!("{:#x}", s.at), placed = s.placed, unreported, ?fresh,
-                "a bake's source had an image older than its memory: made again before the bake"
+                "a bake's source flushed its dirty quiet window in place before the bake"
             );
-        }
-        if fresh == Fresh::Gone {
-            gone.push(s.key);
         }
     }
     let done = if gone.is_empty() {
         true
     } else {
         // Their slots show the stand-in now. Stamped here: a slot of a root table is in no list of owners.
-        let slots: Vec<(u64, [u32; 3])> = sources.iter().filter(|s| gone.contains(&s.key)).map(|s| (s.slot, s.words)).collect();
-        restamp_slots(&slots, deadline).1
+        let slots = filter_matching_gone_slots(sources, &gone, super::look);
+        if slots.is_empty() { true } else { restamp_slots(&slots, deadline).1 }
     };
     (old, !timed_out && done)
 }
@@ -246,4 +302,76 @@ pub(super) fn in_tables(w: &Work) -> Vec<usize> {
     out.dedup();
     out.truncate(4);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_source(slot: u64, key: usize, words: [u32; 3]) -> Source {
+        Source {
+            slot,
+            key,
+            placed: false,
+            words,
+            program: "MSNC_VS_BakeDecorations",
+            shown: false,
+            at: 0,
+            len: None,
+            hash: None,
+        }
+    }
+
+    #[test]
+    fn gone_slots_skip_reused_slots_and_dedup() {
+        let live_w = [VIEW_TAG, 10, 1];
+        let old_w = [VIEW_TAG, 20, 1];
+        let new_w = [VIEW_TAG, 21, 1];
+        let sources = [
+            mk_source(0x1000, 1, live_w),
+            mk_source(0x1000, 1, live_w), // duplicate slot for same gone key
+            mk_source(0x2000, 2, old_w),  // guest overwrote this slot with new_w
+            mk_source(0x3000, 3, live_w), // key 3 is not gone
+        ];
+        let mut gone = FxHashSet::default();
+        gone.insert(1);
+        gone.insert(2);
+        let out = filter_matching_gone_slots(&sources, &gone, |slot| match slot {
+            0x1000 => Some((live_w, 0)),
+            0x2000 => Some((new_w, 7)),
+            _ => Some((live_w, 5)),
+        });
+        assert_eq!(out, vec![(0x1000, live_w)]);
+    }
+
+    #[test]
+    fn unique_source_budget_is_not_starved_by_aliased_slots() {
+        let mut seen = FxHashSet::default();
+        // 300 aliased descriptor slots pointing to only 2 unique texture keys.
+        for _ in 0..150 {
+            let _ = should_refresh_source(100, false, 4, &mut seen);
+            let _ = should_refresh_source(200, false, 4, &mut seen);
+        }
+        assert_eq!(seen.len(), 2);
+        // Unique keys 3 and 4 must still be checked for unreported writes.
+        assert!(should_refresh_source(300, false, 4, &mut seen));
+        assert!(should_refresh_source(400, false, 4, &mut seen));
+        // Past the unique cap, clean keys stop spending unreported hash budget while dirty keys still run.
+        assert!(!should_refresh_source(500, false, 4, &mut seen));
+        assert!(should_refresh_source(600, true, 4, &mut seen));
+    }
+
+    #[test]
+    fn duplicate_key_after_stale_slot_still_refreshes_live_alias() {
+        let old_w = [VIEW_TAG, 1, 1];
+        let new_w = [VIEW_TAG, 2, 1];
+        let mut slot_a = [VIEW_TAG, 99, 1, 0, 0, 0, 0, 0]; // overwritten
+        let mut slot_b = [VIEW_TAG, 1, 1, 0, 0, 0, 5, 0];  // still holds old_w
+        assert!(!super::super::look(slot_a.as_ptr() as u64).is_some_and(|(w, _)| w == old_w));
+        assert!(super::super::look(slot_b.as_ptr() as u64).is_some_and(|(w, _)| w == old_w));
+        assert_ne!(new_w, old_w);
+        // Keep buffers alive across assertions.
+        slot_a[0] = VIEW_TAG;
+        slot_b[0] = VIEW_TAG;
+    }
 }

@@ -122,18 +122,20 @@ impl Presenter {
         if window != self.size {
             self.rebuild(window.0, window.1)?;
         }
-        let reflex_pid = self.reflex.begin_frame(&self.device, self.swapchain.handle());
         let filter = self.blit_filter(source.format)?;
         let device = self.device.device().clone();
         let smooth = super::pacing_smooth_on()
             && super::smooth::nonblocking_mode(self.swapchain.present_mode());
-        let (began_wait, index, acquire_status) = if smooth {
+        let (reflex_pid, began_wait, index, acquire_status) = if smooth {
+            // Acquire before Reflex sleep/markers so dropped frames never sleep or leak unpaired markers.
             let Some((blocked, index, acquire_status)) = self.smooth_begin_frame(&device, window)?
             else {
                 return Ok(Status::NotReady);
             };
-            (blocked, index, acquire_status)
+            let pid = self.reflex.begin_frame(&self.device, self.swapchain.handle());
+            (pid, blocked, index, acquire_status)
         } else {
+            let pid = self.reflex.begin_frame(&self.device, self.swapchain.handle());
             // SAFETY: the fence is ours and its last signal is waited for here.
             unsafe { device.wait_for_fences(&[self.in_flight], true, u64::MAX) }
                 .map_err(|e| format!("vkWaitForFences: {e}"))?;
@@ -149,7 +151,7 @@ impl Presenter {
             // The semaphore this image's present waits on is free again only when that
             // present has released it.
             self.settle_present_fence(index)?;
-            (blocked, index, acquire_status)
+            (pid, blocked, index, acquire_status)
         };
         let blocked = began_wait;
         let Some(&buffer) = self.buffers.get(index) else {
@@ -201,7 +203,7 @@ impl Presenter {
         if smooth {
             drop(queue);
             self.reflex.poll_timings(&self.device, sc, reflex_pid);
-            return self.smooth_finish_frame(index, extras, acquire_status, began, blocked);
+            return self.smooth_finish_frame(index, extras, acquire_status, began, blocked, reflex_pid);
         }
         self.reflex
             .mark(&self.device, sc, reflex_pid, super::reflex::Marker::PresentStart);
@@ -233,10 +235,6 @@ impl Presenter {
         Ok(status)
     }
 
-    /// How long the host waits for the display to give an image back before the
-    /// frame is dropped. Long against a 60 Hz refresh, short against a stall.
-    const ACQUIRE_TIMEOUT: u64 = 250_000_000;
-
     /// The next image, owned by the host before this returns: acquired with a
     /// fence that is waited on here, so the frame's submission needs no wait on
     /// the display and a display that stops answering cannot freeze the queue.
@@ -246,6 +244,11 @@ impl Presenter {
         &mut self,
         device: &ash::Device,
     ) -> Result<Option<(usize, Status)>, String> {
+        let timeout = super::pacing_v3::acquire_timeout_ns(
+            self.swapchain.present_mode(),
+            0,
+            super::pacing_v3::present_144_v3_on(),
+        );
         for _ in 0..3 {
             if self.pending_acquire.is_none() {
                 // SAFETY: ours, and not in use (it was waited and reset below).
@@ -254,7 +257,7 @@ impl Presenter {
                 let (index, status) = self.swapchain.acquire_within(
                     vk::Semaphore::null(),
                     self.acquire_fence,
-                    Self::ACQUIRE_TIMEOUT,
+                    timeout,
                 )?;
                 match status {
                     Status::OutOfDate => {
@@ -268,9 +271,7 @@ impl Presenter {
                 }
             }
             // SAFETY: the fence is ours and was given to the acquire.
-            match unsafe {
-                device.wait_for_fences(&[self.acquire_fence], true, Self::ACQUIRE_TIMEOUT)
-            } {
+            match unsafe { device.wait_for_fences(&[self.acquire_fence], true, timeout) } {
                 Ok(()) => return Ok(self.pending_acquire.take()),
                 Err(vk::Result::TIMEOUT) => return Ok(None),
                 Err(e) => return Err(format!("vkWaitForFences (acquire): {e}")),
@@ -340,28 +341,16 @@ impl Presenter {
                 );
             }
         };
-        // What the title wrote into the image must be visible to the blit; the
-        // swapchain image is ours to overwrite.
-        pipe(
-            vk::PipelineStageFlags::ALL_COMMANDS,
-            vk::PipelineStageFlags::TRANSFER,
-            &[
-                barrier(
-                    source.image,
-                    source.layout,
-                    src_layout,
-                    vk::AccessFlags::MEMORY_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                ),
-                barrier(
-                    dst,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                ),
-            ],
-        );
+        let v3 = super::pacing_v3::present_144_v3_on();
+        let dst_barrier = barrier(dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+        let src_barrier = barrier(source.image, source.layout, src_layout, vk::AccessFlags::MEMORY_WRITE, vk::AccessFlags::TRANSFER_READ);
+        if v3 {
+            // Split dst transition out of ALL_COMMANDS so swapchain clear/copy does not wait on title work.
+            pipe(vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, &[dst_barrier]);
+            pipe(vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, &[src_barrier]);
+        } else {
+            pipe(vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::TRANSFER, &[src_barrier, dst_barrier]);
+        }
         if needs_clear(x, y, w, h, dw, dh) {
             let black = vk::ClearColorValue {
                 float32: [0.0, 0.0, 0.0, 1.0],
@@ -400,20 +389,21 @@ impl Presenter {
                         Some(crate::frame_warp::FrameWarpPass::new(std::sync::Arc::clone(&shared))?);
                 }
                 if let Some(pass) = self.frame_warp.as_mut() {
-                    warped = pass.record_into_swapchain(
-                        buffer,
-                        source.image,
-                        source.extent,
-                        src_layout,
-                        filter,
-                        dst,
-                        (x, y, w, h),
-                        shift_uv,
+                    let dst_fmt = self.swapchain.format().format;
+                    warped = pass.record_into_swapchain_with_format(
+                        buffer, source.image, source.extent, src_layout, filter, dst, dst_fmt, (x, y, w, h), shift_uv,
                     )?;
                 }
             }
         }
         if !warped {
+            if v3 && super::pacing_v3::can_direct_copy(source.format, self.swapchain.format().format, source.extent, (x, y, w, h), vk::Extent2D { width: dw, height: dh }, false) {
+                let copy = vk::ImageCopy::default()
+                    .src_subresource(layers()).dst_subresource(layers())
+                    .extent(vk::Extent3D { width: w, height: h, depth: 1 });
+                // SAFETY: matching format/extent, both images in TRANSFER layouts.
+                unsafe { device.cmd_copy_image(buffer, source.image, src_layout, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]); }
+            } else {
             let region = vk::ImageBlit::default()
                 .src_subresource(layers())
                 .src_offsets([
@@ -439,16 +429,17 @@ impl Presenter {
                 ]);
             // SAFETY: both images are in the layouts named, with the usages the
             // swapchain and the title's targets were created with.
-            unsafe {
-                device.cmd_blit_image(
-                    buffer,
-                    source.image,
-                    src_layout,
-                    dst,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                    filter,
-                );
+                unsafe {
+                    device.cmd_blit_image(
+                        buffer,
+                        source.image,
+                        src_layout,
+                        dst,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                        filter,
+                    );
+                }
             }
         }
         // The title's image goes back where it was and is free for its next

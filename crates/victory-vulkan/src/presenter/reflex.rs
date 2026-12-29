@@ -306,11 +306,7 @@ impl ReflexState {
         present_id: u64,
         marker: Marker,
     ) {
-        if present_id == 0 || !device.low_latency2_enabled() {
-            return;
-        }
-        device.set_latency_marker_nv(swapchain.as_raw(), present_id, marker as i32);
-        MARKERS.fetch_add(1, Relaxed);
+        mark_present(device, swapchain, present_id, marker);
     }
 
     /// Samples latest driver-reported PC latency timings periodically.
@@ -332,6 +328,21 @@ impl ReflexState {
         self.applied_swapchain = 0;
         self.applied_mode = None;
     }
+}
+
+/// Emits a `VK_NV_low_latency2` marker when `present_id != 0` and the device enabled the extension.
+#[inline]
+pub(super) fn mark_present(
+    device: &Device,
+    swapchain: vk::SwapchainKHR,
+    present_id: u64,
+    marker: Marker,
+) {
+    if present_id == 0 || !device.low_latency2_enabled() {
+        return;
+    }
+    device.set_latency_marker_nv(swapchain.as_raw(), present_id, marker as i32);
+    MARKERS.fetch_add(1, Relaxed);
 }
 
 #[cfg(test)]

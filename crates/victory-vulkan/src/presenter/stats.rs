@@ -36,6 +36,8 @@ pub struct Stats {
     blocked_ms: Vec<f32>,
     /// Time from the frame's start to its present returning, in ms.
     work_ms: Vec<f32>,
+    /// Overwrite cursor for the bounded rolling window (`VICTORY_PRESENT_144_V3=1`).
+    rolling_cursor: usize,
     started: Instant,
     last: Option<Instant>,
     published: Option<Instant>,
@@ -93,6 +95,7 @@ impl Stats {
             durations_ms: Vec::new(),
             blocked_ms: Vec::new(),
             work_ms: Vec::new(),
+            rolling_cursor: 0,
             started: Instant::now(),
             last: None,
             published: None,
@@ -102,15 +105,36 @@ impl Stats {
     /// A frame presented: `began` is when the call started and `blocked` the
     /// time it spent in the acquire.
     pub fn frame(&mut self, began: Instant, blocked: Duration) {
+        self.record_sample(began, blocked, super::pacing_v3::present_144_v3_on());
+    }
+
+    fn record_sample(&mut self, began: Instant, blocked: Duration, bounded: bool) {
         let now = Instant::now();
-        if let Some(last) = self.last {
-            self.durations_ms
-                .push(now.duration_since(last).as_secs_f32() * 1000.0);
+        let blocked_ms = blocked.as_secs_f32() * 1000.0;
+        let work_ms = now.duration_since(began).as_secs_f32() * 1000.0;
+        if bounded {
+            let cap = super::pacing_v3::STATS_WINDOW_CAP;
+            let cursor = self.rolling_cursor;
+            if let Some(last) = self.last {
+                super::pacing_v3::push_rolling(
+                    &mut self.durations_ms,
+                    now.duration_since(last).as_secs_f32() * 1000.0,
+                    cursor,
+                    cap,
+                );
+            }
+            super::pacing_v3::push_rolling(&mut self.blocked_ms, blocked_ms, cursor, cap);
+            super::pacing_v3::push_rolling(&mut self.work_ms, work_ms, cursor, cap);
+            self.rolling_cursor = (cursor + 1) % cap;
+        } else {
+            if let Some(last) = self.last {
+                self.durations_ms
+                    .push(now.duration_since(last).as_secs_f32() * 1000.0);
+            }
+            self.blocked_ms.push(blocked_ms);
+            self.work_ms.push(work_ms);
         }
         self.last = Some(now);
-        self.blocked_ms.push(blocked.as_secs_f32() * 1000.0);
-        self.work_ms
-            .push(now.duration_since(began).as_secs_f32() * 1000.0);
         self.frames += 1;
     }
 
@@ -219,5 +243,19 @@ mod tests {
         assert!(json.contains("\"present_mode\":\"FIFO\""), "{json}");
         assert!(json.contains("\"recreations\":1"), "{json}");
         assert!(json.contains("\"width\":1280"), "{json}");
+    }
+
+    #[test]
+    fn bounded_stats_window_caps_sample_arrays_at_300fps() {
+        let mut stats = Stats::new();
+        let now = Instant::now();
+        for _ in 0..(super::super::pacing_v3::STATS_WINDOW_CAP + 512) {
+            stats.record_sample(now, Duration::from_micros(3333), true);
+        }
+        let cap = super::super::pacing_v3::STATS_WINDOW_CAP;
+        assert_eq!(stats.durations_ms.len(), cap);
+        assert_eq!(stats.blocked_ms.len(), cap);
+        assert_eq!(stats.work_ms.len(), cap);
+        assert_eq!(stats.frames, (cap + 512) as u64);
     }
 }

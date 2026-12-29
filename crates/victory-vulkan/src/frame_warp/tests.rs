@@ -301,3 +301,34 @@ fn sharpen_ramps_smoothly_with_subpixel_shift_and_ignores_non_finite() {
     let full = input::sharpen_for_shift([1.0 / 3840.0, 0.0], ext);
     assert!((full - input::MAX_SHARPEN).abs() < 1e-6);
 }
+
+#[test]
+fn hdr10_fp16_and_sdr_zero_shift_bypass_and_no_wait_idle() {
+    clear_pending_delta();
+    let ext_4k = vk::Extent2D {
+        width: 3840,
+        height: 2160,
+    };
+    // Zero-delta bypass for HDR10, FP16, and SDR swapchains.
+    assert_eq!(sample_and_consume_uv(ext_4k), [0.0, 0.0]);
+    for fmt in [
+        vk::Format::A2B10G10R10_UNORM_PACK32,
+        vk::Format::R16G16B16A16_SFLOAT,
+    ] {
+        let selected = select_warp_format(fmt, true);
+        assert_eq!(selected, WarpFormat::Rgba16Float);
+        assert_eq!(selected.flags(), format::FLAG_HDR_HIGH_PRECISION);
+        assert_eq!(input::sharpen_for_shift([0.0, 0.0], [3840, 2160]), 0.0);
+    }
+    for fmt in [vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB] {
+        let selected = select_warp_format(fmt, true);
+        assert_eq!(selected, WarpFormat::Rgba8Unorm);
+        assert_eq!(selected.flags(), 0);
+        assert_eq!(input::sharpen_for_shift([0.0, 0.0], [3840, 2160]), 0.0);
+    }
+    // Compile-time/source invariant: FrameWarpPass must never stall the device or queue.
+    let src = include_str!("mod.rs");
+    assert!(!src.contains("device_wait_idle"));
+    assert!(!src.contains("queue_wait_idle"));
+    assert!(!src.contains("ALL_COMMANDS"));
+}

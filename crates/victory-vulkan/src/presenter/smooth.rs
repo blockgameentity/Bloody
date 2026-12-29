@@ -82,6 +82,8 @@ pub(super) struct PresentJob {
     pub index: u32,
     pub wait: vk::Semaphore,
     pub extras: PresentExtras,
+    pub reflex_swapchain: vk::SwapchainKHR,
+    pub reflex_pid: u64,
 }
 
 impl PresentJob {
@@ -91,8 +93,11 @@ impl PresentJob {
 
     fn execute(self) -> Result<Status, String> {
         let _queue = self.device.queue_access();
-        self.handle
-            .present_with(self.device.queue(), self.index, self.wait, self.extras)
+        super::reflex::mark_present(&self.device, self.reflex_swapchain, self.reflex_pid, super::reflex::Marker::PresentStart);
+        let res = self.handle
+            .present_with(self.device.queue(), self.index, self.wait, self.extras);
+        super::reflex::mark_present(&self.device, self.reflex_swapchain, self.reflex_pid, super::reflex::Marker::PresentEnd);
+        res
     }
 }
 
@@ -347,7 +352,9 @@ impl super::Presenter {
         if let Some(err) = fb_err {
             return Err(err);
         }
-        if smooth_pacing_v2_on() && self.smooth.has_queued_backlog(MAX_QUEUED_PRESENTS) {
+        let v3 = super::pacing_v3::present_144_v3_on();
+        let cap = if v3 { super::pacing_v3::backlog_cap(self.swapchain.present_mode(), self.swapchain.images().len()) } else { MAX_QUEUED_PRESENTS };
+        if (smooth_pacing_v2_on() || v3) && self.smooth.has_queued_backlog(cap) {
             self.smooth.note_dropped_backlog();
             self.stats.dropped += 1;
             self.stats.publish(self.size);
@@ -389,6 +396,7 @@ impl super::Presenter {
         acquire_status: Status,
         began: std::time::Instant,
         blocked: Duration,
+        reflex_pid: u64,
     ) -> Result<Status, String> {
         // Mark the fence busy before queueing so `try_settle_present_fence` never races the worker.
         self.present_queued(index);
@@ -398,6 +406,8 @@ impl super::Presenter {
             index: index as u32,
             wait: self.rendered[index],
             extras,
+            reflex_swapchain: self.swapchain.handle(),
+            reflex_pid,
         };
         let enqueued = self.smooth.enqueue(job);
         if !enqueued {

@@ -23,6 +23,7 @@ mod blit;
 mod capture;
 mod overlay;
 mod overlay_spv;
+mod pacing_v3;
 pub mod reflex;
 mod retire;
 mod smooth;
@@ -30,6 +31,7 @@ pub mod stats;
 mod stream;
 
 pub use blit::Source;
+pub use pacing_v3::{acquire_timeout_ns, backlog_cap, present_144_v3_on, target_frame_interval_ns};
 pub use retire::Switch;
 pub use smooth::pacing_smooth_on;
 
