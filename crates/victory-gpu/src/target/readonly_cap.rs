@@ -30,6 +30,8 @@ mod guard;
 mod pick;
 #[path = "readonly_cap_settings.rs"]
 mod settings;
+#[path = "rt_reuse.rs"]
+mod rt_reuse;
 
 #[cfg(test)]
 use settings::{parse_settings, parse_settings_full};
@@ -222,11 +224,13 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("residency.readonly_cap_skip_young".into(), SKIP_YOUNG.load(Relaxed)));
     out.push(("residency.readonly_cap_pinned_skipped".into(), SKIP_PINNED.load(Relaxed)));
     out.push(("residency.readonly_cap_skip_tiny".into(), SKIP_TINY.load(Relaxed)));
+    rt_reuse::fields(out);
 }
 
 /// Runs the cold read-only placed-texture cap sweep on a frame cooldown.
 /// Returns `(evicted_count, estimated_unique_freed_bytes)`.
 pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
+    rt_reuse::maintain(current_frame);
     let s = settings();
     let min_possible_age = MIN_AGE_PRESSURE_LOW_REOPEN.min(s.min_age_frames);
     if s.cap_bytes == 0 || current_frame == 0 || current_frame <= min_possible_age {

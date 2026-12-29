@@ -1,16 +1,5 @@
-//! Cold eviction of live binary-store-backed `VkPipeline`s and counters for
-//! Wave 19-D pipeline memory reclamation.
-//!
-//! When `VICTORY_PIPELINE_STORE=binary` is active, a live compute or linked
-//! graphics pipeline whose backing binary is already in the store can be
-//! evicted from NVIDIA driver host memory after staying unbound for
-//! `VICTORY_PIPELINE_COLD_EVICT_FRAMES` frames (default `600`; `0` disables)
-//! and at least `MIN_IDLE_MS` wall milliseconds. Eviction NEVER calls
-//! `vkDestroyPipeline` synchronously: the handle is retired through
-//! [`crate::remap::retire`], which holds it until the graphics queue is
-//! `MARGIN` submissions past the retire point and async compute has drained.
-//! If the title binds the pipeline again, the normal cache-miss path reloads
-//! it from the binary store.
+//! Cold eviction of binary-store-backed `VkPipeline`s via [`crate::remap::retire`].
+//! Reloads happen transparently from the store on rebind (`VICTORY_PIPELINE_STORE=binary`).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
@@ -18,8 +7,27 @@ use std::time::Instant;
 
 use victory_vulkan::pipeline::Pipeline;
 
+mod budget_v2;
 mod pressure;
 mod sweeper;
+
+/// Cached `VICTORY_MEM_BUDGET_V2` switch (default off; `1|on|true`).
+#[inline]
+pub(crate) fn mem_budget_v2() -> bool {
+    budget_v2::enabled()
+}
+
+/// Returns latched `(world_entered_frame, world_entered_ms)` once in world.
+pub(crate) fn world_entered_info() -> Option<(u64, u64)> {
+    let (wf, wm) = world_entered(crate::frame::current(), now_ms(), super::bg_world::world_now());
+    (wf != 0).then_some((wf, wm))
+}
+
+/// Monotonic milliseconds since first call, plus 1 (shared across budget modules).
+#[inline]
+pub(crate) fn monotonic_ms() -> u64 {
+    now_ms()
+}
 
 /// Slot lifecycle states for evictable pipeline slots (compute and graphics).
 pub(super) const STATE_EMPTY: u8 = 0;
@@ -120,14 +128,18 @@ fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("pipeline.cold_destroyed".to_owned(), DESTROYED.load(Relaxed)));
     out.push(("pipeline.cold_evict_pressure_sweeps".to_owned(), PRESSURE_SWEEPS.load(Relaxed)));
     out.push(("pipeline.cold_evict_trims".to_owned(), TRIMS.load(Relaxed)));
+    budget_v2::fields(out);
 }
 
-/// `VICTORY_PIPELINE_KEEP_USED` (default on, `=0` = a used graphics pipeline that idles is dropped too): dropping one
-/// loses the draws of its next use while it is made again (w289: 905 dropped, 547 made again, 1,738 graphics binds of
-/// nothing). Used compute pipelines always stay (`compute_slot`).
+/// `VICTORY_PIPELINE_KEEP_USED` (default on; `=0` = a used graphics pipeline that idles is dropped too;
+/// under `VICTORY_MEM_BUDGET_V2=1`, defaults off unless explicitly set non-`0`). Dropping one loses the
+/// draws of its next use while it is reloaded from the binary store. Used compute pipelines always stay.
 pub(super) fn keep_used() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_KEEP_USED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PIPELINE_KEEP_USED").ok();
+        budget_v2::keep_used_from(raw.as_deref(), budget_v2::enabled())
+    })
 }
 
 #[inline]
@@ -362,6 +374,12 @@ impl Policy {
         if reload_count >= MAX_RELOADS_BEFORE_PIN {
             return false;
         }
+        if ever_bound
+            && budget_v2::enabled()
+            && budget_v2::is_boot_only_cold(self, last_frame, last_ms, reload_count)
+        {
+            return true;
+        }
         let mult = 1u64 << reload_count;
         if ever_bound {
             is_cold(
@@ -537,6 +555,12 @@ fn sweep(now_frame: u64) {
         pressure_frames(),
         pressure_idle_ms(),
     );
+    let policy = if budget_v2::enabled() {
+        budget_v2::note_sweep();
+        budget_v2::apply_policy(policy)
+    } else {
+        policy
+    };
     if policy.under_pressure {
         PRESSURE_SWEEPS.fetch_add(1, Relaxed);
     }

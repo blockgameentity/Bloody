@@ -33,6 +33,17 @@ fn settings_default_disable_and_validate() {
 
     let overflow = parse_settings(Some("18446744073709551615"), None);
     assert_eq!(overflow.cap_bytes, DEFAULT_CAP_MIB << 20);
+
+    // VICTORY_MEM_BUDGET_V2 tightens default cap/age while honoring explicit overrides.
+    let v2 = settings::parse_settings_with_v2(None, None, None, None, true);
+    assert_eq!(v2.cap_bytes, settings::V2_DEFAULT_CAP_MIB << 20);
+    assert_eq!(v2.max_cap_bytes, settings::V2_DEFAULT_MAX_CAP_MIB << 20);
+    assert_eq!(v2.min_age_frames, settings::V2_DEFAULT_MIN_AGE_FRAMES);
+    assert!(v2.thrash_guard);
+    let v2_override = settings::parse_settings_with_v2(Some("3072"), Some("4096"), Some("500"), Some("1"), true);
+    assert_eq!(v2_override.cap_bytes, 3072 << 20);
+    assert_eq!(v2_override.max_cap_bytes, 4096 << 20);
+    assert_eq!(v2_override.min_age_frames, 500);
 }
 
 #[test]
