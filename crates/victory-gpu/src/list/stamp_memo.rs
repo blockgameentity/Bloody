@@ -171,6 +171,7 @@ pub(super) fn clear() {
     prefetch::clear_handoff();
     shared::clear();
     address::clear_unowned_cache();
+    super::table_shared::coalesce_v6::clear_here();
     for w in &UNINDEXED {
         w.store(0, Relaxed);
     }
@@ -349,10 +350,14 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
                     });
                 }
                 if shared::enabled()
-                    && (!super::table_stamp_v2::v5::enabled()
-                        || !shared::matches_current(m.words, now, m.frees, m.epochs, m.dev, m.size, m.full))
+                    && super::table_shared::coalesce_v6::should_put_shared(m.words, now, m.frees, m.epochs, m.size, m.full, m.dev)
                 {
-                    shared::put(&m);
+                    if !super::table_stamp_v2::v5::enabled()
+                        || !shared::matches_current(m.words, now, m.frees, m.epochs, m.dev, m.size, m.full)
+                    {
+                        shared::put(&m);
+                    }
+                    super::table_shared::coalesce_v6::note_shared_sent(m.words, now, m.frees, m.epochs, m.size, m.full, m.dev);
                 }
                 count(C::Refreshed);
             } else if let Some(theirs) = frame_share::adopt(&m, now) {
@@ -367,10 +372,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
                 return None;
             }
         }
-        super::table_shared::note_texture(k0, m.volatile);
-        if k1 != 0 {
-            super::table_shared::note_texture(k1, m.volatile);
-        }
+        super::table_shared::coalesce_v6::note_texture_pair_known(k0, m.epochs[0], k1, m.epochs[1], m.volatile);
     }
     let since = super::stamp_index::epoch();
     let mut size = m.size;

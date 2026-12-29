@@ -31,6 +31,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
+#[path = "stamp_coalesce_v6.rs"]
+pub(in crate::list) mod coalesce_v6;
+
 #[path = "table_shared_wide.rs"]
 mod wide;
 
@@ -528,7 +531,7 @@ fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), MissKind> {
             return Err(MissKind::Frame);
         }
         for t in &e.tex {
-            crate::target::touch(t.key);
+            coalesce_v6::touch_coalesced(t.key, t.epoch, frame);
         }
         e.frame = frame;
     }
@@ -652,6 +655,8 @@ pub(super) struct Miss {
     noted: Option<Option<u64>>,
     /// Leaves no entry: the title may still be writing the table (`stamp_late`).
     once: bool,
+    /// `table_fill::record_at` fetched by `lookup` (reused on inline `stamp_miss` when V6 is on).
+    fill_rec: Option<Option<(u64, u64)>>,
 }
 
 impl Miss {
@@ -678,8 +683,18 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
         register_counters();
         REGISTERED.store(true, Ordering::Relaxed);
     }
-    let fg = super::table_fill::fill_gen_at(table);
+    let v6 = coalesce_v6::enabled();
+    let fill_rec = if v6 { Some(super::table_fill::record_at(table)) } else { None };
+    let fg = match fill_rec {
+        Some(r) => r.map(|(fg, _)| fg),
+        None => super::table_fill::fill_gen_at(table),
+    };
     let hooked = fg.is_some();
+    if v6 && let Some(fg_val) = fg && coalesce_v6::table_hit(table, fg_val, frame) {
+        HITS.add(1);
+        FILL_HITS.add(1);
+        return Lookup::Done;
+    }
     // The filled tables' own array answers in as few lines as the Blood level (w335: 1,482 hits of 15.8M probes there).
     let blood = !super::table_store::recent_on() || super::table_shared_blood::admit_first();
     let wide_hit = if victory_vulkan::pipeline::root_dispatch_fast() || super::table_stamp_v2::v5::enabled() {
@@ -703,6 +718,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     if let super::table_store::Found::Entry(mut e, fill_gen, home) = found {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
         let fast = fill_gen != 0;
+        let kg_before = if v6 && fast { keys_generation() } else { 0 };
         let res = if fast {
             check_fast(&mut e, fill_gen, fg, table, frame)
         } else {
@@ -721,6 +737,9 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
                 }
                 if e.frame != frame_before || e.meaning_gen != gen_before {
                     super::table_store::refresh(table, home, &e);
+                }
+                if v6 && fast {
+                    coalesce_v6::table_put(table, fill_gen, e.len, e.meaning_gen, kg_before, e.frame, e.tex.iter().any(|t| t.volatile));
                 }
                 if fast && e.tex.len() <= super::table_shared_blood::MOST_TEXTURES {
                     if blood {
@@ -762,7 +781,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     } else {
         MISS_NEW.add(1);
     }
-    Lookup::Stamp(Miss { max_opt, prev, late: false, noted: None, once: false })
+    Lookup::Stamp(Miss { max_opt, prev, late: false, noted: None, once: false, fill_rec })
 }
 
 struct RecordGuard;
@@ -789,7 +808,7 @@ impl Drop for RecordGuard {
 /// and the generations now, whichever thread this is, so a table the title rewrote since is stamped as it is.
 /// `false`: left alone, the title filled it again ([`Miss::late_of`]).
 pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) -> bool {
-    let Miss { max_opt, prev, late, noted, once } = miss;
+    let Miss { max_opt, prev, late, noted, once, fill_rec: cached_fill } = miss;
     // A stamp that waited in a queue (`stamp_defer`) neither uses nor leaves slot digests: the title may fill the table
     // while it runs, and a digest read from a slot that is not stamped yet (a write whose bump has not come) would
     // make a later stamp leave that slot alone (found by `stamp_defer_tests`: 8 of 25 streams).
@@ -806,7 +825,13 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) -> bool {
         PrevState::None => (None, None),
     };
     let had_prev = partial_prev.is_some();
-    let fill_rec = super::table_fill::record_at(table);
+    let fill_rec = match cached_fill {
+        Some(r) if !late && noted.is_none() => {
+            coalesce_v6::note_fill_rec_reused();
+            r
+        }
+        _ => super::table_fill::record_at(table),
+    };
     // Filled again since the caller looked: an entry made now could hold for slots the title has yet to write.
     if noted.is_some_and(|n| super::stamp_late::refilled(n, fill_rec.map(|(fg, _)| fg))) {
         UNCACHED.add(1);
@@ -1094,6 +1119,7 @@ mod slot_tests;
 #[cfg(test)]
 pub(super) fn clear_wide_here() {
     wide::clear_here();
+    coalesce_v6::clear_all();
 }
 
 /// Hits, new, content and meaning misses (tests of the store read them).

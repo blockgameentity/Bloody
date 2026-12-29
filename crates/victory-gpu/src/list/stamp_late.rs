@@ -151,7 +151,15 @@ pub(crate) fn ensure(table: u64) {
     if table < 0x10000 {
         return;
     }
-    let refused = match queue::push(table, super::table_fill::fill_gen_at(table)) {
+    let fg = super::table_fill::fill_gen_at(table);
+    if table_shared::coalesce_v6::enabled()
+        && let Some(fg_val) = fg
+        && table_shared::coalesce_v6::table_hit(table, fg_val, crate::frame::current())
+    {
+        table_shared::coalesce_v6::note_late_coalesced();
+        return;
+    }
+    let refused = match queue::push(table, fg) {
         Ok(()) => return,
         Err(refused) => refused,
     };
