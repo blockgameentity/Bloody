@@ -147,6 +147,7 @@ fn finish(
     super::compute_slim_v2::apply(&mut spirv);
     super::pbr_slim::apply(&mut spirv);
     super::rt_shadow_slim::apply(&mut spirv);
+    super::shadowmask_loop_opt::apply(stage, &mut spirv);
     super::rt_gi_slim::apply(&mut spirv);
     super::mesh_gbuf_4k_slim::apply(stage, &mut spirv, protected);
     super::reg_sink_mesh::apply(stage, &mut spirv);

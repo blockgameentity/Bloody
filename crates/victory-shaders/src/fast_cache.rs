@@ -369,6 +369,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_PBR_SLIM",
     // `1`: shadowmask/BVH-skinning exact bperm/med3/nonneg-SMax/fclamp folds, same-block ballot/broadcastFirst CSE, Function-local fwd/DSE, and local pure GVN (`emitter/rt_shadow_slim.rs`).
     "VICTORY_RT_SHADOW_SLIM",
+    // `1`: shadowmask struct-OpPhi SROA, const-composite folding, PSB vector load narrowing, cross-block Function-var DSE+fwd, and exact boolean factoring (`emitter/shadowmask_loop_opt.rs`).
+    "VICTORY_SHADOWMASK_LOOP_OPT",
     // `1`: ray-query & GI pass: hit-diamond collapse, single-arm diamond fusion, mutation-checked OpRayQueryGet* CSE, cap-break merge, IMul/UMul pairing, shared LogicalAnd tail factoring, and RT-aware pure DCE (`emitter/rt_gi_slim.rs`).
     "VICTORY_RT_GI_SLIM",
     // `1`: interproc nonneg SMax/UMin, sel-sub-smax reuse, bitcast collapse, nested Select/FAbs/guard-range folds, and sibling LCA hoist (`emitter/mesh_gbuf_4k_slim.rs`).
