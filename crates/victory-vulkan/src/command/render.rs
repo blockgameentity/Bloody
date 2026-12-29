@@ -298,14 +298,16 @@ impl CommandBuffer<'_> {
         if viewports.is_empty() {
             return;
         }
-        // What is in force, once: a viewport of zero area, or one the draw's
-        // clip positions all fall outside, is a picture that does not appear
-        // with every other number right.
+        // Warn (up to 4) only on degenerate/invalid viewports; debug-log normal ones.
         {
             use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::warn!(viewports = ?viewports, "a viewport is set");
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let bad = viewports.iter().any(|v| !v.x.is_finite() || !v.y.is_finite() || !v.width.is_finite() || !v.height.is_finite() || v.width <= 0.0 || v.height == 0.0 || !(0.0..=1.0).contains(&v.min_depth) || !(0.0..=1.0).contains(&v.max_depth));
+            if bad && WARNED.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(viewports = ?viewports, "degenerate viewport set");
+            } else if !bad && SEEN.load(Ordering::Relaxed) < 4 && SEEN.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::debug!(viewports = ?viewports, "a viewport is set");
             }
         }
         if super::state_cache::enabled()
@@ -337,15 +339,19 @@ impl CommandBuffer<'_> {
 
     /// Sets scissor rectangles, from index 0.
     pub fn set_scissor(&self, scissors: &[vk::Rect2D]) {
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::warn!(scissors = ?scissors, "a scissor is set");
-            }
-        }
         if scissors.is_empty() {
             return;
+        }
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static WARNED: AtomicU64 = AtomicU64::new(0);
+            static SEEN: AtomicU64 = AtomicU64::new(0);
+            let bad = scissors.iter().any(|s| s.offset.x < 0 || s.offset.y < 0 || s.extent.width == 0 || s.extent.height == 0);
+            if bad && WARNED.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(scissors = ?scissors, "degenerate scissor set");
+            } else if !bad && SEEN.load(Ordering::Relaxed) < 4 && SEEN.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::debug!(scissors = ?scissors, "a scissor is set");
+            }
         }
         if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_scissor(scissors) {
             return;
