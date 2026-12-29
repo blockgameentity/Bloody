@@ -75,29 +75,27 @@ pub(crate) fn enabled() -> bool {
 const HINT_ENABLED: u8 = 1;
 const HINT_RANGES: u8 = 2;
 const HINT_INIT: u8 = 4;
+const HINT_DISJOINT_ELIDE: u8 = 8;
+const HINT_DISJOINT_V2: u8 = 16;
 
-/// Cached bitmask of [`enabled`] (`HINT_ENABLED`) and `barrier_ranges::mode() != Off` (`HINT_RANGES`).
+/// Cached bitmask of [`enabled`], `barrier_ranges::mode() != Off`, and `disjoint` flags.
 #[inline]
 fn hint_mode() -> u8 {
     static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let m = MODE.load(std::sync::atomic::Ordering::Relaxed);
-    if m != 0 {
-        return m;
-    }
+    if m != 0 { return m; }
     init_hint_mode(&MODE)
 }
 
 #[cold]
 fn init_hint_mode(cell: &std::sync::atomic::AtomicU8) -> u8 {
     let mut m = HINT_INIT;
-    if enabled() {
-        m |= HINT_ENABLED;
-    }
-    if victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off
-        || victory_vulkan::barrier_ranges::disjoint_elide_enabled()
-    {
-        m |= HINT_RANGES;
-    }
+    if enabled() { m |= HINT_ENABLED; }
+    let elide = victory_vulkan::barrier_ranges::disjoint_elide_enabled();
+    let v2 = victory_vulkan::barrier_ranges::disjoint_v2_enabled();
+    if elide { m |= HINT_DISJOINT_ELIDE; }
+    if v2 { m |= HINT_DISJOINT_V2; }
+    if victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off || elide { m |= HINT_RANGES; }
     cell.store(m, std::sync::atomic::Ordering::Relaxed);
     m
 }
@@ -124,23 +122,15 @@ fn bound_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PRECISE_BOUND").is_ok_and(|v| v != "0") || std::env::var_os("VICTORY_PRECISE_BOUND").is_none())
 }
 
-/// The class of a compute container (its first compute program).
+/// A compute container's class (`Class::Heap` / `root_uav: true` if unparsable).
 pub(crate) fn classify(container: &[u8]) -> Info {
     use victory_shader::native::{ResourceType, RootType};
-    // Anything unparsed: unknown, and it may write through a root address.
     let all = Info { class: Class::Heap, root_uav: true };
     let Ok(c) = victory_shader::Container::parse(container) else { return all };
     let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return all };
     let Ok(programs) = victory_shader::native::native_programs(part.data) else { return all };
-    let Some(p) = programs.iter().find(|p| p.stage == victory_shader::native::HwStage::Cs) else {
-        return all;
-    };
-    // A UAV that is neither a descriptor-table entry nor a heap entry (a root address, anything
-    // else a root signature holds) is not bounded by a descriptor.
-    let root_uav = p
-        .used
-        .iter()
-        .filter(|u| u.kind == ResourceType::Uav)
+    let Some(p) = programs.iter().find(|p| p.stage == victory_shader::native::HwStage::Cs) else { return all };
+    let root_uav = p.used.iter().filter(|u| u.kind == ResourceType::Uav)
         .any(|u| !matches!(u.root, RootType::Table | RootType::ResourceHeap));
     if heap_unknown() && p.layout.iter().any(|l| l.root == RootType::ResourceHeap) {
         return Info { class: Class::Heap, root_uav };
@@ -153,9 +143,7 @@ pub(crate) fn classify(container: &[u8]) -> Info {
             RootType::Table => u.table_offset_dwords / 8 < SCAN_VIEWS,
             _ => false,
         };
-        if !reachable {
-            return Info { class: deep::class(p), root_uav };
-        }
+        if !reachable { return Info { class: deep::class(p), root_uav }; }
     }
     Info { class: if any { Class::Roots } else { Class::None }, root_uav }
 }
@@ -163,10 +151,25 @@ pub(crate) fn classify(container: &[u8]) -> Info {
 const BOUND_SHARDS: usize = 64;
 
 #[repr(align(128))]
-struct BoundShard(Mutex<Option<FxHashMap<usize, Bound>>>);
+struct BoundShard {
+    map: Mutex<Option<FxHashMap<usize, Bound>>>,
+    version: std::sync::atomic::AtomicU64,
+}
+
+impl BoundShard {
+    const fn new() -> Self {
+        Self { map: Mutex::new(None), version: std::sync::atomic::AtomicU64::new(0) }
+    }
+}
 
 static CLASSES: Mutex<Option<FxHashMap<String, Info>>> = Mutex::new(None);
-static BOUND: [BoundShard; BOUND_SHARDS] = [const { BoundShard(Mutex::new(None)) }; BOUND_SHARDS];
+static BOUND: [BoundShard; BOUND_SHARDS] = [const { BoundShard::new() }; BOUND_SHARDS];
+type BoundTlsEntry = (usize, u64, Info, crate::dispatch_access::Prog);
+const EMPTY_BOUND_TLS: BoundTlsEntry = (0, u64::MAX, Info { class: Class::Heap, root_uav: true }, crate::dispatch_access::Prog::UNRESOLVABLE);
+
+thread_local! {
+    static BOUND_TLS: std::cell::Cell<[BoundTlsEntry; 16]> = const { std::cell::Cell::new([EMPTY_BOUND_TLS; 16]) };
+}
 /// Per program hash: `[heap_bounded, heap_unknown, unresolved_bounded, unresolved_unknown]`.
 type ByHash = FxHashMap<Arc<str>, [u64; 4]>;
 
@@ -179,9 +182,31 @@ static BY_HASH: [HashShard; Sharded::SHARDS] = [const { HashShard(Mutex::new(Non
 static UNKNOWN_HASH: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("?"));
 
 #[inline]
+fn bound_slot(list: usize) -> &'static BoundShard {
+    &BOUND[((list as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize]
+}
+
+#[inline]
 fn bound_shard(list: usize) -> &'static Mutex<Option<FxHashMap<usize, Bound>>> {
-    let h = (list as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    &BOUND[(h >> 58) as usize].0
+    &bound_slot(list).map
+}
+
+#[inline]
+fn cached_bound(list: usize) -> (Info, crate::dispatch_access::Prog) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let shard = bound_slot(list);
+    let idx = (((list as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 60) as usize;
+    let ver = shard.version.load(Acquire);
+    let mut cache = BOUND_TLS.get();
+    let e = cache[idx];
+    if e.0 == list && e.1 == ver && list != 0 { return (e.2, e.3); }
+    let guard = shard.map.lock();
+    let ver = shard.version.load(Relaxed);
+    let val = guard.as_ref().and_then(|m| m.get(&list).map(|(i, _, p)| (*i, *p))).unwrap_or((EMPTY_BOUND_TLS.2, EMPTY_BOUND_TLS.3));
+    drop(guard);
+    cache[idx] = (list, ver, val.0, val.1);
+    BOUND_TLS.set(cache);
+    val
 }
 
 /// Hashes listed in the counters (the programs with the most unknown write sets).
@@ -196,24 +221,13 @@ static BOUNDED: Sharded = Sharded::new();
 static ARGS_FREE: Sharded = Sharded::new();
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    for (name, v) in [
-        ("dispatch_hint.no_uav", &NONE),
-        ("dispatch_hint.known", &KNOWN),
-        ("dispatch_hint.unresolved", &UNRESOLVED),
-        ("dispatch_hint.heap", &HEAP),
-        ("dispatch_hint.args", &ARGS),
-        ("dispatch_hint.bounded", &BOUNDED),
-        ("dispatch_hint.args_not_in_uav", &ARGS_FREE),
-    ] {
+    for (name, v) in [("dispatch_hint.no_uav", &NONE), ("dispatch_hint.known", &KNOWN), ("dispatch_hint.unresolved", &UNRESOLVED), ("dispatch_hint.heap", &HEAP), ("dispatch_hint.args", &ARGS), ("dispatch_hint.bounded", &BOUNDED), ("dispatch_hint.args_not_in_uav", &ARGS_FREE)] {
         out.push((name.to_owned(), v.get()));
     }
     deep::fields(out);
     crate::dispatch_access::fields(out);
     let (n, saturated, bufs, textures) = crate::uav_memory::stats();
-    out.push(("uav_memory.intervals".to_owned(), n as u64));
-    out.push(("uav_memory.saturated".to_owned(), u64::from(saturated)));
-    out.push(("uav_memory.buffer_uavs".to_owned(), bufs));
-    out.push(("uav_memory.texture_uavs".to_owned(), textures));
+    out.extend([("uav_memory.intervals".to_owned(), n as u64), ("uav_memory.saturated".to_owned(), u64::from(saturated)), ("uav_memory.buffer_uavs".to_owned(), bufs), ("uav_memory.texture_uavs".to_owned(), textures)]);
     // The programs behind `heap` / `unresolved`, the most unknown first, then the most bounded.
     let mut sums = ByHash::default();
     for shard in &BY_HASH {
@@ -237,62 +251,48 @@ pub(crate) type Bound = (Info, Arc<str>, crate::dispatch_access::Prog);
 
 pub(crate) fn bind_parts(hash: &Arc<str>, container: &[u8]) -> Option<Bound> {
     let mode = hint_mode();
-    if mode == HINT_INIT {
-        return None;
-    }
+    if mode == HINT_INIT { return None; }
     static ONCE: Once = Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    let info = *CLASSES
-        .lock()
-        .get_or_insert_with(Default::default)
-        .entry(hash.to_string())
-        .or_insert_with(|| classify(container));
-    let prog = if (mode & HINT_RANGES) == 0 {
-        crate::dispatch_access::Prog::UNRESOLVABLE
-    } else {
-        crate::dispatch_access::program(hash, container)
-    };
+    let info = *CLASSES.lock().get_or_insert_with(Default::default).entry(hash.to_string()).or_insert_with(|| classify(container));
+    let prog = if (mode & HINT_RANGES) == 0 { crate::dispatch_access::Prog::UNRESOLVABLE } else { crate::dispatch_access::program(hash, container) };
     Some((info, Arc::clone(hash), prog))
 }
 
 /// [`set_pipeline`] with [`bind_parts`] already made: one map insert, no allocation.
 pub(crate) fn set_bound(list: usize, parts: &Bound) {
-    bound_shard(list).lock().get_or_insert_with(Default::default).insert(list, parts.clone());
+    let shard = bound_slot(list);
+    let mut guard = shard.map.lock();
+    guard.get_or_insert_with(Default::default).insert(list, parts.clone());
+    shard.version.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-/// [`set_bound`], skipping the `Arc<str>` clone/drop when `list` already holds the same parts.
+/// [`set_bound`], skipping the `Arc<str>` clone/drop and version bump when `list` already holds the same parts.
 pub(crate) fn set_bound_fast(list: usize, parts: &Bound) {
-    let mut guard = bound_shard(list).lock();
+    let shard = bound_slot(list);
+    let mut guard = shard.map.lock();
     let map = guard.get_or_insert_with(Default::default);
     if let Some(cur) = map.get(&list)
-        && cur.0 == parts.0
-        && Arc::ptr_eq(&cur.1, &parts.1)
-        && cur.2 == parts.2
+        && cur.0 == parts.0 && Arc::ptr_eq(&cur.1, &parts.1) && cur.2 == parts.2
     {
         return;
     }
     map.insert(list, parts.clone());
+    shard.version.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// A compute pipeline was bound on `list`.
 pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     let mode = hint_mode();
-    if mode == HINT_INIT {
-        return;
-    }
+    if mode == HINT_INIT { return; }
     static ONCE: Once = Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    let info = *CLASSES
-        .lock()
-        .get_or_insert_with(Default::default)
-        .entry(hash.to_owned())
-        .or_insert_with(|| classify(container));
-    let prog = if (mode & HINT_RANGES) == 0 {
-        crate::dispatch_access::Prog::UNRESOLVABLE
-    } else {
-        crate::dispatch_access::program(hash, container)
-    };
-    bound_shard(list).lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
+    let info = *CLASSES.lock().get_or_insert_with(Default::default).entry(hash.to_owned()).or_insert_with(|| classify(container));
+    let prog = if (mode & HINT_RANGES) == 0 { crate::dispatch_access::Prog::UNRESOLVABLE } else { crate::dispatch_access::program(hash, container) };
+    let shard = bound_slot(list);
+    let mut guard = shard.map.lock();
+    guard.get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
+    shard.version.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 const BY_HASH_FLUSH: u64 = 64;
@@ -309,9 +309,7 @@ fn flush_hash_entry(hash: Arc<str>, counts: [u64; 4]) {
     let mut shard = BY_HASH[Sharded::shard_index()].0.lock();
     let map = shard.get_or_insert_with(Default::default);
     if let Some(c) = map.get_mut(&*hash) {
-        for (dst, src) in c.iter_mut().zip(counts) {
-            *dst += src;
-        }
+        for (dst, src) in c.iter_mut().zip(counts) { *dst += src; }
     } else {
         map.insert(hash, counts);
     }
@@ -320,10 +318,7 @@ fn flush_hash_entry(hash: Arc<str>, counts: [u64; 4]) {
 #[cold]
 fn bump_hash(list: usize, hash: Option<Arc<str>>, k: usize) {
     let hash = hash.unwrap_or_else(|| {
-        bound_shard(list)
-            .lock()
-            .as_ref()
-            .and_then(|m| m.get(&list).map(|(_, h, _)| Arc::clone(h)))
+        bound_shard(list).lock().as_ref().and_then(|m| m.get(&list).map(|(_, h, _)| Arc::clone(h)))
             .unwrap_or_else(|| Arc::clone(&UNKNOWN_HASH))
     });
     if victory_vulkan::pipeline::root_dispatch_fast() {
@@ -331,11 +326,7 @@ fn bump_hash(list: usize, hash: Option<Arc<str>>, k: usize) {
             let mut buf = cell.borrow_mut();
             if let Some((i, (_, counts))) = buf.iter_mut().enumerate().find(|(_, (h, _))| Arc::ptr_eq(h, &hash) || **h == *hash) {
                 counts[k] += 1;
-                if counts[k] >= BY_HASH_FLUSH {
-                    let (h, c) = buf.swap_remove(i);
-                    return Some((h, c));
-                }
-                return None;
+                return (counts[k] >= BY_HASH_FLUSH).then(|| buf.swap_remove(i));
             }
             let mut counts = [0u64; 4];
             counts[k] = 1;
@@ -347,18 +338,12 @@ fn bump_hash(list: usize, hash: Option<Arc<str>>, k: usize) {
             buf.push((hash, counts));
             None
         });
-        if let Some((h, c)) = flush {
-            flush_hash_entry(h, c);
-        }
+        if let Some((h, c)) = flush { flush_hash_entry(h, c); }
         return;
     }
     let mut shard = BY_HASH[Sharded::shard_index()].0.lock();
     let map = shard.get_or_insert_with(Default::default);
-    if let Some(c) = map.get_mut(&*hash) {
-        c[k] += 1;
-    } else {
-        map.entry(hash).or_default()[k] += 1;
-    }
+    if let Some(c) = map.get_mut(&*hash) { c[k] += 1; } else { map.entry(hash).or_default()[k] += 1; }
 }
 
 /// Checks `BY_HASH_LOCAL` by pointer while holding `bound_shard` (never locks `BY_HASH`).
@@ -376,83 +361,116 @@ fn try_bump_hash_local(hash: &Arc<str>, k: usize) -> (bool, Option<(Arc<str>, [u
     })
 }
 
+static READ_ONLY_ALL: LazyLock<victory_vulkan::barrier_ranges::Access> =
+    LazyLock::new(victory_vulkan::barrier_ranges::Access::read_only_all);
+
+#[inline]
+fn lean_ranges_access(list: usize, mode: u8, args: Option<u64>) -> Option<victory_vulkan::barrier_ranges::Access> {
+    let (_, prog) = cached_bound(list);
+    let (elide, v2) = ((mode & HINT_DISJOINT_ELIDE) != 0, (mode & HINT_DISJOINT_V2) != 0);
+    if elide && !v2 && prog.read_only && prog.heap_reads {
+        return Some(READ_ONLY_ALL.clone());
+    }
+    prog.can_resolve(elide, v2).then(|| crate::dispatch_access::access(list, prog, args)).flatten()
+}
+
+/// Fast-path hint for `VICTORY_EI_DISPATCH_V2=1`: uses the lock-free versioned `BoundShard`
+/// TLS cache and cached `HINT_DISJOINT_*` bits on the `HINT_RANGES`-only lean path.
+pub(crate) fn hint_v2(list: usize, args: Option<u64>, _roots_dirty: bool) -> Option<Command> {
+    let mode = hint_mode();
+    if mode & (HINT_ENABLED | HINT_RANGES) == HINT_RANGES && crate::list::dispatch_lean::enabled() {
+        let access = lean_ranges_access(list, mode, args);
+        return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
+    }
+    hint(list, args)
+}
+
+/// Derives `Access` for an indirect dispatch reading 12 bytes at `arg_addr` from `base` (resolved
+/// with `args = None`). Shares `base.writes` unconditionally and `base.reads` when covered.
+#[inline]
+pub(crate) fn with_args_access(base: &victory_vulkan::barrier_ranges::Access, arg_addr: u64) -> victory_vulkan::barrier_ranges::Access {
+    use victory_vulkan::barrier_ranges::Access;
+    if base.reads_unknown { return base.clone(); }
+    let (a_start, a_end) = (arg_addr, arg_addr.saturating_add(12));
+    let reads = &*base.reads;
+    if reads.is_empty() { return Access { reads: Arc::from([(a_start, a_end - a_start)]), writes: Arc::clone(&base.writes), reads_unknown: false }; }
+    let idx = reads.partition_point(|&(s, _)| s <= a_start);
+    if idx > 0 && a_end <= reads[idx - 1].0.saturating_add(reads[idx - 1].1) { return base.clone(); }
+    let (mut lo, mut m_start, mut m_end) = (idx, a_start, a_end);
+    if lo > 0 && m_start <= reads[lo - 1].0.saturating_add(reads[lo - 1].1) {
+        lo -= 1;
+        m_start = reads[lo].0;
+        m_end = m_end.max(reads[lo].0.saturating_add(reads[lo].1));
+    }
+    let mut hi = idx;
+    while hi < reads.len() && reads[hi].0 <= m_end {
+        m_end = m_end.max(reads[hi].0.saturating_add(reads[hi].1));
+        hi += 1;
+    }
+    let mut merged: smallvec::SmallVec<[Range; 16]> = smallvec::SmallVec::with_capacity(reads.len() - (hi - lo) + 1);
+    merged.extend_from_slice(&reads[..lo]);
+    merged.push((m_start, m_end - m_start));
+    merged.extend_from_slice(&reads[hi..]);
+    Access { reads: Arc::from(merged.as_slice()), writes: Arc::clone(&base.writes), reads_unknown: false }
+}
+
+/// Coalesced hints for a multi-dispatch indirect run (`VICTORY_EI_DISPATCH_V2=1`): resolves
+/// `BoundShard` and root-table `Access` once, then splices each command's `(arg_addr, 12)`.
+pub(crate) fn hint_run_v2(list: usize, address: u64, stride: u32, max: u32, out: &mut smallvec::SmallVec<[Option<Command>; 4]>) {
+    let mode = hint_mode();
+    if mode & (HINT_ENABLED | HINT_RANGES) != HINT_RANGES || !crate::list::dispatch_lean::enabled() {
+        out.extend((0..max).map(|i| hint(list, Some(address + u64::from(i) * u64::from(stride)))));
+        return;
+    }
+    let base = lean_ranges_access(list, mode, None);
+    out.extend((0..max).map(|i| {
+        let arg = address + u64::from(i) * u64::from(stride);
+        Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: Some((arg, 12)), args_in_uav: true, access: base.as_ref().map(|b| with_args_access(b, arg)) }))
+    }));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_bound_for_test(list: usize) {
+    let shard = bound_slot(list);
+    let mut guard = shard.map.lock();
+    if let Some(m) = guard.as_mut() { m.remove(&list); }
+    shard.version.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
 pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     let mode = hint_mode();
-    if mode == HINT_INIT {
-        return None;
+    if mode == HINT_INIT { return None; }
+    if mode & (HINT_ENABLED | HINT_RANGES) == HINT_RANGES && crate::list::dispatch_lean::enabled() {
+        let prog = bound_shard(list).lock().as_ref().and_then(|m| m.get(&list).map(|(_, _, p)| *p)).unwrap_or(crate::dispatch_access::Prog::UNRESOLVABLE);
+        let access = prog.can_resolve((mode & HINT_DISJOINT_ELIDE) != 0, (mode & HINT_DISJOINT_V2) != 0).then(|| crate::dispatch_access::access(list, prog, args)).flatten();
+        return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
     }
-    if mode == (HINT_INIT | HINT_RANGES) && crate::list::dispatch_lean::enabled() {
-        let prog = bound_shard(list)
-            .lock()
-            .as_ref()
-            .and_then(|m| m.get(&list).map(|(_, _, prog)| *prog))
-            .unwrap_or(crate::dispatch_access::Prog::UNRESOLVABLE);
-        let can_resolve = prog.can_resolve(victory_vulkan::barrier_ranges::disjoint_elide_enabled(), victory_vulkan::barrier_ranges::disjoint_v2_enabled());
-        let access = can_resolve.then(|| crate::dispatch_access::access(list, prog, args)).flatten();
-        return Some(Command::DispatchHint(DispatchHint {
-            writes: WriteSet::Unknown,
-            args: args.map(|a| (a, 12)),
-            args_in_uav: true,
-            access,
-        }));
-    }
-    let fast = victory_vulkan::pipeline::root_dispatch_fast();
-    let bounded_cfg = bound_on();
-    // Clone `hash` only for `Class::Heap` and a refused `Class::Deep` (which record into `BY_HASH`); `Class::Roots`
-    // only needs it on the rare unresolved path, avoiding atomic refcount traffic on ~73% of dispatches.
-    // Under `VICTORY_ROOT_DISPATCH_FAST=1`, `Class::Heap` bumps the per-thread buffer by pointer to skip `Arc::clone` too.
-    let mut heap_bumped = false;
-    let mut flush_pending: Option<(Arc<str>, [u64; 4])> = None;
-    let (info, prog, hash) = bound_shard(list)
-        .lock()
-        .as_ref()
-        .and_then(|m| {
-            m.get(&list).map(|(info, h, prog)| {
-                let hash = if fast && matches!(info.class, Class::Heap) && (mode & HINT_ENABLED) != 0 {
-                    let k = usize::from(!(!info.root_uav && bounded_cfg));
-                    let (hit, flush, miss_clone) = try_bump_hash_local(h, k);
-                    heap_bumped = hit;
-                    flush_pending = flush;
-                    miss_clone
-                } else {
-                    matches!(info.class, Class::Heap | Class::Deep(_)).then(|| Arc::clone(h))
-                };
-                (*info, *prog, hash)
-            })
+    let (fast, bounded_cfg) = (victory_vulkan::pipeline::root_dispatch_fast(), bound_on());
+    let (mut heap_bumped, mut flush_pending) = (false, None);
+    let (info, prog, hash) = bound_shard(list).lock().as_ref().and_then(|m| {
+        m.get(&list).map(|(info, h, prog)| {
+            let hash = if fast && matches!(info.class, Class::Heap) && (mode & HINT_ENABLED) != 0 {
+                let (hit, flush, miss) = try_bump_hash_local(h, usize::from(!(!info.root_uav && bounded_cfg)));
+                heap_bumped = hit;
+                flush_pending = flush;
+                miss
+            } else {
+                matches!(info.class, Class::Heap | Class::Deep(_)).then(|| Arc::clone(h))
+            };
+            (*info, *prog, hash)
         })
-        .unwrap_or_else(|| {
-            (
-                Info { class: Class::Heap, root_uav: true },
-                crate::dispatch_access::Prog::UNRESOLVABLE,
-                Some(Arc::clone(&UNKNOWN_HASH)),
-            )
-        });
-    if let Some((h, c)) = flush_pending {
-        flush_hash_entry(h, c);
-    }
-    // `VICTORY_BARRIER_RANGES` alone (the clamp is not in `precise`): nobody reads the write set.
-    let access = ((mode & HINT_RANGES) != 0)
-        .then(|| crate::dispatch_access::access(list, prog, args))
-        .flatten();
+    }).unwrap_or_else(|| (Info { class: Class::Heap, root_uav: true }, crate::dispatch_access::Prog::UNRESOLVABLE, Some(Arc::clone(&UNKNOWN_HASH))));
+    if let Some((h, c)) = flush_pending { flush_hash_entry(h, c); }
+    let access = ((mode & HINT_RANGES) != 0).then(|| crate::dispatch_access::access(list, prog, args)).flatten();
     if (mode & HINT_ENABLED) == 0 {
         return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
     }
-    // No UAV is a root address: whatever the scan misses is memory a descriptor names.
     let bounded = !info.root_uav && bounded_cfg;
-    let deep = match info.class {
-        Class::Deep(proof) => deep::writes(list, proof),
-        _ => None,
-    };
+    let deep = match info.class { Class::Deep(proof) => deep::writes(list, proof), _ => None };
     let writes = match (info.class, deep) {
-        (_, Some(ranges)) => {
-            KNOWN.add(1);
-            WriteSet::Deep(ranges)
-        }
-        (Class::None, None) => {
-            NONE.add(1);
-            WriteSet::Known(Arc::clone(&EMPTY_RANGES))
-        }
+        (_, Some(ranges)) => { KNOWN.add(1); WriteSet::Deep(ranges) }
+        (Class::None, None) => { NONE.add(1); WriteSet::Known(Arc::clone(&EMPTY_RANGES)) }
         (Class::Heap | Class::Deep(_), None) => {
             HEAP.add(1);
             if bounded {
@@ -511,8 +529,6 @@ mod tests {
 
     #[test]
     fn an_unbound_list_is_unknown_not_empty() {
-        // With hints off nothing is made; with them on (`precise`, the default since 2026-12-19) a list
-        // nothing was bound on is a heap writer with a root UAV: its write set is Unknown, never empty.
         match hint(0x1234, Some(0x40)) {
             None => assert!(!enabled()),
             Some(Command::DispatchHint(h)) => assert!(matches!(h.writes, WriteSet::Unknown)),
@@ -522,13 +538,9 @@ mod tests {
 
     #[test]
     fn arc_ranges_reuses_empty_singleton_and_copies_non_empty() {
-        let a = arc_ranges(&[]);
-        let b = arc_ranges(&[]);
-        assert!(a.is_empty());
-        assert!(Arc::ptr_eq(&a, &b));
-        assert!(Arc::ptr_eq(&a, &*EMPTY_RANGES));
-        let c = arc_ranges(&[(0x1000, 0x200), (0x3000, 0x400)]);
-        assert_eq!(&*c, &[(0x1000, 0x200), (0x3000, 0x400)]);
+        let (a, b) = (arc_ranges(&[]), arc_ranges(&[]));
+        assert!(a.is_empty() && Arc::ptr_eq(&a, &b) && Arc::ptr_eq(&a, &*EMPTY_RANGES));
+        assert_eq!(&*arc_ranges(&[(0x1000, 0x200), (0x3000, 0x400)]), &[(0x1000, 0x200), (0x3000, 0x400)]);
     }
 
     #[test]
@@ -536,23 +548,15 @@ mod tests {
         let m = hint_mode();
         assert_ne!(m & HINT_INIT, 0);
         assert_eq!((m & HINT_ENABLED) != 0, enabled());
-        assert_eq!(
-            (m & HINT_RANGES) != 0,
-            victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off
-                || victory_vulkan::barrier_ranges::disjoint_elide_enabled()
-        );
+        assert_eq!((m & HINT_RANGES) != 0, victory_vulkan::barrier_ranges::active_mode() != victory_vulkan::barrier_ranges::Mode::Off || victory_vulkan::barrier_ranges::disjoint_elide_enabled());
     }
 
     #[test]
     fn bound_class_hints_match_write_sets_and_reuse_empty_arc() {
         let _serial = crate::test_serial::lock();
-        if !enabled() {
-            return;
-        }
+        if !enabled() { return; }
         let prog = crate::dispatch_access::Prog::UNRESOLVABLE;
-        let list_none = 0x7f10usize;
-        let list_roots = 0x7f11usize;
-        let list_heap = 0x7f12usize;
+        let (list_none, list_roots, list_heap) = (0x7f10usize, 0x7f11usize, 0x7f12usize);
         let b = crate::resource::test_buffer(0x4000) as usize;
         let mut mem = vec![0u8; 18 * 32];
         let base = (mem.as_mut_ptr() as u64 + 31) & !31;
@@ -563,36 +567,21 @@ mod tests {
         set_bound(list_none, &(Info { class: Class::None, root_uav: false }, Arc::from("test_none"), prog));
         set_bound(list_roots, &(Info { class: Class::Roots, root_uav: false }, Arc::from("test_roots"), prog));
         set_bound(list_heap, &(Info { class: Class::Heap, root_uav: false }, Arc::from("test_heap"), prog));
-
-        if let Some(Command::DispatchHint(h)) = hint(list_none, None) {
-            match h.writes {
-                WriteSet::Known(r) => assert!(Arc::ptr_eq(&r, &*EMPTY_RANGES)),
-                other => panic!("expected empty Known for Class::None, got {other:?}"),
-            }
-        } else {
-            panic!("expected DispatchHint for Class::None");
+        match hint(list_none, None) {
+            Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Known(r), .. })) => assert!(Arc::ptr_eq(&r, &*EMPTY_RANGES)),
+            _ => panic!("unexpected Class::None hint"),
         }
-        if let Some(Command::DispatchHint(h)) = hint(list_roots, None) {
-            match h.writes {
-                WriteSet::Known(r) => assert_eq!(&*r, expected.as_slice()),
-                other => panic!("expected Known for Class::Roots, got {other:?}"),
-            }
-        } else {
-            panic!("expected DispatchHint for Class::Roots");
+        match hint(list_roots, None) {
+            Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Known(r), .. })) => assert_eq!(&*r, expected.as_slice()),
+            _ => panic!("unexpected Class::Roots hint"),
         }
-        if let Some(Command::DispatchHint(h)) = hint(list_heap, None) {
-            match h.writes {
-                WriteSet::Heap(r) if bound_on() => assert_eq!(&*r, expected.as_slice()),
-                WriteSet::Unknown if !bound_on() => {}
-                other => panic!("unexpected WriteSet for Class::Heap: {other:?}"),
-            }
-        } else {
-            panic!("expected DispatchHint for Class::Heap");
+        match hint(list_heap, None) {
+            Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Heap(r), .. })) if bound_on() => assert_eq!(&*r, expected.as_slice()),
+            Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, .. })) if !bound_on() => {}
+            _ => panic!("unexpected Class::Heap hint"),
         }
         for l in [list_none, list_roots, list_heap] {
-            if let Some(m) = bound_shard(l).lock().as_mut() {
-                m.remove(&l);
-            }
+            clear_bound_for_test(l);
             crate::list::roots::clear_list(l as crate::object::This);
         }
     }

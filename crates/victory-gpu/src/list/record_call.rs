@@ -1,6 +1,9 @@
 use super::{This, record};
 use victory_vulkan::stream::Command;
 
+#[path = "record_call_v2.rs"]
+pub(crate) mod v2;
+
 /// `Draw(vertices, instances, first, first_instance)`.
 pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     crate::screen::note_draw();
@@ -79,6 +82,9 @@ pub(super) fn draw_indexed(
 
 /// `Dispatch(x, y, z)`.
 pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    if v2::enabled() {
+        return v2::dispatch(this, x, y, z);
+    }
     if crate::compute_hooks::dead(this as usize) {
         return;
     }
@@ -132,6 +138,9 @@ pub(super) fn push_dispatch_indirect_run(
     stride: u32,
     max: u32,
 ) {
+    if v2::enabled() {
+        return v2::push_dispatch_indirect_run(this, sets, buf, base_offset, address, stride, max);
+    }
     use victory_vulkan::stream::handles::buffer;
     let off_of = |i: u32| u64::from(i) * u64::from(stride);
     // Before the lock: a hint walks the root tables, under locks of its own.
@@ -187,42 +196,56 @@ pub(super) fn execute_indirect(
             .saturating_mul(u64::from(stride))
             .saturating_add(min_bytes)
     };
-    // Must run even when `!vram_tiles::owns`: `keep_whole` calls `vram_shadow::check_view` first.
-    crate::phys::vram_tiles::keep_whole(address, needed);
-    if crate::phys::vram_shadow::audit::consumers_active() {
-        crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
-    }
-    super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
-    let Some(args) = crate::resource::device_span_for(address, needed) else {
-        return false;
-    };
-    if args.1 % 4 != 0 || args.2 < needed {
-        return false;
-    }
-    let count_span = match counter {
-        Some(addr) => {
-            let reused = if super::roots::ei_flush_fast_enabled()
-                && !crate::phys::vram_tiles::coherent::observing()
-            {
-                super::roots::reuse_count_span(address, needed, args, addr)
-            } else {
-                None
-            };
-            let span = match reused {
-                Some(s) => s,
-                None => {
-                    let Some(span) = crate::resource::device_span_for(addr, 4) else {
-                        return false;
-                    };
-                    if span.1 % 4 != 0 || span.2 < 4 {
-                        return false;
-                    }
-                    span
-                }
-            };
-            Some(span)
+    let v2_on = v2::enabled();
+    let (args, count_span) = if v2_on {
+        if crate::phys::vram_shadow::audit::consumers_active() {
+            crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
         }
-        None => None,
+        let Some(pair) = v2::resolve_spans(address, needed, counter) else {
+            super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
+            return false;
+        };
+        super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
+        pair
+    } else {
+        // Must run even when `!vram_tiles::owns`: `keep_whole` calls `vram_shadow::check_view` first.
+        crate::phys::vram_tiles::keep_whole(address, needed);
+        if crate::phys::vram_shadow::audit::consumers_active() {
+            crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
+        }
+        super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
+        let Some(args) = crate::resource::device_span_for(address, needed) else {
+            return false;
+        };
+        if args.1 % 4 != 0 || args.2 < needed {
+            return false;
+        }
+        let count_span = match counter {
+            Some(addr) => {
+                let reused = if super::roots::ei_flush_fast_enabled()
+                    && !crate::phys::vram_tiles::coherent::observing()
+                {
+                    super::roots::reuse_count_span(address, needed, args, addr)
+                } else {
+                    None
+                };
+                let span = match reused {
+                    Some(s) => s,
+                    None => {
+                        let Some(span) = crate::resource::device_span_for(addr, 4) else {
+                            return false;
+                        };
+                        if span.1 % 4 != 0 || span.2 < 4 {
+                            return false;
+                        }
+                        span
+                    }
+                };
+                Some(span)
+            }
+            None => None,
+        };
+        (args, count_span)
     };
     // A command of a run of dispatches is one record; every other kind names its first record only.
     let records = if matches!(kind, 2 | 105) { max } else { 1 };
@@ -291,6 +314,10 @@ pub(super) fn execute_indirect(
             true
         }
         2 | 105 => {
+            if v2_on {
+                v2::execute_indirect_dispatch(this, address, stride, max, args);
+                return true;
+            }
             let sets = super::state::flush_roots_cmd(this, true);
             super::ei_phase::mark(super::ei_phase::Phase::Flush);
             victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
