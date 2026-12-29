@@ -303,6 +303,9 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
     // Another thread's stamp of this record (`stamp_memo_shared`): taken into this thread's level.
     let found = found.or_else(|| {
         let m = if shared::enabled() { shared::get(key)? } else { return None };
+        if m.keys[0] != 0 && m.frame == crate::frame::current() {
+            super::table_shared::coalesce_v6::note_shared_sent(m.words, m.frame, m.frees, m.epochs, m.size, m.full, m.dev);
+        }
         let s = if use_blood { 0 } else { get_set() };
         l1_put(s, m);
         count(C::Shared);
@@ -335,7 +338,23 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
         if m.frame != now {
             // The first stamp of a frame touches the texture (residency); only one the CPU may
             // rewrite, or with a remake pending, has to go the whole way.
-            if refresh_frame(&m) {
+            let refreshed = {
+                #[cfg(test)]
+                {
+                    if TEST_REFRESH.with(Cell::get).is_some() || TEST_TOUCH.with(Cell::get).is_some() {
+                        refresh_frame(&m)
+                    } else {
+                        super::table_shared::coalesce_v6::refresh_keys_coalesced(m.volatile, m.keys, m.epochs, now)
+                            .unwrap_or_else(|| refresh_frame(&m))
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    super::table_shared::coalesce_v6::refresh_keys_coalesced(m.volatile, m.keys, m.epochs, now)
+                        .unwrap_or_else(|| refresh_frame(&m))
+                }
+            };
+            if refreshed {
                 m.frame = now;
                 if use_blood {
                     blood::update_frame(w, m.words, now);
@@ -363,6 +382,7 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
             } else if let Some(theirs) = frame_share::adopt(&m, now) {
                 // Another thread went the whole way this frame.
                 m = theirs;
+                super::table_shared::coalesce_v6::note_shared_sent(m.words, now, m.frees, m.epochs, m.size, m.full, m.dev);
                 let s = if use_blood { 0 } else { get_set() };
                 l1_put(s, m);
                 w = 0;

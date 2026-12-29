@@ -64,7 +64,7 @@ const C_SHARED_SENT: usize = 7;
 const C_LATE_COALESCED: usize = 8;
 const C_RECENT_FAST_PUT: usize = 9;
 
-const COUNT_FLUSH_AT: u32 = 64;
+const COUNT_FLUSH_AT: u32 = 16;
 
 const COUNT_NAMES: [&str; N_COUNTS] = [
     "frame_table_hit",
@@ -360,6 +360,33 @@ pub(super) fn touch_coalesced(key: usize, epoch: u32, frame: u64) -> bool {
     ok
 }
 
+/// Coalesced `stamp_memo::refresh_keys`: returns `None` when V6 is disabled so callers fall back
+/// to `policy::refresh_keys` verbatim. When V6 is enabled, preserves the exact `!volatile` and
+/// `!is_remake_pending` guards and coalesces `target::touch` across duplicate texture keys within
+/// `(frame, epoch)` (unlocking `touch_hit` across `stamp_memo.frame_refresh`).
+#[inline]
+pub(in crate::list) fn refresh_keys_coalesced(
+    volatile: bool,
+    keys: [usize; 2],
+    epochs: [u32; 2],
+    frame: u64,
+) -> Option<bool> {
+    if !enabled() || volatile {
+        return None;
+    }
+    if keys.iter().any(|&k| k != 0 && crate::target::is_remake_pending(k)) {
+        return Some(false);
+    }
+    if keys[1] != 0 {
+        let _ = touch_coalesced(keys[0], epochs[0], frame);
+        Some(touch_coalesced(keys[1], epochs[1], frame))
+    } else if keys[0] != 0 {
+        Some(touch_coalesced(keys[0], epochs[0], frame))
+    } else {
+        Some(false)
+    }
+}
+
 /// Fused recording of `(k0, e0)` and optional `(k1, e1)` under one `RECORDING` check and one
 /// `USED` borrow, reusing epochs already verified by `stamp_memo::hit`.
 /// Falls back to exact `super::note_texture` when `V6` is disabled.
@@ -489,3 +516,7 @@ pub(in crate::list) fn counters_snapshot() -> [u64; N_COUNTS] {
 #[cfg(test)]
 #[path = "stamp_coalesce_v6_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stamp_coalesce_v6_vol_tests.rs"]
+mod vol_tests;

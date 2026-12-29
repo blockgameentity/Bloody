@@ -680,7 +680,27 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
         let renew_frame = |h: &StampHot, c: &StampCold, cur_frame: u64| {
             let keys = [c.key0 as usize, c.key1 as usize];
             let volatile = (h.flags & FLAG_VOLATILE) != 0;
-            if super::refresh_keys(volatile, keys) {
+            let refreshed = {
+                #[cfg(test)]
+                {
+                    if super::TEST_REFRESH.with(Cell::get).is_some() || super::TEST_TOUCH.with(Cell::get).is_some() {
+                        super::refresh_keys(volatile, keys)
+                    } else {
+                        super::super::table_shared::coalesce_v6::refresh_keys_coalesced(
+                            volatile, keys, [h.epoch0, h.epoch1], cur_frame,
+                        )
+                        .unwrap_or_else(|| super::refresh_keys(volatile, keys))
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    super::super::table_shared::coalesce_v6::refresh_keys_coalesced(
+                        volatile, keys, [h.epoch0, h.epoch1], cur_frame,
+                    )
+                    .unwrap_or_else(|| super::refresh_keys(volatile, keys))
+                }
+            };
+            if refreshed {
                 FrameRenewal::Refresh
             } else if super::frame_share::matches_shared_raw(
                 [h.key as u32, (h.key >> 32) as u32], cur_frame, h.frees, keys,
@@ -728,12 +748,26 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
                     table.set_hot_frame(slot, ctx.params.cur_frame);
                     if shared_on && let Some((h, c)) = table.get_hot_cold(slot) {
                         let key = [h.key as u32, (h.key >> 32) as u32];
-                        if !v5 || !super::shared::matches_current(key, ctx.params.cur_frame, h.frees, [h.epoch0, h.epoch1], h.dev, h.size, c.full) {
-                            super::shared::put(&decode(h, c));
+                        let epochs = [h.epoch0, h.epoch1];
+                        if super::super::table_shared::coalesce_v6::should_put_shared(
+                            key, ctx.params.cur_frame, h.frees, epochs, h.size, c.full, h.dev,
+                        ) {
+                            if !v5 || !super::shared::matches_current(key, ctx.params.cur_frame, h.frees, epochs, h.dev, h.size, c.full) {
+                                super::shared::put(&decode(h, c));
+                            }
+                            super::super::table_shared::coalesce_v6::note_shared_sent(
+                                key, ctx.params.cur_frame, h.frees, epochs, h.size, c.full, h.dev,
+                            );
                         }
                     }
                 } else if (entry & RENEW_FRAME_SHARED) != 0 {
                     table.set_hot_frame(slot, ctx.params.cur_frame);
+                    if shared_on && let Some((h, c)) = table.get_hot_cold(slot) {
+                        let key = [h.key as u32, (h.key >> 32) as u32];
+                        super::super::table_shared::coalesce_v6::note_shared_sent(
+                            key, ctx.params.cur_frame, h.frees, [h.epoch0, h.epoch1], h.size, c.full, h.dev,
+                        );
+                    }
                 }
             }
         }

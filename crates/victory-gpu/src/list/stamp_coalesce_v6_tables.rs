@@ -22,6 +22,7 @@ pub(super) const TABLE_WAYS: usize = 2;
 pub(super) const TABLE_LEN: usize = TABLE_SETS * TABLE_WAYS;
 
 const FLAG_READABLE: u8 = 1;
+const FLAG_VOLATILE: u8 = 2;
 
 pub(super) type Gens = (u64, u64, u64, u64);
 
@@ -114,17 +115,31 @@ fn evict_entry(table: u64, set: usize) {
     });
 }
 
-/// Hooked-only convenience check (keeps `stamp_late::ensure` call site intact).
+/// Hooked-only non-volatile convenience check (keeps `stamp_late::ensure` conservative).
 #[inline]
 pub(in crate::list) fn table_hit(table: u64, fg: u64, frame: u64) -> bool {
-    fg != 0 && matches!(table_hit_any(table, Some(fg), frame), TableHit::Hit)
+    if fg == 0 || !enabled() || table < 0x10000 {
+        return false;
+    }
+    let set = table_set(table);
+    let is_volatile = TLS.with(|cell| {
+        let guard = cell.borrow();
+        let Some(state) = guard.as_deref() else {
+            return false;
+        };
+        (state.table_tags[set] == table && (state.tables[set].flags & FLAG_VOLATILE) != 0)
+            || (state.table_tags[set + 1] == table && (state.tables[set + 1].flags & FLAG_VOLATILE) != 0)
+    });
+    !is_volatile && matches!(table_hit_any(table, Some(fg), frame), TableHit::Hit)
 }
 
 /// Probes the V6 frame-local table-hit cache for either a hooked (`fg = Some(fg)`) or
 /// non-hooked (`fg = None`) table.
 ///
 /// Soundness:
-/// - Volatile entries are never admitted.
+/// - Volatile entries (`FLAG_VOLATILE`) are admitted ONLY for same-frame hits (`e.frame == frame`),
+///   matching `table_shared::validate` and `table_shared_wide::unmoved` verbatim: on `frame + 1`
+///   they miss and fall through to the full frame check / restamp.
 /// - Every hit verifies `frame`, `meaning_gen`, and `keys_gen`.
 /// - Hooked entries (`e.fill_gen != 0`) additionally verify `fg == Some(e.fill_gen)` and
 ///   `write_gen_for(table, len * 32) == e.write_gen`.
@@ -240,11 +255,13 @@ pub(super) fn table_put(
     });
 }
 
-/// Inserts a settled, non-volatile hooked OR non-hooked entry into the V6 frame-local cache.
+/// Inserts a settled hooked OR non-hooked entry into the V6 frame-local cache.
+/// Volatile entries are tagged with `FLAG_VOLATILE` so `table_hit_any` serves same-frame
+/// repeat binds (matching `wide::unmoved` / `table_shared::validate`), while `table_hit`
+/// (used by `stamp_late`) continues to reject volatile entries.
 #[inline]
 pub(in crate::list) fn table_put_any(p: TablePut) {
     if !enabled()
-        || p.has_volatile
         || p.len == 0
         || p.table < 0x10000
         || (p.fill_gen == 0 && p.hash == 0)
@@ -252,10 +269,13 @@ pub(in crate::list) fn table_put_any(p: TablePut) {
     {
         return;
     }
-    let (readable, flags) = match p.readable {
+    let (readable, mut flags) = match p.readable {
         Some(g) => (g, FLAG_READABLE),
         None => ((0, 0, 0, 0), 0),
     };
+    if p.has_volatile {
+        flags |= FLAG_VOLATILE;
+    }
     let entry = TableEntry {
         fill_gen: p.fill_gen >> 32,
         hash: p.hash,

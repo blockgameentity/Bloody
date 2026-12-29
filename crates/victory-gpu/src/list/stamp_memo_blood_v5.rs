@@ -20,10 +20,40 @@ use victory_blood::stamp_v5::V5InlineCaches;
 
 use super::super::{address, retired};
 
+#[path = "stamp_memo_blood_v5_rust.rs"]
+mod rust_fast;
+
 #[cfg(test)]
 thread_local! {
     /// Tests: `Some(on)` overrides `VICTORY_BLOOD_STAMP_V5` on this thread.
     pub(in crate::list) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Tests: `Some(on)` overrides `VICTORY_STAMP_MEMO_RUST_V5` on this thread.
+    pub(in crate::list) static TEST_RUST_V5: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether the inlined const-generic Rust v5 scanner is enabled (`VICTORY_STAMP_MEMO_RUST_V5=1`,
+/// default OFF until pinned-core A/B confirms a win over Blood v5).
+#[inline]
+pub(in crate::list) fn rust_v5_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RUST_V5.with(Cell::get) {
+        return on;
+    }
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_rust_v5(&ON),
+    }
+}
+
+#[cold]
+fn init_rust_v5(slot: &AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_STAMP_MEMO_RUST_V5")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
 }
 
 #[inline]
@@ -137,13 +167,24 @@ where
                                 unowned_granule_ptr,
                                 promote_seen_ptr,
                             };
-                            unsafe {
-                                victory_blood::stamp_v5::scan_v5_kernel_raw(
-                                    table, frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
-                                    tb_ptr, tb_len, table_words_ptr, n_slots, params, out_slow_ptr,
-                                    out_slow_cap, out_tex_ptr, out_tex_cap, out_renew_ptr, out_renew_cap,
-                                    skip_done, &caches, use_reval, use_frame, retire_scoped_on, &mut cb_buf,
-                                )
+                            if rust_v5_enabled() {
+                                unsafe {
+                                    rust_fast::scan_v5_rust_raw(
+                                        table, frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                                        tb_ptr, tb_len, table_words_ptr, n_slots, params, out_slow_ptr,
+                                        out_slow_cap, out_tex_ptr, out_tex_cap, out_renew_ptr, out_renew_cap,
+                                        skip_done, &caches, use_reval, use_frame, retire_scoped_on, &mut cb_buf,
+                                    )
+                                }
+                            } else {
+                                unsafe {
+                                    victory_blood::stamp_v5::scan_v5_kernel_raw(
+                                        table, frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                                        tb_ptr, tb_len, table_words_ptr, n_slots, params, out_slow_ptr,
+                                        out_slow_cap, out_tex_ptr, out_tex_cap, out_renew_ptr, out_renew_cap,
+                                        skip_done, &caches, use_reval, use_frame, retire_scoped_on, &mut cb_buf,
+                                    )
+                                }
                             }
                         },
                     )
@@ -174,3 +215,7 @@ where
         )
     }
 }
+
+#[cfg(test)]
+#[path = "stamp_memo_blood_v5_tests.rs"]
+mod tests;
