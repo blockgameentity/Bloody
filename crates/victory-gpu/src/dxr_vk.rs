@@ -178,14 +178,22 @@ pub struct BuildPlan {
 }
 
 impl BuildPlan {
+    /// Appends `pMaxPrimitiveCounts` / build-range `primitiveCount` into `out`
+    /// without allocating a new `Vec` per structure.
+    pub fn write_primitive_counts(&self, out: &mut Vec<u32>) {
+        if self.top {
+            out.push(self.instances);
+        } else {
+            out.extend(self.geometries.iter().map(GeometryPlan::primitives));
+        }
+    }
+
     /// `pMaxPrimitiveCounts` / the build ranges' `primitiveCount`, per geometry
     /// (a top level: one entry, its instances).
     pub fn primitive_counts(&self) -> Vec<u32> {
-        if self.top {
-            vec![self.instances]
-        } else {
-            self.geometries.iter().map(GeometryPlan::primitives).collect()
-        }
+        let mut out = Vec::with_capacity(if self.top { 1 } else { self.geometries.len() });
+        self.write_primitive_counts(&mut out);
+        out
     }
 }
 
