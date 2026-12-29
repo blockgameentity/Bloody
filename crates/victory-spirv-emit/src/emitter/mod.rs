@@ -336,6 +336,7 @@ mod wave_split_v3_live;
 mod wave_split_v3_match;
 mod wave_split_v3_reduce;
 mod wave_split_v3_fuse;
+pub(crate) mod ftz_slim;
 mod wave_reduce;
 mod wave_butterfly;
 mod wave_butterfly_sym;

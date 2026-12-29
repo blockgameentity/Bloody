@@ -183,6 +183,8 @@ const KEYED: &[&str] = &[
     "VICTORY_WAVE_SPLIT_SLIM",
     // `1`: downstream wave64-on-wave32 split-half barrier, reduction collapse, and fusion (`emitter/wave_split_v3.rs`).
     "VICTORY_WAVE_SPLIT_V3",
+    // `1`: host-FTZ FLT_MIN & denorm-guard elimination and safe algebraic folds (`emitter/ftz_slim.rs`).
+    "VICTORY_FTZ_SLIM",
     // `1`: nested-guard sibling CSE for `OpImageQuery*` and derived ops (`emitter/image_query_nested.rs`).
     "VICTORY_IMAGE_QUERY_NESTED",
     // `1`: in-loop per-cluster dedup/hoist of speculable resolves before `inline_loops` (`emitter/inloop_lca.rs`).
