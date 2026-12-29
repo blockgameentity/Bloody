@@ -212,6 +212,7 @@ pub(crate) mod rt_gi_slim;
 pub(crate) mod rtgi_loop_slim;
 pub(crate) mod mesh_gbuf_4k_slim;
 pub(crate) mod bvh_skin_slim;
+pub(crate) mod hair_sim_slim;
 pub(crate) mod reg_sink_mesh;
 mod reg_sink_mesh_live;
 mod reg_sink_mesh_meta;

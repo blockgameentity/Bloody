@@ -380,6 +380,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_MESH_GBUF_4K_SLIM",
     // `1`: BVH skinning bit-cascade collapse, duplicate waterfall descriptor-resolve hoisting/unwrap, typed_st ncomp gating, SMax-Select pushdown/CSE, and Function-local fwd/DSE (`emitter/bvh_skin_slim.rs`).
     "VICTORY_BVH_SKIN_SLIM",
+    // `1`: smh_sim hair physics monotone bool mask-tree factoring, exact NaN-preserving clamp collapse, PackHalf2x16 pair merge, exact FLT_MIN test elimination, scalar Function-var fwd/diamond-phi/liveness-DSE, dominated unsigned bounds & LICM, and pure GVN (`emitter/hair_sim_slim.rs`).
+    "VICTORY_HAIR_SIM_SLIM",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).
