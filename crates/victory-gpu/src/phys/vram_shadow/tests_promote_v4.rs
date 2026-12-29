@@ -278,6 +278,12 @@ fn stress_many_concurrent_candidate_and_watch_updates_remain_bounded() {
         "promote_v4.paced_tiny_flushed",
         "promote_v4.paced_cooloff_skipped",
         "promote_v4.paced_ledger_refused",
+        "promote_v4.paced_wall_flushed",
+        "promote_v4.paced_tiny_skipped",
+        "promote_v4.paced_prio_admitted",
+        "promote_v4.paced_cap_bytes",
+        "promote_v4.paced_live_bytes",
+        "promote_v4.paced_retire_backlog_bytes",
         "promote_v4.publish_skipped_dead",
         "promote_v4.delay_ms",
         "promote_v4.small_cap",
@@ -484,4 +490,75 @@ fn making_settle_coalesces_batches_skips_idle_on_cooloff_and_never_publishes_dea
     let _ = crate::phys::vram_shadow::making::settle(&dead, false, Duration::from_millis(50), Duration::MAX, |_, seal| seal());
     assert!(!dead[0].published.load(Relaxed), "dead shadow must not be published");
     assert!(!dead[0].made.load(Relaxed), "dead shadow must not count as made");
+}
+
+#[test]
+fn shadow_cap_strictly_bounded_and_wall_clock_prevents_boot_orphan_spin() {
+    let _serial = crate::test_serial::lock();
+    let _on = V4Guard::on();
+    let mib = 1u64 << 20;
+    assert_eq!(MAX_SHADOW_CAP_BYTES, 1024 * mib);
+    assert!(shadow_cap_bytes() <= MAX_SHADOW_CAP_BYTES);
+    let pacer = Pacer::new();
+    let t0 = Instant::now();
+    // Simulate r200-w9-clean-19: live shadows are only 85 MiB (even if retiring orphans hit 3.17 GiB),
+    // and FPS is ~3 fps so 24 frames would take ~8 s. Wall cap flushes after MAX_COOLOFF_WALL.
+    let batch1 = [(0, 20 * mib), (0, 20 * mib)];
+    assert_eq!(pacer.admit_batch_at(10, &batch1, 85 * mib, MAX_SHADOW_CAP_BYTES, Some(t0)), vec![true, true]);
+    // Immediately after (< MAX_COOLOFF_WALL and < INTER_BATCH_COOLOFF_FRAMES): still cools off.
+    let batch2 = [(0, 16 * mib), (0, 16 * mib)];
+    assert_eq!(
+        pacer.admit_batch_at(11, &batch2, 125 * mib, MAX_SHADOW_CAP_BYTES, Some(t0 + Duration::from_millis(100))),
+        vec![false, false]
+    );
+    // At 3 fps, frame only advanced by 1 after MAX_COOLOFF_WALL -> flushes instead of spinning!
+    assert_eq!(
+        pacer.admit_batch_at(11, &batch2, 125 * mib, MAX_SHADOW_CAP_BYTES, Some(t0 + MAX_COOLOFF_WALL)),
+        vec![true, true]
+    );
+    // Tiny batch also flushes after MAX_COALESCE_WALL even if frame counter barely moves.
+    let t_tiny = t0 + MAX_COOLOFF_WALL * 2;
+    let tiny = [(0, mib)];
+    assert_eq!(pacer.admit_batch_at(12, &tiny, 157 * mib, MAX_SHADOW_CAP_BYTES, Some(t_tiny)), vec![false]);
+    assert_eq!(
+        pacer.admit_batch_at(12, &tiny, 157 * mib, MAX_SHADOW_CAP_BYTES, Some(t_tiny + MAX_COALESCE_WALL)),
+        vec![true]
+    );
+    // Strict shadow-only cap still refuses once LIVE bytes would exceed 1.0 GiB (or 384 MiB on 6 GiB card).
+    let t_cap = t_tiny + MAX_COALESCE_WALL + MAX_COOLOFF_WALL;
+    let cap_burst = [(0, 24 * mib), (0, 24 * mib)];
+    assert_eq!(
+        pacer.admit_batch_at(13, &cap_burst, MAX_SHADOW_CAP_BYTES - 30 * mib, MAX_SHADOW_CAP_BYTES, Some(t_cap)),
+        vec![true, false]
+    );
+    let gtx1060 = 384 * mib;
+    assert_eq!(
+        pacer.admit_batch_at(14, &cap_burst, gtx1060 - 24 * mib, gtx1060, Some(t_cap + MAX_COOLOFF_WALL)),
+        vec![true, false]
+    );
+}
+
+#[test]
+fn pacer_prioritizes_large_and_medium_shadows_over_tiny_boot_junk() {
+    let pacer = Pacer::new();
+    let mib = 1u64 << 20;
+    let kib = 1u64 << 10;
+    // 40 tiny 8 KiB junk entries arrive FIRST (matching batch.rs smallest-first sort),
+    // followed by 4 medium 128 KiB entries and 4 large 4 MiB entries.
+    let mut ranges = Vec::new();
+    for i in 0..40u64 {
+        ranges.push((i * 0x1000, i * 0x1000 + 8 * kib));
+    }
+    for i in 0..4u64 {
+        ranges.push((0x100_0000 + i * 0x4_0000, 0x100_0000 + i * 0x4_0000 + 128 * kib));
+    }
+    for i in 0..4u64 {
+        ranges.push((0x1000_0000 + i * 0x100_0000, 0x1000_0000 + i * 0x100_0000 + 4 * mib));
+    }
+    let flags = pacer.admit_batch_with_ledger(1, &ranges, 0, MAX_SHADOW_CAP_BYTES);
+    assert_eq!(flags.iter().filter(|&&ok| ok).count(), MAX_BATCH_SHADOWS);
+    // Every single large (44..48) and medium (40..44) range must be admitted ahead of tiny junk!
+    assert!(flags[44..48].iter().all(|&ok| ok), "all >= 1 MiB shadows must be admitted first");
+    assert!(flags[40..44].iter().all(|&ok| ok), "all >= 64 KiB shadows must be admitted before tiny junk");
+    assert_eq!(flags[0..40].iter().filter(|&&ok| ok).count(), MAX_BATCH_SHADOWS - 8);
 }

@@ -45,22 +45,29 @@ pub(super) const MAX_HOT_PIECE_BYTES: u64 = 16 << 20;
 const MAX_WINDOWS_TOUCHED: u64 = 64;
 /// Taint book cap (16,384 × 1 MiB = 16 GiB tracked before sweeping expired entries).
 const TAINT_BOOK_MAX: usize = 16_384;
-/// Re-ask rate-limiter book cap.
-const REASK_BOOK_MAX: usize = 4_096;
+/// Re-ask rate-limiter book cap (granule-keyed at 64 KiB, so 16k covers 1 GiB of active views).
+const REASK_BOOK_MAX: usize = 16_384;
 
-/// Hard demotion cooldown (frames): CPU fault, mixed importer fault, or texture GPU source.
-pub(super) const HARD_TAINT_FRAMES: u64 = 1200;
-/// Collateral `mixed_hold` cooldown (frames): prevents `mixed_hold` demotion thrash storms.
-pub(super) const MIXED_HOLD_TAINT_FRAMES: u64 = 600;
-/// Soft cooldown (frames) for GPU-written / mark-host / host-viewed demotions.
-pub(super) const SOFT_TAINT_FRAMES: u64 = 300;
+/// Base hard demotion cooldown (frames): CPU fault, mixed importer fault, or texture GPU source.
+/// One-time boot faults expire mid-run; repeat strikes escalate up to `HARD_TAINT_MAX_FRAMES`.
+pub(super) const HARD_TAINT_FRAMES: u64 = 360;
+pub(super) const HARD_TAINT_MAX_FRAMES: u64 = 1200;
+/// Base collateral `mixed_hold` cooldown (frames): escalates up to `MIXED_HOLD_TAINT_MAX_FRAMES`
+/// on repeat strikes so thrashing windows stay quarantined without permanently banning boot hits.
+pub(super) const MIXED_HOLD_TAINT_FRAMES: u64 = 150;
+pub(super) const MIXED_HOLD_TAINT_MAX_FRAMES: u64 = 600;
+/// Base soft cooldown (frames) for GPU-written / mark-host / host-viewed demotions.
+pub(super) const SOFT_TAINT_FRAMES: u64 = 90;
+pub(super) const SOFT_TAINT_MAX_FRAMES: u64 = 300;
 
-/// Per-window minimum interval between pure-read `Quiet` re-asks.
-pub(super) const REASK_COOLDOWN: Duration = Duration::from_millis(250);
-/// Backoff interval once a window exceeds `REASK_BURST_CAP` re-asks.
-pub(super) const REASK_BACKOFF: Duration = Duration::from_secs(2);
+/// Per-granule (64 KiB) minimum interval between pure-read `Quiet` re-asks.
+pub(super) const REASK_COOLDOWN: Duration = Duration::from_millis(100);
+/// Backoff interval once a granule exceeds `REASK_BURST_CAP` successful re-asks.
+pub(super) const REASK_BACKOFF: Duration = Duration::from_secs(1);
 /// Re-asks allowed at `REASK_COOLDOWN` before switching to `REASK_BACKOFF`.
-pub(super) const REASK_BURST_CAP: u32 = 8;
+pub(super) const REASK_BURST_CAP: u32 = 16;
+/// Size threshold for counting large quiet re-asks (`>= 64 KiB`).
+const LARGE_REASK_BYTES: u64 = 64 << 10;
 
 /// Parses `1|on|true` (trimmed, ASCII case-insensitive). Everything else is off.
 #[inline]
@@ -132,6 +139,14 @@ struct TaintEntry {
     strikes: u32,
 }
 
+fn max_taint_frames(kind: TaintKind) -> u64 {
+    match kind {
+        TaintKind::Hard => HARD_TAINT_MAX_FRAMES,
+        TaintKind::MixedHold => MIXED_HOLD_TAINT_MAX_FRAMES,
+        TaintKind::Soft => SOFT_TAINT_MAX_FRAMES,
+    }
+}
+
 /// Tracks 1 MiB windows tainted by recent demotions (bounded, lock-leaf).
 #[derive(Default)]
 pub(super) struct TaintBook {
@@ -144,7 +159,7 @@ impl TaintBook {
     }
 
     pub(super) fn note_aliases(&mut self, policy: DemotePolicy, aliases: &[u64], now: u64) {
-        let Some((kind, frames)) = taint_for(policy) else { return };
+        let Some((kind, base_frames)) = taint_for(policy) else { return };
         if aliases.is_empty() {
             return;
         }
@@ -154,17 +169,22 @@ impl TaintBook {
                 self.windows.clear();
             }
         }
-        let until = now.saturating_add(frames);
         for &va in aliases {
             let w = Self::window_of(va);
-            let e = self.windows.entry(w).or_insert(TaintEntry { until, kind, strikes: 0 });
-            e.until = e.until.max(until);
+            let e = self.windows.entry(w).or_insert(TaintEntry { until: now, kind, strikes: 0 });
             e.strikes = e.strikes.saturating_add(1);
             if matches!(kind, TaintKind::Hard)
                 || matches!((e.kind, kind), (TaintKind::Soft, TaintKind::MixedHold))
             {
                 e.kind = kind;
             }
+            // Escalate repeat offenders: 1st strike uses base cooldown, 2nd 2x, 3rd+ capped at max.
+            let shift = e.strikes.saturating_sub(1).min(2);
+            let frames = base_frames.saturating_mul(1u64 << shift).min(max_taint_frames(e.kind));
+            if e.strikes >= 2 {
+                C_TAINT_ESCALATED.fetch_add(1, Relaxed);
+            }
+            e.until = e.until.max(now.saturating_add(frames));
         }
     }
 
@@ -204,28 +224,44 @@ struct ReaskEntry {
     count: u32,
 }
 
-/// Rate-limits pure-read `Quiet` re-asks per 1 MiB window so fruitless pages cannot spin.
+/// Rate-limits pure-read `Quiet` re-asks per 64 KiB granule so one busy buffer never starves
+/// clean sibling pages inside the same 1 MiB window, and only consumes burst tokens on success.
 #[derive(Default)]
 pub(super) struct ReaskGate {
-    windows: FxHashMap<u64, ReaskEntry>,
+    granules: FxHashMap<u64, ReaskEntry>,
 }
 
 impl ReaskGate {
-    pub(super) fn allow(&mut self, address: u64, now: Instant) -> bool {
-        if self.windows.len() >= REASK_BOOK_MAX {
-            self.windows.retain(|_, e| e.next_allowed > now);
-            if self.windows.len() >= REASK_BOOK_MAX {
-                self.windows.clear();
+    #[inline]
+    fn key_of(address: u64) -> u64 {
+        address / super::GRANULE
+    }
+
+    pub(super) fn can_allow(&self, address: u64, now: Instant) -> bool {
+        let k = Self::key_of(address);
+        self.granules.get(&k).is_none_or(|entry| now >= entry.next_allowed)
+    }
+
+    pub(super) fn record(&mut self, address: u64, now: Instant) {
+        if self.granules.len() >= REASK_BOOK_MAX {
+            self.granules.retain(|_, e| e.next_allowed > now);
+            if self.granules.len() >= REASK_BOOK_MAX {
+                self.granules.clear();
             }
         }
-        let w = address / TAINT_WINDOW;
-        let entry = self.windows.entry(w).or_insert(ReaskEntry { next_allowed: now, count: 0 });
-        if now < entry.next_allowed {
-            return false;
-        }
+        let k = Self::key_of(address);
+        let entry = self.granules.entry(k).or_insert(ReaskEntry { next_allowed: now, count: 0 });
         entry.count = entry.count.saturating_add(1);
         let wait = if entry.count > REASK_BURST_CAP { REASK_BACKOFF } else { REASK_COOLDOWN };
         entry.next_allowed = now + wait;
+    }
+
+    #[cfg(test)]
+    pub(super) fn allow(&mut self, address: u64, now: Instant) -> bool {
+        if !self.can_allow(address, now) {
+            return false;
+        }
+        self.record(address, now);
         true
     }
 }
@@ -234,14 +270,18 @@ static TAINT: Mutex<Option<TaintBook>> = Mutex::new(None);
 static REASKS: Mutex<Option<ReaskGate>> = Mutex::new(None);
 
 static C_TAINT_RECORDED: AtomicU64 = AtomicU64::new(0);
+static C_TAINT_ESCALATED: AtomicU64 = AtomicU64::new(0);
 static C_HEAT_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 static C_BLOCKED_HARD: AtomicU64 = AtomicU64::new(0);
 static C_BLOCKED_MIXED_HOLD: AtomicU64 = AtomicU64::new(0);
 static C_BLOCKED_SOFT: AtomicU64 = AtomicU64::new(0);
 static C_BLOCKED_COHERENT: AtomicU64 = AtomicU64::new(0);
 static C_RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
+static C_REASK_REFUSED: AtomicU64 = AtomicU64::new(0);
 static C_REASKED: AtomicU64 = AtomicU64::new(0);
 static C_REASKED_BYTES: AtomicU64 = AtomicU64::new(0);
+static C_REASKED_LARGE: AtomicU64 = AtomicU64::new(0);
+static C_REASKED_LARGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static C_DEPRIORITIZED: AtomicU64 = AtomicU64::new(0);
 
 /// Records a demotion in `TaintBook` (lock-leaf; safe to call with `REG` held).
@@ -301,14 +341,22 @@ pub(super) fn maybe_reask_quiet(address: u64, len: u64) {
         C_BLOCKED_COHERENT.fetch_add(1, Relaxed);
         return;
     }
-    if !REASKS.lock().get_or_insert_with(ReaskGate::default).allow(address, Instant::now()) {
+    let now = Instant::now();
+    if !REASKS.lock().as_ref().is_none_or(|g| g.can_allow(address, now)) {
         C_RATE_LIMITED.fetch_add(1, Relaxed);
         return;
     }
     let page = address & !(super::GRANULE - 1);
     if super::super::promote::reask_quiet(page, len) {
+        REASKS.lock().get_or_insert_with(ReaskGate::default).record(address, now);
         C_REASKED.fetch_add(1, Relaxed);
         C_REASKED_BYTES.fetch_add(len, Relaxed);
+        if len >= LARGE_REASK_BYTES {
+            C_REASKED_LARGE.fetch_add(1, Relaxed);
+            C_REASKED_LARGE_BYTES.fetch_add(len, Relaxed);
+        }
+    } else {
+        C_REASK_REFUSED.fetch_add(1, Relaxed);
     }
 }
 
@@ -316,14 +364,18 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
         ("on", u64::from(enabled())),
         ("taint_recorded", C_TAINT_RECORDED.load(Relaxed)),
+        ("taint_escalated", C_TAINT_ESCALATED.load(Relaxed)),
         ("heat_suppressed", C_HEAT_SUPPRESSED.load(Relaxed)),
         ("blocked_hard", C_BLOCKED_HARD.load(Relaxed)),
         ("blocked_mixed_hold", C_BLOCKED_MIXED_HOLD.load(Relaxed)),
         ("blocked_soft", C_BLOCKED_SOFT.load(Relaxed)),
         ("blocked_coherent", C_BLOCKED_COHERENT.load(Relaxed)),
         ("rate_limited", C_RATE_LIMITED.load(Relaxed)),
+        ("reask_refused", C_REASK_REFUSED.load(Relaxed)),
         ("reasked", C_REASKED.load(Relaxed)),
         ("reasked_bytes", C_REASKED_BYTES.load(Relaxed)),
+        ("reasked_large", C_REASKED_LARGE.load(Relaxed)),
+        ("reasked_large_bytes", C_REASKED_LARGE_BYTES.load(Relaxed)),
         ("deprioritized", C_DEPRIORITIZED.load(Relaxed)),
     ] {
         out.push((format!("vram_tiles.quiet_v2.{name}"), v));

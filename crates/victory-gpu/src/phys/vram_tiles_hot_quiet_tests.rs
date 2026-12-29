@@ -21,34 +21,35 @@ fn parses_switch_values_trimmed_ascii_case_insensitive() {
 fn taint_book_blocks_mixed_hold_fault_and_texture_until_expiry() {
     let mut book = TaintBook::default();
     let base = 0x73_0000_0000;
-    // FaultCooldown -> Hard (1200 frames)
+    // FaultCooldown -> Hard (base HARD_TAINT_FRAMES)
     book.note_aliases(DemotePolicy::FaultCooldown, &[base], 100);
     assert_eq!(book.range_taint(base, 4096, 100), Some(TaintKind::Hard));
-    assert_eq!(book.range_taint(base, 4096, 1299), Some(TaintKind::Hard));
-    assert_eq!(book.range_taint(base, 4096, 1300), None);
-    // MixedHold -> MixedHold (600 frames)
+    assert_eq!(book.range_taint(base, 4096, 100 + HARD_TAINT_FRAMES - 1), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(base, 4096, 100 + HARD_TAINT_FRAMES), None);
+    // MixedHold -> MixedHold (base MIXED_HOLD_TAINT_FRAMES)
     let mixed = base + 4 * MIB;
     book.note_aliases(DemotePolicy::MixedHold(500), &[mixed], 100);
-    assert_eq!(book.range_taint(mixed, 4096, 699), Some(TaintKind::MixedHold));
-    assert_eq!(book.range_taint(mixed, 4096, 700), None);
-    // TextureCooldown -> Hard (1200 frames)
+    assert_eq!(book.range_taint(mixed, 4096, 100 + MIXED_HOLD_TAINT_FRAMES - 1), Some(TaintKind::MixedHold));
+    assert_eq!(book.range_taint(mixed, 4096, 100 + MIXED_HOLD_TAINT_FRAMES), None);
+    // TextureCooldown -> Hard
     let tex = base + 8 * MIB;
     book.note_aliases(DemotePolicy::TextureCooldown(2), &[tex], 100);
     assert_eq!(book.range_taint(tex, 4096, 100), Some(TaintKind::Hard));
-    // Written -> Soft (300 frames)
+    // Written -> Soft (base SOFT_TAINT_FRAMES)
     let written = base + 12 * MIB;
     book.note_aliases(DemotePolicy::Written, &[written], 100);
-    assert_eq!(book.range_taint(written, 4096, 399), Some(TaintKind::Soft));
-    assert_eq!(book.range_taint(written, 4096, 400), None);
+    assert_eq!(book.range_taint(written, 4096, 100 + SOFT_TAINT_FRAMES - 1), Some(TaintKind::Soft));
+    assert_eq!(book.range_taint(written, 4096, 100 + SOFT_TAINT_FRAMES), None);
     // Clean sibling window is never tainted.
     assert_eq!(book.range_taint(base + MIB, MIB, 100), None);
     // NoBan never taints.
     book.note_aliases(DemotePolicy::NoBan, &[base + 16 * MIB], 100);
     assert_eq!(book.range_taint(base + 16 * MIB, 4096, 100), None);
-    // Hard taint dominates Soft/MixedHold when recorded on the same window.
+    // Hard taint dominates Soft/MixedHold when recorded on the same window (and escalates on strike 2).
     book.note_aliases(DemotePolicy::FaultCooldown, &[mixed], 150);
     assert_eq!(book.range_taint(mixed, 4096, 150), Some(TaintKind::Hard));
-    assert_eq!(book.range_taint(mixed, 4096, 1349), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(mixed, 4096, 150 + HARD_TAINT_FRAMES * 2 - 1), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(mixed, 4096, 150 + HARD_TAINT_FRAMES * 2), None);
 }
 
 #[test]
@@ -135,16 +136,66 @@ fn quiet_v2_exports_counters() {
     for key in [
         "vram_tiles.quiet_v2.on",
         "vram_tiles.quiet_v2.taint_recorded",
+        "vram_tiles.quiet_v2.taint_escalated",
         "vram_tiles.quiet_v2.heat_suppressed",
         "vram_tiles.quiet_v2.blocked_hard",
         "vram_tiles.quiet_v2.blocked_mixed_hold",
         "vram_tiles.quiet_v2.blocked_soft",
         "vram_tiles.quiet_v2.blocked_coherent",
         "vram_tiles.quiet_v2.rate_limited",
+        "vram_tiles.quiet_v2.reask_refused",
         "vram_tiles.quiet_v2.reasked",
         "vram_tiles.quiet_v2.reasked_bytes",
+        "vram_tiles.quiet_v2.reasked_large",
+        "vram_tiles.quiet_v2.reasked_large_bytes",
         "vram_tiles.quiet_v2.deprioritized",
     ] {
         assert!(out.iter().any(|(k, _)| k == key), "missing counter {key}");
     }
+}
+
+#[test]
+fn taint_book_escalates_repeat_strikes_while_allowing_one_time_boot_recovery() {
+    let mut book = TaintBook::default();
+    let hard = 0x73_1000_0000;
+    // Strike 1: base HARD_TAINT_FRAMES (360) so one-time boot demotions recover mid-run.
+    book.note_aliases(DemotePolicy::FaultCooldown, &[hard], 100);
+    assert_eq!(book.range_taint(hard, 4096, 100 + HARD_TAINT_FRAMES - 1), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(hard, 4096, 100 + HARD_TAINT_FRAMES), None);
+    // Strike 2: 2x base cooldown.
+    book.note_aliases(DemotePolicy::FaultCooldown, &[hard], 200);
+    assert_eq!(book.range_taint(hard, 4096, 200 + HARD_TAINT_FRAMES * 2 - 1), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(hard, 4096, 200 + HARD_TAINT_FRAMES * 2), None);
+    // Strike 3: capped at HARD_TAINT_MAX_FRAMES (1200).
+    book.note_aliases(DemotePolicy::FaultCooldown, &[hard], 300);
+    assert_eq!(book.range_taint(hard, 4096, 300 + HARD_TAINT_MAX_FRAMES - 1), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(hard, 4096, 300 + HARD_TAINT_MAX_FRAMES), None);
+
+    // MixedHold escalates 150 -> 300 -> 600.
+    let mh = 0x73_2000_0000;
+    book.note_aliases(DemotePolicy::MixedHold(1), &[mh], 100);
+    assert_eq!(book.range_taint(mh, 4096, 100 + MIXED_HOLD_TAINT_FRAMES), None);
+    book.note_aliases(DemotePolicy::MixedHold(1), &[mh], 120);
+    assert_eq!(book.range_taint(mh, 4096, 120 + MIXED_HOLD_TAINT_FRAMES * 2 - 1), Some(TaintKind::MixedHold));
+    book.note_aliases(DemotePolicy::MixedHold(1), &[mh], 140);
+    assert_eq!(book.range_taint(mh, 4096, 140 + MIXED_HOLD_TAINT_MAX_FRAMES - 1), Some(TaintKind::MixedHold));
+    assert_eq!(book.range_taint(mh, 4096, 140 + MIXED_HOLD_TAINT_MAX_FRAMES), None);
+}
+
+#[test]
+fn reask_gate_keys_by_granule_and_does_not_burn_tokens_on_refusal() {
+    let mut gate = ReaskGate::default();
+    let t0 = Instant::now();
+    let g0 = 0x73_5000_0000;
+    let g1 = g0 + super::super::GRANULE; // same 1 MiB window, different 64 KiB granule
+    // Checking can_allow without record (simulating reask_quiet returning false) never arms cooldown.
+    for _ in 0..32 {
+        assert!(gate.can_allow(g0, t0));
+    }
+    // Recording g0 cools down ONLY g0, never sibling granule g1 in the same 1 MiB window.
+    gate.record(g0, t0);
+    assert!(!gate.can_allow(g0, t0 + Duration::from_millis(10)));
+    assert!(gate.can_allow(g1, t0 + Duration::from_millis(10)));
+    assert!(gate.allow(g1, t0 + Duration::from_millis(10)));
+    assert!(!gate.can_allow(g1, t0 + Duration::from_millis(20)));
 }
