@@ -78,6 +78,18 @@ pub(super) fn attempt(start: u64, len: u64, result: &Result<(), Why>) {
     if !wanted(len) || !say(start, len, k) {
         return;
     }
+    if super::args::split::enabled() {
+        let (gs, decision) = super::args::split::admit_against_args(start, len);
+        super::args::split::note_verdict_classification(gs);
+        tracing::info!(
+            "shadow-verdict|{start:#x}+{len}|page_off={:#x}|{}|{result:?}|args_split={}|args_arena={}",
+            start % GRANULE,
+            KINDS[k],
+            decision.label(),
+            decision.args_arena_flag(),
+        );
+        return;
+    }
     tracing::info!(
         "shadow-verdict|{start:#x}+{len}|page_off={:#x}|{}|{result:?}",
         start % GRANULE,

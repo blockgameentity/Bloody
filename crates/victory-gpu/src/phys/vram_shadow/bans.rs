@@ -140,10 +140,18 @@ impl Bans {
     /// Bans `[start, end)` at `now` (ms). A range overlapping an earlier ban takes its strikes along.
     pub(super) fn add(&mut self, start: u64, end: u64, kind: Kind, now: u64) {
         let split = super::args::split::enabled();
-        let gpu_only = split && kind == Kind::Soft && super::args::split::is_gpu_only_args(start, end, now);
-        if split && kind != Kind::Soft {
-            super::args::split::mark_cpu_touched(start, end);
-        }
+        let gpu_only = if split {
+            let gs = super::args::split::classify_range_subpage_at(start, end.saturating_sub(start), now);
+            super::args::split::note_ban_classification(gs);
+            if kind != Kind::Soft && gs == super::args::split::GranuleSplit::ExactArgs {
+                super::args::split::mark_cpu_touched(start, end);
+            }
+            kind == Kind::Soft
+                && gs == super::args::split::GranuleSplit::ExactArgs
+                && super::args::split::is_gpu_only_args(start, end, now)
+        } else {
+            false
+        };
         self.add_with_split(start, end, kind, now, retry_enabled(), base_ms(), max_strikes(), split, gpu_only);
     }
 

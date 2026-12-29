@@ -10,6 +10,10 @@ use rustc_hash::FxHashMap;
 
 use super::{GRANULE, KEEP_MS, MAX_RANGES, Overlap, PRUNE_EVERY_MS, SUBPAGE_BYTES};
 
+/// Minimum buffer size exempt from `args_arena` misclassification when no exact `indirect_args`
+/// record overlaps its bytes (e.g. `eed314ce`'s `0x734b250000+1835008` grazing a 2 MiB arena).
+pub(crate) const LARGE_BUFFER_EXEMPT_BYTES: u64 = 256 << 10;
+
 /// Fine-grained 4 KiB sub-page classification within a 64 KiB `args_arena` granule.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GranuleSplit {
@@ -21,6 +25,65 @@ pub(crate) enum GranuleSplit {
     SubpageMateDisjoint,
     /// Overlaps exact indirect-args bytes.
     ExactArgs,
+}
+
+impl GranuleSplit {
+    /// Short diagnostic label for a [`GranuleSplit`] value.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Clear => "clear",
+            Self::PageMateDisjoint => "page_mate_disjoint",
+            Self::SubpageMateDisjoint => "subpage_mate_disjoint",
+            Self::ExactArgs => "exact_args",
+        }
+    }
+}
+
+/// Decision for admitting `[start, start + len)` past `indirect_args` checks under split mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdmitDecision {
+    /// No fresh `indirect_args` span touches any overlapping 64 KiB granule.
+    AdmitClear,
+    /// Shares a 64 KiB granule with `indirect_args`, on disjoint 4 KiB sub-pages.
+    AdmitPageMateDisjoint,
+    /// Shares a 4 KiB sub-page with `indirect_args`, on strictly disjoint byte ranges.
+    AdmitSubpageMateDisjoint,
+    /// Large buffer (`>= LARGE_BUFFER_EXEMPT_BYTES`) with no exact `indirect_args` overlap.
+    AdmitLargeArenaEdge,
+    /// Overlaps exact live `indirect_args` bytes: must stay strictly coherent.
+    BlockExactArgs,
+}
+
+impl AdmitDecision {
+    #[inline]
+    pub(crate) fn allows_shadow(self) -> bool {
+        !matches!(self, Self::BlockExactArgs)
+    }
+
+    #[inline]
+    pub(crate) fn args_arena_flag(self) -> u8 {
+        u8::from(matches!(self, Self::BlockExactArgs))
+    }
+
+    #[inline]
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::AdmitClear => "clear",
+            Self::AdmitPageMateDisjoint => "page_mate_disjoint",
+            Self::AdmitSubpageMateDisjoint => "subpage_mate_disjoint",
+            Self::AdmitLargeArenaEdge => "large_arena_edge",
+            Self::BlockExactArgs => "exact_args",
+        }
+    }
+}
+
+/// Whether `[start, start + len)` is a large buffer exempt from `args_arena` misclassification
+/// under `VICTORY_ARGS_SHADOW_SPLIT=1` (no exact overlapping `indirect_args` record).
+#[inline]
+pub(crate) fn is_args_arena_exempt_classified(len: u64, gs: GranuleSplit) -> bool {
+    len >= LARGE_BUFFER_EXEMPT_BYTES && gs != GranuleSplit::ExactArgs
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,12 +118,13 @@ pub(crate) fn subpage_mask_in_granule(page: u64, start: u64, end: u64) -> u16 {
 pub(super) struct Tracker {
     by_page: Option<FxHashMap<u64, Vec<ArgsRange>>>,
     pub(super) count: usize,
+    pub(super) evicted: u64,
     last_prune_ms: u64,
 }
 
 impl Tracker {
     pub(super) const fn new() -> Self {
-        Self { by_page: None, count: 0, last_prune_ms: 0 }
+        Self { by_page: None, count: 0, evicted: 0, last_prune_ms: 0 }
     }
 
     #[inline]
@@ -104,7 +168,7 @@ impl Tracker {
             return (false, 0, 0);
         }
         let mut expired = 0u64;
-        if self.count >= MAX_RANGES / 2 && now_ms.saturating_sub(self.last_prune_ms) >= PRUNE_EVERY_MS {
+        if self.count >= 512 && now_ms.saturating_sub(self.last_prune_ms) >= PRUNE_EVERY_MS {
             expired += self.prune_expired(now_ms);
         }
         let mut evicted = 0u64;
@@ -133,6 +197,7 @@ impl Tracker {
                 } else {
                     evicted += removed as u64;
                 }
+                self.evicted = self.evicted.saturating_add(evicted);
             }
         }
         let map = self.by_page.get_or_insert_with(FxHashMap::default);
@@ -162,27 +227,15 @@ impl Tracker {
         (added, expired, evicted)
     }
 
-    pub(super) fn classify(&self, start: u64, end: u64) -> Overlap {
-        if start >= end || self.count == 0 {
-            return Overlap::Clear;
+    pub(super) fn classify(&self, start: u64, end: u64, now_ms: u64) -> Overlap {
+        match self.classify_granule(start, end, now_ms) {
+            GranuleSplit::Clear => Overlap::Clear,
+            GranuleSplit::PageMateDisjoint | GranuleSplit::SubpageMateDisjoint => Overlap::PageMateDisjoint,
+            GranuleSplit::ExactArgs => Overlap::ExactArgs,
         }
-        let Some(map) = self.by_page.as_ref() else {
-            return Overlap::Clear;
-        };
-        let lo_page = start / GRANULE;
-        let hi_page = end.saturating_sub(1) / GRANULE;
-        let mut mate = false;
-        for p in lo_page..=hi_page {
-            let Some(list) = map.get(&p) else { continue };
-            mate = true;
-            if list.iter().any(|r| r.start < end && start < r.end) {
-                return Overlap::ExactArgs;
-            }
-        }
-        if mate { Overlap::PageMateDisjoint } else { Overlap::Clear }
     }
 
-    pub(super) fn classify_granule(&self, start: u64, end: u64) -> GranuleSplit {
+    pub(super) fn classify_granule(&self, start: u64, end: u64, now_ms: u64) -> GranuleSplit {
         if start >= end || self.count == 0 {
             return GranuleSplit::Clear;
         }
@@ -193,16 +246,35 @@ impl Tracker {
         let hi_page = end.saturating_sub(1) / GRANULE;
         let mut mate = false;
         let mut sub_mate = false;
-        for p in lo_page..=hi_page {
-            let Some(list) = map.get(&p) else { continue };
-            mate = true;
+        let mut visit = |p: u64, list: &[ArgsRange]| -> bool {
             let q_mask = subpage_mask_in_granule(p, start, end);
             for r in list {
+                if now_ms.saturating_sub(r.last_ms) > KEEP_MS {
+                    continue;
+                }
+                mate = true;
                 if r.start < end && start < r.end {
-                    return GranuleSplit::ExactArgs;
+                    return true;
                 }
                 if (subpage_mask_in_granule(p, r.start, r.end) & q_mask) != 0 {
                     sub_mate = true;
+                }
+            }
+            false
+        };
+        let span_pages = hi_page.saturating_sub(lo_page);
+        if span_pages > 64 && (map.len() as u64) < span_pages {
+            for (&p, list) in map {
+                if p >= lo_page && p <= hi_page && visit(p, list) {
+                    return GranuleSplit::ExactArgs;
+                }
+            }
+        } else {
+            for p in lo_page..=hi_page {
+                if let Some(list) = map.get(&p)
+                    && visit(p, list)
+                {
+                    return GranuleSplit::ExactArgs;
                 }
             }
         }
@@ -215,7 +287,7 @@ impl Tracker {
         }
     }
 
-    pub(super) fn subpage_mask(&self, granule_va: u64) -> u16 {
+    pub(super) fn subpage_mask(&self, granule_va: u64, now_ms: u64) -> u16 {
         let Some(map) = self.by_page.as_ref() else {
             return 0;
         };
@@ -223,7 +295,29 @@ impl Tracker {
         let Some(list) = map.get(&p) else {
             return 0;
         };
-        list.iter().fold(0u16, |acc, r| acc | subpage_mask_in_granule(p, r.start, r.end))
+        list.iter()
+            .filter(|r| now_ms.saturating_sub(r.last_ms) <= KEEP_MS)
+            .fold(0u16, |acc, r| acc | subpage_mask_in_granule(p, r.start, r.end))
+    }
+
+    /// Whether any fresh tracked `indirect_args` span shares a 2 MiB arena (`ARENA_BYTES`)
+    /// with `[start, end)`.
+    pub(super) fn has_arena_mate(&self, start: u64, end: u64, now_ms: u64) -> bool {
+        if start >= end || self.count == 0 {
+            return false;
+        }
+        let Some(map) = self.by_page.as_ref() else {
+            return false;
+        };
+        const ARENA_BYTES: u64 = 2 << 20;
+        let lo_arena = start / ARENA_BYTES;
+        let hi_arena = end.saturating_sub(1) / ARENA_BYTES;
+        map.iter().any(|(&p, list)| {
+            let arena = p.saturating_mul(GRANULE) / ARENA_BYTES;
+            arena >= lo_arena
+                && arena <= hi_arena
+                && list.iter().any(|r| now_ms.saturating_sub(r.last_ms) <= KEEP_MS)
+        })
     }
 
     pub(super) fn is_gpu_only_args(&self, start: u64, end: u64, now_ms: u64) -> bool {
@@ -276,6 +370,7 @@ impl Tracker {
     pub(super) fn clear(&mut self) {
         self.by_page = None;
         self.count = 0;
+        self.evicted = 0;
         self.last_prune_ms = 0;
     }
 }

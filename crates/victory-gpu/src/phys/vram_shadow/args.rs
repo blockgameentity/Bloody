@@ -136,8 +136,11 @@ pub(super) fn inside(start: u64, len: u64) -> bool {
     if !ANY.load(Relaxed) {
         return false;
     }
-    let end = start.saturating_add(len);
     let use_split = split::enabled();
+    if use_split && let Some(sealed) = split::seal_via_tracker(start, len, bans::now_ms()) {
+        return sealed;
+    }
+    let end = start.saturating_add(len);
     NOTES.read().as_ref().is_some_and(|n| {
         n.values().any(|n| {
             if use_split {

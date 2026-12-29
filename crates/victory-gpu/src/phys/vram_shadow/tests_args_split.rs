@@ -30,7 +30,7 @@ fn switch_is_default_off_and_accepts_truthy_values() {
 fn sub_range_tracker_distinguishes_exact_overlap_from_page_mate_disjoint() {
     let _serial = crate::test_serial::lock();
     test_reset();
-    note_args_range(ARGS_AT, ARGS_LEN, 1000);
+    note_args_range(ARGS_AT, ARGS_LEN, bans::now_ms());
 
     // Same 64 KiB page, completely disjoint bytes (e.g. a neighbor buffer).
     assert_eq!(classify_range(BASE_PAGE, 0x4000), Overlap::PageMateDisjoint);
@@ -189,18 +189,18 @@ fn args_arena_f673_and_f555_subpage_isolation_and_ring_expiry() {
     note_args_range(f555_args, 480, 1000);
 
     // 4 KiB sub-page masks isolate only the exact 4 KiB sub-page on each 64 KiB granule.
-    assert_eq!(args_subpage_mask(f673_page), 1u16 << 15);
-    assert_eq!(args_subpage_mask(f555_page), 1u16 << 12);
-    assert_eq!(args_subpage_mask(0xf674_0000), 0);
+    assert_eq!(args_subpage_mask_at(f673_page, 1000), 1u16 << 15);
+    assert_eq!(args_subpage_mask_at(f555_page, 1000), 1u16 << 12);
+    assert_eq!(args_subpage_mask_at(0xf674_0000, 1000), 0);
 
     // Other 15 sub-pages (60 KiB) are PageMateDisjoint, same 4 KiB non-overlapping is SubpageMateDisjoint.
-    assert_eq!(classify_range_subpage(f673_page, 0xF000), GranuleSplit::PageMateDisjoint);
-    assert_eq!(classify_range_subpage(0xf673_f000, 0x0FC0), GranuleSplit::SubpageMateDisjoint);
-    assert_eq!(classify_range_subpage(f673_args, 32), GranuleSplit::ExactArgs);
-    assert_eq!(classify_range_subpage(f555_page, 0xC000), GranuleSplit::PageMateDisjoint);
-    assert_eq!(classify_range_subpage(0xf555_c000, 0x0520), GranuleSplit::SubpageMateDisjoint);
-    assert_eq!(classify_range_subpage(f555_args, 480), GranuleSplit::ExactArgs);
-    assert_eq!(classify_range_subpage(0xf556_0000, 4096), GranuleSplit::Clear);
+    assert_eq!(classify_range_subpage_at(f673_page, 0xF000, 1000), GranuleSplit::PageMateDisjoint);
+    assert_eq!(classify_range_subpage_at(0xf673_f000, 0x0FC0, 1000), GranuleSplit::SubpageMateDisjoint);
+    assert_eq!(classify_range_subpage_at(f673_args, 32, 1000), GranuleSplit::ExactArgs);
+    assert_eq!(classify_range_subpage_at(f555_page, 0xC000, 1000), GranuleSplit::PageMateDisjoint);
+    assert_eq!(classify_range_subpage_at(0xf555_c000, 0x0520, 1000), GranuleSplit::SubpageMateDisjoint);
+    assert_eq!(classify_range_subpage_at(f555_args, 480, 1000), GranuleSplit::ExactArgs);
+    assert_eq!(classify_range_subpage_at(0xf556_0000, 4096, 1000), GranuleSplit::Clear);
 
     // CPU touch on multi-page span propagates to every overlapping granule without touching disjoint ones.
     let cross_args = 0xf555_ffe0u64;
@@ -212,10 +212,106 @@ fn args_arena_f673_and_f555_subpage_isolation_and_ring_expiry() {
 
     // Opportunistic expiry drops dead ring-buffer pages (> KEEP_MS=10s) while keeping active ones.
     assert_eq!(TRACKER.write().prune_expired(1000 + KEEP_MS + 1), 2);
-    assert_eq!(classify_range_subpage(f673_args, 32), GranuleSplit::Clear);
-    assert_eq!(classify_range_subpage(f555_args, 480), GranuleSplit::PageMateDisjoint, "cross_args at t=1500 is still active on 0xf5550000");
+    assert_eq!(classify_range_subpage_at(f673_args, 32, 1000 + KEEP_MS + 1), GranuleSplit::Clear);
+    assert_eq!(
+        classify_range_subpage_at(f555_args, 480, 1000 + KEEP_MS + 1),
+        GranuleSplit::PageMateDisjoint,
+        "cross_args at t=1500 is still active on 0xf5550000"
+    );
     assert_eq!(TRACKER.write().prune_expired(1500 + KEEP_MS + 1), 2);
-    assert_eq!(classify_range_subpage(f555_args, 480), GranuleSplit::Clear);
+    assert_eq!(classify_range_subpage_at(f555_args, 480, 1500 + KEEP_MS + 1), GranuleSplit::Clear);
+    test_reset();
+}
+
+#[test]
+fn w10_11_f54f_f643_and_eed314ce_large_buffer_admission_and_expiry() {
+    let _serial = crate::test_serial::lock();
+    test_reset();
+    let t = 5_000u64;
+
+    // 1. Live r200-w9-shaders-19 pair: 0xf54f59e0+128 vs 0xf54fdc00+480 (`fa264909`, `151fe94a`, `7de70a3e`).
+    let f54f_args = 0xf54f_dc00u64; // sub-page 13
+    let f54f_mate = 0xf54f_59e0u64; // sub-page 5
+    let f54f_sub_mate = 0xf54f_d000u64; // sub-page 13, disjoint bytes
+    note_args_range(f54f_args, 480, t);
+
+    let (gs_mate, dec_mate) = admit_against_args_at(f54f_mate, 128, t);
+    assert_eq!((gs_mate, dec_mate), (GranuleSplit::PageMateDisjoint, AdmitDecision::AdmitPageMateDisjoint));
+    assert!(dec_mate.allows_shadow() && dec_mate.args_arena_flag() == 0);
+    assert_eq!(seal_via_tracker(f54f_mate, 128, t), Some(false));
+
+    let (gs_sub, dec_sub) = admit_against_args_at(f54f_sub_mate, 128, t);
+    assert_eq!((gs_sub, dec_sub), (GranuleSplit::SubpageMateDisjoint, AdmitDecision::AdmitSubpageMateDisjoint));
+    assert!(dec_sub.allows_shadow() && dec_sub.args_arena_flag() == 0);
+    assert_eq!(seal_via_tracker(f54f_sub_mate, 128, t), Some(false));
+
+    let (gs_exact, dec_exact) = admit_against_args_at(f54f_args, 480, t);
+    assert_eq!((gs_exact, dec_exact), (GranuleSplit::ExactArgs, AdmitDecision::BlockExactArgs));
+    assert!(!dec_exact.allows_shadow() && dec_exact.args_arena_flag() == 1);
+    assert_eq!(seal_via_tracker(f54f_args, 480, t), Some(true));
+
+    // 2. Live r200-w9-shaders-19: 0xf643ffc0+32 (`90ca9ea3`, `fbbc5d5f`, `b5cb7235`).
+    let f643_args = 0xf643_ffc0u64;
+    note_args_range(f643_args, 32, t);
+    assert_eq!(admit_against_args_at(f643_args, 32, t).1, AdmitDecision::BlockExactArgs);
+    assert_eq!(admit_against_args_at(0xf643_f000, 0x0fc0, t).1, AdmitDecision::AdmitSubpageMateDisjoint);
+    assert_eq!(admit_against_args_at(0xf643_ffe0, 32, t).1, AdmitDecision::AdmitSubpageMateDisjoint);
+    assert_eq!(admit_against_args_at(0xf643_0000, 0xf000, t).1, AdmitDecision::AdmitPageMateDisjoint);
+
+    // 3. Live r200-w9-clean-19: `eed314ce` 0x734b250000+1835008 grazing 2 MiB arena 0x734b400000..0x734b600000.
+    let eed_start = 0x73_4b25_0000u64;
+    let eed_len = 1_835_008u64; // ends at 0x734b410000 (last granule in 0x734b400000 2 MiB arena)
+    note_args_range(0x73_4b41_0000, 16_384, t);
+    note_args_range(0x73_4b41_4000, 16_384, t);
+    note_args_range(0x73_4b45_8000, 8_192, t);
+
+    assert!(is_args_arena_exempt_at(eed_start, eed_len, t));
+    let (gs_eed, dec_eed) = admit_against_args_at(eed_start, eed_len, t);
+    assert_eq!((gs_eed, dec_eed), (GranuleSplit::Clear, AdmitDecision::AdmitLargeArenaEdge));
+    assert!(dec_eed.allows_shadow() && dec_eed.args_arena_flag() == 0);
+    assert_eq!(seal_via_tracker(eed_start, eed_len, t), Some(false));
+
+    // A far-away large buffer unrelated to any args arena stays AdmitClear.
+    assert_eq!(admit_against_args_at(0x73_9000_0000, eed_len, t), (GranuleSplit::Clear, AdmitDecision::AdmitClear));
+
+    // Exact indirect_args inside eed314ce's bytes MUST still block and refuse exemption.
+    note_args_range(0x73_4b40_ffc0, 32, t);
+    assert!(!is_args_arena_exempt_at(eed_start, eed_len, t));
+    assert_eq!(admit_against_args_at(eed_start, eed_len, t), (GranuleSplit::ExactArgs, AdmitDecision::BlockExactArgs));
+    assert_eq!(seal_via_tracker(eed_start, eed_len, t), Some(true));
+
+    // 4. Stale entries past KEEP_MS are ignored by classify/mask/seal even before prune_expired runs.
+    let expired = t + KEEP_MS + 1;
+    assert_eq!(args_subpage_mask_at(0xf54f_0000, expired), 0);
+    assert_eq!(classify_range_subpage_at(f54f_args, 480, expired), GranuleSplit::Clear);
+    assert_eq!(admit_against_args_at(f54f_args, 480, expired).1, AdmitDecision::AdmitClear);
+    assert_eq!(seal_via_tracker(f54f_args, 480, expired), Some(false));
+
+    // 5. Once tracker evicts entries, seal_via_tracker falls back to None for non-exact ranges.
+    TRACKER.write().evicted = 1;
+    note_args_range(f54f_args, 480, t);
+    assert_eq!(seal_via_tracker(f54f_args, 480, t), Some(true));
+    assert_eq!(seal_via_tracker(f54f_mate, 128, t), None);
+    assert_eq!(seal_via_tracker(0x73_9000_0000, 4096, t), None);
+
+    // 6. Bans::add classifies disjoint mates without falsely marking exact args as CPU-touched.
+    set_test_override(Some(true));
+    let mut b = Bans::default();
+    b.add(f54f_mate, f54f_mate + 128, Kind::Store, t + 10);
+    assert!(is_gpu_only_args(f54f_args, f54f_args + 480, t + 10), "disjoint mate Store ban must not taint exact args");
+    assert!(!b.blocks(f54f_args, f54f_args + 480, t + 10), "disjoint mate ban must not block exact args");
+    assert!(b.blocks(f54f_mate, f54f_mate + 128, t + 10));
+    b.add(f54f_args, f54f_args + 480, Kind::Store, t + 20);
+    assert!(!is_gpu_only_args(f54f_args, f54f_args + 480, t + 20), "exact Store ban marks args CPU-touched");
+    assert_eq!(GranuleSplit::SubpageMateDisjoint.label(), "subpage_mate_disjoint");
+    set_test_override(None);
+
+    // 7. Huge-range (> 64 granules) classification fast path.
+    let huge_start = 0x73_4000_0000u64;
+    let huge_len = 8 << 20; // 128 granules
+    assert_eq!(classify_range_subpage_at(huge_start, huge_len, t), GranuleSplit::Clear);
+    note_args_range(huge_start + (4 << 20) + 0x100, 32, t);
+    assert_eq!(classify_range_subpage_at(huge_start, huge_len, t), GranuleSplit::ExactArgs);
     test_reset();
 }
 
@@ -252,15 +348,26 @@ fn tracker_and_bans_stay_bounded_under_stress_and_export_all_counters() {
         "vram_shadow.args_split.args_ranges_evicted",
         "vram_shadow.args_split.classify_clear",
         "vram_shadow.args_split.classify_page_mate_disjoint",
+        "vram_shadow.args_split.classify_subpage_mate_disjoint",
         "vram_shadow.args_split.classify_exact_args",
+        "vram_shadow.args_split.admitted_page_mate_disjoint",
+        "vram_shadow.args_split.admitted_subpage_mate_disjoint",
+        "vram_shadow.args_split.blocked_exact_args",
+        "vram_shadow.args_split.args_arena_large_exempt",
         "vram_shadow.args_split.seal_matched_args",
         "vram_shadow.args_split.seal_skipped_non_args",
+        "vram_shadow.args_split.seal_skipped_disjoint",
         "vram_shadow.args_split.named_args_only",
         "vram_shadow.args_split.named_place_only",
         "vram_shadow.args_split.ban_split_remainders",
         "vram_shadow.args_split.ban_strikes_decayed",
         "vram_shadow.args_split.ban_fast_cooldown",
         "vram_shadow.args_split.ban_cpu_touched_args",
+        "vram_shadow.args_split.ban_page_mate_disjoint",
+        "vram_shadow.args_split.ban_subpage_mate_disjoint",
+        "vram_shadow.args_split.ban_exact_args",
+        "vram_shadow.args_split.verdict_disjoint",
+        "vram_shadow.args_split.verdict_exact_args",
         "vram_shadow.args_split.calm_fast_waits",
         "vram_shadow.args_split.calm_ms_saved_est",
         "vram_shadow.args_split.edge_echo_skipped",

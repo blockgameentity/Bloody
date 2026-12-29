@@ -33,8 +33,8 @@ use rustc_hash::FxHashMap;
 
 #[path = "args_split_tracker.rs"]
 mod tracker;
-#[allow(unused_imports)]
-pub(crate) use tracker::{GranuleSplit, subpage_mask_in_granule};
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) use tracker::{AdmitDecision, GranuleSplit, LARGE_BUFFER_EXEMPT_BYTES, is_args_arena_exempt_classified, subpage_mask_in_granule};
 use tracker::Tracker;
 
 /// 64 KiB granule size used for page-mate classification.
@@ -88,15 +88,26 @@ static C_RANGES_EXPIRED: AtomicU64 = AtomicU64::new(0);
 static C_RANGES_EVICTED: AtomicU64 = AtomicU64::new(0);
 static C_CLASSIFY_CLEAR: AtomicU64 = AtomicU64::new(0);
 static C_CLASSIFY_MATE: AtomicU64 = AtomicU64::new(0);
+static C_CLASSIFY_SUBMATE: AtomicU64 = AtomicU64::new(0);
 static C_CLASSIFY_EXACT: AtomicU64 = AtomicU64::new(0);
+static C_ADMIT_PAGE_MATE: AtomicU64 = AtomicU64::new(0);
+static C_ADMIT_SUBPAGE_MATE: AtomicU64 = AtomicU64::new(0);
+static C_BLOCK_EXACT_ARGS: AtomicU64 = AtomicU64::new(0);
+static C_ARGS_ARENA_LARGE_EXEMPT: AtomicU64 = AtomicU64::new(0);
 static C_SEAL_MATCHED: AtomicU64 = AtomicU64::new(0);
 static C_SEAL_SKIPPED_NON_ARGS: AtomicU64 = AtomicU64::new(0);
+static C_SEAL_SKIPPED_DISJOINT: AtomicU64 = AtomicU64::new(0);
 static C_NAMED_ARGS: AtomicU64 = AtomicU64::new(0);
 static C_NAMED_PLACE: AtomicU64 = AtomicU64::new(0);
 static C_BAN_SPLIT_REMAINDERS: AtomicU64 = AtomicU64::new(0);
 static C_BAN_STRIKES_DECAYED: AtomicU64 = AtomicU64::new(0);
 static C_BAN_FAST_COOLDOWN: AtomicU64 = AtomicU64::new(0);
 static C_BAN_CPU_TOUCHED_ARGS: AtomicU64 = AtomicU64::new(0);
+static C_BAN_PAGE_MATE: AtomicU64 = AtomicU64::new(0);
+static C_BAN_SUBPAGE_MATE: AtomicU64 = AtomicU64::new(0);
+static C_BAN_EXACT_ARGS: AtomicU64 = AtomicU64::new(0);
+static C_VERDICT_DISJOINT: AtomicU64 = AtomicU64::new(0);
+static C_VERDICT_EXACT_ARGS: AtomicU64 = AtomicU64::new(0);
 static C_CALM_FAST_WAITS: AtomicU64 = AtomicU64::new(0);
 static C_CALM_MS_SAVED_EST: AtomicU64 = AtomicU64::new(0);
 static C_EDGE_ECHO_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -169,36 +180,195 @@ pub(crate) fn note_args_range(address: u64, len: u64, now_ms: u64) {
     }
 }
 
-/// Classifies `[start, start + len)` at 4 KiB sub-page granularity against tracked `indirect_args`.
-#[allow(dead_code)]
+/// Classifies `[start, start + len)` at 4 KiB sub-page granularity against fresh tracked `indirect_args`.
 pub(crate) fn classify_range_subpage(start: u64, len: u64) -> GranuleSplit {
+    classify_range_subpage_at(start, len, super::bans::now_ms())
+}
+
+/// Deterministic variant of [`classify_range_subpage`] evaluated at `now_ms`.
+pub(crate) fn classify_range_subpage_at(start: u64, len: u64, now_ms: u64) -> GranuleSplit {
     if len == 0 || !NONEMPTY.load(Acquire) {
         return GranuleSplit::Clear;
     }
-    TRACKER.read().classify_granule(start, start.saturating_add(len))
+    let gs = TRACKER.read().classify_granule(start, start.saturating_add(len), now_ms);
+    match gs {
+        GranuleSplit::Clear => C_CLASSIFY_CLEAR.fetch_add(1, Relaxed),
+        GranuleSplit::PageMateDisjoint => C_CLASSIFY_MATE.fetch_add(1, Relaxed),
+        GranuleSplit::SubpageMateDisjoint => C_CLASSIFY_SUBMATE.fetch_add(1, Relaxed),
+        GranuleSplit::ExactArgs => C_CLASSIFY_EXACT.fetch_add(1, Relaxed),
+    };
+    gs
 }
 
-/// Returns the 16-bit mask of 4 KiB sub-pages containing tracked `indirect_args` in `granule_va`.
-#[allow(dead_code)]
+/// Returns the 16-bit mask of 4 KiB sub-pages containing fresh tracked `indirect_args` in `granule_va`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn args_subpage_mask(granule_va: u64) -> u16 {
+    args_subpage_mask_at(granule_va, super::bans::now_ms())
+}
+
+/// Deterministic variant of [`args_subpage_mask`] evaluated at `now_ms`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn args_subpage_mask_at(granule_va: u64, now_ms: u64) -> u16 {
     if !NONEMPTY.load(Acquire) {
         return 0;
     }
-    TRACKER.read().subpage_mask(granule_va)
+    TRACKER.read().subpage_mask(granule_va, now_ms)
 }
 
-/// Classifies `[start, start + len)` against tracked exact `indirect_args` byte spans.
+/// Classifies `[start, start + len)` against fresh tracked exact `indirect_args` byte spans.
 pub(crate) fn classify_range(start: u64, len: u64) -> Overlap {
-    if len == 0 || !NONEMPTY.load(Acquire) {
-        return Overlap::Clear;
+    match classify_range_subpage(start, len) {
+        GranuleSplit::Clear => Overlap::Clear,
+        GranuleSplit::PageMateDisjoint | GranuleSplit::SubpageMateDisjoint => Overlap::PageMateDisjoint,
+        GranuleSplit::ExactArgs => Overlap::ExactArgs,
     }
-    let ov = TRACKER.read().classify(start, start.saturating_add(len));
-    match ov {
-        Overlap::Clear => C_CLASSIFY_CLEAR.fetch_add(1, Relaxed),
-        Overlap::PageMateDisjoint => C_CLASSIFY_MATE.fetch_add(1, Relaxed),
-        Overlap::ExactArgs => C_CLASSIFY_EXACT.fetch_add(1, Relaxed),
+}
+
+/// Checks whether `[start, start + len)` is exempt from `args_arena` misclassification at `now_ms`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_args_arena_exempt_at(start: u64, len: u64, now_ms: u64) -> bool {
+    if len < LARGE_BUFFER_EXEMPT_BYTES {
+        return false;
+    }
+    let gs = classify_range_subpage_at(start, len, now_ms);
+    let exempt = is_args_arena_exempt_classified(len, gs);
+    if exempt {
+        C_ARGS_ARENA_LARGE_EXEMPT.fetch_add(1, Relaxed);
+    }
+    exempt
+}
+
+/// Admission decision for `[start, start + len)` against tracked `indirect_args` spans.
+pub(crate) fn admit_against_args(start: u64, len: u64) -> (GranuleSplit, AdmitDecision) {
+    admit_against_args_at(start, len, super::bans::now_ms())
+}
+
+/// Deterministic admission decision for `[start, start + len)` evaluated at `now_ms`.
+/// Disjoint 64 KiB page-mates, disjoint 4 KiB sub-page mates, and large buffers grazing a
+/// 2 MiB `args_arena` without overlapping any exact `indirect_args` record are admitted;
+/// exact overlapping `indirect_args` ranges stay strictly coherent.
+pub(crate) fn admit_against_args_at(start: u64, len: u64, now_ms: u64) -> (GranuleSplit, AdmitDecision) {
+    if len == 0 || !NONEMPTY.load(Acquire) {
+        return (GranuleSplit::Clear, AdmitDecision::AdmitClear);
+    }
+    let end = start.saturating_add(len);
+    let (gs, arena_mate) = {
+        let t = TRACKER.read();
+        let gs = t.classify_granule(start, end, now_ms);
+        let arena_mate = len >= LARGE_BUFFER_EXEMPT_BYTES
+            && gs != GranuleSplit::ExactArgs
+            && t.has_arena_mate(start, end, now_ms);
+        (gs, arena_mate)
     };
-    ov
+    let decision = match gs {
+        GranuleSplit::ExactArgs => {
+            C_CLASSIFY_EXACT.fetch_add(1, Relaxed);
+            C_BLOCK_EXACT_ARGS.fetch_add(1, Relaxed);
+            AdmitDecision::BlockExactArgs
+        }
+        GranuleSplit::Clear => {
+            C_CLASSIFY_CLEAR.fetch_add(1, Relaxed);
+            if arena_mate {
+                C_ARGS_ARENA_LARGE_EXEMPT.fetch_add(1, Relaxed);
+                AdmitDecision::AdmitLargeArenaEdge
+            } else {
+                AdmitDecision::AdmitClear
+            }
+        }
+        GranuleSplit::PageMateDisjoint => {
+            C_CLASSIFY_MATE.fetch_add(1, Relaxed);
+            C_ADMIT_PAGE_MATE.fetch_add(1, Relaxed);
+            if arena_mate {
+                C_ARGS_ARENA_LARGE_EXEMPT.fetch_add(1, Relaxed);
+                AdmitDecision::AdmitLargeArenaEdge
+            } else {
+                AdmitDecision::AdmitPageMateDisjoint
+            }
+        }
+        GranuleSplit::SubpageMateDisjoint => {
+            C_CLASSIFY_SUBMATE.fetch_add(1, Relaxed);
+            C_ADMIT_SUBPAGE_MATE.fetch_add(1, Relaxed);
+            if arena_mate {
+                C_ARGS_ARENA_LARGE_EXEMPT.fetch_add(1, Relaxed);
+                AdmitDecision::AdmitLargeArenaEdge
+            } else {
+                AdmitDecision::AdmitSubpageMateDisjoint
+            }
+        }
+    };
+    (gs, decision)
+}
+
+/// Fast O(1) seal check via the per-granule tracker for `args::inside`.
+/// Returns `Some(true)` on exact overlap, `Some(false)` when no eviction occurred and the range
+/// is clear or only a disjoint page-/sub-page-mate, and `None` when the caller must fall back
+/// to scanning `NOTES` (evictions occurred or test override is active with empty tracker).
+pub(crate) fn seal_via_tracker(start: u64, len: u64, now_ms: u64) -> Option<bool> {
+    if !NONEMPTY.load(Acquire) {
+        return None;
+    }
+    let (gs, evicted) = {
+        let t = TRACKER.read();
+        (t.classify_granule(start, start.saturating_add(len), now_ms), t.evicted)
+    };
+    match gs {
+        GranuleSplit::ExactArgs => {
+            C_CLASSIFY_EXACT.fetch_add(1, Relaxed);
+            C_SEAL_MATCHED.fetch_add(1, Relaxed);
+            Some(true)
+        }
+        GranuleSplit::PageMateDisjoint => {
+            C_CLASSIFY_MATE.fetch_add(1, Relaxed);
+            if evicted == 0 {
+                C_SEAL_SKIPPED_DISJOINT.fetch_add(1, Relaxed);
+                Some(false)
+            } else {
+                None
+            }
+        }
+        GranuleSplit::SubpageMateDisjoint => {
+            C_CLASSIFY_SUBMATE.fetch_add(1, Relaxed);
+            if evicted == 0 {
+                C_SEAL_SKIPPED_DISJOINT.fetch_add(1, Relaxed);
+                Some(false)
+            } else {
+                None
+            }
+        }
+        GranuleSplit::Clear => {
+            C_CLASSIFY_CLEAR.fetch_add(1, Relaxed);
+            if evicted == 0 { Some(false) } else { None }
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn note_ban_classification(gs: GranuleSplit) {
+    match gs {
+        GranuleSplit::PageMateDisjoint => {
+            C_BAN_PAGE_MATE.fetch_add(1, Relaxed);
+        }
+        GranuleSplit::SubpageMateDisjoint => {
+            C_BAN_SUBPAGE_MATE.fetch_add(1, Relaxed);
+        }
+        GranuleSplit::ExactArgs => {
+            C_BAN_EXACT_ARGS.fetch_add(1, Relaxed);
+        }
+        GranuleSplit::Clear => {}
+    }
+}
+
+#[inline]
+pub(crate) fn note_verdict_classification(gs: GranuleSplit) {
+    match gs {
+        GranuleSplit::PageMateDisjoint | GranuleSplit::SubpageMateDisjoint => {
+            C_VERDICT_DISJOINT.fetch_add(1, Relaxed);
+        }
+        GranuleSplit::ExactArgs => {
+            C_VERDICT_EXACT_ARGS.fetch_add(1, Relaxed);
+        }
+        GranuleSplit::Clear => {}
+    }
 }
 
 /// Whether `[start, end)` overlaps a fresh `indirect_args` range never marked CPU-touched.
@@ -348,15 +518,26 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         ("args_ranges_evicted", &C_RANGES_EVICTED),
         ("classify_clear", &C_CLASSIFY_CLEAR),
         ("classify_page_mate_disjoint", &C_CLASSIFY_MATE),
+        ("classify_subpage_mate_disjoint", &C_CLASSIFY_SUBMATE),
         ("classify_exact_args", &C_CLASSIFY_EXACT),
+        ("admitted_page_mate_disjoint", &C_ADMIT_PAGE_MATE),
+        ("admitted_subpage_mate_disjoint", &C_ADMIT_SUBPAGE_MATE),
+        ("blocked_exact_args", &C_BLOCK_EXACT_ARGS),
+        ("args_arena_large_exempt", &C_ARGS_ARENA_LARGE_EXEMPT),
         ("seal_matched_args", &C_SEAL_MATCHED),
         ("seal_skipped_non_args", &C_SEAL_SKIPPED_NON_ARGS),
+        ("seal_skipped_disjoint", &C_SEAL_SKIPPED_DISJOINT),
         ("named_args_only", &C_NAMED_ARGS),
         ("named_place_only", &C_NAMED_PLACE),
         ("ban_split_remainders", &C_BAN_SPLIT_REMAINDERS),
         ("ban_strikes_decayed", &C_BAN_STRIKES_DECAYED),
         ("ban_fast_cooldown", &C_BAN_FAST_COOLDOWN),
         ("ban_cpu_touched_args", &C_BAN_CPU_TOUCHED_ARGS),
+        ("ban_page_mate_disjoint", &C_BAN_PAGE_MATE),
+        ("ban_subpage_mate_disjoint", &C_BAN_SUBPAGE_MATE),
+        ("ban_exact_args", &C_BAN_EXACT_ARGS),
+        ("verdict_disjoint", &C_VERDICT_DISJOINT),
+        ("verdict_exact_args", &C_VERDICT_EXACT_ARGS),
         ("calm_fast_waits", &C_CALM_FAST_WAITS),
         ("calm_ms_saved_est", &C_CALM_MS_SAVED_EST),
         ("edge_echo_skipped", &C_EDGE_ECHO_SKIPPED),
