@@ -234,25 +234,73 @@ pub fn vertex_format_required(format: vk::Format) -> bool {
     )
 }
 
-/// The build flags and mode of D3D12 `flags` (the title's bits above the
-/// D3D12 ones dropped).
-pub fn build_flags(
+/// Parses `VICTORY_DXR_BUILD_FAST_V2` (`1|on|true`, trimmed ASCII case-insensitive).
+pub fn parse_build_fast_v2(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
+
+/// Process-wide cached `VICTORY_DXR_BUILD_FAST_V2` state (`0` = unset, `1` = off, `2` = on).
+static BUILD_FAST_V2: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether dynamic acceleration structures prefer fast builds over fast traces
+/// (`VICTORY_DXR_BUILD_FAST_V2=1`, default OFF). Runtime-only; no shader cache key change.
+#[inline]
+pub fn build_fast_v2() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    match BUILD_FAST_V2.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_build_fast_v2(),
+    }
+}
+
+#[cold]
+fn init_build_fast_v2() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let on = parse_build_fast_v2(std::env::var("VICTORY_DXR_BUILD_FAST_V2").ok().as_deref());
+    BUILD_FAST_V2.store(if on { 2 } else { 1 }, Relaxed);
+    if on {
+        tracing::info!(
+            "VICTORY_DXR_BUILD_FAST_V2=1 enabled: dynamic TLAS/BLAS prefer PREFER_FAST_BUILD \
+             instead of forcing PREFER_FAST_TRACE"
+        );
+    }
+    on
+}
+
+/// Pure form of [`build_flags`] parameterized by `fast_v2` for unit tests.
+///
+/// When `fast_v2` is enabled under [`FastTrace::TopLevels`], dynamic structures
+/// (any TLAS carrying `ALLOW_UPDATE` or `PREFER_FAST_BUILD`, and any BLAS
+/// carrying `ALLOW_UPDATE`) prefer `PREFER_FAST_BUILD` instead of forcing
+/// `PREFER_FAST_TRACE`, while static structures keep their existing flags.
+pub fn build_flags_with(
     flags: u32,
     top: bool,
     options: &Options,
+    fast_v2: bool,
 ) -> (vk::BuildAccelerationStructureFlagsKHR, vk::BuildAccelerationStructureModeKHR) {
     type F = vk::BuildAccelerationStructureFlagsKHR;
     let d3d = flags & D3D12_BUILD_FLAGS;
     // ALLOW_UPDATE 1, ALLOW_COMPACTION 2, PREFER_FAST_TRACE 4,
     // PREFER_FAST_BUILD 8, MINIMIZE_MEMORY 0x10: the same bits in Vulkan.
     let mut out = F::from_raw(d3d & 0x1f);
-    let promote = match options.fast_trace {
-        FastTrace::AsAsked => false,
-        FastTrace::TopLevels => top,
-        FastTrace::All => top || d3d & 1 == 0,
-    };
-    if promote {
-        out = (out & !F::PREFER_FAST_BUILD) | F::PREFER_FAST_TRACE;
+    let allow_update = d3d & 1 != 0;
+    let asked_fast_build = d3d & 8 != 0;
+    if fast_v2 && options.fast_trace == FastTrace::TopLevels && (allow_update || (top && asked_fast_build)) {
+        out = (out & !F::PREFER_FAST_TRACE) | F::PREFER_FAST_BUILD;
+    } else {
+        let promote = match options.fast_trace {
+            FastTrace::AsAsked => false,
+            FastTrace::TopLevels => top,
+            FastTrace::All => top || !allow_update,
+        };
+        if promote {
+            out = (out & !F::PREFER_FAST_BUILD) | F::PREFER_FAST_TRACE;
+        }
     }
     if !top && options.position_fetch {
         out |= F::ALLOW_DATA_ACCESS;
@@ -263,6 +311,16 @@ pub fn build_flags(
         vk::BuildAccelerationStructureModeKHR::BUILD
     };
     (out, mode)
+}
+
+/// The build flags and mode of D3D12 `flags` (the title's bits above the
+/// D3D12 ones dropped).
+pub fn build_flags(
+    flags: u32,
+    top: bool,
+    options: &Options,
+) -> (vk::BuildAccelerationStructureFlagsKHR, vk::BuildAccelerationStructureModeKHR) {
+    build_flags_with(flags, top, options, build_fast_v2())
 }
 
 fn primitives(count: u64) -> Result<u32, Refusal> {
@@ -477,3 +535,44 @@ pub fn decode_packed(ib: &[u8], triangles: u32, swap: bool, vertices: u32) -> Ve
 #[cfg(test)]
 #[path = "dxr_vk_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_v2_tests {
+    use super::*;
+
+    type F = vk::BuildAccelerationStructureFlagsKHR;
+
+    #[test]
+    fn parse_build_fast_v2_switch() {
+        assert!(!build_fast_v2(), "default OFF");
+        for on in ["1", "on", "ON", "true", " True "] {
+            assert!(parse_build_fast_v2(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("yes")] {
+            assert!(!parse_build_fast_v2(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn fast_v2_prefers_fast_build_only_for_dynamic_structures() {
+        let top = Options::default();
+        // Legacy (fast_v2 = false): TLAS always promoted to PREFER_FAST_TRACE.
+        assert_eq!(build_flags_with(0x1 | 0x8, true, &top, false).0, F::ALLOW_UPDATE | F::PREFER_FAST_TRACE);
+        assert_eq!(build_flags_with(0x1 | 0x4, false, &top, false).0, F::ALLOW_UPDATE | F::PREFER_FAST_TRACE);
+
+        // fast_v2 = true: dynamic TLAS (ALLOW_UPDATE or PREFER_FAST_BUILD) keeps PREFER_FAST_BUILD.
+        assert_eq!(build_flags_with(0x1 | 0x4, true, &top, true).0, F::ALLOW_UPDATE | F::PREFER_FAST_BUILD);
+        assert_eq!(build_flags_with(0x8, true, &top, true).0, F::PREFER_FAST_BUILD);
+        // Static TLAS (neither ALLOW_UPDATE nor PREFER_FAST_BUILD) keeps PREFER_FAST_TRACE.
+        assert_eq!(build_flags_with(0x4, true, &top, true).0, F::PREFER_FAST_TRACE);
+        assert_eq!(build_flags_with(0x0, true, &top, true).0, F::PREFER_FAST_TRACE);
+        // Dynamic BLAS (ALLOW_UPDATE) switches PREFER_FAST_TRACE -> PREFER_FAST_BUILD.
+        assert_eq!(build_flags_with(0x1 | 0x4, false, &top, true).0, F::ALLOW_UPDATE | F::PREFER_FAST_BUILD);
+        // Static BLAS is untouched.
+        assert_eq!(build_flags_with(0x4, false, &top, true).0, F::PREFER_FAST_TRACE);
+        assert_eq!(build_flags_with(0x2, false, &top, true).0, F::ALLOW_COMPACTION);
+        // `AsAsked` and `All` policies stay untouched even with fast_v2 = true.
+        let as_asked = Options { fast_trace: FastTrace::AsAsked, position_fetch: false };
+        assert_eq!(build_flags_with(0x1 | 0x4, true, &as_asked, true).0, F::ALLOW_UPDATE | F::PREFER_FAST_TRACE);
+    }
+}

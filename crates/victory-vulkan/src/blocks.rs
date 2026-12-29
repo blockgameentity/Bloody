@@ -22,6 +22,7 @@ use std::sync::LazyLock;
 use ash::vk;
 use parking_lot::Mutex;
 
+pub(crate) mod large;
 pub(crate) mod policy;
 #[cfg(test)]
 mod replay_tests;
@@ -31,7 +32,8 @@ mod slab;
 mod slab_tests;
 mod trim;
 
-pub use memory_types::{heap_bytes, homes_images, is_large_bar, is_uma};
+pub use large::{LARGE_IMAGE_MIN_BYTES, LargeStats, enabled as large_rt_blocks_enabled, large_stats, parse_large_rt_blocks};
+pub use memory_types::{heap_bytes, homes_images, is_large_bar, is_uma, is_uma_for_device};
 pub use policy::{BudgetProfile, GpuClass, configure_budget_profile, mem_slim_v3, parse_mem_slim_v3};
 use policy::Policy;
 pub use trim::{TrimStats, trim_empty, trim_stats};
@@ -108,6 +110,7 @@ pub struct Placed {
 pub(crate) struct Block {
     memory: vk::DeviceMemory,
     size: u64,
+    large: bool,
     allocation: Arena,
     /// Offset of every live range, and its size class and tiling, in offset
     /// order: the range on either side of a hole is one query away, and
@@ -120,9 +123,14 @@ impl Block {
         Block {
             memory,
             size,
+            large: false,
             allocation: Arena::new(size),
             placed: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn new_large(memory: vk::DeviceMemory, size: u64) -> Block {
+        Block { large: true, ..Block::new(memory, size) }
     }
 
     /// Places `request`, answering its offset, or `None` when this block has
@@ -240,6 +248,9 @@ struct Pool {
     blocks_trimmed_bytes: u64,
     slabs_trimmed: u64,
     slabs_trimmed_bytes: u64,
+    large_made: u64,
+    large_freed: u64,
+    large_freed_bytes: u64,
 }
 
 impl Pool {
@@ -268,8 +279,11 @@ impl Pool {
     }
 
     /// A place for `request` in what the pool holds already.
-    fn find(&mut self, memory_type: u32, request: &Request, policy: &Policy) -> Option<Placed> {
+    fn find_with(&mut self, memory_type: u32, request: &Request, policy: &Policy, large_on: bool) -> Option<Placed> {
         let slot = policy.slot(request);
+        if large::should_segregate(large_on, request, slot) {
+            return None;
+        }
         let ask = policy.ask(request);
         let placed = match slot.and_then(|slot| self.slabs.take(memory_type, slot, request.size)) {
             Some(placed) => placed,
@@ -282,14 +296,27 @@ impl Pool {
         Some(placed)
     }
 
+    #[cfg(test)]
+    fn find(&mut self, memory_type: u32, request: &Request, policy: &Policy) -> Option<Placed> {
+        self.find_with(memory_type, request, policy, false)
+    }
+
     /// Adds `block`, in which `request` fits, and places it there.
-    fn grow(&mut self, memory_type: u32, block: Block, request: &Request, policy: &Policy) -> Option<Placed> {
+    fn grow_with(&mut self, memory_type: u32, block: Block, request: &Request, policy: &Policy, is_large: bool) -> Option<Placed> {
         let ask = policy.ask(request);
         let key = self.insert(memory_type, block);
+        if is_large {
+            self.large_made += 1;
+        }
         let range = place_in(self, key, size_class(ask.size, CLASS), &ask)?;
         let placed = self.hand_out(range, policy.slot(request), request)?;
         self.needed += placed.need;
         Some(placed)
+    }
+
+    #[cfg(test)]
+    fn grow(&mut self, memory_type: u32, block: Block, request: &Request, policy: &Policy) -> Option<Placed> {
+        self.grow_with(memory_type, block, request, policy, false)
     }
 
     /// Takes back a block just added in which nothing could be placed.
@@ -327,6 +354,10 @@ impl Pool {
         let block = self.blocks.remove(&range.key);
         if let Some(ref b) = block {
             self.freed_bytes = self.freed_bytes.saturating_add(b.size);
+            if b.large {
+                self.large_freed += 1;
+                self.large_freed_bytes = self.large_freed_bytes.saturating_add(b.size);
+            }
         }
         Ok(block)
     }
@@ -390,7 +421,7 @@ pub(crate) fn best_fit(
     let mut found: Vec<(u64, Key)> = blocks
         .iter()
         .filter(|(key, block)| {
-            key.memory_type == memory_type && block.allocation.largest_free() >= want
+            key.memory_type == memory_type && !block.large && block.allocation.largest_free() >= want
         })
         .map(|(key, block)| order.rank(*key, block))
         .collect();
@@ -410,7 +441,7 @@ fn try_place_existing(
         .blocks
         .iter()
         .filter(|(key, block)| {
-            key.memory_type == memory_type && block.allocation.largest_free() >= want
+            key.memory_type == memory_type && !block.large && block.allocation.largest_free() >= want
         })
         .map(|(key, block)| order.rank(*key, block))
         .min()?;
@@ -445,17 +476,21 @@ fn place_in(pool: &mut Pool, key: Key, want: u64, request: &Request) -> Option<P
 /// stubborn page does not fail the allocation while another block has room.
 pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Result<Placed, String> {
     let policy: Policy = policy::current();
+    let large_on = large::enabled();
+    let is_large = large::should_segregate(large_on, request, policy.slot(request));
     let want = size_class(policy.ask(request).size, CLASS);
-    {
+    if !is_large {
         let mut pool = POOL_WAIT.lock(&POOL);
-        if let Some(placed) = pool.find(memory_type, request, &policy) {
+        if let Some(placed) = pool.find_with(memory_type, request, &policy, large_on) {
             return Ok(placed);
         }
     }
     let creating = GATE_WAIT.lock(create_gate_for(memory_type));
-    let size = {
+    let size = if is_large {
+        want
+    } else {
         let mut pool = POOL_WAIT.lock(&POOL);
-        if let Some(placed) = pool.find(memory_type, request, &policy) {
+        if let Some(placed) = pool.find_with(memory_type, request, &policy, large_on) {
             return Ok(placed);
         }
         policy.block_size(pool.reserved(memory_type), want)
@@ -470,7 +505,8 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
         create(device, memory_type, size)?
     };
     let mut pool = POOL_WAIT.lock(&POOL);
-    let grown = pool.grow(memory_type, Block::new(memory, size), request, &policy);
+    let block = if is_large { Block::new_large(memory, size) } else { Block::new(memory, size) };
+    let grown = pool.grow_with(memory_type, block, request, &policy, is_large);
     let Some(placed) = grown else {
         pool.forget_empty(memory);
         drop(pool);
