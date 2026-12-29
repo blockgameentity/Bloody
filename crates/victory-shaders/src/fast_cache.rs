@@ -367,6 +367,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_COMPUTE_SLIM_V2",
     // `1`: PBR/ScreenProbes/TAA exact algebraic folds, sign-bit finiteness, NR legacy-mul, FAbs drop, and pressure-gated GVN (`emitter/pbr_slim.rs`).
     "VICTORY_PBR_SLIM",
+    // `1`: shadowmask/BVH-skinning exact bperm/med3/nonneg-SMax/fclamp folds, same-block ballot/broadcastFirst CSE, Function-local fwd/DSE, and local pure GVN (`emitter/rt_shadow_slim.rs`).
+    "VICTORY_RT_SHADOW_SLIM",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).
