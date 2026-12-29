@@ -23,7 +23,9 @@ struct Tables {
 impl Tables {
     fn new(n: usize, slots: usize) -> Self {
         let stride = slots + 2;
-        let mut mem = vec![[0u32; 8]; n * stride + 2];
+        // Pad with 256 trailing slots (8 KiB) so `max_slots_at` always caps at 256
+        // even if subsequent Windows heap allocations commit adjacent pages.
+        let mem = vec![[0u32; 8]; n * stride + 258];
         let t = Tables { mem, slots };
         for k in 0..n {
             for i in 0..slots {

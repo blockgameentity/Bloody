@@ -27,7 +27,7 @@ fn make_tile(born: [u64; 2], gpu_writable: bool) -> Arc<TileState> {
         (raw, Arc::new(f))
     };
     #[cfg(not(unix))]
-    let (fd_num, keep): (i32, Arc<dyn std::any::Any + Send + Sync>) = (-1, Arc::new(()));
+    let (fd_num, keep): (i32, Arc<dyn std::any::Any + Send + Sync>) = (1, Arc::new(()));
     let run = crate::phys_run::PhysRun {
         va: 0,
         offset: 0,

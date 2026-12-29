@@ -74,6 +74,7 @@ const HEX_TABLE_EXCEPTIONS: &[&str] = &[
     "crates/victory-vulkan/src/ambient/spv_raise.rs",
     "crates/victory-vulkan/src/depth_copy_spv.rs",
     "crates/victory-vulkan/src/frame_warp/spv.rs",
+    "crates/victory-vulkan/src/frame_warp/spv_hdr.rs",
     "crates/victory-vulkan/src/indirect_clamp/big_table_shader.rs",
     "crates/victory-vulkan/src/indirect_clamp/draw.rs",
     "crates/victory-vulkan/src/indirect_clamp/shader.rs",
