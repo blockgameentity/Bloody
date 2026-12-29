@@ -216,6 +216,7 @@ pub(crate) mod shadowmask_loop_opt;
 pub(crate) mod rt_gi_slim;
 pub(crate) mod rtgi_loop_slim;
 pub(crate) mod scattering_slim;
+pub(crate) mod volumetrics_v2;
 pub(crate) mod tiled_taa_slim;
 pub(crate) mod pixel_4k_slim;
 pub(crate) mod mesh_gbuf_4k_slim;
