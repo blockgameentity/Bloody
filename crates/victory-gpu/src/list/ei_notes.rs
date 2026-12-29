@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use rustc_hash::FxHashSet;
 
+#[path = "ei_notes_slim.rs"]
+mod slim;
+
 static ENABLED: AtomicU8 = AtomicU8::new(0);
 
 #[cold]
@@ -106,6 +109,10 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
         if let Some(c) = counter {
             both(c, 4);
         }
+        return;
+    }
+    if super::dispatch_lean::hooks_slim_v2::enabled() {
+        slim::note(address, bytes, counter);
         return;
     }
     let ak = if address != 0 { memo_key(address, bytes) } else { (0, bytes) };
@@ -265,6 +272,24 @@ fn memoised_gen_key(
 }
 
 #[cfg(test)]
+pub(crate) fn slim_single_page_for_test(start: u64, len: u64) -> Option<u64> {
+    slim::single_page(start, len)
+}
+
+#[cfg(test)]
+pub(crate) fn slim_memoised_for_test(
+    start: u64,
+    len: u64,
+    active: bool,
+    page_keyed: bool,
+    full: impl FnOnce(u64, u64),
+    owns: impl Fn(u64, u64) -> bool,
+    tiles_gen: impl Fn() -> u64,
+) {
+    slim::memoised_slim(start, len, active, page_keyed, full, owns, tiles_gen);
+}
+
+#[cfg(test)]
 pub(crate) fn forget_here() {
     DONE.with(|d| d.borrow_mut().clear());
     FAST_MISS.with(|c| {
@@ -272,6 +297,7 @@ pub(crate) fn forget_here() {
             a.fill((0, 0, 0));
         }
     });
+    slim::forget_here();
 }
 
 #[cfg(test)]

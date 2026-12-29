@@ -67,21 +67,51 @@ enum Mode {
     All = 3,
 }
 
+/// Encodes `VICTORY_EI_PHASES` while distinguishing unset default (`2`) from explicit modes
+/// so `VICTORY_HOOKS_SLIM_V2=1` defaults `ei_phase` to `Off` without overriding explicit requests.
+const MODE_OFF: u8 = 1;
+const MODE_DEFAULT: u8 = 2;
+const MODE_SAMPLED: u8 = 3;
+const MODE_ALL: u8 = 4;
+
 static MODE: AtomicU8 = AtomicU8::new(0);
 
 #[cold]
 fn init_mode() -> Mode {
-    let m = parse(std::env::var("VICTORY_EI_PHASES").ok().as_deref());
-    MODE.store(m as u8, Relaxed);
-    m
+    let raw = match std::env::var("VICTORY_EI_PHASES").ok().as_deref().map(str::trim) {
+        None | Some("") => MODE_DEFAULT,
+        Some("0" | "off" | "false" | "no") => MODE_OFF,
+        Some("all") => MODE_ALL,
+        Some(_) => MODE_SAMPLED,
+    };
+    MODE.store(raw, Relaxed);
+    resolve_mode(raw, super::dispatch_lean::hooks_slim_v2::enabled())
+}
+
+#[inline]
+fn resolve_mode(raw: u8, slim: bool) -> Mode {
+    match raw {
+        MODE_OFF => Mode::Off,
+        MODE_DEFAULT => if slim { Mode::Off } else { Mode::Sampled },
+        MODE_SAMPLED => Mode::Sampled,
+        MODE_ALL => Mode::All,
+        _ => Mode::Sampled,
+    }
 }
 
 #[inline]
 fn mode() -> Mode {
     match MODE.load(Relaxed) {
-        1 => Mode::Off,
-        2 => Mode::Sampled,
-        3 => Mode::All,
+        MODE_OFF => Mode::Off,
+        MODE_DEFAULT => {
+            if super::dispatch_lean::hooks_slim_v2::enabled() {
+                Mode::Off
+            } else {
+                Mode::Sampled
+            }
+        }
+        MODE_SAMPLED => Mode::Sampled,
+        MODE_ALL => Mode::All,
         _ => init_mode(),
     }
 }
@@ -92,6 +122,17 @@ fn parse(v: Option<&str>) -> Mode {
         Some("all") => Mode::All,
         _ => Mode::Sampled,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn mode_for_test(v: Option<&str>, slim: bool) -> bool {
+    let raw = match v.map(str::trim) {
+        None | Some("") => MODE_DEFAULT,
+        Some("0" | "off" | "false" | "no") => MODE_OFF,
+        Some("all") => MODE_ALL,
+        Some(_) => MODE_SAMPLED,
+    };
+    resolve_mode(raw, slim) != Mode::Off
 }
 
 #[derive(Default)]
@@ -274,6 +315,11 @@ pub(crate) fn begin() -> Call {
 /// Charges the time since the previous mark (or the start of the call) to `phase`, on a sampled call.
 #[inline]
 pub(crate) fn mark(phase: Phase) {
+    // Under `VICTORY_HOOKS_SLIM_V2=1` with `ei_phase` off, skip `LOCAL.try_with` completely
+    // (saves TLS destructor-guard traffic across all 13 EI marks and unrelated `flush_roots` marks).
+    if super::dispatch_lean::hooks_slim_v2::enabled() && mode() == Mode::Off {
+        return;
+    }
     // Only begin() can set sampled, and only for an active, timed call.
     // Avoid reloading the global switch at every mark, including unrelated root flushes.
     let _ = LOCAL.try_with(|l| {

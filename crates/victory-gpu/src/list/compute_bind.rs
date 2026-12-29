@@ -44,7 +44,8 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
         victory_vulkan::repeat_probe::allow(*pipeline);
     }
     let list = this as usize;
-    let fast = crate::pipeline::hook_switch::BIND_DESC_FAST.on();
+    let fast = super::dispatch_lean::hooks_slim_v2::enabled()
+        || crate::pipeline::hook_switch::BIND_DESC_FAST.on();
     crate::reuse_census::compute_bind(list, std::ptr::from_ref(f) as usize, bound);
     if fast {
         crate::target::note_compute_bound_arc(&f.hash);
