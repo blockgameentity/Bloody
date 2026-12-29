@@ -14,6 +14,7 @@ pub(super) struct F32Facts {
     pub(super) nonneg: bool,
     pub(super) pos_normal: bool,
     pub(super) finite: bool,
+    pub(super) non_nan: bool,
     pub(super) non_subnormal: bool,
     pub(super) in_u32_range: bool,
 }
@@ -24,6 +25,7 @@ impl F32Facts {
             nonneg: self.nonneg && o.nonneg,
             pos_normal: self.pos_normal && o.pos_normal,
             finite: self.finite && o.finite,
+            non_nan: self.non_nan && o.non_nan,
             non_subnormal: self.non_subnormal && o.non_subnormal,
             in_u32_range: self.in_u32_range && o.in_u32_range,
         }
@@ -35,6 +37,7 @@ fn facts_const(v: f32) -> F32Facts {
         nonneg: v.is_finite() && v >= 0.0 && !v.is_sign_negative(),
         pos_normal: v.is_finite() && v >= f32::MIN_POSITIVE,
         finite: v.is_finite(),
+        non_nan: !v.is_nan(),
         non_subnormal: !v.is_subnormal(),
         in_u32_range: v.is_finite() && (0.0..4_294_967_296.0).contains(&v),
     }
@@ -70,6 +73,7 @@ pub(super) fn propagate_facts(
                                     nonneg: true,
                                     pos_normal: true, // pixel centers >= 0.5
                                     finite: true,
+                                    non_nan: true,
                                     non_subnormal: true,
                                     in_u32_range: true,
                                 },
@@ -86,6 +90,7 @@ pub(super) fn propagate_facts(
                                     nonneg: false,
                                     pos_normal: false,
                                     finite: false,
+                                    non_nan: false,
                                     non_subnormal: true,
                                     in_u32_range: false,
                                 },
@@ -97,6 +102,7 @@ pub(super) fn propagate_facts(
                                 nonneg: true,
                                 pos_normal: false,
                                 finite: true,
+                                non_nan: true,
                                 non_subnormal: true,
                                 in_u32_range: true,
                             },
@@ -107,6 +113,7 @@ pub(super) fn propagate_facts(
                                 nonneg: false,
                                 pos_normal: false,
                                 finite: true,
+                                non_nan: true,
                                 non_subnormal: true,
                                 in_u32_range: false,
                             },
@@ -119,6 +126,7 @@ pub(super) fn propagate_facts(
                                     nonneg: false,
                                     pos_normal: false,
                                     finite: f.finite,
+                                    non_nan: f.non_nan,
                                     non_subnormal: f.non_subnormal,
                                     in_u32_range: false,
                                 },
@@ -129,12 +137,14 @@ pub(super) fn propagate_facts(
                             let fb = facts.get(&ins[4]).copied().unwrap_or_default();
                             let pos_normal = (fa.nonneg && fb.pos_normal)
                                 || (fb.nonneg && fa.pos_normal);
+                            let nonneg = fa.nonneg && fb.nonneg;
                             (
                                 ins[2],
                                 F32Facts {
-                                    nonneg: fa.nonneg && fb.nonneg,
+                                    nonneg,
                                     pos_normal,
                                     finite: false,
+                                    non_nan: pos_normal || nonneg,
                                     non_subnormal: pos_normal,
                                     in_u32_range: false,
                                 },
@@ -154,6 +164,7 @@ pub(super) fn propagate_facts(
                                             nonneg: f.finite,
                                             pos_normal: false,
                                             finite: f.finite,
+                                            non_nan: f.non_nan,
                                             non_subnormal: f.non_subnormal,
                                             in_u32_range: false,
                                         },
@@ -165,6 +176,7 @@ pub(super) fn propagate_facts(
                                         nonneg: false,
                                         pos_normal: false,
                                         finite: false,
+                                        non_nan: false,
                                         non_subnormal: false,
                                         in_u32_range: false,
                                     },
@@ -175,20 +187,39 @@ pub(super) fn propagate_facts(
                                         nonneg: true,
                                         pos_normal: false,
                                         finite: true,
+                                        non_nan: true,
                                         non_subnormal: false,
                                         in_u32_range: true,
                                     },
                                 ),
-                                GLSL_SQRT | GLSL_EXP2 | GLSL_INVERSE_SQRT if ins.len() == 6 => (
-                                    ins[2],
-                                    F32Facts {
-                                        nonneg: false,
-                                        pos_normal: false,
-                                        finite: false,
-                                        non_subnormal: false,
-                                        in_u32_range: false,
-                                    },
-                                ),
+                                GLSL_EXP2 if ins.len() == 6 => {
+                                    let f = facts.get(&ins[5]).copied().unwrap_or_default();
+                                    (
+                                        ins[2],
+                                        F32Facts {
+                                            nonneg: f.non_nan,
+                                            pos_normal: false,
+                                            finite: false,
+                                            non_nan: f.non_nan,
+                                            non_subnormal: false,
+                                            in_u32_range: false,
+                                        },
+                                    )
+                                }
+                                GLSL_SQRT | GLSL_INVERSE_SQRT if ins.len() == 6 => {
+                                    let f = facts.get(&ins[5]).copied().unwrap_or_default();
+                                    (
+                                        ins[2],
+                                        F32Facts {
+                                            nonneg: f.nonneg,
+                                            pos_normal: false,
+                                            finite: false,
+                                            non_nan: f.nonneg,
+                                            non_subnormal: false,
+                                            in_u32_range: false,
+                                        },
+                                    )
+                                }
                                 GLSL_ROUND_EVEN | GLSL_TRUNC | GLSL_FLOOR | GLSL_CEIL
                                     if ins.len() == 6 =>
                                 {
@@ -199,23 +230,25 @@ pub(super) fn propagate_facts(
                                             nonneg: f.nonneg,
                                             pos_normal: f.pos_normal,
                                             finite: f.finite,
+                                            non_nan: f.non_nan,
                                             non_subnormal: true,
                                             in_u32_range: f.in_u32_range,
                                         },
                                     )
                                 }
                                 GLSL_FMA if ins.len() == 8 && ins[5] == ins[6] => {
-                                    // Fma(x, x, c) >= c for all finite x!
+                                    // Fma(x, x, c) >= c for all non-NaN x (even +-Inf gives +Inf)!
                                     let fx = facts.get(&ins[5]).copied().unwrap_or_default();
                                     let fc = facts.get(&ins[7]).copied().unwrap_or_default();
-                                    if fx.finite && fc.pos_normal {
+                                    if fx.non_nan && fc.nonneg {
                                         (
                                             ins[2],
                                             F32Facts {
                                                 nonneg: true,
-                                                pos_normal: true,
+                                                pos_normal: fc.pos_normal,
                                                 finite: false,
-                                                non_subnormal: true,
+                                                non_nan: true,
+                                                non_subnormal: fc.pos_normal,
                                                 in_u32_range: false,
                                             },
                                         )
@@ -233,6 +266,7 @@ pub(super) fn propagate_facts(
                                             nonneg: fa.nonneg || fb.nonneg,
                                             pos_normal,
                                             finite: fa.finite && fb.finite,
+                                            non_nan: fa.non_nan || fb.non_nan,
                                             non_subnormal: fa.non_subnormal && fb.non_subnormal,
                                             in_u32_range: false,
                                         },
@@ -247,6 +281,7 @@ pub(super) fn propagate_facts(
                                             nonneg: fa.nonneg && fb.nonneg,
                                             pos_normal: fa.pos_normal && fb.pos_normal,
                                             finite: fa.finite || fb.finite,
+                                            non_nan: fa.non_nan || fb.non_nan,
                                             non_subnormal: fa.non_subnormal && fb.non_subnormal,
                                             in_u32_range: (fa.nonneg && fb.in_u32_range)
                                                 || (fb.nonneg && fa.in_u32_range),

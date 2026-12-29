@@ -274,6 +274,83 @@ fn fragcoord_cvt_clamp_simplifies_and_prunes_dangling_nc() {
     assert_eq!(count_nc(&after), 1, "live nc_fma must keep NC and dead_ge NC must be pruned");
 }
 
+fn decode_cached_spv(cache: &str, hash: &str) -> Option<Vec<u8>> {
+    let path = format!("{cache}/{}/{hash}.zst", &hash[..2]);
+    if !std::path::Path::new(&path).exists() {
+        return None;
+    }
+    let zout = std::process::Command::new("zstd")
+        .args(["-dc", &path])
+        .output()
+        .expect("zstd decode");
+    assert!(zout.status.success(), "zstd failed on {hash}");
+    let raw = zout.stdout;
+    let magic = [0x03u8, 0x02, 0x23, 0x07];
+    let start = raw.windows(4).position(|w| w == magic).expect("SPIR-V magic");
+    let mut pos = start + 20;
+    let mut last_end = pos;
+    while pos + 4 <= raw.len() {
+        let hdr = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
+        let cnt = (hdr >> 16) as usize;
+        let op = hdr & 0xffff;
+        if cnt == 0 || pos + cnt * 4 > raw.len() {
+            break;
+        }
+        pos += cnt * 4;
+        if op == Op::FunctionEnd as u32 {
+            last_end = pos;
+        }
+    }
+    Some(raw[start..last_end].to_vec())
+}
+
+fn run_cache_sweep(cache: &str, label: &str, targets: &[(&str, &str)]) -> usize {
+    let mut improved = 0usize;
+    for &(hash, name) in targets {
+        let Some(spv) = decode_cached_spv(cache, hash) else {
+            continue;
+        };
+        let ops_b = body_ops(&spv);
+        let ld_b = count_op(&spv, Op::Load);
+        let st_b = count_op(&spv, Op::Store);
+        let br_b = count_op(&spv, Op::BranchConditional);
+        let sel_b = count_op(&spv, Op::Select);
+        let pk_b = super::super::pbr_slim::max_peak_dwords(&spv).expect("peak before");
+        let t0 = Instant::now();
+        let res = run(&spv);
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        match res {
+            None => {
+                let diag = super::diagnose(&spv);
+                eprintln!("{label} {hash} ({name}): UNCHANGED | ops={ops_b} ld={ld_b} st={st_b} br={br_b} sel={sel_b} pk={pk_b} | {ms:.1} ms | {diag}");
+            }
+            Some((after, st)) => {
+                assert_valid(&after, hash);
+                assert!(
+                    st.after_peak <= st.initial_peak,
+                    "{label} {hash}: peak grew {} -> {}",
+                    st.initial_peak,
+                    st.after_peak
+                );
+                let ops_a = body_ops(&after);
+                let ld_a = count_op(&after, Op::Load);
+                let st_a = count_op(&after, Op::Store);
+                let br_a = count_op(&after, Op::BranchConditional);
+                let sel_a = count_op(&after, Op::Select);
+                if ops_a < ops_b {
+                    improved += 1;
+                }
+                eprintln!(
+                    "{label} {hash} ({name}): ops {ops_b}->{ops_a} ({:+.1}%) | ld {ld_b}->{ld_a} | st {st_b}->{st_a} | br {br_b}->{br_a} | sel {sel_b}->{sel_a} | pk {pk_b}->{} | {ms:.1} ms | {st:?}",
+                    (ops_a as f64 - ops_b as f64) * 100.0 / ops_b as f64,
+                    st.after_peak
+                );
+            }
+        }
+    }
+    improved
+}
+
 #[test]
 fn top10_opt14_pixel_shaders_validate_and_shrink() {
     const CACHE: &str =
@@ -294,85 +371,136 @@ fn top10_opt14_pixel_shaders_validate_and_shrink() {
         ("61876387383cc08a", "PS_TexturedDeferred"),
         ("4768db2bb62abfb1", "PS_DeferredPedTexturedNC_v2"),
     ];
-    let mut improved = 0usize;
-    for (hash, name) in targets {
-        let path = format!("{CACHE}/{}/{hash}.zst", &hash[..2]);
-        let zout = std::process::Command::new("zstd")
-            .args(["-dc", &path])
-            .output()
-            .expect("zstd decode");
-        assert!(zout.status.success(), "zstd failed on {hash}");
-        let raw = zout.stdout;
-        let magic = [0x03u8, 0x02, 0x23, 0x07];
-        let start = raw
-            .windows(4)
-            .position(|w| w == magic)
-            .expect("SPIR-V magic");
-        let mut pos = start + 20;
-        let mut last_end = pos;
-        while pos + 4 <= raw.len() {
-            let hdr = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
-            let cnt = (hdr >> 16) as usize;
-            let op = hdr & 0xffff;
-            if cnt == 0 || pos + cnt * 4 > raw.len() {
-                break;
-            }
-            pos += cnt * 4;
-            if op == Op::FunctionEnd as u32 {
-                last_end = pos;
-            }
-        }
-        let spv = &raw[start..last_end];
-        let ops_b = body_ops(spv);
-        let ld_b = count_op(spv, Op::Load);
-        let st_b = count_op(spv, Op::Store);
-        let br_b = count_op(spv, Op::BranchConditional);
-        let sel_b = count_op(spv, Op::Select);
-        let pk_b = super::super::pbr_slim::max_peak_dwords(spv).expect("peak before");
-
-        let t0 = Instant::now();
-        let res = run(spv);
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-
-        match res {
-            None => {
-                let diag = super::diagnose(spv);
-                eprintln!("{hash} ({name}): UNCHANGED | ops={ops_b} ld={ld_b} st={st_b} br={br_b} sel={sel_b} pk={pk_b} | {ms:.1} ms | {diag}");
-            }
-            Some((after, st)) => {
-                assert_valid(&after, hash);
-                assert!(
-                    st.after_peak <= st.initial_peak,
-                    "{hash}: peak grew {} -> {}",
-                    st.initial_peak,
-                    st.after_peak
-                );
-                let ops_a = body_ops(&after);
-                let ld_a = count_op(&after, Op::Load);
-                let st_a = count_op(&after, Op::Store);
-                let br_a = count_op(&after, Op::BranchConditional);
-                let sel_a = count_op(&after, Op::Select);
-                if ops_a < ops_b {
-                    improved += 1;
-                }
-                let diag = super::diagnose(spv);
-                eprintln!(
-                    "{hash} ({name}): ops {ops_b}->{ops_a} ({:+.1}%) | ld {ld_b}->{ld_a} | st {st_b}->{st_a} | br {br_b}->{br_a} | sel {sel_b}->{sel_a} | pk {pk_b}->{} | {ms:.1} ms | {st:?} | diag: {diag}",
-                    (ops_a as f64 - ops_b as f64) * 100.0 / ops_b as f64,
-                    st.after_peak
-                );
-            }
-        }
-    }
+    let improved = run_cache_sweep(CACHE, "OPT14", &targets);
     assert!(improved >= 5, "expected at least 5 of top 10 shaders to shrink, got {improved}");
 }
 
 #[test]
-#[ignore = "reads shaders.rpf and opt14 cache"]
+fn w10_fc77475f_pixel_shaders_validate_and_shrink() {
+    const CACHE: &str =
+        "/home/desu/.cache/victory/cache/spirv-fc77475f3038e8b5-w32-fc788-sf7f-il-pef5839e1921dcbf1";
+    if !std::path::Path::new(CACHE).exists() {
+        eprintln!("skipping W10 shader sweep: fc77475f cache dir missing");
+        return;
+    }
+    let targets = [
+        ("000d0757f026318b", "TL_PS_NoDir_PBR_MATERIAL_STANDARD"),
+        ("2b01576397e1cc14", "PS_CompositeNMBNoise"),
+        ("7989d90bd6d04b9c", "ps_light_proxy_conservative"),
+        ("3e15e6530c6fa914", "PS_LinearDepthOpaque"),
+        ("8669fa10559d8d01", "PS_Textured_Eight"),
+        ("2388b9311b997d4f", "PS_DeferredPedTexturedNC"),
+        ("70b2acafa6820847", "70b2acaf"),
+        ("bb47f54a3e74477e", "bb47f54a"),
+        ("5ff099d1eb896669", "5ff099d1"),
+        ("ed39f2d03ec43980", "TL_PS_NoDir_PBR_MATERIAL_SKIN"),
+    ];
+    let improved = run_cache_sweep(CACHE, "W10", &targets);
+    assert!(improved >= 5, "expected at least 5 of W10 shaders to shrink, got {improved}");
+}
+
+#[test]
+fn fp_isnan_bitcast_and_and_subsumption_fold() {
+    let (mut b, main_fn) = simple_ps_builder();
+    let f32_ty = b.float(32);
+    let u32_ty = b.int(32, false);
+    let bool_ty = b.bool();
+    let inp = b.variable(u32_ty, StorageClass::Input, None);
+    let out = b.variable(u32_ty, StorageClass::Output, None);
+    b.decorate(inp, Decoration::Flat, &[]);
+    b.decorate(inp, Decoration::Location, &[0]);
+    b.decorate(out, Decoration::Location, &[0]);
+    b.entry_point(ExecutionModel::Fragment, main_fn.id, "main", &[inp, out]);
+
+    let c1 = b.constant_u32(1);
+    let c2 = b.constant_u32(2);
+    let cm1 = b.constant_u32(0xff);
+    let cm2 = b.constant_u32(0x0f);
+    let _ct = b.constant_bool(true);
+    let _cf = b.constant_bool(false);
+
+    let x = b.load(u32_ty, inp);
+    let f = b.convert_u_to_f(f32_ty, x);
+    let isnan_id = b.isnan(bool_ty, f);
+    let s = b.select(u32_ty, isnan_id, c1, c2);
+    let bf = b.bitcast(f32_ty, s);
+    let bu = b.bitcast(u32_ty, bf);
+    let a1 = b.bitwise_and(u32_ty, bu, cm1);
+    let a2 = b.bitwise_and(u32_ty, a1, cm2);
+    b.store(out, a2);
+    b.return_void();
+    b.end_function(main_fn);
+
+    let before = b.module.finish();
+    assert_valid(&before, "isnan/bc/and before");
+    let (after, st) = run(&before).expect("expected folds");
+    assert_valid(&after, "isnan/bc/and after");
+    assert_eq!(count_op(&after, Op::IsNan), 0);
+    assert_eq!(count_op(&after, Op::Bitcast), 0);
+    assert_eq!(count_op(&after, Op::BitwiseAnd), 1);
+    assert!(st.fp_guards_folded >= 1 && st.fp_alg_folded >= 2, "st={st:?}");
+}
+
+#[test]
+fn nested_and_one_arm_same_cond_fusion_works() {
+    let (mut b, main_fn) = simple_ps_builder();
+    let u32_ty = b.int(32, false);
+    let bool_ty = b.bool();
+    let inp = b.variable(u32_ty, StorageClass::Input, None);
+    let out = b.variable(u32_ty, StorageClass::Output, None);
+    b.decorate(inp, Decoration::Flat, &[]);
+    b.decorate(inp, Decoration::Location, &[0]);
+    b.decorate(out, Decoration::Location, &[0]);
+    b.entry_point(ExecutionModel::Fragment, main_fn.id, "main", &[inp, out]);
+
+    let c0 = b.constant_u32(0);
+    let c1 = b.constant_u32(1);
+    let c2 = b.constant_u32(2);
+    let x = b.load(u32_ty, inp);
+    let cond = b.iequal(bool_ty, x, c0);
+
+    // 1st diamond: 1-arm (true jumps straight to m1).
+    let f1 = b.reserve_label();
+    let m1 = b.reserve_label();
+    b.selection_merge(m1, 0);
+    b.branch_conditional(cond, m1, f1);
+
+    let f1 = b.label(f1.label);
+    let vf1 = b.iadd(u32_ty, x, c1);
+    b.branch(m1);
+
+    b.label(m1.label);
+    let p1 = b.phi(u32_ty, &[(x, main_fn.entry), (vf1, f1)]);
+    // 2nd diamond: same cond, 1-arm (true jumps straight to r1).
+    let f2 = b.reserve_label();
+    let r1 = b.reserve_label();
+    b.selection_merge(r1, 0);
+    b.branch_conditional(cond, r1, f2);
+
+    let f2 = b.label(f2.label);
+    let vf2 = b.iadd(u32_ty, p1, c2);
+    b.branch(r1);
+
+    b.label(r1.label);
+    let p2 = b.phi(u32_ty, &[(p1, m1), (vf2, f2)]);
+    b.store(out, p2);
+    b.return_void();
+    b.end_function(main_fn);
+
+    let before = b.module.finish();
+    assert_valid(&before, "one-arm fuse before");
+    let (after, st) = run(&before).expect("expected fusion");
+    assert_valid(&after, "one-arm fuse after");
+    assert_eq!(st.branches_fused, 1, "st={st:?}");
+    assert_eq!(count_op(&after, Op::BranchConditional), 1);
+}
+
+#[test]
+#[ignore = "reads shaders.rpf and fc77475f cache"]
 fn pixel_pbr_v2_archdiff_parity() {
     use super::super::archdiff::{archive, wg::WgVerdict, wg_ab};
     const CACHE: &str =
-        "/home/desu/.cache/victory/cache/spirv-e4003dc368994a40-w32-fc788-sf7f-il-pacd5b266a34f6bb1";
+        "/home/desu/.cache/victory/cache/spirv-fc77475f3038e8b5-w32-fc788-sf7f-il-pef5839e1921dcbf1";
     let Some(data) = archive::open() else {
         eprintln!("skipping archdiff parity: shaders.rpf not found");
         return;
@@ -381,42 +509,20 @@ fn pixel_pbr_v2_archdiff_parity() {
     let entries = archive::compute(&data, "", usize::MAX);
     let noop_set = |_: bool| {};
     let targets = [
-        ("2b01576397e1cc14", "PS_CompositeNMBNoise"),
         ("000d0757f026318b", "TL_PS_NoDir_PBR_MATERIAL_STANDARD"),
-        ("91a94a8293772cfa", "PS_PropFoliageDeferredTo_GBuffer"),
+        ("2b01576397e1cc14", "PS_CompositeNMBNoise"),
+        ("7989d90bd6d04b9c", "ps_light_proxy_conservative"),
+        ("3e15e6530c6fa914", "PS_LinearDepthOpaque"),
+        ("8669fa10559d8d01", "PS_Textured_Eight"),
+        ("2388b9311b997d4f", "PS_DeferredPedTexturedNC"),
+        ("70b2acafa6820847", "70b2acaf"),
+        ("bb47f54a3e74477e", "bb47f54a"),
+        ("5ff099d1eb896669", "5ff099d1"),
         ("ed39f2d03ec43980", "TL_PS_NoDir_PBR_MATERIAL_SKIN"),
-        ("a08d5dedcc10d0b7", "PS_DeferredPedTexturedNC"),
-        ("12c679537951055b", "PS_DeferredTextured"),
-        ("61876387383cc08a", "PS_TexturedDeferred"),
-        ("4768db2bb62abfb1", "PS_DeferredPedTexturedNC_v2"),
     ];
     for (hash, name) in targets {
-        let path = format!("{CACHE}/{}/{hash}.zst", &hash[..2]);
-        let Ok(zout) = std::process::Command::new("zstd").args(["-dc", &path]).output() else {
-            continue;
-        };
-        if !zout.status.success() {
-            continue;
-        }
-        let raw = zout.stdout;
-        let magic = [0x03u8, 0x02, 0x23, 0x07];
-        let Some(start) = raw.windows(4).position(|w| w == magic) else { continue };
-        let mut pos = start + 20;
-        let mut last_end = pos;
-        while pos + 4 <= raw.len() {
-            let hdr = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap());
-            let cnt = (hdr >> 16) as usize;
-            let op = hdr & 0xffff;
-            if cnt == 0 || pos + cnt * 4 > raw.len() {
-                break;
-            }
-            pos += cnt * 4;
-            if op == Op::FunctionEnd as u32 {
-                last_end = pos;
-            }
-        }
-        let before = &raw[start..last_end];
-        let Some((after, _)) = run(before) else {
+        let Some(before) = decode_cached_spv(CACHE, hash) else { continue };
+        let Some((after, _)) = run(&before) else {
             eprintln!("archdiff ps {hash} ({name}): UNCHANGED");
             continue;
         };
@@ -426,16 +532,10 @@ fn pixel_pbr_v2_archdiff_parity() {
         };
         let prog = archive::ps_as_cs(e.program.clone());
         for seed in 1u64..=3 {
-            match wg_ab::compare_sides(&prog, seed, 32, &noop_set, [Some(before), Some(&after)]) {
-                WgVerdict::Match { .. } => {
-                    eprintln!("archdiff ps {hash} ({name}) seed={seed}: MATCH");
-                }
-                WgVerdict::Skip(s) => {
-                    eprintln!("archdiff ps {hash} ({name}) seed={seed}: SKIP ({s})");
-                }
-                WgVerdict::Mismatch(m) => {
-                    panic!("archdiff ps {hash} ({name}) seed={seed}: MISMATCH {m:?}");
-                }
+            match wg_ab::compare_sides(&prog, seed, 32, &noop_set, [Some(&before), Some(&after)]) {
+                WgVerdict::Match { .. } => eprintln!("archdiff ps {hash} ({name}) seed={seed}: MATCH"),
+                WgVerdict::Skip(s) => eprintln!("archdiff ps {hash} ({name}) seed={seed}: SKIP ({s})"),
+                WgVerdict::Mismatch(m) => panic!("archdiff ps {hash} ({name}) seed={seed}: MISMATCH {m:?}"),
             }
         }
     }

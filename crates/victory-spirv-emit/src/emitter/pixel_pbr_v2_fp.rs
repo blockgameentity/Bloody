@@ -24,10 +24,10 @@ use victory_spirv::det::{HashMap, HashSet};
 
 use super::super::guard_spv::{encode, find_functions, to_words};
 use super::ir::{
-    GLSL_FABS, GLSL_FMA, GLSL_UNPACK_HALF2X16, ModMeta, OP_EXT_INST, OP_FADD, OP_FMUL, OP_FNEGATE,
-    OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT, OP_FORD_NE, OP_FSUB, OP_LOAD,
-    OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_SELECT, build_cfg, rebuild_module, rewrite_inst,
-    scan_mod_meta, serialize_fn, split_fn,
+    GLSL_FABS, GLSL_FMA, GLSL_UNPACK_HALF2X16, ModMeta, OP_BITCAST, OP_BITWISE_AND, OP_EXT_INST,
+    OP_FADD, OP_FMUL, OP_FNEGATE, OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT,
+    OP_FORD_NE, OP_FSUB, OP_IS_NAN, OP_LOAD, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_SELECT, build_cfg,
+    def_id_of, rebuild_module, rewrite_inst, scan_mod_meta, serialize_fn, split_fn,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -73,7 +73,7 @@ fn is_finite_nonzero_normal_const(id: u32, meta: &ModMeta) -> bool {
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
     let (w, insts) = to_words(bytes)?;
     let meta = scan_mod_meta(&w, &insts);
-    if meta.glsl_id == 0 || meta.f32_ty == 0 || meta.bool_ty == 0 || meta.first_fn >= insts.len() {
+    if meta.bool_ty == 0 || meta.first_fn >= insts.len() {
         return None;
     }
     let fns = find_functions(&insts);
@@ -90,12 +90,35 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
         let cfg = build_cfg(&blocks);
         let mut frag_coord_loads: HashSet<u32> = HashSet::default();
         let mut unpack_half_ids: HashSet<u32> = HashSet::default();
+        let mut def_ty: HashMap<u32, u32> = HashMap::default();
+        for &id in meta.const_u32.keys() {
+            def_ty.insert(id, meta.u32_ty);
+        }
+        for &id in meta.const_i32_bits.keys() {
+            def_ty.insert(id, meta.i32_ty);
+        }
+        for &id in meta.const_f32_bits.keys() {
+            def_ty.insert(id, meta.f32_ty);
+        }
+        for h in &header {
+            let op = h[0] & 0xffff;
+            if op == victory_spirv::ops::Op::FunctionParameter as u32 && h.len() == 3 {
+                def_ty.insert(h[2], h[1]);
+            }
+        }
         for b in &blocks {
             for ins in &b.insts {
                 let op = ins[0] & 0xffff;
+                if let Some(rid) = def_id_of(ins)
+                    && ins.len() >= 3
+                    && ins[2] == rid
+                {
+                    def_ty.insert(rid, ins[1]);
+                }
                 if op == OP_LOAD && ins.len() == 4 && meta.frag_coord_vars.contains(&ins[3]) {
                     frag_coord_loads.insert(ins[2]);
-                } else if op == OP_EXT_INST
+                } else if meta.glsl_id != 0
+                    && op == OP_EXT_INST
                     && ins.len() == 6
                     && ins[3] == meta.glsl_id
                     && ins[4] == GLSL_UNPACK_HALF2X16
@@ -110,6 +133,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
         let mut fneg_src: HashMap<u32, u32> = HashMap::default();
         let mut fabs_src: HashMap<u32, u32> = HashMap::default();
         let mut not_src: HashMap<u32, u32> = HashMap::default();
+        let mut bitcast_src: HashMap<u32, u32> = HashMap::default();
+        let mut bwa_const_src: HashMap<u32, (u32, u32, u32)> = HashMap::default();
         let mut eq_zero_of: HashMap<u32, u32> = HashMap::default();
         let mut lt_flt_min_of: HashMap<u32, u32> = HashMap::default();
         let mut or_pair: HashMap<u32, (u32, u32)> = HashMap::default();
@@ -143,12 +168,16 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
                         fmul_pair.insert(res_id, (ins[3], ins[4]));
                     }
                     OP_EXT_INST
-                        if ins.len() == 6 && ins[3] == meta.glsl_id && ins[4] == GLSL_FABS =>
+                        if meta.glsl_id != 0
+                            && ins.len() == 6
+                            && ins[3] == meta.glsl_id
+                            && ins[4] == GLSL_FABS =>
                     {
                         fabs_src.insert(res_id, ins[5]);
                     }
                     OP_EXT_INST
-                        if ins.len() == 8
+                        if meta.glsl_id != 0
+                            && ins.len() == 8
                             && ins[3] == meta.glsl_id
                             && ins[4] == GLSL_FMA
                             && is_pos_zero(ins[7], &meta) =>
@@ -158,10 +187,76 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
                     _ => {}
                 }
 
-                // 1. Fold `x == x` (finite -> true), `x == 0.0` / `x != 0.0` (pos_normal).
+                // 0a. Exact-type OpBitcast round-trip: Bitcast(T, Bitcast(U, x)) -> x.
+                if op == OP_BITCAST && ins.len() == 4 {
+                    let (ty, src) = (ins[1], ins[3]);
+                    if let Some(&orig) = bitcast_src.get(&src)
+                        && def_ty.get(&orig).copied() == Some(ty)
+                    {
+                        repl.insert(res_id, orig);
+                        stats.alg_folded += 1;
+                        fn_changed = true;
+                        continue;
+                    }
+                    bitcast_src.insert(res_id, src);
+                }
+
+                // 0b. Exact-type OpBitwiseAnd(OpBitwiseAnd(x, c1), c2) subsumption.
+                if op == OP_BITWISE_AND
+                    && ins.len() == 5
+                    && (ins[1] == meta.u32_ty || ins[1] == meta.i32_ty)
+                {
+                    let (lhs, rhs) = (ins[3], ins[4]);
+                    let (inner_id, c2_id) = if meta.const_int_bits(rhs).is_some() {
+                        (lhs, rhs)
+                    } else if meta.const_int_bits(lhs).is_some() {
+                        (rhs, lhs)
+                    } else {
+                        (0, 0)
+                    };
+                    if inner_id != 0
+                        && let Some(c2) = meta.const_int_bits(c2_id)
+                    {
+                        if let Some(&(ity, x, c1)) = bwa_const_src.get(&inner_id)
+                            && ity == ins[1]
+                        {
+                            let both = c1 & c2;
+                            if both == c1 {
+                                repl.insert(res_id, inner_id);
+                                stats.alg_folded += 1;
+                                fn_changed = true;
+                                continue;
+                            }
+                            if both == c2 {
+                                ins = encode(OP_BITWISE_AND, &[ins[1], res_id, x, c2_id]);
+                                bwa_const_src.insert(res_id, (ins[1], x, c2));
+                                stats.alg_folded += 1;
+                                fn_changed = true;
+                                kept.push(ins);
+                                continue;
+                            }
+                        }
+                        bwa_const_src.insert(res_id, (ins[1], inner_id, c2));
+                    }
+                }
+
+                // 0c. OpIsNan(x) -> false when x is provably non-NaN (also strips med3 NaN guards).
+                if op == OP_IS_NAN
+                    && ins.len() == 4
+                    && ins[1] == meta.bool_ty
+                    && meta.const_false != 0
+                    && facts.get(&ins[3]).is_some_and(|f| f.non_nan)
+                {
+                    repl.insert(res_id, meta.const_false);
+                    stats.guards_folded += 1;
+                    fn_changed = true;
+                    continue;
+                }
+
+                // 1. Fold `x == x` (non-NaN -> true), `x == 0.0` / `x != 0.0` (pos_normal).
                 if matches!(op, OP_FORD_EQ | OP_FORD_NE) && ins.len() == 5 {
                     let (a, b) = (ins[3], ins[4]);
-                    if a == b && facts.get(&a).is_some_and(|f| f.finite) {
+                    if a == b && facts.get(&a).is_some_and(|f| f.non_nan) {
                         let cid = meta.bool_const_id(op == OP_FORD_EQ);
                         if cid != 0 {
                             repl.insert(res_id, cid);
@@ -240,7 +335,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
                 }
 
                 // 3. FAbs(x) -> x when x is strictly positive normal (bit-exact, no -0.0/NaN!).
-                if op == OP_EXT_INST
+                if meta.glsl_id != 0
+                    && op == OP_EXT_INST
                     && ins.len() == 6
                     && ins[3] == meta.glsl_id
                     && ins[4] == GLSL_FABS
@@ -255,7 +351,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
                 }
 
                 // 4. Fma(-a, -b, c) -> Fma(a, b, c) and non-NC Fma(a, 1.0, c) -> FAdd(a, c).
-                if op == OP_EXT_INST
+                if meta.glsl_id != 0
+                    && op == OP_EXT_INST
                     && ins.len() == 8
                     && ins[3] == meta.glsl_id
                     && ins[4] == GLSL_FMA

@@ -174,21 +174,25 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             cur = cleaned;
             changed = true;
         }
-        if let Some((next, st)) = cse::run(&cur)
-            && let Some((cleaned, _)) = finish_cand(next)
-        {
+        let try_cse = |input: &[u8]| -> Option<(Vec<u8>, cse::CseStats)> {
+            let modes = [
+                cse::run,
+                cse::run_desc_hoist_all_dom,
+                cse::run_desc_only,
+                cse::run_dom_only,
+                cse::run_same_block_only,
+            ];
+            for f in modes {
+                if let Some((next, st)) = f(input)
+                    && let Some((cleaned, _)) = finish_cand(next)
+                {
+                    return Some((cleaned, st));
+                }
+            }
+            None
+        };
+        if let Some((cleaned, st)) = try_cse(&cur) {
             total.cse_both_hoisted += st.both_hoisted;
-            total.cse_uc_loads += st.uc_loads;
-            total.cse_psb_loads += st.psb_loads;
-            total.cse_addrs += st.addrs;
-            total.cse_imgs += st.imgs;
-            total.cse_extracts += st.extracts;
-            total.cse_pure += st.pure;
-            cur = cleaned;
-            changed = true;
-        } else if let Some((next, st)) = cse::run_dom_only(&cur)
-            && let Some((cleaned, _)) = finish_cand(next)
-        {
             total.cse_uc_loads += st.uc_loads;
             total.cse_psb_loads += st.psb_loads;
             total.cse_addrs += st.addrs;
@@ -200,12 +204,13 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
         }
         if let Some((next, st)) = fuse::run(&cur) {
             // Immediately deduplicate hoisted/merged descriptors inside fused arms
-            // before checking the register-pressure gate.
-            let (cand, cse_st) = match cse::run(&next) {
-                Some((c, cs)) => (c, cs),
-                None => (next, cse::CseStats::default()),
+            // before checking the register-pressure gate; keep fusion alone if CSE grows peak.
+            let fused_cse = try_cse(&next);
+            let chosen = match fused_cse {
+                Some((cleaned, cs)) => Some((cleaned, cs)),
+                None => finish_cand(next).map(|(c, _)| (c, cse::CseStats::default())),
             };
-            if let Some((cleaned, _)) = finish_cand(cand) {
+            if let Some((cleaned, cse_st)) = chosen {
                 total.branches_fused += st.fused;
                 total.cse_both_hoisted += cse_st.both_hoisted;
                 total.cse_uc_loads += cse_st.uc_loads;

@@ -1,40 +1,35 @@
-//! Safe structured same-condition 2-way selection fusion for
+//! Safe structured same-condition selection fusion for
 //! [`super::pixel_pbr_v2`].
 //!
-//! Turns consecutive diamonds on the same SSA condition `%c`:
+//! Handles 2-arm, 1-arm (`if` without `else`), mixed, and nested
+//! single-entry/single-exit structured selections sharing the exact same SSA
+//! condition `%c`:
 //! ```text
 //! H: ... OpSelectionMerge %M; OpBranchConditional %c %T1 %F1
-//! T1: ... OpBranch %M
-//! F1: ... OpBranch %M
+//! T1/F1: clean single-entry/single-exit region (or Empty == %M)
 //! M: phis1; B; OpSelectionMerge %R; OpBranchConditional %c %T2 %F2
-//! T2: ... OpBranch %R
-//! F2: ... OpBranch %R
+//! T2/F2: clean single-entry/single-exit region (or Empty == %R)
 //! R: phis2; ...
 //! ```
-//! into a single diamond:
-//! ```text
-//! H: ... B_pre; OpSelectionMerge %R; OpBranchConditional %c %T1 %F1
-//! T1: ... T2; OpBranch %R
-//! F1: ... F2; OpBranch %R
-//! R: phis1(remapped); phis2(remapped); B_post; ...
-//! ```
 //! Quad-uniformity for derivative/implicit-LOD ops is strictly preserved:
-//! `%c` is the exact same SSA value and neither `T1`, `F1`, nor `B` contains
-//! kills, demotes, terminates, returns, barriers, atomics, calls, or subgroup
-//! ops. Derivative/implicit-LOD ops are never hoisted out of `B` across `T1`/`F1`.
+//! `%c` is the exact same SSA value and no arm region contains kills, demotes,
+//! terminates, returns, barriers, atomics, calls, loop merges, variables, or
+//! subgroup ops. Derivative/implicit-LOD ops are never hoisted out of `B`.
+
+#[path = "pixel_pbr_v2_fuse_region.rs"]
+mod region;
 
 use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::enums::StorageClass;
 
-use super::super::compute_opt::visit_value_uses;
 use super::super::guard_spv::{encode, find_functions, to_words};
 use super::ir::{
-    FnBlock, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CALL, OP_CONTROL_BARRIER, OP_COPY_MEMORY,
-    OP_COPY_MEMORY_SIZED, OP_DEMOTE_TO_HELPER, OP_IMAGE_WRITE, OP_KILL, OP_LOAD, OP_LOOP_MERGE,
-    OP_MEMORY_BARRIER, OP_PHI, OP_RETURN, OP_RETURN_VALUE, OP_SELECTION_MERGE, OP_STORE,
-    OP_TERMINATE_INVOCATION, OP_UNREACHABLE, OP_VARIABLE, build_cfg, def_id_of, is_atomic_op,
-    is_derivative_or_implicit_op, is_subgroup_op, rebuild_module, rewrite_inst, scan_mod_meta,
-    serialize_fn, split_fn,
+    FnBlock, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_PHI, OP_SELECTION_MERGE, OP_VARIABLE,
+    build_cfg, def_id_of, rebuild_module, rewrite_inst, scan_mod_meta, serialize_fn, split_fn,
+};
+use self::region::{
+    ArmKind, arm_has_local_store, arm_has_non_local_write, classify_arm, inst_is_hoist_safe,
+    used_ids,
 };
 
 const MAX_BETWEEN: usize = 160;
@@ -44,108 +39,69 @@ pub(super) struct FuseStats {
     pub(super) fused: usize,
 }
 
-fn arm_is_clean(b: &FnBlock, target_lbl: u32) -> bool {
-    if b.insts.is_empty() {
-        return false;
-    }
-    let last = b.insts.last().unwrap();
-    if (last[0] & 0xffff) != OP_BRANCH || last.len() != 2 || last[1] != target_lbl {
-        return false;
-    }
-    for ins in &b.insts[..b.insts.len() - 1] {
-        let op = ins[0] & 0xffff;
-        if matches!(
-            op,
-            OP_SELECTION_MERGE
-                | OP_LOOP_MERGE
-                | OP_VARIABLE
-                | OP_CALL
-                | OP_CONTROL_BARRIER
-                | OP_MEMORY_BARRIER
-                | OP_IMAGE_WRITE
-                | OP_KILL
-                | OP_DEMOTE_TO_HELPER
-                | OP_TERMINATE_INVOCATION
-                | OP_RETURN
-                | OP_RETURN_VALUE
-                | OP_UNREACHABLE
-                | OP_COPY_MEMORY
-                | OP_COPY_MEMORY_SIZED
-                | OP_PHI
-        ) || is_atomic_op(op)
-            || is_subgroup_op(op)
-        {
-            return false;
+fn stitch_side(
+    blocks: &mut [FnBlock],
+    parent_lbl: u32,
+    r_lbl: u32,
+    arm1: &ArmKind,
+    arm2: &ArmKind,
+    arm_repl: &HashMap<u32, u32>,
+    drop_lbls: &mut HashSet<u32>,
+) -> (u32, u32) {
+    // Returns `(new_h_branch_target, new_exit_lbl_for_R_phis)`.
+    match (arm1, arm2) {
+        (ArmKind::Empty, ArmKind::Empty) => (r_lbl, parent_lbl),
+        (ArmKind::Empty, ArmKind::Region(r2)) => {
+            if !arm_repl.is_empty() {
+                for &bi in &r2.blocks {
+                    for ins in &mut blocks[bi].insts {
+                        rewrite_inst(ins, arm_repl);
+                    }
+                }
+            }
+            (r2.entry_lbl, r2.exit_lbl)
+        }
+        (ArmKind::Region(r1), ArmKind::Empty) => {
+            blocks[r1.exit_bi].insts.pop();
+            blocks[r1.exit_bi].insts.push(encode(OP_BRANCH, &[r_lbl]));
+            (r1.entry_lbl, r1.exit_lbl)
+        }
+        (ArmKind::Region(r1), ArmKind::Region(r2)) => {
+            // Rewrite `phi1` references across all blocks in `r2`.
+            if !arm_repl.is_empty() {
+                for &bi in &r2.blocks {
+                    for ins in &mut blocks[bi].insts {
+                        rewrite_inst(ins, arm_repl);
+                    }
+                }
+            }
+            // If `r2.entry` is referenced as a predecessor in any nested `OpPhi` inside `r2`,
+            // remap it to `r1.exit_lbl` because `r2.entry` is spliced into `r1.exit`.
+            let old_e = r2.entry_lbl;
+            let new_e = r1.exit_lbl;
+            for &bi in &r2.blocks {
+                if bi == r2.entry_bi {
+                    continue;
+                }
+                for ins in &mut blocks[bi].insts {
+                    if (ins[0] & 0xffff) != OP_PHI {
+                        break;
+                    }
+                    for pair in ins[3..].as_chunks_mut::<2>().0 {
+                        if pair[1] == old_e {
+                            pair[1] = new_e;
+                        }
+                    }
+                }
+            }
+            let r2_entry_insts = blocks[r2.entry_bi].insts.clone();
+            blocks[r1.exit_bi].insts.pop(); // drop OpBranch %M
+            blocks[r1.exit_bi].insts.extend(r2_entry_insts);
+            drop_lbls.insert(r2.entry_lbl);
+            let exit_lbl = if r2.exit_bi == r2.entry_bi { r1.exit_lbl } else { r2.exit_lbl };
+            (r1.entry_lbl, exit_lbl)
         }
     }
-    true
-}
-
-fn inst_is_hoist_safe(ins: &[u32], local_vars: &HashSet<u32>, var_sc: &HashMap<u32, u32>) -> bool {
-    let op = ins[0] & 0xffff;
-    if matches!(
-        op,
-        OP_CALL
-            | OP_CONTROL_BARRIER
-            | OP_MEMORY_BARRIER
-            | OP_IMAGE_WRITE
-            | OP_STORE
-            | OP_COPY_MEMORY
-            | OP_COPY_MEMORY_SIZED
-            | OP_KILL
-            | OP_DEMOTE_TO_HELPER
-            | OP_TERMINATE_INVOCATION
-            | OP_RETURN
-            | OP_RETURN_VALUE
-            | OP_UNREACHABLE
-            | OP_VARIABLE
-            | OP_PHI
-    ) || is_atomic_op(op)
-        || is_subgroup_op(op)
-        || is_derivative_or_implicit_op(op)
-    {
-        return false;
-    }
-    if op == OP_LOAD && ins.len() >= 4 {
-        let ptr = ins[3];
-        if local_vars.contains(&ptr) {
-            return false;
-        }
-        // Reject volatile loads.
-        if ins.get(4).is_some_and(|&f| (f & 1) != 0) {
-            return false;
-        }
-        // Only hoist immutable UniformConstant / read-only loads across arms.
-        let sc = var_sc.get(&ptr).copied();
-        if !matches!(
-            sc,
-            Some(x)
-                if x == StorageClass::UniformConstant as u32
-                    || x == StorageClass::PhysicalStorageBuffer as u32
-                    || x == StorageClass::StorageBuffer as u32
-        ) {
-            return false;
-        }
-    }
-    true
-}
-
-fn block_has_non_local_write(b: &FnBlock, local_vars: &HashSet<u32>) -> bool {
-    b.insts.iter().any(|ins| {
-        let op = ins[0] & 0xffff;
-        (op == OP_STORE && ins.len() >= 3 && !local_vars.contains(&ins[1]))
-            || matches!(op, OP_IMAGE_WRITE | OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED)
-            || is_atomic_op(op)
-    })
-}
-
-fn used_ids(ins: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
-    let op = ins[0] & 0xffff;
-    visit_value_uses(op as u16, &ins[1..], |id| {
-        out.push(id);
-    });
-    out
 }
 
 fn fuse_one_pass(
@@ -153,9 +109,8 @@ fn fuse_one_pass(
     local_vars: &HashSet<u32>,
     var_sc: &HashMap<u32, u32>,
     no_global_writes: bool,
-) -> (bool, HashMap<u32, u32>) {
+) -> bool {
     let cfg = build_cfg(blocks);
-    let mut repl_all: HashMap<u32, u32> = HashMap::default();
     let n = blocks.len();
 
     for h in 0..n {
@@ -171,28 +126,15 @@ fn fuse_one_pass(
             continue;
         }
         let cond = h_term[1];
+        let h_lbl = blocks[h].label;
         let m_lbl = h_merge[1];
         let (t1_lbl, f1_lbl) = (h_term[2], h_term[3]);
-        if t1_lbl == f1_lbl || t1_lbl == m_lbl || f1_lbl == m_lbl {
+        if t1_lbl == f1_lbl || m_lbl == h_lbl {
             continue;
         }
-        let (Some(&t1), Some(&f1), Some(&m)) =
-            (cfg.idx.get(&t1_lbl), cfg.idx.get(&f1_lbl), cfg.idx.get(&m_lbl))
-        else {
+        let Some(&m) = cfg.idx.get(&m_lbl) else {
             continue;
         };
-        if cfg.preds[t1].len() != 1 || cfg.preds[f1].len() != 1 {
-            continue;
-        }
-        if cfg.preds[m].len() != 2
-            || !cfg.preds[m].contains(&t1)
-            || !cfg.preds[m].contains(&f1)
-        {
-            continue;
-        }
-        if !arm_is_clean(&blocks[t1], m_lbl) || !arm_is_clean(&blocks[f1], m_lbl) {
-            continue;
-        }
         if blocks[m].insts.len() < 2 {
             continue;
         }
@@ -207,31 +149,57 @@ fn fuse_one_pass(
         }
         let r_lbl = m_merge[1];
         let (t2_lbl, f2_lbl) = (m_term[2], m_term[3]);
-        if t2_lbl == f2_lbl || t2_lbl == r_lbl || f2_lbl == r_lbl {
+        if t2_lbl == f2_lbl || r_lbl == m_lbl || r_lbl == h_lbl {
             continue;
         }
-        let (Some(&t2), Some(&f2), Some(&r)) =
-            (cfg.idx.get(&t2_lbl), cfg.idx.get(&f2_lbl), cfg.idx.get(&r_lbl))
-        else {
+        let Some(&r) = cfg.idx.get(&r_lbl) else {
             continue;
         };
-        if t2 == t1 || t2 == f1 || f2 == t1 || f2 == f1 || r == m || r == h {
+
+        let forbidden = [h, m, r];
+        let Some(arm1_t) = classify_arm(blocks, &cfg, h, t1_lbl, m_lbl, &forbidden) else {
             continue;
-        }
-        if cfg.preds[t2].len() != 1 || cfg.preds[f2].len() != 1 {
+        };
+        let Some(arm1_f) = classify_arm(blocks, &cfg, h, f1_lbl, m_lbl, &forbidden) else {
             continue;
-        }
-        if cfg.preds[r].len() != 2
-            || !cfg.preds[r].contains(&t2)
-            || !cfg.preds[r].contains(&f2)
+        };
+        let Some(arm2_t) = classify_arm(blocks, &cfg, m, t2_lbl, r_lbl, &forbidden) else {
+            continue;
+        };
+        let Some(arm2_f) = classify_arm(blocks, &cfg, m, f2_lbl, r_lbl, &forbidden) else {
+            continue;
+        };
+        if arm1_t.overlaps(&arm1_f)
+            || arm1_t.overlaps(&arm2_t)
+            || arm1_t.overlaps(&arm2_f)
+            || arm1_f.overlaps(&arm2_t)
+            || arm1_f.overlaps(&arm2_f)
+            || arm2_t.overlaps(&arm2_f)
         {
             continue;
         }
-        if !arm_is_clean(&blocks[t2], r_lbl) || !arm_is_clean(&blocks[f2], r_lbl) {
+        let t1_in_lbl = arm1_t.incoming_lbl(h_lbl);
+        let f1_in_lbl = arm1_f.incoming_lbl(h_lbl);
+        let t1_in_bi = cfg.idx[&t1_in_lbl];
+        let f1_in_bi = cfg.idx[&f1_in_lbl];
+        if cfg.preds[m].len() != 2
+            || !cfg.preds[m].contains(&t1_in_bi)
+            || !cfg.preds[m].contains(&f1_in_bi)
+        {
+            continue;
+        }
+        let t2_in_lbl = arm2_t.incoming_lbl(m_lbl);
+        let f2_in_lbl = arm2_f.incoming_lbl(m_lbl);
+        let t2_in_bi = cfg.idx[&t2_in_lbl];
+        let f2_in_bi = cfg.idx[&f2_in_lbl];
+        if cfg.preds[r].len() != 2
+            || !cfg.preds[r].contains(&t2_in_bi)
+            || !cfg.preds[r].contains(&f2_in_bi)
+        {
             continue;
         }
 
-        // Split `M` into phis and body `B`.
+        // Split `M` into phis1 and body `B`.
         let phi_end = blocks[m]
             .insts
             .iter()
@@ -242,14 +210,13 @@ fn fuse_one_pass(
         if b_end - b_start > MAX_BETWEEN {
             continue;
         }
-        // Reject if T1/F1 write to non-local memory and B or T2/F2 might observe it.
         if !no_global_writes
-            && (block_has_non_local_write(&blocks[t1], local_vars)
-                || block_has_non_local_write(&blocks[f1], local_vars))
+            && b_end > b_start
+            && (arm_has_non_local_write(blocks, &arm1_t, local_vars)
+                || arm_has_non_local_write(blocks, &arm1_f, local_vars))
         {
             continue;
         }
-        // Record `phis1`: phi_id -> (true_val, false_val).
         let mut phi1_map: HashMap<u32, (u32, u32)> = HashMap::default();
         for ins in &blocks[m].insts[..phi_end] {
             if ins.len() != 7 {
@@ -258,9 +225,9 @@ fn fuse_one_pass(
             }
             let (mut tv, mut fv) = (0u32, 0u32);
             for &pair in ins[3..].as_chunks::<2>().0 {
-                if pair[1] == t1_lbl {
+                if pair[1] == t1_in_lbl {
                     tv = pair[0];
-                } else if pair[1] == f1_lbl {
+                } else if pair[1] == f1_in_lbl {
                     fv = pair[0];
                 }
             }
@@ -274,8 +241,7 @@ fn fuse_one_pass(
             continue;
         }
 
-        // Determine which instructions in `B` must be hoisted into `H` because
-        // `T2`, `F2`, or `phis2` depend on them (without depending on `phis1`!).
+        // Partition `B` into `b_pre` (hoisted into `H`) and `b_post` (placed in `R`).
         let b_slice = &blocks[m].insts[b_start..b_end];
         let mut b_defs: HashMap<u32, usize> = HashMap::default();
         for (bi, ins) in b_slice.iter().enumerate() {
@@ -298,11 +264,10 @@ fn fuse_one_pass(
                 }
             }
         };
-        for ins in blocks[t2].insts.iter().take(blocks[t2].insts.len() - 1) {
-            mark_uses(ins, &b_defs, &mut need_pre, &mut work);
-        }
-        for ins in blocks[f2].insts.iter().take(blocks[f2].insts.len() - 1) {
-            mark_uses(ins, &b_defs, &mut need_pre, &mut work);
+        for &bi in arm2_t.blocks().iter().chain(arm2_f.blocks().iter()) {
+            for ins in &blocks[bi].insts {
+                mark_uses(ins, &b_defs, &mut need_pre, &mut work);
+            }
         }
         for ins in &blocks[r].insts {
             if (ins[0] & 0xffff) != OP_PHI {
@@ -336,12 +301,11 @@ fn fuse_one_pass(
         if !ok {
             continue;
         }
-        // Any remaining B_post instruction may stay in R; forbid if it references
-        // nothing forbidden — wait: B_post must be safe to run after T2/F2 (if T2/F2
-        // have no non-local writes, or B_post has no memory reads/writes!).
-        let t2f2_write = !no_global_writes
-            && (block_has_non_local_write(&blocks[t2], local_vars)
-                || block_has_non_local_write(&blocks[f2], local_vars));
+        let t2f2_write = (!no_global_writes
+            && (arm_has_non_local_write(blocks, &arm2_t, local_vars)
+                || arm_has_non_local_write(blocks, &arm2_f, local_vars)))
+            || arm_has_local_store(blocks, &arm2_t, local_vars)
+            || arm_has_local_store(blocks, &arm2_f, local_vars);
         let mut b_pre: Vec<Vec<u32>> = Vec::new();
         let mut b_post: Vec<Vec<u32>> = Vec::new();
         for (idx, ins) in b_slice.iter().enumerate() {
@@ -359,41 +323,38 @@ fn fuse_one_pass(
             continue;
         }
 
-        // Check if any `phis1` ID is used by `T2`, `F2`, or `R`: remap inside arms!
+        // Reject if result would be trivial same-target branch.
+        let _ = (arm1_t.entry_lbl(m_lbl), arm1_f.entry_lbl(m_lbl));
+
         let t_repl: HashMap<u32, u32> = phi1_map.iter().map(|(&k, &(tv, _))| (k, tv)).collect();
         let f_repl: HashMap<u32, u32> = phi1_map.iter().map(|(&k, &(_, fv))| (k, fv)).collect();
+        let mut phis1: Vec<Vec<u32>> = blocks[m].insts[..phi_end].to_vec();
+        let mut drop_lbls: HashSet<u32> = [m_lbl].into_iter().collect();
 
-        // Rewrite T2 and F2 copies before appending to T1 and F1.
-        let mut t2_body: Vec<Vec<u32>> = blocks[t2].insts[..blocks[t2].insts.len() - 1].to_vec();
-        let mut f2_body: Vec<Vec<u32>> = blocks[f2].insts[..blocks[f2].insts.len() - 1].to_vec();
-        if !t_repl.is_empty() {
-            for ins in &mut t2_body {
-                rewrite_inst(ins, &t_repl);
-            }
-            for ins in &mut f2_body {
-                rewrite_inst(ins, &f_repl);
-            }
-        }
-        let phis1: Vec<Vec<u32>> = blocks[m].insts[..phi_end].to_vec();
+        // Stitch both sides.
+        let (new_h_t, new_t_exit) =
+            stitch_side(blocks, h_lbl, r_lbl, &arm1_t, &arm2_t, &t_repl, &mut drop_lbls);
+        let (new_h_f, new_f_exit) =
+            stitch_side(blocks, h_lbl, r_lbl, &arm1_f, &arm2_f, &f_repl, &mut drop_lbls);
 
-        // Apply the fusion!
-        // 1. H: splice B_pre before OpSelectionMerge, update merge target to r_lbl.
+        // Update H: splice b_pre before OpSelectionMerge, update merge target & branch targets.
         let h_at = blocks[h].insts.len() - 2;
         blocks[h].insts[h_at][1] = r_lbl;
+        blocks[h].insts[h_at + 1][2] = new_h_t;
+        blocks[h].insts[h_at + 1][3] = new_h_f;
         blocks[h].insts.splice(h_at..h_at, b_pre);
 
-        // 2. T1: replace OpBranch %M with T2 body + OpBranch %R.
-        blocks[t1].insts.pop();
-        blocks[t1].insts.extend(t2_body);
-        blocks[t1].insts.push(encode(OP_BRANCH, &[r_lbl]));
-
-        // 3. F1: replace OpBranch %M with F2 body + OpBranch %R.
-        blocks[f1].insts.pop();
-        blocks[f1].insts.extend(f2_body);
-        blocks[f1].insts.push(encode(OP_BRANCH, &[r_lbl]));
-
-        // 4. R: remap phis2 incoming labels (T2->T1, F2->F1) and values (phi1 -> arm val),
-        //    prepend phis1, and place b_post right after all OpPhis.
+        // Update phis1 incoming labels to the new exits entering R.
+        for ins in &mut phis1 {
+            for pair in ins[3..].as_chunks_mut::<2>().0 {
+                if pair[1] == t1_in_lbl {
+                    pair[1] = new_t_exit;
+                } else if pair[1] == f1_in_lbl {
+                    pair[1] = new_f_exit;
+                }
+            }
+        }
+        // Update phis2 in R: remap incoming labels & phi1 operands.
         let r_phi_end = blocks[r]
             .insts
             .iter()
@@ -401,13 +362,13 @@ fn fuse_one_pass(
             .unwrap_or(blocks[r].insts.len());
         for ins in &mut blocks[r].insts[..r_phi_end] {
             for pair in ins[3..].as_chunks_mut::<2>().0 {
-                if pair[1] == t2_lbl {
-                    pair[1] = t1_lbl;
+                if pair[1] == t2_in_lbl {
+                    pair[1] = new_t_exit;
                     if let Some(&v) = t_repl.get(&pair[0]) {
                         pair[0] = v;
                     }
-                } else if pair[1] == f2_lbl {
-                    pair[1] = f1_lbl;
+                } else if pair[1] == f2_in_lbl {
+                    pair[1] = new_f_exit;
                     if let Some(&v) = f_repl.get(&pair[0]) {
                         pair[0] = v;
                     }
@@ -424,13 +385,10 @@ fn fuse_one_pass(
             blocks[r].insts.splice(r_phi_end..r_phi_end, b_post);
         }
 
-        // 5. Remove dead blocks M, T2, F2 (preserving order of all others).
-        let drop_lbls: HashSet<u32> = [m_lbl, t2_lbl, f2_lbl].into_iter().collect();
         blocks.retain(|b| !drop_lbls.contains(&b.label));
-        let _ = &mut repl_all;
-        return (true, repl_all);
+        return true;
     }
-    (false, repl_all)
+    false
 }
 
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FuseStats)> {
@@ -445,7 +403,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FuseStats)> {
     let mut fn_words: Vec<Vec<u32>> = Vec::with_capacity(fns.len());
     let mut any_changed = false;
 
-    let mut global_sc = meta.var_storage.clone();
+    let global_sc = meta.var_storage.clone();
     let mut global_local: HashSet<u32> = HashSet::default();
     for (&vid, &sc) in &meta.var_storage {
         if sc == StorageClass::Function as u32
@@ -486,15 +444,13 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FuseStats)> {
         }
         let mut iters = 0usize;
         while iters < 64 {
-            let (did, _) = fuse_one_pass(&mut blocks, &local_vars, &var_sc, facts.no_global_writes);
-            if !did {
+            if !fuse_one_pass(&mut blocks, &local_vars, &var_sc, facts.no_global_writes) {
                 break;
             }
             stats.fused += 1;
             any_changed = true;
             iters += 1;
         }
-        let _ = &mut global_sc;
         fn_words.push(serialize_fn(&header, &blocks));
     }
 

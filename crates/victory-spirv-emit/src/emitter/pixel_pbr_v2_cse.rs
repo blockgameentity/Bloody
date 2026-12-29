@@ -1,28 +1,34 @@
 //! Both-arms immutable descriptor hoisting + dominator-tree CSE for
 //! [`super::pixel_pbr_v2`].
 //!
-//! Specifically targets the 236+ duplicate `UniformConstant` loads (`61876387`:
-//! 136, `a08d5ded`: 32, `4768db2b`: 28, `570d9e40`: 16, `2b015763`: 12), 241+
-//! duplicate `PhysicalStorageBuffer` loads, 196+ duplicate 64-bit address
-//! `OpIAdd`s, and 107+ duplicate `OpCompositeExtract`s in the top 10 `opt14`
-//! pixel shaders.
+//! Deduplicates `UniformConstant` loads, `PhysicalStorageBuffer` loads
+//! (clobber-safe), 64-bit address `OpIAdd`s, `OpConvertUToPtr`,
+//! `OpAccessChain`, `OpCompositeExtract`, pure ALU/FP/GLSL extinsts (including
+//! `UnpackHalf2x16`, `Fma`, `NMin`/`NMax`, `UMin`/`UMAX`/`SMin`/`SMax`, `Sqrt`,
+//! `InverseSqrt`), `OpSelect`, `OpIsNan`, and read-only helper `OpFunctionCall`s.
+
+#[path = "pixel_pbr_v2_hoist.rs"]
+mod hoist;
 
 use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::enums::StorageClass;
 
 use super::super::guard_spv::{find_functions, to_words};
 use super::ir::{
-    FnBlock, GLSL_FABS, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BRANCH,
-    OP_BRANCH_CONDITIONAL, OP_CALL, OP_COMPOSITE_EXTRACT, OP_CONTROL_BARRIER,
-    OP_CONVERT_U_TO_PTR, OP_COPY_MEMORY, OP_COPY_MEMORY_SIZED, OP_EXT_INST, OP_FNEGATE,
-    OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT, OP_IADD, OP_IEQUAL, OP_IMAGE,
-    OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SIZE_LOD,
-    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMAGE_WRITE,
-    OP_IN_BOUNDS_ACCESS_CHAIN, OP_INOT_EQUAL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT,
-    OP_LOGICAL_OR, OP_MEMORY_BARRIER, OP_SAMPLED_IMAGE, OP_SELECTION_MERGE, OP_STORE,
-    OP_UGREATER_EQUAL, OP_UGREATER_THAN, OP_ULESS_EQUAL, OP_ULESS_THAN, OP_VARIABLE, analyze_fns,
-    build_cfg, def_id_of, is_atomic_op, rebuild_module, rewrite_inst, scan_mod_meta, serialize_fn,
-    split_fn,
+    GLSL_CEIL, GLSL_FABS, GLSL_FLOOR, GLSL_FMA, GLSL_FRACT, GLSL_INVERSE_SQRT, GLSL_NMAX,
+    GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX,
+    GLSL_UMIN, GLSL_UNPACK_HALF2X16, ModMeta, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND,
+    OP_BITWISE_OR, OP_BITWISE_XOR, OP_CALL, OP_COMPOSITE_EXTRACT, OP_CONTROL_BARRIER,
+    OP_CONVERT_U_TO_PTR, OP_COPY_MEMORY, OP_COPY_MEMORY_SIZED, OP_EXT_INST, OP_FADD, OP_FMUL,
+    OP_FNEGATE, OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT, OP_FORD_NE, OP_FSUB,
+    OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS,
+    OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD,
+    OP_IMAGE_WRITE, OP_IMUL, OP_IN_BOUNDS_ACCESS_CHAIN, OP_INOT_EQUAL, OP_IS_NAN, OP_ISUB,
+    OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_MEMORY_BARRIER, OP_SAMPLED_IMAGE,
+    OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL,
+    OP_STORE, OP_S_CONVERT, OP_UGREATER_EQUAL, OP_UGREATER_THAN, OP_ULESS_EQUAL, OP_ULESS_THAN,
+    OP_U_CONVERT, OP_VARIABLE, analyze_fns, build_cfg, def_id_of, is_atomic_op, rebuild_module,
+    rewrite_inst, scan_mod_meta, serialize_fn, split_fn,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -37,7 +43,7 @@ pub(super) struct CseStats {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-enum Key {
+pub(super) enum Key {
     UcLoad { ty: u32, ptr: u32, flags: Vec<u32> },
     PsbLoad { ty: u32, ptr: u32, flags: Vec<u32> },
     Addr { op: u32, ty: u32, args: Vec<u32> },
@@ -56,196 +62,45 @@ fn is_clobber(ins: &[u32], local_vars: &HashSet<u32>) -> bool {
     }
 }
 
-fn hoist_both_arms(
-    blocks: &mut [FnBlock],
-    var_sc: &HashMap<u32, u32>,
-    nw_ptrs: &HashSet<u32>,
-    no_global_writes: bool,
-) -> (usize, HashMap<u32, u32>) {
-    let cfg = build_cfg(blocks);
-    let mut hoisted = 0usize;
-    let mut repl: HashMap<u32, u32> = HashMap::default();
-    let hoist_key = |ins: &[u32], vsc: &HashMap<u32, u32>, nw: &HashSet<u32>| -> Option<Key> {
-        let op = ins[0] & 0xffff;
-        match op {
-            OP_LOAD if ins.len() >= 4 => {
-                let flags = ins[4..].to_vec();
-                if flags.first().is_some_and(|&f| (f & 1) != 0) {
-                    return None;
-                }
-                let sc = vsc.get(&ins[3]).copied();
-                if sc == Some(StorageClass::UniformConstant as u32) || nw.contains(&ins[3]) {
-                    Some(Key::UcLoad { ty: ins[1], ptr: ins[3], flags })
-                } else if no_global_writes
-                    && sc == Some(StorageClass::PhysicalStorageBuffer as u32)
-                {
-                    Some(Key::PsbLoad { ty: ins[1], ptr: ins[3], flags })
-                } else {
-                    None
-                }
-            }
-            OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if ins.len() >= 4 => {
-                Some(Key::Addr { op, ty: ins[1], args: ins[3..].to_vec() })
-            }
-            OP_CONVERT_U_TO_PTR if ins.len() == 4 => {
-                Some(Key::Addr { op, ty: ins[1], args: vec![ins[3]] })
-            }
-            OP_IMAGE | OP_SAMPLED_IMAGE if ins.len() >= 4 => {
-                Some(Key::Img { op, ty: ins[1], args: ins[3..].to_vec() })
-            }
-            OP_IADD if ins.len() == 5 => {
-                let (a, b) = if ins[3] <= ins[4] { (ins[3], ins[4]) } else { (ins[4], ins[3]) };
-                Some(Key::Addr { op, ty: ins[1], args: vec![a, b] })
-            }
-            _ => None,
-        }
-    };
-
-    // Process headers in post-order so nested diamonds hoist upward cleanly.
-    let order: Vec<usize> = cfg.rpo.iter().copied().rev().collect();
-    for h in order {
-        if blocks[h].insts.len() < 2 {
-            continue;
-        }
-        let len = blocks[h].insts.len();
-        let (merge_ins, term) = (&blocks[h].insts[len - 2], &blocks[h].insts[len - 1]);
-        if (merge_ins[0] & 0xffff) != OP_SELECTION_MERGE
-            || (term[0] & 0xffff) != OP_BRANCH_CONDITIONAL
-            || term.len() < 4
-        {
-            continue;
-        }
-        let (Some(&t_bi), Some(&f_bi)) = (cfg.idx.get(&term[2]), cfg.idx.get(&term[3])) else {
-            continue;
-        };
-        if t_bi == f_bi || cfg.preds[t_bi].len() != 1 || cfg.preds[f_bi].len() != 1 {
-            continue;
-        }
-        // Only hoist if BOTH arms are exclusively entered from `h` (even if they
-        // contain nested selections — every instruction before the arm's terminator
-        // still executes unconditionally when that arm is taken!).
-        let t_ok = blocks[t_bi]
-            .insts
-            .last()
-            .is_some_and(|i| matches!(i[0] & 0xffff, OP_BRANCH | OP_BRANCH_CONDITIONAL));
-        let f_ok = blocks[f_bi]
-            .insts
-            .last()
-            .is_some_and(|i| matches!(i[0] & 0xffff, OP_BRANCH | OP_BRANCH_CONDITIONAL));
-        if !t_ok || !f_ok {
-            continue;
-        }
-        // Map keys defined in header already so we avoid duplicate inserts.
-        let mut h_keys: HashMap<Key, u32> = HashMap::default();
-        for ins in &blocks[h].insts {
-            if let Some(k) = hoist_key(ins, var_sc, nw_ptrs)
-                && let Some(id) = def_id_of(ins)
-            {
-                h_keys.insert(k, id);
-            }
-        }
-        // Collect candidate definitions in `f_bi` keyed by normalized op.
-        let mut f_map: HashMap<Key, usize> = HashMap::default();
-        let mut f_defs: HashSet<u32> = HashSet::default();
-        for (fi, ins) in blocks[f_bi].insts.iter().enumerate() {
-            if let Some(id) = def_id_of(ins) {
-                f_defs.insert(id);
-            }
-            if let Some(k) = hoist_key(ins, var_sc, nw_ptrs)
-                && !ins[1..].iter().any(|x| f_defs.contains(x) && def_id_of(ins) != Some(*x))
-            {
-                f_map.entry(k).or_insert(fi);
-            }
-        }
-        // Match with `t_bi`, iteratively hoisting when all operands are available in `h`.
-        let mut local_t_defs: HashSet<u32> = HashSet::default();
-        let mut to_insert: Vec<Vec<u32>> = Vec::new();
-        let mut t_drop: HashSet<usize> = HashSet::default();
-        let mut f_drop: HashSet<usize> = HashSet::default();
-        let mut moved_ids: HashSet<u32> = HashSet::default();
-        for (ti, ins) in blocks[t_bi].insts.iter().enumerate() {
-            let Some(tid) = def_id_of(ins) else {
-                continue;
-            };
-            let mut cur = ins.clone();
-            if !repl.is_empty() {
-                rewrite_inst(&mut cur, &repl);
-            }
-            if let Some(k) = hoist_key(&cur, var_sc, nw_ptrs) {
-                let operands_ready = !cur[1..].iter().enumerate().any(|(idx, &opnd)| {
-                    idx > 1 && local_t_defs.contains(&opnd) && !moved_ids.contains(&opnd)
-                });
-                if operands_ready && let Some(&prev) = h_keys.get(&k) {
-                    repl.insert(tid, prev);
-                    t_drop.insert(ti);
-                    if let Some(&fi) = f_map.get(&k)
-                        && let Some(fid) = def_id_of(&blocks[f_bi].insts[fi])
-                    {
-                        repl.insert(fid, prev);
-                        f_drop.insert(fi);
-                    }
-                    hoisted += 1;
-                    continue;
-                }
-                if operands_ready && let Some(&fi) = f_map.get(&k)
-                    && let Some(fid) = def_id_of(&blocks[f_bi].insts[fi])
-                    && !f_drop.contains(&fi)
-                {
-                    // Check `f_bi`'s inst operands are also ready (mapped identically).
-                    let mut f_cur = blocks[f_bi].insts[fi].clone();
-                    if !repl.is_empty() {
-                        rewrite_inst(&mut f_cur, &repl);
-                    }
-                    if hoist_key(&f_cur, var_sc, nw_ptrs).as_ref() == Some(&k) {
-                        to_insert.push(cur);
-                        h_keys.insert(k, tid);
-                        moved_ids.insert(tid);
-                        repl.insert(fid, tid);
-                        t_drop.insert(ti);
-                        f_drop.insert(fi);
-                        hoisted += 1;
-                        continue;
-                    }
-                }
-            }
-            local_t_defs.insert(tid);
-        }
-        if !t_drop.is_empty() {
-            let mut i = 0;
-            blocks[t_bi].insts.retain(|_| {
-                let keep = !t_drop.contains(&i);
-                i += 1;
-                keep
-            });
-        }
-        if !f_drop.is_empty() {
-            let mut i = 0;
-            blocks[f_bi].insts.retain(|_| {
-                let keep = !f_drop.contains(&i);
-                i += 1;
-                keep
-            });
-        }
-        if !to_insert.is_empty() {
-            let mut at = blocks[h].insts.len() - 2; // Before OpSelectionMerge + OpBranchConditional.
-            if at > 0 && (blocks[h].insts[at - 1][0] & 0xffff) == OP_SELECTION_MERGE {
-                at -= 1;
-            }
-            blocks[h].insts.splice(at..at, to_insert);
-        }
-    }
-    (hoisted, repl)
+#[derive(Clone, Copy)]
+enum CseMode {
+    /// Hoist descriptors + pure ops, full dominator-tree CSE.
+    Full,
+    /// Hoist descriptors only, full dominator-tree CSE.
+    DescHoistAllDom,
+    /// Hoist descriptors only, descriptor/addr/img/extract/ro-call CSE (no extra ALU live ranges).
+    DescOnly,
+    /// No hoisting, full dominator-tree CSE.
+    DomAll,
+    /// No hoisting, same-block CSE only (zero cross-block register-pressure growth).
+    SameBlockOnly,
 }
 
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
-    run_inner(bytes, true)
+    run_inner(bytes, CseMode::Full)
+}
+
+pub(super) fn run_desc_hoist_all_dom(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
+    run_inner(bytes, CseMode::DescHoistAllDom)
+}
+
+pub(super) fn run_desc_only(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
+    run_inner(bytes, CseMode::DescOnly)
 }
 
 pub(super) fn run_dom_only(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
-    run_inner(bytes, false)
+    run_inner(bytes, CseMode::DomAll)
 }
 
-fn run_inner(bytes: &[u8], do_hoist: bool) -> Option<(Vec<u8>, CseStats)> {
+pub(super) fn run_same_block_only(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
+    run_inner(bytes, CseMode::SameBlockOnly)
+}
+
+fn run_inner(bytes: &[u8], mode: CseMode) -> Option<(Vec<u8>, CseStats)> {
+    let do_hoist = matches!(mode, CseMode::Full | CseMode::DescHoistAllDom | CseMode::DescOnly);
+    let hoist_pure = matches!(mode, CseMode::Full);
+    let cse_pure = matches!(mode, CseMode::Full | CseMode::DescHoistAllDom | CseMode::DomAll | CseMode::SameBlockOnly);
+    let same_block_only = matches!(mode, CseMode::SameBlockOnly);
     let (w, insts) = to_words(bytes)?;
     let meta = scan_mod_meta(&w, &insts);
     if meta.first_fn >= insts.len() {
@@ -316,9 +171,17 @@ fn run_inner(bytes: &[u8], do_hoist: bool) -> Option<(Vec<u8>, CseStats)> {
             }
         }
 
-        // Step 1: hoist identical immutable ops from both arms of 2-way selections.
+        // Step 1: hoist identical immutable/pure ops from both arms of 2-way selections.
         let (hoisted, hoist_repl) = if do_hoist {
-            hoist_both_arms(&mut blocks, &var_sc, &nw_ptrs, facts.no_global_writes)
+            hoist::hoist_both_arms(
+                &mut blocks,
+                &meta,
+                &var_sc,
+                &nw_ptrs,
+                facts.no_global_writes,
+                &facts.read_only,
+                hoist_pure,
+            )
         } else {
             (0, HashMap::default())
         };
@@ -373,9 +236,11 @@ fn run_inner(bytes: &[u8], do_hoist: bool) -> Option<(Vec<u8>, CseStats)> {
                         local_vol.clear();
                         local_imp.clear();
                     }
-                    if let Some((key, kind)) = classify(&ins, &meta, &var_sc, &nw_ptrs)
+                    if let Some((key, raw_kind)) =
+                        classify(&ins, &meta, &var_sc, &nw_ptrs, &facts.read_only, cse_pure)
                         && let Some(res) = def_id_of(&ins)
                     {
+                        let kind = if same_block_only { Kind::SameBlock } else { raw_kind };
                         match kind {
                             Kind::Imm => {
                                 if let Some(&prev) = dom_imm.get(&key) {
@@ -484,9 +349,11 @@ fn bump(st: &mut CseStats, k: &Key) {
 
 fn classify(
     ins: &[u32],
-    meta: &super::ir::ModMeta,
+    meta: &ModMeta,
     var_sc: &HashMap<u32, u32>,
     nw_ptrs: &HashSet<u32>,
+    read_only_fns: &HashSet<u32>,
+    allow_pure: bool,
 ) -> Option<(Key, Kind)> {
     let op = ins[0] & 0xffff;
     match op {
@@ -517,14 +384,38 @@ fn classify(
         OP_COMPOSITE_EXTRACT if ins.len() >= 5 => {
             Some((Key::Extract { ty: ins[1], comp: ins[3], idxs: ins[4..].to_vec() }, Kind::Imm))
         }
-        OP_BITCAST if ins.len() == 4 => {
+        OP_IMAGE | OP_SAMPLED_IMAGE | OP_IMAGE_QUERY_SIZE_LOD | OP_IMAGE_QUERY_LEVELS
+            if ins.len() >= 4 =>
+        {
+            Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Imm))
+        }
+        OP_IMAGE_FETCH | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_IMAGE_GATHER if ins.len() >= 5 => {
+            Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Vol))
+        }
+        OP_IMAGE_SAMPLE_IMPLICIT_LOD if ins.len() >= 5 => {
+            Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::SameBlock))
+        }
+        _ if !allow_pure => None,
+        OP_IMUL if ins.len() == 5 => {
+            let (a, b) = if ins[3] <= ins[4] { (ins[3], ins[4]) } else { (ins[4], ins[3]) };
+            Some((Key::Addr { op, ty: ins[1], args: vec![a, b] }, Kind::Imm))
+        }
+        OP_CALL if ins.len() >= 4 && read_only_fns.contains(&ins[3]) => {
+            Some((Key::Pure { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Vol))
+        }
+        OP_ISUB | OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC
+        | OP_FMUL | OP_FADD | OP_FSUB
+            if ins.len() == 5 =>
+        {
+            Some((Key::Pure { op, ty: ins[1], args: vec![ins[3], ins[4]] }, Kind::Imm))
+        }
+        OP_BITCAST | OP_U_CONVERT | OP_S_CONVERT | OP_LOGICAL_NOT | OP_FNEGATE | OP_IS_NAN
+            if ins.len() == 4 =>
+        {
             Some((Key::Pure { op, ty: ins[1], args: vec![ins[3]] }, Kind::Imm))
         }
-        OP_BITWISE_AND if ins.len() == 5 => {
-            let (a, b) = if ins[3] <= ins[4] { (ins[3], ins[4]) } else { (ins[4], ins[3]) };
-            Some((Key::Pure { op, ty: ins[1], args: vec![a, b] }, Kind::Imm))
-        }
-        OP_LOGICAL_AND | OP_LOGICAL_OR | OP_IEQUAL | OP_INOT_EQUAL | OP_FORD_EQ
+        OP_BITWISE_AND | OP_BITWISE_OR | OP_BITWISE_XOR | OP_LOGICAL_AND | OP_LOGICAL_OR
+        | OP_IEQUAL | OP_INOT_EQUAL | OP_FORD_EQ | OP_FORD_NE
             if ins.len() == 5 =>
         {
             let (a, b) = if ins[3] <= ins[4] { (ins[3], ins[4]) } else { (ins[4], ins[3]) };
@@ -536,22 +427,34 @@ fn classify(
         {
             Some((Key::Pure { op, ty: ins[1], args: vec![ins[3], ins[4]] }, Kind::Imm))
         }
-        OP_LOGICAL_NOT | OP_FNEGATE if ins.len() == 4 => {
-            Some((Key::Pure { op, ty: ins[1], args: vec![ins[3]] }, Kind::Imm))
-        }
-        OP_EXT_INST if ins.len() == 6 && ins[3] == meta.glsl_id && ins[4] == GLSL_FABS => {
+        OP_SELECT if ins.len() == 6 => {
             Some((Key::Pure { op, ty: ins[1], args: vec![ins[3], ins[4], ins[5]] }, Kind::Imm))
         }
-        OP_IMAGE | OP_SAMPLED_IMAGE | OP_IMAGE_QUERY_SIZE_LOD | OP_IMAGE_QUERY_LEVELS
-            if ins.len() >= 4 =>
+        OP_EXT_INST
+            if meta.glsl_id != 0
+                && ins.len() >= 6
+                && ins[3] == meta.glsl_id
+                && matches!(
+                    ins[4],
+                    GLSL_UNPACK_HALF2X16
+                        | GLSL_FABS
+                        | GLSL_FMA
+                        | GLSL_NMIN
+                        | GLSL_NMAX
+                        | GLSL_UMIN
+                        | GLSL_UMAX
+                        | GLSL_SMIN
+                        | GLSL_SMAX
+                        | GLSL_SQRT
+                        | GLSL_INVERSE_SQRT
+                        | GLSL_FLOOR
+                        | GLSL_CEIL
+                        | GLSL_FRACT
+                        | GLSL_ROUND_EVEN
+                        | GLSL_TRUNC
+                ) =>
         {
-            Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Imm))
-        }
-        OP_IMAGE_FETCH | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_IMAGE_GATHER if ins.len() >= 5 => {
-            Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Vol))
-        }
-        OP_IMAGE_SAMPLE_IMPLICIT_LOD if ins.len() >= 5 => {
-            Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::SameBlock))
+            Some((Key::Pure { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Imm))
         }
         _ => None,
     }
