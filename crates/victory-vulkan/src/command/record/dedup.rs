@@ -1,6 +1,180 @@
 //! Barriers another one of the batch covers.
 
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+
 use super::*;
+use victory_blood::vk_replay_v2 as vr2_blood;
+
+/// Whether `VICTORY_BLOOD_VK_REPLAY_V2` is enabled (default ON when AVX2+BMI1+BMI2
+/// are supported; `0|off|false` restores the pure-Rust paths).
+#[inline]
+pub(crate) fn vk_replay_v2_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_vk_replay_v2(&ON),
+    }
+}
+
+#[cold]
+fn init_vk_replay_v2(slot: &AtomicU8) -> bool {
+    let env_on = !std::env::var("VICTORY_BLOOD_VK_REPLAY_V2")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+    let on = env_on && vr2_blood::supported();
+    if on {
+        let _ = vr2_blood::anchor();
+    }
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[derive(Default)]
+struct Vr2MemScratch {
+    ss: Vec<u64>,
+    ds: Vec<u64>,
+    sa: Vec<u64>,
+    da: Vec<u64>,
+    replay: vr2_blood::ReplayScratch,
+}
+
+thread_local! {
+    static VR2_MEM_SCRATCH: RefCell<Vr2MemScratch> = RefCell::new(Vr2MemScratch::default());
+}
+
+fn reduce_memory_barriers_v2_blood(
+    memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
+    tight: bool,
+    tight_v2: bool,
+    slim_v2: bool,
+) -> bool {
+    let n = memory.len();
+    if n < 24 || !vk_replay_v2_enabled() || memory.iter().any(|m| !m.p_next.is_null()) {
+        return false;
+    }
+    let flags = u32::from(tight)
+        | (u32::from(tight_v2) << 1)
+        | (u32::from(slim_v2) << 2);
+    let res = VR2_MEM_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.ss.clear();
+        s.ds.clear();
+        s.sa.clear();
+        s.da.clear();
+        s.ss.reserve(n);
+        s.ds.reserve(n);
+        s.sa.reserve(n);
+        s.da.reserve(n);
+        for m in memory.iter() {
+            s.ss.push(m.src_stage_mask.as_raw());
+            s.ds.push(m.dst_stage_mask.as_raw());
+            s.sa.push(m.src_access_mask.as_raw());
+            s.da.push(m.dst_access_mask.as_raw());
+        }
+        let Vr2MemScratch { ss, ds, sa, da, replay } = &mut *s;
+        let out = vr2_blood::reduce_memory(ss, ds, sa, da, n, flags, replay)?;
+        let new_len = out.0;
+        memory.truncate(new_len);
+        for i in 0..new_len {
+            memory[i] = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::from_raw(ss[i]))
+                .dst_stage_mask(vk::PipelineStageFlags2::from_raw(ds[i]))
+                .src_access_mask(vk::AccessFlags2::from_raw(sa[i]))
+                .dst_access_mask(vk::AccessFlags2::from_raw(da[i]));
+        }
+        Some(out)
+    });
+    let Some((_, subsumed, merged, sr_merged)) = res else {
+        return false;
+    };
+    if tight && subsumed > 0 {
+        super::super::barrier_tight::note_mem_subsumed(subsumed);
+    }
+    if tight_v2 && subsumed > 0 {
+        super::super::barrier_tight_v2::note_mem_subsumed(subsumed);
+    }
+    if merged > 0 {
+        if tight_v2 {
+            super::super::barrier_tight_v2::note_mem_merged(merged);
+        } else if tight {
+            super::super::barrier_tight::note_mem_merged(merged);
+        }
+    }
+    if sr_merged > 0 {
+        super::super::record_slim_v2::note_mem_read_merged(sr_merged as u64);
+    }
+    true
+}
+
+fn dedup_images_mixed_blood(
+    images: &mut smallvec::SmallVec<[vk::ImageMemoryBarrier2<'_>; 4]>,
+) -> Option<usize> {
+    let n = images.len();
+    if !(16..=64).contains(&n) || !vk_replay_v2_enabled() {
+        return None;
+    }
+    let mut img = [0u64; 64];
+    let mut k0 = [0u64; 64];
+    let mut k1 = [0u64; 64];
+    let mut k2 = [0u64; 64];
+    let mut lqf = [0u64; 64];
+    let mut ss = [0u64; 64];
+    let mut ds = [0u64; 64];
+    let mut sa = [0u64; 64];
+    let mut da = [0u64; 64];
+    let mut plain = [0u8; 64];
+    for (i, b) in images.iter().enumerate() {
+        img[i] = vk::Handle::as_raw(b.image);
+        k0[i] = u64::from(b.subresource_range.aspect_mask.as_raw())
+            | (u64::from(b.subresource_range.base_mip_level) << 32);
+        k1[i] = u64::from(b.subresource_range.level_count)
+            | (u64::from(b.subresource_range.base_array_layer) << 32);
+        k2[i] = u64::from(b.subresource_range.layer_count)
+            | (u64::from(b.src_queue_family_index) << 32);
+        lqf[i] = u64::from(b.old_layout.as_raw() as u32)
+            | (u64::from(b.dst_queue_family_index) << 32);
+        ss[i] = b.src_stage_mask.as_raw();
+        ds[i] = b.dst_stage_mask.as_raw();
+        sa[i] = b.src_access_mask.as_raw();
+        da[i] = b.dst_access_mask.as_raw();
+        plain[i] = u8::from(
+            b.p_next.is_null()
+                && b.old_layout == b.new_layout
+                && b.src_queue_family_index == b.dst_queue_family_index,
+        );
+    }
+    let keep = vr2_blood::dedup_images_mixed(
+        &img[..n],
+        &k0[..n],
+        &k1[..n],
+        &k2[..n],
+        &lqf[..n],
+        &ss[..n],
+        &ds[..n],
+        &mut sa[..n],
+        &mut da[..n],
+        &plain[..n],
+        n,
+    )?;
+    for (i, b) in images.iter_mut().enumerate() {
+        if (keep & (1u64 << i)) != 0 && plain[i] != 0 {
+            b.src_access_mask = vk::AccessFlags2::from_raw(sa[i]);
+            b.dst_access_mask = vk::AccessFlags2::from_raw(da[i]);
+        }
+    }
+    let before = n;
+    let full = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    if keep != full {
+        let mut idx = 0usize;
+        images.retain(|_| {
+            let k = (keep & (1u64 << idx)) != 0;
+            idx += 1;
+            k
+        });
+    }
+    Some(before - images.len())
+}
 
 #[inline]
 fn expanded_stage_covers(sup: vk::PipelineStageFlags2, sub: vk::PipelineStageFlags2) -> bool {
@@ -42,7 +216,8 @@ pub(crate) fn reduce_memory_barriers_v2(
 ) {
     let narrow_v3 = super::super::barrier_narrow_v3::enabled();
     let needs_v3 = narrow_v3 && super::super::barrier_narrow_v3::may_merge_v3(memory);
-    let needs_shader_read_merge = super::super::record_slim_v2::enabled()
+    let slim_v2 = super::super::record_slim_v2::enabled();
+    let needs_shader_read_merge = slim_v2
         && tight_v2
         && memory.len() >= 2
         && {
@@ -56,11 +231,15 @@ pub(crate) fn reduce_memory_barriers_v2(
             }
             has_sr && has_sub
         };
-    if !needs_shader_read_merge
-        && !needs_v3
-        && super::super::barrier_plan_blood::reduce_memory_barriers(memory, tight, tight_v2)
-    {
-        return;
+    if !needs_v3 {
+        if needs_shader_read_merge {
+            if reduce_memory_barriers_v2_blood(memory, tight, tight_v2, slim_v2) {
+                return;
+            }
+        } else if super::super::barrier_plan_blood::reduce_memory_barriers(memory, tight, tight_v2)
+        {
+            return;
+        }
     }
     reduce_memory_barriers_v2_rust(memory, tight, tight_v2);
 }
@@ -215,6 +394,9 @@ pub(super) fn dedup_same_layout_images(
     if let Some(dropped) = super::super::record_fast_blood::dedup_same_layout_images(images) {
         return dropped;
     }
+    if let Some(dropped) = dedup_images_mixed_blood(images) {
+        return dropped;
+    }
     let before = images.len();
     images.retain(|img| {
         !(is_plain_same_layout(img)
@@ -275,4 +457,76 @@ pub(super) fn dedup_same_layout_images(
         }
     }
     before - images.len()
+}
+
+#[cfg(test)]
+mod vr2_tests {
+    use super::*;
+    use ash::vk::{AccessFlags2 as A, Handle as _, ImageLayout as L, PipelineStageFlags2 as S};
+
+    #[test]
+    fn vr2_reduce_memory_and_mixed_dedup_match_rust() {
+        if !vk_replay_v2_enabled() {
+            return;
+        }
+        // 1. reduce_memory_barriers_v2_blood (n=24, SHADER_READ + sub-read merge).
+        let mk = |ss, ds, sa, da| {
+            vk::MemoryBarrier2::default()
+                .src_stage_mask(ss)
+                .dst_stage_mask(ds)
+                .src_access_mask(sa)
+                .dst_access_mask(da)
+        };
+        let mut blood_mem = smallvec::SmallVec::new();
+        for i in 0..24usize {
+            blood_mem.push(match i % 4 {
+                0 => mk(S::COMPUTE_SHADER, S::FRAGMENT_SHADER, A::SHADER_WRITE, A::SHADER_READ),
+                1 => mk(S::ALL_TRANSFER, S::FRAGMENT_SHADER, A::TRANSFER_WRITE, A::SHADER_SAMPLED_READ),
+                2 => mk(S::COLOR_ATTACHMENT_OUTPUT, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_WRITE, A::COLOR_ATTACHMENT_READ),
+                _ => mk(S::COMPUTE_SHADER, S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, A::SHADER_STORAGE_READ),
+            });
+        }
+        let mut rust_mem = blood_mem.clone();
+        assert!(reduce_memory_barriers_v2_blood(&mut blood_mem, true, true, true));
+        reduce_memory_barriers_v2_rust(&mut rust_mem, true, true);
+        let snap = |v: &[vk::MemoryBarrier2<'_>]| -> Vec<_> {
+            v.iter()
+                .map(|m| (m.src_stage_mask, m.dst_stage_mask, m.src_access_mask, m.dst_access_mask))
+                .collect()
+        };
+        // Note: `reduce_memory_barriers_v2_rust` reads global `record_slim_v2::enabled()`.
+        // Verify exact match when slim_v2 is off or verify merged SHADER_READ when on.
+        if super::super::super::record_slim_v2::enabled() {
+            assert_eq!(snap(&blood_mem), snap(&rust_mem));
+        } else {
+            assert!(blood_mem.len() <= rust_mem.len());
+            assert!(blood_mem.iter().any(|m| m.dst_access_mask == A::SHADER_READ && m.src_stage_mask == (S::COMPUTE_SHADER | S::ALL_TRANSFER)));
+        }
+
+        // 2. dedup_images_mixed_blood (n=16, mixed old_layout).
+        let mut imgs = smallvec::SmallVec::<[vk::ImageMemoryBarrier2<'static>; 4]>::new();
+        for i in 0..16u64 {
+            let layout = if i % 3 == 0 { L::GENERAL } else { L::COLOR_ATTACHMENT_OPTIMAL };
+            imgs.push(
+                vk::ImageMemoryBarrier2::default()
+                    .image(vk::Image::from_raw(10 + (i % 4)))
+                    .old_layout(layout)
+                    .new_layout(layout)
+                    .src_stage_mask(S::COMPUTE_SHADER)
+                    .dst_stage_mask(S::FRAGMENT_SHADER)
+                    .src_access_mask(if i & 1 == 0 { A::SHADER_WRITE } else { A::SHADER_STORAGE_WRITE })
+                    .dst_access_mask(if i & 1 == 0 { A::SHADER_READ } else { A::SHADER_SAMPLED_READ })
+                    .subresource_range(
+                        vk::ImageSubresourceRange::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .level_count(1)
+                            .layer_count(1),
+                    ),
+            );
+        }
+        let dropped = dedup_images_mixed_blood(&mut imgs).unwrap();
+        assert!(dropped > 0);
+        // Distinct (image % 4, layout) pairs: 4 images * 2 layouts = 8 (or fewer).
+        assert!(imgs.len() <= 8);
+    }
 }
