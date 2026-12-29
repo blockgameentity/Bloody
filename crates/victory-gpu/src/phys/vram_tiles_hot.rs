@@ -50,6 +50,8 @@ use super::demote::DemotePolicy;
 pub(super) mod quarantine;
 #[path = "vram_tiles_hot_order.rs"]
 pub(super) mod order;
+#[path = "vram_tiles_hot_quiet.rs"]
+pub(super) mod quiet;
 
 /// Most windows a single census sighting touches (a 512 MiB view marks the first 64 windows).
 const NOTE_WINDOWS_MAX: u64 = 64;
@@ -156,6 +158,13 @@ pub(crate) fn note_host_view(address: u64, len: u64) {
         return;
     }
     NOTES.fetch_add(1, Relaxed);
+    if quiet::enabled() {
+        if !quiet::suppress_heat(address, len) {
+            BOOK.lock().get_or_insert_with(Book::default).note(address, len, crate::frame::current(), config().half_life);
+        }
+        quiet::maybe_reask_quiet(address, len);
+        return;
+    }
     BOOK.lock().get_or_insert_with(Book::default).note(address, len, crate::frame::current(), config().half_life);
 }
 
@@ -318,6 +327,7 @@ pub(super) fn fault_demotions() -> u64 {
 pub(super) fn note_demote(policy: DemotePolicy, aliases: &[u64]) {
     DEMOTED_BY[policy.slot()].fetch_add(1, Relaxed);
     quarantine::note(policy, aliases);
+    quiet::note_demote(policy, aliases);
 }
 
 pub(super) fn push(out: &mut Vec<(String, u64)>) {
@@ -339,6 +349,7 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
     }
     quarantine::push(out);
     order::push(out);
+    quiet::push(out);
 }
 
 #[cfg(test)]

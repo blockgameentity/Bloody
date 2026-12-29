@@ -273,6 +273,11 @@ fn stress_many_concurrent_candidate_and_watch_updates_remain_bounded() {
         "promote_v4.paced_deferred",
         "promote_v4.paced_large_cooloff",
         "promote_v4.paced_batches_skipped",
+        "promote_v4.paced_batches_admitted",
+        "promote_v4.paced_tiny_deferred",
+        "promote_v4.paced_tiny_flushed",
+        "promote_v4.paced_cooloff_skipped",
+        "promote_v4.paced_ledger_refused",
         "promote_v4.publish_skipped_dead",
         "promote_v4.delay_ms",
         "promote_v4.small_cap",
@@ -283,36 +288,89 @@ fn stress_many_concurrent_candidate_and_watch_updates_remain_bounded() {
 }
 
 #[test]
-fn pacer_caps_creations_bytes_and_large_cooloff_per_frame() {
+fn pacer_coalesces_burst_reducing_wait_idle_calls_over_four_x_vs_trickle() {
     let pacer = Pacer::new();
     let mib = 1u64 << 20;
-    // Frame 10: three 1 MiB shadows -> only first 2 admitted.
-    let small = [(0, mib), (0, mib), (0, mib)];
-    assert_eq!(pacer.admit_batch(10, &small), vec![true, true, false]);
-    // Frame 11: three 12 MiB shadows -> only first 1 admitted (byte cap + large cool-off).
-    let huge = [(0, 12 * mib), (0, 12 * mib), (0, 12 * mib)];
-    assert_eq!(pacer.admit_batch(11, &huge), vec![true, false, false]);
-    // Frame 12: still inside LARGE_COOLOFF_FRAMES=2 -> 12 MiB deferred, 2 MiB allowed.
-    assert_eq!(pacer.admit_batch(12, &[(0, 12 * mib), (0, 2 * mib)]), vec![false, true]);
-    // Frame 13: cool-off elapsed -> 24 MiB lone oversized range allowed, blocking any follow-up.
-    assert_eq!(pacer.admit_batch(13, &[(0, 24 * mib), (0, mib)]), vec![true, false]);
-    // Frame rollback resets state instead of deadlocking.
-    assert_eq!(pacer.admit_batch(5, &[(0, 8 * mib)]), vec![true]);
+    let budget = 1024 * mib;
+    // Simulate a 240-shadow burst of 2 MiB shadows arriving as pending ranges.
+    let mut pending: Vec<(u64, u64)> = (0..240u64).map(|i| (i * 4 * mib, i * 4 * mib + 2 * mib)).collect();
+    let mut frame = 1u64;
+    let mut coalesced_wait_idles = 0usize;
+    let mut admitted_total = 0usize;
+    while !pending.is_empty() {
+        let flags = pacer.admit_batch_with_ledger(frame, &pending, 0, budget);
+        let admitted = flags.iter().filter(|&&ok| ok).count();
+        if admitted > 0 {
+            coalesced_wait_idles += 1;
+            admitted_total += admitted;
+            let mut it = flags.into_iter();
+            pending.retain(|_| !it.next().unwrap());
+            // Immediately retrying on the very next frame must skip due to inter-batch cooldown.
+            if !pending.is_empty() {
+                let skip = pacer.admit_batch_with_ledger(frame + 1, &pending, 0, budget);
+                assert!(skip.iter().all(|&ok| !ok), "must cool off for {INTER_BATCH_COOLOFF_FRAMES} frames");
+            }
+            frame += INTER_BATCH_COOLOFF_FRAMES;
+        } else {
+            frame += 1;
+        }
+    }
+    assert_eq!(admitted_total, 240);
+    // Trickle-of-2 would perform 240 / 2 = 120 separate wait_idle() calls.
+    let trickle_wait_idles = 240 / 2;
+    assert_eq!(coalesced_wait_idles, 8, "240 × 2 MiB shadows coalesce into 8 batches of 32");
+    assert!(
+        coalesced_wait_idles * 4 <= trickle_wait_idles,
+        "expected >= 4× fewer wait_idle calls: {coalesced_wait_idles} vs {trickle_wait_idles}"
+    );
 }
 
 #[test]
-fn pacer_concurrency_stress_keeps_every_frame_strictly_bounded() {
+fn pacer_holds_tiny_batches_flushes_after_wait_and_enforces_ledger_cap() {
+    let pacer = Pacer::new();
+    let mib = 1u64 << 20;
+    let budget = 1024 * mib;
+    // Tiny batch (2 × 1 MiB) is deferred until MAX_COALESCE_WAIT_FRAMES elapses.
+    let tiny = [(0, mib), (0, mib)];
+    assert_eq!(pacer.admit_batch_with_ledger(10, &tiny, 0, budget), vec![false, false]);
+    assert_eq!(pacer.admit_batch_with_ledger(10 + MAX_COALESCE_WAIT_FRAMES - 1, &tiny, 0, budget), vec![false, false]);
+    assert_eq!(pacer.admit_batch_with_ledger(10 + MAX_COALESCE_WAIT_FRAMES, &tiny, 0, budget), vec![true, true]);
+    // Immediately following batch is blocked by INTER_BATCH_COOLOFF_FRAMES.
+    let big = [(0, 20 * mib)];
+    assert_eq!(pacer.admit_batch_with_ledger(10 + MAX_COALESCE_WAIT_FRAMES + 1, &big, 0, budget), vec![false]);
+    // After cooldown, a >= MIN_BATCH_BYTES (16 MiB) batch flushes immediately even with 1 shadow.
+    let after = 10 + MAX_COALESCE_WAIT_FRAMES + INTER_BATCH_COOLOFF_FRAMES;
+    assert_eq!(pacer.admit_batch_with_ledger(after, &big, 0, budget), vec![true]);
+    // Ledger cap strictly prevents phys_vram_shadow_device ballooning past budget().
+    let after2 = after + INTER_BATCH_COOLOFF_FRAMES;
+    let burst = [(0, 12 * mib), (0, 12 * mib), (0, 12 * mib)];
+    assert_eq!(pacer.admit_batch_with_ledger(after2, &burst, 1000 * mib, budget), vec![true, true, false]);
+    // Already over budget (e.g. deferred retire queue backed up) -> refuses everything.
+    let after3 = after2 + INTER_BATCH_COOLOFF_FRAMES;
+    assert_eq!(pacer.admit_batch_with_ledger(after3, &burst, budget, budget), vec![false, false, false]);
+    // Frame rollback resets cooldown state instead of deadlocking.
+    assert_eq!(pacer.admit_batch_with_ledger(5, &[(0, 20 * mib)], 0, budget), vec![true]);
+    // Lone oversized shadow (> MAX_BATCH_BYTES) proceeds alone when under budget, deferring follow-up.
+    let after4 = 5 + INTER_BATCH_COOLOFF_FRAMES;
+    assert_eq!(pacer.admit_batch_with_ledger(after4, &[(0, 72 * mib), (0, mib)], 0, budget), vec![true, false]);
+}
+
+#[test]
+fn pacer_concurrency_stress_keeps_every_batch_strictly_bounded() {
     let pacer = std::sync::Arc::new(Pacer::new());
     let mib = 1u64 << 20;
-    for frame in 1..=40u64 {
-        let total_admitted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let budget = 1024 * mib;
+    for step in 0..20u64 {
+        let frame = 1 + step * INTER_BATCH_COOLOFF_FRAMES;
+        let total_admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let total_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         std::thread::scope(|s| {
             for t in 0..8u64 {
                 let (p, n, b) = (pacer.clone(), total_admitted.clone(), total_bytes.clone());
                 s.spawn(move || {
                     let len = if t % 3 == 0 { 12 * mib } else { 2 * mib };
-                    let flags = p.admit_batch(frame, &[(0, len), (0, len)]);
+                    let batch = vec![(0, len); 8];
+                    let flags = p.admit_batch_with_ledger(frame, &batch, 0, budget);
                     for ok in flags {
                         if ok {
                             n.fetch_add(1, Relaxed);
@@ -322,10 +380,12 @@ fn pacer_concurrency_stress_keeps_every_frame_strictly_bounded() {
                 });
             }
         });
-        assert!(total_admitted.load(Relaxed) <= MAX_CREATIONS_PER_FRAME, "frame {frame} exceeded count cap");
-        assert!(total_bytes.load(Relaxed) <= MAX_UPLOAD_BYTES_PER_FRAME, "frame {frame} exceeded byte cap");
-        let (f, c, bytes, _) = pacer.snapshot();
-        assert_eq!((f, c, bytes), (frame, total_admitted.load(Relaxed), total_bytes.load(Relaxed)));
+        assert!(total_admitted.load(Relaxed) <= MAX_BATCH_SHADOWS, "frame {frame} exceeded count cap");
+        assert!(total_bytes.load(Relaxed) <= MAX_BATCH_BYTES, "frame {frame} exceeded byte cap");
+        let (f, last, count, bytes, _) = pacer.snapshot();
+        assert_eq!(f, frame);
+        assert_eq!(last, Some(frame));
+        assert_eq!((count, bytes), (total_admitted.load(Relaxed), total_bytes.load(Relaxed)));
     }
 }
 
@@ -389,7 +449,7 @@ impl crate::phys::vram_shadow::making::Member for FakeMember {
 }
 
 #[test]
-fn making_settle_paces_bursts_skips_idle_when_capped_and_never_publishes_dead_shadow() {
+fn making_settle_coalesces_batches_skips_idle_on_cooloff_and_never_publishes_dead_shadow() {
     let _serial = crate::test_serial::lock();
     let _on = V4Guard::on();
     crate::frame::test_advance();
@@ -400,29 +460,27 @@ fn making_settle_paces_bursts_skips_idle_when_capped_and_never_publishes_dead_sh
         FakeMember::new(0x70_4200_0000, 12 * mib, false),
     ];
     let idle_calls = std::sync::atomic::AtomicU32::new(0);
+    // 3 × 12 MiB = 36 MiB (>= MIN_BATCH_BYTES, <= MAX_BATCH_BYTES) -> all 3 coalesce into ONE wait_idle().
     let done = crate::phys::vram_shadow::making::settle(&members, false, Duration::from_millis(50), Duration::MAX, |_, seal| {
         idle_calls.fetch_add(1, Relaxed);
         seal()
     });
     assert!(!done.broke && idle_calls.load(Relaxed) == 1);
-    assert!(done.results[0].is_ok());
-    assert!(matches!(done.results[1], Err(crate::phys::vram_shadow::life::Why::Later)));
-    assert!(matches!(done.results[2], Err(crate::phys::vram_shadow::life::Why::Later)));
-    assert!(members[0].published.load(Relaxed) && members[0].made.load(Relaxed));
-    for m in &members[1..] {
-        assert!(!m.filled.load(Relaxed) && !m.published.load(Relaxed) && !m.made.load(Relaxed));
-        assert_eq!(*m.gate.lock(), crate::phys::vram_shadow::coherence::State::Gone);
+    for m in &members {
+        assert!(m.filled.load(Relaxed) && m.published.load(Relaxed) && m.made.load(Relaxed));
     }
-    // Second burst in the same frame skips GPU idle entirely.
-    let retry = vec![FakeMember::new(0x70_4300_0000, 12 * mib, false)];
+    // Second burst within INTER_BATCH_COOLOFF_FRAMES skips GPU idle entirely.
+    let retry = vec![FakeMember::new(0x70_4300_0000, 20 * mib, false)];
     let skipped = crate::phys::vram_shadow::making::settle(&retry, false, Duration::from_millis(50), Duration::MAX, |_, _| {
-        panic!("idle must not run when the whole batch is paced out");
+        panic!("idle must not run during inter-batch cooldown");
     });
     assert!(matches!(skipped.results[0], Err(crate::phys::vram_shadow::life::Why::Later)));
+    assert_eq!(*retry[0].gate.lock(), crate::phys::vram_shadow::coherence::State::Gone);
     // Dead shadow before publish() must never insert a stale GPU VA into IMPORTS.
-    crate::frame::test_advance();
-    crate::frame::test_advance();
-    let dead = vec![FakeMember::new(0x70_4400_0000, 2 * mib, true)];
+    for _ in 0..INTER_BATCH_COOLOFF_FRAMES {
+        crate::frame::test_advance();
+    }
+    let dead = vec![FakeMember::new(0x70_4400_0000, 20 * mib, true)];
     let _ = crate::phys::vram_shadow::making::settle(&dead, false, Duration::from_millis(50), Duration::MAX, |_, seal| seal());
     assert!(!dead[0].published.load(Relaxed), "dead shadow must not be published");
     assert!(!dead[0].made.load(Relaxed), "dead shadow must not count as made");

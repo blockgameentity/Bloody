@@ -65,16 +65,22 @@ pub(in crate::phys::vram_shadow) const SMALL_CAP: usize = 384;
 pub(in crate::phys::vram_shadow) const STEADY_WINDOW: u64 = 60;
 /// Steady tracking book capacity under V4 (legacy `steady::BOOK_MOST` = 8192).
 pub(in crate::phys::vram_shadow) const STEADY_BOOK_MOST: usize = 16384;
-/// Maximum shadow creations allowed in a single frame under V4.
-pub(in crate::phys::vram_shadow) const MAX_CREATIONS_PER_FRAME: u32 = 2;
-/// Maximum bytes uploaded across shadow creations in a single frame under V4 (16 MiB).
-/// A single range larger than this may still proceed alone on an empty frame so it never starves.
-pub(in crate::phys::vram_shadow) const MAX_UPLOAD_BYTES_PER_FRAME: u64 = 16 << 20;
-/// Threshold above which a shadow creation triggers the large-shadow cool-off (4 MiB).
-pub(in crate::phys::vram_shadow) const LARGE_SHADOW_BYTES: u64 = 4 << 20;
-/// Minimum frames between large (`> LARGE_SHADOW_BYTES`) shadow creations under V4 so
-/// `memo readdress` / `revalidate` never cascades into multi-second freezes.
-pub(in crate::phys::vram_shadow) const LARGE_COOLOFF_FRAMES: u64 = 2;
+/// Minimum shadows required to flush a batch immediately unless `total_bytes >= MIN_BATCH_BYTES`
+/// or `MAX_COALESCE_WAIT_FRAMES` has elapsed since the first tiny batch was held back.
+pub(in crate::phys::vram_shadow) const MIN_BATCH_SHADOWS: usize = 8;
+/// Minimum total bytes required to flush a batch with fewer than `MIN_BATCH_SHADOWS` shadows (16 MiB).
+pub(in crate::phys::vram_shadow) const MIN_BATCH_BYTES: u64 = 16 << 20;
+/// Maximum shadows admitted into one coalesced `wait_idle()` batch.
+/// Replaces the W8 trickle-of-2 cap (`MAX_CREATIONS_PER_FRAME = 2`) that exploded `gpu_wait.create.calls`
+/// from 42 -> 129 (2.95 s -> 8.95 s) in `r200-w8-rt-warm`.
+pub(in crate::phys::vram_shadow) const MAX_BATCH_SHADOWS: usize = 32;
+/// Maximum bytes uploaded across one coalesced `wait_idle()` batch (64 MiB).
+/// A single range larger than this may still proceed alone on an empty batch so it never starves.
+pub(in crate::phys::vram_shadow) const MAX_BATCH_BYTES: u64 = 64 << 20;
+/// Maximum frames a tiny batch (`< MIN_BATCH_SHADOWS && < MIN_BATCH_BYTES`) waits to coalesce before flushing.
+pub(in crate::phys::vram_shadow) const MAX_COALESCE_WAIT_FRAMES: u64 = 20;
+/// Minimum frames between committed `wait_idle()` shadow-creation batches.
+pub(in crate::phys::vram_shadow) const INTER_BATCH_COOLOFF_FRAMES: u64 = 24;
 
 static C_UMA_GATED: AtomicU64 = AtomicU64::new(0);
 static C_CANDS_FAST_EXPIRED: AtomicU64 = AtomicU64::new(0);
@@ -90,6 +96,11 @@ static C_BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
 static C_PACED_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static C_PACED_LARGE_COOLOFF: AtomicU64 = AtomicU64::new(0);
 static C_PACED_BATCHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static C_PACED_BATCHES_ADMITTED: AtomicU64 = AtomicU64::new(0);
+static C_PACED_TINY_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static C_PACED_TINY_FLUSHED: AtomicU64 = AtomicU64::new(0);
+static C_PACED_COOLOFF_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static C_PACED_LEDGER_REFUSED: AtomicU64 = AtomicU64::new(0);
 static C_PUBLISH_SKIPPED_DEAD: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
@@ -196,32 +207,32 @@ pub(in crate::phys::vram_shadow) fn steady_any_enabled() -> bool {
     enabled() && (steady_trapped_enabled() || steady_small_enabled())
 }
 
-/// Per-frame shadow creation pacing state (`parking_lot::Mutex` protected).
+/// Coalesced batch pacing state (`parking_lot::Mutex` protected).
 #[derive(Default)]
 struct PacerState {
     frame: u64,
-    created: u32,
-    bytes: u64,
-    last_large_frame: Option<u64>,
+    last_batch_frame: Option<u64>,
+    last_batch_count: usize,
+    last_batch_bytes: u64,
+    tiny_wait_since: Option<u64>,
 }
 
-/// Bounds shadow creations per frame, bytes uploaded per frame, and frame cool-off between
-/// large (`> LARGE_SHADOW_BYTES`) shadows so `memo readdress` / `revalidate` never cascades.
+/// Coalesces shadow creations into large batches (up to `MAX_BATCH_SHADOWS` / `MAX_BATCH_BYTES`)
+/// under a single `wait_idle()`, enforces `INTER_BATCH_COOLOFF_FRAMES` between batches, holds back
+/// tiny batches up to `MAX_COALESCE_WAIT_FRAMES`, and caps `phys_vram_shadow_device` memory against
+/// `budget::budget()`.
 #[derive(Default)]
 pub(in crate::phys::vram_shadow) struct Pacer(parking_lot::Mutex<PacerState>);
 
-/// Outcome of asking the pacer whether a single shadow of `len` bytes may be created now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::phys::vram_shadow) enum PaceDecision {
-    Admit,
-    DeferFrameCap,
-    DeferByteCap,
-    DeferLargeCooloff,
-}
-
 impl Pacer {
     pub(in crate::phys::vram_shadow) const fn new() -> Self {
-        Self(parking_lot::Mutex::new(PacerState { frame: 0, created: 0, bytes: 0, last_large_frame: None }))
+        Self(parking_lot::Mutex::new(PacerState {
+            frame: 0,
+            last_batch_frame: None,
+            last_batch_count: 0,
+            last_batch_bytes: 0,
+            tiny_wait_since: None,
+        }))
     }
 
     #[cfg(test)]
@@ -229,72 +240,125 @@ impl Pacer {
         *self.0.lock() = PacerState::default();
     }
 
-    fn try_admit_locked(state: &mut PacerState, frame: u64, len: u64) -> PaceDecision {
-        if frame < state.frame {
-            state.frame = frame;
-            state.created = 0;
-            state.bytes = 0;
-            state.last_large_frame = None;
-        } else if frame > state.frame {
-            state.frame = frame;
-            state.created = 0;
-            state.bytes = 0;
+    /// Evaluates a batch of `(start, end)` ranges against coalesced batch policy and the VRAM ledger cap.
+    /// `existing_ledger_bytes` is live+retiring `phys_vram_shadow_device` bytes excluding this batch's
+    /// already-prepared buffers.
+    pub(in crate::phys::vram_shadow) fn admit_batch_with_ledger(
+        &self,
+        frame: u64,
+        ranges: &[(u64, u64)],
+        existing_ledger_bytes: u64,
+        budget_cap: u64,
+    ) -> Vec<bool> {
+        if ranges.is_empty() {
+            return Vec::new();
         }
-        if state.created >= MAX_CREATIONS_PER_FRAME {
-            return PaceDecision::DeferFrameCap;
-        }
-        let is_large = len > LARGE_SHADOW_BYTES;
-        if is_large && let Some(last) = state.last_large_frame && frame.saturating_sub(last) < LARGE_COOLOFF_FRAMES {
-            return PaceDecision::DeferLargeCooloff;
-        }
-        let fits_bytes = state.bytes.saturating_add(len) <= MAX_UPLOAD_BYTES_PER_FRAME;
-        let lone_oversized = len > MAX_UPLOAD_BYTES_PER_FRAME && state.created == 0 && state.bytes == 0;
-        if !fits_bytes && !lone_oversized {
-            return PaceDecision::DeferByteCap;
-        }
-        state.created += 1;
-        state.bytes = state.bytes.saturating_add(len);
-        if is_large {
-            state.last_large_frame = Some(frame);
-        }
-        PaceDecision::Admit
-    }
-
-    /// Evaluates a batch of `(start, end)` ranges against the current frame's budget.
-    pub(in crate::phys::vram_shadow) fn admit_batch(&self, frame: u64, ranges: &[(u64, u64)]) -> Vec<bool> {
         let mut state = self.0.lock();
+        if frame < state.frame {
+            state.last_batch_frame = None;
+            state.tiny_wait_since = None;
+            state.last_batch_count = 0;
+            state.last_batch_bytes = 0;
+        }
+        state.frame = frame;
+
+        if let Some(last) = state.last_batch_frame
+            && frame.saturating_sub(last) < INTER_BATCH_COOLOFF_FRAMES
+        {
+            C_PACED_COOLOFF_SKIPPED.fetch_add(1, Relaxed);
+            C_PACED_LARGE_COOLOFF.fetch_add(1, Relaxed);
+            C_PACED_DEFERRED.fetch_add(ranges.len() as u64, Relaxed);
+            return vec![false; ranges.len()];
+        }
+
+        let total_bytes: u64 = ranges.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+        let is_tiny = ranges.len() < MIN_BATCH_SHADOWS && total_bytes < MIN_BATCH_BYTES;
+        if is_tiny {
+            let since = *state.tiny_wait_since.get_or_insert(frame);
+            if frame.saturating_sub(since) < MAX_COALESCE_WAIT_FRAMES {
+                C_PACED_TINY_DEFERRED.fetch_add(1, Relaxed);
+                C_PACED_DEFERRED.fetch_add(ranges.len() as u64, Relaxed);
+                return vec![false; ranges.len()];
+            }
+            C_PACED_TINY_FLUSHED.fetch_add(1, Relaxed);
+        }
+
+        let mut admitted_count = 0usize;
+        let mut admitted_bytes = 0u64;
+        let mut deferred = 0u64;
+        let mut ledger_refused = 0u64;
         let mut out = Vec::with_capacity(ranges.len());
         for &(start, end) in ranges {
             let len = end.saturating_sub(start);
-            match Self::try_admit_locked(&mut state, frame, len) {
-                PaceDecision::Admit => out.push(true),
-                PaceDecision::DeferLargeCooloff => {
-                    C_PACED_LARGE_COOLOFF.fetch_add(1, Relaxed);
-                    C_PACED_DEFERRED.fetch_add(1, Relaxed);
-                    out.push(false);
-                }
-                PaceDecision::DeferFrameCap | PaceDecision::DeferByteCap => {
-                    C_PACED_DEFERRED.fetch_add(1, Relaxed);
-                    out.push(false);
-                }
+            if admitted_count >= MAX_BATCH_SHADOWS {
+                deferred += 1;
+                out.push(false);
+                continue;
             }
+            let fits_bytes = admitted_bytes.saturating_add(len) <= MAX_BATCH_BYTES;
+            let lone_oversized = len > MAX_BATCH_BYTES && admitted_count == 0 && admitted_bytes == 0;
+            if !fits_bytes && !lone_oversized {
+                deferred += 1;
+                out.push(false);
+                continue;
+            }
+            if existing_ledger_bytes.saturating_add(admitted_bytes).saturating_add(len) > budget_cap {
+                deferred += 1;
+                ledger_refused += 1;
+                out.push(false);
+                continue;
+            }
+            admitted_count += 1;
+            admitted_bytes = admitted_bytes.saturating_add(len);
+            out.push(true);
+        }
+        if deferred != 0 {
+            C_PACED_DEFERRED.fetch_add(deferred, Relaxed);
+        }
+        if ledger_refused != 0 {
+            C_PACED_LEDGER_REFUSED.fetch_add(ledger_refused, Relaxed);
+            C_BUDGET_REFUSED.fetch_add(ledger_refused, Relaxed);
+        }
+        if admitted_count > 0 {
+            state.last_batch_frame = Some(frame);
+            state.last_batch_count = admitted_count;
+            state.last_batch_bytes = admitted_bytes;
+            state.tiny_wait_since = None;
+            C_PACED_BATCHES_ADMITTED.fetch_add(1, Relaxed);
         }
         out
     }
 
     #[cfg(test)]
-    pub(in crate::phys::vram_shadow) fn snapshot(&self) -> (u64, u32, u64, Option<u64>) {
+    pub(in crate::phys::vram_shadow) fn snapshot(&self) -> (u64, Option<u64>, usize, u64, Option<u64>) {
         let s = self.0.lock();
-        (s.frame, s.created, s.bytes, s.last_large_frame)
+        (s.frame, s.last_batch_frame, s.last_batch_count, s.last_batch_bytes, s.tiny_wait_since)
     }
 }
 
 static PACER: Pacer = Pacer::new();
 
-/// Applies V4 per-frame creation pacing to `ranges`; returns per-member admission flags.
+fn shadow_ledger_bytes() -> u64 {
+    for (name, val) in victory_vulkan::vram_ledger::fields() {
+        if name == "vram_alloc.phys_vram_shadow_device.bytes" {
+            return val;
+        }
+    }
+    0
+}
+
+/// Applies V4 coalesced batch pacing and `phys_vram_shadow_device` VRAM ledger capping to `ranges`.
 /// Returns `None` when V4 is disabled so legacy behavior is untouched.
 pub(in crate::phys::vram_shadow) fn pace_batch(frame: u64, ranges: &[(u64, u64)]) -> Option<Vec<bool>> {
-    enabled().then(|| PACER.admit_batch(frame, ranges))
+    if !enabled() {
+        return None;
+    }
+    let batch_total: u64 = ranges.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+    let ledger_total = shadow_ledger_bytes();
+    // `making::settle` runs after `life::prepare` already allocated this batch's device buffers.
+    let existing = ledger_total.saturating_sub(batch_total);
+    let budget_cap = super::super::budget::budget();
+    Some(PACER.admit_batch_with_ledger(frame, ranges, existing, budget_cap))
 }
 
 #[cfg(test)]
@@ -432,6 +496,11 @@ pub(in crate::phys::vram_shadow) fn counts(out: &mut Vec<(String, u64)>) {
         ("paced_deferred", C_PACED_DEFERRED.load(Relaxed)),
         ("paced_large_cooloff", C_PACED_LARGE_COOLOFF.load(Relaxed)),
         ("paced_batches_skipped", C_PACED_BATCHES_SKIPPED.load(Relaxed)),
+        ("paced_batches_admitted", C_PACED_BATCHES_ADMITTED.load(Relaxed)),
+        ("paced_tiny_deferred", C_PACED_TINY_DEFERRED.load(Relaxed)),
+        ("paced_tiny_flushed", C_PACED_TINY_FLUSHED.load(Relaxed)),
+        ("paced_cooloff_skipped", C_PACED_COOLOFF_SKIPPED.load(Relaxed)),
+        ("paced_ledger_refused", C_PACED_LEDGER_REFUSED.load(Relaxed)),
         ("publish_skipped_dead", C_PUBLISH_SKIPPED_DEAD.load(Relaxed)),
         ("delay_ms", super::delay_ms()),
         ("small_cap", super::small_cap() as u64),

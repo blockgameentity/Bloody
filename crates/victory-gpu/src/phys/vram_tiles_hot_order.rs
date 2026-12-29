@@ -87,22 +87,40 @@ pub(in super::super) fn select_with_budget(
     cold_turn: bool,
     cold_tiles: u64,
 ) -> Selection {
+    select_with_policy(pending, heat_of, piece, cursor, cold_turn, cold_tiles, |_, _| false)
+}
+
+/// [`select_with_budget`] with a taint predicate so clean pure-read hot pieces sort ahead of
+/// windows that recently suffered `mixed_hold`, CPU `fault`, or `texture` demotions.
+pub(in super::super) fn select_with_policy(
+    pending: impl Iterator<Item = (u64, u64)>,
+    heat_of: impl Fn(u64) -> u32,
+    piece: u64,
+    cursor: u64,
+    cold_turn: bool,
+    cold_tiles: u64,
+    is_tainted: impl Fn(u64, u64) -> bool,
+) -> Selection {
     let (mut hot, mut cold) = (Vec::new(), Vec::new());
     let mut s = Selection { cursor, ..Selection::default() };
     for (lo, hi) in pending {
         runs(lo, hi, &heat_of, |p| {
             if p.heat > 0 {
                 s.hot_backlog += p.tiles();
-                hot.extend(cut_at(p.lo, p.hi, piece).into_iter().map(|(lo, hi)| Piece { lo, hi, heat: p.heat }));
+                hot.extend(
+                    cut_at(p.lo, p.hi, piece)
+                        .into_iter()
+                        .map(|(lo, hi)| (Piece { lo, hi, heat: p.heat }, is_tainted(lo, hi))),
+                );
             } else {
                 s.cold_backlog += p.tiles();
                 cold.push(p);
             }
         });
     }
-    hot.sort_unstable_by(|a, b| b.heat.cmp(&a.heat).then(a.lo.cmp(&b.lo)));
+    hot.sort_unstable_by(|&(a, ta), &(b, tb)| ta.cmp(&tb).then(b.heat.cmp(&a.heat)).then(a.lo.cmp(&b.lo)));
     let mut taken = 0;
-    for p in hot {
+    for (p, _) in hot {
         if taken == 0 || taken + p.tiles() <= HOT_TILES {
             taken += p.tiles();
             s.take.push(p);
@@ -155,7 +173,20 @@ pub(in super::super) fn pick(pending: &BTreeMap<u64, u64>) -> Vec<Piece> {
     let s = {
         let g = BOOK.lock();
         let heat_of = |w| g.as_ref().map_or(0, |b| b.of_window(w, now, cfg.half_life));
-        select_with_budget(pending.iter().map(|(&lo, &hi)| (lo, hi)), heat_of, cfg.piece, CURSOR.load(Relaxed), turn, cold_tiles)
+        if super::quiet::enabled() {
+            let max_piece = cfg.piece.min(super::quiet::MAX_HOT_PIECE_BYTES);
+            select_with_policy(
+                pending.iter().map(|(&lo, &hi)| (lo, hi)),
+                heat_of,
+                max_piece,
+                CURSOR.load(Relaxed),
+                turn,
+                cold_tiles,
+                super::quiet::is_window_tainted,
+            )
+        } else {
+            select_with_budget(pending.iter().map(|(&lo, &hi)| (lo, hi)), heat_of, cfg.piece, CURSOR.load(Relaxed), turn, cold_tiles)
+        }
     };
     CURSOR.store(s.cursor, Relaxed);
     let hot = s.take.iter().filter(|p| p.heat > 0).map(Piece::tiles).sum::<u64>();
