@@ -121,14 +121,64 @@ pub(crate) fn streams_all_empty(streams: &[Stream]) -> bool {
     streams.is_empty() || streams.iter().all(Stream::is_empty)
 }
 
-/// Runs urgent heap restamp preparation before `slot_wait`:
-/// - `fast_v2`: non-blocking `flush_urgent_ready()` (never stalls in `__futex_wait`
-///   on another thread's tile-gate slot; `record::execute` still runs the
-///   authoritative `flush_urgent()` before `vkQueueSubmit`).
-/// - legacy: blocking `flush_urgent()`.
+/// Parses `VICTORY_SUBMIT_FAST_V2_URGENT_READY` (default ON when `fast_v2` is
+/// enabled; `0|off|false` restores blocking `flush_urgent()` before `slot_wait`).
+pub(crate) fn urgent_ready_setting(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
 #[inline]
-pub(crate) fn prepare_pre_urgent(fast_v2: bool) {
-    if fast_v2 {
+pub(crate) fn urgent_ready_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = urgent_ready_setting(
+                std::env::var("VICTORY_SUBMIT_FAST_V2_URGENT_READY").ok().as_deref(),
+            );
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// Pure policy check for whether pre-`slot_wait` urgent restamping may use the
+/// non-blocking `flush_urgent_ready()` fast path.
+///
+/// Must stay blocking (`flush_urgent()`) whenever `dxr_needed` is true (because
+/// `dxr_record::submit::prepare` reads the descriptor heap before
+/// `record::execute`'s authoritative `flush_urgent()`) or when `table_mirror`
+/// is active (so `revalidate` sees finalized heap slots), and also prevents
+/// moving `tile_gate` waits inside the recorder lock.
+#[inline]
+pub(crate) fn should_use_urgent_ready(
+    fast_v2: bool,
+    urgent_ready_opt: bool,
+    dxr_needed: bool,
+    table_mirror_active: bool,
+) -> bool {
+    fast_v2 && urgent_ready_opt && !dxr_needed && !table_mirror_active
+}
+
+/// Runs urgent heap restamp preparation before `slot_wait`:
+/// - `fast_v2` (non-DXR, no `table_mirror`, sub-toggle ON): non-blocking
+///   `flush_urgent_ready()` (`record::execute` runs authoritative
+///   `flush_urgent()` before `vkQueueSubmit2`).
+/// - DXR / `table_mirror` / legacy: blocking `flush_urgent()` outside the
+///   recorder lock so downstream preparation reads finalized slots and waits
+///   overlap GPU work instead of stalling inside the recorder lock.
+#[inline]
+pub(crate) fn prepare_pre_urgent(fast_v2: bool, dxr_needed: bool) {
+    if should_use_urgent_ready(
+        fast_v2,
+        fast_v2 && urgent_ready_enabled(),
+        dxr_needed,
+        crate::list::table_mirror::active(),
+    ) {
         URGENT_READY_CALLS.fetch_add(1, Relaxed);
         crate::list::heap_roots::flush_urgent_ready();
     } else {
@@ -149,6 +199,8 @@ pub(crate) fn can_skip_empty(
     skin_empty: bool,
     tile_writes_none: bool,
     stamp_ticket: u64,
+    heap_writes_empty: bool,
+    writes_empty: bool,
 ) -> bool {
     if !(skip_compute_empty || skip_fuse_empty || skip_fast_v2_empty) {
         return false;
@@ -158,7 +210,8 @@ pub(crate) fn can_skip_empty(
     } else {
         streams.is_empty()
     };
-    no_cmds && recorded_none && skin_empty && tile_writes_none && stamp_ticket == 0
+    let fast_v2_extra = !skip_fast_v2_empty || (heap_writes_empty && writes_empty);
+    no_cmds && recorded_none && skin_empty && tile_writes_none && stamp_ticket == 0 && fast_v2_extra
 }
 
 /// Compacts out empty streams without cloning any `Stream`, returning the kept
@@ -237,13 +290,30 @@ mod tests {
         let empties = [Stream::new(), Stream::new()];
         let non_empty = [Stream::new(), non_empty_stream()];
 
-        assert!(!can_skip_empty(&empties, false, false, true, false, true, true, true, 0));
-        assert!(can_skip_empty(&empties, true, false, false, true, true, true, true, 0));
-        assert!(!can_skip_empty(&non_empty, true, false, false, true, true, true, true, 0));
-        assert!(!can_skip_empty(&empties, true, false, false, true, false, true, true, 0));
-        assert!(!can_skip_empty(&empties, true, false, false, true, true, false, true, 0));
-        assert!(!can_skip_empty(&empties, true, false, false, true, true, true, false, 0));
-        assert!(!can_skip_empty(&empties, true, false, false, true, true, true, true, 1));
+        assert!(!can_skip_empty(&empties, false, false, true, false, true, true, true, 0, true, true));
+        assert!(can_skip_empty(&empties, true, false, false, true, true, true, true, 0, true, true));
+        assert!(!can_skip_empty(&empties, true, false, false, true, true, true, true, 0, false, true));
+        assert!(!can_skip_empty(&empties, true, false, false, true, true, true, true, 0, true, false));
+        assert!(!can_skip_empty(&non_empty, true, false, false, true, true, true, true, 0, true, true));
+        assert!(!can_skip_empty(&empties, true, false, false, true, false, true, true, 0, true, true));
+        assert!(!can_skip_empty(&empties, true, false, false, true, true, false, true, 0, true, true));
+        assert!(!can_skip_empty(&empties, true, false, false, true, true, true, false, 0, true, true));
+        assert!(!can_skip_empty(&empties, true, false, false, true, true, true, true, 1, true, true));
+    }
+
+    #[test]
+    fn urgent_ready_policy_blocks_for_dxr_table_mirror_and_sub_toggle() {
+        assert!(urgent_ready_setting(None));
+        assert!(urgent_ready_setting(Some("1")));
+        assert!(!urgent_ready_setting(Some("0")));
+        assert!(!urgent_ready_setting(Some(" off ")));
+        assert!(!urgent_ready_setting(Some("FALSE")));
+
+        assert!(should_use_urgent_ready(true, true, false, false));
+        assert!(!should_use_urgent_ready(false, true, false, false));
+        assert!(!should_use_urgent_ready(true, false, false, false));
+        assert!(!should_use_urgent_ready(true, true, true, false), "DXR must use blocking flush_urgent");
+        assert!(!should_use_urgent_ready(true, true, false, true), "table_mirror must use blocking flush_urgent");
     }
 
     #[test]
@@ -300,7 +370,7 @@ mod tests {
         let t1 = Instant::now();
         let mut skipped = 0u64;
         for _ in 0..iters {
-            if can_skip_empty(&all_empty, true, false, false, true, true, true, true, 0) {
+            if can_skip_empty(&all_empty, true, false, false, true, true, true, true, 0, true, true) {
                 skipped += 1;
             }
         }

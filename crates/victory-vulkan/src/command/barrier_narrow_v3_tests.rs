@@ -91,18 +91,30 @@ fn copy_and_resolve_barriers_drop_spurious_compute_stage_and_guard_indirect() {
     const SRV: u32 = 0x80;
     const NO_ACCESS: u32 = 0x8000_0000;
 
-    // 1. COPY -> COPY (COPY_DEST -> COPY_SRC): mixed->mixed becomes transfer->transfer.
+    // 1. COPY -> COPY (COPY_DEST -> COPY_SRC): drops spurious COMPUTE_SHADER on
+    //    both sides (src becomes pure Transfer) while keeping DRAW_INDIRECT
+    //    parity on dst when `exact_indirect = false`; pure Transfer->Transfer
+    //    when `exact_indirect = true`.
     force(false);
     let (old_b, _) =
         enhanced_memory_barrier_full(&[[COPY, COPY, COPY_DEST, COPY_SRC]], true, true, false);
     force(true);
-    let (new_b, _) =
+    let (new_b, new_w) =
         enhanced_memory_barrier_full(&[[COPY, COPY, COPY_DEST, COPY_SRC]], true, true, false);
     let Some(Barrier::MemoryScoped { src_stage: os, dst_stage: od, .. }) = old_b else { panic!() };
     let Some(Barrier::MemoryScoped { src_stage: ns, dst_stage: nd, src_access: nsa, dst_access: nda }) = new_b else { panic!() };
     assert_eq!((barrier_census::class(os), barrier_census::class(od)), (Class::Mixed, Class::Mixed));
-    assert_eq!((barrier_census::class(ns), barrier_census::class(nd)), (Class::Transfer, Class::Transfer));
-    assert_eq!((nsa, nda), (A::TRANSFER_WRITE, A::TRANSFER_READ));
+    assert_eq!(barrier_census::class(ns), Class::Transfer);
+    assert!(!ns.contains(S::COMPUTE_SHADER));
+    assert!(!nd.contains(S::COMPUTE_SHADER));
+    assert!(nd.contains(S::DRAW_INDIRECT));
+    assert!(nda.contains(A::INDIRECT_COMMAND_READ));
+    assert_eq!(nsa, A::TRANSFER_WRITE);
+    assert!(new_w);
+    let (new_exact, _) =
+        enhanced_memory_barrier_full(&[[COPY, COPY, COPY_DEST, COPY_SRC]], true, true, true);
+    let Some(Barrier::MemoryScoped { src_stage: es, dst_stage: ed, .. }) = new_exact else { panic!() };
+    assert_eq!((barrier_census::class(es), barrier_census::class(ed)), (Class::Transfer, Class::Transfer));
 
     // 2. RESOLVE -> VS (COPY_DEST -> SRV): keeps DRAW_INDIRECT guard for copied args,
     //    and class becomes transfer->graphics instead of mixed->graphics.
@@ -121,15 +133,15 @@ fn copy_and_resolve_barriers_drop_spurious_compute_stage_and_guard_indirect() {
     assert!(!eds.contains(S::DRAW_INDIRECT));
 
     // 4. CLEAR_UAV (0x8000) and COMPUTE_SHADING (0x80) keep COMPUTE_SHADER.
-    assert!(d3d12_sync_to_stage_v3(CLEAR_UAV).contains(S::COMPUTE_SHADER));
-    assert!(d3d12_sync_to_stage_v3(CS).contains(S::COMPUTE_SHADER));
-    assert!(d3d12_sync_to_stage_v3(COPY | CS).contains(S::COMPUTE_SHADER));
+    assert!(d3d12_sync_to_stage_v3(CLEAR_UAV, COPY_DEST).contains(S::COMPUTE_SHADER));
+    assert!(d3d12_sync_to_stage_v3(CS, COPY_DEST).contains(S::COMPUTE_SHADER));
+    assert!(d3d12_sync_to_stage_v3(COPY | CS, COPY_DEST).contains(S::COMPUTE_SHADER));
 
     // 5. RT / ALL / SPLIT keep ALL_COMMANDS.
-    assert_eq!(d3d12_sync_to_stage_v3(RT), S::ALL_COMMANDS);
-    assert_eq!(d3d12_sync_to_stage_v3(COPY | RT), S::ALL_COMMANDS);
-    assert_eq!(d3d12_sync_to_stage_v3(0x1), S::ALL_COMMANDS);
-    assert_eq!(d3d12_sync_to_stage_v3(0x8000_0000), S::ALL_COMMANDS);
+    assert_eq!(d3d12_sync_to_stage_v3(RT, COPY_DEST), S::ALL_COMMANDS);
+    assert_eq!(d3d12_sync_to_stage_v3(COPY | RT, COPY_DEST), S::ALL_COMMANDS);
+    assert_eq!(d3d12_sync_to_stage_v3(0x1, COPY_DEST), S::ALL_COMMANDS);
+    assert_eq!(d3d12_sync_to_stage_v3(0x8000_0000, COPY_DEST), S::ALL_COMMANDS);
 
     // 6. Composes cleanly with VICTORY_RECORD_SLIM_V2 half-open read drop.
     let (half_drop, _) =

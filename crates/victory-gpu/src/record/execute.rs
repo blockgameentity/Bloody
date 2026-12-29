@@ -188,12 +188,20 @@ impl Recorder {
                     crate::queue_issue::fast_v2::note_empty_streams_dropped(dropped);
                     if kept.is_empty() {
                         let value = self.next + 1;
-                        if is_compute {
+                        let sig = if is_compute {
                             self.timeline
-                                .signal_compute_with_waits(self.ring.device(), waits, value)?;
+                                .signal_compute_with_waits(self.ring.device(), waits, value)
                         } else {
                             self.timeline
-                                .signal_with_waits(self.ring.device(), waits, value)?;
+                                .signal_with_waits(self.ring.device(), waits, value)
+                        };
+                        if let Err(e) = sig {
+                            if e.to_lowercase().contains("lost") {
+                                self.lost = true;
+                                self.ring.device().log_fault();
+                                tracing::warn!(%e, "the device was lost: later submissions advance the fence and send nothing");
+                            }
+                            return Err(e);
                         }
                         self.next = value;
                         return Ok(value);

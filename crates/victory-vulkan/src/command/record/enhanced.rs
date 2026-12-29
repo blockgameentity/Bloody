@@ -242,7 +242,8 @@ pub(crate) fn enhanced_memory_barrier_full(
     exact_indirect: bool,
 ) -> (Option<Barrier>, bool) {
     let slim_v2 = super::super::record_slim_v2::enabled();
-    let narrow_v3 = super::super::barrier_narrow_v3::enabled();
+    let narrow_v3 =
+        super::super::barrier_narrow_v3::enabled() && super::super::barrier_narrow_v3::copy_narrow_enabled();
     let bypass_blood = (slim_v2
         && sync_none
         && barriers.iter().any(|b| (b[0] == 0) != (b[1] == 0)))
@@ -304,8 +305,8 @@ pub(crate) fn enhanced_memory_barrier_full_rust_v3(
     for &[sync_before, sync_after, acc_before, acc_after] in barriers {
         let (s_before, s_after) = if narrow_v3 {
             (
-                super::super::barrier_narrow_v3::d3d12_sync_to_stage_v3(sync_before),
-                super::super::barrier_narrow_v3::d3d12_sync_to_stage_v3(sync_after),
+                super::super::barrier_narrow_v3::d3d12_sync_to_stage_v3(sync_before, acc_before),
+                super::super::barrier_narrow_v3::d3d12_sync_to_stage_v3(sync_after, acc_after),
             )
         } else {
             (d3d12_sync_to_stage(sync_before), d3d12_sync_to_stage(sync_after))

@@ -171,12 +171,16 @@ pub(super) fn is_attachment(layout: ImageLayout) -> bool {
     )
 }
 
-fn cut(from: S, had: u16, keep: u16) -> S {
+fn cut(from: S, had: u16, keep: u16, has_as_access: bool) -> S {
     if keep == had {
         return from;
     }
     if keep & OTHER != 0 {
-        if crate::command::barrier_narrow_v3::enabled() && from.contains(S::ALL_COMMANDS) {
+        if crate::command::barrier_narrow_v3::enabled()
+            && crate::command::barrier_narrow_v3::all_commands_cut_enabled()
+            && !has_as_access
+            && from.contains(S::ALL_COMMANDS)
+        {
             let out = cut_columns(from, keep);
             if !out.is_empty() && !out.contains(S::ALL_COMMANDS) {
                 crate::command::barrier_narrow_v3::note_all_commands_cut();
@@ -214,7 +218,13 @@ pub(super) fn rebuild(b: &Barrier, d: &Dep, src: u16, dst: u16) -> Barrier {
         }
         Barrier::Image { .. } => return *b,
     };
-    let (src_stage, dst_stage) = (cut(src_stage, d.src, src), cut(dst_stage, d.dst, dst));
+    let as_bits = ash::vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+        | ash::vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR;
+    let has_as_access = (src_access | dst_access).intersects(as_bits);
+    let (src_stage, dst_stage) = (
+        cut(src_stage, d.src, src, has_as_access),
+        cut(dst_stage, d.dst, dst, has_as_access),
+    );
     Barrier::MemoryScoped {
         src_stage,
         dst_stage,

@@ -123,15 +123,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let skip_fuse_empty = !skip_compute_empty && crate::record::xqueue::fuse_enabled() && waits == [0, 0];
     let skip_fast_v2_empty = !skip_compute_empty && !skip_fuse_empty && fast_v2 && waits == [0, 0];
     if fast_v2::can_skip_empty(
-        &streams,
-        fast_v2,
-        skip_compute_empty,
-        skip_fuse_empty,
-        skip_fast_v2_empty,
-        recorded.is_none(),
-        skin.is_empty(),
-        tile_writes.is_none(),
-        stamp_ticket,
+        &streams, fast_v2, skip_compute_empty, skip_fuse_empty, skip_fast_v2_empty,
+        recorded.is_none(), skin.is_empty(), tile_writes.is_none(), stamp_ticket,
+        heap_writes == crate::gpu_writes::uses::Set::default(), writes.is_empty(),
     ) && !crate::framecap::armed()
         && !crate::frame_dump::enabled()
         && !crate::isolator::active()
@@ -167,9 +161,12 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::framecap::on_submission(queue_kind, is_compute, &streams);
     }
     let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
-    // Stamp what retired imports left owed in the heap before the wait for a ring slot and before the submit and recorder
-    // locks: it overlaps the GPU's work there, and the flush the recorder runs before the submit finds it done.
-    fast_v2::prepare_pre_urgent(fast_v2);
+    #[cfg(target_arch = "x86_64")]
+    let dxr_needed = !is_compute && crate::dxr_host::enabled() && !crate::isolator::active();
+    #[cfg(not(target_arch = "x86_64"))]
+    let dxr_needed = false;
+    // Stamp what retired imports left owed in the heap before slot_wait and the submit/recorder locks.
+    fast_v2::prepare_pre_urgent(fast_v2, dxr_needed);
     crate::pipeline::placed_volatile::submit::before_submit(shared.device());
     let defer_post = smooth_pacing_v2_on() || fast_v2;
     // Hold per-lane turn across slot_wait + submit so k+1 never overtakes k or
@@ -178,10 +175,6 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let slot_wait = crate::counters::time(crate::counters::Stage::SlotWait);
     let mut _turn = Some(if is_compute { COMPUTE_ORDER.acquire() } else { GRAPHICS_ORDER.acquire() });
     let turn_us = issue_start_us.map_or(0, |s| crate::queue_timeline::unix_us().saturating_sub(s));
-    #[cfg(target_arch = "x86_64")]
-    let dxr_needed = !is_compute && crate::dxr_host::enabled() && !crate::isolator::active();
-    #[cfg(not(target_arch = "x86_64"))]
-    let dxr_needed = false;
     let single_lock = defer_post && !dxr_needed;
     let (issuing, mut _submitting, mut recorder, blocked, prep_us, wait_us, verified_slot) = if single_lock {
         // V2 fast path (no DXR): run seal/repair outside both locks, then check `slot_wait`

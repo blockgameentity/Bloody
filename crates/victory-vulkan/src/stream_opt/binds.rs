@@ -66,7 +66,9 @@ impl BoundBuffers {
                 std::mem::replace(&mut self.index, next) == next
             }
             Command::Dynamic(DynamicState::BindVertexBuffers2 { first, buffers }) => {
-                if crate::command::barrier_narrow_v3::enabled() {
+                if crate::command::barrier_narrow_v3::enabled()
+                    && crate::command::barrier_narrow_v3::vb2_dedup_enabled()
+                {
                     let dup = self.vertex2_same(*first as usize, buffers);
                     if dup {
                         crate::command::barrier_narrow_v3::note_vb2_deduped();
@@ -77,6 +79,19 @@ impl BoundBuffers {
                     self.vertex2 = [None; SLOTS];
                     false
                 }
+            }
+            Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, .. }
+            | Command::Dynamic(DynamicState::VertexInput { .. }) => {
+                // Static-stride pipelines and `vkCmdSetVertexInputEXT` can disturb
+                // dynamic strides bound via `vkCmdBindVertexBuffers2`.
+                self.vertex2 = [None; SLOTS];
+                false
+            }
+            Command::CopyDepthFromImage(_) => {
+                // Out-of-band fullscreen pipeline bind disturbs vertex bindings/strides.
+                self.vertex = [None; SLOTS];
+                self.vertex2 = [None; SLOTS];
+                false
             }
             _ => false,
         };

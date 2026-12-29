@@ -11,9 +11,15 @@
 //! 1. **Pure `COPY`/`RESOLVE` stage narrowing** ([`d3d12_sync_to_stage_v3`],
 //!    [`guards_indirect_v3`]): drops the unconditional `COMPUTE_SHADER` bit
 //!    that `enhanced.rs` OR'd onto `D3D12_BARRIER_SYNC_COPY` (`0x200`) and
-//!    `RESOLVE` (`0x400`) when `CLEAR_UAV` (`0x8000`) and `COMPUTE_SHADING`
-//!    (`0x80`) are absent, while still guarding `DRAW_INDIRECT` /
-//!    `INDIRECT_COMMAND_READ` when `TRANSFER_WRITE` feeds shader stages.
+//!    `RESOLVE` (`0x400`) **only** when `CLEAR_UAV` (`0x8000`) and
+//!    `COMPUTE_SHADING` (`0x80`) are absent **and** the paired
+//!    `D3D12_BARRIER_ACCESS` mask is strictly pure transfer access
+//!    (`COPY_DEST`/`COPY_SOURCE`/`RESOLVE_DEST`/`RESOLVE_SOURCE`/`NO_ACCESS`).
+//!    `COMMON` (`0`), `UNORDERED_ACCESS` (`0x10`), `SHADER_RESOURCE` (`0x80`),
+//!    `CONSTANT_BUFFER` (`0x2`), `STREAM_OUTPUT` (`0x100`), `RT_AS_*`, etc.
+//!    keep `COMPUTE_SHADER`. `guards_indirect_v3` keeps `DRAW_INDIRECT` /
+//!    `INDIRECT_COMMAND_READ` on every `TRANSFER` write barrier (exact parity
+//!    with legacy indirect guarding for copied indirect arguments).
 //! 2. **`ALL_COMMANDS` elimination in `title_barrier::ledger_judge::cut`**:
 //!    replaces `ALL_COMMANDS` with the exact `COL_STAGES` union of `keep` when
 //!    `keep != had` and `keep & OTHER != 0` (preserving every RT/AS stage in
@@ -38,6 +44,9 @@ use smallvec::SmallVec;
 use crate::frame_graph::stages::{TRANSFER, expand_access, expand_stages};
 
 static ON: AtomicU8 = AtomicU8::new(0);
+static SUB_COPY: AtomicU8 = AtomicU8::new(0);
+static SUB_ALL_CMD: AtomicU8 = AtomicU8::new(0);
+static SUB_VB2: AtomicU8 = AtomicU8::new(0);
 
 static COPY_STAGE_NARROWED: AtomicU64 = AtomicU64::new(0);
 static COPY_INDIRECT_GUARDED: AtomicU64 = AtomicU64::new(0);
@@ -80,6 +89,56 @@ pub(crate) fn force(on: bool) {
     ON.store(if on { 2 } else { 1 }, Relaxed);
 }
 
+/// Parses a V3 sub-toggle (default ON when V3 is enabled; `0|off|false` disables).
+#[inline]
+pub(crate) fn sub_enabled_with(val: Option<&str>) -> bool {
+    !matches!(
+        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+#[inline]
+fn cached_sub(slot: &AtomicU8, name: &'static str) -> bool {
+    match slot.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_sub(slot, name),
+    }
+}
+
+#[cold]
+fn init_sub(slot: &AtomicU8, name: &'static str) -> bool {
+    let on = sub_enabled_with(std::env::var(name).ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// `VICTORY_BARRIER_NARROW_V3_COPY=0` disables pure COPY/RESOLVE stage narrowing.
+#[inline]
+pub(crate) fn copy_narrow_enabled() -> bool {
+    cached_sub(&SUB_COPY, "VICTORY_BARRIER_NARROW_V3_COPY")
+}
+
+/// `VICTORY_BARRIER_NARROW_V3_ALL_CMD=0` disables `ALL_COMMANDS` cutting in `ledger_judge`.
+#[inline]
+pub(crate) fn all_commands_cut_enabled() -> bool {
+    cached_sub(&SUB_ALL_CMD, "VICTORY_BARRIER_NARROW_V3_ALL_CMD")
+}
+
+/// `VICTORY_BARRIER_NARROW_V3_VB2=0` disables `BindVertexBuffers2` per-slot dedup.
+#[inline]
+pub(crate) fn vb2_dedup_enabled() -> bool {
+    cached_sub(&SUB_VB2, "VICTORY_BARRIER_NARROW_V3_VB2")
+}
+
+#[cfg(test)]
+pub(crate) fn force_subs(copy: bool, all_cmd: bool, vb2: bool) {
+    SUB_COPY.store(if copy { 2 } else { 1 }, Relaxed);
+    SUB_ALL_CMD.store(if all_cmd { 2 } else { 1 }, Relaxed);
+    SUB_VB2.store(if vb2 { 2 } else { 1 }, Relaxed);
+}
+
 #[inline]
 pub(crate) fn note_copy_stage_narrowed() {
     COPY_STAGE_NARROWED.fetch_add(1, Relaxed);
@@ -111,29 +170,56 @@ pub(crate) fn note_pending_r2r_img_dropped() {
     PENDING_R2R_IMG_DROPPED.fetch_add(1, Relaxed);
 }
 
+/// D3D12 access bits that are strictly pure transfer accesses:
+/// `COPY_DEST` (0x400), `COPY_SOURCE` (0x800), `RESOLVE_DEST` (0x1000),
+/// `RESOLVE_SOURCE` (0x2000).
+const PURE_TRANSFER_ACCESS: u32 = 0x400 | 0x800 | 0x1000 | 0x2000;
+
+/// True iff `access` carries only pure transfer access bits (or `NO_ACCESS`
+/// `0x8000_0000`). `COMMON` (`0`), `UNORDERED_ACCESS` (`0x10`),
+/// `SHADER_RESOURCE` (`0x80`), `CONSTANT_BUFFER` (`0x2`), `STREAM_OUTPUT`
+/// (`0x100`), `RT_AS_*`, `INDIRECT_ARGUMENT`, etc. return `false`.
+#[inline]
+pub(crate) fn is_pure_transfer_access(access: u32) -> bool {
+    access == 0x8000_0000 || (access != 0 && (access & !PURE_TRANSFER_ACCESS) == 0)
+}
+
 /// Whether a D3D12 Enhanced Barrier batch contains `COPY` (`0x200`) or
 /// `RESOLVE` (`0x400`) without `CLEAR_UAV` (`0x8000`) or `COMPUTE_SHADING`
-/// (`0x80`) on either side — the exact batches where V3 avoids spurious
-/// `COMPUTE_SHADER` widening.
+/// (`0x80`) **and** with strictly pure transfer access on that side — the exact
+/// batches where V3 may safely drop spurious `COMPUTE_SHADER` widening.
 #[inline]
 pub(crate) fn batch_has_narrowable_copy(barriers: &[[u32; 4]]) -> bool {
-    barriers.iter().any(|&[sb, sa, _, _]| {
-        let side = |s: u32| s & (0x200 | 0x400) != 0 && s & (0x80 | 0x8000 | 0x1000 | 0x2000 | 0x1) == 0;
-        side(sb) || side(sa)
+    if !copy_narrow_enabled() {
+        return false;
+    }
+    barriers.iter().any(|&[sb, sa, ab, aa]| {
+        let side = |s: u32, a: u32| {
+            s & (0x200 | 0x400) != 0
+                && s & (0x80 | 0x8000 | 0x1000 | 0x2000 | 0x1) == 0
+                && is_pure_transfer_access(a)
+        };
+        side(sb, ab) || side(sa, aa)
     })
 }
 
 /// Narrowed D3D12 sync-to-stage mapping for `VICTORY_BARRIER_NARROW_V3=1`:
-/// pure `COPY` (`0x200`) and `RESOLVE` (`0x400`) map strictly to
-/// `ALL_TRANSFER` instead of `ALL_TRANSFER | COMPUTE_SHADER`.
-/// `CLEAR_UAV` (`0x8000`), `COMPUTE_SHADING` (`0x80`), `ALL_SHADING` (`0x1000`),
+/// pure `COPY` (`0x200`) and `RESOLVE` (`0x400`) paired with strictly pure
+/// transfer access (`COPY_DEST`/`COPY_SOURCE`/`RESOLVE_DEST`/`RESOLVE_SOURCE`/
+/// `NO_ACCESS`) map to `ALL_TRANSFER` instead of `ALL_TRANSFER | COMPUTE_SHADER`.
+/// Any shader/common/indirect/RT/AS access, `CLEAR_UAV` (`0x8000`),
+/// `COMPUTE_SHADING` (`0x80`), `ALL_SHADING` (`0x1000`),
 /// `NON_PIXEL_SHADING` (`0x2000`), RT/AS, `SPLIT`, and unknown bits keep exact
 /// legacy behavior.
-pub(crate) fn d3d12_sync_to_stage_v3(sync: u32) -> S {
+pub(crate) fn d3d12_sync_to_stage_v3(sync: u32, access: u32) -> S {
     let base = super::record::d3d12_sync_to_stage(sync);
     let has_copy_or_resolve = sync & (0x200 | 0x400) != 0;
     let needs_compute = sync & (0x80 | 0x1000 | 0x2000 | 0x8000) != 0;
-    if has_copy_or_resolve && !needs_compute && base != S::ALL_COMMANDS {
+    if has_copy_or_resolve
+        && !needs_compute
+        && base != S::ALL_COMMANDS
+        && is_pure_transfer_access(access)
+    {
         note_copy_stage_narrowed();
         return base & !S::COMPUTE_SHADER;
     }
@@ -141,21 +227,21 @@ pub(crate) fn d3d12_sync_to_stage_v3(sync: u32) -> S {
 }
 
 /// Indirect-argument guard predicate complementing [`d3d12_sync_to_stage_v3`]:
-/// when a `COPY`/`RESOLVE` barrier carries `TRANSFER_WRITE` and feeds shader
-/// stages (`PRE_RASTERIZATION_SHADERS`, `VERTEX_SHADER`, `ALL_GRAPHICS`, or
-/// `COMPUTE_SHADER`), still guard `DRAW_INDIRECT | INDIRECT_COMMAND_READ` so
-/// copied indirect argument buffers never race.
+/// whenever a `COPY`/`RESOLVE` barrier carries a write (`TRANSFER_WRITE`,
+/// `MEMORY_WRITE`, `SHADER_WRITE`, or `SHADER_STORAGE_WRITE`) and any consumer
+/// stage is present, still guard `DRAW_INDIRECT | INDIRECT_COMMAND_READ` so
+/// copied indirect argument buffers never race (matching legacy `enhanced.rs`
+/// parity without reintroducing a spurious `COMPUTE_SHADER` execution barrier).
 #[inline]
 pub(crate) fn guards_indirect_v3(src_stage: S, dst_stage: S, src_access: A) -> bool {
     if super::indirect_exact::guards_indirect(src_stage, dst_stage, src_access) {
         return true;
     }
     let copied_write = src_stage.intersects(TRANSFER)
-        && src_access.intersects(A::TRANSFER_WRITE | A::MEMORY_WRITE);
-    let shader_consumer = dst_stage.intersects(
-        S::PRE_RASTERIZATION_SHADERS | S::VERTEX_SHADER | S::ALL_GRAPHICS | S::COMPUTE_SHADER,
-    );
-    if copied_write && shader_consumer {
+        && src_access.intersects(
+            A::TRANSFER_WRITE | A::MEMORY_WRITE | A::SHADER_WRITE | A::SHADER_STORAGE_WRITE,
+        );
+    if copied_write && !dst_stage.is_empty() {
         note_copy_indirect_guarded();
         true
     } else {
@@ -217,6 +303,14 @@ fn strictly_scoped_access(stages: S, access: A) -> Option<A> {
             | A::SHADER_STORAGE_READ
             | A::SHADER_WRITE
             | A::SHADER_STORAGE_WRITE);
+    }
+    if !exp.intersects(S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ACCELERATION_STRUCTURE_COPY_KHR) {
+        out &= !A::ACCELERATION_STRUCTURE_WRITE_KHR;
+    }
+    if !exp.intersects(
+        SHADER_STAGES | S::ACCELERATION_STRUCTURE_BUILD_KHR | S::ACCELERATION_STRUCTURE_COPY_KHR,
+    ) {
+        out &= !A::ACCELERATION_STRUCTURE_READ_KHR;
     }
     Some(out)
 }
@@ -365,7 +459,7 @@ pub(crate) fn may_merge_v3(memory: &[vk::MemoryBarrier2<'_>]) -> bool {
 pub(crate) fn mem_covers_expanded(sup: (S, S, A, A), sub: (S, S, A, A)) -> bool {
     let stage_ok = |sup: S, sub: S| {
         sup.contains(sub)
-            || sup.contains(S::ALL_COMMANDS)
+            || (sup.contains(S::ALL_COMMANDS) && expand_stages(sub).is_some())
             || matches!((expand_stages(sup), expand_stages(sub)), (Some(a), Some(b)) if a.contains(b))
     };
     let access_ok = |sup: A, sub: A| {
@@ -462,3 +556,7 @@ pub(crate) fn fields() -> Vec<(String, u64)> {
 #[cfg(test)]
 #[path = "barrier_narrow_v3_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "barrier_narrow_v3_fix_tests.rs"]
+mod fix_tests;

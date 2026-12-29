@@ -11,9 +11,7 @@ use ash::vk::{self, PipelineStageFlags2 as S};
 #[cfg(test)]
 use super::WorkStages;
 use crate::command::{Barrier, barrier_narrow_v3};
-#[cfg(test)]
-use crate::frame_graph::stages::expand_stages;
-use crate::frame_graph::stages::expand_access;
+use crate::frame_graph::stages::{expand_access, expand_stages};
 
 /// Expanded single-witness subsumption for [`Barrier`] values under
 /// `VICTORY_BARRIER_NARROW_V3=1`. Unlike legacy `memory_subsumes`, expands
@@ -157,13 +155,26 @@ pub(crate) fn is_pending_droppable_r2r_image(b: &Barrier) -> bool {
     let Barrier::Image { from, to, src, dst, src_access, dst_access, .. } = *b else {
         return false;
     };
-    if from != to || src.is_empty() || dst.is_empty() || src_access.is_empty() || dst_access.is_empty() {
+    if from != to
+        || matches!(from, vk::ImageLayout::UNDEFINED | vk::ImageLayout::PREINITIALIZED)
+        || src.is_empty()
+        || dst.is_empty()
+        || src_access.is_empty()
+        || dst_access.is_empty()
+    {
         return false;
     }
+    if expand_stages(src).is_none() || expand_stages(dst).is_none() {
+        return false;
+    }
+    let all_writes = ash::vk::AccessFlags2::from_raw(
+        crate::command::ALL_WRITES.as_raw()
+            | ash::vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw(),
+    );
     matches!(
         (expand_access(src_access), expand_access(dst_access)),
         (Some(sa), Some(da))
-            if !sa.intersects(crate::command::ALL_WRITES) && !da.intersects(crate::command::ALL_WRITES)
+            if !sa.intersects(all_writes) && !da.intersects(all_writes)
     )
 }
 
