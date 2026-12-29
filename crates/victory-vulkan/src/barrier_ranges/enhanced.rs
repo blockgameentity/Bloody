@@ -132,6 +132,9 @@ impl EnhancedMeta {
 
 /// Returns `true` if `sup` (sorted, disjoint) completely covers every byte in `sub` (sorted, disjoint).
 fn ranges_cover(sup: &[Range], sub: &[Range]) -> bool {
+    if sup.len() >= 8 && victory_blood::barrier_fast_v3::enabled() {
+        return victory_blood::barrier_fast_v3::ranges_cover_aos(sup, sub);
+    }
     if let Some(ok) = crate::command::record_fast_blood::ranges_cover(sup, sub) { return ok; }
     let mut i = 0;
     for &(bs, bl) in sub {
@@ -147,6 +150,9 @@ fn ranges_cover(sup: &[Range], sub: &[Range]) -> bool {
 fn ranges_intersect_set(ranges: &[Range], set: &Set) -> bool {
     if ranges.is_empty() || set.is_empty() { return false; }
     if set.full { return true; }
+    if (ranges.len() + set.v.len()) >= 6 && victory_blood::barrier_fast_v3::enabled() {
+        return victory_blood::barrier_fast_v3::ranges_intersect_aos(ranges, &set.v);
+    }
     if let Some(hit) = crate::command::record_fast_blood::ranges_intersect(ranges, &set.v) { return hit; }
     let (mut i, mut j) = (0, 0);
     while i < ranges.len() && j < set.v.len() {

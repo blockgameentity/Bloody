@@ -413,9 +413,15 @@ fn back_with_images_blood(events: &[Event], deps: &[DepEntry]) -> Option<(Later,
     let mut out_cmd: SmallVec<[u32; 16]> = SmallVec::from_elem(0, ev_n);
     let mut out_first: SmallVec<[u32; 16]> = SmallVec::from_elem(0, ev_n);
     let mut out_cols: SmallVec<[u16; 32]> = SmallVec::from_elem(0, deps_n);
-    let (cnt, preserved) = victory_blood::barrier_v2::later_back_images(
-        &ev_kind, &ev_arg, ev_n, &deps_packed, &deps_vis, deps_n, &mut out_cmd, &mut out_first, &mut out_cols,
-    )?;
+    let (cnt, preserved) = if super::cmd_replay_blood::barrier_v3_enabled() {
+        victory_blood::barrier_fast_v3::later_back_images(
+            &ev_kind, &ev_arg, ev_n, &deps_packed, &deps_vis, deps_n, &mut out_cmd, &mut out_first, &mut out_cols,
+        )?
+    } else {
+        victory_blood::barrier_v2::later_back_images(
+            &ev_kind, &ev_arg, ev_n, &deps_packed, &deps_vis, deps_n, &mut out_cmd, &mut out_first, &mut out_cols,
+        )?
+    };
     let mut at: SmallVec<[(u32, u32); 16]> = SmallVec::with_capacity(cnt);
     for i in 0..cnt { at.push((out_cmd[i], out_first[i])); }
     Some((Later { at, cols: out_cols }, preserved))

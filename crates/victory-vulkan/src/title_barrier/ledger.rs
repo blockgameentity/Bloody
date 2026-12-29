@@ -212,6 +212,24 @@ impl Ledger {
             }
             return;
         }
+        // Fast path: multi-barrier global flush with no fuzzy bits in one AVX2 pass + dedup.
+        if self.unknown == 0
+            && (2..=16).contains(&batch.len())
+            && matches!(&self.epochs, Epochs::Blood(_))
+            && batch.iter().all(|p| matches!(p, Pending::Global(d) if d.fuzzy == 0))
+            && let Epochs::Blood(s) = &mut self.epochs
+        {
+            let mut b_soa = [0u64; 32];
+            for (i, p) in batch.iter().enumerate() {
+                if let Pending::Global(d) = p {
+                    b_soa[2 * i] = victory_blood::cmd_replay::pack_dep(d.src_exec, d.dst_exec, d.writes, d.src);
+                    b_soa[2 * i + 1] = d.vis;
+                }
+            }
+            if s.flush_batch_dedup(&b_soa, batch.len()) {
+                return;
+            }
+        }
         // What the attachment writes of every epoch are sure to get from the pass closes: the
         // epochs do not know their image, so only what all closes of the batch give.
         let mut closed: [Option<(u64, u64)>; 2] = [None; 2];

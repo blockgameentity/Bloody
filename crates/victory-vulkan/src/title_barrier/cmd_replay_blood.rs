@@ -37,6 +37,25 @@ fn init_enabled(slot: &AtomicU8) -> bool {
     on
 }
 
+/// Whether the Blood `barrier_fast_v3` kernels are enabled (default ON when AVX2+BMI1+BMI2
+/// are supported; `VICTORY_BLOOD_BARRIER_V3=0|off|false` opts out).
+#[inline]
+pub(super) fn barrier_v3_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_barrier_v3(&ON),
+    }
+}
+
+#[cold]
+fn init_barrier_v3(slot: &AtomicU8) -> bool {
+    let on = victory_blood::barrier_fast_v3::enabled();
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
 #[inline]
 pub(super) const fn epoch_col(producer: u8) -> u16 {
     if producer >= VIRTUAL {
@@ -142,12 +161,32 @@ impl LedgerSoa {
     #[inline]
     pub(super) fn flush_single_dedup(&mut self, d: &Dep) {
         let d_packed = blood::pack_dep(d.src_exec, d.dst_exec, d.writes, d.src);
-        self.len = blood::ledger_flush_single_dedup(&mut self.soa, self.len, d_packed, d.vis);
+        self.len = if barrier_v3_enabled() {
+            victory_blood::barrier_fast_v3::ledger_flush_single_dedup(&mut self.soa, self.len, d_packed, d.vis)
+        } else {
+            blood::ledger_flush_single_dedup(&mut self.soa, self.len, d_packed, d.vis)
+        };
+    }
+
+    #[inline]
+    pub(super) fn flush_batch_dedup(&mut self, batch_soa: &[u64], bn: usize) -> bool {
+        if !barrier_v3_enabled() {
+            return false;
+        }
+        let Some(new_len) = victory_blood::barrier_fast_v3::ledger_flush_batch_dedup(&mut self.soa, self.len, batch_soa, bn) else {
+            return false;
+        };
+        self.len = new_len;
+        true
     }
 
     #[inline]
     pub(super) fn dedup(&mut self) {
-        self.len = blood::ledger_dedup(&mut self.soa, self.len);
+        self.len = if barrier_v3_enabled() {
+            victory_blood::barrier_fast_v3::ledger_dedup(&mut self.soa, self.len)
+        } else {
+            blood::ledger_dedup(&mut self.soa, self.len)
+        };
     }
 
     #[inline]
@@ -434,17 +473,17 @@ pub(super) fn later_back(events: &[Event], deps: &[Option<Dep>]) -> Option<Later
     let mut out_at_cmd: SmallVec<[u32; 16]> = SmallVec::from_elem(0, ev_n);
     let mut out_at_first: SmallVec<[u32; 16]> = SmallVec::from_elem(0, ev_n);
     let mut out_cols: SmallVec<[u16; 32]> = SmallVec::from_elem(0, deps_n);
-    let at_cnt = blood::later_back(
-        &ev_kind,
-        &ev_arg,
-        ev_n,
-        &deps_packed,
-        &deps_vis,
-        deps_n,
-        &mut out_at_cmd,
-        &mut out_at_first,
-        &mut out_cols,
-    )?;
+    let at_cnt = if barrier_v3_enabled() {
+        victory_blood::barrier_fast_v3::later_back(
+            &ev_kind, &ev_arg, ev_n, &deps_packed, &deps_vis, deps_n,
+            &mut out_at_cmd, &mut out_at_first, &mut out_cols,
+        )?
+    } else {
+        blood::later_back(
+            &ev_kind, &ev_arg, ev_n, &deps_packed, &deps_vis, deps_n,
+            &mut out_at_cmd, &mut out_at_first, &mut out_cols,
+        )?
+    };
     let mut at: SmallVec<[(u32, u32); 16]> = SmallVec::with_capacity(at_cnt);
     for i in 0..at_cnt {
         at.push((out_at_cmd[i], out_at_first[i]));

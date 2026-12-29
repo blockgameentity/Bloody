@@ -89,6 +89,7 @@ const KERNEL_FILES: &[&str] = &[
     "heap_scan_v2.blood",
     "xxh3_fast.blood",
     "table_shared_v2.blood",
+    "barrier_fast_v3.blood",
 ];
 
 fn main() {

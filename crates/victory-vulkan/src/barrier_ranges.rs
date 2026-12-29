@@ -192,6 +192,17 @@ impl Set {
     fn merge(&mut self, other: &Set) {
         if other.full { self.v.clear(); self.full = true; return; }
         if self.full || other.v.is_empty() { return; }
+        if let (Some(&(ls, ll)), Some(&(os, _))) = (self.v.last(), other.v.first())
+            && ls.saturating_add(ll) < os && self.v.len() + other.v.len() <= MAX_INTERVALS
+        { self.v.extend_from_slice(&other.v); return; }
+        if self.v.len() + other.v.len() >= 4 && victory_blood::barrier_fast_v3::enabled() {
+            let mut out = [(0u64, 0u64); MAX_INTERVALS];
+            match victory_blood::barrier_v2::ranges_merge_aos(&self.v, &other.v, &mut out) {
+                Some(n) => { self.v.clear(); self.v.extend_from_slice(&out[..n]); }
+                None => { self.v.clear(); self.full = true; }
+            }
+            return;
+        }
         if let Some(ok) = crate::command::record_fast_blood::ranges_merge_into(&mut self.v, &other.v, MAX_INTERVALS) {
             if !ok { self.full = true; }
             return;
@@ -202,9 +213,10 @@ impl Set {
     fn intersects(&self, other: &Set) -> bool {
         if self.is_empty() || other.is_empty() { return false; }
         if self.full || other.full { return true; }
-        if let Some(hit) = crate::command::record_fast_blood::ranges_intersect(&self.v, &other.v) {
-            return hit;
+        if self.v.len() + other.v.len() >= 6 && victory_blood::barrier_fast_v3::enabled() {
+            return victory_blood::barrier_fast_v3::ranges_intersect_aos(&self.v, &other.v);
         }
+        if let Some(hit) = crate::command::record_fast_blood::ranges_intersect(&self.v, &other.v) { return hit; }
         let (mut i, mut j) = (0, 0);
         while i < self.v.len() && j < other.v.len() {
             if overlap(self.v[i], other.v[j]) { return true; }
@@ -284,27 +296,14 @@ pub enum Verdict {
 
 impl Verdict {
     const ALL: [Verdict; 9] = [
-        Verdict::DropNothingBefore,
-        Verdict::DropDisjoint,
-        Verdict::KeepEmpty,
-        Verdict::KeepLast,
-        Verdict::KeepUnknownDispatch,
-        Verdict::KeepOtherWork,
-        Verdict::KeepRaw,
-        Verdict::KeepWar,
-        Verdict::KeepWaw,
+        Verdict::DropNothingBefore, Verdict::DropDisjoint, Verdict::KeepEmpty,
+        Verdict::KeepLast, Verdict::KeepUnknownDispatch, Verdict::KeepOtherWork,
+        Verdict::KeepRaw, Verdict::KeepWar, Verdict::KeepWaw,
     ];
-
     const NAMES: [&'static str; 9] = [
-        "drop_nothing_before",
-        "drop_disjoint",
-        "keep_empty",
-        "keep_last",
-        "keep_unknown_dispatch",
-        "keep_other_work",
-        "keep_raw",
-        "keep_war",
-        "keep_waw",
+        "drop_nothing_before", "drop_disjoint", "keep_empty",
+        "keep_last", "keep_unknown_dispatch", "keep_other_work",
+        "keep_raw", "keep_war", "keep_waw",
     ];
 
     /// Whether the barrier is left out.
