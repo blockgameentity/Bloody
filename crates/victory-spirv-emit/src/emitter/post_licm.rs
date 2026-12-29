@@ -150,6 +150,7 @@ fn finish(
     super::shadowmask_loop_opt::apply(stage, &mut spirv);
     super::rt_gi_slim::apply(&mut spirv);
     super::mesh_gbuf_4k_slim::apply(stage, &mut spirv, protected);
+    super::bvh_skin_slim::apply(&mut spirv);
     super::reg_sink_mesh::apply(stage, &mut spirv);
     super::reg_sink_compute::apply(stage, &mut spirv);
     if interlock {
