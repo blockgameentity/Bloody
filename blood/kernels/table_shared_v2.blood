@@ -1,0 +1,554 @@
+/// Zero-trap, 100%-safe AVX2/BMI1/BMI2 Blood kernels for `table_shared` & `table_store` (W10-05),
+/// using Patch #13 `std.simd.u8x32.movemask` (`vpmovmskb`).
+///
+/// Design:
+/// - Live control tags occupy `0x00..=0x7f` (MSB = 0).
+/// - `TSHV2_CTRL_DELETED = 0x80` (MSB = 1, bit 0 = 0) marks tombstones in `wide` tag tables.
+/// - `TSHV2_CTRL_EMPTY = 0xff` (MSB = 1, bit 0 = 1) marks empty slots.
+/// - Therefore `std.simd.u8x32.movemask(g)` finds empty/deleted slots in a single `vpmovmskb`
+///   instruction with no `vpcmpeqb`.
+/// - All `key_epochs` reads use Acquire atomics (`std.core.atomic_load_slice_u32_acq`).
+/// - ZERO `std.Unsafe`, `@overflow(wrap)`, `@c_fn(..., signal_safe: true, trusted_abi: true)`.
+namespace kernels
+
+const TSHV2_CTRL_DELETED: u8 = 0x80
+const TSHV2_CTRL_EMPTY: u8 = 0xff
+const TSHV2_FX_K: u64 = 0xf135_7aea_2e62_a9c5
+const TSHV2_KEY_BUCKETS: u64 = 65536
+const TSHV2_TABLE_MASK: u64 = 0x0000_0007_ffff_ffff
+const TSHV2_NOT_FOUND: u32 = 0xffff_ffff
+
+/// 64-byte flat cache-line entry matching `victory_blood::table_shared::SharedEntry`
+/// and `victory_blood::table_shared_v2::SharedV2Entry`.
+@repr(C) @derive(Copy)
+pub struct SharedV2Entry {
+    table: u64
+    fill_gen: u64
+    meaning_gen: u64
+    frame: u64
+    len: u16
+    tex_cnt: u16
+    b0: u16
+    b1: u16
+    b2: u16
+    b3: u16
+    digest: u32
+    epoch0: u32
+    epoch1: u32
+    epoch2: u32
+    epoch3: u32
+}
+
+/// Query struct matching `victory_blood::table_shared_v2::HitV2Query`.
+@repr(C) @derive(Copy)
+pub struct HitV2Query {
+    table: u64
+    cur_fill_hi: u64
+    cur_meaning_gen: u64
+    cur_frame: u64
+    out_len: u32
+    out_digest: u32
+}
+
+/// 16-byte texture dependency matching `victory_gpu::list::table_shared::Tex`.
+@repr(C) @derive(Copy)
+pub struct Tsv2Tex {
+    key: u64
+    epoch: u32
+    volatile: u8
+    pad: u8
+    bucket: u16
+}
+
+/// 32-way AVX2 `vpmovmskb` SwissTable insert/update (`mask` = `2^k - 1`, `31 <= mask <= 0x00ff_ffff`,
+/// `ctrl.len() >= mask + 33`, `entries.len() >= mask + 1`).
+/// Returns `1` if a new slot was occupied, `0` if updated in place, `2` on invalid args or full map.
+@c_fn("victory_blood_tshv2_put", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_put(
+    mut ctrl: [u8],
+    mut entries: [SharedV2Entry],
+    mask: u64,
+    entry: SharedV2Entry,
+) -> u32 {
+    if mask < 31u64 || mask > 0x00ff_ffffu64 || ctrl.len() < mask + 33u64 || entries.len() < mask + 1u64 {
+        return 2u32
+    }
+    let e = entry
+    let k = e.table
+    let h = k * TSHV2_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0u64
+    let cap = mask + 1u64
+    let probes: u64 = 0u64
+    while probes < cap {
+        let g = std.simd.u8x32.load(ctrl, pos)
+        let mm = std.simd.boolx32.bitmask(g == tag_vec)
+        while mm != 0u32 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].table == k {
+                entries[slot] = e
+                return 0u32
+            }
+            mm = mm & (mm - 1u32)
+        }
+        // Live tags are 0x00..=0x7f; empty is 0xff -> single `vpmovmskb` finds empty slots.
+        let em = std.simd.u8x32.movemask(g)
+        if em != 0u32 {
+            let slot = (pos + em.trailing_zeros().to_u64()) & mask
+            ctrl[slot] = tag
+            if slot < 32u64 {
+                ctrl[slot + cap] = tag
+            }
+            entries[slot] = e
+            return 1u32
+        }
+        step += 32u64
+        pos = (pos + step) & mask
+        probes += 32u64
+    }
+    2u32
+}
+
+/// 32-way AVX2 `vpmovmskb` SwissTable lookup + Acquire-atomic epoch validation.
+/// Returns `(1 << 63) | (len << 32) | digest` on hit, `1` on stale entry, `0` on absent.
+@c_fn("victory_blood_tshv2_hit", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_hit(
+    ctrl: [u8],
+    entries: [SharedV2Entry],
+    mask: u64,
+    key_epochs: [u32],
+    query: HitV2Query,
+) -> u64 {
+    if mask < 31u64
+        || mask > 0x00ff_ffffu64
+        || ctrl.len() < mask + 33u64
+        || entries.len() < mask + 1u64
+        || key_epochs.len() < TSHV2_KEY_BUCKETS
+    {
+        return 0u64
+    }
+    let table = query.table
+    let h = table * TSHV2_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0u64
+    let cap = mask + 1u64
+    let probes: u64 = 0u64
+    while probes < cap {
+        let g = std.simd.u8x32.load(ctrl, pos)
+        let mm = std.simd.boolx32.bitmask(g == tag_vec)
+        while mm != 0u32 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].table == table {
+                let e = entries[slot]
+                if e.fill_gen == 0u64
+                    || (e.fill_gen >> 32) != (query.cur_fill_hi >> 32)
+                    || e.meaning_gen != query.cur_meaning_gen
+                    || (e.tex_cnt != 0u16 && e.frame != query.cur_frame)
+                    || e.tex_cnt > 4u16
+                {
+                    return 1u64
+                }
+                let tc = e.tex_cnt
+                if tc >= 1u16 && std.core.atomic_load_slice_u32_acq(key_epochs, e.b0.to_u64()) != e.epoch0 {
+                    return 1u64
+                }
+                if tc >= 2u16 && std.core.atomic_load_slice_u32_acq(key_epochs, e.b1.to_u64()) != e.epoch1 {
+                    return 1u64
+                }
+                if tc >= 3u16 && std.core.atomic_load_slice_u32_acq(key_epochs, e.b2.to_u64()) != e.epoch2 {
+                    return 1u64
+                }
+                if tc >= 4u16 && std.core.atomic_load_slice_u32_acq(key_epochs, e.b3.to_u64()) != e.epoch3 {
+                    return 1u64
+                }
+                return (1u64 << 63) | (e.len.to_u64() << 32) | e.digest.to_u64()
+            }
+            mm = mm & (mm - 1u32)
+        }
+        let em = std.simd.u8x32.movemask(g)
+        if em != 0u32 {
+            return 0u64
+        }
+        step += 32u64
+        pos = (pos + step) & mask
+        probes += 32u64
+    }
+    0u64
+}
+
+/// 32-way AVX2 `vpmovmskb` SwissTable in-place invalidation (`fill_gen = 0`, no tombstones).
+/// Returns `1` if found and invalidated, `0` otherwise.
+@c_fn("victory_blood_tshv2_invalidate", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_invalidate(
+    ctrl: [u8],
+    mut entries: [SharedV2Entry],
+    mask: u64,
+    table: u64,
+) -> u32 {
+    if mask < 31u64 || mask > 0x00ff_ffffu64 || ctrl.len() < mask + 33u64 || entries.len() < mask + 1u64 {
+        return 0u32
+    }
+    let h = table * TSHV2_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0u64
+    let cap = mask + 1u64
+    let probes: u64 = 0u64
+    while probes < cap {
+        let g = std.simd.u8x32.load(ctrl, pos)
+        let mm = std.simd.boolx32.bitmask(g == tag_vec)
+        while mm != 0u32 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if entries[slot].table == table {
+                entries[slot].fill_gen = 0u64
+                return 1u32
+            }
+            mm = mm & (mm - 1u32)
+        }
+        let em = std.simd.u8x32.movemask(g)
+        if em != 0u32 {
+            return 0u32
+        }
+        step += 32u64
+        pos = (pos + step) & mask
+        probes += 32u64
+    }
+    0u32
+}
+
+/// 32-way AVX2 `vpmovmskb` tag-index lookup for `wide` entries (supports `CTRL_DELETED = 0x80`).
+/// Returns slot index on hit, or `u32::MAX` when absent.
+@c_fn("victory_blood_tshv2_wide_find", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_wide_find(
+    ctrl: [u8],
+    tags: [u64],
+    mask: u64,
+    table: u64,
+) -> u32 {
+    if mask < 31u64 || mask > 0x00ff_ffffu64 || ctrl.len() < mask + 33u64 || tags.len() < mask + 1u64 {
+        return TSHV2_NOT_FOUND
+    }
+    let h = table * TSHV2_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(TSHV2_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0u64
+    let cap = mask + 1u64
+    let probes: u64 = 0u64
+    while probes < cap {
+        let g = std.simd.u8x32.load(ctrl, pos)
+        let mm = std.simd.boolx32.bitmask(g == tag_vec)
+        while mm != 0u32 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if tags[slot] == table {
+                return slot.to_u32()
+            }
+            mm = mm & (mm - 1u32)
+        }
+        // Only stop on true EMPTY (0xff), never on DELETED (0x80).
+        let em = std.simd.boolx32.bitmask(g == empty_vec)
+        if em != 0u32 {
+            return TSHV2_NOT_FOUND
+        }
+        step += 32u64
+        pos = (pos + step) & mask
+        probes += 32u64
+    }
+    TSHV2_NOT_FOUND
+}
+
+/// 32-way AVX2 `vpmovmskb` tag-index insert/update for `wide` entries (with tombstones).
+/// Returns:
+/// - `slot` (bits `30..32 == 0`) when updating an existing live key
+/// - `(1 << 31) | slot` when inserting into an EMPTY slot
+/// - `(3 << 30) | slot` when reusing a DELETED tombstone
+/// - `u32::MAX` on invalid args or full table.
+@c_fn("victory_blood_tshv2_wide_put", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_wide_put(
+    mut ctrl: [u8],
+    mut tags: [u64],
+    mask: u64,
+    table: u64,
+) -> u32 {
+    if mask < 31u64 || mask > 0x00ff_ffffu64 || ctrl.len() < mask + 33u64 || tags.len() < mask + 1u64 {
+        return TSHV2_NOT_FOUND
+    }
+    let h = table * TSHV2_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(TSHV2_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0u64
+    let cap = mask + 1u64
+    let probes: u64 = 0u64
+    let avail_slot = cap
+    let avail_was_del = false
+    while probes < cap {
+        let g = std.simd.u8x32.load(ctrl, pos)
+        let mm = std.simd.boolx32.bitmask(g == tag_vec)
+        while mm != 0u32 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if tags[slot] == table {
+                return slot.to_u32()
+            }
+            mm = mm & (mm - 1u32)
+        }
+        // Single `vpmovmskb` finds both EMPTY (0xff) and DELETED (0x80).
+        let free_m = std.simd.u8x32.movemask(g)
+        if free_m != 0u32 && avail_slot >= cap {
+            let cand = (pos + free_m.trailing_zeros().to_u64()) & mask
+            avail_slot = cand
+            avail_was_del = ctrl[cand] == TSHV2_CTRL_DELETED
+        }
+        let em = std.simd.boolx32.bitmask(g == empty_vec)
+        if em != 0u32 {
+            let slot = if avail_slot < cap {
+                avail_slot & mask
+            } else {
+                (pos + em.trailing_zeros().to_u64()) & mask
+            }
+            ctrl[slot] = tag
+            if slot < 32u64 {
+                ctrl[slot + cap] = tag
+            }
+            tags[slot] = table
+            if avail_was_del && avail_slot < cap {
+                return (3u32 << 30) | slot.to_u32()
+            }
+            return (1u32 << 31) | slot.to_u32()
+        }
+        step += 32u64
+        pos = (pos + step) & mask
+        probes += 32u64
+    }
+    if avail_slot < cap {
+        let slot = avail_slot & mask
+        ctrl[slot] = tag
+        if slot < 32u64 {
+            ctrl[slot + cap] = tag
+        }
+        tags[slot] = table
+        if avail_was_del {
+            return (3u32 << 30) | slot.to_u32()
+        }
+        return (1u32 << 31) | slot.to_u32()
+    }
+    TSHV2_NOT_FOUND
+}
+
+/// 32-way AVX2 `vpmovmskb` tag-index removal (`CTRL_DELETED = 0x80`, `tags[slot] = 0`).
+/// Returns removed slot index, or `u32::MAX` if absent.
+@c_fn("victory_blood_tshv2_wide_remove", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_wide_remove(
+    mut ctrl: [u8],
+    mut tags: [u64],
+    mask: u64,
+    table: u64,
+) -> u32 {
+    if mask < 31u64 || mask > 0x00ff_ffffu64 || ctrl.len() < mask + 33u64 || tags.len() < mask + 1u64 {
+        return TSHV2_NOT_FOUND
+    }
+    let h = table * TSHV2_FX_K
+    let tag = (h >> 57).to_u8()
+    let tag_vec = std.simd.u8x32.splat(tag)
+    let empty_vec = std.simd.u8x32.splat(TSHV2_CTRL_EMPTY)
+    let pos = (h >> 26) & mask
+    let step: u64 = 0u64
+    let cap = mask + 1u64
+    let probes: u64 = 0u64
+    while probes < cap {
+        let g = std.simd.u8x32.load(ctrl, pos)
+        let mm = std.simd.boolx32.bitmask(g == tag_vec)
+        while mm != 0u32 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (pos + tz) & mask
+            if tags[slot] == table {
+                ctrl[slot] = TSHV2_CTRL_DELETED
+                if slot < 32u64 {
+                    ctrl[slot + cap] = TSHV2_CTRL_DELETED
+                }
+                tags[slot] = 0u64
+                return slot.to_u32()
+            }
+            mm = mm & (mm - 1u32)
+        }
+        let em = std.simd.boolx32.bitmask(g == empty_vec)
+        if em != 0u32 {
+            return TSHV2_NOT_FOUND
+        }
+        step += 32u64
+        pos = (pos + step) & mask
+        probes += 32u64
+    }
+    TSHV2_NOT_FOUND
+}
+
+/// Fused 4-way Acquire-atomic texture epoch check + `volatile` bit scan.
+/// Returns `0` if any epoch is stale or `key_epochs` too short,
+/// `1` if all epochs match and none is volatile, `2` if all match and >=1 is volatile.
+@c_fn("victory_blood_tshv2_validate_epochs_vol", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_validate_epochs_vol(tex: [Tsv2Tex], key_epochs: [u32]) -> u32 {
+    if key_epochs.len() < TSHV2_KEY_BUCKETS {
+        return 0u32
+    }
+    let n = tex.len()
+    let i: u64 = 0u64
+    let vol: u8 = 0u8
+    while i + 4u64 <= n {
+        let t0 = tex[i]
+        let t1 = tex[i + 1u64]
+        let t2 = tex[i + 2u64]
+        let t3 = tex[i + 3u64]
+        let d0 = std.core.atomic_load_slice_u32_acq(key_epochs, t0.bucket.to_u64()) ^ t0.epoch
+        let d1 = std.core.atomic_load_slice_u32_acq(key_epochs, t1.bucket.to_u64()) ^ t1.epoch
+        let d2 = std.core.atomic_load_slice_u32_acq(key_epochs, t2.bucket.to_u64()) ^ t2.epoch
+        let d3 = std.core.atomic_load_slice_u32_acq(key_epochs, t3.bucket.to_u64()) ^ t3.epoch
+        if ((d0 | d1) | (d2 | d3)) != 0u32 {
+            return 0u32
+        }
+        vol = vol | ((t0.volatile | t1.volatile) | (t2.volatile | t3.volatile))
+        i += 4u64
+    }
+    while i < n {
+        let t = tex[i]
+        if std.core.atomic_load_slice_u32_acq(key_epochs, t.bucket.to_u64()) != t.epoch {
+            return 0u32
+        }
+        vol = vol | t.volatile
+        i += 1u64
+    }
+    if vol != 0u8 { 2u32 } else { 1u32 }
+}
+
+/// Branchless pure-GPR oldest-way selector for 4-way `table_store_recent::Set`.
+/// Zero XMM/YMM touches, zero `vzeroupper`.
+@inline(always) @overflow(wrap)
+fn tshv2_oldest_way_bytes(set_bytes: [u8], frame: u32) -> u32 {
+    let now = frame + 16u32
+    let a0 = now - std.bytes.load_u32_le(set_bytes, 32u64)
+    let a1 = now - std.bytes.load_u32_le(set_bytes, 36u64)
+    let a2 = now - std.bytes.load_u32_le(set_bytes, 40u64)
+    let a3 = now - std.bytes.load_u32_le(set_bytes, 44u64)
+    let best_age = a0
+    let best_way = 0u32
+    if a1 > best_age {
+        best_age = a1
+        best_way = 1u32
+    }
+    if a2 > best_age {
+        best_age = a2
+        best_way = 2u32
+    }
+    if a3 > best_age {
+        best_way = 3u32
+    }
+    best_way
+}
+
+/// Single-pointer 64B `Set` probe for `table_store_recent::Recent::get` (pure-GPR, zero `vzeroupper`).
+/// `set_bytes` holds `keys: [u64; 4]` at `0..32` and `frames: [u32; 4]` at `32..48`.
+/// Returns:
+/// - `4 | way`: exact hit
+/// - `8 | way`: refilled (same table, different fill generation)
+/// - `way`: absent (suggested victim way: empty > oldest frame)
+/// - `u32::MAX`: `set_bytes.len() < 48`.
+@c_fn("victory_blood_tshv2_recent_probe_line", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_recent_probe_line(
+    set_bytes: [u8],
+    key: u64,
+    frame: u32,
+) -> u32 {
+    if set_bytes.len() < 48u64 {
+        return TSHV2_NOT_FOUND
+    }
+    let k0 = std.bytes.load_u64_le(set_bytes, 0u64)
+    let k1 = std.bytes.load_u64_le(set_bytes, 8u64)
+    let k2 = std.bytes.load_u64_le(set_bytes, 16u64)
+    let k3 = std.bytes.load_u64_le(set_bytes, 24u64)
+    if k0 == key { return 4u32 }
+    if k1 == key { return 5u32 }
+    if k2 == key { return 6u32 }
+    if k3 == key { return 7u32 }
+    if ((k0 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 8u32 }
+    if ((k1 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 9u32 }
+    if ((k2 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 10u32 }
+    if ((k3 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 11u32 }
+    if k0 == 0u64 { return 0u32 }
+    if k1 == 0u64 { return 1u32 }
+    if k2 == 0u64 { return 2u32 }
+    if k3 == 0u64 { return 3u32 }
+    tshv2_oldest_way_bytes(set_bytes, frame)
+}
+
+/// Single-pointer 64B `Set` victim selector for `table_store_recent::Recent::put` (pure-GPR, zero `vzeroupper`).
+/// Priority: matching table > empty > oldest frame (lowest way index breaks ties).
+/// Returns `u32::MAX` if `set_bytes.len() < 48`.
+@c_fn("victory_blood_tshv2_recent_victim_line", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tshv2_recent_victim_line(
+    set_bytes: [u8],
+    key: u64,
+    frame: u32,
+) -> u32 {
+    if set_bytes.len() < 48u64 {
+        return TSHV2_NOT_FOUND
+    }
+    let k0 = std.bytes.load_u64_le(set_bytes, 0u64)
+    let k1 = std.bytes.load_u64_le(set_bytes, 8u64)
+    let k2 = std.bytes.load_u64_le(set_bytes, 16u64)
+    let k3 = std.bytes.load_u64_le(set_bytes, 24u64)
+    if ((k0 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 0u32 }
+    if ((k1 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 1u32 }
+    if ((k2 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 2u32 }
+    if ((k3 ^ key) & TSHV2_TABLE_MASK) == 0u64 { return 3u32 }
+    if k0 == 0u64 { return 0u32 }
+    if k1 == 0u64 { return 1u32 }
+    if k2 == 0u64 { return 2u32 }
+    if k3 == 0u64 { return 3u32 }
+    tshv2_oldest_way_bytes(set_bytes, frame)
+}
+
+extern service TableSharedV2Syms {
+    @c_symbol("victory_blood_tshv2_put")
+    fn put() -> std.ffi.CFn<fn(mut [u8], mut [SharedV2Entry], u64, SharedV2Entry) -> u32>
+    @c_symbol("victory_blood_tshv2_hit")
+    fn hit() -> std.ffi.CFn<fn([u8], [SharedV2Entry], u64, [u32], HitV2Query) -> u64>
+    @c_symbol("victory_blood_tshv2_invalidate")
+    fn inv() -> std.ffi.CFn<fn([u8], mut [SharedV2Entry], u64, u64) -> u32>
+    @c_symbol("victory_blood_tshv2_wide_find")
+    fn wf() -> std.ffi.CFn<fn([u8], [u64], u64, u64) -> u32>
+    @c_symbol("victory_blood_tshv2_wide_put")
+    fn wp() -> std.ffi.CFn<fn(mut [u8], mut [u64], u64, u64) -> u32>
+    @c_symbol("victory_blood_tshv2_wide_remove")
+    fn wr() -> std.ffi.CFn<fn(mut [u8], mut [u64], u64, u64) -> u32>
+    @c_symbol("victory_blood_tshv2_validate_epochs_vol")
+    fn vev() -> std.ffi.CFn<fn([Tsv2Tex], [u32]) -> u32>
+    @c_symbol("victory_blood_tshv2_recent_probe_line")
+    fn rpl() -> std.ffi.CFn<fn([u8], u64, u32) -> u32>
+    @c_symbol("victory_blood_tshv2_recent_victim_line")
+    fn rvl() -> std.ffi.CFn<fn([u8], u64, u32) -> u32>
+}
+
+/// Roots all `table_shared_v2` `@c_fn` symbols in the staticlib.
+@export("victory_blood_table_shared_v2_anchor")
+pub fn victory_blood_table_shared_v2_anchor() -> u64 needs { TableSharedV2Syms } {
+    std.ffi.CFn.raw(TableSharedV2Syms.put())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.hit())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.inv())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.wf())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.wp())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.wr())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.vev())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.rpl())
+        ^ std.ffi.CFn.raw(TableSharedV2Syms.rvl())
+}

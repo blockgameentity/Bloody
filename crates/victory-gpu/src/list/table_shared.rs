@@ -425,12 +425,7 @@ enum MissKind {
 impl MissKind {
     #[inline]
     fn counter(self) -> &'static Sharded {
-        match self {
-            Self::Content => &MISS_CONTENT,
-            Self::Meaning => &MISS_MEANING,
-            Self::Texture => &MISS_TEXTURE,
-            Self::Frame => &MISS_FRAME,
-        }
+        match self { Self::Content => &MISS_CONTENT, Self::Meaning => &MISS_MEANING, Self::Texture => &MISS_TEXTURE, Self::Frame => &MISS_FRAME }
     }
 }
 
@@ -526,19 +521,23 @@ fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), MissKind
 fn validate(e: &mut Entry, table: u64, frame: u64) -> Result<(), MissKind> {
     // Read before the log is: an event between the two is looked for again next time, not vouched for.
     let meaning_gen = super::table_cache::meaning_generation();
-    if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) {
-        return Err(MissKind::Meaning);
-    }
-    if !super::table_shared_ops::epochs_valid(&e.tex) {
+    if !super::table_cache::meaning_untouched(table, u64::from(e.len) * 32, e.meaning_gen) { return Err(MissKind::Meaning); }
+    use victory_blood::table_shared_v2::{EpochsVol, enabled as v2_on, validate_epochs_vol_raw};
+    let v2_vol = if !e.tex.is_empty() && v2_on() && super::table_shared_ops::enabled() {
+        // SAFETY: `Tex` and `TsoTex` share `#[repr(C)]` layout (asserted in `table_shared_ops`).
+        match unsafe { validate_epochs_vol_raw(e.tex.as_ptr().cast(), e.tex.len(), key_epochs_ptr()) } {
+            EpochsVol::Stale => return Err(MissKind::Texture),
+            EpochsVol::ValidClean => Some(false),
+            EpochsVol::ValidVolatile => Some(true),
+        }
+    } else if !super::table_shared_ops::epochs_valid(&e.tex) {
         return Err(MissKind::Texture);
-    }
+    } else {
+        None
+    };
     if e.frame != frame {
-        if e.tex.iter().any(|t| t.volatile || crate::target::is_dirty(t.key)) {
-            return Err(MissKind::Frame);
-        }
-        for t in &e.tex {
-            coalesce_v6::touch_coalesced(t.key, t.epoch, frame);
-        }
+        if v2_vol == Some(true) || (v2_vol.is_none() && e.tex.iter().any(|t| t.volatile)) || e.tex.iter().any(|t| crate::target::is_dirty(t.key)) { return Err(MissKind::Frame); }
+        for t in &e.tex { coalesce_v6::touch_coalesced(t.key, t.epoch, frame); }
         e.frame = frame;
     }
     e.meaning_gen = meaning_gen;

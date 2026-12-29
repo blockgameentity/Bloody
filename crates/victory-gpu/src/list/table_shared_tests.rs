@@ -347,3 +347,33 @@ fn sharded_counters_remain_exact_across_threads() {
     assert_eq!(d[0], 4 * 25 * 4, "all concurrent lookups hit and summed exactly");
     assert_eq!((d[1], d[2], d[3]), (0, 0, 0));
 }
+
+#[test]
+fn validate_fuses_epochs_and_volatile_across_frames() {
+    let _serial = crate::test_serial::lock();
+    let t = Tables::new(1, 4);
+    let table = t.table(0);
+    let max = super::super::table_cache::max_slots_at(table).unwrap();
+    let frame = crate::frame::current();
+    let keys = [0x7800_0001_0000usize, 0x7800_0002_0000, 0x7800_0003_0000, 0x7800_0004_0000, 0x7800_0005_0000];
+    let mk = |vol_idx: Option<usize>| Entry {
+        hash: content_hash(table, 6),
+        len: 6,
+        max: max as u16,
+        meaning_gen: super::super::table_cache::meaning_generation(),
+        frame,
+        tex: keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| Tex::new(k, key_epoch(k), vol_idx == Some(i)))
+            .collect(),
+    };
+    let mut clean = mk(None);
+    assert!(validate(&mut clean, table, frame).is_ok());
+    assert!(validate(&mut clean, table, frame.wrapping_add(1)).is_ok());
+    let mut vol_tail = mk(Some(4));
+    assert!(validate(&mut vol_tail, table, frame).is_ok());
+    assert_eq!(validate(&mut vol_tail, table, frame.wrapping_add(1)), Err(MissKind::Frame));
+    bump_key(keys[4]);
+    assert_eq!(validate(&mut clean, table, frame.wrapping_add(1)), Err(MissKind::Texture));
+}
