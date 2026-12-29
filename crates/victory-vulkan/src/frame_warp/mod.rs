@@ -573,10 +573,10 @@ impl FrameWarpPass {
         unsafe {
             dev.destroy_image_view(t.src_view, None);
             dev.destroy_image(t.src_image, None);
-            dev.free_memory(t.src_mem, None);
+            dev.free_counted(t.src_mem);
             dev.destroy_image_view(t.dst_view, None);
             dev.destroy_image(t.dst_image, None);
-            dev.free_memory(t.dst_mem, None);
+            dev.free_counted(t.dst_mem);
         }
     }
 }

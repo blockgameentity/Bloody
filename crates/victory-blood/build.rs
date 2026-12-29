@@ -103,8 +103,10 @@ fn main() {
     println!("cargo::rustc-link-search=native={}", out.display());
     println!("cargo::rustc-link-lib=static=victory_blood_kernels");
     if target_os == "windows" && target_env == "msvc" {
-        // Blood's Windows runtime (`std/rt/win32.blood`) calls WaitOnAddress / WakeByAddressAll.
+        // Blood's Windows runtime (`std/rt/win32.blood`) calls WaitOnAddress / WakeByAddressAll,
+        // and its runtime panic reporter references legacy UCRT `printf`.
         println!("cargo::rustc-link-lib=synchronization");
+        println!("cargo::rustc-link-lib=legacy_stdio_definitions");
     }
 }
 
