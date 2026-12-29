@@ -84,6 +84,7 @@ const KERNEL_FILES: &[&str] = &[
     "table_scan_v2.blood",
     "table_scan_v3.blood",
     "dxr_fast.blood",
+    "target_layout_v2.blood",
 ];
 
 fn main() {

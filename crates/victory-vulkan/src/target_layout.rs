@@ -30,6 +30,12 @@ pub use wide::{barrier_extent, barriers_cover, note_subresources, widen_barriers
 mod ahead;
 pub(crate) use ahead::world_changed;
 pub use ahead::{Chain, Entry, Mismatch};
+#[path = "target_layout_batch.rs"]
+mod batch;
+pub use batch::{
+    diff_layout_bytes, diff_layout_masks, diff_packed_states, pack_state_meta,
+    resolve_effective_writers, scan_subresource_layouts,
+};
 
 mod clear;
 pub use clear::{ClearValue, clear_attachment, clear_pre_barrier, record_clear, record_clear_area, record_clear_outside_area, record_clear_outside_body};

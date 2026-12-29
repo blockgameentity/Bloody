@@ -1,0 +1,779 @@
+/// Zero-trap, 100%-safe AVX2/BMI1/BMI2 Blood kernels for W10-06 (`victory-vulkan`
+/// `target_layout*`), using Patch #13's `std.simd.u8x32.movemask` (`vpmovmskb`) and `u64x4`.
+///
+/// Kernels:
+/// - `victory_blood_tl2_probe_slot`: 32-way AVX2 SwissTable handle lookup.
+/// - `victory_blood_tl2_lookup_batch`: batch 32-way AVX2 SwissTable handle lookup.
+/// - `victory_blood_tl2_insert_probe`: 32-way AVX2 SwissTable insert/update probe.
+/// - `victory_blood_tl2_scan_handle_u64x4`: 4-wide `u64x4` linear handle scan (small tables).
+/// - `victory_blood_tl2_diff_layouts_u8`: 32 B/iter `u8x32.movemask` layout diff collector.
+/// - `victory_blood_tl2_diff_masks_u8`: 64 B/iter `u8x32.movemask` dirty bitmask builder.
+/// - `victory_blood_tl2_diff_meta_u8x32`: packed `(layout, writer)` 64-bit state diff collector.
+/// - `victory_blood_tl2_scan_subres_dirty_u8`: 128 B/iter 4x-unrolled subresource layout scan.
+/// - `victory_blood_tl2_effective_writers_batch`: batch `TargetState::effective_writer`.
+/// - `victory_blood_tl2_check_seen_batch`: fused `target_layout_ahead::Entry::check`.
+/// - `victory_blood_tl2_commit_merge_batch`: fused `commit_layouts` / `Entry::commit` merge.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`,
+/// ZERO `std.Unsafe`, zero `ud2`, zero `__blood_trap*`, zero allocations.
+namespace kernels
+
+const TL2_HASH_K: u64 = 0x9e37_79b9_7f4a_7c15u64
+const TL2_NOT_FOUND: u64 = 0xffff_ffff_ffff_ffffu64
+const TL2_FAIL: u64 = 0xffff_ffff_ffff_ffffu64
+const TL2_CTRL_EMPTY: u8 = 0xffu8
+const TL2_CTRL_DELETED: u8 = 0x80u8
+const TL2_LAYOUT_UNDEFINED: u32 = 0u32
+const TL2_LAYOUT_GENERAL: u32 = 1u32
+const TL2_LAYOUT_SHADER_READ_ONLY: u32 = 5u32
+const TL2_WRITER_COMPUTE: u8 = 4u8
+const TL2_WRITER_GRAPHICS_SHADER: u8 = 16u8
+
+@inline(always) @overflow(wrap)
+fn tl2_hash(k: u64) -> u64 {
+    let m = k * TL2_HASH_K
+    m ^ (m >> 32u64)
+}
+
+@inline(always) @overflow(wrap)
+fn tl2_h2(h: u64) -> u8 {
+    ((h >> 25u64) & 0x7fu64).to_u8()
+}
+
+@inline(always) @overflow(wrap)
+fn tl2_is_pow2_ge32(n: u64) -> bool {
+    n >= 32u64 && (n & (n - 1u64)) == 0u64
+}
+
+/// Returns bitmask of bytes == 0 in `v` via Patch #13 `std.simd.boolx32.bitmask` (`vpcmpeqb` + `vpmovmskb`).
+@inline(always) @overflow(wrap)
+fn tl2_zero_mask_u8x32(v: simd<u8, 32>) -> u32 {
+    std.simd.boolx32.bitmask(v == std.simd.u8x32.splat(0u8))
+}
+
+/// Returns bitmask of bytes == `CTRL_EMPTY (0xFF)` in `c` (`vpcmpeqb` + `vpmovmskb`).
+@inline(always) @overflow(wrap)
+fn tl2_empty_mask_u8x32(c: simd<u8, 32>) -> u32 {
+    std.simd.boolx32.bitmask(c == std.simd.u8x32.splat(TL2_CTRL_EMPTY))
+}
+
+/// Returns bitmask of free slots (`CTRL_EMPTY = 0xFF` or `CTRL_DELETED = 0x80`).
+@inline(always) @overflow(wrap)
+fn tl2_free_mask_u8x32(c: simd<u8, 32>) -> u32 {
+    std.simd.u8x32.movemask(c)
+}
+
+/// Returns bitmask of lanes matching `needle` in `c` (`vpcmpeqb` + `vpmovmskb`).
+@inline(always) @overflow(wrap)
+fn tl2_match_mask_u8x32(c: simd<u8, 32>, needle: simd<u8, 32>) -> u32 {
+    std.simd.boolx32.bitmask(c == needle)
+}
+
+/// Matches `TargetState::effective_writer` in `target_layout.rs`.
+@inline(always) @overflow(wrap)
+fn tl2_effective_writer(
+    layout: u32,
+    writer: u8,
+    ce: u64,
+    ge: u64,
+    now_ce: u64,
+    now_ge: u64,
+) -> u8 {
+    if layout == TL2_LAYOUT_UNDEFINED {
+        return 0u8
+    }
+    let w = writer
+    if layout == TL2_LAYOUT_GENERAL || layout == TL2_LAYOUT_SHADER_READ_ONLY {
+        if now_ce > ce {
+            w |= TL2_WRITER_COMPUTE
+        }
+        if now_ge > ge {
+            w |= TL2_WRITER_GRAPHICS_SHADER
+        }
+    }
+    w
+}
+
+/// Internal unchecked probe helper; caller must validate `cap = mask + 1 >= 32` pow2,
+/// `ctrl.len() >= cap + 32`, and `keys.len() >= cap`.
+/// Group start is 32-byte aligned (`h & mask & !31`) so every `vmovdqu` fits in one cache line.
+@inline(always) @overflow(wrap)
+fn tl2_probe_unchecked(
+    ctrl: [u8],
+    keys: [u64],
+    mask: u64,
+    key: u64,
+) -> u64 {
+    let cap = mask + 1u64
+    let gmask = mask & 0xffff_ffff_ffff_ffe0u64
+    let h = tl2_hash(key)
+    let h2 = tl2_h2(h)
+    let needle = std.simd.u8x32.splat(h2)
+    let pos = h & gmask
+    let steps: u64 = 0u64
+    while steps < cap {
+        let c = std.simd.u8x32.load_slice(ctrl, pos)
+        let eq = tl2_match_mask_u8x32(c, needle)
+        while eq != 0u32 {
+            let bit = eq.trailing_zeros().to_u64()
+            let slot = pos + bit
+            if slot < keys.len() && keys[slot] == key {
+                return slot
+            }
+            eq &= eq - 1u32
+        }
+        if tl2_empty_mask_u8x32(c) != 0u32 {
+            return TL2_NOT_FOUND
+        }
+        pos = (pos + 32u64) & gmask
+        steps += 32u64
+    }
+    TL2_NOT_FOUND
+}
+
+/// Internal insert probe helper; returns slot index in `0..cap`, sets `existed` via return encoding:
+/// bit 63 set (`0x8000_0000_0000_0000 | slot`) if `key` already exists, else `slot`.
+/// Returns `TL2_NOT_FOUND` if the table has no empty/deleted slot.
+@inline(always) @overflow(wrap)
+fn tl2_insert_probe_unchecked(
+    ctrl: [u8],
+    keys: [u64],
+    mask: u64,
+    key: u64,
+    h2: u8,
+) -> u64 {
+    let cap = mask + 1u64
+    let gmask = mask & 0xffff_ffff_ffff_ffe0u64
+    let h = tl2_hash(key)
+    let needle = std.simd.u8x32.splat(h2)
+    let pos = h & gmask
+    let first_free = TL2_NOT_FOUND
+    let steps: u64 = 0u64
+    while steps < cap {
+        let c = std.simd.u8x32.load_slice(ctrl, pos)
+        let eq = tl2_match_mask_u8x32(c, needle)
+        while eq != 0u32 {
+            let bit = eq.trailing_zeros().to_u64()
+            let slot = pos + bit
+            if slot < keys.len() && keys[slot] == key {
+                return slot | (1u64 << 63u64)
+            }
+            eq &= eq - 1u32
+        }
+        if first_free == TL2_NOT_FOUND {
+            let free = tl2_free_mask_u8x32(c)
+            if free != 0u32 {
+                first_free = pos + free.trailing_zeros().to_u64()
+            }
+        }
+        if tl2_empty_mask_u8x32(c) != 0u32 {
+            return first_free
+        }
+        pos = (pos + 32u64) & gmask
+        steps += 32u64
+    }
+    first_free
+}
+
+/// 32-way AVX2 SwissTable single-handle lookup using `std.simd.u8x32.movemask` (`vpmovmskb`).
+/// Requires `mask + 1` to be a power of 2 >= 32, `ctrl.len() >= cap + 32`, `keys.len() >= cap`.
+@c_fn("victory_blood_tl2_probe_slot", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_probe_slot(
+    ctrl: [u8],
+    keys: [u64],
+    mask: u64,
+    key: u64,
+) -> u64 {
+    let cap = mask + 1u64
+    if !tl2_is_pow2_ge32(cap) || ctrl.len() < cap + 32u64 || keys.len() < cap {
+        return TL2_NOT_FOUND
+    }
+    tl2_probe_unchecked(ctrl, keys, mask, key)
+}
+
+/// Batch 32-way AVX2 SwissTable handle lookup for `count` query keys.
+/// Writes slot index (or `TL2_NOT_FOUND`) into `out_slots[i]`.
+/// Returns total hit count, or `TL2_FAIL` on invalid lengths.
+@c_fn("victory_blood_tl2_lookup_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_lookup_batch(
+    ctrl: [u8],
+    keys: [u64],
+    mask: u64,
+    queries: [u64],
+    count: u64,
+    mut out_slots: [u64],
+) -> u64 {
+    let cap = mask + 1u64
+    if !tl2_is_pow2_ge32(cap) || ctrl.len() < cap + 32u64 || keys.len() < cap {
+        return TL2_FAIL
+    }
+    if count > queries.len() || count > out_slots.len() {
+        return TL2_FAIL
+    }
+    let hits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let s = tl2_probe_unchecked(ctrl, keys, mask, queries[i])
+        out_slots[i] = s
+        if s != TL2_NOT_FOUND {
+            hits += 1u64
+        }
+        i += 1u64
+    }
+    hits
+}
+
+/// 32-way AVX2 SwissTable insert/update probe.
+/// Returns `slot | (1 << 63)` if `key` already exists, `slot` if a free slot was found,
+/// or `TL2_NOT_FOUND` if the table is full or invalid.
+@c_fn("victory_blood_tl2_insert_probe", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_insert_probe(
+    ctrl: [u8],
+    keys: [u64],
+    mask: u64,
+    key: u64,
+) -> u64 {
+    let cap = mask + 1u64
+    if !tl2_is_pow2_ge32(cap) || ctrl.len() < cap + 32u64 || keys.len() < cap {
+        return TL2_NOT_FOUND
+    }
+    let h2 = tl2_h2(tl2_hash(key))
+    tl2_insert_probe_unchecked(ctrl, keys, mask, key, h2)
+}
+
+/// 4-wide `std.simd.u64x4` linear handle scan for small flat tables (`WIDE`, `MANY`, `missed`).
+/// Returns first index `0..count` matching `needle`, or `TL2_NOT_FOUND`.
+@c_fn("victory_blood_tl2_scan_handle_u64x4", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_scan_handle_u64x4(
+    keys: [u64],
+    count: u64,
+    needle: u64,
+) -> u64 {
+    let lim = if count < keys.len() { count } else { keys.len() }
+    let v_needle = std.simd.u64x4.splat(needle)
+    let i: u64 = 0u64
+    while i + 4u64 <= lim {
+        let v = std.simd.u64x4.load_slice(keys, i)
+        let m = std.simd.boolx4.bitmask(v == v_needle)
+        if m != 0u32 {
+            return i + m.trailing_zeros().to_u64()
+        }
+        i += 4u64
+    }
+    while i < lim {
+        if keys[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    TL2_NOT_FOUND
+}
+
+/// 32-byte/iter Patch #13 `u8x32.movemask` (`vpmovmskb`) layout diff & transition collector.
+/// Writes indices `i` where `old_layouts[i] != new_layouts[i]` to `out_indices`.
+/// Returns packed `(total_diffs << 32) | written`, or `TL2_FAIL` on invalid lengths.
+@c_fn("victory_blood_tl2_diff_layouts_u8", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_diff_layouts_u8(
+    old_layouts: [u8],
+    new_layouts: [u8],
+    count: u64,
+    mut out_indices: [u32],
+) -> u64 {
+    if count > old_layouts.len() || count > new_layouts.len() {
+        return TL2_FAIL
+    }
+    let cap_out = out_indices.len()
+    let written: u64 = 0u64
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 32u64 <= count {
+        let a = std.simd.u8x32.load_slice(old_layouts, i)
+        let b = std.simd.u8x32.load_slice(new_layouts, i)
+        let eq = tl2_zero_mask_u8x32(a ^ b)
+        let diff = eq ^ 0xffff_ffffu32
+        if diff != 0u32 {
+            total += diff.popcount().to_u64()
+            while diff != 0u32 && written < cap_out {
+                let bit = diff.trailing_zeros().to_u64()
+                out_indices[written] = (i + bit).to_u32()
+                written += 1u64
+                diff &= diff - 1u32
+            }
+        }
+        i += 32u64
+    }
+    while i < count {
+        if old_layouts[i] != new_layouts[i] {
+            total += 1u64
+            if written < cap_out {
+                out_indices[written] = i.to_u32()
+                written += 1u64
+            }
+        }
+        i += 1u64
+    }
+    (total << 32u64) | written
+}
+
+/// 64-byte/iter Patch #13 `u8x32.movemask` (`vpmovmskb`) dirty bitmask builder.
+/// Sets bit `i` in `out_bits[i >> 6]` where `old_layouts[i] != new_layouts[i]`.
+/// Returns total number of differing bytes, or `TL2_FAIL` if lengths are invalid.
+@c_fn("victory_blood_tl2_diff_masks_u8", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_diff_masks_u8(
+    old_layouts: [u8],
+    new_layouts: [u8],
+    count: u64,
+    mut out_bits: [u64],
+) -> u64 {
+    if count > old_layouts.len() || count > new_layouts.len() {
+        return TL2_FAIL
+    }
+    let need_words = (count >> 6u64) + std.core.select_u64((count & 63u64) != 0u64, 1u64, 0u64)
+    if out_bits.len() < need_words {
+        return TL2_FAIL
+    }
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 64u64 <= count {
+        let w = i >> 6u64
+        let lo = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load_slice(old_layouts, i) != std.simd.u8x32.load_slice(new_layouts, i),
+        )
+        let hi = std.simd.boolx32.bitmask(
+            std.simd.u8x32.load_slice(old_layouts, i + 32u64)
+                != std.simd.u8x32.load_slice(new_layouts, i + 32u64),
+        )
+        let word = lo.to_u64() | (hi.to_u64() << 32u64)
+        if w < out_bits.len() {
+            out_bits[w] = word
+        }
+        total += word.popcount()
+        i += 64u64
+    }
+    if i < count {
+        let w = i >> 6u64
+        let word: u64 = 0u64
+        let bit: u64 = 0u64
+        if i + 32u64 <= count {
+            let lo = std.simd.boolx32.bitmask(
+                std.simd.u8x32.load_slice(old_layouts, i) != std.simd.u8x32.load_slice(new_layouts, i),
+            )
+            word = lo.to_u64()
+            i += 32u64
+            bit = 32u64
+        }
+        while i < count {
+            if old_layouts[i] != new_layouts[i] {
+                word |= 1u64 << bit
+            }
+            i += 1u64
+            bit += 1u64
+        }
+        if w < out_bits.len() {
+            out_bits[w] = word
+        }
+        total += word.popcount()
+    }
+    total
+}
+
+/// Packed `(layout: u32, writer: u8)` 64-bit state diff collector using `u8x32.movemask`.
+/// Processes 4 packed `u64` entries per 256-bit vector.
+/// Returns packed `(total_diffs << 32) | written`, or `TL2_FAIL` on invalid lengths.
+@c_fn("victory_blood_tl2_diff_meta_u8x32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_diff_meta_u8x32(
+    old_meta: [u64],
+    new_meta: [u64],
+    count: u64,
+    mut out_indices: [u32],
+) -> u64 {
+    if count > old_meta.len() || count > new_meta.len() {
+        return TL2_FAIL
+    }
+    let cap_out = out_indices.len()
+    let written: u64 = 0u64
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 4u64 <= count {
+        let a = std.simd.u64x4.load_slice(old_meta, i)
+        let b = std.simd.u64x4.load_slice(new_meta, i)
+        let diff = std.simd.boolx4.bitmask(a != b)
+        if diff != 0u32 {
+            total += diff.popcount().to_u64()
+            while diff != 0u32 && written < cap_out {
+                let bit = diff.trailing_zeros().to_u64()
+                out_indices[written] = (i + bit).to_u32()
+                written += 1u64
+                diff &= diff - 1u32
+            }
+        }
+        i += 4u64
+    }
+    while i < count {
+        if old_meta[i] != new_meta[i] {
+            total += 1u64
+            if written < cap_out {
+                out_indices[written] = i.to_u32()
+                written += 1u64
+            }
+        }
+        i += 1u64
+    }
+    (total << 32u64) | written
+}
+
+/// 4x-unrolled (128 B/iter) Patch #13 `u8x32.movemask` (`vpmovmskb`) subresource hazard scan.
+/// Compares `subres[0..count]` against `expected`. If `out_bits.len() >= ceil(count / 64)`,
+/// writes a 1-bit-per-subresource dirty bitmask; pass an empty `out_bits` for scan-only mode.
+/// Returns packed `(dirty_count << 32) | first_dirty` (`first_dirty == count` when uniform),
+/// or `TL2_FAIL` on invalid lengths.
+@c_fn("victory_blood_tl2_scan_subres_dirty_u8", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_scan_subres_dirty_u8(
+    subres: [u8],
+    count: u64,
+    expected: u8,
+    mut out_bits: [u64],
+) -> u64 {
+    if count > subres.len() {
+        return TL2_FAIL
+    }
+    let need_words = (count >> 6u64) + std.core.select_u64((count & 63u64) != 0u64, 1u64, 0u64)
+    let write_bits = out_bits.len() >= need_words && need_words > 0u64
+    if out_bits.len() != 0u64 && !write_bits {
+        return TL2_FAIL
+    }
+    let exp_v = std.simd.u8x32.splat(expected)
+    let first_dirty = count
+    let dirty_count: u64 = 0u64
+    let i: u64 = 0u64
+    if !write_bits {
+        while i + 128u64 <= count {
+            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i) != exp_v)
+            let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i + 32u64) != exp_v)
+            let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i + 64u64) != exp_v)
+            let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i + 96u64) != exp_v)
+            if ((m0 | m1) | (m2 | m3)) != 0u32 {
+                let w0 = m0.to_u64() | (m1.to_u64() << 32u64)
+                let w1 = m2.to_u64() | (m3.to_u64() << 32u64)
+                if first_dirty == count {
+                    if w0 != 0u64 {
+                        first_dirty = i + w0.trailing_zeros()
+                    } else if w1 != 0u64 {
+                        first_dirty = i + 64u64 + w1.trailing_zeros()
+                    }
+                }
+                dirty_count += w0.popcount() + w1.popcount()
+            }
+            i += 128u64
+        }
+        while i + 32u64 <= count {
+            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i) != exp_v)
+            if m0 != 0u32 {
+                if first_dirty == count {
+                    first_dirty = i + m0.trailing_zeros().to_u64()
+                }
+                dirty_count += m0.popcount().to_u64()
+            }
+            i += 32u64
+        }
+        while i < count {
+            if subres[i] != expected {
+                if first_dirty == count {
+                    first_dirty = i
+                }
+                dirty_count += 1u64
+            }
+            i += 1u64
+        }
+        return (dirty_count << 32u64) | first_dirty
+    }
+    while i + 128u64 <= count {
+        let w = i >> 6u64
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i) != exp_v)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i + 32u64) != exp_v)
+        let m2 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i + 64u64) != exp_v)
+        let m3 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i + 96u64) != exp_v)
+        let w0 = m0.to_u64() | (m1.to_u64() << 32u64)
+        let w1 = m2.to_u64() | (m3.to_u64() << 32u64)
+        if w + 1u64 < out_bits.len() {
+            out_bits[w] = w0
+            out_bits[w + 1u64] = w1
+        }
+        if (w0 | w1) != 0u64 {
+            if first_dirty == count {
+                if w0 != 0u64 {
+                    first_dirty = i + w0.trailing_zeros()
+                } else {
+                    first_dirty = i + 64u64 + w1.trailing_zeros()
+                }
+            }
+            dirty_count += w0.popcount() + w1.popcount()
+        }
+        i += 128u64
+    }
+    if i + 64u64 <= count {
+        let w = i >> 6u64
+        let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i) != exp_v)
+        let m1 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i + 32u64) != exp_v)
+        let word = m0.to_u64() | (m1.to_u64() << 32u64)
+        if w < out_bits.len() {
+            out_bits[w] = word
+        }
+        if word != 0u64 {
+            if first_dirty == count {
+                first_dirty = i + word.trailing_zeros()
+            }
+            dirty_count += word.popcount()
+        }
+        i += 64u64
+    }
+    if i < count {
+        let w = i >> 6u64
+        let word: u64 = 0u64
+        let bit: u64 = 0u64
+        if i + 32u64 <= count {
+            let m0 = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(subres, i) != exp_v)
+            word = m0.to_u64()
+            i += 32u64
+            bit = 32u64
+        }
+        while i < count {
+            if subres[i] != expected {
+                word |= 1u64 << bit
+            }
+            i += 1u64
+            bit += 1u64
+        }
+        if w < out_bits.len() {
+            out_bits[w] = word
+        }
+        if word != 0u64 {
+            let base = w << 6u64
+            if first_dirty == count {
+                first_dirty = base + word.trailing_zeros()
+            }
+            dirty_count += word.popcount()
+        }
+    }
+    (dirty_count << 32u64) | first_dirty
+}
+
+/// Batch `TargetState::effective_writer` over packed `meta` (`layout: u32 | (writer: u8 << 32)`).
+/// Returns `count`, or `TL2_FAIL` on invalid lengths.
+@c_fn("victory_blood_tl2_effective_writers_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_effective_writers_batch(
+    meta: [u64],
+    ce: [u64],
+    ge: [u64],
+    count: u64,
+    now_ce: u64,
+    now_ge: u64,
+    mut out_eff: [u8],
+) -> u64 {
+    if count > meta.len() || count > ce.len() || count > ge.len() || count > out_eff.len() {
+        return TL2_FAIL
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let m = meta[i]
+        let layout = (m & 0xffff_ffffu64).to_u32()
+        let writer = ((m >> 32u64) & 0xffu64).to_u8()
+        out_eff[i] = tl2_effective_writer(layout, writer, ce[i], ge[i], now_ce, now_ge)
+        i += 1u64
+    }
+    count
+}
+
+/// Fused ahead-of-time lookahead check (`target_layout_ahead::Entry::check`).
+/// Verifies every `(q_keys[i], q_seen[i])` against the current flat SwissTable using
+/// 32-way AVX2 `u8x32.movemask` probing and `tl2_effective_writer`.
+/// `q_seen[i]` encodes `(layout as u32 as u64) | ((writer as u64) << 32)`.
+/// Returns: `1` if all match, `0` on mismatch, `2` on invalid lengths.
+@c_fn("victory_blood_tl2_check_seen_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_check_seen_batch(
+    ctrl: [u8],
+    keys: [u64],
+    meta: [u64],
+    ce: [u64],
+    ge: [u64],
+    mask: u64,
+    now_ce: u64,
+    now_ge: u64,
+    q_keys: [u64],
+    q_seen: [u64],
+    q_count: u64,
+) -> u32 {
+    let cap = mask + 1u64
+    if !tl2_is_pow2_ge32(cap)
+        || ctrl.len() < cap + 32u64
+        || keys.len() < cap
+        || meta.len() < cap
+        || ce.len() < cap
+        || ge.len() < cap
+    {
+        return 2u32
+    }
+    if q_count > q_keys.len() || q_count > q_seen.len() {
+        return 2u32
+    }
+    let i: u64 = 0u64
+    while i < q_count {
+        let slot = tl2_probe_unchecked(ctrl, keys, mask, q_keys[i])
+        let cur_meta: u64 = 0u64
+        if slot < meta.len() && slot < ce.len() && slot < ge.len() {
+            let m = meta[slot]
+            let layout = (m & 0xffff_ffffu64).to_u32()
+            let writer = ((m >> 32u64) & 0xffu64).to_u8()
+            let eff = tl2_effective_writer(layout, writer, ce[slot], ge[slot], now_ce, now_ge)
+            cur_meta = layout.to_u64() | (eff.to_u64() << 32u64)
+        }
+        if cur_meta != q_seen[i] {
+            return 0u32
+        }
+        i += 1u64
+    }
+    1u32
+}
+
+/// Fused batch commit merge (`commit_layouts` and `Entry::commit`) into a flat SwissTable.
+/// `params` (len >= 6): `[skip_zero, has_rebase, plan_ce, plan_ge, now_ce, now_ge]`.
+/// `state_io` (len >= 2): `[in_occupied, max_occupied]` on entry; `state_io[0]` updated on exit.
+/// Returns number of merged entries, or `TL2_FAIL` if destination needs growth or args are invalid.
+@c_fn("victory_blood_tl2_commit_merge_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tl2_commit_merge_batch(
+    mut dst_ctrl: [u8],
+    mut dst_keys: [u64],
+    mut dst_meta: [u64],
+    mut dst_ce: [u64],
+    mut dst_ge: [u64],
+    dst_mask: u64,
+    src_keys: [u64],
+    src_meta: [u64],
+    src_ce: [u64],
+    src_ge: [u64],
+    src_count: u64,
+    params: [u64],
+    mut state_io: [u64],
+) -> u64 {
+    let cap = dst_mask + 1u64
+    if !tl2_is_pow2_ge32(cap)
+        || dst_ctrl.len() < cap + 32u64
+        || dst_keys.len() < cap
+        || dst_meta.len() < cap
+        || dst_ce.len() < cap
+        || dst_ge.len() < cap
+    {
+        return TL2_FAIL
+    }
+    if src_count > src_keys.len()
+        || src_count > src_meta.len()
+        || src_count > src_ce.len()
+        || src_count > src_ge.len()
+        || params.len() < 6u64
+        || state_io.len() < 2u64
+    {
+        return TL2_FAIL
+    }
+    let skip_zero = params[0] != 0u64
+    let has_rebase = params[1] != 0u64
+    let plan_ce = params[2]
+    let plan_ge = params[3]
+    let now_ce = params[4]
+    let now_ge = params[5]
+    let occupied = state_io[0]
+    let max_occupied = state_io[1]
+    let merged: u64 = 0u64
+    let i: u64 = 0u64
+    while i < src_count {
+        let k = src_keys[i]
+        if skip_zero && k == 0u64 {
+            i += 1u64
+            continue
+        }
+        let ce = src_ce[i]
+        let ge = src_ge[i]
+        if has_rebase {
+            if ce < plan_ce || ge < plan_ge {
+                i += 1u64
+                continue
+            }
+            ce = now_ce + (ce - plan_ce)
+            ge = now_ge + (ge - plan_ge)
+        }
+        let h2 = tl2_h2(tl2_hash(k))
+        let res = tl2_insert_probe_unchecked(dst_ctrl, dst_keys, dst_mask, k, h2)
+        if res == TL2_NOT_FOUND {
+            state_io[0] = occupied
+            return TL2_FAIL
+        }
+        let existed = (res >> 63u64) != 0u64
+        let slot = res & 0x7fff_ffff_ffff_ffffu64
+        if slot >= dst_keys.len() || slot >= dst_meta.len() || slot >= dst_ce.len() || slot >= dst_ge.len() || slot >= dst_ctrl.len() {
+            state_io[0] = occupied
+            return TL2_FAIL
+        }
+        if !existed {
+            if occupied >= max_occupied {
+                state_io[0] = occupied
+                return TL2_FAIL
+            }
+            let was_empty = dst_ctrl[slot] == TL2_CTRL_EMPTY
+            dst_ctrl[slot] = h2
+            if slot < 32u64 && slot + cap < dst_ctrl.len() {
+                dst_ctrl[slot + cap] = h2
+            }
+            dst_keys[slot] = k
+            if was_empty {
+                occupied += 1u64
+            }
+        }
+        dst_meta[slot] = src_meta[i]
+        dst_ce[slot] = ce
+        dst_ge[slot] = ge
+        merged += 1u64
+        i += 1u64
+    }
+    state_io[0] = occupied
+    merged
+}
+
+extern service TargetLayoutV2Syms {
+    @c_symbol("victory_blood_tl2_probe_slot")
+    fn probe_slot() -> std.ffi.CFn<fn([u8], [u64], u64, u64) -> u64>
+    @c_symbol("victory_blood_tl2_lookup_batch")
+    fn lookup_batch() -> std.ffi.CFn<fn([u8], [u64], u64, [u64], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_tl2_insert_probe")
+    fn insert_probe() -> std.ffi.CFn<fn([u8], [u64], u64, u64) -> u64>
+    @c_symbol("victory_blood_tl2_scan_handle_u64x4")
+    fn scan_handle_u64x4() -> std.ffi.CFn<fn([u64], u64, u64) -> u64>
+    @c_symbol("victory_blood_tl2_diff_layouts_u8")
+    fn diff_layouts_u8() -> std.ffi.CFn<fn([u8], [u8], u64, mut [u32]) -> u64>
+    @c_symbol("victory_blood_tl2_diff_masks_u8")
+    fn diff_masks_u8() -> std.ffi.CFn<fn([u8], [u8], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_tl2_diff_meta_u8x32")
+    fn diff_meta_u8x32() -> std.ffi.CFn<fn([u64], [u64], u64, mut [u32]) -> u64>
+    @c_symbol("victory_blood_tl2_scan_subres_dirty_u8")
+    fn scan_subres_dirty_u8() -> std.ffi.CFn<fn([u8], u64, u8, mut [u64]) -> u64>
+    @c_symbol("victory_blood_tl2_effective_writers_batch")
+    fn effective_writers_batch() -> std.ffi.CFn<fn([u64], [u64], [u64], u64, u64, u64, mut [u8]) -> u64>
+    @c_symbol("victory_blood_tl2_check_seen_batch")
+    fn check_seen_batch() -> std.ffi.CFn<fn([u8], [u64], [u64], [u64], [u64], u64, u64, u64, [u64], [u64], u64) -> u32>
+    @c_symbol("victory_blood_tl2_commit_merge_batch")
+    fn commit_merge_batch() -> std.ffi.CFn<fn(mut [u8], mut [u64], mut [u64], mut [u64], mut [u64], u64, [u64], [u64], [u64], [u64], u64, [u64], mut [u64]) -> u64>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_target_layout_v2_anchor")
+pub fn victory_blood_target_layout_v2_anchor() -> u64 needs { TargetLayoutV2Syms } {
+    std.ffi.CFn.raw(TargetLayoutV2Syms.probe_slot())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.lookup_batch())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.insert_probe())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.scan_handle_u64x4())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.diff_layouts_u8())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.diff_masks_u8())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.diff_meta_u8x32())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.scan_subres_dirty_u8())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.effective_writers_batch())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.check_seen_batch())
+        ^ std.ffi.CFn.raw(TargetLayoutV2Syms.commit_merge_batch())
+}

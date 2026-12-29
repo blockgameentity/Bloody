@@ -225,3 +225,52 @@ fn the_handle_hash_spreads_aligned_and_counted_handles() {
         assert!(tags.len() > 100, "step {step}: {} of 128 tags", tags.len());
     }
 }
+
+#[test]
+fn blood_v2_batch_layout_helpers_match_scalar() {
+    let n = 257usize;
+    let old_l: Vec<u8> = (0..n).map(|i| (i % 6) as u8).collect();
+    let mut new_l = old_l.clone();
+    for i in (0..n).step_by(17) {
+        new_l[i] = new_l[i].wrapping_add(1);
+    }
+    let mut idx = vec![0u32; n];
+    let (total, written) = diff_layout_bytes(&old_l, &new_l, &mut idx);
+    let expected: Vec<u32> = (0..n).filter(|&i| old_l[i] != new_l[i]).map(|i| i as u32).collect();
+    assert_eq!((total, written), (expected.len(), expected.len()));
+    assert_eq!(&idx[..written], expected.as_slice());
+
+    let mut bits = vec![0u64; n.div_ceil(64)];
+    assert_eq!(diff_layout_masks(&old_l, &new_l, &mut bits), expected.len());
+    for &i in &expected {
+        assert_ne!(bits[(i as usize) >> 6] & (1u64 << (i & 63)), 0);
+    }
+
+    let ma: Vec<u64> = (0..n)
+        .map(|i| pack_state_meta(vk::ImageLayout::from_raw((i % 6) as i32), TargetWriter((1 << (i % 5)) as u8)))
+        .collect();
+    let mut mb = ma.clone();
+    mb[5] = pack_state_meta(vk::ImageLayout::GENERAL, TargetWriter::TRANSFER);
+    mb[200] = pack_state_meta(vk::ImageLayout::UNDEFINED, TargetWriter::NONE);
+    let (dt, dw) = diff_packed_states(&ma, &mb, &mut idx);
+    assert_eq!((dt, dw), (2, 2));
+    assert_eq!(&idx[..dw], &[5, 200]);
+
+    let mut subres = vec![1u8; n];
+    assert_eq!(scan_subresource_layouts(&subres, 1, None), (n, 0));
+    subres[130] = 5;
+    subres[256] = 0;
+    let mut sbits = vec![0u64; n.div_ceil(64)];
+    assert_eq!(scan_subresource_layouts(&subres, 1, Some(&mut sbits)), (130, 2));
+    assert_ne!(sbits[130 >> 6] & (1u64 << (130 & 63)), 0);
+    assert_ne!(sbits[256 >> 6] & (1u64 << (256 & 63)), 0);
+
+    let ce: Vec<u64> = (0..n).map(|i| (i % 10) as u64).collect();
+    let ge: Vec<u64> = (0..n).map(|i| ((i * 3) % 10) as u64).collect();
+    let mut eff = vec![0u8; n];
+    resolve_effective_writers(&ma, &ce, &ge, 5, 6, &mut eff);
+    for i in 0..n {
+        let st = TargetState::new(vk::ImageLayout::from_raw((i % 6) as i32), TargetWriter((1 << (i % 5)) as u8), ce[i], ge[i]);
+        assert_eq!(eff[i], st.effective_writer(5, 6).0);
+    }
+}
