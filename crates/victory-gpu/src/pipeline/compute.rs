@@ -424,7 +424,8 @@ fn make(
         if let Some(pipeline) = hit {
             let store_backed = compute_store_backed(false, true, victory_vulkan::pipeline_binary::active(device), true);
             super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline, siblings);
-            victory_core::arena::trim_soon();
+            super::store_prefetch::boot_fast_v2::record_compute_outcome(store_backed);
+            super::store_prefetch::boot_fast_v2::trim_after_cache_hit();
             return made(device, shader, &spirv, pipeline, began, true, store_backed);
         }
         if let Some(next) = next {
@@ -471,17 +472,15 @@ fn make(
         compile_ms, ok = result.is_ok(),
         "{}compute: driver compile time", if spirv_bytes > SERIALIZED_SPIRV { "giant " } else { "" }
     );
-    if spirv_bytes > 64 * 1024 {
-        victory_core::arena::trim();
-    } else {
-        victory_core::arena::trim_soon();
-    }
+    super::store_prefetch::boot_fast_v2::trim_after_pipeline(spirv_bytes, store_backed);
     match result {
         Ok(pipeline) => {
             if !heap_form {
                 super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline, siblings);
             }
-            made(device, shader, &spirv, pipeline, began, false, store_backed)
+            super::store_prefetch::boot_fast_v2::record_compute_outcome(store_backed);
+            let cached = super::store_prefetch::boot_fast_v2::enabled() && store_backed;
+            made(device, shader, &spirv, pipeline, began, cached, store_backed)
         }
         Err(e) => {
             super::vulkan::compute_refused(shaders, &e);

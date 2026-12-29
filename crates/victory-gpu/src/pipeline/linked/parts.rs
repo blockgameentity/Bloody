@@ -69,12 +69,8 @@ pub(crate) fn kept_bytes(spirv: &[u8]) -> Spv {
     }
 }
 
-fn trim_after_compile(spirv_bytes: usize) {
-    if spirv_bytes > 64 * 1024 {
-        victory_core::arena::trim();
-    } else {
-        victory_core::arena::trim_soon();
-    }
+fn trim_after_compile(spirv_bytes: usize, store_backed: bool) {
+    super::super::store_prefetch::boot_fast_v2::trim_after_pipeline(spirv_bytes, store_backed);
 }
 
 /// The pre-rasterization part of vertex shader `hash`: `translation` as it
@@ -117,7 +113,7 @@ pub(crate) fn pre_raster(
         && victory_vulkan::pipeline_binary::active(device)
         && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     drop(_big_guard);
-    trim_after_compile(spirv_bytes);
+    trim_after_compile(spirv_bytes, store_backed);
     let pipeline = pipeline?;
     Ok(Part {
         pipeline,
@@ -151,7 +147,7 @@ pub(crate) fn pre_raster_mesh(
         && victory_vulkan::pipeline_binary::active(device)
         && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     drop(_big_guard);
-    trim_after_compile(spirv_bytes);
+    trim_after_compile(spirv_bytes, store_backed);
     let pipeline = pipeline?;
     Ok(Part {
         pipeline,
@@ -189,7 +185,7 @@ pub(crate) fn fragment(
         && victory_vulkan::pipeline_binary::active(device)
         && victory_vulkan::pipeline_binary::last_create_was_store_hit();
     drop(_big_guard);
-    trim_after_compile(spirv_bytes);
+    trim_after_compile(spirv_bytes, store_backed);
     let pipeline = pipeline?;
     Ok(Part {
         pipeline,

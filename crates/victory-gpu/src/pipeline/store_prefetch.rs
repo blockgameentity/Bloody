@@ -164,23 +164,15 @@ pub(super) fn note_front() {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, cell) in [
-        ("prelinked", &PRELINKED),
-        ("reused", &REUSED),
-        ("planned", &PLANNED),
-        ("done", &DONE),
-        ("imported", &IMPORTED),
-        ("missed", &MISSED),
-        ("no_container", &NO_CONTAINER),
-        ("book_found", &BOOK_FOUND),
-        ("front", &FRONT),
-        ("stopped", &STOPPED),
-        ("ms", &MS),
-        ("cpu_ms", &CPU_MS),
-        ("coordinator_exited", &EXITED),
-        ("miss_stopped", &MISS_STOPPED),
+        ("prelinked", &PRELINKED), ("reused", &REUSED), ("planned", &PLANNED),
+        ("done", &DONE), ("imported", &IMPORTED), ("missed", &MISSED),
+        ("no_container", &NO_CONTAINER), ("book_found", &BOOK_FOUND), ("front", &FRONT),
+        ("stopped", &STOPPED), ("ms", &MS), ("cpu_ms", &CPU_MS),
+        ("coordinator_exited", &EXITED), ("miss_stopped", &MISS_STOPPED),
     ] {
         out.push((format!("store_prefetch.{name}"), cell.load(Relaxed)));
     }
+    boot_fast_v2::append_counters(out);
 }
 
 /// The 16-hex hash of a container, as `Shader::hash`.
@@ -356,6 +348,8 @@ fn run(archive: &std::path::Path) {
         tracing::info!("store prefetch: the binary store is not active (VICTORY_PIPELINE_STORE=binary), nothing to import");
         return;
     }
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    boot_fast_v2::maybe_warm_index(device, cores);
     let Some(dir) = victory_core::Config::load().ok().map(|c| c.cache_dir) else { return };
     let min_mib = env_num("VICTORY_STORE_PREFETCH_MIN_MIB", 6144);
     let max_pss = env_num("VICTORY_STORE_PREFETCH_MAX_PSS_MIB", 9216);
@@ -392,6 +386,11 @@ fn run(archive: &std::path::Path) {
         std::thread::sleep(Duration::from_millis(20));
     }
     let bakes = bakes_first(&mut entries, &hot_text, |h| super::bind_wait::drawn_once(std::iter::once(h)));
+    if boot_fast_v2::enabled() && keep && (with_hot || boot_fast_v2::prefetch_hot_enabled()) {
+        let hot_cap = boot_fast_v2::prefetch_max(super::recent_book::MAX_ENTRIES.max(entries.len()));
+        let added = boot_fast_v2::append_hot_deduped(&mut entries, &hot_text, hot_cap, can_prefetch);
+        boot_fast_v2::note_hot_added(added);
+    }
     tracing::info!(bakes, entries = entries.len(), "store prefetch: the pipelines of bakes come first");
     drop(hot_text);
     PLANNED.store(entries.len() as u64, Relaxed);
@@ -412,7 +411,6 @@ fn run(archive: &std::path::Path) {
         tracing::info!(?stop, at_entry = 0, "store prefetch: stopped before scan, the book is imported on demand");
         return;
     }
-    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let threads = env_num("VICTORY_STORE_PREFETCH_THREADS", (cores / 4).clamp(2, 8) as u64) as usize;
     let wanted: FxHashSet<String> = entries.iter().flat_map(|e| e.hashes().into_iter().map(str::to_owned)).collect();
     let wanted_len = wanted.len();
@@ -463,46 +461,49 @@ fn run(archive: &std::path::Path) {
     }
     let idle = std::env::var("VICTORY_STORE_PREFETCH_IDLE").map_or(true, |v| v.trim() != "0");
     let miss_stop = env_num("VICTORY_STORE_PREFETCH_MISS_STOP", 256);
+    let sched = boot_fast_v2::enabled().then(|| {
+        let s = boot_fast_v2::build_schedule(&entries, bakes);
+        boot_fast_v2::note_schedule(&s);
+        s
+    });
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for n in 0..threads {
-            let (entries, containers, next) = (&entries, &containers, &next);
+            let (entries, containers, next, sched) = (&entries, &containers, &next, &sched);
             let _ = std::thread::Builder::new().name(format!("store-pf-{n}")).spawn_scoped(s, move || {
                 let _clock = CpuClock;
-                if idle {
-                    crate::host_os::idle_priority();
-                }
-                while STOPPED.load(Relaxed) == 0 && MISS_STOPPED.load(Relaxed) == 0 {
-                    let idx = next.fetch_add(1, Relaxed);
-                    let Some(entry) = entries.get(idx) else { break };
+                if idle { crate::host_os::idle_priority(); }
+                let run_idx = |entry_idx: usize, pos: usize| -> bool {
                     if !allow_world && super::bg_world::world_now() {
                         if STOPPED.swap(1, Relaxed) == 0 {
-                            tracing::info!(at_entry = idx, "store prefetch: world frames started, stopping so gameplay threads stay uncontended");
+                            tracing::info!(at_entry = pos, "store prefetch: world frames started, stopping so gameplay threads stay uncontended");
                         }
-                        break;
+                        return false;
                     }
-                    if idx > 0
-                        && idx % 8 == 0
-                        && let Some(stop) = check_budget(min_mib, max_pss, ram_wait, allow_world)
-                    {
+                    if pos > 0 && pos % 8 == 0 && let Some(stop) = check_budget(min_mib, max_pss, ram_wait, allow_world) {
                         if STOPPED.swap(1, Relaxed) == 0 {
-                            // w208 stopped at entry 6 of 1361 and the log said only "stopped_low_memory".
-                            tracing::info!(?stop, at_entry = idx, "store prefetch: stopped, the rest of the book is imported on demand");
+                            tracing::info!(?stop, at_entry = pos, "store prefetch: stopped, the rest of the book is imported on demand");
                         }
-                        break;
+                        return false;
                     }
-                    if STOPPED.load(Relaxed) != 0 || MISS_STOPPED.load(Relaxed) != 0 {
-                        break;
-                    }
-                    if let Some(hit) = prefetch_one(entry, containers, keep) {
-                        if miss_streak_over(&MISS_STREAK, hit, miss_stop) {
-                            MISS_STOPPED.store(1, Relaxed);
-                        }
-                        if hit {
-                            victory_core::arena::trim_soon();
-                        }
+                    if STOPPED.load(Relaxed) != 0 || MISS_STOPPED.load(Relaxed) != 0 { return false; }
+                    if let Some(hit) = prefetch_one(&entries[entry_idx], containers, keep) {
+                        if miss_streak_over(&MISS_STREAK, hit, miss_stop) { MISS_STOPPED.store(1, Relaxed); }
+                        if hit { boot_fast_v2::trim_after_cache_hit(); }
                     }
                     DONE.fetch_add(1, Relaxed);
+                    true
+                };
+                while STOPPED.load(Relaxed) == 0 && MISS_STOPPED.load(Relaxed) == 0 {
+                    let slot = next.fetch_add(1, Relaxed);
+                    if let Some(sched) = sched.as_ref() {
+                        let Some(batch) = sched.batches.get(slot) else { break };
+                        if batch.clone().any(|pos| !run_idx(sched.order[pos], pos)) { break; }
+                    } else if slot < entries.len() {
+                        if !run_idx(slot, slot) { break; }
+                    } else {
+                        break;
+                    }
                 }
                 victory_pipeline::binary_zstd::clear_thread_cache();
             });
@@ -510,10 +511,7 @@ fn run(archive: &std::path::Path) {
     });
     drop(containers);
     MS.store(began.elapsed().as_millis() as u64, Relaxed);
-    // The imports read ~2 MB binaries through glibc; hand the freed pages back before the world loads.
-    if IMPORTED.load(Relaxed) > 0 || scanned {
-        victory_core::arena::trim();
-    }
+    boot_fast_v2::trim_after_prefetch_done(IMPORTED.load(Relaxed), scanned);
     tracing::info!(
         planned = entries.len(), done = DONE.load(Relaxed), imported = IMPORTED.load(Relaxed),
         prelinked = PRELINKED.load(Relaxed), reused = REUSED.load(Relaxed),
@@ -580,6 +578,8 @@ fn miss_streak_over(streak: &AtomicU64, hit: bool, limit: u64) -> bool {
     streak.fetch_add(1, Relaxed) + 1 >= limit && limit != 0
 }
 
+#[path = "boot_fast_v2.rs"]
+pub(crate) mod boot_fast_v2;
 #[path = "store_prefetch_absent.rs"]
 mod absent;
 #[path = "store_prefetch_book.rs"]

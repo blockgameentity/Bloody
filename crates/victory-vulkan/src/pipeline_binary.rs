@@ -246,6 +246,15 @@ pub fn active_directory(device: &Device) -> Option<PathBuf> {
     Some(active.store.root().join(active.driver.to_hex()))
 }
 
+/// Builds the active binary store's in-memory exact-key shard index once at startup.
+/// Returns the number of indexed `.bin` files, or `0` when the store is inactive.
+pub fn warm_index(device: &Device, threads: usize) -> usize {
+    let Some(active) = shared(device) else {
+        return 0;
+    };
+    active.store.warm_index(&active.driver, threads)
+}
+
 fn shared(device: &Device) -> Option<&'static Shared> {
     SHARED
         .get_or_init(|| {
