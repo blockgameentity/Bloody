@@ -2,6 +2,7 @@
 //! [`crate::stream::Stream`].
 
 pub(crate) mod binds;
+pub(crate) mod narrow_v3;
 mod pass;
 pub(crate) mod pass_lean;
 pub(crate) mod pass_merge;
@@ -392,6 +393,10 @@ fn memory_subsumes(a: &Barrier, b: &Barrier) -> bool {
 
 /// Merges a single barrier `b` into `prev` without allocating a wrapper `Vec`.
 pub fn coalesce_one(prev: &mut Vec<Barrier>, b: Barrier) {
+    if crate::command::barrier_narrow_v3::enabled() {
+        narrow_v3::coalesce_one_v3(prev, b);
+        return;
+    }
     match b {
         Barrier::Memory {
             src_access,

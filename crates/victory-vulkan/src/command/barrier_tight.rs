@@ -391,6 +391,7 @@ pub(crate) fn fields() -> Vec<(String, u64)> {
     .collect();
     out.extend(super::barrier_tight_v2::fields());
     out.extend(super::record_slim_v2::fields());
+    out.extend(super::barrier_narrow_v3::fields());
     out
 }
 

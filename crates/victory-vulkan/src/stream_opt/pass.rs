@@ -171,7 +171,12 @@ impl PendingBarriers {
         next: &[Barrier],
         mut on_flush: impl FnMut(&[Barrier]),
     ) {
+        let narrow_v3 = crate::command::barrier_narrow_v3::enabled();
         for &b in next {
+            if narrow_v3 && super::narrow_v3::is_pending_droppable_r2r_image(&b) {
+                crate::command::barrier_narrow_v3::note_pending_r2r_img_dropped();
+                continue;
+            }
             if let Barrier::Image {
                 image,
                 aspect,

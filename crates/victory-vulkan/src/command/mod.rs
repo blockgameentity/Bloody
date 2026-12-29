@@ -77,6 +77,7 @@ pub mod ahead;
 pub(crate) mod attach_general;
 pub(crate) mod barrier_plan_blood;
 pub(crate) mod record_fast_blood;
+pub mod barrier_narrow_v3;
 pub mod barrier_tight;
 pub mod barrier_tight_v2;
 pub mod record_slim_v2;

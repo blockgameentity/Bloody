@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
 
-use crate::dynamic::DynamicState;
+use crate::dynamic::{DynamicState, VertexBuffer};
 use crate::stream::Command;
 
 /// Vertex bindings tracked; a bind past them is always recorded.
@@ -35,13 +35,20 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct BoundBuffers {
     on: bool,
     vertex: [Option<(vk::Buffer, vk::DeviceSize)>; SLOTS],
+    vertex2: [Option<VertexBuffer>; SLOTS],
     index: Option<(vk::Buffer, vk::DeviceSize, vk::IndexType, vk::DeviceSize)>,
     skipped: u64,
 }
 
 impl BoundBuffers {
     pub(crate) fn new(on: bool) -> Self {
-        BoundBuffers { on, vertex: [None; SLOTS], index: None, skipped: 0 }
+        BoundBuffers {
+            on,
+            vertex: [None; SLOTS],
+            vertex2: [None; SLOTS],
+            index: None,
+            skipped: 0,
+        }
     }
 
     /// Whether `command` would bind what is bound already. Otherwise notes what
@@ -51,15 +58,25 @@ impl BoundBuffers {
             return false;
         }
         let same = match command {
-            Command::BindVertexBuffers { first, buffers } => self.vertex_same(*first as usize, buffers),
+            Command::BindVertexBuffers { first, buffers } => {
+                self.vertex_same(*first as usize, buffers)
+            }
             Command::BindIndexBuffer { buffer, offset, index_type, size } => {
                 let next = Some((*buffer, *offset, *index_type, *size));
                 std::mem::replace(&mut self.index, next) == next
             }
-            // Binds its own buffers, with sizes and strides not tracked here.
-            Command::Dynamic(DynamicState::BindVertexBuffers2 { .. }) => {
-                self.vertex = [None; SLOTS];
-                false
+            Command::Dynamic(DynamicState::BindVertexBuffers2 { first, buffers }) => {
+                if crate::command::barrier_narrow_v3::enabled() {
+                    let dup = self.vertex2_same(*first as usize, buffers);
+                    if dup {
+                        crate::command::barrier_narrow_v3::note_vb2_deduped();
+                    }
+                    dup
+                } else {
+                    self.vertex = [None; SLOTS];
+                    self.vertex2 = [None; SLOTS];
+                    false
+                }
             }
             _ => false,
         };
@@ -68,15 +85,42 @@ impl BoundBuffers {
     }
 
     fn vertex_same(&mut self, first: usize, buffers: &[(vk::Buffer, vk::DeviceSize)]) -> bool {
-        let Some(slots) = first
-            .checked_add(buffers.len())
-            .and_then(|end| self.vertex.get_mut(first..end))
-        else {
+        let Some(end) = first.checked_add(buffers.len()) else {
             self.vertex = [None; SLOTS];
+            self.vertex2 = [None; SLOTS];
             return false;
         };
+        let Some(slots) = self.vertex.get_mut(first..end) else {
+            self.vertex = [None; SLOTS];
+            self.vertex2 = [None; SLOTS];
+            return false;
+        };
+        if let Some(slots2) = self.vertex2.get_mut(first..end) {
+            slots2.fill(None);
+        }
         let mut same = !buffers.is_empty();
         for (slot, &bound) in slots.iter_mut().zip(buffers) {
+            same &= slot.replace(bound) == Some(bound);
+        }
+        same
+    }
+
+    fn vertex2_same(&mut self, first: usize, buffers: &[VertexBuffer]) -> bool {
+        let Some(end) = first.checked_add(buffers.len()) else {
+            self.vertex = [None; SLOTS];
+            self.vertex2 = [None; SLOTS];
+            return false;
+        };
+        let Some(slots2) = self.vertex2.get_mut(first..end) else {
+            self.vertex = [None; SLOTS];
+            self.vertex2 = [None; SLOTS];
+            return false;
+        };
+        if let Some(slots1) = self.vertex.get_mut(first..end) {
+            slots1.fill(None);
+        }
+        let mut same = !buffers.is_empty();
+        for (slot, &bound) in slots2.iter_mut().zip(buffers) {
             same &= slot.replace(bound) == Some(bound);
         }
         same

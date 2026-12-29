@@ -40,6 +40,8 @@ pub(crate) fn reduce_memory_barriers_v2(
     tight: bool,
     tight_v2: bool,
 ) {
+    let narrow_v3 = super::super::barrier_narrow_v3::enabled();
+    let needs_v3 = narrow_v3 && super::super::barrier_narrow_v3::may_merge_v3(memory);
     let needs_shader_read_merge = super::super::record_slim_v2::enabled()
         && tight_v2
         && memory.len() >= 2
@@ -55,6 +57,7 @@ pub(crate) fn reduce_memory_barriers_v2(
             has_sr && has_sub
         };
     if !needs_shader_read_merge
+        && !needs_v3
         && super::super::barrier_plan_blood::reduce_memory_barriers(memory, tight, tight_v2)
     {
         return;
@@ -141,7 +144,15 @@ pub(crate) fn reduce_memory_barriers_v2_rust(
             super::super::barrier_tight_v2::note_mem_subsumed(subsumed);
         }
     }
-    if tight_v2 {
+    if super::super::barrier_narrow_v3::enabled() {
+        let (merged, subsumed) = super::super::barrier_narrow_v3::merge_memory_v3(memory);
+        if tight_v2 && merged > 0 {
+            super::super::barrier_tight_v2::note_mem_merged(merged);
+        }
+        if tight_v2 && subsumed > 0 {
+            super::super::barrier_tight_v2::note_mem_subsumed(subsumed);
+        }
+    } else if tight_v2 {
         super::super::barrier_tight_v2::merge_memory_same_side_v2(memory);
     } else if tight {
         super::super::barrier_tight::merge_memory_same_side(memory);

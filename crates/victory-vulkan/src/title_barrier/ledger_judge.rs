@@ -172,9 +172,23 @@ pub(super) fn is_attachment(layout: ImageLayout) -> bool {
 }
 
 fn cut(from: S, had: u16, keep: u16) -> S {
-    if keep == had || keep & OTHER != 0 {
+    if keep == had {
         return from;
     }
+    if keep & OTHER != 0 {
+        if crate::command::barrier_narrow_v3::enabled() && from.contains(S::ALL_COMMANDS) {
+            let out = cut_columns(from, keep);
+            if !out.is_empty() && !out.contains(S::ALL_COMMANDS) {
+                crate::command::barrier_narrow_v3::note_all_commands_cut();
+                return out;
+            }
+        }
+        return from;
+    }
+    cut_columns(from, keep)
+}
+
+fn cut_columns(from: S, keep: u16) -> S {
     let meta = from.intersects(S::ALL_COMMANDS | S::ALL_GRAPHICS);
     let mut out = S::empty();
     for (i, &c) in COL_STAGES.iter().enumerate() {

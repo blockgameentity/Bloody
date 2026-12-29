@@ -242,9 +242,11 @@ pub(crate) fn enhanced_memory_barrier_full(
     exact_indirect: bool,
 ) -> (Option<Barrier>, bool) {
     let slim_v2 = super::super::record_slim_v2::enabled();
-    let bypass_blood = slim_v2
+    let narrow_v3 = super::super::barrier_narrow_v3::enabled();
+    let bypass_blood = (slim_v2
         && sync_none
-        && barriers.iter().any(|b| (b[0] == 0) != (b[1] == 0));
+        && barriers.iter().any(|b| (b[0] == 0) != (b[1] == 0)))
+        || (narrow_v3 && super::super::barrier_narrow_v3::batch_has_narrowable_copy(barriers));
     if !bypass_blood
         && let Some(res) = super::super::barrier_plan_blood::translate_enhanced(
             barriers,
@@ -255,7 +257,7 @@ pub(crate) fn enhanced_memory_barrier_full(
     {
         return res;
     }
-    enhanced_memory_barrier_full_rust_with(barriers, drop_cross_r2r, sync_none, exact_indirect, slim_v2)
+    enhanced_memory_barrier_full_rust_v3(barriers, drop_cross_r2r, sync_none, exact_indirect, slim_v2, narrow_v3)
 }
 
 #[cfg(test)]
@@ -265,15 +267,27 @@ pub(crate) fn enhanced_memory_barrier_full_rust(
     sync_none: bool,
     exact_indirect: bool,
 ) -> (Option<Barrier>, bool) {
-    enhanced_memory_barrier_full_rust_with(barriers, drop_cross_r2r, sync_none, exact_indirect, false)
+    enhanced_memory_barrier_full_rust_v3(barriers, drop_cross_r2r, sync_none, exact_indirect, false, false)
 }
 
+#[cfg(test)]
 pub(crate) fn enhanced_memory_barrier_full_rust_with(
     barriers: &[[u32; 4]],
     drop_cross_r2r: bool,
     sync_none: bool,
     exact_indirect: bool,
     slim_v2: bool,
+) -> (Option<Barrier>, bool) {
+    enhanced_memory_barrier_full_rust_v3(barriers, drop_cross_r2r, sync_none, exact_indirect, slim_v2, false)
+}
+
+pub(crate) fn enhanced_memory_barrier_full_rust_v3(
+    barriers: &[[u32; 4]],
+    drop_cross_r2r: bool,
+    sync_none: bool,
+    exact_indirect: bool,
+    slim_v2: bool,
+    narrow_v3: bool,
 ) -> (Option<Barrier>, bool) {
     use super::super::{ALL_READS, ALL_WRITES};
     use crate::frame_graph::stages::expand_stages;
@@ -288,8 +302,14 @@ pub(crate) fn enhanced_memory_barrier_full_rust_with(
     let (mut half_src, mut half_dst, mut half_access) = (S::NONE, S::NONE, A::NONE);
     let (mut any_whole, mut any_half) = (false, false);
     for &[sync_before, sync_after, acc_before, acc_after] in barriers {
-        let s_before = d3d12_sync_to_stage(sync_before);
-        let s_after = d3d12_sync_to_stage(sync_after);
+        let (s_before, s_after) = if narrow_v3 {
+            (
+                super::super::barrier_narrow_v3::d3d12_sync_to_stage_v3(sync_before),
+                super::super::barrier_narrow_v3::d3d12_sync_to_stage_v3(sync_after),
+            )
+        } else {
+            (d3d12_sync_to_stage(sync_before), d3d12_sync_to_stage(sync_after))
+        };
         let read_side = |a: u32| a == 0x8000_0000 || (a != 0 && a & (0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x10000) == 0);
         let is_ask_r2r = read_side(acc_before) && read_side(acc_after);
         // Pure concrete read-to-read: no ALL/SPLIT/unknown sync bits, no COMMON (0),
@@ -417,12 +437,15 @@ pub(crate) fn enhanced_memory_barrier_full_rust_with(
     // title did not ask for `INDIRECT_ARGUMENT` (`0x200`); `Stream::record_with`
     // injects one consumer barrier before the next unclamped indirect consumer.
     let mut widened_without_bit = false;
-    if dst_access.contains(A::INDIRECT_COMMAND_READ)
-        || super::super::indirect_exact::guards_indirect(src_stage, dst_stage, src_access)
-    {
+    let guard = if narrow_v3 {
+        super::super::barrier_narrow_v3::guards_indirect_v3(src_stage, dst_stage, src_access)
+    } else {
+        super::super::indirect_exact::guards_indirect(src_stage, dst_stage, src_access)
+    };
+    if dst_access.contains(A::INDIRECT_COMMAND_READ) || guard {
         let without_bit = super::super::indirect_exact::needs_indirect_widening(
             src_stage, dst_stage, src_access, dst_access,
-        );
+        ) || (narrow_v3 && guard && !dst_access.contains(A::INDIRECT_COMMAND_READ));
         if without_bit && exact_indirect {
             crate::barrier_ask::note_indirect_exact_omitted();
         } else {
