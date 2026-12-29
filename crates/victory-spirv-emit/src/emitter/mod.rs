@@ -107,6 +107,7 @@ mod guard_row_share;
 pub(crate) mod guard_range_coalesce;
 pub(crate) mod guard_coalesce_v2;
 mod guard_coalesce_v2_calls;
+mod guard_coalesce_v2_calls_info;
 mod guard_coalesce_v2_pages;
 pub(crate) mod ptr_guard_hoist;
 mod ptr_guard_hoist_cfg;
