@@ -62,6 +62,14 @@ fn a_bake_waits_for_the_slots_it_can_name_and_no_others() {
 }
 
 #[test]
+fn wait_reports_no_wait_when_nothing_is_owed() {
+    let _serial = crate::test_serial::lock();
+    let (stamped, waited) = wait(&[], false, Instant::now() + std::time::Duration::from_millis(50));
+    assert!(stamped);
+    assert!(!waited);
+}
+
+#[test]
 fn what_cannot_be_looked_at_means_all() {
     let _serial = crate::test_serial::lock();
     let m = Memory::new();

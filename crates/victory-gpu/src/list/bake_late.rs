@@ -7,7 +7,7 @@
 
 use rustc_hash::FxHashSet;
 
-use super::sources::read_words;
+use super::sources::read_words_prefix;
 use super::{DRAWS, Instant, Work, until};
 use crate::list::heap_roots::{self, heap_stamp::buffer_range, late};
 
@@ -39,17 +39,8 @@ impl Look<'_> {
         if self.read > MOST_BYTES {
             return None;
         }
-        let mut len = most.max(4);
-        loop {
-            let words = read_words(at, len);
-            if !words.is_empty() {
-                return Some(words);
-            }
-            if len <= 256 {
-                return None;
-            }
-            len /= 4;
-        }
+        let words = read_words_prefix(at, most.max(4), 256);
+        (!words.is_empty()).then_some(words)
     }
 
     /// The buffer the record at `slot` views, for later.
@@ -120,19 +111,21 @@ pub(super) fn named(works: &[Work], late: &[u64], heap: (u64, u32, u64)) -> Vec<
 }
 
 /// Waits until the slots `works` may read are stamped; all that are owed if `all`.
-pub(super) fn wait(works: &[Work], all: bool, deadline: Instant) -> bool {
+/// Returns `(stamped, waited)` where `waited` is true when at least one late slot matched.
+pub(super) fn wait(works: &[Work], all: bool, deadline: Instant) -> (bool, bool) {
     let owed = late::active_slots();
-    let Some(heap) = heap_roots::geometry().filter(|_| !owed.is_empty()) else { return true };
+    let Some(heap) = heap_roots::geometry().filter(|_| !owed.is_empty()) else { return (true, false) };
     let mine = if all { owed.clone() } else { named(works, &owed, heap) };
     late::note_bake(owed.len(), mine.len());
     if mine.is_empty() {
-        return true;
+        return (true, false);
     }
     late::hurry(&mine);
-    until(deadline, || {
+    let stamped = until(deadline, || {
         let left: FxHashSet<u64> = late::active_slots().into_iter().collect();
         !mine.iter().any(|s| left.contains(s))
-    })
+    });
+    (stamped, true)
 }
 
 #[cfg(test)]

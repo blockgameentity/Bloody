@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rustc_hash::FxHashSet;
 
-use super::{AGAIN, BYTES, FIRST_INDEX, LOGGED, Relaxed, SLOTS, SOURCES, Source, VIEW_TAG, Work, tally, until};
+use super::{AGAIN, BYTES, FIRST_INDEX, LOGGED, POLL, Relaxed, SLOTS, SOURCES, Source, VIEW_TAG, Work, tally, until};
 use crate::descriptor::View;
 use crate::descriptor::live::pinned_view_of_record;
 use crate::list::{heap_roots, stamp, tex_lazy};
@@ -36,6 +36,28 @@ pub(super) fn read_words(at: u64, bytes: usize) -> Vec<u32> {
     buf.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
 }
 
+/// Reads up to `bytes` words from `at`, shrinking by quarters down to `min_bytes` when a
+/// trailing slice crosses an unmapped page boundary.
+pub(super) fn read_words_prefix(at: u64, bytes: usize, min_bytes: usize) -> Vec<u32> {
+    read_words_prefix_with(bytes, min_bytes, |len| read_words(at, len))
+}
+
+pub(super) fn read_words_prefix_with(
+    bytes: usize,
+    min_bytes: usize,
+    mut read: impl FnMut(usize) -> Vec<u32>,
+) -> Vec<u32> {
+    let mut len = (bytes & !3).max(4);
+    let floor = (min_bytes & !3).max(4);
+    loop {
+        let words = read(len);
+        if !words.is_empty() || len <= floor {
+            return words;
+        }
+        len = (len / 4).max(floor) & !3;
+    }
+}
+
 /// The slots of `numbers` that name a heap record, each once, the highest first: counts and indices of vertices are low numbers.
 pub(super) fn named_slots(numbers: &[u32], (start, count, step): (u64, u32, u64)) -> Vec<u64> {
     let mut out: Vec<u64> = numbers.iter().filter(|&&n| n >= FIRST_INDEX && n < count).map(|&n| start + u64::from(n) * step).collect();
@@ -51,7 +73,7 @@ pub(super) fn sources_of(works: &[Work]) -> Vec<Source> {
     let mut buffers: Vec<(u32, u64, &'static str)> = Vec::new();
     for w in works {
         for &(_, table) in &w.roots {
-            for (i, r) in read_words(table, (SLOTS * 32) as usize).chunks_exact(8).enumerate() {
+            for (i, r) in read_words_prefix(table, (SLOTS * 32) as usize, 32).chunks_exact(8).enumerate() {
                 if r[0] != VIEW_TAG {
                     continue;
                 }
@@ -68,7 +90,7 @@ pub(super) fn sources_of(works: &[Work]) -> Vec<Source> {
     let Some(heap) = heap_roots::geometry() else { return found.out };
     buffers.sort_by_key(|b| b.0);
     for (len, at, program) in buffers {
-        for slot in named_slots(&read_words(at, (len as usize).min(BYTES)), heap) {
+        for slot in named_slots(&read_words_prefix(at, (len as usize).min(BYTES), 256), heap) {
             if found.out.len() >= SOURCES {
                 return found.out;
             }
@@ -97,8 +119,63 @@ impl Found {
     }
 }
 
-/// Makes the images of `sources` that are older than their memory again; how many there were.
-pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> usize {
+/// Re-stamps `slots`, retrying `Stamp::Retry` entries until `deadline`, and waits for any
+/// `Stamp::Owed` textures to finish making. Returns `(restamped, done)`.
+pub(super) fn restamp_slots_with(
+    slots: &[(u64, [u32; 3])],
+    deadline: Instant,
+    mut stamp_one: impl FnMut(u64, [u32; 3]) -> stamp::Stamp,
+    mut wait_owed: impl FnMut(&[u64], Instant) -> bool,
+) -> (usize, bool) {
+    let mut pending = slots.to_vec();
+    let mut owed = Vec::new();
+    let mut restamped = 0;
+    let mut done = true;
+    while !pending.is_empty() {
+        let mut retry = Vec::new();
+        for (slot, words) in pending {
+            if Instant::now() >= deadline {
+                done = false;
+                break;
+            }
+            match stamp_one(slot, words) {
+                stamp::Stamp::Nothing => {}
+                stamp::Stamp::Owed => {
+                    restamped += 1;
+                    owed.push(slot);
+                }
+                stamp::Stamp::Done => restamped += 1,
+                stamp::Stamp::Retry => retry.push((slot, words)),
+            }
+        }
+        if !done || retry.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            done = false;
+            break;
+        }
+        std::thread::sleep(POLL);
+        pending = retry;
+    }
+    if !owed.is_empty() && !wait_owed(&owed, deadline) {
+        done = false;
+    }
+    (restamped, done)
+}
+
+fn restamp_slots(slots: &[(u64, [u32; 3])], deadline: Instant) -> (usize, bool) {
+    restamp_slots_with(
+        slots,
+        deadline,
+        |slot, words| stamp::stamp_slot_with(slot, Some(words)),
+        |owed, dl| tex_lazy::first::first(owed) == 0 || until(dl, || tex_lazy::first::left(owed) == 0),
+    )
+}
+
+/// Makes the images of `sources` that are older than their memory again.
+/// Returns `(old_count, done)`.
+pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool) {
     let mut seen = FxHashSet::default();
     let mut bytes = UNREPORTED_BYTES;
     let mut gone = Vec::new();
@@ -129,47 +206,40 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> usize {
             gone.push(s.key);
         }
     }
-    if !gone.is_empty() {
+    let done = if gone.is_empty() {
+        true
+    } else {
         // Their slots show the stand-in now. Stamped here: a slot of a root table is in no list of owners.
-        let slots: Vec<u64> = sources.iter().filter(|s| gone.contains(&s.key)).map(|s| (stamp::stamp_slot_with(s.slot, Some(s.words)), s.slot).1).collect();
-        if tex_lazy::first::first(&slots) != 0 {
-            until(deadline, || tex_lazy::first::left(&slots) == 0);
-        }
-    }
-    old
+        let slots: Vec<(u64, [u32; 3])> = sources.iter().filter(|s| gone.contains(&s.key)).map(|s| (s.slot, s.words)).collect();
+        restamp_slots(&slots, deadline).1
+    };
+    (old, done)
 }
 
 /// Re-stamps source slots that still hold the stand-in (`+24 == 0`) after waiting for the
 /// publish and `tex-make` queue (for example a slot sitting in `Watch`/cooldown or whose
-/// image another thread already made), and waits for any newly owed ones up to `deadline`.
-pub(super) fn settle_stand_ins(sources: &[Source], deadline: Instant) -> usize {
-    let mut owed = Vec::new();
-    let mut restamped = 0;
-    for s in sources {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if super::look(s.slot) != Some((s.words, 0)) {
-            continue;
-        }
-        match stamp::stamp_slot_with(s.slot, Some(s.words)) {
-            stamp::Stamp::Nothing => {}
-            stamp::Stamp::Owed => {
-                restamped += 1;
-                owed.push(s.slot);
-            }
-            stamp::Stamp::Done | stamp::Stamp::Retry => restamped += 1,
-        }
+/// image another thread already made), retrying `Stamp::Retry` and waiting for any newly
+/// owed ones up to `deadline`. Returns `(restamped, done)`.
+pub(super) fn settle_stand_ins(sources: &[Source], deadline: Instant) -> (usize, bool) {
+    let slots: Vec<(u64, [u32; 3])> = sources
+        .iter()
+        .filter(|s| super::look(s.slot) == Some((s.words, 0)))
+        .map(|s| (s.slot, s.words))
+        .collect();
+    if slots.is_empty() {
+        return (0, true);
     }
-    if !owed.is_empty() && tex_lazy::first::first(&owed) != 0 {
-        until(deadline, || tex_lazy::first::left(&owed) == 0);
-    }
-    restamped
+    restamp_slots(&slots, deadline)
 }
 
 /// The keys of the textures in the tables of one dispatch.
 pub(super) fn in_tables(w: &Work) -> Vec<usize> {
-    let tables = w.roots.iter().flat_map(|&(_, table)| read_words(table, (SLOTS * 32) as usize).chunks_exact(8).map(|r| [r[0], r[1], r[2]]).collect::<Vec<_>>());
+    let tables = w.roots.iter().flat_map(|&(_, table)| {
+        read_words_prefix(table, (SLOTS * 32) as usize, 32)
+            .chunks_exact(8)
+            .map(|r| [r[0], r[1], r[2]])
+            .collect::<Vec<_>>()
+    });
     let mut out: Vec<usize> = tables.filter(|r| r[0] == VIEW_TAG).filter_map(|r| texture_of(r).map(|t| t.1)).collect();
     out.dedup();
     out.truncate(4);

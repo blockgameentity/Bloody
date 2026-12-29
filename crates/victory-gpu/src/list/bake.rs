@@ -49,8 +49,8 @@ const SOURCES: usize = 2048;
 const AGAIN: usize = 256;
 const WITNESSED: usize = 24;
 const CHECKS: usize = 256;
-/// Slots of a root table and bytes of a buffer looked at.
-const SLOTS: u64 = 16;
+/// Slots of a root table and bytes of a buffer looked at. Matches `bake_late::TABLE`.
+const SLOTS: u64 = 64;
 const BYTES: usize = 16 << 10;
 /// Heap indices under this are taken for plain numbers.
 const FIRST_INDEX: u32 = 64;
@@ -298,15 +298,29 @@ pub(crate) fn before_submit(lists: &[This]) {
     let mark = super::heap_roots::settle::mark();
     let settled = until(deadline, || mark.settled());
     let mut sources = sources::sources_of(&works);
-    let stamped = late::wait(&works, sources.is_empty(), deadline) && settled;
+    let (late_stamped, late_waited) = late::wait(&works, sources.is_empty(), deadline);
+    // Re-collect after waiting on late heap slots so newly stamped descriptors are included
+    // in tex-make prioritization, refresh, stand-in settling, and witnessing.
+    if late_waited {
+        sources = sources::sources_of(&works);
+    }
+    let stamped = late_stamped && settled;
     let slots: Vec<u64> = if sources.is_empty() { super::tex_lazy::first::all() } else { sources.iter().map(|s| s.slot).collect() };
     let owed = super::tex_lazy::first::first(&slots);
     let made = owed == 0 || until(deadline, || super::tex_lazy::first::left(&slots) == 0);
     let makers = crate::target::prep::makers();
     let uploaded = makers.is_empty() || until(deadline, || !crate::target::prep::still_making(&makers));
-    let old = sources::refresh(&mut sources, deadline);
-    let restamped = sources::settle_stand_ins(&sources, deadline);
+    let (old, refreshed_done) = sources::refresh(&mut sources, deadline);
+    let (restamped, settled_done) = sources::settle_stand_ins(&sources, deadline);
+    let post_uploaded = if old != 0 || restamped != 0 {
+        let post_makers = crate::target::prep::makers();
+        post_makers.is_empty() || until(deadline, || !crate::target::prep::still_making(&post_makers))
+    } else {
+        true
+    };
     let us = began.elapsed().as_micros() as u64;
+    let made = made && refreshed_done && settled_done;
+    let uploaded = uploaded && post_uploaded;
     let ok = stamped && made && uploaded;
     if us >= 100 {
         tally::waited.fetch_add(1, Relaxed);
@@ -320,10 +334,23 @@ pub(crate) fn before_submit(lists: &[This]) {
     if sources.len() >= SOURCES {
         tally::capped.fetch_add(1, Relaxed);
     }
+    // Deduplicate memory hashing per (key, at) within a submission: multiple descriptor slots
+    // frequently alias the same texture memory.
+    let mut hashed: FxHashMap<(usize, u64), (Option<u64>, Option<u64>)> = FxHashMap::default();
     for (i, s) in sources.iter_mut().enumerate() {
         s.shown = look(s.slot).is_some_and(|(words, tex)| words == s.words && tex != 0);
-        s.len = crate::target::copied::memory_span(s.key).and_then(|(start, end)| (start == s.at).then(|| end.saturating_sub(start)));
-        s.hash = (i < AGAIN).then(|| memory_hash(s.at, s.len)).flatten();
+        if i < AGAIN {
+            let (len, hash) = *hashed.entry((s.key, s.at)).or_insert_with(|| {
+                let len = crate::target::copied::memory_span(s.key)
+                    .and_then(|(start, end)| (start == s.at).then(|| end.saturating_sub(start)));
+                (len, memory_hash(s.at, len))
+            });
+            s.len = len;
+            s.hash = hash;
+        } else {
+            s.len = None;
+            s.hash = None;
+        }
     }
     let stand_ins = sources.iter().filter(|s| !s.shown).count();
     tally::sources.fetch_add(sources.len() as u64, Relaxed);

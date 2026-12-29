@@ -107,6 +107,57 @@ fn not_a_fragment_module_has_no_outputs() {
     assert!(outputs(&compute).is_empty());
 }
 
+#[test]
+fn all_integer_vk_formats_classify_correctly() {
+    let pairs = [
+        (Format::R8_UINT, Format::R8_SINT),
+        (Format::R8G8_UINT, Format::R8G8_SINT),
+        (Format::R8G8B8_UINT, Format::R8G8B8_SINT),
+        (Format::B8G8R8_UINT, Format::B8G8R8_SINT),
+        (Format::R8G8B8A8_UINT, Format::R8G8B8A8_SINT),
+        (Format::B8G8R8A8_UINT, Format::B8G8R8A8_SINT),
+        (Format::A8B8G8R8_UINT_PACK32, Format::A8B8G8R8_SINT_PACK32),
+        (Format::A2R10G10B10_UINT_PACK32, Format::A2R10G10B10_SINT_PACK32),
+        (Format::A2B10G10R10_UINT_PACK32, Format::A2B10G10R10_SINT_PACK32),
+        (Format::R16_UINT, Format::R16_SINT),
+        (Format::R16G16_UINT, Format::R16G16_SINT),
+        (Format::R16G16B16_UINT, Format::R16G16B16_SINT),
+        (Format::R16G16B16A16_UINT, Format::R16G16B16A16_SINT),
+        (Format::R32_UINT, Format::R32_SINT),
+        (Format::R32G32_UINT, Format::R32G32_SINT),
+        (Format::R32G32B32_UINT, Format::R32G32B32_SINT),
+        (Format::R32G32B32A32_UINT, Format::R32G32B32A32_SINT),
+        (Format::R64_UINT, Format::R64_SINT),
+        (Format::R64G64_UINT, Format::R64G64_SINT),
+        (Format::R64G64B64_UINT, Format::R64G64B64_SINT),
+        (Format::R64G64B64A64_UINT, Format::R64G64B64A64_SINT),
+    ];
+    for (u, s) in pairs {
+        assert_eq!(class(u.as_raw()), Kind::Uint, "{u:?}");
+        assert_eq!(class(s.as_raw()), Kind::Sint, "{s:?}");
+    }
+    assert_eq!(Format::R32G32B32A32_UINT.as_raw(), 107);
+    assert_eq!(class(Format::R32G32B32A32_SFLOAT.as_raw()), Kind::Float);
+}
+
+#[test]
+fn six_float_mrt_flags_single_rgba32_uint_attachment() {
+    let gbuf = [
+        Format::B8G8R8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+    ];
+    let float6: Vec<(u32, Kind)> = (0..6).map(|loc| (loc, Kind::Float)).collect();
+    assert!(mismatches(&float6, &gbuf).is_empty());
+    assert_eq!(
+        mismatches(&float6, &[Format::R32G32B32A32_UINT.as_raw()]),
+        [(0, Kind::Float, 107)]
+    );
+}
+
 /// [`check`] counts a pipeline and a mismatch, and only for a shader it has read.
 #[test]
 fn check_counts() {

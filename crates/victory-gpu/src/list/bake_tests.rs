@@ -142,7 +142,93 @@ fn settle_stand_ins_skips_slots_that_already_hold_a_texture() {
         len: None,
         hash: None,
     };
-    assert_eq!(sources::settle_stand_ins(&[s], Instant::now() + Duration::from_millis(50)), 0);
+    assert_eq!(sources::settle_stand_ins(&[s], Instant::now() + Duration::from_millis(50)), (0, true));
+}
+
+#[test]
+fn read_words_prefix_shrinks_down_to_floor() {
+    let mut tried = Vec::new();
+    let got = sources::read_words_prefix_with(2048, 32, |len| {
+        tried.push(len);
+        if len <= 128 { vec![1, 2, 3, 4] } else { Vec::new() }
+    });
+    assert_eq!(got, vec![1, 2, 3, 4]);
+    assert_eq!(tried, vec![2048, 512, 128]);
+
+    let mut floor_tried = Vec::new();
+    let empty = sources::read_words_prefix_with(512, 256, |len| {
+        floor_tried.push(len);
+        Vec::new()
+    });
+    assert!(empty.is_empty());
+    assert_eq!(floor_tried, vec![512, 256]);
+}
+
+#[test]
+fn restamp_slots_retries_contended_slots_and_only_waits_for_owed() {
+    use crate::list::stamp::Stamp;
+    let w = [VIEW_TAG, 1, 1];
+    let slots = [(10, w), (20, w), (30, w), (40, w)];
+    let mut attempts = [0u32; 4];
+    let mut waited = Vec::new();
+    let (count, done) = sources::restamp_slots_with(
+        &slots,
+        Instant::now() + Duration::from_millis(200),
+        |slot, _| {
+            let idx = (slot / 10 - 1) as usize;
+            attempts[idx] += 1;
+            match slot {
+                10 => Stamp::Nothing,
+                20 => Stamp::Done,
+                30 => {
+                    if attempts[idx] < 3 {
+                        Stamp::Retry
+                    } else {
+                        Stamp::Owed
+                    }
+                }
+                40 => Stamp::Owed,
+                _ => unreachable!(),
+            }
+        },
+        |owed, _| {
+            waited.extend_from_slice(owed);
+            true
+        },
+    );
+    assert!(done);
+    assert_eq!(count, 3, "Nothing is not counted; Done and both Owed are");
+    assert_eq!(attempts, [1, 1, 3, 1], "only Retry slot 30 is stamped repeatedly");
+    waited.sort_unstable();
+    assert_eq!(waited, vec![30, 40], "only Owed slots are passed to tex_lazy::first");
+}
+
+#[test]
+fn restamp_slots_reports_incomplete_on_deadline() {
+    use crate::list::stamp::Stamp;
+    let w = [VIEW_TAG, 2, 1];
+    let (count, done) = sources::restamp_slots_with(
+        &[(100, w)],
+        Instant::now() + Duration::from_millis(5),
+        |_, _| Stamp::Retry,
+        |_, _| true,
+    );
+    assert!(!done);
+    assert_eq!(count, 0, "unfinished Retry must not count as restamped");
+
+    let (owed_count, owed_done) = sources::restamp_slots_with(
+        &[(200, w)],
+        Instant::now() + Duration::from_millis(50),
+        |_, _| Stamp::Owed,
+        |_, _| false,
+    );
+    assert!(!owed_done);
+    assert_eq!(owed_count, 1);
+}
+
+#[test]
+fn root_table_slot_limit_matches_bake_late() {
+    assert_eq!(SLOTS, 64);
 }
 
 #[test]
