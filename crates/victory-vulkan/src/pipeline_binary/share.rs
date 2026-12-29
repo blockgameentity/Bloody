@@ -41,6 +41,28 @@ fn share_all() -> bool {
     *ALL.get_or_init(|| std::env::var("VICTORY_BINARY_SHARE_ALL").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Parses `VICTORY_BOOT_WARM_FAST` (default OFF; accepts `1|on|true`).
+pub(super) fn boot_warm_fast_from(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
+
+/// Whether `VICTORY_BOOT_WARM_FAST` is enabled in this process.
+pub(super) fn boot_warm_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| boot_warm_fast_from(std::env::var("VICTORY_BOOT_WARM_FAST").ok().as_deref()))
+}
+
+/// Zero-allocation pre-check: whether any binary is large enough to possibly be shared.
+/// Because both dictionary and `share_all` paths require `data.len() >= MIN_BYTES`,
+/// returning `false` guarantees `ids(binaries)` would yield all `None`.
+#[inline]
+pub(super) fn any_at_least_min(binaries: &[Binary]) -> bool {
+    binaries.iter().any(|b| b.data.len() >= MIN_BYTES)
+}
+
 /// Whether `binary` looks like a shared driver dictionary (`..._NVDICT_...` or zstd dict magic).
 pub(super) fn is_dictionary(b: &Binary) -> bool {
     b.data.len() >= MIN_BYTES
@@ -314,6 +336,49 @@ mod tests {
             (Ok(1), s.is_some())
         });
         assert_eq!(asked, [false]);
+    }
+
+    #[test]
+    fn boot_warm_fast_and_any_at_least_min_precheck() {
+        assert!(!boot_warm_fast_from(None));
+        assert!(!boot_warm_fast_from(Some("0")));
+        assert!(!boot_warm_fast_from(Some("off")));
+        assert!(boot_warm_fast_from(Some("1")));
+        assert!(boot_warm_fast_from(Some(" on ")));
+        assert!(boot_warm_fast_from(Some("TRUE")));
+
+        let small = [binary(1, 0xaa, 4096), binary(2, 0xbb, MIN_BYTES - 1)];
+        assert!(!any_at_least_min(&small));
+        assert!(ids_with(&small, true).iter().all(Option::is_none));
+        assert!(ids_with(&small, false).iter().all(Option::is_none));
+
+        let large = [binary(1, 0xaa, 4096), binary(2, 0xbb, MIN_BYTES)];
+        assert!(any_at_least_min(&large));
+
+        // Micro-benchmark: 100,000 typical non-dict entries (< MIN_BYTES).
+        let iters = 100_000usize;
+        let t0 = std::time::Instant::now();
+        let mut none_count = 0usize;
+        for _ in 0..iters {
+            if ids_with(std::hint::black_box(&small), false).iter().all(Option::is_none) {
+                none_count += 1;
+            }
+        }
+        let old_us = t0.elapsed().as_micros();
+
+        let t1 = std::time::Instant::now();
+        let mut fast_none = 0usize;
+        for _ in 0..iters {
+            if !any_at_least_min(std::hint::black_box(&small)) {
+                fast_none += 1;
+            }
+        }
+        let fast_us = t1.elapsed().as_micros();
+        assert_eq!((none_count, fast_none), (iters, iters));
+        eprintln!(
+            "pipeline_binary share precheck ({iters} typical entries): ids_with={old_us} us, any_at_least_min={fast_us} us ({:.2}x)",
+            old_us as f64 / fast_us.max(1) as f64
+        );
     }
 
     /// What sharing adds to an import: one hash of the dictionary. Prints the cost.

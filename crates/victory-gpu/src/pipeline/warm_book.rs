@@ -2,7 +2,6 @@
 //! on by default unless `VICTORY_PIPELINE_BOOK=0`) and in-process background
 //! [`Lane::Warm`] shader warm-up with lock-free [`WarmStatus`] progress.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -11,6 +10,9 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rustc_hash::FxHashSet;
+
+#[path = "warm_book_fast.rs"]
+mod fast;
 
 use super::Shader;
 use super::async_make::{self, Lane};
@@ -34,44 +36,15 @@ impl WarmStatus {
         if !self.active || self.total == 0 || self.done >= self.total {
             return String::new();
         }
-        let done_str = format_thousands(self.done);
-        let total_str = format_thousands(self.total);
+        let done_str = fast::format_thousands(self.done);
+        let total_str = fast::format_thousands(self.total);
         match self.eta_secs {
             Some(secs) => {
-                let eta = format_eta(secs);
+                let eta = fast::format_eta(secs);
                 format!("Preparing shaders · {done_str} of {total_str} · {eta}")
             }
             None => format!("Preparing shaders · {done_str} of {total_str}"),
         }
-    }
-}
-
-fn format_thousands(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, ch) in s.bytes().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch as char);
-    }
-    out.chars().rev().collect()
-}
-
-fn format_eta(secs: u64) -> String {
-    if secs < 60 {
-        return "< 1 min".to_owned();
-    }
-    let mins = (secs + 30) / 60;
-    if mins < 60 {
-        return format!("about {mins} min");
-    }
-    let hrs = mins / 60;
-    let rem = mins % 60;
-    if rem == 0 {
-        format!("about {hrs} hr")
-    } else {
-        format!("about {hrs} hr {rem} min")
     }
 }
 
@@ -192,22 +165,8 @@ impl BookWriter {
     }
 
     fn flush(&mut self) {
-        append_file(&self.dir.join(SHADERS), &mut self.pending_shaders);
-        append_file(&self.dir.join(PIPELINES), &mut self.pending_pipelines);
-    }
-}
-
-fn append_file(path: &Path, buf: &mut Vec<u8>) {
-    if buf.is_empty() {
-        return;
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        && f.write_all(buf).is_ok()
-    {
-        buf.clear();
+        fast::append_file(&self.dir.join(SHADERS), &mut self.pending_shaders);
+        fast::append_file(&self.dir.join(PIPELINES), &mut self.pending_pipelines);
     }
 }
 
@@ -362,6 +321,23 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         publish_status(WarmStatus::default());
         return;
     }
+    let fast_mode = fast::enabled();
+    let rt_max = if fast_mode { fast::rt_max_bytes() } else { 0 };
+    if fast_mode {
+        fast::prioritize_entries(&mut entries);
+    }
+    let mut known_non_dxbc = if fast_mode {
+        fast::load_non_dxbc(book_dir)
+    } else {
+        FxHashSet::default()
+    };
+    let mut cached_idx = if fast_mode {
+        victory_shaders::fast_cache::spirv_cache_dir()
+            .and_then(|dir| fast::CachedIndex::scan_dir(&dir))
+    } else {
+        None
+    };
+    let mut fast_counts = fast::FastCounters::default();
     let began = Instant::now();
     publish_status(WarmStatus {
         active: true,
@@ -371,7 +347,7 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         eta_secs: None,
     });
     let mut tally = Tally { total, ..Tally::default() };
-    tracing::info!("warm book started {}", tally.describe(0));
+    tracing::info!(fast = fast_mode, "warm book started {}", tally.describe(0));
 
     let mut shader_file = book.open_shaders();
     let mut seen_shaders = rustc_hash::FxHashSet::<[u8; 32]>::default();
@@ -409,17 +385,21 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
             }
         }
         // `VICTORY_BG_PRECOMPILE_HOT=1`: what a bind waits for goes before the book.
-        while (allow_world || !super::bg_world::world_now()) && super::hot_translate::serve_one() {}
+        while (allow_world || !super::bg_world::world_now())
+            && (!fast_mode || !async_make::graphics_busy())
+            && super::hot_translate::serve_one()
+        {}
         if !allow_world && super::bg_world::world_now() {
             stopped_in_world = true;
             break;
         }
-        if refused_set().lock().contains(&rec.key) {
+        if (!fast_mode || fast::refused_any()) && refused_set().lock().contains(&rec.key) {
             done += 1;
             continue;
         }
         let rt_enabled = super::pc_graphics::raytracing_enabled();
         let mut failed = false;
+        let mut did_translate = false;
         for &(stage, ref hash) in &rec.shaders {
             if !allow_world && super::bg_world::world_now() {
                 stopped_in_world = true;
@@ -428,35 +408,74 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
             if !seen_shaders.insert(*hash) {
                 continue;
             }
-            let hex16 = hash16_hex(hash);
-            if should_skip_rt_shader(stage, &hex16, rt_enabled, skip_rt) {
+            if fast_mode && known_non_dxbc.contains(hash) {
+                fast_counts.skipped_non_dxbc += 1;
+                failed = true;
+                break;
+            }
+            let hex_buf = fast::hash16_buf(hash);
+            let hex16 = fast::hash16_str(&hex_buf);
+            if should_skip_rt_shader(stage, hex16, rt_enabled, skip_rt) {
                 skipped_rt += 1;
                 continue;
             }
-            if book.container_len(hash).is_some_and(|len| should_skip_large(len, max_bytes)) {
+            let clen = book.container_len(hash);
+            if clen.is_some_and(|len| should_skip_large(len, max_bytes)) {
                 skipped_large += 1;
                 continue;
             }
-            if victory_shaders::fast_cache::is_cached(&hex16) {
+            let is_cached = match cached_idx.as_ref() {
+                Some(idx) => idx.contains(&hex_buf),
+                None => victory_shaders::fast_cache::is_cached(hex16),
+            };
+            if is_cached {
                 warm_tally::note(true);
                 tally.cached += 1;
                 continue;
             }
-            let bytes = match shader_file.as_mut() {
-                Some(file) => book.read_container(file, hash),
-                None => book.container(hash),
-            };
-            let Some(bytes) = bytes else {
-                failed = true;
-                break;
-            };
-            if should_skip_large(bytes.len(), max_bytes) {
-                skipped_large += 1;
+            if fast_mode
+                && clen.is_some_and(|len| fast::should_skip_rt_large(stage, hex16, len, rt_max))
+            {
+                fast_counts.skipped_rt_large += 1;
                 continue;
             }
+            let bytes = if fast_mode {
+                match fast::read_valid_dxbc(&book, &mut shader_file, hash, max_bytes) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => {
+                        skipped_large += 1;
+                        continue;
+                    }
+                    Err(is_non_dxbc) => {
+                        if is_non_dxbc && known_non_dxbc.insert(*hash) {
+                            fast_counts.skipped_non_dxbc += 1;
+                            fast_counts.non_dxbc_dirty = true;
+                        }
+                        failed = true;
+                        break;
+                    }
+                }
+            } else {
+                let Some(b) = (match shader_file.as_mut() {
+                    Some(file) => book.read_container(file, hash),
+                    None => book.container(hash),
+                }) else {
+                    failed = true;
+                    break;
+                };
+                if should_skip_large(b.len(), max_bytes) {
+                    skipped_large += 1;
+                    continue;
+                }
+                b
+            };
+            did_translate = true;
             match victory_shaders::fast_cache::precompile_container(&bytes) {
                 Ok(hit) => {
                     warm_tally::note(hit);
+                    if let Some(idx) = cached_idx.as_mut() {
+                        idx.insert(hex_buf);
+                    }
                     if hit { tally.cached += 1 } else { tally.translated += 1 }
                 }
                 Err(_) => {
@@ -467,6 +486,7 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         }
         if failed {
             refused += 1;
+            fast::mark_refused_any();
             refused_set().lock().insert(rec.key);
         }
         done += 1;
@@ -485,12 +505,27 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
                 eta_secs: compute_eta_secs(done, total, began.elapsed()),
             });
         }
-        victory_core::arena::trim_thread_soon();
+        if !fast_mode || did_translate {
+            victory_core::arena::trim_thread_soon();
+        }
+    }
+    if fast_mode && fast_counts.non_dxbc_dirty {
+        fast::save_non_dxbc(book_dir, &known_non_dxbc);
     }
     tally.done = done;
     tally.refused = refused;
     if skipped_rt > 0 {
         tracing::info!(skipped_rt, "warm book skipped RT-policy compute shaders (VICTORY_RAYTRACING=off)");
+    }
+    if fast_counts.skipped_non_dxbc > 0 {
+        tracing::info!(skipped_non_dxbc = fast_counts.skipped_non_dxbc, "warm book fast-skipped non-DXBC blobs");
+    }
+    if fast_counts.skipped_rt_large > 0 {
+        tracing::info!(
+            skipped_rt_large = fast_counts.skipped_rt_large,
+            rt_max_kib = rt_max / 1024,
+            "warm book skipped large uncached RT-policy compute shaders during live fast warm"
+        );
     }
     if skipped_large > 0 {
         tracing::info!(skipped_large, max_kib = max_bytes / 1024, "warm book skipped giant shader containers during live warm");
@@ -529,127 +564,5 @@ pub fn prepare_all_shaders(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn warm_status_formats_thousands_eta_and_hides_when_complete() {
-        let _serial = crate::test_serial::lock();
-        let mid = WarmStatus {
-            active: true,
-            done: 1240,
-            total: 3180,
-            refused: 2,
-            eta_secs: Some(180),
-        };
-        assert_eq!(
-            mid.format_line(),
-            "Preparing shaders · 1,240 of 3,180 · about 3 min"
-        );
-        assert_eq!(compute_eta_secs(10, 100, Duration::from_secs(5)), None);
-        assert_eq!(
-            compute_eta_secs(20, 40, Duration::from_secs(10)),
-            Some(10)
-        );
-
-        let done = WarmStatus {
-            active: true,
-            done: 3180,
-            total: 3180,
-            refused: 0,
-            eta_secs: None,
-        };
-        assert_eq!(done.format_line(), "");
-    }
-
-    #[test]
-    fn book_writer_appends_unique_pipelines_and_reads_back_in_order() {
-        let _serial = crate::test_serial::lock();
-        let dir = std::env::temp_dir().join(format!(
-            "victory-warm-book-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut bw = BookWriter::open(dir.clone()).expect("open writer");
-        let s1 = Arc::new(Shader {
-            unordered: Default::default(),
-            stage: "vertex",
-            hash: OnceLock::new(),
-            container: std::borrow::Cow::Owned(b"shader-one".to_vec()),
-            inputs: OnceLock::new(),
-            twin: None,
-            module: None,
-        });
-        let s2 = Arc::new(Shader {
-            unordered: Default::default(),
-            stage: "pixel",
-            hash: OnceLock::new(),
-            container: std::borrow::Cow::Owned(b"shader-two".to_vec()),
-            inputs: OnceLock::new(),
-            twin: None,
-            module: None,
-        });
-        bw.note([1u8; 16], &[Arc::clone(&s1), Arc::clone(&s2)]);
-        // Duplicate key ignored; new key appended in first-use order.
-        bw.note([1u8; 16], &[Arc::clone(&s1)]);
-        bw.note([2u8; 16], &[Arc::clone(&s2)]);
-        bw.flush();
-
-        let mut book = Book::open(&dir);
-        assert_eq!(book.shaders(), 2);
-        assert_eq!(
-            book.keys(),
-            vec![
-                "01010101010101010101010101010101",
-                "02020202020202020202020202020202",
-            ]
-        );
-        let mut order = Vec::new();
-        book.for_each(|_, r| {
-            order.push(r.key.clone());
-            true
-        });
-        assert_eq!(order.len(), 2);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn hash16_hex_and_skip_rt_toggle() {
-        let mut h = [0u8; 32];
-        h[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
-        assert_eq!(hash16_hex(&h), "0123456789abcdef");
-
-        assert!(skip_rt_enabled_from(None));
-        assert!(skip_rt_enabled_from(Some("")));
-        assert!(skip_rt_enabled_from(Some("1")));
-        assert!(!skip_rt_enabled_from(Some("0")));
-        assert!(!skip_rt_enabled_from(Some("off")));
-        assert!(!skip_rt_enabled_from(Some("FALSE")));
-
-        // Non-compute stages, RT-enabled, and skip-RT-disabled never skip.
-        assert!(!should_skip_rt_shader(0, "0123456789abcdef", false, true));
-        assert!(!should_skip_rt_shader(5, "0123456789abcdef", true, true));
-        assert!(!should_skip_rt_shader(5, "0123456789abcdef", false, false));
-    }
-
-    #[test]
-    fn in_world_and_max_container_toggles() {
-        assert!(!in_world_enabled_from(None));
-        assert!(!in_world_enabled_from(Some("")));
-        assert!(!in_world_enabled_from(Some("0")));
-        assert!(!in_world_enabled_from(Some("false")));
-        assert!(in_world_enabled_from(Some("1")));
-        assert!(in_world_enabled_from(Some(" on ")));
-        assert!(in_world_enabled_from(Some("TRUE")));
-
-        assert_eq!(max_container_bytes_from(None), 256 * 1024);
-        assert_eq!(max_container_bytes_from(Some("")), 256 * 1024);
-        assert_eq!(max_container_bytes_from(Some("bogus")), 256 * 1024);
-        assert_eq!(max_container_bytes_from(Some("0")), 0);
-        assert_eq!(max_container_bytes_from(Some(" 512 ")), 512 * 1024);
-
-        assert!(!should_skip_large(1024 * 1024, 0), "0 disables cap");
-        assert!(!should_skip_large(256 * 1024, 256 * 1024), "exact limit allowed");
-        assert!(should_skip_large(256 * 1024 + 1, 256 * 1024), "over limit skipped");
-    }
-}
+#[path = "warm_book_tests.rs"]
+mod tests;

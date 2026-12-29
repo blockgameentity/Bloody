@@ -100,28 +100,34 @@ pub(super) fn create_from(
             owned.and_then(|handles| create_with_handles(device, shared, None, handles, p_next, make))
         }
         Some(shelf) => {
-            let ids = share::ids(&binaries);
-            if ids.iter().all(Option::is_none) {
-                // No shareable driver dictionaries in this entry (the common case under
-                // `__GL_SHADER_DISK_CACHE=0`): drop the binary bytes before creating the pipeline.
+            if share::boot_warm_fast() && !share::any_at_least_min(&binaries) {
                 let owned = make_binaries_all(device, shared, &mut binaries);
                 drop(binaries);
                 owned.and_then(|handles| create_with_handles(device, shared, None, handles, p_next, make))
             } else {
-                share::with_fallback(Some(shelf), |shelf| {
-                    let (handles, owned, used) = match shelf {
-                        Some(shelf) => match shelf.assemble(&ids, |missing| make_binaries(device, shared, &mut binaries, missing)) {
-                            Ok(set) => (Some(set.handles), set.owned, set.shared),
-                            Err(why) => return (Err(why), true),
-                        },
-                        None => match make_binaries_all(device, shared, &mut binaries) {
-                            Ok(all) => (None, all, false),
-                            Err(why) => return (Err(why), false),
-                        },
-                    };
-                    let made = create_with_handles(device, shared, handles.as_deref(), owned, p_next, make);
-                    (made, used)
-                })
+                let ids = share::ids(&binaries);
+                if ids.iter().all(Option::is_none) {
+                    // No shareable driver dictionaries in this entry (the common case under
+                    // `__GL_SHADER_DISK_CACHE=0`): drop the binary bytes before creating the pipeline.
+                    let owned = make_binaries_all(device, shared, &mut binaries);
+                    drop(binaries);
+                    owned.and_then(|handles| create_with_handles(device, shared, None, handles, p_next, make))
+                } else {
+                    share::with_fallback(Some(shelf), |shelf| {
+                        let (handles, owned, used) = match shelf {
+                            Some(shelf) => match shelf.assemble(&ids, |missing| make_binaries(device, shared, &mut binaries, missing)) {
+                                Ok(set) => (Some(set.handles), set.owned, set.shared),
+                                Err(why) => return (Err(why), true),
+                            },
+                            None => match make_binaries_all(device, shared, &mut binaries) {
+                                Ok(all) => (None, all, false),
+                                Err(why) => return (Err(why), false),
+                            },
+                        };
+                        let made = create_with_handles(device, shared, handles.as_deref(), owned, p_next, make);
+                        (made, used)
+                    })
+                }
             }
         }
     };
