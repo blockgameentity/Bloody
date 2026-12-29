@@ -97,8 +97,19 @@ pub(crate) fn pool_batch_sort_key(v3: bool, prio: bool, len: u64, start: u64) ->
 /// Returns `(final_until, frames_saved)`. Never shortens below `cause_hold`.
 #[inline]
 pub(crate) fn cap_until_hold(planned: u64, cause_hold: u64) -> (u64, u64) {
+    let extra = if super::vram_shadow::args::split::enabled() {
+        super::vram_shadow::args::split::SPLIT_EXTRA_HOLD_CAP
+    } else {
+        EXTRA_HOLD_CAP
+    };
+    cap_until_hold_with(planned, cause_hold, extra)
+}
+
+/// Pure helper for [`cap_until_hold`] with an explicit extra-hold cap.
+#[inline]
+pub(crate) fn cap_until_hold_with(planned: u64, cause_hold: u64, extra_cap: u64) -> (u64, u64) {
     let cap = cause_hold
-        .saturating_add(EXTRA_HOLD_CAP)
+        .saturating_add(extra_cap)
         .checked_next_multiple_of(FINE_GRID)
         .unwrap_or(u64::MAX);
     let capped = planned.min(cap).max(cause_hold);
@@ -232,7 +243,11 @@ pub(crate) fn note_args_view(address: u64, len: u64) {
     if !enabled() || len == 0 {
         return;
     }
-    if super::vram_tiles::written::args::overlaps_bytes(address, len) {
+    let overlaps = super::vram_tiles::written::args::overlaps_bytes(address, len);
+    if super::vram_shadow::args::split::enabled() {
+        super::vram_shadow::args::split::note_args_view_classification(overlaps);
+    }
+    if overlaps {
         C_ARGS_OVERLAP_V.fetch_add(1, Relaxed);
         C_ARGS_OVERLAP_B.fetch_add(len, Relaxed);
     } else {

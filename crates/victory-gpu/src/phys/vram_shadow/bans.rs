@@ -110,34 +110,160 @@ pub(super) fn cooldown_ms(kind: Kind, strikes: u32, retry: bool, base: u64, max:
     Some(base.saturating_mul(GROWTH.saturating_pow(strikes.saturating_sub(1))))
 }
 
+/// Faster cool-down curve under `VICTORY_ARGS_SHADOW_SPLIT=1`:
+/// - `Kind::Hard`, `!retry`, or `strikes >= max`: still `None` (permanent).
+/// - `Kind::Soft`: strike 1 = `SPLIT_SOFT_BASE_MS` (or `SPLIT_GPU_ARGS_BASE_MS` for never-CPU-touched
+///   indirect-args ranges), strike 2 = `base`, strike 3 = `base * 4`.
+/// - `Kind::Store`: keeps `weight = 2` (so 2nd store is still permanent at strike 4), while
+///   shortening the first isolated store cooldown from `base * 4` (16 s) to `base` (4 s).
+pub(super) fn split_cooldown_ms(kind: Kind, strikes: u32, retry: bool, base: u64, max: u32, gpu_only_args: bool) -> Option<u64> {
+    if kind == Kind::Hard || !retry || strikes >= max {
+        return None;
+    }
+    match kind {
+        Kind::Soft if strikes <= 1 => {
+            let cap = if gpu_only_args {
+                super::args::split::SPLIT_GPU_ARGS_BASE_MS
+            } else {
+                super::args::split::SPLIT_SOFT_BASE_MS
+            };
+            Some(base.min(cap).max(1))
+        }
+        Kind::Soft => Some(base.saturating_mul(GROWTH.saturating_pow(strikes.saturating_sub(2)))),
+        Kind::Store if strikes <= 2 => Some(base.max(1)),
+        Kind::Store => Some(base.saturating_mul(GROWTH.saturating_pow(strikes.saturating_sub(2)))),
+        Kind::Hard => None,
+    }
+}
+
 impl Bans {
     /// Bans `[start, end)` at `now` (ms). A range overlapping an earlier ban takes its strikes along.
     pub(super) fn add(&mut self, start: u64, end: u64, kind: Kind, now: u64) {
-        self.add_with(start, end, kind, now, retry_enabled(), base_ms(), max_strikes());
+        let split = super::args::split::enabled();
+        let gpu_only = split && kind == Kind::Soft && super::args::split::is_gpu_only_args(start, end, now);
+        if split && kind != Kind::Soft {
+            super::args::split::mark_cpu_touched(start, end);
+        }
+        self.add_with_split(start, end, kind, now, retry_enabled(), base_ms(), max_strikes(), split, gpu_only);
     }
 
+    #[cfg(test)]
     pub(super) fn add_with(&mut self, start: u64, end: u64, kind: Kind, now: u64, retry: bool, base: u64, max: u32) {
+        self.add_with_split(start, end, kind, now, retry, base, max, false, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn add_with_split(
+        &mut self,
+        start: u64,
+        end: u64,
+        kind: Kind,
+        now: u64,
+        retry: bool,
+        base: u64,
+        max: u32,
+        split: bool,
+        gpu_only_args: bool,
+    ) {
+        if start >= end {
+            return;
+        }
         let w = kind.weight();
-        let (mut lo, mut hi, mut strikes, mut forever) = (start, end, w, false);
+        if !split {
+            let (mut lo, mut hi, mut strikes, mut forever) = (start, end, w, false);
+            self.list.retain(|b| {
+                if b.start < end && start < b.end {
+                    strikes = strikes.max(b.strikes + w);
+                    forever |= b.until == u64::MAX;
+                    lo = lo.min(b.start);
+                    hi = hi.max(b.end);
+                    false
+                } else {
+                    true
+                }
+            });
+            let until = if forever { u64::MAX } else { cooldown_ms(kind, strikes, retry, base, max).map_or(u64::MAX, |ms| now.saturating_add(ms)) };
+            self.push_bounded(Ban { start: lo, end: hi, at: now, strikes, until, used: false }, now);
+            return;
+        }
+        // Split mode: isolate overlapping wings instead of widening bans across neighbors,
+        // decay expired non-Hard strikes after a quiet window, and preserve Hard bans intact.
+        if self.list.iter().any(|b| b.until == u64::MAX && b.start <= start && end <= b.end) {
+            return;
+        }
+        let mut remainders: Vec<Ban> = Vec::new();
+        let mut hard_spans: Vec<(u64, u64)> = Vec::new();
+        let mut strikes = w;
+        let quiet_ms = super::args::split::SPLIT_DECAY_QUIET_MS;
         self.list.retain(|b| {
-            if b.start < end && start < b.end {
-                strikes = strikes.max(b.strikes + w);
-                forever |= b.until == u64::MAX;
-                lo = lo.min(b.start);
-                hi = hi.max(b.end);
-                false
-            } else {
-                true
+            if !(b.start < end && start < b.end) {
+                return true;
             }
+            if b.until == u64::MAX {
+                if kind == Kind::Hard {
+                    return false;
+                }
+                hard_spans.push((b.start.max(start), b.end.min(end)));
+                return true;
+            }
+            let b_strikes = if b.until <= now && now.saturating_sub(b.until) >= quiet_ms && b.strikes > 0 {
+                super::args::split::note_ban_strike_decayed();
+                b.strikes - 1
+            } else {
+                b.strikes
+            };
+            strikes = strikes.max(b_strikes + w);
+            if b.start < start {
+                remainders.push(Ban { start: b.start, end: start, ..*b });
+            }
+            if b.end > end {
+                remainders.push(Ban { start: end, end: b.end, ..*b });
+            }
+            false
         });
-        let until = if forever { u64::MAX } else { cooldown_ms(kind, strikes, retry, base, max).map_or(u64::MAX, |ms| now.saturating_add(ms)) };
+        let cd = split_cooldown_ms(kind, strikes, retry, base, max, gpu_only_args);
+        if cd.is_some() && kind != Kind::Hard {
+            super::args::split::note_ban_fast_cooldown();
+        }
+        let until = cd.map_or(u64::MAX, |ms| now.saturating_add(ms));
+        // Carve out any existing Hard overlap so a Hard ban is never softened or widened onto neighbors.
+        let mut new_spans = vec![(start, end)];
+        for (h0, h1) in hard_spans {
+            let mut next = Vec::with_capacity(new_spans.len() + 1);
+            for (s0, s1) in new_spans {
+                if h1 <= s0 || s1 <= h0 {
+                    next.push((s0, s1));
+                } else {
+                    if s0 < h0 {
+                        next.push((s0, h0));
+                    }
+                    if h1 < s1 {
+                        next.push((h1, s1));
+                    }
+                }
+            }
+            new_spans = next;
+        }
+        let split_count = remainders.len() as u64;
+        for r in remainders {
+            self.push_bounded(r, now);
+        }
+        if split_count != 0 {
+            super::args::split::note_ban_split_remainders(split_count);
+        }
+        for (s0, s1) in new_spans {
+            self.push_bounded(Ban { start: s0, end: s1, at: now, strikes, until, used: false }, now);
+        }
+    }
+
+    fn push_bounded(&mut self, ban: Ban, now: u64) {
         if self.list.len() >= KEEP {
             // The oldest lifted one goes; a ban that still blocks stays.
             if let Some(i) = self.list.iter().position(|b| b.until <= now) {
                 self.list.swap_remove(i);
             }
         }
-        self.list.push(Ban { start: lo, end: hi, at: now, strikes, until, used: false });
+        self.list.push(ban);
     }
 
     /// Whether a ban blocks `[start, end)` at `now`. A lifted one stays on the books (its strikes).

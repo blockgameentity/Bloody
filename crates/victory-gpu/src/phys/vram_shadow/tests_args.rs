@@ -209,3 +209,26 @@ fn a_place_that_means_other_memory_now_is_not_turned_to_the_shadow() {
     assert_eq!(place(&c[1], 0), Some((0xc20, 0x2020)));
     assert_eq!(place(&c[2], 0), Some((8, 0x2000)), "the one still meant is repaired");
 }
+
+#[test]
+fn args_split_mode_does_not_seal_non_args_place_notes_and_tracks_exact_args() {
+    let _serial = crate::test_serial::lock();
+    split::test_reset();
+    split::set_test_override(Some(true));
+    let at = 0x6c30_0000_0000;
+    let moved = looked_at(at);
+    // Only a copy/IB place note (`args == 0`): split mode must NOT force a seal.
+    note_place((0xc30, 0), at, 4096);
+    assert!(!inside(at, 4096), "non-args place note must not force sealed move when split is on");
+    // Now add an indirect-args note overlapping [at + 0x100, at + 0x10c).
+    note((0xc30, 0x100), at + 0x100, 12, 0, 1);
+    assert!(inside(at, 4096));
+    assert_eq!(split::classify_range(at + 0x1000, 4096), split::Overlap::PageMateDisjoint);
+    assert_eq!(split::classify_range(at + 0x100, 12), split::Overlap::ExactArgs);
+    // Legacy mode still seals on any entry in NOTES.
+    split::set_test_override(Some(false));
+    assert!(inside(at, 4096));
+    drop(moved);
+    split::set_test_override(None);
+    split::test_reset();
+}

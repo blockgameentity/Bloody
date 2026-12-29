@@ -39,7 +39,17 @@ fn cap_until_hold_bounds_excess_without_shortening_cause_hold() {
     // Never shortens below cause_hold (prevents fallback_demote storm).
     assert_eq!(cap_until_hold(100, 160), (160, 0));
     // Non-grid cause_hold rounds cap up to FINE_GRID (16).
-    assert_eq!(cap_until_hold(500, 101), (176, 324));
+    assert_eq!(cap_until_hold_with(500, 101, EXTRA_HOLD_CAP), (176, 324));
+    // With args_split active, extra cap tightens to 16 frames, never below cause_hold.
+    assert_eq!(cap_until_hold_with(500, 160, 16), (176, 324));
+    assert_eq!(cap_until_hold_with(100, 160, 16), (160, 0));
+
+    let _serial = crate::test_serial::lock();
+    super::super::vram_shadow::args::split::set_test_override(Some(true));
+    assert_eq!(cap_until_hold(500, 160), (176, 324));
+    super::super::vram_shadow::args::split::set_test_override(Some(false));
+    assert_eq!(cap_until_hold(500, 160), (224, 276));
+    super::super::vram_shadow::args::split::set_test_override(None);
 }
 
 #[test]

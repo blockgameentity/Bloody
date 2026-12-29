@@ -206,8 +206,25 @@ pub(super) fn reconcile(sh: &Shadow) -> Outcome {
     if policy() == Policy::Adopt && taken >= cap {
         C_OVER_CAP.fetch_add(1, Relaxed);
     }
-    let equal = report(sh, &ch, adopt, max_runs);
-    C_EQUAL.fetch_add(equal, Relaxed);
+    let use_split = super::args::split::enabled();
+    if use_split {
+        for c in &ch {
+            super::args::split::note_edge_classification(sh.plan.start + c.off, c.now.len() as u64);
+        }
+    }
+    let d = report(sh, &ch, adopt, max_runs);
+    C_EQUAL.fetch_add(d.equal, Relaxed);
+    // Echo skip (VICTORY_ARGS_SHADOW_SPLIT=1): every changed host byte already equals the live
+    // shadow's VRAM byte bit-for-bit, so update the baseline without uploading or burning an adopt strike.
+    if use_split && policy() == Policy::Adopt && d.bytes > 0 && !d.unread && d.equal == d.bytes && super::args::split::allow_edge_echo_skip(sh.id, d.bytes) {
+        let mut edges = sh.edges.lock();
+        for c in ch {
+            if let Some((_, b)) = edges.iter_mut().find(|(o, _)| *o == c.off) {
+                *b = c.now;
+            }
+        }
+        return Outcome::Adopted;
+    }
     let Some(patch) = patch.filter(|_| adopt) else {
         C_HOME.fetch_add(1, Relaxed);
         return Outcome::Home;
@@ -244,6 +261,7 @@ pub(super) struct Diff {
     pub runs: usize,
     pub bytes: u64,
     pub equal: u64,
+    pub unread: bool,
     pub first: Option<(u64, String, String)>,
 }
 
@@ -270,6 +288,9 @@ pub(super) fn diff_max(ch: &[Change], max_runs: usize, mut read: impl FnMut(u64,
     for (c, start, end, runs) in spans {
         let mut dev = vec![0; end - start];
         let ok = result.runs <= max_runs && read(c.off + start as u64, &mut dev);
+        if !ok {
+            result.unread = true;
+        }
         for (off, n) in runs {
             let new = &c.now[off..off + n];
             let old = &dev[off - start..off - start + n];
@@ -289,14 +310,10 @@ pub(super) fn diff_max(ch: &[Change], max_runs: usize, mut read: impl FnMut(u64,
     result
 }
 
-fn report(sh: &Shadow, ch: &[Change], adopt: bool, max_runs: usize) -> u64 {
+fn report(sh: &Shadow, ch: &[Change], adopt: bool, max_runs: usize) -> Diff {
     let plan = sh.plan;
-    let Diff {
-        runs,
-        bytes,
-        equal,
-        first,
-    } = diff_max(ch, max_runs, |off, dev| sh.buf.read(off, dev).is_ok());
+    let d = diff_max(ch, max_runs, |off, dev| sh.buf.read(off, dev).is_ok());
+    let Diff { runs, bytes, equal, ref first, .. } = d;
     let head = ch.iter().any(|c| c.off == 0);
     let tail = ch.iter().any(|c| c.off != 0);
     if head {
@@ -316,7 +333,7 @@ fn report(sh: &Shadow, ch: &[Change], adopt: bool, max_runs: usize) -> u64 {
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
     if SAID.fetch_add(1, Relaxed) < MAX_LINES {
-        let (at, new, shadow) = first.unwrap_or((0, String::new(), String::new()));
+        let (at, new, shadow) = first.clone().unwrap_or((0, String::new(), String::new()));
         tracing::info!(
             start = format_args!("{:#x}", plan.start),
             len = plan.len(),
@@ -337,5 +354,5 @@ fn report(sh: &Shadow, ch: &[Change], adopt: bool, max_runs: usize) -> u64 {
             "VICTORY_VRAM_SHADOW: edge bytes changed in the host copy"
         );
     }
-    equal
+    d
 }

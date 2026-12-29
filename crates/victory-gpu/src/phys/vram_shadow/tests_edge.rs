@@ -355,3 +355,25 @@ fn an_adopted_rewrite_keeps_the_bytes_the_way_home_keeps() {
         assert_eq!(adopted, home);
     }
 }
+
+#[test]
+fn diff_max_marks_unread_when_shadow_read_fails_and_clear_when_all_bytes_match() {
+    let ch = [Change { off: 0x10, base: vec![0xe0, 0xe1, 0xe2], now: vec![0x08, 0xe1, 0x1f] }];
+    let echo = super::edge::diff_max(&ch, MAX_RUNS, |_, buf| {
+        buf.copy_from_slice(&[0x08, 0xaa, 0x1f]);
+        true
+    });
+    assert!(!echo.unread);
+    assert_eq!((echo.bytes, echo.equal), (2, 2));
+
+    let failed = super::edge::diff_max(&ch, MAX_RUNS, |_, _| false);
+    assert!(failed.unread);
+    assert_eq!((failed.bytes, failed.equal), (2, 0));
+
+    let diff = super::edge::diff_max(&ch, MAX_RUNS, |_, buf| {
+        buf.copy_from_slice(&[0x08, 0xaa, 0x77]);
+        true
+    });
+    assert!(!diff.unread);
+    assert_eq!((diff.bytes, diff.equal), (2, 1));
+}

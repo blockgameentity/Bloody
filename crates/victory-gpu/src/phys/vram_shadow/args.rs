@@ -31,6 +31,9 @@ use super::places::{place, set_place, size};
 use super::plan::Cover;
 use super::{PUBLISHED, bans, counters, shadow};
 
+#[path = "args_split.rs"]
+pub(crate) mod split;
+
 /// Places kept. A frame has a few thousand argument records, few of them in a watched range.
 const MOST: usize = 1 << 14;
 /// The notes go this long after the last one: longer than a list waits for its issue.
@@ -113,7 +116,11 @@ fn note_all(place: Place, address: u64, len: u64, stride: u64, count: u32, args:
         }
         SLOTS.enter(key, old.map(|n| n.address), at);
         let before = old.filter(|n| n.address == at).map_or(0, |n| n.args);
-        notes.insert(key, Noted { address: at, args: before.max(if args { len } else { 0 }) });
+        let note_len = before.max(if args { len } else { 0 });
+        notes.insert(key, Noted { address: at, args: note_len });
+        if args && split::enabled() {
+            split::note_args_range(at, len, bans::now_ms());
+        }
         noted += 1;
     }
     if noted != 0 {
@@ -126,7 +133,20 @@ fn note_all(place: Place, address: u64, len: u64, stride: u64, count: u32, args:
 
 /// Whether a recorded command reads arguments in `[start, start + len)`: its move is sealed.
 pub(super) fn inside(start: u64, len: u64) -> bool {
-    ANY.load(Relaxed) && NOTES.read().as_ref().is_some_and(|n| n.values().any(|n| n.address >= start && n.address < start + len))
+    if !ANY.load(Relaxed) {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let use_split = split::enabled();
+    NOTES.read().as_ref().is_some_and(|n| {
+        n.values().any(|n| {
+            if use_split {
+                split::seal_needed(start, end, n.address, n.args)
+            } else {
+                n.address >= start && n.address < end
+            }
+        })
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +192,9 @@ fn find(streams: &[Stream], notes: &FxHashMap<Place, Noted>, wide: bool) -> Name
                 // Several commands may name one place, each for a length of its own.
                 let len = size(c).unwrap_or(note.args);
                 if len != 0 {
+                    if split::enabled() {
+                        split::note_named_kind(note.args != 0);
+                    }
                     out.push(Use { stream, command, which, range: (note.address, len) });
                 }
             }
@@ -251,6 +274,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in [("noted", &NOTED), ("named", &NAMED), ("repaired", &REPAIRED), ("full", &FULL)] {
         out.push((format!("vram_shadow.args.{n}"), v.load(Relaxed)));
     }
+    split::counts(out);
 }
 
 #[cfg(test)]

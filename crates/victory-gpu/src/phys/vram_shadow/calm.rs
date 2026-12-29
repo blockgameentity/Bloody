@@ -11,6 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use super::args::split;
 use super::{gpu_wait, seal};
 
 /// A GPU that finishes what it has within this is not deep in work.
@@ -25,7 +26,17 @@ static GIVEN_UP: AtomicU64 = AtomicU64::new(0);
 /// `false`: a submission is still between its repair and its issue; a seal would only hold the others for it.
 pub(super) fn wait() -> bool {
     let began = Instant::now();
-    let (clear, calm) = search(CALM, MOST, seal::passed, gpu_wait::issued_done);
+    let use_split = split::enabled();
+    let (calm_limit, most_limit) = if use_split {
+        let (c, m, _) = split::current_calm_budget();
+        (Duration::from_millis(c), Duration::from_millis(m))
+    } else {
+        (CALM, MOST)
+    };
+    let (clear, calm) = search(calm_limit, most_limit, seal::passed, gpu_wait::issued_done);
+    if use_split {
+        split::record_calm_outcome(clear, calm);
+    }
     WAITS.fetch_add(1, Relaxed);
     US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     GIVEN_UP.fetch_add(u64::from(!calm), Relaxed);
