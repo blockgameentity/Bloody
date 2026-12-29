@@ -163,7 +163,7 @@ pub(super) fn record_with(
         _ => (sw, sh),
     };
     let rect = (at.0, at.1, dw.min(subs.1.width.saturating_sub(at.0)), dh.min(subs.1.height.saturating_sub(at.1)));
-    super::bake_witness::copied(list, to_key as This, memory, from_key as This, subs.1.mip, rect);
+    super::bake_witness::copied(list, to_key as This, memory, from_key as This, region.to_sub.0, rect);
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;

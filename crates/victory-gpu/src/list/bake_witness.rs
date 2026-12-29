@@ -232,7 +232,13 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     if block.is_none_or(|b| (b.0, b.1) == (1, 1)) {
         return;
     }
-    let (matched_program, targets) = super::bake::compressed_for(list, s.format, level == 0);
+    let with_tables = level == 0 || (level == 1 && (rect.0, rect.1) == (0, 0));
+    let (matched_program, mut targets) = super::bake::compressed_for(list, s.format, with_tables);
+    // Deduplicate root-table target keys while preserving order: duplicate
+    // entries previously broke `pair::source_of` (18/127 level-0 copies in w6)
+    // and queued redundant `target` readbacks.
+    let mut seen_targets = FxHashSet::default();
+    targets.retain(|&t| seen_targets.insert(t));
     let program = match matched_program.or_else(|| super::bake::last(list).map(|(p, _)| p)) {
         Some(program) => program,
         // A level taken over from a baked texture into its next version.
@@ -247,11 +253,13 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     if let Some((target, t, at)) = source {
         read_paired(stream, target, t, at, Some(rect), pair::BESIDE, program, id);
     }
-    for target in targets {
-        if let Some(t) = shown(target)
-            && let Some(at) = target_level(&t, s.size, rect)
-        {
-            read(stream, target, t, at, None, "target", program);
+    if level == 0 {
+        for target in targets {
+            if let Some(t) = shown(target)
+                && let Some(at) = target_level(&t, s.size, rect)
+            {
+                read(stream, target, t, at, None, "target", program);
+            }
         }
     }
     drop(recorded);

@@ -135,10 +135,66 @@ pub(crate) fn mismatches(outputs: &[(u32, Kind)], color: &[i32]) -> Vec<(u32, Ki
 
 static CHECKED: AtomicU64 = AtomicU64::new(0);
 static MISMATCH: AtomicU64 = AtomicU64::new(0);
+static REWRITTEN: AtomicU64 = AtomicU64::new(0);
+static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("output_kinds.checked".to_owned(), CHECKED.load(Ordering::Relaxed)));
     out.push(("output_kinds.mismatch".to_owned(), MISMATCH.load(Ordering::Relaxed)));
+    out.push(("output_kinds.rewritten".to_owned(), REWRITTEN.load(Ordering::Relaxed)));
+    out.push(("output_kinds.refused".to_owned(), REFUSED.load(Ordering::Relaxed)));
+}
+
+fn rewrite_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OUTPUT_KINDS_REWRITE").is_none_or(|v| v != "0"))
+}
+
+/// Rewrites `spirv` so every attached fragment output matches its attachment's
+/// numeric class in `color` via `OpBitcast` (`VICTORY_OUTPUT_KINDS_REWRITE=0`
+/// disables). Returns `None` when disabled, when nothing mismatches, or when
+/// the rewrite refuses the module (counted in `output_kinds.refused` and warned).
+pub(crate) fn rewrite_module(hash: &str, spirv: &[u8], color: &[i32]) -> Option<Vec<u8>> {
+    if !rewrite_enabled() {
+        return None;
+    }
+    rewrite_module_with(hash, spirv, color, true)
+}
+
+fn rewrite_module_with(hash: &str, spirv: &[u8], color: &[i32], enabled: bool) -> Option<Vec<u8>> {
+    if !enabled {
+        return None;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    match rewrite::match_attachments(spirv, color) {
+        Ok(Some(out)) => {
+            let n = REWRITTEN.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::info!(
+                    hash,
+                    n,
+                    ?color,
+                    "output_kinds: rewrote mismatching fragment output(s) via OpBitcast to match attachment class"
+                );
+            }
+            Some(out)
+        }
+        Ok(None) => None,
+        Err(why) => {
+            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 16 || n.is_power_of_two() {
+                tracing::warn!(
+                    hash,
+                    n,
+                    ?color,
+                    %why,
+                    "output_kinds: refused to rewrite mismatching fragment output(s)"
+                );
+            }
+            None
+        }
+    }
 }
 
 /// Pixel shader hash -> its outputs, read once ([`note`]).
@@ -191,6 +247,9 @@ fn check_kinds(hash: &str, kinds: &[(u32, Kind)], color: &[i32]) {
         }
     }
 }
+
+#[path = "output_kinds_rewrite.rs"]
+pub(crate) mod rewrite;
 
 #[cfg(test)]
 #[path = "output_kinds_tests.rs"]

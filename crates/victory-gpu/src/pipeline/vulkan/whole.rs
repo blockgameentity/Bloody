@@ -136,6 +136,15 @@ pub(super) fn build(
         // `VICTORY_SPIRV_OVERRIDE=dir`: a hand-edited `<stage>-<hash>.spv` there replaces the module
         // (edit a dumped `.spvasm`, `spirv-as` it, see what the picture does).
         let spirv = crate::pipeline::spirv_override::apply(shader.stage, &hash.to_string(), &spirv);
+        // Align mismatching fragment output classes (e.g. Float -> Uint on VfxVBuffer [107])
+        // via OpBitcast before creating the shader module (`VICTORY_OUTPUT_KINDS_REWRITE=0` disables).
+        let spirv = match (stage == 1)
+            .then(|| crate::pipeline::output_kinds::rewrite_module(hash, &spirv, color))
+            .flatten()
+        {
+            Some(rewritten) => std::borrow::Cow::Owned(rewritten),
+            None => spirv,
+        };
         if stage == 1 {
             // Its outputs against the attachment formats (`crate::pipeline::output_kinds`).
             crate::pipeline::output_kinds::check_module(hash, &spirv, color);

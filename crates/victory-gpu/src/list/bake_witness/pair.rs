@@ -37,7 +37,8 @@ pub(super) fn next() -> u64 {
     NEXT.fetch_add(1, Relaxed)
 }
 
-/// The one target, and its level, that a copy over all of level 0 of a texture of `size` was made from.
+/// The one target, and its level, that a whole-mip copy into `level` of a texture of `size`
+/// was made from. Duplicate entries for the same target key count as one target.
 pub(super) fn source(
     level: u32,
     rect: (u32, u32, u32, u32),
@@ -53,15 +54,22 @@ fn source_of(
     size: (u32, u32),
     targets: impl Iterator<Item = (usize, Shown)>,
 ) -> Option<(usize, Shown, u32)> {
-    if level != 0 || (rect.0, rect.1) != (0, 0) || rect.2 < size.0 || rect.3 < size.1 {
+    let mip_size = ((size.0 >> level).max(1), (size.1 >> level).max(1));
+    if (rect.0, rect.1) != (0, 0) || rect.2 < mip_size.0 || rect.3 < mip_size.1 {
         return None;
     }
-    let mut fit = targets.filter_map(|(key, t)| {
-        let at = (0..t.mips).find(|&l| ((t.size.0 >> l).max(1), (t.size.1 >> l).max(1)) == size)?;
-        Some((key, t, at))
-    });
-    let one = fit.next()?;
-    fit.next().is_none().then_some(one)
+    let mut one: Option<(usize, Shown, u32)> = None;
+    for (key, t) in targets {
+        let Some(at) = (0..t.mips).find(|&l| ((t.size.0 >> l).max(1), (t.size.1 >> l).max(1)) == mip_size) else {
+            continue;
+        };
+        match one {
+            None => one = Some((key, t, at)),
+            Some((prev, _, _)) if prev == key => {}
+            Some(_) => return None,
+        }
+    }
+    one
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +108,7 @@ pub(super) fn judged(r: &Read, held: Held) {
         Verdict::Lost => {
             if LOST.fetch_add(1, Relaxed) < super::LINES {
                 tracing::warn!(
-                    last = r.what, key = format_args!("{:#x}", r.key), frame = r.frame, program = r.program, image = ?r.shown, ?copy,
+                    last = r.what, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program, image = ?r.shown, ?copy,
                     "a copy holds none of its target's picture"
                 );
             }
@@ -135,9 +143,12 @@ mod tests {
             source_of(level, rect, (256, 256), targets.iter().copied()).map(|(key, _, l)| (key, l))
         };
         assert_eq!(at(0, whole, &[(5, big), (6, small)]), Some((5, 3)));
+        assert_eq!(at(0, whole, &[(5, big), (5, big)]), Some((5, 3)), "duplicate target keys count once");
         assert_eq!(at(0, whole, &[(5, big), (7, big)]), None, "either may be it");
         assert_eq!(at(0, whole, &[(6, small)]), None);
-        assert_eq!(at(1, whole, &[(5, big)]), None);
+        assert_eq!(at(1, (0, 0, 128, 128), &[(5, big), (6, small)]), Some((5, 4)), "full mip-1 copy pairs with matching target mip");
+        assert_eq!(at(1, whole, &[(5, big)]), Some((5, 4)));
+        assert_eq!(at(1, (0, 0, 64, 128), &[(5, big)]), None, "partial mip-1 copy is skipped");
         assert_eq!(at(0, (128, 0, 128, 256), &[(5, big)]), None, "a cell of an atlas");
     }
 }

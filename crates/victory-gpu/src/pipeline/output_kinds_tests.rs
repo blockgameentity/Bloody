@@ -169,3 +169,215 @@ fn check_counts() {
     assert_eq!(CHECKED.load(Ordering::Relaxed), checked + 1);
     assert_eq!(MISMATCH.load(Ordering::Relaxed), mismatch + 1);
 }
+
+fn assert_spirv_valid(spirv: &[u8]) {
+    use victory_spirv_emit::validate::{Validity, validate_subprocess};
+    if let Validity::Invalid(why) = validate_subprocess(spirv) {
+        let dis = victory_spirv_emit::disasm::disassemble_spv(spirv).unwrap_or_default();
+        panic!("spirv-val refused rewritten module: {why}\n{dis}");
+    }
+}
+
+#[test]
+fn rewrite_float_mrt0_to_rgba32_uint_matches_vfx_vbuffer() {
+    let plain = module(None);
+    assert_spirv_valid(&plain);
+    let color = [Format::R32G32B32A32_UINT.as_raw()];
+    assert_eq!(mismatches(&outputs(&plain), &color), [(0, Kind::Float, 107)]);
+
+    let rewritten = rewrite::match_attachments(&plain, &color)
+        .expect("rewrite ok")
+        .expect("module changed");
+    assert_spirv_valid(&rewritten);
+    assert_eq!(outputs(&rewritten), [(0, Kind::Uint), (1, Kind::Float)]);
+    assert!(mismatches(&outputs(&rewritten), &color).is_empty());
+    // Idempotent once aligned.
+    assert!(rewrite::match_attachments(&rewritten, &color).expect("ok").is_none());
+}
+
+#[test]
+fn rewrite_handles_mixed_uint_sint_and_float_targets() {
+    let plain = module(Some(tl_psv()));
+    assert_spirv_valid(&plain);
+    // Flip Location 0 (Float -> Sint) and Location 1 (Uint -> Float).
+    let color = [Format::R32G32B32A32_SINT.as_raw(), HDR];
+    let rewritten = rewrite::match_attachments(&plain, &color)
+        .expect("rewrite ok")
+        .expect("module changed");
+    assert_spirv_valid(&rewritten);
+    assert_eq!(outputs(&rewritten), [(0, Kind::Sint), (1, Kind::Float)]);
+    assert!(mismatches(&outputs(&rewritten), &color).is_empty());
+}
+
+#[test]
+fn rewrite_is_noop_when_all_attachments_match() {
+    let plain = module(Some(tl_psv()));
+    assert!(
+        rewrite::match_attachments(&plain, &[HDR, TILE_BITS])
+            .expect("ok")
+            .is_none()
+    );
+    // Non-fragment module is left alone.
+    let compute = victory_spirv_emit::module::Module::new(victory_spirv_emit::module::Stage::Compute)
+        .finish("main", |b, function| {
+            b.return_void();
+            b.end_function(function);
+        });
+    assert!(
+        rewrite::match_attachments(&compute, &[Format::R32G32B32A32_UINT.as_raw()])
+            .expect("ok")
+            .is_none()
+    );
+}
+
+#[test]
+fn rewrite_handles_six_mrt_gbuffer_shader_bound_to_uint_vbuffer() {
+    use victory_spirv_emit::module::{Module, Stage};
+    let mut m = Module::new(Stage::Pixel);
+    let v4 = m.f32_vecs[2];
+    let outs: Vec<_> = (0..6).map(|l| m.output_at(l, v4)).collect();
+    let plain = m.finish("main", |b, function| {
+        let f = b.float(32);
+        let v4 = b.vector(f, 4);
+        let c = b.constant_f32(0.5);
+        let val = b.composite_construct(v4, &[c, c, c, c]);
+        for o in &outs {
+            b.store(o.id, val);
+        }
+        b.return_void();
+        b.end_function(function);
+    });
+    assert_spirv_valid(&plain);
+    let vfx = [Format::R32G32B32A32_UINT.as_raw()];
+    let rewritten = rewrite::match_attachments(&plain, &vfx)
+        .expect("ok")
+        .expect("rewritten");
+    assert_spirv_valid(&rewritten);
+    let kinds = outputs(&rewritten);
+    assert_eq!(kinds[0], (0, Kind::Uint));
+    assert!(kinds[1..].iter().all(|&(_, k)| k == Kind::Float));
+    assert!(mismatches(&kinds, &vfx).is_empty());
+    let dis = victory_spirv_emit::disasm::disassemble_spv(&rewritten).expect("disasm");
+    assert_eq!(dis.matches("OpBitcast").count(), 1, "{dis}");
+}
+
+#[test]
+fn rewrite_handles_dual_source_both_outputs_at_location_zero() {
+    use victory_spirv_emit::module::{Module, Stage};
+    let mut m = Module::new(Stage::Pixel);
+    let v4 = m.f32_vecs[2];
+    let o0 = m.output_at(0, v4);
+    let o1 = m.output_at(1, v4);
+    let plain = m.finish("main", |b, function| {
+        let f = b.float(32);
+        let v4 = b.vector(f, 4);
+        let c = b.constant_f32(1.0);
+        let val = b.composite_construct(v4, &[c, c, c, c]);
+        b.store(o0.id, val);
+        b.store(o1.id, val);
+        b.return_void();
+        b.end_function(function);
+    });
+    let dual = super::super::dual_source_spirv::as_dual_source(&plain)
+        .expect("dual ok")
+        .expect("dual changed");
+    assert_spirv_valid(&dual);
+    let vfx = [Format::R32G32B32A32_UINT.as_raw()];
+    let rewritten = rewrite::match_attachments(&dual, &vfx)
+        .expect("ok")
+        .expect("rewritten");
+    assert_spirv_valid(&rewritten);
+    assert_eq!(outputs(&rewritten), [(0, Kind::Uint), (0, Kind::Uint)]);
+    assert!(mismatches(&outputs(&rewritten), &vfx).is_empty());
+}
+
+#[test]
+fn rewrite_respects_disabled_flag_and_tracks_counters() {
+    let plain = module(None);
+    let vfx = [Format::R32G32B32A32_UINT.as_raw()];
+    let before = REWRITTEN.load(Ordering::Relaxed);
+    assert!(rewrite_module_with("test-off", &plain, &vfx, false).is_none());
+    assert_eq!(REWRITTEN.load(Ordering::Relaxed), before);
+    let out = rewrite_module_with("test-on", &plain, &vfx, true).expect("rewritten");
+    assert_eq!(REWRITTEN.load(Ordering::Relaxed), before + 1);
+    assert_spirv_valid(&out);
+    assert!(mismatches(&outputs(&out), &vfx).is_empty());
+}
+
+#[test]
+fn rewrite_refuses_output_read_via_access_chain() {
+    use victory_spirv_emit::module::{Module, Stage};
+    let mut m = Module::new(Stage::Pixel);
+    let v4 = m.f32_vecs[2];
+    let out = m.output_at(0, v4);
+    let plain = m.finish("main", |b, function| {
+        let f = b.float(32);
+        let ptr_f = b.pointer(victory_spirv::enums::StorageClass::Output, f);
+        let i0 = b.constant_u32(0);
+        let elem = b.access_chain(ptr_f, out.id, &[i0]);
+        let c = b.constant_f32(1.0);
+        b.store(elem, c);
+        b.return_void();
+        b.end_function(function);
+    });
+    let err = rewrite::match_attachments(&plain, &[Format::R32G32B32A32_UINT.as_raw()])
+        .expect_err("must refuse derived pointer use");
+    assert!(err.contains("Location 0"), "{err}");
+}
+
+#[test]
+fn rewrite_real_wave6_cached_shaders_pass_spirv_val() {
+    let dir = std::path::Path::new(
+        "/home/desu/.cache/victory/cache/spirv-9245f62e0557bdcd-w32-fc788-sf7f-il-p98579a23ef8b7ace",
+    );
+    if !dir.is_dir() {
+        return;
+    }
+    let vfx = [Format::R32G32B32A32_UINT.as_raw()];
+    let gbuf = [
+        Format::R8G8B8A8_SRGB.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+        Format::R8G8B8A8_UNORM.as_raw(),
+    ];
+    let mut checked = 0usize;
+    for hash in ["3f751f85a5a195da", "98dc1d7a33e61b48", "397f35753ee1fd08"] {
+        let path = dir.join(&hash[..2]).join(format!("{hash}.zst"));
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(out) = std::process::Command::new("zstd").args(["-dc"]).arg(&path).output() else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let raw = out.stdout;
+        // Trim any trailing metadata after the SPIR-V instruction stream.
+        let mut at = 5usize;
+        let nwords = raw.len() / 4;
+        while at < nwords {
+            let hdr = word_at(&raw, at);
+            let wc = (hdr >> 16) as usize;
+            if wc == 0 || at + wc > nwords {
+                break;
+            }
+            at += wc;
+        }
+        let spirv = &raw[..at * 4];
+        assert_spirv_valid(spirv);
+        assert!(rewrite::match_attachments(spirv, &gbuf).expect("gbuf ok").is_none());
+        let rewritten = rewrite::match_attachments(spirv, &vfx)
+            .expect("vfx rewrite ok")
+            .expect("vfx changed");
+        assert_spirv_valid(&rewritten);
+        let kinds = outputs(&rewritten);
+        assert_eq!(kinds[0], (0, Kind::Uint), "{hash}");
+        assert!(kinds[1..].iter().all(|&(_, k)| k == Kind::Float), "{hash}");
+        assert!(mismatches(&kinds, &vfx).is_empty(), "{hash}");
+        checked += 1;
+    }
+    assert!(checked == 3 || checked == 0, "expected all 3 cached shaders or none, got {checked}");
+}

@@ -106,4 +106,10 @@ fn pair_source_runs_without_tex_prep_smooth_gate() {
     let helper = image(F::R32G32B32A32_SFLOAT, (2, 2), 1);
     let got = pair::source(0, (0, 0, 256, 256), (256, 256), [(1, rt), (2, helper)].into_iter());
     assert_eq!(got.map(|(k, _, lvl)| (k, lvl)), Some((1, 3)));
+    // Duplicate entries for the same target key still pair cleanly.
+    let dup = pair::source(0, (0, 0, 256, 256), (256, 256), [(1, rt), (1, rt)].into_iter());
+    assert_eq!(dup.map(|(k, _, lvl)| (k, lvl)), Some((1, 3)));
+    // Level 1 full-mip copy pairs against the matching half-resolution target mip.
+    let mip1 = pair::source(1, (0, 0, 128, 128), (256, 256), [(1, rt)].into_iter());
+    assert_eq!(mip1.map(|(k, _, lvl)| (k, lvl)), Some((1, 4)));
 }
