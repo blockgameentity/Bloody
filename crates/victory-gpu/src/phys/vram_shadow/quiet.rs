@@ -36,8 +36,11 @@ pub(super) fn enabled() -> bool {
     if let Some(on) = get(Live::ShadowNoteQuiet) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_NOTE_QUIET").is_some_and(|v| v == "1"))
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    match *ENV.get_or_init(|| std::env::var_os("VICTORY_SHADOW_NOTE_QUIET").map(|v| v == "1")) {
+        Some(v) => v,
+        None => super::knobs::promote_v4::enabled(),
+    }
 }
 
 /// How long "this note does nothing" holds; the smaller of two parts is the whole's.

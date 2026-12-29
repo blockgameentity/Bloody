@@ -227,19 +227,21 @@ fn insert(all: &[Watched], start: u64, end: u64, now: u64, keep_ms: u64, served:
         w.last = now;
         return Some(v);
     }
-    if v.len() >= WATCH_MOST {
+    let cap = super::knobs::promote_v4::watch_most(WATCH_MOST);
+    if v.len() >= cap {
         let mut old: Vec<(u64, u64, u64)> =
             v.iter().filter(|w| w.last.saturating_add(keep_ms) < now && !served(w.start, w.end - w.start)).map(|w| (w.last, w.start, w.end)).collect();
         old.sort_unstable();
-        old.truncate(WATCH_MOST / 4);
+        old.truncate(cap / 4);
         v.retain(|w| !old.contains(&(w.last, w.start, w.end)));
         EVICTED.fetch_add(old.len() as u64, Relaxed);
-        if v.len() >= WATCH_MOST {
+        if v.len() >= cap {
             return None;
         }
     }
     let at = v.partition_point(|w| (w.start, w.end) < (start, end));
     v.insert(at, Watched { start, end, since: now, last: now, lost: 0 });
+    super::knobs::promote_v4::note_watch_headroom_used(v.len(), WATCH_MOST);
     Some(v)
 }
 
@@ -348,11 +350,13 @@ fn with_large(all: &[Watched], start: u64, end: u64, now: u64) -> Option<Vec<Wat
         w.last = now;
         return Some(v);
     }
-    if v.len() >= LARGE_MOST {
+    let cap = super::knobs::promote_v4::large_most(LARGE_MOST);
+    if v.len() >= cap {
         return None;
     }
     let at = v.partition_point(|w| (w.start, w.end) < (start, end));
     v.insert(at, Watched { start, end, since: now, last: now, lost: 0 });
+    super::knobs::promote_v4::note_large_watch_headroom_used(v.len(), LARGE_MOST);
     Some(v)
 }
 

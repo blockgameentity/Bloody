@@ -85,7 +85,8 @@ impl Tries {
             (t.1, t.2) = (t.1 + 1, until(t.1));
             return;
         }
-        if self.0.len() >= TRIES_MOST {
+        let cap = super::knobs::promote_v4::large_tries_most(TRIES_MOST);
+        if self.0.len() >= cap {
             self.0.remove(0);
         }
         self.0.push((range, 1, until(0)));

@@ -72,7 +72,12 @@ pub(super) fn moved(late: bool) {
 impl Cand {
     /// The hits it needs where others need `hits`.
     pub(super) fn need(&self, hits: u32) -> u32 {
-        if self.late { hits.max(LATE_HITS) } else { hits }
+        if self.late {
+            let watched = super::large_move::watches(super::min_bytes());
+            hits.max(super::knobs::promote_v4::late_hits(LATE_HITS, watched))
+        } else {
+            hits
+        }
     }
 }
 
@@ -101,7 +106,11 @@ impl Cands {
     }
 
     pub(super) fn takes_large(&self, range: (u64, u64)) -> bool {
-        let takes = self.large < MAX_LARGE || self.seen.contains_key(&range);
+        let cap = super::knobs::promote_v4::max_large(MAX_LARGE);
+        let takes = self.large < cap || self.seen.contains_key(&range);
+        if takes && self.large >= MAX_LARGE {
+            super::knobs::promote_v4::note_large_headroom_taken();
+        }
         LARGE_AWAY.fetch_add(u64::from(!takes), Relaxed);
         takes
     }
@@ -109,8 +118,13 @@ impl Cands {
     /// The worker's tick, after it took the ripe ones: drops the large ranges nothing writes any more and counts the rest.
     pub(super) fn settle_large(&mut self, hits: u32, idle: Duration) {
         let before = self.seen.len();
+        let effective_idle = if super::knobs::promote_v4::enabled() {
+            idle.min(super::knobs::promote_v4::UNRIPE_IDLE)
+        } else {
+            idle
+        };
         if on() {
-            self.seen.retain(|k, e| !is_large(k.1) || e.due || e.hits >= e.need(hits) || e.last.elapsed() < idle);
+            self.seen.retain(|k, e| !is_large(k.1) || e.due || e.hits >= e.need(hits) || e.last.elapsed() < effective_idle);
         }
         EXPIRED.fetch_add((before - self.seen.len()) as u64, Relaxed);
         self.large = self.seen.keys().filter(|k| is_large(k.1)).count();

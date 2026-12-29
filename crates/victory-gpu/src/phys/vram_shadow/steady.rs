@@ -52,9 +52,30 @@ const READ_BACK: [&str; 15] = [
     "dfb050ff", "e5ce2980", "f6a183dd",
 ];
 
-pub(super) fn enabled() -> bool {
+fn env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_SHADOW_STEADY").is_some_and(|v| v == "1") && super::counters::enabled())
+}
+
+pub(super) fn enabled() -> bool {
+    env_enabled() || (super::knobs::promote_v4::enabled() && super::counters::enabled())
+}
+
+/// Whether `steady.rs` allows `[start, start + len)` under the active mode.
+/// When activated by `VICTORY_PROMOTE_V4=1` alone (without `VICTORY_VRAM_SHADOW_STEADY=1` or
+/// `VICTORY_PROMOTE_V4_STEADY_SMALL=1`), only page-trapped (`PROT_NONE`) ranges are admitted.
+pub(super) fn v4_allows_range(start: u64, len: u64) -> bool {
+    env_enabled() || super::knobs::promote_v4::steady_small_enabled() || plan(start, len).is_some_and(|p| !p.is_small())
+}
+
+#[inline]
+fn window_frames() -> u64 {
+    if super::knobs::promote_v4::enabled() { super::knobs::promote_v4::STEADY_WINDOW } else { WINDOW }
+}
+
+#[inline]
+fn book_most() -> usize {
+    if super::knobs::promote_v4::enabled() { super::knobs::promote_v4::STEADY_BOOK_MOST } else { BOOK_MOST }
 }
 
 pub(super) fn reads_back(hash: &str) -> bool {
@@ -111,8 +132,12 @@ impl Seen {
         self.last = frame;
         self.hits += 1;
         let span = frame - self.first + 1;
-        if span >= WINDOW {
+        let window = window_frames();
+        if span >= window {
             self.steady = self.hits * 10 >= span * 9;
+            if self.steady && super::knobs::promote_v4::enabled() && window < WINDOW {
+                super::knobs::promote_v4::note_steady_fast_window();
+            }
             if !self.steady {
                 UNSTEADY.fetch_add(1, Relaxed);
             }
@@ -143,17 +168,22 @@ static UNSTEADY: AtomicU64 = AtomicU64::new(0);
 /// A dispatch recorded in `frame` writes `ranges`; `read_back`: by a program of [`READ_BACK`].
 pub(super) fn note(ranges: &[(u64, u64)], frame: u64, read_back: bool) {
     let mut book = BOOK.lock();
+    let cap = book_most();
     for &(start, len) in ranges {
+        if !v4_allows_range(start, len) {
+            super::knobs::promote_v4::note_steady_small_skipped();
+            continue;
+        }
         if let Some(s) = book.get_mut(&(start, len)) {
             s.hit(frame);
             s.read_back |= read_back;
             continue;
         }
-        if book.len() >= BOOK_MOST {
+        if book.len() >= cap {
             if SWEPT.swap(frame, Relaxed) != frame {
                 make_room(&mut book, frame);
             }
-            if book.len() >= BOOK_MOST {
+            if book.len() >= cap {
                 FULL.fetch_add(1, Relaxed);
                 continue;
             }
@@ -182,6 +212,10 @@ pub(super) fn ripe(frame: u64) -> Vec<(u64, u64)> {
         if super::serves(start, len) {
             continue;
         }
+        if !v4_allows_range(start, len) {
+            super::knobs::promote_v4::note_steady_small_skipped();
+            continue;
+        }
         let small = plan(start, len).is_some_and(|p| p.is_small());
         if watched(start, len) {
             let first = BOOK.lock().get_mut(&(start, len)).is_some_and(|s| !std::mem::replace(&mut s.looking, true));
@@ -197,6 +231,9 @@ pub(super) fn ripe(frame: u64) -> Vec<(u64, u64)> {
                 super::counters::still_waiting(start, len);
                 continue;
             }
+        }
+        if !small && super::knobs::promote_v4::enabled() {
+            super::knobs::promote_v4::note_steady_trapped_admitted();
         }
         out.push((start, len));
     }
@@ -219,6 +256,25 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     let c = |v: &AtomicU64| v.load(Relaxed);
     for (n, v) in [("seen", seen), ("read_back", read_back), ("looking", c(&LOOKING)), ("made", c(&MADE)), ("refused", c(&REFUSED)), ("unsteady", c(&UNSTEADY)), ("full", c(&FULL))] {
         out.push((format!("vram_shadow.steady.{n}"), v));
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestSeen(Seen);
+
+#[cfg(test)]
+pub(super) fn test_seen(frame: u64) -> TestSeen {
+    TestSeen(Seen::new(frame))
+}
+
+#[cfg(test)]
+impl TestSeen {
+    pub(super) fn hit(&mut self, frame: u64) {
+        self.0.hit(frame);
+    }
+
+    pub(super) fn is_steady_for_test(&self) -> bool {
+        self.0.steady
     }
 }
 

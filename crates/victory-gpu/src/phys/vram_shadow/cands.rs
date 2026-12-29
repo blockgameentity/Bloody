@@ -82,6 +82,7 @@ thread_local! {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    Unset,
     Off,
     /// Only large ranges that an edge write sent home.
     Home,
@@ -90,6 +91,7 @@ enum Mode {
 
 fn parse(v: Option<&str>) -> Mode {
     match v.map(str::trim) {
+        None => Mode::Unset,
         Some("1") => Mode::All,
         Some("home") => Mode::Home,
         _ => Mode::Off,
@@ -101,13 +103,17 @@ fn mode() -> Mode {
     *M.get_or_init(|| parse(std::env::var("VICTORY_SHADOW_CANDS_EXPIRE").ok().as_deref()))
 }
 
-/// The whole rule (`=1`).
+/// The whole rule (`=1`, or default under `VICTORY_PROMOTE_V4=1` unless explicitly overridden).
 pub(super) fn on() -> bool {
     #[cfg(test)]
     if TEST_ON.with(std::cell::Cell::get) {
         return true;
     }
-    mode() == Mode::All
+    match mode() {
+        Mode::All => true,
+        Mode::Unset => super::knobs::promote_v4::enabled(),
+        Mode::Off | Mode::Home => false,
+    }
 }
 
 /// Whether a shadow of `len` bytes that goes home for `cause` keeps its way back: large (no table is looked at for it), and not the CPU's memory.
@@ -157,15 +163,29 @@ impl Cands {
     }
 
     fn takes_with(&self, range: (u64, u64), on: bool) -> bool {
-        self.seen.len().saturating_sub(self.large_counted()) <= MAX || on && self.seen.contains_key(&range)
+        let used = self.seen.len().saturating_sub(self.large_counted());
+        let cap = super::knobs::promote_v4::max_cands(MAX);
+        if used <= cap {
+            if used > MAX {
+                super::knobs::promote_v4::note_cands_headroom_taken();
+            }
+            return true;
+        }
+        on && self.seen.contains_key(&range)
     }
 
     /// Drops the candidates short of `hits` that were last written longer ago than `idle`.
     pub(super) fn expire(&mut self, hits: u32, idle: Duration) {
         if on() {
             let before = self.seen.len();
-            self.expire_now(hits, idle);
-            EXPIRED.fetch_add((before - self.seen.len()) as u64, Relaxed);
+            let v4 = super::knobs::promote_v4::enabled();
+            let effective_idle = if v4 { idle.min(super::knobs::promote_v4::UNRIPE_IDLE) } else { idle };
+            self.expire_now(hits, effective_idle);
+            let dropped = (before - self.seen.len()) as u64;
+            EXPIRED.fetch_add(dropped, Relaxed);
+            if v4 {
+                super::knobs::promote_v4::note_cands_fast_expired(dropped);
+            }
         }
     }
 
@@ -185,6 +205,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_shadow.cands.home_kept".into(), HOME_KEPT.load(Relaxed)));
     out.push(("vram_shadow.cands.home_taken".into(), HOME_TAKEN.load(Relaxed)));
     super::cands_large::counts(out);
+    super::knobs::promote_v4::counts(out);
 }
 
 #[cfg(test)]
@@ -394,6 +415,6 @@ mod tests {
 
     #[test]
     fn the_values_of_the_switch() {
-        assert_eq!([None, Some("0"), Some("home"), Some("1"), Some("x")].map(parse), [Mode::Off, Mode::Off, Mode::Home, Mode::All, Mode::Off]);
+        assert_eq!([None, Some("0"), Some("home"), Some("1"), Some("x")].map(parse), [Mode::Unset, Mode::Off, Mode::Home, Mode::All, Mode::Off]);
     }
 }

@@ -35,6 +35,15 @@ pub(super) enum Refuse {
     Wraps,
 }
 
+/// Number of whole 4 KiB pages strictly inside `[start, start + len)`.
+#[inline]
+pub(super) fn whole_pages(start: u64, len: u64) -> u64 {
+    let Some(end) = start.checked_add(len) else { return 0 };
+    let lo = start.div_ceil(PAGE) * PAGE;
+    let hi = end / PAGE * PAGE;
+    if hi <= lo { 0 } else { (hi - lo) / PAGE }
+}
+
 impl Plan {
     /// The plan of `[start, start + len)` for ranges of `min..=max` bytes with at least `min_pages`
     /// whole pages.
@@ -48,7 +57,7 @@ impl Plan {
         }
         let lo = start.div_ceil(PAGE) * PAGE;
         let hi = end / PAGE * PAGE;
-        if hi <= lo || (hi - lo) / PAGE < min_pages.max(1) {
+        if whole_pages(start, len) < min_pages.max(1) {
             return Err(Refuse::NoWholePage);
         }
         Ok(Plan { start, end, lo, hi })

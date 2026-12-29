@@ -1,5 +1,8 @@
 //! The switches and size limits of the shadows.
 
+#[path = "promote_v4.rs"]
+pub(super) mod promote_v4;
+
 use super::*;
 
 /// Whether the switch is on and a discrete GPU can serve shadows.
@@ -52,8 +55,11 @@ pub(in crate::phys) fn min_hits() -> u32 {
 }
 
 pub(super) fn delay_ms() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_DELAY_MS", 1500))
+    static V: OnceLock<Option<u64>> = OnceLock::new();
+    if let Some(v) = *V.get_or_init(|| raybin::var("VICTORY_VRAM_SHADOW_DELAY_MS").and_then(|v| v.trim().parse().ok())) {
+        return v;
+    }
+    if promote_v4::enabled() { promote_v4::DELAY_MS } else { 1500 }
 }
 
 /// Whole pages a range needs to be worth trapping.
@@ -94,8 +100,11 @@ pub(in crate::phys) fn small_max() -> u64 {
 
 /// Most small shadows alive at once.
 pub(in crate::phys) fn small_cap() -> usize {
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| if steady::enabled() { steady::SMALL_CAP } else { knob("VICTORY_VRAM_SHADOW_SMALL_CAP", 64) as usize })
+    static V: OnceLock<Option<usize>> = OnceLock::new();
+    if let Some(v) = *V.get_or_init(|| raybin::var("VICTORY_VRAM_SHADOW_SMALL_CAP").and_then(|v| v.trim().parse().ok())) {
+        return if steady::enabled() { steady::SMALL_CAP } else { v };
+    }
+    if steady::enabled() || promote_v4::enabled() { promote_v4::SMALL_CAP } else { 64 }
 }
 
 /// Ticks (250 ms each) between refreshes of a small shadow's host copy.
