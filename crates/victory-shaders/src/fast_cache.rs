@@ -12,8 +12,13 @@ use std::sync::OnceLock;
 
 use rkyv::{Archive, Deserialize, Serialize};
 
+#[path = "stage_cache.rs"]
+pub mod stage_cache;
+
 /// The translator build (`build.rs`: a hash of the translator crates' sources).
 pub const TRANSLATOR_HASH: &str = env!("VICTORY_TRANSLATOR_HASH");
+/// Full 32-hex `xxh3_128` hash of core translator sources (excluding registered post-emit passes).
+pub const CORE_TRANSLATOR_HASH: &str = env!("VICTORY_CORE_TRANSLATOR_HASH");
 /// The folder whose sources [`TRANSLATOR_HASH`] was taken from (`scripts/warmd` refuses another checkout's).
 pub const TRANSLATOR_FROM: &str = env!("VICTORY_TRANSLATOR_FROM");
 
@@ -473,6 +478,10 @@ fn form_suffix() -> String {
     s
 }
 
+pub(crate) fn form_suffix_pub() -> String {
+    form_suffix()
+}
+
 /// `-p<16 hex>` naming the set translation switches (`PROBE_VARS`, name and value), or ""
 /// when none is set: a plain run keeps its folder, each distinct setting gets its own.
 pub(crate) fn probe_suffix(get: impl Fn(&str) -> Option<String>) -> String {
@@ -521,6 +530,15 @@ fn scoped_probe() -> Option<&'static [String]> {
 /// Whether `hash` is a program a scoped probe changes, so the cache must not serve or keep it.
 fn probed(hash: &str) -> bool {
     scoped_probe().is_some_and(|l| l.iter().any(|h| hash.starts_with(h.as_str())))
+}
+
+pub(crate) fn probed_hash(hash: &str) -> bool {
+    probed(hash)
+}
+
+pub(crate) fn unscoped_probe_active() -> bool {
+    scoped_probe().is_none()
+        && DEBUG_PROBES.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
 }
 
 /// The cache folder under the settings `get` answers (`variant_cache`: an in-run A/B reads another setting's).
@@ -603,6 +621,10 @@ fn entry_path(dir: &std::path::Path, hash: &str) -> PathBuf {
     dir.join(prefix).join(format!("{hash}.zst"))
 }
 
+pub(crate) fn entry_path_in(dir: &std::path::Path, hash: &str) -> PathBuf {
+    entry_path(dir, hash)
+}
+
 /// Fast existence check for a cached SPIR-V entry (checks `shaders.pack` via
 /// O(log N) binary search, then `<prefix>/<hash>.zst` via `exists()`).
 pub fn is_cached(hash: &str) -> bool {
@@ -653,7 +675,11 @@ pub fn save_spirv(hash: &str, entry: &CachedSpirv) {
     let Some(dir) = spirv_cache_dir() else {
         return;
     };
-    let path = entry_path(&dir, hash);
+    save_in(&dir, hash, entry);
+}
+
+pub(crate) fn save_in(dir: &std::path::Path, hash: &str, entry: &CachedSpirv) {
+    let path = entry_path(dir, hash);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -663,6 +689,25 @@ pub fn save_spirv(hash: &str, entry: &CachedSpirv) {
     let tmp = path.with_extension(format!("zst.tmp.{}", std::process::id()));
     if std::fs::write(&tmp, &bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub(crate) fn cached_from_translation(t: victory_spirv_emit::Translation) -> CachedSpirv {
+    CachedSpirv {
+        spirv: t.spirv,
+        vertex_inputs: t.vertex_inputs,
+        vertex_outputs: t.vertex_outputs,
+        mesh_pull: t.mesh_pull,
+        root_cbvs: t.root_cbvs,
+        root_srvs: t.root_srvs,
+    }
+}
+
+pub(crate) fn maybe_dump_spirv(hash: &str, spirv: &[u8]) {
+    if let Some(dir) = std::env::var_os("VICTORY_TRANSLATION_DUMP") {
+        let dir = std::path::PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join(format!("{hash}.spv")), spirv);
     }
 }
 
@@ -744,39 +789,24 @@ pub fn translate_guarded<T>(
     }
 }
 
-/// Returns `(entry, cache_hit)` for `container`: loads from `fast_cache` if
-/// present, otherwise translates via `victory_spirv_emit::translate` and saves.
+/// Returns `(entry, cache_hit)` for `container`: loads from `fast_cache` (using the two-stage
+/// `stage_cache` when enabled) if present, otherwise translates and saves.
 pub fn translate_or_cached(
     hash: &str,
     container: &[u8],
 ) -> Result<(CachedSpirv, bool), victory_spirv_emit::Error> {
+    if let Some(res) = stage_cache::translate_or_cached_staged(hash, container) {
+        return res;
+    }
     if let Some(hit) = load_spirv(hash) {
         return Ok((hit, true));
     }
-    // Named while it is translated, as the host path names it
-    // (`victory_shader::emit::with_program`): traces and the one-program
-    // probes (`VICTORY_FRAGMENT_TEST_ONLY`) read it.
     let began = std::time::Instant::now();
     let result = translate_guarded(&hash[..hash.len().min(16)], || victory_spirv_emit::translate(container));
     tracing::info!(hash, translate_ms = began.elapsed().as_secs_f64() * 1e3,
         spirv_bytes = result.as_ref().map_or(0, |t| t.spirv.len()), ok = result.is_ok(), "shader translation time");
-    let t = result?;
-    let entry = CachedSpirv {
-        spirv: t.spirv,
-        vertex_inputs: t.vertex_inputs,
-        vertex_outputs: t.vertex_outputs,
-        mesh_pull: t.mesh_pull,
-        root_cbvs: t.root_cbvs,
-        root_srvs: t.root_srvs,
-    };
-    // `VICTORY_TRANSLATION_DUMP=<dir>`: every fresh translation as
-    // `<hash>.spv`, from any caller (a run, `victory translate --warm`), so a
-    // shader that faults the GPU can be read with `spirv-dis` without a run.
-    if let Some(dir) = std::env::var_os("VICTORY_TRANSLATION_DUMP") {
-        let dir = std::path::PathBuf::from(dir);
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(format!("{hash}.spv")), &entry.spirv);
-    }
+    let entry = cached_from_translation(result?);
+    maybe_dump_spirv(hash, &entry.spirv);
     save_spirv(hash, &entry);
     Ok((entry, false))
 }
@@ -802,7 +832,9 @@ pub fn precompile_container_entry(container: &[u8]) -> Result<(Option<PathBuf>, 
         crate::gaps::effect(crate::names::effect_of(container), &why);
         why
     })?;
-    let path = spirv_cache_dir().map(|dir| entry_path(&dir, &hash));
+    let path = stage_cache::final_dir_for_container(container)
+        .or_else(spirv_cache_dir)
+        .map(|dir| entry_path(&dir, &hash));
     Ok((path, hit))
 }
 
@@ -828,6 +860,10 @@ mod panic_tests {
 #[cfg(test)]
 #[path = "fast_cache_keys_tests.rs"]
 mod keys_tests;
+
+#[cfg(test)]
+#[path = "tests_stage_cache.rs"]
+mod tests_stage_cache;
 
 #[cfg(test)]
 mod tests {

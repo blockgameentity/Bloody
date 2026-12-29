@@ -518,6 +518,42 @@ pub fn key_of(vars: &std::collections::HashMap<String, String>, adapter: Option<
     *hasher.finalize().as_bytes()
 }
 
+/// Per-stage emitter key (`xxh3_128`), folding only enabled post-emit passes applicable to `stage`.
+pub fn key_of_stage(
+    vars: &std::collections::HashMap<String, String>,
+    adapter: Option<&str>,
+    stage: victory_spirv_emit::Stage,
+) -> [u8; 16] {
+    let sk = crate::fast_cache::stage_cache::stage_key_with(
+        crate::fast_cache::stage_cache::post_passes(),
+        crate::fast_cache::stage_cache::CORE_TRANSLATOR_HASH,
+        stage,
+        |n| vars.get(n).cloned(),
+    );
+    let mut hasher = victory_core::hash::Hasher::new();
+    hasher.update(b"victory-shaders emitter stage");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(&[0]);
+    hasher.update(sk.effective_hash.as_bytes());
+    hasher.update(&[0]);
+    for name in KEYED {
+        if crate::fast_cache::stage_cache::is_post_pass_var(name) {
+            continue;
+        }
+        hasher.update(name.as_bytes());
+        hasher.update(b"=");
+        match victory_shader::bvh_miss::key_value(name, |n| vars.get(n).cloned()) {
+            Some(value) => hasher.update(value.as_bytes()),
+            None => hasher.update(b"-"),
+        };
+        hasher.update(&[0]);
+    }
+    hasher.update(adapter.unwrap_or("-").as_bytes());
+    hasher.update(victory_shader::float_mode::key_suffix().as_bytes());
+    hasher.update(victory_shader::spv_features::key_suffix().as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 /// The emitter's reason for a program it could not translate, in words a reader
 /// can act on: the instruction and its offset, or the validator's finding.
 fn reason(error: Error) -> String {

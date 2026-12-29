@@ -20,24 +20,57 @@ pub(crate) fn finish_all(
     mut tick: impl FnMut(&str),
 ) -> Vec<u8> {
     let fresh = super::read_load_cse::wants_fresh(program);
+    finish_all_mode(stage, program, spirv, roles, protected, interlock, licm, true, fresh, &mut tick)
+}
+
+/// Same as [`finish_all`], stopping right before [`apply_post_passes`] and `interlock::wrap`
+/// so callers can checkpoint base SPIR-V and replay post-emit passes cheaply.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_base(
+    stage: Stage,
+    program: &Program,
+    spirv: Vec<u8>,
+    roles: &Roles,
+    protected: &victory_spirv::det::HashSet<u32>,
+    interlock: bool,
+    licm: bool,
+    mut tick: impl FnMut(&str),
+) -> Vec<u8> {
+    let fresh = super::read_load_cse::wants_fresh(program);
+    finish_all_mode(stage, program, spirv, roles, protected, interlock, licm, false, fresh, &mut tick)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_all_mode(
+    stage: Stage,
+    program: &Program,
+    spirv: Vec<u8>,
+    roles: &Roles,
+    protected: &victory_spirv::det::HashSet<u32>,
+    interlock: bool,
+    licm: bool,
+    run_post: bool,
+    fresh: bool,
+    tick: &mut impl FnMut(&str),
+) -> Vec<u8> {
     if !licm {
         tick("licm");
-        return finish(stage, program, spirv, roles, protected, interlock, false, fresh);
+        return finish(stage, program, spirv, roles, protected, interlock, false, fresh, run_post);
     }
     let hoisted = super::licm::variants(spirv, roles);
     tick("licm");
     match hoisted {
-        Hoisted::One(m) => finish(stage, program, m, roles, protected, interlock, true, fresh),
+        Hoisted::One(m) => finish(stage, program, m, roles, protected, interlock, true, fresh, run_post),
         // `VICTORY_LICM_VARS=auto`: avoid finishing `vars` when `plain` already strictly
         // dominates every loop and total cost at hoist exit with only movable resolve/load
         // helper calls differing and `plain.len() <= vars.len()`.
         Hoisted::Two { plain, vars } => {
             if plain_dominates_pre_inline(&plain, &vars, roles) {
-                return finish(stage, program, plain, roles, protected, interlock, true, fresh);
+                return finish(stage, program, plain, roles, protected, interlock, true, fresh, run_post);
             }
             let (plain, vars) = (
-                finish(stage, program, plain, roles, protected, interlock, true, fresh),
-                finish(stage, program, vars, roles, protected, interlock, true, fresh),
+                finish(stage, program, plain, roles, protected, interlock, true, fresh, run_post),
+                finish(stage, program, vars, roles, protected, interlock, true, fresh, run_post),
             );
             super::licm_cost::pick(plain, vars)
         }
@@ -114,8 +147,9 @@ fn finish(
     interlock: bool,
     hoisted: bool,
     fresh: bool,
+    run_post: bool,
 ) -> Vec<u8> {
-    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, fresh, Resume::Full)
+    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, fresh, run_post, Resume::Full)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -128,6 +162,7 @@ fn finish_with(
     interlock: bool,
     hoisted: bool,
     fresh: bool,
+    run_post: bool,
     resume: Resume,
 ) -> Vec<u8> {
     use super::lane_auto::Replay;
@@ -191,13 +226,13 @@ fn finish_with(
         if replay != Replay::None && super::lane_auto::holds(&spirv) {
             return super::lane_auto::matched(|| match (checkpoint_inloop, checkpoint_batch) {
                 (Some((saved, cap)), _) => {
-                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, fresh, Resume::FromInloopLca(cap))
+                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, fresh, run_post, Resume::FromInloopLca(cap))
                 }
                 (_, Some(saved)) => {
-                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, fresh, Resume::FromLaneBatch)
+                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, fresh, run_post, Resume::FromLaneBatch)
                 }
                 (None, None) => {
-                    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, fresh, Resume::Tail)
+                    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, fresh, run_post, Resume::Tail)
                 }
             });
         }
@@ -255,23 +290,11 @@ fn finish_with(
     super::legacy_mul_finite::apply(&mut spirv);
     super::compute_slim::apply(&mut spirv);
     super::cull_mesh_slim::apply(stage, &mut spirv, protected);
-    super::compute_slim_v2::apply(&mut spirv);
-    super::pbr_slim::apply(&mut spirv);
-    super::rt_shadow_slim::apply(&mut spirv);
-    super::shadowmask_loop_opt::apply(stage, &mut spirv);
-    super::rt_gi_slim::apply(&mut spirv);
-    super::rtgi_loop_slim::apply(&mut spirv);
-    super::scattering_slim::apply(stage, &mut spirv);
-    super::tiled_taa_slim::apply(stage, &mut spirv);
-    super::pixel_4k_slim::apply(stage, &mut spirv);
-    super::mesh_gbuf_4k_slim::apply(stage, &mut spirv, protected);
-    super::bvh_skin_slim::apply(&mut spirv);
-    super::skinning_slim::apply(stage, &mut spirv);
-    super::hair_sim_slim::apply(stage, &mut spirv);
-    super::screenprobes_slim::apply(stage, &mut spirv);
-    super::reg_sink_mesh::apply(stage, &mut spirv);
-    super::reg_sink_compute::apply(stage, &mut spirv);
-    super::ftz_slim::apply(stage, &mut spirv);
+    // POST_PASS_BOUNDARY: every pass inside `apply_post_passes` is pure `(Stage, &mut Vec<u8>)`.
+    if !run_post {
+        return spirv;
+    }
+    apply_post_passes(stage, &mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,
@@ -279,4 +302,27 @@ fn finish_with(
         }
     }
     spirv
+}
+
+/// Applies the enabled pure `Stage, &mut Vec<u8>` post-emit optimization passes
+/// in the exact order run by full translation.
+pub(crate) fn apply_post_passes(stage: Stage, spirv: &mut Vec<u8>) {
+    let empty = victory_spirv::det::HashSet::default();
+    super::compute_slim_v2::apply(spirv);
+    super::pbr_slim::apply(spirv);
+    super::rt_shadow_slim::apply(spirv);
+    super::shadowmask_loop_opt::apply(stage, spirv);
+    super::rt_gi_slim::apply(spirv);
+    super::rtgi_loop_slim::apply(spirv);
+    super::scattering_slim::apply(stage, spirv);
+    super::tiled_taa_slim::apply(stage, spirv);
+    super::pixel_4k_slim::apply(stage, spirv);
+    super::mesh_gbuf_4k_slim::apply(stage, spirv, &empty);
+    super::bvh_skin_slim::apply(spirv);
+    super::skinning_slim::apply(stage, spirv);
+    super::hair_sim_slim::apply(stage, spirv);
+    super::screenprobes_slim::apply(stage, spirv);
+    super::reg_sink_mesh::apply(stage, spirv);
+    super::reg_sink_compute::apply(stage, spirv);
+    super::ftz_slim::apply(stage, spirv);
 }

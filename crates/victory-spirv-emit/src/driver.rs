@@ -60,32 +60,75 @@ impl Translation {
     }
 }
 
-/// Translates the first vertex, pixel, compute or mesh program of
-/// `container` to SPIR-V.
-pub fn translate(container: &[u8]) -> Result<Translation, Error> {
+/// Base translation stopped right before [`apply_post_passes`], with flags
+/// telling callers whether replaying [`apply_post_passes`] reproduces [`translate`].
+#[derive(Debug, Clone)]
+pub struct BaseTranslation {
+    pub translation: Translation,
+    pub interlock: bool,
+    pub vk_memory: bool,
+    pub spirv_opt: bool,
+}
+
+impl BaseTranslation {
+    pub fn is_post_cacheable(&self) -> bool {
+        !self.interlock && !self.vk_memory && !self.spirv_opt
+    }
+}
+
+/// Applies the enabled pure `Stage, &mut Vec<u8>` post-emit optimization passes in order.
+pub fn apply_post_passes(stage: Stage, spirv: &mut Vec<u8>) {
+    crate::emitter::post_licm::apply_post_passes(stage, spirv);
+}
+
+fn vk_memory_active() -> bool {
+    victory_shader::spv_features::features() & victory_shader::spv_features::support::VULKAN_MEMORY_MODEL != 0
+}
+
+fn spirv_opt_active() -> bool {
+    let v = std::env::var("VICTORY_SPIRV_OPT").ok();
+    let k = std::env::var("VICTORY_SPIRV_OPT_MIN_KIB").ok();
+    crate::opt::mode_of(v.as_deref(), k.as_deref()) != crate::opt::Mode::Off
+}
+
+fn parse_first_program(container: &[u8]) -> Result<(NativeProgram, Option<std::sync::Arc<victory_shader::psv::Psv>>), Error> {
     let c = victory_shader::Container::parse(container)?;
-    let dxil = c
-        .part(victory_shader::FourCC::DXIL)
-        .or_else(|| c.part(victory_shader::FourCC::ACCC))
+    let dxil = c.part(victory_shader::FourCC::DXIL).or_else(|| c.part(victory_shader::FourCC::ACCC))
         .ok_or(victory_shader::ShaderError::Malformed("no DXIL part"))?;
     let program: NativeProgram = native::native_programs(dxil.data)?
         .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
-            )
-        })
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs))
         .ok_or(victory_shader::ShaderError::Unsupported {
             offset: 0,
             what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
-    // Unfiltered: `translate_full` keeps it only where it describes the program.
-    let psv = c
-        .part(victory_shader::FourCC::PSV0)
-        .and_then(|p| victory_shader::psv::Psv::parse(p.data).ok())
-        .map(std::sync::Arc::new);
+    let psv = c.part(victory_shader::FourCC::PSV0).and_then(|p| victory_shader::psv::Psv::parse(p.data).ok()).map(std::sync::Arc::new);
+    Ok((program, psv))
+}
+
+/// Translates the first vertex, pixel, compute or mesh program of `container` to SPIR-V.
+pub fn translate(container: &[u8]) -> Result<Translation, Error> {
+    let (program, psv) = parse_first_program(container)?;
     translate_full(&program, false, psv)
+}
+
+/// Translates the first program of `container` up to the base checkpoint before [`apply_post_passes`].
+pub fn emit_base(container: &[u8]) -> Result<BaseTranslation, Error> {
+    let (program, psv) = parse_first_program(container)?;
+    emit_base_program(&program, psv)
+}
+
+/// Translates one native program up to the base checkpoint before [`apply_post_passes`].
+pub fn emit_base_program(
+    program: &NativeProgram,
+    psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
+) -> Result<BaseTranslation, Error> {
+    let pack2 = victory_shader::pack2::program_second_rows(program, psv.as_deref());
+    let psv = psv.filter(|p| p.is_stage(program.stage));
+    let (translation, interlock) = crate::emitter::lane_exact_retrying(|| {
+        crate::emitter::lds_falling_back(|| translate_once_mode(program, false, psv.clone(), &pack2, false))
+    })?;
+    Ok(BaseTranslation { translation, interlock, vk_memory: vk_memory_active(), spirv_opt: spirv_opt_active() })
 }
 
 /// Translates one native program.
@@ -110,8 +153,8 @@ pub fn translate_full(
     // The signature rows' types and interpolation, when the part is the program's own (a merged
     // stage keeps its description elsewhere).
     let psv = psv.filter(|p| p.is_stage(program.stage));
-    let mut t = crate::emitter::lane_exact_retrying(|| {
-        crate::emitter::lds_falling_back(|| translate_once(program, force_machine, psv.clone(), &pack2))
+    let (mut t, _) = crate::emitter::lane_exact_retrying(|| {
+        crate::emitter::lds_falling_back(|| translate_once_mode(program, force_machine, psv.clone(), &pack2, true))
     })?;
     // `VICTORY_SPIRV_OPT` (off): `spirv-opt -O` over the giant compute modules (`crate::opt`).
     crate::opt::apply(program.stage, &mut t.spirv);
@@ -131,12 +174,13 @@ pub(crate) fn tracked(
     Ok((p, res))
 }
 
-fn translate_once(
+fn translate_once_mode(
     program: &NativeProgram,
     force_machine: bool,
     psv: Option<std::sync::Arc<victory_shader::psv::Psv>>,
     pack2: &[(u8, Option<u8>)],
-) -> Result<Translation, Error> {
+    run_post: bool,
+) -> Result<(Translation, bool), Error> {
     let mut t = Phases::new("translate");
     let p = victory_shader::spill::build(program)?;
     t.tick("spill::build");
@@ -154,7 +198,8 @@ fn translate_once(
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     t.tick("resource::track");
     let st = st?;
-    let out = emit_with(program, &p, &st, &io, &res, force_machine);
+    let interlock = crate::emitter::interlock::wanted(program, &p);
+    let out = emit_with_mode(program, &p, &st, &io, &res, force_machine, run_post);
     t.tick("emit_with");
     // One line per program: a title that shows no image is usually a shader
     // that did not translate, and the *reason* is what a reader needs.
@@ -171,7 +216,7 @@ fn translate_once(
             "not translated: {e}"
         ),
     }
-    out
+    out.map(|tr| (tr, interlock))
 }
 
 /// Returns `true` when `program` MUST run in state-machine mode for GPU
@@ -247,10 +292,22 @@ pub fn emit_with(
     res: &resource::Resources,
     force_machine: bool,
 ) -> Result<Translation, Error> {
+    emit_with_mode(program, p, st, io, res, force_machine, true)
+}
+
+fn emit_with_mode(
+    program: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    force_machine: bool,
+    run_post: bool,
+) -> Result<Translation, Error> {
     // `VICTORY_NESTED_ONLY=<level>`: a debugging loop, one structured attempt at that
     // level and no fallback (the refusal is returned), for iterating on the structurer.
     if let Some(level) = std::env::var("VICTORY_NESTED_ONLY").ok().and_then(|v| v.parse::<u8>().ok()) {
-        return match nested(program, p, st, io, res, level) {
+        return match nested(program, p, st, io, res, level, run_post) {
             Ok(done) => Ok(done),
             Err(Err(e)) => Err(e),
             Err(Ok(why)) => Err(Error::Invalid(format!("nested level {level} refused: {why}"))),
@@ -264,7 +321,7 @@ pub fn emit_with(
         // validator is what makes "emitted" mean "Vulkan will take it".
         let mut last = String::new();
         for &level in nesting_order(p.blocks.len()) {
-            match nested(program, p, st, io, res, level) {
+            match nested(program, p, st, io, res, level, run_post) {
                 Ok(done) => return Ok(done),
                 Err(Err(_)) if matches!(level, SINK_FIRST | EARLY_JOIN | EARLY_JOIN_SPLIT) => continue,
                 Err(Err(e)) => return Err(e),
@@ -285,7 +342,7 @@ pub fn emit_with(
     // draw (`ps_light_proxy_conservative`, `target/loop/world-rel-161-skiptl`),
     // so which programs fall back, and why, is worth a line.
     tracing::info!(stage = ?program.stage, blocks = p.blocks.len(), why = %why, "structured emission refused: the program runs as a state machine");
-    let (spirv, emitter) = assemble(program, p, st, io, res, true, 0);
+    let (spirv, emitter) = assemble(program, p, st, io, res, true, 0, run_post);
     let spirv = spirv.unwrap_or_default();
     if let Some(gap) = &emitter.gap {
         return Err(gap_error(gap));
@@ -313,8 +370,9 @@ fn nested(
     io: &io::Io,
     res: &resource::Resources,
     level: u8,
+    run_post: bool,
 ) -> Result<Translation, Result<String, Error>> {
-    let (spirv, emitter) = assemble(program, p, st, io, res, false, level);
+    let (spirv, emitter) = assemble(program, p, st, io, res, false, level, run_post);
     let mut t = Phases::new("nested");
     let spirv = match emitter.gap.as_ref().map(gap_error) {
         Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => return Err(Err(e)),
@@ -380,6 +438,7 @@ fn translation(
 /// Builds the module of `program`, either nested or as a state machine, and
 /// hands back its bytes with the emitter that made it (which knows what the
 /// pipeline must bind).
+#[allow(clippy::too_many_arguments)]
 fn assemble<'a>(
     program: &'a NativeProgram,
     p: &'a ir::Program,
@@ -388,6 +447,7 @@ fn assemble<'a>(
     res: &'a resource::Resources,
     use_machine: bool,
     level: u8,
+    run_post: bool,
 ) -> (Result<Vec<u8>, String>, crate::emitter::Emitter<'a>) {
     let stage = match program.stage {
         HwStage::Ps => Stage::Pixel,
@@ -462,16 +522,16 @@ fn assemble<'a>(
     } else {
         victory_spirv::det::HashSet::default()
     };
-    let spirv = crate::emitter::post_licm::finish_all(
-        emitter.stage(),
-        p,
-        spirv,
-        &roles,
-        &protected,
-        interlock,
-        crate::emitter::licm::enabled(),
-        |name| t.tick(name),
-    );
+    let do_post = run_post || interlock || vk_memory_active();
+    let spirv = if do_post {
+        crate::emitter::post_licm::finish_all(
+            emitter.stage(), p, spirv, &roles, &protected, interlock, crate::emitter::licm::enabled(), |name| t.tick(name),
+        )
+    } else {
+        crate::emitter::post_licm::finish_base(
+            emitter.stage(), p, spirv, &roles, &protected, interlock, crate::emitter::licm::enabled(), |name| t.tick(name),
+        )
+    };
     t.tick("inline");
     // A POPS program needs the primitive order over the whole program.
     let spirv = if interlock && crate::emitter::interlock_tight::on() && !crate::emitter::interlock::is_pops(program) {
@@ -509,7 +569,7 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
         Err(why) => format!("machine: {why}"),
     };
     let size = |machine: bool| {
-        let (spirv, emitter) = assemble(program, &p, &st, &io, &res, machine, 0);
+        let (spirv, emitter) = assemble(program, &p, &st, &io, &res, machine, 0, true);
         let spirv = spirv.ok()?;
         (emitter.gap.is_none() && crate::validate::validate(&spirv).reason().is_none())
             .then_some(spirv.len() / 4)
@@ -545,10 +605,10 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
     let ok_spv = |s: &Result<Vec<u8>, String>, e: &crate::emitter::Emitter<'_>| {
         e.gap.is_none() && s.as_ref().is_ok_and(|b| crate::validate::validate(b).reason().is_none())
     };
-    let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, levels[0]);
+    let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, levels[0], true);
     for &level in &levels[1..] {
         if ok_spv(&spirv, &emitter) { break; }
-        let (retry, retried) = assemble(program, &p, &st, &io, &res, false, level);
+        let (retry, retried) = assemble(program, &p, &st, &io, &res, false, level, true);
         if ok_spv(&retry, &retried) { (spirv, emitter) = (retry, retried); }
     }
     if let Some(gap) = &emitter.gap {
@@ -576,7 +636,7 @@ pub fn structured_level(program: &NativeProgram) -> Result<Option<u8>, Error> {
         return Ok(None);
     }
     for &level in nesting_order(p.blocks.len()) {
-        match nested(program, &p, &st, &io, &res, level) {
+        match nested(program, &p, &st, &io, &res, level, true) {
             Ok(_) => return Ok(Some(level)),
             Err(Err(_)) if matches!(level, SINK_FIRST | EARLY_JOIN | EARLY_JOIN_SPLIT) => continue,
             Err(Err(e)) => return Err(e),

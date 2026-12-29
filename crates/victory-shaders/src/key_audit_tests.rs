@@ -23,6 +23,8 @@ const TOOLING: &[&str] = &[
     "VICTORY_BLOOD_SPIRV_OPT_V7",
     // The same instruction list from Blood and from Rust (`victory_spirv::parse`).
     "VICTORY_BLOOD_SPIRV_SCAN",
+    // Two-stage incremental SPIR-V cache toggle (tooling; changes no emitted module).
+    "VICTORY_SPIRV_STAGE_CACHE",
     "VICTORY_LICM_TRACE",
     "VICTORY_EMIT_CENSUS",
     "VICTORY_PROLOGUE_STATS",

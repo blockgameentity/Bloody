@@ -47,8 +47,8 @@ pub(crate) mod vk_memory;
 
 pub mod shader;
 
-pub use driver::{Translation, translate};
-pub use module::Module;
+pub use driver::{BaseTranslation, Translation, apply_post_passes, emit_base, emit_base_program, translate};
+pub use module::{Module, Stage};
 pub use report::Report;
 pub use shader::HostShader;
 
