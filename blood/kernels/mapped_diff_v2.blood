@@ -1,0 +1,715 @@
+/// Zero-trap AVX2 `vpmovmskb` diff, copy-if-dirty, and 2D strided dirty-box kernels
+/// for `victory-gpu::target::mapped` (W9-14).
+///
+/// Hot equal-skip loops keep zero raw vectors live across the branch so LLVM folds
+/// `b` loads straight into `vpcmpeqb (%rdx,%rsi,1), %ymm, %ymm`, checking 128 B / 256 B
+/// per `vptest`. When a chunk differs (L1d-hot), exact bit positions are extracted via
+/// Patch #13's `std.simd.u8x32.movemask` (`vpmovmskb`).
+///
+/// 100% safe Blood (ZERO `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+/// `@overflow(wrap)`, verified zero traps (`bad=0`).
+namespace kernels
+
+const MDV2_EQUAL: u64 = 0xffff_ffff_ffff_ffff
+const MDV2_MAX_LEN: u64 = 0x0000_ffff_ffff_ffff
+
+/// Bit `i` set iff byte `i` of `va` differs from `vb`.
+/// Extracted via Patch #13 `std.simd.u8x32.movemask` (`vpmovmskb`).
+@inline(always) @overflow(wrap)
+fn mdv2_mask32_vec(va: simd<u8, 32>, vb: simd<u8, 32>) -> u32 {
+    let d = va ^ vb
+    let nz = d | (d + std.simd.u8x32.splat(0x7fu8))
+    std.simd.u8x32.movemask(nz)
+}
+
+/// Bit `i` set iff byte `at + i` differs. Returns 0 when 32 bytes do not fit (keeps loads trap-free).
+@inline(always) @overflow(wrap)
+fn mdv2_mask32_anylen(a: [u8], b: [u8], at: u64) -> u32 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    if n < 32 || at > n - 32 { return 0 }
+    mdv2_mask32_vec(std.simd.u8x32.load_slice(a, at), std.simd.u8x32.load_slice(b, at))
+}
+
+/// Whether the 128-byte window at `at` differs (memory-folded `vpcmpeqb` + `vpand` + `vptest`).
+@inline(always) @overflow(wrap)
+fn mdv2_any128_at(a: [u8], b: [u8], at: u64) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let n = if na < nb { na } else { nb }
+    if n < 128 || at > n - 128 { return true }
+    let e0 = std.simd.u8x32.load_slice(a, at) == std.simd.u8x32.load_slice(b, at)
+    let e1 = std.simd.u8x32.load_slice(a, at + 32) == std.simd.u8x32.load_slice(b, at + 32)
+    let e2 = std.simd.u8x32.load_slice(a, at + 64) == std.simd.u8x32.load_slice(b, at + 64)
+    let e3 = std.simd.u8x32.load_slice(a, at + 96) == std.simd.u8x32.load_slice(b, at + 96)
+    !std.simd.boolx32.all((e0 & e1) & (e2 & e3))
+}
+
+/// Exact first differing byte inside `[at, at + 128)` (L1d-hot after `mdv2_any128_at`).
+@inline(always) @overflow(wrap)
+fn mdv2_first_in128_at(a: [u8], b: [u8], at: u64) -> u64 {
+    let m0 = mdv2_mask32_anylen(a, b, at)
+    if m0 != 0 { return m0.trailing_zeros().to_u64() }
+    let m1 = mdv2_mask32_anylen(a, b, at + 32)
+    if m1 != 0 { return 32 + m1.trailing_zeros().to_u64() }
+    let m2 = mdv2_mask32_anylen(a, b, at + 64)
+    if m2 != 0 { return 64 + m2.trailing_zeros().to_u64() }
+    let m3 = mdv2_mask32_anylen(a, b, at + 96)
+    if m3 != 0 { return 96 + m3.trailing_zeros().to_u64() }
+    128
+}
+
+/// Exact last differing byte inside `[at, at + 128)` (L1d-hot after `mdv2_any128_at`).
+@inline(always) @overflow(wrap)
+fn mdv2_last_in128_at(a: [u8], b: [u8], at: u64) -> u64 {
+    let m3 = mdv2_mask32_anylen(a, b, at + 96)
+    if m3 != 0 { return 127 - m3.leading_zeros().to_u64() }
+    let m2 = mdv2_mask32_anylen(a, b, at + 64)
+    if m2 != 0 { return 95 - m2.leading_zeros().to_u64() }
+    let m1 = mdv2_mask32_anylen(a, b, at + 32)
+    if m1 != 0 { return 63 - m1.leading_zeros().to_u64() }
+    let m0 = mdv2_mask32_anylen(a, b, at)
+    if m0 != 0 { return 31 - m0.leading_zeros().to_u64() }
+    128
+}
+
+/// Bounds-guarded single byte inequality check (zero traps).
+@inline(always) @overflow(wrap)
+fn mdv2_byte_diff(a: [u8], b: [u8], at: u64) -> bool {
+    if at >= a.len() || at >= b.len() { return false }
+    a[at] != b[at]
+}
+
+/// Fast equality-only check on `[base, base + len)` with zero `vpmovmskb` (pure `vptest`).
+/// Handles `len >= 128`, `64..128` (4 overlapping loads -> 1 `vptest`), `32..64` (2 loads -> 1 `vptest`).
+@overflow(wrap)
+fn mdv2_range_diff_any(a: [u8], b: [u8], base: u64, len: u64) -> bool {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    if len == 0 { return false }
+    if len > MDV2_MAX_LEN || base > lim || len > lim - base { return false }
+    let end = base + len
+    let at = base
+    if len >= 128 {
+        let top = end - 128
+        while at <= top {
+            if mdv2_any128_at(a, b, at) { return true }
+            at += 128
+        }
+        if at < end {
+            return mdv2_any128_at(a, b, end - 128)
+        }
+        return false
+    }
+    if len >= 64 {
+        let e0 = std.simd.u8x32.load_slice(a, base) == std.simd.u8x32.load_slice(b, base)
+        let e1 = std.simd.u8x32.load_slice(a, base + 32) == std.simd.u8x32.load_slice(b, base + 32)
+        let e2 = std.simd.u8x32.load_slice(a, end - 64) == std.simd.u8x32.load_slice(b, end - 64)
+        let e3 = std.simd.u8x32.load_slice(a, end - 32) == std.simd.u8x32.load_slice(b, end - 32)
+        return !std.simd.boolx32.all((e0 & e1) & (e2 & e3))
+    }
+    if len >= 32 {
+        let e0 = std.simd.u8x32.load_slice(a, base) == std.simd.u8x32.load_slice(b, base)
+        let e1 = std.simd.u8x32.load_slice(a, end - 32) == std.simd.u8x32.load_slice(b, end - 32)
+        return !std.simd.boolx32.all(e0 & e1)
+    }
+    while at < end && at < na && at < nb {
+        if a[at] != b[at] { return true }
+        at += 1
+    }
+    false
+}
+
+/// First differing offset in `[0, len)` starting at `base`, or `len` if equal.
+@overflow(wrap)
+fn mdv2_find_first_range(a: [u8], b: [u8], base: u64, len: u64) -> u64 {
+    let na = a.len()
+    let nb = b.len()
+    if len == 0 || len > MDV2_MAX_LEN || base > na || base > nb { return len }
+    if len > na - base || len > nb - base { return len }
+    let end = base + len
+    let at = base
+    if len >= 128 {
+        let top = end - 128
+        while at <= top {
+            if mdv2_any128_at(a, b, at) {
+                let d = mdv2_first_in128_at(a, b, at)
+                if d < 128 { return (at - base) + d }
+            }
+            at += 128
+        }
+    }
+    while at + 32 <= end {
+        let m = mdv2_mask32_anylen(a, b, at)
+        if m != 0 { return (at - base) + m.trailing_zeros().to_u64() }
+        at += 32
+    }
+    if at < end && len >= 32 {
+        let m = mdv2_mask32_anylen(a, b, end - 32)
+        if m != 0 { return len - 32 + m.trailing_zeros().to_u64() }
+        return len
+    }
+    while at < end && at < na && at < nb {
+        if a[at] != b[at] { return at - base }
+        at += 1
+    }
+    len
+}
+
+/// Last differing offset in `[first, len)` starting at `base`; `first` if changed back.
+@overflow(wrap)
+fn mdv2_find_last_range(a: [u8], b: [u8], base: u64, len: u64, first: u64) -> u64 {
+    let na = a.len()
+    let nb = b.len()
+    if len == 0 || first >= len || len > MDV2_MAX_LEN || base > na || base > nb { return first }
+    if len > na - base || len > nb - base { return first }
+    let lo = base + first
+    let e = base + len
+    let n_lim = if na < nb { na } else { nb }
+    while e <= n_lim && e >= lo + 128 {
+        let at = e - 128
+        if mdv2_any128_at(a, b, at) {
+            let d = mdv2_last_in128_at(a, b, at)
+            if d < 128 { return (at - base) + d }
+        }
+        e = at
+    }
+    while e >= lo + 32 {
+        let m = mdv2_mask32_anylen(a, b, e - 32)
+        if m != 0 { return (e - base) - 1 - m.leading_zeros().to_u64() }
+        e -= 32
+    }
+    if len >= 32 {
+        let rel = if first + 32 <= len { first } else { len - 32 }
+        let m = mdv2_mask32_anylen(a, b, base + rel)
+        if m == 0 { return first }
+        let last = rel + 31 - m.leading_zeros().to_u64()
+        return if last > first { last } else { first }
+    }
+    let last = first
+    let at = lo
+    let end = base + len
+    while at < end && at < na && at < nb {
+        if a[at] != b[at] { last = at - base }
+        at += 1
+    }
+    last
+}
+
+/// First differing byte in equal-length slices `a` and `b`, or `n` if equal.
+/// 256 B/iter memory-folded `vpcmpeqb` + `vpand` + `vptest` in the hot loop.
+@inline(always) @overflow(wrap)
+fn mdv2_diff_first(a: [u8], b: [u8], n: u64) -> u64 {
+    if a.len() < n || b.len() < n || n > MDV2_MAX_LEN { return n }
+    let i: u64 = 0
+    if n >= 256 {
+        let top256 = n - 256
+        while i <= top256 {
+            let e0 = std.simd.u8x32.load_slice(a, i) == std.simd.u8x32.load_slice(b, i)
+            let e1 = std.simd.u8x32.load_slice(a, i + 32) == std.simd.u8x32.load_slice(b, i + 32)
+            let e2 = std.simd.u8x32.load_slice(a, i + 64) == std.simd.u8x32.load_slice(b, i + 64)
+            let e3 = std.simd.u8x32.load_slice(a, i + 96) == std.simd.u8x32.load_slice(b, i + 96)
+            let e4 = std.simd.u8x32.load_slice(a, i + 128) == std.simd.u8x32.load_slice(b, i + 128)
+            let e5 = std.simd.u8x32.load_slice(a, i + 160) == std.simd.u8x32.load_slice(b, i + 160)
+            let e6 = std.simd.u8x32.load_slice(a, i + 192) == std.simd.u8x32.load_slice(b, i + 192)
+            let e7 = std.simd.u8x32.load_slice(a, i + 224) == std.simd.u8x32.load_slice(b, i + 224)
+            if !std.simd.boolx32.all(((e0 & e1) & (e2 & e3)) & ((e4 & e5) & (e6 & e7))) {
+                let d0 = mdv2_first_in128_at(a, b, i)
+                if d0 < 128 { return i + d0 }
+                let d1 = mdv2_first_in128_at(a, b, i + 128)
+                if d1 < 128 { return i + 128 + d1 }
+            }
+            i += 256
+        }
+    }
+    while i + 128 <= n {
+        if mdv2_any128_at(a, b, i) {
+            let d = mdv2_first_in128_at(a, b, i)
+            if d < 128 { return i + d }
+        }
+        i += 128
+    }
+    while i + 32 <= n {
+        let m = mdv2_mask32_anylen(a, b, i)
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    if i < n && n >= 32 {
+        let m = mdv2_mask32_anylen(a, b, n - 32)
+        if m != 0 { return n - 32 + m.trailing_zeros().to_u64() }
+        return n
+    }
+    while i < n {
+        if a[i] != b[i] { return i }
+        i += 1
+    }
+    n
+}
+
+/// Last differing byte at or after `first` in equal-length slices `a` and `b`.
+@inline(always) @overflow(wrap)
+fn mdv2_diff_last(a: [u8], b: [u8], n: u64, first: u64) -> u64 {
+    if a.len() < n || b.len() < n || n > MDV2_MAX_LEN || first >= n { return first }
+    let e = n
+    while e <= n && e >= first + 256 {
+        let at = e - 256
+        let e0 = std.simd.u8x32.load_slice(a, at) == std.simd.u8x32.load_slice(b, at)
+        let e1 = std.simd.u8x32.load_slice(a, at + 32) == std.simd.u8x32.load_slice(b, at + 32)
+        let e2 = std.simd.u8x32.load_slice(a, at + 64) == std.simd.u8x32.load_slice(b, at + 64)
+        let e3 = std.simd.u8x32.load_slice(a, at + 96) == std.simd.u8x32.load_slice(b, at + 96)
+        let e4 = std.simd.u8x32.load_slice(a, at + 128) == std.simd.u8x32.load_slice(b, at + 128)
+        let e5 = std.simd.u8x32.load_slice(a, at + 160) == std.simd.u8x32.load_slice(b, at + 160)
+        let e6 = std.simd.u8x32.load_slice(a, at + 192) == std.simd.u8x32.load_slice(b, at + 192)
+        let e7 = std.simd.u8x32.load_slice(a, at + 224) == std.simd.u8x32.load_slice(b, at + 224)
+        if !std.simd.boolx32.all(((e0 & e1) & (e2 & e3)) & ((e4 & e5) & (e6 & e7))) {
+            let d1 = mdv2_last_in128_at(a, b, at + 128)
+            if d1 < 128 { return at + 128 + d1 }
+            let d0 = mdv2_last_in128_at(a, b, at)
+            if d0 < 128 { return at + d0 }
+        }
+        e = at
+    }
+    while e <= n && e >= first + 128 {
+        let at = e - 128
+        if mdv2_any128_at(a, b, at) {
+            let d = mdv2_last_in128_at(a, b, at)
+            if d < 128 { return at + d }
+        }
+        e = at
+    }
+    while e >= first + 32 {
+        let m = mdv2_mask32_anylen(a, b, e - 32)
+        if m != 0 { return e - 1 - m.leading_zeros().to_u64() }
+        e -= 32
+    }
+    if n >= 32 {
+        let at = if first + 32 <= n { first } else { n - 32 }
+        let m = mdv2_mask32_anylen(a, b, at)
+        if m == 0 { return first }
+        let last = at + 31 - m.leading_zeros().to_u64()
+        return if last > first { last } else { first }
+    }
+    let last = first
+    let i = first
+    while i < n {
+        if a[i] != b[i] { last = i }
+        i += 1
+    }
+    last
+}
+
+/// AVX2 copy of `src[0..len]` into `dst[0..len]`, zero traps.
+@inline(always) @overflow(wrap)
+fn mdv2_copy_prefix(src: [u8], mut dst: [u8], len: u64) {
+    let ns = src.len()
+    let nd = dst.len()
+    let lim = if ns < nd { ns } else { nd }
+    if len == 0 || len > lim || len > MDV2_MAX_LEN { return }
+    let i: u64 = 0
+    if len >= 128 {
+        let top = len - 128
+        while i <= top && i + 128 <= lim {
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32)
+            let v2 = std.simd.u8x32.load_slice(src, i + 64)
+            let v3 = std.simd.u8x32.load_slice(src, i + 96)
+            std.simd.u8x32.store_slice(v0, mut dst, i)
+            std.simd.u8x32.store_slice(v1, mut dst, i + 32)
+            std.simd.u8x32.store_slice(v2, mut dst, i + 64)
+            std.simd.u8x32.store_slice(v3, mut dst, i + 96)
+            i += 128
+        }
+    }
+    if len >= 32 {
+        let top32 = len - 32
+        while i <= top32 && i + 32 <= ns && i + 32 <= nd {
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, i), mut dst, i)
+            i += 32
+        }
+        if i < len {
+            let tail = len - 32
+            if tail + 32 <= ns && tail + 32 <= nd {
+                std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, tail), mut dst, tail)
+            }
+        }
+        return
+    }
+    while i < len && i < ns && i < nd {
+        dst[i] = src[i]
+        i += 1
+    }
+}
+
+/// Fused single-pass copy `now[first..n] -> dst[first..n]` while tracking exact `last` diff.
+/// Fast-paths when the tail 128 bytes already differ (`100%_dirty` / `two_ends`): copies
+/// `now` directly without reading `then` at all.
+@inline(always) @overflow(wrap)
+fn mdv2_copy_and_last(now: [u8], then: [u8], mut dst: [u8], n: u64, first: u64) -> u64 {
+    if n == 0 || first >= n || n > MDV2_MAX_LEN || now.len() < n || then.len() < n || dst.len() < n {
+        return first
+    }
+    // Tail probe: if the last 128 bytes differ (e.g. 100% dirty), copy `now` straight through.
+    if n >= first + 128 {
+        let tail_at = n - 128
+        if mdv2_any128_at(now, then, tail_at) {
+            let d = mdv2_last_in128_at(now, then, tail_at)
+            mdv2_copy_prefix(now, mut dst, n)
+            if d < 128 { return tail_at + d }
+            return first
+        }
+    }
+    mdv2_copy_prefix(then, mut dst, first)
+    let last_at: u64 = 0
+    let last_mask: u32 = 0
+    let i = first
+    while i + 128 <= n {
+        let a0 = std.simd.u8x32.load_slice(now, i)
+        let a1 = std.simd.u8x32.load_slice(now, i + 32)
+        let a2 = std.simd.u8x32.load_slice(now, i + 64)
+        let a3 = std.simd.u8x32.load_slice(now, i + 96)
+        std.simd.u8x32.store_slice(a0, mut dst, i)
+        std.simd.u8x32.store_slice(a1, mut dst, i + 32)
+        std.simd.u8x32.store_slice(a2, mut dst, i + 64)
+        std.simd.u8x32.store_slice(a3, mut dst, i + 96)
+        let e0 = a0 == std.simd.u8x32.load_slice(then, i)
+        let e1 = a1 == std.simd.u8x32.load_slice(then, i + 32)
+        let e2 = a2 == std.simd.u8x32.load_slice(then, i + 64)
+        let e3 = a3 == std.simd.u8x32.load_slice(then, i + 96)
+        if !std.simd.boolx32.all((e0 & e1) & (e2 & e3)) {
+            let m3 = mdv2_mask32_anylen(now, then, i + 96)
+            if m3 != 0 {
+                last_at = i + 96
+                last_mask = m3
+            } else {
+                let m2 = mdv2_mask32_anylen(now, then, i + 64)
+                if m2 != 0 {
+                    last_at = i + 64
+                    last_mask = m2
+                } else {
+                    let m1 = mdv2_mask32_anylen(now, then, i + 32)
+                    if m1 != 0 {
+                        last_at = i + 32
+                        last_mask = m1
+                    } else {
+                        let m0 = mdv2_mask32_anylen(now, then, i)
+                        if m0 != 0 {
+                            last_at = i
+                            last_mask = m0
+                        }
+                    }
+                }
+            }
+        }
+        i += 128
+    }
+    while i + 32 <= n {
+        let a0 = std.simd.u8x32.load_slice(now, i)
+        let b0 = std.simd.u8x32.load_slice(then, i)
+        std.simd.u8x32.store_slice(a0, mut dst, i)
+        let m = mdv2_mask32_vec(a0, b0)
+        if m != 0 {
+            last_at = i
+            last_mask = m
+        }
+        i += 32
+    }
+    if i < n && n >= 32 {
+        let tail = n - 32
+        let a0 = std.simd.u8x32.load_slice(now, tail)
+        let b0 = std.simd.u8x32.load_slice(then, tail)
+        std.simd.u8x32.store_slice(a0, mut dst, tail)
+        let m = mdv2_mask32_vec(a0, b0)
+        if m != 0 {
+            let cand = tail + 31 - m.leading_zeros().to_u64()
+            if cand >= first {
+                return cand
+            }
+        }
+        if last_mask != 0 {
+            let cand = last_at + 31 - last_mask.leading_zeros().to_u64()
+            return if cand > first { cand } else { first }
+        }
+        return first
+    }
+    let last = if last_mask != 0 {
+        let cand = last_at + 31 - last_mask.leading_zeros().to_u64()
+        if cand > first { cand } else { first }
+    } else {
+        first
+    }
+    while i < n {
+        let v = now[i]
+        dst[i] = v
+        if v != then[i] { last = i }
+        i += 1
+    }
+    last
+}
+
+/// Drop-in replacement for `victory_blood_changed_span`.
+/// Returns first differing byte (with inclusive last in `last[0]`), or `u64::MAX` when equal.
+@c_fn("victory_blood_mdv2_changed_span", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_mdv2_changed_span(now: [u8], then: [u8], mut last: [u64]) -> u64 {
+    let n = now.len()
+    if then.len() != n || last.len() < 1 || n > MDV2_MAX_LEN {
+        return MDV2_EQUAL
+    }
+    let first = mdv2_diff_first(now, then, n)
+    if first >= n {
+        return MDV2_EQUAL
+    }
+    last[0] = mdv2_diff_last(now, then, n, first)
+    first
+}
+
+/// Finds only the first differing byte index, or `u64::MAX` when equal.
+@c_fn("victory_blood_mdv2_find_first", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_mdv2_find_first(now: [u8], then: [u8]) -> u64 {
+    let n = now.len()
+    if then.len() != n || n > MDV2_MAX_LEN {
+        return MDV2_EQUAL
+    }
+    let first = mdv2_diff_first(now, then, n)
+    if first >= n { MDV2_EQUAL } else { first }
+}
+
+/// Given `first` from `victory_blood_mdv2_find_first`, fills `dst` and returns exact `last`.
+@c_fn("victory_blood_mdv2_copy_and_find_last", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_mdv2_copy_and_find_last(now: [u8], then: [u8], first: u64, mut dst: [u8]) -> u64 {
+    let n = now.len()
+    if then.len() != n || dst.len() != n || first >= n || n > MDV2_MAX_LEN {
+        return MDV2_EQUAL
+    }
+    mdv2_copy_and_last(now, then, mut dst, n, first)
+}
+
+/// Single-call fused compare + update-in-place:
+/// - Equal: 0 writes to `shadow`, returns `u64::MAX`.
+/// - Dirty: copies changed chunks of `now[first..n]` into `shadow` while finding `last`.
+@c_fn("victory_blood_mdv2_diff_copy_in_place", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_mdv2_diff_copy_in_place(now: [u8], mut shadow: [u8], mut last: [u64]) -> u64 {
+    let n = now.len()
+    if shadow.len() != n || last.len() < 1 || n > MDV2_MAX_LEN {
+        return MDV2_EQUAL
+    }
+    let first = mdv2_diff_first(now, shadow, n)
+    if first >= n {
+        return MDV2_EQUAL
+    }
+    let last_at: u64 = 0
+    let last_mask: u32 = 0
+    let i = first
+    while i + 128 <= n {
+        if mdv2_any128_at(now, shadow, i) {
+            let m3 = mdv2_mask32_anylen(now, shadow, i + 96)
+            if m3 != 0 {
+                last_at = i + 96
+                last_mask = m3
+            } else {
+                let m2 = mdv2_mask32_anylen(now, shadow, i + 64)
+                if m2 != 0 {
+                    last_at = i + 64
+                    last_mask = m2
+                } else {
+                    let m1 = mdv2_mask32_anylen(now, shadow, i + 32)
+                    if m1 != 0 {
+                        last_at = i + 32
+                        last_mask = m1
+                    } else {
+                        let m0 = mdv2_mask32_anylen(now, shadow, i)
+                        if m0 != 0 {
+                            last_at = i
+                            last_mask = m0
+                        }
+                    }
+                }
+            }
+            let a0 = std.simd.u8x32.load_slice(now, i)
+            let a1 = std.simd.u8x32.load_slice(now, i + 32)
+            let a2 = std.simd.u8x32.load_slice(now, i + 64)
+            let a3 = std.simd.u8x32.load_slice(now, i + 96)
+            std.simd.u8x32.store_slice(a0, mut shadow, i)
+            std.simd.u8x32.store_slice(a1, mut shadow, i + 32)
+            std.simd.u8x32.store_slice(a2, mut shadow, i + 64)
+            std.simd.u8x32.store_slice(a3, mut shadow, i + 96)
+        }
+        i += 128
+    }
+    while i + 32 <= n {
+        let a0 = std.simd.u8x32.load_slice(now, i)
+        let b0 = std.simd.u8x32.load_slice(shadow, i)
+        let m = mdv2_mask32_vec(a0, b0)
+        if m != 0 {
+            std.simd.u8x32.store_slice(a0, mut shadow, i)
+            last_at = i
+            last_mask = m
+        }
+        i += 32
+    }
+    if i < n && n >= 32 {
+        let tail = n - 32
+        let a0 = std.simd.u8x32.load_slice(now, tail)
+        let b0 = std.simd.u8x32.load_slice(shadow, tail)
+        let m = mdv2_mask32_vec(a0, b0)
+        if m != 0 {
+            std.simd.u8x32.store_slice(a0, mut shadow, tail)
+            let cand = tail + 31 - m.leading_zeros().to_u64()
+            if cand >= first {
+                last[0] = cand
+                return first
+            }
+        }
+        let end = if last_mask != 0 {
+            let cand = last_at + 31 - last_mask.leading_zeros().to_u64()
+            if cand > first { cand } else { first }
+        } else {
+            first
+        }
+        last[0] = end
+        return first
+    }
+    let end = if last_mask != 0 {
+        let cand = last_at + 31 - last_mask.leading_zeros().to_u64()
+        if cand > first { cand } else { first }
+    } else {
+        first
+    }
+    while i < n {
+        let v = now[i]
+        if v != shadow[i] {
+            shadow[i] = v
+            end = i
+        }
+        i += 1
+    }
+    last[0] = end
+    first
+}
+
+/// 2D strided dirty bounding box: ignores row padding `[row_bytes..pitch]`.
+/// Uses pure `vptest` row-skip (`mdv2_range_diff_any`) so unchanged rows never invoke `vpmovmskb`.
+/// Returns:
+/// - `0` if equal (no live byte differs)
+/// - `1` if dirty, writing inclusive `[y_lo, y_hi, x_lo, x_hi]` into `out_box[0..4]`
+/// - `2` on invalid input
+@c_fn("victory_blood_mdv2_changed_rows_2d", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_mdv2_changed_rows_2d(
+    now: [u8],
+    then: [u8],
+    rows: u64,
+    row_bytes: u64,
+    pitch: u64,
+    mut out_box: [u64],
+) -> u32 {
+    if out_box.len() < 4 || pitch < row_bytes || row_bytes > MDV2_MAX_LEN || pitch > MDV2_MAX_LEN {
+        return 2
+    }
+    if rows == 0 || row_bytes == 0 {
+        return 0
+    }
+    let na = now.len()
+    let nb = then.len()
+    let n = if na < nb { na } else { nb }
+    if n > MDV2_MAX_LEN {
+        return 2
+    }
+    let last_row = rows - 1
+    if pitch != 0 && last_row > MDV2_MAX_LEN / pitch {
+        return 2
+    }
+    let total = last_row * pitch + row_bytes
+    if total > n {
+        return 2
+    }
+    // Find `y_lo` scanning top-down with pure `vptest` row skip.
+    let y_lo: u64 = rows
+    let x_lo: u64 = row_bytes
+    let x_hi: u64 = 0
+    let y: u64 = 0
+    while y < rows {
+        let base = y * pitch
+        if mdv2_range_diff_any(now, then, base, row_bytes) {
+            let fx = mdv2_find_first_range(now, then, base, row_bytes)
+            if fx < row_bytes {
+                y_lo = y
+                x_lo = fx
+                x_hi = mdv2_find_last_range(now, then, base, row_bytes, fx)
+                break
+            }
+        }
+        y += 1
+    }
+    if y_lo >= rows {
+        return 0
+    }
+    // Find `y_hi` scanning bottom-up down to `y_lo + 1`.
+    let y_hi = y_lo
+    let yb = rows
+    while yb > y_lo + 1 {
+        let ry = yb - 1
+        let base = ry * pitch
+        if mdv2_range_diff_any(now, then, base, row_bytes) {
+            let fx = mdv2_find_first_range(now, then, base, row_bytes)
+            if fx < row_bytes {
+                y_hi = ry
+                if fx < x_lo { x_lo = fx }
+                if x_hi + 1 < row_bytes {
+                    let lx = mdv2_find_last_range(now, then, base, row_bytes, fx)
+                    if lx > x_hi { x_hi = lx }
+                }
+                break
+            }
+        }
+        yb = ry
+    }
+    // Tighten `[x_lo, x_hi]` only across interior rows, stopping as soon as full width is dirty.
+    let yi = y_lo + 1
+    while yi < y_hi && (x_lo > 0 || x_hi + 1 < row_bytes) {
+        let base = yi * pitch
+        if x_lo > 0 && mdv2_range_diff_any(now, then, base, x_lo) {
+            let fx = mdv2_find_first_range(now, then, base, x_lo)
+            if fx < x_lo { x_lo = fx }
+        }
+        if x_hi + 1 < row_bytes {
+            let tail_start = x_hi + 1
+            let tail_len = row_bytes - tail_start
+            if mdv2_range_diff_any(now, then, base + tail_start, tail_len) {
+                let lx = mdv2_find_last_range(now, then, base + tail_start, tail_len, 0)
+                if lx > 0 || mdv2_byte_diff(now, then, base + tail_start) {
+                    x_hi = tail_start + lx
+                }
+            }
+        }
+        yi += 1
+    }
+    out_box[0] = y_lo
+    out_box[1] = y_hi
+    out_box[2] = x_lo
+    out_box[3] = x_hi
+    1
+}
+
+extern service MappedDiffV2Syms {
+    @c_symbol("victory_blood_mdv2_changed_span")
+    fn span() -> std.ffi.CFn<fn([u8], [u8], mut [u64]) -> u64>
+    @c_symbol("victory_blood_mdv2_find_first")
+    fn find_first() -> std.ffi.CFn<fn([u8], [u8]) -> u64>
+    @c_symbol("victory_blood_mdv2_copy_and_find_last")
+    fn copy_last() -> std.ffi.CFn<fn([u8], [u8], u64, mut [u8]) -> u64>
+    @c_symbol("victory_blood_mdv2_diff_copy_in_place")
+    fn copy_in_place() -> std.ffi.CFn<fn([u8], mut [u8], mut [u64]) -> u64>
+    @c_symbol("victory_blood_mdv2_changed_rows_2d")
+    fn rows_2d() -> std.ffi.CFn<fn([u8], [u8], u64, u64, u64, mut [u64]) -> u32>
+}
+
+/// Roots all `mapped_diff_v2` `@c_fn` symbols in the staticlib.
+@export("victory_blood_mapped_diff_v2_anchor")
+pub fn victory_blood_mapped_diff_v2_anchor() -> u64 needs { MappedDiffV2Syms } {
+    std.ffi.CFn.raw(MappedDiffV2Syms.span())
+        ^ std.ffi.CFn.raw(MappedDiffV2Syms.find_first())
+        ^ std.ffi.CFn.raw(MappedDiffV2Syms.copy_last())
+        ^ std.ffi.CFn.raw(MappedDiffV2Syms.copy_in_place())
+        ^ std.ffi.CFn.raw(MappedDiffV2Syms.rows_2d())
+}

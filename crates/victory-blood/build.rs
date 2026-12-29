@@ -63,6 +63,7 @@ const KERNEL_FILES: &[&str] = &[
     "core_fast.blood",
     "spirv_scan.blood",
     "mapped_diff.blood",
+    "mapped_diff_v2.blood",
     "dirty_fold.blood",
     "devmem_ops.blood",
     "xma_imdct.blood",

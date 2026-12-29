@@ -103,6 +103,74 @@ pub(super) fn writes<'a>(
     Some(out)
 }
 
+/// Single-mip, single-layer 2D linear padded layout `(rows, row_bytes, pitch)` starting at offset 0.
+pub(super) fn single_level_padded(desc: &ResourceDesc, mem_len: usize) -> Option<(usize, usize, usize)> {
+    let texture = crate::resource::texture_layout(desc)?;
+    let [plane] = texture.planes.as_slice() else { return None };
+    let d = &plane.layout.desc;
+    if d.dimension != victory_formats::texture::Dimension::Tex2d
+        || d.depth != 1
+        || d.swizzle != Swizzle::LINEAR
+        || plane.layout.mips.len() != 1
+    {
+        return None;
+    }
+    let start = plane.layout.offset(0, 0, 0, 0).ok()? as usize;
+    if start != 0 {
+        return None;
+    }
+    let m = &plane.layout.mips[0];
+    let elem = d.element_bytes as usize;
+    let row_bytes = (m.width as usize).checked_mul(elem)?;
+    let pitch = (m.pitch as usize).checked_mul(elem)?;
+    let rows = m.height as usize;
+    if rows == 0 || row_bytes == 0 || pitch <= row_bytes {
+        return None;
+    }
+    let total = (rows - 1).checked_mul(pitch)?.checked_add(row_bytes)?;
+    (total <= mem_len).then_some((rows, row_bytes, pitch))
+}
+
+/// Fast `mapped_diff_v2` compare+snapshot path (zero-alloc when unchanged, skips row padding
+/// on single-level padded linear textures, fused single-pass snapshot on packed/multi-mip textures).
+pub(super) fn compare_snapshot_v2(
+    desc: &ResourceDesc,
+    now: Cow<'_, [u8]>,
+    then: &[u8],
+) -> Option<(Vec<u8>, (usize, usize))> {
+    let len = now.len().min(then.len());
+    if let Some((rows, row_bytes, pitch)) = single_level_padded(desc, len) {
+        let b = victory_blood::mapped_diff_v2::changed_rows_2d(now.as_ref(), then, rows, row_bytes, pitch)??;
+        let span = (b.y_lo * pitch + b.x_lo, b.y_hi * pitch + b.x_hi);
+        return Some((now.into_owned(), span));
+    }
+    match now {
+        Cow::Owned(owned) => {
+            let span = victory_blood::mapped_diff_v2::changed_span(&owned, then)?;
+            Some((owned, span))
+        }
+        Cow::Borrowed(raw) => victory_blood::mapped_diff_v2::changed_span_snapshot(raw, then),
+    }
+}
+
+/// Safe Rust fallback for `changed_span` (used when both Blood diff kernels are disabled).
+pub(super) fn changed_span_rust(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
+    const BLOCK: usize = 4096;
+    let len = now.len().min(then.len());
+    let (now, then) = (&now[..len], &then[..len]);
+    if now == then {
+        return None;
+    }
+    let first_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).position(|(a, b)| a != b)?;
+    let last_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).rposition(|(a, b)| a != b)?;
+    let within = |block: usize| (block * BLOCK, ((block + 1) * BLOCK).min(len));
+    let (lo, hi) = within(first_block);
+    let first = lo + now[lo..hi].iter().zip(&then[lo..hi]).position(|(a, b)| a != b)?;
+    let (lo, hi) = within(last_block);
+    let last = lo + now[lo..hi].iter().zip(&then[lo..hi]).rposition(|(a, b)| a != b)?;
+    Some((first, last))
+}
+
 /// Texels in the height of a block of the format.
 fn block_height(d: &Description) -> u32 {
     victory_vulkan::footprint::block_size(d.format).map_or(1, |(_, h, _)| h)

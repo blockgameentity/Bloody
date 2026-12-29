@@ -277,10 +277,13 @@ pub(super) fn reused(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
 
 /// The first and last byte at which `now` and `then` differ, or `None` if equal.
 fn changed_span(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
+    if victory_blood::mapped_diff_v2::enabled() {
+        return victory_blood::mapped_diff_v2::changed_span(now, then);
+    }
     if blood_mapped_diff_on() {
         return victory_blood::mapped_diff::changed_span(now, then);
     }
-    changed_span_rust(now, then)
+    rows::changed_span_rust(now, then)
 }
 
 fn blood_mapped_diff_on() -> bool {
@@ -297,23 +300,6 @@ fn blood_mapped_diff_on() -> bool {
         1 => true,
         _ => false,
     }
-}
-
-fn changed_span_rust(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
-    const BLOCK: usize = 4096;
-    let len = now.len().min(then.len());
-    let (now, then) = (&now[..len], &then[..len]);
-    if now == then {
-        return None;
-    }
-    let first_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).position(|(a, b)| a != b)?;
-    let last_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).rposition(|(a, b)| a != b)?;
-    let within = |block: usize| (block * BLOCK, ((block + 1) * BLOCK).min(len));
-    let (lo, hi) = within(first_block);
-    let first = lo + now[lo..hi].iter().zip(&then[lo..hi]).position(|(a, b)| a != b)?;
-    let (lo, hi) = within(last_block);
-    let last = lo + now[lo..hi].iter().zip(&then[lo..hi]).rposition(|(a, b)| a != b)?;
-    Some((first, last))
 }
 
 #[inline]
@@ -425,7 +411,7 @@ fn rewritten(shadow: &Mutex<Shadow>) -> Option<(Vec<u8>, Option<(usize, usize)>)
         return None;
     }
     shadow.checked = Instant::now();
-    let (start, len) = (shadow.start, shadow.len);
+    let (start, len, desc) = (shadow.start, shadow.len, shadow.desc);
     let found = match &shadow.bytes {
         Some(then) => {
             // SAFETY: the memory of a resource a descriptor names this frame,
@@ -434,10 +420,15 @@ fn rewritten(shadow: &Mutex<Shadow>) -> Option<(Vec<u8>, Option<(usize, usize)>)
             let raw_now = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
             let now = super::detile::pull_if_wc(start, raw_now);
             crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len as u64);
-            let span = changed_span(now.as_ref(), then)?;
-            // What is copied is what the shadow then says was: the CPU may go
-            // on writing the memory meanwhile.
-            (now.into_owned(), Some(span))
+            if victory_blood::mapped_diff_v2::enabled() {
+                let (snap, span) = rows::compare_snapshot_v2(&desc, now, then)?;
+                (snap, Some(span))
+            } else {
+                let span = changed_span(now.as_ref(), then)?;
+                // What is copied is what the shadow then says was: the CPU may go
+                // on writing the memory meanwhile.
+                (now.into_owned(), Some(span))
+            }
         }
         None if readable(start, len) => {
             // SAFETY: just checked.
