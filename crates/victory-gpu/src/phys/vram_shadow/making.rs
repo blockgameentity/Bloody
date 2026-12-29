@@ -86,17 +86,41 @@ pub(super) fn counts() -> Vec<(&'static str, u64)> {
 /// Moves the bytes of `members`, sealed (a submission is held `hold` at most) or not. `idle(gates, seal)`: `gpu_wait::idle_ungated`.
 pub(super) fn settle<M: Member>(members: &[M], sealed: bool, hold: Duration, copy_most: Duration, idle: impl FnOnce(&mut [MutexGuard<'_, State>], &mut dyn FnMut() -> bool) -> bool) -> Settled {
     let ranges: Vec<(u64, u64)> = members.iter().map(Member::range).collect();
-    let (first, all) = (ranges.first().map_or(0, |r| r.0), ranges.iter().map(|r| r.1 - r.0).sum());
+    let allowed = super::knobs::promote_v4::pace_batch(crate::frame::current(), &ranges);
+    let mut results: Vec<Result<(), Why>> = members.iter().map(|_| Ok(())).collect();
+    if let Some(flags) = allowed.as_deref() && flags.iter().all(|&ok| !ok) {
+        super::knobs::promote_v4::note_paced_batch_skipped();
+        for (i, m) in members.iter().enumerate() {
+            let mut gate = m.gate().lock();
+            results[i] = Err(m.give_up(&mut gate, Why::Later));
+        }
+        return Settled { results, broke: false, held_out: false };
+    }
+    let partial = allowed.as_deref().is_some_and(|flags| flags.iter().any(|&ok| !ok));
+    let active_ranges: Vec<(u64, u64)> = match allowed.as_deref() {
+        Some(flags) => ranges.iter().zip(flags).filter(|&(_, &ok)| ok).map(|(&r, _)| r).collect(),
+        None => ranges.clone(),
+    };
+    let (first, all) = (active_ranges.first().map_or(0, |r| r.0), active_ranges.iter().map(|r| r.1 - r.0).sum());
     M::ready(all);
     let mark = watch::enter("create", Phase::GpuWait, first, all);
-    let mut gates: Vec<MutexGuard<'_, State>> = members.iter().map(|m| m.gate().lock()).collect();
-    let mut results: Vec<Result<(), Why>> = members.iter().map(|_| Ok(())).collect();
+    let mut gates: Vec<MutexGuard<'_, State>> = Vec::with_capacity(active_ranges.len());
+    let mut gate_of: Vec<Option<usize>> = vec![None; members.len()];
+    for (i, m) in members.iter().enumerate() {
+        let mut gate = m.gate().lock();
+        if allowed.as_deref().is_some_and(|flags| !flags[i]) {
+            results[i] = Err(m.give_up(&mut gate, Why::Later));
+            continue;
+        }
+        gate_of[i] = Some(gates.len());
+        gates.push(gate);
+    }
     let mut closed = None;
     let ok = idle(&mut gates, &mut || {
         if !sealed {
             return true;
         }
-        closed = Some(seal::close(&ranges, hold));
+        closed = Some(seal::close(&active_ranges, hold));
         seal::drained()
     });
     let mut broke = closed.is_some() && !ok;
@@ -107,8 +131,9 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, hold: Duration, cop
     mark.phase(Phase::Fill);
     let (copying, mut copied) = (Instant::now(), 0);
     let stop = || closed.as_ref().is_some_and(|s| !s.holds());
-    let mut together = if ok && !broke { M::fill_all(members, copy_most, &stop).map(Vec::into_iter) } else { None };
+    let mut together = if ok && !broke && !partial { M::fill_all(members, copy_most, &stop).map(Vec::into_iter) } else { None };
     for (i, m) in members.iter().enumerate() {
+        let Some(gi) = gate_of[i] else { continue };
         broke |= stop();
         let r = match () {
             () if broke => break,
@@ -121,7 +146,7 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, hold: Duration, cop
         if r.is_ok() {
             copied += ranges[i].1 - ranges[i].0;
         }
-        results[i] = r.map_err(|why| m.give_up(&mut gates[i], why));
+        results[i] = r.map_err(|why| m.give_up(&mut gates[gi], why));
     }
     if copied > 0 {
         let us = copying.elapsed().as_micros() as u64;
@@ -132,32 +157,46 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, hold: Duration, cop
     broke = broke || closed.as_ref().is_some_and(|s| !s.commit());
     let held_out = broke && closed.as_ref().is_some_and(|s| !s.holds());
     for (i, m) in members.iter().enumerate() {
-        if results[i].is_ok() {
+        if let Some(gi) = gate_of[i] && results[i].is_ok() {
             let r = if broke { Err(Why::Aborted) } else { m.go_live() };
             results[i] = match r {
                 Ok(()) => {
-                    *gates[i] = State::Live;
+                    *gates[gi] = State::Live;
                     Ok(())
                 }
-                Err(why) => Err(m.give_up(&mut gates[i], why)),
+                Err(why) => Err(m.give_up(&mut gates[gi], why)),
             };
         }
     }
     drop(gates);
     // The windows go in without a gate held: the import table may be busy with a parked thread.
     mark.phase(Phase::ImportsWait);
-    let live = || members.iter().zip(&results).filter(|(_, r)| r.is_ok()).map(|(m, _)| m);
-    for m in live() {
+    let mut published = vec![false; members.len()];
+    for (i, (m, r)) in members.iter().zip(&results).enumerate() {
+        if r.is_err() {
+            continue;
+        }
+        // Gone before publishing (demoted right after `drop(gates)`): never insert a dead shadow's GPU VA into IMPORTS.
+        if !m.is_live() {
+            super::knobs::promote_v4::note_publish_skipped_dead();
+            continue;
+        }
         m.publish();
         // Gone meanwhile (a touch or a remap as soon as the gates opened: its demotion retracted before the window was in). The window must not outlive
         // the range, nor wait for the other members: a list recorded meanwhile would write a buffer nobody reads. A demotion from here on retracts it itself.
         if !m.is_live() {
             m.retract();
+            continue;
         }
+        published[i] = true;
     }
     drop(mark);
     drop(closed);
-    live().for_each(Member::made);
+    for (m, &ok) in members.iter().zip(&published) {
+        if ok && m.is_live() {
+            m.made();
+        }
+    }
     Settled { results, broke, held_out }
 }
 

@@ -13,12 +13,16 @@ impl V4Guard {
     fn on() -> Self {
         set_test_override(Some(true));
         set_test_steady_small(Some(false));
+        set_test_steady_trapped(Some(false));
+        reset_global_pacer();
         Self
     }
 
     fn off() -> Self {
         set_test_override(Some(false));
         set_test_steady_small(None);
+        set_test_steady_trapped(None);
+        reset_global_pacer();
         Self
     }
 }
@@ -27,6 +31,8 @@ impl Drop for V4Guard {
     fn drop(&mut self) {
         set_test_override(None);
         set_test_steady_small(None);
+        set_test_steady_trapped(None);
+        reset_global_pacer();
     }
 }
 
@@ -45,6 +51,8 @@ fn default_off_preserves_legacy_limits_and_knobs() {
     let _serial = crate::test_serial::lock();
     let _off = V4Guard::off();
     assert!(!enabled());
+    assert!(!steady_trapped_enabled());
+    assert!(pace_batch(10, &[(0x1000, 0x1000_0000)]).is_none());
     assert_eq!(max_cands(cands::MAX), cands::MAX);
     assert_eq!(max_large(1024), 1024);
     assert_eq!(watch_most(512), 512);
@@ -61,7 +69,8 @@ fn v4_accelerates_admission_and_headroom_without_exceeding_budget() {
     assert!(enabled());
     assert!(cands::on());
     assert!(quiet::enabled());
-    assert!(steady::enabled());
+    assert!(!steady_trapped_enabled(), "steady trapped must be explicitly opted in");
+    assert!(!steady::enabled(), "V4 alone must not activate unbatched steady trapped promotion");
     assert_eq!(max_cands(cands::MAX), MAX_CANDS);
     assert_eq!(max_large(1024), MAX_LARGE);
     assert_eq!(watch_most(512), WATCH_MOST);
@@ -148,16 +157,26 @@ fn steady_v4_promotes_only_trapped_page_coherent_ranges_unless_opted_in() {
     let small = (0x73_1000_0000u64, 4096u64);
     let aligned_16k = (0x73_1010_0000u64, 16 << 10);
     let unaligned_16k = (0x73_1020_0500u64, 16 << 10);
+    let unaligned_64k = (0x73_1028_0500u64, 64 << 10);
     let medium_64k = (0x73_1030_0000u64, 64 << 10);
+    let too_long = (0x73_1040_0000u64, counters::LONGEST);
     assert!(!is_trapped_eligible(small.0, small.1));
     assert!(is_trapped_eligible(aligned_16k.0, aligned_16k.1));
     assert!(!is_trapped_eligible(unaligned_16k.0, unaligned_16k.1), "only 3 whole pages inside");
     assert!(is_trapped_eligible(medium_64k.0, medium_64k.1));
+    // Under V4 alone, steady promotion is completely off.
+    assert!(!steady::v4_allows_range(aligned_16k.0, aligned_16k.1));
+    assert!(!steady::v4_allows_range(medium_64k.0, medium_64k.1));
+    // Opting in to VICTORY_PROMOTE_V4_STEADY_TRAPPED enforces strict alignment + < LONGEST invariants.
+    set_test_steady_trapped(Some(true));
+    assert!(steady::enabled());
     assert!(!steady::v4_allows_range(small.0, small.1));
     assert!(!steady::v4_allows_range(unaligned_16k.0, unaligned_16k.1));
+    assert!(!steady::v4_allows_range(unaligned_64k.0, unaligned_64k.1), "sub-page edges disallowed");
+    assert!(!steady::v4_allows_range(too_long.0, too_long.1), "must stay < counters::LONGEST");
     assert!(steady::v4_allows_range(aligned_16k.0, aligned_16k.1));
     assert!(steady::v4_allows_range(medium_64k.0, medium_64k.1));
-    // Faster 30-frame window (vs legacy 90).
+    // Hardened 60-frame window (vs legacy 90).
     let mut s = steady::test_seen(10);
     for f in 11..(10 + STEADY_WINDOW - 1) {
         s.hit(f);
@@ -246,14 +265,165 @@ fn stress_many_concurrent_candidate_and_watch_updates_remain_bounded() {
         "promote_v4.large_headroom_taken",
         "promote_v4.watch_headroom_used",
         "promote_v4.large_watch_headroom_used",
+        "promote_v4.steady_trapped_on",
         "promote_v4.steady_trapped_admitted",
         "promote_v4.steady_small_skipped",
         "promote_v4.steady_fast_window",
         "promote_v4.budget_refused",
+        "promote_v4.paced_deferred",
+        "promote_v4.paced_large_cooloff",
+        "promote_v4.paced_batches_skipped",
+        "promote_v4.publish_skipped_dead",
         "promote_v4.delay_ms",
         "promote_v4.small_cap",
     ] {
         assert!(out.iter().any(|(k, _)| k == key), "missing counter {key}");
     }
     let _ = counters::LONGEST;
+}
+
+#[test]
+fn pacer_caps_creations_bytes_and_large_cooloff_per_frame() {
+    let pacer = Pacer::new();
+    let mib = 1u64 << 20;
+    // Frame 10: three 1 MiB shadows -> only first 2 admitted.
+    let small = [(0, mib), (0, mib), (0, mib)];
+    assert_eq!(pacer.admit_batch(10, &small), vec![true, true, false]);
+    // Frame 11: three 12 MiB shadows -> only first 1 admitted (byte cap + large cool-off).
+    let huge = [(0, 12 * mib), (0, 12 * mib), (0, 12 * mib)];
+    assert_eq!(pacer.admit_batch(11, &huge), vec![true, false, false]);
+    // Frame 12: still inside LARGE_COOLOFF_FRAMES=2 -> 12 MiB deferred, 2 MiB allowed.
+    assert_eq!(pacer.admit_batch(12, &[(0, 12 * mib), (0, 2 * mib)]), vec![false, true]);
+    // Frame 13: cool-off elapsed -> 24 MiB lone oversized range allowed, blocking any follow-up.
+    assert_eq!(pacer.admit_batch(13, &[(0, 24 * mib), (0, mib)]), vec![true, false]);
+    // Frame rollback resets state instead of deadlocking.
+    assert_eq!(pacer.admit_batch(5, &[(0, 8 * mib)]), vec![true]);
+}
+
+#[test]
+fn pacer_concurrency_stress_keeps_every_frame_strictly_bounded() {
+    let pacer = std::sync::Arc::new(Pacer::new());
+    let mib = 1u64 << 20;
+    for frame in 1..=40u64 {
+        let total_admitted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let total_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let (p, n, b) = (pacer.clone(), total_admitted.clone(), total_bytes.clone());
+                s.spawn(move || {
+                    let len = if t % 3 == 0 { 12 * mib } else { 2 * mib };
+                    let flags = p.admit_batch(frame, &[(0, len), (0, len)]);
+                    for ok in flags {
+                        if ok {
+                            n.fetch_add(1, Relaxed);
+                            b.fetch_add(len, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(total_admitted.load(Relaxed) <= MAX_CREATIONS_PER_FRAME, "frame {frame} exceeded count cap");
+        assert!(total_bytes.load(Relaxed) <= MAX_UPLOAD_BYTES_PER_FRAME, "frame {frame} exceeded byte cap");
+        let (f, c, bytes, _) = pacer.snapshot();
+        assert_eq!((f, c, bytes), (frame, total_admitted.load(Relaxed), total_bytes.load(Relaxed)));
+    }
+}
+
+struct FakeMember {
+    start: u64,
+    len: u64,
+    gate: parking_lot::Mutex<crate::phys::vram_shadow::coherence::State>,
+    filled: std::sync::atomic::AtomicBool,
+    published: std::sync::atomic::AtomicBool,
+    retracted: std::sync::atomic::AtomicBool,
+    made: std::sync::atomic::AtomicBool,
+    die_before_publish: bool,
+    died: std::sync::atomic::AtomicBool,
+}
+
+impl FakeMember {
+    fn new(start: u64, len: u64, die_before_publish: bool) -> Self {
+        Self {
+            start,
+            len,
+            gate: parking_lot::Mutex::new(crate::phys::vram_shadow::coherence::State::Creating),
+            filled: false.into(),
+            published: false.into(),
+            retracted: false.into(),
+            made: false.into(),
+            die_before_publish,
+            died: false.into(),
+        }
+    }
+}
+
+impl crate::phys::vram_shadow::making::Member for FakeMember {
+    fn gate(&self) -> &parking_lot::Mutex<crate::phys::vram_shadow::coherence::State> { &self.gate }
+    fn range(&self) -> (u64, u64) { (self.start, self.start + self.len) }
+    fn aborted(&self) -> bool { false }
+    fn fill(&self) -> Result<(), crate::phys::vram_shadow::life::Why> {
+        self.filled.store(true, Relaxed);
+        Ok(())
+    }
+    fn go_live(&self) -> Result<(), crate::phys::vram_shadow::life::Why> {
+        if self.die_before_publish {
+            // Simulate demote running right after `drop(gates)` before `publish()`
+            // without re-entering `self.gate` (which `settle()` holds during `go_live()`).
+            self.died.store(true, Relaxed);
+        }
+        Ok(())
+    }
+    fn give_up(&self, gate: &mut crate::phys::vram_shadow::coherence::State, why: crate::phys::vram_shadow::life::Why) -> crate::phys::vram_shadow::life::Why {
+        *gate = crate::phys::vram_shadow::coherence::State::Gone;
+        why
+    }
+    fn publish(&self) { self.published.store(true, Relaxed); }
+    fn is_live(&self) -> bool {
+        if self.died.load(Relaxed) {
+            return false;
+        }
+        *self.gate.lock() == crate::phys::vram_shadow::coherence::State::Live
+    }
+    fn retract(&self) { self.retracted.store(true, Relaxed); }
+    fn made(&self) { self.made.store(true, Relaxed); }
+}
+
+#[test]
+fn making_settle_paces_bursts_skips_idle_when_capped_and_never_publishes_dead_shadow() {
+    let _serial = crate::test_serial::lock();
+    let _on = V4Guard::on();
+    crate::frame::test_advance();
+    let mib = 1u64 << 20;
+    let members = vec![
+        FakeMember::new(0x70_4000_0000, 12 * mib, false),
+        FakeMember::new(0x70_4100_0000, 12 * mib, false),
+        FakeMember::new(0x70_4200_0000, 12 * mib, false),
+    ];
+    let idle_calls = std::sync::atomic::AtomicU32::new(0);
+    let done = crate::phys::vram_shadow::making::settle(&members, false, Duration::from_millis(50), Duration::MAX, |_, seal| {
+        idle_calls.fetch_add(1, Relaxed);
+        seal()
+    });
+    assert!(!done.broke && idle_calls.load(Relaxed) == 1);
+    assert!(done.results[0].is_ok());
+    assert!(matches!(done.results[1], Err(crate::phys::vram_shadow::life::Why::Later)));
+    assert!(matches!(done.results[2], Err(crate::phys::vram_shadow::life::Why::Later)));
+    assert!(members[0].published.load(Relaxed) && members[0].made.load(Relaxed));
+    for m in &members[1..] {
+        assert!(!m.filled.load(Relaxed) && !m.published.load(Relaxed) && !m.made.load(Relaxed));
+        assert_eq!(*m.gate.lock(), crate::phys::vram_shadow::coherence::State::Gone);
+    }
+    // Second burst in the same frame skips GPU idle entirely.
+    let retry = vec![FakeMember::new(0x70_4300_0000, 12 * mib, false)];
+    let skipped = crate::phys::vram_shadow::making::settle(&retry, false, Duration::from_millis(50), Duration::MAX, |_, _| {
+        panic!("idle must not run when the whole batch is paced out");
+    });
+    assert!(matches!(skipped.results[0], Err(crate::phys::vram_shadow::life::Why::Later)));
+    // Dead shadow before publish() must never insert a stale GPU VA into IMPORTS.
+    crate::frame::test_advance();
+    crate::frame::test_advance();
+    let dead = vec![FakeMember::new(0x70_4400_0000, 2 * mib, true)];
+    let _ = crate::phys::vram_shadow::making::settle(&dead, false, Duration::from_millis(50), Duration::MAX, |_, seal| seal());
+    assert!(!dead[0].published.load(Relaxed), "dead shadow must not be published");
+    assert!(!dead[0].made.load(Relaxed), "dead shadow must not count as made");
 }

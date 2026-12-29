@@ -58,14 +58,35 @@ fn env_enabled() -> bool {
 }
 
 pub(super) fn enabled() -> bool {
-    env_enabled() || (super::knobs::promote_v4::enabled() && super::counters::enabled())
+    env_enabled() || (super::knobs::promote_v4::steady_any_enabled() && super::counters::enabled())
+}
+
+/// Strict trapped steady plan for V4 opt-in (`VICTORY_PROMOTE_V4_STEADY_TRAPPED=1`):
+/// requires `>= MIN_PAGES` whole pages, 4 KiB page-aligned start/end (zero sub-page edges),
+/// and `< counters::LONGEST` so `watched(start, len)` always covers it via `watches_medium`.
+pub(super) fn strict_trapped_plan(start: u64, len: u64) -> Option<Plan> {
+    if len < TRAP_MIN || len >= super::counters::LONGEST {
+        return None;
+    }
+    let p = Plan::of(start, len, len, super::min_bytes(), MIN_PAGES).ok()?;
+    p.edges().is_empty().then_some(p)
 }
 
 /// Whether `steady.rs` allows `[start, start + len)` under the active mode.
-/// When activated by `VICTORY_PROMOTE_V4=1` alone (without `VICTORY_VRAM_SHADOW_STEADY=1` or
-/// `VICTORY_PROMOTE_V4_STEADY_SMALL=1`), only page-trapped (`PROT_NONE`) ranges are admitted.
+/// Under `VICTORY_PROMOTE_V4=1` alone, steady promotion is OFF; trapped steady ranges require
+/// `VICTORY_PROMOTE_V4_STEADY_TRAPPED=1` (with strict alignment + `< LONGEST` invariants),
+/// and small untrapped steady ranges require `VICTORY_PROMOTE_V4_STEADY_SMALL=1`.
 pub(super) fn v4_allows_range(start: u64, len: u64) -> bool {
-    env_enabled() || super::knobs::promote_v4::steady_small_enabled() || plan(start, len).is_some_and(|p| !p.is_small())
+    if env_enabled() {
+        return true;
+    }
+    if !super::knobs::promote_v4::enabled() {
+        return false;
+    }
+    if super::knobs::promote_v4::steady_small_enabled() && plan(start, len).is_some_and(|p| p.is_small()) {
+        return true;
+    }
+    super::knobs::promote_v4::steady_trapped_enabled() && strict_trapped_plan(start, len).is_some()
 }
 
 #[inline]
@@ -217,6 +238,14 @@ pub(super) fn ripe(frame: u64) -> Vec<(u64, u64)> {
             continue;
         }
         let small = plan(start, len).is_some_and(|p| p.is_small());
+        if !small && !env_enabled() {
+            let Some(p) = strict_trapped_plan(start, len) else {
+                continue;
+            };
+            if super::standing::would_block(&p) || super::screen::would_ban(start, len, false) || super::tiled::stays(&p) {
+                continue;
+            }
+        }
         if watched(start, len) {
             let first = BOOK.lock().get_mut(&(start, len)).is_some_and(|s| !std::mem::replace(&mut s.looking, true));
             if first {

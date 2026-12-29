@@ -61,9 +61,20 @@ pub(in crate::phys::vram_shadow) const LARGE_TRIES_MOST: usize = 512;
 /// Small shadow cap under V4 (matches `steady::SMALL_CAP`; legacy = 192 with counters / 64 bare).
 pub(in crate::phys::vram_shadow) const SMALL_CAP: usize = 384;
 /// Frames a range must be written before `steady.rs` promotes it under V4 (legacy `WINDOW` = 90).
-pub(in crate::phys::vram_shadow) const STEADY_WINDOW: u64 = 30;
+/// Hardened to 60 (from 30) so high-FPS bursts do not admit short-lived streaming ranges.
+pub(in crate::phys::vram_shadow) const STEADY_WINDOW: u64 = 60;
 /// Steady tracking book capacity under V4 (legacy `steady::BOOK_MOST` = 8192).
 pub(in crate::phys::vram_shadow) const STEADY_BOOK_MOST: usize = 16384;
+/// Maximum shadow creations allowed in a single frame under V4.
+pub(in crate::phys::vram_shadow) const MAX_CREATIONS_PER_FRAME: u32 = 2;
+/// Maximum bytes uploaded across shadow creations in a single frame under V4 (16 MiB).
+/// A single range larger than this may still proceed alone on an empty frame so it never starves.
+pub(in crate::phys::vram_shadow) const MAX_UPLOAD_BYTES_PER_FRAME: u64 = 16 << 20;
+/// Threshold above which a shadow creation triggers the large-shadow cool-off (4 MiB).
+pub(in crate::phys::vram_shadow) const LARGE_SHADOW_BYTES: u64 = 4 << 20;
+/// Minimum frames between large (`> LARGE_SHADOW_BYTES`) shadow creations under V4 so
+/// `memo readdress` / `revalidate` never cascades into multi-second freezes.
+pub(in crate::phys::vram_shadow) const LARGE_COOLOFF_FRAMES: u64 = 2;
 
 static C_UMA_GATED: AtomicU64 = AtomicU64::new(0);
 static C_CANDS_FAST_EXPIRED: AtomicU64 = AtomicU64::new(0);
@@ -76,11 +87,16 @@ static C_STEADY_TRAPPED_ADMITTED: AtomicU64 = AtomicU64::new(0);
 static C_STEADY_SMALL_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static C_STEADY_FAST_WINDOW: AtomicU64 = AtomicU64::new(0);
 static C_BUDGET_REFUSED: AtomicU64 = AtomicU64::new(0);
+static C_PACED_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static C_PACED_LARGE_COOLOFF: AtomicU64 = AtomicU64::new(0);
+static C_PACED_BATCHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static C_PUBLISH_SKIPPED_DEAD: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
     static TEST_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_STEADY_SMALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_STEADY_TRAPPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -91,6 +107,11 @@ pub(in crate::phys::vram_shadow) fn set_test_override(val: Option<bool>) {
 #[cfg(test)]
 pub(in crate::phys::vram_shadow) fn set_test_steady_small(val: Option<bool>) {
     TEST_STEADY_SMALL.with(|c| c.set(val));
+}
+
+#[cfg(test)]
+pub(in crate::phys::vram_shadow) fn set_test_steady_trapped(val: Option<bool>) {
+    TEST_STEADY_TRAPPED.with(|c| c.set(val));
 }
 
 /// Parses `1|on|true` (trimmed, ASCII case-insensitive). Everything else is off.
@@ -137,7 +158,7 @@ pub(in crate::phys::vram_shadow) fn enabled() -> bool {
 }
 
 /// Opt-in companion switch for untrapped small steady shadows (`VICTORY_PROMOTE_V4_STEADY_SMALL=1`).
-/// Off by default so `VICTORY_PROMOTE_V4=1` admits only page-trapped (`PROT_NONE`) steady ranges.
+/// Off by default so `VICTORY_PROMOTE_V4=1` never promotes untrapped steady ranges.
 #[inline]
 pub(in crate::phys::vram_shadow) fn steady_small_enabled() -> bool {
     #[cfg(test)]
@@ -150,6 +171,135 @@ pub(in crate::phys::vram_shadow) fn steady_small_enabled() -> bool {
         1 => false,
         _ => init_flag(&ON, "VICTORY_PROMOTE_V4_STEADY_SMALL"),
     }
+}
+
+/// Opt-in companion switch for page-trapped steady shadows (`VICTORY_PROMOTE_V4_STEADY_TRAPPED=1`).
+/// Off by default after `r200-w7-rt-all` showed 69 steady-trapped admissions drove 65 unbatched
+/// synchronous GPU-idle drains and spiked `faults_by_title` 2->13 / `demoted.cpu_write` 1->3.
+#[inline]
+pub(in crate::phys::vram_shadow) fn steady_trapped_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_STEADY_TRAPPED.with(std::cell::Cell::get) {
+        return v;
+    }
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_flag(&ON, "VICTORY_PROMOTE_V4_STEADY_TRAPPED"),
+    }
+}
+
+/// Whether either V4 steady sub-switch is enabled while V4 itself is active.
+#[inline]
+pub(in crate::phys::vram_shadow) fn steady_any_enabled() -> bool {
+    enabled() && (steady_trapped_enabled() || steady_small_enabled())
+}
+
+/// Per-frame shadow creation pacing state (`parking_lot::Mutex` protected).
+#[derive(Default)]
+struct PacerState {
+    frame: u64,
+    created: u32,
+    bytes: u64,
+    last_large_frame: Option<u64>,
+}
+
+/// Bounds shadow creations per frame, bytes uploaded per frame, and frame cool-off between
+/// large (`> LARGE_SHADOW_BYTES`) shadows so `memo readdress` / `revalidate` never cascades.
+#[derive(Default)]
+pub(in crate::phys::vram_shadow) struct Pacer(parking_lot::Mutex<PacerState>);
+
+/// Outcome of asking the pacer whether a single shadow of `len` bytes may be created now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::phys::vram_shadow) enum PaceDecision {
+    Admit,
+    DeferFrameCap,
+    DeferByteCap,
+    DeferLargeCooloff,
+}
+
+impl Pacer {
+    pub(in crate::phys::vram_shadow) const fn new() -> Self {
+        Self(parking_lot::Mutex::new(PacerState { frame: 0, created: 0, bytes: 0, last_large_frame: None }))
+    }
+
+    #[cfg(test)]
+    pub(in crate::phys::vram_shadow) fn reset(&self) {
+        *self.0.lock() = PacerState::default();
+    }
+
+    fn try_admit_locked(state: &mut PacerState, frame: u64, len: u64) -> PaceDecision {
+        if frame < state.frame {
+            state.frame = frame;
+            state.created = 0;
+            state.bytes = 0;
+            state.last_large_frame = None;
+        } else if frame > state.frame {
+            state.frame = frame;
+            state.created = 0;
+            state.bytes = 0;
+        }
+        if state.created >= MAX_CREATIONS_PER_FRAME {
+            return PaceDecision::DeferFrameCap;
+        }
+        let is_large = len > LARGE_SHADOW_BYTES;
+        if is_large && let Some(last) = state.last_large_frame && frame.saturating_sub(last) < LARGE_COOLOFF_FRAMES {
+            return PaceDecision::DeferLargeCooloff;
+        }
+        let fits_bytes = state.bytes.saturating_add(len) <= MAX_UPLOAD_BYTES_PER_FRAME;
+        let lone_oversized = len > MAX_UPLOAD_BYTES_PER_FRAME && state.created == 0 && state.bytes == 0;
+        if !fits_bytes && !lone_oversized {
+            return PaceDecision::DeferByteCap;
+        }
+        state.created += 1;
+        state.bytes = state.bytes.saturating_add(len);
+        if is_large {
+            state.last_large_frame = Some(frame);
+        }
+        PaceDecision::Admit
+    }
+
+    /// Evaluates a batch of `(start, end)` ranges against the current frame's budget.
+    pub(in crate::phys::vram_shadow) fn admit_batch(&self, frame: u64, ranges: &[(u64, u64)]) -> Vec<bool> {
+        let mut state = self.0.lock();
+        let mut out = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges {
+            let len = end.saturating_sub(start);
+            match Self::try_admit_locked(&mut state, frame, len) {
+                PaceDecision::Admit => out.push(true),
+                PaceDecision::DeferLargeCooloff => {
+                    C_PACED_LARGE_COOLOFF.fetch_add(1, Relaxed);
+                    C_PACED_DEFERRED.fetch_add(1, Relaxed);
+                    out.push(false);
+                }
+                PaceDecision::DeferFrameCap | PaceDecision::DeferByteCap => {
+                    C_PACED_DEFERRED.fetch_add(1, Relaxed);
+                    out.push(false);
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(in crate::phys::vram_shadow) fn snapshot(&self) -> (u64, u32, u64, Option<u64>) {
+        let s = self.0.lock();
+        (s.frame, s.created, s.bytes, s.last_large_frame)
+    }
+}
+
+static PACER: Pacer = Pacer::new();
+
+/// Applies V4 per-frame creation pacing to `ranges`; returns per-member admission flags.
+/// Returns `None` when V4 is disabled so legacy behavior is untouched.
+pub(in crate::phys::vram_shadow) fn pace_batch(frame: u64, ranges: &[(u64, u64)]) -> Option<Vec<bool>> {
+    enabled().then(|| PACER.admit_batch(frame, ranges))
+}
+
+#[cfg(test)]
+pub(in crate::phys::vram_shadow) fn reset_global_pacer() {
+    PACER.reset();
 }
 
 /// Pure policy helper: whether a promotion of `len` bytes fits within `budget` (from `budget.rs`).
@@ -252,6 +402,16 @@ pub(in crate::phys::vram_shadow) fn note_steady_fast_window() {
     C_STEADY_FAST_WINDOW.fetch_add(1, Relaxed);
 }
 
+#[inline]
+pub(in crate::phys::vram_shadow) fn note_paced_batch_skipped() {
+    C_PACED_BATCHES_SKIPPED.fetch_add(1, Relaxed);
+}
+
+#[inline]
+pub(in crate::phys::vram_shadow) fn note_publish_skipped_dead() {
+    C_PUBLISH_SKIPPED_DEAD.fetch_add(1, Relaxed);
+}
+
 pub(in crate::phys::vram_shadow) fn counts(out: &mut Vec<(String, u64)>) {
     let on = enabled();
     for (name, v) in [
@@ -264,10 +424,15 @@ pub(in crate::phys::vram_shadow) fn counts(out: &mut Vec<(String, u64)>) {
         ("large_headroom_taken", C_LARGE_HEADROOM_TAKEN.load(Relaxed)),
         ("watch_headroom_used", C_WATCH_HEADROOM_USED.load(Relaxed)),
         ("large_watch_headroom_used", C_LARGE_WATCH_HEADROOM_USED.load(Relaxed)),
+        ("steady_trapped_on", u64::from(steady_trapped_enabled())),
         ("steady_trapped_admitted", C_STEADY_TRAPPED_ADMITTED.load(Relaxed)),
         ("steady_small_skipped", C_STEADY_SMALL_SKIPPED.load(Relaxed)),
         ("steady_fast_window", C_STEADY_FAST_WINDOW.load(Relaxed)),
         ("budget_refused", C_BUDGET_REFUSED.load(Relaxed)),
+        ("paced_deferred", C_PACED_DEFERRED.load(Relaxed)),
+        ("paced_large_cooloff", C_PACED_LARGE_COOLOFF.load(Relaxed)),
+        ("paced_batches_skipped", C_PACED_BATCHES_SKIPPED.load(Relaxed)),
+        ("publish_skipped_dead", C_PUBLISH_SKIPPED_DEAD.load(Relaxed)),
         ("delay_ms", super::delay_ms()),
         ("small_cap", super::small_cap() as u64),
     ] {
