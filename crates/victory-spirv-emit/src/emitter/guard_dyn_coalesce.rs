@@ -38,6 +38,13 @@ use super::guard_spv::{
 
 /// Coalesces straight-line chains of dynamic `base + c_i` guarded buffer loads.
 pub(crate) fn coalesce_dynamic_base(bytes: &[u8]) -> Option<Vec<u8>> {
+    if super::guard_dyn_coalesce_blood::enabled() {
+        return super::guard_dyn_coalesce_blood::coalesce_dynamic_base(bytes);
+    }
+    coalesce_dynamic_base_rust(bytes)
+}
+
+pub(super) fn coalesce_dynamic_base_rust(bytes: &[u8]) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let mut meta = scan_meta(&w, &insts);
     if meta.bool_ty == 0 || meta.u32_ty == 0 || meta.u64_ty == 0 {
