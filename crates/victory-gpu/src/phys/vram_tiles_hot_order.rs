@@ -25,7 +25,6 @@ use super::{BOOK, GRANULE, PROMOTE_WINDOW, Piece, config, cut_at};
 const HOT_TILES: u64 = 512;
 /// Cold tiles a drain takes: 16 MiB, ~0.5 s at the old price.
 const COLD_TILES: u64 = 256;
-const COLD_TURN: u64 = 4;
 const DRAIN_MAX: Duration = Duration::from_millis(250);
 
 pub(in super::super) fn enabled() -> bool {
@@ -75,6 +74,19 @@ pub(in super::super) struct Selection {
 pub(in super::super) fn select(
     pending: impl Iterator<Item = (u64, u64)>, heat_of: impl Fn(u64) -> u32, piece: u64, cursor: u64, cold_turn: bool,
 ) -> Selection {
+    select_with_budget(pending, heat_of, piece, cursor, cold_turn, COLD_TILES)
+}
+
+/// [`select`] with an explicit cold-tile drain budget (used when `VICTORY_TILES_DYNAMIC_CAP` scales
+/// cold-tile throughput while slabs have room).
+pub(in super::super) fn select_with_budget(
+    pending: impl Iterator<Item = (u64, u64)>,
+    heat_of: impl Fn(u64) -> u32,
+    piece: u64,
+    cursor: u64,
+    cold_turn: bool,
+    cold_tiles: u64,
+) -> Selection {
     let (mut hot, mut cold) = (Vec::new(), Vec::new());
     let mut s = Selection { cursor, ..Selection::default() };
     for (lo, hi) in pending {
@@ -97,13 +109,13 @@ pub(in super::super) fn select(
         }
     }
     if s.take.is_empty() || cold_turn {
-        sweep(&cold, &mut s);
+        sweep(&cold, &mut s, cold_tiles.max(1));
     }
     s
 }
 
-/// Adds cold pieces from the cursor on (then from the lowest address) up to [`COLD_TILES`].
-fn sweep(cold: &[Piece], s: &mut Selection) {
+/// Adds cold pieces from the cursor on (then from the lowest address) up to `cold_tiles`.
+fn sweep(cold: &[Piece], s: &mut Selection, cold_tiles: u64) {
     let cursor = s.cursor;
     let from = cold.partition_point(|p| p.hi <= cursor);
     let ahead = cold[from..].iter().map(|p| Piece { lo: p.lo.max(cursor), ..*p });
@@ -111,9 +123,9 @@ fn sweep(cold: &[Piece], s: &mut Selection) {
     let behind = cold[..(from + 1).min(cold.len())].iter().map(|p| Piece { hi: p.hi.min(cursor), ..*p });
     let mut taken = 0;
     for p in ahead.chain(behind).filter(|p| p.lo < p.hi) {
-        let hi = p.hi.min(p.lo + COLD_TILES * GRANULE);
+        let hi = p.hi.min(p.lo + cold_tiles * GRANULE);
         let p = Piece { hi, ..p };
-        if taken != 0 && taken + p.tiles() > COLD_TILES {
+        if taken != 0 && taken + p.tiles() > cold_tiles {
             break;
         }
         taken += p.tiles();
@@ -138,11 +150,12 @@ static DRAIN_MAX_US: AtomicU64 = AtomicU64::new(0);
 pub(in super::super) fn pick(pending: &BTreeMap<u64, u64>) -> Vec<Piece> {
     let t = Instant::now();
     let (cfg, now) = (config(), crate::frame::current());
-    let turn = DRAINS.fetch_add(1, Relaxed) % COLD_TURN == COLD_TURN - 1;
+    let (cold_tiles, cold_turn) = super::super::promote::slab_cap::drain_budget();
+    let turn = DRAINS.fetch_add(1, Relaxed) % cold_turn == cold_turn - 1;
     let s = {
         let g = BOOK.lock();
         let heat_of = |w| g.as_ref().map_or(0, |b| b.of_window(w, now, cfg.half_life));
-        select(pending.iter().map(|(&lo, &hi)| (lo, hi)), heat_of, cfg.piece, CURSOR.load(Relaxed), turn)
+        select_with_budget(pending.iter().map(|(&lo, &hi)| (lo, hi)), heat_of, cfg.piece, CURSOR.load(Relaxed), turn, cold_tiles)
     };
     CURSOR.store(s.cursor, Relaxed);
     let hot = s.take.iter().filter(|p| p.heat > 0).map(Piece::tiles).sum::<u64>();

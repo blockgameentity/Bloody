@@ -221,6 +221,17 @@ fn a_census_sighting_moves_a_range_to_the_front() {
 }
 
 #[test]
+fn select_with_budget_scales_cold_batch_up_when_slabs_have_room() {
+    let ranges = [(0, 8 * W)];
+    let count = |s: &Selection| s.take.iter().map(|p| (p.hi - p.lo) / GRANULE).sum::<u64>();
+    let default_sel = super::super::hot::order::select_with_budget(ranges.into_iter(), |_| 0, PIECE, 0, true, 256);
+    assert_eq!(count(&default_sel), 256);
+    let large_sel = super::super::hot::order::select_with_budget(ranges.into_iter(), |_| 0, PIECE, 0, true, 1024);
+    assert_eq!(count(&large_sel), 1024);
+    assert_eq!(large_sel.cursor, 1024 * GRANULE);
+}
+
+#[test]
 fn switched_off_no_drain_is_ordered() {
     // SAFETY: a process of its own under nextest; nothing else reads the environment yet.
     unsafe { std::env::set_var("VICTORY_PROMOTE_ORDER", "0") };

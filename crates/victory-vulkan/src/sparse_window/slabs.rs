@@ -146,6 +146,9 @@ pub(super) struct SlabGpu {
     pub(super) bytes: u64,
 }
 
+/// Sentinel on `dynamic_cap_bytes` meaning no dynamic cap override is installed.
+const DYNAMIC_CAP_UNSET: u64 = u64::MAX;
+
 /// Thread-safe pool of 8 MiB `DEVICE_LOCAL && !HOST_VISIBLE` slabs and a cached staging buffer.
 pub struct TileSlabPool {
     pub(super) raw: crate::device::DeviceTable,
@@ -154,9 +157,22 @@ pub struct TileSlabPool {
     copies: CopyCache,
     pub(super) asyn: super::slabs_async::AsyncPool,
     bytes_allocated: std::sync::atomic::AtomicU64,
+    pending_slab_bytes: std::sync::atomic::AtomicU64,
+    dynamic_cap_bytes: std::sync::atomic::AtomicU64,
+    dynamic_cap_denials: std::sync::atomic::AtomicU64,
     slabs_made: std::sync::atomic::AtomicU64,
     slabs_freed: std::sync::atomic::AtomicU64,
     tiles_in_use: std::sync::atomic::AtomicU64,
+}
+
+struct SlabGrowthGuard<'a> {
+    pool: &'a TileSlabPool,
+}
+
+impl Drop for SlabGrowthGuard<'_> {
+    fn drop(&mut self) {
+        self.pool.pending_slab_bytes.fetch_sub(SLAB_SIZE, std::sync::atomic::Ordering::Release);
+    }
 }
 
 // SAFETY: Vulkan handles are raw handles; `table` and `staging` serialize mutation cleanly.
@@ -178,18 +194,75 @@ impl TileSlabPool {
             copies: CopyCache::default(),
             asyn: Default::default(),
             bytes_allocated: std::sync::atomic::AtomicU64::new(0),
+            pending_slab_bytes: std::sync::atomic::AtomicU64::new(0),
+            dynamic_cap_bytes: std::sync::atomic::AtomicU64::new(DYNAMIC_CAP_UNSET),
+            dynamic_cap_denials: std::sync::atomic::AtomicU64::new(0),
             slabs_made: std::sync::atomic::AtomicU64::new(0),
             slabs_freed: std::sync::atomic::AtomicU64::new(0),
             tiles_in_use: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
+    /// Sets or clears the dynamic slab byte cap (`None` restores the caller's fallback budget;
+    /// `Some(0)` keeps dynamic mode active while refusing all new slab allocations).
+    pub fn set_dynamic_cap(&self, cap: Option<u64>) {
+        self.dynamic_cap_bytes.store(cap.unwrap_or(DYNAMIC_CAP_UNSET), std::sync::atomic::Ordering::Release);
+    }
+
+    /// Active dynamic slab byte cap, if installed.
+    pub fn dynamic_cap(&self) -> Option<u64> {
+        let v = self.dynamic_cap_bytes.load(std::sync::atomic::Ordering::Acquire);
+        (v != DYNAMIC_CAP_UNSET).then_some(v)
+    }
+
+    /// Number of new-slab growth requests refused by the dynamic cap.
+    pub fn dynamic_cap_denials(&self) -> u64 {
+        self.dynamic_cap_denials.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Free tile slots available inside already-allocated slabs (no new `vkAllocateMemory`).
+    pub fn free_slots_existing(&self) -> usize {
+        let allocated = self.table.lock().slabs.len();
+        let occupied = self.tiles_in_use.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        (allocated * TILES_PER_SLAB).saturating_sub(occupied)
+    }
+
+    fn effective_budget(&self, fallback: u64) -> u64 {
+        self.dynamic_cap().unwrap_or(fallback)
+    }
+
+    fn try_reserve_growth(&self) -> Result<Option<SlabGrowthGuard<'_>>, String> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let cap = self.dynamic_cap_bytes.load(Acquire);
+        if cap == DYNAMIC_CAP_UNSET {
+            return Ok(None);
+        }
+        let mut pending = self.pending_slab_bytes.load(Relaxed);
+        loop {
+            let used = self.bytes_allocated.load(Acquire).saturating_add(pending);
+            if used.saturating_add(SLAB_SIZE) > cap {
+                self.dynamic_cap_denials.fetch_add(1, Relaxed);
+                return Err(format!("tile slab dynamic cap reached ({used} + {SLAB_SIZE} > {cap})"));
+            }
+            match self.pending_slab_bytes.compare_exchange_weak(
+                pending,
+                pending.saturating_add(SLAB_SIZE),
+                AcqRel,
+                Relaxed,
+            ) {
+                Ok(_) => return Ok(Some(SlabGrowthGuard { pool: self })),
+                Err(cur) => pending = cur,
+            }
+        }
+    }
+
     /// Retired leases still occupy slots until the GPU passes their last use.
     /// Under driver pressure, only fill holes in existing slabs.
     pub fn available_tiles(&self, budget: u64, pressure: bool) -> usize {
+        let effective = self.effective_budget(budget);
         let table = self.table.lock();
         available_slots(
-            budget, pressure, table.slabs.len(),
+            effective, pressure, table.slabs.len(),
             self.tiles_in_use.load(std::sync::atomic::Ordering::Relaxed) as usize,
         )
     }
@@ -211,12 +284,14 @@ impl TileSlabPool {
                 });
             }
         }
+        let _growth = self.try_reserve_growth()?;
         let g = create_slab(device, required_type_bits)?;
         let (slab_id, slot_idx) = {
             let mut tbl = self.table.lock();
             tbl.insert_slab_and_take_first(g)
         };
-        self.bytes_allocated.fetch_add(g.bytes, std::sync::atomic::Ordering::Relaxed);
+        self.bytes_allocated.fetch_add(g.bytes, std::sync::atomic::Ordering::Release);
+        drop(_growth);
         self.slabs_made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.tiles_in_use.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(TileSlot {
@@ -464,6 +539,18 @@ mod tests {
         assert_eq!(available_slots(cap, true, 0, 0), 0);
         assert_eq!(available_slots(cap, false, 2, 256), 0);
         assert_eq!(available_slots(SLAB_SIZE, false, 2, 200), 0);
+        assert_eq!(available_slots(0, false, 1, 100), 0);
+        assert_eq!(available_slots(4 << 30, false, 167, 21152), (512 * TILES_PER_SLAB) - 21152);
+    }
+
+    #[test]
+    fn dynamic_cap_effective_budget_distinguishes_unset_from_zero() {
+        assert_eq!(DYNAMIC_CAP_UNSET, u64::MAX);
+        let unset = DYNAMIC_CAP_UNSET;
+        let eff = |cap: u64, fallback: u64| if cap == unset { fallback } else { cap };
+        assert_eq!(eff(DYNAMIC_CAP_UNSET, 1 << 30), 1 << 30);
+        assert_eq!(eff(0, 1 << 30), 0);
+        assert_eq!(eff(3 << 30, 1 << 30), 3 << 30);
     }
 
     fn ty(f: F) -> vk::MemoryType {

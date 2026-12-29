@@ -480,7 +480,21 @@ fn worker() {
     if super::phase::fence_poll() {
         victory_vulkan::sparse_window::slabs::relax_fence_wait(true);
     }
+    let mut cap_pause = slab_cap::DrainPause::new();
+    let dyn_cap = slab_cap::enabled();
     loop {
+        if dyn_cap {
+            let mut q = QUEUE.lock();
+            while q.as_ref().is_none_or(|q| q.pending.is_empty()) {
+                WAKE.wait(&mut q);
+            }
+            drop(q);
+            if let Some(pool) = super::slab_pool()
+                && slab_cap::pause_if_full(pool, &mut cap_pause)
+            {
+                continue;
+            }
+        }
         // Which pieces of the batch are hot (`hot::order`; empty without it).
         let mut heat = Vec::new();
         let ordered = !super::hot::enabled() && super::hot::order::enabled();
@@ -547,8 +561,14 @@ fn worker() {
         }
         drain.end(&stats::DRAIN_WALL_US, &stats::DRAIN_CPU_US);
         if promoted.is_empty() {
+            if dyn_cap {
+                slab_cap::note_fruitless_drain(&mut cap_pause);
+            }
             super::pace::after_fruitless(busy_since.elapsed());
         } else {
+            if dyn_cap {
+                slab_cap::note_fruitful_drain(&mut cap_pause);
+            }
             super::pace::after_fruitful(busy_since.elapsed());
         }
     }
@@ -556,6 +576,8 @@ fn worker() {
 
 #[path = "vram_tiles_async_stats.rs"]
 mod stats;
+#[path = "vram_tiles_slab_cap.rs"]
+pub(super) mod slab_cap;
 #[path = "vram_tiles_front.rs"]
 mod front;
 #[inline] pub(super) fn front_epoch() -> u64 { front::epoch() }
