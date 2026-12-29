@@ -16,8 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use victory_spirv::ops::Op;
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
-use super::cfg_dom::{dom_children, dominators_with_idom};
-use super::compute_opt::{dominates, parse_spans, rewrite_value_uses, switch_targets};
+use super::cfg_dom::Intervals;
+use super::compute_opt::{parse_spans, rewrite_value_uses, switch_targets};
 use super::gvn::Roles;
 
 const OP_NAME: u32 = Op::Name as u32;
@@ -278,14 +278,20 @@ fn hoist_round(spirv: &[u8], roles: &Roles, speculate: bool) -> Option<Vec<u8>> 
             }
         }
     }
-    let (_, idom) = dominators_with_idom(&reachable, &preds);
-    let children = dom_children(&idom);
-    let mut depth = vec![0usize; nb];
-    let mut dq = VecDeque::from([0usize]);
-    while let Some(u) = dq.pop_front() {
-        for &c in &children[u] {
-            depth[c] = depth[u] + 1;
-            dq.push_back(c);
+    let (iv, idom) = Intervals::build_with_idom(&reachable, &preds);
+    let mut depth = vec![usize::MAX; nb];
+    depth[0] = 0;
+    let mut chain = Vec::new();
+    for b in (0..nb).filter(|&b| reachable[b]) {
+        let mut at = b;
+        while depth[at] == usize::MAX {
+            chain.push(at);
+            at = idom[at];
+        }
+        let mut d = depth[at];
+        for c in chain.drain(..).rev() {
+            d += 1;
+            depth[c] = d;
         }
     }
 
@@ -341,7 +347,7 @@ fn hoist_round(spirv: &[u8], roles: &Roles, speculate: bool) -> Option<Vec<u8>> 
             continue;
         }
         let args_ok = key.2.iter().all(|&arg| {
-            dominates(&idom, def_blk.get(arg as usize).copied().unwrap_or(usize::MAX), lca)
+            def_blk.get(arg as usize).copied().is_none_or(|d| d == usize::MAX || iv.contains(d, lca))
         });
         // A repeat the path may not need: only the guarded `_root` resolves, and only when there are enough
         // of them that one call ahead of the branch is cheaper than the one or two a path makes.

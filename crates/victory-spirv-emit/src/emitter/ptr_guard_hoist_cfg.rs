@@ -256,7 +256,7 @@ pub(super) fn build_dominators(blocks: &[Block]) -> (Intervals, Vec<usize>, Vec<
             }
         }
     }
-    let (iv, _, idom) = Intervals::build(&reachable, &preds);
+    let (iv, idom) = Intervals::build_with_idom(&reachable, &preds);
     (iv, idom, preds)
 }
 

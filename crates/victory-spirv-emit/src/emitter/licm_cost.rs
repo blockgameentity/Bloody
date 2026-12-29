@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use victory_spirv::ops::Op;
 use victory_spirv::parse::parse;
 
-use super::cfg_dom::dominators_with_idom;
+use super::cfg_dom::Intervals;
 
 /// Loads and calls run per iteration, weighted by nesting.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -129,8 +129,7 @@ pub(crate) fn profile(spirv: &[u8]) -> Option<Profile> {
             preds[s].push(v);
         }
     }
-    let (dom, _) = dominators_with_idom(&reachable, &preds);
-    let dominates = |a: usize, b: usize| dom[b].get(a / 64).is_some_and(|w| w >> (a % 64) & 1 != 0);
+    let (dom, _) = Intervals::build_with_idom(&reachable, &preds);
 
     // Loops: header label, member blocks.
     let mut found: Vec<(u32, HashSet<usize>)> = Vec::new();
@@ -139,7 +138,7 @@ pub(crate) fn profile(spirv: &[u8]) -> Option<Profile> {
             continue;
         }
         let mut inside: HashSet<usize> = HashSet::from([v]);
-        let mut work: Vec<usize> = preds[v].iter().copied().filter(|&p| dominates(v, p)).collect();
+        let mut work: Vec<usize> = preds[v].iter().copied().filter(|&p| dom.contains(v, p)).collect();
         if work.is_empty() {
             continue;
         }

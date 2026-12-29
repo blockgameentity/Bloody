@@ -47,7 +47,7 @@ use std::collections::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 use victory_spirv::parse::{Instruction, parse};
 
-use super::cfg_dom::dominators_with_idom;
+use super::cfg_dom::Intervals;
 use super::gvn::Roles;
 
 const STORAGE_BUFFER: u32 = 12;
@@ -131,10 +131,6 @@ struct Block {
 
 fn pure(op: u32) -> bool {
     matches!(op, 12 | 65 | 66 | 79 | 80 | 81 | 83 | 109..=152 | 164..=190 | 194..=205)
-}
-
-fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
-    dom[b].get(a / 64).is_some_and(|w| w >> (a % 64) & 1 != 0)
 }
 
 fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
@@ -260,7 +256,7 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
             }
         }
     }
-    let (dom, _) = dominators_with_idom(&reachable, &preds);
+    let (dom, _) = Intervals::build_with_idom(&reachable, &preds);
 
     let def: HashMap<u32, usize> = body
         .iter()
@@ -275,7 +271,7 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
         if !reachable[v] || b.end < 2 || body[b.end - 2].op != Op::LoopMerge as u32 {
             continue;
         }
-        let latches: Vec<usize> = preds[v].iter().copied().filter(|&p| dominates(&dom, v, p)).collect();
+        let latches: Vec<usize> = preds[v].iter().copied().filter(|&p| dom.contains(v, p)).collect();
         if latches.is_empty() {
             continue;
         }
@@ -336,7 +332,7 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
         if trace {
             eprintln!("LICM loop header=%{} live_in_words={} peak_words={:?}", body[blocks[*h].first - 1].operands()[0], lives[li], peaks.of_loop(li));
             let total: usize = members.iter().map(|&bk| calls_in(bk)).sum();
-            let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dominates(&dom, bk, l))).map(|&bk| calls_in(bk)).sum();
+            let dom_calls: usize = members.iter().filter(|&&bk| latches.iter().all(|&l| dom.contains(bk, l))).map(|&bk| calls_in(bk)).sum();
             eprintln!("LICM loop header=%{} blocks={} latches={} outside_preds={} resolves={} in_dominating_blocks={} writes_sb={}", body[blocks[*h].first - 1].operands()[0], members.len(), latches.len(), outside.len(), total, dom_calls, writes_sb);
         }
         let mut classes = super::licm_dedup::Classes::default();
@@ -355,7 +351,7 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
             ins -= 1;
         }
         let stored_in_loop = |var: u32| stores_at.get(&var).is_some_and(|v| v.iter().any(|&k| in_loop.contains(&block_of[k])));
-        let eligible = |bk: usize| speculative() || latches.iter().all(|&l| dominates(&dom, bk, l));
+        let eligible = |bk: usize| speculative() || latches.iter().all(|&l| dom.contains(bk, l));
         // The calls this loop may move under a budget: every invariant one evaluated with the calls
         // of its kind movable, then the budget picks (`licm_budget::pick`): SMEM reads by their
         // dwords (`VICTORY_LICM_SMEM`), table resolves by the estimated register pressure left
@@ -378,7 +374,7 @@ fn round(spirv: &[u8], roles: &Roles, vars: bool) -> Option<Vec<u8>> {
                 let mut class_weight: HashMap<u32, usize> = HashMap::new();
                 let mut site_weight: HashMap<usize, usize> = HashMap::new();
                 for &bk in members.iter().filter(|&&bk| eligible(bk)) {
-                    let w = super::licm_budget::site_weight(latches.iter().all(|&l| dominates(&dom, bk, l)));
+                    let w = super::licm_budget::site_weight(latches.iter().all(|&l| dom.contains(bk, l)));
                     for k in blocks[bk].first..blocks[bk].end {
                         let i = &body[k];
                         let is_smem = i.op == Op::FunctionCall as u32 && smem_call(i, roles);

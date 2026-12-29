@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 
-use super::cfg_dom::dominators_with_idom;
 use super::compute_opt::{dominates, parse_spans, rewrite_value_uses, switch_targets};
 use super::gvn::Roles;
 use crate::module::Stage;
@@ -217,7 +216,7 @@ fn run(spirv: &[u8], roles: &Roles) -> Option<Vec<u8>> {
             }
         }
     }
-    let (_, idom) = dominators_with_idom(&reachable, &preds);
+    let idom = super::cfg_dom::idom(&reachable, &preds);
     // Depth of each reachable block, along its dominator chain (each block is walked once).
     let mut depth = vec![NOT_FOUND; blocks.len()];
     depth[0] = 0;

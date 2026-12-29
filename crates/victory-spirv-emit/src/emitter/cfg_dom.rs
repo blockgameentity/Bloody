@@ -162,51 +162,114 @@ fn forward_tree(reachable: &[bool], preds: &[Vec<usize>]) -> (Vec<usize>, Vec<us
     })
 }
 
+/// Immediate dominator of each reachable node (`usize::MAX` for unreachable;
+/// entry `0` is its own), without building `O(n^2)` dominator bitsets.
+pub(crate) fn idom(reachable: &[bool], preds: &[Vec<usize>]) -> Vec<usize> {
+    forward_tree(reachable, preds).0
+}
+
 /// Half-open DFS intervals represent an entire dominance relation in O(n)
-/// space. Split retries only query membership, never the full ancestor sets.
-pub(crate) struct Intervals(Vec<(usize, usize)>);
+/// space (`u32` timestamps, 8 bytes/node). Split retries only query membership.
+pub(crate) struct Intervals(Vec<(u32, u32)>);
 
 impl Intervals {
     pub(crate) fn build(reach: &[bool], preds: &[Vec<usize>]) -> (Self, Vec<Vec<usize>>, Vec<usize>) {
-        if let Some((spans, idom)) = super::hoist_gate_blood::cfg_dom_intervals(reach, preds) {
-            let children = dom_children(&idom);
-            return (Self(spans), children, idom);
-        }
-        Self::build_slow(reach, preds)
+        let (iv, idom) = Self::build_with_idom(reach, preds);
+        let children = dom_children(&idom);
+        (iv, children, idom)
     }
 
+    /// [`Self::build`] without allocating per-node `dom_children` vectors.
+    pub(crate) fn build_with_idom(reach: &[bool], preds: &[Vec<usize>]) -> (Self, Vec<usize>) {
+        if let Some((spans, idom)) = super::hoist_gate_blood::cfg_dom_intervals(reach, preds) {
+            return (Self::from_usize_spans(spans), idom);
+        }
+        let (idom, _) = forward_tree(reach, preds);
+        let iv = Self::from_idom(&idom, 0);
+        (iv, idom)
+    }
+
+    #[cfg(test)]
     pub(super) fn build_slow(reach: &[bool], preds: &[Vec<usize>]) -> (Self, Vec<Vec<usize>>, Vec<usize>) {
         let (idom, _) = forward_tree(reach, preds);
+        let iv = Self::from_idom(&idom, 0);
         let children = dom_children(&idom);
-        (Self::from_root(&children, 0), children, idom)
+        (iv, children, idom)
     }
 
-    fn from_root(children: &[Vec<usize>], root: usize) -> Self {
-        let mut spans = vec![(usize::MAX, usize::MAX); children.len()];
-        let mut stack = Vec::new();
-        if !children.is_empty() { stack.push((root, false)); }
-        let mut next = 0;
-        while let Some((u, closing)) = stack.pop() {
-            if closing {
-                spans[u].1 = next;
-            } else {
-                spans[u].0 = next;
-                next += 1;
-                stack.push((u, true));
-                stack.extend(children[u].iter().map(|&v| (v, false)));
-            }
+    fn from_usize_spans(spans: Vec<(usize, usize)>) -> Self {
+        Self(
+            spans
+                .into_iter()
+                .map(|(s, e)| if s == usize::MAX { (u32::MAX, u32::MAX) } else { (s as u32, e as u32) })
+                .collect(),
+        )
+    }
+
+    /// Builds Euler-tour intervals using flat CSR children and an iterative DFS.
+    fn from_idom(idom: &[usize], root: usize) -> Self {
+        let n = idom.len();
+        let mut spans = vec![(u32::MAX, u32::MAX); n];
+        if n == 0 || idom[root] == usize::MAX {
+            return Self(spans);
         }
+        FWD_SCRATCH.with(|cell| {
+            let sc = &mut *cell.borrow_mut();
+            sc.succ_cnt.clear();
+            sc.succ_cnt.resize(n, 0);
+            for (v, &d) in idom.iter().enumerate() {
+                if v != root && d != usize::MAX {
+                    sc.succ_cnt[d] += 1;
+                }
+            }
+            sc.succ_off.clear();
+            sc.succ_off.reserve(n + 1);
+            sc.succ_off.push(0);
+            for i in 0..n {
+                sc.succ_off.push(sc.succ_off[i] + sc.succ_cnt[i]);
+            }
+            sc.succ_cur.clear();
+            sc.succ_cur.extend_from_slice(&sc.succ_off[..n]);
+            sc.succ_dst.resize(sc.succ_off[n] as usize, 0);
+            for (v, &d) in idom.iter().enumerate() {
+                if v != root && d != usize::MAX {
+                    let pos = sc.succ_cur[d] as usize;
+                    sc.succ_cur[d] += 1;
+                    sc.succ_dst[pos] = v as u32;
+                }
+            }
+            sc.stack.clear();
+            let mut next = 1u32;
+            spans[root].0 = 0;
+            sc.stack.push((root, sc.succ_off[root]));
+            while let Some(top) = sc.stack.last_mut() {
+                let (u, cur) = *top;
+                if cur < sc.succ_off[u + 1] {
+                    top.1 = cur + 1;
+                    let v = sc.succ_dst[cur as usize] as usize;
+                    spans[v].0 = next;
+                    next += 1;
+                    sc.stack.push((v, sc.succ_off[v]));
+                } else {
+                    spans[u].1 = next;
+                    sc.stack.pop();
+                }
+            }
+        });
         Self(spans)
     }
 
+    #[inline]
     pub(crate) fn contains(&self, h: usize, u: usize) -> bool {
         let (start, end) = self.0[h];
-        (start..end).contains(&self.0[u].0)
+        let x = self.0[u].0;
+        x >= start && x < end
     }
 
     #[inline]
     pub(crate) fn span(&self, u: usize) -> (usize, usize) {
-        self.0[u]
+        let (s, e) = self.0[u];
+        if s == u32::MAX { (usize::MAX, usize::MAX) } else { (s as usize, e as usize) }
     }
 }
 
@@ -303,9 +366,9 @@ impl Post {
                 child_dst[pos] = u as u32;
             }
         }
-        let mut spans = vec![(usize::MAX, usize::MAX); m];
+        let mut spans = vec![(u32::MAX, u32::MAX); m];
         let mut stack = vec![(exit, false)];
-        let mut next = 0usize;
+        let mut next = 0u32;
         while let Some((u, closing)) = stack.pop() {
             if closing {
                 spans[u].1 = next;

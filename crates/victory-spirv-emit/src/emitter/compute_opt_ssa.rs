@@ -13,8 +13,8 @@ use victory_spirv::enums::Decoration;
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
 
-use super::cfg_dom::{dom_children, dominators_with_idom};
-use super::compute_opt::{dominates, parse_spans, rewrite_value_uses, visit_value_uses};
+use super::cfg_dom::Intervals;
+use super::compute_opt::{parse_spans, rewrite_value_uses, visit_value_uses};
 use super::compute_opt_dce::{
     assemble_module, build_cfg, inst_slice_mut, prune_folded_branches, run_dce,
 };
@@ -268,8 +268,7 @@ fn run_round(words: &[u32]) -> Option<Vec<u32>> {
                 }
             }
         }
-        let (_, idom) = dominators_with_idom(&reachable, &preds);
-        let children = dom_children(&idom);
+        let (iv, children, _idom) = Intervals::build(&reachable, &preds);
 
         enum Step { Enter(usize), Leave(Vec<CseKey>) }
         let mut cse: HashMap<CseKey, u32> = HashMap::new();
@@ -303,7 +302,7 @@ fn run_round(words: &[u32]) -> Option<Vec<u32>> {
                             }
                             if uniform && (res as usize) < orig_bound && !decorated[res as usize]
                                 && let Some(v) = same
-                                && dominates(&idom, def_blk.get(v as usize).copied().unwrap_or(usize::MAX), bi)
+                                && def_blk.get(v as usize).copied().is_none_or(|d| d == usize::MAX || iv.contains(d, bi))
                             {
                                 alias[res as usize] = v;
                                 dead[idx] = true;
@@ -365,7 +364,7 @@ fn run_round(words: &[u32]) -> Option<Vec<u32>> {
                                 Fold::Alias(target)
                                     if target != res
                                         && res_type.get(target as usize).copied() == Some(ty)
-                                        && dominates(&idom, def_blk.get(target as usize).copied().unwrap_or(usize::MAX), bi) =>
+                                        && def_blk.get(target as usize).copied().is_none_or(|d| d == usize::MAX || iv.contains(d, bi)) =>
                                 {
                                     alias[res as usize] = target;
                                     dead[idx] = true;
