@@ -162,6 +162,8 @@ pub(super) fn find_wf_loops(
             }
         }
     }
+    // Build use sites once (avoid O(L * N) full-function scans per waterfall loop).
+    let mut use_sites: Option<HashMap<u32, Vec<(usize, usize)>>> = None;
     let mut out = Vec::new();
     for h in 0..n {
         let hbody = &fb.blocks[h].1;
@@ -294,23 +296,23 @@ pub(super) fn find_wf_loops(
                 }
             }
         }
-        let res_set: HashSet<usize> = resolve_blocks.iter().copied().collect();
-        let mut escapes = false;
-        for (bi, (_, body)) in fb.blocks.iter().enumerate() {
-            if res_set.contains(&bi) {
-                continue;
-            }
-            for (ii, inst) in body.iter().enumerate() {
-                if bi == resolve_merge_idx && ii == 0 {
-                    continue;
+        let sites_map = use_sites.get_or_insert_with(|| {
+            let mut m: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+            for (bi, (_, body)) in fb.blocks.iter().enumerate() {
+                for (ii, inst) in body.iter().enumerate() {
+                    inst_ref_ids(inst, |id| m.entry(id).or_default().push((bi, ii)));
                 }
-                inst_ref_ids(inst, |id| {
-                    if res_defs.contains(&id) {
-                        escapes = true;
-                    }
-                });
             }
-        }
+            m
+        });
+        let res_set: HashSet<usize> = resolve_blocks.iter().copied().collect();
+        let escapes = res_defs.iter().any(|d| {
+            sites_map.get(d).is_some_and(|v| {
+                v.iter().any(|&(bi, ii)| {
+                    !res_set.contains(&bi) && !(bi == resolve_merge_idx && ii == 0)
+                })
+            })
+        });
         if escapes {
             seen_reason("res_defs escape");
             continue;

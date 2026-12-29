@@ -86,7 +86,7 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, cfg: WfConfig) -> WfStats {
             }
         }
     }
-    let mut store_blks: Vec<usize> = Vec::new();
+    let mut store_blks: HashSet<usize> = HashSet::new();
     for (bi, (_, body)) in fb.blocks.iter().enumerate() {
         if body.iter().any(|inst| {
             let op = inst_op(inst);
@@ -96,12 +96,29 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, cfg: WfConfig) -> WfStats {
                     && ptr_sc.get(&inst[1]).copied()
                         == Some(StorageClass::PhysicalStorageBuffer as u32))
         }) {
-            store_blks.push(bi);
+            store_blks.insert(bi);
         }
     }
-    let any_psb_store_before: HashSet<usize> = (0..fb.blocks.len())
-        .filter(|&bi| store_blks.iter().any(|&sb| sb != bi && dominates(&idom, sb, bi)))
-        .collect();
+    // Single O(N) dom-tree DFS: mark every block strictly dominated by a store block.
+    let mut dom_children = vec![Vec::new(); fb.blocks.len()];
+    for (bi, &d) in idom.iter().enumerate().skip(1) {
+        if d != usize::MAX && d != bi {
+            dom_children[d].push(bi);
+        }
+    }
+    let mut any_psb_store_before: HashSet<usize> = HashSet::new();
+    if !fb.blocks.is_empty() && !store_blks.is_empty() {
+        let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((u, saw_store)) = stack.pop() {
+            if saw_store {
+                any_psb_store_before.insert(u);
+            }
+            let next_saw = saw_store || store_blks.contains(&u);
+            for &c in &dom_children[u] {
+                stack.push((c, next_saw));
+            }
+        }
+    }
 
     let mut groups: Vec<Vec<usize>> = Vec::new();
     let mut sig_map: HashMap<Vec<u32>, usize> = HashMap::new();
@@ -148,10 +165,20 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, cfg: WfConfig) -> WfStats {
         }
         let src_ok = if let Some(fv) = first.src_fn_var {
             // Require zero stores to `fv` in `ncd` or any block dominated by `ncd`.
-            !fb.blocks.iter().enumerate().any(|(bi, (_, body))| {
-                dominates(&idom, ncd, bi)
-                    && body.iter().any(|i| inst_op(i) == OP_STORE && i.len() >= 2 && i[1] == fv)
-            })
+            let mut stack = vec![ncd];
+            let mut has_store = false;
+            while let Some(bi) = stack.pop() {
+                if fb.blocks[bi]
+                    .1
+                    .iter()
+                    .any(|i| inst_op(i) == OP_STORE && i.len() >= 2 && i[1] == fv)
+                {
+                    has_store = true;
+                    break;
+                }
+                stack.extend_from_slice(&dom_children[bi]);
+            }
+            !has_store
         } else {
             def_blk.get(&first.src_idx).is_none_or(|&b| dominates(&idom, b, ncd))
         };

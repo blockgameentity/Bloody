@@ -278,3 +278,33 @@ fn uniform_phi_and_select_fold() {
     assert_eq!(count_op(&after, Op::Phi), 0);
     assert_eq!(count_op(&after, Op::Select), 0);
 }
+
+#[test]
+fn gvn_strips_dangling_no_contraction_decorate() {
+    use victory_spirv::enums::Decoration;
+    let (mut b, func) = simple_cs_builder();
+    let f32_ty = b.float(32);
+    let v_in = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out1 = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out2 = b.variable(f32_ty, StorageClass::Private, None);
+    let c = b.constant_f32(0.618_034);
+    let x = b.load(f32_ty, v_in);
+    let m1 = b.module.id();
+    let m2 = b.module.id();
+    b.module.op(Op::FMul, Some(f32_ty), Some(m1), &[x.0, c.0]);
+    b.module.op(Op::FMul, Some(f32_ty), Some(m2), &[x.0, c.0]);
+    b.decorate(m1, Decoration::NoContraction, &[]);
+    b.decorate(m2, Decoration::NoContraction, &[]);
+    b.store(v_out1, m1);
+    b.store(v_out2, m2);
+    b.return_void();
+    b.end_function(func);
+
+    let before = b.module.finish();
+    assert_valid(&before, "nc_gvn before");
+    let (after, st) = run_with_stats(&before).expect("expected duplicate FMul CSE");
+    assert_valid(&after, "nc_gvn after");
+    assert!(st.gvn_elim >= 1, "expected gvn_elim: {st:?}");
+    assert_eq!(count_op(&after, Op::FMul), 1);
+    assert_eq!(count_op(&after, Op::Decorate), 1, "dangling OpDecorate must be pruned");
+}

@@ -39,25 +39,49 @@ pub(super) fn hoist_invariants(fb: &mut FnBlocks, info: &ModInfo) -> (usize, usi
             }
         }
     }
+    let mut uc_ac_by_blk: HashMap<usize, Vec<(u32, Vec<u32>)>> = HashMap::new();
+    for (bi, key) in &uc_ac_blk {
+        uc_ac_by_blk.entry(*bi).or_default().push(key.clone());
+    }
     let fn_vars = super::ir::collect_fn_vars(fb);
 
+    // CFG/dominators are invariant under instruction hoisting within existing blocks.
+    let lmap = fb.label_map();
+    let succs = fb.succs(&lmap);
+    let preds = FnBlocks::preds(&succs);
+    let (idom, _) = fb.idom(&succs);
     let loops = find_structured_loops(fb);
     for lp in loops {
-        let (p, d) = hoist_one_loop(fb, info, &lp, &uc_ptrs, &uc_ac_key, &uc_ac_blk, &fn_vars);
+        let (p, d) = hoist_one_loop(
+            fb,
+            info,
+            &lp,
+            &uc_ptrs,
+            &uc_ac_key,
+            &uc_ac_by_blk,
+            &fn_vars,
+            &lmap,
+            &preds,
+            &idom,
+        );
         pure_hoisted += p;
         desc_hoisted += d;
     }
     (pure_hoisted, desc_hoisted)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hoist_one_loop(
     fb: &mut FnBlocks,
     info: &ModInfo,
     lp: &LoopRegion,
     uc_ptrs: &HashSet<u32>,
     uc_ac_key: &HashMap<u32, (u32, Vec<u32>)>,
-    uc_ac_blk: &[(usize, (u32, Vec<u32>))],
+    uc_ac_by_blk: &HashMap<usize, Vec<(u32, Vec<u32>)>>,
     fn_vars: &HashSet<u32>,
+    lmap: &HashMap<u32, usize>,
+    preds: &[Vec<usize>],
+    idom: &[usize],
 ) -> (usize, usize) {
     let mut pure_hoisted = 0usize;
     let mut desc_hoisted = 0usize;
@@ -69,26 +93,22 @@ fn hoist_one_loop(
             }
         }
     }
-    let lmap = fb.label_map();
-    let succs = fb.succs(&lmap);
-    let preds = FnBlocks::preds(&succs);
-    let (idom, _) = fb.idom(&succs);
     let exit_preds: Vec<usize> =
         preds[lp.merge].iter().copied().filter(|&p| lp.body_set.contains(&p)).collect();
     let must_exec_all_exits = |bi: usize| -> bool {
         bi == lp.header
             || (!exit_preds.is_empty()
-                && exit_preds.iter().all(|&ep| FnBlocks::dominates(&idom, bi, ep)))
+                && exit_preds.iter().all(|&ep| FnBlocks::dominates(idom, bi, ep)))
     };
     let must_exec_pure = |bi: usize| -> bool {
-        bi == lp.header || FnBlocks::dominates(&idom, bi, lp.cont) || must_exec_all_exits(bi)
+        bi == lp.header || FnBlocks::dominates(idom, bi, lp.cont) || must_exec_all_exits(bi)
     };
 
     // Exact `(base, indices)` keys already accessed along a dominating path (or matching branch arm).
     let mut safe_uc_keys: HashSet<(u32, Vec<u32>)> = HashSet::new();
-    for (bi, key) in uc_ac_blk {
-        if !lp.body_set.contains(bi) && FnBlocks::dominates(&idom, *bi, lp.pre) {
-            safe_uc_keys.insert(key.clone());
+    for (bi, keys) in uc_ac_by_blk {
+        if !lp.body_set.contains(bi) && FnBlocks::dominates(idom, *bi, lp.pre) {
+            safe_uc_keys.extend(keys.iter().cloned());
         }
     }
     if preds[lp.pre].len() == 1 {
@@ -100,7 +120,7 @@ fn hoist_one_loop(
             let cond = br_last[1];
             let want_true = br_last[2] == fb.blocks[lp.pre].0;
             for (di, (_, dbody)) in fb.blocks.iter().enumerate() {
-                if di == br_blk || !FnBlocks::dominates(&idom, di, br_blk) {
+                if di == br_blk || !FnBlocks::dominates(idom, di, br_blk) {
                     continue;
                 }
                 if let Some(dlast) = dbody.last()
@@ -109,12 +129,10 @@ fn hoist_one_loop(
                     && dlast[1] == cond
                 {
                     let target_lbl = if want_true { dlast[2] } else { dlast[3] };
-                    if let Some(&arm_bi) = lmap.get(&target_lbl) {
-                        for (bi, key) in uc_ac_blk {
-                            if *bi == arm_bi {
-                                safe_uc_keys.insert(key.clone());
-                            }
-                        }
+                    if let Some(&arm_bi) = lmap.get(&target_lbl)
+                        && let Some(keys) = uc_ac_by_blk.get(&arm_bi)
+                    {
+                        safe_uc_keys.extend(keys.iter().cloned());
                     }
                 }
             }

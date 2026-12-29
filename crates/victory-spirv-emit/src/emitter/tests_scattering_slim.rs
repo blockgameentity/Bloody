@@ -346,6 +346,36 @@ fn consecutive_same_condition_diamonds_fuse() {
     assert!(st.after_peak <= st.initial_peak);
 }
 
+#[test]
+fn gvn_strips_dangling_no_contraction_decorate() {
+    use victory_spirv::enums::Decoration;
+    let (mut b, func) = simple_cs_builder();
+    let f32_ty = b.float(32);
+    let v_in = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out1 = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out2 = b.variable(f32_ty, StorageClass::Private, None);
+    let c = b.constant_f32(0.618_034);
+    let x = b.load(f32_ty, v_in);
+    let m1 = b.module.id();
+    let m2 = b.module.id();
+    b.module.op(Op::FMul, Some(f32_ty), Some(m1), &[x.0, c.0]);
+    b.module.op(Op::FMul, Some(f32_ty), Some(m2), &[x.0, c.0]);
+    b.decorate(m1, Decoration::NoContraction, &[]);
+    b.decorate(m2, Decoration::NoContraction, &[]);
+    b.store(v_out1, m1);
+    b.store(v_out2, m2);
+    b.return_void();
+    b.end_function(func);
+
+    let input = b.module.finish();
+    assert_valid(&input, "nc_gvn_in");
+    let (out, st) = run_with_stats(&input).expect("expected duplicate FMul CSE");
+    assert_valid(&out, "nc_gvn_out");
+    assert!(st.gvn_elim >= 1, "expected gvn_elim: {st:?}");
+    assert_eq!(count_op(&out, Op::FMul), 1);
+    assert_eq!(count_op(&out, Op::Decorate), 1, "dangling OpDecorate must be pruned");
+}
+
 /// Measures `scattering_slim` across the cached `scattering_transmittance_system` SPIR-V
 /// cluster when run explicitly with `-- --ignored --nocapture`.
 #[test]

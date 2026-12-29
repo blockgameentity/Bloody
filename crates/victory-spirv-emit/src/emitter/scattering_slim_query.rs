@@ -134,17 +134,32 @@ fn reuse_flat_image_queries(
         return 0;
     }
 
-    let mut producers: Vec<(u32, bool, usize, usize, u32, u32, QueryKey)> = Vec::new();
+    // Pre-index diamond arms by `(cond, pol, query_key)` so consumer lookup is O(1).
+    type QueryArmSite = (usize, usize, usize, u32);
+    type QueryProducer = (u32, bool, usize, usize, u32, u32, QueryKey);
+    let mut producers: Vec<QueryProducer> = Vec::new();
+    let mut by_key: HashMap<(u32, bool, QueryKey), Vec<QueryArmSite>> = HashMap::new();
     for hi in 0..blocks.len() {
         if !cfg.reachable[hi] {
             continue;
         }
         let Some(d) = match_simple_diamond(blocks, &cfg, hi) else { continue };
         for (arm_bi, pol) in [(d.t_blk, true), (d.e_blk, false)] {
-            for iw in &blocks[arm_bi].insts {
+            for (ii, iw) in blocks[arm_bi].insts.iter().enumerate() {
                 if let Some((res, key)) = match_query(iw, &img_map) {
                     let other_bi = if pol { d.e_blk } else { d.t_blk };
-                    producers.push((d.cond, pol, d.merge, arm_bi, blocks[other_bi].label, res, key));
+                    producers.push((
+                        d.cond,
+                        pol,
+                        d.merge,
+                        arm_bi,
+                        blocks[other_bi].label,
+                        res,
+                        key.clone(),
+                    ));
+                    if !meta.other_dec.contains(&res) {
+                        by_key.entry((d.cond, pol, key)).or_default().push((hi, arm_bi, ii, res));
+                    }
                 }
             }
         }
@@ -156,26 +171,13 @@ fn reuse_flat_image_queries(
     let mut reused = 0usize;
 
     for (cond, pol, merge_bi, prod_arm, other_lbl, prod_res, key) in producers {
+        let Some(cands) = by_key.get(&(cond, pol, key.clone())) else {
+            continue;
+        };
         let mut hits: Vec<(usize, usize, u32)> = Vec::new();
-        for hi in 0..blocks.len() {
-            if !cfg.reachable[hi] || !cfg.iv.contains(merge_bi, hi) {
-                continue;
-            }
-            let Some(d) = match_simple_diamond(blocks, &cfg, hi) else { continue };
-            if d.cond != cond {
-                continue;
-            }
-            let arm_bi = if pol { d.t_blk } else { d.e_blk };
-            if arm_bi == prod_arm {
-                continue;
-            }
-            for (ii, iw) in blocks[arm_bi].insts.iter().enumerate() {
-                if let Some((res, k2)) = match_query(iw, &img_map)
-                    && k2 == key
-                    && !meta.other_dec.contains(&res)
-                {
-                    hits.push((arm_bi, ii, res));
-                }
+        for &(hi, arm_bi, ii, res) in cands {
+            if arm_bi != prod_arm && cfg.iv.contains(merge_bi, hi) {
+                hits.push((arm_bi, ii, res));
             }
         }
         if hits.is_empty() {
@@ -291,6 +293,10 @@ fn reuse_nested_image_queries(
         }
     }
 
+    let mut by_nkey: HashMap<&NestedKey, Vec<usize>> = HashMap::new();
+    for (idx, s) in sites.iter().enumerate() {
+        by_nkey.entry(&s.key).or_default().push(idx);
+    }
     let mut chosen: HashMap<NestedKey, (u32, usize)> = HashMap::new();
     let mut alias: HashMap<u32, u32> = HashMap::new();
     let mut remove: HashSet<(usize, usize)> = HashSet::new();
@@ -309,11 +315,11 @@ fn reuse_nested_image_queries(
             }
             continue;
         }
-        let has_consumer = sites.iter().any(|o| {
-            o.key == s.key
-                && o.blk != s.blk
-                && cfg.iv.contains(s.m_out, o.blk)
-                && !meta.other_dec.contains(&o.res)
+        let has_consumer = by_nkey.get(&s.key).is_some_and(|idxs| {
+            idxs.iter().any(|&idx| {
+                let o = &sites[idx];
+                o.blk != s.blk && cfg.iv.contains(s.m_out, o.blk) && !meta.other_dec.contains(&o.res)
+            })
         });
         if !has_consumer {
             continue;

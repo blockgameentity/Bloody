@@ -172,6 +172,35 @@ fn fp_folds_respect_no_contraction_and_drop_nonneg_fabs() {
 }
 
 #[test]
+fn fn_mem_preserves_var_referenced_by_unreachable_block() {
+    let (mut b, func) = simple_cs_builder(32, 1, 1);
+    let u32_ty = b.int(32, false);
+    let k1 = b.constant_u32(1);
+    let k2 = b.constant_u32(2);
+    let dead_var = b.module.id();
+    let live_var = b.module.id();
+    let fn_ptr = b.pointer(StorageClass::Function, u32_ty);
+    let entry_lbl = b.current_label().unwrap();
+    b.declare_variable(entry_lbl, fn_ptr, dead_var);
+    b.declare_variable(entry_lbl, fn_ptr, live_var);
+    // Dead store in entry triggers tiled_taa_slim_fn to run.
+    b.store(live_var, k1);
+    b.store(live_var, k2);
+    let unreach = b.reserve_label();
+    b.return_void();
+    b.label(unreach.label);
+    b.store(dead_var, k1);
+    b.return_void();
+    b.end_function(func);
+
+    let before = b.module.finish();
+    assert_valid(&before, "unreach before");
+    let (after, _) = run_with_stats(&before).expect("expected fn_mem cleanup on live_var");
+    assert_valid(&after, "unreach after");
+    assert!(count_op(&after, Op::Variable) >= 1, "dead_var referenced in unreachable block must remain");
+}
+
+#[test]
 fn real_target_shaders_verify_and_measure() {
     let spv_dir = std::env::var_os("TILED_TAA_SLIM_SPV_DIR");
     let Some(dir) = spv_dir.map(std::path::PathBuf::from) else { return };

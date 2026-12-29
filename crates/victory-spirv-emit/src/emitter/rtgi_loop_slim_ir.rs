@@ -493,17 +493,71 @@ pub(super) fn rebuild_module(
     new_consts: &[Vec<u32>],
     fn_out: &HashMap<(usize, usize), Vec<u32>>,
 ) -> Vec<u8> {
+    let by_start: HashMap<usize, (usize, &[u32])> = fn_out
+        .iter()
+        .map(|(&(fs, fe), words)| (fs, (fe, words.as_slice())))
+        .collect();
+    // Collect live defined IDs when any function changed so dangling
+    // `OpDecorate %id NoContraction` annotations left by deleted ops are pruned.
+    let live_defs: Option<HashSet<u32>> = (!by_start.is_empty()).then(|| {
+        let mut defs = HashSet::with_capacity(insts.len());
+        let mut idx = 0usize;
+        while idx < insts.len() {
+            if let Some(&(fend, words)) = by_start.get(&idx) {
+                let mut at = 0usize;
+                while at < words.len() {
+                    let wc = (words[at] >> 16) as usize;
+                    if wc == 0 || at + wc > words.len() {
+                        break;
+                    }
+                    let op = (words[at] & 0xffff) as u16;
+                    if let Some(Some(di)) = defined_id_index(op)
+                        && di + 1 < wc
+                    {
+                        defs.insert(words[at + di + 1]);
+                    }
+                    at += wc;
+                }
+                idx = fend + 1;
+                continue;
+            }
+            let i = insts[idx];
+            if let Some(Some(di)) = defined_id_index(i.op as u16)
+                && di + 1 < i.len
+            {
+                defs.insert(w[i.at + di + 1]);
+            }
+            idx += 1;
+        }
+        for c in new_consts {
+            let op = (c[0] & 0xffff) as u16;
+            if let Some(Some(di)) = defined_id_index(op)
+                && di + 1 < c.len()
+            {
+                defs.insert(c[di + 1]);
+            }
+        }
+        defs
+    });
     let mut out = Vec::with_capacity(w.len() + new_consts.len() * 5);
     out.extend_from_slice(&w[..5]);
     out[3] = bound;
     let mut idx = 0usize;
     while idx < insts.len() {
-        if let Some((&(_, fend), words)) = fn_out.iter().find(|&(&(fs, _), _)| fs == idx) {
+        if let Some(&(fend, words)) = by_start.get(&idx) {
             out.extend_from_slice(words);
             idx = fend + 1;
             continue;
         }
         let i = insts[idx];
+        if i.op == OP_DECORATE
+            && i.len >= 3
+            && w[i.at + 2] == Decoration::NoContraction as u32
+            && live_defs.as_ref().is_some_and(|d| !d.contains(&w[i.at + 1]))
+        {
+            idx += 1;
+            continue;
+        }
         out.extend_from_slice(&w[i.at..i.at + i.len]);
         if idx == last_const_or_type && !new_consts.is_empty() {
             for c in new_consts {

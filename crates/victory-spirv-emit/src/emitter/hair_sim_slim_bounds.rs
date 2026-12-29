@@ -256,11 +256,14 @@ fn dedup_loop_phis(f: &mut FuncIr) -> BoundsStats {
     let mut st = BoundsStats::default();
     let mut remap: HashMap<u32, u32> = HashMap::new();
     let mut drop_at: Vec<(usize, usize)> = Vec::new();
+    let cfg = Cfg::build(&f.blocks);
     let mut def_add: HashMap<u32, (u32, u32)> = HashMap::new();
-    for b in &f.blocks {
-        for inst in &b.insts {
+    let mut def_add_loc: HashMap<u32, (usize, usize)> = HashMap::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
             if inst_op(inst) == OP_IADD && inst.len() == 5 {
                 def_add.insert(inst[2], (inst[3], inst[4]));
+                def_add_loc.insert(inst[2], (bi, ii));
             }
         }
     }
@@ -305,7 +308,16 @@ fn dedup_loop_phis(f: &mut FuncIr) -> BoundsStats {
                             let key = (ty, init, lp, lb, step_c);
                             if let Some(&(prev_phi, prev_step)) = seen_ind.get(&key) {
                                 remap.insert(res, prev_phi);
-                                remap.insert(step_id, prev_step);
+                                // Only remap `step_id -> prev_step` if `prev_step` strictly
+                                // dominates `step_id`; otherwise a use between `step_id` and
+                                // `prev_step` would become a forward-referenced ID.
+                                if let (Some(&(pbi, pii)), Some(&(sbi, sii))) =
+                                    (def_add_loc.get(&prev_step), def_add_loc.get(&step_id))
+                                    && ((pbi == sbi && pii < sii)
+                                        || (pbi != sbi && cfg.dominates(pbi, sbi)))
+                                {
+                                    remap.insert(step_id, prev_step);
+                                }
                                 drop_at.push((bi, ii));
                                 st.dup_phi += 1;
                                 break;

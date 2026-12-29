@@ -192,6 +192,16 @@ fn optimize_fn(fn_ir: &mut FnIr, var_sc: &HashMap<u32, u32>) -> FnMemStats {
     let mut still_used: HashSet<u32> = HashSet::default();
     for (bi, b) in fn_ir.blocks.iter_mut().enumerate() {
         if !cfg.reachable[bi] {
+            // Preserve variables still referenced by unreachable blocks so
+            // deleting `OpVariable` never leaves a dangling ID for `spirv-val`.
+            for iw in &b.insts {
+                let op = iw[0] & 0xffff;
+                if op == OP_LOAD && iw.len() >= 4 {
+                    still_used.insert(iw[3]);
+                } else if op == OP_STORE && iw.len() >= 3 {
+                    still_used.insert(iw[1]);
+                }
+            }
             continue;
         }
         let mut live = live_out[bi].clone();

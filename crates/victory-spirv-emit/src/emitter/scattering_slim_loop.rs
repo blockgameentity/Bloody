@@ -117,144 +117,32 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             continue;
         }
         let base_peak = fn_peak_dwords(&widths, &fd.blocks, &cfg);
-        let mut fn_hoisted = 0usize;
-
-        for lp in &loops {
-            let mut def_block: HashMap<u32, usize> = HashMap::new();
-            for (bi, b) in fd.blocks.iter().enumerate() {
-                for iw in &b.insts {
-                    let (op, o) = (iw[0] & 0xffff, &iw[1..]);
-                    if o.len() >= 2 && matches!(defined_id_index(op as u16), Some(Some(1))) {
-                        def_block.insert(o[1], bi);
-                    }
-                }
-            }
-            let mut in_loop_defs: HashSet<u32> = HashSet::new();
-            let mut stored_in_loop: HashSet<u32> = HashSet::new();
-            for &bi in &lp.body {
-                for iw in &fd.blocks[bi].insts {
-                    let (op, o) = (iw[0] & 0xffff, &iw[1..]);
-                    if op == OP_STORE && !o.is_empty() {
-                        stored_in_loop.insert(o[0]);
-                    }
-                    if o.len() >= 2 && matches!(defined_id_index(op as u16), Some(Some(1))) {
-                        in_loop_defs.insert(o[1]);
-                    }
-                }
-            }
-
-            let mut order: Vec<usize> = lp.body.iter().copied().collect();
-            order.sort();
-            if let Some(pos) = order.iter().position(|&x| x == lp.header) {
-                order.remove(pos);
-                order.insert(0, lp.header);
-            }
-
-            // Unconditional header-successor chain (always executed on every iteration).
-            let mut always_exec: HashSet<usize> = HashSet::new();
-            always_exec.insert(lp.header);
-            let mut cur = lp.header;
-            while cfg.succs[cur].len() == 1 {
-                let next = cfg.succs[cur][0];
-                if lp.body.contains(&next) && always_exec.insert(next) {
-                    cur = next;
-                } else {
-                    break;
-                }
-            }
-
-            let mut hoisted: Vec<(usize, usize, Vec<u32>)> = Vec::new();
-            let mut hoisted_ids: HashSet<u32> = HashSet::new();
-            let mut progress = true;
-            while progress {
-                progress = false;
-                for &bi in &order {
-                    for (ii, iw) in fd.blocks[bi].insts.iter().enumerate() {
-                        let (op, o) = (iw[0] & 0xffff, &iw[1..]);
-                        if op == OP_PHI || o.len() < 2 {
-                            continue;
-                        }
-                        if !matches!(defined_id_index(op as u16), Some(Some(1))) {
-                            continue;
-                        }
-                        let res = o[1];
-                        if hoisted_ids.contains(&res) || meta.other_dec.contains(&res) {
-                            continue;
-                        }
-                        let is_unmod_fn_load = op == OP_LOAD
-                            && o.len() >= 3
-                            && (if o.len() >= 4 { o[3] } else { 0 } & 0x1) == 0
-                            && local_fn_vars.contains(&o[2])
-                            && !escaped_fn_vars.contains(&o[2])
-                            && !stored_in_loop.contains(&o[2])
-                            && always_exec.contains(&bi);
-                        let is_pure = is_pure_hoistable(op, &o[2..], meta.glsl_id);
-                        if !is_pure && !is_unmod_fn_load {
-                            continue;
-                        }
-                        let ops = inst_value_operands(iw);
-                        let ready = if is_unmod_fn_load {
-                            match def_block.get(&o[2]) {
-                                Some(&db) => cfg.iv.contains(db, lp.preheader),
-                                None => false,
-                            }
-                        } else {
-                            ops.iter().all(|id| {
-                                if hoisted_ids.contains(id) {
-                                    return true;
-                                }
-                                if in_loop_defs.contains(id) {
-                                    return false;
-                                }
-                                match def_block.get(id) {
-                                    Some(&db) => cfg.iv.contains(db, lp.preheader),
-                                    None => true,
-                                }
-                            })
-                        };
-                        if ready {
-                            hoisted_ids.insert(res);
-                            hoisted.push((bi, ii, iw.clone()));
-                            progress = true;
-                        }
-                    }
-                }
-            }
-            if hoisted.is_empty() {
-                continue;
-            }
-
-            let rem: HashSet<(usize, usize)> = hoisted.iter().map(|&(bi, ii, _)| (bi, ii)).collect();
-            let old_pre = fd.blocks[lp.preheader].insts.clone();
-            let mut saved_blocks: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
-            for &(bi, _) in &rem {
-                saved_blocks.entry(bi).or_insert_with(|| fd.blocks[bi].insts.clone());
-            }
-            for &bi in saved_blocks.keys() {
-                let mut ii = 0usize;
-                fd.blocks[bi].insts.retain(|_| {
-                    let keep = !rem.contains(&(bi, ii));
-                    ii += 1;
-                    keep
-                });
-            }
-            let pre_insts = &mut fd.blocks[lp.preheader].insts;
-            let term = pre_insts.pop().unwrap();
-            for (_, _, iw) in &hoisted {
-                pre_insts.push(iw.clone());
-            }
-            pre_insts.push(term);
-
-            let new_peak = fn_peak_dwords(&widths, &fd.blocks, &cfg);
-            if new_peak <= base_peak {
-                fn_hoisted += hoisted.len();
-            } else {
-                fd.blocks[lp.preheader].insts = old_pre;
-                for (bi, old) in saved_blocks {
-                    fd.blocks[bi].insts = old;
+        let mut def_block: HashMap<u32, usize> = HashMap::new();
+        for (bi, b) in fd.blocks.iter().enumerate() {
+            for iw in &b.insts {
+                let (op, o) = (iw[0] & 0xffff, &iw[1..]);
+                if o.len() >= 2 && matches!(defined_id_index(op as u16), Some(Some(1))) {
+                    def_block.insert(o[1], bi);
                 }
             }
         }
+        // Divide-and-conquer batching: checks peak once for the whole batch in the common
+        // case, and splits in half only when a batch grows peak live dwords.
+        const MAX_PEAK_CHECKS: usize = 16;
+        let mut peak_checks = 0usize;
+        let fn_hoisted = hoist_slice(
+            &mut fd.blocks,
+            &cfg,
+            &widths,
+            &meta,
+            &loops,
+            &local_fn_vars,
+            &escaped_fn_vars,
+            &mut def_block,
+            base_peak,
+            &mut peak_checks,
+            MAX_PEAK_CHECKS,
+        );
 
         if fn_hoisted > 0 {
             total_hoisted += fn_hoisted;
@@ -267,4 +155,193 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
     let out = rebuild_module(&w, &insts, meta.last_const_or_type, w[3], &[], &fn_out);
     (out != bytes).then_some((out, total_hoisted))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hoist_slice(
+    blocks: &mut [Block],
+    cfg: &Cfg,
+    widths: &Widths,
+    meta: &ModMeta,
+    loops: &[LoopInfo],
+    local_fn_vars: &HashSet<u32>,
+    escaped_fn_vars: &HashSet<u32>,
+    def_block: &mut HashMap<u32, usize>,
+    base_peak: u32,
+    peak_checks: &mut usize,
+    max_checks: usize,
+) -> usize {
+    if loops.is_empty() || *peak_checks >= max_checks {
+        return 0;
+    }
+    let mut saved_blocks: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
+    let mut saved_defs: Vec<(u32, Option<usize>)> = Vec::new();
+    let mut count = 0usize;
+
+    for lp in loops {
+        let mut in_loop_defs: HashSet<u32> = HashSet::new();
+        let mut stored_in_loop: HashSet<u32> = HashSet::new();
+        for &bi in &lp.body {
+            for iw in &blocks[bi].insts {
+                let (op, o) = (iw[0] & 0xffff, &iw[1..]);
+                if op == OP_STORE && !o.is_empty() {
+                    stored_in_loop.insert(o[0]);
+                }
+                if o.len() >= 2 && matches!(defined_id_index(op as u16), Some(Some(1))) {
+                    in_loop_defs.insert(o[1]);
+                }
+            }
+        }
+        let mut order: Vec<usize> = lp.body.iter().copied().collect();
+        order.sort();
+        if let Some(pos) = order.iter().position(|&x| x == lp.header) {
+            order.remove(pos);
+            order.insert(0, lp.header);
+        }
+        let mut always_exec: HashSet<usize> = HashSet::new();
+        always_exec.insert(lp.header);
+        let mut cur = lp.header;
+        while cfg.succs[cur].len() == 1 {
+            let next = cfg.succs[cur][0];
+            if lp.body.contains(&next) && always_exec.insert(next) {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        let mut hoisted: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+        let mut hoisted_ids: HashSet<u32> = HashSet::new();
+        let mut progress = true;
+        while progress {
+            progress = false;
+            for &bi in &order {
+                for (ii, iw) in blocks[bi].insts.iter().enumerate() {
+                    let (op, o) = (iw[0] & 0xffff, &iw[1..]);
+                    if op == OP_PHI || o.len() < 2 {
+                        continue;
+                    }
+                    if !matches!(defined_id_index(op as u16), Some(Some(1))) {
+                        continue;
+                    }
+                    let res = o[1];
+                    if hoisted_ids.contains(&res) || meta.other_dec.contains(&res) {
+                        continue;
+                    }
+                    let is_unmod_fn_load = op == OP_LOAD
+                        && o.len() >= 3
+                        && (if o.len() >= 4 { o[3] } else { 0 } & 0x1) == 0
+                        && local_fn_vars.contains(&o[2])
+                        && !escaped_fn_vars.contains(&o[2])
+                        && !stored_in_loop.contains(&o[2])
+                        && always_exec.contains(&bi);
+                    let is_pure = is_pure_hoistable(op, &o[2..], meta.glsl_id);
+                    if !is_pure && !is_unmod_fn_load {
+                        continue;
+                    }
+                    let ops = inst_value_operands(iw);
+                    let ready = if is_unmod_fn_load {
+                        match def_block.get(&o[2]) {
+                            Some(&db) => cfg.iv.contains(db, lp.preheader),
+                            None => false,
+                        }
+                    } else {
+                        ops.iter().all(|id| {
+                            if hoisted_ids.contains(id) {
+                                return true;
+                            }
+                            if in_loop_defs.contains(id) {
+                                return false;
+                            }
+                            match def_block.get(id) {
+                                Some(&db) => cfg.iv.contains(db, lp.preheader),
+                                None => true,
+                            }
+                        })
+                    };
+                    if ready {
+                        hoisted_ids.insert(res);
+                        hoisted.push((bi, ii, iw.clone()));
+                        progress = true;
+                    }
+                }
+            }
+        }
+        if hoisted.is_empty() {
+            continue;
+        }
+        let rem: HashSet<(usize, usize)> = hoisted.iter().map(|&(bi, ii, _)| (bi, ii)).collect();
+        let touched: HashSet<usize> = rem.iter().map(|&(bi, _)| bi).collect();
+        saved_blocks
+            .entry(lp.preheader)
+            .or_insert_with(|| blocks[lp.preheader].insts.clone());
+        for bi in touched {
+            saved_blocks.entry(bi).or_insert_with(|| blocks[bi].insts.clone());
+            let mut ii = 0usize;
+            blocks[bi].insts.retain(|_| {
+                let keep = !rem.contains(&(bi, ii));
+                ii += 1;
+                keep
+            });
+        }
+        let pre_insts = &mut blocks[lp.preheader].insts;
+        let term = pre_insts.pop().unwrap();
+        for (_, _, iw) in &hoisted {
+            pre_insts.push(iw.clone());
+            saved_defs.push((iw[2], def_block.insert(iw[2], lp.preheader)));
+        }
+        pre_insts.push(term);
+        count += hoisted.len();
+    }
+
+    if count == 0 {
+        return 0;
+    }
+    *peak_checks += 1;
+    if fn_peak_dwords(widths, blocks, cfg) <= base_peak {
+        return count;
+    }
+    for (bi, old) in saved_blocks {
+        blocks[bi].insts = old;
+    }
+    for (id, prev) in saved_defs.into_iter().rev() {
+        match prev {
+            Some(b) => {
+                def_block.insert(id, b);
+            }
+            None => {
+                def_block.remove(&id);
+            }
+        }
+    }
+    if loops.len() <= 1 || *peak_checks >= max_checks {
+        return 0;
+    }
+    let mid = loops.len() / 2;
+    let a = hoist_slice(
+        blocks,
+        cfg,
+        widths,
+        meta,
+        &loops[..mid],
+        local_fn_vars,
+        escaped_fn_vars,
+        def_block,
+        base_peak,
+        peak_checks,
+        max_checks,
+    );
+    let b = hoist_slice(
+        blocks,
+        cfg,
+        widths,
+        meta,
+        &loops[mid..],
+        local_fn_vars,
+        escaped_fn_vars,
+        def_block,
+        base_peak,
+        peak_checks,
+        max_checks,
+    );
+    a + b
 }

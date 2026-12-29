@@ -290,6 +290,7 @@ pub(super) struct ModuleIr {
     pub(super) type_of: HashMap<u32, u32>,
     pub(super) fn_ptr_elem: HashMap<u32, u32>,
     pub(super) decorated_non_nc: HashSet<u32>,
+    pub(super) nc_ids: HashSet<u32>,
     pub(super) const_insert_at: usize,
 }
 
@@ -369,6 +370,7 @@ impl ModuleIr {
             type_of: HashMap::new(),
             fn_ptr_elem: HashMap::new(),
             decorated_non_nc: HashSet::new(),
+            nc_ids: HashSet::new(),
             const_insert_at: 0,
         };
         m.index_header();
@@ -401,10 +403,12 @@ impl ModuleIr {
                 OP_TYPE_POINTER if inst.len() == 4 && inst[2] == SC_FUNCTION => {
                     self.fn_ptr_elem.insert(inst[1], inst[3]);
                 }
-                OP_DECORATE
-                    if inst.len() >= 3 && inst[2] != Decoration::NoContraction as u32 =>
-                {
-                    self.decorated_non_nc.insert(inst[1]);
+                OP_DECORATE if inst.len() >= 3 => {
+                    if inst[2] == Decoration::NoContraction as u32 {
+                        self.nc_ids.insert(inst[1]);
+                    } else {
+                        self.decorated_non_nc.insert(inst[1]);
+                    }
                 }
                 OP_DECORATE_ID | OP_DECORATE_STRING if inst.len() >= 2 => {
                     self.decorated_non_nc.insert(inst[1]);
@@ -502,11 +506,42 @@ impl ModuleIr {
     }
 
     pub(super) fn rebuild(&self) -> Vec<u8> {
+        // Collect all live defined IDs so any `OpDecorate %id NoContraction` left
+        // behind by a deleted/folded instruction is pruned (prevents spirv-val
+        // "forward referenced IDs have not been defined").
+        let mut defined: HashSet<u32> = HashSet::with_capacity(self.header.len() + 1024);
+        for inst in &self.header {
+            if let Some(id) = def_id(inst) {
+                defined.insert(id);
+            }
+        }
+        for f in &self.funcs {
+            for inst in &f.head {
+                if let Some(id) = def_id(inst) {
+                    defined.insert(id);
+                }
+            }
+            for b in &f.blocks {
+                defined.insert(b.label);
+                for inst in &b.insts {
+                    if let Some(id) = def_id(inst) {
+                        defined.insert(id);
+                    }
+                }
+            }
+        }
         let mut out = Vec::with_capacity(self.header.len() * 16 + 1024);
         for w in self.word_header {
             out.extend_from_slice(&w.to_le_bytes());
         }
         for inst in &self.header {
+            if inst_op(inst) == OP_DECORATE
+                && inst.len() >= 3
+                && inst[2] == Decoration::NoContraction as u32
+                && !defined.contains(&inst[1])
+            {
+                continue;
+            }
             for &w in inst {
                 out.extend_from_slice(&w.to_le_bytes());
             }

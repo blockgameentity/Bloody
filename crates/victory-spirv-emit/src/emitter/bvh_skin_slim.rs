@@ -93,6 +93,14 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 /// dwords do not exceed the input module's peak.
 pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let initial_peak = super::rt_shadow_slim::max_peak_dwords(bytes)?;
+    // Run cascade once before trying waterfall configs so fallback retries do not
+    // redundantly re-run cascade/typed over the entire module.
+    let mut base = bytes.to_vec();
+    let mut base_st = Stats::default();
+    if let Some((next, st)) = cascade::run(&base) {
+        base_st.cascade.add(st);
+        base = next;
+    }
     let configs = [
         // 1. Full: ro-heap wf hoist + pure loop unwrap + cascade + typed + bounds + fn_local.
         wf::WfConfig { strict_no_store: false, unwrap_loops: true, max_groups: 0 },
@@ -105,46 +113,61 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
         // 5. Limit wf hoist to top 1 group.
         wf::WfConfig { strict_no_store: false, unwrap_loops: true, max_groups: 1 },
     ];
+    // Run each wf config once and skip duplicates (e.g. when wf made no change or matched
+    // an earlier config's output).
+    let mut prepared: Vec<(Vec<u8>, Stats)> = Vec::new();
+    let mut saw_noop_wf = false;
     for cfg in configs {
-        if let Some(res) = run_mode(bytes, initial_peak, Some(cfg), true) {
-            return Some(res);
+        let mut cur = base.clone();
+        let mut st = base_st;
+        let wf_changed = if let Some((next, ws)) = wf::run(&cur, cfg) {
+            st.wf.add(ws);
+            cur = next;
+            true
+        } else {
+            false
+        };
+        if !wf_changed {
+            if saw_noop_wf {
+                continue;
+            }
+            saw_noop_wf = true;
+        } else if prepared.iter().any(|(prev, _)| *prev == cur) {
+            continue;
+        }
+        if let Some((next, ts)) = typed::run(&cur) {
+            st.typed.add(ts);
+            cur = next;
+        }
+        prepared.push((cur, st));
+    }
+    if !saw_noop_wf {
+        let mut cur = base;
+        let mut st = base_st;
+        if let Some((next, ts)) = typed::run(&cur) {
+            st.typed.add(ts);
+            cur = next;
+        }
+        prepared.push((cur, st));
+    }
+    for use_bounds in [true, false] {
+        for (cur, st) in &prepared {
+            if let Some(res) = finish_mode(bytes, cur, *st, initial_peak, use_bounds) {
+                return Some(res);
+            }
         }
     }
-    for cfg in configs {
-        if let Some(res) = run_mode(bytes, initial_peak, Some(cfg), false) {
-            return Some(res);
-        }
-    }
-    // 6. Fallback without waterfall hoisting (still runs cascade + typed + bounds + fn_local).
-    if let Some(res) = run_mode(bytes, initial_peak, None, true) {
-        return Some(res);
-    }
-    // 7. Fallback without bounds (keeps cascade + typed + fn_local when bounds CSE grows peak).
-    run_mode(bytes, initial_peak, None, false)
+    None
 }
 
-fn run_mode(
-    bytes: &[u8],
+fn finish_mode(
+    orig_bytes: &[u8],
+    start: &[u8],
+    mut total: Stats,
     initial_peak: u32,
-    wf_cfg: Option<wf::WfConfig>,
     use_bounds: bool,
 ) -> Option<(Vec<u8>, Stats)> {
-    let mut cur = bytes.to_vec();
-    let mut total = Stats::default();
-    if let Some((next, st)) = cascade::run(&cur) {
-        total.cascade.add(st);
-        cur = next;
-    }
-    if let Some(cfg) = wf_cfg
-        && let Some((next, st)) = wf::run(&cur, cfg)
-    {
-        total.wf.add(st);
-        cur = next;
-    }
-    if let Some((next, st)) = typed::run(&cur) {
-        total.typed.add(st);
-        cur = next;
-    }
+    let mut cur = start.to_vec();
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
         if let Some((next, st)) = fn_local::run(&cur) {
@@ -167,7 +190,7 @@ fn run_mode(
             break;
         }
     }
-    if !total.any() && cur.len() >= bytes.len() {
+    if !total.any() && cur.len() >= orig_bytes.len() {
         return None;
     }
     let after_peak = super::rt_shadow_slim::max_peak_dwords(&cur)?;
@@ -175,12 +198,12 @@ fn run_mode(
         tracing::debug!(
             initial_peak,
             after_peak,
-            ?wf_cfg,
+            use_bounds,
             "bvh_skin_slim reverted: peak live dwords grew"
         );
         return None;
     }
-    (cur != bytes).then_some((cur, total))
+    (cur != orig_bytes).then_some((cur, total))
 }
 
 #[cfg(test)]

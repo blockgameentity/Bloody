@@ -32,18 +32,20 @@ pub(super) fn run(m: &mut ModuleIr, cross_block: bool) -> GvnStats {
     let mut stats = GvnStats::default();
     let glsl_id = m.glsl_id;
     let decorated = &m.decorated_non_nc;
+    let nc_ids = &m.nc_ids;
     for f in &mut m.funcs {
-        stats.add(run_func(f, glsl_id, decorated, cross_block));
+        stats.add(run_func(f, glsl_id, decorated, nc_ids, cross_block));
     }
     stats
 }
 
-fn key_of(inst: &[u32], glsl_id: u32) -> Vec<u32> {
+fn key_of(inst: &[u32], glsl_id: u32, is_nc: bool) -> Vec<u32> {
     let op = inst_op(inst);
     let ty = inst[1];
-    let mut k = Vec::with_capacity(inst.len());
+    let mut k = Vec::with_capacity(inst.len() + 1);
     k.push(op);
     k.push(ty);
+    k.push(u32::from(is_nc));
     match op {
         OP_IADD | OP_IMUL | OP_BITWISE_AND | OP_BITWISE_OR | OP_BITWISE_XOR | OP_LOGICAL_AND
         | OP_LOGICAL_OR | OP_IEQUAL | OP_INOT_EQUAL | OP_FADD | OP_FMUL
@@ -88,6 +90,7 @@ fn run_func(
     f: &mut FuncIr,
     glsl_id: u32,
     decorated_non_nc: &std::collections::HashSet<u32>,
+    nc_ids: &std::collections::HashSet<u32>,
     cross_block: bool,
 ) -> GvnStats {
     let mut st = GvnStats::default();
@@ -107,6 +110,7 @@ fn run_func(
             &cfg,
             glsl_id,
             decorated_non_nc,
+            nc_ids,
             &mut table,
             &mut trail,
             &mut remap,
@@ -124,7 +128,7 @@ fn run_func(
                 if decorated_non_nc.contains(&res) {
                     continue;
                 }
-                let k = key_of(inst, glsl_id);
+                let k = key_of(inst, glsl_id, nc_ids.contains(&res));
                 if let Some(&prev) = table.get(&k) {
                     remap.insert(res, prev);
                     drop_at.push((bi, ii));
@@ -159,6 +163,7 @@ fn walk_dom(
     cfg: &Cfg,
     glsl_id: u32,
     decorated_non_nc: &std::collections::HashSet<u32>,
+    nc_ids: &std::collections::HashSet<u32>,
     table: &mut HashMap<Vec<u32>, u32>,
     trail: &mut Vec<Vec<Vec<u32>>>,
     remap: &mut HashMap<u32, u32>,
@@ -174,7 +179,7 @@ fn walk_dom(
         if decorated_non_nc.contains(&res) {
             continue;
         }
-        let k = key_of(inst, glsl_id);
+        let k = key_of(inst, glsl_id, nc_ids.contains(&res));
         if let Some(&prev) = table.get(&k) {
             remap.insert(res, prev);
             drop_at.push((bi, ii));
@@ -186,7 +191,19 @@ fn walk_dom(
     }
     trail.push(added);
     for &child in &cfg.dom_children[bi] {
-        walk_dom(child, f, cfg, glsl_id, decorated_non_nc, table, trail, remap, drop_at, st);
+        walk_dom(
+            child,
+            f,
+            cfg,
+            glsl_id,
+            decorated_non_nc,
+            nc_ids,
+            table,
+            trail,
+            remap,
+            drop_at,
+            st,
+        );
     }
     if let Some(popped) = trail.pop() {
         for k in popped {

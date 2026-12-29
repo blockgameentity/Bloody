@@ -459,3 +459,108 @@ fn hair_sim_slim_archdiff_ab() {
         std::env::remove_var("VICTORY_HAIR_SIM_SLIM");
     }
 }
+
+#[test]
+fn strips_dangling_no_contraction_decorate_on_gvn() {
+    use victory_spirv::enums::Decoration;
+    let (mut b, func) = simple_cs();
+    let f32_ty = b.float(32);
+    let v_in = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out1 = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out2 = b.variable(f32_ty, StorageClass::Private, None);
+    let c = b.constant_f32(0.159_154_94);
+    let x = b.load(f32_ty, v_in);
+    let m1 = b.module.id();
+    let m2 = b.module.id();
+    b.module.op(Op::FMul, Some(f32_ty), Some(m1), &[x.0, c.0]);
+    b.module.op(Op::FMul, Some(f32_ty), Some(m2), &[x.0, c.0]);
+    b.decorate(m1, Decoration::NoContraction, &[]);
+    b.decorate(m2, Decoration::NoContraction, &[]);
+    b.store(v_out1, m1);
+    b.store(v_out2, m2);
+    b.return_void();
+    b.end_function(func);
+
+    let before = b.module.finish();
+    validate(&before);
+    let (after, st) = run(&before).expect("expected hair_sim_slim GVN to merge duplicate FMul");
+    validate(&after);
+    assert!(st.gvn.cse >= 1, "expected GVN cse: {st:?}");
+    assert_eq!(count_op(&after, Op::FMul), 1);
+    assert_eq!(count_op(&after, Op::Decorate), 1, "dangling OpDecorate must be pruned");
+}
+
+#[test]
+fn gvn_separates_no_contraction_from_contractable() {
+    use victory_spirv::enums::Decoration;
+    let (mut b, func) = simple_cs();
+    let f32_ty = b.float(32);
+    let v_in = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out1 = b.variable(f32_ty, StorageClass::Private, None);
+    let v_out2 = b.variable(f32_ty, StorageClass::Private, None);
+    let c = b.constant_f32(0.5);
+    let x = b.load(f32_ty, v_in);
+    let plain = b.module.id();
+    let nc = b.module.id();
+    b.module.op(Op::FMul, Some(f32_ty), Some(plain), &[x.0, c.0]);
+    b.module.op(Op::FMul, Some(f32_ty), Some(nc), &[x.0, c.0]);
+    b.decorate(nc, Decoration::NoContraction, &[]);
+    b.store(v_out1, plain);
+    b.store(v_out2, nc);
+    b.return_void();
+    b.end_function(func);
+
+    let before = b.module.finish();
+    validate(&before);
+    // Must not drop the NoContraction-decorated FMul by reusing the undecorated one.
+    if let Some((after, _)) = run(&before) {
+        validate(&after);
+        assert_eq!(count_op(&after, Op::FMul), 2);
+        assert_eq!(count_op(&after, Op::Decorate), 1);
+    }
+}
+
+#[test]
+fn dedup_loop_phis_guards_step_dominance() {
+    let (mut b, func) = simple_cs();
+    let u32_ty = b.int(32, false);
+    let bool_ty = b.bool();
+    let zero = b.constant_u32(0);
+    let one = b.constant_u32(1);
+    let limit = b.constant_u32(8);
+    let v_out = b.variable(u32_ty, StorageClass::Private, None);
+
+    let pre = b.reserve_label();
+    let hdr = b.reserve_label();
+    let cont = b.reserve_label();
+    let merge = b.reserve_label();
+    b.branch(pre);
+    b.label(pre.label);
+    b.branch(hdr);
+    b.label(hdr.label);
+    let p1 = b.module.id();
+    let p2 = b.module.id();
+    let s1 = b.module.id();
+    let s2 = b.module.id();
+    // Emit both phis so p1's step `s1` is defined AFTER p2's step `s2` in `cont`.
+    b.module.op(Op::Phi, Some(u32_ty), Some(p1), &[zero.0, pre.label.0, s1.0, cont.label.0]);
+    b.module.op(Op::Phi, Some(u32_ty), Some(p2), &[zero.0, pre.label.0, s2.0, cont.label.0]);
+    let cond = b.ult(bool_ty, p1, limit);
+    b.loop_merge(merge, cont, 0);
+    b.branch_conditional(cond, cont, merge);
+    b.label(cont.label);
+    b.module.op(Op::IAdd, Some(u32_ty), Some(s2), &[p2.0, one.0]);
+    // Use `s2` BEFORE `s1` is defined: remapping `s2 -> s1` would create a forward reference.
+    b.store(v_out, s2);
+    b.module.op(Op::IAdd, Some(u32_ty), Some(s1), &[p1.0, one.0]);
+    b.branch(hdr);
+    b.label(merge.label);
+    b.return_void();
+    b.end_function(func);
+
+    let before = b.module.finish();
+    validate(&before);
+    let (after, st) = run(&before).expect("expected duplicate phi elimination");
+    validate(&after);
+    assert!(st.bounds.dup_phi >= 1, "expected dup_phi: {st:?}");
+}

@@ -154,18 +154,17 @@ fn fuse_consecutive_diamonds(
     meta: &ModMeta,
     widths: &Widths,
 ) -> (usize, HashSet<usize>) {
-    let cfg = build_cfg(blocks);
-    let base_peak = fn_peak_dwords(widths, blocks, &cfg);
+    let mut cfg_cur = build_cfg(blocks);
+    let base_peak = fn_peak_dwords(widths, blocks, &cfg_cur);
     let mut fused = 0usize;
     let mut dead_blks: HashSet<usize> = HashSet::new();
     let mut hi = 0usize;
 
     while hi < blocks.len() {
-        if dead_blks.contains(&hi) || !cfg.reachable[hi] {
+        if dead_blks.contains(&hi) || !cfg_cur.reachable[hi] {
             hi += 1;
             continue;
         }
-        let cfg_cur = build_cfg(blocks);
         let Some(d1) = match_simple_diamond(blocks, &cfg_cur, hi) else {
             hi += 1;
             continue;
@@ -302,6 +301,7 @@ fn fuse_consecutive_diamonds(
 
         let new_cfg = build_cfg(blocks);
         if fn_peak_dwords(widths, blocks, &new_cfg) <= base_peak {
+            cfg_cur = new_cfg;
             dead_blks.insert(d1.merge);
             dead_blks.insert(d2.t_blk);
             dead_blks.insert(d2.e_blk);
@@ -324,6 +324,8 @@ fn hoist_both_arms(blocks: &mut [Block], meta: &ModMeta, widths: &Widths) -> usi
     let cfg = build_cfg(blocks);
     let base_peak = fn_peak_dwords(widths, blocks, &cfg);
     let mut hoisted = 0usize;
+    let mut alias: HashMap<u32, u32> = HashMap::new();
+    let mut saved: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
     for hi in 0..blocks.len() {
         if !cfg.reachable[hi] {
             continue;
@@ -349,9 +351,9 @@ fn hoist_both_arms(blocks: &mut [Block], meta: &ModMeta, widths: &Widths) -> usi
         if meta.other_dec.contains(&keep) || meta.other_dec.contains(&drop_id) {
             continue;
         }
-        let old_h = blocks[d.header].insts.clone();
-        let old_t = blocks[d.t_blk].insts.clone();
-        let old_e = blocks[d.e_blk].insts.clone();
+        saved.entry(d.header).or_insert_with(|| blocks[d.header].insts.clone());
+        saved.entry(d.t_blk).or_insert_with(|| blocks[d.t_blk].insts.clone());
+        saved.entry(d.e_blk).or_insert_with(|| blocks[d.e_blk].insts.clone());
         let bc = blocks[d.header].insts.pop().unwrap();
         let sm = blocks[d.header].insts.pop().unwrap();
         blocks[d.header].insts.push(t0);
@@ -359,19 +361,32 @@ fn hoist_both_arms(blocks: &mut [Block], meta: &ModMeta, widths: &Widths) -> usi
         blocks[d.header].insts.push(bc);
         blocks[d.t_blk].insts.remove(0);
         blocks[d.e_blk].insts.remove(0);
-        let new_cfg = build_cfg(blocks);
-        if fn_peak_dwords(widths, blocks, &new_cfg) <= base_peak {
-            for b in blocks.iter_mut() {
-                for iw in &mut b.insts {
-                    let op = iw[0] & 0xffff;
-                    rewrite_values(op, &mut iw[1..], |id| if id == drop_id { keep } else { id });
+        alias.insert(drop_id, keep);
+        hoisted += 1;
+    }
+    if hoisted == 0 {
+        return 0;
+    }
+    // Single peak check for the entire batch (reverts cleanly if peak grew).
+    if fn_peak_dwords(widths, blocks, &cfg) > base_peak {
+        for (bi, old) in saved {
+            blocks[bi].insts = old;
+        }
+        return 0;
+    }
+    for b in blocks.iter_mut() {
+        for iw in &mut b.insts {
+            let op = iw[0] & 0xffff;
+            rewrite_values(op, &mut iw[1..], |id| {
+                let mut cur = id;
+                for _ in 0..16 {
+                    match alias.get(&cur) {
+                        Some(&n) if n != cur => cur = n,
+                        _ => break,
+                    }
                 }
-            }
-            hoisted += 1;
-        } else {
-            blocks[d.header].insts = old_h;
-            blocks[d.t_blk].insts = old_t;
-            blocks[d.e_blk].insts = old_e;
+                cur
+            });
         }
     }
     hoisted
