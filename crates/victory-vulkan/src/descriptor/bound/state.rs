@@ -136,9 +136,17 @@ pub(super) fn register(layout_raw: u64, state: Arc<BindingState>) {
     }
 }
 
+pub(super) fn should_shrink_registry(len: usize, capacity: usize) -> bool {
+    capacity > 64 && capacity > len.saturating_mul(4)
+}
+
 pub(super) fn unregister(layout_raw: u64) {
-    if let Some(state) = registry().write().remove(&layout_raw) {
+    let mut map = registry().write();
+    if let Some(state) = map.remove(&layout_raw) {
         state.alive.store(false, Ordering::Release);
+    }
+    if victory_core::pagecache::reclaim_zero() && should_shrink_registry(map.len(), map.capacity()) {
+        map.shrink_to_fit();
     }
 }
 

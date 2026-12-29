@@ -20,12 +20,16 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 /// How often the thread asks whether memory is short.
 const LOOK: Duration = Duration::from_millis(250);
+/// Faster poll interval under `VICTORY_RECLAIM_ZERO` so deferred cache drains before spikes.
+const LOOK_ZERO: Duration = Duration::from_millis(50);
 /// The most one advise call covers, and the rest after each such amount.
 const STEP: u64 = 64 << 20;
+/// Smaller step under `VICTORY_RECLAIM_ZERO` to reduce max LRU-drain latency.
+const STEP_ZERO: u64 = 32 << 20;
 const PAUSE: Duration = Duration::from_millis(2);
 /// Files held open: one descriptor each, well under a 1024 descriptor limit.
 const MAX_FILES: usize = 128;
@@ -34,6 +38,37 @@ const MAX_RANGES: usize = 1 << 16;
 /// Under `VICTORY_HOST_TRIM_V2=1`, cap deferred read-once pack page-cache retention at 256 MiB
 /// so pages are gently advised out in [`STEP`] chunks *before* kernel direct reclaim hits.
 const CAP_BYTES_V2: u64 = 256 << 20;
+/// Under `VICTORY_RECLAIM_ZERO=1`, cap deferred read-once pack cache at 64 MiB and wake immediately.
+const CAP_BYTES_ZERO: u64 = 64 << 20;
+
+/// Cadence, step, and retention-cap policy for [`Book`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BookPolicy {
+    look: Duration,
+    step: u64,
+    cap_bytes: Option<u64>,
+    proactive_reclaim: bool,
+}
+
+impl BookPolicy {
+    const fn for_mode(host_trim_v2: bool, reclaim_zero: bool) -> Self {
+        if reclaim_zero {
+            Self {
+                look: LOOK_ZERO,
+                step: STEP_ZERO,
+                cap_bytes: Some(CAP_BYTES_ZERO),
+                proactive_reclaim: true,
+            }
+        } else {
+            Self {
+                look: LOOK,
+                step: STEP,
+                cap_bytes: if host_trim_v2 { Some(CAP_BYTES_V2) } else { None },
+                proactive_reclaim: false,
+            }
+        }
+    }
+}
 
 struct Kept {
     file: File,
@@ -51,12 +86,15 @@ struct State {
 #[derive(Default)]
 pub(super) struct Book {
     state: Mutex<State>,
+    wake: Condvar,
+    cap_wake_bytes: AtomicU64,
     held_peak: AtomicU64,
     noted: AtomicU64,
     dropped: AtomicU64,
     refused: AtomicU64,
     drains: AtomicU64,
     cap_drains: AtomicU64,
+    cap_wakes: AtomicU64,
     drain_max_us: AtomicU64,
 }
 
@@ -138,18 +176,33 @@ impl Book {
 
     fn note_up_to(&self, file: &File, start: u64, len: u64, most: usize) {
         let Some(end) = start.checked_add(len).filter(|&end| end > start) else { return };
+        let cap = self.cap_wake_bytes.load(Relaxed);
+        let mut wake = false;
         let mut s = self.state.lock();
         if s.add(file, start, end, most) {
             self.noted.fetch_add(len, Relaxed);
             self.held_peak.fetch_max(s.bytes, Relaxed);
+            if cap > 0 && s.bytes >= cap {
+                wake = true;
+            }
         } else {
             self.refused.fetch_add(len, Relaxed);
         }
+        drop(s);
+        if wake {
+            self.cap_wakes.fetch_add(1, Relaxed);
+            self.wake.notify_one();
+        }
     }
 
-    /// Hands every range written down to `drop_range(file, offset, len)`, pausing `pause` after each [`STEP`].
+    /// Hands every range written down to `drop_range(file, offset, len)`, pausing `pause` after each `step`.
     /// The book is free for new ranges meanwhile.
+    #[cfg(test)]
     fn drain(&self, drop_range: impl Fn(&File, u64, u64), pause: Duration) {
+        self.drain_step(drop_range, STEP, pause);
+    }
+
+    fn drain_step(&self, drop_range: impl Fn(&File, u64, u64), step: u64, pause: Duration) {
         let mut taken = std::mem::take(&mut *self.state.lock());
         if taken.files.is_empty() {
             return;
@@ -160,11 +213,11 @@ impl Book {
         for kept in taken.files.values() {
             for &(mut at, end) in &kept.ranges {
                 while at < end {
-                    let n = (end - at).min(STEP);
+                    let n = (end - at).min(step);
                     drop_range(&kept.file, at, n);
                     at += n;
                     since_pause += n;
-                    if since_pause >= STEP {
+                    if since_pause >= step {
                         since_pause = 0;
                         std::thread::sleep(pause);
                     }
@@ -188,16 +241,33 @@ impl Book {
         (over_cap, over_cap)
     }
 
+    fn wait_tick(&self, look: Duration, cap_bytes: Option<u64>) {
+        if let Some(cap) = cap_bytes {
+            let mut s = self.state.lock();
+            if s.bytes < cap {
+                let _ = self.wake.wait_for(&mut s, look);
+            }
+        } else {
+            std::thread::sleep(look);
+        }
+    }
+
     fn run(&self) {
-        let cap_bytes = crate::slim::host_trim_v2().then_some(CAP_BYTES_V2);
+        let policy = BookPolicy::for_mode(crate::slim::host_trim_v2(), super::reclaim_zero());
+        if policy.proactive_reclaim && let Some(cap) = policy.cap_bytes {
+            self.cap_wake_bytes.store(cap, Relaxed);
+        }
         loop {
-            std::thread::sleep(LOOK);
-            let (drain, by_cap) = self.should_drain(super::pressed_now(), cap_bytes);
+            self.wait_tick(policy.look, policy.proactive_reclaim.then_some(policy.cap_bytes).flatten());
+            let (drain, by_cap) = self.should_drain(super::pressed_now(), policy.cap_bytes);
             if drain {
                 if by_cap {
                     self.cap_drains.fetch_add(1, Relaxed);
                 }
-                self.drain(super::drop_range, PAUSE);
+                self.drain_step(super::drop_range, policy.step, PAUSE);
+            }
+            if policy.proactive_reclaim {
+                super::reclaim_zero::maybe_reclaim_clean_cache();
             }
         }
     }
@@ -230,6 +300,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
         ("refused_bytes", &book.refused),
         ("drains", &book.drains),
         ("cap_drains", &book.cap_drains),
+        ("cap_wakes", &book.cap_wakes),
         ("drain_max_us", &book.drain_max_us),
     ] {
         out.push((format!("pagecache.skipped.{name}"), value.load(Relaxed)));

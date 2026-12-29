@@ -184,6 +184,100 @@ unsafe extern "C" {
         elapsed: *mut usize, user: *mut usize, sys: *mut usize, cur_rss: *mut usize,
         peak_rss: *mut usize, cur_commit: *mut usize, peak_commit: *mut usize, faults: *mut usize,
     );
+    fn mi_collect(force: bool);
+    fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    fn mi_option_set_enabled(option: std::ffi::c_int, enable: bool);
+}
+
+/// Exact mimalloc v2 (`libmimalloc-sys` 0.1.49) `mi_option_t` indices.
+const MI_OPTION_PURGE_DECOMMITS: std::ffi::c_int = 5;
+const MI_OPTION_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
+const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+const MI_OPTION_MAX_SEGMENT_RECLAIM: std::ffi::c_int = 21;
+const MI_OPTION_ARENA_PURGE_MULT: std::ffi::c_int = 24;
+const MI_OPTION_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
+const MI_OPTION_ALLOW_THP: std::ffi::c_int = 37;
+
+/// Proactive mimalloc purge cadence under `VICTORY_RECLAIM_ZERO`.
+const PURGE_IDLE_MS: u64 = 2000;
+const PURGE_PRESSED_MS: u64 = 500;
+const PURGE_PRESSURE_HEADROOM_KB: u64 = 8 << 20;
+
+static PURGE_CYCLES: AtomicUsize = AtomicUsize::new(0);
+
+/// Pure mimalloc option table applied when `VICTORY_RECLAIM_ZERO` is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MimallocTune {
+    pub purge_decommits: bool,
+    pub abandoned_page_purge: bool,
+    pub purge_delay_ms: i64,
+    pub max_segment_reclaim_pct: i64,
+    pub arena_purge_mult: i64,
+    pub purge_extend_delay: i64,
+    pub allow_thp: bool,
+}
+
+impl MimallocTune {
+    /// Aggressive zero-reclaim-stall preset: decommit immediately on free,
+    /// purge abandoned segments on thread exit, reclaim up to 50% abandoned
+    /// segments per cycle, and disable THP to prevent `kcompactd` stalls.
+    pub const fn reclaim_zero() -> Self {
+        Self {
+            purge_decommits: true,
+            abandoned_page_purge: true,
+            purge_delay_ms: 0,
+            max_segment_reclaim_pct: 50,
+            arena_purge_mult: 1,
+            purge_extend_delay: 0,
+            allow_thp: false,
+        }
+    }
+}
+
+/// Adaptive background purge interval in ms based on limited-cgroup headroom.
+pub fn purge_interval_ms(headroom_kb: Option<u64>) -> u64 {
+    if headroom_kb.is_some_and(|kb| kb < PURGE_PRESSURE_HEADROOM_KB) {
+        PURGE_PRESSED_MS
+    } else {
+        PURGE_IDLE_MS
+    }
+}
+
+/// Number of background `mi_collect(true)` purge cycles run so far.
+pub fn reclaim_zero_purge_cycles() -> usize {
+    PURGE_CYCLES.load(Relaxed)
+}
+
+/// Applies [`MimallocTune::reclaim_zero`] to the linked mimalloc instance.
+fn apply_reclaim_zero_options() {
+    let t = MimallocTune::reclaim_zero();
+    // SAFETY: `mimalloc` is statically linked into every binary that calls
+    // `start_from_env()`, and option indices match `libmimalloc-sys` 0.1.49 (v2).
+    unsafe {
+        mi_option_set_enabled(MI_OPTION_PURGE_DECOMMITS, t.purge_decommits);
+        mi_option_set_enabled(MI_OPTION_ABANDONED_PAGE_PURGE, t.abandoned_page_purge);
+        mi_option_set(MI_OPTION_PURGE_DELAY, t.purge_delay_ms as std::ffi::c_long);
+        mi_option_set(MI_OPTION_MAX_SEGMENT_RECLAIM, t.max_segment_reclaim_pct as std::ffi::c_long);
+        mi_option_set(MI_OPTION_ARENA_PURGE_MULT, t.arena_purge_mult as std::ffi::c_long);
+        mi_option_set(MI_OPTION_PURGE_EXTEND_DELAY, t.purge_extend_delay as std::ffi::c_long);
+        mi_option_set_enabled(MI_OPTION_ALLOW_THP, t.allow_thp);
+    }
+    tracing::info!(
+        purge_delay_ms = t.purge_delay_ms,
+        arena_purge_mult = t.arena_purge_mult,
+        max_segment_reclaim_pct = t.max_segment_reclaim_pct,
+        allow_thp = t.allow_thp,
+        "VICTORY_RECLAIM_ZERO applied mimalloc purge tuning"
+    );
+}
+
+fn run_purge_cycle() {
+    // SAFETY: `mimalloc` is linked into the host binary calling `start_from_env()`.
+    unsafe {
+        mi_collect(true);
+    }
+    crate::arena::trim_soon();
+    PURGE_CYCLES.fetch_add(1, Relaxed);
 }
 
 /// mimalloc's own resident and committed MiB. On Linux both are the commit counter, which no purge lowers: the most
@@ -232,10 +326,23 @@ fn mi_stats_on() -> bool {
     std::env::var("VICTORY_MI_STATS").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
 }
 
-/// Starts sampling when `VICTORY_HEAP_SAMPLE` is set (call once, after logging is up).
+/// Starts sampling when `VICTORY_HEAP_SAMPLE` is set, and starts proactive
+/// mimalloc/glibc purging when `VICTORY_RECLAIM_ZERO` is enabled (call once, after logging is up).
 pub fn start_from_env() {
     let sample = std::env::var("VICTORY_HEAP_SAMPLE").ok();
     let stats = mi_stats_on();
+    let reclaim_zero = crate::pagecache::reclaim_zero();
+    if reclaim_zero {
+        apply_reclaim_zero_options();
+        let _ = std::thread::Builder::new().name("mi-reclaim".into()).spawn(|| {
+            let _ = BUSY.try_with(|b| b.set(true));
+            loop {
+                let wait_ms = purge_interval_ms(crate::pagecache::memcg_headroom_kb());
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                run_purge_cycle();
+            }
+        });
+    }
     if sample.is_none() && !stats {
         return;
     }
@@ -309,5 +416,21 @@ mod tests {
         assert!(!interesting("  3: alloc_impl_runtime"));
         assert!(!interesting("  4: std::thread::spawn"));
         assert!(interesting("  5: victory_gpu::target::placed::make"));
+    }
+
+    #[test]
+    fn reclaim_zero_mimalloc_tune_and_cadence_are_aggressive() {
+        let t = MimallocTune::reclaim_zero();
+        assert!(t.purge_decommits && t.abandoned_page_purge);
+        assert_eq!(t.purge_delay_ms, 0);
+        assert_eq!(t.arena_purge_mult, 1);
+        assert_eq!(t.purge_extend_delay, 0);
+        assert!(t.max_segment_reclaim_pct >= 50);
+        assert!(!t.allow_thp, "disable THP to prevent compaction stalls");
+
+        assert_eq!(purge_interval_ms(None), PURGE_IDLE_MS);
+        assert_eq!(purge_interval_ms(Some(PURGE_PRESSURE_HEADROOM_KB)), PURGE_IDLE_MS);
+        assert_eq!(purge_interval_ms(Some(PURGE_PRESSURE_HEADROOM_KB - 1)), PURGE_PRESSED_MS);
+        const { assert!(PURGE_PRESSED_MS < PURGE_IDLE_MS) };
     }
 }

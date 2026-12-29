@@ -31,6 +31,42 @@ impl<'a> Pool<'a> {
         self.device
     }
 
+    /// Returns unused driver-held memory from this pool to the system
+    /// (`vkTrimCommandPool`, Vulkan 1.1 core).
+    pub fn trim(&self) {
+        // SAFETY: `self.pool` belongs to `self.device` and external sync is
+        // guaranteed by `&self` ownership matching `Pool`'s single-thread use.
+        unsafe {
+            self.device
+                .device()
+                .trim_command_pool(self.pool, vk::CommandPoolTrimFlags::empty());
+        }
+    }
+
+    /// Calls [`Self::trim`] only when `VICTORY_RECLAIM_ZERO` is enabled.
+    pub fn trim_if_reclaim_zero(&self) {
+        if should_trim(victory_core::pagecache::reclaim_zero()) {
+            self.trim();
+        }
+    }
+
+    /// Releases every command buffer's memory back to the pool and trims the
+    /// pool back to the driver/OS.
+    ///
+    /// Caller must ensure no command buffer allocated from this pool is pending
+    /// execution on the GPU.
+    pub fn reset_and_trim(&self) -> Result<(), String> {
+        // SAFETY: caller guarantees no buffer from this pool is in flight.
+        unsafe {
+            self.device
+                .device()
+                .reset_command_pool(self.pool, vk::CommandPoolResetFlags::RELEASE_RESOURCES)
+        }
+        .map_err(|e| format!("vkResetCommandPool: {e}"))?;
+        self.trim();
+        Ok(())
+    }
+
     /// One primary buffer, ready to be recorded.
     pub fn buffer(&self) -> Result<CommandBuffer<'a>, String> {
         // `buffers(1)` allocates exactly one or fails; the first is the one.
@@ -82,5 +118,22 @@ impl Drop for Pool<'_> {
         // SAFETY: no buffer from this pool can outlive it — every
         // `CommandBuffer` borrows it through `'a` — so nothing is pending.
         unsafe { self.device.device().destroy_command_pool(self.pool, None) };
+    }
+}
+
+/// Pure gating policy for optional command-pool trimming.
+#[inline]
+pub fn should_trim(reclaim_zero: bool) -> bool {
+    reclaim_zero
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_trim;
+
+    #[test]
+    fn command_pool_trim_follows_reclaim_zero_flag() {
+        assert!(!should_trim(false));
+        assert!(should_trim(true));
     }
 }

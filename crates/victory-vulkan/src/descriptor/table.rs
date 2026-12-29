@@ -181,6 +181,28 @@ impl Heap {
     pub fn capacity(&self) -> usize {
         self.capacity
     }
+
+    /// Trims trailing zeroed entries and shrinks spare vector capacity when it
+    /// exceeds twice the live prefix (minimum 2,048 entries / 64 KiB).
+    /// Returns the host bytes released.
+    pub fn reclaim_unused(&mut self) -> usize {
+        reclaim_entry_vec(&mut self.entries)
+    }
+}
+
+/// Reclaims trailing default entries and excessive spare capacity from a
+/// descriptor-entry shadow vector. Returns the bytes released.
+pub(crate) fn reclaim_entry_vec(entries: &mut Vec<Entry>) -> usize {
+    let default = Entry::default();
+    let cap_before = entries.capacity();
+    while entries.last() == Some(&default) {
+        entries.pop();
+    }
+    const MIN_SHRINK_CAP: usize = (64 << 10) / size_of::<Entry>();
+    if cap_before >= MIN_SHRINK_CAP && cap_before > entries.len().saturating_mul(2) {
+        entries.shrink_to_fit();
+    }
+    cap_before.saturating_sub(entries.capacity()) * size_of::<Entry>()
 }
 
 /// The handle a title would see for `index`: the heap's base plus the
@@ -200,4 +222,26 @@ pub fn index_of(base: u64, address: u64) -> Option<u32> {
         return None;
     }
     u32::try_from(offset / STRIDE).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reclaim_unused_trims_trailing_zeros_and_shrinks_spare_capacity() {
+        let mut heap = Heap::new(100_000);
+        let nonzero = Entry([1, 2, 3, 4, 5, 6, 7, 8]);
+        heap.set(10, nonzero).unwrap();
+        heap.set(50_000, Entry::default()).unwrap();
+        assert_eq!(heap.len(), 50_001);
+        let cap_before = heap.entries.capacity();
+        assert!(cap_before >= 50_001);
+
+        let freed = heap.reclaim_unused();
+        assert_eq!(heap.len(), 11, "trailing default entries removed");
+        assert_eq!(heap.get(10), Some(&nonzero), "live non-zero entry preserved");
+        assert!(freed >= 1_000_000, "expected >= 1 MiB freed, got {freed} bytes");
+        assert!(heap.entries.capacity() < cap_before);
+    }
 }

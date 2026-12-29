@@ -115,3 +115,17 @@ fn the_worker_drops_a_lone_range_and_then_the_next() {
         assert_eq!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), (offset, 10));
     }
 }
+
+#[test]
+fn reclaim_zero_uses_tighter_batch_limits() {
+    let normal = BatchLimits::for_mode(false);
+    let zero = BatchLimits::for_mode(true);
+    assert_eq!((normal.delay, normal.max_bytes, normal.flush_bytes), (DELAY, MAX_BYTES, FLUSH_BYTES));
+    assert_eq!((zero.delay, zero.max_bytes, zero.flush_bytes), (DELAY_ZERO, MAX_BYTES_ZERO, FLUSH_BYTES_ZERO));
+    assert!(zero.max_bytes < normal.max_bytes && zero.delay < normal.delay);
+    let q = Queue::with_limits(zero);
+    let f = temp();
+    assert!(q.offer(0, MAX_BYTES_ZERO, || f.try_clone()));
+    assert!(!q.offer(0, 1, || f.try_clone()), "tighter cap rejects overflow");
+    assert_eq!(get(&q.stats.full_skips), 1);
+}

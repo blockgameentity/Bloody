@@ -102,3 +102,29 @@ fn cap_bytes_v2_triggers_drain_before_pressure() {
     book.note(&file, 60, 40);
     assert_eq!(book.should_drain(false, Some(100)), (true, true), "at cap drains proactively");
 }
+
+#[test]
+fn reclaim_zero_tightens_policy_and_wakes_immediately_at_cap() {
+    let default = BookPolicy::for_mode(true, false);
+    let zero = BookPolicy::for_mode(true, true);
+    assert_eq!(default.cap_bytes, Some(CAP_BYTES_V2));
+    assert_eq!(zero.cap_bytes, Some(CAP_BYTES_ZERO));
+    assert!(zero.cap_bytes.unwrap() < default.cap_bytes.unwrap());
+    assert!(zero.look < default.look && zero.step < default.step && zero.proactive_reclaim);
+
+    let book = Book::default();
+    book.cap_wake_bytes.store(128, Relaxed);
+    let file = tempfile::tempfile().unwrap();
+    book.note(&file, 0, 64);
+    assert_eq!(book.cap_wakes.load(Relaxed), 0);
+    book.note(&file, 64, 64);
+    assert_eq!(book.cap_wakes.load(Relaxed), 1, "crossing cap wakes worker immediately");
+
+    // Step size under reclaim_zero splits long ranges into 32 MiB chunks.
+    let calls = Mutex::new(Vec::new());
+    book.note(&file, 0, STEP_ZERO * 2 + 7);
+    book.drain_step(|_, at, len| calls.lock().push((at, len)), STEP_ZERO, Duration::ZERO);
+    let mut calls = calls.into_inner();
+    calls.sort_unstable();
+    assert_eq!(calls, [(0, STEP_ZERO), (STEP_ZERO, STEP_ZERO), (STEP_ZERO * 2, 7)]);
+}

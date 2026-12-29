@@ -31,7 +31,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 mod batch;
+mod reclaim_zero;
 mod skipped;
+
+pub use reclaim_zero::{parse_reclaim_zero, reclaim_zero};
 
 static DROPS: AtomicU64 = AtomicU64::new(0);
 static DROP_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -58,20 +61,22 @@ fn enabled_init(state: &std::sync::atomic::AtomicU8) -> bool {
     on
 }
 
-/// Headroom below which [`drop_range_pressed`] drops: `VICTORY_DROP_HEADROOM_MIB` (6144).
+/// Headroom below which [`drop_range_pressed`] drops: `VICTORY_DROP_HEADROOM_MIB` (6144, or 8192 under `VICTORY_RECLAIM_ZERO`).
 fn pressed_below() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_DROP_HEADROOM_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(6144) << 20
+        let default = if reclaim_zero() { reclaim_zero::DEFAULT_HEADROOM_MIB } else { 6144 };
+        std::env::var("VICTORY_DROP_HEADROOM_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default) << 20
     })
 }
 
 /// Host `MemAvailable` below which [`drop_range_pressed`] also drops:
-/// `VICTORY_DROP_HOST_AVAIL_MIB` (default `0` = disabled, exact old cgroup-only path).
+/// `VICTORY_DROP_HOST_AVAIL_MIB` (default `0` = disabled, exact old cgroup-only path; `12288` under `VICTORY_RECLAIM_ZERO`).
 fn host_avail_below() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_DROP_HOST_AVAIL_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let default = if reclaim_zero() { reclaim_zero::DEFAULT_HOST_AVAIL_MIB } else { 0 };
+        std::env::var("VICTORY_DROP_HOST_AVAIL_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default) << 20
     })
 }
 
@@ -428,6 +433,7 @@ pub fn fields() -> Vec<(String, u64)> {
     ];
     batch::fields(&mut out);
     skipped::fields(&mut out);
+    reclaim_zero::fields(&mut out);
     if let Some(m) = memcg() {
         let h = if m.max == u64::MAX { 0 } else { m.headroom() };
         for (k, v) in [

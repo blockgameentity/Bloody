@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ash::vk;
 
-use super::state::{BindAction, CachedBindTracker};
+use super::state::{BindAction, CachedBindTracker, should_shrink_registry};
 use super::{lookup_layout, write_mapped_bytes};
 
 struct FakeBinding {
@@ -302,4 +302,12 @@ fn fill_repeated_copies_exact_patterns_across_sizes_and_alignments() {
         assert!(dst.0[..offset].iter().all(|&b| b == 0xEE));
         assert!(dst.0[offset + stride * count..].iter().all(|&b| b == 0xEE));
     }
+}
+
+#[test]
+fn registry_shrink_triggers_only_for_large_sparse_maps() {
+    assert!(!should_shrink_registry(0, 64), "tiny maps stay allocated");
+    assert!(!should_shrink_registry(64, 256), "4x ratio is boundary, not sparse");
+    assert!(should_shrink_registry(63, 256), "over 4x spare shrinks");
+    assert!(should_shrink_registry(0, 128), "empty grown map shrinks");
 }

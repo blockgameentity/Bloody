@@ -104,9 +104,16 @@ impl GpuHeap {
             ));
         }
         if at >= self.entries.len() {
-            self.entries.resize(at + 1, Entry::default());
+            if victory_core::pagecache::reclaim_zero() && entry == Entry::default() {
+                // Zero entry past the tracked shadow prefix: write straight to
+                // the mapped GPU buffer without allocating zero-filled host RAM.
+            } else {
+                self.entries.resize(at + 1, Entry::default());
+                self.entries[at] = entry;
+            }
+        } else {
+            self.entries[at] = entry;
         }
-        self.entries[at] = entry;
         let Some(base) = self.buffer.mapped() else {
             return Err("the descriptor heap is not mapped".to_owned());
         };
@@ -139,6 +146,13 @@ impl GpuHeap {
     /// The most entries this heap holds.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Reclaims trailing zero entries and spare capacity from the CPU shadow
+    /// vector (`self.entries`). Does not affect the mapped GPU buffer.
+    /// Returns the host bytes freed.
+    pub fn reclaim_shadow(&mut self) -> usize {
+        super::super::table::reclaim_entry_vec(&mut self.entries)
     }
 
     /// The handle a title would see for `index`: the heap's real device

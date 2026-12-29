@@ -21,13 +21,40 @@ use parking_lot::{Condvar, Mutex};
 
 /// The longest a range waits for others to merge with.
 const DELAY: Duration = Duration::from_millis(100);
+/// Tighter wait under `VICTORY_RECLAIM_ZERO` so read-once pages exit cache promptly.
+const DELAY_ZERO: Duration = Duration::from_millis(25);
 /// Pending ranges / bytes that wake the worker before [`DELAY`]: half the limits, so offers fit while it works.
 const FLUSH_RANGES: usize = MAX_RANGES / 2;
 const FLUSH_BYTES: u64 = MAX_BYTES / 2;
+const FLUSH_BYTES_ZERO: u64 = MAX_BYTES_ZERO / 2;
 /// The most the queue holds: one descriptor each, so it stays well under a 1024 descriptor limit.
 const MAX_RANGES: usize = 256;
 /// The most bytes it holds. A larger single range is taken only while nothing else is held.
 const MAX_BYTES: u64 = 64 << 20;
+/// Tighter pending byte cap under `VICTORY_RECLAIM_ZERO`.
+const MAX_BYTES_ZERO: u64 = 16 << 20;
+
+/// Tunable flush/cap bounds for [`Queue`] (default vs `VICTORY_RECLAIM_ZERO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BatchLimits {
+    delay: Duration,
+    max_bytes: u64,
+    flush_bytes: u64,
+}
+
+impl BatchLimits {
+    const fn default_limits() -> Self {
+        Self { delay: DELAY, max_bytes: MAX_BYTES, flush_bytes: FLUSH_BYTES }
+    }
+
+    const fn reclaim_zero() -> Self {
+        Self { delay: DELAY_ZERO, max_bytes: MAX_BYTES_ZERO, flush_bytes: FLUSH_BYTES_ZERO }
+    }
+
+    const fn for_mode(reclaim_zero: bool) -> Self {
+        if reclaim_zero { Self::reclaim_zero() } else { Self::default_limits() }
+    }
+}
 
 struct Range {
     file: File,
@@ -47,12 +74,12 @@ struct State {
 }
 
 impl State {
-    fn fits(&self, len: u64) -> bool {
-        self.held_ranges == 0 || (self.held_ranges < MAX_RANGES && self.held_bytes.saturating_add(len) <= MAX_BYTES)
+    fn fits(&self, len: u64, max_bytes: u64) -> bool {
+        self.held_ranges == 0 || (self.held_ranges < MAX_RANGES && self.held_bytes.saturating_add(len) <= max_bytes)
     }
 
-    fn due(&self) -> bool {
-        self.pending.len() >= FLUSH_RANGES || self.pending_bytes >= FLUSH_BYTES
+    fn due(&self, flush_bytes: u64) -> bool {
+        self.pending.len() >= FLUSH_RANGES || self.pending_bytes >= flush_bytes
     }
 }
 
@@ -71,14 +98,24 @@ struct Stats {
     held_max_bytes: AtomicU64,
 }
 
-#[derive(Default)]
 pub(super) struct Queue {
     state: Mutex<State>,
     wake: Condvar,
+    limits: BatchLimits,
     stats: Stats,
 }
 
+impl Default for Queue {
+    fn default() -> Self {
+        Self::with_limits(BatchLimits::default_limits())
+    }
+}
+
 impl Queue {
+    fn with_limits(limits: BatchLimits) -> Self {
+        Self { state: Mutex::new(State::default()), wake: Condvar::new(), limits, stats: Stats::default() }
+    }
+
     /// Queues `[start, start + len)` of the file `open` gives. `false` = not queued (empty, full, or `open`
     /// failed); it never waits for room, and `open` runs only when there is room.
     pub(super) fn offer(&self, start: u64, len: u64, open: impl FnOnce() -> io::Result<File>) -> bool {
@@ -89,7 +126,7 @@ impl Queue {
         let len = end - start;
         {
             let mut s = self.state.lock();
-            if !s.fits(len) {
+            if !s.fits(len, self.limits.max_bytes) {
                 drop(s);
                 self.stats.full_skips.fetch_add(1, Relaxed);
                 self.stats.full_skip_bytes.fetch_add(len, Relaxed);
@@ -114,7 +151,7 @@ impl Queue {
         if first {
             s.since = Some(Instant::now());
         }
-        let wake = first || s.due();
+        let wake = first || s.due(self.limits.flush_bytes);
         drop(s);
         if wake {
             self.wake.notify_one();
@@ -143,8 +180,8 @@ impl Queue {
                 self.wake.wait(&mut s);
                 continue;
             };
-            let deadline = since + DELAY;
-            if s.due() || Instant::now() >= deadline {
+            let deadline = since + self.limits.delay;
+            if s.due(self.limits.flush_bytes) || Instant::now() >= deadline {
                 return Self::take(&mut s);
             }
             let _ = self.wake.wait_until(&mut s, deadline);
@@ -213,7 +250,7 @@ pub(super) fn queue() -> Option<&'static Queue> {
         if !wanted {
             return None;
         }
-        let queue: &'static Queue = Box::leak(Box::new(Queue::default()));
+        let queue: &'static Queue = Box::leak(Box::new(Queue::with_limits(BatchLimits::for_mode(super::reclaim_zero()))));
         let worker = std::thread::Builder::new().name("cache-drop".into()).spawn(|| {
             crate::helper_cpus::place_dstorage_thread();
             queue.run(super::drop_range)
