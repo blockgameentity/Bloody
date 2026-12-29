@@ -16,7 +16,6 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
 use super::{Held, Read, Shown};
-use crate::pipeline::hook_switch::TEX_PREP_SMOOTH;
 
 /// `what` of the target's second read; it has no line or count of its own.
 pub(super) const BESIDE: &str = "beside";
@@ -45,9 +44,6 @@ pub(super) fn source(
     size: (u32, u32),
     targets: impl Iterator<Item = (usize, Shown)>,
 ) -> Option<(usize, Shown, u32)> {
-    if !TEX_PREP_SMOOTH.on() {
-        return None;
-    }
     source_of(level, rect, size, targets)
 }
 

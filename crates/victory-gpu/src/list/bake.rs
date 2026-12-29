@@ -158,10 +158,41 @@ pub(super) fn last(list: This) -> Option<(&'static str, usize)> {
     LISTS.lock().as_ref()?.get(&(list as usize)).and_then(|w| Some((w.last()?.program, w.len())))
 }
 
-/// The keys of the textures the last `CS_Compress*` of `list` reads.
-pub(super) fn compressed(list: This) -> Vec<usize> {
-    let work = LISTS.lock().as_ref().and_then(|l| l.get(&(list as usize))?.iter().rfind(|w| w.program.contains("CS_Compress")).cloned());
-    work.map_or_else(Vec::new, |w| sources::in_tables(&w))
+/// The BC family name substring (`"BC1"`..=`"BC7"`) used by `CS_CompressBC*` shader names.
+fn bc_family(format: i32) -> Option<&'static str> {
+    use ash::vk::Format as F;
+    match F::from_raw(format) {
+        F::BC1_RGB_UNORM_BLOCK
+        | F::BC1_RGB_SRGB_BLOCK
+        | F::BC1_RGBA_UNORM_BLOCK
+        | F::BC1_RGBA_SRGB_BLOCK => Some("BC1"),
+        F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK => Some("BC2"),
+        F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK => Some("BC3"),
+        F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => Some("BC4"),
+        F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK => Some("BC5"),
+        F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK => Some("BC6"),
+        F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => Some("BC7"),
+        _ => None,
+    }
+}
+
+fn pick_compress(works: &[Work], dst_format: i32) -> Option<&Work> {
+    if let Some(tag) = bc_family(dst_format)
+        && let Some(w) = works.iter().rfind(|w| w.program.contains("CS_Compress") && w.program.contains(tag))
+    {
+        return Some(w);
+    }
+    works.iter().rfind(|w| w.program.contains("CS_Compress"))
+}
+
+/// The `CS_Compress*` program matching `dst_format` (falling back to the latest `CS_Compress*`)
+/// and, when `with_tables` is true, the texture keys from its root tables.
+pub(super) fn compressed_for(list: This, dst_format: i32, with_tables: bool) -> (Option<&'static str>, Vec<usize>) {
+    let work = LISTS.lock().as_ref().and_then(|l| pick_compress(l.get(&(list as usize))?, dst_format).cloned());
+    match work {
+        Some(w) => (Some(w.program), if with_tables { sources::in_tables(&w) } else { Vec::new() }),
+        None => (None, Vec::new()),
+    }
 }
 
 /// The list was reset.
@@ -189,6 +220,8 @@ struct Source {
     /// It had an image when the submission went on.
     shown: bool,
     at: u64,
+    /// Known byte span of the texture's memory (`target::copied::memory_span`), if any.
+    len: Option<u64>,
     hash: Option<u64>,
 }
 
@@ -198,16 +231,36 @@ fn look(slot: u64) -> Option<([u32; 3], u32)> {
     (r.len() == 8).then(|| ([r[0], r[1], r[2]], r[6]))
 }
 
-/// A hash of four pieces of 4 KiB from the first 64 KiB: enough to see a texture that arrives late.
-fn memory_hash(at: u64) -> Option<u64> {
-    let mut buf = [0u8; 16 << 10];
-    for (i, piece) in buf.chunks_exact_mut(4 << 10).enumerate() {
-        // A small texture may end before the later pieces.
-        if at < 0x10000 || (!crate::host_os::read_own_memory(at + (i as u64) * (16 << 10), piece) && i == 0) {
-            return None;
-        }
+/// A hash of up to four pieces of 4 KiB from the first 64 KiB (bounded by `len` when known):
+/// enough to see a texture that arrives late without reading into adjacent allocations.
+fn memory_hash(at: u64, len: Option<u64>) -> Option<u64> {
+    if at < 0x10000 {
+        return None;
     }
-    Some(xxhash_rust::xxh3::xxh3_64(&buf))
+    const PIECE: u64 = 4 << 10;
+    const STRIDE: u64 = 16 << 10;
+    let limit = len.map_or(STRIDE * 4, |n| n.min(STRIDE * 4));
+    if limit == 0 {
+        return None;
+    }
+    let mut buf = [0u8; 16 << 10];
+    let mut any = false;
+    for (i, piece) in buf.chunks_exact_mut(PIECE as usize).enumerate() {
+        let off = (i as u64) * STRIDE;
+        if off >= limit {
+            break;
+        }
+        let take = (limit - off).min(PIECE) as usize;
+        // A small texture may end before the later pieces.
+        if !crate::host_os::read_own_memory(at + off, &mut piece[..take]) {
+            if i == 0 {
+                return None;
+            }
+            break;
+        }
+        any = true;
+    }
+    any.then(|| xxhash_rust::xxh3::xxh3_64(&buf))
 }
 
 /// Waits until `ready` or `deadline`.
@@ -252,6 +305,7 @@ pub(crate) fn before_submit(lists: &[This]) {
     let makers = crate::target::prep::makers();
     let uploaded = makers.is_empty() || until(deadline, || !crate::target::prep::still_making(&makers));
     let old = sources::refresh(&mut sources, deadline);
+    let restamped = sources::settle_stand_ins(&sources, deadline);
     let us = began.elapsed().as_micros() as u64;
     let ok = stamped && made && uploaded;
     if us >= 100 {
@@ -268,17 +322,18 @@ pub(crate) fn before_submit(lists: &[This]) {
     }
     for (i, s) in sources.iter_mut().enumerate() {
         s.shown = look(s.slot).is_some_and(|(words, tex)| words == s.words && tex != 0);
-        s.hash = (i < AGAIN).then(|| memory_hash(s.at)).flatten();
+        s.len = crate::target::copied::memory_span(s.key).and_then(|(start, end)| (start == s.at).then(|| end.saturating_sub(start)));
+        s.hash = (i < AGAIN).then(|| memory_hash(s.at, s.len)).flatten();
     }
     let stand_ins = sources.iter().filter(|s| !s.shown).count();
     tally::sources.fetch_add(sources.len() as u64, Relaxed);
     tally::stand_in.fetch_add(stand_ins as u64, Relaxed);
     let n = tally::submissions.load(Relaxed);
-    if n <= LOGGED || !ok || old != 0 || n.is_power_of_two() {
+    if n <= LOGGED || !ok || old != 0 || restamped != 0 || n.is_power_of_two() {
         let mut programs: Vec<&str> = works.iter().map(|w| w.program).collect();
         programs.dedup();
         tracing::info!(
-            n, frame = crate::frame::current(), ?programs, sources = sources.len(), stand_ins, old, owed, makers = makers.len(), us, stamped, made,
+            n, frame = crate::frame::current(), ?programs, sources = sources.len(), stand_ins, old, restamped, owed, makers = makers.len(), us, stamped, made,
             uploaded, "a bake is submitted"
         );
     }
@@ -306,7 +361,10 @@ fn check_later(sources: Vec<Source>) {
                     *late = rest;
                     due
                 };
-                due.iter().for_each(|(_, frame, sources)| sources.iter().for_each(|s| check(s, *frame)));
+                due.iter().for_each(|(_, frame, sources)| {
+                    let mut seen_rewritten = rustc_hash::FxHashSet::default();
+                    sources.iter().for_each(|s| check(s, *frame, &mut seen_rewritten));
+                });
             }
         });
     });
@@ -322,9 +380,10 @@ fn verdict(s: &Source, now: Option<([u32; 3], u32)>, hash: Option<u64>) -> (bool
     (!s.shown && tex != 0, matches!((s.hash, hash), (Some(a), Some(b)) if a != b))
 }
 
-fn check(s: &Source, frame: u64) {
+fn check(s: &Source, frame: u64, seen_rewritten: &mut rustc_hash::FxHashSet<usize>) {
     tally::checked.fetch_add(1, Relaxed);
-    let (late, rewritten) = verdict(s, look(s.slot), memory_hash(s.at));
+    let (late, rewritten) = verdict(s, look(s.slot), memory_hash(s.at, s.len));
+    let rewritten = rewritten && seen_rewritten.insert(s.key);
     for (is, count, what) in [
         (late, &tally::source_late, "a bake read a stand-in: its source had no image yet"),
         (rewritten, &tally::source_rewritten, "the memory of a bake's source changed after the bake"),

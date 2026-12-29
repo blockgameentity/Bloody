@@ -141,11 +141,29 @@ pub(super) fn record_with(
     if to_key == from_key {
         return Err("a copy inside one image");
     }
+    let _held = copied::begin_key(to_key, dst.resource, dst_ptr as u64, dst_desc);
     let from = copied::side(from_key).ok_or("the source image went away")?;
     let to = copied::side(to_key).ok_or("the destination image went away")?;
     let region = plan(&from, &to, subs.0, subs.1, boxed, at)?;
-    super::vulkan(list).ok_or("no list")?.stream_mut().push(Command::CopyImageRegion(region));
+    let mut recorded = super::vulkan(list).ok_or("no list")?;
+    recorded.stream_mut().push(Command::CopyImageRegion(region));
+    drop(recorded);
     copied::mark_copy_dst(to_key, dst_ptr as u64, dst_desc, "copy_placed_dst");
+    drop(_held);
+    let memory = (dst_ptr as u64, dst_ptr as u64 + crate::resource::texture_layout(dst_desc).map_or(0, |l| l.size));
+    let (sw, sh) = (boxed[2] - boxed[0], boxed[3] - boxed[1]);
+    let (dw, dh) = match (
+        victory_vulkan::footprint::block_size(handles::format(from.format)),
+        victory_vulkan::footprint::block_size(handles::format(to.format)),
+    ) {
+        (Some((sbx, sby, _)), Some((dbx, dby, _))) => (
+            sw.div_ceil(sbx as u32) * dbx as u32,
+            sh.div_ceil(sby as u32) * dby as u32,
+        ),
+        _ => (sw, sh),
+    };
+    let rect = (at.0, at.1, dw.min(subs.1.width.saturating_sub(at.0)), dh.min(subs.1.height.saturating_sub(at.1)));
+    super::bake_witness::copied(list, to_key as This, memory, from_key as This, subs.1.mip, rect);
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;

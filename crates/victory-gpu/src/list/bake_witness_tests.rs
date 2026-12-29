@@ -67,3 +67,43 @@ fn one_noisy_texture_cannot_exhaust_the_log_cap_for_others() {
     assert!(!allow_log(&mut map, atlas, 2));
     assert!(allow_log(&mut map, ped, 2));
 }
+
+#[test]
+fn target_level_matches_copied_rect_and_skips_unrelated_textures() {
+    use ash::vk::Format as F;
+    let rt = image(F::R8G8B8A8_SRGB, (2048, 2048), 12);
+    let atlas_src = image(F::R8G8B8A8_UNORM, (1320, 1320), 1);
+    let helper_uav = image(F::R32G32B32A32_SFLOAT, (2, 2), 1);
+    assert_eq!(target_level(&rt, (256, 256), (0, 0, 256, 256)), Some(3));
+    assert_eq!(target_level(&rt, (2048, 2048), (0, 0, 2048, 2048)), Some(0));
+    assert_eq!(target_level(&atlas_src, (5808, 5808), (1320, 2640, 1320, 1320)), Some(0));
+    assert_eq!(target_level(&helper_uav, (2048, 2048), (0, 0, 2048, 2048)), None);
+    assert_eq!(target_level(&helper_uav, (256, 256), (0, 0, 256, 256)), None);
+}
+
+#[test]
+fn later_suppresses_only_unchanged_non_picture_repeats() {
+    assert!(later_is_repeat(Some(Held::Zero), Held::Zero));
+    assert!(later_is_repeat(Some(Held::Flat), Held::Flat));
+    assert!(!later_is_repeat(Some(Held::Picture), Held::Zero));
+    assert!(!later_is_repeat(Some(Held::Picture), Held::Flat));
+    assert!(!later_is_repeat(Some(Held::Flat), Held::Zero));
+    assert!(!later_is_repeat(None, Held::Zero));
+    assert!(!later_is_repeat(None, Held::Flat));
+}
+
+#[test]
+fn copied_levels_filter_respects_bitmask() {
+    assert_eq!(copied_levels(9, 0b1_0001_0101).collect::<Vec<_>>(), vec![0, 2, 4, 8]);
+    assert_eq!(copied_levels(9, 1).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(copied_levels(9, 0).collect::<Vec<_>>(), Vec::<u32>::new());
+}
+
+#[test]
+fn pair_source_runs_without_tex_prep_smooth_gate() {
+    use ash::vk::Format as F;
+    let rt = image(F::R8G8B8A8_SRGB, (2048, 2048), 12);
+    let helper = image(F::R32G32B32A32_SFLOAT, (2, 2), 1);
+    let got = pair::source(0, (0, 0, 256, 256), (256, 256), [(1, rt), (2, helper)].into_iter());
+    assert_eq!(got.map(|(k, _, lvl)| (k, lvl)), Some((1, 3)));
+}

@@ -200,24 +200,45 @@ fn read_paired(
     ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now(), pair });
 }
 
+/// The mip level of `t` whose dimensions match the copied rectangle (or `size` when empty).
+/// Returns `None` for unrelated textures (such as a 2x2 helper UAV in the same root table).
+fn target_level(t: &Shown, size: (u32, u32), rect: (u32, u32, u32, u32)) -> Option<u32> {
+    let want = if rect.2 > 0 && rect.3 > 0 { (rect.2, rect.3) } else { size };
+    (0..t.mips).find(|&l| ((t.size.0 >> l).max(1), (t.size.1 >> l).max(1)) == want)
+}
+
+/// Whether a `later` read repeats the same non-picture verdict already recorded for that exact
+/// `(key, image, level)` at `copy` time (as opposed to regressing from `Picture` or degrading
+/// from `Flat` to `Zero`).
+fn later_is_repeat(prior_copy: Option<Held>, now: Held) -> bool {
+    matches!((prior_copy, now), (Some(Held::Zero), Held::Zero) | (Some(Held::Flat), Held::Flat))
+}
+
+/// The mip levels of a texture with `mips` total that were actually copied according to `mask`.
+fn copied_levels(mips: u32, mask: u32) -> impl Iterator<Item = u32> {
+    (0..mips.min(32)).filter(move |&l| (mask & (1 << l)) != 0)
+}
+
+static SEEN_COPY: Mutex<Option<FxHashMap<(usize, u64, u32), Held>>> = Mutex::new(None);
+
 /// A copy into rectangle `rect = (x, y, w, h)` of level `level` of texture `to` (memory `memory`) was just recorded into `list`.
 pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level: u32, rect: (u32, u32, u32, u32)) {
     if !on() || (COUNT.load(Relaxed) == 0 && !super::bake::is_one(list)) {
         return;
     }
     let (key, from) = (to as usize, from as usize);
-    let program = match super::bake::last(list) {
-        Some((program, _)) => program,
-        // A level taken over from a baked texture into its next version.
-        None if BAKED.lock().iter().any(|b| b.key == from || b.key == key) => "a copy of a baked texture",
-        None => return,
-    };
     let Some(s) = shown(key) else { return };
     let block = victory_vulkan::footprint::block_size(handles::format(s.format));
     if block.is_none_or(|b| (b.0, b.1) == (1, 1)) {
         return;
     }
-    let targets = if level == 0 { super::bake::compressed(list) } else { Vec::new() };
+    let (matched_program, targets) = super::bake::compressed_for(list, s.format, level == 0);
+    let program = match matched_program.or_else(|| super::bake::last(list).map(|(p, _)| p)) {
+        Some(program) => program,
+        // A level taken over from a baked texture into its next version.
+        None if BAKED.lock().iter().any(|b| b.key == from || b.key == key) => "a copy of a baked texture",
+        None => return,
+    };
     let Some(mut recorded) = super::vulkan(list) else { return };
     let stream = recorded.stream_mut();
     let source = pair::source(level, rect, s.size, targets.iter().filter_map(|&t| shown(t).map(|s| (t, s))));
@@ -227,25 +248,26 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
         read_paired(stream, target, t, at, Some(rect), pair::BESIDE, program, id);
     }
     for target in targets {
-        if let Some(t) = shown(target) {
-            // The title bakes a map into the level of a shared target that has the map's size.
-            let at = (0..t.mips).find(|&l| (t.size.0 >> l).max(1) == s.size.0).unwrap_or(0);
+        if let Some(t) = shown(target)
+            && let Some(at) = target_level(&t, s.size, rect)
+        {
             read(stream, target, t, at, None, "target", program);
         }
     }
     drop(recorded);
     let now = Instant::now();
     let mut baked = BAKED.lock();
+    let bit = if level < 32 { 1u32 << level } else { 0 };
     if let Some(b) = baked.iter_mut().find(|b| b.key == key) {
         let again = b.looks != 0 || b.image != s.image;
         (b.image, b.memory, b.program, b.copied, b.looks) = (s.image, memory, program, now, 0);
-        b.levels = if again { 1 << level } else { b.levels | 1 << level };
+        b.levels = if again { bit } else { b.levels | bit };
         if again {
             b.frame = crate::frame::current();
         }
     } else if baked.len() < WATCHED {
         let frame = crate::frame::current();
-        baked.push(Baked { key, memory, image: s.image, program, frame, copied: now, looks: 0, levels: 1 << level });
+        baked.push(Baked { key, memory, image: s.image, program, frame, copied: now, looks: 0, levels: bit });
         COUNT.store(baked.len(), Release);
         if tally::textures.fetch_add(1, Relaxed) < LINES {
             tracing::info!(
@@ -321,7 +343,7 @@ pub(crate) fn later(streams: &mut [Stream]) {
         }
         let Some(s) = now else { continue };
         tracing::debug!(key = format_args!("{key:#x}"), levels = format_args!("{levels:#b}"), ?s, "a baked texture is read again");
-        (0..s.mips).for_each(|level| read(stream, key, s, level, None, "later", program));
+        copied_levels(s.mips, levels).for_each(|level| read(stream, key, s, level, None, "later", program));
     }
 }
 
@@ -363,6 +385,9 @@ pub(crate) fn released(key: usize) {
         let mut baked = BAKED.lock();
         baked.retain(|b| b.key != key);
         COUNT.store(baked.len(), Release);
+    }
+    if let Some(seen) = SEEN_COPY.lock().as_mut() {
+        seen.retain(|&(k, _, _), _| k != key);
     }
 }
 
@@ -438,6 +463,24 @@ fn look() {
             continue;
         }
         let source = r.what == "source";
+        if r.what == "copy" {
+            let mut seen = SEEN_COPY.lock();
+            let map = seen.get_or_insert_default();
+            if map.len() >= 8192 {
+                map.clear();
+            }
+            map.insert((r.key, r.shown.image, r.level), held);
+        }
+        if r.what == "later" && matches!(held, Held::Zero | Held::Flat) {
+            let prior = SEEN_COPY.lock().as_ref().and_then(|m| m.get(&(r.key, r.shown.image, r.level)).copied());
+            if later_is_repeat(prior, held) {
+                tracing::debug!(
+                    what = r.what, ?held, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program,
+                    "a baked texture stays as it was at copy time"
+                );
+                continue;
+            }
+        }
         if r.what == "copy" && (held == Held::Flat || held == Held::Zero && r.len >= 16 * r.block) {
             if r.level == 0 { &tally::first_empty } else { &tally::lower_empty }.fetch_add(1, Relaxed);
         }

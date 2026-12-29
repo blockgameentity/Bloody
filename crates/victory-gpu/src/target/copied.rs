@@ -125,6 +125,49 @@ pub(crate) fn begin(resource: This) -> Option<Held> {
     })
 }
 
+/// Returns the recorded title memory span `(start, end)` behind `key`'s image, if known.
+pub(crate) fn memory_span(key: usize) -> Option<(u64, u64)> {
+    super::made::span_of_made(key)
+}
+
+/// Calls [`begin_with`] for a copy destination identified by image key `key` (either a
+/// resource object or a placed address), settling any older memory marks before the copy
+/// and keeping the texture claimed until the returned [`Held`] drops.
+pub(crate) fn begin_key(
+    key: usize,
+    resource: This,
+    addr: u64,
+    desc: &ResourceDesc,
+) -> Option<Held> {
+    begin_with(key, || {
+        if let Some(recorder) = crate::record::shared() {
+            if key as u64 == addr && addr >= 0x10000 {
+                filled(addr, |uploaded| {
+                    super::sampled_placed_view(
+                        recorder.device(),
+                        addr,
+                        desc,
+                        0,
+                        Plane::Default,
+                        0,
+                        ViewShape::PLAIN,
+                        uploaded,
+                    )
+                });
+            } else {
+                super::sampled_view(
+                    recorder.device(),
+                    resource,
+                    0,
+                    Plane::Default,
+                    0,
+                    ViewShape::PLAIN,
+                );
+            }
+        }
+    })
+}
+
 /// [`begin`] with the step that makes the image again (`remake`) apart, for the tests.
 pub(super) fn begin_with(key: usize, remake: impl FnOnce()) -> Option<Held> {
     if !super::made::copied::enabled() {
@@ -280,5 +323,31 @@ mod tests {
 
         crate::hazard::forget(placed_key);
         assert!(!crate::hazard::gpu_written(placed_key));
+    }
+
+    #[test]
+    fn begin_key_holds_claim_across_mark_copy_dst_and_exposes_memory_span() {
+        let _serial = crate::test_serial::lock();
+        let mut memory = vec![5u8; 0x4000];
+        let addr = memory.as_mut_ptr() as u64;
+        let key = addr as usize;
+        let desc = ResourceDesc::sampled(77, 128, 128);
+        super::super::made::uploaded_with_phys(key, addr, 0x4000, &desc, None, false);
+        assert_eq!(memory_span(key), Some((addr, addr + 0x4000)));
+
+        UPLOADED.insert(key);
+        let held = begin_key(key, 0 as This, addr, &desc);
+        assert!(held.is_some());
+        assert!(!std::thread::scope(|s| s.spawn(|| super::super::prep::quiet(key)).join().unwrap()));
+
+        mark_copy_dst(key, addr, &desc, "copy_placed_dst");
+        assert!(!UPLOADED.contains(key));
+        assert!(crate::hazard::gpu_written(key));
+        assert!(!std::thread::scope(|s| s.spawn(|| super::super::prep::quiet(key)).join().unwrap()));
+
+        drop(held);
+        assert!(super::super::prep::quiet(key));
+        super::super::made::retire(key);
+        crate::hazard::forget(key);
     }
 }

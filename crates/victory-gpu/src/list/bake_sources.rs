@@ -92,7 +92,7 @@ impl Found {
             && let Some((at, key, placed)) = texture_of(words)
             && self.slots.insert(slot)
         {
-            self.out.push(Source { slot, key, placed, words, program, shown: false, at, hash: None });
+            self.out.push(Source { slot, key, placed, words, program, shown: false, at, len: None, hash: None });
         }
     }
 }
@@ -137,6 +137,34 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> usize {
         }
     }
     old
+}
+
+/// Re-stamps source slots that still hold the stand-in (`+24 == 0`) after waiting for the
+/// publish and `tex-make` queue (for example a slot sitting in `Watch`/cooldown or whose
+/// image another thread already made), and waits for any newly owed ones up to `deadline`.
+pub(super) fn settle_stand_ins(sources: &[Source], deadline: Instant) -> usize {
+    let mut owed = Vec::new();
+    let mut restamped = 0;
+    for s in sources {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if super::look(s.slot) != Some((s.words, 0)) {
+            continue;
+        }
+        match stamp::stamp_slot_with(s.slot, Some(s.words)) {
+            stamp::Stamp::Nothing => {}
+            stamp::Stamp::Owed => {
+                restamped += 1;
+                owed.push(s.slot);
+            }
+            stamp::Stamp::Done | stamp::Stamp::Retry => restamped += 1,
+        }
+    }
+    if !owed.is_empty() && tex_lazy::first::first(&owed) != 0 {
+        until(deadline, || tex_lazy::first::left(&owed) == 0);
+    }
+    restamped
 }
 
 /// The keys of the textures in the tables of one dispatch.

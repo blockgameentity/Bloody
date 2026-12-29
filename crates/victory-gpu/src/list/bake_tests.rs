@@ -57,13 +57,92 @@ fn a_wait_ends_when_ready_or_at_the_limit() {
 #[test]
 fn a_source_that_came_or_changed_after_the_bake_is_named() {
     let w = [VIEW_TAG, 5, 1];
-    let s = |shown, hash| Source { slot: 0, key: 0, placed: true, words: w, program: "PS_BakeDecorations_0000", shown, at: 0, hash };
+    let s = |shown, hash| Source { slot: 0, key: 0, placed: true, words: w, program: "PS_BakeDecorations_0000", shown, at: 0, len: None, hash };
     assert_eq!(verdict(&s(false, Some(1)), Some((w, 9)), Some(1)), (true, false));
     assert_eq!(verdict(&s(true, Some(1)), Some((w, 9)), Some(2)), (false, true));
     assert_eq!(verdict(&s(true, Some(1)), Some((w, 9)), Some(1)), (false, false));
     assert_eq!(verdict(&s(false, Some(1)), Some((w, 0)), Some(1)), (false, false), "never made: no image is wanted");
     assert_eq!(verdict(&s(false, Some(1)), Some(([VIEW_TAG, 6, 1], 9)), Some(2)), (false, false), "the slot was reused");
     assert_eq!(verdict(&s(false, None), None, None), (false, false));
+}
+
+#[test]
+fn pick_compress_matches_destination_bc_family() {
+    let w = |program| Work { program, roots: SmallVec::new(), constants: Vec::new() };
+    let works = [
+        w("MSNC_VS_BakeDecorations"),
+        w("texturecompression:CS_CompressBC3Mip0"),
+        w("texturecompression:CS_CompressBC1Mip0"),
+        w("texturecompression:CS_CompressBC7Mip0"),
+    ];
+    assert_eq!(pick_compress(&works, ash::vk::Format::BC1_RGBA_SRGB_BLOCK.as_raw()).map(|x| x.program), Some("texturecompression:CS_CompressBC1Mip0"));
+    assert_eq!(pick_compress(&works, ash::vk::Format::BC3_SRGB_BLOCK.as_raw()).map(|x| x.program), Some("texturecompression:CS_CompressBC3Mip0"));
+    assert_eq!(pick_compress(&works, ash::vk::Format::BC7_SRGB_BLOCK.as_raw()).map(|x| x.program), Some("texturecompression:CS_CompressBC7Mip0"));
+    assert_eq!(pick_compress(&works, ash::vk::Format::BC5_UNORM_BLOCK.as_raw()).map(|x| x.program), Some("texturecompression:CS_CompressBC7Mip0"));
+    assert_eq!(pick_compress(&works[..1], ash::vk::Format::BC1_RGBA_UNORM_BLOCK.as_raw()).map(|x| x.program), None);
+}
+
+#[test]
+fn memory_hash_respects_texture_span() {
+    let mut mem = vec![1u8; 64 << 10];
+    let at = mem.as_ptr() as u64;
+    let h_small = memory_hash(at, Some(4 << 10)).expect("small hash");
+    let h_full = memory_hash(at, None).expect("full hash");
+
+    // Mutate an adjacent allocation at +16 KiB: small texture hash must not change.
+    mem[16 << 10] = 0xEE;
+    assert_eq!(memory_hash(at, Some(4 << 10)), Some(h_small));
+    assert_ne!(memory_hash(at, None), Some(h_full));
+
+    // Mutate inside the small texture's own span: hash must change.
+    mem[2 << 10] = 0xAA;
+    assert_ne!(memory_hash(at, Some(4 << 10)), Some(h_small));
+}
+
+#[test]
+fn check_deduplicates_rewritten_warnings_per_key_in_one_submission() {
+    let _serial = crate::test_serial::lock();
+    let mut slot_a = [VIEW_TAG, 1, 1, 0, 0, 0, 7, 0];
+    let mut slot_b = [VIEW_TAG, 1, 1, 0, 0, 0, 8, 0];
+    let mut tex = vec![3u8; 4 << 10];
+    let at = tex.as_ptr() as u64;
+    let hash = memory_hash(at, Some(4 << 10));
+    tex[0] = 9;
+    let mk = |slot: &mut [u32; 8]| Source {
+        slot: slot.as_ptr() as u64,
+        key: 0xDEAD_BEEF,
+        placed: true,
+        words: [VIEW_TAG, 1, 1],
+        program: "texturecompression:CS_CompressBC3Mip0",
+        shown: true,
+        at,
+        len: Some(4 << 10),
+        hash,
+    };
+    let s1 = mk(&mut slot_a);
+    let s2 = mk(&mut slot_b);
+    let before = tally::source_rewritten.load(Relaxed);
+    let mut seen = rustc_hash::FxHashSet::default();
+    check(&s1, 100, &mut seen);
+    check(&s2, 100, &mut seen);
+    assert_eq!(tally::source_rewritten.load(Relaxed), before + 1);
+}
+
+#[test]
+fn settle_stand_ins_skips_slots_that_already_hold_a_texture() {
+    let slot = [VIEW_TAG, 5, 1, 0, 0, 0, 42, 0];
+    let s = Source {
+        slot: slot.as_ptr() as u64,
+        key: 0x1234_5678,
+        placed: true,
+        words: [VIEW_TAG, 5, 1],
+        program: "texturecompression:CS_CompressBC3Mip0",
+        shown: false,
+        at: 0,
+        len: None,
+        hash: None,
+    };
+    assert_eq!(sources::settle_stand_ins(&[s], Instant::now() + Duration::from_millis(50)), 0);
 }
 
 #[test]
