@@ -224,6 +224,7 @@ pub(crate) mod bvh_skin_slim;
 pub(crate) mod skinning_slim;
 pub(crate) mod probes_slim;
 pub(crate) mod hair_sim_slim;
+pub(crate) mod hair_v2;
 pub(crate) mod screenprobes_slim;
 pub(crate) mod reg_sink_mesh;
 mod reg_sink_mesh_live;
