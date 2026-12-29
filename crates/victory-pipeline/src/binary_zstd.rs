@@ -16,7 +16,7 @@
 //! find a file's dictionary treats the entry as a miss (it is recompiled and rewritten).
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::binary_entry::Corrupt;
 
@@ -29,11 +29,24 @@ const MAX_RAW: u64 = 1 << 32;
 /// zstd level: the dictionary does the work, a higher level costs time for ~3 %.
 const LEVEL: i32 = 3;
 
-/// A dictionary and its id.
-#[derive(Clone, Debug)]
+/// A dictionary and its id, with a lazily prepared thread-safe zstd decoder
+/// dictionary so worker threads share one dictionary table instead of hashing
+/// the 2 MiB dictionary once per thread.
+#[derive(Clone)]
 pub struct Dict {
     pub id: u64,
     pub bytes: Arc<Vec<u8>>,
+    prepared: Arc<OnceLock<Arc<zstd::dict::DecoderDictionary<'static>>>>,
+}
+
+impl std::fmt::Debug for Dict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dict")
+            .field("id", &self.id)
+            .field("len", &self.bytes.len())
+            .field("prepared", &self.prepared.get().is_some())
+            .finish()
+    }
 }
 
 impl Dict {
@@ -41,7 +54,13 @@ impl Dict {
     pub fn new(mut bytes: Vec<u8>) -> Dict {
         bytes.truncate(MAX_DICT);
         let id = u64::from_le_bytes(victory_core::hash::hash(&bytes).as_bytes()[..8].try_into().expect("8 bytes"));
-        Dict { id, bytes: Arc::new(bytes) }
+        Dict { id, bytes: Arc::new(bytes), prepared: Arc::new(OnceLock::new()) }
+    }
+
+    fn prepared_decoder(&self) -> Arc<zstd::dict::DecoderDictionary<'static>> {
+        self.prepared
+            .get_or_init(|| Arc::new(zstd::dict::DecoderDictionary::copy(&self.bytes)))
+            .clone()
     }
 
     /// The file name of this dictionary in a driver directory.
@@ -100,16 +119,83 @@ pub fn compress(raw: &[u8], dict: &Dict) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Expected decompressed byte length recorded in a compressed entry header.
+pub fn expected_len(bytes: &[u8]) -> Result<usize, Corrupt> {
+    if !is_compressed(bytes) {
+        return Err(Corrupt::Magic);
+    }
+    let len = u64::from_le_bytes(bytes.get(16..24).ok_or(Corrupt::Truncated)?.try_into().expect("8 bytes"));
+    if len == 0 || len > MAX_RAW {
+        return Err(Corrupt::Shape("raw length"));
+    }
+    usize::try_from(len).map_err(|_| Corrupt::Shape("raw length"))
+}
+
+/// Decompresses `bytes` directly into a caller-provided slice `out` (which must
+/// be at least [`expected_len`] bytes long), avoiding heap allocation when
+/// reusing pooled buffers. Returns the number of bytes written.
+pub fn decompress_into(bytes: &[u8], dict: &Dict, out: &mut [u8]) -> Result<usize, Corrupt> {
+    let id = dict_id(bytes)?;
+    if id != dict.id {
+        return Err(Corrupt::Shape("dictionary id"));
+    }
+    let len = expected_len(bytes)?;
+    if out.len() < len {
+        return Err(Corrupt::Shape("output buffer too small"));
+    }
+    let frame = &bytes[24..];
+    if crate::binary_fast::load_fast_enabled() {
+        let ddict = dict.prepared_decoder();
+        let mut d = zstd::bulk::Decompressor::with_prepared_dictionary(&ddict)
+            .map_err(|_| Corrupt::Shape("dictionary"))?;
+        let written = d.decompress_to_buffer(frame, &mut out[..len]).map_err(|_| Corrupt::Checksum)?;
+        return if written == len { Ok(written) } else { Err(Corrupt::Truncated) };
+    }
+    DEC.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.as_ref().is_none_or(|(have, _)| *have != dict.id) {
+            let d = zstd::bulk::Decompressor::with_dictionary(&dict.bytes).map_err(|_| Corrupt::Shape("dictionary"))?;
+            *slot = Some((dict.id, d));
+        }
+        let written = slot
+            .as_mut()
+            .expect("just set")
+            .1
+            .decompress_to_buffer(frame, &mut out[..len])
+            .map_err(|_| Corrupt::Checksum)?;
+        if written != len {
+            return Err(Corrupt::Truncated);
+        }
+        Ok(written)
+    })
+}
+
+/// Decompresses `bytes` using the shared prepared [`zstd::dict::DecoderDictionary`]
+/// attached to `dict` (zero per-thread dictionary hashing).
+pub fn decompress_shared(bytes: &[u8], dict: &Dict) -> Result<Vec<u8>, Corrupt> {
+    let id = dict_id(bytes)?;
+    if id != dict.id {
+        return Err(Corrupt::Shape("dictionary id"));
+    }
+    let len = expected_len(bytes)?;
+    let frame = &bytes[24..];
+    let ddict = dict.prepared_decoder();
+    let mut d = zstd::bulk::Decompressor::with_prepared_dictionary(&ddict)
+        .map_err(|_| Corrupt::Shape("dictionary"))?;
+    let out = d.decompress(frame, len).map_err(|_| Corrupt::Checksum)?;
+    if out.len() != len {
+        return Err(Corrupt::Truncated);
+    }
+    Ok(out)
+}
+
 /// The `VPBIN002` bytes inside the compressed entry `bytes`, given its dictionary.
 pub fn decompress(bytes: &[u8], dict: &Dict) -> Result<Vec<u8>, Corrupt> {
     let id = dict_id(bytes)?;
     if id != dict.id {
         return Err(Corrupt::Shape("dictionary id"));
     }
-    let len = u64::from_le_bytes(bytes.get(16..24).ok_or(Corrupt::Truncated)?.try_into().expect("8 bytes"));
-    if len == 0 || len > MAX_RAW {
-        return Err(Corrupt::Shape("raw length"));
-    }
+    let len = expected_len(bytes)?;
     let frame = &bytes[24..];
     DEC.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -117,8 +203,8 @@ pub fn decompress(bytes: &[u8], dict: &Dict) -> Result<Vec<u8>, Corrupt> {
             let d = zstd::bulk::Decompressor::with_dictionary(&dict.bytes).map_err(|_| Corrupt::Shape("dictionary"))?;
             *slot = Some((dict.id, d));
         }
-        let out = slot.as_mut().expect("just set").1.decompress(frame, len as usize).map_err(|_| Corrupt::Checksum)?;
-        if out.len() as u64 != len {
+        let out = slot.as_mut().expect("just set").1.decompress(frame, len).map_err(|_| Corrupt::Checksum)?;
+        if out.len() != len {
             return Err(Corrupt::Truncated);
         }
         Ok(out)

@@ -39,8 +39,9 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
+use crate::binary_fast::{self, KeyIndex, MtimeRefresher, ReadOutcome, ReadPool};
 use crate::binary_zstd::{self, Dict, Mode};
 pub use crate::binary_entry::{Binary, Corrupt, Entry};
 
@@ -93,8 +94,17 @@ pub struct BinaryStore {
     /// How entries are written (`VICTORY_STORE_COMPRESS`, see [`crate::binary_zstd`]).
     mode: Mode,
     /// Dictionaries read so far, by id, and the one new entries are compressed with.
-    dicts: Arc<Mutex<HashMap<u64, Dict>>>,
+    dicts: Arc<RwLock<HashMap<u64, Dict>>>,
     writer: Arc<Mutex<Option<Dict>>>,
+    /// Bounded reusable read buffers (`VICTORY_PIPELINE_LOAD_FAST=1`).
+    pool: Arc<ReadPool>,
+    /// Lazy async mtime refresher avoiding synchronous `open(O_WRONLY)` + `futimens` on hot reads.
+    mtime: Arc<MtimeRefresher>,
+    /// Optional in-memory shard existence index built by [`BinaryStore::warm_index`].
+    #[cfg(not(test))]
+    index: Arc<KeyIndex>,
+    #[cfg(test)]
+    pub(crate) index: Arc<KeyIndex>,
 }
 
 impl BinaryStore {
@@ -104,7 +114,15 @@ impl BinaryStore {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(BinaryStore { root, mode: Mode::from_env(), dicts: Arc::default(), writer: Arc::default() })
+        Ok(BinaryStore {
+            root,
+            mode: Mode::from_env(),
+            dicts: Arc::default(),
+            writer: Arc::default(),
+            pool: Arc::default(),
+            mtime: Arc::default(),
+            index: Arc::default(),
+        })
     }
 
     /// The same store writing entries as `mode` says (tests; a run uses `VICTORY_STORE_COMPRESS`).
@@ -119,14 +137,14 @@ impl BinaryStore {
 
     /// The dictionary `id` of this driver's directory.
     fn dict(&self, driver: &Driver, id: u64) -> Option<Dict> {
-        if let Some(dict) = self.dicts.lock().get(&id) {
+        if let Some(dict) = self.dicts.read().get(&id) {
             return Some(dict.clone());
         }
         let bytes = fs::read(self.driver_dir(driver).join(Dict::file_name(id))).ok()?;
         let dict = Dict::new(bytes);
         // A file that is not the dictionary its name says is no dictionary.
         (dict.id == id).then(|| {
-            self.dicts.lock().insert(id, dict.clone());
+            self.dicts.write().insert(id, dict.clone());
             dict
         })
     }
@@ -158,7 +176,7 @@ impl BinaryStore {
         let dict = Dict::new(largest.data.clone());
         fs::create_dir_all(&dir).ok()?;
         atomic_write(&dir, &dir.join(Dict::file_name(dict.id)), &dict.bytes).ok()?;
-        self.dicts.lock().insert(dict.id, dict.clone());
+        self.dicts.write().insert(dict.id, dict.clone());
         *held = Some(dict.clone());
         Some(dict)
     }
@@ -216,29 +234,53 @@ impl BinaryStore {
     /// Where the entry for `key` lives, or `None` for a key no driver gives
     /// (empty or longer than `VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR`).
     pub fn path_for(&self, driver: &Driver, key: &[u8]) -> Option<PathBuf> {
-        if key.is_empty() || key.len() > crate::binary_entry::MAX_KEY {
-            return None;
-        }
         let mut drv_buf = [0u8; 32];
         let drv_hex = encode_hex(&driver.0, &mut drv_buf);
+        let mut path = PathBuf::with_capacity(
+            self.root.as_os_str().len() + 1 + 32 + 1 + 2 + 1 + key.len() * 2 + 4,
+        );
+        self.path_into(drv_hex, key, &mut path).then_some(path)
+    }
+
+    /// Writes the path for `(driver_hex, key)` into a reusable `PathBuf`.
+    fn path_into(&self, drv_hex: &str, key: &[u8], out: &mut PathBuf) -> bool {
+        if key.is_empty() || key.len() > crate::binary_entry::MAX_KEY {
+            return false;
+        }
         let mut key_buf = [0u8; crate::binary_entry::MAX_KEY * 2 + 4];
         let key_hex_len = key.len() * 2;
         encode_hex(key, &mut key_buf[..key_hex_len]);
         key_buf[key_hex_len..key_hex_len + 4].copy_from_slice(b".bin");
         let shard = std::str::from_utf8(&key_buf[..2]).expect("hex is ASCII");
         let file = std::str::from_utf8(&key_buf[..key_hex_len + 4]).expect("hex is ASCII");
-        let mut path = PathBuf::with_capacity(self.root.as_os_str().len() + 1 + 32 + 1 + 2 + 1 + key_hex_len + 4);
-        path.push(&self.root);
-        path.push(drv_hex);
-        path.push(shard);
-        path.push(file);
-        Some(path)
+        out.clear();
+        out.push(&self.root);
+        out.push(drv_hex);
+        out.push(shard);
+        out.push(file);
+        true
+    }
+
+    /// Builds an in-memory exact-key existence index over `driver`'s shard directories in parallel.
+    pub fn warm_index(&self, driver: &Driver, threads: usize) -> usize {
+        self.index.warm(*driver, &self.driver_dir(driver), threads)
+    }
+
+    /// Flushes any deferred mtime updates synchronously (tests / shutdown).
+    pub fn flush_mtime_refreshes(&self) {
+        self.mtime.flush_now();
+    }
+
+    /// The store's bounded reusable read buffer pool.
+    pub fn read_pool(&self) -> &ReadPool {
+        &self.pool
     }
 
     /// A file that is not a whole entry: logged, deleted, answered as corrupt.
-    fn dropped(&self, path: &Path, why: Corrupt) -> Lookup {
+    fn dropped(&self, driver: &Driver, key: &[u8], path: &Path, why: Corrupt) -> Lookup {
         tracing::warn!(?why, path = %path.display(), "a stored pipeline binary is corrupt; dropped");
         let _ = fs::remove_file(path);
+        self.index.remove(driver, key);
         Lookup::Corrupt(why)
     }
 
@@ -254,6 +296,11 @@ impl BinaryStore {
 
     /// Whether an entry is there (not whether it is whole: [`BinaryStore::read`]).
     pub fn contains(&self, driver: &Driver, key: &[u8]) -> bool {
+        if binary_fast::load_fast_enabled()
+            && let Some(present) = self.index.contains(driver, key)
+        {
+            return present;
+        }
         self.path_for(driver, key).is_some_and(|p| p.is_file())
     }
 
@@ -262,41 +309,128 @@ impl BinaryStore {
     /// still use without opening every hit twice for writing; a corrupt file
     /// is deleted.
     pub fn read(&self, driver: &Driver, key: &[u8]) -> Lookup {
+        if binary_fast::load_fast_enabled() {
+            let mut drv_buf = [0u8; 32];
+            let drv_hex = encode_hex(&driver.0, &mut drv_buf);
+            let mut path = PathBuf::new();
+            return self.read_fast_with(driver, drv_hex, key, &mut path);
+        }
         let Some(path) = self.path_for(driver, key) else { return Lookup::Miss };
         let Ok((bytes, modified)) = read_uncached(&path) else { return Lookup::Miss };
-        // A compressed file holds the plain encoding inside; the checksum in it is checked the same.
         let (bytes, migrate) = if binary_zstd::is_compressed(&bytes) {
             let unpacked = binary_zstd::dict_id(&bytes)
                 .and_then(|id| self.dict(driver, id).ok_or(Corrupt::Shape("dictionary missing")))
                 .and_then(|dict| binary_zstd::decompress(&bytes, &dict));
             match unpacked {
                 Ok(raw) => (raw, false),
-                Err(why) => return self.dropped(&path, why),
+                Err(why) => return self.dropped(driver, key, &path, why),
             }
         } else {
-            // Mode::Migrate: the plain file a run reads is written back compressed once it checks out.
             (bytes, self.mode == Mode::Migrate)
         };
+        self.finish_decode(driver, key, &path, bytes, modified, migrate, false)
+    }
+
+    /// Fast-path single read reusing `path_buf`, [`ReadPool`] (for compressed
+    /// entries), single-pass `read_exact`, optional [`KeyIndex`], and async mtime refresh.
+    pub fn read_fast_with(&self, driver: &Driver, drv_hex: &str, key: &[u8], path_buf: &mut PathBuf) -> Lookup {
+        if self.index.contains(driver, key) == Some(false) || !self.path_into(drv_hex, key, path_buf) {
+            return Lookup::Miss;
+        }
+        let outcome = match binary_fast::read_entry_fast(path_buf, &self.pool, |packed| {
+            binary_zstd::dict_id(packed)
+                .and_then(|id| self.dict(driver, id).ok_or(Corrupt::Shape("dictionary missing")))
+                .and_then(|dict| binary_zstd::decompress_shared(packed, &dict))
+        }) {
+            Ok(o) => o,
+            Err(_) => return Lookup::Miss,
+        };
+        match outcome {
+            ReadOutcome::Corrupt(why) => self.dropped(driver, key, path_buf, why),
+            ReadOutcome::Decompressed { bytes, modified } => {
+                self.finish_decode(driver, key, path_buf, bytes, modified, false, true)
+            }
+            ReadOutcome::Plain { bytes, modified } => {
+                self.finish_decode(driver, key, path_buf, bytes, modified, self.mode == Mode::Migrate, true)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_decode(
+        &self,
+        driver: &Driver,
+        key: &[u8],
+        path: &Path,
+        bytes: Vec<u8>,
+        modified: Option<SystemTime>,
+        migrate: bool,
+        defer_mtime: bool,
+    ) -> Lookup {
         match Entry::decode_owned(bytes, key) {
             Ok(entry) => {
                 if migrate {
-                    self.migrate(driver, &path, &entry);
+                    self.migrate(driver, path, &entry);
                 }
                 let now = SystemTime::now();
-                let stale = modified.is_none_or(|m| {
-                    now.duration_since(m).is_ok_and(|age| age >= MTIME_REFRESH_AGE)
-                });
-                if stale && let Ok(f) = fs::File::options().write(true).open(&path) {
-                    let _ = f.set_modified(now);
+                let stale = modified.is_none_or(|m| now.duration_since(m).is_ok_and(|age| age >= MTIME_REFRESH_AGE));
+                if stale {
+                    if defer_mtime {
+                        self.mtime.queue(path.to_path_buf());
+                    } else if let Ok(f) = fs::File::options().write(true).open(path) {
+                        let _ = f.set_modified(now);
+                    }
                 }
                 Lookup::Hit(entry)
             }
-            Err(why) => {
-                tracing::warn!(?why, path = %path.display(), "a stored pipeline binary is corrupt; dropped");
-                let _ = fs::remove_file(&path);
-                Lookup::Corrupt(why)
-            }
+            Err(why) => self.dropped(driver, key, path, why),
         }
+    }
+
+    /// Reads many keys in parallel across `threads` scoped workers (`1..=16`),
+    /// invoking `f(index, lookup)` as each finishes without buffering all entries.
+    pub fn for_each_batch(&self, driver: &Driver, keys: &[&[u8]], threads: usize, f: impl Fn(usize, Lookup) + Send + Sync) {
+        if keys.is_empty() {
+            return;
+        }
+        let began = std::time::Instant::now();
+        let mut drv_buf = [0u8; 32];
+        let drv_hex = encode_hex(&driver.0, &mut drv_buf);
+        let workers = threads.clamp(1, keys.len().min(16));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let f_ref = &f;
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let next = &next;
+                s.spawn(move || {
+                    let mut path_buf = PathBuf::with_capacity(
+                        self.root.as_os_str().len() + 1 + 32 + 1 + 2 + 1 + crate::binary_entry::MAX_KEY * 2 + 4,
+                    );
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&key) = keys.get(idx) else { break };
+                        let lookup = self.read_fast_with(driver, drv_hex, key, &mut path_buf);
+                        f_ref(idx, lookup);
+                    }
+                    binary_zstd::clear_thread_cache();
+                });
+            }
+        });
+        binary_fast::note_batch(keys.len(), began.elapsed().as_micros() as u64);
+    }
+
+    /// Reads many keys in parallel and returns lookups in input order.
+    pub fn read_batch(&self, driver: &Driver, keys: &[&[u8]], threads: usize) -> Vec<Lookup> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let slots: Vec<Mutex<Option<Lookup>>> = (0..keys.len()).map(|_| Mutex::new(None)).collect();
+        self.for_each_batch(driver, keys, threads, |idx, lookup| {
+            if let Some(slot) = slots.get(idx) {
+                *slot.lock() = Some(lookup);
+            }
+        });
+        slots.into_iter().map(|s| s.into_inner().unwrap_or(Lookup::Miss)).collect()
     }
 
     /// Publishes `entry` under its pipeline key, atomically: a run killed
@@ -312,6 +446,7 @@ impl BinaryStore {
         let dir = path.parent().expect("a hashed path has a parent");
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         atomic_write(dir, &path, &self.encoded(driver, entry)).with_context(|| format!("writing {}", path.display()))?;
+        self.index.insert(driver, &entry.pipeline_key);
         Ok(true)
     }
 
@@ -320,6 +455,7 @@ impl BinaryStore {
         if let Some(path) = self.path_for(driver, key) {
             let _ = fs::remove_file(path);
         }
+        self.index.remove(driver, key);
     }
 
     /// Files and bytes this driver's directory holds.

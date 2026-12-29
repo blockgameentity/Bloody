@@ -99,6 +99,16 @@ fn single_stage(shaders: &[Arc<Shader>], dual: bool) -> bool {
     matches!(shaders, [s] if matches!(s.stage, "mesh" | "vertex")) && !dual
 }
 
+fn slot_already_claimed(key: u128) -> bool {
+    let Some(map) = MADE.get() else {
+        return false;
+    };
+    let Some(slot) = map.lock().get(&key).cloned() else {
+        return false;
+    };
+    slot.started.load(Ordering::Acquire) || slot.ready.lock().is_some()
+}
+
 /// Makes the linked parts of one graphics pipeline now, on the calling thread, and keeps them
 /// in the run's part maps with optional fast linking (`super::store_prefetch`). `true` when
 /// every part exists.
@@ -128,31 +138,53 @@ pub(in crate::pipeline) fn prefetch(
     if unsupported_graphics_stage(shaders, mesh_enabled).is_some() {
         return false;
     }
-    let Some(layout) = layout_with_sets(device, shaders) else {
-        return false;
-    };
-    let shape = topology::of(topology);
     if dual && !dual_source::supported() {
         return false;
     }
     let single = single_stage(shaders, dual);
-    let prelink =
-        store_prefetch::prelink_enabled();
+    let prelink = store_prefetch::prelink_enabled();
     if single && !prelink {
         return false;
     }
-    if !single
-        && !linked::prefetch(
-            device, layout, shaders, color, depth, &shape, elements, dual,
-        )
-    {
+    let load_fast = victory_pipeline::load_fast_enabled();
+    let ints = vertex_layout::integer_inputs(elements);
+    let precomputed_key = if load_fast && prelink {
+        let key = graphics_key(shaders, color, depth, topology, ints, elements.len(), dual);
+        if slot_already_claimed(key) {
+            return true;
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let Some(layout) = layout_with_sets(device, shaders) else {
         return false;
-    }
+    };
+    let shape = topology::of(topology);
+    let gathered = if !single {
+        if load_fast {
+            let Some(parts) = linked::prefetch_parts(
+                device, layout, shaders, color, depth, &shape, elements, dual,
+            ) else {
+                return false;
+            };
+            Some(parts)
+        } else {
+            if !linked::prefetch(
+                device, layout, shaders, color, depth, &shape, elements, dual,
+            ) {
+                return false;
+            }
+            None
+        }
+    } else {
+        None
+    };
     if !prelink {
         return true;
     }
-    let ints = vertex_layout::integer_inputs(elements);
-    let key = graphics_key(shaders, color, depth, topology, ints, elements.len(), dual);
+    let key = precomputed_key
+        .unwrap_or_else(|| graphics_key(shaders, color, depth, topology, ints, elements.len(), dual));
     let slot = MADE
         .get_or_init(|| Mutex::new(HashMap::default()))
         .lock()
@@ -172,6 +204,13 @@ pub(in crate::pipeline) fn prefetch(
                     device, layout, shaders, color, depth, topology, elements, dual, true,
                 )?;
                 Some((pipeline, Source::Whole(stages), store_backed))
+            })
+        } else if let Some(parts) = gathered {
+            // Single-pass fast path: link directly from the already-gathered parts
+            // instead of running `linked::gather` a second time.
+            linked::link_gathered(device, layout, shaders, parts).map(|(pipeline, parts)| {
+                let store_backed = parts.store_backed;
+                (pipeline, Source::Libraries(parts), store_backed)
             })
         } else {
             linked::make(
@@ -263,5 +302,20 @@ mod tests {
         assert!(!is_ready_cold(false, true, 800, 55_000, policy), "too little wall time");
         assert!(is_ready_cold(false, true, 800, 40_000, policy), "store-backed never-bound evicts aggressively");
         assert!(!is_ready_cold(true, true, 800, 40_000, policy), "what the last loads bound waits for its scene");
+    }
+
+    #[test]
+    fn slot_already_claimed_detects_missing_started_and_ready_slots() {
+        let _serial = crate::test_serial::lock();
+        let key = graphics_key(&[], &[99], Some(126), 17, 0, 0, false);
+        assert!(!slot_already_claimed(key), "absent key is unclaimed");
+
+        let started_slot = Made::default();
+        assert!(started_slot.begin());
+        MADE.get_or_init(|| Mutex::new(HashMap::default()))
+            .lock()
+            .insert(key, started_slot);
+        assert!(slot_already_claimed(key), "started slot skips prefetch gather");
+        MADE.get().unwrap().lock().remove(&key);
     }
 }

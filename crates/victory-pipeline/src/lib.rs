@@ -11,10 +11,12 @@
 
 mod binary;
 mod binary_entry;
+mod binary_fast;
 pub mod binary_zstd;
 mod cache;
 
 pub use binary::{Binary, BinaryStore, Corrupt, Driver, Entry, ID_FILE, Lookup};
+pub use binary_fast::{LoadStats, ReadPool, load_fast_enabled, load_fast_enabled_from, load_stats};
 pub use cache::{Cache, CacheKey};
 
 /// A deterministic transformation of one input into one output.

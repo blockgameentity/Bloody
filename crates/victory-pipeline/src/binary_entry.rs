@@ -110,14 +110,16 @@ impl Entry {
     pub fn decode_owned(mut bytes: Vec<u8>, want: &[u8]) -> Result<Entry, Corrupt> {
         let (pipeline_key, spans) = Self::parse(&bytes, want)?;
         let big = (0..spans.len()).max_by_key(|&i| spans[i].2 - spans[i].1).expect("at least one binary");
+        let (big_lo, big_hi) = (spans[big].1, spans[big].2);
         let mut binaries: Vec<Binary> = Vec::with_capacity(spans.len());
-        for (i, (key, lo, hi)) in spans.iter().enumerate() {
-            let data = if i == big { Vec::new() } else { bytes[*lo..*hi].to_vec() };
-            binaries.push(Binary { key: key.clone(), data });
+        for (i, (key, lo, hi)) in spans.into_iter().enumerate() {
+            let data = if i == big { Vec::new() } else { bytes[lo..hi].to_vec() };
+            binaries.push(Binary { key, data });
         }
-        let (lo, hi) = (spans[big].1, spans[big].2);
-        bytes.truncate(hi);
-        bytes.drain(..lo);
+        if big_lo > 0 {
+            bytes.copy_within(big_lo..big_hi, 0);
+        }
+        bytes.truncate(big_hi - big_lo);
         binaries[big].data = bytes;
         Ok(Entry { pipeline_key, binaries })
     }

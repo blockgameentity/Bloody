@@ -118,15 +118,24 @@ enum Mode {
     Prefetch,
 }
 
+fn slot_existing(parts: &'static OnceLock<Parts>, key: &str) -> Option<Slot> {
+    parts.get()?.lock().get(key).cloned()
+}
+
 /// [`part`] for `mode`.
-fn part_for(
-    mode: Mode,
-    parts: &'static OnceLock<Parts>,
-    key: String,
-    init: impl FnOnce() -> Option<Arc<Part>>,
-) -> Option<Arc<Part>> {
+fn part_for(mode: Mode, parts: &'static OnceLock<Parts>, key: String, init: impl FnOnce() -> Option<Arc<Part>>) -> Option<Arc<Part>> {
     if mode == Mode::Make {
         return part(parts, key, init);
+    }
+    if victory_pipeline::load_fast_enabled() {
+        if let Some(got) = slot_existing(parts, &key).and_then(|held| held.get().cloned()) {
+            return got;
+        }
+        let made = victory_vulkan::pipeline_binary::store_only(init);
+        if made.is_some() {
+            let _ = slot(parts, key).set(made.clone());
+        }
+        return made;
     }
     let held = slot(parts, key);
     if let Some(got) = held.get() {
@@ -238,37 +247,40 @@ fn made(what: &str, shader: &str, part: Result<Part, String>) -> Option<Arc<Part
 /// `dual`: the dual-source variant, its own fragment-shader part (`<hash>|dual`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn make(
-    device: &Device,
-    layout: &Layout,
-    shaders: &[Arc<Shader>],
-    color: &[i32],
-    depth: Option<i32>,
-    shape: &super::topology::Topology,
-    elements: &[(u32, u32, u32)],
-    dual: bool,
+    device: &Device, layout: &Layout, shaders: &[Arc<Shader>],
+    color: &[i32], depth: Option<i32>, shape: &super::topology::Topology,
+    elements: &[(u32, u32, u32)], dual: bool,
 ) -> Option<(Pipeline, Linked)> {
-    let Gathered { parts, pre_idx, frag_idx, keys } = gather(Mode::Make, device, layout, shaders, color, depth, shape, elements, dual)?;
-    let made = link_parts(device, layout, shaders, parts, pre_idx, frag_idx)?;
-    evict::linked(&keys.0, &keys.1);
-    Some(made)
+    link_gathered(device, layout, shaders, gather(Mode::Make, device, layout, shaders, color, depth, shape, elements, dual)?)
 }
 
-/// [`make`] without the link: every part a pipeline of this shape is linked from, made now on
-/// the calling thread (an import from the binary store with `VICTORY_PIPELINE_STORE=binary`)
-/// and kept in the run's part maps, so the bind that needs them only links
-/// (`super::store_prefetch`). `true` when every part exists.
+/// [`make`] without the link (`super::store_prefetch`). `true` when every part exists.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prefetch(
-    device: &Device,
-    layout: &Layout,
-    shaders: &[Arc<Shader>],
-    color: &[i32],
-    depth: Option<i32>,
-    shape: &super::topology::Topology,
-    elements: &[(u32, u32, u32)],
-    dual: bool,
+    device: &Device, layout: &Layout, shaders: &[Arc<Shader>],
+    color: &[i32], depth: Option<i32>, shape: &super::topology::Topology,
+    elements: &[(u32, u32, u32)], dual: bool,
 ) -> bool {
-    gather(Mode::Prefetch, device, layout, shaders, color, depth, shape, elements, dual).is_some()
+    prefetch_parts(device, layout, shaders, color, depth, shape, elements, dual).is_some()
+}
+
+/// Gathers library parts from the binary store only so `prelink` can link in one pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prefetch_parts(
+    device: &Device, layout: &Layout, shaders: &[Arc<Shader>],
+    color: &[i32], depth: Option<i32>, shape: &super::topology::Topology,
+    elements: &[(u32, u32, u32)], dual: bool,
+) -> Option<Gathered> {
+    gather(Mode::Prefetch, device, layout, shaders, color, depth, shape, elements, dual)
+}
+
+/// Links a pipeline from already-gathered parts and notifies part eviction when active.
+pub(super) fn link_gathered(device: &Device, layout: &Layout, shaders: &[Arc<Shader>], gathered: Gathered) -> Option<(Pipeline, Linked)> {
+    let made = link_parts(device, layout, shaders, gathered.parts, gathered.pre_idx, gathered.frag_idx)?;
+    if let Some((pre, frag)) = gathered.keys {
+        evict::linked(&pre, &frag);
+    }
+    Some(made)
 }
 
 /// The keys of the pre-rasterization and fragment parts of a VS+PS (or MS+PS) pipeline, as
@@ -365,40 +377,29 @@ impl std::fmt::Write for StackBuf {
     }
 }
 
-struct Gathered {
+pub(super) struct Gathered {
     parts: Vec<Arc<Part>>,
     pre_idx: usize,
     frag_idx: usize,
-    /// The map keys of the pre-rasterization and fragment parts (`evict`).
-    keys: (String, String),
+    keys: Option<(String, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn gather(
-    mode: Mode,
-    device: &Device,
-    layout: &Layout,
-    shaders: &[Arc<Shader>],
-    color: &[i32],
-    depth: Option<i32>,
-    shape: &super::topology::Topology,
-    elements: &[(u32, u32, u32)],
-    dual: bool,
+    mode: Mode, device: &Device, layout: &Layout, shaders: &[Arc<Shader>],
+    color: &[i32], depth: Option<i32>, shape: &super::topology::Topology,
+    elements: &[(u32, u32, u32)], dual: bool,
 ) -> Option<Gathered> {
-    if !library::missing(device).is_empty() {
+    if !library::missing(device).is_empty() || shaders.len() != 2 {
         return None;
     }
-    if shaders.len() != 2 {
-        return None;
-    }
-    // The compute mesh fallback draws through a pull vertex shader, which needs the vertex-input
-    // library a mesh part does not have: made whole (`vulkan::make`).
     if victory_shader::emit::mesh_fallback() && shaders.iter().any(|s| s.stage == "mesh") {
         return None;
     }
     let ps = shaders.iter().find(|s| s.stage == "pixel")?;
     let (pre_key, fragment_key) = shader_part_keys(shaders, shape, elements, dual)?;
-    let keys = (pre_key.clone(), fragment_key.clone());
+    let keys = (evict::keep() != 0 || !victory_pipeline::load_fast_enabled())
+        .then(|| (pre_key.clone(), fragment_key.clone()));
     // The vertex-input and pre-rasterization parts, and apart from them the fragment part
     // (`par_parts`: the two are made at the same time for a store hit).
     let make_pre = || -> Option<(Option<Arc<Part>>, Arc<Part>)> {
