@@ -107,7 +107,7 @@ impl Share {
             return None;
         }
         let mut f = self.frame.lock();
-        if f.number != number || f.began.is_none() {
+        if f.began.is_none() || number > f.number {
             // Frames without a wait lie between: their time is not one frame's.
             let last = match f.began {
                 Some(at) if number == f.number + 1 => now.saturating_duration_since(at),
@@ -222,5 +222,18 @@ mod tests {
         assert!(s.left(1, t, ms(0), false).is_some());
         s.spent(BUDGET, false);
         assert_eq!(s.left(2, t, ms(0), false), None);
+    }
+
+    #[test]
+    fn lagged_older_frame_does_not_roll_back_or_reset_share() {
+        let (s, t) = (Share::new(ms(50)), Instant::now());
+        assert_eq!(s.left(10, t, ms(0), false), Some(ms(50)));
+        s.spent(ms(35), true);
+        // A thread lagging on frame 9 must not reset frame 10's spent budget.
+        assert_eq!(s.left(9, t, ms(0), false), Some(ms(15)));
+        assert_eq!(s.left(10, t, ms(0), false), Some(ms(15)));
+        s.spent(ms(15), false);
+        assert_eq!(s.left(9, t, ms(0), false), None);
+        assert_eq!(s.left(11, t + ms(100), ms(0), false), Some(ms(50)));
     }
 }

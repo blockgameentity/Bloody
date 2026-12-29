@@ -13,10 +13,11 @@
 //! Zero overhead when disabled: `Presenter::frame_warp` stays `None` (0 bytes
 //! VRAM, 0 pipelines, 0 barriers, 0 dispatches).
 
+mod input;
 mod spv;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
@@ -24,116 +25,10 @@ use bytemuck::{Pod, Zeroable};
 use crate::device::Device;
 use crate::vram_ledger::Ledger as _;
 
-/// Fixed-point scale for atomic micro-unit accumulation (`1e6` per unit).
-const MICRO: f64 = 1_000_000.0;
-/// Maximum UV shift per axis (`6%` of viewport width/height) to keep edge
-/// inpainting clean on extreme camera flicks.
-const MAX_UV_SHIFT: f32 = 0.06;
-
-static DELTA_X_MICRO: AtomicI64 = AtomicI64::new(0);
-static DELTA_Y_MICRO: AtomicI64 = AtomicI64::new(0);
-/// Pixels-to-UV gain (defaults to `0.35`, tuned for standard desktop mouse DPI).
-static MOUSE_GAIN_BITS: AtomicU32 = AtomicU32::new(0.35_f32.to_bits());
-/// Stick angular rate in UV-fraction per second at full deflection (`0.45`).
-static STICK_GAIN_BITS: AtomicU32 = AtomicU32::new(0.45_f32.to_bits());
-static INPUT_SAMPLES: AtomicU64 = AtomicU64::new(0);
-static PASS_COUNT: AtomicU64 = AtomicU64::new(0);
-static BYPASS_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Records raw relative mouse motion (`dx`, `dy` in physical pixels) from the
-/// window event loop for late pre-present Frame Warp reprojection.
-#[inline]
-pub fn push_mouse_motion(dx: f64, dy: f64) {
-    if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
-        return;
-    }
-    let mx = (dx.clamp(-4096.0, 4096.0) * MICRO).round() as i64;
-    let my = (dy.clamp(-4096.0, 4096.0) * MICRO).round() as i64;
-    DELTA_X_MICRO.fetch_add(mx, Relaxed);
-    DELTA_Y_MICRO.fetch_add(my, Relaxed);
-    INPUT_SAMPLES.fetch_add(1, Relaxed);
-}
-
-/// Records late right-stick look velocity (`rx`, `ry` in `-1.0..=1.0`) over
-/// `dt_ms` milliseconds so gamepad players get Reflex 2 Frame Warp too.
-#[inline]
-pub fn push_stick_look(rx: f32, ry: f32, dt_ms: f64, viewport: (u32, u32)) {
-    const DEADZONE: f32 = 0.12;
-    let mag = rx.hypot(ry);
-    if !mag.is_finite() || mag <= DEADZONE || !dt_ms.is_finite() || dt_ms <= 0.0 {
-        return;
-    }
-    let scale = ((mag - DEADZONE) / (1.0 - DEADZONE)).min(1.0) / mag;
-    let gain = f64::from(f32::from_bits(STICK_GAIN_BITS.load(Relaxed)));
-    let dt_s = (dt_ms * 0.001).clamp(0.0, 0.05);
-    let px_x = f64::from(rx * scale) * gain * dt_s * f64::from(viewport.0.max(1));
-    let px_y = f64::from(ry * scale) * gain * dt_s * f64::from(viewport.1.max(1));
-    // Invert mouse gain so `sample_and_consume_uv` recovers exact stick UV shift.
-    let inv_mouse = 1.0 / f64::from(f32::from_bits(MOUSE_GAIN_BITS.load(Relaxed)).max(0.01));
-    push_mouse_motion(px_x * inv_mouse, px_y * inv_mouse);
-}
-
-/// Adjusts Frame Warp mouse and stick reprojection sensitivity live.
-pub fn set_gains(mouse_gain: f32, stick_gain: f32) {
-    if mouse_gain.is_finite() && mouse_gain > 0.0 {
-        MOUSE_GAIN_BITS.store(mouse_gain.clamp(0.05, 4.0).to_bits(), Relaxed);
-    }
-    if stick_gain.is_finite() && stick_gain > 0.0 {
-        STICK_GAIN_BITS.store(stick_gain.clamp(0.05, 4.0).to_bits(), Relaxed);
-    }
-}
-
-/// Atomically drains accumulated late look delta and converts it to a clamped
-/// screen-space UV shift `[du, dv]` for the upcoming frame warp dispatch.
-pub fn sample_and_consume_uv(extent: vk::Extent2D) -> [f32; 2] {
-    let raw_x = DELTA_X_MICRO.swap(0, Relaxed);
-    let raw_y = DELTA_Y_MICRO.swap(0, Relaxed);
-    if raw_x == 0 && raw_y == 0 {
-        return [0.0, 0.0];
-    }
-    let w = extent.width.max(1) as f64;
-    let h = extent.height.max(1) as f64;
-    let gain = f64::from(f32::from_bits(MOUSE_GAIN_BITS.load(Relaxed)));
-    let du = ((raw_x as f64 / MICRO) * gain / w) as f32;
-    let dv = ((raw_y as f64 / MICRO) * gain / h) as f32;
-    [
-        du.clamp(-MAX_UV_SHIFT, MAX_UV_SHIFT),
-        dv.clamp(-MAX_UV_SHIFT, MAX_UV_SHIFT),
-    ]
-}
-
-/// Clears any pending late look delta (e.g. when entering menus or losing focus).
-pub fn clear_pending_delta() {
-    DELTA_X_MICRO.store(0, Relaxed);
-    DELTA_Y_MICRO.store(0, Relaxed);
-}
-
-/// Telemetry counters published alongside presenter/reflex stats.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FrameWarpStats {
-    pub input_samples: u64,
-    pub passes_dispatched: u64,
-    pub passes_bypassed: u64,
-}
-
-pub fn stats() -> FrameWarpStats {
-    FrameWarpStats {
-        input_samples: INPUT_SAMPLES.load(Relaxed),
-        passes_dispatched: PASS_COUNT.load(Relaxed),
-        passes_bypassed: BYPASS_COUNT.load(Relaxed),
-    }
-}
-
-/// Diagnostic switch `VICTORY_FRAME_WARP_FORCE=1`: forces dispatch even when
-/// look delta is zero so soak/CI runs can verify the compute pass end-to-end.
-pub fn force_dispatch_on() -> bool {
-    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCE.get_or_init(|| {
-        std::env::var("VICTORY_FRAME_WARP_FORCE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
-    })
-}
+pub use input::{
+    FrameWarpStats, clear_pending_delta, force_dispatch_on, push_mouse_motion, push_stick_look,
+    sample_and_consume_uv, set_gains, stats,
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -383,7 +278,8 @@ impl FrameWarpPass {
     /// `TRANSFER_DST_OPTIMAL`) over destination rect `(x, y, w, h)`.
     ///
     /// Returns `Ok(true)` if the warp pass ran, or `Ok(false)` if bypassed
-    /// (zero look delta and `VICTORY_FRAME_WARP_FORCE` off).
+    /// (zero/non-finite look delta and `VICTORY_FRAME_WARP_FORCE` off, or empty
+    /// source/destination extent).
     #[allow(clippy::too_many_arguments)]
     pub fn record_into_swapchain(
         &mut self,
@@ -397,12 +293,14 @@ impl FrameWarpPass {
         shift_uv: [f32; 2],
     ) -> Result<bool, String> {
         let (_, _, w, h) = dst_rect;
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || source_extent.width == 0 || source_extent.height == 0 {
             return Ok(false);
         }
+        let finite = shift_uv[0].is_finite() && shift_uv[1].is_finite();
+        let shift_uv = if finite { shift_uv } else { [0.0, 0.0] };
         let mag = shift_uv[0].hypot(shift_uv[1]);
         if mag < 1e-6 && !force_dispatch_on() {
-            BYPASS_COUNT.fetch_add(1, Relaxed);
+            input::BYPASS_COUNT.fetch_add(1, Relaxed);
             return Ok(false);
         }
         let out_ext = vk::Extent2D { width: w, height: h };
@@ -412,11 +310,12 @@ impl FrameWarpPass {
         };
         let dev = self.device.device();
 
-        // 1. Transition `src_img` -> TRANSFER_DST and blit `source_image` -> `src_img`.
+        // 1. Wait for any prior frame's compute read of `src_img` before overwriting
+        //    (MAILBOX smooth pacing can overlap frames on this shared target pair).
         barrier_one(
             dev,
             buffer,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::TRANSFER,
             src_img,
             vk::ImageLayout::UNDEFINED,
@@ -457,6 +356,8 @@ impl FrameWarpPass {
         }
 
         // 2. Prepare `src_img` (SHADER_READ_ONLY) and `dst_img` (GENERAL) for compute.
+        //    `srcStageMask = TRANSFER` orders both this frame's `src_img` blit write
+        //    and any prior frame's `dst_img` blit read before this dispatch.
         let to_compute = [
             img_barrier(
                 src_img,
@@ -490,8 +391,8 @@ impl FrameWarpPass {
         let pc = PushConstants {
             shift_uv,
             extent: [w, h],
-            edge_feather: 0.015,
-            sharpen: if mag > 1e-6 { 0.18 } else { 0.0 },
+            edge_feather: input::DEFAULT_EDGE_FEATHER,
+            sharpen: input::sharpen_for_shift(shift_uv, [w, h]),
             frame_idx: self.frame_idx,
             flags: 0,
         };
@@ -546,8 +447,8 @@ impl FrameWarpPass {
                     z: 0,
                 },
                 vk::Offset3D {
-                    x: (x + w) as i32,
-                    y: (y + h) as i32,
+                    x: x.saturating_add(w) as i32,
+                    y: y.saturating_add(h) as i32,
                     z: 1,
                 },
             ]);
@@ -562,7 +463,7 @@ impl FrameWarpPass {
                 vk::Filter::NEAREST,
             );
         }
-        PASS_COUNT.fetch_add(1, Relaxed);
+        input::PASS_COUNT.fetch_add(1, Relaxed);
         Ok(true)
     }
 
@@ -671,44 +572,4 @@ fn find_device_memory(device: &Device, type_bits: u32) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn spv_header_is_valid_spirv_magic() {
-        assert!(spv::COMP_SPV.len() > 32);
-        assert_eq!(spv::COMP_SPV[0], 0x0723_0203);
-    }
-
-    #[test]
-    fn mouse_and_stick_deltas_accumulate_clamp_and_consume_cleanly() {
-        clear_pending_delta();
-        set_gains(0.5, 0.5);
-        push_mouse_motion(100.0, -50.0);
-        push_mouse_motion(100.0, 0.0);
-        let ext = vk::Extent2D {
-            width: 2000,
-            height: 1000,
-        };
-        let uv = sample_and_consume_uv(ext);
-        assert!((uv[0] - 0.05).abs() < 1e-4, "got {}", uv[0]);
-        assert!((uv[1] - (-0.025)).abs() < 1e-4, "got {}", uv[1]);
-        // Second read after consume must be zero.
-        assert_eq!(sample_and_consume_uv(ext), [0.0, 0.0]);
-
-        // Extreme flick clamps to MAX_UV_SHIFT.
-        push_mouse_motion(4000.0, -4000.0);
-        let clamped = sample_and_consume_uv(ext);
-        assert!((clamped[0] - MAX_UV_SHIFT).abs() < 1e-6);
-        assert!((clamped[1] + MAX_UV_SHIFT).abs() < 1e-6);
-
-        // Right-stick deadzone ignores drift, active tilt produces shift.
-        push_stick_look(0.05, 0.05, 16.0, (1920, 1080));
-        assert_eq!(sample_and_consume_uv(ext), [0.0, 0.0]);
-        push_stick_look(1.0, 0.0, 16.0, (2000, 1000));
-        let stick = sample_and_consume_uv(ext);
-        assert!(stick[0] > 0.001 && stick[0] <= MAX_UV_SHIFT);
-        assert!(stick[1].abs() < 1e-5);
-        set_gains(0.35, 0.45);
-    }
-}
+mod tests;
