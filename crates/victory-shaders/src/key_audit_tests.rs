@@ -168,6 +168,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_RT_SHADOW_SLIM",
         "VICTORY_SHADOWMASK_LOOP_OPT",
         "VICTORY_RT_GI_SLIM",
+        "VICTORY_RTGI_LOOP_SLIM",
         "VICTORY_MESH_GBUF_4K_SLIM",
         "VICTORY_BVH_SKIN_SLIM",
         "VICTORY_REG_SINK_COMPUTE",
