@@ -688,7 +688,152 @@ priv fn emit_lane_compress(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst:
     }
 }
 
-priv fn emit_swizzle_chunk(mut out: str, mut fe: FnEmitter, isa: SimdIsa, chunk_w: u64, tv: str, iv: str) -> str {
+priv enum SwizzleIdxMode {
+    Biased,
+    Unbiased { reg: u32 },
+}
+
+/// Returns the low byte of the nearest earlier `u8`/`i8` scalar `Const` defining `reg` before
+/// `limit` in `insts`, failing closed on any other definition of `reg`.
+priv fn swizzle_u8_const_before(insts: Vec<BirInst>, limit: u64, reg: u32) -> Option<u64> {
+    let i = limit
+    while i > 0u64 {
+        i -= 1u64
+        let op = insts[i].op
+        let (d0, d1) = op_defs(op)
+        if !((d0 is .Some(v) && v == reg) || (d1 is .Some(v) && v == reg)) { continue }
+        match op {
+            .Const { dst, value: .Scalar { scalar: .U8 | .I8, bits } } if dst == reg => {
+                return .Some(bits & 0xffu64)
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Walks back through up to 8 `Copy` definitions in `insts` to extract a constant byte `LaneSplat`.
+priv fn swizzle_u8_splat_const_in_no_slot(insts: Vec<BirInst>, limit: u64, reg: u32) -> Option<u64> {
+    let cur = reg
+    let lim = limit
+    for _ in 0..8 {
+        let found: Option<u64> = .None
+        let i = lim
+        while i > 0u64 {
+            i -= 1u64
+            let (d0, d1) = op_defs(insts[i].op)
+            if (d0 is .Some(v) && v == cur) || (d1 is .Some(v) && v == cur) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { return .None }
+        match insts[idx].op {
+            .LaneSplat { dst, src, .. } if dst == cur => return swizzle_u8_const_before(insts, idx, src)
+            .Copy { dst, src } if dst == cur => { cur = src; lim = idx }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// Returns the byte value of a unique whole-slot constant `LaneSplat` stored to `slot`, failing
+/// closed on partial writes, multiple stores, `TakeSlot`, `LendPlace`, or `SwapPlaces`.
+priv fn swizzle_slot_unique_const_splat(f: BirFunction, slot: u32) -> Option<u64> {
+    let found_blk: Option<u64> = .None
+    let found_idx: u64 = 0u64
+    let found_src: u32 = 0u32
+    for bi in 0..f.blocks.len() {
+        let binsts = f.blocks[bi].insts
+        for ii in 0..binsts.len() {
+            match binsts[ii].op {
+                .StorePlace { place, src } if place.root == slot => {
+                    if place.projections.len() != 0u64 || found_blk is .Some { return .None }
+                    found_blk = .Some(bi)
+                    found_idx = ii
+                    found_src = src
+                }
+                .TakeSlot { slot: ts, .. } if ts == slot => return .None
+                .LendPlace { place, .. } if place.root == slot => return .None
+                .SwapPlaces { a, b } if a.root == slot || b.root == slot => return .None
+                _ => ()
+            }
+        }
+    }
+    let .Some(bi) = found_blk else { return .None }
+    swizzle_u8_splat_const_in_no_slot(f.blocks[bi].insts, found_idx, found_src)
+}
+
+priv fn swizzle_u8_splat_const_in(f: BirFunction, bi: u64, limit: u64, reg: u32) -> Option<u64> {
+    let insts = f.blocks[bi].insts
+    let cur = reg
+    let lim = limit
+    for _ in 0..8 {
+        let found: Option<u64> = .None
+        let i = lim
+        while i > 0u64 {
+            i -= 1u64
+            let (d0, d1) = op_defs(insts[i].op)
+            if (d0 is .Some(v) && v == cur) || (d1 is .Some(v) && v == cur) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { return .None }
+        match insts[idx].op {
+            .LaneSplat { dst, src, .. } if dst == cur => return swizzle_u8_const_before(insts, idx, src)
+            .Copy { dst, src } if dst == cur => { cur = src; lim = idx }
+            .LoadPlace { dst, place } if dst == cur && place.projections.len() == 0u64 => {
+                return swizzle_slot_unique_const_splat(f, place.root)
+            }
+            _ => return .None
+        }
+    }
+    .None
+}
+
+/// On x86 SSSE3/AVX2/AVX-512BW, `pshufb`/`vpshufb` ignores bits `4..=6` (`0x70`) and zeroes any
+/// lane with bit 7 (`0x80`) set. When `idx_r` is masked by a constant `u8` splat `m` with
+/// `(m & 0x70) == 0`, the `uadd.sat(..., 112)` bias is redundant; when `m == 0x8f`, the `and`
+/// itself is redundant and we pass the unmasked source register directly so LLVM emits a single
+/// `vpshufb`/`pshufb` regardless of optimization level.
+priv fn swizzle_x86_idx_mode(f: BirFunction, mut fe: FnEmitter, idx_r: u32) -> SwizzleIdxMode {
+    let .Some(pos) = lane_prior_def_cached(f, mut fe.lane_defs, fe.at, idx_r) else {
+        return .Biased
+    }
+    let bi = pos.block.to_u64()
+    let insts = f.blocks[bi].insts
+    match insts[pos.index].op {
+        .LaneBinary { dst, op: .BitAnd, lhs, rhs, .. } if dst == idx_r => {
+            let pair: Option<(u32, u64)> = match swizzle_u8_splat_const_in(f, bi, pos.index, rhs) {
+                .Some(m) => .Some((lhs, m))
+                .None => match swizzle_u8_splat_const_in(f, bi, pos.index, lhs) {
+                    .Some(m) => .Some((rhs, m))
+                    .None => .None
+                }
+            }
+            let .Some((raw_r, mask)) = pair else { return .Biased }
+            if (mask & 0x70u64) != 0u64 { return .Biased }
+            if mask == 0x8fu64 {
+                let raw_ok = match lane_prior_def_cached(f, mut fe.lane_defs, fe.at, raw_r) {
+                    .Some(rp) => rp.index < pos.index
+                    .None => true
+                }
+                if raw_ok { return .Unbiased { reg: raw_r } }
+            }
+            .Unbiased { reg: idx_r }
+        }
+        .LaneSplat { dst, src, .. } if dst == idx_r => {
+            match swizzle_u8_const_before(insts, pos.index, src) {
+                .Some(c) if (c & 0x70u64) == 0u64 => .Unbiased { reg: idx_r }
+                _ => .Biased
+            }
+        }
+        _ => .Biased
+    }
+}
+
+priv fn emit_swizzle_chunk(mut out: str, mut fe: FnEmitter, isa: SimdIsa, chunk_w: u64, tv: str, iv: str, biased: bool) -> str {
     let n = fresh_tmp(mut fe)
     let vt = "<$chunk_w x i8>"
     match isa {
@@ -701,10 +846,14 @@ priv fn emit_swizzle_chunk(mut out: str, mut fe: FnEmitter, isa: SimdIsa, chunk_
             "%sw_r_$n"
         }
         _ => {
-            let bias = lane_splat_const("i8", chunk_w, "112")
             let intr = if chunk_w == 64 { "llvm.x86.avx512.pshuf.b.512" } else if chunk_w == 32 { "llvm.x86.avx2.pshuf.b" } else { "llvm.x86.ssse3.pshuf.b.128" }
-            emit_ir4(mut out, fe, "  %sw_b_~n = call ~0 @llvm.uadd.sat.v~1i8(~0 ~2, ~0 ~3)\n", n, vt, "$chunk_w", iv, bias)
-            emit_ir3(mut out, fe, "  %sw_r_~n = call ~0 @~1(~0 ~2, ~0 %sw_b_~n)\n", n, vt, intr, tv)
+            if biased {
+                let bias = lane_splat_const("i8", chunk_w, "112")
+                emit_ir4(mut out, fe, "  %sw_b_~n = call ~0 @llvm.uadd.sat.v~1i8(~0 ~2, ~0 ~3)\n", n, vt, "$chunk_w", iv, bias)
+                emit_ir3(mut out, fe, "  %sw_r_~n = call ~0 @~1(~0 ~2, ~0 %sw_b_~n)\n", n, vt, intr, tv)
+            } else {
+                emit_ir4(mut out, fe, "  %sw_r_~n = call ~0 @~1(~0 ~2, ~0 ~3)\n", n, vt, intr, tv, iv)
+            }
             "%sw_r_$n"
         }
     }
@@ -754,10 +903,17 @@ priv fn emit_lane_swizzle(mut out: str, mut fe: FnEmitter, f: BirFunction, isa: 
         SimdIsa.X86Avx2 => if w >= 32 { 32 } else { 16 }
         _ => 16
     }
+    let (biased, eff_idx_r): (bool, u32) = match isa {
+        SimdIsa.X86Ssse3 | SimdIsa.X86Avx2 | SimdIsa.X86Avx512Bw => match swizzle_x86_idx_mode(f, mut fe, idx_r) {
+            .Biased => (true, idx_r)
+            .Unbiased { reg } => (false, reg)
+        }
+        _ => (true, idx_r)
+    }
     let tv = load_lane_value(mut out, mut fe, f, tbl_r, vt, al)
-    let iv = load_lane_value(mut out, mut fe, f, idx_r, vt, al)
+    let iv = load_lane_value(mut out, mut fe, f, eff_idx_r, vt, al)
     if w == native_w {
-        let res = emit_swizzle_chunk(mut out, mut fe, isa, w, tv, iv)
+        let res = emit_swizzle_chunk(mut out, mut fe, isa, w, tv, iv, biased)
         bind_lane_vec(mut out, fe, dst, vt, res, al)
         return
     }
@@ -770,7 +926,7 @@ priv fn emit_lane_swizzle(mut out: str, mut fe: FnEmitter, f: BirFunction, isa: 
         out.push(mask); push_inst_end(mut out, fe)
         emit_ir3(mut out, fe, "  %sw_ic_~n = shufflevector ~0 ~1, ~0 poison, <~2 x i32> ", n, vt, iv, "$native_w")
         out.push(mask); push_inst_end(mut out, fe)
-        parts_v.push(emit_swizzle_chunk(mut out, mut fe, isa, native_w, "%sw_tc_$n", "%sw_ic_$n"))
+        parts_v.push(emit_swizzle_chunk(mut out, mut fe, isa, native_w, "%sw_tc_$n", "%sw_ic_$n", biased))
     }
     let cur = parts_v
     let cw = native_w
