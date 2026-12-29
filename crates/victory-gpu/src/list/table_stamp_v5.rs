@@ -74,6 +74,7 @@ const UNOWNED_G_BITS: u32 = 12;
 const UNOWNED_G_LEN: usize = 1 << UNOWNED_G_BITS; // 4,096 * 16 B = 64 KiB/thread (lazy)
 const MAX_GRANULES: u64 = 4;
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct GranuleEntry {
     page: u64,
@@ -87,6 +88,7 @@ impl GranuleEntry {
 const PROMOTE_BITS: u32 = 11;
 const PROMOTE_LEN: usize = 1 << PROMOTE_BITS; // 2,048 * 32 B = 64 KiB/thread (lazy)
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct PromoteEntry {
     start_page: u64,
@@ -94,6 +96,11 @@ struct PromoteEntry {
     frame: u64,
     tiles_gen: u64,
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<GranuleEntry>() == 16);
+    assert!(std::mem::size_of::<PromoteEntry>() == 32);
+};
 
 impl PromoteEntry {
     const EMPTY: Self = Self { start_page: 0, end_page: 0, frame: u64::MAX, tiles_gen: u64::MAX };
@@ -117,6 +124,31 @@ fn promote_idx(start_page: u64, end_page: u64) -> usize {
     let h = (start_page >> 16).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ (end_page >> 16).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     (h >> (64 - PROMOTE_BITS)) as usize
+}
+
+/// Passes immutable raw pointers to `UNOWNED_GRANULE` and `PROMOTE_SEEN` for Phase 1
+/// of `stamp_v5`. Drops both `RefCell` borrows before `f` returns so Phase 2 callbacks
+/// may borrow mutably.
+#[inline]
+pub(in crate::list) fn with_v5_inline_ptrs<R>(
+    f: impl FnOnce(
+        *const victory_blood::stamp_v5::V5GranuleEntry,
+        *const victory_blood::stamp_v5::V5PromoteEntry,
+    ) -> R,
+) -> R {
+    UNOWNED_GRANULE.with(|gc| {
+        let gg = gc.borrow();
+        let g_ptr = gg
+            .as_deref()
+            .map_or(std::ptr::null(), |s| s.as_ptr().cast::<victory_blood::stamp_v5::V5GranuleEntry>());
+        PROMOTE_SEEN.with(|pc| {
+            let pg = pc.borrow();
+            let p_ptr = pg
+                .as_deref()
+                .map_or(std::ptr::null(), |s| s.as_ptr().cast::<victory_blood::stamp_v5::V5PromoteEntry>());
+            f(g_ptr, p_ptr)
+        })
+    })
 }
 
 /// Clears V5 thread-local caches (tests / benches).
