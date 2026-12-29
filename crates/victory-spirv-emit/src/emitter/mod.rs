@@ -212,6 +212,7 @@ mod cull_mesh_slim_mem;
 pub(crate) mod compute_slim_v2;
 pub(crate) mod pbr_slim;
 pub(crate) mod rt_shadow_slim;
+pub(crate) mod rt_resolve_slim;
 pub(crate) mod shadowmask_loop_opt;
 pub(crate) mod rt_gi_slim;
 pub(crate) mod rtgi_loop_slim;
