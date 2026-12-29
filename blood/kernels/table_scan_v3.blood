@@ -1,0 +1,410 @@
+/// Zero-trap, 100%-safe AVX2/BMI1/BMI2 Blood kernels for W9-13 (`write_gen_pages_raw`
+/// & `victory-gpu::list::table_cache` hot loops), using Patch #13's `std.simd.u8x32.movemask`
+/// (`vpmovmskb`).
+///
+/// Kernels:
+/// - `victory_blood_tsv3_write_gen_pages`: Acquire-atomic 64 B-stride `PAGE_GEN` hash mix
+///   with branchless specialized paths for `span == 0, 1, 2` (1..=3 pages: every <= 8 KiB
+///   descriptor table) and 4-way overlapped loads for longer spans (4..=17 pages).
+/// - `victory_blood_tsv3_write_gen_pages_pair`: fused single-pass Acquire-atomic digest
+///   for two `PAGE_GEN` ranges sharing `first` (e.g. `full` and `prefix`).
+/// - `victory_blood_tsv3_write_gen_chunks`: Acquire-atomic 8 B-stride `CHUNK_GEN` hash mix
+///   with specialized `1/2/3`-chunk paths and 4-way overlapped loads.
+/// - `victory_blood_tsv3_scan_slot_tags`: Patch #13 `u8x32.movemask` (`vpmovmskb`) single-pass
+///   32-byte descriptor slot classifier (`VIEW_TAG` bitmask, zero count, first foreign stop).
+/// - `victory_blood_tsv3_diff_bytes_u8x32`: 2x-unrolled Patch #13 `u8x32.movemask` (`vpmovmskb`)
+///   byte-diff finder (64 B/iter) returning the first differing byte offset or `u64::MAX`.
+/// - `victory_blood_tsv3_log_overlap_aos`: reverse AoS `(gen, start, end)` segment overlap scan
+///   for `table_cache::overlaps` (`meaning_untouched` / `untouched`), zero-copy over
+///   `VecDeque::as_slices()`.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`,
+/// ZERO `std.Unsafe`, zero `ud2`, zero `__blood_trap*`, zero allocations.
+namespace kernels
+
+const TSV3_HASH_K: u64 = 0x9e37_79b9_7f4a_7c15
+const TSV3_VIEW_TAG: u32 = 0x4549_5676
+const TSV3_NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+const TSV3_FAIL: u64 = 0xffff_ffff_ffff_ffff
+const TSV3_MAX_SLOTS: u64 = 256
+
+@inline(always) @overflow(wrap)
+fn tsv3_mix(acc: u64, g: u64) -> u64 {
+    (acc * TSV3_HASH_K) ^ g
+}
+
+@inline(always) @overflow(wrap)
+fn tsv3_zero_mask_u8x32(v: simd<u8, 32>) -> u32 {
+    let one = std.simd.u8x32.splat(1u8)
+    let ff = std.simd.u8x32.splat(0xffu8)
+    std.simd.u8x32.movemask(std.simd.u8x32.wrapping_sub(v, one) & (v ^ ff))
+}
+
+/// Acquire-atomic hash mix over `PaddedGen` (64 B stride) for `first..=last`.
+/// Specializes 1/2/3-page spans with all loads issued before the multiply-xor chain,
+/// and 4-way parallel-loads longer spans so L2/L3 cache-line misses overlap.
+@c_fn("victory_blood_tsv3_write_gen_pages", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv3_write_gen_pages(
+    base_addr: u64,
+    buckets_mask: u64,
+    first: u64,
+    last: u64,
+    acc_in: u64,
+) -> u64 {
+    if first > last {
+        return acc_in
+    }
+    let span = last - first
+    if span == 0u64 {
+        let g0 = std.core.atomic_load_u64_acq(base_addr + ((first & buckets_mask) << 6u64))
+        return tsv3_mix(acc_in, g0)
+    }
+    if span == 1u64 {
+        let g0 = std.core.atomic_load_u64_acq(base_addr + ((first & buckets_mask) << 6u64))
+        let g1 = std.core.atomic_load_u64_acq(base_addr + (((first + 1u64) & buckets_mask) << 6u64))
+        return tsv3_mix(tsv3_mix(acc_in, g0), g1)
+    }
+    if span == 2u64 {
+        let g0 = std.core.atomic_load_u64_acq(base_addr + ((first & buckets_mask) << 6u64))
+        let g1 = std.core.atomic_load_u64_acq(base_addr + (((first + 1u64) & buckets_mask) << 6u64))
+        let g2 = std.core.atomic_load_u64_acq(base_addr + (((first + 2u64) & buckets_mask) << 6u64))
+        return tsv3_mix(tsv3_mix(tsv3_mix(acc_in, g0), g1), g2)
+    }
+    let acc = acc_in
+    let at = first
+    let rem = span + 1u64
+    // If `span == u64::MAX` (`rem == 0`), fall through to the exact scalar loop below.
+    if rem != 0u64 {
+        while rem >= 4u64 {
+            let g0 = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 6u64))
+            let g1 = std.core.atomic_load_u64_acq(base_addr + (((at + 1u64) & buckets_mask) << 6u64))
+            let g2 = std.core.atomic_load_u64_acq(base_addr + (((at + 2u64) & buckets_mask) << 6u64))
+            let g3 = std.core.atomic_load_u64_acq(base_addr + (((at + 3u64) & buckets_mask) << 6u64))
+            acc = tsv3_mix(tsv3_mix(tsv3_mix(tsv3_mix(acc, g0), g1), g2), g3)
+            at += 4u64
+            rem -= 4u64
+        }
+        if rem == 1u64 {
+            let g0 = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 6u64))
+            return tsv3_mix(acc, g0)
+        }
+        if rem == 2u64 {
+            let g0 = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 6u64))
+            let g1 = std.core.atomic_load_u64_acq(base_addr + (((at + 1u64) & buckets_mask) << 6u64))
+            return tsv3_mix(tsv3_mix(acc, g0), g1)
+        }
+        if rem == 3u64 {
+            let g0 = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 6u64))
+            let g1 = std.core.atomic_load_u64_acq(base_addr + (((at + 1u64) & buckets_mask) << 6u64))
+            let g2 = std.core.atomic_load_u64_acq(base_addr + (((at + 2u64) & buckets_mask) << 6u64))
+            return tsv3_mix(tsv3_mix(tsv3_mix(acc, g0), g1), g2)
+        }
+        return acc
+    }
+    loop {
+        let g = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 6u64))
+        acc = tsv3_mix(acc, g)
+        if at == last { break }
+        at += 1u64
+    }
+    acc
+}
+
+/// Fused single-pass Acquire-atomic digest for two `PAGE_GEN` ranges sharing `first`:
+/// writes `first..=last_a` into `out_pair[0]` and `first..=last_b` into `out_pair[1]`.
+/// Returns 1 on success, 0 if `out_pair.len() < 2`.
+@c_fn("victory_blood_tsv3_write_gen_pages_pair", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv3_write_gen_pages_pair(
+    base_addr: u64,
+    buckets_mask: u64,
+    first: u64,
+    last_a: u64,
+    last_b: u64,
+    acc_in: u64,
+    mut out_pair: [u64],
+) -> u32 {
+    if out_pair.len() < 2u64 {
+        return 0u32
+    }
+    let acc_a = acc_in
+    let acc_b = acc_in
+    let has_a = first <= last_a
+    let has_b = first <= last_b
+    if !has_a && !has_b {
+        out_pair[0] = acc_in
+        out_pair[1] = acc_in
+        return 1u32
+    }
+    let lo_last = if !has_a { last_b } else if !has_b { last_a } else if last_a <= last_b { last_a } else { last_b }
+    let hi_last = if !has_a { last_b } else if !has_b { last_a } else if last_a >= last_b { last_a } else { last_b }
+    let acc = victory_blood_tsv3_write_gen_pages(base_addr, buckets_mask, first, lo_last, acc_in)
+    if has_a && last_a == lo_last { acc_a = acc }
+    if has_b && last_b == lo_last { acc_b = acc }
+    if hi_last > lo_last {
+        let acc_hi = victory_blood_tsv3_write_gen_pages(base_addr, buckets_mask, lo_last + 1u64, hi_last, acc)
+        if has_a && last_a == hi_last { acc_a = acc_hi }
+        if has_b && last_b == hi_last { acc_b = acc_hi }
+    }
+    out_pair[0] = acc_a
+    out_pair[1] = acc_b
+    1u32
+}
+
+/// Acquire-atomic hash mix over contiguous `CHUNK_GEN` (8 B stride) for `first..=last`.
+@c_fn("victory_blood_tsv3_write_gen_chunks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv3_write_gen_chunks(
+    base_addr: u64,
+    buckets_mask: u64,
+    first: u64,
+    last: u64,
+    acc_in: u64,
+) -> u64 {
+    if first > last {
+        return acc_in
+    }
+    let span = last - first
+    if span == 0u64 {
+        let g0 = std.core.atomic_load_u64_acq(base_addr + ((first & buckets_mask) << 3u64))
+        return tsv3_mix(acc_in, g0)
+    }
+    if span == 1u64 {
+        let g0 = std.core.atomic_load_u64_acq(base_addr + ((first & buckets_mask) << 3u64))
+        let g1 = std.core.atomic_load_u64_acq(base_addr + (((first + 1u64) & buckets_mask) << 3u64))
+        return tsv3_mix(tsv3_mix(acc_in, g0), g1)
+    }
+    if span == 2u64 {
+        let g0 = std.core.atomic_load_u64_acq(base_addr + ((first & buckets_mask) << 3u64))
+        let g1 = std.core.atomic_load_u64_acq(base_addr + (((first + 1u64) & buckets_mask) << 3u64))
+        let g2 = std.core.atomic_load_u64_acq(base_addr + (((first + 2u64) & buckets_mask) << 3u64))
+        return tsv3_mix(tsv3_mix(tsv3_mix(acc_in, g0), g1), g2)
+    }
+    let acc = acc_in
+    let at = first
+    let rem = span + 1u64
+    if rem != 0u64 {
+        while rem >= 4u64 {
+            let g0 = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 3u64))
+            let g1 = std.core.atomic_load_u64_acq(base_addr + (((at + 1u64) & buckets_mask) << 3u64))
+            let g2 = std.core.atomic_load_u64_acq(base_addr + (((at + 2u64) & buckets_mask) << 3u64))
+            let g3 = std.core.atomic_load_u64_acq(base_addr + (((at + 3u64) & buckets_mask) << 3u64))
+            acc = tsv3_mix(tsv3_mix(tsv3_mix(tsv3_mix(acc, g0), g1), g2), g3)
+            at += 4u64
+            rem -= 4u64
+        }
+        while rem > 0u64 {
+            let g = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 3u64))
+            acc = tsv3_mix(acc, g)
+            at += 1u64
+            rem -= 1u64
+        }
+        return acc
+    }
+    loop {
+        let g = std.core.atomic_load_u64_acq(base_addr + ((at & buckets_mask) << 3u64))
+        acc = tsv3_mix(acc, g)
+        if at == last { break }
+        at += 1u64
+    }
+    acc
+}
+
+/// Classifies up to `max_slots` (1..=256) contiguous 32-byte descriptor slots using
+/// Patch #13's `std.simd.u8x32.movemask` (`vpmovmskb`):
+/// - `bytes[0..4] == 0x4549_5676` (LE): record slot (sets bit `i` in `out_record_bits[i >> 6]`).
+/// - `bytes[0..12] == 0`: zero slot (counted in `zeros`).
+/// - otherwise: foreign slot (stops immediately; `scanned_len = i + 1`, `stopped_foreign = 1`).
+///
+/// Returns packed `u64`:
+/// - bits `0..16`: `scanned_len`
+/// - bits `16..32`: `zeros`
+/// - bits `32..48`: `records`
+/// - bit `48`: `stopped_foreign`
+/// - bit `49`: `probe_has_tag` (any tag in `0..min(4, max_slots)`)
+/// Returns `u64::MAX` (`TSV3_FAIL`) if lengths are invalid.
+@c_fn("victory_blood_tsv3_scan_slot_tags", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv3_scan_slot_tags(
+    table: [u8],
+    max_slots: u64,
+    mut out_record_bits: [u64],
+) -> u64 {
+    if out_record_bits.len() < 4u64 || max_slots > TSV3_MAX_SLOTS || max_slots > (table.len() >> 5u64) {
+        return TSV3_FAIL
+    }
+    out_record_bits[0] = 0u64
+    out_record_bits[1] = 0u64
+    out_record_bits[2] = 0u64
+    out_record_bits[3] = 0u64
+    if max_slots == 0u64 {
+        return 0u64
+    }
+    let zeros: u64 = 0u64
+    let stopped: u64 = 0u64
+    let scanned: u64 = max_slots
+    let total_records: u64 = 0u64
+    let first_word: u64 = 0u64
+    let base_slot: u64 = 0u64
+    let w: u64 = 0u64
+    while w < 4u64 && base_slot < max_slots && stopped == 0u64 {
+        let rem = max_slots - base_slot
+        let chunk = if rem < 64u64 { rem } else { 64u64 }
+        let bm: u64 = 0u64
+        let j: u64 = 0u64
+        while j < chunk {
+            let slot = base_slot + j
+            let off = slot << 5u64
+            let w0 = std.bytes.load_u32_le(table, off)
+            if w0 == TSV3_VIEW_TAG {
+                bm |= 1u64 << j
+            } else {
+                let v = std.simd.u8x32.load_slice(table, off)
+                let z_bits = tsv3_zero_mask_u8x32(v)
+                if (z_bits & 0x0fffu32) == 0x0fffu32 {
+                    zeros += 1u64
+                } else {
+                    scanned = slot + 1u64
+                    stopped = 1u64
+                    break
+                }
+            }
+            j += 1u64
+        }
+        out_record_bits[w] = bm
+        if w == 0u64 { first_word = bm }
+        total_records += bm.popcount()
+        base_slot += 64u64
+        w += 1u64
+    }
+    let probe_tag: u64 = if (first_word & 0x0fu64) != 0u64 { 1u64 } else { 0u64 }
+    scanned | (zeros << 16u64) | (total_records << 32u64) | (stopped << 48u64) | (probe_tag << 49u64)
+}
+
+/// 4x-unrolled Patch #13 `std.simd.u8x32.movemask` (`vpmovmskb`) byte-diff finder (128 B/iter).
+/// Returns the offset of the first differing byte in `0..n_bytes`, or `u64::MAX` if equal.
+@c_fn("victory_blood_tsv3_diff_bytes_u8x32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv3_diff_bytes_u8x32(
+    a: [u8],
+    b: [u8],
+    n_bytes: u64,
+) -> u64 {
+    let a_len = a.len()
+    let b_len = b.len()
+    let lim = if a_len < b_len { a_len } else { b_len }
+    if n_bytes < lim { lim = n_bytes }
+    let i: u64 = 0u64
+    while i + 128u64 <= lim {
+        let d0 = std.simd.u8x32.load_slice(a, i) ^ std.simd.u8x32.load_slice(b, i)
+        let d1 = std.simd.u8x32.load_slice(a, i + 32u64) ^ std.simd.u8x32.load_slice(b, i + 32u64)
+        let d2 = std.simd.u8x32.load_slice(a, i + 64u64) ^ std.simd.u8x32.load_slice(b, i + 64u64)
+        let d3 = std.simd.u8x32.load_slice(a, i + 96u64) ^ std.simd.u8x32.load_slice(b, i + 96u64)
+        let eq01 = tsv3_zero_mask_u8x32(d0 | d1)
+        let eq23 = tsv3_zero_mask_u8x32(d2 | d3)
+        if (eq01 & eq23) != 0xffff_ffffu32 {
+            let m0 = tsv3_zero_mask_u8x32(d0)
+            if m0 != 0xffff_ffffu32 { return i + (m0 ^ 0xffff_ffffu32).trailing_zeros().to_u64() }
+            let m1 = tsv3_zero_mask_u8x32(d1)
+            if m1 != 0xffff_ffffu32 { return i + 32u64 + (m1 ^ 0xffff_ffffu32).trailing_zeros().to_u64() }
+            let m2 = tsv3_zero_mask_u8x32(d2)
+            if m2 != 0xffff_ffffu32 { return i + 64u64 + (m2 ^ 0xffff_ffffu32).trailing_zeros().to_u64() }
+            let m3 = tsv3_zero_mask_u8x32(d3)
+            return i + 96u64 + (m3 ^ 0xffff_ffffu32).trailing_zeros().to_u64()
+        }
+        i += 128u64
+    }
+    while i + 32u64 <= lim {
+        let d = std.simd.u8x32.load_slice(a, i) ^ std.simd.u8x32.load_slice(b, i)
+        let eq = tsv3_zero_mask_u8x32(d)
+        if eq != 0xffff_ffffu32 {
+            return i + (eq ^ 0xffff_ffffu32).trailing_zeros().to_u64()
+        }
+        i += 32u64
+    }
+    while i < lim {
+        if a[i] != b[i] {
+            return i
+        }
+        i += 1u64
+    }
+    TSV3_NOT_FOUND
+}
+
+/// Reverse scan over a contiguous AoS slice of `(gen, start, end)` entries (3 `u64`s per entry),
+/// matching `table_cache::overlaps` directly over `VecDeque::as_slices()` with zero copies.
+/// Returns:
+/// - `0`: reached `gen <= since` with no overlap (stop; untouched)
+/// - `1`: overlap found (`start < target_end && end > target`)
+/// - `2`: exhausted slice with all `gen > since` and no overlap (continue to older slice)
+/// - `3`: invalid slice length (fallback to Rust)
+@c_fn("victory_blood_tsv3_log_overlap_aos", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv3_log_overlap_aos(
+    entries: [u64],
+    count: u64,
+    since: u64,
+    target: u64,
+    target_end: u64,
+) -> u32 {
+    if count == 0u64 {
+        return 2u32
+    }
+    let e_len = entries.len()
+    if count > (e_len / 3u64) {
+        return 3u32
+    }
+    let rem = count
+    while rem >= 4u64 {
+        let idx = (rem - 4u64) * 3u64
+        // Monotonic generations: if the oldest of the 4 entries is `> since`, all 4 are active,
+        // so test all 4 overlaps together with a single branch per 4 entries.
+        if entries[idx] > since {
+            let h3 = std.core.select_u32(entries[idx + 10u64] < target_end && entries[idx + 11u64] > target, 1u32, 0u32)
+            let h2 = std.core.select_u32(entries[idx + 7u64] < target_end && entries[idx + 8u64] > target, 1u32, 0u32)
+            let h1 = std.core.select_u32(entries[idx + 4u64] < target_end && entries[idx + 5u64] > target, 1u32, 0u32)
+            let h0 = std.core.select_u32(entries[idx + 1u64] < target_end && entries[idx + 2u64] > target, 1u32, 0u32)
+            if ((h3 | h2) | (h1 | h0)) != 0u32 {
+                return 1u32
+            }
+            rem -= 4u64
+        } else {
+            // Boundary block: scan strictly newest-to-oldest and stop at the first `gen <= since`.
+            if entries[idx + 9u64] <= since { return 0u32 }
+            if entries[idx + 10u64] < target_end && entries[idx + 11u64] > target { return 1u32 }
+            if entries[idx + 6u64] <= since { return 0u32 }
+            if entries[idx + 7u64] < target_end && entries[idx + 8u64] > target { return 1u32 }
+            if entries[idx + 3u64] <= since { return 0u32 }
+            if entries[idx + 4u64] < target_end && entries[idx + 5u64] > target { return 1u32 }
+            return 0u32
+        }
+    }
+    while rem > 0u64 {
+        rem -= 1u64
+        let idx = rem * 3u64
+        if entries[idx] <= since { return 0u32 }
+        if entries[idx + 1u64] < target_end && entries[idx + 2u64] > target { return 1u32 }
+    }
+    2u32
+}
+
+extern service TableScanV3Syms {
+    @c_symbol("victory_blood_tsv3_write_gen_pages")
+    fn write_gen_pages() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("victory_blood_tsv3_write_gen_pages_pair")
+    fn write_gen_pages_pair() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64, u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_tsv3_write_gen_chunks")
+    fn write_gen_chunks() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("victory_blood_tsv3_scan_slot_tags")
+    fn scan_slot_tags() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_tsv3_diff_bytes_u8x32")
+    fn diff_bytes_u8x32() -> std.ffi.CFn<fn([u8], [u8], u64) -> u64>
+    @c_symbol("victory_blood_tsv3_log_overlap_aos")
+    fn log_overlap_aos() -> std.ffi.CFn<fn([u64], u64, u64, u64, u64) -> u32>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_table_scan_v3_anchor")
+pub fn victory_blood_table_scan_v3_anchor() -> u64 needs { TableScanV3Syms } {
+    std.ffi.CFn.raw(TableScanV3Syms.write_gen_pages())
+        ^ std.ffi.CFn.raw(TableScanV3Syms.write_gen_pages_pair())
+        ^ std.ffi.CFn.raw(TableScanV3Syms.write_gen_chunks())
+        ^ std.ffi.CFn.raw(TableScanV3Syms.scan_slot_tags())
+        ^ std.ffi.CFn.raw(TableScanV3Syms.diff_bytes_u8x32())
+        ^ std.ffi.CFn.raw(TableScanV3Syms.log_overlap_aos())
+}

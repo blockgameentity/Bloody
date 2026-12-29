@@ -145,3 +145,34 @@ fn a_rewritten_slot_is_stamped_from_its_live_bytes_with_hints_on() {
     assert_eq!(buf[6][4], 0x0077_0000, "the live bytes decide the stamp");
     crate::resource::NO_IMPORT_TEST.with(|n| n.set(prev));
 }
+
+#[test]
+fn overlaps_tsv3_matches_deque_iter_across_wraps() {
+    let mut dq: VecDeque<(u64, u64, u64)> = VecDeque::with_capacity(16);
+    for ep in 1u64..=80 {
+        if dq.len() == 16 {
+            dq.pop_front();
+        }
+        let s = (ep.wrapping_mul(7) % 32) * 0x100;
+        let e = s + 0x200;
+        dq.push_back((ep, s, e));
+        for since in [0, ep.saturating_sub(20), ep.saturating_sub(16), ep.saturating_sub(5), ep.saturating_sub(1), ep] {
+            for probe in [0u64, s.saturating_sub(0x200), s, s + 0x100, e, e + 0x100] {
+                let end = probe + 0x100;
+                let exp_hit = dq
+                    .iter()
+                    .rev()
+                    .take_while(|entry| entry.0 > since)
+                    .any(|&(_, lo, hi)| lo < end && hi > probe);
+                assert_eq!(overlaps_tsv3(&dq, probe, end, since), exp_hit, "ep={ep} since={since} probe={probe:#x}");
+                let res = overlaps(&dq, probe, end, since);
+                let oldest = dq.front().unwrap().0;
+                if oldest > since + 1 {
+                    assert!(res.is_err());
+                } else {
+                    assert_eq!(res.is_err(), exp_hit);
+                }
+            }
+        }
+    }
+}

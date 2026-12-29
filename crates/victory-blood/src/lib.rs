@@ -69,6 +69,7 @@ pub mod vk_replay_v2;
 pub mod barrier_v2;
 pub mod placed_fast;
 pub mod table_scan_v2;
+pub mod table_scan_v3;
 pub mod dxr_fast;
 
 pub use tile_fast::tile_fast;

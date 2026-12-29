@@ -243,8 +243,30 @@ fn overlaps(log: &VecDeque<(u64, u64, u64)>, table: u64, end: u64, since: u64) -
         Some(&(oldest, ..)) if oldest > since + 1 => return Err(&MISSES_OLD),
         _ => {}
     }
-    let hit = log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < end && e > table);
+    let hit = if victory_blood::table_scan_v3::enabled() {
+        overlaps_tsv3(log, table, end, since)
+    } else {
+        log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < end && e > table)
+    };
     if hit { Err(&MISSES_WRITTEN) } else { Ok(()) }
+}
+
+/// Zero-copy reverse scan over `VecDeque::as_slices()` via `table_scan_v3::log_overlap_aos`
+/// (gated on AVX2+BMI1+BMI2; `VICTORY_BLOOD_TABLE_SCAN_V3=0|off|false` disables).
+#[inline]
+fn overlaps_tsv3(log: &VecDeque<(u64, u64, u64)>, table: u64, end: u64, since: u64) -> bool {
+    use victory_blood::table_scan_v3::{OverlapSeg, log_overlap_aos};
+    let (older, newer) = log.as_slices();
+    match log_overlap_aos(newer, since, table, end) {
+        Some(OverlapSeg::Hit) => true,
+        Some(OverlapSeg::Clean) => false,
+        Some(OverlapSeg::Continue) => match log_overlap_aos(older, since, table, end) {
+            Some(OverlapSeg::Hit) => true,
+            Some(OverlapSeg::Clean | OverlapSeg::Continue) => false,
+            None => log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < end && e > table),
+        },
+        None => log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < end && e > table),
+    }
 }
 
 /// Zero slots met by table scans (never written or freed: a shader reading one gets the table's
