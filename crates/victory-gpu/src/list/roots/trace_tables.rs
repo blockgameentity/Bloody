@@ -98,6 +98,28 @@ pub(super) fn marks(base: u64, count: u64, most: u64, watch: &Watch) -> Marks {
 /// The marks, and whether every record that may name something did.
 fn scan(base: u64, count: u64, most: u64, watch: &Watch) -> (Marks, bool) {
     let (mut marks, mut settled) = (Marks::default(), true);
+    if count >= 16
+        && most <= u64::from(u32::MAX)
+        && (base as usize).is_multiple_of(4)
+        && victory_blood::roots_flush_v2::enabled()
+    {
+        // SAFETY: the caller's table is readable to `count * 32` bytes (`count * 8` u32s).
+        let table = unsafe { std::slice::from_raw_parts(base as *const u32, (count * 8) as usize) };
+        let (cands, hits) = victory_blood::roots_flush_v2::desc_size_mask(table, count as usize, most as u32);
+        if hits == 0 {
+            return (marks, true);
+        }
+        for slot in slots(cands) {
+            let w = (slot * 8) as usize;
+            let record = [table[w], table[w + 1], table[w + 2]];
+            match trace_memo::resolve(record) {
+                Some((host, len)) if watch.holds(host, len) => marks[slot as usize / 64] |= 1 << (slot % 64),
+                Some(_) => {}
+                None => settled &= crate::descriptor::record_kind(record).is_none(),
+            }
+        }
+        return (marks, settled);
+    }
     for slot in 0..count {
         // SAFETY: the caller's table is readable to `count` slots.
         let words = unsafe { ((base + slot * 32) as *const [u32; 4]).read_unaligned() };

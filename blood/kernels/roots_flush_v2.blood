@@ -1,0 +1,620 @@
+/// Zero-trap, 100%-safe AVX2 Blood kernels for W6-15 (`dispatch.roots` & `execute_indirect.flush`):
+/// - `victory_blood_rf2_desc_size_mask`: AVX2 8-wide strided 32 B descriptor size filter (`1..=most`)
+///   emitting a 4x`u64` candidate bitmask for `trace_tables::scan` & `stamp_trace::after_flush_with`.
+/// - `victory_blood_rf2_desc_size_and_tag_mask`: single-pass AVX2 size filter + zero-size `VIEW_TAG`
+///   mask for `stamp_trace::after_flush_with` when `VICTORY_TRACE_ONCE` is active.
+/// - `victory_blood_rf2_desc_exact_mask`: AVX2 8-wide strided 32 B exact-size descriptor filter.
+/// - `victory_blood_rf2_pending_match_samples`: batched 4x4 tiled AVX2 `(at, root)` matcher reading
+///   `#[repr(C)] Sample` slices directly (zero SoA copy, single FFI crossing per flush, single
+///   combined `vptest` fast-skip on non-matching tiles).
+/// - `victory_blood_rf2_pairs_eq`: padding-masked AVX2 equality check for `(u32, u64)` root word slices.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`, NO `std.Unsafe`.
+namespace kernels
+
+const RF2_ANCHOR: u64 = 0x5246_325f_5632_3031u64
+const RF2_MISS: u32 = 0xffff_ffffu32
+const RF2_MAX_SLOTS: u64 = 256u64
+
+/// Ensures the linker retains `roots_flush_v2` symbols.
+@c_fn("victory_blood_rf2_anchor", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_rf2_anchor() -> u64 {
+    RF2_ANCHOR
+}
+
+/// Scans `min(slots, 256)` 32-byte descriptor slots (`words` length >= `n * 8`) and writes the
+/// 4x`u64` bitmask of slots with `1 <= words[s * 8 + 3] <= most` into `out_mask[0..4]`.
+/// Returns the total number of matching slots.
+@c_fn("victory_blood_rf2_desc_size_mask", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_rf2_desc_size_mask(
+    words: [u32],
+    slots: u64,
+    most: u32,
+    mut out_mask: [u64],
+) -> u32 {
+    if out_mask.len() < 4u64 {
+        return 0u32
+    }
+    out_mask[0u64] = 0u64
+    out_mask[1u64] = 0u64
+    out_mask[2u64] = 0u64
+    out_mask[3u64] = 0u64
+    let n = if slots < RF2_MAX_SLOTS { slots } else { RF2_MAX_SLOTS }
+    if n == 0u64 || most == 0u32 || words.len() < n * 8u64 {
+        return 0u32
+    }
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+    let w2: u64 = 0u64
+    let w3: u64 = 0u64
+    let total: u32 = 0u32
+    let zero = std.simd.u32x8.splat(0u32)
+    let one = std.simd.u32x8.splat(1u32)
+    let vmost = std.simd.u32x8.splat(most)
+    let all_max = most == 0xffff_ffffu32
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let b = i * 8u64 + 3u64
+        if b + 56u64 >= words.len() {
+            break
+        }
+        let sz = std.simd.u32x8.from_array([
+            words[b],
+            words[b + 8u64],
+            words[b + 16u64],
+            words[b + 24u64],
+            words[b + 32u64],
+            words[b + 40u64],
+            words[b + 48u64],
+            words[b + 56u64],
+        ])
+        let m = if all_max {
+            std.simd.boolx8.bitmask(sz != zero)
+        } else {
+            // Wrapping subtract maps 0 -> u32::MAX (>= most) and 1..=most -> 0..most.
+            std.simd.boolx8.bitmask((sz - one) < vmost)
+        }
+        if m != 0u32 {
+            total += m.popcount()
+            let shift = i & 63u64
+            let bits = m.to_u64() << shift
+            let word_idx = i >> 6
+            if word_idx == 0u64 {
+                w0 = w0 | bits
+            } else if word_idx == 1u64 {
+                w1 = w1 | bits
+            } else if word_idx == 2u64 {
+                w2 = w2 | bits
+            } else {
+                w3 = w3 | bits
+            }
+        }
+        i += 8u64
+    }
+    while i < n {
+        let idx = i * 8u64 + 3u64
+        if idx >= words.len() {
+            break
+        }
+        let s = words[idx]
+        if s != 0u32 && s <= most {
+            total += 1u32
+            let bits = 1u64 << (i & 63u64)
+            let word_idx = i >> 6
+            if word_idx == 0u64 {
+                w0 = w0 | bits
+            } else if word_idx == 1u64 {
+                w1 = w1 | bits
+            } else if word_idx == 2u64 {
+                w2 = w2 | bits
+            } else {
+                w3 = w3 | bits
+            }
+        }
+        i += 1u64
+    }
+    out_mask[0u64] = w0
+    out_mask[1u64] = w1
+    out_mask[2u64] = w2
+    out_mask[3u64] = w3
+    total
+}
+
+/// Single-pass AVX2 scan over `min(slots, 256)` 32-byte descriptor slots producing:
+/// - `out_size_mask[0..4]`: slots with `1 <= words[s * 8 + 3] <= most`
+/// - `out_zero_tag_mask[0..4]`: slots with `words[s * 8 + 3] == 0 && words[s * 8 + 0] == tag`
+/// Returns `size_hits | (zero_tag_hits << 16)`.
+@c_fn("victory_blood_rf2_desc_size_and_tag_mask", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_rf2_desc_size_and_tag_mask(
+    words: [u32],
+    slots: u64,
+    most: u32,
+    tag: u32,
+    mut out_size_mask: [u64],
+    mut out_zero_tag_mask: [u64],
+) -> u32 {
+    if out_size_mask.len() < 4u64 || out_zero_tag_mask.len() < 4u64 {
+        return 0u32
+    }
+    out_size_mask[0u64] = 0u64
+    out_size_mask[1u64] = 0u64
+    out_size_mask[2u64] = 0u64
+    out_size_mask[3u64] = 0u64
+    out_zero_tag_mask[0u64] = 0u64
+    out_zero_tag_mask[1u64] = 0u64
+    out_zero_tag_mask[2u64] = 0u64
+    out_zero_tag_mask[3u64] = 0u64
+    let n = if slots < RF2_MAX_SLOTS { slots } else { RF2_MAX_SLOTS }
+    if n == 0u64 || words.len() < n * 8u64 {
+        return 0u32
+    }
+    let s0: u64 = 0u64
+    let s1: u64 = 0u64
+    let s2: u64 = 0u64
+    let s3: u64 = 0u64
+    let z0: u64 = 0u64
+    let z1: u64 = 0u64
+    let z2: u64 = 0u64
+    let z3: u64 = 0u64
+    let size_hits: u32 = 0u32
+    let zero_hits: u32 = 0u32
+    let zero = std.simd.u32x8.splat(0u32)
+    let one = std.simd.u32x8.splat(1u32)
+    let vmost = std.simd.u32x8.splat(most)
+    let vtag = std.simd.u32x8.splat(tag)
+    let all_max = most == 0xffff_ffffu32
+    let no_size = most == 0u32
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let b = i * 8u64
+        if b + 59u64 >= words.len() {
+            break
+        }
+        let sz = std.simd.u32x8.from_array([
+            words[b + 3u64],
+            words[b + 11u64],
+            words[b + 19u64],
+            words[b + 27u64],
+            words[b + 35u64],
+            words[b + 43u64],
+            words[b + 51u64],
+            words[b + 59u64],
+        ])
+        let ms = if no_size {
+            0u32
+        } else if all_max {
+            std.simd.boolx8.bitmask(sz != zero)
+        } else {
+            std.simd.boolx8.bitmask((sz - one) < vmost)
+        }
+        let mz = std.simd.boolx8.bitmask(sz == zero)
+        let word_idx = i >> 6
+        let shift = i & 63u64
+        if ms != 0u32 {
+            size_hits += ms.popcount()
+            let bits = ms.to_u64() << shift
+            if word_idx == 0u64 {
+                s0 = s0 | bits
+            } else if word_idx == 1u64 {
+                s1 = s1 | bits
+            } else if word_idx == 2u64 {
+                s2 = s2 | bits
+            } else {
+                s3 = s3 | bits
+            }
+        }
+        if mz != 0u32 {
+            let tg = std.simd.u32x8.from_array([
+                words[b],
+                words[b + 8u64],
+                words[b + 16u64],
+                words[b + 24u64],
+                words[b + 32u64],
+                words[b + 40u64],
+                words[b + 48u64],
+                words[b + 56u64],
+            ])
+            let mzt = mz & std.simd.boolx8.bitmask(tg == vtag)
+            if mzt != 0u32 {
+                zero_hits += mzt.popcount()
+                let bits = mzt.to_u64() << shift
+                if word_idx == 0u64 {
+                    z0 = z0 | bits
+                } else if word_idx == 1u64 {
+                    z1 = z1 | bits
+                } else if word_idx == 2u64 {
+                    z2 = z2 | bits
+                } else {
+                    z3 = z3 | bits
+                }
+            }
+        }
+        i += 8u64
+    }
+    while i < n {
+        let b = i * 8u64
+        if b + 3u64 >= words.len() {
+            break
+        }
+        let sz = words[b + 3u64]
+        let word_idx = i >> 6
+        let bits = 1u64 << (i & 63u64)
+        if sz == 0u32 {
+            if words[b] == tag {
+                zero_hits += 1u32
+                if word_idx == 0u64 {
+                    z0 = z0 | bits
+                } else if word_idx == 1u64 {
+                    z1 = z1 | bits
+                } else if word_idx == 2u64 {
+                    z2 = z2 | bits
+                } else {
+                    z3 = z3 | bits
+                }
+            }
+        } else if sz <= most {
+            size_hits += 1u32
+            if word_idx == 0u64 {
+                s0 = s0 | bits
+            } else if word_idx == 1u64 {
+                s1 = s1 | bits
+            } else if word_idx == 2u64 {
+                s2 = s2 | bits
+            } else {
+                s3 = s3 | bits
+            }
+        }
+        i += 1u64
+    }
+    out_size_mask[0u64] = s0
+    out_size_mask[1u64] = s1
+    out_size_mask[2u64] = s2
+    out_size_mask[3u64] = s3
+    out_zero_tag_mask[0u64] = z0
+    out_zero_tag_mask[1u64] = z1
+    out_zero_tag_mask[2u64] = z2
+    out_zero_tag_mask[3u64] = z3
+    size_hits | (zero_hits << 16)
+}
+
+/// Scans `min(slots, 256)` 32-byte descriptor slots (`words` length >= `n * 8`) and writes the
+/// 4x`u64` bitmask of slots with `words[s * 8 + 3] == exact` into `out_mask[0..4]`.
+/// Returns the total number of matching slots.
+@c_fn("victory_blood_rf2_desc_exact_mask", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_rf2_desc_exact_mask(
+    words: [u32],
+    slots: u64,
+    exact: u32,
+    mut out_mask: [u64],
+) -> u32 {
+    if out_mask.len() < 4u64 {
+        return 0u32
+    }
+    out_mask[0u64] = 0u64
+    out_mask[1u64] = 0u64
+    out_mask[2u64] = 0u64
+    out_mask[3u64] = 0u64
+    let n = if slots < RF2_MAX_SLOTS { slots } else { RF2_MAX_SLOTS }
+    if n == 0u64 || words.len() < n * 8u64 {
+        return 0u32
+    }
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+    let w2: u64 = 0u64
+    let w3: u64 = 0u64
+    let total: u32 = 0u32
+    let vexact = std.simd.u32x8.splat(exact)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let b = i * 8u64 + 3u64
+        if b + 56u64 >= words.len() {
+            break
+        }
+        let sz = std.simd.u32x8.from_array([
+            words[b],
+            words[b + 8u64],
+            words[b + 16u64],
+            words[b + 24u64],
+            words[b + 32u64],
+            words[b + 40u64],
+            words[b + 48u64],
+            words[b + 56u64],
+        ])
+        let m = std.simd.boolx8.bitmask(sz == vexact)
+        if m != 0u32 {
+            total += m.popcount()
+            let shift = i & 63u64
+            let bits = m.to_u64() << shift
+            let word_idx = i >> 6
+            if word_idx == 0u64 {
+                w0 = w0 | bits
+            } else if word_idx == 1u64 {
+                w1 = w1 | bits
+            } else if word_idx == 2u64 {
+                w2 = w2 | bits
+            } else {
+                w3 = w3 | bits
+            }
+        }
+        i += 8u64
+    }
+    while i < n {
+        let idx = i * 8u64 + 3u64
+        if idx >= words.len() {
+            break
+        }
+        if words[idx] == exact {
+            total += 1u32
+            let bits = 1u64 << (i & 63u64)
+            let word_idx = i >> 6
+            if word_idx == 0u64 {
+                w0 = w0 | bits
+            } else if word_idx == 1u64 {
+                w1 = w1 | bits
+            } else if word_idx == 2u64 {
+                w2 = w2 | bits
+            } else {
+                w3 = w3 | bits
+            }
+        }
+        i += 1u64
+    }
+    out_mask[0u64] = w0
+    out_mask[1u64] = w1
+    out_mask[2u64] = w2
+    out_mask[3u64] = w3
+    total
+}
+
+/// Batched 4x4 tiled AVX2 `(at, root)` matcher over `#[repr(C)] Sample` arrays laid out as
+/// stride-6 `u64` words (48 bytes: `at` at word `+0`, `root` byte at `(word +5 >> 32) & 0xff`).
+/// For each query `q` in `0..new_count`, writes the **lowest** matching index `< before` into
+/// `out_pos[q]`, or `u32::MAX` on miss. Returns number of queries processed.
+@c_fn("victory_blood_rf2_pending_match_samples", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_rf2_pending_match_samples(
+    slots_u64: [u64],
+    before: u64,
+    new_u64: [u64],
+    new_count: u64,
+    mut out_pos: [u32],
+) -> u32 {
+    let nc = if new_count < out_pos.len() { new_count } else { out_pos.len() }
+    if nc == 0u64 {
+        return 0u32
+    }
+    if before == 0u64 || before > 0xffff_fffeu64 || slots_u64.len() < before * 6u64 || new_u64.len() < nc * 6u64 {
+        let z: u64 = 0u64
+        while z < nc && z < out_pos.len() {
+            out_pos[z] = RF2_MISS
+            z += 1u64
+        }
+        return nc.to_u32()
+    }
+    let slots_len = slots_u64.len()
+    let q: u64 = 0u64
+    while q + 4u64 <= nc {
+        let qb = q * 6u64
+        if qb + 23u64 >= new_u64.len() || q + 3u64 >= out_pos.len() {
+            break
+        }
+        let q0_at = new_u64[qb]
+        let q1_at = new_u64[qb + 6u64]
+        let q2_at = new_u64[qb + 12u64]
+        let q3_at = new_u64[qb + 18u64]
+        let q0_rt = (new_u64[qb + 5u64] >> 32) & 0xffu64
+        let q1_rt = (new_u64[qb + 11u64] >> 32) & 0xffu64
+        let q2_rt = (new_u64[qb + 17u64] >> 32) & 0xffu64
+        let q3_rt = (new_u64[qb + 23u64] >> 32) & 0xffu64
+        let vq0 = std.simd.u64x4.splat(q0_at)
+        let vq1 = std.simd.u64x4.splat(q1_at)
+        let vq2 = std.simd.u64x4.splat(q2_at)
+        let vq3 = std.simd.u64x4.splat(q3_at)
+        let f0: u32 = RF2_MISS
+        let f1: u32 = RF2_MISS
+        let f2: u32 = RF2_MISS
+        let f3: u32 = RF2_MISS
+        let rem: u32 = 15u32
+        let s: u64 = 0u64
+        while s + 4u64 <= before && rem != 0u32 {
+            let sb = s * 6u64
+            if sb + 23u64 >= slots_len {
+                break
+            }
+            let vs = std.simd.u64x4.from_array([
+                slots_u64[sb],
+                slots_u64[sb + 6u64],
+                slots_u64[sb + 12u64],
+                slots_u64[sb + 18u64],
+            ])
+            let e0 = vs == vq0
+            let e1 = vs == vq1
+            let e2 = vs == vq2
+            let e3 = vs == vq3
+            let any_hit = (e0 | e1) | (e2 | e3)
+            if std.simd.boolx4.any(any_hit) {
+                if (rem & 1u32) != 0u32 {
+                    let m = std.simd.boolx4.bitmask(e0)
+                    while m != 0u32 {
+                        let lane = m.trailing_zeros().to_u64()
+                        m = m & (m - 1u32)
+                        let ri = sb + lane * 6u64 + 5u64
+                        if ri < slots_len && ((slots_u64[ri] >> 32) & 0xffu64) == q0_rt {
+                            f0 = (s + lane).to_u32()
+                            rem = rem & 14u32
+                            break
+                        }
+                    }
+                }
+                if (rem & 2u32) != 0u32 {
+                    let m = std.simd.boolx4.bitmask(e1)
+                    while m != 0u32 {
+                        let lane = m.trailing_zeros().to_u64()
+                        m = m & (m - 1u32)
+                        let ri = sb + lane * 6u64 + 5u64
+                        if ri < slots_len && ((slots_u64[ri] >> 32) & 0xffu64) == q1_rt {
+                            f1 = (s + lane).to_u32()
+                            rem = rem & 13u32
+                            break
+                        }
+                    }
+                }
+                if (rem & 4u32) != 0u32 {
+                    let m = std.simd.boolx4.bitmask(e2)
+                    while m != 0u32 {
+                        let lane = m.trailing_zeros().to_u64()
+                        m = m & (m - 1u32)
+                        let ri = sb + lane * 6u64 + 5u64
+                        if ri < slots_len && ((slots_u64[ri] >> 32) & 0xffu64) == q2_rt {
+                            f2 = (s + lane).to_u32()
+                            rem = rem & 11u32
+                            break
+                        }
+                    }
+                }
+                if (rem & 8u32) != 0u32 {
+                    let m = std.simd.boolx4.bitmask(e3)
+                    while m != 0u32 {
+                        let lane = m.trailing_zeros().to_u64()
+                        m = m & (m - 1u32)
+                        let ri = sb + lane * 6u64 + 5u64
+                        if ri < slots_len && ((slots_u64[ri] >> 32) & 0xffu64) == q3_rt {
+                            f3 = (s + lane).to_u32()
+                            rem = rem & 7u32
+                            break
+                        }
+                    }
+                }
+            }
+            s += 4u64
+        }
+        while s < before && rem != 0u32 {
+            let sb = s * 6u64
+            if sb + 5u64 >= slots_len {
+                break
+            }
+            let sat = slots_u64[sb]
+            let srt = (slots_u64[sb + 5u64] >> 32) & 0xffu64
+            if (rem & 1u32) != 0u32 && sat == q0_at && srt == q0_rt {
+                f0 = s.to_u32()
+                rem = rem & 14u32
+            }
+            if (rem & 2u32) != 0u32 && sat == q1_at && srt == q1_rt {
+                f1 = s.to_u32()
+                rem = rem & 13u32
+            }
+            if (rem & 4u32) != 0u32 && sat == q2_at && srt == q2_rt {
+                f2 = s.to_u32()
+                rem = rem & 11u32
+            }
+            if (rem & 8u32) != 0u32 && sat == q3_at && srt == q3_rt {
+                f3 = s.to_u32()
+                rem = rem & 7u32
+            }
+            s += 1u64
+        }
+        out_pos[q] = f0
+        out_pos[q + 1u64] = f1
+        out_pos[q + 2u64] = f2
+        out_pos[q + 3u64] = f3
+        q += 4u64
+    }
+    while q < nc {
+        let qb = q * 6u64
+        if qb + 5u64 >= new_u64.len() || q >= out_pos.len() {
+            break
+        }
+        let q_at = new_u64[qb]
+        let q_rt = (new_u64[qb + 5u64] >> 32) & 0xffu64
+        let vq = std.simd.u64x4.splat(q_at)
+        let found: u32 = RF2_MISS
+        let s: u64 = 0u64
+        while s + 4u64 <= before && found == RF2_MISS {
+            let sb = s * 6u64
+            if sb + 23u64 >= slots_len {
+                break
+            }
+            let vs = std.simd.u64x4.from_array([
+                slots_u64[sb],
+                slots_u64[sb + 6u64],
+                slots_u64[sb + 12u64],
+                slots_u64[sb + 18u64],
+            ])
+            let m = std.simd.boolx4.bitmask(vs == vq)
+            while m != 0u32 {
+                let lane = m.trailing_zeros().to_u64()
+                m = m & (m - 1u32)
+                let ri = sb + lane * 6u64 + 5u64
+                if ri < slots_len && ((slots_u64[ri] >> 32) & 0xffu64) == q_rt {
+                    found = (s + lane).to_u32()
+                    break
+                }
+            }
+            s += 4u64
+        }
+        while s < before && found == RF2_MISS {
+            let sb = s * 6u64
+            if sb + 5u64 >= slots_len {
+                break
+            }
+            if slots_u64[sb] == q_at && ((slots_u64[sb + 5u64] >> 32) & 0xffu64) == q_rt {
+                found = s.to_u32()
+                break
+            }
+            s += 1u64
+        }
+        out_pos[q] = found
+        q += 1u64
+    }
+    nc.to_u32()
+}
+
+/// Padding-masked AVX2 equality check for two slices of `count` `(u32, u64)` root words
+/// (16 bytes each = `count * 2` `u64`s).
+/// `slot_first != 0`: `[slot_u32 (low 32b), value_u64]`.
+/// `slot_first == 0`: `[value_u64, slot_u32 (low 32b)]`.
+/// Returns `1` if equal, `0` otherwise.
+@c_fn("victory_blood_rf2_pairs_eq", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_rf2_pairs_eq(
+    a: [u64],
+    b: [u64],
+    count: u64,
+    slot_first: u32,
+) -> u32 {
+    let words = count * 2u64
+    if count == 0u64 {
+        return 1u32
+    }
+    if a.len() < words || b.len() < words {
+        return 0u32
+    }
+    let zero = std.simd.u64x4.splat(0u64)
+    let lo_mask = 0x0000_0000_ffff_ffffu64
+    let hi_mask = 0xffff_ffff_ffff_ffffu64
+    let sf = slot_first != 0u32
+    let vmask = if sf {
+        std.simd.u64x4.from_array([lo_mask, hi_mask, lo_mask, hi_mask])
+    } else {
+        std.simd.u64x4.from_array([hi_mask, lo_mask, hi_mask, lo_mask])
+    }
+    let i: u64 = 0u64
+    while i + 4u64 <= words {
+        let va = std.simd.u64x4.load_slice(a, i)
+        let vb = std.simd.u64x4.load_slice(b, i)
+        if std.simd.boolx4.any(((va ^ vb) & vmask) != zero) {
+            return 0u32
+        }
+        i += 4u64
+    }
+    if i + 2u64 <= words {
+        if sf {
+            if ((a[i] ^ b[i]) & lo_mask) != 0u64 || a[i + 1u64] != b[i + 1u64] {
+                return 0u32
+            }
+        } else {
+            if a[i] != b[i] || ((a[i + 1u64] ^ b[i + 1u64]) & lo_mask) != 0u64 {
+                return 0u32
+            }
+        }
+    }
+    1u32
+}

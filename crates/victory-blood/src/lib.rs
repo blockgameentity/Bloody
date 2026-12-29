@@ -58,6 +58,7 @@ pub mod hooks_fast;
 pub mod record_fast;
 pub mod taint_fast;
 pub mod stream_dsp;
+pub mod roots_flush_v2;
 
 pub use tile_fast::tile_fast;
 

@@ -197,6 +197,59 @@ pub(super) fn after_flush_with(
             let known = if filter.watched { max } else { 128 };
             let slots = max.min(count.unwrap_or(known)).min(256);
             let marks = by_table.then(|| trace_tables::marks(base, slots, most, &watch));
+            if marks.is_none()
+                && !filter.trace
+                && slots >= 16
+                && (base as usize).is_multiple_of(4)
+                && victory_blood::roots_flush_v2::enabled()
+                && ((filter.watched && most <= u64::from(u32::MAX))
+                    || (!filter.watched && filter.bytes <= u64::from(u32::MAX)))
+            {
+                // SAFETY: `max_slots_at(base)` guarantees `slots * 32` readable bytes and 4 B aligned.
+                let table = unsafe { std::slice::from_raw_parts(base as *const u32, (slots * 8) as usize) };
+                let (cands, zero_tag) = if filter.watched {
+                    if look.is_some() {
+                        let (sm, zm, _, _) = victory_blood::roots_flush_v2::desc_size_and_tag_mask(
+                            table,
+                            slots as usize,
+                            most as u32,
+                            VIEW_TAG,
+                        );
+                        (sm, Some(zm))
+                    } else {
+                        let (sm, _) = victory_blood::roots_flush_v2::desc_size_mask(
+                            table,
+                            slots as usize,
+                            most as u32,
+                        );
+                        (sm, None)
+                    }
+                } else {
+                    let (em, _) = victory_blood::roots_flush_v2::desc_exact_mask(
+                        table,
+                        slots as usize,
+                        filter.bytes as u32,
+                    );
+                    (em, None)
+                };
+                let ctx = SlotCtx { filter, id, root, base, count, offset, published, compiled, hash: &hash, slice, watch: &watch, resolve };
+                for slot in trace_tables::slots(cands) {
+                    check_slot(&ctx, slot, new);
+                }
+                if let Some(zm) = zero_tag {
+                    for slot in trace_tables::slots(zm) {
+                        let w = (slot * 8) as usize;
+                        if trace_once::open([table[w], table[w + 1], table[w + 2]], 0, |at, len| watch.holds(at, len)) {
+                            open = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(look) = look.filter(|_| !open) {
+                    trace_once::done(look);
+                }
+                continue;
+            }
             let every = if marks.is_some() { 0 } else { slots };
             for slot in marks.into_iter().flat_map(trace_tables::slots).chain(0..every) {
                 let at = base + slot * 32;
@@ -245,6 +298,63 @@ pub(super) fn after_flush_with(
             }
         }
     });
+}
+
+pub(in crate::list::roots) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+struct SlotCtx<'a> {
+    filter: &'a Filter,
+    id: usize,
+    root: u32,
+    base: u64,
+    count: Option<u64>,
+    offset: Option<u32>,
+    published: bool,
+    compiled: bool,
+    hash: &'a str,
+    slice: Option<Slice>,
+    watch: &'a counters::Watch,
+    resolve: fn([u32; 3]) -> Option<(u64, u64)>,
+}
+
+fn check_slot(ctx: &SlotCtx<'_>, slot: u64, new: &mut Vec<Sample>) {
+    let at = ctx.base + slot * 32;
+    // SAFETY: max_slots_at limits the scan to complete readable slots.
+    let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+    let size = u64::from(words[3]);
+    let Some((host, len)) = (ctx.resolve)([words[0], words[1], words[2]]) else { return };
+    let wanted = if ctx.filter.watched { ctx.watch.holds(host, len) } else { len == ctx.filter.bytes };
+    if !wanted || host < 0x10000 {
+        return;
+    }
+    let len = if ctx.filter.watched && size < len && ctx.watch.holds_large(host, len) { size } else { len };
+    if ctx.filter.watched && (len != size || ctx.slice.is_none()) {
+        CUT.fetch_add(1, Relaxed);
+        counters::lost(Some((host, len)));
+        return;
+    }
+    let stamped = u64::from(words[4]) | (u64::from(words[5]) << 32);
+    if ctx.slice.is_some() {
+        new.push(Sample { at, host, len, stamped, record: [words[0], words[1], words[2]], root: false });
+    }
+    if !ctx.filter.trace {
+        return;
+    }
+    let current = crate::resource::device_address_for(host, len);
+    let shadow = crate::phys::vram_shadow::serves(host, len);
+    tracing::info!(
+        "table-stamp|{}|frame={}|list={:#x}|offset={:?}|published={}|compiled={}|root={}|slot={slot}|count={:?}|at={at:#x}|host={host:#x}+{len}|size={}|stamp={stamped:#x}|current={current:#x}|shadow={shadow}|match={}",
+        ctx.hash,
+        crate::frame::current(),
+        ctx.id,
+        ctx.offset,
+        ctx.published,
+        ctx.compiled,
+        ctx.root,
+        ctx.count,
+        words[3],
+        stamped == current
+    );
 }
 
 static CUT: AtomicU64 = AtomicU64::new(0);

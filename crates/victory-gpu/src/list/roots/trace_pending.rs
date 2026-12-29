@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(super) type Slice = (u32, u64);
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(in crate::list::roots) struct Sample {
     pub(in crate::list::roots) at: u64,
@@ -18,6 +19,14 @@ pub(in crate::list::roots) struct Sample {
     /// A root pointer: `at` is its slot in the parameter slice.
     pub(in crate::list::roots) root: bool,
 }
+
+#[cfg(target_endian = "little")]
+const _: () = {
+    assert!(std::mem::size_of::<Sample>() == victory_blood::roots_flush_v2::RF2_SAMPLE_WORDS * 8);
+    assert!(std::mem::align_of::<Sample>() == 8);
+    assert!(std::mem::offset_of!(Sample, at) == 0);
+    assert!(std::mem::offset_of!(Sample, root) == 44);
+};
 
 pub(in crate::list::roots) type Samples = rustc_hash::FxHashMap<Slice, Vec<Sample>>;
 pub(in crate::list::roots) static PENDING: std::sync::LazyLock<parking_lot::Mutex<Samples>> = std::sync::LazyLock::new(Default::default);
@@ -99,7 +108,40 @@ pub(in crate::list::roots) fn add_slice(pending: &mut Samples, key: Slice, new: 
         Entry::Occupied(mut e) => {
             let slots = e.get_mut();
             let before = slots.len();
-            if before >= 16 && before <= SAMPLES_MOST && new.len() >= 2 && victory_blood::record_fast::enabled() {
+            if cfg!(target_endian = "little")
+                && before >= 16
+                && before <= SAMPLES_MOST
+                && new.len() >= 2
+                && victory_blood::roots_flush_v2::enabled()
+            {
+                let mut pos_buf = [0u32; SAMPLES_MOST];
+                let mut base_i = 0usize;
+                for chunk in new.chunks(SAMPLES_MOST) {
+                    let n = chunk.len();
+                    // SAFETY: `Sample` layout is compile-time asserted on little-endian to match
+                    // stride-6 `u64` (`at` at +0, `root` byte at +44); slices are live & disjoint.
+                    unsafe {
+                        victory_blood::roots_flush_v2::pending_match_samples_raw(
+                            slots.as_ptr().cast::<u64>(),
+                            before,
+                            chunk.as_ptr().cast::<u64>(),
+                            n,
+                            &mut pos_buf[..n],
+                        );
+                    }
+                    for (j, &sample) in chunk.iter().enumerate() {
+                        let pos = pos_buf[j];
+                        if pos != victory_blood::roots_flush_v2::RF2_MISS {
+                            slots[pos as usize] = sample;
+                        } else if slots.len() < most {
+                            slots.push(sample);
+                        } else if dropped == Dropped::Nothing {
+                            dropped = Dropped::From(base_i + j);
+                        }
+                    }
+                    base_i += n;
+                }
+            } else if before >= 16 && before <= SAMPLES_MOST && new.len() >= 2 && victory_blood::record_fast::enabled() {
                 let mut ats = [0u64; SAMPLES_MOST];
                 let mut roots = [0u8; SAMPLES_MOST];
                 for (k, s) in slots[..before].iter().enumerate() {
@@ -275,6 +317,32 @@ mod tests {
         assert_eq!(add(&mut p, (1, 1), many[1..].to_vec(), false), Dropped::From(SAMPLES_MOST - 1), "those that were there are replaced");
         assert_eq!(add(&mut p, (2, 1), many.clone(), true), Dropped::Nothing, "a move is under way");
         assert_eq!(p[&(2, 1)].len(), many.len());
+    }
+
+    #[test]
+    fn add_slice_matches_add_across_blood_rf2_batch_path() {
+        let mut p_ref = Samples::default();
+        let mut p_fast = Samples::default();
+        let base: Vec<Sample> = (0..40u64)
+            .map(|i| Sample { at: i * 32, host: 0x1000 + i, len: 64, stamped: 1, record: [1, 2, i as u32], root: i % 5 == 0 })
+            .collect();
+        let updates: Vec<Sample> = (0..18u64)
+            .map(|i| Sample {
+                at: if i < 10 { (i * 3) * 32 } else { 0x5000 + i * 32 },
+                host: 0x2000 + i,
+                len: 128,
+                stamped: 9,
+                record: [3, 4, i as u32],
+                root: (i * 3) % 5 == 0 && i != 3,
+            })
+            .collect();
+        assert_eq!(add(&mut p_ref, (7, 1), base.clone(), false), Dropped::Nothing);
+        assert_eq!(add_slice(&mut p_fast, (7, 1), &base, false), Dropped::Nothing);
+        assert_eq!(add(&mut p_ref, (7, 1), updates.clone(), false), Dropped::Nothing);
+        assert_eq!(add_slice(&mut p_fast, (7, 1), &updates, false), Dropped::Nothing);
+        let a: Vec<_> = p_ref[&(7, 1)].iter().map(|s| (s.at, s.host, s.stamped, s.root)).collect();
+        let b: Vec<_> = p_fast[&(7, 1)].iter().map(|s| (s.at, s.host, s.stamped, s.root)).collect();
+        assert_eq!(a, b);
     }
 
     /// `cargo nextest run -p victory-gpu --lib --release --run-ignored only bench_pending --no-capture`

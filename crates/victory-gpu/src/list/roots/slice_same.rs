@@ -54,7 +54,34 @@ impl Last {
 
     /// The offset to keep, when `words` are what was written for `key` and the slot still holds it.
     fn find(&self, key: Key, table: u64, words: &[(u32, u64)], lap_of: impl Fn(u32) -> u64) -> Option<u32> {
-        (self.key == key && self.table == table && self.words[..] == *words && lap_of(self.slice.0) == self.slice.1)
+        let eq = if cfg!(target_endian = "little")
+            && self.words.len() == words.len()
+            && words.len() >= 16
+            && std::mem::size_of::<(u32, u64)>() == 16
+            && std::mem::align_of::<(u32, u64)>() == 8
+            && victory_blood::roots_flush_v2::enabled()
+        {
+            let slot_off = std::mem::offset_of!((u32, u64), 0);
+            let val_off = std::mem::offset_of!((u32, u64), 1);
+            let slot_first = slot_off == 0 && val_off == 8;
+            if slot_first || (val_off == 0 && slot_off == 8) {
+                // SAFETY: layout of `(u32, u64)` is checked above (16 B, align 8, offsets (0,8) or
+                // (8,0)), both slices have equal length `words.len()`, and Blood masks padding bytes.
+                unsafe {
+                    victory_blood::roots_flush_v2::pairs_eq_raw(
+                        self.words.as_ptr().cast::<u64>(),
+                        words.as_ptr().cast::<u64>(),
+                        words.len(),
+                        slot_first,
+                    )
+                }
+            } else {
+                self.words[..] == *words
+            }
+        } else {
+            self.words[..] == *words
+        };
+        (self.key == key && self.table == table && eq && lap_of(self.slice.0) == self.slice.1)
             .then_some(self.at)
     }
 
