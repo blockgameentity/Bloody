@@ -202,6 +202,7 @@ fn finish_with(
     super::rt_gi_slim::apply(&mut spirv);
     super::rtgi_loop_slim::apply(&mut spirv);
     super::scattering_slim::apply(stage, &mut spirv);
+    super::tiled_taa_slim::apply(stage, &mut spirv);
     super::mesh_gbuf_4k_slim::apply(stage, &mut spirv, protected);
     super::bvh_skin_slim::apply(&mut spirv);
     super::hair_sim_slim::apply(stage, &mut spirv);
