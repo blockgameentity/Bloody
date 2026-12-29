@@ -220,6 +220,10 @@ fn dr7_mask(i: usize) -> u64 {
     (0b11 << (2 * i)) | (0b1111 << (16 + 4 * i))
 }
 
+/// `GetThreadContext` / `SetThreadContext` require a 16-byte aligned `CONTEXT` on x86_64.
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
 /// Puts `addr` in Dr`i` of thread `tid` (`Some`) or clears it (`None`).
 fn set_debug_register(tid: u32, i: usize, setting: Option<(u64, u64)>) -> Result<(), String> {
     // SAFETY: opens a thread of our own process.
@@ -233,15 +237,16 @@ fn set_debug_register(tid: u32, i: usize, setting: Option<(u64, u64)>) -> Result
     if thread.is_null() {
         return Err(format!("OpenThread: {}", std::io::Error::last_os_error()));
     }
-    // SAFETY: a zeroed CONTEXT is valid; it is read and written only while
+    // SAFETY: a zeroed CONTEXT is valid and 16-byte aligned; it is read and written only while
     // the thread is suspended, and a suspend that fails changes nothing.
     let result = unsafe {
-        let mut context: CONTEXT = std::mem::zeroed();
+        let mut aligned: AlignedContext = std::mem::zeroed();
+        let context = &mut aligned.0;
         context.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
         let failed = |what: &str| Err(format!("{what}: {}", std::io::Error::last_os_error()));
         let result = if SuspendThread(thread) == u32::MAX {
             failed("SuspendThread")
-        } else if GetThreadContext(thread, &mut context) == 0 {
+        } else if GetThreadContext(thread, context) == 0 {
             failed("GetThreadContext")
         } else {
             match setting {
@@ -256,7 +261,7 @@ fn set_debug_register(tid: u32, i: usize, setting: Option<(u64, u64)>) -> Result
                 }
                 None => context.Dr7 &= !dr7_mask(i),
             }
-            if SetThreadContext(thread, &context) == 0 {
+            if SetThreadContext(thread, context) == 0 {
                 failed("SetThreadContext")
             } else {
                 Ok(())
