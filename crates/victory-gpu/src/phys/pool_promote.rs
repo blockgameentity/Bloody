@@ -132,7 +132,8 @@ pub(crate) fn skip_late_penalty_for(on: bool, start: u64, len: u64, min_bytes: u
 }
 
 pub(crate) fn skip_late_penalty(start: u64, len: u64, max_bytes: u64) -> bool {
-    if !enabled() || !qualifies(start, len, min_bytes(), max_bytes, crate::devmem::pool::contains_range(start, len)) {
+    let min = cooling_slim_v2::effective_pool_min_bytes(min_bytes());
+    if !enabled() || !qualifies(start, len, min, max_bytes, crate::devmem::pool::contains_range(start, len)) {
         return false;
     }
     C_LATE_SKIPPED.fetch_add(1, Relaxed);
@@ -143,7 +144,8 @@ pub(crate) fn skip_late_penalty(start: u64, len: u64, max_bytes: u64) -> bool {
 /// `VICTORY_TILE_POOL_FAST=1` when the first attempt did not settle/create) and queued as priority
 /// in `batch::in_turn`. Returns `true` when `delay_ms` may be skipped for this ripe pool buffer.
 pub(crate) fn fast_track(start: u64, len: u64, max_bytes: u64) -> bool {
-    if !enabled() || !qualifies(start, len, min_bytes(), max_bytes, crate::devmem::pool::contains_range(start, len)) {
+    let min = cooling_slim_v2::effective_pool_min_bytes(min_bytes());
+    if !enabled() || !qualifies(start, len, min, max_bytes, crate::devmem::pool::contains_range(start, len)) {
         return false;
     }
     let pool_fast = crate::phys::vram_tiles::pool_fast::enabled();
@@ -192,8 +194,9 @@ pub(crate) fn fast_track(start: u64, len: u64, max_bytes: u64) -> bool {
 }
 
 /// Whether `(start, len)` is a fast-tracked pool buffer awaiting batch shadow creation.
-/// Under `VICTORY_COOLING_SLIM_V2=1` (with `pcie_slim_v3` off), giant pool buffers (`>= 12 MiB`)
-/// take priority ahead of tiny buffers so 24–48 MiB writers move in Batch #1.
+/// Under `VICTORY_COOLING_SLIM_V2=1` (with `pcie_slim_v3` off), only the highest occupied size
+/// tier (`>= 24 MiB` Mega > `>= 12 MiB` Giant > `>= 4 MiB` Large > `< 4 MiB` Small) reports
+/// priority so 24–48 MiB writers move in Batch #1 ahead of smaller pool buffers.
 #[inline]
 pub(crate) fn is_priority(start: u64, len: u64) -> bool {
     if !PRIORITY_NONEMPTY.load(Acquire) {
@@ -205,10 +208,14 @@ pub(crate) fn is_priority(start: u64, len: u64) -> bool {
     if !prio.contains(&(start, len)) {
         return false;
     }
-    let has_giant = slim && !v3 && prio.iter().any(|&(_, l)| l >= cooling_slim_v2::GIANT_POOL_BYTES);
-    let allow = cooling_slim_v2::giant_priority_filter(slim, v3, has_giant, len);
-    if slim && !v3 && has_giant {
-        cooling_slim_v2::note_pool_priority_decision(len >= cooling_slim_v2::GIANT_POOL_BYTES, !allow);
+    let max_tier = if slim && !v3 {
+        prio.iter().map(|&(_, l)| cooling_slim_v2::pool_priority_tier(l)).max().unwrap_or(0)
+    } else {
+        0
+    };
+    let allow = cooling_slim_v2::tiered_priority_filter(slim, v3, max_tier, len);
+    if slim && !v3 && max_tier != 0 {
+        cooling_slim_v2::note_pool_priority_decision(cooling_slim_v2::pool_priority_tier(len), !allow);
     }
     allow
 }

@@ -1,4 +1,6 @@
 use super::*;
+use victory_devmem::GRANULE;
+use victory_devmem::vram_tiles::{PageKey, TileRegistry};
 
 #[test]
 fn switch_parser_accepts_only_explicit_truthy_values() {
@@ -22,10 +24,10 @@ fn collateral_and_until_caps_preserve_cause_holds_and_never_shorten_when_off() {
     assert_eq!(cap_collateral_with(true, 500, 100), (100 + COLLATERAL_CAP_FRAMES, 500 - (100 + COLLATERAL_CAP_FRAMES)));
     assert_eq!(cap_collateral_with(true, 120, 100), (120, 0));
 
-    // Until cap never cuts below cause_hold and caps excess to EXTRA_HOLD_CAP (grid-aligned to 16).
+    // Until cap never cuts below cause_hold and caps excess to EXTRA_HOLD_CAP=16 (grid-aligned to 16).
     assert_eq!(cap_until_with(false, 900, 100), (900, 0));
-    assert_eq!(cap_until_with(true, 900, 100), (144, 756)); // (100 + 32) rounded up to 16 = 144
-    assert_eq!(cap_until_with(true, 900, 700), (736, 164)); // (700 + 32) rounded up to 16 = 736
+    assert_eq!(cap_until_with(true, 900, 100), (128, 772)); // (100 + 16) rounded up to 16 = 128
+    assert_eq!(cap_until_with(true, 900, 700), (720, 180)); // (700 + 16) rounded up to 16 = 720
     assert_eq!(cap_until_with(true, 500, 700), (700, 0), "never shortens below cause_hold");
 }
 
@@ -39,14 +41,20 @@ fn join_limits_break_collateral_domino_chains_and_bound_root_fanout() {
 }
 
 #[test]
-fn giant_pool_priority_filter_moves_large_buffers_ahead_of_tiny_ones() {
-    assert!(giant_priority_filter(false, false, true, 160));
-    assert!(giant_priority_filter(true, true, true, 160), "pcie_slim_v3 already sorts largest-first");
-    assert!(giant_priority_filter(true, false, false, 160), "no giant pending: small buffers keep prio");
-    assert!(!giant_priority_filter(true, false, true, 160));
-    assert!(!giant_priority_filter(true, false, true, 4 << 20));
-    assert!(giant_priority_filter(true, false, true, 24 << 20));
-    assert!(giant_priority_filter(true, false, true, 48 << 20));
+fn tiered_pool_priority_filter_moves_mega_buffers_ahead_of_giant_and_small() {
+    assert!(tiered_priority_filter(false, false, 3, 160));
+    assert!(tiered_priority_filter(true, true, 3, 160), "pcie_slim_v3 already sorts largest-first");
+    assert!(tiered_priority_filter(true, false, 0, 160), "tier 0: small buffers keep prio");
+    // When a 24-48 MiB mega buffer is pending (max_tier = 3), 12-20 MiB and smaller defer.
+    assert!(!tiered_priority_filter(true, false, 3, 160));
+    assert!(!tiered_priority_filter(true, false, 3, 4 << 20));
+    assert!(!tiered_priority_filter(true, false, 3, 16 << 20));
+    assert!(tiered_priority_filter(true, false, 3, 24 << 20));
+    assert!(tiered_priority_filter(true, false, 3, 36 << 20));
+    assert!(tiered_priority_filter(true, false, 3, 48 << 20));
+    // Once mega finishes (max_tier = 2), 12-20 MiB run ahead of 4-11 MiB and < 4 MiB.
+    assert!(!tiered_priority_filter(true, false, 2, 8 << 20));
+    assert!(tiered_priority_filter(true, false, 2, 16 << 20));
 }
 
 #[test]
@@ -144,18 +152,26 @@ fn telemetry_exports_cooling_slim_v2_namespace() {
     counts(&mut out);
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.on"));
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_released"));
+    assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_released_bytes"));
+    assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_changed_pinned"));
+    assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_changed_evicted"));
+    assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_cursor_wraps"));
+    assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.pool_mega_prioritized"));
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.pool_giant_prioritized"));
     assert!(out.iter().all(|(k, _)| k.starts_with("vram_tiles.cooling_slim_v2.")));
 }
 
 #[test]
-fn pool_promote_prioritizes_giant_buffers_when_cooling_slim_v2_is_on() {
+fn pool_promote_tiers_mega_giant_large_and_sub_mib_buffers() {
     let _serial = crate::test_serial::lock();
     super::super::test_reset();
-    let giant = 0x70_7384_0000u64;
-    let giant_len = 24 << 20;
+    let mega = 0x70_5f8f_0000u64;
+    let mega_len = 48 << 20;
+    let giant = 0x70_5b4f_0000u64;
+    let giant_len = 16 << 20;
     let small = 0x70_5b4e_0000u64;
-    let small_len = 2 << 20;
+    let small_len = 64 << 10;
+    crate::devmem::pool::reserved(mega, mega_len, 0x2404, 0x23);
     crate::devmem::pool::reserved(giant, giant_len, 0x2404, 0x23);
     crate::devmem::pool::reserved(small, small_len, 0x2404, 0x23);
 
@@ -163,20 +179,136 @@ fn pool_promote_prioritizes_giant_buffers_when_cooling_slim_v2_is_on() {
     crate::phys::pcie_slim_v3::set_test_override(Some(false));
     set_test_override(Some(true));
 
-    assert!(super::super::fast_track(small, small_len, 64 << 20));
+    assert!(super::super::fast_track(small, small_len, 64 << 20), "64 KiB aligned pool buffer qualifies");
     assert!(super::super::fast_track(giant, giant_len, 64 << 20));
-    assert!(super::super::is_priority(giant, giant_len), "24 MiB giant must keep priority");
-    assert!(!super::super::is_priority(small, small_len), "2 MiB buffer must wait behind giant");
+    assert!(super::super::fast_track(mega, mega_len, 64 << 20));
+    assert!(super::super::is_priority(mega, mega_len), "48 MiB mega buffer must lead Batch #1");
+    assert!(!super::super::is_priority(giant, giant_len), "16 MiB waits behind 48 MiB");
+    assert!(!super::super::is_priority(small, small_len), "64 KiB waits behind 48 MiB");
+
+    super::super::finish_priority(mega, mega_len, true);
+    assert!(super::super::is_priority(giant, giant_len), "once mega finishes, 16 MiB leads");
+    assert!(!super::super::is_priority(small, small_len), "64 KiB still waits behind 16 MiB");
 
     super::super::finish_priority(giant, giant_len, true);
-    assert!(super::super::is_priority(small, small_len), "once giant finishes, small gets priority back");
+    assert!(super::super::is_priority(small, small_len), "once giant finishes, 64 KiB gets priority");
 
     set_test_override(None);
     crate::phys::pcie_slim_v3::set_test_override(None);
     super::super::set_test_override(None);
     crate::devmem::pool::released(small);
     crate::devmem::pool::released(giant);
+    crate::devmem::pool::released(mega);
     super::super::test_reset();
+}
+
+#[test]
+fn rotating_probe_cursor_sweeps_past_front_slice_and_changed_evicts_under_pressure() {
+    let mut book = ProbeBook::default();
+    let base_va = 0x73_0000_0000u64;
+    let page_a = vec![0x11u8; GRANULE as usize];
+    let mut page_b = page_a.clone();
+    page_b[0] = 0x22;
+    let da = SubpageDigest::of_page(&page_a);
+    let db = SubpageDigest::of_page(&page_b);
+
+    // Fill with 1200 old changed entries and 848 clean entries (at PROBE_SLOTS=2048).
+    for i in 0..1200u64 {
+        let k = (0x50, i);
+        assert_eq!(book.observe(k, base_va + i * GRANULE, da, 100), ProbeVerdict::Pending);
+        assert_eq!(book.observe(k, base_va + i * GRANULE, db, 108), ProbeVerdict::Changed(1));
+    }
+    for i in 1200..(PROBE_SLOTS as u64) {
+        let k = (0x50, i);
+        assert_eq!(book.observe(k, base_va + i * GRANULE, da, 180), ProbeVerdict::Pending);
+    }
+    assert_eq!(book.entries.len(), PROBE_SLOTS);
+    assert_eq!(book.changed_count(), 1200);
+
+    // Inserting a new clean page at frame 200 evicts aged changed entries (> 64 frames old)
+    // instead of silently dropping the clean candidate.
+    let k_new = (0x50, 9999);
+    assert_eq!(book.observe(k_new, base_va + 9999 * GRANULE, da, 200), ProbeVerdict::Pending);
+    assert!(book.entries.contains_key(&k_new));
+    assert_eq!(book.changed_count(), 0);
+
+    // Verify rotating cursor visits held_vas past the first batch without getting stuck at index 0.
+    let held: Vec<u64> = (0..600u64).map(|i| 0x74_0000_0000 + i * GRANULE).collect();
+    let key_at = |va: u64| Some((0x74, (va - 0x74_0000_0000) / GRANULE));
+    let (c1, cur1, wrap1) = probe::select_candidates(None, 200, &held, 0, PROBE_BATCH, 128, &key_at);
+    assert_eq!(c1.len(), PROBE_BATCH);
+    assert_eq!(cur1, PROBE_BATCH);
+    assert!(!wrap1);
+    let (c2, cur2, wrap2) = probe::select_candidates(None, 200, &held, cur1, PROBE_BATCH, 128, &key_at);
+    assert_eq!(c2[0].1, held[PROBE_BATCH]);
+    assert_eq!(cur2, PROBE_BATCH * 2);
+    assert!(!wrap2);
+    let (_c3, cur3, wrap3) = probe::select_candidates(None, 200, &held, cur2, PROBE_BATCH, 128, &key_at);
+    assert!(wrap3);
+    assert!(cur3 < 600);
+}
+
+#[test]
+fn cooling_hold_time_model_shrinks_collateral_and_releases_clean_cohort_in_two_ticks() {
+    // Model 512 quarantined collateral pages across 2 ticks (~18 frames/tick) at 18 fps.
+    let mut reg: TileRegistry<u32> = TileRegistry::default();
+    let base_va = 0x73_5000_0000u64;
+    let total = 256u64;
+    let keys: Vec<PageKey> = (0..total).map(|i| (0x88, i)).collect();
+    let held_vas: Vec<u64> = (0..total).map(|i| base_va + i * GRANULE).collect();
+    let legacy_until = cap_collateral_with(false, 100 + 600, 100).0;
+    let slim_until = cap_collateral_with(true, 100 + 600, 100).0;
+    assert_eq!(legacy_until, 700);
+    assert_eq!(slim_until, 100 + COLLATERAL_CAP_FRAMES);
+    assert!(slim_until - 100 <= 24, "collateral hold capped at 24 frames (vs 48 before)");
+
+    reg.quarantine_pages(&keys, 100 + 600, 100, 100, 1024);
+    let key_at = |va: u64| Some((0x88, (va - base_va) / GRANULE));
+    let clean = SubpageDigest::of_page(&vec![0x5Au8; GRANULE as usize]);
+    let reg_cell = std::cell::RefCell::new(reg);
+
+    // Tick 1 (frame 100): registers all 256 pages in one PROBE_BATCH=256.
+    let r1 = probe_and_release_with(
+        100,
+        &held_vas,
+        key_at,
+        |cands| {
+            let r = reg_cell.borrow();
+            cands.iter().copied().filter(|&(k, _)| may_probe_release(&r, k, 100)).collect()
+        },
+        |_va, _buf| Some(clean),
+        |ks| {
+            let mut r = reg_cell.borrow_mut();
+            ks.iter().filter(|&&k| may_probe_release(&r, k, 100) && r.shorten_quarantine(k, 0, 100)).count() as u64
+        },
+    );
+    assert!(!r1);
+
+    // Tick 2 (frame 118, +18 frames): releases 128 pages (PROBE_VERIFY_CAP) immediately;
+    // Tick 3 (frame 136): releases the remaining 128 pages -> 100% freed!
+    for now in [118u64, 136u64] {
+        let released = probe_and_release_with(
+            now,
+            &held_vas,
+            key_at,
+            |cands| {
+                let r = reg_cell.borrow();
+                cands.iter().copied().filter(|&(k, _)| may_probe_release(&r, k, now)).collect()
+            },
+            |_va, _buf| Some(clean),
+            |ks| {
+                let mut r = reg_cell.borrow_mut();
+                ks.iter().filter(|&&k| may_probe_release(&r, k, now) && r.shorten_quarantine(k, 0, now)).count() as u64
+            },
+        );
+        assert!(released);
+    }
+    let r = reg_cell.borrow();
+    let still_held = keys.iter().filter(|&&k| r.is_host_or_cooling(k, 136)).count();
+    assert_eq!(still_held, 0, "all 256 unchanged collateral pages released within 2 ticks");
+    if let Some(b) = PROBE_BOOK.lock().as_mut() {
+        b.drop_keys(&keys);
+    }
 }
 
 #[test]

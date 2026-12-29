@@ -31,12 +31,22 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::{A
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 
+#[path = "args_split_tracker.rs"]
+mod tracker;
+#[allow(unused_imports)]
+pub(crate) use tracker::{GranuleSplit, subpage_mask_in_granule};
+use tracker::Tracker;
+
 /// 64 KiB granule size used for page-mate classification.
 pub(crate) const GRANULE: u64 = 64 << 10;
-/// Maximum tracked exact indirect-argument byte spans.
-const MAX_RANGES: usize = 4096;
-/// Stale tracked indirect-argument span expiry (ms).
-const KEEP_MS: u64 = 30_000;
+/// 4 KiB sub-page granularity inside a 64 KiB granule (16 sub-pages per granule).
+pub(crate) const SUBPAGE_BYTES: u64 = 4096;
+/// Maximum tracked exact indirect-argument byte spans (`3,990/4,096` saturated in `r200-w8-shaders-14`).
+const MAX_RANGES: usize = 8192;
+/// Stale tracked indirect-argument span expiry (ms), aligned with `args.rs::KEEP_MS`.
+const KEEP_MS: u64 = 10_000;
+/// Minimum interval (ms) between opportunistic stale-entry sweeps.
+const PRUNE_EVERY_MS: u64 = 2_000;
 /// Maximum shadow IDs tracked in the per-shadow edge-echo skip map.
 const MAX_ECHO_SHADOWS: usize = 2048;
 
@@ -68,111 +78,13 @@ pub(crate) enum Overlap {
     ExactArgs,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ArgsRange {
-    start: u64,
-    end: u64,
-    last_ms: u64,
-    cpu_touched: bool,
-}
-
-#[derive(Default)]
-struct Tracker {
-    ranges: Vec<ArgsRange>,
-}
-
-impl Tracker {
-    fn insert(&mut self, start: u64, end: u64, now_ms: u64) -> (bool, u64) {
-        if start >= end {
-            return (false, 0);
-        }
-        if let Some(r) = self.ranges.iter_mut().find(|r| r.start <= start && end <= r.end) {
-            r.last_ms = now_ms;
-            return (false, 0);
-        }
-        let mut evicted = 0u64;
-        if self.ranges.len() >= MAX_RANGES {
-            let before = self.ranges.len();
-            self.ranges.retain(|r| now_ms.saturating_sub(r.last_ms) <= KEEP_MS);
-            evicted += (before - self.ranges.len()) as u64;
-            if self.ranges.len() >= MAX_RANGES {
-                // Keep the most recent half so hot active args ranges remain classified.
-                let mut cutoff: Vec<u64> = self.ranges.iter().map(|r| r.last_ms).collect();
-                cutoff.sort_unstable();
-                let mid = cutoff[cutoff.len() / 2];
-                let before2 = self.ranges.len();
-                self.ranges.retain(|r| r.last_ms >= mid);
-                if self.ranges.len() >= MAX_RANGES {
-                    self.ranges.clear();
-                }
-                evicted += (before2 - self.ranges.len()) as u64;
-            }
-        }
-        // Coalesce only actually overlapping entries that are not yet CPU-touched.
-        if let Some(r) = self.ranges.iter_mut().find(|r| r.start < end && start < r.end && !r.cpu_touched) {
-            r.start = r.start.min(start);
-            r.end = r.end.max(end);
-            r.last_ms = r.last_ms.max(now_ms);
-            return (true, evicted);
-        }
-        self.ranges.push(ArgsRange { start, end, last_ms: now_ms, cpu_touched: false });
-        (true, evicted)
-    }
-
-    fn classify(&self, start: u64, end: u64) -> Overlap {
-        if start >= end || self.ranges.is_empty() {
-            return Overlap::Clear;
-        }
-        let lo_page = start / GRANULE;
-        let hi_page = end.saturating_sub(1) / GRANULE;
-        let mut mate = false;
-        for r in &self.ranges {
-            if r.start < end && start < r.end {
-                return Overlap::ExactArgs;
-            }
-            let r_lo = r.start / GRANULE;
-            let r_hi = r.end.saturating_sub(1) / GRANULE;
-            if r_lo <= hi_page && lo_page <= r_hi {
-                mate = true;
-            }
-        }
-        if mate { Overlap::PageMateDisjoint } else { Overlap::Clear }
-    }
-
-    fn is_gpu_only_args(&self, start: u64, end: u64, now_ms: u64) -> bool {
-        if start >= end || self.ranges.is_empty() {
-            return false;
-        }
-        let mut matched = false;
-        for r in &self.ranges {
-            if r.start < end && start < r.end && now_ms.saturating_sub(r.last_ms) <= KEEP_MS {
-                if r.cpu_touched {
-                    return false;
-                }
-                matched = true;
-            }
-        }
-        matched
-    }
-
-    fn mark_cpu_touched(&mut self, start: u64, end: u64) -> u64 {
-        let mut touched = 0u64;
-        for r in &mut self.ranges {
-            if r.start < end && start < r.end && !r.cpu_touched {
-                r.cpu_touched = true;
-                touched += 1;
-            }
-        }
-        touched
-    }
-}
-
-static TRACKER: RwLock<Tracker> = RwLock::new(Tracker { ranges: Vec::new() });
+static TRACKER: RwLock<Tracker> = RwLock::new(Tracker::new());
 static NONEMPTY: AtomicBool = AtomicBool::new(false);
 static ECHO_SKIPS: RwLock<Option<FxHashMap<u64, u64>>> = RwLock::new(None);
 static CALM_GIVEN_UP_STREAK: AtomicU32 = AtomicU32::new(0);
 
 static C_RANGES_NOTED: AtomicU64 = AtomicU64::new(0);
+static C_RANGES_EXPIRED: AtomicU64 = AtomicU64::new(0);
 static C_RANGES_EVICTED: AtomicU64 = AtomicU64::new(0);
 static C_CLASSIFY_CLEAR: AtomicU64 = AtomicU64::new(0);
 static C_CLASSIFY_MATE: AtomicU64 = AtomicU64::new(0);
@@ -241,20 +153,38 @@ pub(crate) fn note_args_range(address: u64, len: u64, now_ms: u64) {
         return;
     }
     let end = address.saturating_add(len);
-    if NONEMPTY.load(Acquire) {
-        let t = TRACKER.read();
-        if t.ranges.iter().any(|r| r.start <= address && end <= r.end && now_ms.saturating_sub(r.last_ms) <= 1000) {
-            return;
-        }
+    if NONEMPTY.load(Acquire) && TRACKER.read().contains_fresh(address, end, now_ms) {
+        return;
     }
-    let (added, evicted) = TRACKER.write().insert(address, end, now_ms);
+    let (added, expired, evicted) = TRACKER.write().insert(address, end, now_ms);
     NONEMPTY.store(true, Release);
     if added {
         C_RANGES_NOTED.fetch_add(1, Relaxed);
     }
+    if expired != 0 {
+        C_RANGES_EXPIRED.fetch_add(expired, Relaxed);
+    }
     if evicted != 0 {
         C_RANGES_EVICTED.fetch_add(evicted, Relaxed);
     }
+}
+
+/// Classifies `[start, start + len)` at 4 KiB sub-page granularity against tracked `indirect_args`.
+#[allow(dead_code)]
+pub(crate) fn classify_range_subpage(start: u64, len: u64) -> GranuleSplit {
+    if len == 0 || !NONEMPTY.load(Acquire) {
+        return GranuleSplit::Clear;
+    }
+    TRACKER.read().classify_granule(start, start.saturating_add(len))
+}
+
+/// Returns the 16-bit mask of 4 KiB sub-pages containing tracked `indirect_args` in `granule_va`.
+#[allow(dead_code)]
+pub(crate) fn args_subpage_mask(granule_va: u64) -> u16 {
+    if !NONEMPTY.load(Acquire) {
+        return 0;
+    }
+    TRACKER.read().subpage_mask(granule_va)
 }
 
 /// Classifies `[start, start + len)` against tracked exact `indirect_args` byte spans.
@@ -403,11 +333,18 @@ pub(crate) fn note_args_view_classification(overlaps: bool) {
 
 /// Exports `vram_shadow.args_split.*` counters.
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
-    let tracked = if NONEMPTY.load(Acquire) { TRACKER.read().ranges.len() as u64 } else { 0 };
+    let (tracked, granules) = if NONEMPTY.load(Acquire) {
+        let t = TRACKER.read();
+        (t.count as u64, t.granules())
+    } else {
+        (0, 0)
+    };
     out.push(("vram_shadow.args_split.on".into(), u64::from(enabled())));
     out.push(("vram_shadow.args_split.args_ranges_tracked".into(), tracked));
+    out.push(("vram_shadow.args_split.args_granules_tracked".into(), granules));
     for (name, v) in [
         ("args_ranges_noted", &C_RANGES_NOTED),
+        ("args_ranges_expired", &C_RANGES_EXPIRED),
         ("args_ranges_evicted", &C_RANGES_EVICTED),
         ("classify_clear", &C_CLASSIFY_CLEAR),
         ("classify_page_mate_disjoint", &C_CLASSIFY_MATE),
@@ -435,7 +372,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
 
 #[cfg(test)]
 pub(crate) fn test_reset() {
-    TRACKER.write().ranges.clear();
+    TRACKER.write().clear();
     NONEMPTY.store(false, Release);
     *ECHO_SKIPS.write() = None;
     CALM_GIVEN_UP_STREAK.store(0, Relaxed);

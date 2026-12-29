@@ -176,6 +176,50 @@ fn edge_echo_skip_is_strictly_bounded_per_shadow() {
 }
 
 #[test]
+fn args_arena_f673_and_f555_subpage_isolation_and_ring_expiry() {
+    let _serial = crate::test_serial::lock();
+    test_reset();
+    // Exact live blocking spans from r200-w8-shaders-14 placement-kernel logs:
+    let f673_page = 0xf673_0000u64;
+    let f673_args = 0xf673_ffc0u64; // sub-page 15 (+32 bytes)
+    let f555_page = 0xf555_0000u64;
+    let f555_args = 0xf555_c520u64; // sub-page 12 (+480 bytes)
+
+    note_args_range(f673_args, 32, 1000);
+    note_args_range(f555_args, 480, 1000);
+
+    // 4 KiB sub-page masks isolate only the exact 4 KiB sub-page on each 64 KiB granule.
+    assert_eq!(args_subpage_mask(f673_page), 1u16 << 15);
+    assert_eq!(args_subpage_mask(f555_page), 1u16 << 12);
+    assert_eq!(args_subpage_mask(0xf674_0000), 0);
+
+    // Other 15 sub-pages (60 KiB) are PageMateDisjoint, same 4 KiB non-overlapping is SubpageMateDisjoint.
+    assert_eq!(classify_range_subpage(f673_page, 0xF000), GranuleSplit::PageMateDisjoint);
+    assert_eq!(classify_range_subpage(0xf673_f000, 0x0FC0), GranuleSplit::SubpageMateDisjoint);
+    assert_eq!(classify_range_subpage(f673_args, 32), GranuleSplit::ExactArgs);
+    assert_eq!(classify_range_subpage(f555_page, 0xC000), GranuleSplit::PageMateDisjoint);
+    assert_eq!(classify_range_subpage(0xf555_c000, 0x0520), GranuleSplit::SubpageMateDisjoint);
+    assert_eq!(classify_range_subpage(f555_args, 480), GranuleSplit::ExactArgs);
+    assert_eq!(classify_range_subpage(0xf556_0000, 4096), GranuleSplit::Clear);
+
+    // CPU touch on multi-page span propagates to every overlapping granule without touching disjoint ones.
+    let cross_args = 0xf555_ffe0u64;
+    note_args_range(cross_args, 64, 1500);
+    mark_cpu_touched(cross_args, cross_args + 64);
+    assert!(!is_gpu_only_args(cross_args, cross_args + 32, 1600));
+    assert!(!is_gpu_only_args(0xf556_0000, 0xf556_0020, 1600));
+    assert!(is_gpu_only_args(f555_args, f555_args + 480, 1600));
+
+    // Opportunistic expiry drops dead ring-buffer pages (> KEEP_MS=10s) while keeping active ones.
+    assert_eq!(TRACKER.write().prune_expired(1000 + KEEP_MS + 1), 2);
+    assert_eq!(classify_range_subpage(f673_args, 32), GranuleSplit::Clear);
+    assert_eq!(classify_range_subpage(f555_args, 480), GranuleSplit::PageMateDisjoint, "cross_args at t=1500 is still active on 0xf5550000");
+    assert_eq!(TRACKER.write().prune_expired(1500 + KEEP_MS + 1), 2);
+    assert_eq!(classify_range_subpage(f555_args, 480), GranuleSplit::Clear);
+    test_reset();
+}
+
+#[test]
 fn tracker_and_bans_stay_bounded_under_stress_and_export_all_counters() {
     let _serial = crate::test_serial::lock();
     test_reset();
@@ -183,7 +227,7 @@ fn tracker_and_bans_stay_bounded_under_stress_and_export_all_counters() {
         let addr = 0xf500_0000 + i * 0x1000;
         note_args_range(addr, 480, i * 10);
     }
-    assert!(TRACKER.read().ranges.len() <= MAX_RANGES);
+    assert!(TRACKER.read().count <= MAX_RANGES);
 
     let mut b = Bans::default();
     for i in 0..2000u64 {
@@ -202,7 +246,9 @@ fn tracker_and_bans_stay_bounded_under_stress_and_export_all_counters() {
     for key in [
         "vram_shadow.args_split.on",
         "vram_shadow.args_split.args_ranges_tracked",
+        "vram_shadow.args_split.args_granules_tracked",
         "vram_shadow.args_split.args_ranges_noted",
+        "vram_shadow.args_split.args_ranges_expired",
         "vram_shadow.args_split.args_ranges_evicted",
         "vram_shadow.args_split.classify_clear",
         "vram_shadow.args_split.classify_page_mate_disjoint",
