@@ -330,6 +330,12 @@ pub struct SlotWait {
 }
 
 impl SlotWait {
+    /// The timeline value this wait targets.
+    #[inline]
+    pub fn value(&self) -> u64 {
+        self.value
+    }
+
     /// Blocks until the GPU reaches the value, holding nothing but the
     /// timeline.
     pub fn wait(&self) -> Result<(), String> {
@@ -346,6 +352,46 @@ impl SlotWait {
         }
         wait_on_direct(device, &self.timeline, self.value, self.submission.as_ref())
     }
+}
+
+/// Thread-local proof that `slot_wait` (or `wait_direct`) already observed the
+/// recorder's timeline at or above `value` for up to `lists` streams while `next`
+/// remained unchanged, so `execute_streams_with_waits` skips a duplicate
+/// `vkGetSemaphoreCounterValue` call under `VICTORY_SUBMIT_FAST_V2=1`.
+#[derive(Clone, Copy)]
+struct VerifiedSlot {
+    recorder: usize,
+    next: u64,
+    lists: usize,
+    value: u64,
+}
+
+thread_local! {
+    static VERIFIED_SLOT: std::cell::Cell<Option<VerifiedSlot>> = const { std::cell::Cell::new(None) };
+}
+
+/// RAII guard clearing [`VERIFIED_SLOT`] on scope exit or panic.
+pub(crate) struct VerifiedSlotGuard;
+
+impl Drop for VerifiedSlotGuard {
+    #[inline]
+    fn drop(&mut self) {
+        VERIFIED_SLOT.set(None);
+    }
+}
+
+#[inline]
+fn take_verified_raw(recorder: usize, next: u64, lists: usize, max_used: u64) -> bool {
+    let Some(v) = VERIFIED_SLOT.replace(None) else {
+        return false;
+    };
+    v.recorder == recorder && v.next == next && lists <= v.lists && max_used <= v.value
+}
+
+/// Consumes the thread-local verified-slot proof for `recorder`.
+#[inline]
+pub(super) fn take_verified_slot(recorder: &Recorder, lists: usize, max_used: u64) -> bool {
+    take_verified_raw(recorder as *const Recorder as usize, recorder.next, lists, max_used)
 }
 
 /// `VICTORY_SLOT_WAIT_DIRECT=0` restores the duplicate `timeline.value()` poll before `vkWaitSemaphores`.
@@ -374,18 +420,42 @@ impl Recorder {
     /// What a submission of `lists` streams would wait for before recording,
     /// or `None` when its slots are free (or the device is gone).
     pub fn slot_wait(&self, lists: usize) -> Option<SlotWait> {
+        self.slot_wait_verified(lists).err()
+    }
+
+    /// Like [`Self::slot_wait`], returning the verified timeline value when no
+    /// wait is needed (`Ok(value)` with `value == 0` when nothing needs waiting)
+    /// so `VICTORY_SUBMIT_FAST_V2=1` can skip a duplicate counter query in
+    /// `execute_streams_with_waits`.
+    pub fn slot_wait_verified(&self, lists: usize) -> Result<u64, SlotWait> {
         if self.lost {
-            return None;
+            return Ok(0);
         }
-        let value = Some(self.next_wait_value(lists)).filter(|&v| v != 0)?;
+        let value = self.next_wait_value(lists);
+        if value == 0 {
+            return Ok(0);
+        }
         if self.timeline.value().is_ok_and(|at| at >= value) {
-            return None;
+            return Ok(value);
         }
-        Some(SlotWait {
+        Err(SlotWait {
             timeline: Arc::clone(&self.timeline),
             value,
             submission: self.last_submit.clone(),
         })
+    }
+
+    /// Records a thread-local proof that `self`'s timeline has already reached
+    /// `value` for submissions of up to `lists` streams at the current `self.next`.
+    #[inline]
+    pub(crate) fn guard_verified_slot(&self, lists: usize, value: u64) -> VerifiedSlotGuard {
+        VERIFIED_SLOT.set(Some(VerifiedSlot {
+            recorder: self as *const Recorder as usize,
+            next: self.next,
+            lists,
+            value,
+        }));
+        VerifiedSlotGuard
     }
 }
 
@@ -465,7 +535,7 @@ fn wait_on_loop(
 
 #[cfg(test)]
 mod slot_wait_tests {
-    use super::slot_wait_direct_with;
+    use super::{VERIFIED_SLOT, VerifiedSlot, VerifiedSlotGuard, slot_wait_direct_with, take_verified_raw};
 
     #[test]
     fn slot_wait_direct_defaults_on_with_zero_rollback() {
@@ -474,5 +544,34 @@ mod slot_wait_tests {
         assert!(!slot_wait_direct_with(Some("0")));
         assert!(!slot_wait_direct_with(Some(" off ")));
         assert!(!slot_wait_direct_with(Some("false")));
+    }
+
+    #[test]
+    fn verified_slot_requires_exact_recorder_next_and_bounds() {
+        VERIFIED_SLOT.set(Some(VerifiedSlot { recorder: 0x100, next: 7, lists: 4, value: 42 }));
+        assert!(take_verified_raw(0x100, 7, 4, 42));
+        // Consumed after one take.
+        assert!(!take_verified_raw(0x100, 7, 1, 0));
+
+        // Smaller list count and lower max_used are covered by the proof.
+        VERIFIED_SLOT.set(Some(VerifiedSlot { recorder: 0x100, next: 7, lists: 4, value: 42 }));
+        assert!(take_verified_raw(0x100, 7, 2, 40));
+
+        // Mismatched recorder, next, lists, or max_used must refuse and clear.
+        VERIFIED_SLOT.set(Some(VerifiedSlot { recorder: 0x100, next: 7, lists: 4, value: 42 }));
+        assert!(!take_verified_raw(0x200, 7, 2, 40));
+        VERIFIED_SLOT.set(Some(VerifiedSlot { recorder: 0x100, next: 7, lists: 4, value: 42 }));
+        assert!(!take_verified_raw(0x100, 8, 2, 40));
+        VERIFIED_SLOT.set(Some(VerifiedSlot { recorder: 0x100, next: 7, lists: 4, value: 42 }));
+        assert!(!take_verified_raw(0x100, 7, 5, 40));
+        VERIFIED_SLOT.set(Some(VerifiedSlot { recorder: 0x100, next: 7, lists: 4, value: 42 }));
+        assert!(!take_verified_raw(0x100, 7, 4, 43));
+
+        // Guard drop clears even if never consumed.
+        {
+            let _g = VerifiedSlotGuard;
+            VERIFIED_SLOT.set(Some(VerifiedSlot { recorder: 0x100, next: 7, lists: 4, value: 42 }));
+        }
+        assert!(!take_verified_raw(0x100, 7, 4, 42));
     }
 }

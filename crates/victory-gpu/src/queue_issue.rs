@@ -17,6 +17,7 @@ use crate::record::QueueLane;
 use crate::record::xqueue::model::{Point, Ticket};
 
 mod failed;
+pub(crate) mod fast_v2;
 mod lane_order;
 mod unlocked;
 
@@ -117,20 +118,24 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::args_snap::inject(shared.device(), streams, submit_frame)
     };
     let is_compute = lane == QueueLane::Compute;
+    let fast_v2 = fast_v2::on();
     let skip_compute_empty = is_compute && crate::record::submit2::async_compute_fast_enabled();
-    let skip_fuse_empty = !skip_compute_empty
-        && crate::record::xqueue::fuse_enabled()
-        && waits == [0, 0];
-    if (skip_compute_empty || skip_fuse_empty)
-        && !crate::framecap::armed()
+    let skip_fuse_empty = !skip_compute_empty && crate::record::xqueue::fuse_enabled() && waits == [0, 0];
+    let skip_fast_v2_empty = !skip_compute_empty && !skip_fuse_empty && fast_v2 && waits == [0, 0];
+    if fast_v2::can_skip_empty(
+        &streams,
+        fast_v2,
+        skip_compute_empty,
+        skip_fuse_empty,
+        skip_fast_v2_empty,
+        recorded.is_none(),
+        skin.is_empty(),
+        tile_writes.is_none(),
+        stamp_ticket,
+    ) && !crate::framecap::armed()
         && !crate::frame_dump::enabled()
         && !crate::isolator::active()
         && !crate::fence_serial::on()
-        && streams.is_empty()
-        && recorded.is_none()
-        && skin.is_empty()
-        && tile_writes.is_none()
-        && stamp_ticket == 0
     {
         let q_pos = xq.queue_pos(queue);
         let point = [q_pos[0].max(waits[0]), q_pos[1].max(waits[1])];
@@ -145,8 +150,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             publish_writes(xq, Some(point), writes, defer);
             if skip_compute_empty {
                 crate::record::xqueue::note_async_fast_empty();
-            } else {
+            } else if skip_fuse_empty {
                 crate::record::xqueue::note_fuse_empty_skipped();
+            } else {
+                fast_v2::note_empty_skipped();
             }
             return;
         }
@@ -162,9 +169,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let table_watch = if is_compute { None } else { crate::table_watch::gather(&streams) };
     // Stamp what retired imports left owed in the heap before the wait for a ring slot and before the submit and recorder
     // locks: it overlaps the GPU's work there, and the flush the recorder runs before the submit finds it done.
-    crate::list::heap_roots::flush_urgent();
+    fast_v2::prepare_pre_urgent(fast_v2);
     crate::pipeline::placed_volatile::submit::before_submit(shared.device());
-    let v2 = smooth_pacing_v2_on();
+    let defer_post = smooth_pacing_v2_on() || fast_v2;
     // Hold per-lane turn across slot_wait + submit so k+1 never overtakes k or
     // reads stale bank state, while keeping SUBMITTING free during slot_wait.
     let issue_start_us = enter_us.map(|_| crate::queue_timeline::unix_us());
@@ -175,8 +182,8 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let dxr_needed = !is_compute && crate::dxr_host::enabled() && !crate::isolator::active();
     #[cfg(not(target_arch = "x86_64"))]
     let dxr_needed = false;
-    let single_lock = v2 && !dxr_needed;
-    let (issuing, mut _submitting, mut recorder, blocked, prep_us, wait_us) = if single_lock {
+    let single_lock = defer_post && !dxr_needed;
+    let (issuing, mut _submitting, mut recorder, blocked, prep_us, wait_us, verified_slot) = if single_lock {
         // V2 fast path (no DXR): run seal/repair outside both locks, then check `slot_wait`
         // under the single `_submitting` + `recorder` acquisition. Only on the rare wait path
         // (~2-5%) do we drop both locks while waiting on the GPU, avoiding the second lock
@@ -188,26 +195,31 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         }
         let mut submitting = lock_lane_submitting(is_compute);
         let mut recorder = lock_lane_recorder(shared, is_compute);
-        let pending = recorder.slot_wait(streams.len());
+        let check = recorder.slot_wait_verified(streams.len());
         let prep_us = enter_us.map_or(0, |e| crate::queue_timeline::unix_us().saturating_sub(e));
-        let (blocked, wait_us) = if let Some(p) = pending {
-            drop(recorder);
-            drop(submitting);
-            let waited_at = enter_us.map(|_| std::time::Instant::now());
-            let slot_result = p.wait_direct(shared.device());
-            slot_wait.done();
-            let wait_us = waited_at.map_or(0, |t| t.elapsed().as_micros() as u64);
-            if let Err(e) = slot_result {
-                tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
+        let (blocked, wait_us, verified_slot) = match check {
+            Err(p) => {
+                let waited_val = p.value();
+                drop(recorder);
+                drop(submitting);
+                let waited_at = enter_us.map(|_| std::time::Instant::now());
+                let slot_result = p.wait_direct(shared.device());
+                slot_wait.done();
+                let wait_us = waited_at.map_or(0, |t| t.elapsed().as_micros() as u64);
+                let ok = slot_result.is_ok();
+                if let Err(e) = slot_result {
+                    tracing::warn!(%e, ?lane, "a slot wait outside the queue lock failed; the submission waits under it");
+                }
+                submitting = lock_lane_submitting(is_compute);
+                recorder = lock_lane_recorder(shared, is_compute);
+                (true, wait_us, ok.then_some(waited_val))
             }
-            submitting = lock_lane_submitting(is_compute);
-            recorder = lock_lane_recorder(shared, is_compute);
-            (true, wait_us)
-        } else {
-            slot_wait.done();
-            (false, 0)
+            Ok(val) => {
+                slot_wait.done();
+                (false, 0, Some(val))
+            }
         };
-        (issuing, submitting, recorder, blocked, prep_us, wait_us)
+        (issuing, submitting, recorder, blocked, prep_us, wait_us, verified_slot)
     } else {
         let pending = if is_compute {
             shared.lock_compute().and_then(|comp| comp.slot_wait(streams.len()))
@@ -233,7 +245,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         }
         let submitting = lock_lane_submitting(is_compute);
         let recorder = lock_lane_recorder(shared, is_compute);
-        (issuing, submitting, recorder, blocked, prep_us, wait_us)
+        (issuing, submitting, recorder, blocked, prep_us, wait_us, None)
     };
     // Note: DXR scene preparation must run before holding `recorder` (imports may lock it).
     // On the `single_lock` path `dxr_needed` is guaranteed false.
@@ -276,7 +288,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     recorder.called(Some(called));
     let hand_over = crate::record::stuck_later();
     recorder.streams_later(hand_over);
+    let _verified = verified_slot.filter(|_| fast_v2).map(|v| recorder.guard_verified_slot(streams.len(), v));
     let executed = recorder.execute_streams_with_waits(&streams, &sems);
+    drop(_verified);
     recorder.streams_later(false);
     recorder.called(None);
     // Freed at the end of this call, as the streams of this submission were.
@@ -337,7 +351,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             crate::pipeline::placed_slot_pool::drain(gfx_done, comp_done);
             if let Some(enter_us) = enter_us {
                 let behind = value.saturating_sub(1).saturating_sub(done);
-                if v2 {
+                if defer_post {
                     timeline_emit = Some((value, enter_us, behind));
                 } else {
                     crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us, plan_us, entry_us);
@@ -345,7 +359,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
                 }
             }
         }
-        if !v2 {
+        if !defer_post {
             say_submitted(&streams, lists, value, lane);
         }
     }
@@ -367,10 +381,10 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     drop(_writes);
     // Let the next submission on this lane enter `slot_wait` while post-submit
     // telemetry, retirement freeing, and `completed_on` hooks finish.
-    if early_turn_on() || v2 {
+    if early_turn_on() || defer_post {
         drop(_turn.take());
     }
-    if v2 {
+    if defer_post {
         if let Some((value, enter_us, behind)) = timeline_emit {
             crate::queue_timeline::submitted(is_compute, value, enter_us, wait_us, exec_us, streams.len(), behind, prep_us, between_us, issue_start_us.map_or(0, |s| s.saturating_sub(enter_us)), turn_us, plan_us, entry_us);
             crate::queue_timeline::waited(is_compute, value, waits);

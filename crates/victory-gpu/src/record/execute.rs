@@ -113,6 +113,7 @@ impl Recorder {
     ) -> Result<u64, String> {
         let is_compute = self.ring.queue() == RingQueue::Compute;
         let ahead = self.ahead.take();
+        let fast_v2 = crate::queue_issue::fast_v2::on();
         // A lost device takes no more work: every later submission is
         // `ERROR_DEVICE_LOST` at best and a crash inside the driver at worst
         // (the loader's own bookkeeping is torn down while the title still
@@ -157,15 +158,16 @@ impl Recorder {
                 }
             }
         }
+        let isolator_on = crate::isolator::active();
         let filtered;
-        let base_streams: &[victory_vulkan::stream::Stream] = if crate::isolator::active() {
+        let base_streams: &[victory_vulkan::stream::Stream] = if isolator_on {
             filtered = crate::isolator::filter_streams(streams);
             &filtered
         } else {
             streams
         };
         let sanitized: smallvec::SmallVec<[std::borrow::Cow<'_, Stream>; 4]>;
-        let active_streams: smallvec::SmallVec<[&Stream; 8]> = if is_compute {
+        let mut active_streams: smallvec::SmallVec<[&Stream; 8]> = if is_compute {
             sanitized = base_streams
                 .iter()
                 .map(sanitize_stream_for_compute)
@@ -174,6 +176,36 @@ impl Recorder {
         } else {
             base_streams.iter().collect()
         };
+        // Avoid cloning `self.crumbs` `Arc` when breadcrumbs are disabled.
+        let marks_on = self.crumbs.is_some() && {
+            use victory_core::ab::live;
+            live::get(live::Live::Breadcrumbs) != Some(false)
+        };
+        let compacted_indices: Option<smallvec::SmallVec<[usize; 8]>> =
+            if fast_v2 && ahead.is_none() && !isolator_on && !marks_on {
+                if let Some((kept, idx)) = crate::queue_issue::fast_v2::compact_non_empty(&active_streams) {
+                    let dropped = active_streams.len() - kept.len();
+                    crate::queue_issue::fast_v2::note_empty_streams_dropped(dropped);
+                    if kept.is_empty() {
+                        let value = self.next + 1;
+                        if is_compute {
+                            self.timeline
+                                .signal_compute_with_waits(self.ring.device(), waits, value)?;
+                        } else {
+                            self.timeline
+                                .signal_with_waits(self.ring.device(), waits, value)?;
+                        }
+                        self.next = value;
+                        return Ok(value);
+                    }
+                    active_streams = kept;
+                    Some(idx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         let allow_timestamps = !is_compute || self.ring.device().compute_timestamps_supported();
         let value = self.next + 1;
         let n = active_streams.len();
@@ -184,8 +216,13 @@ impl Recorder {
         // widening too, which moves the banks.
         let mut laps = exec_phase::Laps::start(value);
         let max_used = self.next_wait_value(n);
+        let verified_slot = fast_v2 && super::shared::take_verified_slot(self, n, max_used);
         if max_used != 0 {
-            self.wait(max_used)?;
+            if verified_slot {
+                crate::queue_issue::fast_v2::note_slot_wait_reused();
+            } else {
+                self.wait(max_used)?;
+            }
         }
         laps.lap(exec_phase::Phase::BankWait);
         let record_watch = exec_phase::watch(crate::list::stamp_stall::Kind::ExecRecord, value);
@@ -195,10 +232,7 @@ impl Recorder {
         let base = range.start;
         // `VICTORY_BREADCRUMBS`: each list's marker slot, armed for this value (the slot wait
         // above made the GPU done with them).
-        let marks = self.crumbs.clone().filter(|_| {
-            use victory_core::ab::live;
-            live::get(live::Live::Breadcrumbs) != Some(false)
-        });
+        let marks = if marks_on { self.crumbs.clone() } else { None };
         let writers: smallvec::SmallVec<[Option<victory_vulkan::breadcrumbs::Writer>; 8]> = match marks.as_ref() {
             Some(c) => (0..n).map(|i| c.arm(base + i, value)).collect(),
             None => smallvec::SmallVec::new(),
@@ -218,7 +252,10 @@ impl Recorder {
                 seed: victory_vulkan::target_layout::LayoutMap,
                 final_layouts: victory_vulkan::target_layout::LayoutMap,
             }
-            let seeds = victory_vulkan::stream::Stream::plan_layouts(base_streams);
+            let seeds = crate::queue_issue::fast_v2::remap_seeds(
+                victory_vulkan::stream::Stream::plan_layouts(base_streams),
+                compacted_indices.as_deref(),
+            );
             let mut timing_slots = if allow_timestamps {
                 self.timing
                     .prepare_many(self.ring.device(), range.clone())
