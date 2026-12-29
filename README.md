@@ -1,6 +1,6 @@
 # Bloody
 
-> Mirror: https://git.desu.re/desu/Bloody
+> Mirror: http://ndsobjvy3nbvs6i7qsjgk44p2badh6mqwbuao47viqwbdhbz2ma2hiid.onion
 
 **Bloody** is a native x86-64 Xbox Series X|S (Scarlett) compatibility layer for Linux, translating console graphics directly to **Vulkan 1.4** and accelerating hot CPU, memory, shader, texture, and audio kernels with an **in-tree patched Blood v0.0.25 compiler fork** (`blood/fork/`).
 
