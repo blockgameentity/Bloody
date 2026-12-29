@@ -257,9 +257,12 @@ pub fn live_gate_init(
         )
     };
     // `live_gate_init` stamps `seen_top`/`seen_end` with its own local epoch counter; clear them
-    // so subsequent `live_gate_admit` calls starting from `state = [0, 0]` can never collide.
+    // (and `dgen_top`/`dgen_end`) so subsequent `live_gate_admit` calls starting from `state = [0, 0]`
+    // can never collide with stale deltas from an earlier epoch on a reused `GateScratch`.
     scratch.seen_top[..top.len()].fill(0);
     scratch.seen_end[..top.len()].fill(0);
+    scratch.dgen_top[..top.len()].fill(0);
+    scratch.dgen_end[..top.len()].fill(0);
     scratch.state = [0, 0];
     (n != u64::MAX).then_some(n as usize)
 }

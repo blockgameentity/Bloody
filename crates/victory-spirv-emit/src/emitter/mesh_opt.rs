@@ -43,19 +43,19 @@ pub(super) struct Stats {
     pub(super) lca_hoisted: usize, pub(super) licm_hoisted: usize, pub(super) sunk: usize,
 }
 impl Stats {
-    fn any(self) -> bool { self.mesh_sync_loads + self.lca_elim + self.licm_hoisted + self.sunk > 0 }
+    pub(super) fn any(self) -> bool { self.mesh_sync_loads + self.lca_elim + self.licm_hoisted + self.sunk > 0 }
 }
 
 #[derive(Default)]
-struct ModMeta {
-    glsl_id: u32, dec_state: HashMap<u32, u8>, has_group_dec: bool,
+pub(super) struct ModMeta {
+    pub(super) glsl_id: u32, pub(super) dec_state: HashMap<u32, u8>, has_group_dec: bool,
     ptr_sc: HashMap<u32, u32>, wg_vars: HashSet<u32>, const_u32: HashMap<u32, u32>,
-    mesh_entry: Option<u32>, widths: Widths,
+    mesh_entry: Option<u32>, pub(super) widths: Widths,
 }
-struct Block { label: u32, label_words: Vec<u32>, insts: Vec<Vec<u32>> }
-struct Cfg {
-    preds: Vec<Vec<usize>>, succs: Vec<Vec<usize>>, reachable: Vec<bool>,
-    iv: Intervals, idom: Vec<usize>, lbl_to_bi: HashMap<u32, usize>, nests: Vec<Vec<usize>>,
+pub(super) struct Block { pub(super) label: u32, pub(super) label_words: Vec<u32>, pub(super) insts: Vec<Vec<u32>> }
+pub(super) struct Cfg {
+    pub(super) preds: Vec<Vec<usize>>, pub(super) succs: Vec<Vec<usize>>, pub(super) reachable: Vec<bool>,
+    pub(super) iv: Intervals, pub(super) idom: Vec<usize>, pub(super) lbl_to_bi: HashMap<u32, usize>, pub(super) nests: Vec<Vec<usize>>,
 }
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ExprKey { op: u32, ty: u32, dec: u8, args: Vec<u32> }
@@ -73,9 +73,15 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let funcs = find_functions(&insts);
     let wg_clean = compute_wg_clean(&w, &insts, &funcs, &meta);
     let (mut total, mut deleted, mut blobs) = (Stats::default(), HashSet::new(), Vec::new());
+    let bound = w.get(3).copied().unwrap_or(0);
     for &(fs, fe) in &funcs {
         let is_mesh = meta.mesh_entry.is_some() && meta.mesh_entry == ops_of(&w, insts[fs]).get(1).copied();
-        if let Some((words, st)) = optimize_fn(&w, &insts[fs..=fe], &meta, &wg_clean, is_mesh, &mut deleted) {
+        let res = match super::mesh_opt_blood::optimize_fn(&w, &insts[fs..=fe], &meta, &wg_clean, is_mesh, bound, &mut deleted) {
+            Some(Ok(pair)) => Some(pair),
+            Some(Err(())) => None,
+            None => optimize_fn(&w, &insts[fs..=fe], &meta, &wg_clean, is_mesh, &mut deleted),
+        };
+        if let Some((words, st)) = res {
             total.mesh_sync_loads += st.mesh_sync_loads; total.lca_elim += st.lca_elim;
             total.lca_hoisted += st.lca_hoisted; total.licm_hoisted += st.licm_hoisted; total.sunk += st.sunk;
             blobs.push((fs, fe, words));
@@ -188,7 +194,7 @@ fn optimize_fn(
     Some((out, st))
 }
 
-fn forward_mesh_sync(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, wg_clean: &HashSet<u32>, deleted: &mut HashSet<u32>) -> usize {
+pub(super) fn forward_mesh_sync(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, wg_clean: &HashSet<u32>, deleted: &mut HashSet<u32>) -> usize {
     let (mut sets, mut ptr_ty, mut defs) = (Vec::new(), HashMap::new(), HashMap::new());
     for (bi, b) in blocks.iter().enumerate() {
         for (ii, iw) in b.insts.iter().enumerate() {
@@ -444,7 +450,7 @@ fn sink_pure_into_branch(blocks: &mut [Block], cfg: &Cfg, meta: &ModMeta, cap: u
     sunk
 }
 
-fn build_cfg(blocks: &[Block]) -> Cfg {
+pub(super) fn build_cfg(blocks: &[Block]) -> Cfg {
     let n = blocks.len();
     let lbl_to_bi: HashMap<u32, usize> = blocks.iter().enumerate().map(|(k, b)| (b.label, k)).collect();
     let (mut preds, mut succs) = (vec![Vec::new(); n], vec![Vec::new(); n]);
@@ -492,4 +498,4 @@ fn lca(cfg: &Cfg, mut a: usize, b: usize) -> usize {
     a
 }
 
-fn def_id_w(iw: &[u32]) -> Option<u32> { defined_id_index((iw[0] & 0xffff) as u16).flatten().and_then(|i| iw.get(1 + i).copied()) }
+pub(super) fn def_id_w(iw: &[u32]) -> Option<u32> { defined_id_index((iw[0] & 0xffff) as u16).flatten().and_then(|i| iw.get(1 + i).copied()) }

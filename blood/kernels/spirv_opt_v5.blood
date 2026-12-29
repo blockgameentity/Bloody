@@ -1,0 +1,1130 @@
+/// Zero-allocation, zero-trap SPIR-V optimization kernels for W5-16 (`mesh_opt`):
+/// 1. `victory_blood_v5_lca_groups`: single-pass flat open-addressed CSE grouping + Euler-tour
+///    dominator LCA + exact `chosen` selection (first in `cur`, else min `inst_pos`) + loop-nest
+///    filtering for `mesh_opt::hoist_lca_deep`.
+/// 2. `victory_blood_v5_licm_loop_scan`: Euler-subtree loop body discovery + preheader validation
+///    + guaranteed-block walk (`reaches_only_via` BFS with epoch-stamped visited array) for
+///    `mesh_opt::hoist_pure_licm`.
+/// 3. `victory_blood_v5_licm_mark_defs`: epoch-marks all result IDs defined inside one loop's blocks.
+/// 4. `victory_blood_v5_licm_collect_cands`: scans guaranteed loop blocks for pure loop-invariant
+///    hoist candidates in exact `mesh_opt` order.
+/// 5. `victory_blood_v5_sink_build_uses`: single-pass CSR builder `id -> (use_bi, inst_use_slot)`
+///    replacing `HashMap<u32, Vec<(usize, usize)>>` in `mesh_opt::sink_pure_into_branch`.
+/// 6. `victory_blood_v5_sink_check_uses`: finds the first candidate branch arm that strictly
+///    dominates all live uses of a result ID.
+/// 7. `victory_blood_v5_rewrite_ids`: resolves dense `alias[]` chains in-place.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`, zero traps.
+namespace kernels
+
+const V5_NONE: u32 = 0xffff_ffffu32
+const V5_ERR: u32 = 0xffff_ffffu32
+
+@inline(always) @overflow(wrap)
+fn v5_mix64(x: u64) -> u64 {
+    let h = x
+    h = h ^ (h >> 30)
+    h = h * 0xbf58_476d_1ce4_e5b9u64
+    h = h ^ (h >> 27)
+    h = h * 0x94d0_49bb_1331_11ebu64
+    h ^ (h >> 31)
+}
+
+@inline(always) @overflow(wrap)
+fn v5_resolve(alias: [u32], id: u32) -> u32 {
+    let alen = alias.len()
+    let cur = id
+    let steps: u64 = 0
+    while steps < 64 {
+        let cu = cur.to_u64()
+        if cu >= alen {
+            break
+        }
+        let nxt = alias[cu]
+        if nxt == cur || nxt == V5_NONE {
+            break
+        }
+        cur = nxt
+        steps = steps + 1
+    }
+    cur
+}
+
+@inline(always) @overflow(wrap)
+fn v5_is_lit(lit_mode: u8, pos: u64) -> bool {
+    if lit_mode == 0u8 {
+        return false
+    }
+    if lit_mode == 1u8 {
+        return pos == 1
+    }
+    if lit_mode == 2u8 {
+        return pos >= 1
+    }
+    pos >= 2
+}
+
+@inline(always) @overflow(wrap)
+fn v5_contains(span_s: [u32], span_e: [u32], a: u32, b: u32) -> bool {
+    let slen = span_s.len()
+    let elen = span_e.len()
+    let au = a.to_u64()
+    let bu = b.to_u64()
+    if au >= slen || bu >= slen || au >= elen {
+        return false
+    }
+    let sa = span_s[au]
+    let ea = span_e[au]
+    let sb = span_s[bu]
+    sa != V5_NONE && sb >= sa && sb < ea
+}
+
+@inline(always) @overflow(wrap)
+fn v5_lca(idom: [u32], span_s: [u32], span_e: [u32], a_in: u32, b: u32) -> u32 {
+    let ilen = idom.len()
+    let a = a_in
+    let guard: u64 = 0
+    let max_steps = ilen + 1
+    while a != b && guard < max_steps {
+        if v5_contains(span_s, span_e, a, b) {
+            return a
+        }
+        let au = a.to_u64()
+        if au >= ilen {
+            return 0u32
+        }
+        let p = idom[au]
+        if p == V5_NONE || p == a {
+            return 0u32
+        }
+        a = p
+        guard = guard + 1
+    }
+    a
+}
+
+/// Groups alive CSE-eligible pure instructions by `(op, ty, dec, canonicalized_args)` in exact
+/// first-occurrence order for `mesh_opt::hoist_lca_deep`.
+///
+/// Emits ONLY duplicate groups (`count >= 2`) whose members all share `nest_id[bi] == nest_id[lca]`.
+/// `out_chosen[g]` is the index in `0..group_len` matching `mesh_opt`: first member in `lca`,
+/// otherwise member with minimum `inst_pos[idx]` (tie-broken by first occurrence).
+///
+/// `inst_flags` bits:
+///   bit 0 (`1`): alive & eligible & dec < 2
+///   bit 1 (`2`): commutative 2-arg exact op
+///   bits 2..3 (`>> 2`): `lit_mode` (0=none, 1=pos1_only, 2=from_1, 3=from_2)
+///   bit 4 (`16`): cheap 64-bit immediate address op (skipped by LICM)
+///
+/// `ht_head` length MUST be a power of 2 and pre-filled with `V5_NONE`.
+/// Returns `n_dup` on success, `V5_ERR` if any buffer is too small.
+@c_fn("victory_blood_v5_lca_groups", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v5_lca_groups(
+    ni: u32,
+    nb: u32,
+    inst_op: [u32],
+    inst_ty: [u32],
+    inst_dec: [u8],
+    inst_flags: [u8],
+    inst_blk: [u32],
+    inst_pos: [u32],
+    inst_arg_off: [u32],
+    inst_args: [u32],
+    alias: [u32],
+    idom: [u32],
+    span_s: [u32],
+    span_e: [u32],
+    nest_id: [u32],
+    mut canon_args: [u32],
+    mut ht_head: [u32],
+    mut grp_next: [u32],
+    mut grp_rep: [u32],
+    mut grp_cnt: [u32],
+    mut grp_head: [u32],
+    mut grp_tail: [u32],
+    mut inst_next: [u32],
+    mut out_off: [u32],
+    mut out_inst: [u32],
+    mut out_lca: [u32],
+    mut out_chosen: [u32],
+) -> u32 {
+    let n = ni.to_u64()
+    let b_cnt = nb.to_u64()
+    let ht_len = ht_head.len()
+    if n == 0 || b_cnt == 0 {
+        if out_off.len() > 0 {
+            out_off[0] = 0u32
+        }
+        return 0u32
+    }
+    if ht_len == 0 || (ht_len & (ht_len - 1)) != 0 {
+        return V5_ERR
+    }
+    let total_args = inst_args.len()
+    let g_cap = grp_rep.len()
+    let out_g_cap = out_lca.len()
+    let out_inst_len = out_inst.len()
+    let out_off_len = out_off.len()
+    let inst_next_len = inst_next.len()
+    if n >= 0xffff_ffff_ffff_ffffu64
+        || out_g_cap >= 0xffff_ffff_ffff_ffffu64
+        || inst_op.len() < n
+        || inst_ty.len() < n
+        || inst_dec.len() < n
+        || inst_flags.len() < n
+        || inst_blk.len() < n
+        || inst_pos.len() < n
+        || inst_arg_off.len() <= n
+        || idom.len() < b_cnt
+        || span_s.len() < b_cnt
+        || span_e.len() < b_cnt
+        || nest_id.len() < b_cnt
+        || canon_args.len() < total_args
+        || grp_next.len() < g_cap
+        || grp_cnt.len() < g_cap
+        || grp_head.len() < g_cap
+        || grp_tail.len() < g_cap
+        || inst_next_len < n
+        || out_off_len <= out_g_cap
+        || out_inst_len < n
+        || out_chosen.len() < out_g_cap
+    {
+        return V5_ERR
+    }
+
+    let ht_mask = ht_len - 1
+    let n_grp: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let fl = inst_flags[i]
+        if (fl & 1u8) == 0u8 {
+            i = i + 1
+            continue
+        }
+        let bi = inst_blk[i].to_u64()
+        if bi >= b_cnt || idom[bi] == V5_NONE {
+            i = i + 1
+            continue
+        }
+        let a_s = inst_arg_off[i].to_u64()
+        let a_e = inst_arg_off[i + 1].to_u64()
+        if a_s > a_e || a_e > total_args {
+            return V5_ERR
+        }
+        let alen = a_e - a_s
+        let lit_mode = (fl >> 2) & 3u8
+        let is_comm = (fl & 2u8) != 0u8
+        let op = inst_op[i]
+        let ty = inst_ty[i]
+        let dec = inst_dec[i]
+
+        let p: u64 = 0
+        while p < alen {
+            let raw = inst_args[a_s + p]
+            let v = if v5_is_lit(lit_mode, p) { raw } else { v5_resolve(alias, raw) }
+            canon_args[a_s + p] = v
+            p = p + 1
+        }
+        if is_comm && alen == 2 {
+            let c0 = canon_args[a_s]
+            let c1 = canon_args[a_s + 1]
+            if c0 > c1 {
+                canon_args[a_s] = c1
+                canon_args[a_s + 1] = c0
+            }
+        }
+
+        let h = v5_mix64(op.to_u64() ^ (ty.to_u64() << 20) ^ (dec.to_u64() << 48) ^ (alen << 52))
+        let hp: u64 = 0
+        while hp < alen {
+            h = v5_mix64(h ^ (canon_args[a_s + hp].to_u64() + (hp * 0x9e37_79b9u64)))
+            hp = hp + 1
+        }
+        let bucket = h & ht_mask
+
+        let found = V5_NONE
+        let g = ht_head[bucket]
+        while g != V5_NONE {
+            let gu = g.to_u64()
+            if gu >= g_cap {
+                return V5_ERR
+            }
+            let r = grp_rep[gu].to_u64()
+            if r < n && inst_op[r] == op && inst_ty[r] == ty && inst_dec[r] == dec {
+                let rs = inst_arg_off[r].to_u64()
+                let re = inst_arg_off[r + 1].to_u64()
+                if rs <= re && re <= total_args && (re - rs) == alen {
+                    let eq = true
+                    let q: u64 = 0
+                    while q < alen {
+                        if canon_args[rs + q] != canon_args[a_s + q] {
+                            eq = false
+                            break
+                        }
+                        q = q + 1
+                    }
+                    if eq {
+                        found = g
+                        break
+                    }
+                }
+            }
+            g = grp_next[gu]
+        }
+
+        if found != V5_NONE {
+            let gu = found.to_u64()
+            if gu >= g_cap {
+                return V5_ERR
+            }
+            let tail = grp_tail[gu].to_u64()
+            if tail >= n {
+                return V5_ERR
+            }
+            inst_next[tail] = i.to_u32()
+            inst_next[i] = V5_NONE
+            grp_tail[gu] = i.to_u32()
+            grp_cnt[gu] = grp_cnt[gu] + 1u32
+        } else {
+            if n_grp >= g_cap {
+                return V5_ERR
+            }
+            grp_next[n_grp] = ht_head[bucket]
+            ht_head[bucket] = n_grp.to_u32()
+            grp_rep[n_grp] = i.to_u32()
+            grp_cnt[n_grp] = 1u32
+            grp_head[n_grp] = i.to_u32()
+            grp_tail[n_grp] = i.to_u32()
+            inst_next[i] = V5_NONE
+            n_grp = n_grp + 1
+        }
+        i = i + 1
+    }
+
+    // Clear touched hash buckets in O(n_grp).
+    let ci: u64 = 0
+    while ci < n_grp {
+        let r = grp_rep[ci].to_u64()
+        if r < n {
+            let rs = inst_arg_off[r].to_u64()
+            let re = inst_arg_off[r + 1].to_u64()
+            if rs <= re && re <= total_args {
+                let alen = re - rs
+                let h = v5_mix64(
+                    inst_op[r].to_u64()
+                        ^ (inst_ty[r].to_u64() << 20)
+                        ^ (inst_dec[r].to_u64() << 48)
+                        ^ (alen << 52),
+                )
+                let hp: u64 = 0
+                while hp < alen {
+                    h = v5_mix64(h ^ (canon_args[rs + hp].to_u64() + (hp * 0x9e37_79b9u64)))
+                    hp = hp + 1
+                }
+                ht_head[h & ht_mask] = V5_NONE
+            }
+        }
+        ci = ci + 1
+    }
+
+    // Emit duplicate groups with LCA, nest-match filter, and exact `chosen`.
+    let n_dup: u64 = 0
+    let cursor: u64 = 0
+    let gi: u64 = 0
+    while gi < n_grp {
+        let cnt = grp_cnt[gi].to_u64()
+        if cnt >= 2 {
+            let cur_inst = grp_head[gi]
+            let first_u = cur_inst.to_u64()
+            if first_u >= n {
+                return V5_ERR
+            }
+            let acc = inst_blk[first_u]
+            let step: u64 = 0
+            while step < cnt {
+                let cu = cur_inst.to_u64()
+                if cu >= n {
+                    return V5_ERR
+                }
+                let b = inst_blk[cu]
+                if step > 0 {
+                    acc = v5_lca(idom, span_s, span_e, acc, b)
+                }
+                cur_inst = inst_next[cu]
+                step = step + 1
+            }
+
+            let acc_u = acc.to_u64()
+            if acc_u < b_cnt && idom[acc_u] != V5_NONE {
+                let acc_nest = nest_id[acc_u]
+                let nest_ok = true
+                let chosen_in_cur = V5_NONE
+                let min_pos = V5_NONE
+                let min_k: u32 = 0u32
+                let ci2 = grp_head[gi]
+                let step2: u64 = 0
+                while step2 < cnt {
+                    let cu2 = ci2.to_u64()
+                    if cu2 >= n {
+                        return V5_ERR
+                    }
+                    let b2 = inst_blk[cu2]
+                    let b2u = b2.to_u64()
+                    if b2u >= b_cnt || nest_id[b2u] != acc_nest {
+                        nest_ok = false
+                        break
+                    }
+                    if chosen_in_cur == V5_NONE && b2 == acc {
+                        chosen_in_cur = step2.to_u32()
+                    }
+                    let pos2 = inst_pos[cu2]
+                    if min_pos == V5_NONE || pos2 < min_pos {
+                        min_pos = pos2
+                        min_k = step2.to_u32()
+                    }
+                    ci2 = inst_next[cu2]
+                    step2 = step2 + 1
+                }
+
+                if nest_ok {
+                    if n_dup >= out_g_cap || n_dup >= out_off_len || cursor >= out_inst_len || cnt > out_inst_len - cursor {
+                        return V5_ERR
+                    }
+                    out_off[n_dup] = cursor.to_u32()
+                    let ci3 = grp_head[gi]
+                    let step3: u64 = 0
+                    while step3 < cnt {
+                        let cu3 = ci3.to_u64()
+                        if cu3 >= inst_next_len || cursor >= out_inst_len {
+                            return V5_ERR
+                        }
+                        out_inst[cursor] = ci3
+                        cursor = cursor + 1
+                        ci3 = inst_next[cu3]
+                        step3 = step3 + 1
+                    }
+                    out_lca[n_dup] = acc
+                    out_chosen[n_dup] = if chosen_in_cur != V5_NONE { chosen_in_cur } else { min_k }
+                    n_dup = n_dup + 1
+                }
+            }
+        }
+        gi = gi + 1
+    }
+    if n_dup >= out_off_len {
+        return V5_ERR
+    }
+    out_off[n_dup] = cursor.to_u32()
+    n_dup.to_u32()
+}
+
+/// Discovers all valid natural loops with a unique unconditional preheader (`pre -> hdr`) and
+/// collects each loop's exact `loop_blks` (via Euler DFS subtree) and `guaranteed` straight-line
+/// blocks (with `reaches_only_via` BFS verification).
+///
+/// `blk_term_kind`: 0=other, 1=OpBranch (`t0`), 2=OpSelectionMerge+OpBranchConditional (`t0`=merge).
+/// Returns number of valid loops written (or `V5_ERR` on buffer overflow).
+@c_fn("victory_blood_v5_licm_loop_scan", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v5_licm_loop_scan(
+    nb: u32,
+    pred_off: [u32],
+    pred_dst: [u32],
+    succ_off: [u32],
+    succ_dst: [u32],
+    idom: [u32],
+    reachable: [u8],
+    span_s: [u32],
+    span_e: [u32],
+    euler_blk: [u32],
+    loop_after: [u32],
+    pre_br_tgt: [u32],
+    blk_term_kind: [u8],
+    blk_term_merge: [u32],
+    mut loop_mark: [u32],
+    mut seen_mark: [u32],
+    mut guar_mark: [u32],
+    mut queue: [u32],
+    mut out_hdr: [u32],
+    mut out_pre: [u32],
+    mut out_lb_off: [u32],
+    mut out_lb_dst: [u32],
+    mut out_gb_off: [u32],
+    mut out_gb_dst: [u32],
+) -> u32 {
+    let b_cnt = nb.to_u64()
+    if b_cnt == 0 {
+        if out_lb_off.len() > 0 {
+            out_lb_off[0] = 0u32
+        }
+        if out_gb_off.len() > 0 {
+            out_gb_off[0] = 0u32
+        }
+        return 0u32
+    }
+    let pd_len = pred_dst.len()
+    let sd_len = succ_dst.len()
+    let e_len = euler_blk.len()
+    let l_cap = out_hdr.len()
+    let lb_cap = out_lb_dst.len()
+    let gb_cap = out_gb_dst.len()
+    let lb_off_len = out_lb_off.len()
+    let gb_off_len = out_gb_off.len()
+    let q_cap = queue.len()
+    let sm_len = seen_mark.len()
+    let gm_len = guar_mark.len()
+    let lm_len = loop_mark.len()
+    let ss_len = span_s.len()
+    let se_len = span_e.len()
+    if pred_off.len() <= b_cnt
+        || succ_off.len() <= b_cnt
+        || idom.len() < b_cnt
+        || reachable.len() < b_cnt
+        || ss_len < b_cnt
+        || se_len < b_cnt
+        || loop_after.len() < b_cnt
+        || pre_br_tgt.len() < b_cnt
+        || blk_term_kind.len() < b_cnt
+        || blk_term_merge.len() < b_cnt
+        || lm_len < b_cnt
+        || sm_len < b_cnt
+        || gm_len < b_cnt
+        || q_cap < b_cnt
+        || out_pre.len() < l_cap
+        || lb_off_len <= l_cap
+        || gb_off_len <= l_cap
+    {
+        return V5_ERR
+    }
+
+    // Clear epoch mark arrays once so caller does not need to pre-zero.
+    let z: u64 = 0
+    while z < b_cnt {
+        loop_mark[z] = 0u32
+        seen_mark[z] = 0u32
+        guar_mark[z] = 0u32
+        z = z + 1
+    }
+
+    let loop_ep: u32 = 0u32
+    let seen_ep: u32 = 0u32
+    let guar_ep: u32 = 0u32
+    let n_loops: u64 = 0
+    let lb_cur: u64 = 0
+    let gb_cur: u64 = 0
+
+    let h: u64 = 0
+    while h < b_cnt {
+        if reachable[h] == 0u8 {
+            h = h + 1
+            continue
+        }
+        let after = loop_after[h]
+        // `loop_after[h]` holds `after_dom` block index, or `V5_NONE - 1` when loop merge exists with no reachable after block,
+        // or `V5_NONE` when block `h` has no `OpLoopMerge`.
+        if after == V5_NONE {
+            h = h + 1
+            continue
+        }
+        let has_after = after < nb
+        let pre = idom[h]
+        if pre == V5_NONE || pre.to_u64() == h {
+            h = h + 1
+            continue
+        }
+        let pre_u = pre.to_u64()
+        if pre_u >= b_cnt || reachable[pre_u] == 0u8 || pre_br_tgt[pre_u].to_u64() != h {
+            h = h + 1
+            continue
+        }
+        let hs = span_s[h].to_u64()
+        let he = span_e[h].to_u64()
+        if hs == V5_NONE.to_u64() || hs > he || he > e_len {
+            h = h + 1
+            continue
+        }
+        let a_s: u64 = 0
+        let a_e: u64 = 0
+        if has_after {
+            let au = after.to_u64()
+            if au >= ss_len || au >= se_len {
+                return V5_ERR
+            }
+            a_s = span_s[au].to_u64()
+            a_e = span_e[au].to_u64()
+        }
+
+        // Advance loop epoch.
+        loop_ep = loop_ep + 1u32
+        if loop_ep == 0u32 {
+            let rz: u64 = 0
+            while rz < b_cnt {
+                loop_mark[rz] = 0u32
+                rz = rz + 1
+            }
+            loop_ep = 1u32
+        }
+
+        // Collect `loop_blks` from Euler subtree `[hs, he)` excluding `after`'s subtree `[a_s, a_e)`.
+        let lb_start = lb_cur
+        let et = hs
+        while et < he {
+            if has_after && a_s != V5_NONE.to_u64() && et >= a_s && et < a_e {
+                et = a_e
+                continue
+            }
+            let b = euler_blk[et]
+            let bu = b.to_u64()
+            if bu < b_cnt && reachable[bu] != 0u8 {
+                if lb_cur >= lb_cap {
+                    return V5_ERR
+                }
+                loop_mark[bu] = loop_ep
+                out_lb_dst[lb_cur] = b
+                lb_cur = lb_cur + 1
+            }
+            et = et + 1
+        }
+
+        // Reject if `pre` is inside the loop or any external pred besides `pre` enters `h`.
+        if loop_mark[pre_u] == loop_ep {
+            lb_cur = lb_start
+            h = h + 1
+            continue
+        }
+        let ps = pred_off[h].to_u64()
+        let pe = pred_off[h + 1].to_u64()
+        if ps > pe || pe > pd_len {
+            return V5_ERR
+        }
+        let bad_pred = false
+        let pi = ps
+        while pi < pe {
+            let pblk = pred_dst[pi]
+            let pbu = pblk.to_u64()
+            if pblk != pre && (pbu >= b_cnt || loop_mark[pbu] != loop_ep) {
+                bad_pred = true
+                break
+            }
+            pi = pi + 1
+        }
+        if bad_pred {
+            lb_cur = lb_start
+            h = h + 1
+            continue
+        }
+
+        // Walk `guaranteed` loop blocks starting at `h`.
+        guar_ep = guar_ep + 1u32
+        if guar_ep == 0u32 {
+            let rz: u64 = 0
+            while rz < b_cnt {
+                guar_mark[rz] = 0u32
+                rz = rz + 1
+            }
+            guar_ep = 1u32
+        }
+        let gb_start = gb_cur
+        if gb_cur >= gb_cap {
+            return V5_ERR
+        }
+        guar_mark[h] = guar_ep
+        out_gb_dst[gb_cur] = h.to_u32()
+        gb_cur = gb_cur + 1
+
+        let cur = h.to_u32()
+        let walk_steps: u64 = 0
+        while walk_steps < b_cnt {
+            let cu = cur.to_u64()
+            if cu >= b_cnt {
+                return V5_ERR
+            }
+            let tk = blk_term_kind[cu]
+            let nxt = V5_NONE
+            if tk == 1u8 {
+                nxt = blk_term_merge[cu]
+            } else if tk == 2u8 {
+                let m = blk_term_merge[cu]
+                let mu = m.to_u64()
+                if mu < b_cnt && v5_contains(span_s, span_e, cur, m) {
+                    // Verify `reaches_only_via(cur, m, loop_blks)`.
+                    seen_ep = seen_ep + 1u32
+                    if seen_ep == 0u32 {
+                        let rz: u64 = 0
+                        while rz < b_cnt {
+                            seen_mark[rz] = 0u32
+                            rz = rz + 1
+                        }
+                        seen_ep = 1u32
+                    }
+                    let qh: u64 = 0
+                    let qt: u64 = 0
+                    let ss = succ_off[cu].to_u64()
+                    let se = succ_off[cu + 1].to_u64()
+                    if ss > se || se > sd_len {
+                        return V5_ERR
+                    }
+                    let si = ss
+                    while si < se {
+                        let sblk = succ_dst[si]
+                        let su = sblk.to_u64()
+                        if sblk != m && su < b_cnt && su < sm_len && seen_mark[su] != seen_ep {
+                            if qt >= q_cap {
+                                return V5_ERR
+                            }
+                            seen_mark[su] = seen_ep
+                            queue[qt] = sblk
+                            qt = qt + 1
+                        }
+                        si = si + 1
+                    }
+                    let ok_via = true
+                    while qh < qt {
+                        if qh >= q_cap {
+                            return V5_ERR
+                        }
+                        let u = queue[qh]
+                        qh = qh + 1
+                        let uu = u.to_u64()
+                        if uu >= b_cnt || uu >= lm_len || loop_mark[uu] != loop_ep {
+                            ok_via = false
+                            break
+                        }
+                        let us = succ_off[uu].to_u64()
+                        let ue = succ_off[uu + 1].to_u64()
+                        if us > ue || ue > sd_len {
+                            return V5_ERR
+                        }
+                        let vi = us
+                        while vi < ue {
+                            let vblk = succ_dst[vi]
+                            let vu = vblk.to_u64()
+                            if vblk != m && vu < b_cnt && vu < sm_len && seen_mark[vu] != seen_ep {
+                                if qt >= q_cap {
+                                    return V5_ERR
+                                }
+                                seen_mark[vu] = seen_ep
+                                queue[qt] = vblk
+                                qt = qt + 1
+                            }
+                            vi = vi + 1
+                        }
+                    }
+                    if ok_via {
+                        nxt = m
+                    }
+                }
+            }
+            if nxt == V5_NONE {
+                break
+            }
+            let nu = nxt.to_u64()
+            if nu >= b_cnt || loop_mark[nu] != loop_ep || guar_mark[nu] == guar_ep {
+                break
+            }
+            if gb_cur >= gb_cap {
+                return V5_ERR
+            }
+            guar_mark[nu] = guar_ep
+            out_gb_dst[gb_cur] = nxt
+            gb_cur = gb_cur + 1
+            cur = nxt
+            walk_steps = walk_steps + 1
+        }
+
+        if n_loops >= l_cap || n_loops >= lb_off_len || n_loops >= gb_off_len {
+            return V5_ERR
+        }
+        out_hdr[n_loops] = h.to_u32()
+        out_pre[n_loops] = pre
+        out_lb_off[n_loops] = lb_start.to_u32()
+        out_gb_off[n_loops] = gb_start.to_u32()
+        n_loops = n_loops + 1
+        h = h + 1
+    }
+    if n_loops >= lb_off_len || n_loops >= gb_off_len {
+        return V5_ERR
+    }
+    out_lb_off[n_loops] = lb_cur.to_u32()
+    out_gb_off[n_loops] = gb_cur.to_u32()
+    n_loops.to_u32()
+}
+
+/// Epoch-marks every defined result ID inside `loop_blks` into `loop_def_mark[]`.
+/// Returns 0 on success, `V5_ERR` on out-of-bounds buffer.
+@c_fn("victory_blood_v5_licm_mark_defs", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v5_licm_mark_defs(
+    loop_blks: [u32],
+    blk_inst_off: [u32],
+    blk_insts: [u32],
+    inst_def_id: [u32],
+    epoch: u32,
+    mut loop_def_mark: [u32],
+) -> u32 {
+    let n_lb = loop_blks.len()
+    let nb_off = blk_inst_off.len()
+    let bi_len = blk_insts.len()
+    let ni = inst_def_id.len()
+    let id_len = loop_def_mark.len()
+    let k: u64 = 0
+    while k < n_lb {
+        let bu = loop_blks[k].to_u64()
+        if bu + 1 >= nb_off {
+            return V5_ERR
+        }
+        let s = blk_inst_off[bu].to_u64()
+        let e = blk_inst_off[bu + 1].to_u64()
+        if s > e || e > bi_len {
+            return V5_ERR
+        }
+        let p = s
+        while p < e {
+            let idx = blk_insts[p].to_u64()
+            if idx >= ni {
+                return V5_ERR
+            }
+            let did = inst_def_id[idx]
+            let du = did.to_u64()
+            if did != V5_NONE && du < id_len {
+                loop_def_mark[du] = epoch
+            }
+            p = p + 1
+        }
+        k = k + 1
+    }
+    0u32
+}
+
+/// Scans `guar_blks` in exact order for pure loop-invariant hoist candidates whose operands are
+/// literal, already in `inv_mark == inv_ep`, or defined outside `loop_def_mark == loop_ep` and
+/// dominating `pre`. Writes candidate instruction indices to `out_cands`.
+///
+/// Skips instructions with `inst_alive[idx] == 0`, `(inst_flags[idx] & 1) == 0`,
+/// `(inst_flags[idx] & 16) != 0` (`cheap_address`), or `skip_mark[idx] == skip_ep`.
+/// Returns number of candidates written, or `V5_ERR` on buffer error.
+@c_fn("victory_blood_v5_licm_collect_cands", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v5_licm_collect_cands(
+    guar_blks: [u32],
+    blk_inst_off: [u32],
+    blk_insts: [u32],
+    inst_alive: [u8],
+    inst_flags: [u8],
+    inst_def_id: [u32],
+    inst_arg_off: [u32],
+    inst_args: [u32],
+    def_blk: [u32],
+    span_s: [u32],
+    span_e: [u32],
+    pre: u32,
+    loop_def_mark: [u32],
+    loop_ep: u32,
+    mut inv_mark: [u32],
+    inv_ep: u32,
+    skip_mark: [u32],
+    skip_ep: u32,
+    mut out_cands: [u32],
+) -> u32 {
+    let n_gb = guar_blks.len()
+    let nb_off = blk_inst_off.len()
+    let bi_len = blk_insts.len()
+    let ni = inst_flags.len()
+    let total_args = inst_args.len()
+    let id_len = def_blk.len()
+    let did_len = inst_def_id.len()
+    let ldm_len = loop_def_mark.len()
+    let im_len = inv_mark.len()
+    let sm_len = skip_mark.len()
+    let cap = out_cands.len()
+    if inst_alive.len() < ni || inst_arg_off.len() <= ni {
+        return V5_ERR
+    }
+
+    let out_n: u64 = 0
+    let k: u64 = 0
+    while k < n_gb {
+        let bu = guar_blks[k].to_u64()
+        if bu + 1 >= nb_off {
+            return V5_ERR
+        }
+        let s = blk_inst_off[bu].to_u64()
+        let e = blk_inst_off[bu + 1].to_u64()
+        if s > e || e > bi_len {
+            return V5_ERR
+        }
+        let p = s
+        while p < e {
+            let idx = blk_insts[p]
+            let iu = idx.to_u64()
+            if iu >= ni {
+                return V5_ERR
+            }
+            let fl = inst_flags[iu]
+            if inst_alive[iu] != 0u8
+                && (fl & 1u8) != 0u8
+                && (fl & 16u8) == 0u8
+                && (iu >= sm_len || skip_mark[iu] != skip_ep)
+            {
+                let a_s = inst_arg_off[iu].to_u64()
+                let a_e = inst_arg_off[iu + 1].to_u64()
+                if a_s > a_e || a_e > total_args {
+                    return V5_ERR
+                }
+                let lit_mode = (fl >> 2) & 3u8
+                let ok = true
+                let ap = a_s
+                let pos: u64 = 0
+                while ap < a_e {
+                    if !v5_is_lit(lit_mode, pos) {
+                        let a = inst_args[ap]
+                        let au = a.to_u64()
+                        if au < id_len {
+                            let is_inv = au < im_len && inv_mark[au] == inv_ep
+                            if !is_inv {
+                                if au < ldm_len && loop_def_mark[au] == loop_ep {
+                                    ok = false
+                                    break
+                                }
+                                let db = def_blk[au]
+                                if db != V5_NONE && !v5_contains(span_s, span_e, db, pre) {
+                                    ok = false
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    ap = ap + 1
+                    pos = pos + 1
+                }
+                if ok {
+                    if out_n >= cap {
+                        return V5_ERR
+                    }
+                    out_cands[out_n] = idx
+                    out_n = out_n + 1
+                    if iu < did_len {
+                        let did = inst_def_id[iu].to_u64()
+                        if did < im_len {
+                            inv_mark[did] = inv_ep
+                        }
+                    }
+                }
+            }
+            p = p + 1
+        }
+        k = k + 1
+    }
+    out_n.to_u32()
+}
+
+/// Builds a flat CSR `id -> use_bi[]` map for `mesh_opt::sink_pure_into_branch` and writes
+/// each use occurrence's slot into `inst_use_slot[p]` for O(1) in-place updates when sinking.
+/// Returns total use count, or `V5_ERR` on buffer error.
+@c_fn("victory_blood_v5_sink_build_uses", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v5_sink_build_uses(
+    ni: u32,
+    id_len_in: u32,
+    inst_alive: [u8],
+    inst_blk: [u32],
+    inst_use_off: [u32],
+    inst_use_raw_id: [u32],
+    mut use_off: [u32],
+    mut cursor: [u32],
+    mut use_bi: [u32],
+    mut inst_use_slot: [u32],
+) -> u32 {
+    let n = ni.to_u64()
+    let id_len = id_len_in.to_u64()
+    let total_u = inst_use_raw_id.len()
+    let uo_len = use_off.len()
+    let cur_len = cursor.len()
+    let ubi_len = use_bi.len()
+    let slot_len = inst_use_slot.len()
+    if inst_alive.len() < n
+        || inst_blk.len() < n
+        || inst_use_off.len() <= n
+        || uo_len <= id_len
+        || cur_len < id_len
+        || ubi_len < total_u
+        || slot_len < total_u
+    {
+        return V5_ERR
+    }
+
+    let z: u64 = 0
+    while z <= id_len {
+        use_off[z] = 0u32
+        z = z + 1
+    }
+
+    let i: u64 = 0
+    while i < n {
+        if inst_alive[i] != 0u8 {
+            let s = inst_use_off[i].to_u64()
+            let e = inst_use_off[i + 1].to_u64()
+            if s > e || e > total_u {
+                return V5_ERR
+            }
+            let p = s
+            while p < e {
+                let id = inst_use_raw_id[p].to_u64()
+                if id < id_len {
+                    use_off[id + 1] = use_off[id + 1] + 1u32
+                }
+                p = p + 1
+            }
+        }
+        i = i + 1
+    }
+
+    let prefix: u64 = 0
+    while prefix < id_len {
+        cursor[prefix] = use_off[prefix]
+        use_off[prefix + 1] = use_off[prefix + 1] + use_off[prefix]
+        prefix = prefix + 1
+    }
+
+    let i2: u64 = 0
+    while i2 < n {
+        if inst_alive[i2] != 0u8 {
+            let b = inst_blk[i2]
+            let s = inst_use_off[i2].to_u64()
+            let e = inst_use_off[i2 + 1].to_u64()
+            if s > e || e > total_u || e > slot_len {
+                return V5_ERR
+            }
+            let p = s
+            while p < e {
+                let id = inst_use_raw_id[p].to_u64()
+                if id < cur_len {
+                    let dst = cursor[id].to_u64()
+                    if dst >= ubi_len {
+                        return V5_ERR
+                    }
+                    use_bi[dst] = b
+                    inst_use_slot[p] = dst.to_u32()
+                    cursor[id] = cursor[id] + 1u32
+                } else {
+                    inst_use_slot[p] = V5_NONE
+                }
+                p = p + 1
+            }
+        }
+        i2 = i2 + 1
+    }
+    if id_len >= uo_len {
+        return V5_ERR
+    }
+    use_off[id_len]
+}
+
+/// Checks whether every use of `res_id` lies strictly inside `cand0` (or `cand1`, if not `V5_NONE`)
+/// and not in `bi`. Returns the matching target block, or `V5_NONE`.
+@c_fn("victory_blood_v5_sink_check_uses", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v5_sink_check_uses(
+    res_id: u32,
+    bi: u32,
+    cand0: u32,
+    cand1: u32,
+    use_off: [u32],
+    use_bi: [u32],
+    span_s: [u32],
+    span_e: [u32],
+) -> u32 {
+    let ru = res_id.to_u64()
+    if ru + 1 >= use_off.len() {
+        return V5_NONE
+    }
+    let s = use_off[ru].to_u64()
+    let e = use_off[ru + 1].to_u64()
+    if s >= e || e > use_bi.len() {
+        return V5_NONE
+    }
+    if cand0 != V5_NONE {
+        let ok0 = true
+        let p = s
+        while p < e {
+            let ub = use_bi[p]
+            if ub == bi || !v5_contains(span_s, span_e, cand0, ub) {
+                ok0 = false
+                break
+            }
+            p = p + 1
+        }
+        if ok0 {
+            return cand0
+        }
+    }
+    if cand1 != V5_NONE {
+        let ok1 = true
+        let p = s
+        while p < e {
+            let ub = use_bi[p]
+            if ub == bi || !v5_contains(span_s, span_e, cand1, ub) {
+                ok1 = false
+                break
+            }
+            p = p + 1
+        }
+        if ok1 {
+            return cand1
+        }
+    }
+    V5_NONE
+}
+
+/// Resolves all IDs in `ids[0..count]` through dense `alias[]`. Returns modified count.
+@c_fn("victory_blood_v5_rewrite_ids", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v5_rewrite_ids(
+    count: u32,
+    alias: [u32],
+    mut ids: [u32],
+) -> u32 {
+    let n = count.to_u64()
+    if ids.len() < n {
+        return V5_ERR
+    }
+    let alen = alias.len()
+    let changed: u32 = 0u32
+    let i: u64 = 0
+    while i < n {
+        let orig = ids[i]
+        let ou = orig.to_u64()
+        if ou < alen {
+            let nxt = alias[ou]
+            if nxt != orig && nxt != V5_NONE {
+                ids[i] = v5_resolve(alias, nxt)
+                changed = changed + 1u32
+            }
+        }
+        i = i + 1
+    }
+    changed
+}
+
+extern service SpirvOptV5Syms {
+    @c_symbol("victory_blood_v5_lca_groups")
+    fn v5_lca_groups() -> std.ffi.CFn<fn(u32, u32, [u32], [u32], [u8], [u8], [u32], [u32], [u32], [u32], [u32], [u32], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_v5_licm_loop_scan")
+    fn v5_licm_loop_scan() -> std.ffi.CFn<fn(u32, [u32], [u32], [u32], [u32], [u32], [u8], [u32], [u32], [u32], [u32], [u32], [u8], [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_v5_licm_mark_defs")
+    fn v5_licm_mark_defs() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32], u32, mut [u32]) -> u32>
+    @c_symbol("victory_blood_v5_licm_collect_cands")
+    fn v5_licm_collect_cands() -> std.ffi.CFn<fn([u32], [u32], [u32], [u8], [u8], [u32], [u32], [u32], [u32], [u32], [u32], u32, [u32], u32, mut [u32], u32, [u32], u32, mut [u32]) -> u32>
+    @c_symbol("victory_blood_v5_sink_build_uses")
+    fn v5_sink_build_uses() -> std.ffi.CFn<fn(u32, u32, [u8], [u32], [u32], [u32], mut [u32], mut [u32], mut [u32], mut [u32]) -> u32>
+    @c_symbol("victory_blood_v5_sink_check_uses")
+    fn v5_sink_check_uses() -> std.ffi.CFn<fn(u32, u32, u32, u32, [u32], [u32], [u32], [u32]) -> u32>
+    @c_symbol("victory_blood_v5_rewrite_ids")
+    fn v5_rewrite_ids() -> std.ffi.CFn<fn(u32, [u32], mut [u32]) -> u32>
+}
+
+/// Roots the `@c_fn` symbols in the staticlib.
+@export("victory_blood_spirv_opt_v5_anchor")
+pub fn victory_blood_spirv_opt_v5_anchor() -> u64 needs { SpirvOptV5Syms } {
+    std.ffi.CFn.raw(SpirvOptV5Syms.v5_lca_groups())
+        ^ std.ffi.CFn.raw(SpirvOptV5Syms.v5_licm_loop_scan())
+        ^ std.ffi.CFn.raw(SpirvOptV5Syms.v5_licm_mark_defs())
+        ^ std.ffi.CFn.raw(SpirvOptV5Syms.v5_licm_collect_cands())
+        ^ std.ffi.CFn.raw(SpirvOptV5Syms.v5_sink_build_uses())
+        ^ std.ffi.CFn.raw(SpirvOptV5Syms.v5_sink_check_uses())
+        ^ std.ffi.CFn.raw(SpirvOptV5Syms.v5_rewrite_ids())
+}

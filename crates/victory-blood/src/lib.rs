@@ -42,6 +42,7 @@ pub mod spirv_opt;
 pub mod spirv_opt_v2;
 pub mod spirv_opt_v3;
 pub mod spirv_opt_v4;
+pub mod spirv_opt_v5;
 pub mod core_fast;
 pub mod spirv_scan;
 pub mod mapped_diff;

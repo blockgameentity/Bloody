@@ -186,6 +186,8 @@ pub(crate) mod lca_load_hoist_gate;
 #[cfg(test)]
 mod tests_lca_load_hoist;
 pub(crate) mod mesh_opt;
+pub(crate) mod mesh_opt_blood;
+mod mesh_opt_blood_ops;
 #[cfg(test)]
 mod tests_mesh_opt;
 pub(crate) mod mesh_opt_v2;
