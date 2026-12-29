@@ -53,3 +53,6 @@ pub(crate) fn enabled() -> bool {
 #[cfg(test)]
 #[path = "table_stamp_v2_tests.rs"]
 mod tests;
+
+#[path = "table_stamp_v5.rs"]
+pub(crate) mod v5;

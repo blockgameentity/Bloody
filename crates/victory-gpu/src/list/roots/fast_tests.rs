@@ -141,6 +141,27 @@ fn root_dispatch_fast_dispatch_hint_heap_matches_legacy() {
 }
 
 #[test]
+#[ignore = "timing: measures exclude_table_if_needed with VICTORY_STAMP_FAST_V5 off vs on"]
+fn bench_exclude_v5() {
+    let base = 0x7100_0000_0000u64;
+    let iters = 200_000usize;
+    for (label, v5) in [("exclude_table v4 (V5=0)", false), ("exclude_table v5 (V5=1)", true)] {
+        crate::list::table_stamp_v2::v5::clear_here();
+        crate::list::table_stamp_v2::v5::TEST_ON.with(|t| t.set(Some(v5)));
+        super::set::exclude_table_if_needed_for_test(base);
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            let off = ((i & 7) as u64) * 0x400;
+            super::set::exclude_table_if_needed_for_test(base + off);
+        }
+        let el = t0.elapsed();
+        println!("{label}: {:.2} ns/call ({iters} calls)", el.as_nanos() as f64 / iters as f64);
+    }
+    crate::list::table_stamp_v2::v5::TEST_ON.with(|t| t.set(None));
+    crate::list::table_stamp_v2::v5::clear_here();
+}
+
+#[test]
 #[ignore = "timing: measures VICTORY_ROOT_DISPATCH_FAST off vs on in ns/call"]
 fn bench_root_dispatch_fast() {
     use std::sync::Arc;

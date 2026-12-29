@@ -91,6 +91,33 @@ pub(super) unsafe fn table_skip(table_host: u64, n_slots: usize, skip_done: Opti
     });
 }
 
+/// [`table_skip`] using an already-borrowed [`victory_blood::stamp_memo::BloodStampMemo`],
+/// avoiding a second `BLOOD_TLS` lookup and `RefCell` borrow.
+///
+/// # Safety
+/// `table_host..table_host + n_slots * 32` must be readable, and `first + n_slots <= 256` when `skip_done` is `Some`.
+#[inline]
+pub(super) unsafe fn table_skip_memo(
+    memo: &victory_blood::stamp_memo::BloodStampMemo,
+    table_host: u64,
+    n_slots: usize,
+    skip_done: Option<(&[u64; 4], usize)>,
+) {
+    if !super::prefetch::enabled() {
+        return;
+    }
+    let kind0 = super::kind0_enabled();
+    // SAFETY: the caller's.
+    unsafe {
+        walk(table_host, n_slots, kind0, skip_done, |words| {
+            memo.prefetch_key(record_key(words[1], words[2]));
+            if words[2] >> 30 == 0 {
+                crate::descriptor::prefetch_frees(words[1]);
+            }
+        });
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[path = "stamp_memo_ahead_tests.rs"]
 mod tests;

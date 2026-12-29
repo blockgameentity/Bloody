@@ -682,7 +682,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     let hooked = fg.is_some();
     // The filled tables' own array answers in as few lines as the Blood level (w335: 1,482 hits of 15.8M probes there).
     let blood = !super::table_store::recent_on() || super::table_shared_blood::admit_first();
-    let wide_hit = if victory_vulkan::pipeline::root_dispatch_fast() {
+    let wide_hit = if victory_vulkan::pipeline::root_dispatch_fast() || super::table_stamp_v2::v5::enabled() {
         wide::try_hit_with_fill(table, Some(fg), frame)
     } else {
         wide::try_hit(table, frame)

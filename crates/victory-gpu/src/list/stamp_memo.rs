@@ -254,6 +254,11 @@ fn l1_put(s: usize, memo: Memo) {
 
 #[path = "stamp_memo_retired.rs"]
 pub(crate) mod retired;
+#[cfg(test)]
+pub(in crate::list) fn owns_none_cached_for_bench(target: u64, want: u64) -> bool {
+    address::owns_none_cached(target, want)
+}
+
 #[path = "stamp_memo_address.rs"]
 mod address;
 #[cfg(test)]
@@ -343,7 +348,10 @@ pub(super) fn hit(slot: u64, words: [u32; 3], heap: Option<usize>) -> Option<Sta
                         }
                     });
                 }
-                if shared::enabled() {
+                if shared::enabled()
+                    && (!super::table_stamp_v2::v5::enabled()
+                        || !shared::matches_current(m.words, now, m.frees, m.epochs, m.dev, m.size, m.full))
+                {
                     shared::put(&m);
                 }
                 count(C::Refreshed);

@@ -517,20 +517,19 @@ fn build_scan_ctx(table_host: u64, n_slots: usize, recording: bool) -> ScanCtx {
     }
     // Take the retire epoch before sampling any address proof.
     let since = super::super::stamp_index::epoch();
-    let (tile_gen, tile_mirrors) = address::Tile::begin().map_or((u64::MAX, 0), |t| t.parts());
+    let v5 = super::super::table_stamp_v2::v5::enabled();
+    let ((tile_gen, tile_mirrors), cur_gens) = if v5 {
+        let tile = address::Tile::begin();
+        let pair = tile.map_or((u64::MAX, 0), |t| t.parts());
+        let mirrors = tile.map_or_else(|| crate::resource::tables_generation().0, |t| t.parts().1);
+        (pair, mirrors.wrapping_add(super::RETIRED_GEN.load(Ordering::Acquire)))
+    } else {
+        (address::Tile::begin().map_or((u64::MAX, 0), |t| t.parts()), super::gens_now())
+    };
     let params = ScanParams {
-        tile_gen,
-        tile_mirrors,
-        cur_gens: super::gens_now(),
-        cur_frame: crate::frame::current(),
-        win_base,
-        win_size,
-        table_addr: table_host,
-        heap_start,
-        heap_end,
-        heap_stride,
-        cfg_flags: cfg,
-        pad: 0,
+        tile_gen, tile_mirrors, cur_gens, cur_frame: crate::frame::current(),
+        win_base, win_size, table_addr: table_host,
+        heap_start, heap_end, heap_stride, cfg_flags: cfg, pad: 0,
     };
     let (tb_ptr, tb_len) = if overlaps {
         (super::super::heap_transient::bits_ptr(), super::super::heap_transient::BITS_WORDS)
@@ -655,8 +654,11 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
     if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
         return None;
     }
-    // SAFETY: the caller guarantees `table_host` readability.
-    unsafe { super::ahead::table_skip(table_host, n_slots, skip_done) };
+    let v5 = super::super::table_stamp_v2::v5::enabled();
+    if !v5 {
+        // SAFETY: the caller guarantees `table_host` readability.
+        unsafe { super::ahead::table_skip(table_host, n_slots, skip_done) };
+    }
     let ctx = build_scan_ctx(table_host, n_slots, true);
     let use_reval = tile_revalidate_enabled() && ctx.params.tile_gen & 1 == 0;
     let use_frame = frame_inline_enabled();
@@ -664,6 +666,10 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
         let mut guard = cell.borrow_mut();
         let tls = guard.as_deref_mut()?;
         let table = &mut tls.memo;
+        if v5 {
+            // SAFETY: single fused TLS borrow; caller guarantees `table_host` readability.
+            unsafe { super::ahead::table_skip_memo(table, table_host, n_slots, skip_done) };
+        }
         let tex_buf = &mut tls.tex_scratch;
         let renew_buf = &mut tls.renew_scratch;
         let reval_tile = |target: u64, size: u64, dev: u64| {
@@ -675,21 +681,9 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
             if super::refresh_keys(volatile, keys) {
                 FrameRenewal::Refresh
             } else if super::frame_share::matches_shared_raw(
-                [h.key as u32, (h.key >> 32) as u32],
-                cur_frame,
-                h.frees,
-                keys,
-                [h.epoch0, h.epoch1],
-                (h.flags & FLAG_HAS_TARGET) != 0,
-                h.target,
-                h.dev,
-                h.gens,
-                h.size,
-                h.word6,
-                volatile,
-                c.tex,
-                c.owner_note,
-                c.full,
+                [h.key as u32, (h.key >> 32) as u32], cur_frame, h.frees, keys,
+                [h.epoch0, h.epoch1], (h.flags & FLAG_HAS_TARGET) != 0, h.target, h.dev,
+                h.gens, h.size, h.word6, volatile, c.tex, c.owner_note, c.full,
             ) {
                 FrameRenewal::Shared
             } else {
@@ -699,36 +693,16 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
         // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
         let (stats, v3_noted) = unsafe {
             v4::scan_record_dispatch_v4(
-                table,
-                crate::descriptor::frees_ptr(),
-                super::super::table_shared::key_epochs_ptr(),
-                ctx.dirty_bits_ptr,
-                super::unindexed::unindexed_bits_ptr(),
-                ctx.tb_ptr,
-                ctx.tb_len,
-                table_host as *const u32,
-                n_slots,
-                &ctx.params,
-                out_slow_ptr,
-                out_slow_cap,
-                tex_buf.as_mut_ptr(),
-                tex_buf.len(),
-                renew_buf.as_mut_ptr(),
-                renew_buf.len(),
-                skip_done,
-                use_reval,
-                reval_tile,
-                use_frame,
-                renew_frame,
+                table, crate::descriptor::frees_ptr(), super::super::table_shared::key_epochs_ptr(),
+                ctx.dirty_bits_ptr, super::unindexed::unindexed_bits_ptr(), ctx.tb_ptr, ctx.tb_len,
+                table_host as *const u32, n_slots, &ctx.params, out_slow_ptr, out_slow_cap,
+                tex_buf.as_mut_ptr(), tex_buf.len(), renew_buf.as_mut_ptr(), renew_buf.len(),
+                skip_done, use_reval, reval_tile, use_frame, renew_frame,
                 super::super::table_stamp_v2::enabled(),
                 |h: &StampHot, c: &StampCold| {
-                    address::renew_scoped_batch(
-                        h.target,
-                        h.size,
-                        c.full,
-                        h.dev,
-                        h.gens,
-                        (h.flags & FLAG_HAS_KEYS) != 0,
+                    address::renew_scoped_batch_at(
+                        h.target, h.size, c.full, h.dev, h.gens,
+                        (h.flags & FLAG_HAS_KEYS) != 0, ctx.params.cur_frame, ctx.params.tile_gen,
                     )
                 },
             )
@@ -751,7 +725,10 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
                 } else if (entry & RENEW_FRAME_REFRESH) != 0 {
                     table.set_hot_frame(slot, ctx.params.cur_frame);
                     if shared_on && let Some((h, c)) = table.get_hot_cold(slot) {
-                        super::shared::put(&decode(h, c));
+                        let key = [h.key as u32, (h.key >> 32) as u32];
+                        if !v5 || !super::shared::matches_current(key, ctx.params.cur_frame, h.frees, [h.epoch0, h.epoch1], h.dev, h.size, c.full) {
+                            super::shared::put(&decode(h, c));
+                        }
                     }
                 } else if (entry & RENEW_FRAME_SHARED) != 0 {
                     table.set_hot_frame(slot, ctx.params.cur_frame);

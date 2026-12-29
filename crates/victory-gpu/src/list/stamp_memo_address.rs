@@ -247,7 +247,15 @@ pub(super) fn with_unowned_snapshot<R>(
     if !vram_tiles::enabled() {
         return f(std::ptr::null(), u64::MAX);
     }
-    let g = vram_tiles::generation();
+    with_unowned_snapshot_at(vram_tiles::generation(), f)
+}
+
+/// [`with_unowned_snapshot`] using an already-sampled `tiles_gen` (`u64::MAX` when unavailable).
+#[inline]
+pub(super) fn with_unowned_snapshot_at<R>(
+    g: u64,
+    f: impl FnOnce(*const victory_blood::stamp_v3::V3UnownedEntry, u64) -> R,
+) -> R {
     if g & 1 != 0 {
         return f(std::ptr::null(), u64::MAX);
     }
@@ -282,6 +290,15 @@ pub(super) fn clear_unowned_cache() {
     UNOWNED.with(|c| *c.borrow_mut() = None);
 }
 
+#[inline]
+fn store_unowned(idx: usize, target: u64, want: u64, g_before: u64) {
+    UNOWNED.with(|c| {
+        let mut guard = c.borrow_mut();
+        let tab = guard.get_or_insert_with(|| vec![Unowned::EMPTY; UNOWNED_LEN].into_boxed_slice());
+        tab[idx] = Unowned { target, want, tiles_gen: g_before };
+    });
+}
+
 /// Returns `true` iff `[target, target + want)` is not owned by any live VRAM tile.
 /// Caches negative answers per `(target, want, tiles_gen)` while `tiles_gen` is even,
 /// avoiding `arc_swap` + `EytzRanges::overlaps_one` on repeated `revalidate_host` calls.
@@ -290,7 +307,15 @@ pub(super) fn owns_none_cached(target: u64, want: u64) -> bool {
     if want == 0 || !vram_tiles::enabled() {
         return true;
     }
-    let g_before = vram_tiles::generation();
+    owns_none_cached_with_gen(target, want, vram_tiles::generation())
+}
+
+/// [`owns_none_cached`] reusing an already-sampled `g_before` (`vram_tiles::generation()`).
+#[inline]
+pub(super) fn owns_none_cached_with_gen(target: u64, want: u64, g_before: u64) -> bool {
+    if want == 0 || g_before == u64::MAX {
+        return true;
+    }
     if g_before & 1 != 0 {
         return !vram_tiles::owns(target, want);
     }
@@ -304,15 +329,23 @@ pub(super) fn owns_none_cached(target: u64, want: u64) -> bool {
     if hit {
         return true;
     }
+    let v5 = super::super::table_stamp_v2::v5::enabled();
+    if v5 && super::super::table_stamp_v2::v5::granules_unowned_hit(target, want, g_before) {
+        // Populate exact L1 entry so Blood `stamp_v4` stays inline on subsequent scans.
+        store_unowned(idx, target, want, g_before);
+        return true;
+    }
+    if v5 && super::super::table_stamp_v2::v5::probe_single_granule(target, want, g_before) == Some(true) {
+        if vram_tiles::generation() == g_before {
+            store_unowned(idx, target, want, g_before);
+        }
+        return true;
+    }
     if vram_tiles::owns(target, want) {
         return false;
     }
     if vram_tiles::generation() == g_before {
-        UNOWNED.with(|c| {
-            let mut guard = c.borrow_mut();
-            let tab = guard.get_or_insert_with(|| vec![Unowned::EMPTY; UNOWNED_LEN].into_boxed_slice());
-            tab[idx] = Unowned { target, want, tiles_gen: g_before };
-        });
+        store_unowned(idx, target, want, g_before);
     }
     true
 }
@@ -337,14 +370,16 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
     let len = u64::from(full);
     // (A texture view's size is 0: its own address must be covered.)
     let want = len.max(1);
-    if m.keys[0] == 0 {
+    let v5 = super::super::table_stamp_v2::v5::enabled();
+    let tiles_gen = if v5 && vram_tiles::enabled() { vram_tiles::generation() } else { u64::MAX };
+    if m.keys[0] == 0 && (!v5 || super::super::table_stamp_v2::v5::should_request_promote(m.target, len, crate::frame::current(), tiles_gen)) {
         vram_tiles::maybe_request_promote(m.target, len);
     }
     // Nothing this view lies in changed (`retired`): no table is asked. An alias of a promoted page is named by no range.
     if super::retired::enabled()
         && super::retired::unchanged_since(m.target, want, m.gens)
         && !vram_tiles::is_window_bda(m.dev)
-        && owns_none_cached(m.target, want)
+        && (if v5 { owns_none_cached_with_gen(m.target, want, tiles_gen) } else { owns_none_cached(m.target, want) })
     {
         renew(s, w, m, gens);
         count(C::RetireScoped);
@@ -373,18 +408,18 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
 }
 
 /// Inline scoped-retire validation for `VICTORY_TABLE_STAMP_V2=1` batch scans.
-///
-/// Matches the `retire_scoped` fast path of [`revalidate_host`]: caller MUST have loaded
-/// `cur_gens` with `Acquire` before invoking this so `retired::unchanged_since` strictly
-/// happens-after `cur_gens` was sampled.
+/// Caller MUST have loaded `cur_gens` with `Acquire` before invoking this.
 #[inline]
-pub(super) fn renew_scoped_batch(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn renew_scoped_batch_at(
     target: u64,
     size: u32,
     full: u32,
     dev: u64,
     gens: u64,
     has_keys: bool,
+    frame: u64,
+    tiles_gen: u64,
 ) -> bool {
     let full_len = if full == 0 { size } else { full };
     if gens == u64::MAX || size != full_len || dev == 0 || dev == target || !host_on() {
@@ -392,14 +427,22 @@ pub(super) fn renew_scoped_batch(
     }
     let len = u64::from(full_len);
     let want = len.max(1);
+    let v5 = super::super::table_stamp_v2::v5::enabled();
+    let tg = if v5 && tiles_gen != u64::MAX {
+        tiles_gen
+    } else if vram_tiles::enabled() {
+        vram_tiles::generation()
+    } else {
+        u64::MAX
+    };
     if !super::retired::enabled()
         || !super::retired::unchanged_since(target, want, gens)
         || vram_tiles::is_window_bda(dev)
-        || !owns_none_cached(target, want)
+        || !(if v5 { owns_none_cached_with_gen(target, want, tg) } else { owns_none_cached(target, want) })
     {
         return false;
     }
-    if !has_keys {
+    if !has_keys && (!v5 || super::super::table_stamp_v2::v5::should_request_promote(target, len, frame, tg)) {
         vram_tiles::maybe_request_promote(target, len);
     }
     true

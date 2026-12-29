@@ -176,6 +176,47 @@ pub(super) fn get(key: [u32; 2]) -> Option<Memo> {
     None
 }
 
+/// Read-only check returning `true` when the shared entry for `key` already holds the same
+/// refreshed `(frame, frees, epochs, dev, size, full)` values, letting callers skip the contended
+/// `put` CAS + 12 atomic stores across job threads.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn matches_current(
+    key: [u32; 2],
+    frame: u64,
+    frees: u32,
+    epochs: [u32; 2],
+    dev: u64,
+    size: u32,
+    full: u32,
+) -> bool {
+    let t = table();
+    let set = &t.sets[index(t, hash(key))];
+    let want = key_word(key);
+    let want_sf = u64::from(size) | u64::from(full) << 32;
+    let want_ep = u64::from(epochs[0]) | u64::from(epochs[1]) << 32;
+    for e in set {
+        if e.w[0].load(Relaxed) != want || e.w[10].load(Relaxed) != frame {
+            continue;
+        }
+        let v1 = e.ver.load(Acquire);
+        if v1 & 1 != 0 {
+            continue;
+        }
+        let ok = e.w[0].load(Relaxed) == want
+            && e.w[2].load(Relaxed) == dev
+            && e.w[4].load(Relaxed) == want_sf
+            && (e.w[6].load(Relaxed) >> 32) as u32 == frees
+            && e.w[9].load(Relaxed) == want_ep
+            && e.w[10].load(Relaxed) == frame;
+        fence(Acquire);
+        if e.ver.load(Relaxed) == v1 {
+            return ok;
+        }
+    }
+    false
+}
+
 /// Pulls in the set a record's entry lives in (a table scan asks for records the thread has not met).
 #[inline]
 pub(super) fn prefetch(key: [u32; 2]) {

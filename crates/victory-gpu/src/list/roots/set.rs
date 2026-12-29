@@ -24,6 +24,10 @@ fn exclude_table_if_needed(address: u64) {
         return;
     }
     const TABLE_BYTES: u64 = 8192;
+    let v5 = crate::list::table_stamp_v2::v5::enabled();
+    if v5 && crate::list::table_stamp_v2::v5::last_excluded_hit(address, TABLE_BYTES) {
+        return;
+    }
     let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
     const CACHE_LEN: usize = 64;
     const EMPTY: (u64, u64) = (u64::MAX, u64::MAX);
@@ -42,6 +46,9 @@ fn exclude_table_if_needed(address: u64) {
         static SEEN: std::cell::RefCell<rustc_hash::FxHashSet<(u64, u64)>> = Default::default();
     }
     if victory_vulkan::pipeline::root_dispatch_fast() && LAST_EXCLUDED.with(std::cell::Cell::get) == pages {
+        if v5 {
+            crate::list::table_stamp_v2::v5::note_excluded_page(address, TABLE_BYTES);
+        }
         return;
     }
     let use_blood = super::blood::enabled();
@@ -57,6 +64,9 @@ fn exclude_table_if_needed(address: u64) {
     if fast_hit {
         if victory_vulkan::pipeline::root_dispatch_fast() {
             LAST_EXCLUDED.with(|c| c.set(pages));
+        }
+        if v5 {
+            crate::list::table_stamp_v2::v5::note_excluded_page(address, TABLE_BYTES);
         }
         return;
     }
@@ -82,6 +92,9 @@ fn exclude_table_if_needed(address: u64) {
     }
     if victory_vulkan::pipeline::root_dispatch_fast() {
         LAST_EXCLUDED.with(|c| c.set(pages));
+    }
+    if v5 {
+        crate::list::table_stamp_v2::v5::note_excluded_page(address, TABLE_BYTES);
     }
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);

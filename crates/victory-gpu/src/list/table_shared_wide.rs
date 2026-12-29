@@ -165,8 +165,15 @@ fn unmoved(e: &mut Wide, table: u64, frame: u64) -> bool {
         return false;
     }
     let keys_gen = super::keys_generation();
-    if keys_gen != e.keys_gen && e.tex.iter().any(|t| super::key_epoch(t.key) != t.epoch) {
-        return false;
+    if keys_gen != e.keys_gen {
+        let valid = if crate::list::table_stamp_v2::v5::enabled() {
+            crate::list::table_shared_ops::epochs_valid(&e.tex)
+        } else {
+            !e.tex.iter().any(|t| super::key_epoch(t.key) != t.epoch)
+        };
+        if !valid {
+            return false;
+        }
     }
     if e.frame != frame {
         // (Never vouched for by another thread: a CPU-rewritten image is stamped again every frame.)

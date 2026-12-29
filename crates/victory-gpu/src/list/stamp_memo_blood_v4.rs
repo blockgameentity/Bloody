@@ -110,49 +110,36 @@ where
         };
         let host_reval_on = retire_scoped_on && address::host_reval_enabled();
         let mut cb_buf = std::mem::MaybeUninit::<[u64; 256]>::uninit();
-        let out = address::with_unowned_snapshot(|unowned_ptr, unowned_tiles_gen| {
+        let mut run = |unowned_ptr: *const victory_blood::stamp_v3::V3UnownedEntry, unowned_tiles_gen: u64| {
             crate::phys::vram_tiles::with_stamp_v3_caches(
                 |tile_cache_ptr, miss_v2_ptr, front_epoch, promote_off, promote_check| {
                     let caches = V4InlineCaches {
-                        retired_ptr,
-                        unowned_ptr,
-                        unowned_tiles_gen,
-                        miss_v2_ptr,
-                        front_epoch,
-                        tile_cache_ptr,
-                        host_reval_on,
-                        promote_off,
-                        promote_check,
+                        retired_ptr, unowned_ptr, unowned_tiles_gen, miss_v2_ptr,
+                        front_epoch, tile_cache_ptr, host_reval_on, promote_off, promote_check,
                     };
                     unsafe {
                         victory_blood::stamp_v4::scan_v4_kernel_raw(
-                            table,
-                            frees_ptr,
-                            key_epochs_ptr,
-                            dirty_bits_ptr,
-                            unindexed_bits_ptr,
-                            tb_ptr,
-                            tb_len,
-                            table_words_ptr,
-                            n_slots,
-                            params,
-                            out_slow_ptr,
-                            out_slow_cap,
-                            out_tex_ptr,
-                            out_tex_cap,
-                            out_renew_ptr,
-                            out_renew_cap,
-                            skip_done,
-                            &caches,
-                            use_reval,
-                            use_frame,
-                            retire_scoped_on,
-                            &mut cb_buf,
+                            table, frees_ptr, key_epochs_ptr, dirty_bits_ptr, unindexed_bits_ptr,
+                            tb_ptr, tb_len, table_words_ptr, n_slots, params, out_slow_ptr,
+                            out_slow_cap, out_tex_ptr, out_tex_cap, out_renew_ptr, out_renew_cap,
+                            skip_done, &caches, use_reval, use_frame, retire_scoped_on, &mut cb_buf,
                         )
                     }
                 },
             )
-        });
+        };
+        let out = if super::super::super::table_stamp_v2::v5::enabled() {
+            let tg = if params.tile_gen != u64::MAX {
+                params.tile_gen
+            } else if crate::phys::vram_tiles::enabled() {
+                crate::phys::vram_tiles::generation()
+            } else {
+                u64::MAX
+            };
+            address::with_unowned_snapshot_at(tg, &mut run)
+        } else {
+            address::with_unowned_snapshot(&mut run)
+        };
         if let Some(out) = out {
             let (stats, note_cnt, note_bytes) = unsafe {
                 victory_blood::stamp_v4::finish_callbacks(
