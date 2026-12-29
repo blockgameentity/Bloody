@@ -322,6 +322,11 @@ pub(crate) fn apply_post_passes(stage: Stage, spirv: &mut Vec<u8>) {
     super::skinning_slim::apply(stage, spirv);
     super::hair_sim_slim::apply(stage, spirv);
     super::screenprobes_slim::apply(stage, spirv);
+    super::probes_slim::apply(stage, spirv);
+    super::volumetrics_v2::apply(stage, spirv);
+    super::hair_v2::apply(stage, spirv);
+    super::rt_resolve_slim::apply(stage, spirv);
+    super::pixel_pbr_v2::apply(stage, spirv);
     super::reg_sink_mesh::apply(stage, spirv);
     super::reg_sink_compute::apply(stage, spirv);
     super::ftz_slim::apply(stage, spirv);

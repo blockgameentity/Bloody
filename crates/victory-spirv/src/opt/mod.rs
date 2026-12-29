@@ -409,6 +409,7 @@ fn filter_section(section: &mut Vec<u32>, keep: impl Fn(u32, &[u32]) -> bool) {
         return;
     }
     let mut out: Vec<u32> = Vec::new();
+    let mut changed = false;
     let mut at = 0usize;
     while at < section.len() {
         let head = section[at];
@@ -418,16 +419,17 @@ fn filter_section(section: &mut Vec<u32>, keep: impl Fn(u32, &[u32]) -> bool) {
         }
         let op = head & 0xFFFF;
         if keep(op, &section[at + 1..at + len]) {
-            if !out.is_empty() {
+            if changed {
                 out.extend_from_slice(&section[at..at + len]);
             }
-        } else if out.is_empty() {
+        } else if !changed {
+            changed = true;
             out = Vec::with_capacity(section.len() - len);
             out.extend_from_slice(&section[..at]);
         }
         at += len;
     }
-    if !out.is_empty() {
+    if changed {
         *section = out;
     }
 }

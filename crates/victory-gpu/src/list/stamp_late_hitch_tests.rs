@@ -167,7 +167,9 @@ fn hitch_free_eliminates_head_of_line_blocking_and_parks() {
             "every ring 0..4 must receive queued tables: before={before_tails:?} after={after_tails:?}"
         );
         let t0 = Instant::now();
-        let limit = if hf { Duration::from_millis(50) } else { Duration::from_millis(12) };
+        // Give `hf` generous headroom for loaded debug CI VMs (Windows runner hit 65 ms once)
+        // while still proving rings 1..3 drain before ring 0 is unlocked.
+        let limit = if hf { Duration::from_millis(500) } else { Duration::from_millis(12) };
         let drained_before_unlock = std::thread::scope(|s| {
             let waiter = s.spawn(move || {
                 hitch_mode(Some(hf));

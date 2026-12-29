@@ -422,8 +422,14 @@ fn optimize_fn(fn_insts: &[Inst], ctx: &mut Ctx, deleted_ids: &mut HashSet<u32>)
         if !fused { prev_by_blk.insert(bi, xi); }
     }
 
-    if stats.const_ballots + stats.dup_ballots + stats.fused_same_block + stats.fused_across_diamond == 0 {
+    let hits = stats.const_ballots + stats.dup_ballots + stats.fused_same_block + stats.fused_across_diamond;
+    if hits == 0 {
         return Err(format!("0 hits across {} xchgs", xchgs.len()));
+    }
+    // Re-banking adds a second `xphase` Function variable + second Workgroup bank across every
+    // surviving exchange; skip when eliminating < 4 barriers and < 1/16 of exchanges (e.g. c5860430).
+    if hits < 4 && hits * 16 < xchgs.len() {
+        return Err(format!("unprofitable rebank: {hits} hits across {} xchgs", xchgs.len()));
     }
 
     let xphase_new = ctx.next_id();

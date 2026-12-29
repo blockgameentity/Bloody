@@ -398,6 +398,16 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_HAIR_SIM_SLIM",
     // `1`: ScreenProbes raybin/gather/resolve loop unswitching, descriptor/invariant hoisting, exact FP/int/select folds, immutable UC/NW-SB/PSB load CSE, and pure GVN (`emitter/screenprobes_slim.rs`).
     "VICTORY_SCREENPROBES_SLIM",
+    // `1`: indirect_light_probes compute pass (`emitter/probes_slim.rs`).
+    "VICTORY_PROBES_SLIM",
+    // `1`: scattering/volumetrics Round 2 compute pass (`emitter/volumetrics_v2.rs`).
+    "VICTORY_VOLUMETRICS_V2",
+    // `1`: smh_sim hair physics & HairIB Round 2 compute pass (`emitter/hair_v2.rs`).
+    "VICTORY_HAIR_V2",
+    // `1`: CS_RaytracingResolve, FinalGather, ShadowMask & TAA2 compute pass (`emitter/rt_resolve_slim.rs`).
+    "VICTORY_RT_RESOLVE_SLIM",
+    // `1`: 4K Pixel/PBR Round 2 pass (`emitter/pixel_pbr_v2.rs`).
+    "VICTORY_PIXEL_PBR_V2",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).

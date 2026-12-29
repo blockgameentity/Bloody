@@ -127,6 +127,19 @@ fn step(gens: &[AtomicU64], first: u64, last: u64) {
 }
 
 fn mix_padded(mut acc: u64, gens: &[PaddedGen], first: u64, last: u64) -> u64 {
+    if victory_blood::table_scan_v3::enabled() {
+        debug_assert!(std::mem::size_of::<PaddedGen>() == 64);
+        // SAFETY: `gens` has power-of-two length `PAGE_BUCKETS`, 64-byte stride, aligned `AtomicU64` at +0.
+        return unsafe {
+            victory_blood::table_scan_v3::write_gen_pages_raw(
+                gens.as_ptr() as u64,
+                (gens.len() - 1) as u64,
+                first,
+                last,
+                acc,
+            )
+        };
+    }
     if super::roots::blood::enabled() {
         debug_assert!(std::mem::size_of::<PaddedGen>() == 64);
         // SAFETY: `gens` has power-of-two length `PAGE_BUCKETS`, 64-byte stride, aligned `AtomicU64` at +0.
@@ -148,6 +161,18 @@ fn mix_padded(mut acc: u64, gens: &[PaddedGen], first: u64, last: u64) -> u64 {
 }
 
 fn mix(mut acc: u64, gens: &[AtomicU64], first: u64, last: u64) -> u64 {
+    if victory_blood::table_scan_v3::enabled() {
+        // SAFETY: `gens` has power-of-two length `CHUNK_BUCKETS`, contiguous 8-byte `AtomicU64`.
+        return unsafe {
+            victory_blood::table_scan_v3::write_gen_chunks_raw(
+                gens.as_ptr() as u64,
+                (gens.len() - 1) as u64,
+                first,
+                last,
+                acc,
+            )
+        };
+    }
     if super::roots::blood::enabled() {
         // SAFETY: `gens` has power-of-two length `CHUNK_BUCKETS`, contiguous 8-byte `AtomicU64`.
         return unsafe {
