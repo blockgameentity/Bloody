@@ -101,17 +101,31 @@ pub(crate) fn live_in(body: &[Instruction<'_>], spans: &[(usize, usize)], succ: 
     while changed {
         changed = false;
         for b in (0..n).rev() {
-            let base = b * lanes;
             let sb = succ[b];
-            for l in 0..lanes {
-                let mut out = 0u64;
-                for &s in sb {
-                    out |= live[s * lanes + l];
+            if sb.is_empty() {
+                continue;
+            }
+            let base = b * lanes;
+            if let &[s] = sb {
+                let sbase = s * lanes;
+                for l in 0..lanes {
+                    let v = used[base + l] | (live[sbase + l] & !kill[base + l]);
+                    if v != live[base + l] {
+                        live[base + l] = v;
+                        changed = true;
+                    }
                 }
-                let v = used[base + l] | (out & !kill[base + l]);
-                if v != live[base + l] {
-                    live[base + l] = v;
-                    changed = true;
+            } else {
+                for l in 0..lanes {
+                    let mut out = 0u64;
+                    for &s in sb {
+                        out |= live[s * lanes + l];
+                    }
+                    let v = used[base + l] | (out & !kill[base + l]);
+                    if v != live[base + l] {
+                        live[base + l] = v;
+                        changed = true;
+                    }
                 }
             }
         }

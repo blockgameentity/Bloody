@@ -19,24 +19,79 @@ pub(crate) fn finish_all(
     licm: bool,
     mut tick: impl FnMut(&str),
 ) -> Vec<u8> {
+    let fresh = super::read_load_cse::wants_fresh(program);
     if !licm {
         tick("licm");
-        return finish(stage, program, spirv, roles, protected, interlock, false);
+        return finish(stage, program, spirv, roles, protected, interlock, false, fresh);
     }
     let hoisted = super::licm::variants(spirv, roles);
     tick("licm");
     match hoisted {
-        Hoisted::One(m) => finish(stage, program, m, roles, protected, interlock, true),
-        // `VICTORY_LICM_VARS=auto`: both builds finish, and the finished modules are compared (a resolve
-        // call becomes its loads only once the guard helpers are inlined).
+        Hoisted::One(m) => finish(stage, program, m, roles, protected, interlock, true, fresh),
+        // `VICTORY_LICM_VARS=auto`: avoid finishing `vars` when `plain` already strictly
+        // dominates every loop and total cost at hoist exit with only movable resolve/load
+        // helper calls differing and `plain.len() <= vars.len()`.
         Hoisted::Two { plain, vars } => {
+            if plain_dominates_pre_inline(&plain, &vars, roles) {
+                return finish(stage, program, plain, roles, protected, interlock, true, fresh);
+            }
             let (plain, vars) = (
-                finish(stage, program, plain, roles, protected, interlock, true),
-                finish(stage, program, vars, roles, protected, interlock, true),
+                finish(stage, program, plain, roles, protected, interlock, true, fresh),
+                finish(stage, program, vars, roles, protected, interlock, true, fresh),
             );
             super::licm_cost::pick(plain, vars)
         }
     }
+}
+
+/// Counts `OpFunctionCall`s in the entry function whose callee is not a movable `table`/`loads` helper.
+fn other_calls(spirv: &[u8], roles: &Roles) -> Option<usize> {
+    use victory_spirv::ops::Op;
+    let all = victory_spirv::parse::parse(spirv)?;
+    let main = all.iter().find(|i| i.op == Op::EntryPoint as u32)?.operands()[1];
+    let start = all.iter().position(|i| i.op == Op::Function as u32 && i.operands()[1] == main)?;
+    let stop = start + all[start..].iter().position(|i| i.op == Op::FunctionEnd as u32)?;
+    let mut n = 0usize;
+    for i in &all[start + 1..stop] {
+        if i.op == Op::FunctionCall as u32 {
+            let f = i.operands()[2];
+            if !roles.table.contains(&f) && !roles.loads.contains(&f) {
+                n += 1;
+            }
+        }
+    }
+    Some(n)
+}
+
+/// Returns `true` when `plain` strictly dominates `vars` right after `licm::variants`:
+/// `plain.len() <= vars.len()`, identical outermost loop set, identical non-movable call count,
+/// no loop pays more loads or calls in `plain`, and `vars` has strictly more calls in total.
+fn plain_dominates_pre_inline(plain: &[u8], vars: &[u8], roles: &Roles) -> bool {
+    if plain.len() > vars.len() {
+        return false;
+    }
+    let (Some(p_other), Some(v_other)) = (other_calls(plain, roles), other_calls(vars, roles)) else {
+        return false;
+    };
+    if p_other != v_other {
+        return false;
+    }
+    let (Some(p), Some(v)) = (super::licm_cost::profile(plain), super::licm_cost::profile(vars)) else {
+        return false;
+    };
+    let ok = p.per_loop.len() == v.per_loop.len()
+        && p.total.loads <= v.total.loads
+        && p.total.calls < v.total.calls
+        && p.per_loop
+            .iter()
+            .all(|(h, pc)| v.per_loop.get(h).is_some_and(|vc| pc.loads <= vc.loads && pc.calls <= vc.calls));
+    if ok && std::env::var_os("VICTORY_LICM_TRACE").is_some() {
+        eprintln!(
+            "LICM auto: plain (early-rejected vars: plain {:?}, variable-aware {:?})",
+            p.total, v.total
+        );
+    }
+    ok
 }
 
 /// Entry point into [`finish_with`] when `lane_auto` replays from the earliest affected pass.
@@ -49,6 +104,7 @@ enum Resume {
 }
 
 /// The passes after the hoist; `hoisted`: the hoist ran, so the lane-condition pass runs again.
+#[allow(clippy::too_many_arguments)]
 fn finish(
     stage: Stage,
     program: &Program,
@@ -57,8 +113,9 @@ fn finish(
     protected: &victory_spirv::det::HashSet<u32>,
     interlock: bool,
     hoisted: bool,
+    fresh: bool,
 ) -> Vec<u8> {
-    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, Resume::Full)
+    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, fresh, Resume::Full)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -70,6 +127,7 @@ fn finish_with(
     protected: &victory_spirv::det::HashSet<u32>,
     interlock: bool,
     hoisted: bool,
+    fresh: bool,
     resume: Resume,
 ) -> Vec<u8> {
     use super::lane_auto::Replay;
@@ -133,13 +191,13 @@ fn finish_with(
         if replay != Replay::None && super::lane_auto::holds(&spirv) {
             return super::lane_auto::matched(|| match (checkpoint_inloop, checkpoint_batch) {
                 (Some((saved, cap)), _) => {
-                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, Resume::FromInloopLca(cap))
+                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, fresh, Resume::FromInloopLca(cap))
                 }
                 (_, Some(saved)) => {
-                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, Resume::FromLaneBatch)
+                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, fresh, Resume::FromLaneBatch)
                 }
                 (None, None) => {
-                    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, Resume::Tail)
+                    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, fresh, Resume::Tail)
                 }
             });
         }
@@ -168,15 +226,15 @@ fn finish_with(
     super::resolve_batch::apply(stage, program, roles, interlock, &mut spirv);
     super::resolve_hoist::post_batch(&mut spirv);
     super::root_load_cse::apply(&mut spirv);
-    if !super::read_load_cse::wants_fresh(program) {
+    if !fresh {
         super::read_load_cse::apply(&mut spirv);
         super::psb_load_hoist::apply(&mut spirv);
     }
-    super::pick_reuse::apply(&mut spirv, super::read_load_cse::wants_fresh(program));
+    super::pick_reuse::apply(&mut spirv, fresh);
     super::wave_butterfly::apply(&mut spirv);
     super::call_free::apply(stage, &mut spirv);
     super::lca_hoist::apply(&mut spirv);
-    super::lca_load_hoist::apply(&mut spirv, super::read_load_cse::wants_fresh(program));
+    super::lca_load_hoist::apply(&mut spirv, fresh);
     super::mesh_opt::apply(stage, &mut spirv);
     super::mesh_opt_v2::apply(stage, &mut spirv);
     super::guard_row_share::apply(&mut spirv);

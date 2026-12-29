@@ -9,6 +9,9 @@
 use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use victory_shader::{io, ir, native, resource, structure};
 
+#[path = "driver_cfg.rs"]
+mod cfg_check;
+
 use crate::Error;
 use crate::emitter::barrier_flow::{BarrierFlow, classify};
 use crate::module::{Module, Stage};
@@ -283,6 +286,7 @@ pub fn emit_with(
     // so which programs fall back, and why, is worth a line.
     tracing::info!(stage = ?program.stage, blocks = p.blocks.len(), why = %why, "structured emission refused: the program runs as a state machine");
     let (spirv, emitter) = assemble(program, p, st, io, res, true, 0);
+    let spirv = spirv.unwrap_or_default();
     if let Some(gap) = &emitter.gap {
         return Err(gap_error(gap));
     }
@@ -312,34 +316,27 @@ fn nested(
 ) -> Result<Translation, Result<String, Error>> {
     let (spirv, emitter) = assemble(program, p, st, io, res, false, level);
     let mut t = Phases::new("nested");
-    match emitter.gap.as_ref().map(gap_error) {
-        Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => Err(Err(e)),
-        Some(Error::Unsupported { what, .. }) => Err(Ok(what.to_owned())),
-        Some(other) => Err(Err(other)),
-        None => match {
-            let r = crate::validate::validate(&spirv);
-            t.tick("validate");
-            r
-        }
-        .reason()
-        {
-            None => Ok(translation(program, spirv, emitter)),
-            Some(why) => {
-                // `VICTORY_STRUCTURED_DUMP=<dir>`: the refused nested module,
-                // for `spirv-dis` at the line the validator names.
-                if let Some(dir) = std::env::var_os("VICTORY_STRUCTURED_DUMP") {
-                    let dir = std::path::PathBuf::from(dir);
-                    let _ = std::fs::create_dir_all(&dir);
-                    let tag = match level {
-                        0 => String::new(),
-                        n => format!("-level{n}"),
-                    };
-                    let name = format!("{:?}-{}-blocks{tag}.spv", program.stage, p.blocks.len());
-                    let _ = std::fs::write(dir.join(name), &spirv);
-                }
-                Err(Ok(why.to_owned()))
-            }
+    let spirv = match emitter.gap.as_ref().map(gap_error) {
+        Some(e @ Error::Unsupported { what, .. }) if !is_merge_gap(what) => return Err(Err(e)),
+        Some(Error::Unsupported { what, .. }) => return Err(Ok(what.to_owned())),
+        Some(other) => return Err(Err(other)),
+        None => match spirv {
+            Ok(s) => s,
+            Err(why) => return Err(Ok(why)),
         },
+    };
+    match {
+        let r = crate::validate::validate(&spirv);
+        t.tick("validate");
+        r
+    }
+    .reason()
+    {
+        None => Ok(translation(program, spirv, emitter)),
+        Some(why) => {
+            cfg_check::maybe_dump_structured(program.stage, p.blocks.len(), level, &spirv);
+            Err(Ok(why.to_owned()))
+        }
     }
 }
 
@@ -391,7 +388,7 @@ fn assemble<'a>(
     res: &'a resource::Resources,
     use_machine: bool,
     level: u8,
-) -> (Vec<u8>, crate::emitter::Emitter<'a>) {
+) -> (Result<Vec<u8>, String>, crate::emitter::Emitter<'a>) {
     let stage = match program.stage {
         HwStage::Ps => Stage::Pixel,
         HwStage::Cs => Stage::Compute,
@@ -448,6 +445,10 @@ fn assemble<'a>(
         emitter.run(b, function);
     });
     t.tick("emit+finish");
+    if emitter.gap.is_some() { return (Ok(spirv), emitter); }
+    if !use_machine && let Some(why) = cfg_check::illegal_selection_exit(&spirv) {
+        return (Err(why), emitter);
+    }
     crate::emitter::census_flush();
     let mut roles = crate::emitter::gvn::Roles::of(&emitter.helpers);
     if crate::emitter::gvn::smem_enabled(p) {
@@ -480,7 +481,7 @@ fn assemble<'a>(
     };
     // The interlock orders memory by rules of its own: such a program keeps the GLSL450 model.
     let spirv = if interlock { spirv } else { crate::vk_memory::apply(program, p, spirv) };
-    (spirv, emitter)
+    (Ok(spirv), emitter)
 }
 
 /// How a mesh program would be emitted: the alloc plan (or why there is none),
@@ -509,6 +510,7 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
     };
     let size = |machine: bool| {
         let (spirv, emitter) = assemble(program, &p, &st, &io, &res, machine, 0);
+        let spirv = spirv.ok()?;
         (emitter.gap.is_none() && crate::validate::validate(&spirv).reason().is_none())
             .then_some(spirv.len() / 4)
     };
@@ -540,22 +542,20 @@ pub fn mesh_census(program: &NativeProgram) -> Result<MeshCensus, Error> {
     let res = resource::track(&p, &program.layout, program.stage, st.as_ref().ok())?;
     let st = st?;
     let levels = nesting_order(p.blocks.len());
+    let ok_spv = |s: &Result<Vec<u8>, String>, e: &crate::emitter::Emitter<'_>| {
+        e.gap.is_none() && s.as_ref().is_ok_and(|b| crate::validate::validate(b).reason().is_none())
+    };
     let (mut spirv, mut emitter) = assemble(program, &p, &st, &io, &res, false, levels[0]);
-    // As `emit`: the extended nesting is the retry when the default one is
-    // refused, so a test simulates the module a run would get.
     for &level in &levels[1..] {
-        if emitter.gap.is_none() && crate::validate::validate(&spirv).reason().is_none() {
-            break;
-        }
+        if ok_spv(&spirv, &emitter) { break; }
         let (retry, retried) = assemble(program, &p, &st, &io, &res, false, level);
-        if retried.gap.is_none() && crate::validate::validate(&retry).reason().is_none() {
-            (spirv, emitter) = (retry, retried);
-        }
+        if ok_spv(&retry, &retried) { (spirv, emitter) = (retry, retried); }
     }
     if let Some(gap) = &emitter.gap {
         crate::emitter::lds_refuse();
         return Err(gap_error(gap));
     }
+    let mut spirv = spirv.map_err(Error::Invalid)?;
     let registers = emitter.vars.iter().map(|(reg, id)| (*reg, id.0)).collect();
     // As a run: the optimized module when `VICTORY_SPIRV_OPT` asks (its registers are SSA
     // values then, so only memory effects stay comparable).
