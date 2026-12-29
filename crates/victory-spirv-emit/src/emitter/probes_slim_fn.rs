@@ -31,11 +31,17 @@ pub(crate) struct FnStats {
     pub(super) dead_stores: usize,
     pub(super) dead_vars: usize,
     pub(super) single_def_fwd: usize,
+    pub(super) ssa_vars: usize,
+    pub(super) ssa_phis: usize,
 }
 
 impl FnStats {
     pub(super) fn any(self) -> bool {
-        self.fwd_loads > 0 || self.dead_stores > 0 || self.dead_vars > 0 || self.single_def_fwd > 0
+        self.fwd_loads > 0
+            || self.dead_stores > 0
+            || self.dead_vars > 0
+            || self.single_def_fwd > 0
+            || self.ssa_vars > 0
     }
 
     pub(super) fn add(&mut self, o: Self) {
@@ -43,20 +49,23 @@ impl FnStats {
         self.dead_stores += o.dead_stores;
         self.dead_vars += o.dead_vars;
         self.single_def_fwd += o.single_def_fwd;
+        self.ssa_vars += o.ssa_vars;
+        self.ssa_phis += o.ssa_phis;
     }
 }
 
-pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FnStats)> {
+pub(super) fn run(bytes: &[u8], use_ssa: bool) -> Option<(Vec<u8>, FnStats)> {
     let (w, insts) = to_words(bytes)?;
-    let info = ModInfo::scan(&w, &insts);
-    let bound = w[3];
+    let mut info = ModInfo::scan(&w, &insts);
+    let mut bound = w[3];
+    let mut extra_consts: Vec<Vec<u32>> = Vec::new();
     let fn_spans = find_functions(&insts);
     let mut replacements: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
     let mut total = FnStats::default();
 
     for &(fs, fe) in &fn_spans {
         let Some(mut cfg) = FnCfg::parse(&w, &insts, fs, fe) else { continue };
-        let st = optimize_fn(&mut cfg, &info);
+        let st = optimize_fn(&mut cfg, &mut info, use_ssa, &mut bound, &mut extra_consts);
         if st.any() {
             total.add(st);
             let mut body = Vec::new();
@@ -67,7 +76,15 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FnStats)> {
     if !total.any() {
         return None;
     }
-    let out = rebuild_module(&w, &insts, bound, info.const_end_idx, &[], &replacements, &fn_spans);
+    let out = rebuild_module(
+        &w,
+        &insts,
+        bound,
+        info.const_end_idx,
+        &extra_consts,
+        &replacements,
+        &fn_spans,
+    );
     Some((out, total))
 }
 
@@ -133,7 +150,13 @@ fn find_scalar_locals(cfg: &FnCfg, info: &ModInfo) -> HashMap<u32, u32> {
     locals
 }
 
-fn optimize_fn(cfg: &mut FnCfg, info: &ModInfo) -> FnStats {
+fn optimize_fn(
+    cfg: &mut FnCfg,
+    info: &mut ModInfo,
+    use_ssa: bool,
+    bound: &mut u32,
+    extra_consts: &mut Vec<Vec<u32>>,
+) -> FnStats {
     let mut st = FnStats::default();
     let locals = find_scalar_locals(cfg, info);
     if locals.is_empty() {
@@ -232,6 +255,16 @@ fn optimize_fn(cfg: &mut FnCfg, info: &ModInfo) -> FnStats {
     }
     if !subst.is_empty() {
         apply_subst_to_fn(cfg, &subst);
+    }
+
+    // 2b. Dominance-frontier SSA (`mem2reg`) promotion for initialized & must-def scalar locals.
+    if use_ssa {
+        let (pv, rld, rst, phis) = super::ssa::promote_locals(cfg, info, &locals, bound, extra_consts);
+        st.ssa_vars += pv;
+        st.fwd_loads += rld;
+        st.dead_stores += rst;
+        st.dead_vars += pv;
+        st.ssa_phis += phis;
     }
 
     // 3. Reverse-CFG bitset liveness dead-store elimination for non-escaping locals.

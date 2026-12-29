@@ -28,6 +28,7 @@ pub(crate) struct AlgStats {
     pub(super) non_zero_umin: usize,
     pub(super) identities: usize,
     pub(super) gvn: usize,
+    pub(super) umod_mul_sub: usize,
 }
 
 impl AlgStats {
@@ -38,6 +39,7 @@ impl AlgStats {
             || self.non_zero_umin > 0
             || self.identities > 0
             || self.gvn > 0
+            || self.umod_mul_sub > 0
     }
 
     pub(super) fn add(&mut self, o: Self) {
@@ -47,6 +49,7 @@ impl AlgStats {
         self.non_zero_umin += o.non_zero_umin;
         self.identities += o.identities;
         self.gvn += o.gvn;
+        self.umod_mul_sub += o.umod_mul_sub;
     }
 }
 
@@ -243,6 +246,7 @@ fn optimize_fn(
         nmax_of: HashMap::new(),
         nmin_of: HashMap::new(),
         ctor_of: HashMap::new(),
+        udiv_of: HashMap::new(),
         dom_exprs: HashMap::new(),
         subst: HashMap::new(),
         f32_zero: None,
@@ -271,6 +275,7 @@ struct WalkCtx<'a> {
     nmax_of: HashMap<u32, (u32, u32)>,
     nmin_of: HashMap<u32, (u32, u32)>,
     ctor_of: HashMap<u32, Vec<u32>>,
+    udiv_of: HashMap<(u32, u32, u32), u32>,
     dom_exprs: HashMap<Vec<u32>, u32>,
     subst: HashMap<u32, u32>,
     f32_zero: Option<u32>,
@@ -279,6 +284,7 @@ struct WalkCtx<'a> {
 
 fn dom_walk_alg(b: usize, cfg: &mut FnCfg, ctx: &mut WalkCtx<'_>) {
     let mut added_gvn = Vec::new();
+    let mut added_udiv = Vec::new();
     let mut kept = Vec::with_capacity(cfg.blocks[b].insts.len());
 
     for mut inst in std::mem::take(&mut cfg.blocks[b].insts) {
@@ -364,6 +370,26 @@ fn dom_walk_alg(b: usize, cfg: &mut FnCfg, ctx: &mut WalkCtx<'_>) {
             continue;
         }
 
+        if op == Op::UMod as u32
+            && inst.len() == 5
+            && ctx.info.is_scalar_int32_ty(inst[1])
+            && let Some(&q) = ctx.udiv_of.get(&(inst[1], inst[3], inst[4]))
+        {
+            let (ty, res, a, b_val) = (inst[1], inst[2], inst[3], inst[4]);
+            let mul_id = *ctx.bound;
+            *ctx.bound += 1;
+            kept.push(encode(Op::IMul as u32, &[ty, mul_id, q, b_val]));
+            kept.push(encode(Op::ISub as u32, &[ty, res, a, mul_id]));
+            ctx.st.umod_mul_sub += 1;
+            continue;
+        }
+        if op == Op::UDiv as u32 && inst.len() == 5 && ctx.info.is_scalar_int32_ty(inst[1]) {
+            let key = (inst[1], inst[3], inst[4]);
+            if ctx.udiv_of.insert(key, inst[2]).is_none() {
+                added_udiv.push(key);
+            }
+        }
+
         if let Some(rep) = try_fold_identity(
             &inst,
             ctx.info,
@@ -446,6 +472,9 @@ fn dom_walk_alg(b: usize, cfg: &mut FnCfg, ctx: &mut WalkCtx<'_>) {
     let children = cfg.dom_children[b].clone();
     for ch in children {
         dom_walk_alg(ch, cfg, ctx);
+    }
+    for k in added_udiv {
+        ctx.udiv_of.remove(&k);
     }
     if ctx.gvn_mode == GvnMode::Dom {
         for k in added_gvn {

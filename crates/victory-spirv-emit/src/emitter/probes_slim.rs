@@ -23,8 +23,12 @@ use crate::module::Stage;
 
 #[path = "probes_slim_alg.rs"]
 mod alg;
+#[path = "probes_slim_batch.rs"]
+mod batch;
 #[path = "probes_slim_desc.rs"]
 mod desc;
+#[path = "probes_slim_fdiv.rs"]
+mod fdiv;
 #[path = "probes_slim_fn.rs"]
 mod fn_opt;
 #[path = "probes_slim_fold.rs"]
@@ -33,6 +37,12 @@ mod fold;
 mod ir;
 #[path = "probes_slim_ops.rs"]
 mod ops;
+#[path = "probes_slim_spv.rs"]
+mod spv;
+#[path = "probes_slim_ssa.rs"]
+mod ssa;
+#[path = "probes_slim_st_splat.rs"]
+mod st_splat;
 #[path = "probes_slim_typed.rs"]
 mod typed;
 
@@ -43,6 +53,9 @@ pub(crate) struct Stats {
     pub(crate) fn_opt: fn_opt::FnStats,
     pub(crate) desc: desc::DescStats,
     pub(crate) alg: alg::AlgStats,
+    pub(crate) st_splat: usize,
+    pub(crate) st_batch: usize,
+    pub(crate) fdiv_guarded: usize,
     pub(crate) dce_rounds: usize,
     pub(crate) initial_peak: u32,
     pub(crate) after_peak: u32,
@@ -50,7 +63,13 @@ pub(crate) struct Stats {
 
 impl Stats {
     pub(crate) fn any(self) -> bool {
-        self.fn_opt.any() || self.desc.any() || self.alg.any() || self.dce_rounds > 0
+        self.fn_opt.any()
+            || self.desc.any()
+            || self.alg.any()
+            || self.st_splat > 0
+            || self.st_batch > 0
+            || self.fdiv_guarded > 0
+            || self.dce_rounds > 0
     }
 }
 
@@ -76,7 +95,10 @@ pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
 
 #[derive(Clone, Copy, Debug)]
 struct Mode {
+    use_ssa: bool,
+    use_batch: bool,
     use_desc: bool,
+    use_fdiv: bool,
     gvn_mode: alg::GvnMode,
 }
 
@@ -85,12 +107,21 @@ struct Mode {
 pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let initial_peak = super::rt_shadow_slim::max_peak_dwords(bytes)?;
     let modes = [
-        Mode { use_desc: true, gvn_mode: alg::GvnMode::Dom },
-        Mode { use_desc: true, gvn_mode: alg::GvnMode::Local },
-        Mode { use_desc: true, gvn_mode: alg::GvnMode::Off },
-        Mode { use_desc: false, gvn_mode: alg::GvnMode::Dom },
-        Mode { use_desc: false, gvn_mode: alg::GvnMode::Local },
-        Mode { use_desc: false, gvn_mode: alg::GvnMode::Off },
+        Mode { use_ssa: true, use_batch: true, use_desc: true, use_fdiv: true, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: true, use_batch: true, use_desc: true, use_fdiv: false, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: true, use_batch: false, use_desc: true, use_fdiv: true, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: true, use_batch: false, use_desc: true, use_fdiv: false, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: true, use_batch: false, use_desc: true, use_fdiv: true, gvn_mode: alg::GvnMode::Local },
+        Mode { use_ssa: true, use_batch: false, use_desc: false, use_fdiv: false, gvn_mode: alg::GvnMode::Off },
+        Mode { use_ssa: false, use_batch: true, use_desc: true, use_fdiv: true, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: false, use_batch: true, use_desc: true, use_fdiv: false, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: false, use_batch: true, use_desc: true, use_fdiv: true, gvn_mode: alg::GvnMode::Local },
+        Mode { use_ssa: false, use_batch: true, use_desc: true, use_fdiv: false, gvn_mode: alg::GvnMode::Local },
+        Mode { use_ssa: false, use_batch: false, use_desc: true, use_fdiv: true, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: false, use_batch: false, use_desc: true, use_fdiv: false, gvn_mode: alg::GvnMode::Dom },
+        Mode { use_ssa: false, use_batch: false, use_desc: true, use_fdiv: true, gvn_mode: alg::GvnMode::Local },
+        Mode { use_ssa: false, use_batch: false, use_desc: true, use_fdiv: false, gvn_mode: alg::GvnMode::Off },
+        Mode { use_ssa: false, use_batch: false, use_desc: false, use_fdiv: false, gvn_mode: alg::GvnMode::Off },
     ];
     for mode in modes {
         if let Some(res) = run_mode(bytes, initial_peak, mode) {
@@ -104,15 +135,26 @@ fn run_mode(orig: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Stat
     let mut cur = orig.to_vec();
     let mut total = Stats { initial_peak, after_peak: initial_peak, ..Stats::default() };
 
+    if let Some((next, n)) = st_splat::run(&cur) {
+        total.st_splat += n;
+        cur = next;
+    }
+    if mode.use_batch
+        && let Some((next, n)) = batch::run(&cur)
+    {
+        total.st_batch += n;
+        cur = next;
+    }
+
     for round in 0..MAX_ROUNDS {
         let mut changed = false;
-        if let Some((next, st)) = fn_opt::run(&cur) {
+        if let Some((next, st)) = fn_opt::run(&cur, mode.use_ssa) {
             total.fn_opt.add(st);
             cur = next;
             changed = true;
         }
         if mode.use_desc
-            && round == 0
+            && round <= 1
             && let Some((next, st)) = desc::run(&cur)
         {
             total.desc.add(st);
@@ -133,6 +175,13 @@ fn run_mode(orig: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Stat
         if !changed {
             break;
         }
+    }
+
+    if mode.use_fdiv
+        && let Some((next, n)) = fdiv::run(&cur)
+    {
+        total.fdiv_guarded += n;
+        cur = next;
     }
 
     if let Some(pruned) = ir::prune_dead_decorations(&cur) {

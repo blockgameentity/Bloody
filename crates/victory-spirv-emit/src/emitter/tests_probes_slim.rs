@@ -196,10 +196,80 @@ fn non_zero_umin_and_identities_fold() {
 }
 
 #[test]
+fn umod_pairs_with_dominating_udiv_and_fdiv_chain_is_guarded() {
+    let body = vec![
+        encode(Op::AccessChain as u32, &[23, 30, 26, 11]),
+        encode(Op::Load as u32, &[6, 31, 30]),
+        encode(Op::UDiv as u32, &[6, 32, 31, 22]), // x / 16
+        encode(Op::UMod as u32, &[6, 33, 31, 22]), // x % 16 -> x - q*16
+        encode(Op::IAdd as u32, &[6, 34, 32, 33]),
+        encode(Op::INotEqual as u32, &[5, 35, 31, 11]), // cond
+        encode(Op::ConvertSToF as u32, &[8, 36, 34]),
+        encode(Op::FDiv as u32, &[8, 37, 36, 40]), // / -1.0 (any non-zero f32 denom)
+        encode(Op::FOrdLessThan as u32, &[5, 38, 37, 40]),
+        encode(Op::Select as u32, &[8, 39, 38, 40, 37]),
+        encode(Op::Bitcast as u32, &[6, 41, 39]),
+        encode(Op::Select as u32, &[6, 42, 35, 41, 34]),
+        encode(Op::Store as u32, &[30, 42]),
+        encode(Op::Branch as u32, &[43]),
+        encode(Op::Label as u32, &[43]),
+    ];
+    let mut spv = minimal_compute_module(80, vec![], body);
+    // Inject f32 -1.0 constant (%40) right after f32 0.0 (%14).
+    let (mut w, insts) = to_words(&spv).unwrap();
+    let insert_at = insts
+        .iter()
+        .find(|i| i.op == Op::Constant as u32 && ops_of(&w, **i)[1] == 14)
+        .map(|i| i.at + i.len)
+        .unwrap();
+    let c_neg1 = encode(Op::Constant as u32, &[8, 40, (-1.0f32).to_bits()]);
+    w.splice(insert_at..insert_at, c_neg1);
+    spv = to_bytes(&w);
+    let (out, st) = run(&spv).expect("probes_slim should optimize");
+    assert_eq!(st.alg.umod_mul_sub, 1);
+    assert_eq!(st.fdiv_guarded, 1);
+    assert!(st.after_peak <= st.initial_peak);
+    if let Err(e) = run_spirv_val(&out) {
+        panic!("spirv-val failed: {e}");
+    }
+}
+
+#[test]
+fn ssa_promotes_must_def_uninit_diamond_local_to_phi() {
+    let body = vec![
+        encode(Op::AccessChain as u32, &[23, 30, 26, 11]),
+        encode(Op::Load as u32, &[6, 31, 30]),
+        encode(Op::IEqual as u32, &[5, 32, 31, 11]),
+        encode(Op::SelectionMerge as u32, &[42, 0]),
+        encode(Op::BranchConditional as u32, &[32, 40, 41]),
+        encode(Op::Label as u32, &[40]),
+        encode(Op::Store as u32, &[19, 12]),
+        encode(Op::Branch as u32, &[42]),
+        encode(Op::Label as u32, &[41]),
+        encode(Op::Store as u32, &[19, 21]),
+        encode(Op::Branch as u32, &[42]),
+        encode(Op::Label as u32, &[42]),
+        encode(Op::Load as u32, &[6, 43, 19]),
+        encode(Op::Store as u32, &[30, 43]),
+    ];
+    let spv = minimal_compute_module(60, vec![], body);
+    let (out, st) = run(&spv).expect("probes_slim should promote %19");
+    assert!(st.fn_opt.ssa_vars >= 1, "expected ssa_vars >= 1, got {:?}", st.fn_opt);
+    assert!(st.fn_opt.ssa_phis >= 1);
+    assert!(st.after_peak <= st.initial_peak);
+    if let Err(e) = run_spirv_val(&out) {
+        panic!("spirv-val failed: {e}");
+    }
+}
+
+#[test]
 #[ignore]
 fn probes_slim_opt14_cache_sweep() {
-    const CACHE: &str =
-        "/home/desu/.cache/victory/cache/spirv-e4003dc368994a40-w32-fc788-sf7f-il-pacd5b266a34f6bb1";
+    let cache = std::env::var("PROBES_SLIM_CACHE").unwrap_or_else(|_| {
+        "/home/desu/.cache/victory/cache/spirv-43320fc42fd4ffbd-w32-fc788-sf7f-il-pef5839e1921dcbf1"
+            .to_string()
+    });
+    let cache = cache.as_str();
     const TARGETS: &[(&str, &str)] = &[
         ("c586043076766ad1", "CS_IrradianceCache_Shade"),
         ("eed314cee7b7ecba", "CS_Primary_GatherCopy"),
@@ -248,36 +318,41 @@ fn probes_slim_opt14_cache_sweep() {
         ("d71703541278979c", "CS_IrradianceCache_GenerateAllocatorDispatchArgs"),
     ];
 
-    let count_ops = |bytes: &[u8]| -> (usize, usize, usize, usize) {
-        let Some((w, insts)) = to_words(bytes) else { return (0, 0, 0, 0) };
+    let count_ops = |bytes: &[u8]| -> (usize, usize, usize, usize, usize, usize) {
+        let Some((_w, insts)) = to_words(bytes) else { return (0, 0, 0, 0, 0, 0) };
         let loads = insts.iter().filter(|i| i.op == Op::Load as u32).count();
         let stores = insts.iter().filter(|i| i.op == Op::Store as u32).count();
         let bars = insts.iter().filter(|i| i.op == Op::ControlBarrier as u32).count();
-        let _ = w;
-        (insts.len(), loads, stores, bars)
+        let brs = insts
+            .iter()
+            .filter(|i| i.op == Op::Branch as u32 || i.op == Op::BranchConditional as u32)
+            .count();
+        let calls = insts.iter().filter(|i| i.op == Op::FunctionCall as u32).count();
+        (insts.len(), loads, stores, bars, brs, calls)
     };
 
     let mut fails = 0usize;
     let mut changed = 0usize;
     for &(hash, name) in TARGETS {
-        let Some(raw) = load_cached_opt14(CACHE, hash) else {
+        let Some(raw) = load_cached_opt14(cache, hash) else {
             eprintln!("MISSING {hash} {name}");
             continue;
         };
         let orig = raw.as_slice();
-        let (bi, bl, bs, bb) = count_ops(orig);
+        let (bi, bl, bs, bb, bbr, bc) = count_ops(orig);
         let t0 = Instant::now();
         match run(orig) {
             None => {
                 eprintln!(
-                    "UNCHANGED {hash} ({name}) insts={bi} ld={bl} st={bs} bar={bb} time={:.1}ms",
+                    "UNCHANGED {hash} ({name}) bytes={} insts={bi} ld={bl} st={bs} bar={bb} br={bbr} call={bc} time={:.1}ms",
+                    orig.len(),
                     t0.elapsed().as_secs_f64() * 1000.0
                 );
             }
             Some((out, st)) => {
                 changed += 1;
                 let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let (ai, al, ast, ab) = count_ops(&out);
+                let (ai, al, ast, ab, abr, ac) = count_ops(&out);
                 assert!(
                     st.after_peak <= st.initial_peak,
                     "peak grew for {hash}: {} -> {}",
@@ -292,11 +367,16 @@ fn probes_slim_opt14_cache_sweep() {
                     }
                 };
                 eprintln!(
-                    "OK/CHG {hash} ({name}) insts={bi}->{ai} ({:+}) ld={bl}->{al} st={bs}->{ast} bar={bb}->{ab} peak={}->{} {:.1}ms val={val} fn={:?} desc={:?} alg={:?}",
+                    "OK/CHG {hash} ({name}) bytes={}->{} insts={bi}->{ai} ({:+}) ld={bl}->{al} st={bs}->{ast} bar={bb}->{ab} br={bbr}->{abr} call={bc}->{ac} peak={}->{} {:.1}ms val={val} st_splat={} st_batch={} fdiv={} fn={:?} desc={:?} alg={:?}",
+                    orig.len(),
+                    out.len(),
                     ai as isize - bi as isize,
                     st.initial_peak,
                     st.after_peak,
                     ms,
+                    st.st_splat,
+                    st.st_batch,
+                    st.fdiv_guarded,
                     st.fn_opt,
                     st.desc,
                     st.alg
@@ -324,8 +404,11 @@ fn load_cached_opt14(cache: &str, hash: &str) -> Option<Vec<u8>> {
 #[ignore]
 fn probes_slim_archdiff_sweep() {
     use super::super::archdiff::{archive, wg::WgVerdict, wg_ab};
-    const CACHE: &str =
-        "/home/desu/.cache/victory/cache/spirv-e4003dc368994a40-w32-fc788-sf7f-il-pacd5b266a34f6bb1";
+    let cache = std::env::var("PROBES_SLIM_CACHE").unwrap_or_else(|_| {
+        "/home/desu/.cache/victory/cache/spirv-43320fc42fd4ffbd-w32-fc788-sf7f-il-pef5839e1921dcbf1"
+            .to_string()
+    });
+    let cache = cache.as_str();
     let Some(data) = archive::open() else {
         eprintln!("archive::open() returned None; set ARCHDIFF_ARCHIVE");
         return;
@@ -336,6 +419,7 @@ fn probes_slim_archdiff_sweep() {
         "3e239f114a2f73bf",
         "80229e66e8afc02b",
         "f5ee6f5f09a0dc08",
+        "3f1976106a301b9e",
         "e03134c5c1525401",
         "ab963468ce18ce65",
         "394150c6b4014d69",
@@ -355,7 +439,7 @@ fn probes_slim_archdiff_sweep() {
             eprintln!("archdiff {hash}: not found in archive");
             continue;
         };
-        let Some(before) = load_cached_opt14(CACHE, hash) else {
+        let Some(before) = load_cached_opt14(cache, hash) else {
             eprintln!("archdiff {hash}: missing cached opt14");
             continue;
         };

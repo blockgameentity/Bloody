@@ -51,6 +51,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, DescStats)> {
     let mut typed_st_id = 0u32;
     let mut typed_st_span = None;
     let mut typed_enc_id = 0u32;
+    let mut typed_st_splat_id = 0u32;
     for &(fs, fe) in &fn_spans {
         let fid = ops_of(&w, insts[fs])[1];
         if let Some(name) = info.fn_names.get(&fid) {
@@ -59,6 +60,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, DescStats)> {
                 typed_st_span = Some((fs, fe));
             } else if name == "typed_enc" {
                 typed_enc_id = fid;
+            } else if name == "typed_st_splat" {
+                typed_st_splat_id = fid;
             }
         }
     }
@@ -90,6 +93,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, DescStats)> {
 
     if typed_st_id != 0
         && typed_enc_id != 0
+        && typed_st_splat_id == 0
         && has_splat_typed_st_call(&w, &insts, &fn_spans, typed_st_id)
         && let Some((ts_s, ts_e)) = typed_st_span
         && info.bool_ty != 0
