@@ -57,6 +57,7 @@ pub mod root_args;
 pub mod hooks_fast;
 pub mod record_fast;
 pub mod taint_fast;
+pub mod stream_dsp;
 
 pub use tile_fast::tile_fast;
 

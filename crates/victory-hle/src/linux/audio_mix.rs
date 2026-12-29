@@ -233,6 +233,12 @@ pub fn map_interleaved(src: &[f32], src_channels: usize, layout: Layout, out: &m
     out.clear();
     out.resize(frames * dst_ch, 0.0);
     if src_ch == dst_ch {
+        let len = frames * dst_ch;
+        if victory_blood::stream_dsp::enabled()
+            && victory_blood::stream_dsp::sanitize_f32(&src[..len], out)
+        {
+            return;
+        }
         for (dst, &s) in out.iter_mut().zip(src.iter()) {
             *dst = sanitize_sample(s);
         }
@@ -298,6 +304,17 @@ pub fn resample_linear(
     let dst_frames = ((src_frames as u64 * u64::from(dst_rate)).div_ceil(u64::from(src_rate))) as usize;
     out.clear();
     out.resize(dst_frames * ch, 0.0);
+    if ch == 2
+        && victory_blood::stream_dsp::enabled()
+        && victory_blood::stream_dsp::resample_stereo_f32(
+            &src[..src_frames * 2],
+            src_rate,
+            dst_rate,
+            out,
+        )
+    {
+        return;
+    }
     let step = f64::from(src_rate) / f64::from(dst_rate);
     for df in 0..dst_frames {
         let pos = df as f64 * step;

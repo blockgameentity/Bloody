@@ -1,0 +1,605 @@
+/// Zero-trap, 100%-safe AVX2 audio DSP kernels (`victory-hle::modules::dsp::convolve`,
+/// `victory-hle::modules::apu`, and `victory-hle::linux::audio_mix` / `audio_config`):
+///
+/// - `victory_blood_dsp_fft2048`: in-place radix-2 2048-point complex FFT using pre-packed
+///   contiguous stage twiddles, branch-free bit-reversal swap pairs, fused in-register
+///   stages 2/4/8 across 16-float pairs (2 x `f32x8`), and AVX2 `f32x8` stages 16..=2048.
+/// - `victory_blood_dsp_cmac`: sequential L1-resident partitioned frequency-domain
+///   complex multiply-accumulate (`parts` x 1024 bins, 16 bins/iter = 2 x `f32x8`).
+/// - `victory_blood_dsp_convolve_step`: single-FFI-call fused mono 1024-sample convolution
+///   (AVX2 silence check + sanitize-copy -> forward FFT -> ring store -> CMAC -> Hermitian
+///   mirror -> inverse FFT -> scaled output).
+/// - `victory_blood_audio_deinterleave_f32`: AVX2 stereo `f32` deinterleave (`LRLR -> LL, RR`).
+/// - `victory_blood_audio_sanitize_f32`: AVX2 `f32` NaN/Inf -> 0.0 sanitize copy.
+/// - `victory_blood_audio_crossfeed_f32`: AVX2 stereo headphone crossfeed in place.
+/// - `victory_blood_audio_resample_stereo_f32`: stereo linear resampler with sanitize.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+/// `@overflow(wrap)`, zero `ud2`, zero `__blood_trap*`, bit-exact IEEE-754 parity (no FMA).
+namespace kernels
+
+const SD_FFT_N: u64 = 2048
+const SD_FFT_B: u64 = 1024
+const SD_TW_LEN: u64 = 2047
+const SD_ABS_MASK: u32 = 0x7fff_ffff
+const SD_INF_BITS: u32 = 0x7f80_0000
+
+@inline(always)
+fn sd_f32x8_bits(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+fn sd_f32x8_rev(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]])
+}
+
+@inline(always) @overflow(wrap)
+fn sd_sanitize_f32x8(v: simd<f32, 8>, abs_m: simd<u32, 8>, inf_b: simd<u32, 8>, zero: simd<f32, 8>) -> simd<f32, 8> {
+    let ok = (sd_f32x8_bits(v) & abs_m) < inf_b
+    std.simd.f32x8.select(ok, v, zero)
+}
+
+@inline(always) @overflow(wrap)
+fn sd_at_f32x8(xs: [f32], at: u64) -> simd<f32, 8> {
+    let n = xs.len()
+    if n < 8 || at > n - 8 { return std.simd.f32x8.splat(0.0f32) }
+    std.simd.f32x8.load_slice(xs, at)
+}
+
+@inline(always) @overflow(wrap)
+fn sd_store_f32x8(v: simd<f32, 8>, mut dst: [f32], at: u64) {
+    let n = dst.len()
+    if n < 8 || at > n - 8 { return }
+    std.simd.f32x8.store_slice(v, mut dst, at)
+}
+
+/// Exact radix-2 butterfly step: no FMA so bits match scalar IEEE-754 `a * b - c * d`.
+@inline(always) @overflow(wrap)
+fn sd_bfly_f32x8(
+    ra: simd<f32, 8>,
+    ia: simd<f32, 8>,
+    rb: simd<f32, 8>,
+    ib: simd<f32, 8>,
+    wr: simd<f32, 8>,
+    wi: simd<f32, 8>,
+    mut re: [f32],
+    mut im: [f32],
+    a: u64,
+    b: u64,
+) {
+    let br = rb * wr - ib * wi
+    let bi = rb * wi + ib * wr
+    sd_store_f32x8(ra + br, mut re, a)
+    sd_store_f32x8(ia + bi, mut im, a)
+    sd_store_f32x8(ra - br, mut re, b)
+    sd_store_f32x8(ia - bi, mut im, b)
+}
+
+/// Fused in-register stages `len = 2, 4, 8` over pairs of 8-element blocks (16 points/iter).
+@inline(always) @overflow(wrap)
+fn sd_fft_stages_2_4_8(mut re: [f32], mut im: [f32], tw_re: [f32], tw_im: [f32]) {
+    if re.len() < SD_FFT_N || im.len() < SD_FFT_N || tw_re.len() < SD_TW_LEN || tw_im.len() < SD_TW_LEN {
+        return
+    }
+    let w2r = std.simd.f32x8.splat(tw_re[0])
+    let w2i = std.simd.f32x8.splat(tw_im[0])
+    let r40 = tw_re[1]
+    let r41 = tw_re[2]
+    let i40 = tw_im[1]
+    let i41 = tw_im[2]
+    let w4r = std.simd.f32x8.from_array([r40, r41, r40, r41, r40, r41, r40, r41])
+    let w4i = std.simd.f32x8.from_array([i40, i41, i40, i41, i40, i41, i40, i41])
+    let r80 = tw_re[3]
+    let r81 = tw_re[4]
+    let r82 = tw_re[5]
+    let r83 = tw_re[6]
+    let i80 = tw_im[3]
+    let i81 = tw_im[4]
+    let i82 = tw_im[5]
+    let i83 = tw_im[6]
+    let w8r = std.simd.f32x8.from_array([r80, r81, r82, r83, r80, r81, r82, r83])
+    let w8i = std.simd.f32x8.from_array([i80, i81, i82, i83, i80, i81, i82, i83])
+
+    let s: u64 = 0
+    while s <= SD_FFT_N - 16 {
+        let r0 = std.simd.f32x8.to_array(sd_at_f32x8(re, s))
+        let r1 = std.simd.f32x8.to_array(sd_at_f32x8(re, s + 8))
+        let i0 = std.simd.f32x8.to_array(sd_at_f32x8(im, s))
+        let i1 = std.simd.f32x8.to_array(sd_at_f32x8(im, s + 8))
+
+        // Stage len=2: evens vs odds.
+        let ar2 = std.simd.f32x8.from_array([r0[0], r0[2], r0[4], r0[6], r1[0], r1[2], r1[4], r1[6]])
+        let ai2 = std.simd.f32x8.from_array([i0[0], i0[2], i0[4], i0[6], i1[0], i1[2], i1[4], i1[6]])
+        let br2 = std.simd.f32x8.from_array([r0[1], r0[3], r0[5], r0[7], r1[1], r1[3], r1[5], r1[7]])
+        let bi2 = std.simd.f32x8.from_array([i0[1], i0[3], i0[5], i0[7], i1[1], i1[3], i1[5], i1[7]])
+        let tr2 = br2 * w2r - bi2 * w2i
+        let ti2 = br2 * w2i + bi2 * w2r
+        let e2r = std.simd.f32x8.to_array(ar2 + tr2)
+        let e2i = std.simd.f32x8.to_array(ai2 + ti2)
+        let o2r = std.simd.f32x8.to_array(ar2 - tr2)
+        let o2i = std.simd.f32x8.to_array(ai2 - ti2)
+
+        // Stage len=4: (0,1) vs (2,3) within each 4-point group.
+        let ar4 = std.simd.f32x8.from_array([e2r[0], o2r[0], e2r[2], o2r[2], e2r[4], o2r[4], e2r[6], o2r[6]])
+        let ai4 = std.simd.f32x8.from_array([e2i[0], o2i[0], e2i[2], o2i[2], e2i[4], o2i[4], e2i[6], o2i[6]])
+        let br4 = std.simd.f32x8.from_array([e2r[1], o2r[1], e2r[3], o2r[3], e2r[5], o2r[5], e2r[7], o2r[7]])
+        let bi4 = std.simd.f32x8.from_array([e2i[1], o2i[1], e2i[3], o2i[3], e2i[5], o2i[5], e2i[7], o2i[7]])
+        let tr4 = br4 * w4r - bi4 * w4i
+        let ti4 = br4 * w4i + bi4 * w4r
+        let p4r = std.simd.f32x8.to_array(ar4 + tr4)
+        let p4i = std.simd.f32x8.to_array(ai4 + ti4)
+        let q4r = std.simd.f32x8.to_array(ar4 - tr4)
+        let q4i = std.simd.f32x8.to_array(ai4 - ti4)
+
+        // Stage len=8: (0..4) vs (4..8) within each 8-point group.
+        let ar8 = std.simd.f32x8.from_array([p4r[0], p4r[1], q4r[0], q4r[1], p4r[4], p4r[5], q4r[4], q4r[5]])
+        let ai8 = std.simd.f32x8.from_array([p4i[0], p4i[1], q4i[0], q4i[1], p4i[4], p4i[5], q4i[4], q4i[5]])
+        let br8 = std.simd.f32x8.from_array([p4r[2], p4r[3], q4r[2], q4r[3], p4r[6], p4r[7], q4r[6], q4r[7]])
+        let bi8 = std.simd.f32x8.from_array([p4i[2], p4i[3], q4i[2], q4i[3], p4i[6], p4i[7], q4i[6], q4i[7]])
+        let tr8 = br8 * w8r - bi8 * w8i
+        let ti8 = br8 * w8i + bi8 * w8r
+        let p8r = std.simd.f32x8.to_array(ar8 + tr8)
+        let p8i = std.simd.f32x8.to_array(ai8 + ti8)
+        let q8r = std.simd.f32x8.to_array(ar8 - tr8)
+        let q8i = std.simd.f32x8.to_array(ai8 - ti8)
+
+        sd_store_f32x8(std.simd.f32x8.from_array([p8r[0], p8r[1], p8r[2], p8r[3], q8r[0], q8r[1], q8r[2], q8r[3]]), mut re, s)
+        sd_store_f32x8(std.simd.f32x8.from_array([p8r[4], p8r[5], p8r[6], p8r[7], q8r[4], q8r[5], q8r[6], q8r[7]]), mut re, s + 8)
+        sd_store_f32x8(std.simd.f32x8.from_array([p8i[0], p8i[1], p8i[2], p8i[3], q8i[0], q8i[1], q8i[2], q8i[3]]), mut im, s)
+        sd_store_f32x8(std.simd.f32x8.from_array([p8i[4], p8i[5], p8i[6], p8i[7], q8i[4], q8i[5], q8i[6], q8i[7]]), mut im, s + 8)
+        s += 16
+    }
+}
+
+/// One radix-2 stage of half-length `half` (>= 8, divides 1024), using contiguous stage twiddles at `half - 1`.
+@inline(always) @overflow(wrap)
+fn sd_fft_stage_vec(mut re: [f32], mut im: [f32], tw_re: [f32], tw_im: [f32], half: u64) {
+    let len = half << 1
+    let tw_off = half - 1
+    let start: u64 = 0
+    while start < SD_FFT_N {
+        let k: u64 = 0
+        while k < half {
+            let a = start + k
+            let b = a + half
+            let wr = sd_at_f32x8(tw_re, tw_off + k)
+            let wi = sd_at_f32x8(tw_im, tw_off + k)
+            let ra = sd_at_f32x8(re, a)
+            let ia = sd_at_f32x8(im, a)
+            let rb = sd_at_f32x8(re, b)
+            let ib = sd_at_f32x8(im, b)
+            sd_bfly_f32x8(ra, ia, rb, ib, wr, wi, mut re, mut im, a, b)
+            k += 8
+        }
+        start += len
+    }
+}
+
+/// Complete in-place 2048-point radix-2 FFT given validated slices and sign-selected `tw_im`.
+@inline(always) @overflow(wrap)
+fn sd_fft2048_inner(
+    mut re: [f32],
+    mut im: [f32],
+    tw_re: [f32],
+    tw_im: [f32],
+    rev_a: [u16],
+    rev_b: [u16],
+) {
+    if re.len() < SD_FFT_N || im.len() < SD_FFT_N {
+        return
+    }
+    let np = if rev_a.len() < rev_b.len() { rev_a.len() } else { rev_b.len() }
+    let p: u64 = 0
+    while p < np {
+        let i = rev_a[p].to_u64()
+        let j = rev_b[p].to_u64()
+        if i < SD_FFT_N && j < SD_FFT_N && i < re.len() && j < re.len() && i < im.len() && j < im.len() {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+        p += 1
+    }
+    sd_fft_stages_2_4_8(mut re, mut im, tw_re, tw_im)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 8)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 16)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 32)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 64)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 128)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 256)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 512)
+    sd_fft_stage_vec(mut re, mut im, tw_re, tw_im, 1024)
+}
+
+/// In-place 2048-point radix-2 complex FFT.
+/// `tw_re` and `tw_im` hold packed stage twiddles (2047 floats: stage of half-length `h` at `h - 1`).
+/// `rev_a` and `rev_b` hold the 992 bit-reversal swap index pairs with `i < j`.
+/// Returns 1 on success, 0 if any slice has an invalid length.
+@c_fn("victory_blood_dsp_fft2048", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dsp_fft2048(
+    mut re: [f32],
+    mut im: [f32],
+    tw_re: [f32],
+    tw_im: [f32],
+    rev_a: [u16],
+    rev_b: [u16],
+) -> u32 {
+    if re.len() != SD_FFT_N || im.len() != SD_FFT_N || tw_re.len() != SD_TW_LEN || tw_im.len() != SD_TW_LEN || rev_a.len() != rev_b.len() {
+        return 0
+    }
+    sd_fft2048_inner(mut re, mut im, tw_re, tw_im, rev_a, rev_b)
+    1
+}
+
+/// Partitioned frequency-domain complex MAC over `parts` blocks of 1024 bins.
+/// `yr` and `yi` must be zero-initialized (length >= 1024; 2048 for convolve).
+/// Outer loop over `k` keeps all four input arrays and the L1-resident `yr`/`yi` strictly sequential
+/// (avoids 4 KiB-stride L1d set aliasing and preserves exact `k = 0..parts` IEEE-754 sum order).
+@inline(always) @overflow(wrap)
+fn sd_cmac_inner(
+    x_re: [f32],
+    x_im: [f32],
+    h_re: [f32],
+    h_im: [f32],
+    head: u64,
+    parts: u64,
+    mut yr: [f32],
+    mut yi: [f32],
+) {
+    let k: u64 = 0
+    let ring = head
+    while k < parts {
+        let x_off = ring * SD_FFT_B
+        let h_off = k * SD_FFT_B
+        let bin: u64 = 0
+        while bin < SD_FFT_B {
+            let xr0 = sd_at_f32x8(x_re, x_off + bin)
+            let xi0 = sd_at_f32x8(x_im, x_off + bin)
+            let hr0 = sd_at_f32x8(h_re, h_off + bin)
+            let hi0 = sd_at_f32x8(h_im, h_off + bin)
+            let yr0 = sd_at_f32x8(yr, bin)
+            let yi0 = sd_at_f32x8(yi, bin)
+            sd_store_f32x8(yr0 + (xr0 * hr0 - xi0 * hi0), mut yr, bin)
+            sd_store_f32x8(yi0 + (xr0 * hi0 + xi0 * hr0), mut yi, bin)
+
+            let xr1 = sd_at_f32x8(x_re, x_off + bin + 8)
+            let xi1 = sd_at_f32x8(x_im, x_off + bin + 8)
+            let hr1 = sd_at_f32x8(h_re, h_off + bin + 8)
+            let hi1 = sd_at_f32x8(h_im, h_off + bin + 8)
+            let yr1 = sd_at_f32x8(yr, bin + 8)
+            let yi1 = sd_at_f32x8(yi, bin + 8)
+            sd_store_f32x8(yr1 + (xr1 * hr1 - xi1 * hi1), mut yr, bin + 8)
+            sd_store_f32x8(yi1 + (xr1 * hi1 + xi1 * hr1), mut yi, bin + 8)
+            bin += 16
+        }
+        ring = if ring == 0 { parts - 1 } else { ring - 1 }
+        k += 1
+    }
+}
+
+/// Exported complex MAC kernel. Returns 1 on success, 0 if lengths are invalid.
+@c_fn("victory_blood_dsp_cmac", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dsp_cmac(
+    x_re: [f32],
+    x_im: [f32],
+    h_re: [f32],
+    h_im: [f32],
+    head: u64,
+    parts: u64,
+    mut yr: [f32],
+    mut yi: [f32],
+) -> u32 {
+    if parts == 0 || parts > 0x000f_ffff_ffff_ffff || head >= parts || yr.len() < SD_FFT_B || yi.len() < SD_FFT_B {
+        return 0
+    }
+    let need = parts * SD_FFT_B
+    if x_re.len() < need || x_im.len() < need || h_re.len() < need || h_im.len() < need {
+        return 0
+    }
+    sd_cmac_inner(x_re, x_im, h_re, h_im, head, parts, mut yr, mut yi)
+    1
+}
+
+/// Single-call fused mono 1024-sample partitioned FFT convolution step.
+/// Return codes:
+/// - `0`: invalid arguments (nothing touched)
+/// - `1`: non-silent input convolved into `output`
+/// - `2`: silent input and entire ring quiet (`output` zeroed)
+/// - `3`: silent input, decaying reverb tail convolved into `output`
+@c_fn("victory_blood_dsp_convolve_step", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dsp_convolve_step(
+    input: [f32],
+    mut output: [f32],
+    mut x_re: [f32],
+    mut x_im: [f32],
+    h_re: [f32],
+    h_im: [f32],
+    tw_re: [f32],
+    tw_im_fwd: [f32],
+    tw_im_inv: [f32],
+    rev_a: [u16],
+    rev_b: [u16],
+    mut re: [f32],
+    mut im: [f32],
+    head: u64,
+    parts: u64,
+    quiet_after: u64,
+    scale: f32,
+) -> u32 {
+    if parts == 0
+        || parts > 0x000f_ffff_ffff_ffff
+        || head >= parts
+        || input.len() != SD_FFT_B
+        || output.len() != SD_FFT_B
+        || re.len() != SD_FFT_N
+        || im.len() != SD_FFT_N
+        || tw_re.len() != SD_TW_LEN
+        || tw_im_fwd.len() != SD_TW_LEN
+        || tw_im_inv.len() != SD_TW_LEN
+        || rev_a.len() != rev_b.len()
+    {
+        return 0
+    }
+    let need = parts * SD_FFT_B
+    if x_re.len() < need || x_im.len() < need || h_re.len() < need || h_im.len() < need {
+        return 0
+    }
+
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let abs_m = std.simd.u32x8.splat(SD_ABS_MASK)
+    let inf_b = std.simd.u32x8.splat(SD_INF_BITS)
+    let zero_u = std.simd.u32x8.splat(0u32)
+
+    // 1. AVX2 silence check + sanitize-copy into `re[0..1024]`, zero rest.
+    let active_mask: u32 = 0
+    let i: u64 = 0
+    while i < SD_FFT_B {
+        let v = sd_at_f32x8(input, i)
+        let mag = sd_f32x8_bits(v) & abs_m
+        let fin = mag < inf_b
+        let nz = mag != zero_u
+        let san = std.simd.f32x8.select(fin, v, zero)
+        sd_store_f32x8(san, mut re, i)
+        active_mask = active_mask | std.simd.boolx8.bitmask(fin & nz)
+        i += 8
+    }
+
+    let slot = head * SD_FFT_B
+    if active_mask == 0 {
+        let z: u64 = 0
+        while z < SD_FFT_B {
+            sd_store_f32x8(zero, mut x_re, slot + z)
+            sd_store_f32x8(zero, mut x_im, slot + z)
+            z += 8
+        }
+        if quiet_after >= parts {
+            let zo: u64 = 0
+            while zo < SD_FFT_B {
+                sd_store_f32x8(zero, mut output, zo)
+                zo += 8
+            }
+            return 2
+        }
+    } else {
+        let z: u64 = SD_FFT_B
+        while z < SD_FFT_N {
+            sd_store_f32x8(zero, mut re, z)
+            z += 8
+        }
+        let zi: u64 = 0
+        while zi < SD_FFT_N {
+            sd_store_f32x8(zero, mut im, zi)
+            zi += 8
+        }
+        // 2. Forward 2048-point FFT.
+        sd_fft2048_inner(mut re, mut im, tw_re, tw_im_fwd, rev_a, rev_b)
+        // 3. Save lower 1024 bins to the ring slot.
+        let s: u64 = 0
+        while s < SD_FFT_B {
+            sd_store_f32x8(sd_at_f32x8(re, s), mut x_re, slot + s)
+            sd_store_f32x8(sd_at_f32x8(im, s), mut x_im, slot + s)
+            s += 8
+        }
+    }
+
+    // 4. Zero `re`/`im` (now used as `yr`/`yi`) and run sequential complex MAC.
+    let c: u64 = 0
+    while c < SD_FFT_N {
+        sd_store_f32x8(zero, mut re, c)
+        sd_store_f32x8(zero, mut im, c)
+        c += 8
+    }
+    sd_cmac_inner(x_re, x_im, h_re, h_im, head, parts, mut re, mut im)
+
+    // 5. Hermitian mirror for real-signal spectrum (`bin = 1..1024`).
+    if re.len() >= SD_FFT_N && im.len() >= SD_FFT_N {
+        im[0] = 0.0f32
+        let b: u64 = 1
+        while b < 8 {
+            let dst = SD_FFT_N - b
+            if b < re.len() && dst < re.len() && b < im.len() && dst < im.len() {
+                re[dst] = re[b]
+                im[dst] = -im[b]
+            }
+            b += 1
+        }
+    }
+    let bv: u64 = 8
+    while bv < SD_FFT_B {
+        let vr = sd_f32x8_rev(sd_at_f32x8(re, bv))
+        let vi = -sd_f32x8_rev(sd_at_f32x8(im, bv))
+        sd_store_f32x8(vr, mut re, SD_FFT_N - 7 - bv)
+        sd_store_f32x8(vi, mut im, SD_FFT_N - 7 - bv)
+        bv += 8
+    }
+
+    // 6. Inverse 2048-point FFT.
+    sd_fft2048_inner(mut re, mut im, tw_re, tw_im_inv, rev_a, rev_b)
+
+    // 7. Scale second half into `output`.
+    let vscale = std.simd.f32x8.splat(scale)
+    let o: u64 = 0
+    while o < SD_FFT_B {
+        sd_store_f32x8(sd_at_f32x8(re, SD_FFT_B + o) * vscale, mut output, o)
+        o += 8
+    }
+    if active_mask == 0 { 3 } else { 1 }
+}
+
+/// Replaces NaN and ±Inf with `0.0` (preserving `-0.0`), 8 floats per iteration.
+/// Returns 1 on success, 0 on mismatched lengths.
+@c_fn("victory_blood_audio_sanitize_f32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_audio_sanitize_f32(src: [f32], mut dst: [f32]) -> u32 {
+    let n = src.len()
+    if dst.len() != n {
+        return 0
+    }
+    let abs_m = std.simd.u32x8.splat(SD_ABS_MASK)
+    let inf_b = std.simd.u32x8.splat(SD_INF_BITS)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i + 8 <= n {
+        sd_store_f32x8(sd_sanitize_f32x8(sd_at_f32x8(src, i), abs_m, inf_b, zero), mut dst, i)
+        i += 8
+    }
+    while i < n {
+        let v = src[i]
+        let ok = (v.to_bits() & SD_ABS_MASK) < SD_INF_BITS
+        dst[i] = if ok { v } else { 0.0f32 }
+        i += 1
+    }
+    1
+}
+
+/// Deinterleaves stereo `src` (`[L0, R0, L1, R1, ...]`) into `left` and `right`, 8 frames/iter.
+/// Returns 1 on success, 0 on mismatched lengths.
+@c_fn("victory_blood_audio_deinterleave_f32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_audio_deinterleave_f32(src: [f32], mut left: [f32], mut right: [f32]) -> u32 {
+    let frames = left.len()
+    if right.len() != frames || src.len() != frames * 2 {
+        return 0
+    }
+    let f: u64 = 0
+    while f + 8 <= frames {
+        let a = std.simd.f32x8.to_array(sd_at_f32x8(src, f * 2))
+        let b = std.simd.f32x8.to_array(sd_at_f32x8(src, f * 2 + 8))
+        sd_store_f32x8(std.simd.f32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]), mut left, f)
+        sd_store_f32x8(std.simd.f32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]]), mut right, f)
+        f += 8
+    }
+    while f < frames {
+        left[f] = src[f * 2]
+        right[f] = src[f * 2 + 1]
+        f += 1
+    }
+    1
+}
+
+/// Applies headphone crossfeed in place over interleaved stereo `f32`:
+/// `l' = (l + bleed * r) * norm`, `r' = (r + bleed * l) * norm`.
+/// Returns 1 on success, 0 if length is odd.
+@c_fn("victory_blood_audio_crossfeed_f32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_audio_crossfeed_f32(mut stereo: [f32], bleed: f32, norm: f32) -> u32 {
+    let n = stereo.len()
+    if (n & 1) != 0 {
+        return 0
+    }
+    let vbleed = std.simd.f32x8.splat(bleed)
+    let vnorm = std.simd.f32x8.splat(norm)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = sd_at_f32x8(stereo, i)
+        let a = std.simd.f32x8.to_array(v)
+        let swapped = std.simd.f32x8.from_array([a[1], a[0], a[3], a[2], a[5], a[4], a[7], a[6]])
+        sd_store_f32x8((v + vbleed * swapped) * vnorm, mut stereo, i)
+        i += 8
+    }
+    while i + 1 < n {
+        let l = stereo[i]
+        let r = stereo[i + 1]
+        stereo[i] = (l + bleed * r) * norm
+        stereo[i + 1] = (r + bleed * l) * norm
+        i += 2
+    }
+    1
+}
+
+/// Linear stereo resampler with NaN/Inf sanitization, bit-exact with `audio_mix::resample_linear`.
+/// Returns 1 on success, 0 if arguments are invalid.
+@c_fn("victory_blood_audio_resample_stereo_f32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_audio_resample_stereo_f32(
+    src: [f32],
+    src_rate: u32,
+    dst_rate: u32,
+    mut out: [f32],
+) -> u32 {
+    if src_rate == 0 || dst_rate == 0 || (src.len() & 1) != 0 || (out.len() & 1) != 0 {
+        return 0
+    }
+    let src_frames = src.len() >> 1
+    let dst_frames = out.len() >> 1
+    if src_frames == 0 || dst_frames == 0 {
+        return 1
+    }
+    let last_src = src_frames - 1
+    let step = src_rate.to_f64() / dst_rate.to_f64()
+    let df: u64 = 0
+    while df < dst_frames {
+        let pos = df.to_f64() * step
+        let raw_i0 = pos.to_u64()
+        let i0 = if raw_i0 < last_src { raw_i0 } else { last_src }
+        let i1 = if i0 + 1 < last_src { i0 + 1 } else { last_src }
+        let frac = (pos - i0.to_f64()).to_f32()
+        let s0 = i0 << 1
+        let s1 = i1 << 1
+        let d0 = df << 1
+        let a0 = src[s0]
+        let b0 = src[s1]
+        let a1 = src[s0 + 1]
+        let b1 = src[s1 + 1]
+        let sa0 = if (a0.to_bits() & SD_ABS_MASK) < SD_INF_BITS { a0 } else { 0.0f32 }
+        let sb0 = if (b0.to_bits() & SD_ABS_MASK) < SD_INF_BITS { b0 } else { 0.0f32 }
+        let sa1 = if (a1.to_bits() & SD_ABS_MASK) < SD_INF_BITS { a1 } else { 0.0f32 }
+        let sb1 = if (b1.to_bits() & SD_ABS_MASK) < SD_INF_BITS { b1 } else { 0.0f32 }
+        out[d0] = sa0 + (sb0 - sa0) * frac
+        out[d0 + 1] = sa1 + (sb1 - sa1) * frac
+        df += 1
+    }
+    1
+}
+
+extern service StreamDspSyms {
+    @c_symbol("victory_blood_dsp_fft2048")
+    fn fft2048() -> std.ffi.CFn<fn(mut [f32], mut [f32], [f32], [f32], [u16], [u16]) -> u32>
+    @c_symbol("victory_blood_dsp_cmac")
+    fn cmac() -> std.ffi.CFn<fn([f32], [f32], [f32], [f32], u64, u64, mut [f32], mut [f32]) -> u32>
+    @c_symbol("victory_blood_dsp_convolve_step")
+    fn convolve_step() -> std.ffi.CFn<fn([f32], mut [f32], mut [f32], mut [f32], [f32], [f32], [f32], [f32], [f32], [u16], [u16], mut [f32], mut [f32], u64, u64, u64, f32) -> u32>
+    @c_symbol("victory_blood_audio_sanitize_f32")
+    fn sanitize() -> std.ffi.CFn<fn([f32], mut [f32]) -> u32>
+    @c_symbol("victory_blood_audio_deinterleave_f32")
+    fn deinterleave() -> std.ffi.CFn<fn([f32], mut [f32], mut [f32]) -> u32>
+    @c_symbol("victory_blood_audio_crossfeed_f32")
+    fn crossfeed() -> std.ffi.CFn<fn(mut [f32], f32, f32) -> u32>
+    @c_symbol("victory_blood_audio_resample_stereo_f32")
+    fn resample_stereo() -> std.ffi.CFn<fn([f32], u32, u32, mut [f32]) -> u32>
+}
+
+/// Roots all `stream_dsp` `@c_fn` symbols in the staticlib.
+@export("victory_blood_stream_dsp_anchor")
+pub fn victory_blood_stream_dsp_anchor() -> u64 needs { StreamDspSyms } {
+    (std.ffi.CFn.raw(StreamDspSyms.fft2048())
+        ^ std.ffi.CFn.raw(StreamDspSyms.cmac())
+        ^ std.ffi.CFn.raw(StreamDspSyms.convolve_step()))
+        ^ (std.ffi.CFn.raw(StreamDspSyms.sanitize())
+            ^ std.ffi.CFn.raw(StreamDspSyms.deinterleave())
+            ^ std.ffi.CFn.raw(StreamDspSyms.crossfeed())
+            ^ std.ffi.CFn.raw(StreamDspSyms.resample_stereo()))
+}

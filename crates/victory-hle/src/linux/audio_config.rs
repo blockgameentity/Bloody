@@ -143,6 +143,12 @@ pub const CROSSFEED: f32 = 0.28;
 /// sound keeps its level.
 pub fn crossfeed(stereo: &mut [f32]) {
     let norm = 1.0 / (1.0 + CROSSFEED);
+    if stereo.len() >= 8
+        && victory_blood::stream_dsp::enabled()
+        && victory_blood::stream_dsp::crossfeed_f32(stereo, CROSSFEED, norm)
+    {
+        return;
+    }
     for f in stereo.as_chunks_mut::<2>().0 {
         let (l, r) = (f[0], f[1]);
         f[0] = (l + CROSSFEED * r) * norm;

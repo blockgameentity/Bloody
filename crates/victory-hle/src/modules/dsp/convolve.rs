@@ -88,6 +88,9 @@ pub(super) struct Convolver {
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
     quiet: usize,
+    /// Reusable FFT scratch buffers for Blood `stream_dsp::convolve_step`.
+    scratch_re: Box<[f32; N]>,
+    scratch_im: Box<[f32; N]>,
 }
 
 impl Convolver {
@@ -124,11 +127,43 @@ impl Convolver {
             x_im: vec![0f32; parts * B],
             head: 0,
             quiet: usize::MAX,
+            scratch_re: Box::new([0f32; N]),
+            scratch_im: Box::new([0f32; N]),
         })
     }
 
     /// One block: 1024 input samples in, 1024 output samples out, times `gain`.
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
+        if victory_blood::stream_dsp::enabled() && input.len() == B && output.len() == B {
+            let next_head = (self.head + 1) % self.parts;
+            let scale = gain / N as f32;
+            if let Some(outcome) = victory_blood::stream_dsp::convolve_step(
+                input,
+                output,
+                &mut self.x_re,
+                &mut self.x_im,
+                &self.h_re,
+                &self.h_im,
+                &mut self.scratch_re,
+                &mut self.scratch_im,
+                next_head,
+                self.parts,
+                self.quiet.saturating_add(1),
+                scale,
+            ) {
+                self.head = next_head;
+                self.quiet = match outcome {
+                    victory_blood::stream_dsp::ConvolveOutcome::Active => 0,
+                    victory_blood::stream_dsp::ConvolveOutcome::Quiet
+                    | victory_blood::stream_dsp::ConvolveOutcome::Tail => self.quiet.saturating_add(1),
+                };
+                return;
+            }
+        }
+        self.process_rust(input, output, gain);
+    }
+
+    fn process_rust(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
         let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
         self.quiet = if silent {
             self.quiet.saturating_add(1)
@@ -245,5 +280,42 @@ mod tests {
             c.process(&[0.0; B], &mut out, 1.0);
         }
         assert!(out.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn blood_convolver_matches_rust_path_bit_for_bit() {
+        if !victory_blood::stream_dsp::supported() {
+            return;
+        }
+        let ir: Vec<f32> = (0..6000)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) / 400.0 * (-(i as f32) / 1400.0).exp())
+            .collect();
+        let ir_layout = layout(&ir);
+        let mut rust_c = Convolver::new(&ir_layout).unwrap();
+        let mut blood_c = Convolver::new(&ir_layout).unwrap();
+        for blk in 0..10usize {
+            let mut input: Vec<f32> = if blk < 4 || blk == 6 {
+                (0..B).map(|i| ((i * 19 + blk * 7) % 31) as f32 / 15.0 - 1.0).collect()
+            } else {
+                vec![0.0; B]
+            };
+            if blk == 2 {
+                input[17] = f32::NAN;
+                input[512] = f32::INFINITY;
+            }
+            let mut o_rust = vec![0.0_f32; B];
+            let mut o_blood = vec![0.0_f32; B];
+            rust_c.process_rust(&input, &mut o_rust, 2.0);
+            blood_c.process(&input, &mut o_blood, 2.0);
+            for i in 0..B {
+                assert_eq!(
+                    o_blood[i].to_bits(),
+                    o_rust[i].to_bits(),
+                    "block {blk} sample {i}: {} vs {}",
+                    o_blood[i],
+                    o_rust[i]
+                );
+            }
+        }
     }
 }
