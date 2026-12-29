@@ -260,10 +260,19 @@ fn put_bytes(h: &mut Xxh3, bytes: &[u8]) {
 }
 
 #[inline]
+fn hash_spirv_128(bytes: &[u8]) -> u128 {
+    if bytes.len() >= victory_blood::xxh3_fast::XXH3_128_MIN_BYTES && victory_blood::xxh3_fast::enabled() {
+        victory_blood::xxh3_fast::xxh3_128_raw(bytes)
+    } else {
+        xxh3_128(bytes)
+    }
+}
+
+#[inline]
 fn put_stage(h: &mut Xxh3, s: &StageInput<'_>) {
     put_bytes(h, s.stage.as_bytes());
     put_bytes(h, s.entry_point.as_bytes());
-    let spirv_hash = xxh3_128(s.spirv);
+    let spirv_hash = hash_spirv_128(s.spirv);
     h.update(&spirv_hash.to_le_bytes());
     h.update(&(s.spirv.len() as u64).to_le_bytes());
 }

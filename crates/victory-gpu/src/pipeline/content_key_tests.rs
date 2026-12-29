@@ -58,9 +58,13 @@ fn identical_spirv_under_different_translator_hashes_produces_exact_same_key() {
     assert_eq!(format_key(key_a), format_key(key_b));
     assert_eq!(format_key(key_a).len(), 32);
 
-    // Confirm stage digest matches `xxhash_rust::xxh3::xxh3_128` directly.
+    // Confirm stage digest matches `xxhash_rust::xxh3::xxh3_128` directly across short, mid, and long paths.
     assert_ne!(key_a, 0);
-    assert_eq!(xxh3_128(spirv), xxhash_rust::xxh3::xxh3_128(spirv));
+    assert_eq!(hash_spirv_128(spirv), xxhash_rust::xxh3::xxh3_128(spirv));
+    for len in [128usize, 129, 240, 241, 4096] {
+        let buf: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
+        assert_eq!(hash_spirv_128(&buf), xxhash_rust::xxh3::xxh3_128(&buf), "len={len}");
+    }
 }
 
 #[test]

@@ -134,7 +134,11 @@ pub(crate) fn intern(bytes: &[u8]) -> Spv {
     }
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(|| crate::counters::register_provider(fields));
-    let key = xxhash_rust::xxh3::xxh3_128(bytes);
+    let key = if bytes.len() >= victory_blood::xxh3_fast::XXH3_128_MIN_BYTES && victory_blood::xxh3_fast::enabled() {
+        victory_blood::xxh3_fast::xxh3_128_raw(bytes)
+    } else {
+        xxhash_rust::xxh3::xxh3_128(bytes)
+    };
     ASKED.fetch_add(bytes.len() as u64, Relaxed);
     let weak_mode = victory_core::pagecache::reclaim_zero();
     let mut table = TABLE.lock();
