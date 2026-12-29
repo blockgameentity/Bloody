@@ -150,6 +150,7 @@ use plan::Cover;
 use table::Snapshot;
 
 mod knobs;
+mod no_hitch;
 pub(crate) use knobs::enabled;
 pub(super) use knobs::{min_hits, small_cap, small_enabled, small_max, small_min, small_refresh_ticks};
 use knobs::{MIN_PAGES, delay_ms, is_medium_len, is_small_len, kernel_allowed, knob, max_bytes, medium_kernels, min_bytes, small_kernels, small_only};
@@ -307,6 +308,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     wide::counts(out);
     recent::counts(out);
     tiled::counts(out);
+    no_hitch::counts(out);
     out.push(("vram_shadow.trap_redundant_releases".into(), hold::C_REDUNDANT.load(Relaxed)));
 }
 
@@ -490,7 +492,10 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
     let Some(sh) = REG.lock().by_id.get(&id).cloned() else { return Some(true) };
     let ours = f.rip != 0 && super::vram_fault::place_of(f.rip).0;
     (if ours { &C_FAULTS_OURS } else { &C_FAULTS_TITLE }).fetch_add(1, Relaxed);
-    life::log_fault(&sh, addr, f, ours);
+    no_hitch::note_store_fault(sh.plan.start, sh.plan.len(), f.write, ours);
+    if no_hitch::should_log_fault(&sh.life) {
+        life::log_fault(&sh, addr, f, ours);
+    }
     life::demote(&sh, Cause::Cpu { write: f.write, ours }, !held);
     Some(true)
 }

@@ -32,6 +32,9 @@ pub(super) fn edge_ban_ok() -> bool {
 /// Whether a host ban keeps `[start, start + len)` from a shadow. A large or medium plan (it traps whole pages) tolerates a banned
 /// first or last granule that reaches outside the range; a small plan, whose every byte is an edge, and any interior granule do not.
 pub(super) fn banned(start: u64, len: u64, small: bool) -> bool {
+    if super::no_hitch::blocked(start, len, true) {
+        return true;
+    }
     use crate::phys::vram_tiles::{Exclusion, range_exclusion};
     match range_exclusion(start, len, !small && edge_ban_ok()) {
         Exclusion::Clear => false,
@@ -49,6 +52,9 @@ pub(super) fn banned(start: u64, len: u64, small: bool) -> bool {
 
 /// Side-effect-free check for diagnostics: does not increment counters or log.
 pub(super) fn would_ban(start: u64, len: u64, small: bool) -> bool {
+    if super::no_hitch::blocked(start, len, false) {
+        return true;
+    }
     use crate::phys::vram_tiles::{Exclusion, range_exclusion};
     matches!(range_exclusion(start, len, !small && edge_ban_ok()), Exclusion::Banned(_))
 }

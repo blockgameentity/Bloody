@@ -460,19 +460,7 @@ fn open_pages<'a>(opening: Option<&open::Opening>, reg: RegGuard<'a>, ranges: &[
 
 /// The gate of `tile`; a wait for another thread's hold (an upload, a finish, a fault) is a `wait.tile_gate` span.
 fn lock_gate(tile: &TileState) -> parking_lot::MutexGuard<'_, ()> {
-    if let Some(guard) = tile.gate.try_lock() {
-        return guard;
-    }
-    let _span = crate::critspan::WAIT_TILE_GATE.span();
-    let in_svc = crate::devmem::svc::in_service();
-    if in_svc {
-        crate::devmem::svc::phase(crate::devmem::svc::Phase::TileGate);
-    }
-    let guard = tile.gate.lock();
-    if in_svc {
-        crate::devmem::svc::phase(crate::devmem::svc::Phase::Answer);
-    }
-    guard
+    super::written::no_hitch::lock_gate(&tile.gate)
 }
 
 /// A single-tile demotion (the CPU fault path) retires its alias ranges in one call to
@@ -510,7 +498,7 @@ fn demote_keys_fast(keys: &[PageKey], hint: &[(PageKey, Arc<TileState>)], policy
     let mut done = 0usize;
     let mut waited = false;
     let mut again_all: Vec<PageKey> = Vec::new();
-    for group in keys_sorted.chunks(GATED) {
+    for group in keys_sorted.chunks(super::written::no_hitch::gated_limit(GATED)) {
         done += demote_group(group, hint, policy, &mut waited, &mut scratch);
         if !scratch.again.is_empty() {
             again_all.append(&mut scratch.again);
@@ -548,7 +536,7 @@ fn demote_group(
     }
     drop(ready);
     let gating = kw::timed(&kw::DEMOTE_GATE_US);
-    let _gates: Vec<_> = tiles.iter().map(|(_, t)| lock_gate(t)).collect();
+    let mut gates: Vec<Option<_>> = tiles.iter().map(|(_, t)| Some(lock_gate(t))).collect();
     drop(gating);
 
     // What needs the GPU's bytes; a tile gone or dead meanwhile is done.
@@ -559,15 +547,17 @@ fn demote_group(
     reg_merge::count_scope();
     {
         let reg = held.as_ref().expect("just taken");
-        for (key, tile) in &tiles {
+        let drop_dead = super::written::no_hitch::enabled();
+        for (ti, (key, tile)) in tiles.iter().enumerate() {
             match reg.get(*key) {
                 Some(e) if Arc::ptr_eq(tile, &e.tile) && !tile.dead.load(SeqCst) => {
-                    if must_readback(policy, tile, e) {
-                        scratch.read_idx.push(live.len());
-                    }
+                    if must_readback(policy, tile, e) { scratch.read_idx.push(live.len()); }
                     live.push((*key, tile));
                 }
-                _ => done += 1,
+                _ => {
+                    if drop_dead { gates[ti] = None; }
+                    done += 1;
+                }
             }
         }
     }
@@ -657,7 +647,7 @@ fn demote_group(
         scratch.retired.extend(scratch.ranges.iter().map(|&(va, l)| (va, va + l)));
     }
     drop(opening);
-    drop(_gates);
+    drop(gates);
     if fast && !scratch.gone_idx.is_empty() {
         fast::bump_skip_epoch();
     }

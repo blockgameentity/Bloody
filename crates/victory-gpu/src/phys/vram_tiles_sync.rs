@@ -597,6 +597,11 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         return on_fault(addr, _held, f);
     }
     let (ours, at) = if f.rip != 0 { place_of(f.rip) } else { (false, None) };
+    if super::written::no_hitch::enabled() && tile.dead.load(SeqCst) {
+        super::written::no_hitch::note_dedup_fault();
+        drop(super::written::no_hitch::lock_gate(&tile.gate));
+        return Some(true);
+    }
     fault::note_fault(f, ours, prot_none);
     // A seam page (`vram_tiles_seam.rs`): the tile stays, the CPU's write goes to VRAM at the next flush. So does a page a recorded
     // one-time write names: sent home now, that write would land in the slot nobody reads any more (`vram_tiles_rare.rs`).
@@ -605,10 +610,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     {
         return Some(true);
     }
-    if !prot_none && !f.write {
-        fault::outcome(Outcome::Passed);
-        return Some(true);
-    }
+    if !prot_none && !f.write { fault::outcome(Outcome::Passed); return Some(true); }
     // Internal reads always snapshot to PROT_READ; guest reads snapshot once, then cooldown-demote (a seam page: `guest_read_yields`).
     let seam = if prot_none && !f.write && !ours && !keep { super::seam::guest_read_yields(key) } else { None };
     if prot_none && !f.write && seam != Some(true) && (ours || keep || seam.is_some() || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
@@ -628,13 +630,12 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
             "VICTORY_VRAM_TILES: CPU fault demoting 64 KiB tile"
         );
     }
+    super::written::no_hitch::note_fault(addr, f.rip, f.write, ours);
     let policy = if fast::fast_enabled() { DemotePolicy::FaultCooldown } else { DemotePolicy::MarkHost };
     fault::outcome(Outcome::Demote);
     super::rare::sent_home(addr);
     let demoted = demote_key(key, policy);
-    if f.write && !ours && fault::write_ahead() {
-        fault::demote_ahead(addr, f);
-    }
+    if f.write && !ours && fault::write_ahead() { fault::demote_ahead(addr, f); }
     Some(demoted)
 }
 
@@ -667,13 +668,7 @@ pub(super) fn tick() {
                 }
             }
         }
-        let dead_ranges = if !dead_vas.is_empty() {
-            let r = fast::coalesce_page_ranges(dead_vas);
-            forget(&r);
-            r
-        } else {
-            Vec::new()
-        };
+        let dead_ranges = if !dead_vas.is_empty() { let r = fast::coalesce_page_ranges(dead_vas); forget(&r); r } else { Vec::new() };
         if super::super::vram_punch::tiles_punch_enabled() {
             for (k, t) in reg.keys_and_tiles() {
                 if !t.punched.load(Relaxed) && !t.snapshot_started.load(Relaxed) && t.ready.is_ready()

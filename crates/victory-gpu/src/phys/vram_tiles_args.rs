@@ -159,6 +159,7 @@ pub(crate) fn note(start: u64, len: u64) {
         return;
     }
     NOTES.fetch_add(1, Relaxed);
+    super::no_hitch::note_args_range(start, len);
     let fresh = mark(start, len);
     if fresh == 0 && !super::super::owns(start, len) {
         return;
@@ -167,7 +168,7 @@ pub(crate) fn note(start: u64, len: u64) {
     ONCE.call_once(|| crate::counters::register_provider(fields));
     // The set is published before the demotion: `batch`'s `any_on_host` check under `REG` then refuses an
     // in-flight promotion, exactly as `written::note` orders it.
-    let demoted = super::super::sync::demote_written_range(start, len);
+    let demoted = super::no_hitch::demote_args_range(start, len);
     let n = MARKED.fetch_add(fresh, Relaxed);
     DEMOTED.fetch_add(demoted, Relaxed);
     if n < LOG_FIRST && fresh != 0 {

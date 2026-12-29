@@ -18,6 +18,9 @@ use victory_devmem::GRANULE;
 #[path = "vram_tiles_args.rs"]
 pub(crate) mod args;
 
+#[path = "vram_tiles_no_hitch.rs"]
+pub(crate) mod no_hitch;
+
 #[path = "vram_tiles_ring.rs"]
 pub(crate) mod ring;
 
@@ -453,6 +456,9 @@ pub(super) fn keep_on_host(va: u64) -> bool {
         ring::skipped();
         return true;
     }
+    if no_hitch::keep_on_host(va) {
+        return true;
+    }
     if allowed() {
         return false;
     }
@@ -477,6 +483,9 @@ pub(super) fn any_on_host(vas: &[u64]) -> bool {
         ring::skipped();
         return true;
     }
+    if no_hitch::any_on_host(vas) {
+        return true;
+    }
     if allowed() || vas.is_empty() {
         return false;
     }
@@ -499,6 +508,9 @@ pub(super) fn reason(va: u64) -> Option<&'static str> {
     }
     if ring::contains(va) {
         return Some("skin_ring");
+    }
+    if let Some(why) = no_hitch::reason(va) {
+        return Some(why);
     }
     if allowed() {
         return None;

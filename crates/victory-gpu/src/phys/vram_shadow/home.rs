@@ -269,10 +269,7 @@ pub(super) fn abort_creation(sh: &Shadow, first: bool, ban: Option<super::bans::
 
 /// How long the ban of a range that went home for `cause` lasts (`bans.rs`): a store is the title using the memory.
 fn ban_kind(cause: Cause) -> super::bans::Kind {
-    match cause {
-        Cause::Cpu { write: true, .. } => super::bans::Kind::Store,
-        _ => super::bans::Kind::Soft,
-    }
+    super::no_hitch::ban_kind(cause)
 }
 
 /// What a demotion starts with, decided without the gate.

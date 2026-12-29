@@ -356,15 +356,17 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
         };
         // All the pages of a host view, not only the first: an edge page shared with a neighbour, or the whole view.
         let [granules, tiles, banned, cooling] = if host { crate::phys::vram_tiles::granule_census(a, n) } else { [0; 4] };
+        let args_arena = host && crate::phys::vram_tiles::written::no_hitch::overlaps_args_arena(a, n);
         let mates: Vec<String> = page_mates(&views, i)
             .iter()
             .map(|&(x, s, l)| format!("{}:{s:#x}+{l}", if x == Access::Write { "W" } else { "R" }))
             .collect();
         tracing::info!(
-            "placement-kernel|{hash}|{label}|{}|{a:#x}+{n}|page_off={:#x}|{cell}|first_blocking_page={page:#x} reason={reason}|page_mates=[{}]|granules={granules} tiles={tiles} banned={banned} cooling={cooling}{}",
+            "placement-kernel|{hash}|{label}|{}|{a:#x}+{n}|page_off={:#x}|{cell}|first_blocking_page={page:#x} reason={reason}|page_mates=[{}]|granules={granules} tiles={tiles} banned={banned} cooling={cooling}{}{}",
             if access == Access::Write { "W" } else { "R" },
             a % GRANULE,
             mates.join(" "),
+            if args_arena { "|args_arena=1" } else { "" },
             if skipped { "|skipped" } else { "" }
         );
     }
