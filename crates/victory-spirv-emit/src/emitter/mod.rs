@@ -220,6 +220,7 @@ pub(crate) mod scattering_slim;
 pub(crate) mod volumetrics_v2;
 pub(crate) mod tiled_taa_slim;
 pub(crate) mod pixel_4k_slim;
+pub(crate) mod pixel_pbr_v2;
 pub(crate) mod mesh_gbuf_4k_slim;
 pub(crate) mod bvh_skin_slim;
 pub(crate) mod skinning_slim;
