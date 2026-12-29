@@ -225,7 +225,10 @@ impl ModMeta {
                 victory_spirv::opt::defined_id_index(i.op as u16),
                 Some(Some(1))
             ) && i.op != OP_TYPE_POINTER)
-                || matches!(i.op, OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT_NULL);
+                || matches!(
+                    i.op,
+                    OP_CONSTANT | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT_NULL
+                );
             if has_ty_res && iw.len() >= 3 {
                 type_of.insert(iw[2], iw[1]);
             }
