@@ -63,17 +63,17 @@ fn switch_is_default_off_and_accepts_truthy_values() {
 #[test]
 fn algebraic_folds_fabs_fneg_fma_and_bit_chains() {
     let (mut b, func) = simple_cs_builder();
-    let glsl = b.glsl_std_450();
+    let glsl = b.ext_inst_import("GLSL.std.450");
     let f32_ty = b.float(32);
     let u32_ty = b.int(32, false);
     let bool_ty = b.bool();
     let vf = b.variable(f32_ty, StorageClass::Private, None);
     let vu = b.variable(u32_ty, StorageClass::Private, None);
     let vb = b.variable(bool_ty, StorageClass::Private, None);
-    let x = b.load(f32_ty, vf, 0);
-    let y = b.load(f32_ty, vf, 0);
-    let u = b.load(u32_ty, vu, 0);
-    let c = b.load(bool_ty, vb, 0);
+    let x = b.load(f32_ty, vf);
+    let y = b.load(f32_ty, vf);
+    let u = b.load(u32_ty, vu);
+    let c = b.load(bool_ty, vb);
 
     // FAbs(FNegate(x)) -> FAbs(x), FNegate(FNegate(x)) -> x
     let nx = b.fnegate(f32_ty, x);
@@ -89,7 +89,7 @@ fn algebraic_folds_fabs_fneg_fma_and_bit_chains() {
     let fsum1 = b.fadd(f32_ty, nnx, aanx);
     let fsum2 = b.fadd(f32_ty, fma_nn, fma_1);
     let fsum = b.fadd(f32_ty, fsum1, fsum2);
-    b.store(vf, fsum, 0);
+    b.store(vf, fsum);
 
     // And(And(u, 0xff), 0x0f) -> And(u, 0x0f), IAdd(IAdd(u, 4), 8) -> IAdd(u, 12)
     let m1 = b.constant_u32(0xff);
@@ -104,7 +104,7 @@ fn algebraic_folds_fabs_fneg_fma_and_bit_chains() {
     let nc = b.logical_not(bool_ty, c);
     let s1 = b.select(u32_ty, nc, a2, i2);
     let s2 = b.select(u32_ty, nc, s1, u);
-    b.store(vu, s2, 0);
+    b.store(vu, s2);
 
     b.return_void();
     b.end_function(func);
@@ -125,18 +125,18 @@ fn algebraic_folds_fabs_fneg_fma_and_bit_chains() {
 #[test]
 fn unpack_half_high_half_folds_to_extract_1() {
     let (mut b, func) = simple_cs_builder();
-    let glsl = b.glsl_std_450();
+    let glsl = b.ext_inst_import("GLSL.std.450");
     let u32_ty = b.int(32, false);
     let f32_ty = b.float(32);
     let v2f = b.vector(f32_ty, 2);
     let vu = b.variable(u32_ty, StorageClass::Private, None);
     let vf = b.variable(f32_ty, StorageClass::Private, None);
-    let packed = b.load(u32_ty, vu, 0);
+    let packed = b.load(u32_ty, vu);
     let s16 = b.constant_u32(16);
     let hi = b.shift_right_logical(u32_ty, packed, s16);
     let u2 = b.ext_inst(v2f, glsl, 62, &[hi]); // UnpackHalf2x16
-    let h = b.composite_extract(f32_ty, u2, &[0]);
-    b.store(vf, h, 0);
+    let h = b.composite_extract(f32_ty, u2, 0);
+    b.store(vf, h);
     b.return_void();
     b.end_function(func);
 
@@ -154,12 +154,15 @@ fn loop_licm_hoists_invariant_pure_ops_into_preheader() {
     let u32_ty = b.int(32, false);
     let bool_ty = b.bool();
     let vu = b.variable(u32_ty, StorageClass::Private, None);
-    let base = b.load(u32_ty, vu, 0);
+    let i_var = b.function_variable(func.entry, u32_ty, StorageClass::Function, None);
+    let acc_var = b.function_variable(func.entry, u32_ty, StorageClass::Function, None);
+    let base = b.load(u32_ty, vu);
     let k7 = b.constant_u32(7);
     let k1 = b.constant_u32(1);
     let k0 = b.constant_u32(0);
     let k10 = b.constant_u32(10);
-    let pre = b.current_label().unwrap();
+    b.store(i_var, k0);
+    b.store(acc_var, k0);
     let header = b.reserve_label();
     let body = b.reserve_label();
     let cont = b.reserve_label();
@@ -167,9 +170,8 @@ fn loop_licm_hoists_invariant_pure_ops_into_preheader() {
     b.branch(header);
 
     b.label(header.label);
-    let i_phi = b.reserve_id();
-    let acc_phi = b.reserve_id();
-    let cond = b.uless_than(bool_ty, i_phi, k10);
+    let i_cur = b.load(u32_ty, i_var);
+    let cond = b.ult(bool_ty, i_cur, k10);
     b.loop_merge(merge, cont, 0);
     b.branch_conditional(cond, body, merge);
 
@@ -177,21 +179,19 @@ fn loop_licm_hoists_invariant_pure_ops_into_preheader() {
     // Loop-invariant pure chain: (base + 7) * 7
     let inv1 = b.iadd(u32_ty, base, k7);
     let inv2 = b.imul(u32_ty, inv1, k7);
-    let acc_next = b.iadd(u32_ty, acc_phi, inv2);
+    let acc_cur = b.load(u32_ty, acc_var);
+    let acc_next = b.iadd(u32_ty, acc_cur, inv2);
+    b.store(acc_var, acc_next);
     b.branch(cont);
 
     b.label(cont.label);
-    let i_next = b.iadd(u32_ty, i_phi, k1);
+    let i_next = b.iadd(u32_ty, i_cur, k1);
+    b.store(i_var, i_next);
     b.branch(header);
 
-    let pre = b.at(pre);
-    b.at_label_start(header, |b| {
-        b.phi_into(i_phi, u32_ty, &[(k0, pre), (i_next, cont)]);
-        b.phi_into(acc_phi, u32_ty, &[(k0, pre), (acc_next, cont)]);
-    });
-
     b.label(merge.label);
-    b.store(vu, acc_phi, 0);
+    let acc_final = b.load(u32_ty, acc_var);
+    b.store(vu, acc_final);
     b.return_void();
     b.end_function(func);
 
@@ -221,7 +221,7 @@ fn psb_load_cse_respects_intervening_stores() {
     b.entry_point(ExecutionModel::GlCompute, func.id, "main", &[v64, vu]);
     b.execution_mode(func.id, ExecutionMode::LocalSize, &[32, 1, 1]);
 
-    let addr = b.load(u64_ty, v64, 0);
+    let addr = b.load(u64_ty, v64);
     let p1 = b.convert_u_to_ptr(psb_ptr_ty, addr);
     let p2 = b.convert_u_to_ptr(psb_ptr_ty, addr);
     let a = b.load_aligned(u32_ty, p1, 4);
@@ -231,7 +231,7 @@ fn psb_load_cse_respects_intervening_stores() {
     b.store_aligned(p1, s1, 4);
     let d = b.load_aligned(u32_ty, p1, 4);
     let s2 = b.iadd(u32_ty, s1, d);
-    b.store(vu, s2, 0);
+    b.store(vu, s2);
     b.return_void();
     b.end_function(func);
 
@@ -252,8 +252,8 @@ fn uniform_phi_and_select_fold() {
     let bool_ty = b.bool();
     let vu = b.variable(u32_ty, StorageClass::Private, None);
     let vb = b.variable(bool_ty, StorageClass::Private, None);
-    let x = b.load(u32_ty, vu, 0);
-    let c = b.load(bool_ty, vb, 0);
+    let x = b.load(u32_ty, vu);
+    let c = b.load(bool_ty, vb);
     let t = b.reserve_label();
     let f = b.reserve_label();
     let m = b.reserve_label();
@@ -266,7 +266,7 @@ fn uniform_phi_and_select_fold() {
     b.label(m.label);
     let p = b.phi(u32_ty, &[(x, t), (x, f)]);
     let s = b.select(u32_ty, c, p, p);
-    b.store(vu, s, 0);
+    b.store(vu, s);
     b.return_void();
     b.end_function(func);
 

@@ -68,14 +68,12 @@ fn resolve(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
 }
 
 fn is_atomic_op(op: u32) -> bool {
-    (Op::AtomicLoad as u32..=Op::AtomicFlagClear as u32).contains(&op)
-        || op == Op::AtomicFAddEXT as u32
-        || op == Op::AtomicFMinEXT as u32
-        || op == Op::AtomicFMaxEXT as u32
+    (Op::AtomicLoad as u32..=242).contains(&op)
+        || matches!(op, 5614 | 5615 | 6035)
 }
 
 /// True if `iw` can mutate non-`Function` memory or synchronize memory visibility.
-fn mutates_global_memory(iw: &[u32], meta: &ModMeta, local_fn_vars: &HashSet<u32>) -> bool {
+fn mutates_global_memory(iw: &[u32], _meta: &ModMeta, local_fn_vars: &HashSet<u32>) -> bool {
     let (op, o) = (iw[0] & 0xffff, &iw[1..]);
     match op {
         OP_STORE if !o.is_empty() => !local_fn_vars.contains(&o[0]),
@@ -143,8 +141,11 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, GvnStats)> {
 
         let cfg = build_cfg(&fd.blocks);
         let mem_dirty = compute_mem_dirty(&fd.blocks, &cfg, &meta, &local_fn_vars);
-        let view: Vec<(u32, &[Vec<u32>])> =
-            fd.blocks.iter().map(|b| (b.label, b.insts.as_slice())).collect();
+        let view: Vec<(u32, _)> = fd
+            .blocks
+            .iter()
+            .map(|b| (b.label, b.insts.iter().map(Vec::as_slice)))
+            .collect();
         let mut gate = Gate::new(&widths, &view, cfg.preds.clone(), None);
 
         let mut pure_tbl: HashMap<PureKey, (u32, usize, usize)> = HashMap::new();

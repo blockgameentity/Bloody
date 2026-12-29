@@ -21,7 +21,7 @@ use victory_spirv::ops::Op;
 
 use super::guard_spv::{
     GLSL_SMAX, GLSL_UMIN, Inst, ModMeta, OP_BITCAST, OP_CONSTANT, OP_CONSTANT_FALSE, OP_COPY_OBJECT,
-    OP_EXT_INST, OP_FUNCTION, OP_ISUB, OP_LABEL, OP_LOGICAL_AND, OP_SELECT, OP_UGT_EQ, OP_ULT,
+    OP_EXT_INST, OP_FUNCTION, OP_ISUB, OP_LABEL, OP_LOGICAL_AND, OP_SELECT,
     build_cfg, def_id, encode, find_functions, ops_of, rewrite_values, scan_meta, to_bytes,
     to_words,
 };
@@ -70,7 +70,6 @@ struct PageCtx<'a> {
     w: &'a [u32],
     meta: &'a ModMeta,
     defs: HashMap<u32, Inst>,
-    u64_consts: HashMap<u64, u32>,
     true_id: u32,
     alias: HashMap<u32, u32>,
 }
@@ -331,22 +330,16 @@ impl<'a> PageCtx<'a> {
 /// narrowing, and provably-safe `SMax(SMax(x, 0) - c, 0)` folding.
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, PageStats)> {
     let (w, insts) = to_words(bytes)?;
-    let mut meta = scan_meta(&w, &insts);
+    let meta = scan_meta(&w, &insts);
     if meta.u32_ty == 0 || meta.u64_ty == 0 || meta.bool_ty == 0 {
         return None;
     }
     let fns = find_functions(&insts);
     let mut defs: HashMap<u32, Inst> = HashMap::new();
-    let mut u64_consts = HashMap::new();
     let mut true_id = 0u32;
     for &i in &insts[..meta.first_fn_inst] {
         let o = ops_of(&w, i);
         match i.op {
-            OP_CONSTANT if o.len() == 4 && o[0] == meta.u64_ty => {
-                let v = u64::from(o[2]) | (u64::from(o[3]) << 32);
-                u64_consts.entry(v).or_insert(o[1]);
-                defs.insert(o[1], i);
-            }
             OP_CONSTANT | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE if o.len() >= 2 => {
                 if i.op == OP_CONSTANT_TRUE && o[0] == meta.bool_ty {
                     true_id = o[1];
@@ -362,7 +355,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, PageStats)> {
         }
     }
 
-    let mut ctx = PageCtx { w: &w, meta: &meta, defs, u64_consts, true_id, alias: HashMap::new() };
+    let mut ctx = PageCtx { w: &w, meta: &meta, defs, true_id, alias: HashMap::new() };
     let mut repl: HashMap<usize, Vec<u32>> = HashMap::new();
     let mut new_consts: Vec<Vec<u32>> = Vec::new();
     let mut bound = w[3];
@@ -378,7 +371,6 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, PageStats)> {
         const_u32_cache.insert(val, id);
         id
     };
-    let _ = &mut meta;
 
     for &(fs, fe) in &fns {
         let Some(cfg) = build_cfg(&w, &insts, fs, fe) else { continue };
@@ -387,10 +379,11 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, PageStats)> {
         // Track dominating `hi32` from `u32(addr >> 32)` by canonical 4 GiB base.
         let mut hi_seen: HashMap<u32, Vec<u32>> = HashMap::new();
         // Track dominating `OpSelect(cond, val, 0)` for `(cond, val) -> (block, pos, sel_id)`.
-        let mut sel_zero_seen: HashMap<(u32, u32), Vec<(usize, usize, u32)>> = HashMap::new();
+        type SelZeroEntry = (usize, usize, u32);
+        type PageUndo = (Vec<(u32, PageKey)>, Vec<u32>, Vec<(u32, u32)>);
+        let mut sel_zero_seen: HashMap<(u32, u32), Vec<SelZeroEntry>> = HashMap::new();
 
-        let mut stack: Vec<(usize, Option<(Vec<(u32, PageKey)>, Vec<u32>, Vec<(u32, u32)>)>)> =
-            vec![(0, None)];
+        let mut stack: Vec<(usize, Option<PageUndo>)> = vec![(0, None)];
         while let Some((bi, exit)) = stack.pop() {
             if let Some((ut, uh, us)) = exit {
                 for k in ut.into_iter().rev() {

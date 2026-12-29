@@ -202,11 +202,9 @@ impl ModMeta {
                         u32_to_const.entry(o[2]).or_insert(o[1]);
                     }
                 }
-                OP_CONSTANT_NULL if o.len() == 2 => {
-                    if int_width.get(&o[0]) == Some(&32) {
-                        const_u32.insert(o[1], 0);
-                        u32_to_const.entry(0).or_insert(o[1]);
-                    }
+                OP_CONSTANT_NULL if o.len() == 2 && int_width.get(&o[0]) == Some(&32) => {
+                    const_u32.insert(o[1], 0);
+                    u32_to_const.entry(0).or_insert(o[1]);
                 }
                 _ => {}
             }

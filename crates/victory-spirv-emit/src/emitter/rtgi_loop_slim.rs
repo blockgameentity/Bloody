@@ -75,7 +75,7 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 }
 
 /// Runs `rtgi_loop_slim` on `bytes`, returning `None` if unchanged or peak live dwords grew.
-#[cfg_attr(not(test), allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     run_with_stats(bytes).map(|(b, _)| b)
 }

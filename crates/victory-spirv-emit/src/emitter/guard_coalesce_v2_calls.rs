@@ -160,10 +160,10 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, CallLoadStats)> {
                     };
                     addr_keys.insert(o[1], key);
                 }
-                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if o.len() >= 3 => {
-                    if is_non_writable_sb_root(o[2], &info, &sb_vars) {
-                        addr_keys.insert(o[1], AddrKey::SbChain(o[2], o[3..].to_vec()));
-                    }
+                OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
+                    if o.len() >= 3 && is_non_writable_sb_root(o[2], &info, &sb_vars) =>
+                {
+                    addr_keys.insert(o[1], AddrKey::SbChain(o[2], o[3..].to_vec()));
                 }
                 _ => {}
             }
@@ -172,7 +172,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, CallLoadStats)> {
         // Dominator-tree DFS with scoped undo stacks.
         let mut seen_calls: HashMap<CallKey, Vec<(usize, usize, u32)>> = HashMap::new();
         let mut seen_loads: HashMap<LoadKey, Vec<(usize, usize, u32)>> = HashMap::new();
-        let mut stack: Vec<(usize, Option<(Vec<CallKey>, Vec<LoadKey>)>)> = vec![(0, None)];
+        type CallLoadUndo = (Vec<CallKey>, Vec<LoadKey>);
+        let mut stack: Vec<(usize, Option<CallLoadUndo>)> = vec![(0, None)];
         while let Some((bi, exit)) = stack.pop() {
             if let Some((uc, ul)) = exit {
                 for k in uc.into_iter().rev() {

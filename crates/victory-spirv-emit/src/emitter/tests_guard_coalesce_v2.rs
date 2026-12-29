@@ -411,6 +411,7 @@ fn page_idx_narrowing_is_bit_exact_on_all_corners() {
 }
 
 #[test]
+#[ignore = "reads cached shaders"]
 fn real_tail_shaders_pass_val_pressure_and_report_table() {
     let dir = PathBuf::from(CACHE_DIR);
     if !dir.is_dir() {

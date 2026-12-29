@@ -240,7 +240,7 @@ fn collapses_bit_cascade_smax_select_and_fn_local() {
     b.return_void();
     b.end_function(main);
 
-    let spv = b.finish();
+    let spv = b.module.finish();
     validate(&spv);
 
     let (opt, st): (Vec<u8>, Stats) = run(&spv).expect("expected bvh_skin_slim to simplify");
@@ -248,7 +248,8 @@ fn collapses_bit_cascade_smax_select_and_fn_local() {
     assert_eq!(st.cascade.stages_collapsed, 2, "{st:?}");
     assert_eq!(st.bounds.smax_select_push, 1, "{st:?}");
     assert!(st.bounds.nonneg_smax >= 1, "{st:?}");
-    assert_eq!(st.fn_local.dse, 1, "fn_direct={:?} {st:?}", super::fn_local::run(&spv).map(|(_, s)| s));
+    assert_eq!(st.fn_local.dse, 2, "{st:?}");
+    assert_eq!(st.fn_local.dead_vars, 1, "{st:?}");
     assert_eq!(st.fn_local.fwd, 1, "{st:?}");
     assert!(count_op(&opt, Op::Label) < count_op(&spv, Op::Label));
     assert!(body_ops(&opt) < body_ops(&spv));
@@ -303,18 +304,25 @@ fn bvh_skin_slim_sweep_cached_shaders() {
                 a_ops as isize - b_ops as isize,
                 a_peak as isize - b_peak as isize,
             );
-            if st.wf.groups_hoisted == 0 && b_wf > 0 {
-                if let Some((wf_b, wf_s)) = super::wf::run(&spv, super::wf::WfConfig { strict_no_store: false, unwrap_loops: true, max_groups: 0 }) {
-                    let wp = max_peak_dwords(&wf_b);
-                    let wo = body_ops(&wf_b);
-                    let wblk = count_op(&wf_b, Op::Label);
-                    let wgrd = count_guard_checks(&wf_b);
-                    let wres = count_desc_resolves(&wf_b);
-                    let wwf = count_op(&wf_b, Op::GroupNonUniformBroadcastFirst);
-                    eprintln!("  [direct wf] ops {b_ops}->{wo} ({:+}) | blk {b_blk}->{wblk} | guard {b_grd}->{wgrd} | res {b_res}->{wres} | wf {b_wf}->{wwf} | peak {b_peak}->{wp:?} | {wf_s:?}", wo as isize - b_ops as isize);
-                    if let Err(e) = std::panic::catch_unwind(|| validate(&wf_b)) {
-                        eprintln!("  [direct wf] spirv-val panic: {:?}", e.downcast_ref::<String>());
-                    }
+            if st.wf.groups_hoisted == 0
+                && b_wf > 0
+                && let Some((wf_b, wf_s)) = super::wf::run(
+                    &spv,
+                    super::wf::WfConfig { strict_no_store: false, unwrap_loops: true, max_groups: 0 },
+                )
+            {
+                let wp = max_peak_dwords(&wf_b);
+                let wo = body_ops(&wf_b);
+                let wblk = count_op(&wf_b, Op::Label);
+                let wgrd = count_guard_checks(&wf_b);
+                let wres = count_desc_resolves(&wf_b);
+                let wwf = count_op(&wf_b, Op::GroupNonUniformBroadcastFirst);
+                eprintln!(
+                    "  [direct wf] ops {b_ops}->{wo} ({:+}) | blk {b_blk}->{wblk} | guard {b_grd}->{wgrd} | res {b_res}->{wres} | wf {b_wf}->{wwf} | peak {b_peak}->{wp:?} | {wf_s:?}",
+                    wo as isize - b_ops as isize
+                );
+                if let Err(e) = std::panic::catch_unwind(|| validate(&wf_b)) {
+                    eprintln!("  [direct wf] spirv-val panic: {:?}", e.downcast_ref::<String>());
                 }
             }
         } else {

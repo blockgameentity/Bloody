@@ -361,6 +361,7 @@ fn bench_3way(
         black_box(matched());
         black_box(blood());
     }
+    #[allow(clippy::needless_range_loop)]
     for r in 0..ROUNDS {
         let order = match r % 3 { 0 => [0, 1, 2], 1 => [1, 2, 0], _ => [2, 0, 1] };
         for &w in &order {

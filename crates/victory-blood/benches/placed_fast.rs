@@ -106,14 +106,13 @@ fn rust_live_scan_masked(
         let mask = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << bit };
         let w = skip.get(wi).copied().unwrap_or(0) & mask;
         if w != mask {
-            for rel in cur..cur + take {
+            for (rel, &s) in seen.iter().enumerate().skip(cur).take(take) {
                 let s_idx = base_idx + rel;
                 if ((w >> (s_idx & 63)) & 1) == 0 {
                     let p = unsafe { heap.as_ptr().add(rel * 32).cast::<[u32; 3]>().read_unaligned() };
                     if (p[0] | p[1] | p[2]) != 0 {
                         high = s_idx + 1;
                     }
-                    let s = seen[rel];
                     if s.words != p || s.state == 0 {
                         out.push(pf::PfHeapJob { idx: s_idx as u32, w0: p[0], w1: p[1], w2: p[2] });
                     }
@@ -531,7 +530,7 @@ fn main() {
             10_000,
             || {
                 let mut k = 0usize;
-                for c in black_box(&entries).chunks_exact(3) {
+                for c in black_box(&entries).as_chunks::<3>().0 {
                     if c[1] < 2_500_000 && 2_000_000 < c[2] {
                         out0[k] = c[0];
                         k += 1;

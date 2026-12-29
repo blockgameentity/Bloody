@@ -384,7 +384,7 @@ fn collect_region(
         if visited.len() > 32 {
             return None;
         }
-        let Some(t) = fb.blocks[u].1.last() else { return None };
+        let t = fb.blocks[u].1.last()?;
         for s in term_succs(t) {
             let &si = l2i.get(&s)?;
             if si != stop {

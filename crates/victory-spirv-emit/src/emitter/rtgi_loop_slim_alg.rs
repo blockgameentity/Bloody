@@ -42,6 +42,7 @@ fn resolve(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 enum DefInfo {
     Bitcast { ty: u32, src: u32 },
     FNeg(u32),
@@ -102,7 +103,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                         continue;
                     }
                     let skip_def = match defined_id_index(op as u16) {
-                        Some(Some(pos)) => pos + 1,
+                        Some(Some(pos)) => pos,
                         _ => usize::MAX,
                     };
                     for (pos, &id) in o.iter().enumerate() {
@@ -284,7 +285,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                     OP_BITWISE_AND if o.len() == 4 => {
                         if let Some(mask) = meta.int_width.get(&ty).map(|&b| if b == 32 { u32::MAX as u64 } else { u64::MAX }) {
                             let (mut x, mut c) = (o[2], o[3]);
-                            if meta.const_int.get(&x).is_some() && meta.const_int.get(&c).is_none() {
+                            if meta.const_int.contains_key(&x) && !meta.const_int.contains_key(&c) {
                                 std::mem::swap(&mut x, &mut c);
                             }
                             if x == c {
@@ -320,7 +321,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                     OP_BITWISE_OR if o.len() == 4 => {
                         if let Some(mask) = meta.int_width.get(&ty).map(|&b| if b == 32 { u32::MAX as u64 } else { u64::MAX }) {
                             let (mut x, mut c) = (o[2], o[3]);
-                            if meta.const_int.get(&x).is_some() && meta.const_int.get(&c).is_none() {
+                            if meta.const_int.contains_key(&x) && !meta.const_int.contains_key(&c) {
                                 std::mem::swap(&mut x, &mut c);
                             }
                             if x == c {
@@ -355,7 +356,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                     }
                     OP_BITWISE_XOR if o.len() == 4 => {
                         let (mut x, mut c) = (o[2], o[3]);
-                        if meta.const_int.get(&x).is_some() && meta.const_int.get(&c).is_none() {
+                        if meta.const_int.contains_key(&x) && !meta.const_int.contains_key(&c) {
                             std::mem::swap(&mut x, &mut c);
                         }
                         if let Some(&(cty, 0)) = meta.const_int.get(&c)
@@ -371,7 +372,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                     OP_IADD if o.len() == 4 => {
                         if let Some(&bits) = meta.int_width.get(&ty) {
                             let (mut x, mut c) = (o[2], o[3]);
-                            if meta.const_int.get(&x).is_some() && meta.const_int.get(&c).is_none() {
+                            if meta.const_int.contains_key(&x) && !meta.const_int.contains_key(&c) {
                                 std::mem::swap(&mut x, &mut c);
                             }
                             if let Some(&(cty, cv)) = meta.const_int.get(&c)

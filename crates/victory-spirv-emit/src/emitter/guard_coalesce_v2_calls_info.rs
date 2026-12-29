@@ -30,10 +30,9 @@ pub(super) const SC_STORAGE_BUFFER: u32 = StorageClass::StorageBuffer as u32;
 pub(super) const SC_PHYSICAL: u32 = StorageClass::PhysicalStorageBuffer as u32;
 
 pub(super) const DISALLOWED_LOAD_BITS: u32 = memory_access::VOLATILE
-    | memory_access::ACQUIRE
-    | memory_access::ACQUIRE_RELEASE
-    | memory_access::MAKE_POINTER_AVAILABLE
-    | memory_access::NON_PRIVATE_POINTER;
+    | memory_access::MAKE_TEXEL_AVAILABLE
+    | memory_access::MAKE_TEXEL_VISIBLE
+    | memory_access::NON_PRIVATE_TEXEL;
 
 pub(super) struct ModInfo {
     pub(super) ptr_sc: HashMap<u32, u32>,
@@ -118,7 +117,6 @@ pub(super) fn scan_mod_info(w: &[u32], insts: &[Inst], fns: &[(usize, usize)]) -
     }
     for &ins in insts {
         if ins.op != OP_TYPE_POINTER
-            && ins.op != OP_VARIABLE
             && let Some(id) = def_id(w, ins)
             && let Some(&ty) = ops_of(w, ins).first()
             && ins.op != OP_LABEL

@@ -198,10 +198,9 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                     } else if meta.const_bool.get(&a) == Some(&true) {
                         replace.insert(def, b);
                         st.alg_fold += 1;
-                    } else if meta.const_bool.get(&b) == Some(&true) {
-                        replace.insert(def, a);
-                        st.alg_fold += 1;
-                    } else if meta.const_bool.get(&a) == Some(&false) {
+                    } else if meta.const_bool.get(&b) == Some(&true)
+                        || meta.const_bool.get(&a) == Some(&false)
+                    {
                         replace.insert(def, a);
                         st.alg_fold += 1;
                     } else if meta.const_bool.get(&b) == Some(&false) {
@@ -217,10 +216,9 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                     } else if meta.const_bool.get(&a) == Some(&false) {
                         replace.insert(def, b);
                         st.alg_fold += 1;
-                    } else if meta.const_bool.get(&b) == Some(&false) {
-                        replace.insert(def, a);
-                        st.alg_fold += 1;
-                    } else if meta.const_bool.get(&a) == Some(&true) {
+                    } else if meta.const_bool.get(&b) == Some(&false)
+                        || meta.const_bool.get(&a) == Some(&true)
+                    {
                         replace.insert(def, a);
                         st.alg_fold += 1;
                     } else if meta.const_bool.get(&b) == Some(&true) {

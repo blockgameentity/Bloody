@@ -246,7 +246,8 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, cfg: WfConfig) -> WfStats {
     }
 
     let mut val_replace: HashMap<u32, u32> = HashMap::new();
-    let mut ncd_splices: Vec<(u32, Vec<(u32, Vec<Vec<u32>>)>)> = Vec::new();
+    type MidBlock = (u32, Vec<Vec<u32>>);
+    let mut ncd_splices: Vec<(u32, Vec<MidBlock>)> = Vec::new();
     for spec in specs {
         let ncd_lbl = fb.blocks[spec.ncd_idx].0;
         ncd_splices.push((ncd_lbl, spec.mid_blocks));

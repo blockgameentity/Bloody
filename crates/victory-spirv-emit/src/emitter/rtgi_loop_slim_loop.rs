@@ -45,7 +45,7 @@ fn find_loops(blocks: &[Block], cfg: &Cfg) -> Vec<LoopInfo> {
         q.push_back(hi);
         while let Some(u) = q.pop_front() {
             for &v in &cfg.succs[u] {
-                if v != merge && cfg.reachable[v] && cfg.iv.dominates(hi, v) && body.insert(v) {
+                if v != merge && cfg.reachable[v] && cfg.iv.contains(hi, v) && body.insert(v) {
                     q.push_back(v);
                 }
             }
@@ -182,7 +182,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                                 return false;
                             }
                             match def_block.get(id) {
-                                Some(&db) => cfg.iv.dominates(db, lp.preheader),
+                                Some(&db) => cfg.iv.contains(db, lp.preheader),
                                 None => true, // global/param/constant
                             }
                         });

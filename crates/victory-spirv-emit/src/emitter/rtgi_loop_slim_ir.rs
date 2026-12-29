@@ -1,7 +1,7 @@
 //! Shared IR, CFG, dominator, purity, and module-rebuild helpers for
 //! [`super::rtgi_loop_slim`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use victory_spirv::enums::{Decoration, StorageClass};
 use victory_spirv::ops::Op;
@@ -10,9 +10,10 @@ use victory_spirv::opt::defined_id_index;
 use super::super::cfg_dom::Intervals;
 use super::super::guard_spv::{
     Inst, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CONSTANT, OP_CONSTANT_FALSE, OP_DECORATE,
-    OP_DECORATE_ID, OP_DECORATE_STRING, OP_EXT_INST, OP_EXT_INST_IMPORT, OP_FUNCTION, OP_LABEL,
+    OP_DECORATE_ID, OP_DECORATE_STRING, OP_EXT_INST_IMPORT, OP_FUNCTION, OP_LABEL,
     OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_SWITCH, ops_of, to_bytes,
 };
+pub(super) use super::super::guard_spv::OP_EXT_INST;
 use super::super::hoist_gate::{Gate, Widths};
 use super::super::late_gvn::is_commutative_exact;
 
@@ -22,7 +23,6 @@ pub(super) const OP_TYPE_FLOAT: u32 = Op::TypeFloat as u32;
 pub(super) const OP_TYPE_POINTER: u32 = Op::TypePointer as u32;
 pub(super) const OP_CONSTANT_TRUE: u32 = Op::ConstantTrue as u32;
 pub(super) const OP_CONSTANT_NULL: u32 = Op::ConstantNull as u32;
-pub(super) const OP_VARIABLE: u32 = Op::Variable as u32;
 pub(super) const OP_PHI: u32 = Op::Phi as u32;
 pub(super) const OP_LOAD: u32 = Op::Load as u32;
 pub(super) const OP_STORE: u32 = Op::Store as u32;
@@ -144,12 +144,11 @@ impl ModMeta {
                         m.other_dec.insert(id);
                     }
                 }
-                _ if (Op::TypeVoid as u32..=Op::TypeForwardPointer as u32).contains(&i.op)
-                    || (Op::ConstantTrue as u32..=Op::ConstantNull as u32).contains(&i.op) =>
+                _ if idx < m.first_fn
+                    && ((Op::TypeVoid as u32..=39).contains(&i.op)
+                        || (Op::ConstantTrue as u32..=Op::ConstantNull as u32).contains(&i.op)) =>
                 {
-                    if idx < m.first_fn {
-                        m.last_const_or_type = idx;
-                    }
+                    m.last_const_or_type = idx;
                 }
                 _ => {}
             }
@@ -267,10 +266,8 @@ pub(super) fn split_fn(w: &[u32], fn_insts: &[Inst]) -> Option<FnData> {
         let words = w[i.at..i.at + i.len].to_vec();
         if i.op == OP_LABEL {
             blocks.push(Block { label: words[1], label_words: words, insts: Vec::new() });
-        } else if let Some(b) = blocks.last_mut() {
-            b.insts.push(words);
         } else {
-            return None;
+            blocks.last_mut()?.insts.push(words);
         }
     }
     Some(FnData { prefix, blocks, fn_end })
@@ -296,7 +293,6 @@ pub(super) struct Cfg {
     pub(super) preds: Vec<Vec<usize>>,
     pub(super) succs: Vec<Vec<usize>>,
     pub(super) reachable: Vec<bool>,
-    pub(super) idom: Vec<usize>,
     pub(super) iv: Intervals,
     pub(super) children: Vec<Vec<usize>>,
 }
@@ -332,81 +328,27 @@ pub(super) fn build_cfg(blocks: &[Block]) -> Cfg {
         }
     }
     let mut reachable = vec![false; n];
-    let mut rpo = Vec::with_capacity(n);
     if n > 0 {
-        let mut stack = vec![(0usize, false)];
-        let mut seen = vec![false; n];
-        seen[0] = true;
-        while let Some((u, done)) = stack.pop() {
-            if done {
-                rpo.push(u);
-                continue;
-            }
-            reachable[u] = true;
-            stack.push((u, true));
-            for &v in succs[u].iter().rev() {
-                if !seen[v] {
-                    seen[v] = true;
-                    stack.push((v, false));
-                }
-            }
-        }
-        rpo.reverse();
-    }
-    let mut rpo_idx = vec![usize::MAX; n];
-    for (pos, &b) in rpo.iter().enumerate() {
-        rpo_idx[b] = pos;
-    }
-    let mut idom = vec![usize::MAX; n];
-    if n > 0 {
-        idom[0] = 0;
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for &b in rpo.iter().skip(1) {
-                let mut new_d = usize::MAX;
-                for &p in &preds[b] {
-                    if !reachable[p] || idom[p] == usize::MAX {
-                        continue;
-                    }
-                    new_d = if new_d == usize::MAX {
-                        p
-                    } else {
-                        intersect(new_d, p, &idom, &rpo_idx)
-                    };
-                }
-                if new_d != usize::MAX && idom[b] != new_d {
-                    idom[b] = new_d;
-                    changed = true;
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(u) = stack.pop() {
+            for &v in &succs[u] {
+                if !reachable[v] {
+                    reachable[v] = true;
+                    stack.push(v);
                 }
             }
         }
     }
-    let mut children = vec![Vec::new(); n];
-    for (b, &d) in idom.iter().enumerate().skip(1) {
-        if reachable[b] && d != usize::MAX && d != b {
-            children[d].push(b);
-        }
-    }
-    let iv = Intervals::of(&children, 0);
-    Cfg { label_to_idx, preds, succs, reachable, idom, iv, children }
-}
-
-fn intersect(mut a: usize, mut b: usize, idom: &[usize], rpo_idx: &[usize]) -> usize {
-    while a != b {
-        while rpo_idx[a] > rpo_idx[b] {
-            a = idom[a];
-        }
-        while rpo_idx[b] > rpo_idx[a] {
-            b = idom[b];
-        }
-    }
-    a
+    let (iv, children, _idom) = Intervals::build(&reachable, &preds);
+    Cfg { label_to_idx, preds, succs, reachable, iv, children }
 }
 
 pub(super) fn fn_peak_dwords(widths: &Widths, blocks: &[Block], cfg: &Cfg) -> u32 {
-    let view: Vec<(u32, &[Vec<u32>])> =
-        blocks.iter().map(|b| (b.label, b.insts.as_slice())).collect();
+    let view: Vec<(u32, _)> = blocks
+        .iter()
+        .map(|b| (b.label, b.insts.iter().map(Vec::as_slice)))
+        .collect();
     Gate::new(widths, &view, cfg.preds.clone(), None).cap()
 }
 
