@@ -377,6 +377,8 @@ const KEYED: &[&str] = &[
     "VICTORY_MESH_GBUF_4K_SLIM",
     // `1`: BVH skinning bit-cascade collapse, duplicate waterfall descriptor-resolve hoisting/unwrap, typed_st ncomp gating, SMax-Select pushdown/CSE, and Function-local fwd/DSE (`emitter/bvh_skin_slim.rs`).
     "VICTORY_BVH_SKIN_SLIM",
+    // `1`: skinning compute pass: cross-block Function-var fwd/DSE, R8/R16_UINT typed_st fast-path & typed_enc OpSwitch, bitcast-aware waterfall hoisting, cascade collapse, exact FP/SMax/GVN (`emitter/skinning_slim.rs`).
+    "VICTORY_SKINNING_SLIM",
     // `1`: smh_sim hair physics monotone bool mask-tree factoring, exact NaN-preserving clamp collapse, PackHalf2x16 pair merge, exact FLT_MIN test elimination, scalar Function-var fwd/diamond-phi/liveness-DSE, dominated unsigned bounds & LICM, and pure GVN (`emitter/hair_sim_slim.rs`).
     "VICTORY_HAIR_SIM_SLIM",
     // `1`: ScreenProbes raybin/gather/resolve loop unswitching, descriptor/invariant hoisting, exact FP/int/select folds, immutable UC/NW-SB/PSB load CSE, and pure GVN (`emitter/screenprobes_slim.rs`).

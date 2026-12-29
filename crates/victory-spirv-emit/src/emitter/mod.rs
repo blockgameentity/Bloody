@@ -220,6 +220,7 @@ pub(crate) mod tiled_taa_slim;
 pub(crate) mod pixel_4k_slim;
 pub(crate) mod mesh_gbuf_4k_slim;
 pub(crate) mod bvh_skin_slim;
+pub(crate) mod skinning_slim;
 pub(crate) mod hair_sim_slim;
 pub(crate) mod screenprobes_slim;
 pub(crate) mod reg_sink_mesh;
