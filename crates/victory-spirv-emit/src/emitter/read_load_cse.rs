@@ -18,8 +18,6 @@
 //! The module does not say everything: a load's cache bits and the cache invalidations of the native program leave no trace
 //! in it. [`wants_fresh`] reads them from the decoded instructions, and `post_licm::finish` then leaves the pass out.
 
-use std::collections::{HashMap, HashSet};
-
 use victory_shader::gfx10::Fields;
 use victory_shader::ir::Program;
 use victory_spirv::enums::{Decoration, StorageClass, memory_access};
@@ -84,19 +82,23 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
     if !reads_only(bytes) {
         return None;
     }
-    let (mut module, mut merged) = (bytes.to_vec(), 0);
+    let mut module_opt: Option<Vec<u8>> = None;
+    let mut merged = 0usize;
     for _ in 0..ROUNDS {
-        if let Some(numbered) = super::late_gvn::run(&module) {
-            module = numbered;
+        let cur = module_opt.as_deref().unwrap_or(bytes);
+        if let Some(numbered) = super::late_gvn::run(cur) {
+            module_opt = Some(numbered);
         }
-        let Some((fewer, loads)) = merge(&module) else { break };
-        (module, merged) = (fewer, merged + loads);
+        let cur = module_opt.as_deref().unwrap_or(bytes);
+        let Some((fewer, loads)) = merge(cur) else { break };
+        module_opt = Some(fewer);
+        merged += loads;
     }
     if merged == 0 {
         return None;
     }
     tracing::debug!(merged, "repeated read-only loads merged");
-    Some(module)
+    module_opt
 }
 
 /// An instruction of a function body that neither writes memory another load could read nor orders memory accesses.
@@ -125,24 +127,30 @@ pub(super) fn harmless(op: u32) -> bool {
 /// harmless, and no access that asks for coherence. `false` as well for whatever cannot be read.
 fn reads_only(bytes: &[u8]) -> bool {
     let Some((w, insts)) = to_words(bytes) else { return false };
-    let (mut classes, mut pointers): (HashMap<u32, u32>, HashMap<u32, u32>) = Default::default();
+    let bound = (w[3] as usize).max(1) + 1;
+    let mut classes = vec![u32::MAX; bound];
+    let mut pointers = vec![u32::MAX; bound];
+    let mut scratch: Vec<u32> = Vec::with_capacity(16);
     let (mut glsl, mut inside) = (None, false);
     for &i in &insts {
         let o = ops_of(&w, i);
         if i.op == OP_FUNCTION {
             inside = true;
         }
-        if inside || i.op == OP_VARIABLE {
-            // The storage class of every pointer, by id.
-            if let Some(id) = def_id(&w, i)
-                && let Some(&class) = o.first().and_then(|ty| classes.get(ty))
-            {
-                pointers.insert(id, class);
-            }
+        if (inside || i.op == OP_VARIABLE)
+            && let Some(id) = def_id(&w, i)
+            && (id as usize) < bound
+            && let Some(&ty) = o.first()
+            && (ty as usize) < bound
+            && classes[ty as usize] != u32::MAX
+        {
+            pointers[id as usize] = classes[ty as usize];
         }
         let fine = match i.op {
             OP_TYPE_POINTER if o.len() == 3 => {
-                classes.insert(o[0], o[1]);
+                if (o[0] as usize) < bound {
+                    classes[o[0] as usize] = o[1];
+                }
                 true
             }
             OP_EXT_INST_IMPORT => {
@@ -157,13 +165,25 @@ fn reads_only(bytes: &[u8]) -> bool {
             op if DECORATION_GROUPS.contains(&op) => false,
             _ if !inside => true,
             OP_LOAD => o.len() >= 3 && plain(&o[3..]),
-            OP_STORE => o.len() >= 2 && plain(&o[2..]) && pointers.get(&o[0]).is_some_and(|&c| own(c)),
+            OP_STORE => {
+                o.len() >= 2
+                    && plain(&o[2..])
+                    && (o[0] as usize) < bound
+                    && pointers[o[0] as usize] != u32::MAX
+                    && own(pointers[o[0] as usize])
+            }
             OP_EXT_INST => o.len() >= 4 && Some(o[2]) == glsl && !GLSL_WRITES.contains(&o[3]),
             op => harmless(op),
         };
-        // Both passes rename operands, so each one's place must be known.
-        if !fine || inside && !rewrite_values(i.op, &mut o.to_vec(), |id| id) {
+        if !fine {
             return false;
+        }
+        if inside {
+            scratch.clear();
+            scratch.extend_from_slice(o);
+            if !rewrite_values(i.op, &mut scratch, |id| id) {
+                return false;
+            }
         }
     }
     inside
@@ -186,80 +206,99 @@ fn plain(access: &[u32]) -> bool {
 /// One walk down each function's dominator tree: the module without the loads a dominating one answers, and how many.
 fn merge(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let (mut w, insts) = to_words(bytes)?;
-    let (mut physical, mut decorated): (HashSet<u32>, HashSet<u32>) = Default::default();
-    let mut pointers = HashSet::new();
+    let bound = (w[3] as usize).max(1) + 1;
+    let mut physical = vec![false; bound];
+    let mut decorated = vec![false; bound];
+    let mut pointers = vec![false; bound];
     for &i in &insts {
         let o = ops_of(&w, i);
         match i.op {
-            OP_TYPE_POINTER if o.get(1) == Some(&PHYSICAL) => drop(physical.insert(o[0])),
-            OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING => drop(decorated.insert(o[0])),
+            OP_TYPE_POINTER if o.get(1) == Some(&PHYSICAL) && (o[0] as usize) < bound => {
+                physical[o[0] as usize] = true;
+            }
+            OP_DECORATE | OP_DECORATE_ID | OP_DECORATE_STRING if !o.is_empty() && (o[0] as usize) < bound => {
+                decorated[o[0] as usize] = true;
+            }
             _ => {}
         }
         if let Some(id) = def_id(&w, i)
-            && physical.contains(&o[0])
+            && (id as usize) < bound
+            && let Some(&ty) = o.first()
+            && (ty as usize) < bound
+            && physical[ty as usize]
         {
-            pointers.insert(id);
+            pointers[id as usize] = true;
         }
     }
-    // By result id: the load that stands for it.
-    let mut same: HashMap<u32, u32> = HashMap::new();
+    // By result id: the load that stands for it (0 = unchanged).
+    let mut same = vec![0u32; bound];
+    let mut merged_count = 0usize;
+    let mut seen = super::late_gvn::ExprTable::with_capacity(insts.len() / 8);
+    let mut stack: Vec<Result<usize, (usize, usize)>> = Vec::new();
     for (start, end) in find_functions(&insts) {
         let Some((blocks, children)) = super::late_gvn::build_dom_children(&w, &insts, start, end) else { continue };
-        let mut seen: HashMap<Vec<u32>, u32> = HashMap::new();
-        let mut undo: Vec<Vec<u32>> = Vec::new();
-        // A block to enter, or how much of `undo` to keep once its subtree is done.
-        let mut stack: Vec<Result<usize, usize>> = vec![Ok(0)];
+        stack.clear();
+        stack.push(Ok(0));
         while let Some(next) = stack.pop() {
             let block = match next {
                 Ok(block) => block,
-                Err(keep) => {
-                    for key in undo.drain(keep..) {
-                        seen.remove(&key);
-                    }
+                Err(mark) => {
+                    seen.pop_to(mark);
                     continue;
                 }
             };
-            stack.push(Err(undo.len()));
+            stack.push(Err(seen.mark()));
             for &i in &insts[blocks[block].1..blocks[block].2] {
                 let o = ops_of(&w, i);
-                if i.op != OP_LOAD || !pointers.contains(&o[2]) || decorated.contains(&o[1]) {
+                if i.op != OP_LOAD || o.len() < 3 {
                     continue;
                 }
-                // Type, pointer, memory operands.
-                let key = [&o[..1], &o[2..]].concat();
-                if let Some(&first) = seen.get(&key) {
-                    same.insert(o[1], first);
+                let (res, ptr) = (o[1] as usize, o[2] as usize);
+                if ptr >= bound || !pointers[ptr] || res >= bound || decorated[res] {
+                    continue;
+                }
+                let off = seen.args_pool.len();
+                seen.args_pool.extend_from_slice(&o[2..]);
+                let len = o.len() - 2;
+                let hash = super::late_gvn::expr_hash(OP_LOAD, o[0], 0, &seen.args_pool[off..off + len]);
+                if let Some(first) = seen.find_pooled(hash, OP_LOAD, o[0], 0, off, len) {
+                    seen.args_pool.truncate(off);
+                    same[res] = first;
+                    merged_count += 1;
                 } else {
-                    seen.insert(key.clone(), o[1]);
-                    undo.push(key);
+                    seen.insert_pooled(hash, OP_LOAD, o[0], 0, off, len, o[1]);
                 }
             }
             stack.extend(children[block].iter().map(|&c| Ok(c)));
         }
+        seen.pop_to((0, 0));
     }
-    if same.is_empty() {
+    if merged_count == 0 {
         return None;
     }
     let gone = |w: &[u32], i: Inst| {
         let id = if is_id_annotation(i.op) { ops_of(w, i).first().copied() } else { def_id(w, i) };
-        id.is_some_and(|id| same.contains_key(&id))
+        id.is_some_and(|id| (id as usize) < bound && same[id as usize] != 0)
     };
-    let (mut out, mut inside) = (w[..5].to_vec(), false);
+    let (mut out, mut inside) = (Vec::with_capacity(w.len()), false);
+    out.extend_from_slice(&w[..5]);
     for &i in &insts {
         inside = inside && i.op != OP_FUNCTION_END || i.op == OP_FUNCTION;
         if gone(&w, i) {
             continue;
         }
         if inside {
-            // A load that stands for others is never merged itself, so one step finds it.
-            let known = rewrite_values(i.op, &mut w[i.at + 1..i.at + i.len], |id| same.get(&id).copied().unwrap_or(id));
+            let known = rewrite_values(i.op, &mut w[i.at + 1..i.at + i.len], |id| {
+                let u = id as usize;
+                if u < bound && same[u] != 0 { same[u] } else { id }
+            });
             if !known {
                 return None;
             }
         }
         out.extend_from_slice(&w[i.at..i.at + i.len]);
     }
-    Some((to_bytes(&out), same.len()))
+    Some((to_bytes(&out), merged_count))
 }
 
 #[cfg(test)]

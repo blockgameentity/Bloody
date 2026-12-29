@@ -17,7 +17,6 @@
 //!    unread `Function` `OpVariable` removal, pure-ALU DCE, and dead `OpName`/`OpDecorate`
 //!    cleanup.
 
-use victory_spirv::det::HashMap;
 use victory_spirv::enums::memory_access;
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
@@ -25,27 +24,27 @@ use super::fn_mem_opt_dse::{Stats, build_cfg, dce_and_dse, dominates};
 use super::reg_opt_meta::{
     BOT, Meta, OP_CONTROL_BARRIER, OP_FUNCTION, OP_FUNCTION_END,
     OP_FUNCTION_PARAMETER, OP_LABEL, OP_LOAD, OP_MEMORY_BARRIER, OP_STORE, OP_SWITCH,
-    OP_VARIABLE, SC_FUNCTION, Span, TOP, collect_meta, fn_has_external_effect, inst_uses,
-    parse_insts, resolve,
+    OP_VARIABLE, SC_FUNCTION, Span, TOP, collect_meta, fn_has_external_effect,
+    parse_insts, resolve, visit_inst_uses,
 };
 
 const OP_TYPE_INT: u32 = victory_spirv::ops::Op::TypeInt as u32;
 
-/// Like `reg_opt_meta::inst_uses`, plus verified 32-bit `OpSwitch` operands.
-pub(super) fn inst_uses_sw(op: u32, ops: &[u32]) -> Option<Vec<u32>> {
+/// Zero-allocation replacement for `inst_uses_sw`, supporting verified 32-bit `OpSwitch`.
+#[inline]
+pub(super) fn visit_uses_sw(op: u32, ops: &[u32], mut f: impl FnMut(u32)) -> bool {
     if op == OP_SWITCH {
         if ops.len() < 2 || !(ops.len() - 2).is_multiple_of(2) {
-            return None;
+            return false;
         }
-        let mut out = Vec::with_capacity(2 + (ops.len() - 2) / 2);
-        out.push(ops[0]);
-        out.push(ops[1]);
+        f(ops[0]);
+        f(ops[1]);
         for pair in ops[2..].as_chunks::<2>().0.iter() {
-            out.push(pair[1]);
+            f(pair[1]);
         }
-        return Some(out);
+        return true;
     }
-    inst_uses(op, ops)
+    visit_inst_uses(op, ops, f)
 }
 
 fn rewrite_uses_sw(op: u32, ops: &mut [u32], mut rewrite: impl FnMut(u32) -> u32) -> bool {
@@ -98,7 +97,7 @@ pub(super) fn run_with_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
 }
 
 fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
-    if spirv.len() < 24 || spirv.len() % 4 != 0 {
+    if spirv.len() < 24 || !spirv.len().is_multiple_of(4) {
         return None;
     }
     let mut words: Vec<u32> = spirv
@@ -173,13 +172,13 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
                     {
                         simple_var[ops[2] as usize] = false;
                     }
-                    if let Some(uses) = inst_uses_sw(sp.op, ops) {
-                        for &u in uses.iter().skip(1) {
-                            if (u as usize) < meta.bound {
-                                simple_var[u as usize] = false;
-                            }
+                    let mut k = 0usize;
+                    visit_uses_sw(sp.op, ops, |u| {
+                        if k >= 1 && (u as usize) < meta.bound {
+                            simple_var[u as usize] = false;
                         }
-                    }
+                        k += 1;
+                    });
                 }
                 OP_STORE if ops.len() >= 2 => {
                     if ops.get(2).is_some_and(|&m| m & memory_access::VOLATILE != 0)
@@ -190,19 +189,24 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
                     if (ops[1] as usize) < meta.bound {
                         simple_var[ops[1] as usize] = false;
                     }
-                    if let Some(uses) = inst_uses_sw(sp.op, ops) {
-                        for &u in uses.iter().skip(2) {
+                    let mut k = 0usize;
+                    visit_uses_sw(sp.op, ops, |u| {
+                        if k >= 2 && (u as usize) < meta.bound {
+                            simple_var[u as usize] = false;
+                        }
+                        k += 1;
+                    });
+                }
+                _ => {
+                    if !visit_uses_sw(sp.op, ops, |u| {
+                        if (u as usize) < meta.bound {
+                            simple_var[u as usize] = false;
+                        }
+                    }) {
+                        for &u in ops {
                             if (u as usize) < meta.bound {
                                 simple_var[u as usize] = false;
                             }
-                        }
-                    }
-                }
-                _ => {
-                    let ids = inst_uses_sw(sp.op, ops).unwrap_or_else(|| ops.to_vec());
-                    for u in ids {
-                        if (u as usize) < meta.bound {
-                            simple_var[u as usize] = false;
                         }
                     }
                 }
@@ -212,6 +216,14 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
 
     let mut dead = vec![false; spans.len()];
     let mut alias = vec![0u32; meta.bound];
+    let mut label_to_blk = vec![u32::MAX; meta.bound];
+    let mut var_dense = vec![u32::MAX; meta.bound];
+    let mut def_blk = vec![usize::MAX; meta.bound];
+    let mut def_inst = vec![usize::MAX; meta.bound];
+    let mut use_count = vec![0u32; meta.bound];
+    let mut load_count = vec![0u32; meta.bound];
+    let mut def_blk_t: Vec<u32> = Vec::new();
+    let mut dse_t: (Vec<u32>, Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new(), Vec::new());
     let mut stats = Stats::default();
     for &(fs, fe) in &funcs {
         let safe = (fs..=fe).all(|idx| {
@@ -226,7 +238,7 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
                     return false;
                 }
             }
-            defined_id_index(sp.op as u16).is_some() && inst_uses_sw(sp.op, ops).is_some()
+            defined_id_index(sp.op as u16).is_some() && visit_uses_sw(sp.op, ops, |_| {})
         });
         if !safe {
             continue;
@@ -245,6 +257,14 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
             &mut words,
             &mut alias,
             &mut dead,
+            &mut label_to_blk,
+            &mut var_dense,
+            &mut def_blk,
+            &mut def_inst,
+            &mut use_count,
+            &mut load_count,
+            &mut def_blk_t,
+            &mut dse_t,
             &mut stats,
         );
     }
@@ -276,7 +296,7 @@ fn run_stats(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
         }
         out.extend_from_slice(&words[sp.start..sp.start + sp.words]);
     }
-    Some((out.iter().flat_map(|w| w.to_le_bytes()).collect(), stats))
+    Some((super::guard_spv::to_bytes(&out), stats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -292,37 +312,49 @@ fn opt_fn(
     words: &mut [u32],
     alias: &mut [u32],
     dead: &mut [bool],
+    label_to_blk: &mut [u32],
+    var_dense: &mut [u32],
+    def_blk: &mut [usize],
+    def_inst: &mut [usize],
+    use_count: &mut [u32],
+    load_count: &mut [u32],
+    def_blk_t: &mut Vec<u32>,
+    dse_t: &mut (Vec<u32>, Vec<u32>, Vec<u32>),
     stats: &mut Stats,
 ) {
     let mut blocks: Vec<(usize, usize)> = Vec::new();
-    let mut label_to_blk: HashMap<u32, usize> = HashMap::default();
+    let mut labels_seen: Vec<u32> = Vec::new();
     let mut vars: Vec<u32> = Vec::new();
-    let mut var_dense: HashMap<u32, usize> = HashMap::default();
     #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
         let sp = spans[idx];
         if sp.op == OP_LABEL {
             if let Some(last) = blocks.last_mut() {
                 last.1 = idx;
             }
-            label_to_blk.insert(words[sp.start + 1], blocks.len());
+            let lbl = words[sp.start + 1];
+            if (lbl as usize) < meta.bound {
+                label_to_blk[lbl as usize] = blocks.len() as u32;
+                labels_seen.push(lbl);
+            }
             blocks.push((idx + 1, fe));
         } else if matches!(sp.op, OP_LOAD | OP_STORE) {
             let ptr = if sp.op == OP_LOAD { words[sp.start + 3] } else { words[sp.start + 1] };
-            if (ptr as usize) < meta.bound
-                && simple_var[ptr as usize]
-                && !var_dense.contains_key(&ptr)
-            {
-                var_dense.insert(ptr, vars.len());
+            let pu = ptr as usize;
+            if pu < meta.bound && simple_var[pu] && var_dense[pu] == u32::MAX {
+                var_dense[pu] = vars.len() as u32;
                 vars.push(ptr);
             }
         }
     }
     if blocks.is_empty() || vars.is_empty() {
+        for lbl in labels_seen { label_to_blk[lbl as usize] = u32::MAX; }
+        for v in vars { var_dense[v as usize] = u32::MAX; }
         return;
     }
     let nb = blocks.len();
     let nv = vars.len();
-    let (succ, preds, rpo, rpo_pos, idom) = build_cfg(&blocks, &label_to_blk, spans, words);
+    let (succ, preds, rpo, rpo_pos, _idom, tin, tout) = build_cfg(&blocks, label_to_blk, spans, words);
+    for lbl in labels_seen { label_to_blk[lbl as usize] = u32::MAX; }
 
     let mut entry_init = vec![BOT; nv];
     for (k, &v) in vars.iter().enumerate() {
@@ -332,13 +364,24 @@ fn opt_fn(
         }
     }
 
+    let mut blk_kill = vec![false; nb * nv];
+    let mut blk_gen = vec![0u32; nb * nv];
+    let mut state_out = vec![TOP; nb * nv];
+    let mut visited = vec![false; nb];
+    let mut dirty = vec![true; nb];
+    let mut next_dirty = vec![false; nb];
+    let mut cur = vec![0u32; nv];
+    let mut last_store = vec![usize::MAX; nv];
+
     for _round in 0..2 {
         let mut changed = false;
-        let mut def_blk = vec![usize::MAX; meta.bound];
-        let mut blk_kill = vec![false; nb * nv];
-        let mut blk_gen = vec![0u32; nb * nv];
+        for &id in def_blk_t.iter() { def_blk[id as usize] = usize::MAX; }
+        def_blk_t.clear();
+        blk_kill.fill(false);
+        blk_gen.fill(0);
         for &bi in &rpo {
             let (bs, be) = blocks[bi];
+            let off = bi * nv;
             for idx in bs..be {
                 if dead[idx] {
                     continue;
@@ -349,39 +392,46 @@ fn opt_fn(
                     && let Some(&id) = ops.get(di)
                     && (id as usize) < meta.bound
                 {
+                    if def_blk[id as usize] == usize::MAX { def_blk_t.push(id); }
                     def_blk[id as usize] = bi;
                 }
                 if sp.op == OP_STORE && ops.len() >= 2 {
-                    if let Some(&k) = var_dense.get(&ops[0]) {
-                        blk_kill[bi * nv + k] = true;
-                        blk_gen[bi * nv + k] = resolve(alias, ops[1]);
+                    let pu = ops[0] as usize;
+                    if pu < meta.bound && var_dense[pu] != u32::MAX {
+                        let k = var_dense[pu] as usize;
+                        blk_kill[off + k] = true;
+                        blk_gen[off + k] = resolve(alias, ops[1]);
                     }
-                } else if sp.op == OP_LOAD
-                    && ops.len() >= 3
-                    && let Some(&k) = var_dense.get(&ops[2])
-                    && !blk_kill[bi * nv + k]
-                    && blk_gen[bi * nv + k] == 0
-                {
-                    blk_gen[bi * nv + k] = ops[1];
+                } else if sp.op == OP_LOAD && ops.len() >= 3 {
+                    let pu = ops[2] as usize;
+                    if pu < meta.bound && var_dense[pu] != u32::MAX {
+                        let k = var_dense[pu] as usize;
+                        if !blk_kill[off + k] && blk_gen[off + k] == 0 {
+                            blk_gen[off + k] = ops[1];
+                        }
+                    }
                 }
             }
         }
         // Only treat global/param initializers (def_blk == MAX) as live-in at block 0.
         for val in &mut entry_init {
-            if *val != BOT && def_blk.get(*val as usize).copied().unwrap_or(usize::MAX) != usize::MAX
-            {
+            if *val != BOT && def_blk.get(*val as usize).copied().unwrap_or(usize::MAX) != usize::MAX {
                 *val = BOT;
             }
         }
 
-        let mut state_out = vec![TOP; nb * nv];
-        let mut visited = vec![false; nb];
-        let mut cur = vec![0u32; nv];
+        state_out.fill(TOP);
+        visited.fill(false);
+        dirty.fill(true);
         let mut chg = true;
         while chg {
             chg = false;
+            next_dirty.fill(false);
             for &b in &rpo {
-                in_state(b, &entry_init, &preds[b], &visited, &state_out, &def_blk, &idom, &mut cur);
+                if !dirty[b] && visited[b] {
+                    continue;
+                }
+                in_state(b, &entry_init, &preds[b], &visited, &state_out, def_blk, &tin, &tout, &mut cur);
                 let off = b * nv;
                 for k in 0..nv {
                     if blk_kill[off + k] || (cur[k] == BOT && blk_gen[off + k] != 0) {
@@ -392,16 +442,19 @@ fn opt_fn(
                     state_out[off..off + nv].copy_from_slice(&cur);
                     visited[b] = true;
                     chg = true;
+                    for &s in &succ[b] {
+                        next_dirty[s] = true;
+                    }
                 }
             }
+            std::mem::swap(&mut dirty, &mut next_dirty);
         }
 
-        let mut last_store = vec![usize::MAX; nv];
         for &b in &rpo {
             if rpo_pos[b] == usize::MAX {
                 continue;
             }
-            in_state(b, &entry_init, &preds[b], &visited, &state_out, &def_blk, &idom, &mut cur);
+            in_state(b, &entry_init, &preds[b], &visited, &state_out, def_blk, &tin, &tout, &mut cur);
             last_store.fill(usize::MAX);
             let (bs, be) = blocks[b];
             for idx in bs..be {
@@ -414,10 +467,13 @@ fn opt_fn(
                     OP_CONTROL_BARRIER | OP_MEMORY_BARRIER => {}
                     OP_LOAD if ops.len() >= 3 => {
                         let (ty, res, ptr) = (ops[0], ops[1], ops[2]);
-                        if let Some(&k) = var_dense.get(&ptr)
+                        let pu = ptr as usize;
+                        if pu < meta.bound
+                            && var_dense[pu] != u32::MAX
                             && (res as usize) < meta.bound
                             && !meta.decorated[res as usize]
                         {
+                            let k = var_dense[pu] as usize;
                             let val = cur[k];
                             if val != BOT && val != TOP {
                                 let rval = resolve(alias, val);
@@ -434,7 +490,9 @@ fn opt_fn(
                         }
                     }
                     OP_STORE if ops.len() >= 2 => {
-                        if let Some(&k) = var_dense.get(&ops[0]) {
+                        let pu = ops[0] as usize;
+                        if pu < meta.bound && var_dense[pu] != u32::MAX {
+                            let k = var_dense[pu] as usize;
                             let rhs = resolve(alias, ops[1]);
                             let held = if cur[k] != BOT && cur[k] != TOP {
                                 resolve(alias, cur[k])
@@ -475,12 +533,15 @@ fn opt_fn(
             }
         }
         let dce_chg = dce_and_dse(
-            meta, simple_var, is_fn_var, allow_dse, &blocks, &succ, &var_dense, nv, fs, fe, spans,
-            words, dead, stats,
+            meta, simple_var, is_fn_var, allow_dse, &blocks, &succ, &preds, &rpo, var_dense, nv,
+            fs, fe, spans, words, dead, def_inst, use_count, load_count, dse_t, stats,
         );
         if !changed && !dce_chg {
             break;
         }
+    }
+    for v in vars {
+        var_dense[v as usize] = u32::MAX;
     }
 }
 
@@ -492,7 +553,8 @@ fn in_state(
     visited: &[bool],
     state_out: &[u32],
     def_blk: &[usize],
-    idom: &[usize],
+    tin: &[u32],
+    tout: &[u32],
     cur: &mut [u32],
 ) {
     if b == 0 {
@@ -522,7 +584,7 @@ fn in_state(
             *v = BOT;
         } else if *v != BOT {
             let db = def_blk.get(*v as usize).copied().unwrap_or(usize::MAX);
-            if db != usize::MAX && (db == b || !dominates(idom, db, b)) {
+            if db != usize::MAX && (db == b || !dominates(tin, tout, db, b)) {
                 *v = BOT;
             }
         }

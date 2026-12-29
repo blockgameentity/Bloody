@@ -14,8 +14,6 @@
 //! - Uses `cfg_dom::Intervals` (strict O(N) memory/time, no O(N²) bitsets) and an iterative DFS
 //!   over the dominator tree with a scoped undo stack.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-
 use victory_spirv::ops::Op;
 
 use super::guard_spv::{
@@ -242,13 +240,9 @@ pub(super) fn is_literal_tail(op: u32, pos: usize) -> bool {
     )
 }
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct ExprKey {
-    op: u32,
-    ty: u32,
-    dec: u8,
-    args: Vec<u32>,
-}
+#[path = "late_gvn_tbl.rs"]
+mod tbl;
+pub(super) use tbl::{ExprTable, expr_hash};
 
 /// Runs strict-O(N) dominator-tree GVN/CSE followed by pure DCE.
 pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -267,9 +261,10 @@ fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
     if fns.is_empty() {
         return None;
     }
+    let bound = (w[3] as usize).max(1) + 1;
 
     let mut glsl_id = 0u32;
-    let mut dec_state: HashMap<u32, u8> = HashMap::new(); // 0=none, 1=NoContraction only, 2=other
+    let mut dec_state = vec![0u8; bound]; // 0=none, 1=NoContraction only, 2=other
     let mut has_group_dec = false;
     for &inst in &insts {
         let o = ops_of(&w, inst);
@@ -288,15 +283,17 @@ fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
                 }
             }
             OP_DECORATE if o.len() >= 2 => {
-                let entry = dec_state.entry(o[0]).or_insert(0);
-                if o[1] == OP_NO_CONTRACTION && *entry <= 1 {
-                    *entry = 1;
-                } else {
-                    *entry = 2;
+                let id = o[0] as usize;
+                if id < bound {
+                    let s = &mut dec_state[id];
+                    *s = if o[1] == OP_NO_CONTRACTION && *s <= 1 { 1 } else { 2 };
                 }
             }
             OP_DECORATE_ID | OP_DECORATE_STRING if !o.is_empty() => {
-                dec_state.insert(o[0], 2);
+                let id = o[0] as usize;
+                if id < bound {
+                    dec_state[id] = 2;
+                }
             }
             OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE => has_group_dec = true,
             _ => {}
@@ -307,64 +304,62 @@ fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
     }
 
     let mut dead = vec![false; insts.len()];
-    let mut alias: HashMap<u32, u32> = HashMap::new();
+    let mut alias = vec![0u32; bound];
     let mut any_change = false;
+    let mut table = ExprTable::with_capacity(insts.len() / 2);
+    let mut stack: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+    let mut lbl_to_bi = vec![u32::MAX; bound];
 
     for &(fs, fe) in &fns {
-        let Some((blocks, children)) = build_dom_children(&w, &insts, fs, fe) else {
+        let Some((blocks, children)) = build_dom_children_with_lut(&w, &insts, fs, fe, &mut lbl_to_bi) else {
             continue;
         };
-        let mut scope: HashMap<ExprKey, u32> = HashMap::new();
-        // Iterative DFS: `(blk, exit_undo_count_or_none)`.
-        let mut undo: Vec<ExprKey> = Vec::new();
-        let mut stack: Vec<(usize, Option<usize>)> = vec![(0, None)];
+        stack.clear();
+        stack.push((0, None));
 
         let mut fn_changed = false;
         while let Some((bi, exit_mark)) = stack.pop() {
             if let Some(mark) = exit_mark {
-                while undo.len() > mark {
-                    if let Some(k) = undo.pop() {
-                        scope.remove(&k);
-                    }
-                }
+                table.pop_to(mark);
                 continue;
             }
-            let mark = undo.len();
+            let mark = table.mark();
             let (_, bs, be) = blocks[bi];
-            for idx in bs..be {
-                let inst = insts[idx];
+            for (idx, &inst) in insts[bs..be].iter().enumerate() {
                 let o = ops_of(&w, inst);
                 if o.len() < 2 || !is_cse_eligible_mode(inst.op, &o[2..], glsl_id, extended) {
                     continue;
                 }
                 let (ty, res) = (o[0], o[1]);
-                let dec = dec_state.get(&res).copied().unwrap_or(0);
+                let res_u = res as usize;
+                if res_u >= bound {
+                    continue;
+                }
+                let dec = dec_state[res_u];
                 if dec >= 2 {
                     continue;
                 }
-                let mut args: Vec<u32> = o[2..]
-                    .iter()
-                    .enumerate()
-                    .map(|(p, &a)| {
-                        if is_literal_tail(inst.op, p) {
-                            a
-                        } else {
-                            resolve_alias(&alias, a)
-                        }
-                    })
-                    .collect();
-                if is_commutative_exact_mode(inst.op, extended) && args.len() == 2 && args[0] > args[1] {
-                    args.swap(0, 1);
+                let args_off = table.args_pool.len();
+                for (p, &a) in o[2..].iter().enumerate() {
+                    let ra = if is_literal_tail(inst.op, p) { a } else { resolve_alias(&alias, a) };
+                    table.args_pool.push(ra);
                 }
-                let key = ExprKey { op: inst.op, ty, dec, args };
-                if let Some(&prev) = scope.get(&key) {
-                    alias.insert(res, prev);
-                    dead[idx] = true;
+                let args_len = o.len() - 2;
+                if is_commutative_exact_mode(inst.op, extended)
+                    && args_len == 2
+                    && table.args_pool[args_off] > table.args_pool[args_off + 1]
+                {
+                    table.args_pool.swap(args_off, args_off + 1);
+                }
+                let hash = expr_hash(inst.op, ty, dec, &table.args_pool[args_off..args_off + args_len]);
+                if let Some(prev) = table.find_pooled(hash, inst.op, ty, dec, args_off, args_len) {
+                    table.args_pool.truncate(args_off);
+                    alias[res_u] = prev;
+                    dead[bs + idx] = true;
                     fn_changed = true;
                     any_change = true;
                 } else {
-                    scope.insert(key.clone(), res);
-                    undo.push(key);
+                    table.insert_pooled(hash, inst.op, ty, dec, args_off, args_len, res);
                 }
             }
             stack.push((bi, Some(mark)));
@@ -372,6 +367,7 @@ fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
                 stack.push((c, None));
             }
         }
+        table.pop_to((0, 0));
 
         if fn_changed {
             for idx in fs..=fe {
@@ -389,12 +385,13 @@ fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut deleted_ids: HashSet<u32> = HashSet::new();
+    let mut deleted_ids = vec![false; bound];
     for (idx, &inst) in insts.iter().enumerate() {
         if dead[idx]
             && let Some(id) = def_id(&w, inst)
+            && (id as usize) < bound
         {
-            deleted_ids.insert(id);
+            deleted_ids[id as usize] = true;
         }
     }
     let mut out = Vec::with_capacity(w.len());
@@ -405,7 +402,8 @@ fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
         }
         if is_id_annotation(inst.op)
             && let Some(&tgt) = ops_of(&w, inst).first()
-            && deleted_ids.contains(&tgt)
+            && (tgt as usize) < bound
+            && deleted_ids[tgt as usize]
         {
             continue;
         }
@@ -421,9 +419,10 @@ fn run_impl(bytes: &[u8], extended: bool) -> Option<Vec<u8>> {
 }
 
 #[inline]
-fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
-    while let Some(&next) = alias.get(&id) {
-        if next == id {
+fn resolve_alias(alias: &[u32], mut id: u32) -> u32 {
+    while (id as usize) < alias.len() {
+        let next = alias[id as usize];
+        if next == 0 || next == id {
             break;
         }
         id = next;
@@ -438,6 +437,19 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
     start: usize,
     end: usize,
 ) -> Option<(Vec<(u32, usize, usize)>, Vec<Vec<usize>>)> {
+    let bound = (w[3] as usize).max(1) + 1;
+    let mut lbl_to_bi = vec![u32::MAX; bound];
+    build_dom_children_with_lut(w, insts, start, end, &mut lbl_to_bi)
+}
+
+#[allow(clippy::type_complexity)]
+fn build_dom_children_with_lut(
+    w: &[u32],
+    insts: &[Inst],
+    start: usize,
+    end: usize,
+    lbl_to_bi: &mut [u32],
+) -> Option<(Vec<(u32, usize, usize)>, Vec<Vec<usize>>)> {
     let mut blocks = Vec::new();
     let mut bi = start;
     while bi < end {
@@ -446,6 +458,9 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
             let mut bj = bi + 1;
             while bj < end && insts[bj].op != OP_LABEL {
                 bj += 1;
+            }
+            if (lbl as usize) < lbl_to_bi.len() {
+                lbl_to_bi[lbl as usize] = blocks.len() as u32;
             }
             blocks.push((lbl, bi, bj));
             bi = bj;
@@ -456,10 +471,10 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
     if blocks.is_empty() {
         return None;
     }
-    let lbl_to_bi: HashMap<u32, usize> = blocks.iter().enumerate().map(|(k, b)| (b.0, k)).collect();
     let n = blocks.len();
     let mut preds = vec![Vec::new(); n];
-    let mut succs = vec![Vec::new(); n];
+    let mut succ_cnt = vec![0u32; n];
+    let mut edges: Vec<(u32, u32)> = Vec::with_capacity(n * 2);
     for (k, &(_, bs, be)) in blocks.iter().enumerate() {
         if be <= bs {
             continue;
@@ -467,9 +482,14 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
         let term = insts[be - 1];
         let o = ops_of(w, term);
         let mut add = |to: u32| {
-            if let Some(&t) = lbl_to_bi.get(&to) {
-                succs[k].push(t);
-                preds[t].push(k);
+            let tu = to as usize;
+            if tu < lbl_to_bi.len() {
+                let t = lbl_to_bi[tu];
+                if t != u32::MAX {
+                    succ_cnt[k] += 1;
+                    edges.push((k as u32, t));
+                    preds[t as usize].push(k);
+                }
             }
         };
         match term.op {
@@ -487,15 +507,32 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
             _ => {}
         }
     }
+    for &(lbl, _, _) in &blocks {
+        if (lbl as usize) < lbl_to_bi.len() {
+            lbl_to_bi[lbl as usize] = u32::MAX;
+        }
+    }
+    let mut succ_off = vec![0u32; n + 1];
+    for i in 0..n { succ_off[i + 1] = succ_off[i] + succ_cnt[i]; }
+    let mut succ_cur = succ_off[..n].to_vec();
+    let mut succ_dst = vec![0u32; edges.len()];
+    for &(u, v) in &edges {
+        let p = succ_cur[u as usize] as usize;
+        succ_cur[u as usize] += 1;
+        succ_dst[p] = v;
+    }
     let mut reachable = vec![false; n];
-    let mut q = VecDeque::new();
+    let mut q = Vec::with_capacity(n);
     reachable[0] = true;
-    q.push_back(0usize);
-    while let Some(u) = q.pop_front() {
-        for &v in &succs[u] {
-            if !reachable[v] {
-                reachable[v] = true;
-                q.push_back(v);
+    q.push(0usize);
+    let mut head = 0usize;
+    while head < q.len() {
+        let u = q[head];
+        head += 1;
+        for &v in &succ_dst[succ_off[u] as usize..succ_off[u + 1] as usize] {
+            if !reachable[v as usize] {
+                reachable[v as usize] = true;
+                q.push(v as usize);
             }
         }
     }

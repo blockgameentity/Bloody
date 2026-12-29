@@ -27,21 +27,17 @@ mod cfg;
 
 #[cfg(test)]
 pub(in crate::emitter) use cfg::{Inst, encode_module, parse_module};
-#[cfg(not(test))]
-use cfg::{Inst, encode_module, parse_module};
 use cfg::{
     Ctx, OP_BITCAST, OP_BITFIELD_UEXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BRANCH,
-    OP_CONSTANT, OP_FUNCTION, OP_FUNCTION_END, OP_IEQUAL,
-    OP_INOT_EQUAL, OP_LABEL, OP_LOAD, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_STORE,
-    OP_TYPE_INT, OP_TYPE_POINTER, OP_VARIABLE, SC_FUNCTION, Slot, assign_affinity, assign_ffd,
-    compute_dirty_words, find_mask_cmp_loads, is_barrier_or_call,
-    is_terminator_or_merge, rewrite_aliases,
+    OP_CONSTANT, OP_FUNCTION, OP_IEQUAL, OP_INOT_EQUAL, OP_LABEL, OP_LOAD,
+    OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_STORE, OP_TYPE_INT, OP_TYPE_POINTER, OP_VARIABLE,
+    PackScratch, SC_FUNCTION, Slot, assign_affinity, assign_ffd, compute_dirty_words,
+    excluded_flags, find_mask_cmp_loads, is_barrier_or_call, is_terminator_or_merge, push_words,
+    rewrite_aliases_words,
 };
+use super::guard_spv::{Inst as WInst, find_functions, is_id_annotation, ops_of, to_bytes, to_words};
 
 const MAX_FLAG_BITS: u32 = 16;
-/// Skip packing individual flags written more than this many times (e.g. `19f092b5`'s 7 hottest
-/// flags account for 26% of all stores; keeping them unpacked drops ~1.7k RMW instructions while
-/// still packing 396/403 flags into 19 words).
 const MAX_FLAG_STORES: u32 = 48;
 
 /// Summary counts from [`run`].
@@ -90,14 +86,6 @@ struct WordState {
     pending_set: u32,
 }
 
-#[derive(Clone, Copy)]
-struct MaskCmpState {
-    masked_id: u32,
-    offset: u32,
-    width: u32,
-}
-
-/// Bit-packs eligible constant-only `Function` `int` flag variables. Returns `None` if nothing shrinks.
 #[cfg(test)]
 pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
     run_excluding(spirv, &HashSet::default())
@@ -105,249 +93,230 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
 
 /// Bit-packs eligible constant-only `Function` `int` flag variables, skipping IDs in `protected`.
 pub(crate) fn run_excluding(spirv: &[u8], protected: &HashSet<u32>) -> Option<(Vec<u8>, Stats)> {
-    let (header, mut insts) = parse_module(spirv)?;
-    let excluded = cfg::excluded_flags(&insts, protected)?;
-    let mut bool_ty = 0;
-    let mut i32_ty = 0;
-    let mut u32_ty = 0;
-    let mut ptr_fn_i32 = 0;
-    let mut ptr_fn_u32 = 0;
+    let (w, insts) = to_words(spirv)?;
+    if w[0] != victory_spirv::MAGIC { return None; }
+    let init_bound = (w[3] as usize).max(1) + 1;
+    let excluded = excluded_flags(&w, &insts, init_bound, protected)?;
+    let (mut bool_ty, mut i32_ty, mut u32_ty, mut ptr_fn_i32, mut ptr_fn_u32) = (0, 0, 0, 0, 0);
     let mut u32_consts: HashMap<u32, u32> = HashMap::default();
-    let mut i32_const_val: HashMap<u32, i32> = HashMap::default();
+    let mut i32_const_val = vec![0i32; init_bound];
+    let mut i32_has_val = vec![false; init_bound];
     let mut i32_const_id: HashMap<u32, u32> = HashMap::default();
+    let type_bool_op = Op::TypeBool as u32;
 
-    for i in &insts {
+    for &i in &insts {
+        if i.op == OP_FUNCTION { break; }
+        let o = ops_of(&w, i);
         match i.op {
-            op if op == Op::TypeBool as u32 && i.ops.len() == 1 => bool_ty = i.ops[0],
-            OP_TYPE_INT if i.ops.len() == 3 && i.ops[1] == 32 && i.ops[2] == 1 => i32_ty = i.ops[0],
-            OP_TYPE_INT if i.ops.len() == 3 && i.ops[1] == 32 && i.ops[2] == 0 => u32_ty = i.ops[0],
-            OP_TYPE_POINTER if i.ops.len() == 3 && i.ops[1] == SC_FUNCTION => {
-                if i.ops[2] == i32_ty && i32_ty != 0 {
-                    ptr_fn_i32 = i.ops[0];
-                } else if i.ops[2] == u32_ty && u32_ty != 0 {
-                    ptr_fn_u32 = i.ops[0];
-                }
+            op if op == type_bool_op && o.len() == 1 => bool_ty = o[0],
+            OP_TYPE_INT if o.len() == 3 && o[1] == 32 && o[2] == 1 => i32_ty = o[0],
+            OP_TYPE_INT if o.len() == 3 && o[1] == 32 && o[2] == 0 => u32_ty = o[0],
+            OP_TYPE_POINTER if o.len() == 3 && o[1] == SC_FUNCTION => {
+                if o[2] == i32_ty && i32_ty != 0 { ptr_fn_i32 = o[0]; }
+                else if o[2] == u32_ty && u32_ty != 0 { ptr_fn_u32 = o[0]; }
             }
-            OP_CONSTANT if i.ops.len() == 3 && u32_ty != 0 && i.ops[0] == u32_ty => {
-                u32_consts.entry(i.ops[2]).or_insert(i.ops[1]);
+            OP_CONSTANT if o.len() == 3 && u32_ty != 0 && o[0] == u32_ty => {
+                u32_consts.entry(o[2]).or_insert(o[1]);
             }
-            OP_CONSTANT if i.ops.len() == 3 && i32_ty != 0 && i.ops[0] == i32_ty => {
-                let v = i.ops[2] as i32;
-                i32_const_val.insert(i.ops[1], v);
-                if v >= 0 {
-                    i32_const_id.entry(v as u32).or_insert(i.ops[1]);
+            OP_CONSTANT if o.len() == 3 && i32_ty != 0 && o[0] == i32_ty => {
+                let v = o[2] as i32;
+                if (o[1] as usize) < init_bound {
+                    i32_const_val[o[1] as usize] = v;
+                    i32_has_val[o[1] as usize] = true;
                 }
+                if v >= 0 { i32_const_id.entry(v as u32).or_insert(o[1]); }
             }
             _ => {}
         }
     }
-    if i32_ty == 0 || u32_ty == 0 || ptr_fn_i32 == 0 {
-        return None;
-    }
+    if i32_ty == 0 || u32_ty == 0 || ptr_fn_i32 == 0 { return None; }
 
     let mut ctx = Ctx {
-        bound: header[3],
-        bool_ty,
-        i32_ty,
-        u32_ty,
-        ptr_fn_i32,
-        ptr_fn_u32,
-        need_ptr_fn_u32: false,
-        u32_consts,
-        new_consts: Vec::new(),
-        i32_const_val,
-        i32_const_id,
+        init_bound, bound: w[3], bool_ty, i32_ty, u32_ty, ptr_fn_i32, ptr_fn_u32,
+        need_ptr_fn_u32: false, u32_consts, new_consts: Vec::new(), i32_const_val, i32_has_val, i32_const_id,
     };
-
-    let mut funcs: Vec<(usize, usize)> = Vec::new();
-    let mut open = None;
-    for (k, i) in insts.iter().enumerate() {
-        if i.op == OP_FUNCTION {
-            open = Some(k);
-        } else if i.op == OP_FUNCTION_END
-            && let Some(s) = open.take()
-        {
-            funcs.push((s, k));
-        }
-    }
-
+    let funcs = find_functions(&insts);
     let mut stats = Stats::default();
-    let mut removed_vars: HashSet<u32> = HashSet::default();
+    let mut removed_vars = vec![false; init_bound];
+    let mut any_removed = false;
+    let mut patches: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+    let mut sc = PackScratch::new(init_bound);
+    let mut mc_touched: Vec<u32> = Vec::new();
+    let mut lbl_touched: Vec<u32> = Vec::new();
     for &(fs, fe) in funcs.iter().rev() {
-        if let Some((new_body, fn_removed)) = pack_function(&insts[fs + 1..fe], &mut ctx, &excluded, &mut stats) {
-            removed_vars.extend(fn_removed);
-            insts.splice(fs + 1..fe, new_body);
+        if let Some((new_words, fn_removed)) = pack_function(&w, &insts[fs + 1..fe], &mut ctx, &excluded, &mut sc, &mut mc_touched, &mut lbl_touched, &mut stats) {
+            for id in fn_removed {
+                if (id as usize) < init_bound { removed_vars[id as usize] = true; }
+            }
+            any_removed = true;
+            patches.push((fs, fe, new_words));
         }
     }
+    if !any_removed { return None; }
+    patches.reverse();
 
-    if removed_vars.is_empty() {
-        return None;
+    let ptr_insert_idx = insts.iter().rposition(|i| i.op == OP_TYPE_POINTER).map(|p| p + 1)
+        .or_else(|| insts.iter().position(|i| i.op == OP_FUNCTION)).unwrap_or(insts.len());
+    let first_fn_idx = insts.iter().position(|i| i.op == OP_FUNCTION).unwrap_or(insts.len());
+    let mut out = Vec::with_capacity(w.len() + ctx.new_consts.len() + 64);
+    out.extend_from_slice(&w[..5]);
+    out[3] = ctx.bound;
+    let (mut pi, mut idx) = (0usize, 0usize);
+    while idx < insts.len() {
+        if ctx.need_ptr_fn_u32 && idx == ptr_insert_idx {
+            push_words(&mut out, OP_TYPE_POINTER, &[ctx.ptr_fn_u32, SC_FUNCTION, ctx.u32_ty]);
+            ctx.need_ptr_fn_u32 = false;
+        }
+        if idx == first_fn_idx && !ctx.new_consts.is_empty() {
+            out.extend_from_slice(&ctx.new_consts);
+            ctx.new_consts.clear();
+        }
+        if pi < patches.len() && idx == patches[pi].0 {
+            let fi = insts[idx];
+            out.extend_from_slice(&w[fi.at..fi.at + fi.len]);
+            out.extend_from_slice(&patches[pi].2);
+            let fei = insts[patches[pi].1];
+            out.extend_from_slice(&w[fei.at..fei.at + fei.len]);
+            idx = patches[pi].1 + 1;
+            pi += 1;
+            continue;
+        }
+        let i = insts[idx];
+        let drop_ann = is_id_annotation(i.op) && ops_of(&w, i).first().is_some_and(|&id| (id as usize) < init_bound && removed_vars[id as usize]);
+        if !drop_ann { out.extend_from_slice(&w[i.at..i.at + i.len]); }
+        idx += 1;
     }
-
-    // Drop any OpName / OpMemberName / OpDecorate* targeting removed variable/forwarded-load IDs.
-    insts.retain(|i| {
-        !(super::guard_spv::is_id_annotation(i.op)
-            && i.ops.first().is_some_and(|id| removed_vars.contains(id)))
-    });
-
-    // Emit `_ptr_Function_uint` if the module didn't already have one.
-    if ctx.need_ptr_fn_u32 {
-        let pos = insts
-            .iter()
-            .rposition(|i| i.op == OP_TYPE_POINTER)
-            .map(|p| p + 1)
-            .or_else(|| insts.iter().position(|i| i.op == OP_FUNCTION))
-            .unwrap_or(insts.len());
-        insts.insert(pos, Inst { op: OP_TYPE_POINTER, ops: vec![ctx.ptr_fn_u32, SC_FUNCTION, ctx.u32_ty] });
-    }
-    if !ctx.new_consts.is_empty() {
-        let pos = insts
-            .iter()
-            .position(|i| i.op == OP_FUNCTION)
-            .unwrap_or(insts.len());
-        let extra = std::mem::take(&mut ctx.new_consts);
-        insts.splice(pos..pos, extra);
-    }
-
-    Some((encode_module(header, &insts, ctx.bound), stats))
+    if ctx.need_ptr_fn_u32 { push_words(&mut out, OP_TYPE_POINTER, &[ctx.ptr_fn_u32, SC_FUNCTION, ctx.u32_ty]); }
+    if !ctx.new_consts.is_empty() { out.extend_from_slice(&ctx.new_consts); }
+    Some((to_bytes(&out), stats))
 }
 
 fn flush_word(
     bv: u32,
     ws: &mut WordState,
     ctx: &mut Ctx,
-    out: &mut Vec<Inst>,
+    out: &mut Vec<u32>,
     stats: &mut Stats,
-    pending_stores_in_word: &mut u32,
+    pending_cnt: &mut u32,
 ) {
     if ws.pending_clear == 0 {
-        *pending_stores_in_word = 0;
+        *pending_cnt = 0;
         return;
     }
-    let clear = ws.pending_clear;
-    let set = ws.pending_set;
+    let (clear, set) = (ws.pending_clear, ws.pending_set);
     ws.pending_clear = 0;
     ws.pending_set = 0;
-    if *pending_stores_in_word > 1 {
-        stats.coalesced_stores += (*pending_stores_in_word - 1) as usize;
-    }
-    *pending_stores_in_word = 0;
-
+    if *pending_cnt > 1 { stats.coalesced_stores += (*pending_cnt - 1) as usize; }
+    *pending_cnt = 0;
     if let Some(prev) = ws.known_const {
         let next = (prev & !clear) | set;
-        if next == prev {
-            stats.dropped_stores += 1;
-            return;
-        }
+        if next == prev { stats.dropped_stores += 1; return; }
         let c_next = ctx.const_u32(next);
-        out.push(Inst { op: OP_STORE, ops: vec![bv, c_next] });
+        push_words(out, OP_STORE, &[bv, c_next]);
         ws.cached_val = Some(c_next);
         ws.known_const = Some(next);
         return;
     }
-
     let cur = match ws.cached_val {
         Some(v) => v,
-        None => {
-            let (id, i_ld) = ctx.emit(OP_LOAD, ctx.u32_ty, &[bv]);
-            out.push(i_ld);
-            id
-        }
+        None => ctx.emit_to(out, OP_LOAD, ctx.u32_ty, &[bv]),
     };
     let nxt = if clear == set {
         let bits = ctx.const_u32(set);
-        let (id, i_or) = ctx.emit(OP_BITWISE_OR, ctx.u32_ty, &[cur, bits]);
-        out.push(i_or);
-        id
+        ctx.emit_to(out, OP_BITWISE_OR, ctx.u32_ty, &[cur, bits])
     } else if set == 0 {
         let mask = ctx.const_u32(!clear);
-        let (id, i_and) = ctx.emit(OP_BITWISE_AND, ctx.u32_ty, &[cur, mask]);
-        out.push(i_and);
-        id
+        ctx.emit_to(out, OP_BITWISE_AND, ctx.u32_ty, &[cur, mask])
     } else {
         let mask = ctx.const_u32(!clear);
         let bits = ctx.const_u32(set);
-        let (cleared, i_and) = ctx.emit(OP_BITWISE_AND, ctx.u32_ty, &[cur, mask]);
-        let (id, i_or) = ctx.emit(OP_BITWISE_OR, ctx.u32_ty, &[cleared, bits]);
-        out.push(i_and);
-        out.push(i_or);
-        id
+        let cleared = ctx.emit_to(out, OP_BITWISE_AND, ctx.u32_ty, &[cur, mask]);
+        ctx.emit_to(out, OP_BITWISE_OR, ctx.u32_ty, &[cleared, bits])
     };
-    out.push(Inst { op: OP_STORE, ops: vec![bv, nxt] });
+    push_words(out, OP_STORE, &[bv, nxt]);
     ws.cached_val = Some(nxt);
 }
 
-fn pack_function(body: &[Inst], ctx: &mut Ctx, protected: &HashSet<u32>, stats: &mut Stats) -> Option<(Vec<Inst>, Vec<u32>)> {
+#[allow(clippy::too_many_arguments)]
+fn pack_function(
+    w: &[u32],
+    body: &[WInst],
+    ctx: &mut Ctx,
+    protected: &[bool],
+    sc: &mut PackScratch,
+    mc_touched: &mut Vec<u32>,
+    lbl_touched: &mut Vec<u32>,
+    stats: &mut Stats,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let bound = ctx.init_bound;
     let entry_label = body.iter().position(|i| i.op == OP_LABEL)?;
-    let mut cands: HashMap<u32, (u32, bool, u32)> = HashMap::default(); // var -> (max_val, ok, store_cnt)
+    let mut cand_ids: Vec<u32> = Vec::new();
     let mut last_var_at = entry_label;
-    for (k, i) in body.iter().enumerate().skip(entry_label + 1) {
+    for (k, &i) in body.iter().enumerate().skip(entry_label + 1) {
         if i.op == OP_VARIABLE {
             last_var_at = k;
-            if i.ops.len() == 3 && i.ops[0] == ctx.ptr_fn_i32 && i.ops[2] == SC_FUNCTION && !protected.contains(&i.ops[1]) {
-                cands.insert(i.ops[1], (0, true, 0));
+            let o = ops_of(w, i);
+            if o.len() == 3 && o[0] == ctx.ptr_fn_i32 && o[2] == SC_FUNCTION
+                && (o[1] as usize) < bound && !protected[o[1] as usize] && !sc.is_cand[o[1] as usize]
+            {
+                let vu = o[1] as usize;
+                sc.is_cand[vu] = true; sc.max_val[vu] = 0; sc.store_cnt[vu] = 0;
+                cand_ids.push(o[1]);
             }
         } else {
             break;
         }
     }
-    if cands.len() < 2 {
+    if cand_ids.len() < 2 {
+        for &id in &cand_ids { sc.is_cand[id as usize] = false; }
         return None;
     }
 
-    for i in body.iter().skip(entry_label + 1) {
-        if i.op == OP_VARIABLE {
-            continue;
-        }
-        if i.op == OP_STORE && i.ops.len() == 2 && cands.contains_key(&i.ops[0]) {
-            let entry = cands.get_mut(&i.ops[0]).unwrap();
-            match ctx.i32_const_val.get(&i.ops[1]).copied() {
-                Some(v) if v >= 0 => {
-                    let uv = v as u32;
+    for &i in &body[entry_label + 1..] {
+        if i.op == OP_VARIABLE { continue; }
+        let o = ops_of(w, i);
+        if i.op == OP_STORE && o.len() == 2 && (o[0] as usize) < bound && sc.is_cand[o[0] as usize] {
+            let v = o[0] as usize;
+            match ctx.i32_val(o[1]) {
+                Some(cv) if cv >= 0 => {
+                    let uv = cv as u32;
                     let width = if uv <= 1 { 1 } else { 32 - uv.leading_zeros() };
-                    if width > MAX_FLAG_BITS {
-                        entry.1 = false;
-                    } else {
-                        entry.0 = entry.0.max(uv);
-                        entry.2 += 1;
-                    }
+                    if width > MAX_FLAG_BITS { sc.is_cand[v] = false; }
+                    else { sc.max_val[v] = sc.max_val[v].max(uv); sc.store_cnt[v] += 1; }
                 }
-                _ => entry.1 = false,
+                _ => sc.is_cand[v] = false,
             }
             continue;
         }
-        if i.op == OP_LOAD && i.ops.len() == 3 && i.ops[0] == ctx.i32_ty && cands.contains_key(&i.ops[2]) {
+        if i.op == OP_LOAD && o.len() == 3 && o[0] == ctx.i32_ty && (o[2] as usize) < bound && sc.is_cand[o[2] as usize] {
             continue;
         }
         let ops_start = match defined_id_index(i.op as u16) {
-            Some(Some(1)) if i.ops.len() >= 2 => 2,
-            Some(Some(0)) if !i.ops.is_empty() => 1,
+            Some(Some(1)) if o.len() >= 2 => 2,
+            Some(Some(0)) if !o.is_empty() => 1,
             _ => 0,
         };
-        for &id in &i.ops[ops_start..] {
-            if let Some(entry) = cands.get_mut(&id) {
-                entry.1 = false;
-            }
+        for &id in &o[ops_start..] {
+            if (id as usize) < bound { sc.is_cand[id as usize] = false; }
         }
     }
 
-    let eligible: Vec<(u32, u32)> = cands
-        .into_iter()
-        .filter_map(|(var, (max_val, ok, store_cnt))| {
-            if !ok || store_cnt == 0 || store_cnt > MAX_FLAG_STORES {
-                return None;
-            }
-            let width = if max_val <= 1 { 1 } else { 32 - max_val.leading_zeros() };
-            Some((var, width))
-        })
-        .collect();
+    let mut eligible: Vec<(u32, u32)> = Vec::new();
+    for &var in &cand_ids {
+        let vu = var as usize;
+        if sc.is_cand[vu] && sc.store_cnt[vu] > 0 && sc.store_cnt[vu] <= MAX_FLAG_STORES {
+            let width = if sc.max_val[vu] <= 1 { 1 } else { 32 - sc.max_val[vu].leading_zeros() };
+            sc.var_to_ei[vu] = eligible.len() as u32;
+            sc.var_width[vu] = width;
+            eligible.push((var, width));
+        }
+        sc.is_cand[vu] = false; sc.max_val[vu] = 0; sc.store_cnt[vu] = 0;
+    }
     if eligible.len() < 2 {
+        for &(var, _) in &eligible { sc.var_width[var as usize] = 0; sc.var_to_ei[var as usize] = u32::MAX; }
         return None;
     }
 
-    let var_width: HashMap<u32, u32> = eligible.iter().copied().collect();
-
-    // Build co-store affinity across blocks with 2..=16 eligible flag stores (skips the giant init block).
     let mut affinity: HashMap<(u32, u32), u32> = HashMap::default();
     let mut blk_stores: Vec<u32> = Vec::new();
     let record_blk = |blk_stores: &mut Vec<u32>, affinity: &mut HashMap<(u32, u32), u32>| {
@@ -362,9 +331,10 @@ fn pack_function(body: &[Inst], ctx: &mut Ctx, protected: &HashSet<u32>, stats: 
         }
         blk_stores.clear();
     };
-    for i in body.iter().skip(entry_label + 1) {
-        if i.op == OP_STORE && i.ops.len() == 2 && var_width.contains_key(&i.ops[0]) {
-            blk_stores.push(i.ops[0]);
+    for &i in &body[entry_label + 1..] {
+        let o = ops_of(w, i);
+        if i.op == OP_STORE && o.len() == 2 && (o[0] as usize) < bound && sc.var_width[o[0] as usize] != 0 {
+            blk_stores.push(o[0]);
         } else if i.op == OP_LABEL || is_terminator_or_merge(i.op) || is_barrier_or_call(i.op) {
             record_blk(&mut blk_stores, &mut affinity);
         }
@@ -373,7 +343,7 @@ fn pack_function(body: &[Inst], ctx: &mut Ctx, protected: &HashSet<u32>, stats: 
 
     let (ffd_bins, ffd_assign) = assign_ffd(&eligible);
     let (bins, assign) = if !affinity.is_empty() {
-        let (aff_bins, aff_assign) = assign_affinity(&eligible, &affinity);
+        let (aff_bins, aff_assign) = assign_affinity(&eligible, &sc.var_to_ei, &affinity);
         if aff_bins.len() <= ffd_bins.len() + 2 && aff_bins.len() < eligible.len() {
             (aff_bins, aff_assign)
         } else {
@@ -383,210 +353,183 @@ fn pack_function(body: &[Inst], ctx: &mut Ctx, protected: &HashSet<u32>, stats: 
         (ffd_bins, ffd_assign)
     };
     if bins.len() >= eligible.len() {
+        for &(var, _) in &eligible { sc.var_width[var as usize] = 0; sc.var_to_ei[var as usize] = u32::MAX; }
         return None;
     }
 
-    let total_bits: usize = eligible.iter().map(|&(_, w)| w as usize).sum();
-    let mask_cmp_loads = find_mask_cmp_loads(body, entry_label, ctx, &var_width);
-
+    let total_bits: usize = eligible.iter().map(|&(_, wd)| wd as usize).sum();
+    find_mask_cmp_loads(w, body, entry_label, ctx, sc, mc_touched);
+    for &(var, _) in &eligible { sc.var_width[var as usize] = 0; sc.var_to_ei[var as usize] = u32::MAX; }
     if ctx.ptr_fn_u32 == 0 {
         ctx.ptr_fn_u32 = ctx.next_id();
         ctx.need_ptr_fn_u32 = true;
     }
     let ptr_fn_u32 = ctx.ptr_fn_u32;
     let bin_vars: Vec<u32> = (0..bins.len()).map(|_| ctx.next_id()).collect();
-    let mut slots: HashMap<u32, Slot> = HashMap::default();
-    let mut bin_flags: HashMap<u32, Vec<u32>> = HashMap::default();
-    for (var, bi, off, width) in assign {
-        slots.insert(var, Slot { word_var: bin_vars[bi], offset: off, width });
-        bin_flags.entry(bin_vars[bi]).or_default().push(var);
+    let mut bin_flags: Vec<Vec<u32>> = vec![Vec::new(); bins.len()];
+    let mut slot_vars: Vec<u32> = Vec::with_capacity(assign.len());
+    for (fi, (var, bi, off, width)) in assign.into_iter().enumerate() {
+        sc.slots[var as usize] = Some(Slot { flag_idx: fi as u32, bin_idx: bi as u32, word_var: bin_vars[bi], offset: off, width });
+        bin_flags[bi].push(fi as u32);
+        slot_vars.push(var);
     }
-    let (preds, loop_headers, dirty_by_label) =
-        compute_dirty_words(body, entry_label, &slots, &ctx.i32_const_val);
+    let dirty_cfg = compute_dirty_words(w, body, entry_label, bins.len(), sc, lbl_touched, ctx);
 
     let c0 = ctx.const_u32(0);
-    let mut out = Vec::with_capacity(body.len() + bins.len() * 2 + 64);
+    let est_words = body.iter().map(|i| i.len).sum::<usize>() + bins.len() * 8 + 64;
+    let mut out = Vec::with_capacity(est_words);
     let mut new_vars_inserted = false;
-    let mut word_state: HashMap<u32, WordState> = HashMap::default();
-    let mut word_pending_cnt: HashMap<u32, u32> = HashMap::default();
-    let mut known_flag_const: HashMap<u32, u32> = HashMap::default();
-    let mut mask_cmp_state: HashMap<u32, MaskCmpState> = HashMap::default();
-    let mut copy_alias: HashMap<u32, u32> = HashMap::default();
+    let mut word_state = vec![WordState::default(); bins.len()];
+    let mut word_pending_cnt = vec![0u32; bins.len()];
+    let mut known_flag_const = vec![u32::MAX; slot_vars.len()];
+    let mut any_alias = false;
+    let mut removed_ids = slot_vars.clone();
+    let mut mc_state_touched: Vec<u32> = Vec::new();
+    let mut alias_touched: Vec<u32> = Vec::new();
     let mut keep_next_label: Option<u32> = None;
 
-    let flush_all = |word_state: &mut HashMap<u32, WordState>,
-                     word_pending_cnt: &mut HashMap<u32, u32>,
-                     ctx: &mut Ctx,
-                     out: &mut Vec<Inst>,
-                     stats: &mut Stats| {
-        for &bv in &bin_vars {
-            if let Some(ws) = word_state.get_mut(&bv) {
-                let cnt = word_pending_cnt.entry(bv).or_default();
-                flush_word(bv, ws, ctx, out, stats, cnt);
-            }
+    let flush_all = |ws: &mut [WordState], cnt: &mut [u32], ctx: &mut Ctx, out: &mut Vec<u32>, stats: &mut Stats| {
+        for (bi, &bv) in bin_vars.iter().enumerate() {
+            flush_word(bv, &mut ws[bi], ctx, out, stats, &mut cnt[bi]);
         }
     };
+    let insert_bins = |out: &mut Vec<u32>, ws: &mut [WordState], kfc: &mut [u32]| {
+        for &bv in &bin_vars { push_words(out, OP_VARIABLE, &[ptr_fn_u32, bv, SC_FUNCTION]); }
+        for (bi, &bv) in bin_vars.iter().enumerate() {
+            push_words(out, OP_STORE, &[bv, c0]);
+            ws[bi] = WordState { cached_val: Some(c0), known_const: Some(0), pending_clear: 0, pending_set: 0 };
+        }
+        kfc.fill(0);
+    };
 
-    for (k, i) in body.iter().enumerate() {
+    for (k, &i) in body.iter().enumerate() {
+        let o = ops_of(w, i);
         if i.op == OP_LABEL {
             flush_all(&mut word_state, &mut word_pending_cnt, ctx, &mut out, stats);
-            let lbl = i.ops.first().copied().unwrap_or(0);
+            let lbl = o.first().copied().unwrap_or(0);
             if k != entry_label && keep_next_label != Some(lbl) {
-                word_state.clear();
-                known_flag_const.clear();
+                word_state.fill(WordState::default());
+                known_flag_const.fill(u32::MAX);
                 if new_vars_inserted {
-                    let dirty = dirty_by_label.get(&lbl);
-                    for &bv in &bin_vars {
-                        if dirty.is_none_or(|d| !d.contains(&bv)) {
-                            word_state.insert(
-                                bv,
-                                WordState { cached_val: Some(c0), known_const: Some(0), pending_clear: 0, pending_set: 0 },
-                            );
-                            if let Some(flags) = bin_flags.get(&bv) {
-                                for &f in flags {
-                                    known_flag_const.insert(f, 0);
-                                }
-                            }
+                    for bi in 0..bins.len() {
+                        if !dirty_cfg.is_dirty(&sc.blk_of_lbl, lbl, bi) {
+                            word_state[bi] = WordState { cached_val: Some(c0), known_const: Some(0), pending_clear: 0, pending_set: 0 };
+                            for &fi in &bin_flags[bi] { known_flag_const[fi as usize] = 0; }
                         }
                     }
                 }
             }
             keep_next_label = None;
-            out.push(i.clone());
+            out.extend_from_slice(&w[i.at..i.at + i.len]);
             continue;
         }
-        if i.op == OP_VARIABLE && i.ops.len() == 3 && slots.contains_key(&i.ops[1]) {
+        if i.op == OP_VARIABLE && o.len() == 3 && (o[1] as usize) < bound && sc.slots[o[1] as usize].is_some() {
             if k == last_var_at && !new_vars_inserted {
-                insert_bin_vars(&bin_vars, ptr_fn_u32, c0, &slots, &mut out, &mut word_state, &mut known_flag_const);
+                insert_bins(&mut out, &mut word_state, &mut known_flag_const);
                 new_vars_inserted = true;
             }
             continue;
         }
         if k == last_var_at && !new_vars_inserted {
-            out.push(i.clone());
-            insert_bin_vars(&bin_vars, ptr_fn_u32, c0, &slots, &mut out, &mut word_state, &mut known_flag_const);
+            out.extend_from_slice(&w[i.at..i.at + i.len]);
+            insert_bins(&mut out, &mut word_state, &mut known_flag_const);
             new_vars_inserted = true;
             continue;
         }
-        if i.op == OP_STORE && i.ops.len() == 2 && let Some(&slot) = slots.get(&i.ops[0]) {
-            let val = ctx.i32_const_val[&i.ops[1]] as u32;
-            if known_flag_const.get(&i.ops[0]) == Some(&val) {
-                stats.dropped_stores += 1;
-                continue;
-            }
-            known_flag_const.insert(i.ops[0], val);
+        if i.op == OP_STORE && o.len() == 2 && (o[0] as usize) < bound
+            && let Some(slot) = sc.slots[o[0] as usize]
+        {
+            let val = ctx.i32_const_val[o[1] as usize] as u32;
+            let fi = slot.flag_idx as usize;
+            if known_flag_const[fi] == val { stats.dropped_stores += 1; continue; }
+            known_flag_const[fi] = val;
             let mask = ((1u32 << slot.width) - 1) << slot.offset;
-            let ws = word_state.entry(slot.word_var).or_default();
-            ws.pending_clear |= mask;
-            ws.pending_set = (ws.pending_set & !mask) | (val << slot.offset);
-            *word_pending_cnt.entry(slot.word_var).or_default() += 1;
+            let bi = slot.bin_idx as usize;
+            word_state[bi].pending_clear |= mask;
+            word_state[bi].pending_set = (word_state[bi].pending_set & !mask) | (val << slot.offset);
+            word_pending_cnt[bi] += 1;
             continue;
         }
-        if i.op == OP_LOAD && i.ops.len() == 3 && let Some(&slot) = slots.get(&i.ops[2]) {
-            if let Some(&known) = known_flag_const.get(&i.ops[2])
-                && let Some(&c_id) = ctx.i32_const_id.get(&known)
-            {
-                copy_alias.insert(i.ops[1], c_id);
+        if i.op == OP_LOAD && o.len() == 3 && (o[2] as usize) < bound
+            && let Some(slot) = sc.slots[o[2] as usize]
+        {
+            let known = known_flag_const[slot.flag_idx as usize];
+            if known != u32::MAX && let Some(&c_id) = ctx.i32_const_id.get(&known) {
+                sc.copy_alias[o[1] as usize] = c_id;
+                alias_touched.push(o[1]);
+                any_alias = true;
+                removed_ids.push(o[1]);
                 stats.forwarded_loads += 1;
                 continue;
             }
-            let ws = word_state.entry(slot.word_var).or_default();
-            let cnt = word_pending_cnt.entry(slot.word_var).or_default();
-            flush_word(slot.word_var, ws, ctx, &mut out, stats, cnt);
-            let cur = match ws.cached_val {
+            let bi = slot.bin_idx as usize;
+            flush_word(slot.word_var, &mut word_state[bi], ctx, &mut out, stats, &mut word_pending_cnt[bi]);
+            let cur = match word_state[bi].cached_val {
                 Some(v) => v,
                 None => {
-                    let (id, i_ld) = ctx.emit(OP_LOAD, ctx.u32_ty, &[slot.word_var]);
-                    out.push(i_ld);
-                    ws.cached_val = Some(id);
+                    let id = ctx.emit_to(&mut out, OP_LOAD, ctx.u32_ty, &[slot.word_var]);
+                    word_state[bi].cached_val = Some(id);
                     id
                 }
             };
-            if mask_cmp_loads.contains(&i.ops[1]) {
-                let field_mask = ((1u32 << slot.width) - 1) << slot.offset;
-                let c_mask = ctx.const_u32(field_mask);
-                let (masked_id, i_and) = ctx.emit(OP_BITWISE_AND, ctx.u32_ty, &[cur, c_mask]);
-                out.push(i_and);
-                mask_cmp_state.insert(i.ops[1], MaskCmpState { masked_id, offset: slot.offset, width: slot.width });
+            if sc.mc_out[o[1] as usize] {
+                let c_mask = ctx.const_u32(((1u32 << slot.width) - 1) << slot.offset);
+                let masked_id = ctx.emit_to(&mut out, OP_BITWISE_AND, ctx.u32_ty, &[cur, c_mask]);
+                sc.mask_cmp_state[o[1] as usize] = Some((masked_id, slot.offset, slot.width));
+                mc_state_touched.push(o[1]);
+                removed_ids.push(o[1]);
                 stats.mask_cmp_loads += 1;
                 continue;
             }
             let c_off = ctx.const_u32(slot.offset);
             let c_w = ctx.const_u32(slot.width);
-            let (ext, i_ext) = ctx.emit(OP_BITFIELD_UEXTRACT, ctx.u32_ty, &[cur, c_off, c_w]);
-            out.push(i_ext);
-            out.push(Inst { op: OP_BITCAST, ops: vec![ctx.i32_ty, i.ops[1], ext] });
+            let ext = ctx.emit_to(&mut out, OP_BITFIELD_UEXTRACT, ctx.u32_ty, &[cur, c_off, c_w]);
+            push_words(&mut out, OP_BITCAST, &[ctx.i32_ty, o[1], ext]);
             continue;
         }
-        if matches!(i.op, OP_IEQUAL | OP_INOT_EQUAL) && i.ops.len() == 4 && i.ops[0] == ctx.bool_ty {
-            let rewritten = if let Some(&ms) = mask_cmp_state.get(&i.ops[2]) {
-                Some((ms, ctx.i32_const_val[&i.ops[3]] as u32))
-            } else if let Some(&ms) = mask_cmp_state.get(&i.ops[3]) {
-                Some((ms, ctx.i32_const_val[&i.ops[2]] as u32))
+        if matches!(i.op, OP_IEQUAL | OP_INOT_EQUAL) && o.len() == 4 && o[0] == ctx.bool_ty {
+            let rewritten = if (o[2] as usize) < bound && let Some(ms) = sc.mask_cmp_state[o[2] as usize] {
+                Some((ms, ctx.i32_const_val[o[3] as usize] as u32))
+            } else if (o[3] as usize) < bound && let Some(ms) = sc.mask_cmp_state[o[3] as usize] {
+                Some((ms, ctx.i32_const_val[o[2] as usize] as u32))
             } else {
                 None
             };
-            if let Some((ms, cv)) = rewritten {
-                let (new_op, rhs) = if ms.width == 1 && cv == 1 {
-                    let flipped = if i.op == OP_IEQUAL { OP_INOT_EQUAL } else { OP_IEQUAL };
-                    (flipped, c0)
+            if let Some(((masked_id, offset, width), cv)) = rewritten {
+                let (new_op, rhs) = if width == 1 && cv == 1 {
+                    (if i.op == OP_IEQUAL { OP_INOT_EQUAL } else { OP_IEQUAL }, c0)
                 } else {
-                    (i.op, ctx.const_u32(cv << ms.offset))
+                    (i.op, ctx.const_u32(cv << offset))
                 };
-                out.push(Inst { op: new_op, ops: vec![ctx.bool_ty, i.ops[1], ms.masked_id, rhs] });
+                push_words(&mut out, new_op, &[ctx.bool_ty, o[1], masked_id, rhs]);
                 continue;
             }
         }
-        // Note: OpFunctionCall / barriers cannot touch non-escaping Function-scope bin_vars.
         if is_terminator_or_merge(i.op) {
             flush_all(&mut word_state, &mut word_pending_cnt, ctx, &mut out, stats);
             if !matches!(i.op, OP_LOOP_MERGE | OP_SELECTION_MERGE) {
-                if i.op == OP_BRANCH
-                    && i.ops.len() == 1
-                    && preds.get(&i.ops[0]).copied() == Some(1)
-                    && !loop_headers.contains(&i.ops[0])
+                if i.op == OP_BRANCH && o.len() == 1 && (o[0] as usize) < bound
+                    && sc.preds[o[0] as usize] == 1 && !sc.loop_headers[o[0] as usize]
                 {
-                    keep_next_label = Some(i.ops[0]);
+                    keep_next_label = Some(o[0]);
                 } else {
                     keep_next_label = None;
-                    word_state.clear();
-                    known_flag_const.clear();
+                    word_state.fill(WordState::default());
+                    known_flag_const.fill(u32::MAX);
                 }
             }
-            out.push(i.clone());
+            out.extend_from_slice(&w[i.at..i.at + i.len]);
             continue;
         }
-        out.push(i.clone());
+        out.extend_from_slice(&w[i.at..i.at + i.len]);
     }
     flush_all(&mut word_state, &mut word_pending_cnt, ctx, &mut out, stats);
-    rewrite_aliases(&mut out, &copy_alias)?;
-
-    stats.vars_packed += slots.len();
+    if any_alias { rewrite_aliases_words(&mut out, &sc.copy_alias)?; }
+    for &id in &slot_vars { sc.slots[id as usize] = None; }
+    for &id in &mc_state_touched { sc.mask_cmp_state[id as usize] = None; }
+    for &id in &alias_touched { sc.copy_alias[id as usize] = 0; }
+    stats.vars_packed += slot_vars.len();
     stats.pack_words += bins.len();
     stats.total_bits += total_bits;
-    let mut removed: Vec<u32> = slots.into_keys().collect();
-    removed.extend(copy_alias.into_keys());
-    removed.extend(mask_cmp_state.into_keys());
-    Some((out, removed))
-}
-
-fn insert_bin_vars(
-    bin_vars: &[u32],
-    ptr_fn_u32: u32,
-    c0: u32,
-    slots: &HashMap<u32, Slot>,
-    out: &mut Vec<Inst>,
-    word_state: &mut HashMap<u32, WordState>,
-    known_flag_const: &mut HashMap<u32, u32>,
-) {
-    for &bv in bin_vars {
-        out.push(Inst { op: OP_VARIABLE, ops: vec![ptr_fn_u32, bv, SC_FUNCTION] });
-    }
-    for &bv in bin_vars {
-        out.push(Inst { op: OP_STORE, ops: vec![bv, c0] });
-        word_state.insert(bv, WordState { cached_val: Some(c0), known_const: Some(0), pending_clear: 0, pending_set: 0 });
-    }
-    for &f in slots.keys() {
-        known_flag_const.insert(f, 0);
-    }
+    Some((out, removed_ids))
 }
