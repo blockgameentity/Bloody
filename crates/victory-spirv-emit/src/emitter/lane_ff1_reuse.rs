@@ -23,8 +23,8 @@ use std::collections::BTreeMap;
 use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::opt::defined_id_index;
 
-use super::cfg_dom::dominators_with_idom;
-use super::cfg_graph::{bit_is_set, reachable_from_entry, reachable_preds};
+use super::cfg_dom::Intervals;
+use super::cfg_graph::{reachable_from_entry, reachable_preds};
 
 const OP_EXT_INST_IMPORT: u32 = 11;
 const OP_EXT_INST: u32 = 12;
@@ -998,11 +998,11 @@ fn optimize_function(
     }
     let reach = reachable_from_entry(&succs);
     let preds = reachable_preds(&succs, &reach);
-    let (dom, _idom) = dominators_with_idom(&reach, &preds);
+    let (dom, _idom) = Intervals::build_with_idom(&reach, &preds);
     let use_counts = count_uses(body);
 
     let dominates_blk = |b_from: usize, b_to: usize| -> bool {
-        reach[b_from] && reach[b_to] && bit_is_set(&dom[b_to], b_from)
+        reach[b_from] && reach[b_to] && dom.contains(b_from, b_to)
     };
     let expr_dominates = |kind: OffsetKind, blk: usize, pos: usize| -> bool {
         match kind {

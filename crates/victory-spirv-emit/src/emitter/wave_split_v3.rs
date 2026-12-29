@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 use victory_spirv::det::{HashMap, HashSet};
 
-use super::cfg_dom::dominators_with_idom;
+use super::cfg_dom::idom as compute_idom;
 use super::cfg_graph::{reachable_from_entry, reachable_preds};
 use super::guard_spv::{is_id_annotation, rewrite_values};
 use super::wave_split_v3_fuse::fuse_exchanges;
@@ -270,7 +270,6 @@ fn optimize_fn(
     let succs = block_succs(&blocks, &lbl_to_idx);
     let reach = reachable_from_entry(&succs);
     let preds = reachable_preds(&succs, &reach);
-    let (dom, _) = dominators_with_idom(&reach, &preds);
 
     let mut defs: HashMap<u32, &Inst> = HashMap::default();
     let mut wg_acs: HashMap<u32, u32> = HashMap::default();
@@ -314,6 +313,15 @@ fn optimize_fn(
         stats.collapsed_reductions =
             collapse_two_barrier_reductions(&mut xchgs, &blocks, &defs, &matched.hazards, ctx, &mut reps);
 
+        let mut dom: Vec<Vec<u64>> = vec![Vec::new(); blocks.len()];
+        if xchgs.len() >= 2 {
+            let idom = compute_idom(&reach, &preds);
+            for x in &xchgs {
+                if dom[x.blk].is_empty() && idom[x.blk] != usize::MAX {
+                    dom[x.blk] = super::wave_split_slim::dom_bitset_of(&idom, x.blk);
+                }
+            }
+        }
         let rule_a_replaced: HashSet<u32> = reps.keys().copied().collect();
         let (fused_same, fused_diam, max_fused_extra) = fuse_exchanges(
             &mut xchgs,

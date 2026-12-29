@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
 
-use super::cfg_dom::dominators_with_idom;
+use super::cfg_dom::idom as compute_idom;
 use super::compute_opt::{Span, dominates, parse_spans, rewrite_value_uses, switch_targets};
 use super::gvn::Roles;
 use crate::module::Stage;
@@ -396,7 +396,7 @@ fn run(spirv: &[u8], roles: &Roles) -> Option<(Vec<u8>, usize)> {
             }
         }
     }
-    let (_, idom) = dominators_with_idom(&reachable, &preds);
+    let idom = compute_idom(&reachable, &preds);
     let mut depth = vec![NOT_FOUND; n];
     depth[0] = 0;
     for b in (0..n).filter(|&b| reachable[b]) {

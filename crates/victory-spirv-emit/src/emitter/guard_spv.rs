@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
 
-use super::cfg_dom::{dom_children, dominators_with_idom};
+use super::cfg_dom::{dom_children, idom as compute_idom};
 
 pub(super) const OP_EXT_INST_IMPORT: u32 = Op::ExtInstImport as u32;
 pub(super) const OP_EXT_INST: u32 = Op::ExtInst as u32;
@@ -338,7 +338,7 @@ pub(super) fn build_cfg(w: &[u32], insts: &[Inst], start: usize, end: usize) -> 
             }
         }
     }
-    let (_, idom) = dominators_with_idom(&reachable, &preds);
+    let idom = compute_idom(&reachable, &preds);
     let children = dom_children(&idom);
     let mut depth = vec![0usize; n];
     let mut stack = vec![0usize];

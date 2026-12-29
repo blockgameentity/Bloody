@@ -26,11 +26,25 @@ use std::collections::BTreeMap;
 
 use victory_spirv::det::{HashMap, HashSet};
 
-use super::cfg_dom::dominators_with_idom;
-use super::cfg_graph::{bit_is_set, reachable_from_entry, reachable_preds};
+use super::cfg_dom::Intervals;
+use super::cfg_graph::{reachable_from_entry, reachable_preds, set_bit};
 use super::guard_spv::{is_id_annotation, rewrite_values};
 use super::wave_split_slim_ir::*;
 use crate::module::Stage;
+
+pub(super) fn dom_bitset_of(idom: &[usize], node: usize) -> Vec<u64> {
+    let mut bits = vec![0u64; idom.len().div_ceil(64)];
+    let mut cur = node;
+    while cur != usize::MAX {
+        set_bit(&mut bits, cur);
+        let next = idom[cur];
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    bits
+}
 
 const EXTRA_ARRAY_PLACEHOLDER: u32 = u32::MAX - 1;
 
@@ -295,7 +309,7 @@ fn optimize_fn(fn_insts: &[Inst], ctx: &mut Ctx, deleted_ids: &mut HashSet<u32>)
     let succs = block_succs(&blocks, &lbl_to_idx);
     let reach = reachable_from_entry(&succs);
     let preds = reachable_preds(&succs, &reach);
-    let (dom, _) = dominators_with_idom(&reach, &preds);
+    let (dom, idom) = Intervals::build_with_idom(&reach, &preds);
     if xchgs.iter().any(|x| !reach[x.blk]) { return Err("unreachable xchg".into()); }
 
     let mut stats = Stats::default();
@@ -392,12 +406,12 @@ fn optimize_fn(fn_insts: &[Inst], ctx: &mut Ctx, deleted_ids: &mut HashSet<u32>)
             Some((bi, pi, true))
         } else {
             (0..blocks.len())
-                .find(|&a| a != bi && reach[a] && bit_is_set(&dom[bi], a) && last_surviving.contains_key(&a) && clean_diamond(a, bi, &succs, &preds, &blocks, ctx))
+                .find(|&a| a != bi && reach[a] && dom.contains(a, bi) && last_surviving.contains_key(&a) && clean_diamond(a, bi, &succs, &preds, &blocks, ctx))
                 .map(|a| (a, last_surviving[&a], false))
         };
         let mut fused = false;
         if let Some((a, pi, same_blk)) = parent_blk && !xchgs[pi].deleted
-            && let Some(slice) = collect_hoist_slice(&roots, &blk_slices, &def_loc, ctx, &dom[a], a, xchgs[pi].barrier_at, &forbidden[&pi]) {
+            && let Some(slice) = collect_hoist_slice(&roots, &blk_slices, &def_loc, ctx, &dom_bitset_of(&idom, a), a, xchgs[pi].barrier_at, &forbidden[&pi]) {
                 let slot = fuse_children.get(&pi).map_or(1, |v| v.len() + 1);
                 xchgs[xi].slot = slot;
                 extra_slots_used = extra_slots_used.max(slot);

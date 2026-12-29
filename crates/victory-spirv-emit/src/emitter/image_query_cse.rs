@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 use victory_spirv::parse::{Instruction, parse};
 
-use super::cfg_dom::{dom_children, dominators_with_idom};
+use super::cfg_dom::Intervals;
 
 const STORAGE_UNIFORM_CONSTANT: u32 = 0;
 const STORAGE_FUNCTION: u32 = 7;
@@ -278,8 +278,7 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
         }
     }
     let preds_only: Vec<Vec<usize>> = blocks.iter().map(|b| b.preds.clone()).collect();
-    let (dom, idom) = dominators_with_idom(&reachable, &preds_only);
-    let mut children = dom_children(&idom);
+    let (dom, mut children, idom) = Intervals::build(&reachable, &preds_only);
     // Visit a block's selection arms before its merge block so offers exist when entering the merge.
     for v in 0..n {
         if let Some(m) = blocks[v].sel_merge
@@ -289,8 +288,7 @@ fn cse(spirv: &[u8]) -> Option<Vec<u8>> {
             }
     }
     let is_dom = |a: usize, b: usize| -> bool {
-        let word = a / 64;
-        word < dom[b].len() && (dom[b][word] >> (a % 64)) & 1 != 0
+        reachable[a] && reachable[b] && dom.contains(a, b)
     };
 
     // Identify 2-way selection diamond guards.

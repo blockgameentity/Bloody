@@ -104,30 +104,111 @@ fn mtime(p: &Path) -> Option<f64> {
     Some(std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64())
 }
 
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Splits `spirv-<16hex><wave_form>[-p<16hex>]` into `(spirv-<16hex>, <wave_form>)`.
+fn split_spirv_dir_name(name: &str) -> Option<(String, String)> {
+    let rest = name.strip_prefix("spirv-")?;
+    if rest.len() < 16 || !is_hex16(&rest[..16]) {
+        return None;
+    }
+    let build_prefix = name[.."spirv-".len() + 16].to_owned();
+    let tail = &rest[16..];
+    let wave_form = match tail.rfind("-p") {
+        Some(pos) if is_hex16(&tail[pos + 2..]) => &tail[..pos],
+        _ => tail,
+    };
+    Some((build_prefix, wave_form.to_owned()))
+}
+
+fn wave_matches(dir_wf: &str, wave_form: Option<&str>, wave_suffix: &str) -> bool {
+    match wave_form {
+        Some(wf) if !wf.is_empty() => dir_wf == wf,
+        _ if wave_suffix.is_empty() => !dir_wf.starts_with("-w"),
+        _ => dir_wf.starts_with(wave_suffix),
+    }
+}
+
+/// True for a W9-01 final per-stage cache folder (`spirv-<eff16><wave_form>[-p<base16>]`
+/// or `spirv-stage-<...>`).
+fn is_stage_final_dir(name: &str, wave_form: Option<&str>, wave_suffix: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("spirv-stage-") {
+        if rest.is_empty() {
+            return false;
+        }
+        return match wave_form {
+            Some(wf) if !wf.is_empty() => rest.contains(wf),
+            _ if wave_suffix.is_empty() => !rest.contains("-w"),
+            _ => rest.contains(wave_suffix),
+        };
+    }
+    let Some((_, dir_wf)) = split_spirv_dir_name(name) else {
+        return false;
+    };
+    wave_matches(&dir_wf, wave_form, wave_suffix)
+}
+
+/// True for a W9-01 base cache folder (`spirv-base-<core16>-<sw16><wave_form>`).
+fn is_stage_base_dir(name: &str, wave_form: Option<&str>, wave_suffix: &str) -> bool {
+    let Some(rest) = name.strip_prefix("spirv-base-") else {
+        return false;
+    };
+    if rest.len() < 33 || !is_hex16(&rest[..16]) || rest.as_bytes()[16] != b'-' || !is_hex16(&rest[17..33]) {
+        return false;
+    }
+    wave_matches(&rest[33..], wave_form, wave_suffix)
+}
+
+fn update_best(best: &mut Option<(f64, PathBuf)>, p: PathBuf, end: Option<f64>) {
+    let Some(t) = mtime(&p) else { return };
+    if end.is_some_and(|e| t > e + 1.0) {
+        return;
+    }
+    if best.as_ref().is_none_or(|b| t > b.0) {
+        *best = Some((t, p));
+    }
+}
+
 /// Where a run's cached SPIR-V of `hash` is: in the folder the log names; for an
-/// older log, the newest `<cache>/spirv-<build>[-w<wave>]/<xx>/<hash>.zst` written
-/// before the run ended (a later build's entry is not what the run loaded).
+/// older log or a W9-01 two-stage `stage_cache` run (where the log names the
+/// combined default folder while per-stage entries live in `spirv-<eff16>...` /
+/// `spirv-stage-*` / `spirv-base-*`), the newest matching `<cache>/.../<xx>/<hash>.zst`
+/// written before the run ended (a later build's entry is not what the run loaded).
 pub fn spirv_file(facts: &LogFacts, cache_dir: &Path, hash: &str) -> Option<PathBuf> {
     let rel = Path::new(hash.get(..2)?).join(format!("{hash}.zst"));
     // The folder the log names, when it holds the entry. A log from a build that named the plain
     // `spirv-<build>` while the run used `spirv-<build>-w32-fc88` (wave and float-control suffixes)
-    // falls through to the sibling search below, restricted to that build.
+    // falls through to the sibling search below, restricted to that build first.
     let mut build_only: Option<String> = None;
+    let mut wave_form: Option<String> = None;
     if let Some(dir) = &facts.spirv_dir {
         let p = dir.join(&rel);
         if p.exists() {
             return Some(p);
         }
         let name = dir.file_name()?.to_string_lossy().into_owned();
-        build_only = Some(name.get(.."spirv-".len() + 16)?.to_owned());
+        if let Some((b, wf)) = split_spirv_dir_name(&name) {
+            build_only = Some(b);
+            if !wf.is_empty() {
+                wave_form = Some(wf);
+            }
+        } else {
+            build_only = Some(name.get(.."spirv-".len() + 16)?.to_owned());
+        }
     }
     let suffix = match facts.wave.unwrap_or(32) {
         w if w < 64 => format!("-w{w}"),
         _ => String::new(),
     };
+    let entries: Vec<(String, PathBuf)> = std::fs::read_dir(cache_dir)
+        .ok()?
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
     let mut best: Option<(f64, PathBuf)> = None;
-    for e in std::fs::read_dir(cache_dir).ok()?.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+    for (name, path) in &entries {
         let Some(build) = name.strip_prefix("spirv-") else { continue };
         if let Some(b) = &build_only {
             // Same translator build as the log's folder, same host wave; any form/float-control suffix.
@@ -140,13 +221,24 @@ pub fn spirv_file(facts: &LogFacts, cache_dir: &Path, hash: &str) -> Option<Path
             // `spirv-<16 hex><suffix>` exactly: probe (`-p..`) and form (`-mf`, `-f16`) folders are other runs'.
             continue;
         }
-        let p = e.path().join(&rel);
-        let Some(t) = mtime(&p) else { continue };
-        if facts.end.is_some_and(|end| t > end + 1.0) {
-            continue;
+        update_best(&mut best, path.join(&rel), facts.end);
+    }
+    if best.is_some() {
+        return best.map(|b| b.1);
+    }
+    // W9-01 two-stage cache: per-stage final folders (`spirv-<eff16><wf>[-p<base16>]` / `spirv-stage-*`).
+    for (name, path) in &entries {
+        if is_stage_final_dir(name, wave_form.as_deref(), &suffix) {
+            update_best(&mut best, path.join(&rel), facts.end);
         }
-        if best.as_ref().is_none_or(|b| t > b.0) {
-            best = Some((t, p));
+    }
+    if best.is_some() {
+        return best.map(|b| b.1);
+    }
+    // Final fallback: W9-01 base cache (`spirv-base-<core16>-<sw16><wf>`).
+    for (name, path) in &entries {
+        if is_stage_base_dir(name, wave_form.as_deref(), &suffix) {
+            update_best(&mut best, path.join(&rel), facts.end);
         }
     }
     best.map(|b| b.1)

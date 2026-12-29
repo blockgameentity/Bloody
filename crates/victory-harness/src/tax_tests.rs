@@ -221,4 +221,87 @@ fn a_sass_stats_file_beside_the_log_fills_the_sass_cell_with_instructions() {
     let v: Value = serde_json::from_str(&tax.json()).unwrap();
     assert_eq!(v["rows"][0]["sass_insts"], 2688);
     assert_eq!(v["rows"][0]["executable_peaks"][0]["regs"], 96);
+    std::fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn resolves_w9_stage_cache_spirv_dirs() {
+    let root = std::env::temp_dir().join(format!("tax-stage-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let empty_combined = root.join("spirv-787aec4435ba5ea2-w32-fc788-sf7f-il-peb8c3349b5e852f8");
+    let final_stage = root.join("spirv-43320fc42fd4ffbd-w32-fc788-sf7f-il-pef5839e1921dcbf1");
+    let base_stage = root.join("spirv-base-0b47cc022af570b6-db23095eb7702df4-w32-fc788-sf7f-il");
+    let explicit_stage = root.join("spirv-stage-compute-w32-fc788-sf7f-il");
+    let wrong_wave = root.join("spirv-9999999999999999-fc788-sf7f-il-pef5839e1921dcbf1");
+    for d in [&empty_combined, &final_stage, &base_stage, &explicit_stage, &wrong_wave] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let entry = CachedSpirv {
+        spirv: module(),
+        vertex_inputs: Vec::new(),
+        vertex_outputs: Vec::new(),
+        mesh_pull: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+    };
+    let bytes = encode_zstd(&entry).unwrap();
+    let h_final = "eed314cee7b7ecba";
+    let h_base = "1122334455667788";
+    let h_stage = "aabbccddeeff0011";
+    let h_wrong = "deadbeef00001111";
+    for (d, h) in [
+        (&final_stage, h_final),
+        (&base_stage, h_final),
+        (&base_stage, h_base),
+        (&explicit_stage, h_stage),
+        (&wrong_wave, h_wrong),
+    ] {
+        std::fs::create_dir_all(d.join(&h[..2])).unwrap();
+        std::fs::write(d.join(&h[..2]).join(format!("{h}.zst")), &bytes).unwrap();
+    }
+    let facts = LogFacts {
+        spirv_dir: Some(empty_combined),
+        wave: Some(32),
+        ..LogFacts::default()
+    };
+    // Prefers final per-stage dir over base dir when both hold the hash.
+    let p_final = crate::tax_find::spirv_file(&facts, &root, h_final).unwrap();
+    assert!(p_final.starts_with(&final_stage), "{p_final:?}");
+    // Falls back to spirv-base-* when final stage dir does not hold the hash.
+    let p_base = crate::tax_find::spirv_file(&facts, &root, h_base).unwrap();
+    assert!(p_base.starts_with(&base_stage), "{p_base:?}");
+    // Also resolves explicit spirv-stage-* folders.
+    let p_stage = crate::tax_find::spirv_file(&facts, &root, h_stage).unwrap();
+    assert!(p_stage.starts_with(&explicit_stage), "{p_stage:?}");
+    // Rejects mismatched wave/form suffix.
+    assert!(crate::tax_find::spirv_file(&facts, &root, h_wrong).is_none());
+    // End-to-end tax::compute resolves and updates source to the stage dir.
+    let pipes = vec![Pipe {
+        key: format!("compute:{h_final}"),
+        label: format!("compute:{h_final}(CS_Test)"),
+        ms_frame: 1.0,
+    }];
+    let tax = compute(&pipes, &facts, Some(&root), None, TOP);
+    assert!(tax.rows[0].spirv.is_some());
+    assert!(!tax.rows[0].missing.iter().any(|m| m.starts_with("spirv")), "{:?}", tax.rows[0].missing);
+    assert!(tax.source.contains("spirv-43320fc42fd4ffbd-"), "{}", tax.source);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn real_cache_resolves_eed314ce_from_stage_cache() {
+    if std::env::var_os("TAX_CHECK_REAL_CACHE").is_none() {
+        return;
+    }
+    let cache = Path::new("/home/desu/.cache/victory/cache");
+    let facts = LogFacts {
+        spirv_dir: Some(cache.join("spirv-787aec4435ba5ea2-w32-fc788-sf7f-il-peb8c3349b5e852f8")),
+        wave: Some(32),
+        ..LogFacts::default()
+    };
+    let found = crate::tax_find::spirv_file(&facts, cache, "eed314cee7b7ecba")
+        .expect("should resolve eed314cee7b7ecba from stage cache");
+    let cost = crate::tax_find::spirv_cost(&found).expect("valid cached spirv");
+    println!("REAL_CACHE_RESOLVED={} insts={} bytes={}", found.display(), cost.insts, cost.bytes);
+    assert!(cost.insts > 0);
 }

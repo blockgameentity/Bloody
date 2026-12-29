@@ -26,7 +26,7 @@ use victory_spirv::enums::memory_access;
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
 
-use super::cfg_dom::dominators_with_idom;
+use super::cfg_dom::idom as compute_idom;
 
 const OP_TYPE_BOOL: u32 = Op::TypeBool as u32;
 const OP_TYPE_INT: u32 = Op::TypeInt as u32;
@@ -966,7 +966,7 @@ fn propagate_dom_bounds(bytes: &[u8]) -> Option<Vec<u8>> {
         for p in &mut preds {
             p.retain(|&u| reach[u]);
         }
-        let (_dom, idom) = dominators_with_idom(&reach, &preds);
+        let idom = compute_idom(&reach, &preds);
         let mut children = vec![Vec::new(); nb];
         for (bi, &parent) in idom.iter().enumerate() {
             if bi != 0 && reach[bi] && parent != usize::MAX {

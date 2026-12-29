@@ -7,7 +7,7 @@
 use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 
-use super::super::cfg_dom::dominators_with_idom;
+use super::super::cfg_dom::idom as compute_idom;
 use super::super::cfg_graph::{reachable_from_entry, reachable_preds};
 use super::super::guard_spv::{
     Inst, OP_BITCAST, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COPY_OBJECT, OP_EXT_INST, OP_FNEGATE,
@@ -139,7 +139,7 @@ pub(super) fn build_cfg(w: &[u32], insts: &[Inst], (fstart, fend): (usize, usize
     }
     let reach = reachable_from_entry(&succs);
     let preds = reachable_preds(&succs, &reach);
-    let (_, idom) = dominators_with_idom(&reach, &preds);
+    let idom = compute_idom(&reach, &preds);
     let mut dom_children: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, &p) in idom.iter().enumerate() {
         if b != 0 && p < n {

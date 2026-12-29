@@ -112,6 +112,7 @@ pub fn compute(pipes: &[Pipe], facts: &LogFacts, cache: Option<&Path>, rpf: Opti
         let cost = |p: &Pipe| if p.ms_frame.is_finite() { p.ms_frame } else { f64::NEG_INFINITY };
         cost(b).total_cmp(&cost(a))
     });
+    let mut resolved_dirs: Vec<PathBuf> = Vec::new();
     for p in ranked {
         if tax.rows.len() == top {
             break;
@@ -127,8 +128,16 @@ pub fn compute(pipes: &[Pipe], facts: &LogFacts, cache: Option<&Path>, rpf: Opti
                 Some((i, b)) => n = Some(n.map_or((i, b), |(i0, b0)| (i0 + i, b0 + b))),
                 None => row.missing.push(format!("native {}", &c.hash[..8])),
             }
-            match cache.and_then(|d| crate::tax_find::spirv_file(facts, d, &c.hash)).and_then(|f| crate::tax_find::spirv_cost(&f)) {
-                Some(cost) => add(s.get_or_insert_with(SpirvCost::default), &cost),
+            let found = cache.and_then(|d| crate::tax_find::spirv_file(facts, d, &c.hash));
+            match found.as_ref().and_then(|f| crate::tax_find::spirv_cost(f)) {
+                Some(cost) => {
+                    if let Some(dir) = found.as_ref().and_then(|f| f.parent()).and_then(Path::parent)
+                        && !resolved_dirs.iter().any(|d| d == dir)
+                    {
+                        resolved_dirs.push(dir.to_path_buf());
+                    }
+                    add(s.get_or_insert_with(SpirvCost::default), &cost);
+                }
                 None => row.missing.push(format!("spirv {}", &c.hash[..8])),
             }
         }
@@ -138,6 +147,11 @@ pub fn compute(pipes: &[Pipe], facts: &LogFacts, cache: Option<&Path>, rpf: Opti
         row.sass = facts.sass.get(&key).cloned();
         row.executables = facts.executables.get(&key).cloned().unwrap_or_default();
         tax.rows.push(row);
+    }
+    if resolved_dirs.len() > 1
+        || (!resolved_dirs.is_empty() && facts.spirv_dir.as_ref() != Some(&resolved_dirs[0]))
+    {
+        tax.source = resolved_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
     }
     tax
 }
