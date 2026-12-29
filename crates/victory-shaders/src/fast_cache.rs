@@ -408,6 +408,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RT_RESOLVE_SLIM",
     // `1`: 4K Pixel/PBR Round 2 pass (`emitter/pixel_pbr_v2.rs`).
     "VICTORY_PIXEL_PBR_V2",
+    // `1`: lightweight Compute/Pixel/Mesh tail slimming pass (`emitter/tail_slim.rs`).
+    "VICTORY_TAIL_SLIM",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).

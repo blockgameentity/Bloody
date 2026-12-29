@@ -48,6 +48,7 @@ const POST_PASSES: &[PassSpec] = &[
     PassSpec { id: "hair_v2", env_var: "VICTORY_HAIR_V2", default_on: false, in_base_prefix: false, stage_mask: STAGE_COMPUTE },
     PassSpec { id: "rt_resolve_slim", env_var: "VICTORY_RT_RESOLVE_SLIM", default_on: false, in_base_prefix: false, stage_mask: STAGE_COMPUTE },
     PassSpec { id: "pixel_pbr_v2", env_var: "VICTORY_PIXEL_PBR_V2", default_on: false, in_base_prefix: false, stage_mask: STAGE_PIXEL },
+    PassSpec { id: "tail_slim", env_var: "VICTORY_TAIL_SLIM", default_on: false, in_base_prefix: false, stage_mask: STAGE_COMPUTE | STAGE_PIXEL | STAGE_MESH },
     PassSpec { id: "reg_sink_mesh", env_var: "VICTORY_REG_SINK_MESH", default_on: false, in_base_prefix: false, stage_mask: STAGE_MESH },
     PassSpec { id: "reg_sink_compute", env_var: "VICTORY_REG_SINK_COMPUTE", default_on: false, in_base_prefix: false, stage_mask: STAGE_COMPUTE },
     PassSpec { id: "ftz_slim", env_var: "VICTORY_FTZ_SLIM", default_on: false, in_base_prefix: false, stage_mask: STAGE_COMPUTE | STAGE_PIXEL },
