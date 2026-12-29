@@ -63,7 +63,11 @@ fn the_cost_of_a_recorded_command() {
     if sampled.is_some() {
         profile::start();
     }
-    println!("RECORD lean={}", crate::record_lean::enabled());
+    println!(
+        "RECORD lean={} slim_v2={}",
+        crate::record_lean::enabled(),
+        super::record_slim_v2::enabled()
+    );
     let only = std::env::var("RECORD_SHAPE").unwrap_or_default();
     for shape in shapes().into_iter().filter(|s| s.name.contains(&only)) {
         let n = (shape.make)().len();

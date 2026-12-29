@@ -153,26 +153,56 @@ fn slot_res_for_view(view: &View) -> [SlotRes; 2] {
     }
 }
 
+#[path = "slot_res_cache.rs"]
+mod slot_res_cache;
+
 /// Zero-clone readout of up to 2 resources for descriptor record `words` (`[tag, i, gen]`).
 /// Skips `VIEWS` lock entirely for `RecordKind::Constant`, avoids `View::clone()`, and never
 /// calls `texture_memory()` when `buffer_bytes()` succeeds.
+/// Under `VICTORY_RECORD_SLIM_V2=1`, also bypasses `VIEWS.read()` for kind-0 entries (via
+/// `slot_res_cache`, guarded by `entry_frees`) and `PLACED` descriptors (via `placed_shape_cache`).
 #[inline]
 pub(crate) fn slot_res_of_record(words: [u32; 3]) -> Option<[SlotRes; 2]> {
     let [tag, i, generation] = words;
     if tag != VIEW_TAG {
         return None;
     }
+    let slim_v2 = victory_vulkan::command::record_slim_v2::enabled();
     match generation >> KIND_SHIFT {
         0 => {
+            if slim_v2 && let Some(hit) = slot_res_cache::get(i, generation) {
+                return Some(hit);
+            }
+            let frees = if slim_v2 { entry_frees(i) } else { 0 };
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
             if *current != generation {
                 return None;
             }
-            Some(slot_res_for_view(view))
+            let res = slot_res_for_view(view);
+            drop(views);
+            if slim_v2 {
+                slot_res_cache::put(i, generation, frees, res);
+            }
+            Some(res)
         }
         CONSTANT => Some(slot_res_for_view(&constant_of(i, generation))),
         PLACED => {
+            if slim_v2 {
+                let p = payload(i, generation);
+                let shape = (p >> PLACED_ADDRESS_BITS) as u32;
+                let addr = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+                let (uav, res, _) = placed_shape(shape)?;
+                if addr < 0x10000 {
+                    return Some([SlotRes::Unknown { is_uav: uav }, SlotRes::None]);
+                }
+                return Some(if res[0] == 1 {
+                    let size = (u64::from(res[4]) | u64::from(res[5]) << 32).max(1);
+                    [SlotRes::Range { range: (addr, size), tex_uav: false }, SlotRes::None]
+                } else {
+                    [SlotRes::Texture { addr, desc: ResourceDesc::from_words(res), tex_uav: uav }, SlotRes::None]
+                });
+            }
             let view = views_read().placed_of(i, generation)?;
             Some(slot_res_for_view(&view))
         }

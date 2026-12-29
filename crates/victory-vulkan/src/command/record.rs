@@ -17,7 +17,7 @@ use crate::device::Device;
 mod enhanced;
 pub use enhanced::{d3d12_access_to_vk, d3d12_sync_to_stage, drop_r2r_enabled, enhanced_memory_barrier, enhanced_memory_barrier_info};
 #[cfg(test)]
-pub(crate) use enhanced::{enhanced_memory_barrier_full, enhanced_memory_barrier_full_rust};
+pub(crate) use enhanced::{enhanced_memory_barrier_full, enhanced_memory_barrier_full_rust, enhanced_memory_barrier_full_rust_with};
 #[cfg(test)]
 pub(crate) use enhanced::enhanced_memory_barrier_with;
 #[cfg(test)]
@@ -409,9 +409,11 @@ impl CommandBuffer<'_> {
         // mutators invalidate their own affected state (`indirect_clamp::gpu`,
         // `depth_copy::record`). Keep legacy invalidation unless opted in via
         // `VICTORY_BARRIER_KEEP_STATE=1`.
-        self.state
-            .borrow_mut()
-            .maybe_invalidate_after_barrier(super::state_cache::barrier_keep_state());
+        let keep_state = super::state_cache::barrier_keep_state();
+        if keep_state && super::record_slim_v2::enabled() {
+            super::record_slim_v2::note_barrier_kept_state();
+        }
+        self.state.borrow_mut().maybe_invalidate_after_barrier(keep_state);
         crate::stats::barrier();
         // Most calls carry one dependency. Large batches spill without a
         // separate recording path or a change to the order of image transitions.
@@ -440,32 +442,30 @@ impl CommandBuffer<'_> {
                 images.push(image);
             }
         }
-        super::reduce::globals(&mut memory);
-        reduce_memory_barriers(&mut memory);
-        let mut dropped = super::reduce::same_layout_images(&memory, &mut images);
-        dropped += dedup_same_layout_images(&mut images);
-        if dropped > 0 {
-            crate::barrier_census::note_same_layout_dropped(dropped);
-        }
-        let pre_fold_len = memory.len();
-        let folded = super::reduce::fold_same_layout(&mut memory, &mut images);
-        let folded_all = folded > 0
-            && memory[pre_fold_len..].iter().any(|m| {
-                m.src_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    && m.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
-            });
-        if folded > 0 {
-            crate::barrier_census::note_same_layout_folded(folded);
+        let folded_all = if super::record_slim_v2::enabled() {
+            super::same_layout_v2::slim_v2_reduce_and_fold(&mut memory, &mut images)
+        } else {
+            super::reduce::globals(&mut memory);
             reduce_memory_barriers(&mut memory);
-            if !images.is_empty() {
-                let extra = super::reduce::same_layout_images(&memory, &mut images);
-                if extra > 0 {
-                    crate::barrier_census::note_same_layout_dropped(extra);
+            let mut dropped = super::reduce::same_layout_images(&memory, &mut images);
+            dropped += dedup_same_layout_images(&mut images);
+            if dropped > 0 { crate::barrier_census::note_same_layout_dropped(dropped); }
+            let pre_fold_len = memory.len();
+            let folded = super::reduce::fold_same_layout(&mut memory, &mut images);
+            let mut fa = folded > 0 && memory[pre_fold_len..].iter().any(|m| {
+                m.src_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS) && m.dst_stage_mask.contains(vk::PipelineStageFlags2::ALL_COMMANDS)
+            });
+            if folded > 0 {
+                crate::barrier_census::note_same_layout_folded(folded);
+                reduce_memory_barriers(&mut memory);
+                if !images.is_empty() {
+                    let extra = super::reduce::same_layout_images(&memory, &mut images);
+                    if extra > 0 { crate::barrier_census::note_same_layout_dropped(extra); }
                 }
             }
-        }
-        // `VICTORY_ATTACHMENTS_GENERAL`: transitions that are none any more fold as above.
-        let folded_all = folded_all || super::same_layout_v2::rewrite_and_fold(&mut memory, &mut images);
+            fa |= super::same_layout_v2::rewrite_and_fold(&mut memory, &mut images);
+            fa
+        };
         if memory.is_empty() && images.is_empty() {
             return;
         }

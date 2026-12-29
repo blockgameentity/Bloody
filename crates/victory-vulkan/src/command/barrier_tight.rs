@@ -390,6 +390,7 @@ pub(crate) fn fields() -> Vec<(String, u64)> {
     .map(|(n, c)| (n.to_owned(), c.load(Relaxed)))
     .collect();
     out.extend(super::barrier_tight_v2::fields());
+    out.extend(super::record_slim_v2::fields());
     out
 }
 

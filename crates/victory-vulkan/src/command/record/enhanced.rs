@@ -241,22 +241,39 @@ pub(crate) fn enhanced_memory_barrier_full(
     sync_none: bool,
     exact_indirect: bool,
 ) -> (Option<Barrier>, bool) {
-    if let Some(res) = super::super::barrier_plan_blood::translate_enhanced(
-        barriers,
-        drop_cross_r2r,
-        sync_none,
-        exact_indirect,
-    ) {
+    let slim_v2 = super::super::record_slim_v2::enabled();
+    let bypass_blood = slim_v2
+        && sync_none
+        && barriers.iter().any(|b| (b[0] == 0) != (b[1] == 0));
+    if !bypass_blood
+        && let Some(res) = super::super::barrier_plan_blood::translate_enhanced(
+            barriers,
+            drop_cross_r2r,
+            sync_none,
+            exact_indirect,
+        )
+    {
         return res;
     }
-    enhanced_memory_barrier_full_rust(barriers, drop_cross_r2r, sync_none, exact_indirect)
+    enhanced_memory_barrier_full_rust_with(barriers, drop_cross_r2r, sync_none, exact_indirect, slim_v2)
 }
 
+#[cfg(test)]
 pub(crate) fn enhanced_memory_barrier_full_rust(
     barriers: &[[u32; 4]],
     drop_cross_r2r: bool,
     sync_none: bool,
     exact_indirect: bool,
+) -> (Option<Barrier>, bool) {
+    enhanced_memory_barrier_full_rust_with(barriers, drop_cross_r2r, sync_none, exact_indirect, false)
+}
+
+pub(crate) fn enhanced_memory_barrier_full_rust_with(
+    barriers: &[[u32; 4]],
+    drop_cross_r2r: bool,
+    sync_none: bool,
+    exact_indirect: bool,
+    slim_v2: bool,
 ) -> (Option<Barrier>, bool) {
     use super::super::{ALL_READS, ALL_WRITES};
     use crate::frame_graph::stages::expand_stages;
@@ -357,11 +374,27 @@ pub(crate) fn enhanced_memory_barrier_full_rust(
             if super::super::barrier_tight_v2::enabled() {
                 super::super::barrier_tight_v2::note_sync_none_dropped(half_reads);
             }
+        } else if slim_v2 && !any_whole && !any_half {
+            // Every entry in the batch was a half-open pure read (no writes,
+            // no COMMON, no DS_READ, no INDIRECT_ARGUMENT, no ALL_COMMANDS):
+            // never synthesize a bogus cross-stage barrier between unrelated reads.
+            super::super::record_slim_v2::note_half_r2r_dropped(half_reads);
+            if super::super::barrier_tight_v2::enabled() {
+                super::super::barrier_tight_v2::note_sync_none_dropped(half_reads);
+            }
+            if src_stage.is_empty() || dst_stage.is_empty() {
+                if dropped_any_r2r {
+                    crate::barrier_census::note_r2r_dropped();
+                }
+                return (None, false);
+            }
         } else {
             src_stage |= half_src;
             dst_stage |= half_dst;
             dst_access |= half_access;
-            (0..half_reads).for_each(|_| crate::barrier_ask::note_r2r_skip(crate::barrier_ask::R2rSkip::ZeroSync));
+            if !src_stage.is_empty() && !dst_stage.is_empty() {
+                (0..half_reads).for_each(|_| crate::barrier_ask::note_r2r_skip(crate::barrier_ask::R2rSkip::ZeroSync));
+            }
         }
     }
     if src_stage.is_empty() || dst_stage.is_empty() {

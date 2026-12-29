@@ -113,7 +113,8 @@ impl OpenTracker {
         if src_s.is_empty() || dst_s.is_empty() {
             return;
         }
-        if self.flushed_mem.len() >= 8 {
+        let cap = if super::record_slim_v2::enabled() { 16 } else { 8 };
+        if self.flushed_mem.len() >= cap {
             self.flushed_mem.remove(0);
         }
         self.flushed_mem.push((src_s, dst_s, src_a, dst_a));
@@ -121,7 +122,7 @@ impl OpenTracker {
 
     /// Invalidates `flushed_mem` entries whose `src_stage` can observe `stages`.
     pub(crate) fn note_stages(&mut self, stages: S) {
-        if !self.active || stages.is_empty() {
+        if !self.active || self.flushed_mem.is_empty() || stages.is_empty() {
             return;
         }
         if stages.contains(S::ALL_COMMANDS) {
@@ -140,7 +141,7 @@ impl OpenTracker {
 
     /// Invalidates tracked state after a command executes.
     pub(crate) fn note_command(&mut self, command: &Command) {
-        if !self.active {
+        if !self.active || (self.flushed_mem.is_empty() && self.closed_att.is_empty()) {
             return;
         }
         let stages = crate::frame_graph::stages::work_stages(command);

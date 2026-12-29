@@ -10,6 +10,7 @@ use super::Shape;
 use std::cell::UnsafeCell;
 
 const SLOTS: usize = 256;
+const SLOTS_V2: usize = 2048;
 
 /// Whether the memo is used.
 #[inline]
@@ -36,11 +37,13 @@ struct Slot {
 }
 
 type Table = [Option<Slot>; SLOTS];
+type TableV2 = [Option<Slot>; SLOTS_V2];
 
 thread_local! {
     // Only accessed inside `get` and `put`, which perform pure POD reads/writes with no callbacks
     // or re-entrancy.
     static MEMO: UnsafeCell<Option<Box<Table>>> = const { UnsafeCell::new(None) };
+    static MEMO_V2: UnsafeCell<Option<Box<TableV2>>> = const { UnsafeCell::new(None) };
 }
 
 #[cold]
@@ -48,9 +51,14 @@ fn alloc_table() -> Box<Table> {
     Box::new([const { None }; SLOTS])
 }
 
+#[cold]
+fn alloc_table_v2() -> Box<TableV2> {
+    Box::new([const { None }; SLOTS_V2])
+}
+
 #[inline]
-fn hash_of(shape: &Shape) -> (usize, u64) {
-    let h = if victory_blood::hooks_fast::enabled() {
+fn hash_of_raw(shape: &Shape) -> u64 {
+    if victory_blood::hooks_fast::enabled() {
         victory_blood::hooks_fast::shape_hash(shape.0, &shape.1, &shape.2)
     } else {
         const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -64,8 +72,20 @@ fn hash_of(shape: &Shape) -> (usize, u64) {
             i += 2;
         }
         h
-    };
+    }
+}
+
+#[inline]
+fn hash_of(shape: &Shape) -> (usize, u64) {
+    let h = hash_of_raw(shape);
     let idx = ((h ^ (h >> 29)) as usize) & (SLOTS - 1);
+    (idx, h)
+}
+
+#[inline]
+fn hash_of_v2(shape: &Shape) -> (usize, u64) {
+    let h = hash_of_raw(shape);
+    let idx = ((h ^ (h >> 29)) as usize) & (SLOTS_V2 - 1);
     (idx, h)
 }
 
@@ -81,6 +101,15 @@ fn shapes_eq(a: &Shape, b: &Shape) -> bool {
 /// The number of `shape` if this thread has met it.
 #[inline]
 pub(super) fn get(shape: &Shape) -> Option<u32> {
+    if victory_vulkan::command::record_slim_v2::enabled() {
+        return MEMO_V2.with(|m| {
+            // SAFETY: thread-local, non-reentrant pure POD comparison.
+            let table = unsafe { (*m.get()).as_deref() }?;
+            let (idx, tag) = hash_of_v2(shape);
+            let s = table[idx].as_ref()?;
+            (s.tag == tag && shapes_eq(&s.shape, shape)).then_some(s.id)
+        });
+    }
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant pure POD comparison.
         let table = unsafe { (*m.get()).as_deref() }?;
@@ -93,6 +122,16 @@ pub(super) fn get(shape: &Shape) -> Option<u32> {
 /// Remember `shape` as number `n`.
 #[inline]
 pub(super) fn put(shape: &Shape, n: u32) {
+    if victory_vulkan::command::record_slim_v2::enabled() {
+        let (idx, tag) = hash_of_v2(shape);
+        MEMO_V2.with(|m| {
+            // SAFETY: thread-local, non-reentrant write; `alloc_table_v2` completes before mutating the slot.
+            let slot = unsafe { &mut *m.get() };
+            let table = slot.get_or_insert_with(alloc_table_v2);
+            table[idx] = Some(Slot { tag, shape: *shape, id: n });
+        });
+        return;
+    }
     let (idx, tag) = hash_of(shape);
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant write; `alloc_table` completes before mutating the slot.

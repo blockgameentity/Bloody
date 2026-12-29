@@ -40,7 +40,23 @@ pub(crate) fn reduce_memory_barriers_v2(
     tight: bool,
     tight_v2: bool,
 ) {
-    if super::super::barrier_plan_blood::reduce_memory_barriers(memory, tight, tight_v2) {
+    let needs_shader_read_merge = super::super::record_slim_v2::enabled()
+        && tight_v2
+        && memory.len() >= 2
+        && {
+            use vk::AccessFlags2 as A;
+            let mut has_sr = false;
+            let mut has_sub = false;
+            for m in memory.iter() {
+                let a = m.src_access_mask | m.dst_access_mask;
+                has_sr |= a.contains(A::SHADER_READ);
+                has_sub |= a.intersects(A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ);
+            }
+            has_sr && has_sub
+        };
+    if !needs_shader_read_merge
+        && super::super::barrier_plan_blood::reduce_memory_barriers(memory, tight, tight_v2)
+    {
         return;
     }
     reduce_memory_barriers_v2_rust(memory, tight, tight_v2);

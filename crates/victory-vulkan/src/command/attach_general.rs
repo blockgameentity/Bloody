@@ -45,6 +45,7 @@ pub(crate) struct TestGuard {
     prev_attach: bool,
     prev_same_v2: bool,
     prev_pass_lean: bool,
+    prev_slim_v2: bool,
 }
 
 #[cfg(test)]
@@ -53,6 +54,7 @@ impl Drop for TestGuard {
         force(self.prev_attach);
         super::same_layout_v2::force(self.prev_same_v2);
         crate::stream_opt::pass_lean::force(self.prev_pass_lean);
+        super::record_slim_v2::force(self.prev_slim_v2);
     }
 }
 
@@ -63,7 +65,8 @@ pub(crate) fn test_guard() -> TestGuard {
     let prev_attach = enabled();
     let prev_same_v2 = super::same_layout_v2::enabled();
     let prev_pass_lean = crate::stream_opt::pass_lean::enabled();
-    TestGuard { _lock, prev_attach, prev_same_v2, prev_pass_lean }
+    let prev_slim_v2 = super::record_slim_v2::enabled();
+    TestGuard { _lock, prev_attach, prev_same_v2, prev_pass_lean, prev_slim_v2 }
 }
 
 /// The layout the driver is told where the recorder tracks `layout`.

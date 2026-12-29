@@ -55,9 +55,13 @@ static OPEN_NARROWED_MEM: AtomicU64 = AtomicU64::new(0);
 static IMAGE_ONLY_AVOIDED: AtomicU64 = AtomicU64::new(0);
 static CALLS_DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Default OFF (`VICTORY_BARRIER_SAME_LAYOUT_V2=1|on|true` enables; no warm).
+/// Default OFF (`VICTORY_BARRIER_SAME_LAYOUT_V2=1|on|true` or
+/// `VICTORY_RECORD_SLIM_V2=1|on|true` enables; no warm).
 #[inline]
 pub fn enabled() -> bool {
+    if super::record_slim_v2::enabled() {
+        return true;
+    }
     match ON.load(Relaxed) {
         2 => true,
         1 => false,
@@ -287,8 +291,12 @@ pub(super) fn fold_after_rewrite(
         });
 
     // Step 3: coalesce/subsume the resulting memory barriers and re-check remaining images.
-    super::reduce::globals(memory);
-    super::record::reduce_memory_barriers_pub(memory);
+    if !super::record_slim_v2::enabled() {
+        super::reduce::globals(memory);
+    }
+    if memory.len() >= 2 {
+        super::record::reduce_memory_barriers_pub(memory);
+    }
     if !images.is_empty() {
         let extra = super::reduce::same_layout_images(memory, images);
         if extra > 0 {
@@ -308,6 +316,46 @@ pub(super) fn fold_after_rewrite(
         CALLS_DROPPED.fetch_add(1, Relaxed);
     }
     (dropped, folded, folded_all)
+}
+
+/// Single-pass `CommandBuffer::barrier` reduction, `attach_general` rewrite,
+/// and folding pipeline for `VICTORY_RECORD_SLIM_V2=1`.
+///
+/// Eliminates the duplicate pre-rewrite image reduction/dedup/fold passes and
+/// the redundant `reduce::globals` pass before `reduce_memory_barriers`, and
+/// fast-paths the common 1-memory / 0-image call.
+pub(super) fn slim_v2_reduce_and_fold(
+    memory: &mut SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
+    images: &mut SmallVec<[vk::ImageMemoryBarrier2<'_>; 4]>,
+) -> bool {
+    super::record_slim_v2::note_single_pass_call();
+    if images.is_empty() {
+        if memory.len() == 1 {
+            let m = &memory[0];
+            if m.p_next.is_null() {
+                let no_stages = m.src_stage_mask.is_empty() && m.dst_stage_mask.is_empty();
+                let empty_access = m.src_access_mask.is_empty() && m.dst_access_mask.is_empty();
+                if no_stages || (empty_access && (m.src_stage_mask.is_empty() || m.dst_stage_mask.is_empty())) {
+                    memory.clear();
+                    return false;
+                }
+            }
+            super::record_slim_v2::note_mem_fast_path();
+            return false;
+        }
+        super::record::reduce_memory_barriers_pub(memory);
+        return false;
+    }
+    let mut was_att: SmallVec<[bool; 4]> = SmallVec::with_capacity(images.len());
+    let _rewrote = super::attach_general::rewrite_tagged(images, &mut was_att);
+    let (dropped, folded, folded_all) = fold_after_rewrite(memory, images, &was_att);
+    if dropped > 0 {
+        crate::barrier_census::note_same_layout_dropped(dropped);
+    }
+    if folded > 0 {
+        crate::barrier_census::note_same_layout_folded(folded);
+    }
+    folded_all
 }
 
 /// Full post-`fold_same_layout` pipeline for `CommandBuffer::barrier` when

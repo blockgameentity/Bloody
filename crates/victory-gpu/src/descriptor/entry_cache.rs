@@ -12,6 +12,7 @@ use super::View;
 use std::cell::UnsafeCell;
 
 const SLOTS: usize = 512;
+const SLOTS_V2: usize = 2048;
 
 #[inline]
 pub(super) fn enabled() -> bool {
@@ -44,16 +45,23 @@ struct Slot {
 }
 
 type Table = [Option<Slot>; SLOTS];
+type TableV2 = [Option<Slot>; SLOTS_V2];
 
 thread_local! {
     // Only accessed inside `get` and `put`, which perform pure POD reads/writes and an atomic load
     // with no callbacks or re-entrancy.
     static MEMO: UnsafeCell<Option<Box<Table>>> = const { UnsafeCell::new(None) };
+    static MEMO_V2: UnsafeCell<Option<Box<TableV2>>> = const { UnsafeCell::new(None) };
 }
 
 #[cold]
 fn alloc_table() -> Box<Table> {
     Box::new([const { None }; SLOTS])
+}
+
+#[cold]
+fn alloc_table_v2() -> Box<TableV2> {
+    Box::new([const { None }; SLOTS_V2])
 }
 
 #[inline]
@@ -62,7 +70,7 @@ fn mix(h: u64, w: u64) -> u64 {
 }
 
 #[inline]
-fn hash_of(view: &View) -> (usize, u64) {
+fn hash_of_raw(view: &View) -> u64 {
     let mut h = 0x243f_6a88_85a3_08d3;
     let desc = |h: u64, d: &Option<[u32; 10]>| match d {
         Some(d) => {
@@ -81,13 +89,35 @@ fn hash_of(view: &View) -> (usize, u64) {
         View::Unordered(r, c, d) => h = desc(mix(mix(mix(h, 3), *r as u64), *c as u64), d),
         _ => {}
     }
+    h
+}
+
+#[inline]
+fn hash_of(view: &View) -> (usize, u64) {
+    let h = hash_of_raw(view);
     let idx = ((h ^ (h >> 31)) as usize) & (SLOTS - 1);
+    (idx, h)
+}
+
+#[inline]
+fn hash_of_v2(view: &View) -> (usize, u64) {
+    let h = hash_of_raw(view);
+    let idx = ((h ^ (h >> 31)) as usize) & (SLOTS_V2 - 1);
     (idx, h)
 }
 
 /// The words of `view` if this thread has them and the entry was not freed since.
 #[inline]
 pub(super) fn get(view: &View) -> Option<[u32; 2]> {
+    if victory_vulkan::command::record_slim_v2::enabled() {
+        return MEMO_V2.with(|m| {
+            // SAFETY: thread-local, non-reentrant pure POD comparison and atomic load.
+            let table = unsafe { (*m.get()).as_deref() }?;
+            let (idx, tag) = hash_of_v2(view);
+            let s = table[idx].as_ref()?;
+            (s.tag == tag && s.view == *view && super::entry_frees(s.words[0]) == s.frees).then_some(s.words)
+        });
+    }
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant pure POD comparison and atomic load.
         let table = unsafe { (*m.get()).as_deref() }?;
@@ -100,6 +130,16 @@ pub(super) fn get(view: &View) -> Option<[u32; 2]> {
 /// Remember `view` as `words`, read while `frees` was the entry's count (under the table lock).
 #[inline]
 pub(super) fn put(view: View, words: [u32; 2], frees: u32) {
+    if victory_vulkan::command::record_slim_v2::enabled() {
+        let (at, tag) = hash_of_v2(&view);
+        MEMO_V2.with(|m| {
+            // SAFETY: thread-local, non-reentrant write; `alloc_table_v2` completes before mutating the slot.
+            let slot = unsafe { &mut *m.get() };
+            let table = slot.get_or_insert_with(alloc_table_v2);
+            table[at] = Some(Slot { tag, view, words, frees });
+        });
+        return;
+    }
     let (at, tag) = hash_of(&view);
     MEMO.with(|m| {
         // SAFETY: thread-local, non-reentrant write; `alloc_table` completes before mutating the slot.

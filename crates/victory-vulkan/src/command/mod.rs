@@ -79,6 +79,7 @@ pub(crate) mod barrier_plan_blood;
 pub(crate) mod record_fast_blood;
 pub mod barrier_tight;
 pub mod barrier_tight_v2;
+pub mod record_slim_v2;
 mod same_layout_open;
 pub mod same_layout_v2;
 #[cfg(all(test, target_os = "linux"))]

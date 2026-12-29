@@ -18,7 +18,32 @@ pub(crate) fn shapes() -> Vec<Shape> {
         Shape { name: "8 dispatches", make: || compute(8, 1) },
         Shape { name: "356 dispatches", make: || compute(356, 8) },
         Shape { name: "16 passes", make: || draws(16) },
+        Shape { name: "mixed barriers", make: || mixed_barriers(64) },
     ]
+}
+
+fn mixed_barriers(n: u64) -> Vec<Command> {
+    let point = vk::PipelineBindPoint::COMPUTE;
+    let mut c = Vec::new();
+    for i in 0..n {
+        c.push(bind(point, COMPUTE + (i % 4) * 0x40));
+        c.push(sets(point, 512 * i as u32));
+        c.push(Command::Dispatch { x: 4, y: 4, z: 1 });
+        c.push(Command::Barrier(vec![
+            barrier(SHADING, UAV, SHADING, UAV),
+            Barrier::Image {
+                image: vk::Image::from_raw(500 + i % 4),
+                aspect: vk::ImageAspectFlags::COLOR,
+                from: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                to: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                src: vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+                dst: vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                src_access: vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                dst_access: vk::AccessFlags2::SHADER_SAMPLED_READ,
+            },
+        ]));
+    }
+    c
 }
 
 const MESH: u64 = 0x7f00_0040;

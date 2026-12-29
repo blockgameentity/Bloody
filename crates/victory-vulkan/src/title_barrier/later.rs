@@ -128,6 +128,14 @@ pub(super) enum Event {
     Barrier(u32, u32),
 }
 
+#[derive(Clone, Copy)]
+enum DepEntry {
+    Global(Dep),
+    /// Exact modeled image barrier (`src_exec` column mask for chain preservation).
+    Image(u16),
+    Opaque,
+}
+
 /// By barrier command, for each entry the columns a later barrier orders.
 ///
 /// A plan is made for every list recorded: it and what it is made from stay on the stack for a list
@@ -165,8 +173,22 @@ impl Later {
         starts_batch: impl Fn(usize) -> bool,
         through_null: bool,
     ) -> Option<Later> {
+        Self::plan_full(commands, lowering, keeps, starts_batch, through_null, crate::command::record_slim_v2::enabled())
+    }
+
+    /// [`Self::plan_with`] with explicit `img_preserve` (`VICTORY_RECORD_SLIM_V2`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn plan_full(
+        commands: &[Command],
+        lowering: &mut Lowering,
+        keeps: impl Fn(&Command, usize) -> bool,
+        starts_batch: impl Fn(usize) -> bool,
+        through_null: bool,
+        img_preserve: bool,
+    ) -> Option<Later> {
         let mut events: SmallVec<[Event; 64]> = SmallVec::new();
-        let mut deps: SmallVec<[Option<Dep>; 24]> = SmallVec::new();
+        let mut deps: SmallVec<[DepEntry; 24]> = SmallVec::new();
+        let mut has_img = false;
         let mut null = Null::default();
         for (i, command) in commands.iter().enumerate() {
             let is_barrier = matches!(command, Command::Barrier(_));
@@ -193,7 +215,21 @@ impl Later {
                 if let Command::Barrier(list) = command {
                     if !list.is_empty() {
                         events.push(Event::Barrier(i as u32, deps.len() as u32));
-                        deps.extend(list.iter().map(|b| lowering.global(b)));
+                        for b in list {
+                            if let Some(d) = lowering.global(b) {
+                                deps.push(DepEntry::Global(d));
+                            } else if img_preserve
+                                && let Barrier::Image { src, dst, src_access, dst_access, .. } = *b
+                                && let Some(d) = lower(src, dst, src_access, dst_access)
+                                && d.exact
+                                && d.src_exec != ALL_COLS
+                            {
+                                has_img = true;
+                                deps.push(DepEntry::Image(d.src_exec));
+                            } else {
+                                deps.push(DepEntry::Opaque);
+                            }
+                        }
                     }
                 } else {
                     let is_dispatch = matches!(command, Command::Dispatch { .. } | Command::DispatchIndirect { .. });
@@ -218,7 +254,18 @@ impl Later {
         if deps.is_empty() {
             return None;
         }
-        Some(back(&events, &deps))
+        if has_img {
+            Some(back_with_images(&events, &deps))
+        } else {
+            let opt_deps: SmallVec<[Option<Dep>; 24]> = deps
+                .into_iter()
+                .map(|e| match e {
+                    DepEntry::Global(d) => Some(d),
+                    DepEntry::Image(_) | DepEntry::Opaque => None,
+                })
+                .collect();
+            Some(back(&events, &opt_deps))
+        }
     }
 
     #[inline]
@@ -293,6 +340,84 @@ fn back(events: &[Event], deps: &[Option<Dep>]) -> Later {
             }
         }
         at = from;
+    }
+    out.at.reverse();
+    out
+}
+
+/// Backward pass when the stream holds exact modeled `Barrier::Image` entries:
+/// each image barrier clears only its own `src_exec` columns from `live`
+/// instead of zeroing `live` across disjoint stages.
+fn back_with_images(events: &[Event], deps: &[DepEntry]) -> Later {
+    let mut out = Later { at: SmallVec::new(), cols: SmallVec::from_elem(0, deps.len()) };
+    let (mut covers, mut live) = ([Cover::default(); COLS], 0u16);
+    let mut preserved = 0u64;
+    let (mut at, mut end) = (events.len(), deps.len());
+    while at > 0 {
+        if let Event::Work(cols, _) = events[at - 1] {
+            live &= !cols;
+            at -= 1;
+            continue;
+        }
+        let from = events[..at].iter().rposition(|e| matches!(e, Event::Work(_, true))).map_or(0, |i| i + 1);
+        let (group_end, mut outer) = (end, live);
+        for event in events[from..at].iter().rev() {
+            match *event {
+                Event::Work(cols, _) => outer &= !cols,
+                Event::Barrier(command, first) => {
+                    out.at.push((command, first));
+                    for (entry, cols) in deps[first as usize..end].iter().zip(&mut out.cols[first as usize..]) {
+                        let DepEntry::Global(d) = *entry else { continue };
+                        if !d.exact { continue; }
+                        *cols = each(outer & d.dst_exec).filter(|&c| covers[c].holds(&d, c)).fold(0, |a, c| a | 1 << c);
+                    }
+                    end = first as usize;
+                }
+            }
+        }
+        let mut upto = group_end;
+        for event in events[from..at].iter().rev() {
+            match *event {
+                Event::Work(cols, _) => live &= !cols,
+                Event::Barrier(_, first) => {
+                    for entry in &deps[first as usize..upto] {
+                        let DepEntry::Global(d) = *entry else { continue };
+                        for c in each(d.dst_exec) {
+                            if live & 1 << c == 0 || !covers[c].holds(&d, c) {
+                                covers[c] = Cover { src: d.src_exec, writes: d.writes, vis: d.vis };
+                            }
+                        }
+                        live |= d.dst_exec;
+                    }
+                    upto = first as usize;
+                }
+            }
+        }
+        for entry in &deps[end..group_end] {
+            match *entry {
+                DepEntry::Global(d) if d.exact => {
+                    for c in each(live & d.src_exec) {
+                        covers[c].src &= d.src_exec;
+                        covers[c].writes &= d.writes;
+                    }
+                }
+                DepEntry::Image(src_exec) => {
+                    let kept = live & !src_exec;
+                    if kept != 0 {
+                        preserved += 1;
+                    }
+                    live = kept;
+                }
+                DepEntry::Global(_) | DepEntry::Opaque => {
+                    live = 0;
+                    break;
+                }
+            }
+        }
+        at = from;
+    }
+    if preserved != 0 {
+        crate::command::record_slim_v2::note_later_img_preserved(preserved);
     }
     out.at.reverse();
     out

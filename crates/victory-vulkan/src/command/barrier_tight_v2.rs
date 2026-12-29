@@ -235,7 +235,7 @@ fn strictly_scoped_access(stages: S, access: A) -> Option<A> {
 /// `enhanced.rs`) failed to match `SHADER_STORAGE_WRITE` (from
 /// `indirect_clamp::POST`).
 #[inline]
-fn covering_access_for_merge(a: A, b: A) -> Option<A> {
+fn covering_access_for_merge(a: A, b: A, slim_v2: bool) -> Option<A> {
     if a == b {
         return Some(a);
     }
@@ -253,6 +253,20 @@ fn covering_access_for_merge(a: A, b: A) -> Option<A> {
     }
     if eb.contains(ea) && (b == A::SHADER_WRITE && a == A::SHADER_STORAGE_WRITE) {
         return Some(b);
+    }
+    if slim_v2 {
+        let is_sub_read = |x: A| {
+            !x.is_empty()
+                && (x & !(A::SHADER_SAMPLED_READ | A::SHADER_STORAGE_READ)).is_empty()
+        };
+        if a == A::SHADER_READ && is_sub_read(b) {
+            super::record_slim_v2::note_mem_read_merged(1);
+            return Some(a);
+        }
+        if b == A::SHADER_READ && is_sub_read(a) {
+            super::record_slim_v2::note_mem_read_merged(1);
+            return Some(b);
+        }
     }
     None
 }
@@ -308,7 +322,11 @@ fn can_merge_other_side(
 }
 
 #[inline]
-fn try_merge_pair(a: vk::MemoryBarrier2<'_>, b: vk::MemoryBarrier2<'_>) -> Option<vk::MemoryBarrier2<'static>> {
+fn try_merge_pair(
+    a: vk::MemoryBarrier2<'_>,
+    b: vk::MemoryBarrier2<'_>,
+    slim_v2: bool,
+) -> Option<vk::MemoryBarrier2<'static>> {
     if !a.p_next.is_null() || !b.p_next.is_null() {
         return None;
     }
@@ -316,7 +334,7 @@ fn try_merge_pair(a: vk::MemoryBarrier2<'_>, b: vk::MemoryBarrier2<'_>) -> Optio
     // vs `SHADER_STORAGE_WRITE` so `indirect_clamp::POST` merges with `enhanced.rs`
     // `CS -> CS` barriers!).
     if a.src_stage_mask == b.src_stage_mask
-        && let Some(src_a) = covering_access_for_merge(a.src_access_mask, b.src_access_mask)
+        && let Some(src_a) = covering_access_for_merge(a.src_access_mask, b.src_access_mask, slim_v2)
         && can_merge_other_side(a.dst_stage_mask, a.dst_access_mask, b.dst_stage_mask, b.dst_access_mask)
     {
         return Some(
@@ -329,7 +347,7 @@ fn try_merge_pair(a: vk::MemoryBarrier2<'_>, b: vk::MemoryBarrier2<'_>) -> Optio
     }
     // Symmetric same-destination merge.
     if a.dst_stage_mask == b.dst_stage_mask
-        && let Some(dst_a) = covering_access_for_merge(a.dst_access_mask, b.dst_access_mask)
+        && let Some(dst_a) = covering_access_for_merge(a.dst_access_mask, b.dst_access_mask, slim_v2)
         && can_merge_other_side(a.src_stage_mask, a.src_access_mask, b.src_stage_mask, b.src_access_mask)
     {
         return Some(
@@ -346,12 +364,20 @@ fn try_merge_pair(a: vk::MemoryBarrier2<'_>, b: vk::MemoryBarrier2<'_>) -> Optio
 /// V2 exact-safe same-source / same-destination `MemoryBarrier2` merge.
 /// Handles:
 /// - `SHADER_WRITE` vs `SHADER_STORAGE_WRITE` (`enhanced.rs` + `indirect_clamp::POST`).
+/// - Under `VICTORY_RECORD_SLIM_V2=1`: `SHADER_READ` vs `SHADER_SAMPLED_READ` / `SHADER_STORAGE_READ`.
 /// - Shared `DRAW_INDIRECT` stage with identical `INDIRECT_COMMAND_READ`
 ///   (`guards_indirect` widening across title write barriers).
 ///
 /// Returns count merged.
 pub(crate) fn merge_memory_same_side_v2(
     memory: &mut SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
+) -> usize {
+    merge_memory_same_side_v2_with(memory, super::record_slim_v2::enabled())
+}
+
+pub(crate) fn merge_memory_same_side_v2_with(
+    memory: &mut SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
+    slim_v2: bool,
 ) -> usize {
     if memory.len() < 2 {
         return 0;
@@ -361,7 +387,7 @@ pub(crate) fn merge_memory_same_side_v2(
     while i < memory.len() {
         let mut j = i + 1;
         while j < memory.len() {
-            if let Some(merged) = try_merge_pair(memory[i], memory[j]) {
+            if let Some(merged) = try_merge_pair(memory[i], memory[j], slim_v2) {
                 memory[i] = merged;
                 let _ = memory.remove(j);
             } else {

@@ -105,3 +105,58 @@ fn bench_shared_counter() {
         crate::list::table_cache::bump_range(slot(mem, k), slot(mem, k) + 32);
     });
 }
+
+#[test]
+#[ignore = "timing: placed_shape and slot_res_of_record on five threads"]
+fn bench_descriptor_slim_v2() {
+    let _serial = crate::test_serial::lock();
+    let buf = crate::resource::test_buffer(0x10000);
+    let mut mem = vec![0u8; 64 * 32];
+    let base = (mem.as_mut_ptr() as u64 + 31) & !31;
+    let mut srv_words = Vec::new();
+    for k in 0..32u32 {
+        let at = base + u64::from(k) * 32;
+        let desc = [0u32, 0, 0, 0, k, 1, 0, 0, 0, 0];
+        create_srv(std::ptr::null(), buf, &desc, at);
+        srv_words.push(record_at(at).unwrap());
+    }
+    let (res, desc) = placed(0, 0);
+    let at = base + 32 * 32;
+    create_placed_srv(std::ptr::null(), &res, &desc, at);
+    let placed_w = record_at(at).unwrap();
+    let (shape_id, _) = placed_record(placed_w).unwrap();
+
+    println!("DESCRIPTOR slim_v2={}", victory_vulkan::command::record_slim_v2::enabled());
+    let bench_5t = |name: &str, f: &(dyn Fn(usize) + Sync)| {
+        let worst = std::thread::scope(|s| {
+            (0..5)
+                .map(|_| {
+                    s.spawn(move || {
+                        for k in 0..2_000usize {
+                            f(k);
+                        }
+                        let t = std::time::Instant::now();
+                        for k in 0..N as usize {
+                            f(k);
+                        }
+                        t.elapsed()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .max()
+                .unwrap()
+        });
+        println!("{name:34} {:8.0} ns/call", worst.as_nanos() as f64 / f64::from(N));
+    };
+    bench_5t("placed_shape (5t)", &|_| {
+        std::hint::black_box(placed_shape(shape_id));
+    });
+    bench_5t("slot_res placed (5t)", &|_| {
+        std::hint::black_box(crate::descriptor::live::slot_res_of_record(placed_w));
+    });
+    bench_5t("slot_res kind0 (5t)", &|k| {
+        std::hint::black_box(crate::descriptor::live::slot_res_of_record(srv_words[k & 31]));
+    });
+}

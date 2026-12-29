@@ -209,10 +209,25 @@ pub(crate) fn placed_record(words: [u32; 3]) -> Option<(u32, u64)> {
     Some(((payload >> PLACED_ADDRESS_BITS) as u32, payload & ((1 << PLACED_ADDRESS_BITS) - 1)))
 }
 
+#[path = "placed_shape_cache.rs"]
+pub(super) mod placed_shape_cache;
+
 /// A placed view shape as [`placed_of`](Views::placed_of) builds its view with address 0: whether it is
 /// unordered access, the resource description words and the view words. Shapes are only ever appended and
 /// never change, so a caller may keep the answer for good (one read lock of the table, on a first sight).
+#[inline]
 pub(crate) fn placed_shape(shape: u32) -> Option<(bool, [u32; 14], [u32; 16])> {
+    if victory_vulkan::command::record_slim_v2::enabled() {
+        if let Some(hit) = placed_shape_cache::get(shape) {
+            return Some(hit);
+        }
+        let data = views_read().placed_of_shape(shape, 0).and_then(|v| match v {
+            View::Placed(unordered, res, desc) => Some((unordered, res, desc)),
+            _ => None,
+        })?;
+        placed_shape_cache::put(shape, data);
+        return Some(data);
+    }
     match views_read().placed_of_shape(shape, 0)? {
         View::Placed(unordered, res, desc) => Some((unordered, res, desc)),
         _ => None,

@@ -72,6 +72,9 @@ pub(crate) fn barrier_keep_state() -> bool {
     if let Some(on) = get(Live::BarrierKeepState) {
         return on;
     }
+    if super::record_slim_v2::enabled() {
+        return true;
+    }
     // 0 = uninitialized, 1 = disabled, 2 = enabled.
     static ON: AtomicU8 = AtomicU8::new(0);
     match ON.load(Relaxed) {
