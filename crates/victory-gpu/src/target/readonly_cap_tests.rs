@@ -102,6 +102,13 @@ fn safety_predicate_rejects_every_unsafe_class() {
         "residency.readonly_cap_skip_not_quiet",
         "residency.readonly_cap_skip_released",
         "residency.readonly_cap_skip_young",
+        "mem_budget_v2.readonly_cap_bytes",
+        "mem_budget_v2.readonly_live_bytes",
+        "mem_budget_v2.readonly_freed_bytes",
+        "mem_budget_v2.readonly_evicted",
+        "mem_budget_v2.readonly_reopened",
+        "mem_budget_v2.readonly_reopen_pct",
+        "mem_budget_v2.readonly_thrash_events",
     ] {
         assert!(out.iter().any(|(k, _)| k == name), "missing counter {name}");
     }
@@ -200,13 +207,14 @@ fn thrash_guard_pins_first_holds_cap_then_raises_on_sustained_thrash_and_decays(
         }
     );
 
-    // After backoff expires, the next window is clean (stale-batch reopens were ignored).
+    // After backoff expires, the guard keeps reporting the recent thrash reopen %
+    // (50%) so `effective_min_age` does not snap back to 120 frames until quiet sweeps pass.
     let f2 = 1064 + BACKOFF_BASE_FRAMES;
     assert_eq!(
         tg.evaluate(f2, base, max_cap, budget),
         SweepDecision::Allow {
             effective_cap_bytes: base,
-            reopen_pct: 0,
+            reopen_pct: 50,
         }
     );
 
@@ -229,23 +237,24 @@ fn thrash_guard_pins_first_holds_cap_then_raises_on_sustained_thrash_and_decays(
         }
     );
 
-    // After backoff expires, cold unreferenced evictions (0% reopen) are allowed and eventually decay cap.
+    // After backoff expires, cold unreferenced evictions (0% reopen) keep the conservative
+    // reopen % floor until `QUIET_SWEEPS_TO_DECAY` quiet windows clear `consecutive_thrash`.
     let mut frame = f2 + 64 + BACKOFF_BASE_FRAMES * 2;
     for step in 0..QUIET_SWEEPS_TO_DECAY {
         for k in 0..20 {
             tg.note_evicted(0xB000 + step as usize * 100 + k, frame);
         }
         let d_ok = tg.evaluate(frame + 64, base, max_cap, budget);
-        let expected_cap = if step + 1 == QUIET_SWEEPS_TO_DECAY {
-            base
+        let (expected_cap, expected_pct) = if step + 1 == QUIET_SWEEPS_TO_DECAY {
+            (base, 0)
         } else {
-            base + CAP_STEP_BYTES
+            (base + CAP_STEP_BYTES, 50)
         };
         assert_eq!(
             d_ok,
             SweepDecision::Allow {
                 effective_cap_bytes: expected_cap,
-                reopen_pct: 0,
+                reopen_pct: expected_pct,
             }
         );
         frame += 128;

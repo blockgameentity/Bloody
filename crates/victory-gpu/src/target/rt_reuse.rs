@@ -31,8 +31,10 @@ use super::{DESCRIPTIONS, TARGETS, UPLOADED};
 
 /// Minimum frames between cold RT sweeps.
 const SWEEP_EVERY_FRAMES: u64 = 64;
-/// Maximum cold RTs retired per sweep to keep frame pacing flat.
-pub(super) const MAX_RECLAIM_PER_SWEEP: usize = 16;
+/// Maximum pre-world cold RTs retired per sweep (drains splash/menu 4K buffers quickly).
+pub(super) const MAX_RECLAIM_PRE_WORLD_PER_SWEEP: usize = 32;
+/// Maximum in-world cold transient RTs retired per sweep (keeps frame pacing flat).
+pub(super) const MAX_RECLAIM_STEADY_PER_SWEEP: usize = 16;
 /// Minimum allocation size (bytes) eligible for cold RT reclamation.
 /// Keeps small BRDF LUTs, SH probes, and exposure buffers pinned forever.
 pub(super) const MIN_RT_BYTES: u64 = 1 << 20;
@@ -189,7 +191,6 @@ impl PoolLedger {
         self.completed_reused
     }
 
-    #[cfg(test)]
     pub(super) fn completed_reused_bytes(&self) -> u64 {
         self.completed_reused_bytes
     }
@@ -263,12 +264,14 @@ pub(super) fn classify_candidate(
     None
 }
 
-/// Picks up to `max_evict` victims largest-first (pre-world before steady-cold).
-pub(super) fn pick_victims(
+/// Picks up to `max_pre_world` pre-world victims and up to `max_steady`
+/// steady-cold victims, largest-first within each tier.
+pub(super) fn pick_victims_split(
     mut candidates: Vec<(RtProbe, EvictReason)>,
-    max_evict: usize,
+    max_pre_world: usize,
+    max_steady: usize,
 ) -> Vec<(RtProbe, EvictReason)> {
-    if max_evict == 0 || candidates.is_empty() {
+    if (max_pre_world == 0 && max_steady == 0) || candidates.is_empty() {
         return Vec::new();
     }
     candidates.sort_unstable_by(|(a, ra), (b, rb)| {
@@ -279,8 +282,52 @@ pub(super) fn pick_victims(
             .then_with(|| a.last_used_frame.cmp(&b.last_used_frame))
             .then_with(|| a.key.cmp(&b.key))
     });
-    candidates.truncate(max_evict);
-    candidates
+    let mut pre = 0usize;
+    let mut steady = 0usize;
+    let mut out = Vec::with_capacity(max_pre_world.saturating_add(max_steady));
+    for item in candidates {
+        match item.1 {
+            EvictReason::PreWorld if pre < max_pre_world => {
+                pre += 1;
+                out.push(item);
+            }
+            EvictReason::SteadyCold if steady < max_steady => {
+                steady += 1;
+                out.push(item);
+            }
+            _ => {}
+        }
+        if pre >= max_pre_world && steady >= max_steady {
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(super) fn pick_victims(
+    candidates: Vec<(RtProbe, EvictReason)>,
+    max_evict: usize,
+) -> Vec<(RtProbe, EvictReason)> {
+    let mut sorted = pick_victims_split(candidates, max_evict, max_evict);
+    sorted.truncate(max_evict);
+    sorted
+}
+
+/// Reads exact VRAM totals from `victory_vulkan::vram_ledger`.
+pub(super) fn vram_ledger_snapshot() -> (u64, u64, u64) {
+    let mut total = 0u64;
+    let mut image_block = 0u64;
+    let mut over_6gib = 0u64;
+    for (name, v) in victory_vulkan::vram_ledger::fields() {
+        match name.as_str() {
+            "vram_alloc.total.bytes" => total = v,
+            "vram_alloc.image_block.bytes" => image_block = v,
+            "vram_alloc.over_6gib_bytes" => over_6gib = v,
+            _ => {}
+        }
+    }
+    (total, image_block, over_6gib)
 }
 
 fn completed_timelines() -> (u64, u64) {
@@ -301,6 +348,7 @@ static FREED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECREATED_PINNED: AtomicU64 = AtomicU64::new(0);
 static PENDING_FENCE: AtomicU64 = AtomicU64::new(0);
 static FENCE_COMPLETED_REUSED: AtomicU64 = AtomicU64::new(0);
+static FENCE_COMPLETED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SKIP_UPLOADED: AtomicU64 = AtomicU64::new(0);
 static SKIP_SHARED: AtomicU64 = AtomicU64::new(0);
 static SKIP_SMALL_OR_SHAPED: AtomicU64 = AtomicU64::new(0);
@@ -310,14 +358,23 @@ static SKIP_PROTECTED: AtomicU64 = AtomicU64::new(0);
 static SKIP_RACED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
+    let retired = FREED_BYTES.load(Relaxed);
+    let completed_bytes = FENCE_COMPLETED_BYTES.load(Relaxed);
+    let pending = PENDING_FENCE.load(Relaxed);
+    let pinned = RECREATED_PINNED.load(Relaxed);
+    let (ledger_total, ledger_images, ledger_over_6g) = vram_ledger_snapshot();
     out.push(("rt_reuse.enabled".into(), u64::from(crate::pipeline::cold_evict::mem_budget_v2())));
     out.push(("rt_reuse.sweeps".into(), SWEEPS.load(Relaxed)));
     out.push(("rt_reuse.evicted_pre_world".into(), EVICTED_PRE_WORLD.load(Relaxed)));
     out.push(("rt_reuse.evicted_cold_steady".into(), EVICTED_COLD_STEADY.load(Relaxed)));
-    out.push(("rt_reuse.freed_bytes".into(), FREED_BYTES.load(Relaxed)));
-    out.push(("rt_reuse.recreated_pinned".into(), RECREATED_PINNED.load(Relaxed)));
-    out.push(("rt_reuse.pending_fence_retire".into(), PENDING_FENCE.load(Relaxed)));
+    out.push(("rt_reuse.freed_bytes".into(), retired));
+    out.push(("rt_reuse.retired_bytes".into(), retired));
+    out.push(("rt_reuse.fence_completed_bytes".into(), completed_bytes));
+    out.push(("rt_reuse.recreated_pinned".into(), pinned));
+    out.push(("rt_reuse.pending_fence_retire".into(), pending));
     out.push(("rt_reuse.fence_completed_reused".into(), FENCE_COMPLETED_REUSED.load(Relaxed)));
+    out.push(("rt_reuse.vram_ledger_total_bytes".into(), ledger_total));
+    out.push(("rt_reuse.vram_ledger_image_block_bytes".into(), ledger_images));
     out.push(("rt_reuse.skip_uploaded".into(), SKIP_UPLOADED.load(Relaxed)));
     out.push(("rt_reuse.skip_shared".into(), SKIP_SHARED.load(Relaxed)));
     out.push(("rt_reuse.skip_small_or_shaped".into(), SKIP_SMALL_OR_SHAPED.load(Relaxed)));
@@ -325,6 +382,13 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("rt_reuse.skip_pinned".into(), SKIP_PINNED.load(Relaxed)));
     out.push(("rt_reuse.skip_protected".into(), SKIP_PROTECTED.load(Relaxed)));
     out.push(("rt_reuse.skip_raced".into(), SKIP_RACED.load(Relaxed)));
+    out.push(("mem_budget_v2.rt_retired_bytes".into(), retired));
+    out.push(("mem_budget_v2.rt_fence_completed_bytes".into(), completed_bytes));
+    out.push(("mem_budget_v2.rt_pending_fence".into(), pending));
+    out.push(("mem_budget_v2.rt_recreated_pinned".into(), pinned));
+    out.push(("mem_budget_v2.vram_ledger_total_bytes".into(), ledger_total));
+    out.push(("mem_budget_v2.vram_ledger_image_block_bytes".into(), ledger_images));
+    out.push(("mem_budget_v2.vram_ledger_over_6gib_bytes".into(), ledger_over_6g));
 }
 
 /// Runs a periodic fence-synchronized cold RT reclamation sweep when
@@ -392,6 +456,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
         ledger.advance_fences(done_gfx, done_compute);
         PENDING_FENCE.store(ledger.pending_len() as u64, Relaxed);
         FENCE_COMPLETED_REUSED.store(ledger.completed_reused(), Relaxed);
+        FENCE_COMPLETED_BYTES.store(ledger.completed_reused_bytes(), Relaxed);
 
         for (key, raw, tracked_refs, last_used_frame, shape, is_2d, array_layers, mip_levels, has_uav_twin) in snapshot {
             let idle_ms = ledger.idle_elapsed_ms(key, last_used_frame, now_ms);
@@ -432,7 +497,11 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     SKIP_PINNED.store(skips.pinned, Relaxed);
     SKIP_PROTECTED.store(skips.protected, Relaxed);
 
-    let victims = pick_victims(candidates, MAX_RECLAIM_PER_SWEEP);
+    let victims = pick_victims_split(
+        candidates,
+        MAX_RECLAIM_PRE_WORLD_PER_SWEEP,
+        MAX_RECLAIM_STEADY_PER_SWEEP,
+    );
     if victims.is_empty() {
         return (0, 0);
     }
@@ -442,19 +511,23 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     let mut retired_records = Vec::with_capacity(victims.len());
     for (v, reason) in victims {
         let still_ok = !UPLOADED.contains(v.key)
+            && !super::super::mapped::is_mapped(v.key)
+            && super::super::prep::quiet(v.key)
             && !super::super::made::copied::must_stay(v.key)
             && TARGETS
                 .with_ref(v.key, |t| {
                     t.last_used_frame.load(Relaxed) == v.last_used_frame
                         && Arc::strong_count(&t._tracked) == 1
+                        && t.depth_uav_twin.is_none()
+                        && t.stencil_uav_twin.is_none()
                 })
                 .unwrap_or(false);
         if !still_ok {
             SKIP_RACED.fetch_add(1, Relaxed);
             continue;
         }
-        let (due_gfx, due_compute) = crate::remap::retire_due();
         super::super::made::retire(v.key);
+        let (due_gfx, due_compute) = crate::remap::retire_due();
         retired_records.push((v.key, v.shape, due_gfx, due_compute));
         retired += 1;
         freed = freed.saturating_add(v.shape.alloc_bytes);

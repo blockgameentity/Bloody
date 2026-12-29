@@ -225,6 +225,25 @@ fn pick_victims_prefers_pre_world_then_largest_and_caps_batch() {
 }
 
 #[test]
+fn pick_victims_split_drains_pre_world_faster_while_capping_steady() {
+    let mut c = Vec::new();
+    for i in 0..40 {
+        c.push((probe(100 + i, 2000, (10 + i as u64) << 20), EvictReason::PreWorld));
+    }
+    for i in 0..25 {
+        c.push((probe(200 + i, 10_400, (20 + i as u64) << 20), EvictReason::SteadyCold));
+    }
+    let picked = pick_victims_split(c, MAX_RECLAIM_PRE_WORLD_PER_SWEEP, MAX_RECLAIM_STEADY_PER_SWEEP);
+    let pre: Vec<_> = picked.iter().filter(|(_, r)| *r == EvictReason::PreWorld).collect();
+    let steady: Vec<_> = picked.iter().filter(|(_, r)| *r == EvictReason::SteadyCold).collect();
+    assert_eq!(pre.len(), MAX_RECLAIM_PRE_WORLD_PER_SWEEP);
+    assert_eq!(steady.len(), MAX_RECLAIM_STEADY_PER_SWEEP);
+    // Largest-first within each tier.
+    assert_eq!(pre[0].0.key, 139);
+    assert_eq!(steady[0].0.key, 224);
+}
+
+#[test]
 fn counters_report_expected_rt_reuse_names() {
     let mut out = Vec::new();
     fields(&mut out);
@@ -234,9 +253,13 @@ fn counters_report_expected_rt_reuse_names() {
         "rt_reuse.evicted_pre_world",
         "rt_reuse.evicted_cold_steady",
         "rt_reuse.freed_bytes",
+        "rt_reuse.retired_bytes",
+        "rt_reuse.fence_completed_bytes",
         "rt_reuse.recreated_pinned",
         "rt_reuse.pending_fence_retire",
         "rt_reuse.fence_completed_reused",
+        "rt_reuse.vram_ledger_total_bytes",
+        "rt_reuse.vram_ledger_image_block_bytes",
         "rt_reuse.skip_uploaded",
         "rt_reuse.skip_shared",
         "rt_reuse.skip_small_or_shaped",
@@ -244,6 +267,13 @@ fn counters_report_expected_rt_reuse_names() {
         "rt_reuse.skip_pinned",
         "rt_reuse.skip_protected",
         "rt_reuse.skip_raced",
+        "mem_budget_v2.rt_retired_bytes",
+        "mem_budget_v2.rt_fence_completed_bytes",
+        "mem_budget_v2.rt_pending_fence",
+        "mem_budget_v2.rt_recreated_pinned",
+        "mem_budget_v2.vram_ledger_total_bytes",
+        "mem_budget_v2.vram_ledger_image_block_bytes",
+        "mem_budget_v2.vram_ledger_over_6gib_bytes",
     ] {
         assert!(out.iter().any(|(k, _)| k == name), "missing counter {name}");
     }

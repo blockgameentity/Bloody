@@ -5,9 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use super::*;
 
 /// Tighter defaults when `VICTORY_MEM_BUDGET_V2=1` and user has not overridden env vars.
-pub(super) const V2_DEFAULT_CAP_MIB: u64 = 2048;
-pub(super) const V2_DEFAULT_MAX_CAP_MIB: u64 = 2560;
-pub(super) const V2_DEFAULT_MIN_AGE_FRAMES: u64 = 300;
+/// Tuned from `r200-w6-rt-all-v2`: `2048/2560 MiB` with `300f` age thrashed at 34-44% reopen
+/// (613/933 reopened) because the live bindless set is ~2.8-3.0 GiB. `2816/3584 MiB` with
+/// `450f` age reclaims genuinely idle textures while avoiding reopen storms and hole growth.
+pub(super) const V2_DEFAULT_CAP_MIB: u64 = 2816;
+pub(super) const V2_DEFAULT_MAX_CAP_MIB: u64 = 3584;
+pub(super) const V2_DEFAULT_MIN_AGE_FRAMES: u64 = 450;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Settings {

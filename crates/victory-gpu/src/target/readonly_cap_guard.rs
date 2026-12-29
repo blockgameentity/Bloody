@@ -46,6 +46,7 @@ pub(super) struct ThrashGuard {
     last_cap_bump_frame: u64,
     backoff_until_frame: u64,
     consecutive_thrash: u32,
+    last_thrash_reopen_pct: u64,
     quiet_sweeps: u32,
     thrash_events: u64,
     reopened_total: u64,
@@ -170,6 +171,7 @@ impl ThrashGuard {
             }
             let backoff = BACKOFF_BASE_FRAMES << self.consecutive_thrash.saturating_sub(1).min(3);
             self.backoff_until_frame = frame.saturating_add(backoff);
+            self.last_thrash_reopen_pct = reopen_pct;
             self.window_evicted = 0;
             self.window_reopened = 0;
             self.window_start_frame = frame;
@@ -190,6 +192,7 @@ impl ThrashGuard {
             if self.quiet_sweeps >= QUIET_SWEEPS_TO_DECAY {
                 self.quiet_sweeps = 0;
                 self.consecutive_thrash = 0;
+                self.last_thrash_reopen_pct = 0;
                 self.effective_cap_bytes = self
                     .effective_cap_bytes
                     .saturating_sub(CAP_DECAY_BYTES)
@@ -197,9 +200,17 @@ impl ThrashGuard {
             }
         }
 
+        // Preserve the recent thrash reopen % across the backoff reset so the
+        // first sweep after backoff expires does not snap `effective_min_age`
+        // down to 120 frames and immediately trigger another reopen storm.
+        let effective_reopen_pct = if self.consecutive_thrash > 0 {
+            reopen_pct.max(self.last_thrash_reopen_pct)
+        } else {
+            reopen_pct
+        };
         SweepDecision::Allow {
             effective_cap_bytes: self.effective_cap_bytes,
-            reopen_pct,
+            reopen_pct: effective_reopen_pct,
         }
     }
 }

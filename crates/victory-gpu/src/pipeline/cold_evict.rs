@@ -132,30 +132,28 @@ fn fields(out: &mut Vec<(String, u64)>) {
 }
 
 /// `VICTORY_PIPELINE_KEEP_USED` (default on; `=0` = a used graphics pipeline that idles is dropped too;
-/// under `VICTORY_MEM_BUDGET_V2=1`, defaults off unless explicitly set non-`0`). Dropping one loses the
-/// draws of its next use while it is reloaded from the binary store. Used compute pipelines always stay.
+/// under `VICTORY_MEM_BUDGET_V2=1`, stays on unless `VICTORY_MEM_BUDGET_V2_EVICT_PIPELINES=1` is also set).
+/// Dropping one risks NVIDIA `[vkrt] Analysis` UAF (`linked/evict.rs:36`) and loses draws while reloading.
 pub(super) fn keep_used() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let raw = std::env::var("VICTORY_PIPELINE_KEEP_USED").ok();
-        budget_v2::keep_used_from(raw.as_deref(), budget_v2::enabled())
+        budget_v2::keep_used_from(
+            raw.as_deref(),
+            budget_v2::enabled(),
+            budget_v2::evict_pipelines_enabled(),
+        )
     })
 }
 
 #[inline]
 pub(super) fn evict_frames_from(raw: Option<&str>) -> u64 {
-    match raw.map(str::trim) {
-        None | Some("") => DEFAULT_EVICT_FRAMES,
-        Some(v) => v.parse::<u64>().unwrap_or(DEFAULT_EVICT_FRAMES),
-    }
+    env_u64_from(raw, DEFAULT_EVICT_FRAMES)
 }
 
 #[inline]
 fn env_u64_from(raw: Option<&str>, default: u64) -> u64 {
-    match raw.map(str::trim) {
-        None | Some("") => default,
-        Some(v) => v.parse::<u64>().unwrap_or(default),
-    }
+    raw.map(str::trim).filter(|s| !s.is_empty()).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 /// `VICTORY_PIPELINE_COLD_EVICT_FRAMES` (default `600`, `0` disables; `300` restores Wave 20-D).
@@ -376,6 +374,7 @@ impl Policy {
         }
         if ever_bound
             && budget_v2::enabled()
+            && budget_v2::evict_pipelines_enabled()
             && budget_v2::is_boot_only_cold(self, last_frame, last_ms, reload_count)
         {
             return true;
@@ -557,7 +556,12 @@ fn sweep(now_frame: u64) {
     );
     let policy = if budget_v2::enabled() {
         budget_v2::note_sweep();
-        budget_v2::apply_policy(policy)
+        if budget_v2::evict_pipelines_enabled() {
+            budget_v2::apply_policy(policy)
+        } else {
+            budget_v2::note_pipeline_evict_blocked();
+            policy
+        }
     } else {
         policy
     };

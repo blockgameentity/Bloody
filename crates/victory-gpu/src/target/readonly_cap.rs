@@ -224,6 +224,14 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("residency.readonly_cap_skip_young".into(), SKIP_YOUNG.load(Relaxed)));
     out.push(("residency.readonly_cap_pinned_skipped".into(), SKIP_PINNED.load(Relaxed)));
     out.push(("residency.readonly_cap_skip_tiny".into(), SKIP_TINY.load(Relaxed)));
+    let eff_cap = if eff != 0 { eff } else { s.cap_bytes };
+    out.push(("mem_budget_v2.readonly_cap_bytes".into(), eff_cap));
+    out.push(("mem_budget_v2.readonly_live_bytes".into(), LIVE_READONLY_BYTES.load(Relaxed)));
+    out.push(("mem_budget_v2.readonly_freed_bytes".into(), FREED_BYTES_TOTAL.load(Relaxed)));
+    out.push(("mem_budget_v2.readonly_evicted".into(), EVICTED_TOTAL.load(Relaxed)));
+    out.push(("mem_budget_v2.readonly_reopened".into(), REOPENED_TOTAL.load(Relaxed)));
+    out.push(("mem_budget_v2.readonly_reopen_pct".into(), LAST_REOPEN_PCT.load(Relaxed)));
+    out.push(("mem_budget_v2.readonly_thrash_events".into(), THRASH_EVENTS_TOTAL.load(Relaxed)));
     rt_reuse::fields(out);
 }
 
