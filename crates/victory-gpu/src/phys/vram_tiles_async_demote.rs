@@ -131,10 +131,10 @@ pub(super) fn needs_readback(
     born: [u64; 2],
     issued: [u64; 2],
 ) -> bool {
-    if policy == DemotePolicy::Written || punched {
+    if policy == DemotePolicy::Written || punched || wrote {
         return true;
     }
-    if async_demote && !wrote && no_submit_since_born(born, issued) {
+    if async_demote && no_submit_since_born(born, issued) {
         return false;
     }
     policy != DemotePolicy::HostViewed && (gpu_writable || prot_none || any_pool_writable)
@@ -151,10 +151,10 @@ pub(super) fn must_readback_tile(
 ) -> bool {
     use std::sync::atomic::Ordering::SeqCst;
     let on = enabled();
-    if policy == DemotePolicy::Written || tile.punched.load(SeqCst) {
+    if policy == DemotePolicy::Written || tile.punched.load(SeqCst) || tile.wrote.load(SeqCst) {
         return true;
     }
-    if on && !tile.wrote.load(SeqCst) && no_submit_since_born(tile.born, crate::devmem::issued()) {
+    if on && no_submit_since_born(tile.born, crate::devmem::issued()) {
         UNBORN_SKIPS.fetch_add(1, Relaxed);
         return false;
     }
