@@ -21,8 +21,9 @@ pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
             );
         }
     }
-    if crate::taint::skip_draw(this as usize) {
-        return;
+    if crate::taint::skip_draw(this as usize) { return; }
+    if super::dispatch_lean::fast_v3::enabled() {
+        return super::dispatch_lean::fast_v3::draw(this, vertices, instances, first, first_instance);
     }
     super::state::flush_roots(this, false);
     repair_pending_bind(this);
@@ -32,15 +33,7 @@ pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         crate::phys::vram_shadow::audit::on_draw(this as usize, "draw");
     }
     super::note_policy_draw(this);
-    record(
-        this,
-        Command::Draw {
-            vertex_count: vertices,
-            instance_count: instances,
-            first_vertex: first,
-            first_instance,
-        },
-    );
+    record(this, Command::Draw { vertex_count: vertices, instance_count: instances, first_vertex: first, first_instance });
     crate::settled_movie::after_quad(this, vertices, instances);
     crate::skin_alloc::on_draw(this);
     crate::img_dump::after_work(this, false, record);
@@ -56,8 +49,9 @@ pub(super) fn draw_indexed(
     first_instance: u32,
 ) {
     crate::screen::note_draw();
-    if crate::taint::skip_draw(this as usize) {
-        return;
+    if crate::taint::skip_draw(this as usize) { return; }
+    if super::dispatch_lean::fast_v3::enabled() {
+        return super::dispatch_lean::fast_v3::draw_indexed(this, indices, instances, first, base, first_instance);
     }
     super::state::flush_roots(this, false);
     repair_pending_bind(this);
@@ -67,16 +61,7 @@ pub(super) fn draw_indexed(
         crate::phys::vram_shadow::audit::on_draw(this as usize, "draw_indexed");
     }
     super::note_policy_draw(this);
-    record(
-        this,
-        Command::DrawIndexed {
-            index_count: indices,
-            instance_count: instances,
-            first_index: first,
-            vertex_offset: base,
-            first_instance,
-        },
-    );
+    record(this, Command::DrawIndexed { index_count: indices, instance_count: instances, first_index: first, vertex_offset: base, first_instance });
     crate::settled_movie::after_quad(this, indices, instances);
     crate::skin_alloc::on_draw(this);
     crate::img_dump::after_work(this, false, record);
@@ -84,12 +69,9 @@ pub(super) fn draw_indexed(
 
 /// `Dispatch(x, y, z)`.
 pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
-    if v2::enabled() {
-        return v2::dispatch(this, x, y, z);
-    }
-    if crate::compute_hooks::dead(this as usize) {
-        return;
-    }
+    if super::dispatch_lean::fast_v3::enabled() { return super::dispatch_lean::fast_v3::dispatch(this, x, y, z); }
+    if v2::enabled() { return v2::dispatch(this, x, y, z); }
+    if crate::compute_hooks::dead(this as usize) { return; }
     // audit, devmem, taint, then the census (it reuses the taint walk, `VICTORY_CENSUS_HANDOFF`), skin alloc: `compute_hooks`.
     crate::compute_hooks::run(this as usize, true);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HOOKS);
@@ -99,12 +81,8 @@ pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HINT);
     if let Some(mut list) = super::vulkan(this) {
         let stream = list.stream_mut();
-        if let Some(sets) = sets {
-            stream.push(sets);
-        }
-        if let Some(hint) = hint {
-            stream.push(hint);
-        }
+        if let Some(sets) = sets { stream.push(sets); }
+        if let Some(hint) = hint { stream.push(hint); }
         stream.push(Command::Dispatch { x, y, z });
     }
     crate::ambient_gi::after_dispatch(this, x, y, z);
@@ -113,9 +91,8 @@ pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
 
 /// `DispatchMesh(x, y, z)` / `DispatchMeshX(x, 1, 1)`.
 pub(super) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
-    if crate::taint::skip_draw(this as usize) {
-        return;
-    }
+    if crate::taint::skip_draw(this as usize) { return; }
+    if super::dispatch_lean::fast_v3::enabled() { return super::dispatch_lean::fast_v3::draw_mesh_tasks(this, x, y, z); }
     super::state::flush_roots(this, false);
     if crate::phys::vram_shadow::audit::consumers_active() {
         crate::phys::vram_shadow::audit::on_draw(this as usize, "draw_mesh");
@@ -141,6 +118,9 @@ pub(super) fn push_dispatch_indirect_run(
     stride: u32,
     max: u32,
 ) {
+    if super::dispatch_lean::fast_v3::enabled() {
+        return super::dispatch_lean::fast_v3::push_dispatch_indirect_run(this, sets, buf, base_offset, address, stride, max);
+    }
     if v2::enabled() {
         return v2::push_dispatch_indirect_run(this, sets, buf, base_offset, address, stride, max);
     }
@@ -199,8 +179,21 @@ pub(super) fn execute_indirect(
             .saturating_mul(u64::from(stride))
             .saturating_add(min_bytes)
     };
-    let v2_on = v2::enabled();
-    let (args, count_span) = if v2_on {
+    let v3_on = super::dispatch_lean::fast_v3::enabled();
+    let v2_on = !v3_on && v2::enabled();
+    let mut v3_epoch = None;
+    let (args, count_span) = if v3_on {
+        if crate::phys::vram_shadow::audit::consumers_active() {
+            crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
+        }
+        let Some((a, c, ep)) = super::dispatch_lean::fast_v3::resolve_spans(address, needed, counter) else {
+            super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
+            return false;
+        };
+        super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
+        v3_epoch = Some(ep);
+        (a, c)
+    } else if v2_on {
         if crate::phys::vram_shadow::audit::consumers_active() {
             crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
         }
@@ -253,9 +246,13 @@ pub(super) fn execute_indirect(
     // A command of a run of dispatches is one record; every other kind names its first record only.
     let records = if matches!(kind, 2 | 105) { max } else { 1 };
     let bytes = if records == 1 { needed } else { min_bytes };
-    crate::phys::vram_shadow::args::note((args.0, args.1), address, bytes, u64::from(stride), records);
-    if let (Some(at), Some(span)) = (counter, count_span) {
-        crate::phys::vram_shadow::args::note((span.0, span.1), at, 4, 0, 1);
+    if let Some(ep) = v3_epoch {
+        super::dispatch_lean::fast_v3::note_args_pair((args.0, args.1), address, bytes, u64::from(stride), records, counter.zip(count_span), ep);
+    } else {
+        crate::phys::vram_shadow::args::note((args.0, args.1), address, bytes, u64::from(stride), records);
+        if let (Some(at), Some(span)) = (counter, count_span) {
+            crate::phys::vram_shadow::args::note((span.0, span.1), at, 4, 0, 1);
+        }
     }
     super::ei_phase::mark(super::ei_phase::Phase::Spans);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_SPANS);
@@ -265,25 +262,13 @@ pub(super) fn execute_indirect(
             super::ei_phase::mark(super::ei_phase::Phase::Flush);
             victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
             let cmd = match count_span {
-                Some(c) => Command::DrawIndirectCount {
-                    buffer: buffer(args.0),
-                    offset: args.1,
-                    count_buffer: buffer(c.0),
-                    count_offset: c.1,
-                    max_count: max,
-                },
-                None => Command::DrawIndirect {
-                    buffer: buffer(args.0),
-                    offset: args.1,
-                    count: max,
-                },
+                Some(c) => Command::DrawIndirectCount { buffer: buffer(args.0), offset: args.1, count_buffer: buffer(c.0), count_offset: c.1, max_count: max },
+                None => Command::DrawIndirect { buffer: buffer(args.0), offset: args.1, count: max },
             };
             repair_pending_bind(this);
             if let Some(mut list) = super::vulkan(this) {
                 let stream = list.stream_mut();
-                if let Some(sets) = sets {
-                    stream.push(sets);
-                }
+                if let Some(sets) = sets { stream.push(sets); }
                 super::note_policy_draw(this);
                 stream.push(cmd);
             }
@@ -294,31 +279,23 @@ pub(super) fn execute_indirect(
             super::ei_phase::mark(super::ei_phase::Phase::Flush);
             victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
             let cmd = match count_span {
-                Some(c) => Command::DrawIndexedIndirectCount {
-                    buffer: buffer(args.0),
-                    offset: args.1,
-                    count_buffer: buffer(c.0),
-                    count_offset: c.1,
-                    max_count: max,
-                },
-                None => Command::DrawIndexedIndirect {
-                    buffer: buffer(args.0),
-                    offset: args.1,
-                    count: max,
-                },
+                Some(c) => Command::DrawIndexedIndirectCount { buffer: buffer(args.0), offset: args.1, count_buffer: buffer(c.0), count_offset: c.1, max_count: max },
+                None => Command::DrawIndexedIndirect { buffer: buffer(args.0), offset: args.1, count: max },
             };
             repair_pending_bind(this);
             if let Some(mut list) = super::vulkan(this) {
                 let stream = list.stream_mut();
-                if let Some(sets) = sets {
-                    stream.push(sets);
-                }
+                if let Some(sets) = sets { stream.push(sets); }
                 super::note_policy_draw(this);
                 stream.push(cmd);
             }
             true
         }
         2 | 105 => {
+            if v3_on {
+                super::dispatch_lean::fast_v3::execute_indirect_dispatch(this, address, stride, max, args);
+                return true;
+            }
             if v2_on {
                 v2::execute_indirect_dispatch(this, address, stride, max, args);
                 return true;
@@ -508,34 +485,18 @@ fn pending_null_bind(
 /// Policy-skipped lists (e.g. skipped movies) are ignored in one atomic load,
 /// and earlier `unbind` commands stay intact so `inject::passes` keeps its
 /// ordinal alignment with `nulls`.
-fn repair_pending_bind(this: This) {
-    if this.is_null() {
-        return;
-    }
+fn repair_pending_bind(this: This) { repair_pending_bind_v3(this); }
+
+pub(super) fn repair_pending_bind_v3(this: This) -> bool {
+    if this.is_null() { return false; }
     // SAFETY: the title passes one of our lists.
     let policy = unsafe { (*this.cast::<super::List>()).policy_draw.load(std::sync::atomic::Ordering::Relaxed) };
-    if policy != crate::work_books::DRAW_NONE {
-        return;
-    }
-    let Some((state, shaders)) =
-        crate::pipeline::draw_state::with_existing(this, |d| pending_null_bind(d)).flatten()
-    else {
-        return;
-    };
-    if crate::pipeline::skipped_among(&shaders).is_some() {
-        return;
-    }
-    let Some(command) = crate::pipeline::vulkan::bind_command(&state, &shaders) else {
-        return;
-    };
-    let is_real = matches!(
-        &command,
-        Command::BindPipeline { pipeline, .. }
-            if victory_vulkan::stream::handles::pipeline_raw(*pipeline) != 0
-    );
-    if !is_real {
-        return;
-    }
+    if policy != crate::work_books::DRAW_NONE { return false; }
+    let Some((state, shaders)) = crate::pipeline::draw_state::with_existing(this, |d| pending_null_bind(d)).flatten() else { return false; };
+    if crate::pipeline::skipped_among(&shaders).is_some() { return false; }
+    let Some(command) = crate::pipeline::vulkan::bind_command(&state, &shaders) else { return false; };
+    let is_real = matches!(&command, Command::BindPipeline { pipeline, .. } if victory_vulkan::stream::handles::pipeline_raw(*pipeline) != 0);
+    if !is_real { return false; }
     // Match `set_pipeline.rs` lock order: publish roots outside `list.vulkan`,
     // then push bind + sets + dynamic delta under `list.vulkan`.
     let offset = super::roots::ensure_published(this, false);
@@ -543,11 +504,11 @@ fn repair_pending_bind(this: This) {
     if let Some(mut list) = super::vulkan(this) {
         let stream = list.stream_mut();
         stream.push(command.clone());
-        if let Some(sets) = sets {
-            stream.push(sets);
-        }
+        if let Some(sets) = sets { stream.push(sets); }
         crate::pipeline::draw_state::set_bind_and_delta(this, command, &shaders, |c| stream.push(c));
+        return true;
     }
+    false
 }
 
 #[cfg(test)]

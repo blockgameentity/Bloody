@@ -190,7 +190,7 @@ fn resolve_single_span(
 /// Resolves `(args_span, count_span)` for `execute_indirect` using the per-thread span memo
 /// and colocated counter reuse. Returns `None` if either span cannot be resolved or aligned.
 #[inline]
-pub(super) fn resolve_spans(
+pub(in crate::list) fn resolve_spans(
     address: u64,
     needed: u64,
     counter: Option<u64>,
@@ -219,7 +219,7 @@ pub(super) fn resolve_spans(
 }
 
 #[cfg(test)]
-pub(super) fn clear_span_cache_for_test() {
+pub(in crate::list) fn clear_span_cache_for_test() {
     SPAN_CACHE.with_borrow_mut(|c| {
         c.last = SpanEntry::default();
         c.table = None;

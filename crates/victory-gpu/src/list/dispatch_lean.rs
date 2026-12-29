@@ -74,6 +74,9 @@ pub(crate) fn force_for_test(on: Option<bool>) {
 #[path = "hooks_slim_v2.rs"]
 pub(crate) mod hooks_slim_v2;
 
+#[path = "dispatch_fast_v3.rs"]
+pub(crate) mod fast_v3;
+
 #[cfg(test)]
 #[path = "dispatch_lean_tests.rs"]
 mod tests;
