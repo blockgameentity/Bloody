@@ -10,6 +10,13 @@ const MICRO: f64 = 1_000_000.0;
 /// Maximum UV shift per axis (`6%` of viewport width/height) to keep edge
 /// inpainting clean on extreme camera flicks.
 pub(super) const MAX_UV_SHIFT: f32 = 0.06;
+/// Per-event relative motion clamp in physical pixels. Set to `16_384` so
+/// `push_stick_look` at native 4K (`3840x2160`) with minimum `mouse_gain`
+/// (`0.05`) never clips prematurely before `MAX_UV_SHIFT` (`4608` px), while
+/// staying >500M max events below `i64::MAX`.
+pub(super) const MAX_EVENT_PX: f64 = 16_384.0;
+/// Minimum UV shift magnitude considered non-zero for dispatching Frame Warp.
+pub(super) const MIN_SHIFT_MAG: f32 = 1e-6;
 /// Peak RCAS-style local-extrema-clamped sharpening strength during motion.
 pub(super) const MAX_SHARPEN: f32 = 0.18;
 /// Sub-pixel shift distance (in output pixels) over which sharpening ramps in.
@@ -36,8 +43,8 @@ pub fn push_mouse_motion(dx: f64, dy: f64) {
     if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
         return;
     }
-    let mx = (dx.clamp(-4096.0, 4096.0) * MICRO).round() as i64;
-    let my = (dy.clamp(-4096.0, 4096.0) * MICRO).round() as i64;
+    let mx = (dx.clamp(-MAX_EVENT_PX, MAX_EVENT_PX) * MICRO).round() as i64;
+    let my = (dy.clamp(-MAX_EVENT_PX, MAX_EVENT_PX) * MICRO).round() as i64;
     DELTA_X_MICRO.fetch_add(mx, Relaxed);
     DELTA_Y_MICRO.fetch_add(my, Relaxed);
     INPUT_SAMPLES.fetch_add(1, Relaxed);
@@ -74,6 +81,24 @@ pub fn set_gains(mouse_gain: f32, stick_gain: f32) {
     }
 }
 
+/// Sanitizes a late-sampled UV shift: rejects non-finite (`NaN`/`Inf`) pairs to
+/// `[0.0, 0.0]`, flushes subnormal values and `-0.0` to `+0.0`, and clamps both
+/// axes to `[-MAX_UV_SHIFT, MAX_UV_SHIFT]`.
+#[inline]
+pub fn sanitize_shift_uv(shift_uv: [f32; 2]) -> [f32; 2] {
+    if !shift_uv[0].is_finite() || !shift_uv[1].is_finite() {
+        return [0.0, 0.0];
+    }
+    let clean = |v: f32| {
+        if v.abs() < f32::MIN_POSITIVE {
+            0.0
+        } else {
+            v.clamp(-MAX_UV_SHIFT, MAX_UV_SHIFT)
+        }
+    };
+    [clean(shift_uv[0]), clean(shift_uv[1])]
+}
+
 /// Atomically drains accumulated late look delta and converts it to a clamped
 /// screen-space UV shift `[du, dv]` for the upcoming frame warp dispatch.
 pub fn sample_and_consume_uv(extent: vk::Extent2D) -> [f32; 2] {
@@ -87,10 +112,7 @@ pub fn sample_and_consume_uv(extent: vk::Extent2D) -> [f32; 2] {
     let gain = f64::from(f32::from_bits(MOUSE_GAIN_BITS.load(Relaxed)));
     let du = ((raw_x as f64 / MICRO) * gain / w) as f32;
     let dv = ((raw_y as f64 / MICRO) * gain / h) as f32;
-    [
-        du.clamp(-MAX_UV_SHIFT, MAX_UV_SHIFT),
-        dv.clamp(-MAX_UV_SHIFT, MAX_UV_SHIFT),
-    ]
+    sanitize_shift_uv([du, dv])
 }
 
 /// Clears any pending late look delta (e.g. when entering menus or losing focus).

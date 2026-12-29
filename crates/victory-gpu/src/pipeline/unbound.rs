@@ -75,10 +75,13 @@ struct Entry {
     last: Instant,
 }
 
-/// `pending` (a worker has it or will), `refused`, or `other`: what a reader
-/// of the batch needs to tell "wait" from "fix the translator".
+/// `movie_skip`, `pending` (a worker has it or will), `refused`, or `other`:
+/// what a reader of the batch needs to tell intentional skips and "wait" from
+/// "fix the translator".
 fn code_of(why: &str) -> &'static str {
-    if why.contains("still being made") || why.contains("compile not started") || why.contains("made now") {
+    if why == MOVIE {
+        "movie_skip"
+    } else if why.contains("still being made") || why.contains("compile not started") || why.contains("made now") {
         "pending"
     } else if why.contains("refused") {
         "refused"
@@ -94,6 +97,7 @@ const BATCH_TOP: usize = 80;
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
+static MOVIE_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 const MOVIE: &str = "movie decoding disabled by skip-all policy";
 
@@ -116,9 +120,20 @@ fn reason(site: &'static str, draw: &State, shaders: &[Arc<Shader>], skipped: bo
 /// Records that a bind of `shaders` at `site` became a bind of no pipeline.
 pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], skipped: bool) {
     let why = reason(site, draw, shaders, skipped);
+    note_reason(site, why, shaders);
+}
+
+fn note_reason(site: &'static str, why: &'static str, shaders: &[Arc<Shader>]) {
+    let is_movie = why == MOVIE;
     // One bind is noted again when its pass opens: only the title's own call counts.
-    if why == MOVIE && site == "set_pipeline" {
-        crate::work_books::movie_bind();
+    if is_movie {
+        MOVIE_SKIPS.fetch_add(1, Ordering::Relaxed);
+        if site == "set_pipeline" {
+            crate::work_books::movie_bind();
+        }
+        if matches!(site, "set_pipeline" | "pass_open") {
+            victory_vulkan::command::null_bind::note_movie_skip();
+        }
     }
     let key = entry_key(site, why, shaders);
     let total = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
@@ -141,11 +156,16 @@ pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], sk
     let first = entry.count == 1;
     let distinct = seen.distinct.len();
     if first && distinct <= 200 {
-        tracing::info!(site, why, stages = ?shaders, distinct, "a title pipeline binds as no pipeline");
+        if is_movie {
+            tracing::debug!(site, why, stages = ?shaders, distinct, "intentional movie-skip pipeline bind");
+        } else {
+            tracing::info!(site, why, stages = ?shaders, distinct, "a title pipeline binds as no pipeline");
+        }
     }
     let due = seen.last_batch.is_none_or(|at| now.saturating_duration_since(at) >= BATCH_EVERY);
     if total.is_power_of_two() || due {
-        tracing::info!(total, distinct, by_reason = ?seen.by_reason, "binds of no pipeline so far");
+        let movie_skips = MOVIE_SKIPS.load(Ordering::Relaxed);
+        tracing::info!(total, distinct, movie_skips, by_reason = ?seen.by_reason, "binds of no pipeline so far");
         seen.last_batch = Some(now);
         batch(seen, total);
     }
@@ -165,6 +185,12 @@ fn batch(seen: &Seen, total: u64) {
 /// Binds of no pipeline so far (the settled-frame gate).
 pub(crate) fn total() -> u64 {
     TOTAL.load(Ordering::Relaxed)
+}
+
+/// Intentional movie-skip binds observed so far.
+#[cfg(test)]
+pub(crate) fn movie_skips() -> u64 {
+    MOVIE_SKIPS.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -221,5 +247,31 @@ mod tests {
             reason("pass_open", &draw, &shaders, false),
             "never asked for under this pass's formats"
         );
+    }
+
+    #[test]
+    fn code_of_separates_movie_skips_from_pending_refused_and_other() {
+        assert_eq!(code_of(MOVIE), "movie_skip");
+        assert_eq!(code_of("still being made on a worker (async compiling)"), "pending");
+        assert_eq!(code_of("asked for, compile not started"), "pending");
+        assert_eq!(code_of("made now"), "pending");
+        assert_eq!(code_of("refused: translation failed"), "refused");
+        assert_eq!(code_of("the pipeline has no shader container"), "other");
+        assert_eq!(code_of("skipped by VICTORY_SKIP_PIPELINES"), "other");
+    }
+
+    #[test]
+    fn note_movie_skip_tallies_separately_and_credits_null_bind() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::test_shader_with_hash("vertex", "5a76f8003b09e199");
+        let ps = super::super::test_shader_with_hash("pixel", "1d117889f45bddf1");
+        let shaders = [vs, ps];
+        let before_skips = movie_skips();
+        let before_vk_skips = victory_vulkan::command::null_bind::movie_skip_count();
+        let before_gfx = victory_vulkan::command::null_bind::counts()[0];
+        note_reason("set_pipeline", MOVIE, &shaders);
+        assert_eq!(movie_skips(), before_skips + 1);
+        assert_eq!(victory_vulkan::command::null_bind::movie_skip_count(), before_vk_skips);
+        assert_eq!(victory_vulkan::command::null_bind::counts()[0], before_gfx);
     }
 }

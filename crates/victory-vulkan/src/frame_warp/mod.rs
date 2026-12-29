@@ -10,11 +10,20 @@
 //! dispatches `frame_warp.comp` to reproject the rendered 3D scene and inpaint
 //! disoccluded screen edges.
 //!
+//! Format preservation: HDR10 (`A2B10G10R10_UNORM_PACK32`), 10-bit, and FP16
+//! (`R16G16B16A16_SFLOAT`) swapchains dispatch the `rgba16f` shader variant on
+//! `R16G16B16A16_SFLOAT` storage images when supported by the device, avoiding
+//! 8-bit quantization and dark-crush. 8-bit UNORM/sRGB swapchains use the
+//! `rgba8` variant on `R8G8B8A8_UNORM`.
+//!
 //! Zero overhead when disabled: `Presenter::frame_warp` stays `None` (0 bytes
 //! VRAM, 0 pipelines, 0 barriers, 0 dispatches).
 
+mod format;
 mod input;
+mod resources;
 mod spv;
+mod spv_hdr;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -23,11 +32,12 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 
 use crate::device::Device;
-use crate::vram_ledger::Ledger as _;
+use resources::{Targets, barrier_one, color_layers, img_barrier};
 
+pub use format::{WarpFormat, is_high_precision_swapchain_format, select_warp_format};
 pub use input::{
     FrameWarpStats, clear_pending_delta, force_dispatch_on, push_mouse_motion, push_stick_look,
-    sample_and_consume_uv, set_gains, stats,
+    sample_and_consume_uv, sanitize_shift_uv, set_gains, stats,
 };
 
 #[repr(C)]
@@ -41,22 +51,16 @@ struct PushConstants {
     flags: u32,
 }
 
-struct Targets {
-    extent: vk::Extent2D,
-    src_image: vk::Image,
-    src_view: vk::ImageView,
-    src_mem: vk::DeviceMemory,
-    dst_image: vk::Image,
-    dst_view: vk::ImageView,
-    dst_mem: vk::DeviceMemory,
-}
-
-/// Lazily-initialized Vulkan compute pass executing `frame_warp.comp`.
+/// Lazily-initialized Vulkan compute pass executing `frame_warp.comp` (`rgba8`
+/// for 8-bit UNORM/sRGB and `rgba16f` for HDR10 / 10-bit / FP16).
 pub struct FrameWarpPass {
     device: Arc<Device>,
+    fp16_storage_supported: bool,
+    target_format: Option<vk::Format>,
+    default_format: Option<vk::Format>,
     set_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+    pipelines: [Option<vk::Pipeline>; 2],
     sampler: vk::Sampler,
     desc_pool: vk::DescriptorPool,
     desc_set: vk::DescriptorSet,
@@ -68,10 +72,12 @@ pub struct FrameWarpPass {
 unsafe impl Send for FrameWarpPass {}
 
 impl FrameWarpPass {
-    /// Creates the compute pipeline and descriptor infrastructure (no images
-    /// until the first frame extent arrives).
+    /// Creates descriptor and layout infrastructure; compute pipelines and
+    /// intermediate images are created lazily on first use for the active
+    /// swapchain format and extent.
     pub fn new(device: Arc<Device>) -> Result<Self, String> {
         let dev = device.device();
+        let fp16_storage_supported = format::supports_fp16_warp(&device);
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -110,28 +116,6 @@ impl FrameWarpPass {
         }
         .map_err(|e| format!("frame_warp pipeline layout: {e}"))?;
 
-        let shader = unsafe {
-            dev.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(spv::COMP_SPV),
-                None,
-            )
-        }
-        .map_err(|e| format!("frame_warp shader module: {e}"))?;
-
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader)
-            .name(c"main");
-        let pipe_info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipe_layout);
-        let pipeline = unsafe {
-            dev.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
-        }
-        .map_err(|(_, e)| format!("frame_warp compute pipeline: {e}"))?[0];
-        // SAFETY: shader module no longer needed after pipeline creation.
-        unsafe { dev.destroy_shader_module(shader, None) };
-
         let sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -168,12 +152,18 @@ impl FrameWarpPass {
         }
         .map_err(|e| format!("frame_warp descriptor set: {e}"))?[0];
 
-        tracing::info!("NVIDIA Reflex 2 Frame Warp Vulkan compute pass initialized");
+        tracing::info!(
+            fp16_storage_supported,
+            "NVIDIA Reflex 2 Frame Warp Vulkan compute pass initialized"
+        );
         Ok(Self {
             device,
+            fp16_storage_supported,
+            target_format: None,
+            default_format: None,
             set_layout,
             pipe_layout,
-            pipeline,
+            pipelines: [None, None],
             sampler,
             desc_pool,
             desc_set,
@@ -182,104 +172,82 @@ impl FrameWarpPass {
         })
     }
 
-    /// Ensures the intermediate `R8G8B8A8_UNORM` source and warped output
-    /// images match `extent`, allocating via [`crate::vram_ledger::Ledger`].
-    fn ensure_targets(&mut self, extent: vk::Extent2D) -> Result<&Targets, String> {
-        if self.targets.as_ref().is_some_and(|t| t.extent == extent) {
-            return Ok(self.targets.as_ref().expect("checked"));
-        }
-        self.destroy_targets();
-        let dev = self.device.device();
-        let make = |usage: vk::ImageUsageFlags| -> Result<(vk::Image, vk::ImageView, vk::DeviceMemory), String> {
-            let img_info = vk::ImageCreateInfo::default()
-                .image_type(vk::ImageType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_UNORM)
-                .extent(vk::Extent3D {
-                    width: extent.width.max(1),
-                    height: extent.height.max(1),
-                    depth: 1,
-                })
-                .mip_levels(1)
-                .array_layers(1)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .tiling(vk::ImageTiling::OPTIMAL)
-                .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                .initial_layout(vk::ImageLayout::UNDEFINED);
-            let image = unsafe { dev.create_image(&img_info, None) }
-                .map_err(|e| format!("frame_warp image: {e}"))?;
-            let req = unsafe { dev.get_image_memory_requirements(image) };
-            let mem_type = find_device_memory(&self.device, req.memory_type_bits)
-                .ok_or_else(|| "frame_warp: no device-local memory type".to_owned())?;
-            let alloc = vk::MemoryAllocateInfo::default()
-                .allocation_size(req.size)
-                .memory_type_index(mem_type);
-            let mem = unsafe { dev.allocate_named(&alloc, "frame_warp") }
-                .map_err(|e| format!("frame_warp memory: {e}"))?;
-            unsafe { dev.bind_image_memory(image, mem, 0) }
-                .map_err(|e| format!("frame_warp bind image: {e}"))?;
-            let view = unsafe {
-                dev.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(image)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(vk::Format::R8G8B8A8_UNORM)
-                        .subresource_range(color_range()),
-                    None,
-                )
-            }
-            .map_err(|e| format!("frame_warp image view: {e}"))?;
-            Ok((image, view, mem))
-        };
-
-        let (src_image, src_view, src_mem) = make(
-            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-        )?;
-        let (dst_image, dst_view, dst_mem) = make(
-            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_SRC,
-        )?;
-
-        let src_info = [vk::DescriptorImageInfo::default()
-            .sampler(self.sampler)
-            .image_view(src_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let dst_info = [vk::DescriptorImageInfo::default()
-            .image_view(dst_view)
-            .image_layout(vk::ImageLayout::GENERAL)];
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&src_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(&dst_info),
-        ];
-        // SAFETY: views and descriptor set belong to `dev` and are not in flight.
-        unsafe { dev.update_descriptor_sets(&writes, &[]) };
-
-        self.targets = Some(Targets {
-            extent,
-            src_image,
-            src_view,
-            src_mem,
-            dst_image,
-            dst_view,
-            dst_mem,
-        });
-        Ok(self.targets.as_ref().expect("set above"))
+    /// Explicitly configures the swapchain format used to choose between
+    /// `rgba8` (`R8G8B8A8_UNORM`) and `rgba16f` (`R16G16B16A16_SFLOAT`).
+    pub fn set_target_format(&mut self, format: vk::Format) {
+        self.target_format = Some(format);
     }
 
-    /// Records the pre-present Frame Warp compute pass from `source_image`
-    /// (already in `src_layout`) into `swapchain_dst` (already in
-    /// `TRANSFER_DST_OPTIMAL`) over destination rect `(x, y, w, h)`.
-    ///
-    /// Returns `Ok(true)` if the warp pass ran, or `Ok(false)` if bypassed
-    /// (zero/non-finite look delta and `VICTORY_FRAME_WARP_FORCE` off, or empty
-    /// source/destination extent).
+    /// Returns the explicitly configured swapchain format, if any.
+    pub fn target_format(&self) -> Option<vk::Format> {
+        self.target_format
+    }
+
+    /// Returns the active intermediate [`WarpFormat`] once targets exist.
+    pub fn active_warp_format(&self) -> Option<WarpFormat> {
+        self.targets.as_ref().map(|t| t.format)
+    }
+
+    /// Lazily compiles and caches the compute pipeline for `format`.
+    fn ensure_pipeline(&mut self, format: WarpFormat) -> Result<vk::Pipeline, String> {
+        let slot = format.index();
+        if let Some(pipeline) = self.pipelines[slot] {
+            return Ok(pipeline);
+        }
+        let dev = self.device.device();
+        let shader = unsafe {
+            dev.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(format.spirv()),
+                None,
+            )
+        }
+        .map_err(|e| format!("frame_warp shader module ({format:?}): {e}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader)
+            .name(c"main");
+        let pipe_info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(self.pipe_layout);
+        let pipeline = unsafe {
+            dev.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_info], None)
+        }
+        .map_err(|(_, e)| format!("frame_warp compute pipeline ({format:?}): {e}"))?[0];
+        // SAFETY: shader module no longer needed after pipeline creation.
+        unsafe { dev.destroy_shader_module(shader, None) };
+        self.pipelines[slot] = Some(pipeline);
+        tracing::info!(
+            warp_format = ?format,
+            vk_format = ?format.vk_format(),
+            "Frame Warp compute pipeline compiled"
+        );
+        Ok(pipeline)
+    }
+
+    /// Ensures intermediate source and warped output images match `extent` and `format`.
+    fn ensure_targets(
+        &mut self,
+        extent: vk::Extent2D,
+        format: WarpFormat,
+    ) -> Result<&mut Targets, String> {
+        if self
+            .targets
+            .as_ref()
+            .is_some_and(|t| t.extent == extent && t.format == format)
+        {
+            return Ok(self.targets.as_mut().expect("checked"));
+        }
+        if let Some(old) = self.targets.take() {
+            resources::destroy_targets(self.device.device(), old);
+        }
+        let created =
+            resources::create_targets(&self.device, self.sampler, self.desc_set, extent, format)?;
+        self.targets = Some(created);
+        Ok(self.targets.as_mut().expect("set above"))
+    }
+
+    /// Records the pre-present Frame Warp compute pass using the configured
+    /// target format (or lazily detected HDR10 / SDR default when unset).
     #[allow(clippy::too_many_arguments)]
     pub fn record_into_swapchain(
         &mut self,
@@ -292,35 +260,76 @@ impl FrameWarpPass {
         dst_rect: (u32, u32, u32, u32),
         shift_uv: [f32; 2],
     ) -> Result<bool, String> {
-        let (_, _, w, h) = dst_rect;
-        if w == 0 || h == 0 || source_extent.width == 0 || source_extent.height == 0 {
+        let dst_format = match self.target_format {
+            Some(fmt) => fmt,
+            None => *self
+                .default_format
+                .get_or_insert_with(format::default_target_format),
+        };
+        self.record_into_swapchain_with_format(
+            buffer,
+            source_image,
+            source_extent,
+            src_layout,
+            filter,
+            swapchain_dst,
+            dst_format,
+            dst_rect,
+            shift_uv,
+        )
+    }
+
+    /// Records the pre-present Frame Warp compute pass matching `dst_format`
+    /// (`R16G16B16A16_SFLOAT` for HDR10/10-bit/FP16 when supported,
+    /// `R8G8B8A8_UNORM` for 8-bit UNORM/sRGB).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_into_swapchain_with_format(
+        &mut self,
+        buffer: vk::CommandBuffer,
+        source_image: vk::Image,
+        source_extent: vk::Extent2D,
+        src_layout: vk::ImageLayout,
+        filter: vk::Filter,
+        swapchain_dst: vk::Image,
+        dst_format: vk::Format,
+        dst_rect: (u32, u32, u32, u32),
+        shift_uv: [f32; 2],
+    ) -> Result<bool, String> {
+        let Some(swap_offsets) = format::checked_dst_offsets(dst_rect) else {
+            return Ok(false);
+        };
+        if source_extent.width == 0 || source_extent.height == 0 {
             return Ok(false);
         }
-        let finite = shift_uv[0].is_finite() && shift_uv[1].is_finite();
-        let shift_uv = if finite { shift_uv } else { [0.0, 0.0] };
+        let shift_uv = sanitize_shift_uv(shift_uv);
         let mag = shift_uv[0].hypot(shift_uv[1]);
-        if mag < 1e-6 && !force_dispatch_on() {
+        if mag < input::MIN_SHIFT_MAG && !force_dispatch_on() {
             input::BYPASS_COUNT.fetch_add(1, Relaxed);
             return Ok(false);
         }
+        let (_, _, w, h) = dst_rect;
         let out_ext = vk::Extent2D { width: w, height: h };
-        let (src_img, dst_img) = {
-            let t = self.ensure_targets(out_ext)?;
-            (t.src_image, t.dst_image)
+        let warp_format = select_warp_format(dst_format, self.fp16_storage_supported);
+        let pipeline = self.ensure_pipeline(warp_format)?;
+        let (src_img, dst_img, ever_used) = {
+            let t = self.ensure_targets(out_ext, warp_format)?;
+            let used = t.ever_used;
+            t.ever_used = true;
+            (t.src_image, t.dst_image, used)
         };
         let dev = self.device.device();
 
-        // 1. Wait for any prior frame's compute read of `src_img` before overwriting
-        //    (MAILBOX smooth pacing can overlap frames on this shared target pair).
+        // 1. Wait for any prior frame's compute read of `src_img` before overwriting.
+        let (src_stage, src_old_layout, src_access) = format::src_pre_blit_barrier(ever_used);
         barrier_one(
             dev,
             buffer,
-            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            src_stage,
             vk::PipelineStageFlags::TRANSFER,
             src_img,
-            vk::ImageLayout::UNDEFINED,
+            src_old_layout,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            vk::AccessFlags::empty(),
+            src_access,
             vk::AccessFlags::TRANSFER_WRITE,
         );
         let to_src = vk::ImageBlit::default()
@@ -357,7 +366,9 @@ impl FrameWarpPass {
 
         // 2. Prepare `src_img` (SHADER_READ_ONLY) and `dst_img` (GENERAL) for compute.
         //    `srcStageMask = TRANSFER` orders both this frame's `src_img` blit write
-        //    and any prior frame's `dst_img` blit read before this dispatch.
+        //    and (when `ever_used`) the prior frame's `dst_img` `TRANSFER_READ` blit
+        //    before this dispatch overwrites `dst_img` (WAR barrier).
+        let (dst_old_layout, dst_access) = format::dst_pre_compute_barrier(ever_used);
         let to_compute = [
             img_barrier(
                 src_img,
@@ -368,9 +379,9 @@ impl FrameWarpPass {
             ),
             img_barrier(
                 dst_img,
-                vk::ImageLayout::UNDEFINED,
+                dst_old_layout,
                 vk::ImageLayout::GENERAL,
-                vk::AccessFlags::empty(),
+                dst_access,
                 vk::AccessFlags::SHADER_WRITE,
             ),
         ];
@@ -394,10 +405,10 @@ impl FrameWarpPass {
             edge_feather: input::DEFAULT_EDGE_FEATHER,
             sharpen: input::sharpen_for_shift(shift_uv, [w, h]),
             frame_idx: self.frame_idx,
-            flags: 0,
+            flags: warp_format.flags(),
         };
         unsafe {
-            dev.cmd_bind_pipeline(buffer, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            dev.cmd_bind_pipeline(buffer, vk::PipelineBindPoint::COMPUTE, pipeline);
             dev.cmd_bind_descriptor_sets(
                 buffer,
                 vk::PipelineBindPoint::COMPUTE,
@@ -416,7 +427,7 @@ impl FrameWarpPass {
             dev.cmd_dispatch(buffer, w.div_ceil(16), h.div_ceil(16), 1);
         }
 
-        // 4. Transition `dst_img` -> TRANSFER_SRC and copy into `swapchain_dst` at `(x, y)`.
+        // 4. Transition `dst_img` -> TRANSFER_SRC and copy into `swapchain_dst`.
         barrier_one(
             dev,
             buffer,
@@ -428,7 +439,6 @@ impl FrameWarpPass {
             vk::AccessFlags::SHADER_WRITE,
             vk::AccessFlags::TRANSFER_READ,
         );
-        let (x, y, w, h) = dst_rect;
         let to_swap = vk::ImageBlit::default()
             .src_subresource(color_layers())
             .src_offsets([
@@ -440,18 +450,7 @@ impl FrameWarpPass {
                 },
             ])
             .dst_subresource(color_layers())
-            .dst_offsets([
-                vk::Offset3D {
-                    x: x as i32,
-                    y: y as i32,
-                    z: 0,
-                },
-                vk::Offset3D {
-                    x: x.saturating_add(w) as i32,
-                    y: y.saturating_add(h) as i32,
-                    z: 1,
-                },
-            ]);
+            .dst_offsets(swap_offsets);
         unsafe {
             dev.cmd_blit_image(
                 buffer,
@@ -466,109 +465,25 @@ impl FrameWarpPass {
         input::PASS_COUNT.fetch_add(1, Relaxed);
         Ok(true)
     }
-
-    fn destroy_targets(&mut self) {
-        let Some(t) = self.targets.take() else { return };
-        let dev = self.device.device();
-        // SAFETY: caller ensures GPU is idle on presenter command buffers before destroy/resize.
-        unsafe {
-            dev.destroy_image_view(t.src_view, None);
-            dev.destroy_image(t.src_image, None);
-            dev.free_counted(t.src_mem);
-            dev.destroy_image_view(t.dst_view, None);
-            dev.destroy_image(t.dst_image, None);
-            dev.free_counted(t.dst_mem);
-        }
-    }
 }
 
 impl Drop for FrameWarpPass {
     fn drop(&mut self) {
-        self.destroy_targets();
+        if let Some(old) = self.targets.take() {
+            resources::destroy_targets(self.device.device(), old);
+        }
         let dev = self.device.device();
         // SAFETY: owned by `FrameWarpPass` and presenter waits for idle before drop.
         unsafe {
             dev.destroy_descriptor_pool(self.desc_pool, None);
             dev.destroy_sampler(self.sampler, None);
-            dev.destroy_pipeline(self.pipeline, None);
+            for pipeline in self.pipelines.into_iter().flatten() {
+                dev.destroy_pipeline(pipeline, None);
+            }
             dev.destroy_pipeline_layout(self.pipe_layout, None);
             dev.destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
-}
-
-fn color_range() -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .level_count(1)
-        .layer_count(1)
-}
-
-fn color_layers() -> vk::ImageSubresourceLayers {
-    vk::ImageSubresourceLayers::default()
-        .aspect_mask(vk::ImageAspectFlags::COLOR)
-        .layer_count(1)
-}
-
-fn img_barrier(
-    image: vk::Image,
-    old: vk::ImageLayout,
-    new: vk::ImageLayout,
-    src_access: vk::AccessFlags,
-    dst_access: vk::AccessFlags,
-) -> vk::ImageMemoryBarrier<'static> {
-    vk::ImageMemoryBarrier::default()
-        .src_access_mask(src_access)
-        .dst_access_mask(dst_access)
-        .old_layout(old)
-        .new_layout(new)
-        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(image)
-        .subresource_range(color_range())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn barrier_one(
-    dev: &ash::Device,
-    buffer: vk::CommandBuffer,
-    src_stage: vk::PipelineStageFlags,
-    dst_stage: vk::PipelineStageFlags,
-    image: vk::Image,
-    old: vk::ImageLayout,
-    new: vk::ImageLayout,
-    src_access: vk::AccessFlags,
-    dst_access: vk::AccessFlags,
-) {
-    let b = [img_barrier(image, old, new, src_access, dst_access)];
-    // SAFETY: valid recording buffer.
-    unsafe {
-        dev.cmd_pipeline_barrier(
-            buffer,
-            src_stage,
-            dst_stage,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &b,
-        );
-    }
-}
-
-fn find_device_memory(device: &Device, type_bits: u32) -> Option<u32> {
-    // SAFETY: `physical` belongs to `instance`.
-    let props = unsafe {
-        device
-            .instance()
-            .get_physical_device_memory_properties(device.physical())
-    };
-    let find = |flags: vk::MemoryPropertyFlags| {
-        (0..props.memory_type_count).find(|&i| {
-            (type_bits & (1 << i)) != 0
-                && props.memory_types[i as usize].property_flags.contains(flags)
-        })
-    };
-    find(vk::MemoryPropertyFlags::DEVICE_LOCAL).or_else(|| find(vk::MemoryPropertyFlags::empty()))
 }
 
 #[cfg(test)]

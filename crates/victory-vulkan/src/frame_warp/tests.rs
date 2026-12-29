@@ -2,8 +2,143 @@ use super::*;
 
 #[test]
 fn spv_header_is_valid_spirv_magic_and_word_aligned() {
-    assert!(spv::COMP_SPV.len() > 32);
-    assert_eq!(spv::COMP_SPV[0], 0x0723_0203);
+    for (name, words) in [
+        ("rgba8", spv::COMP_SPV_RGBA8),
+        ("rgba16f", spv_hdr::COMP_SPV_RGBA16F),
+    ] {
+        assert!(words.len() > 32, "{name} too short");
+        assert_eq!(words[0], 0x0723_0203, "{name} bad magic");
+        assert_eq!(
+            words,
+            match name {
+                "rgba8" => WarpFormat::Rgba8Unorm.spirv(),
+                _ => WarpFormat::Rgba16Float.spirv(),
+            }
+        );
+    }
+    assert_ne!(spv::COMP_SPV_RGBA8, spv_hdr::COMP_SPV_RGBA16F);
+}
+
+#[test]
+fn format_selection_preserves_hdr10_and_fp16_with_safe_8bit_fallback() {
+    // HDR10 / 10-bit / FP16 / wide float formats select Rgba16Float when supported.
+    for fmt in [
+        vk::Format::A2B10G10R10_UNORM_PACK32,
+        vk::Format::A2R10G10B10_UNORM_PACK32,
+        vk::Format::A2B10G10R10_UINT_PACK32,
+        vk::Format::A2R10G10B10_UINT_PACK32,
+        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R16G16B16A16_UNORM,
+        vk::Format::B10G11R11_UFLOAT_PACK32,
+        vk::Format::E5B9G9R9_UFLOAT_PACK32,
+        vk::Format::R32G32B32A32_SFLOAT,
+    ] {
+        assert!(is_high_precision_swapchain_format(fmt), "{fmt:?}");
+        assert_eq!(select_warp_format(fmt, true), WarpFormat::Rgba16Float, "{fmt:?}");
+        assert_eq!(
+            select_warp_format(fmt, false),
+            WarpFormat::Rgba8Unorm,
+            "must fall back when FP16 storage unavailable: {fmt:?}"
+        );
+    }
+
+    // 8-bit UNORM/sRGB swapchains always select Rgba8Unorm.
+    for fmt in [
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Format::R8G8B8A8_SRGB,
+        vk::Format::B8G8R8A8_UNORM,
+        vk::Format::B8G8R8A8_SRGB,
+    ] {
+        assert!(!is_high_precision_swapchain_format(fmt), "{fmt:?}");
+        assert_eq!(select_warp_format(fmt, true), WarpFormat::Rgba8Unorm, "{fmt:?}");
+        assert_eq!(select_warp_format(fmt, false), WarpFormat::Rgba8Unorm, "{fmt:?}");
+    }
+
+    assert_eq!(WarpFormat::Rgba8Unorm.vk_format(), vk::Format::R8G8B8A8_UNORM);
+    assert_eq!(WarpFormat::Rgba16Float.vk_format(), vk::Format::R16G16B16A16_SFLOAT);
+    assert!(!WarpFormat::Rgba8Unorm.is_hdr_high_precision());
+    assert!(WarpFormat::Rgba16Float.is_hdr_high_precision());
+    assert_eq!(WarpFormat::Rgba8Unorm.flags(), 0);
+    assert_eq!(WarpFormat::Rgba16Float.flags(), format::FLAG_HDR_HIGH_PRECISION);
+}
+
+#[test]
+fn sanitize_shift_uv_clamps_extremes_flushes_subnormals_and_rejects_non_finite() {
+    assert_eq!(sanitize_shift_uv([f32::NAN, 0.01]), [0.0, 0.0]);
+    assert_eq!(sanitize_shift_uv([0.01, f32::INFINITY]), [0.0, 0.0]);
+    assert_eq!(sanitize_shift_uv([f32::NEG_INFINITY, 0.0]), [0.0, 0.0]);
+    assert_eq!(
+        sanitize_shift_uv([0.25, -0.25]),
+        [input::MAX_UV_SHIFT, -input::MAX_UV_SHIFT]
+    );
+    // Subnormal values and -0.0 are flushed to +0.0.
+    let subnormal = f32::MIN_POSITIVE * 0.25;
+    assert!(subnormal.is_subnormal());
+    let cleaned = sanitize_shift_uv([subnormal, -subnormal]);
+    assert_eq!(cleaned, [0.0, 0.0]);
+    assert!(cleaned[0].is_sign_positive() && cleaned[1].is_sign_positive());
+    let nz = sanitize_shift_uv([-0.0, 0.01]);
+    assert!(nz[0] == 0.0 && nz[0].is_sign_positive());
+    assert!((nz[1] - 0.01).abs() < 1e-7);
+}
+
+#[test]
+fn war_barrier_state_machine_and_checked_dst_offsets_are_sound() {
+    assert!(format::checked_dst_offsets((0, 0, 0, 2160)).is_none());
+    assert!(format::checked_dst_offsets((0, 0, 3840, 0)).is_none());
+    assert!(format::checked_dst_offsets((u32::MAX, 0, 10, 10)).is_none());
+    assert!(format::checked_dst_offsets((i32::MAX as u32, 0, 1, 1)).is_none());
+    let ok = format::checked_dst_offsets((10, 20, 3840, 2160)).expect("valid 4K rect");
+    assert_eq!(ok[0], vk::Offset3D { x: 10, y: 20, z: 0 });
+    assert_eq!(ok[1], vk::Offset3D { x: 3850, y: 2180, z: 1 });
+
+    // First use discards UNDEFINED; reuse synchronizes against prior-frame reads (WAR).
+    assert_eq!(
+        format::src_pre_blit_barrier(false),
+        (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::ImageLayout::UNDEFINED,
+            vk::AccessFlags::empty(),
+        )
+    );
+    assert_eq!(
+        format::src_pre_blit_barrier(true),
+        (
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::SHADER_READ,
+        )
+    );
+    assert_eq!(
+        format::dst_pre_compute_barrier(false),
+        (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty())
+    );
+    assert_eq!(
+        format::dst_pre_compute_barrier(true),
+        (
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::AccessFlags::TRANSFER_READ,
+        )
+    );
+}
+
+#[test]
+fn stick_look_at_4k_low_mouse_gain_does_not_clip_prematurely() {
+    clear_pending_delta();
+    set_gains(0.05, 4.0);
+    let ext_4k = vk::Extent2D {
+        width: 3840,
+        height: 2160,
+    };
+    push_stick_look(1.0, 0.0, 16.0, (3840, 2160));
+    let uv = sample_and_consume_uv(ext_4k);
+    assert!(
+        (uv[0] - input::MAX_UV_SHIFT).abs() < 1e-5,
+        "4K stick look clipped early at low mouse_gain: got {}",
+        uv[0]
+    );
+    assert!(uv[1].abs() < 1e-6);
+    set_gains(0.35, 0.45);
 }
 
 #[test]
