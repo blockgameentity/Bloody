@@ -42,8 +42,12 @@ mod cfg;
 mod fn_ssa;
 #[path = "hair_v2_gvn.rs"]
 mod gvn;
+#[path = "hair_v2_inline.rs"]
+mod inline_spec;
 #[path = "hair_v2_ir.rs"]
 mod ir;
+#[path = "hair_v2_licm.rs"]
+mod licm;
 #[path = "hair_v2_lsr.rs"]
 mod lsr;
 #[path = "hair_v2_lut.rs"]
@@ -60,6 +64,8 @@ pub(crate) struct Stats {
     pub(crate) bool_opt: bool_opt::BoolStats,
     pub(crate) gvn: gvn::GvnStats,
     pub(crate) math: math::MathStats,
+    pub(crate) licm: usize,
+    pub(crate) spec: usize,
     pub(crate) const_folds: usize,
 }
 
@@ -70,6 +76,8 @@ impl Stats {
             || self.bool_opt.any()
             || self.gvn.any()
             || self.math.any()
+            || self.licm > 0
+            || self.spec > 0
             || self.const_folds > 0
     }
 }
@@ -95,12 +103,13 @@ pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
 
 #[derive(Clone, Copy, Debug)]
 struct Mode {
-    use_mem2reg: bool,
+    mem2reg_mode: u8, // 0 = local fwd+dse only, 1 = 0-phi only, 2 = <=4 phis/var, 3 = all
     use_factor: bool,
     funord_mode: u8, // 0 = off, 1 = same-block, 2 = cross-block
     cross_gvn: bool,
     sink_mode: u8, // 0 = off, 1 = loads+expensive, 2 = all pure + loads
     use_lsr: bool,
+    use_licm: bool,
 }
 
 /// Runs the full `hair_v2` pass pipeline on raw SPIR-V bytes.
@@ -116,19 +125,24 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     None
 }
 
-fn mode_list() -> [Mode; 11] {
+fn mode_list() -> [Mode; 16] {
     [
-        Mode { use_mem2reg: true, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true },
-        Mode { use_mem2reg: false, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true },
-        Mode { use_mem2reg: true, use_factor: true, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: true },
-        Mode { use_mem2reg: true, use_factor: false, funord_mode: 0, cross_gvn: false, sink_mode: 0, use_lsr: false },
-        Mode { use_mem2reg: false, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 1, use_lsr: true },
-        Mode { use_mem2reg: false, use_factor: true, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: false },
-        Mode { use_mem2reg: false, use_factor: true, funord_mode: 0, cross_gvn: true, sink_mode: 1, use_lsr: false },
-        Mode { use_mem2reg: false, use_factor: true, funord_mode: 0, cross_gvn: false, sink_mode: 0, use_lsr: false },
-        Mode { use_mem2reg: false, use_factor: false, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: false },
-        Mode { use_mem2reg: false, use_factor: false, funord_mode: 1, cross_gvn: false, sink_mode: 1, use_lsr: false },
-        Mode { use_mem2reg: false, use_factor: false, funord_mode: 0, cross_gvn: false, sink_mode: 1, use_lsr: false },
+        Mode { mem2reg_mode: 3, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true, use_licm: true },
+        Mode { mem2reg_mode: 3, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true, use_licm: false },
+        Mode { mem2reg_mode: 2, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true, use_licm: false },
+        Mode { mem2reg_mode: 1, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true, use_licm: false },
+        Mode { mem2reg_mode: 0, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true, use_licm: true },
+        Mode { mem2reg_mode: 0, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 2, use_lsr: true, use_licm: false },
+        Mode { mem2reg_mode: 3, use_factor: true, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: true, use_licm: false },
+        Mode { mem2reg_mode: 2, use_factor: true, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: false, use_licm: false },
+        Mode { mem2reg_mode: 1, use_factor: true, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: false, use_licm: false },
+        Mode { mem2reg_mode: 0, use_factor: true, funord_mode: 2, cross_gvn: true, sink_mode: 1, use_lsr: true, use_licm: false },
+        Mode { mem2reg_mode: 0, use_factor: true, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: false, use_licm: false },
+        Mode { mem2reg_mode: 0, use_factor: true, funord_mode: 0, cross_gvn: true, sink_mode: 1, use_lsr: false, use_licm: false },
+        Mode { mem2reg_mode: 3, use_factor: false, funord_mode: 0, cross_gvn: false, sink_mode: 0, use_lsr: false, use_licm: false },
+        Mode { mem2reg_mode: 0, use_factor: true, funord_mode: 0, cross_gvn: false, sink_mode: 0, use_lsr: false, use_licm: false },
+        Mode { mem2reg_mode: 0, use_factor: false, funord_mode: 1, cross_gvn: true, sink_mode: 1, use_lsr: false, use_licm: false },
+        Mode { mem2reg_mode: 0, use_factor: false, funord_mode: 0, cross_gvn: false, sink_mode: 0, use_lsr: false, use_licm: false },
     ]
 }
 
@@ -145,9 +159,19 @@ fn run_mode(bytes: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Sta
                 total.lut.add(ls);
                 round_changed = true;
             }
+            let sp = inline_spec::specialize_single_caller(&mut m);
+            if sp > 0 {
+                total.spec += sp;
+                round_changed = true;
+            }
         }
-        if round == 0 && mode.use_mem2reg {
-            let fs = fn_ssa::run(&mut m);
+        if round == 0 {
+            let fs = match mode.mem2reg_mode {
+                3 => fn_ssa::run(&mut m, None),
+                2 => fn_ssa::run(&mut m, Some(4)),
+                1 => fn_ssa::run(&mut m, Some(0)),
+                _ => fn_ssa::run_local_only(&mut m),
+            };
             if fs.any() {
                 total.fn_ssa.add(fs);
                 round_changed = true;
@@ -162,6 +186,19 @@ fn run_mode(bytes: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Sta
         if ms.any() {
             total.math.add(ms);
             round_changed = true;
+        }
+        if mode.use_licm {
+            let const_ids: victory_spirv::det::HashSet<u32> =
+                m.type_of_const.keys().copied().collect();
+            let glsl_ext = m.glsl_ext;
+            let mut moved = 0usize;
+            for f in &mut m.funcs {
+                moved += licm::run(f, glsl_ext, &const_ids);
+            }
+            if moved > 0 {
+                total.licm += moved;
+                round_changed = true;
+            }
         }
         let gs = gvn::run(&mut m, mode.cross_gvn, mode.sink_mode);
         if gs.any() {

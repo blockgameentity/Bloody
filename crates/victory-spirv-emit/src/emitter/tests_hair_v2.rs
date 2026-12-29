@@ -21,11 +21,13 @@ const OPT14_CACHE: &str =
 const TARGETS: &[(&str, &str)] = &[
     ("4105abc0ddf4ac32 smh_sim_3:CS_SolvePerVertConstraint", "41/4105abc0ddf4ac32.zst"),
     ("41fa1c8d25e86a88 bvh_skinning_smh:CSGenerateHairIB", "41/41fa1c8d25e86a88.zst"),
-    ("5e360aedac008997 smh_sim_1:CS_SolvePerVertConstraint", "5e/5e360aedac008997.zst"),
     ("4411bf2b1c8762c9 smh_sim_3:CS_WavePerSplineConstraint_32", "44/4411bf2b1c8762c9.zst"),
     ("aae719f5892b1ff9 smh_sim_0:CS_CachePrevPosition", "aa/aae719f5892b1ff9.zst"),
+    ("5e360aedac008997 smh_sim_1:CS_SolvePerVertConstraint", "5e/5e360aedac008997.zst"),
     ("e57b21ee85a97106 smh_sim_1:CS_WavePerSplineConstraint_32", "e5/e57b21ee85a97106.zst"),
     ("d62ea878bc786e1c smh_sim_2:CS_WavePerSplineConstraint_32", "d6/d62ea878bc786e1c.zst"),
+    ("737053ae05efd0be smh_sim_2:CS_SolvePerVertConstraint", "73/737053ae05efd0be.zst"),
+    ("0e213b680396df48 smh_sim_0:CS_SolvePerSplineConstraint", "0e/0e213b680396df48.zst"),
 ];
 
 fn spirv_val_path() -> String {
@@ -398,7 +400,15 @@ fn hair_v2_sweep_cached_shaders() {
         let b_priv = count_sc_var(&spv, 6);
         let b_sel = count_op(&spv, Op::Select);
         let b_bar = count_op(&spv, Op::ControlBarrier);
+        let b_call = count_op(&spv, Op::FunctionCall);
         let b_peak = max_peak_dwords(&spv).unwrap();
+        let diag = {
+            let mut m = super::ir::ModuleIr::parse(&spv).unwrap();
+            let fs = super::fn_ssa::run(&mut m, Some(4));
+            let out = m.rebuild();
+            let p = max_peak_dwords(&out).unwrap();
+            (fs, p, body_ops(&out))
+        };
         let t0 = std::time::Instant::now();
         let res = run(&spv);
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -411,16 +421,32 @@ fn hair_v2_sweep_cached_shaders() {
             let a_priv = count_sc_var(&opt, 6);
             let a_sel = count_op(&opt, Op::Select);
             let a_bar = count_op(&opt, Op::ControlBarrier);
+            let a_call = count_op(&opt, Op::FunctionCall);
             let a_peak = max_peak_dwords(&opt).unwrap();
             assert!(a_peak <= b_peak, "{name}: peak grew {b_peak}->{a_peak}");
             let pct = (a_ops as f64 - b_ops as f64) * 100.0 / b_ops.max(1) as f64;
             eprintln!(
-                "hair_v2 {name}: [OK] ops {b_ops}->{a_ops} ({:+} / {pct:.1}%) | fn {b_fn_st}/{b_fn_ld}->{a_fn_st}/{a_fn_ld} | psb {b_psb}->{a_psb} | priv {b_priv}->{a_priv} | sel {b_sel}->{a_sel} | bar {b_bar}->{a_bar} | peak {b_peak}->{a_peak} | {elapsed_ms:.1}ms | {st:?}",
+                "hair_v2 {name}: [OK] ops {b_ops}->{a_ops} ({:+} / {pct:.1}%) | bytes {}->{} | fn {b_fn_st}/{b_fn_ld}->{a_fn_st}/{a_fn_ld} | psb {b_psb}->{a_psb} | priv {b_priv}->{a_priv} | call {b_call}->{a_call} | sel {b_sel}->{a_sel} | bar {b_bar}->{a_bar} | peak {b_peak}->{a_peak} | {elapsed_ms:.1}ms | {st:?} | raw_fn=(v:{} p:{} ld:{} st:{} pk:{} ops:{})",
                 a_ops as isize - b_ops as isize,
+                spv.len(),
+                opt.len(),
+                diag.0.promoted_vars,
+                diag.0.promoted_phis,
+                diag.0.removed_loads,
+                diag.0.removed_stores,
+                diag.1,
+                diag.2,
             );
         } else {
             eprintln!(
-                "hair_v2 {name}: unchanged (ops={b_ops} fn={b_fn_st}/{b_fn_ld} psb={b_psb} priv={b_priv} sel={b_sel} bar={b_bar} peak={b_peak} {elapsed_ms:.1}ms)"
+                "hair_v2 {name}: unchanged (ops={b_ops} bytes={} fn={b_fn_st}/{b_fn_ld} psb={b_psb} priv={b_priv} call={b_call} sel={b_sel} bar={b_bar} peak={b_peak} {elapsed_ms:.1}ms) | raw_fn=(v:{} p:{} ld:{} st:{} pk:{} ops:{})",
+                spv.len(),
+                diag.0.promoted_vars,
+                diag.0.promoted_phis,
+                diag.0.removed_loads,
+                diag.0.removed_stores,
+                diag.1,
+                diag.2,
             );
         }
     }

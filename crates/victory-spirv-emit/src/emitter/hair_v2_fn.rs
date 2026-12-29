@@ -4,9 +4,12 @@
 
 use victory_spirv::det::{HashMap, HashSet};
 
+#[path = "hair_v2_fn_ext.rs"]
+mod ext;
+
 use super::ir::{
-    Cfg, FuncIr, ModuleIr, OP_LOAD, OP_PHI, OP_STORE, OP_VARIABLE, SC_FUNCTION, SC_PRIVATE,
-    after_phis, enc, inst_op, remap_func,
+    Cfg, FuncIr, ModuleIr, OP_LOAD, OP_PHI, OP_STORE, OP_VARIABLE, SC_FUNCTION, after_phis, enc,
+    inst_op, remap_func,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,33 +38,49 @@ impl FnStats {
     }
 }
 
-pub(super) fn run(m: &mut ModuleIr) -> FnStats {
+/// Runs scalar `Function` + single-function `Private` SSA promotion.
+/// `max_phis_per_var`: `Some(k)` promotes only vars requiring at most `k`
+/// iterated-dominance-frontier `OpPhi` nodes (`Some(0)` = phi-free only),
+/// followed by zero-phi local forwarding and reverse-CFG DSE on remaining vars.
+pub(super) fn run(m: &mut ModuleIr, max_phis_per_var: Option<usize>) -> FnStats {
     let mut stats = FnStats::default();
-    let single_fn = m.funcs.len() == 1;
-    let priv_cands = if single_fn {
-        collect_scalar_priv_vars(m)
-    } else {
-        HashMap::default()
-    };
+    let dead_priv = ext::remove_dead_priv_vars(m);
+    stats.promoted_priv += dead_priv;
+    stats.promoted_vars += dead_priv;
+
+    let priv_per_fn = ext::collect_single_fn_priv_vars(m);
     let mut next_id = m.word_header[3];
     let ptr_info = m.ptr_info.clone();
     let scalar_types = m.scalar_types.clone();
     let mut promoted_priv_ids = Vec::new();
-    for f in &mut m.funcs {
-        let mut cands = collect_scalar_fn_vars(f, &ptr_info, &scalar_types);
-        let priv_keys: HashSet<u32> = priv_cands.keys().copied().collect();
-        for (&v, &elem_ty) in &priv_cands {
+    for (fi, f) in m.funcs.iter_mut().enumerate() {
+        let (mut cands, inits) = collect_scalar_fn_vars(f, &ptr_info, &scalar_types);
+        let priv_keys: HashSet<u32> = priv_per_fn[fi].keys().copied().collect();
+        for (&v, &elem_ty) in &priv_per_fn[fi] {
             cands.insert(v, elem_ty);
         }
         if cands.is_empty() {
             continue;
         }
-        let (st, promoted) = promote_func(f, &cands, &priv_keys, &mut next_id);
+        let (st, promoted) =
+            promote_func(f, &cands, &inits, &priv_keys, max_phis_per_var, &mut next_id);
         stats.add(st);
+        let promoted_set: HashSet<u32> = promoted.iter().copied().collect();
         for v in promoted {
             if priv_keys.contains(&v) {
                 promoted_priv_ids.push(v);
             }
+        }
+        // Run zero-phi local forwarding + DSE on any unpromoted Function vars.
+        let rem_fn: HashMap<u32, u32> = cands
+            .iter()
+            .filter(|&(v, _)| !priv_keys.contains(v) && !promoted_set.contains(v))
+            .map(|(&v, &ty)| (v, ty))
+            .collect();
+        if !rem_fn.is_empty() {
+            let (ld, st_rem) = ext::local_fwd_and_dse(f, &rem_fn);
+            stats.removed_loads += ld;
+            stats.removed_stores += st_rem;
         }
     }
     m.word_header[3] = next_id;
@@ -71,57 +90,57 @@ pub(super) fn run(m: &mut ModuleIr) -> FnStats {
     stats
 }
 
-fn collect_scalar_priv_vars(m: &ModuleIr) -> HashMap<u32, u32> {
-    let mut cands: HashMap<u32, u32> = HashMap::default();
-    for inst in &m.preamble {
-        // Only plain uninitialized scalar Private OpVariables (len == 4).
-        if inst_op(inst) == OP_VARIABLE
-            && inst.len() == 4
-            && inst[3] == SC_PRIVATE
-            && let Some(&(sc, elem_ty)) = m.ptr_info.get(&inst[1])
-            && sc == SC_PRIVATE
-            && m.scalar_types.contains(&elem_ty)
-        {
-            cands.insert(inst[2], elem_ty);
+/// Runs only zero-phi local forwarding + DSE on scalar `Function` vars plus
+/// dead scalar `Private` removal.
+pub(super) fn run_local_only(m: &mut ModuleIr) -> FnStats {
+    let mut stats = FnStats::default();
+    let dead_priv = ext::remove_dead_priv_vars(m);
+    stats.promoted_priv += dead_priv;
+    stats.promoted_vars += dead_priv;
+    let ptr_info = m.ptr_info.clone();
+    let scalar_types = m.scalar_types.clone();
+    for f in &mut m.funcs {
+        let (cands, _) = collect_scalar_fn_vars(f, &ptr_info, &scalar_types);
+        if !cands.is_empty() {
+            let (ld, st) = ext::local_fwd_and_dse(f, &cands);
+            stats.removed_loads += ld;
+            stats.removed_stores += st;
         }
     }
-    if cands.is_empty() {
-        return cands;
-    }
-    let mut escaped: HashSet<u32> = HashSet::default();
-    for f in &m.funcs {
-        check_escapes(f, &cands, &mut escaped);
-    }
-    cands.retain(|id, _| !escaped.contains(id));
-    cands
+    stats
 }
 
 fn collect_scalar_fn_vars(
     f: &FuncIr,
     ptr_info: &HashMap<u32, (u32, u32)>,
     scalar_types: &HashSet<u32>,
-) -> HashMap<u32, u32> {
+) -> (HashMap<u32, u32>, HashMap<u32, u32>) {
     let mut cands: HashMap<u32, u32> = HashMap::default();
+    let mut inits: HashMap<u32, u32> = HashMap::default();
     for b in &f.blocks {
         for inst in &b.insts {
             if inst_op(inst) == OP_VARIABLE
-                && inst.len() == 4
+                && (inst.len() == 4 || inst.len() == 5)
                 && inst[3] == SC_FUNCTION
                 && let Some(&(sc, elem_ty)) = ptr_info.get(&inst[1])
                 && sc == SC_FUNCTION
                 && scalar_types.contains(&elem_ty)
             {
                 cands.insert(inst[2], elem_ty);
+                if inst.len() == 5 {
+                    inits.insert(inst[2], inst[4]);
+                }
             }
         }
     }
     if cands.is_empty() {
-        return cands;
+        return (cands, inits);
     }
     let mut escaped: HashSet<u32> = HashSet::default();
     check_escapes(f, &cands, &mut escaped);
     cands.retain(|id, _| !escaped.contains(id));
-    cands
+    inits.retain(|id, _| cands.contains_key(id));
+    (cands, inits)
 }
 
 fn check_escapes(f: &FuncIr, cands: &HashMap<u32, u32>, escaped: &mut HashSet<u32>) {
@@ -152,7 +171,9 @@ fn check_escapes(f: &FuncIr, cands: &HashMap<u32, u32>, escaped: &mut HashSet<u3
 fn promote_func(
     f: &mut FuncIr,
     cands: &HashMap<u32, u32>,
+    inits: &HashMap<u32, u32>,
     priv_keys: &HashSet<u32>,
+    max_phis_per_var: Option<usize>,
     next_id: &mut u32,
 ) -> (FnStats, Vec<u32>) {
     let mut st = FnStats::default();
@@ -173,6 +194,12 @@ fn promote_func(
     let mut def_blocks: Vec<Vec<usize>> = vec![Vec::new(); nv];
     let mut blk_use: Vec<Vec<bool>> = vec![vec![false; nv]; n];
     let mut blk_def: Vec<Vec<bool>> = vec![vec![false; nv]; n];
+    for (vi, &v) in vars.iter().enumerate() {
+        if inits.contains_key(&v) {
+            blk_def[0][vi] = true;
+            def_blocks[vi].push(0);
+        }
+    }
     let mut has_unreach_pred = vec![false; n];
     for bi in 0..n {
         if cfg.rpo_idx[bi] == usize::MAX {
@@ -261,6 +288,11 @@ fn promote_func(
                 break;
             }
         }
+        if let Some(cap) = max_phis_per_var
+            && phi_blocks[vi].len() > cap
+        {
+            promote[vi] = false;
+        }
     }
 
     // Insert placeholder OpPhi nodes at the top of each phi block.
@@ -294,6 +326,13 @@ fn promote_func(
 
     // Dominator-tree renaming pass with a safety check for missing reaching defs.
     let mut stacks: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for (vi, &v) in vars.iter().enumerate() {
+        if promoted_set[vi]
+            && let Some(&init_id) = inits.get(&v)
+        {
+            stacks[vi].push(init_id);
+        }
+    }
     let mut phi_operands: HashMap<(usize, usize), Vec<(u32, u32)>> = HashMap::default();
     let mut remap: HashMap<u32, u32> = HashMap::default();
     let mut drop_inst: Vec<HashSet<usize>> = vec![HashSet::default(); n];
@@ -327,7 +366,7 @@ fn promote_func(
         if filtered.len() == promoted_vars.len() || filtered.is_empty() {
             return (FnStats::default(), Vec::new());
         }
-        return promote_func(f, &filtered, priv_keys, next_id);
+        return promote_func(f, &filtered, inits, priv_keys, max_phis_per_var, next_id);
     }
 
     // Drop replaced stores/loads and promoted OpVariables FIRST so insertion
@@ -338,7 +377,7 @@ fn promote_func(
         b.insts.retain(|inst| {
             let keep = !drop_inst[bi].contains(&ii)
                 && !(inst_op(inst) == OP_VARIABLE
-                    && inst.len() == 4
+                    && (inst.len() == 4 || inst.len() == 5)
                     && promoted_id_set.contains(&inst[2]));
             ii += 1;
             keep

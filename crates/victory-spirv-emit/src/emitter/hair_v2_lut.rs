@@ -7,13 +7,17 @@
 //! `OpIEqual` / `OpULessThan` + `OpSelect` chain, removing the `OpVariable`
 //! and its `OpEntryPoint` interface entry.
 
+#[path = "hair_v2_lut_pack.rs"]
+mod pack;
+
 use victory_spirv::det::{HashMap, HashSet};
 
 use super::ir::{
     GLSL_UMIN, ModuleIr, OP_ACCESS_CHAIN, OP_BITWISE_AND, OP_EXT_INST, OP_IEQUAL,
-    OP_IN_BOUNDS_ACCESS_CHAIN, OP_LOAD, OP_SELECT, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_VARIABLE,
-    SC_PRIVATE, def_id, enc, inst_op, remap_func,
+    OP_IN_BOUNDS_ACCESS_CHAIN, OP_LOAD, OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL,
+    OP_STORE, OP_VARIABLE, SC_PRIVATE, def_id, enc, inst_op, remap_func,
 };
+use self::pack::{is_mod6_rem, prune_dead_composite_init, try_bitpack_lut};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LutStats {
@@ -34,6 +38,7 @@ impl LutStats {
 
 struct PrivArray {
     var_id: u32,
+    init_id: u32,
     elem_ty: u32,
     is_2d: bool,
     inner_len: usize,
@@ -143,15 +148,28 @@ pub(super) fn run(m: &mut ModuleIr) -> LutStats {
                 }
             }
             // Recover base index and upper bound if inner_id is `idx & (inner_len - 1)`
-            // where `idx` is bounded by `UMin(K, x)` with `K < inner_len`.
+            // where `idx` is bounded by `UMin(K, x)` with `K < inner_len`, or from
+            // exact `x % 6` magic-division remainder.
             let (base_idx, max_bound) = unwrap_bounded_index(inner_id, lut.inner_len, m, &defs);
+            let ty_of_base = if m.type_of_const.get(&base_idx) == Some(&m.uint_ty) {
+                Some(m.uint_ty)
+            } else {
+                defs.get(&base_idx).and_then(|i| i.get(1).copied())
+            };
+            let is_uint_base = ty_of_base == Some(m.uint_ty);
             let limit = max_bound.min(lut.values.len().saturating_sub(1));
             let slice = &lut.values[..=limit];
-            let Some((default_val, cases)) = compress_lut(slice) else {
+            let plan = if is_uint_base
+                && let Some(bp) = try_bitpack_lut(slice)
+            {
+                LutPlan::BitPack(bp)
+            } else if let Some((default_val, cases)) = compress_lut(slice) {
+                LutPlan::Select { default_val, cases }
+            } else {
                 ok = false;
                 break;
             };
-            plan_sites.push((fi, bi, load_ii, load_res, base_idx, default_val, cases));
+            plan_sites.push((fi, bi, load_ii, load_res, base_idx, plan));
         }
         if !ok {
             continue;
@@ -159,20 +177,47 @@ pub(super) fn run(m: &mut ModuleIr) -> LutStats {
 
         // Apply lowering for each load site.
         let elem_ty = lut.elem_ty;
-        for (fi, bi, load_ii, load_res, base_idx, default_val, cases) in plan_sites.into_iter().rev()
-        {
-            let default_id = m.get_or_add_u32(default_val);
+        for (fi, bi, load_ii, load_res, base_idx, plan) in plan_sites.into_iter().rev() {
             let mut new_insts = Vec::new();
-            let mut cur = default_id;
-            for (k, val) in cases.into_iter().rev() {
-                let k_id = m.get_or_add_u32(k as u32);
-                let val_id = m.get_or_add_u32(val);
-                let cmp_id = m.alloc_id();
-                let sel_id = m.alloc_id();
-                new_insts.push(enc(OP_IEQUAL, &[m.bool_ty, cmp_id, base_idx, k_id]));
-                new_insts.push(enc(OP_SELECT, &[elem_ty, sel_id, cmp_id, val_id, cur]));
-                cur = sel_id;
-            }
+            let cur = match plan {
+                LutPlan::BitPack((packed, bits, mask)) => {
+                    let packed_id = m.get_or_add_u32(packed);
+                    let mask_id = m.get_or_add_u32(mask);
+                    let shift_amt = if bits == 1 {
+                        base_idx
+                    } else {
+                        let bsh_id = m.get_or_add_u32(bits.trailing_zeros());
+                        let sh_id = m.alloc_id();
+                        new_insts.push(enc(
+                            OP_SHIFT_LEFT_LOGICAL,
+                            &[m.uint_ty, sh_id, base_idx, bsh_id],
+                        ));
+                        sh_id
+                    };
+                    let shifted_id = m.alloc_id();
+                    let res_id = m.alloc_id();
+                    new_insts.push(enc(
+                        OP_SHIFT_RIGHT_LOGICAL,
+                        &[m.uint_ty, shifted_id, packed_id, shift_amt],
+                    ));
+                    new_insts.push(enc(OP_BITWISE_AND, &[elem_ty, res_id, shifted_id, mask_id]));
+                    res_id
+                }
+                LutPlan::Select { default_val, cases } => {
+                    let default_id = m.get_or_add_u32(default_val);
+                    let mut c = default_id;
+                    for (k, val) in cases.into_iter().rev() {
+                        let k_id = m.get_or_add_u32(k as u32);
+                        let val_id = m.get_or_add_u32(val);
+                        let cmp_id = m.alloc_id();
+                        let sel_id = m.alloc_id();
+                        new_insts.push(enc(OP_IEQUAL, &[m.bool_ty, cmp_id, base_idx, k_id]));
+                        new_insts.push(enc(OP_SELECT, &[elem_ty, sel_id, cmp_id, val_id, c]));
+                        c = sel_id;
+                    }
+                    c
+                }
+            };
             let f = &mut m.funcs[fi];
             let pos = load_ii;
             let b = &mut f.blocks[bi];
@@ -227,6 +272,7 @@ pub(super) fn run(m: &mut ModuleIr) -> LutStats {
         }
         if !still_used {
             m.removed_globals.insert(lut.var_id);
+            prune_dead_composite_init(m, lut.init_id);
             stats.lowered_vars += 1;
         }
     }
@@ -273,6 +319,7 @@ fn find_readonly_priv_luts(m: &ModuleIr) -> Vec<PrivArray> {
             if all_ok && !vals.is_empty() {
                 out.push(PrivArray {
                     var_id,
+                    init_id,
                     elem_ty: m.uint_ty,
                     is_2d: false,
                     inner_len: vals.len(),
@@ -302,6 +349,7 @@ fn find_readonly_priv_luts(m: &ModuleIr) -> Vec<PrivArray> {
             if all_ok && !vals.is_empty() {
                 out.push(PrivArray {
                     var_id,
+                    init_id,
                     elem_ty: m.uint_ty,
                     is_2d: true,
                     inner_len: vals.len(),
@@ -332,6 +380,9 @@ fn is_provably_zero(id: u32, m: &ModuleIr, defs: &HashMap<u32, &[u32]>) -> bool 
 fn upper_bound_u32(id: u32, m: &ModuleIr, defs: &HashMap<u32, &[u32]>) -> Option<u32> {
     if let Some(&v) = m.const_u32.get(&id) {
         return Some(v);
+    }
+    if is_mod6_rem(id, m, defs) {
+        return Some(5);
     }
     let inst = *defs.get(&id)?;
     if inst_op(inst) == OP_EXT_INST
@@ -378,10 +429,19 @@ fn unwrap_bounded_index(
             return (s, ub as usize);
         }
     }
-    if let Some(ub) = upper_bound_u32(id, m, defs) {
+    let mut ub_opt = upper_bound_u32(id, m, defs);
+    if ub_opt.is_none() && is_mod6_rem(id, m, defs) {
+        ub_opt = Some(5);
+    }
+    if let Some(ub) = ub_opt {
         return (id, (ub as usize).min(inner_len - 1));
     }
     (id, inner_len - 1)
+}
+
+enum LutPlan {
+    BitPack((u32, u32, u32)), // (packed, bits_per_elem, mask)
+    Select { default_val: u32, cases: Vec<(usize, u32)> },
 }
 
 fn compress_lut(slice: &[u32]) -> Option<(u32, Vec<(usize, u32)>)> {
