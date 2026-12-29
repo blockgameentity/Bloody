@@ -118,40 +118,6 @@ pub(crate) fn dominators_fixpoint(reachable: &[bool], preds: &[Vec<usize>]) -> V
     dom
 }
 
-/// Returns `true` iff the reachable CFG is reducible (acyclic once dominating
-/// back-edges are removed).
-#[cfg(test)]
-pub(crate) fn reducible_by(succs: &[Vec<usize>], reachable: &[bool], dominates: impl Fn(usize, usize) -> bool) -> bool {
-    let n = succs.len();
-    if n == 0 {
-        return true;
-    }
-    let mut state = vec![0u8; n];
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
-    state[0] = 1;
-    while let Some((u, idx)) = stack.last_mut() {
-        let uv = *u;
-        if *idx < succs[uv].len() {
-            let v = succs[uv][*idx];
-            *idx += 1;
-            if !reachable[v] || dominates(v, uv) {
-                continue;
-            }
-            if state[v] == 1 {
-                return false;
-            }
-            if state[v] == 0 {
-                state[v] = 1;
-                stack.push((v, 0));
-            }
-        } else {
-            state[uv] = 2;
-            stack.pop();
-        }
-    }
-    true
-}
-
 /// Natural loop bodies keyed by loop header (dominating back-edge target).
 pub(crate) fn natural_loops(
     succs: &[Vec<usize>],

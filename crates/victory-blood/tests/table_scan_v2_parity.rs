@@ -229,7 +229,7 @@ fn digest_slots_xxh3_bit_exact() {
     let mut rng = Rng(0x1234_5678_9abc_def0);
     for &n_slots in &[0usize, 1, 2, 3, 4, 7, 16, 63, 128] {
         let mut table = vec![0u8; n_slots * 32];
-        for (k, chunk) in table.chunks_exact_mut(8).enumerate() {
+        for (k, chunk) in table.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let v = match k % 4 {
                 0 => 0u64,
                 1 => u64::MAX,
@@ -254,7 +254,7 @@ fn digest_slots_xxh3_bit_exact() {
 fn digest_slots_fast_avalanche() {
     let mut rng = Rng(0xcafe_babe_0102_0304);
     let mut base = [0u8; 32];
-    for chunk in base.chunks_exact_mut(8) {
+    for chunk in base.as_chunks_mut::<8>().0 {
         chunk.copy_from_slice(&rng.next().to_le_bytes());
     }
     let mut h0 = [0u64; 1];
@@ -489,7 +489,7 @@ fn bench_table_scan_v2_3way() {
     // 4. digest_slots (n_slots=12, 64)
     for &ns in &[12usize, 64] {
         let mut table = vec![0u8; ns * 32];
-        for c in table.chunks_exact_mut(8) {
+        for c in table.as_chunks_mut::<8>().0 {
             c.copy_from_slice(&rng.next().to_le_bytes());
         }
         let mut out = vec![0u64; ns];

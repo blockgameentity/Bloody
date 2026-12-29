@@ -333,13 +333,12 @@ pub(super) fn split_fn(w: &[u32], insts: &[Inst], fstart: usize, fend: usize) ->
             if in_block {
                 blocks.push(Block {
                     label: cur_label,
-                    label_words: cur_label_words,
-                    insts: cur_insts,
+                    label_words: std::mem::take(&mut cur_label_words),
+                    insts: std::mem::take(&mut cur_insts),
                 });
             }
             cur_label = words[1];
             cur_label_words = words;
-            cur_insts = Vec::new();
             in_block = true;
         } else if in_block {
             cur_insts.push(words);
