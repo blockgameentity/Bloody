@@ -156,3 +156,26 @@ fn reclaim_candidates_pick_only_dead_covered_or_stale_unshared_targets() {
     assert_eq!(capped[0].key, 1);
     assert_eq!(capped[1].key, 8);
 }
+
+#[test]
+fn mem_slim_v3_reclaims_dead_and_covered_sooner_without_touching_live_targets() {
+    let now = 500;
+    let mut dead_early = row(11, 0..1, now - DEAD_SLIM_V3_FRAMES);
+    dead_early.alloc = 12 * MIB;
+    dead_early.signals = Some(Signals { start: 0x1000, offs: 1, last_off: now - DEAD_SLIM_V3_FRAMES, dead: true, ..Signals::default() });
+    let mut live_uncovered = row(12, 30..34, now - COVERED_SLIM_V3_FRAMES);
+    live_uncovered.alloc = 16 * MIB;
+    let mut covered_early = row(13, 10..12, now - COVERED_SLIM_V3_FRAMES);
+    covered_early.alloc = 4 * MIB;
+    let active_cover = row(14, 10..12, now - 4);
+    let rows = [dead_early, live_uncovered, covered_early, active_cover];
+    // COMPACT_4K holds both back; MEM_SLIM_V3 reclaims dead_early and covered_early only.
+    assert!(reclaim_candidates(&rows, now, ReclaimPolicy::COMPACT_4K).is_empty());
+    assert_eq!(
+        reclaim_candidates(&rows, now, ReclaimPolicy::MEM_SLIM_V3),
+        vec![
+            ReclaimCandidate { key: 11, bytes: 12 * MIB, expected_last_use: now - DEAD_SLIM_V3_FRAMES, reason: ReclaimReason::DeadBarrier },
+            ReclaimCandidate { key: 13, bytes: 4 * MIB, expected_last_use: now - COVERED_SLIM_V3_FRAMES, reason: ReclaimReason::IdleCovered },
+        ]
+    );
+}

@@ -155,7 +155,16 @@ fn replay(ops: &[Op], loaded: usize, policy: Policy, alignment: u64) -> Cost {
 }
 
 fn with(small: u64, after: u64, order: Order) -> Policy {
-    Policy { small: small * MIB, after: after * MIB, order, slabs: false, medium_slabs: false, compact_4k: false }
+    Policy {
+        initial: BLOCK,
+        small: small * MIB,
+        after: after * MIB,
+        order,
+        slabs: false,
+        medium_slabs: false,
+        compact_4k: false,
+        mem_slim_v3: false,
+    }
 }
 
 /// `--no-capture` prints the table the default was chosen from.
@@ -252,5 +261,28 @@ fn slabs_hold_the_logged_textures_with_a_tenth_of_rounding() {
         assert_eq!(compact.needed_end, new.needed_end, "the same images");
         assert!(compact.used_end <= med.used_end, "compact used {} <= medium {}", compact.used_end, med.used_end);
         assert!(compact.used_end + compact.dead_end <= new.used_end + new.dead_end, "compact reserved <= legacy");
+        // VICTORY_MEM_SLIM_V3=1: compare Fullest vs Oldest vs Tightest on the logged texture replay.
+        for (label, order) in [
+            ("slim_v3+fullest", Order::Fullest),
+            ("slim_v3+oldest", Order::Oldest),
+            ("slim_v3+tightest", Order::Tightest),
+        ] {
+            let p = slabs
+                .with_mem_slim_v3(true, BudgetProfile::for_gpu(false, 24 << 30, true), false, false, false);
+            let p = Policy { order, ..p };
+            let r = run(label, p, 1024);
+            assert_eq!(r.needed_end, new.needed_end, "the same images");
+            assert!(r.used_end <= compact.used_end, "{label} used {} <= compact {}", r.used_end, compact.used_end);
+        }
+        // 6 GB GTX 1060 profile: smaller initial/small blocks strictly lower dead slack.
+        let p_6g = slabs.with_mem_slim_v3(true, BudgetProfile::for_gpu(false, 6 << 30, true), false, false, false);
+        let r_6g = run("slim_v3+6g", p_6g, 1024);
+        assert_eq!(r_6g.needed_end, new.needed_end, "the same images");
+        assert!(r_6g.used_end + r_6g.dead_end <= compact.used_end + compact.dead_end);
+        // 16 GB Steam Deck UMA profile.
+        let p_uma = slabs.with_mem_slim_v3(true, BudgetProfile::for_gpu(true, 16 << 30, true), false, false, false);
+        let r_uma = run("slim_v3+uma", p_uma, 1024);
+        assert_eq!(r_uma.needed_end, new.needed_end, "the same images");
+        assert!(r_uma.used_end + r_uma.dead_end <= compact.used_end + compact.dead_end);
     }
 }

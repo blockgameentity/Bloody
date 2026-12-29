@@ -31,6 +31,7 @@ mod slab;
 mod slab_tests;
 
 pub use memory_types::{heap_bytes, homes_images, is_large_bar, is_uma};
+pub use policy::{BudgetProfile, GpuClass, configure_budget_profile, mem_slim_v3, parse_mem_slim_v3};
 use policy::Policy;
 use crate::vram_ledger::Ledger as _;
 
@@ -289,7 +290,6 @@ impl Pool {
     }
 
     /// Defensively removes and returns any empty blocks held by the pool.
-    #[cfg(test)]
     fn trim_empty(&mut self) -> Vec<Block> {
         let empty: Vec<Key> = self
             .blocks
@@ -383,6 +383,24 @@ pub struct Stats {
 /// What the allocator holds right now.
 pub fn stats() -> Stats {
     POOL_WAIT.lock(&POOL).stats()
+}
+
+/// Defensively returns any completely empty blocks still held by the pool to the driver,
+/// freeing `VkDeviceMemory` outside `POOL` through `vram_ledger::Ledger`.
+/// Returns `(freed_blocks, freed_bytes)`.
+pub fn trim_empty(device: &ash::Device) -> (u64, u64) {
+    let emptied = POOL_WAIT.lock(&POOL).trim_empty();
+    let count = emptied.len() as u64;
+    let mut bytes = 0u64;
+    for block in emptied {
+        bytes = bytes.saturating_add(block.size);
+        // SAFETY: `Block::is_empty()` confirmed zero live ranges are bound to this memory.
+        unsafe { device.free_counted(block.memory) };
+    }
+    if count > 0 {
+        tracing::info!(freed_blocks = count, freed_mib = bytes >> 20, "image blocks: trimmed empty blocks");
+    }
+    (count, bytes)
 }
 
 /// The blocks of `memory_type` with a hole big enough for `want` bytes, in the order `order` tries

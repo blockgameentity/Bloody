@@ -3,7 +3,10 @@
 use ash::vk;
 use ash::vk::Handle as _;
 
-use super::slab::{EXTENDED_MAX, MEDIUM_MAX, SLAB, slab_span_for, slab_span_for_mode, slot_size, slot_size_for, slot_size_with};
+use super::slab::{
+    EXTENDED_MAX, MEDIUM_MAX, SLAB, V3_EXTENDED_MAX, slab_span_for, slab_span_for_mode,
+    slab_span_for_v3, slot_size, slot_size_for, slot_size_v3, slot_size_with,
+};
 use super::*;
 
 const SLABS: Policy = Policy { slabs: true, ..Policy::DEFAULT };
@@ -15,6 +18,16 @@ const COMPACT_4K_SLABS: Policy = Policy {
     order: policy::Order::Oldest,
     after: 512 << 20,
     ..Policy::DEFAULT
+};
+const MEM_SLIM_V3_SLABS: Policy = Policy {
+    initial: 128 << 20,
+    small: 32 << 20,
+    after: 256 << 20,
+    order: policy::Order::Fullest,
+    slabs: true,
+    medium_slabs: true,
+    compact_4k: true,
+    mem_slim_v3: true,
 };
 
 fn request(size: u64, alignment: u64) -> Request {
@@ -133,6 +146,7 @@ fn a_random_run_never_shares_a_byte_and_ends_with_nothing() {
         (77, SLABS),
         (99, MEDIUM_SLABS),
         (123, COMPACT_4K_SLABS),
+        (456, MEM_SLIM_V3_SLABS),
         (3, Policy::DEFAULT),
     ] {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -278,4 +292,63 @@ fn compact_4k_slabs_are_smaller_zero_tail_and_cover_extended_medium_range() {
     trim_pool.insert(0, Block::new(vk::DeviceMemory::from_raw(7), BLOCK));
     assert_eq!(trim_pool.trim_empty().len(), 1);
     assert_eq!(trim_pool.stats().blocks, 0);
+}
+
+#[test]
+fn mem_slim_v3_slabs_are_zero_tail_across_2k_to_2m_and_scale_by_gpu_tier() {
+    // Every small slot [2, 62] KiB is exact CLASS-aligned (0 tail waste), <= 2 MiB, <= 256 slots.
+    for slot in (2048..CLASS).step_by(2048) {
+        let span = slab_span_for_v3(slot, true, true);
+        assert_eq!(span % CLASS, 0, "64 KiB aligned span for {slot}");
+        assert_eq!(span % slot, 0, "zero tail waste for small {slot} (span={span})");
+        assert!((4..=256).contains(&(span / slot)), "slot count fits bitmap for {slot}: {}", span / slot);
+    }
+    // Every medium/extended slot [64, 2048) KiB has 0% tail waste and 2..=16 slots.
+    for (lo, hi, step) in [
+        (CLASS + (4 << 10), 256 << 10, 4 << 10),
+        ((256 << 10) + (8 << 10), MEDIUM_MAX, 8 << 10),
+        (MEDIUM_MAX + (16 << 10), EXTENDED_MAX, 16 << 10),
+        (EXTENDED_MAX + (32 << 10), V3_EXTENDED_MAX, 32 << 10),
+    ] {
+        for slot in (lo..hi).step_by(step as usize).filter(|s| s % CLASS != 0) {
+            let span = slab_span_for_v3(slot, true, true);
+            assert_eq!(span % CLASS, 0, "64 KiB aligned span for {slot}");
+            assert_eq!(span % slot, 0, "zero tail waste for {slot} (span={span})");
+            assert!((2..=16).contains(&(span / slot)), "slot count 2..=16 for {slot}: {}", span / slot);
+        }
+    }
+    // Fine rounding halves waste vs compact_4k across all tiers.
+    assert_eq!(slot_size_v3(&request(10 << 10, 1024), true, true, true), Some(10 << 10));
+    assert_eq!(slot_size_v3(&request(10 << 10, 4096), true, true, true), Some(12 << 10));
+    assert_eq!(slot_size_v3(&request(66 << 10, 1024), true, true, true), Some(68 << 10));
+    assert_eq!(slot_size_v3(&request(260 << 10, 1024), true, true, true), Some(264 << 10));
+    assert_eq!(slot_size_v3(&request(520 << 10, 1024), true, true, true), Some(528 << 10));
+    assert_eq!(slot_size_v3(&request(1040 << 10, 1024), true, true, true), Some(1056 << 10));
+    assert_eq!(slot_size_v3(&request(V3_EXTENDED_MAX, 1024), true, true, true), None);
+
+    // Budget profile auto-scaling: 6 GB GTX 1060 / 16 GB Steam Deck UMA / 24 GB RTX 4090 / OFF.
+    assert_eq!(BudgetProfile::for_gpu(false, 6 << 30, false), BudgetProfile::LEGACY);
+    let g6 = BudgetProfile::for_gpu(false, 6 << 30, true);
+    assert_eq!((g6.class, g6.initial_block_bytes, g6.small_block_bytes, g6.staging_ring_mib, g6.staging_overflow_mib),
+        (GpuClass::SmallDiscrete, 64 << 20, 16 << 20, 32, 128));
+    let uma = BudgetProfile::for_gpu(true, 16 << 30, true);
+    assert_eq!((uma.class, uma.initial_block_bytes, uma.small_block_bytes, uma.staging_ring_mib, uma.staging_overflow_mib),
+        (GpuClass::Uma, 64 << 20, 32 << 20, 32, 128));
+    let g24 = BudgetProfile::for_gpu(false, 24 << 30, true);
+    assert_eq!((g24.class, g24.initial_block_bytes, g24.small_block_bytes, g24.staging_ring_mib, g24.staging_overflow_mib),
+        (GpuClass::LargeDiscrete, 128 << 20, 32 << 20, 64, 256));
+
+    // Switch parsing: default OFF, accepts 1|on|true ASCII case-insensitive.
+    for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("nope")] {
+        assert!(!parse_mem_slim_v3(off), "{off:?}");
+    }
+    for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some(" True ")] {
+        assert!(parse_mem_slim_v3(on), "{on:?}");
+    }
+
+    // Explicit env overrides win over mem_slim_v3 defaults.
+    let base = Policy::DEFAULT.with_slabs(None);
+    let overridden = base.with_mem_slim_v3(true, g6, true, true, true);
+    assert_eq!((overridden.small, overridden.after, overridden.order), (base.small, base.after, base.order));
+    assert!(overridden.mem_slim_v3);
 }

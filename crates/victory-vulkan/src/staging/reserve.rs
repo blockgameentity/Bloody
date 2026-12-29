@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use super::memory::HostBuffer;
 use super::plan::{self, Plan};
 use super::{
-    BIG_FRACTION, BYTES, Home, Job, MAY_WAIT, OVERFLOW_BYTES, OVERFLOWS, Overflow, REFUSED,
-    RING_HIGH, RING_WAIT, Staged, StagedBuffer, State, Uploads, WAITS,
+    BIG_FRACTION, BYTES, Home, Job, MAY_WAIT, OVERFLOW_BYTES, OVERFLOW_LIVE_BYTES,
+    OVERFLOW_PEAK_BYTES, OVERFLOW_RECLAIMED, OVERFLOW_RECLAIMED_BYTES, OVERFLOWS, Overflow,
+    REFUSED, RING_HIGH, RING_WAIT, Staged, StagedBuffer, State, Uploads, WAITS,
 };
 use crate::device::Device;
 
@@ -56,28 +57,46 @@ impl Uploads {
                 at += 1;
             }
         }
+        OVERFLOW_LIVE_BYTES.store(state.overflow_bytes, Relaxed);
         gone
     }
 
-    fn destroy_overflow(&self, gone: Vec<Arc<HostBuffer>>) {
+    fn destroy_overflow(&self, gone: Vec<Arc<HostBuffer>>) -> (u64, u64) {
+        let mut freed_n = 0u64;
+        let mut freed_bytes = 0u64;
         for buffer in gone {
             if let Some(buffer) = Arc::into_inner(buffer) {
+                freed_n += 1;
+                freed_bytes = freed_bytes.saturating_add(buffer.size());
                 // SAFETY: timeline passed the copy that read it; list held the only handle.
                 unsafe { buffer.destroy(&self.device) };
             }
         }
+        if freed_n > 0 {
+            OVERFLOW_RECLAIMED.fetch_add(freed_n, Relaxed);
+            OVERFLOW_RECLAIMED_BYTES.fetch_add(freed_bytes, Relaxed);
+        }
+        (freed_n, freed_bytes)
     }
 
-    /// Frees what the timeline has passed.
-    fn retire(&self) {
+    /// Frees what the timeline has passed; returns `(freed_overflow_buffers, freed_bytes)`.
+    pub fn reclaim_completed(&self) -> (u64, u64) {
         let Ok(done) = self.poll_done() else {
-            return;
+            return (0, 0);
         };
         let gone = {
             let mut state = self.state.lock();
             Self::retire_locked(&mut state, done)
         };
-        self.destroy_overflow(gone);
+        if gone.is_empty() {
+            return (0, 0);
+        }
+        self.destroy_overflow(gone)
+    }
+
+    /// Frees what the timeline has passed.
+    fn retire(&self) {
+        let _ = self.reclaim_completed();
     }
 
     /// A range of `plan.size` bytes: from the ring, or a one-off buffer.
@@ -171,11 +190,14 @@ impl Uploads {
         let id = state.next_overflow;
         state.next_overflow += 1;
         state.overflow_bytes += buffer.size();
+        let live = state.overflow_bytes;
         state.overflow.push(Overflow {
             id,
             buffer: Arc::clone(&buffer),
             value: None,
         });
+        OVERFLOW_LIVE_BYTES.store(live, Relaxed);
+        OVERFLOW_PEAK_BYTES.fetch_max(live, Relaxed);
         OVERFLOWS.fetch_add(1, Relaxed);
         OVERFLOW_BYTES.fetch_add(size, Relaxed);
         Ok(Staged {
@@ -209,7 +231,8 @@ impl Uploads {
                 .ok_or_else(|| "the source is shorter than its rows".to_owned())
         })();
         let sent = written.and_then(|()| self.submit_copy(device, &job, &staged));
-        match sent {
+        let is_overflow = matches!(staged.home, Home::Overflow { .. });
+        let result = match sent {
             Ok(value) => {
                 self.seal(&staged.home, value);
                 BYTES.fetch_add(job.plan.size, Relaxed);
@@ -220,7 +243,13 @@ impl Uploads {
                 self.seal(&staged.home, 0);
                 Err(e)
             }
+        };
+        // Drop the local `Arc<HostBuffer>` handle before attempting prompt overflow reclaim.
+        drop(staged);
+        if is_overflow && (result.is_err() || crate::blocks::mem_slim_v3()) {
+            let _ = self.reclaim_completed();
         }
+        result
     }
 }
 

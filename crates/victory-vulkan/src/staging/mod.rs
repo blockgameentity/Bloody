@@ -85,10 +85,39 @@ static REFRESHES: AtomicU64 = AtomicU64::new(0);
 static BYTES: AtomicU64 = AtomicU64::new(0);
 static OVERFLOWS: AtomicU64 = AtomicU64::new(0);
 static OVERFLOW_BYTES: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_RECLAIMED: AtomicU64 = AtomicU64::new(0);
+static OVERFLOW_RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static RING_HIGH: AtomicU64 = AtomicU64::new(0);
 static RING_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of staging ring and overflow buffer telemetry for `mem_slim_v3.*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagingStats {
+    pub ring_bytes: u64,
+    pub ring_high_bytes: u64,
+    pub overflow_live_bytes: u64,
+    pub overflow_peak_bytes: u64,
+    pub overflow_reclaimed: u64,
+    pub overflow_reclaimed_bytes: u64,
+    pub refused: u64,
+}
+
+/// Returns current staging ring and overflow buffer telemetry.
+pub fn stats() -> StagingStats {
+    StagingStats {
+        ring_bytes: RING_BYTES.load(Relaxed),
+        ring_high_bytes: RING_HIGH.load(Relaxed),
+        overflow_live_bytes: OVERFLOW_LIVE_BYTES.load(Relaxed),
+        overflow_peak_bytes: OVERFLOW_PEAK_BYTES.load(Relaxed),
+        overflow_reclaimed: OVERFLOW_RECLAIMED.load(Relaxed),
+        overflow_reclaimed_bytes: OVERFLOW_RECLAIMED_BYTES.load(Relaxed),
+        refused: REFUSED.load(Relaxed),
+    }
+}
 
 /// Counters for `report.json` (the stats file).
 pub fn fields() -> Vec<(&'static str, u64)> {
@@ -101,6 +130,10 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("staged_ring_waits", WAITS.load(Relaxed)),
         ("staged_overflows", OVERFLOWS.load(Relaxed)),
         ("staged_overflow_bytes", OVERFLOW_BYTES.load(Relaxed)),
+        ("staged_overflow_live_bytes", OVERFLOW_LIVE_BYTES.load(Relaxed)),
+        ("staged_overflow_peak_bytes", OVERFLOW_PEAK_BYTES.load(Relaxed)),
+        ("staged_overflow_reclaimed", OVERFLOW_RECLAIMED.load(Relaxed)),
+        ("staged_overflow_reclaimed_bytes", OVERFLOW_RECLAIMED_BYTES.load(Relaxed)),
         ("staged_refused", REFUSED.load(Relaxed)),
     ]
 }
@@ -128,6 +161,16 @@ impl Device {
     /// its size.
     pub fn host_copy_images(&self) -> bool {
         self.extensions.host_image_copy && host_copy_requested()
+    }
+
+    /// Reclaims completed staging overflow buffers if the staging ring was
+    /// already initialized (never allocates a ring just to sweep it).
+    /// Returns `(freed_buffers, freed_bytes)`.
+    pub fn reclaim_staging_if_init(&self) -> (u64, u64) {
+        self.uploads
+            .get()
+            .and_then(|r| r.as_ref().ok())
+            .map_or((0, 0), Uploads::reclaim_completed)
     }
 }
 
@@ -236,9 +279,11 @@ impl Uploads {
             offset: props.limits.optimal_buffer_copy_offset_alignment,
             row_pitch: props.limits.optimal_buffer_copy_row_pitch_alignment,
         };
-        let capacity = env_mib("VICTORY_STAGING_MIB", 128, 4, 4096) << 20;
+        let profile = crate::blocks::policy::budget_profile(device.memory_properties());
+        let capacity = env_mib("VICTORY_STAGING_MIB", profile.staging_ring_mib, 4, 4096) << 20;
         let ring = HostBuffer::new(device, capacity)?;
-        let overflow_max = env_mib("VICTORY_STAGING_OVERFLOW_MIB", 512, 0, 16384) << 20;
+        let overflow_max =
+            env_mib("VICTORY_STAGING_OVERFLOW_MIB", profile.staging_overflow_mib, 0, 16384) << 20;
         let timeline = Timeline::new(device)?;
         device.register_transfer_timeline(timeline.handle());
         let create_pool = |family: u32| -> Result<vk::CommandPool, String> {
@@ -422,9 +467,12 @@ impl Drop for Uploads {
                 self.device.destroy_command_pool(pool, None);
             }
             for o in self.state.get_mut().overflow.drain(..) {
+                let sz = o.buffer.size();
                 if let Some(buffer) = Arc::into_inner(o.buffer) {
                     buffer.destroy(&self.device);
                 }
+                let prev = OVERFLOW_LIVE_BYTES.load(Relaxed);
+                OVERFLOW_LIVE_BYTES.store(prev.saturating_sub(sz), Relaxed);
             }
             self.ring.destroy_in_place(&self.device);
         }

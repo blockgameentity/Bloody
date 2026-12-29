@@ -20,6 +20,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use super::{DESCRIPTIONS, TARGETS};
 use crate::object::This;
 
+#[path = "mem_slim_v3.rs"]
+pub(crate) mod mem_slim_v3;
+
 const PAGE: u64 = 64 << 10;
 /// Frames without a use (or since the title's `off`) before an image counts as idle (or dead).
 const IDLE_FRAMES: u64 = 600;
@@ -27,6 +30,10 @@ const IDLE_FRAMES: u64 = 600;
 const DEAD_COMPACT_FRAMES: u64 = 120;
 /// Conservative idle horizon before reclaiming an aliased target whose pages are overwritten by an active target.
 const COVERED_COMPACT_FRAMES: u64 = 300;
+/// Dead-only reclaim horizon under `VICTORY_MEM_SLIM_V3=1` (never touches live/uncovered textures).
+const DEAD_SLIM_V3_FRAMES: u64 = 60;
+/// Covered-idle reclaim horizon under `VICTORY_MEM_SLIM_V3=1`.
+const COVERED_SLIM_V3_FRAMES: u64 = 180;
 /// Cap retirements per periodic sweep so frame pacing never spikes.
 const MAX_RECLAIM_PER_SWEEP: usize = 64;
 const UNDEFINED: u32 = u32::MAX;
@@ -36,11 +43,12 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| {
         std::env::var("VICTORY_ALIAS_CENSUS").is_ok_and(|v| v.trim() == "1")
             || victory_vulkan::vram_ledger::compact_4k()
+            || mem_slim_v3::enabled()
     })
 }
 
 fn compact_reclaim_on() -> bool {
-    victory_vulkan::vram_ledger::compact_4k()
+    victory_vulkan::vram_ledger::compact_4k() || mem_slim_v3::enabled()
 }
 
 /// Reclaim policy parameters (deterministic for CPU tests).
@@ -55,6 +63,11 @@ impl ReclaimPolicy {
     const COMPACT_4K: Self = Self {
         dead_frames: DEAD_COMPACT_FRAMES,
         covered_frames: COVERED_COMPACT_FRAMES,
+        max_per_sweep: MAX_RECLAIM_PER_SWEEP,
+    };
+    const MEM_SLIM_V3: Self = Self {
+        dead_frames: DEAD_SLIM_V3_FRAMES,
+        covered_frames: COVERED_SLIM_V3_FRAMES,
         max_per_sweep: MAX_RECLAIM_PER_SWEEP,
     };
 }
@@ -345,10 +358,11 @@ fn reclaim(candidates: &[ReclaimCandidate]) {
     if retired > 0 {
         RECLAIMED_N.fetch_add(retired, Relaxed);
         RECLAIMED_BYTES.fetch_add(bytes, Relaxed);
+        mem_slim_v3::note_targets_reclaimed(retired, bytes);
         tracing::info!(
             retired,
             reclaimed_mib = bytes / (1 << 20),
-            "compact 4K: reclaimed dead/aliased render targets via deferred retirement"
+            "reclaimed dead/aliased render targets via deferred retirement"
         );
     }
 }
@@ -428,11 +442,12 @@ fn table(rows: &[Row], shared: &[u64], now: u64) -> String {
     out
 }
 
-/// The dump comes once a second; the walk is made again every tenth time.
+/// The dump comes once a second; the walk is made again every tenth time (fifth under `VICTORY_MEM_SLIM_V3=1`).
 fn fields(out: &mut Vec<(String, u64)>) {
     static LAST: Mutex<(u64, Vec<(String, u64)>)> = Mutex::new((0, Vec::new()));
     let mut last = LAST.lock();
-    if last.0.is_multiple_of(10) {
+    let stride = if mem_slim_v3::enabled() { 5 } else { 10 };
+    if last.0.is_multiple_of(stride) {
         last.1 = measure();
     }
     last.0 += 1;
@@ -444,11 +459,17 @@ fn measure() -> Vec<(String, u64)> {
     let rows = scan();
     let (s, shared) = summarize(&rows, now);
     if compact_reclaim_on() {
-        let candidates = reclaim_candidates(&rows, now, ReclaimPolicy::COMPACT_4K);
+        let policy = if mem_slim_v3::enabled() {
+            ReclaimPolicy::MEM_SLIM_V3
+        } else {
+            ReclaimPolicy::COMPACT_4K
+        };
+        let candidates = reclaim_candidates(&rows, now, policy);
         if !candidates.is_empty() {
             reclaim(&candidates);
         }
     }
+    mem_slim_v3::sweep();
     if let Some(path) = std::env::var_os("VICTORY_COUNTERS") {
         let path = std::path::Path::new(&path).with_file_name("alias-census.tsv");
         if let Err(error) = std::fs::write(&path, table(&rows, &shared, now)) {
@@ -490,6 +511,9 @@ fn measure() -> Vec<(String, u64)> {
 
 /// Registers the census with the counters dump when it is on.
 pub(crate) fn register() {
+    if mem_slim_v3::enabled() {
+        mem_slim_v3::register();
+    }
     if on() {
         crate::counters::register_provider(fields);
     }

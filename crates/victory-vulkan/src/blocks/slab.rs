@@ -27,6 +27,10 @@ const STEP: u64 = 4096;
 pub(super) const MEDIUM_MAX: u64 = 512 << 10;
 /// Upper bound (exclusive) for extended medium slabs under `VICTORY_VRAM_COMPACT_4K=1`.
 pub(super) const EXTENDED_MAX: u64 = 1024 << 10;
+/// Upper bound (exclusive) for fine extended slabs under `VICTORY_MEM_SLIM_V3=1`.
+pub(super) const V3_EXTENDED_MAX: u64 = 2048 << 10;
+/// Small-image step under `VICTORY_MEM_SLIM_V3=1` (halves rounding vs 4 KiB when alignment permits).
+const SMALL_STEP_V3: u64 = 2048;
 /// Step for medium images in `[CLASS, 256 KiB)`.
 const MEDIUM_STEP_LO: u64 = 8 << 10;
 /// Step for medium images in `[256 KiB, MEDIUM_MAX)`.
@@ -35,42 +39,75 @@ const MEDIUM_STEP_HI: u64 = 16 << 10;
 const EXTENDED_STEP: u64 = 32 << 10;
 /// Cap on a single medium slab's span (4 MiB = 64 classes).
 const MEDIUM_SLAB_MAX: u64 = 64 * CLASS;
+/// Cap on a single `mem_slim_v3` small-image slab span (2 MiB = 32 classes; lets odd 2 KiB slots stay 0% tail).
+const V3_SMALL_SLAB_MAX: u64 = 2 * SLAB;
 /// Minimum span of a compact small-image slab (`3 * CLASS = 192 KiB`).
 const COMPACT_SMALL_MIN: u64 = 3 * CLASS;
+/// Minimum span of a `mem_slim_v3` small-image slab (`2 * CLASS = 128 KiB`).
+const V3_SMALL_MIN: u64 = 2 * CLASS;
 const WORDS: usize = (SLAB / STEP / 64) as usize;
 
 /// The slot size `request` takes in a small-image slab, or `None` when it belongs in the block.
 #[cfg(test)]
 pub(super) fn slot_size(request: &Request) -> Option<u64> {
-    slot_size_for(request, false, false)
+    slot_size_v3(request, false, false, false)
 }
 
 /// The slot size `request` takes, optionally including medium images in `[CLASS, MEDIUM_MAX)`.
 #[cfg(test)]
 pub(super) fn slot_size_with(request: &Request, medium: bool) -> Option<u64> {
-    slot_size_for(request, medium, false)
+    slot_size_v3(request, medium, false, false)
 }
 
 /// The slot size `request` takes, optionally enabling medium (`[64, 512) KiB`) and extended
 /// compact-4K (`[512, 1024) KiB`) slabs.
+#[cfg(test)]
 pub(super) fn slot_size_for(request: &Request, medium: bool, compact_4k: bool) -> Option<u64> {
+    slot_size_v3(request, medium, compact_4k, false)
+}
+
+/// The slot size `request` takes, optionally enabling `medium`, `compact_4k`, and `mem_slim_v3`
+/// (2 KiB small steps, halved medium steps, exact 2-slot slabs up to 2 MiB).
+pub(super) fn slot_size_v3(
+    request: &Request,
+    medium: bool,
+    compact_4k: bool,
+    mem_slim_v3: bool,
+) -> Option<u64> {
     let alignment = request.alignment.max(1);
     if request.kind != Kind::Optimal || !alignment.is_power_of_two() || request.dedicated() {
         return None;
     }
     if request.size < CLASS {
         // A multiple of the alignment: slot `n` starts at `n` times this from a 64 KiB boundary.
-        let slot = size_class(request.size, STEP.max(alignment));
+        let min_step = if mem_slim_v3 { SMALL_STEP_V3 } else { STEP };
+        let slot = size_class(request.size, min_step.max(alignment));
         return (slot < CLASS).then_some(slot);
     }
-    if (!medium && !compact_4k) || alignment >= CLASS {
+    if (!medium && !compact_4k && !mem_slim_v3) || alignment >= CLASS {
         return None;
     }
-    let max = if compact_4k { EXTENDED_MAX } else { MEDIUM_MAX };
+    let max = if mem_slim_v3 {
+        V3_EXTENDED_MAX
+    } else if compact_4k {
+        EXTENDED_MAX
+    } else {
+        MEDIUM_MAX
+    };
     if request.size >= max {
         return None;
     }
-    let base_step = if request.size < (256 << 10) {
+    let base_step = if mem_slim_v3 {
+        if request.size < (256 << 10) {
+            STEP // 4 KiB (halved vs 8 KiB)
+        } else if request.size < MEDIUM_MAX {
+            MEDIUM_STEP_LO // 8 KiB (halved vs 16 KiB)
+        } else if request.size < EXTENDED_MAX {
+            MEDIUM_STEP_HI // 16 KiB (halved vs 32 KiB)
+        } else {
+            EXTENDED_STEP // 32 KiB (halved vs 64 KiB block class)
+        }
+    } else if request.size < (256 << 10) {
         MEDIUM_STEP_LO
     } else if request.size < MEDIUM_MAX {
         MEDIUM_STEP_HI
@@ -87,31 +124,41 @@ pub(super) fn slot_size_for(request: &Request, medium: bool, compact_4k: bool) -
 /// aligns exactly to `CLASS` (0 % tail waste); if none matches, the lowest-waste span <= 6 %.
 #[cfg(test)]
 pub(super) fn slab_span_for(slot: u64) -> u64 {
-    slab_span_for_mode(slot, false)
+    slab_span_for_v3(slot, false, false)
 }
 
-/// Block span for a slab of `slot`-byte slots. Under `compact_4k`, small slabs shrink to the
-/// smallest exact `CLASS`-aligned span (`>= 192 KiB`, 0 % tail waste, 2x-5.3x smaller than 1 MiB)
-/// so sparse slabs drain sooner and pin less dead VRAM; extended `[512, 1024) KiB` slots allow
-/// 2-slot exact spans (`1344..1984 KiB`).
+/// Block span for a slab of `slot`-byte slots (`compact_4k` mode, without `mem_slim_v3`).
+#[cfg(test)]
 pub(super) fn slab_span_for_mode(slot: u64, compact_4k: bool) -> u64 {
+    slab_span_for_v3(slot, compact_4k, false)
+}
+
+/// Block span for a slab of `slot`-byte slots. Under `mem_slim_v3`, small slabs shrink down to
+/// `128 KiB` (0 % tail waste, `<= 2 MiB` so odd `2 KiB` steps stay exact and `<= WORDS * 64`
+/// slots) and medium/extended slabs pick the smallest exact `CLASS`-aligned span (`2..=16` slots).
+pub(super) fn slab_span_for_v3(slot: u64, compact_4k: bool, mem_slim_v3: bool) -> u64 {
     if slot < CLASS {
-        if !compact_4k {
+        if !compact_4k && !mem_slim_v3 {
             return SLAB;
         }
-        // Smallest exact multiple of CLASS with at least 4 slots and >= COMPACT_SMALL_MIN.
+        let (min_span, max_span) = if mem_slim_v3 {
+            (V3_SMALL_MIN, V3_SMALL_SLAB_MAX)
+        } else {
+            (COMPACT_SMALL_MIN, SLAB)
+        };
+        // Smallest exact multiple of CLASS with at least 4 slots and fitting in `WORDS * 64` bits.
         for count in 4..=(WORDS * 64) as u64 {
             let Some(span) = count.checked_mul(slot) else { break };
-            if span > SLAB {
+            if span > max_span {
                 break;
             }
-            if span >= COMPACT_SMALL_MIN && span.is_multiple_of(CLASS) {
+            if span >= min_span && span.is_multiple_of(CLASS) {
                 return span;
             }
         }
         return SLAB;
     }
-    let min_count = if compact_4k { 2 } else { 4 };
+    let min_count = if compact_4k || mem_slim_v3 { 2 } else { 4 };
     let mut best: Option<(u64, u64)> = None; // (waste, span)
     for count in min_count..=16u64 {
         let Some(used) = count.checked_mul(slot) else { break };
@@ -135,8 +182,17 @@ pub(super) fn slab_span_for_mode(slot: u64, compact_4k: bool) -> u64 {
 }
 
 /// What a slab asks of a block, for images like `request` with slot size `slot`.
-pub(super) fn request_for_slot_mode(request: &Request, slot: u64, compact_4k: bool) -> Request {
-    Request { size: slab_span_for_mode(slot, compact_4k), alignment: CLASS, ..*request }
+pub(super) fn request_for_slot_v3(
+    request: &Request,
+    slot: u64,
+    compact_4k: bool,
+    mem_slim_v3: bool,
+) -> Request {
+    Request {
+        size: slab_span_for_v3(slot, compact_4k, mem_slim_v3),
+        alignment: CLASS,
+        ..*request
+    }
 }
 
 struct Slab {
