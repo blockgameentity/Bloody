@@ -42,7 +42,17 @@ use retire::{drop_part_from, drop_part_from_with};
 
 use parts::{Part, cache};
 
-type Slot = Arc<OnceLock<Option<Arc<Part>>>>;
+#[derive(Default)]
+struct SlotEntry {
+    cell: OnceLock<Option<Arc<Part>>>,
+    prefetch_lock: Mutex<()>,
+}
+impl SlotEntry {
+    #[inline] fn get(&self) -> Option<&Option<Arc<Part>>> { self.cell.get() }
+    #[inline] fn set(&self, v: Option<Arc<Part>>) -> Result<(), Option<Arc<Part>>> { self.cell.set(v) }
+    #[inline] fn get_or_init(&self, f: impl FnOnce() -> Option<Arc<Part>>) -> &Option<Arc<Part>> { self.cell.get_or_init(f) }
+}
+type Slot = Arc<SlotEntry>;
 type Parts = Mutex<HashMap<String, Slot, BuildHasherDefault<FxHasher>>>;
 
 static PRE: OnceLock<Parts> = OnceLock::new();
@@ -127,25 +137,27 @@ fn part_for(mode: Mode, parts: &'static OnceLock<Parts>, key: String, init: impl
     if mode == Mode::Make {
         return part(parts, key, init);
     }
-    if victory_pipeline::load_fast_enabled() {
-        if let Some(got) = slot_existing(parts, &key).and_then(|held| held.get().cloned()) {
-            return got;
-        }
-        let made = victory_vulkan::pipeline_binary::store_only(init);
-        if made.is_some() {
-            let _ = slot(parts, key).set(made.clone());
-        }
-        return made;
+    if victory_pipeline::load_fast_enabled()
+        && let Some(got) = slot_existing(parts, &key).and_then(|held| held.get().cloned())
+    {
+        return got;
     }
+    // Serialize concurrent prefetch workers on the same part key so we never create
+    // and drop an orphaned duplicate `VkPipeline` part after fast-linking against it.
     let held = slot(parts, key);
+    if let Some(got) = held.get() {
+        return got.clone();
+    }
+    let _guard = held.prefetch_lock.lock();
     if let Some(got) = held.get() {
         return got.clone();
     }
     let made = victory_vulkan::pipeline_binary::store_only(init);
     if made.is_some() {
-        let _ = held.set(made.clone());
+        let _ = held.set(made);
+        return held.get().cloned().flatten();
     }
-    made
+    None
 }
 
 /// What a linked pipeline was made from: its parts, kept for an optimised
