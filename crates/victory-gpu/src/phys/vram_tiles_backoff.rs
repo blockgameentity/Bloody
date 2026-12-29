@@ -137,7 +137,8 @@ pub(super) fn next_on(fine: bool, prev: Option<Episode>, now: u64, base: u64, ma
         }
     };
     let hold = base.saturating_mul(1 << repeats.min(MAX_SHIFT)).min(max.max(base));
-    let grid = if fine && hold < FINE_BELOW { FINE_GRID_FRAMES } else { GRID_FRAMES };
+    let fine_below = super::super::pool_promote::cooling_slim_v2::fine_below(FINE_BELOW);
+    let grid = if fine && hold < fine_below { FINE_GRID_FRAMES } else { GRID_FRAMES };
     let until = now.saturating_add(hold).checked_next_multiple_of(grid).unwrap_or(u64::MAX);
     Episode { last: now, until, repeats }
 }

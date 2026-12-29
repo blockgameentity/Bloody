@@ -268,6 +268,11 @@ impl Leases {
 
     /// The pages of every used view reachable from `keys` over shared pages and not held as long; those views are held until `until`.
     fn join(&self, book: &mut Book, keys: &[PageKey], until: u64, now: u64, lease: u64) -> Vec<PageKey> {
+        let max_join = if crate::phys::pool_promote::cooling_slim_v2::enabled() {
+            crate::phys::pool_promote::cooling_slim_v2::MAX_JOIN_PAGES
+        } else {
+            usize::MAX
+        };
         let mut set: FxHashSet<PageKey> = keys.iter().copied().collect();
         let mut extra = Vec::new();
         let mut met: FxHashSet<u16> = FxHashSet::default();
@@ -276,6 +281,10 @@ impl Leases {
             walk.extend(book.index.get(k).into_iter().flatten().filter(|&&s| met.insert(s)));
         }
         while let Some(slot) = walk.pop_front() {
+            if extra.len() >= max_join {
+                crate::phys::pool_promote::cooling_slim_v2::note_join_capped();
+                break;
+            }
             let slot = usize::from(slot);
             let v = book.views[slot].as_mut().unwrap();
             if v.held(now) && v.until >= until || !self.in_use(slot, v, now, lease) || set.len() + v.keys.len() > MAX_VIEW_PAGES {
@@ -288,7 +297,9 @@ impl Leases {
             (v.until, v.dropped, v.blocked) = (until, false, until);
             (v.cools, v.looked, v.asked, v.struck, v.hard) = (0, 0, 0, 0, false);
             extra.extend(v.keys.iter().copied().filter(|&k| set.insert(k)));
-            walk.extend(v.next_to.iter().filter(|&&s| met.insert(s)));
+            if max_join == usize::MAX {
+                walk.extend(v.next_to.iter().filter(|&&s| met.insert(s)));
+            }
             JOINED_VIEWS.fetch_add(1, Relaxed);
         }
         JOINED_PAGES.fetch_add(extra.len() as u64, Relaxed);

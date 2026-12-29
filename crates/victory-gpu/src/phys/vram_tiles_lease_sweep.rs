@@ -184,6 +184,10 @@ fn justified(book: &Book, now: u64) -> [u64; 3] {
 
 /// Works out until when each group of views is blocked, holds views on, and drops or shortens the ones held for a neighbour that is gone.
 fn settle_groups(book: &mut Book, now: u64, out: &mut Swept) {
+    if crate::phys::pool_promote::cooling_slim_v2::enabled() {
+        settle_direct(book, now, out);
+        return;
+    }
     let held = |book: &Book, s: usize| book.views[s].as_ref().is_some_and(|v| v.held(now));
     let mut met = vec![false; book.views.len()];
     let mut group: Vec<u16> = Vec::new();
@@ -224,6 +228,51 @@ fn settle_groups(book: &mut Book, now: u64, out: &mut Swept) {
                 v.until = blocked;
                 book.sweep.work.push_back((v.keys.clone(), None, 0));
             }
+        }
+    }
+}
+
+/// `VICTORY_COOLING_SLIM_V2=1` settling: each view depends only on itself and its direct (1-hop)
+/// overlapping neighbours instead of the entire transitive connected component, and collateral
+/// extensions are capped to `COLLATERAL_CAP_FRAMES` unless the view's own pages are still struck.
+fn settle_direct(book: &mut Book, now: u64, out: &mut Swept) {
+    let near = book.sweep.near;
+    let coll_cap = now.saturating_add(crate::phys::pool_promote::cooling_slim_v2::COLLATERAL_CAP_FRAMES);
+    let targets: Vec<u64> = (0..book.views.len())
+        .map(|s| {
+            let Some(v) = book.views[s].as_ref().filter(|v| v.held(now)) else {
+                return 0;
+            };
+            let mut b = v.own.max(v.cools);
+            for &n in &v.next_to {
+                if let Some(nv) = book.views[usize::from(n)].as_ref().filter(|v| v.held(now)) {
+                    b = b.max(nv.own).max(nv.cools);
+                }
+            }
+            if v.own == 0 && v.cools <= now && b > coll_cap {
+                b = coll_cap;
+                crate::phys::pool_promote::cooling_slim_v2::note_lease_ext_capped();
+            }
+            b
+        })
+        .collect();
+    crate::phys::pool_promote::cooling_slim_v2::note_direct_settle();
+    for (s, &blocked) in targets.iter().enumerate() {
+        let Some(v) = book.views[s].as_mut().filter(|v| v.held(now)) else {
+            continue;
+        };
+        v.blocked = blocked;
+        if blocked <= now {
+            v.dropped = true;
+            out.unrooted += 1;
+            book.sweep.work.push_back((v.keys.clone(), None, 0));
+        } else if v.until <= near && blocked > v.until {
+            (v.until, v.asked) = (blocked, 0);
+            out.extended += 1;
+            book.sweep.work.push_back((v.keys.clone(), Some(blocked), 0));
+        } else if blocked < v.until {
+            v.until = blocked;
+            book.sweep.work.push_back((v.keys.clone(), None, 0));
         }
     }
 }
@@ -285,7 +334,37 @@ pub(in super::super) fn tick(now: u64, max_pages: usize) -> bool {
     UNROOTED.fetch_add(out.unrooted as u64, Relaxed);
     EXTENDED.fetch_add(out.extended as u64, Relaxed);
     RELEASED_PAGES.fetch_add(out.freed as u64, Relaxed);
-    out.freed != 0
+    let probe_freed = if crate::phys::pool_promote::cooling_slim_v2::enabled() {
+        let held_vas = LEASES.held_pages(now, 256);
+        crate::phys::pool_promote::cooling_slim_v2::probe_and_release(
+            now,
+            &held_vas,
+            super::super::mixedq::key_at,
+            |cands| {
+                let reg = super::super::REG.lock_for(super::super::remap_fast::Inflight::None);
+                cands
+                    .iter()
+                    .copied()
+                    .filter(|&(k, _)| crate::phys::pool_promote::cooling_slim_v2::may_probe_release(&reg, k, now))
+                    .collect()
+            },
+            |keys| {
+                let mut reg = super::super::REG.lock_for(super::super::remap_fast::Inflight::None);
+                let mut n = 0u64;
+                for &k in keys {
+                    if crate::phys::pool_promote::cooling_slim_v2::may_probe_release(&reg, k, now)
+                        && reg.shorten_quarantine(k, 0, now)
+                    {
+                        n += 1;
+                    }
+                }
+                n
+            },
+        )
+    } else {
+        false
+    };
+    out.freed != 0 || probe_freed
 }
 
 pub(super) fn counts() -> [(&'static str, u64); 7] {

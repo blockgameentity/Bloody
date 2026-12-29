@@ -203,13 +203,18 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             if crate::phys::pcie_slim_v3::enabled() {
                 crate::phys::pcie_slim_v3::note_cool_collateral(until.saturating_sub(now));
             }
-            super::async_demote::cap_collateral_hold(until, now)
+            let capped = super::async_demote::cap_collateral_hold(until, now);
+            super::super::pool_promote::cooling_slim_v2::cap_collateral(capped, now)
         }
         _ => {
             let hash = view_hash(start, len);
             let split = backoff::enabled().then_some(cause);
             let raw_base = super::async_demote::mixedq_first_hold(super::super::pool_promote::cooling_base_frames(base_frames()));
-            let raw_max = max_frames();
+            let raw_max = if matches!(cause, Cause::Until(_)) {
+                super::super::pool_promote::cooling_slim_v2::until_max_frames(max_frames())
+            } else {
+                max_frames()
+            };
             let (base, max, v2_capped) = if super::seam::adapt_v2_active() && matches!(cause, Cause::Until(_)) {
                 (super::seam::v2_quarantine_first().min(raw_base), super::seam::v2_quarantine_max().min(raw_max), true)
             } else {
@@ -221,6 +226,19 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             let (prev, until) = book(slot, hash, now, (base, max), cause_hold, repeat_only(), split);
             drop(table);
             let mut until = until?;
+            if matches!(cause, Cause::Until(_))
+                && let Some(ch) = cause_hold
+            {
+                let slim_until = super::super::pool_promote::cooling_slim_v2::cap_until(until, ch);
+                if slim_until < until {
+                    until = slim_until;
+                    let mut table = TABLE.lock();
+                    let slot = &mut table[slot_of(hash)];
+                    if slot.hash == hash {
+                        slot.until = slim_until;
+                    }
+                }
+            }
             if crate::phys::pcie_slim_v3::enabled()
                 && matches!(cause, Cause::Until(_))
                 && let Some(ch) = cause_hold
@@ -267,7 +285,15 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
     }
     // The hold is the view's: a tile of it that is let go early has nothing else to wait for (`base` = now).
     let root = !matches!(cause, Cause::Collateral(_));
-    let joined = super::lease::LEASES.admit(start, len, &keys, until, root, now, (lease, super::lease::join_enabled()));
+    let join_limit = super::super::pool_promote::cooling_slim_v2::join_page_limit_for(
+        super::super::pool_promote::cooling_slim_v2::enabled(),
+        super::lease::join_enabled(),
+        root,
+    );
+    if !root && super::lease::join_enabled() && super::super::pool_promote::cooling_slim_v2::enabled() {
+        super::super::pool_promote::cooling_slim_v2::note_join_collateral_blocked();
+    }
+    let joined = super::lease::LEASES.admit(start, len, &keys, until, root, now, (lease, join_limit != 0));
     keys.extend_from_slice(&joined);
     Some(Quarantine { until, base: now, keys, joined })
 }

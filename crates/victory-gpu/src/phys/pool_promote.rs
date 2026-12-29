@@ -192,9 +192,25 @@ pub(crate) fn fast_track(start: u64, len: u64, max_bytes: u64) -> bool {
 }
 
 /// Whether `(start, len)` is a fast-tracked pool buffer awaiting batch shadow creation.
+/// Under `VICTORY_COOLING_SLIM_V2=1` (with `pcie_slim_v3` off), giant pool buffers (`>= 12 MiB`)
+/// take priority ahead of tiny buffers so 24–48 MiB writers move in Batch #1.
 #[inline]
 pub(crate) fn is_priority(start: u64, len: u64) -> bool {
-    PRIORITY_NONEMPTY.load(Acquire) && PRIORITY.lock().contains(&(start, len))
+    if !PRIORITY_NONEMPTY.load(Acquire) {
+        return false;
+    }
+    let slim = cooling_slim_v2::enabled();
+    let v3 = crate::phys::pcie_slim_v3::enabled();
+    let prio = PRIORITY.lock();
+    if !prio.contains(&(start, len)) {
+        return false;
+    }
+    let has_giant = slim && !v3 && prio.iter().any(|&(_, l)| l >= cooling_slim_v2::GIANT_POOL_BYTES);
+    let allow = cooling_slim_v2::giant_priority_filter(slim, v3, has_giant, len);
+    if slim && !v3 && has_giant {
+        cooling_slim_v2::note_pool_priority_decision(len >= cooling_slim_v2::GIANT_POOL_BYTES, !allow);
+    }
+    allow
 }
 
 /// Clears priority status once the shadow attempt settles (created or permanently refused).
@@ -204,6 +220,10 @@ pub(crate) fn finish_priority(start: u64, len: u64, created: bool) {
         let mut budget = RETRY_BUDGET.lock();
         if let Some(entry) = budget.iter_mut().find(|(r, _)| *r == (start, len)) {
             entry.1 = u8::MAX;
+        }
+        drop(budget);
+        if cooling_slim_v2::enabled() && FAST_TRACKED.lock().contains(&(start, len)) {
+            cooling_slim_v2::note_pool_created();
         }
     }
     if !PRIORITY_NONEMPTY.load(Acquire) {
@@ -275,8 +295,12 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("vram_pool_promote.{name}"), v));
     }
+    cooling_slim_v2::counts(out);
 }
 
 #[cfg(test)]
 #[path = "pool_promote_tests.rs"]
 mod tests;
+
+#[path = "cooling_slim_v2.rs"]
+pub(crate) mod cooling_slim_v2;
