@@ -342,12 +342,16 @@ fn choose(body: &Body, cands: &[Candidate]) -> Vec<usize> {
     let mut scratch = LiveScratch::new(body.blocks.len(), qwords);
 
     let mut moving = vec![false; nvals];
+    let mut moving_u8 = vec![0u8; nvals];
     let mut pool = vec![true; nc];
     let mut bad = vec![false; nc];
+    let mut bad_u8 = vec![0u8; nc];
     let mut next = vec![false; nc];
     let mut val_to_cand = vec![NONE_U32; nvals];
+    let mut cand_node = Vec::with_capacity(nc);
     for (ci, c) in cands.iter().enumerate() {
         val_to_cand[c.val as usize] = ci as u32;
+        cand_node.push(c.node as u32);
     }
 
     // Flat intrusive linked list for `wanted[node_idx] -> list of cand indices`.
@@ -361,16 +365,15 @@ fn choose(body: &Body, cands: &[Candidate]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..nc).collect();
     order.sort_unstable_by_key(|&ci| cands[ci].val);
 
+    let use_v8 = victory_blood::spirv_opt_v8::enabled();
     loop {
-        body.live_out_mapped(&qmap, &moving, &mut live_out, &mut scratch);
+        body.live_out_mapped_u8(&qmap, &moving, &moving_u8, &mut live_out, &mut scratch);
 
         head.fill(NONE_U32);
         list_cand.clear();
         list_next.clear();
         for (ci, c) in cands.iter().enumerate() {
-            if !pool[ci] {
-                continue;
-            }
+            if !pool[ci] { continue; }
             for &f in &c.first {
                 let idx = list_cand.len() as u32;
                 list_cand.push(ci as u32);
@@ -379,36 +382,45 @@ fn choose(body: &Body, cands: &[Candidate]) -> Vec<usize> {
             }
         }
 
-        bad.fill(false);
-        let live = &mut scratch.live;
-        for (b, &(first, end)) in body.blocks.iter().enumerate() {
-            live.copy_from_slice(live_out.row(b));
-            for k in (first..end).rev() {
-                let node = &body.nodes[k];
-                if let Some(d) = node.def {
-                    let md = qmap[d as usize];
-                    if md != NONE_U32 {
-                        del(live, md);
+        if use_v8
+            && victory_blood::spirv_opt_v8::remat_choose_scan(
+                body.blocks.len(), qwords, nvals, nn, nc,
+                &body.blk_start, &body.blk_end,
+                &body.node_def, &body.node_use_off, &body.node_use_len, &body.uses_pool,
+                &qmap, &moving_u8, live_out.data(),
+                &head, &list_cand, &list_next, &cand_node,
+                &mut scratch.live, &mut bad_u8,
+            )
+        {
+            for ci in 0..nc { bad[ci] = bad_u8[ci] != 0; }
+        } else {
+            bad.fill(false);
+            let live = &mut scratch.live;
+            for (b, &(first, end)) in body.blocks.iter().enumerate() {
+                live.copy_from_slice(live_out.row(b));
+                for k in (first..end).rev() {
+                    let node = &body.nodes[k];
+                    if let Some(d) = node.def {
+                        let md = qmap[d as usize];
+                        if md != NONE_U32 { del(live, md); }
                     }
-                }
-                if !node.def.is_some_and(|d| moving[d as usize]) {
-                    for &u in body.node_uses(node) {
-                        let mu = qmap[u as usize];
-                        if mu != NONE_U32 {
-                            add(live, mu);
+                    if !node.def.is_some_and(|d| moving[d as usize]) {
+                        for &u in body.node_uses(node) {
+                            let mu = qmap[u as usize];
+                            if mu != NONE_U32 { add(live, mu); }
                         }
                     }
-                }
-                let mut cur = head[k];
-                while cur != NONE_U32 {
-                    let ci = list_cand[cur as usize] as usize;
-                    if !bad[ci] {
-                        let def_node = &body.nodes[cands[ci].node];
-                        if body.node_uses(def_node).iter().any(|&x| !has(live, qmap[x as usize])) {
-                            bad[ci] = true;
+                    let mut cur = head[k];
+                    while cur != NONE_U32 {
+                        let ci = list_cand[cur as usize] as usize;
+                        if !bad[ci] {
+                            let def_node = &body.nodes[cands[ci].node];
+                            if body.node_uses(def_node).iter().any(|&x| !has(live, qmap[x as usize])) {
+                                bad[ci] = true;
+                            }
                         }
+                        cur = list_next[cur as usize];
                     }
-                    cur = list_next[cur as usize];
                 }
             }
         }
@@ -421,24 +433,16 @@ fn choose(body: &Body, cands: &[Candidate]) -> Vec<usize> {
             if next[ci] {
                 for &x in body.node_uses(&body.nodes[cands[ci].node]) {
                     let xci = val_to_cand[x as usize];
-                    if xci != NONE_U32 {
-                        next[xci as usize] = false;
-                    }
+                    if xci != NONE_U32 { next[xci as usize] = false; }
                 }
             }
         }
-        let mut same = true;
-        for (ci, c) in cands.iter().enumerate() {
-            if next[ci] != moving[c.val as usize] {
-                same = false;
-                break;
-            }
-        }
-        if same {
+        if cands.iter().enumerate().all(|(ci, c)| next[ci] == moving[c.val as usize]) {
             return (0..nc).filter(|&ci| moving[cands[ci].val as usize]).collect();
         }
         for (ci, c) in cands.iter().enumerate() {
             moving[c.val as usize] = next[ci];
+            moving_u8[c.val as usize] = u8::from(next[ci]);
             pool[ci] = next[ci];
         }
     }

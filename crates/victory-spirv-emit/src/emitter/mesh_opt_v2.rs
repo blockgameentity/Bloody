@@ -19,6 +19,8 @@ use victory_spirv::opt::visit_uses;
 
 #[path = "mesh_opt_v2_tbl.rs"]
 mod tbl;
+#[path = "mesh_opt_v2_blood.rs"]
+mod blood;
 use tbl::{Block, Cfg, ModMeta, Scratch, Span, build_cfg_lut, compute_readonly, scan_meta, views};
 
 use super::guard_spv::{
@@ -68,6 +70,13 @@ pub(crate) fn apply(_stage: Stage, spirv: &mut Vec<u8>) {
 
 /// Runs all sub-passes on `bytes`, returning `None` if nothing changed.
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
+    if let Some(res) = blood::run(bytes) {
+        return res;
+    }
+    run_rust(bytes)
+}
+
+pub(super) fn run_rust(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let (w, insts) = to_words(bytes)?;
     let mut meta = scan_meta(&w, &insts);
     if meta.has_group_dec { return None; }

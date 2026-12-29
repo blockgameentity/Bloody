@@ -20,7 +20,10 @@
 use victory_spirv::enums::memory_access;
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
 
-use super::fn_mem_opt_dse::{Stats, build_cfg, dce_and_dse, dominates};
+#[path = "fn_mem_opt_blood.rs"]
+pub(super) mod blood;
+
+use super::fn_mem_opt_dse::{Stats, build_cfg, dce_and_dse};
 use super::reg_opt_meta::{
     BOT, Meta, OP_CONTROL_BARRIER, OP_FUNCTION, OP_FUNCTION_END,
     OP_FUNCTION_PARAMETER, OP_LABEL, OP_LOAD, OP_MEMORY_BARRIER, OP_STORE, OP_SWITCH,
@@ -364,20 +367,29 @@ fn opt_fn(
         }
     }
 
-    let mut blk_kill = vec![false; nb * nv];
+    let mut blk_kill = vec![0u8; nb * nv];
     let mut blk_gen = vec![0u32; nb * nv];
     let mut state_out = vec![TOP; nb * nv];
-    let mut visited = vec![false; nb];
-    let mut dirty = vec![true; nb];
-    let mut next_dirty = vec![false; nb];
+    let mut visited = vec![0u8; nb];
+    let mut dirty = vec![1u8; nb];
+    let mut next_dirty = vec![0u8; nb];
     let mut cur = vec![0u32; nv];
     let mut last_store = vec![usize::MAX; nv];
+    let use_v8 = victory_blood::spirv_opt_v8::enabled();
+    let csr = use_v8.then(|| blood::FmoCsr::build(&rpo, &preds, &succ));
+    let mut def_blk_u32 = vec![u32::MAX; meta.bound];
+    let mut vis_bool = Vec::new();
+    let mut dirty_bool = Vec::new();
+    let mut next_dirty_bool = Vec::new();
 
     for _round in 0..2 {
         let mut changed = false;
-        for &id in def_blk_t.iter() { def_blk[id as usize] = usize::MAX; }
+        for &id in def_blk_t.iter() {
+            def_blk[id as usize] = usize::MAX;
+            def_blk_u32[id as usize] = u32::MAX;
+        }
         def_blk_t.clear();
-        blk_kill.fill(false);
+        blk_kill.fill(0);
         blk_gen.fill(0);
         for &bi in &rpo {
             let (bs, be) = blocks[bi];
@@ -394,19 +406,20 @@ fn opt_fn(
                 {
                     if def_blk[id as usize] == usize::MAX { def_blk_t.push(id); }
                     def_blk[id as usize] = bi;
+                    def_blk_u32[id as usize] = bi as u32;
                 }
                 if sp.op == OP_STORE && ops.len() >= 2 {
                     let pu = ops[0] as usize;
                     if pu < meta.bound && var_dense[pu] != u32::MAX {
                         let k = var_dense[pu] as usize;
-                        blk_kill[off + k] = true;
+                        blk_kill[off + k] = 1;
                         blk_gen[off + k] = resolve(alias, ops[1]);
                     }
                 } else if sp.op == OP_LOAD && ops.len() >= 3 {
                     let pu = ops[2] as usize;
                     if pu < meta.bound && var_dense[pu] != u32::MAX {
                         let k = var_dense[pu] as usize;
-                        if !blk_kill[off + k] && blk_gen[off + k] == 0 {
+                        if blk_kill[off + k] == 0 && blk_gen[off + k] == 0 {
                             blk_gen[off + k] = ops[1];
                         }
                     }
@@ -420,41 +433,47 @@ fn opt_fn(
             }
         }
 
-        state_out.fill(TOP);
-        visited.fill(false);
-        dirty.fill(true);
-        let mut chg = true;
-        while chg {
-            chg = false;
-            next_dirty.fill(false);
-            for &b in &rpo {
-                if !dirty[b] && visited[b] {
-                    continue;
-                }
-                in_state(b, &entry_init, &preds[b], &visited, &state_out, def_blk, &tin, &tout, &mut cur);
-                let off = b * nv;
-                for k in 0..nv {
-                    if blk_kill[off + k] || (cur[k] == BOT && blk_gen[off + k] != 0) {
-                        cur[k] = blk_gen[off + k];
+        let ran_v8 = csr.as_ref().is_some_and(|c| {
+            blood::avail_fixpoint(
+                c, nb, nv, meta.bound, &entry_init, &blk_kill, &blk_gen, &def_blk_u32,
+                &tin, &tout, &mut state_out, &mut visited, &mut dirty, &mut next_dirty, &mut cur,
+            )
+        });
+        if !ran_v8 {
+            state_out.fill(TOP);
+            vis_bool.clear(); vis_bool.resize(nb, false);
+            dirty_bool.clear(); dirty_bool.resize(nb, true);
+            next_dirty_bool.clear(); next_dirty_bool.resize(nb, false);
+            let mut chg = true;
+            while chg {
+                chg = false;
+                next_dirty_bool.fill(false);
+                for &b in &rpo {
+                    if !dirty_bool[b] && vis_bool[b] { continue; }
+                    blood::in_state(b, &entry_init, &preds[b], &vis_bool, &state_out, def_blk, &tin, &tout, &mut cur);
+                    let off = b * nv;
+                    for k in 0..nv {
+                        if blk_kill[off + k] != 0 || (cur[k] == BOT && blk_gen[off + k] != 0) {
+                            cur[k] = blk_gen[off + k];
+                        }
+                    }
+                    if !vis_bool[b] || state_out[off..off + nv] != cur[..] {
+                        state_out[off..off + nv].copy_from_slice(&cur);
+                        vis_bool[b] = true;
+                        chg = true;
+                        for &s in &succ[b] { next_dirty_bool[s] = true; }
                     }
                 }
-                if !visited[b] || state_out[off..off + nv] != cur[..] {
-                    state_out[off..off + nv].copy_from_slice(&cur);
-                    visited[b] = true;
-                    chg = true;
-                    for &s in &succ[b] {
-                        next_dirty[s] = true;
-                    }
-                }
+                std::mem::swap(&mut dirty_bool, &mut next_dirty_bool);
             }
-            std::mem::swap(&mut dirty, &mut next_dirty);
+            for b in 0..nb { visited[b] = u8::from(vis_bool[b]); }
         }
 
         for &b in &rpo {
             if rpo_pos[b] == usize::MAX {
                 continue;
             }
-            in_state(b, &entry_init, &preds[b], &visited, &state_out, def_blk, &tin, &tout, &mut cur);
+            blood::in_state_u8(b, &entry_init, &preds[b], &visited, &state_out, def_blk, &tin, &tout, &mut cur);
             last_store.fill(usize::MAX);
             let (bs, be) = blocks[b];
             for idx in bs..be {
@@ -534,7 +553,7 @@ fn opt_fn(
         }
         let dce_chg = dce_and_dse(
             meta, simple_var, is_fn_var, allow_dse, &blocks, &succ, &preds, &rpo, var_dense, nv,
-            fs, fe, spans, words, dead, def_inst, use_count, load_count, dse_t, stats,
+            fs, fe, spans, words, dead, def_inst, use_count, load_count, dse_t, csr.as_ref(), stats,
         );
         if !changed && !dce_chg {
             break;
@@ -542,51 +561,5 @@ fn opt_fn(
     }
     for v in vars {
         var_dense[v as usize] = u32::MAX;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn in_state(
-    b: usize,
-    entry_init: &[u32],
-    preds: &[usize],
-    visited: &[bool],
-    state_out: &[u32],
-    def_blk: &[usize],
-    tin: &[u32],
-    tout: &[u32],
-    cur: &mut [u32],
-) {
-    if b == 0 {
-        cur.copy_from_slice(entry_init);
-        return;
-    }
-    let nv = cur.len();
-    cur.fill(TOP);
-    for &p in preds {
-        if !visited[p] {
-            continue;
-        }
-        let off = p * nv;
-        for k in 0..nv {
-            let pv = state_out[off + k];
-            if pv == BOT {
-                cur[k] = BOT;
-            } else if cur[k] == TOP {
-                cur[k] = pv;
-            } else if cur[k] != pv {
-                cur[k] = BOT;
-            }
-        }
-    }
-    for v in cur.iter_mut() {
-        if *v == TOP {
-            *v = BOT;
-        } else if *v != BOT {
-            let db = def_blk.get(*v as usize).copied().unwrap_or(usize::MAX);
-            if db != usize::MAX && (db == b || !dominates(tin, tout, db, b)) {
-                *v = BOT;
-            }
-        }
     }
 }

@@ -176,6 +176,7 @@ pub(super) fn dce_and_dse(
     use_count: &mut [u32],
     load_count: &mut [u32],
     dse_t: &mut (Vec<u32>, Vec<u32>, Vec<u32>),
+    csr: Option<&super::fn_mem_opt::blood::FmoCsr>,
     stats: &mut Stats,
 ) -> bool {
     for &id in &dse_t.0 { def_inst[id as usize] = usize::MAX; }
@@ -273,6 +274,8 @@ pub(super) fn dce_and_dse(
     let mut live = vec![0u64; wlen];
     let mut dirty = vec![true; nb];
     let mut next_dirty = vec![false; nb];
+    let mut dirty_u8 = vec![1u8; nb];
+    let mut next_dirty_u8 = vec![0u8; nb];
     for _ in 0..4 {
         gen_live.fill(0);
         kill.fill(0);
@@ -302,37 +305,35 @@ pub(super) fn dce_and_dse(
                 }
             }
         }
-        live_in.fill(0);
-        dirty.fill(true);
-        let mut chg = true;
-        while chg {
-            chg = false;
-            next_dirty.fill(false);
-            for b in (0..nb).rev() {
-                if !dirty[b] {
-                    continue;
-                }
-                let off = b * wlen;
-                let mut b_chg = false;
-                for w in 0..wlen {
-                    let mut out_w = 0u64;
-                    for &s in &succ[b] {
-                        out_w |= live_in[s * wlen + w];
+        let ran_v8 = csr.is_some_and(|c| {
+            super::fn_mem_opt::blood::dse_live_fixpoint(
+                c, nb, wlen, &gen_live, &kill, &mut live_in, &mut dirty_u8, &mut next_dirty_u8,
+            )
+        });
+        if !ran_v8 {
+            live_in.fill(0);
+            dirty.fill(true);
+            let mut chg = true;
+            while chg {
+                chg = false;
+                next_dirty.fill(false);
+                for b in (0..nb).rev() {
+                    if !dirty[b] { continue; }
+                    let off = b * wlen;
+                    let mut b_chg = false;
+                    for w in 0..wlen {
+                        let mut out_w = 0u64;
+                        for &s in &succ[b] { out_w |= live_in[s * wlen + w]; }
+                        let v = gen_live[off + w] | (out_w & !kill[off + w]);
+                        if v != live_in[off + w] { live_in[off + w] = v; b_chg = true; }
                     }
-                    let v = gen_live[off + w] | (out_w & !kill[off + w]);
-                    if v != live_in[off + w] {
-                        live_in[off + w] = v;
-                        b_chg = true;
-                    }
-                }
-                if b_chg {
-                    chg = true;
-                    for &p in &preds[b] {
-                        next_dirty[p] = true;
+                    if b_chg {
+                        chg = true;
+                        for &p in &preds[b] { next_dirty[p] = true; }
                     }
                 }
+                std::mem::swap(&mut dirty, &mut next_dirty);
             }
-            std::mem::swap(&mut dirty, &mut next_dirty);
         }
         let mut killed = false;
         for (b, &(bs, be)) in blocks.iter().enumerate() {

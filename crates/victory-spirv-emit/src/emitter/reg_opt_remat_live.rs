@@ -27,6 +27,16 @@ impl BitGrid {
         let start = r * self.words;
         &mut self.data[start..start + self.words]
     }
+
+    #[inline]
+    pub(super) fn data(&self) -> &[u64] {
+        &self.data
+    }
+
+    #[inline]
+    pub(super) fn data_mut(&mut self) -> &mut [u64] {
+        &mut self.data
+    }
 }
 
 /// Reusable scratch buffers for repeated [`Body::live_out_mapped`] calls.
@@ -36,6 +46,8 @@ pub(super) struct LiveScratch {
     block_in: Vec<u64>,
     queued: Vec<bool>,
     work: Vec<usize>,
+    queued_u8: Vec<u8>,
+    work_u32: Vec<u32>,
     pub(super) live: Vec<u64>,
 }
 
@@ -47,6 +59,8 @@ impl LiveScratch {
             block_in: vec![0u64; words],
             queued: vec![false; num_blocks],
             work: Vec::with_capacity(num_blocks),
+            queued_u8: vec![0u8; num_blocks],
+            work_u32: vec![0u32; num_blocks],
             live: vec![0u64; words],
         }
     }
@@ -76,6 +90,12 @@ pub(super) struct Body {
     /// Values a phi reads at the end of each block (CSR).
     phi_off: Vec<u32>,
     phi_dst: Vec<u32>,
+    /// Flat SoA copies for zero-trap AVX2 Blood liveness / choose kernels.
+    pub(super) blk_start: Vec<u32>,
+    pub(super) blk_end: Vec<u32>,
+    pub(super) node_def: Vec<u32>,
+    pub(super) node_use_off: Vec<u32>,
+    pub(super) node_use_len: Vec<u32>,
     pub(super) cost: Vec<usize>,
 }
 
@@ -119,7 +139,25 @@ impl Body {
         }
         phi_off.push(phi_dst.len() as u32);
 
-        Self { nodes, uses_pool, blocks, block_of, pred_off, pred_dst, phi_off, phi_dst, cost }
+        let mut blk_start = Vec::with_capacity(n);
+        let mut blk_end = Vec::with_capacity(n);
+        for &(s, e) in &blocks {
+            blk_start.push(s as u32);
+            blk_end.push(e as u32);
+        }
+        let mut node_def = Vec::with_capacity(nodes.len());
+        let mut node_use_off = Vec::with_capacity(nodes.len());
+        let mut node_use_len = Vec::with_capacity(nodes.len());
+        for nd in &nodes {
+            node_def.push(nd.def.unwrap_or(NONE_U32));
+            node_use_off.push(nd.use_start);
+            node_use_len.push(nd.use_len);
+        }
+
+        Self {
+            nodes, uses_pool, blocks, block_of, pred_off, pred_dst, phi_off, phi_dst,
+            blk_start, blk_end, node_def, node_use_off, node_use_len, cost,
+        }
     }
 
     #[inline]
@@ -129,12 +167,23 @@ impl Body {
     }
 
     /// Computes live-out bitset per block over the subset of values where `map[v] != NONE_U32`,
-    /// ignoring what `moving` values read. Because liveness is independent per value, restricting
-    /// the bitset to cross-block or candidate-operand values is 100% exact and drastically smaller.
+    /// ignoring what `moving` values read. Dispatches to zero-trap AVX2 Blood when enabled.
     pub(super) fn live_out_mapped(
         &self,
         map: &[u32],
         moving: &[bool],
+        live_out: &mut BitGrid,
+        scratch: &mut LiveScratch,
+    ) {
+        let empty_mv: &[u8] = &[];
+        self.live_out_mapped_u8(map, moving, empty_mv, live_out, scratch);
+    }
+
+    pub(super) fn live_out_mapped_u8(
+        &self,
+        map: &[u32],
+        moving: &[bool],
+        moving_u8: &[u8],
         live_out: &mut BitGrid,
         scratch: &mut LiveScratch,
     ) {
@@ -143,6 +192,34 @@ impl Body {
             return;
         }
         let n = self.blocks.len();
+        if victory_blood::spirv_opt_v8::enabled()
+            && victory_blood::spirv_opt_v8::remat_live_out(
+                n,
+                words,
+                self.cost.len(),
+                self.nodes.len(),
+                &self.blk_start,
+                &self.blk_end,
+                &self.node_def,
+                &self.node_use_off,
+                &self.node_use_len,
+                &self.uses_pool,
+                &self.phi_off,
+                &self.phi_dst,
+                &self.pred_off,
+                &self.pred_dst,
+                map,
+                moving_u8,
+                scratch.used.data_mut(),
+                scratch.defined.data_mut(),
+                live_out.data_mut(),
+                &mut scratch.block_in,
+                &mut scratch.queued_u8,
+                &mut scratch.work_u32,
+            )
+        {
+            return;
+        }
         scratch.used.clear_all();
         scratch.defined.clear_all();
         live_out.clear_all();
