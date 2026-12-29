@@ -139,15 +139,29 @@ fn apply_with(
         tag(encoded, format?.as_raw(), d.dimension(), d.array_layers(), img.width)
     })();
     let shape = image.as_ref().map_or((0, 0), |i| (i.width, i.height));
+    let mips = desc.map_or(1, |d| d.mip_count());
     match tagged {
         Some((word, width)) => {
             note(&TAGGED, "texture UAV tagged as a buffer-form view", key, shape.0, shape.1, view_dxgi);
             (word, width)
         }
         None => {
-            note_untagged(key, shape, view_dxgi);
+            let warn = should_warn_untagged(mode, shape.0, shape.1, mips);
+            note_untagged_level(key, shape, view_dxgi, warn);
             (encoded, 0)
         }
+    }
+}
+
+/// Whether an untagged address-0 texture UAV is unexpected and warrants a WARN.
+/// In `Mode::Exposure` (the default paired with `victory-spirv-emit`), regular
+/// 2D UAV images (e.g. 1920x1080, 2048x2048) are intentionally left untagged,
+/// so only exposure-shaped UAVs that failed to tag (or `Mode::All`/`Mode::Off`)
+/// log at WARN; everything else stays counted in `uav.tex_addr0` at DEBUG.
+fn should_warn_untagged(mode: Mode, width: u32, height: u32, mips: u32) -> bool {
+    match mode {
+        Mode::Exposure => small(width, height, mips),
+        Mode::All | Mode::Off => true,
     }
 }
 
@@ -183,9 +197,10 @@ fn fields(out: &mut Vec<(String, u64)>) {
 
 static UNTAGGED: Mutex<Option<(Tally, Instant)>> = Mutex::new(None);
 
-/// Counts a texture UAV stamped with address 0 and no tag: a buffer-form access through it is
-/// dropped. Logged every 10 s (top 8 by count) and into `counters` (`uav.tex_addr0`).
-pub(super) fn note_untagged(key: u64, (w, h): (u32, u32), view_dxgi: u32) {
+/// Counts a texture UAV stamped with address 0 and no tag: counted in `counters`
+/// (`uav.tex_addr0`) and logged every 10 s (top 8 by count) at WARN when unexpected
+/// (or DEBUG when `Mode::Exposure` intentionally skipped a full-size 2D texture).
+fn note_untagged_level(key: u64, (w, h): (u32, u32), view_dxgi: u32, warn: bool) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
     ADDR0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -203,11 +218,19 @@ pub(super) fn note_untagged(key: u64, (w, h): (u32, u32), view_dxgi: u32) {
         .take(8)
         .map(|(n, (k, w, h, f))| format!("{k:#x} {w}x{h} dxgi {f} x{n}"))
         .collect();
-    tracing::warn!(
-        resources = tally.len(),
-        top = ?said,
-        "texture UAVs stamped with address 0 (buffer-form stores/loads through them are dropped; VICTORY_UAV_TEX_BUFFER=1 tags them)"
-    );
+    if warn {
+        tracing::warn!(
+            resources = tally.len(),
+            top = ?said,
+            "texture UAVs stamped with address 0 failed to tag (buffer-form stores/loads through them are dropped)"
+        );
+    } else {
+        tracing::debug!(
+            resources = tally.len(),
+            top = ?said,
+            "non-exposure 2D texture UAVs left untagged under VICTORY_UAV_TEX_BUFFER=exposure"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -301,5 +324,20 @@ mod tests {
         assert!(tagged(32, 16, Mode::All) && tagged(1280, 720, Mode::All), "`=1` keeps the wide form");
         let mipped = crate::resource::ResourceDesc::sampled(2, 8, 1).with_mips_and_flags(3, 0);
         assert_eq!(apply_with(Mode::Exposure, 1, enc, Some(&mipped), 2, 0, 0).0 & TEXBUF_BIT, 0, "a mip chain");
+    }
+
+    #[test]
+    fn warn_level_matches_expected_untagged_policy() {
+        let _serial = crate::test_serial::lock();
+        // Default Mode::Exposure intentionally skips regular 2D UAV images (no false WARN).
+        assert!(!should_warn_untagged(Mode::Exposure, 1920, 1080, 1));
+        assert!(!should_warn_untagged(Mode::Exposure, 3840, 2160, 1));
+        assert!(!should_warn_untagged(Mode::Exposure, 2048, 2048, 1));
+        // Exposure-shaped texture that failed to tag (e.g. non-zero mip or bad format) still WARNs.
+        assert!(should_warn_untagged(Mode::Exposure, 5, 1, 1));
+        assert!(should_warn_untagged(Mode::Exposure, 64, 1, 1));
+        // Mode::All and Mode::Off always WARN on untagged texture UAVs.
+        assert!(should_warn_untagged(Mode::All, 1920, 1080, 1));
+        assert!(should_warn_untagged(Mode::Off, 1920, 1080, 1));
     }
 }

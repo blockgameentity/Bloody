@@ -360,76 +360,61 @@ fn read_without_faulting(at: usize, out: &mut [u8]) -> bool {
     read
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
-extern "win64" fn unknown_pipeline<const SLOT: usize>(
+/// Device methods 0x1c8 and 0x218 (`SLOT`): console pipeline descriptions
+/// (`create_described` handles DXBC containers and native code indexed from
+/// `shaders.rpf`). Logs the description and its `(ptr, len)` blocks only when
+/// `create_described` actually fails (leaving `*out` null).
+extern "win64" fn described_pipeline<const SLOT: usize>(
     this: This,
     desc: *const u8,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
-    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
-        // Sixteen 64-bit words at `at`, or `None` where they cannot be read:
-        // neither pointer is known to be mapped, and the title may be
-        // writing them.
-        //
-        // Reading this was Windows-only, so on the machine the port is
-        // developed on the warning said `description=None` for both slots --
-        // the one fact that would let the two methods be written. Each host
-        // answers with the read it already has that fails instead of
-        // faulting: the kernel on Windows, `/proc/self/mem` here, where the
-        // page tables answer `EIO` for an address with nothing behind it.
-        let words = |at: usize| -> Option<Vec<u64>> {
-            if at == 0 {
-                return None;
+    let hr = crate::pipeline::create_described(this, desc.cast(), iid, out, read_without_faulting);
+    if hr < 0 {
+        log_failed_described_pipeline::<SLOT>(desc, hr);
+    }
+    hr
+}
+
+#[cold]
+fn log_failed_described_pipeline<const SLOT: usize>(desc: *const u8, hr: HRESULT) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    if calls > 4 && !calls.is_power_of_two() {
+        return;
+    }
+    let words = |at: usize| -> Option<Vec<u64>> {
+        if at == 0 {
+            return None;
+        }
+        let mut bytes = [0u8; 128];
+        read_without_faulting(at, &mut bytes).then(|| {
+            bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| u64::from_le_bytes(*c))
+                .collect()
+        })
+    };
+    let description = words(desc as usize);
+    let first = description.as_ref().and_then(|w| words(w[0] as usize));
+    if calls == 1
+        && let Some(words) = description.as_ref()
+    {
+        for pair in words.get(1..).unwrap_or_default().chunks_exact(2) {
+            let (at, len) = (pair[0] as usize, pair[1]);
+            if at == 0 || len == 0 || len > 0x1_0000 {
+                continue;
             }
-            let mut bytes = [0u8; 128];
-            let read = read_without_faulting(at, &mut bytes);
-            read.then(|| {
-                bytes
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .map(|c| c.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b)))
-                    .collect()
-            })
-        };
-        let description = words(desc as usize);
-        let first = description
-            .as_ref()
-            .and_then(|w| words(w[0] as usize));
-        // What each `(pointer, length)` pair of the description points at, on
-        // the first call of each slot: the words after the first are pairs, and
-        // a pair whose length is a plausible byte count is a block of its own.
-        // Bounded to the first 32 bytes of each, because the point is to learn
-        // the shape, not to copy the title's data.
-        if calls == 1
-            && let Some(words) = description.as_ref()
-        {
-            for pair in words.get(1..).unwrap_or_default().chunks_exact(2) {
-                let (at, len) = (pair[0] as usize, pair[1]);
-                if at == 0 || len == 0 || len > 0x1_0000 {
-                    continue;
-                }
-                let mut bytes = [0u8; 32];
-                if !read_without_faulting(at, &mut bytes) {
-                    continue;
-                }
+            let mut bytes = [0u8; 32];
+            if read_without_faulting(at, &mut bytes) {
                 tracing::warn!(
                     slot = format_args!("{:#x}", SLOT),
                     at = format_args!("{at:x}"),
@@ -439,15 +424,15 @@ extern "win64" fn unknown_pipeline<const SLOT: usize>(
                 );
             }
         }
-        tracing::warn!(
-            slot = format_args!("{:#x}", SLOT),
-            calls,
-            description = format_args!("{description:x?}"),
-            first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
-        );
     }
-    crate::pipeline::create_described(this, desc.cast(), iid, out, read_without_faulting)
+    tracing::warn!(
+        slot = format_args!("{:#x}", SLOT),
+        calls,
+        hr = format_args!("{hr:#x}"),
+        description = format_args!("{description:x?}"),
+        first_points_at = format_args!("{first:x?}"),
+        "a pipeline creation method that is not implemented: the title goes without this pipeline"
+    );
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -493,10 +478,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = described_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = described_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -516,6 +501,10 @@ static FUNCTIONS: Table<160> = {
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };
+
+#[cfg(test)]
+#[path = "device_tests.rs"]
+mod described_tests;
 
 #[cfg(test)]
 mod tests {

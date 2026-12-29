@@ -98,7 +98,7 @@ static TOTAL: AtomicU64 = AtomicU64::new(0);
 const MOVIE: &str = "movie decoding disabled by skip-all policy";
 
 /// The reason `shaders` have no bind in the state `draw`.
-fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str {
+fn reason(site: &'static str, draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str {
     if shaders.is_empty() {
         "the pipeline has no shader container"
     } else if crate::settled_movie::skipped_movie(shaders).is_some() {
@@ -108,13 +108,14 @@ fn reason(draw: &State, shaders: &[Arc<Shader>], skipped: bool) -> &'static str 
     } else if draw.formats.is_none() {
         "no pass formats yet (bound before the first render target)"
     } else {
-        super::vulkan::slot_state(draw, shaders)
+        // At `set_pipeline`, `draw.bind_topology` still holds the previous bind's topology class.
+        super::vulkan::slot_state(draw, shaders, site == "pass_open")
     }
 }
 
 /// Records that a bind of `shaders` at `site` became a bind of no pipeline.
 pub(crate) fn note(site: &'static str, draw: &State, shaders: &[Arc<Shader>], skipped: bool) {
-    let why = reason(draw, shaders, skipped);
+    let why = reason(site, draw, shaders, skipped);
     // One bind is noted again when its pass opens: only the title's own call counts.
     if why == MOVIE && site == "set_pipeline" {
         crate::work_books::movie_bind();
@@ -195,5 +196,30 @@ mod tests {
             h.update(&[0]);
         }
         assert_eq!(streamed, h.digest128());
+    }
+
+    #[test]
+    fn reason_uses_topology_class_at_set_pipeline_and_bind_topology_at_pass_open() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::test_shader_with_hash("vertex", "5a76f8003b09e199");
+        let ps = super::super::test_shader_with_hash("pixel", "1d117889f45bddf1");
+        let shaders = [vs, ps];
+        let draw = State {
+            formats: Some(Arc::new((Vec::new(), Some(130)))),
+            // Current dynamic topology is 17 (strip/list class 17), while stale bind_topology is 4.
+            topology: Some(17),
+            bind_topology: Some(4),
+            ..State::default()
+        };
+        let key_17 = super::super::vulkan::key_with_vertex(&shaders, &[], Some(130), 17, &draw);
+        super::super::vulkan::test_seed_slot(key_17);
+        assert_eq!(
+            reason("set_pipeline", &draw, &shaders, false),
+            "asked for, compile not started"
+        );
+        assert_eq!(
+            reason("pass_open", &draw, &shaders, false),
+            "never asked for under this pass's formats"
+        );
     }
 }

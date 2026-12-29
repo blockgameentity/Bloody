@@ -1206,22 +1206,17 @@ fn graphics_key_stream(
     h.digest128()
 }
 
-/// What became of the host pipeline for `shaders` in a pass with `formats`
-/// under the state `draw`, for [`super::unbound`]: asked for and still being
-/// made by a worker, refused by the translation or the driver, or never asked
-/// for under these formats.
-pub(super) fn slot_state(draw: &State, shaders: &[Arc<Shader>]) -> &'static str {
+/// What became of the host pipeline for `shaders` under `draw`, for [`super::unbound`].
+/// `use_bind_topology` is `false` at `set_pipeline` (where `bind_topology` is still stale).
+#[cfg(test)]
+pub(super) fn test_seed_slot(key: u128) { let _ = slot_for(key); }
+pub(super) fn slot_state(draw: &State, shaders: &[Arc<Shader>], use_bind_topology: bool) -> &'static str {
     let Some(formats) = &draw.formats else {
         return "no pass formats yet";
     };
     let depth = formats.1.filter(|_| super::dynamic::uses_depth(draw));
-    let key = key_with_vertex(
-        shaders,
-        &formats.0,
-        depth,
-        draw.bind_topology.unwrap_or_else(|| draw.topology_class()),
-        draw,
-    );
+    let topology = if use_bind_topology { draw.bind_topology.unwrap_or_else(|| draw.topology_class()) } else { draw.topology_class() };
+    let key = key_with_vertex(shaders, &formats.0, depth, topology, draw);
     let Some(slot) = existing_slot_for(key) else {
         return "never asked for under this pass's formats";
     };
