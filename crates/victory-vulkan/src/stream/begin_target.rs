@@ -226,12 +226,13 @@ pub(super) fn record_begin_target_prepared(
     open.color_views = color.iter().map(|(_, v, _)| *v).collect();
     open.depth_view = depth.map(|(_, v, _)| v);
     open.extent = *extent;
-    let views: Vec<(vk::ImageView, vk::AttachmentLoadOp)> = color
+    let views: smallvec::SmallVec<[(vk::ImageView, vk::AttachmentLoadOp); 8]> = color
         .iter()
         .zip(fused.color.iter())
         .map(|((_, view, _), (load, _))| (*view, *load))
         .collect();
-    let mut clears: Vec<vk::ClearValue> = fused.color.iter().map(|(_, cv)| *cv).collect();
+    let mut clears: smallvec::SmallVec<[vk::ClearValue; 9]> =
+        fused.color.iter().map(|(_, cv)| *cv).collect();
     let depth_view = depth.zip(fused.depth).map(
         |((_, view, _), (depth_load, stencil_load, has_stencil, cv))| {
             clears.push(cv);

@@ -69,6 +69,7 @@ impl Stream {
         let merge_same_target = crate::stream_opt::pass_merge::merge_same_target_enabled();
         let mut merge_skip_begin: Option<usize> = None;
         let skip_empty = crate::stream_opt::pass_lean::enabled();
+        let tags_fast = self.tags().filter(|_| bisect_off());
 
         let close_pass =
             |open: &mut crate::target_layout::OpenPass,
@@ -266,7 +267,12 @@ impl Stream {
                         close_pass(&mut open, &mut seed, snapshot);
                     }
                     if skip_empty
-                        && crate::stream_opt::pass_lean::empty(&self.commands, command_index, crate::bisect::enabled)
+                        && crate::stream_opt::pass_lean::empty_with_tags(
+                            &self.commands,
+                            tags_fast,
+                            command_index,
+                            crate::bisect::enabled,
+                        )
                     {
                         // The recorder asks for the layouts whatever it then does.
                         for (image, ..) in color.iter().chain(depth) {
@@ -281,8 +287,9 @@ impl Stream {
                     }
                     let color_from: smallvec::SmallVec<[_; 8]> = color.iter().map(|(i, _, _)| snapshot.get(*i)).collect();
                     let depth_from = depth.map(|(i, _, _)| snapshot.get(i));
-                    skipped_clears = crate::stream_opt::plan_fused_clears(
+                    skipped_clears = crate::stream_opt::plan_fused_clears_with_tags(
                         &self.commands,
+                        tags_fast,
                         command_index,
                         color,
                         *depth,
@@ -322,8 +329,9 @@ impl Stream {
                     if merge_same_target
                         && pass_open
                         && let Some(prev) = last_begin
-                        && let Some(next_idx) = crate::stream_opt::pass_merge::mergeable_same_target(
+                        && let Some(next_idx) = crate::stream_opt::pass_merge::mergeable_same_target_with_tags(
                             &self.commands,
+                            tags_fast,
                             command_index,
                             prev,
                             crate::bisect::enabled,

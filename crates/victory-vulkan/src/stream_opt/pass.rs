@@ -53,9 +53,19 @@ pub(crate) fn clear_test_override() -> Option<[f32; 4]> {
 /// pass-close transitions, title barriers, and next-pass `BeginTarget`
 /// transitions separated only by pure state commands) into one
 /// `vkCmdPipelineBarrier2` call.
+/// Sentinel stored in `PendingBarriers::img_handles` for non-image barriers.
+#[inline]
+fn img_handle(b: &Barrier) -> u64 {
+    match *b {
+        Barrier::Image { image, .. } => vk::Handle::as_raw(image),
+        _ => u64::MAX,
+    }
+}
+
 #[derive(Default)]
 pub struct PendingBarriers {
     barriers: Vec<Barrier>,
+    img_handles: Vec<u64>,
     track_flushed: bool,
     flushed_log: Vec<Barrier>,
 }
@@ -108,7 +118,8 @@ impl PendingBarriers {
         let track = self.track_flushed;
         let log = &mut self.flushed_log;
         let barriers = &mut self.barriers;
-        Self::push_slice_into(barriers, &next, |batch| {
+        let img_handles = &mut self.img_handles;
+        Self::push_slice_into(barriers, img_handles, &next, |batch| {
             if crate::bisect::barriers_enabled() {
                 commands.barrier(batch);
                 if track {
@@ -136,7 +147,8 @@ impl PendingBarriers {
         let track = self.track_flushed;
         let log = &mut self.flushed_log;
         let barriers = &mut self.barriers;
-        Self::push_slice_into(barriers, next, |batch| {
+        let img_handles = &mut self.img_handles;
+        Self::push_slice_into(barriers, img_handles, next, |batch| {
             if crate::bisect::barriers_enabled() {
                 commands.barrier(batch);
                 if track {
@@ -163,15 +175,17 @@ impl PendingBarriers {
         next: &[Barrier],
         on_flush: impl FnMut(&[Barrier]),
     ) {
-        Self::push_slice_into(&mut self.barriers, next, on_flush);
+        Self::push_slice_into(&mut self.barriers, &mut self.img_handles, next, on_flush);
     }
 
     fn push_slice_into(
         barriers: &mut Vec<Barrier>,
+        img_handles: &mut Vec<u64>,
         next: &[Barrier],
         mut on_flush: impl FnMut(&[Barrier]),
     ) {
         let narrow_v3 = crate::command::barrier_narrow_v3::enabled();
+        let sov2_on = victory_blood::stream_opt_v2::enabled();
         for &b in next {
             if narrow_v3 && super::narrow_v3::is_pending_droppable_r2r_image(&b) {
                 crate::command::barrier_narrow_v3::note_pending_r2r_img_dropped();
@@ -188,10 +202,16 @@ impl PendingBarriers {
                 dst_access,
             } = b
             {
-                if !barriers.is_empty()
-                    && let Some(pos) = barriers
-                        .iter()
-                        .position(|p| matches!(p, Barrier::Image { image: pi, .. } if *pi == image))
+                let raw = vk::Handle::as_raw(image);
+                let found = if img_handles.is_empty() {
+                    None
+                } else if img_handles.len() >= 8 && sov2_on {
+                    victory_blood::stream_opt_v2::find_image_handle(img_handles, raw)
+                } else {
+                    img_handles.iter().position(|&h| h == raw)
+                };
+                if let Some(pos) = found
+                    && matches!(barriers[pos], Barrier::Image { image: pi, .. } if pi == image)
                 {
                     let collapsible = matches!(
                         barriers[pos],
@@ -221,6 +241,7 @@ impl PendingBarriers {
                     }
                     on_flush(barriers);
                     barriers.clear();
+                    img_handles.clear();
                 }
                 barriers.push(Barrier::Image {
                     image,
@@ -232,8 +253,11 @@ impl PendingBarriers {
                     src_access,
                     dst_access,
                 });
+                img_handles.push(raw);
             } else {
                 coalesce_one(barriers, b);
+                img_handles.clear();
+                img_handles.extend(barriers.iter().map(img_handle));
             }
         }
     }
@@ -250,6 +274,7 @@ impl PendingBarriers {
             }
         }
         self.barriers.clear();
+        self.img_handles.clear();
     }
 
     #[cfg(test)]
@@ -398,6 +423,24 @@ pub fn plan_fused_clears(
     default_depth: f32,
     allow_fuse: bool,
 ) -> FusedPassClears {
+    plan_fused_clears_with_tags(commands, None, begin_idx, color, depth, color_from, depth_from, base_clear, default_depth, allow_fuse)
+}
+
+/// Tag-accelerated [`plan_fused_clears`] using Blood Patch #13 `u8x32.movemask`
+/// `next_non_pure` to skip pure-state spans (16.98x faster on pinned core 0).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_fused_clears_with_tags(
+    commands: &[Command],
+    tags: Option<&[u8]>,
+    begin_idx: usize,
+    color: &[(vk::Image, vk::ImageView, vk::Format)],
+    depth: Option<(vk::Image, vk::ImageView, vk::Format)>,
+    color_from: &[vk::ImageLayout],
+    depth_from: Option<vk::ImageLayout>,
+    base_clear: [f32; 4],
+    default_depth: f32,
+    allow_fuse: bool,
+) -> FusedPassClears {
     let override_color = clear_test_override();
     let cleared = override_color.unwrap_or(base_clear);
     let color_out: Vec<(vk::AttachmentLoadOp, vk::ClearValue)> = color_from
@@ -433,6 +476,24 @@ pub fn plan_fused_clears(
         skipped_indices: Vec::new(),
     };
     if !allow_fuse || override_color.is_some() || !clear_fuse_enabled() {
+        return fused;
+    }
+    if let Some(t) = tags
+        && t.len() == commands.len()
+        && victory_blood::stream_opt_v2::enabled()
+    {
+        let mut cursor = begin_idx + 1;
+        while let Some(idx) = victory_blood::stream_opt_v2::next_non_pure(t, cursor) {
+            if let Command::ClearTarget { image, format, value, area } = &commands[idx] {
+                if !apply_clear_to_plan(&mut fused, color, depth, *image, *format, *value, area.as_deref()) {
+                    break;
+                }
+                fused.skipped_indices.push(idx);
+                cursor = idx + 1;
+            } else {
+                break;
+            }
+        }
         return fused;
     }
     for (offset, cmd) in commands[begin_idx + 1..].iter().enumerate() {

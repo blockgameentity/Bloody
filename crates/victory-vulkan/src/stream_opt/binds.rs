@@ -31,11 +31,29 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
+/// Empty sentinel for unoccupied `vertex2` slots (guarded by `valid_v2` bitmask).
+const EMPTY_VB: VertexBuffer = VertexBuffer {
+    buffer: vk::Buffer::null(),
+    offset: 0,
+    size: None,
+    stride: None,
+};
+
+/// Returns a bitmask with bits `first..end` set (`end <= SLOTS`).
+#[inline]
+const fn slot_mask(first: usize, end: usize) -> u32 {
+    let len = end - first;
+    let bits = if len == 32 { u32::MAX } else { (1u32 << len) - 1 };
+    bits << first
+}
+
 /// The buffers bound so far on one command buffer.
 pub(crate) struct BoundBuffers {
     on: bool,
-    vertex: [Option<(vk::Buffer, vk::DeviceSize)>; SLOTS],
-    vertex2: [Option<VertexBuffer>; SLOTS],
+    valid_v1: u32,
+    valid_v2: u32,
+    vertex: [(vk::Buffer, vk::DeviceSize); SLOTS],
+    vertex2: [VertexBuffer; SLOTS],
     index: Option<(vk::Buffer, vk::DeviceSize, vk::IndexType, vk::DeviceSize)>,
     skipped: u64,
 }
@@ -44,8 +62,10 @@ impl BoundBuffers {
     pub(crate) fn new(on: bool) -> Self {
         BoundBuffers {
             on,
-            vertex: [None; SLOTS],
-            vertex2: [None; SLOTS],
+            valid_v1: 0,
+            valid_v2: 0,
+            vertex: [(vk::Buffer::null(), 0); SLOTS],
+            vertex2: [EMPTY_VB; SLOTS],
             index: None,
             skipped: 0,
         }
@@ -75,8 +95,8 @@ impl BoundBuffers {
                     }
                     dup
                 } else {
-                    self.vertex = [None; SLOTS];
-                    self.vertex2 = [None; SLOTS];
+                    self.valid_v1 = 0;
+                    self.valid_v2 = 0;
                     false
                 }
             }
@@ -84,13 +104,13 @@ impl BoundBuffers {
             | Command::Dynamic(DynamicState::VertexInput { .. }) => {
                 // Static-stride pipelines and `vkCmdSetVertexInputEXT` can disturb
                 // dynamic strides bound via `vkCmdBindVertexBuffers2`.
-                self.vertex2 = [None; SLOTS];
+                self.valid_v2 = 0;
                 false
             }
             Command::CopyDepthFromImage(_) => {
                 // Out-of-band fullscreen pipeline bind disturbs vertex bindings/strides.
-                self.vertex = [None; SLOTS];
-                self.vertex2 = [None; SLOTS];
+                self.valid_v1 = 0;
+                self.valid_v2 = 0;
                 false
             }
             _ => false,
@@ -101,43 +121,55 @@ impl BoundBuffers {
 
     fn vertex_same(&mut self, first: usize, buffers: &[(vk::Buffer, vk::DeviceSize)]) -> bool {
         let Some(end) = first.checked_add(buffers.len()) else {
-            self.vertex = [None; SLOTS];
-            self.vertex2 = [None; SLOTS];
+            self.valid_v1 = 0;
+            self.valid_v2 = 0;
             return false;
         };
-        let Some(slots) = self.vertex.get_mut(first..end) else {
-            self.vertex = [None; SLOTS];
-            self.vertex2 = [None; SLOTS];
+        if end > SLOTS {
+            self.valid_v1 = 0;
+            self.valid_v2 = 0;
             return false;
-        };
-        if let Some(slots2) = self.vertex2.get_mut(first..end) {
-            slots2.fill(None);
         }
-        let mut same = !buffers.is_empty();
+        if buffers.is_empty() {
+            return false;
+        }
+        let mask = slot_mask(first, end);
+        let was_all_valid = (self.valid_v1 & mask) == mask;
+        self.valid_v2 &= !mask;
+        let slots = &mut self.vertex[first..end];
+        let mut same = was_all_valid;
         for (slot, &bound) in slots.iter_mut().zip(buffers) {
-            same &= slot.replace(bound) == Some(bound);
+            same &= *slot == bound;
+            *slot = bound;
         }
+        self.valid_v1 |= mask;
         same
     }
 
     fn vertex2_same(&mut self, first: usize, buffers: &[VertexBuffer]) -> bool {
         let Some(end) = first.checked_add(buffers.len()) else {
-            self.vertex = [None; SLOTS];
-            self.vertex2 = [None; SLOTS];
+            self.valid_v1 = 0;
+            self.valid_v2 = 0;
             return false;
         };
-        let Some(slots2) = self.vertex2.get_mut(first..end) else {
-            self.vertex = [None; SLOTS];
-            self.vertex2 = [None; SLOTS];
+        if end > SLOTS {
+            self.valid_v1 = 0;
+            self.valid_v2 = 0;
             return false;
-        };
-        if let Some(slots1) = self.vertex.get_mut(first..end) {
-            slots1.fill(None);
         }
-        let mut same = !buffers.is_empty();
+        if buffers.is_empty() {
+            return false;
+        }
+        let mask = slot_mask(first, end);
+        let was_all_valid = (self.valid_v2 & mask) == mask;
+        self.valid_v1 &= !mask;
+        let slots2 = &mut self.vertex2[first..end];
+        let mut same = was_all_valid;
         for (slot, &bound) in slots2.iter_mut().zip(buffers) {
-            same &= slot.replace(bound) == Some(bound);
+            same &= *slot == bound;
+            *slot = bound;
         }
+        self.valid_v2 |= mask;
         same
     }
 

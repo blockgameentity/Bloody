@@ -37,6 +37,7 @@ mod plan;
 mod edit;
 mod index;
 pub use index::{Index, Moving};
+pub(crate) use index::bisect_off;
 
 /// One recorded operation, with its arguments by value.
 ///
@@ -581,6 +582,10 @@ pub struct Stream {
     /// Where the commands of note lie, unless `unindexed` (`index.rs`).
     index: Index,
     unindexed: bool,
+    /// Compact 1-byte command tags kept in lockstep for AVX2 `u8x32.movemask` scans.
+    tags: Vec<u8>,
+    /// True once any `BeginConditional` is pushed (when `tags.len() == commands.len()`).
+    has_cond: bool,
 }
 
 impl Stream {
@@ -658,6 +663,10 @@ impl Stream {
         let mut early_clamps: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
         let mut skip_cursor: usize = 0;
         let mut last_cond: Option<Option<usize>> = None;
+        let stream_tags = self.tags();
+        let stream_has_cond = self.has_cond();
+        let no_bisect = bisect_off();
+        let tags_fast = stream_tags.filter(|_| no_bisect);
         let coalesce = barrier_coalesce_enabled();
         let reopen_dispatch = dispatch_reopen_enabled();
         let skip_noop_close = crate::title_barrier::skip_noop_close_enabled();
@@ -967,7 +976,13 @@ impl Stream {
                     &mut dirty,
                     || {
                         last_cond
-                            .get_or_insert_with(|| crate::stream_opt::last_conditional_index(&self.commands))
+                            .get_or_insert_with(|| {
+                                crate::stream_opt::last_conditional_index_with_tags(
+                                    &self.commands,
+                                    tags_fast,
+                                    stream_has_cond,
+                                )
+                            })
                             .is_some_and(|last| last > command_index)
                     },
                     &mut clamp,
@@ -1167,8 +1182,9 @@ impl Stream {
                     && crate::stream_opt::pass_merge::may_wait(&deferred_pass_barriers, merge_held)
                     && run.is_empty()
                     && let Some(prev) = last_begin
-                    && let Some(next_idx) = crate::stream_opt::pass_merge::mergeable_same_target(
+                    && let Some(next_idx) = crate::stream_opt::pass_merge::mergeable_same_target_with_tags(
                         &self.commands,
+                        tags_fast,
                         command_index,
                         prev,
                         crate::bisect::enabled,
@@ -1211,7 +1227,12 @@ impl Stream {
                     pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                 }
                 // `VICTORY_PASS_SKIP_EMPTY`: a pass nothing is recorded in is not opened.
-                if crate::stream_opt::pass_lean::empty(&self.commands, command_index, crate::bisect::enabled)
+                if crate::stream_opt::pass_lean::empty_with_tags(
+                    &self.commands,
+                    tags_fast,
+                    command_index,
+                    crate::bisect::enabled,
+                )
                     && crate::stream_opt::pass_lean::filled(command, crate::target_layout::get)
                 {
                     crate::barrier_census::note_empty_pass(skip_empty);
@@ -1243,8 +1264,9 @@ impl Stream {
                 {
                     let (barriers, color_from, depth_from) =
                         crate::stream_opt::begin_target_barriers(color, *depth);
-                    let fused = crate::stream_opt::plan_fused_clears(
+                    let fused = crate::stream_opt::plan_fused_clears_with_tags(
                         &self.commands,
+                        tags_fast,
                         command_index,
                         color,
                         *depth,
@@ -1300,7 +1322,13 @@ impl Stream {
                             &mut dirty,
                             || {
                                 last_cond
-                                    .get_or_insert_with(|| crate::stream_opt::last_conditional_index(&self.commands))
+                                    .get_or_insert_with(|| {
+                                        crate::stream_opt::last_conditional_index_with_tags(
+                                            &self.commands,
+                                            tags_fast,
+                                            stream_has_cond,
+                                        )
+                                    })
                                     .is_some_and(|last| last > index)
                             },
                             &mut clamp,

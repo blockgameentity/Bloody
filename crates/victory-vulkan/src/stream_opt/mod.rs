@@ -2,15 +2,19 @@
 //! [`crate::stream::Stream`].
 
 pub(crate) mod binds;
+mod blood_v2;
 pub(crate) mod narrow_v3;
 mod pass;
 pub(crate) mod pass_lean;
 pub(crate) mod pass_merge;
 
+pub(crate) use blood_v2::last_conditional_index_with_tags;
+
 pub use pass::{
     FusedPassClears, PendingBarriers, apply_clear_to_plan, begin_target_barriers,
     plan_fused_clears,
 };
+pub(crate) use pass::plan_fused_clears_with_tags;
 
 use ash::vk;
 
@@ -480,6 +484,9 @@ pub fn coalesce_one(prev: &mut Vec<Barrier>, b: Barrier) {
 ///   the same `vkCmdPipelineBarrier2` without creating false cross-stage stalls.
 /// - `Barrier::Image` entries are appended directly.
 pub fn coalesce_barriers(prev: &mut Vec<Barrier>, next: Vec<Barrier>) {
+    if blood_v2::try_coalesce_mem_batch(prev, &next) {
+        return;
+    }
     for b in next {
         coalesce_one(prev, b);
     }

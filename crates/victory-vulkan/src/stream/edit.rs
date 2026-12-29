@@ -2,44 +2,73 @@
 
 use super::*;
 
-/// AVX2 Blood `barrier_v2` fast path for adjacent-barrier image-handle collision checks
-/// (`2.54x-6.43x` faster on pinned core 0 for `n >= 4` image barriers per batch).
+/// AVX2 Blood fast path for adjacent-barrier image-handle collision checks:
+/// uses `barrier_v2::barriers_disjoint_images` up to 64 handles and
+/// `stream_opt_v2::disjoint_images` (unbounded) beyond 64 handles.
 #[inline]
 fn can_coalesce_barriers_fast(prev: &[Barrier], next: &[Barrier]) -> bool {
-    if prev.len() >= 4
-        && next.len() >= 4
-        && prev.len() <= 64
-        && next.len() <= 64
-        && crate::title_barrier::later::barrier_v2_enabled()
-    {
-        let mut p_imgs = [0u64; 64];
-        let mut n_imgs = [0u64; 64];
-        let mut pn = 0usize;
-        let mut nn = 0usize;
-        for b in prev {
-            if let Barrier::Image { image, .. } = b {
-                p_imgs[pn] = vk::Handle::as_raw(*image);
-                pn += 1;
+    let bv2_ok = crate::title_barrier::later::barrier_v2_enabled();
+    let sov2_ok = victory_blood::stream_opt_v2::enabled();
+    if prev.len() >= 4 && next.len() >= 4 && (bv2_ok || sov2_ok) {
+        if prev.len() <= 64 && next.len() <= 64 {
+            let mut p_imgs = [0u64; 64];
+            let mut n_imgs = [0u64; 64];
+            let mut pn = 0usize;
+            let mut nn = 0usize;
+            for b in prev {
+                if let Barrier::Image { image, .. } = b {
+                    p_imgs[pn] = vk::Handle::as_raw(*image);
+                    pn += 1;
+                }
             }
-        }
-        for b in next {
-            if let Barrier::Image { image, .. } = b {
-                n_imgs[nn] = vk::Handle::as_raw(*image);
-                nn += 1;
+            for b in next {
+                if let Barrier::Image { image, .. } = b {
+                    n_imgs[nn] = vk::Handle::as_raw(*image);
+                    nn += 1;
+                }
             }
-        }
-        if pn == 0 || nn == 0 {
+            if pn == 0 || nn == 0 {
+                return true;
+            }
+            if pn >= 4 && nn >= 4 {
+                if bv2_ok {
+                    return victory_blood::barrier_v2::barriers_disjoint_images(
+                        &p_imgs[..pn],
+                        &n_imgs[..nn],
+                    );
+                }
+                return victory_blood::stream_opt_v2::disjoint_images(
+                    &p_imgs[..pn],
+                    &n_imgs[..nn],
+                );
+            }
+            for &nh in &n_imgs[..nn] {
+                if p_imgs[..pn].contains(&nh) {
+                    return false;
+                }
+            }
             return true;
         }
-        if pn >= 4 && nn >= 4 {
-            return victory_blood::barrier_v2::barriers_disjoint_images(&p_imgs[..pn], &n_imgs[..nn]);
-        }
-        for &nh in &n_imgs[..nn] {
-            if p_imgs[..pn].contains(&nh) {
-                return false;
+        if sov2_ok {
+            let p_imgs: smallvec::SmallVec<[u64; 64]> = prev
+                .iter()
+                .filter_map(|b| match b {
+                    Barrier::Image { image, .. } => Some(vk::Handle::as_raw(*image)),
+                    _ => None,
+                })
+                .collect();
+            let n_imgs: smallvec::SmallVec<[u64; 64]> = next
+                .iter()
+                .filter_map(|b| match b {
+                    Barrier::Image { image, .. } => Some(vk::Handle::as_raw(*image)),
+                    _ => None,
+                })
+                .collect();
+            if p_imgs.is_empty() || n_imgs.is_empty() {
+                return true;
             }
+            return victory_blood::stream_opt_v2::disjoint_images(&p_imgs, &n_imgs);
         }
-        return true;
     }
     can_coalesce_barriers(prev, next)
 }
@@ -65,6 +94,13 @@ impl Stream {
         if let Command::Barrier(barriers) = command {
             self.barrier(barriers);
             return;
+        }
+        if self.tags.len() == self.commands.len() {
+            let tag = index::command_tag(&command);
+            if tag == victory_blood::stream_opt_v2::TAG_BEGIN_COND {
+                self.has_cond = true;
+            }
+            self.tags.push(tag);
         }
         if !self.unindexed {
             self.index.note(self.commands.len(), &command);
@@ -125,6 +161,9 @@ impl Stream {
         }
         let ordinal = self.barrier_count;
         self.barrier_count += 1;
+        if self.tags.len() == self.commands.len() {
+            self.tags.push(victory_blood::stream_opt_v2::TAG_BARRIER);
+        }
         self.commands.push(Command::Barrier(barriers));
         if indirect_widened {
             self.widened_indirect.push(ordinal);
@@ -197,7 +236,21 @@ impl Stream {
             enhanced_ranges: Vec::new(),
             index: Index::default(),
             unindexed: true,
+            tags: Vec::new(),
+            has_cond: false,
         }
+    }
+
+    /// Compact 1-byte command tags when kept in lockstep with `commands` (`Stream::new` + `push`).
+    #[inline]
+    pub(crate) fn tags(&self) -> Option<&[u8]> {
+        (self.tags.len() == self.commands.len()).then_some(&self.tags)
+    }
+
+    /// Whether any `BeginConditional` was recorded (meaningful when `tags().is_some()`).
+    #[inline]
+    pub(crate) fn has_cond(&self) -> bool {
+        self.has_cond
     }
 
     /// A copy with other barriers is recorded in place of this stream.
@@ -247,8 +300,13 @@ impl Stream {
         self.enhanced_ranges.clear();
         self.index.clear();
         self.unindexed = false;
+        self.tags.clear();
+        self.has_cond = false;
         if self.commands.capacity() > MAX_RETAINED_COMMANDS {
             self.commands.shrink_to(MAX_RETAINED_COMMANDS);
+        }
+        if self.tags.capacity() > MAX_RETAINED_COMMANDS {
+            self.tags.shrink_to(MAX_RETAINED_COMMANDS);
         }
     }
 

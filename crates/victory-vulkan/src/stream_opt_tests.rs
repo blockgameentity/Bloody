@@ -525,3 +525,52 @@ fn plan_layouts_propagates_cross_stream_compute_epoch_and_lazy_reopen() {
         Some(TargetWriter::COLOR.union(TargetWriter::COMPUTE))
     );
 }
+
+#[test]
+fn stream_opt_v2_tag_fast_paths_and_pending_handles_match_fallback() {
+    use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+    let (img, view) = (vk::Image::from_raw(0xABCD), vk::ImageView::from_raw(0x1234));
+    let begin = Command::BeginTarget {
+        color: vec![(img, view, vk::Format::R8G8B8A8_UNORM)],
+        depth: None, extent: vk::Extent2D { width: 64, height: 64 }, clear: [0.0; 4],
+    };
+    let mut s = Stream::new();
+    s.push(begin.clone());
+    for _ in 0..40 { s.push(Command::SetStencilReference(3)); }
+    s.push(Command::ClearTarget { image: img, format: vk::Format::R8G8B8A8_UNORM, value: ClearValue::Color([1.0; 4]), area: None });
+    s.push(Command::EndRendering);
+    for _ in 0..35 { s.push(Command::SetStencilReference(1)); }
+    s.push(begin.clone());
+    s.push(Command::Draw { vertex_count: 3, instance_count: 1, first_vertex: 0, first_instance: 0 });
+    s.barrier(vec![full_memory_barrier()]);
+    s.barrier(vec![Barrier::MemoryScoped { src_stage: S::COMPUTE_SHADER, dst_stage: S::FRAGMENT_SHADER, src_access: A::SHADER_WRITE, dst_access: A::SHADER_READ }]);
+    let tags = s.tags().expect("recorded stream maintains tags");
+    assert_eq!(tags.len(), s.commands().len());
+    assert!(!s.has_cond());
+    assert_eq!(crate::stream_opt::last_conditional_index_with_tags(s.commands(), Some(tags), false), None);
+    assert_eq!(
+        crate::stream_opt::pass_lean::empty_with_tags(s.commands(), Some(tags), 0, |_, _| true),
+        crate::stream_opt::pass_lean::empty(s.commands(), 0, |_, _| true)
+    );
+    assert_eq!(
+        crate::stream_opt::pass_merge::mergeable_same_target_with_tags(s.commands(), Some(tags), 42, &begin, |_, _| true, |_| false),
+        crate::stream_opt::pass_merge::mergeable_same_target(s.commands(), 42, &begin, |_, _| true, |_| false)
+    );
+    // `PendingBarriers` with >= 10 images + mixed memory barrier stays in lockstep.
+    let (mut pending, mut flushed) = (PendingBarriers::default(), Vec::new());
+    let batch: Vec<Barrier> = (0..10u64).map(|i| Barrier::Image {
+        image: vk::Image::from_raw(0x1000 + i), aspect: vk::ImageAspectFlags::COLOR,
+        from: L::UNDEFINED, to: L::GENERAL, src: S::NONE, dst: S::COMPUTE_SHADER, src_access: A::NONE, dst_access: A::SHADER_READ,
+    }).collect();
+    pending.push_with_flusher(batch, |b| flushed.push(b.len()));
+    pending.push_with_flusher(vec![Barrier::MemoryScoped {
+        src_stage: S::COMPUTE_SHADER, dst_stage: S::DRAW_INDIRECT, src_access: A::SHADER_WRITE, dst_access: A::INDIRECT_COMMAND_READ,
+    }], |b| flushed.push(b.len()));
+    pending.push_with_flusher(vec![Barrier::Image {
+        image: vk::Image::from_raw(0x1009), aspect: vk::ImageAspectFlags::COLOR,
+        from: L::GENERAL, to: L::COLOR_ATTACHMENT_OPTIMAL, src: S::COMPUTE_SHADER, dst: S::COLOR_ATTACHMENT_OUTPUT,
+        src_access: A::SHADER_WRITE, dst_access: A::COLOR_ATTACHMENT_WRITE,
+    }], |b| flushed.push(b.len()));
+    assert!(flushed.is_empty(), "collapsible tail image merges in place");
+    assert_eq!(pending.snapshot().len(), 11);
+}

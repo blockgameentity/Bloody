@@ -122,8 +122,10 @@ pub(crate) fn coalesce_one_v3(prev: &mut Vec<Barrier>, b: Barrier) {
                 });
                 return;
             }
-            if let Some(pos) = prev.iter().position(|&p| try_merge_scoped_v3(p, b).is_some())
-                && let Some(merged) = try_merge_scoped_v3(prev[pos], b)
+            if let Some((pos, merged)) = prev
+                .iter()
+                .enumerate()
+                .find_map(|(i, &p)| try_merge_scoped_v3(p, b).map(|m| (i, m)))
             {
                 prev[pos] = merged;
                 let mut kept_idx = pos;

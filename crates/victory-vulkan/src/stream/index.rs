@@ -6,6 +6,50 @@
 //! `VICTORY_STREAM_INDEX=0` (runtime, no warm): every search walks.
 
 use super::{Command, Stream};
+use victory_blood::stream_opt_v2 as sov2;
+
+/// Compact 1-byte command tag for AVX2 `u8x32.movemask` stream scanning.
+#[inline]
+pub(crate) fn command_tag(command: &Command) -> u8 {
+    match command {
+        Command::BindPipeline { point: ash::vk::PipelineBindPoint::GRAPHICS, .. } => {
+            sov2::TAG_BIND_GFX
+        }
+        Command::BindPipeline { .. }
+        | Command::PushConstants { .. }
+        | Command::BindHeaps(_)
+        | Command::SetDescriptorOffsets { .. }
+        | Command::BindDescriptorSets { .. }
+        | Command::PushDescriptorBuffer { .. }
+        | Command::SetViewport(_)
+        | Command::SetScissor(_)
+        | Command::SetStencilReference(_)
+        | Command::DispatchHint(_)
+        | Command::Dynamic(_)
+        | Command::BindVertexBuffers { .. }
+        | Command::BindIndexBuffer { .. } => sov2::TAG_PURE,
+        Command::ClearTarget { .. } => sov2::TAG_CLEAR,
+        Command::Barrier(_) => sov2::TAG_BARRIER,
+        Command::EndRendering => sov2::TAG_END_RENDER,
+        Command::BeginTarget { .. } => sov2::TAG_BEGIN_TGT,
+        Command::BeginRendering { .. } => sov2::TAG_BEGIN_REND,
+        Command::CopyMemory(_)
+        | Command::Dispatch { .. }
+        | Command::DispatchIndirect { .. }
+        | Command::CopyImageRegion(_)
+        | Command::CopyDepthFromImage(_)
+        | Command::CopyImageToBuffer(_) => sov2::TAG_OUTSIDE_OK,
+        Command::BeginConditional { .. } => sov2::TAG_BEGIN_COND,
+        _ => sov2::TAG_OTHER,
+    }
+}
+
+/// Cached check that `VICTORY_BISECT` is inactive (matches `bisect::active()`'s `OnceLock`).
+#[inline]
+pub(crate) fn bisect_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| crate::bisect::active_spec().is_none())
+}
 
 /// The places, ascending.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

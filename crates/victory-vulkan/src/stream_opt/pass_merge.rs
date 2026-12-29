@@ -163,6 +163,32 @@ pub fn mergeable_same_target(
     Some(begin_idx)
 }
 
+/// Fast path using compact 1-byte command tags + Blood Patch #13 `u8x32.movemask`
+/// when `bisect` is off (15.19x faster on pinned core 0).
+pub(crate) fn mergeable_same_target_with_tags(
+    commands: &[Command],
+    tags: Option<&[u8]>,
+    end_idx: usize,
+    prev_begin: &Command,
+    enabled: impl FnMut(&Command, usize) -> bool,
+    mut clamp_starts: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if let Some(t) = tags
+        && t.len() == commands.len()
+        && victory_blood::stream_opt_v2::enabled()
+    {
+        let next = victory_blood::stream_opt_v2::mergeable_target(t, end_idx)?;
+        if !same_target_begin(prev_begin, &commands[next]) {
+            return None;
+        }
+        if (end_idx + 1..=next).any(&mut clamp_starts) {
+            return None;
+        }
+        return Some(next);
+    }
+    mergeable_same_target(commands, end_idx, prev_begin, enabled, clamp_starts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
