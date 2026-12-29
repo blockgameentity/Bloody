@@ -174,6 +174,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_RTGI_LOOP_SLIM",
         "VICTORY_SCATTERING_SLIM",
         "VICTORY_TILED_TAA_SLIM",
+        "VICTORY_PIXEL_4K_SLIM",
         "VICTORY_MESH_GBUF_4K_SLIM",
         "VICTORY_BVH_SKIN_SLIM",
         "VICTORY_HAIR_SIM_SLIM",

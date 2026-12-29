@@ -212,6 +212,7 @@ pub(crate) mod rt_gi_slim;
 pub(crate) mod rtgi_loop_slim;
 pub(crate) mod scattering_slim;
 pub(crate) mod tiled_taa_slim;
+pub(crate) mod pixel_4k_slim;
 pub(crate) mod mesh_gbuf_4k_slim;
 pub(crate) mod bvh_skin_slim;
 pub(crate) mod hair_sim_slim;
@@ -224,6 +225,8 @@ pub(crate) mod reg_sink_compute;
 mod reg_sink_compute_live;
 mod reg_sink_compute_remat;
 mod reg_sink_compute_sink;
+#[cfg(test)]
+mod tests_pixel_4k_slim;
 #[cfg(test)]
 mod tests_mesh_opt_v2;
 pub(crate) mod private_promote;

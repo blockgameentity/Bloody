@@ -370,6 +370,8 @@ const KEYED: &[&str] = &[
     "VICTORY_SCATTERING_SLIM",
     // `1`: Compute+Pixel tiled lighting & TAA pass: wave64-on-wave32 barrier batching/reuse, wave-base folding, cross-block Function-var DSE+fwd, read-only call/image CSE, and NoContraction-safe FP folds (`emitter/tiled_taa_slim.rs`).
     "VICTORY_TILED_TAA_SLIM",
+    // `1`: 4K Pixel shader pass: cross-block Function-var liveness DSE+fwd, interproc read-only call/desc/image/load CSE, nonneg SMax/UMin/Select/Extract/Bitcast folds, and NoContraction-safe FP/legacy_mul folds (`emitter/pixel_4k_slim.rs`).
+    "VICTORY_PIXEL_4K_SLIM",
     // `1`: interproc nonneg SMax/UMin, sel-sub-smax reuse, bitcast collapse, nested Select/FAbs/guard-range folds, and sibling LCA hoist (`emitter/mesh_gbuf_4k_slim.rs`).
     "VICTORY_MESH_GBUF_4K_SLIM",
     // `1`: BVH skinning bit-cascade collapse, duplicate waterfall descriptor-resolve hoisting/unwrap, typed_st ncomp gating, SMax-Select pushdown/CSE, and Function-local fwd/DSE (`emitter/bvh_skin_slim.rs`).
