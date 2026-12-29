@@ -18,6 +18,7 @@ pub mod stamp_hot;
 pub mod stamp_v3;
 pub mod stamp_v4;
 pub mod stamp_v5;
+pub mod stamp_v6;
 pub mod table_shared;
 pub mod table_shared_ops;
 pub mod low_stamp;
