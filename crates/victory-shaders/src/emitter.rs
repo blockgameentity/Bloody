@@ -237,6 +237,7 @@ const KEYED: &[&str] = &[
     // `1`: pointer-guard range coalescing, SMax(nonneg, 0) folding, dom-range implication, and same-nest address sharing (`emitter/guard_range_coalesce.rs`).
     "VICTORY_GUARD_RANGE_COALESCE",
     "VICTORY_PTR_GUARD_HOIST",
+    "VICTORY_GUARD_COALESCE_V2",
     "VICTORY_SAMPLER_PICK_REUSE",
     "VICTORY_QUAD_SWIZZLE",
     "VICTORY_RESOLVE_BATCH",
