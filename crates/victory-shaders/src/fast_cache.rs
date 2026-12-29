@@ -371,6 +371,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RT_SHADOW_SLIM",
     // `1`: ray-query & GI pass: hit-diamond collapse, single-arm diamond fusion, mutation-checked OpRayQueryGet* CSE, cap-break merge, IMul/UMul pairing, shared LogicalAnd tail factoring, and RT-aware pure DCE (`emitter/rt_gi_slim.rs`).
     "VICTORY_RT_GI_SLIM",
+    // `1`: interproc nonneg SMax/UMin, sel-sub-smax reuse, bitcast collapse, nested Select/FAbs/guard-range folds, and sibling LCA hoist (`emitter/mesh_gbuf_4k_slim.rs`).
+    "VICTORY_MESH_GBUF_4K_SLIM",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).

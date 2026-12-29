@@ -32,7 +32,6 @@ mod gvn;
 
 pub(crate) use self::alg::AlgStats;
 pub(crate) use self::finite::FiniteStats;
-#[cfg(test)]
 pub(crate) use self::gvn::max_peak_dwords;
 
 const MAX_ROUNDS: usize = 4;
