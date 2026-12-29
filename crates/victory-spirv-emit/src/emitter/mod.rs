@@ -195,6 +195,7 @@ mod cull_mesh_slim_mem;
 pub(crate) mod compute_slim_v2;
 pub(crate) mod pbr_slim;
 pub(crate) mod rt_shadow_slim;
+pub(crate) mod rt_gi_slim;
 pub(crate) mod reg_sink_mesh;
 mod reg_sink_mesh_live;
 mod reg_sink_mesh_meta;

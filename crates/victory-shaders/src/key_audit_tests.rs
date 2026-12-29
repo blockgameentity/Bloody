@@ -165,6 +165,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_COMPUTE_SLIM_V2",
         "VICTORY_PBR_SLIM",
         "VICTORY_RT_SHADOW_SLIM",
+        "VICTORY_RT_GI_SLIM",
         "VICTORY_REG_SINK_COMPUTE",
         "VICTORY_BRANCH_FUSE",
         "VICTORY_IMG_DESC_CSE",
