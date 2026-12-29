@@ -351,13 +351,22 @@ fn optimize_fn(
 
     stats.peak_live_before = peak_live_dwords(&blocks, &succs);
 
-    let rebank_xchgs = !xchgs.is_empty()
-        && (stats.dup_ballots
-            + stats.self_reads
-            + stats.collapsed_reductions
-            + stats.fused_same_block
-            + stats.fused_across_diamond
-            > 0);
+    let rebank_hits = stats.dup_ballots
+        + stats.self_reads
+        + stats.collapsed_reductions
+        + stats.fused_same_block
+        + stats.fused_across_diamond;
+    let rebank_xchgs = !xchgs.is_empty() && rebank_hits > 0;
+    // Do not inject a second Function phase counter (`xphase_new`) + Workgroup
+    // scratch array across dozens of surviving exchanges for a tiny (<6.25% and <4)
+    // barrier reduction (e.g. `c5860430`: 1 hit / 72 xchgs added +11 KB, +75 stores,
+    // +148 loads, +512 B LDS).
+    if rebank_xchgs && rebank_hits < 4 && rebank_hits * 16 < xchgs.len() {
+        return Err(format!(
+            "unprofitable rebank: {rebank_hits} hits across {} xchgs",
+            xchgs.len()
+        ));
+    }
     if rebank_xchgs && isolate_slot0 && extra_slots_used == 0 {
         extra_slots_used = 1;
     }

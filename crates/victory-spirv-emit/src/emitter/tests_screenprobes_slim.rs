@@ -413,6 +413,68 @@ fn screenprobes_slim_sweep_cached_shaders() {
 }
 
 #[test]
+fn screenprobes_slim_sibling_hoist_no_dangling_id() {
+    // Regression test for `8405267b` (`ID '150360' has not been defined` in `%164635 = OpIAdd %150360 4096`).
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.memory_model(AddressingModel::Logical, MemoryModel::Glsl450);
+    let void_ty = b.void();
+    let bool_ty = b.bool();
+    let u64_ty = b.int(64, false);
+    let ptr_sb_u64 = b.pointer(StorageClass::StorageBuffer, u64_ty);
+    let st_ty = b.struct_of(&[u64_ty, u64_ty]);
+    let sb = b.variable(st_ty, StorageClass::StorageBuffer, None);
+    b.decorate(st_ty, Decoration::Block, &[]);
+    b.member_decorate(st_ty, 0, Decoration::Offset, &[0]);
+    b.member_decorate(st_ty, 1, Decoration::Offset, &[8]);
+    b.decorate(sb, Decoration::DescriptorSet, &[0]);
+    b.decorate(sb, Decoration::Binding, &[0]);
+    let c0_u32 = b.constant_u32(0);
+    let c1_u32 = b.constant_u32(1);
+    let c10 = b.constant_u64(10);
+    let c20 = b.constant_u64(20);
+    let c4096 = b.constant_u64(4096);
+    let main_fn = b.function("main", void_ty, &[], 0);
+    b.entry_point(ExecutionModel::GlCompute, main_fn.id, "main", &[sb]);
+    b.execution_mode(main_fn.id, ExecutionMode::LocalSize, &[64, 1, 1]);
+    let left = b.reserve_label();
+    let right = b.reserve_label();
+    let done = b.reserve_label();
+    let p0 = b.access_chain(ptr_sb_u64, sb, &[c0_u32]);
+    let p1 = b.access_chain(ptr_sb_u64, sb, &[c1_u32]);
+    let base = b.load(u64_ty, p0);
+    let cond = b.iequal(bool_ty, base, c10);
+    b.selection_merge(done, 0);
+    b.branch_conditional(cond, left, right);
+
+    b.label(left.label);
+    let s1 = b.select(u64_ty, cond, c10, c20);
+    let a1 = b.iadd(u64_ty, s1, c4096);
+    b.store(p0, a1);
+    b.branch(done);
+
+    b.label(right.label);
+    let s2 = b.select(u64_ty, cond, c10, c20);
+    let a2 = b.iadd(u64_ty, s2, c4096);
+    b.store(p1, a2);
+    b.branch(done);
+
+    b.label(done.label);
+    b.return_void();
+    b.end_function(main_fn);
+
+    let spv = b.module.finish();
+    validate(&spv);
+    if let Some((opt, _)) = super::sibling::run(&spv) {
+        validate(&opt);
+    }
+    if let Some(opt) = run(&spv) {
+        validate(&opt);
+    }
+}
+
+#[test]
 #[ignore = "reads shaders.rpf"]
 fn screenprobes_slim_archdiff_ab() {
     use super::super::archdiff::{archive, wg::WgVerdict, wg_ab};

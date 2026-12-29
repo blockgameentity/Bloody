@@ -13,8 +13,8 @@ use self::find::{
 };
 use super::super::guard_spv::{OP_BRANCH, OP_SELECTION_MERGE, find_functions};
 use super::ir::{
-    FnBlocks, ModMeta, OP_PHI, OP_STORE, OP_UNREACHABLE, common_dom, compute_idom, dominates,
-    enc, inst_def, inst_op, remap_inst, remap_labels,
+    FnBlocks, ModMeta, OP_LOOP_MERGE, OP_PHI, OP_STORE, OP_UNREACHABLE, common_dom, compute_idom,
+    dominates, enc, inst_def, inst_op, remap_inst, remap_labels,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -326,19 +326,33 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, cfg: WfConfig) -> WfStats {
     for (ncd_lbl, mut mid_blocks) in ncd_splices {
         let Some(pos) = fb.blocks.iter().position(|(l, _)| *l == ncd_lbl) else { continue };
         let body = &mut fb.blocks[pos].1;
-        let split_at = if body.len() >= 2 && inst_op(&body[body.len() - 2]) == OP_SELECTION_MERGE {
+        let split_at = if body.len() >= 2
+            && matches!(inst_op(&body[body.len() - 2]), OP_SELECTION_MERGE | OP_LOOP_MERGE)
+        {
             body.len() - 2
         } else {
             body.len() - 1
         };
         let tail = body.split_off(split_at);
-        let (_, first_res_body) = mid_blocks.remove(0);
+        let (first_res_lbl, first_res_body) = mid_blocks.remove(0);
+        let first_res_fix = HashMap::from([(first_res_lbl, ncd_lbl)]);
+        for (_, mb) in &mut mid_blocks {
+            for inst in mb {
+                if inst_op(inst) == OP_PHI {
+                    remap_labels(inst, &first_res_fix);
+                }
+            }
+        }
         body.extend(first_res_body);
         let merge_lbl = mid_blocks.last().unwrap().0;
+        let mid_lbls: HashSet<u32> = mid_blocks.iter().map(|(l, _)| *l).collect();
         mid_blocks.last_mut().unwrap().1.extend(tail);
         fb.blocks.splice(pos + 1..pos + 1, mid_blocks);
         let fix = HashMap::from([(ncd_lbl, merge_lbl)]);
-        for (_, b) in &mut fb.blocks {
+        for (lbl, b) in &mut fb.blocks {
+            if mid_lbls.contains(lbl) {
+                continue;
+            }
             for inst in b {
                 if inst_op(inst) == OP_PHI {
                     remap_labels(inst, &fix);

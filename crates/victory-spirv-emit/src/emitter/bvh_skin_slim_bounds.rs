@@ -230,6 +230,7 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                     let (eop, ty, a, b) = (inst[4], inst[1], inst[5], inst[6]);
                     if (eop == GLSL_UMIN || eop == GLSL_SMAX || eop == GLSL_UMAX || eop == GLSL_SMIN)
                         && a == b
+                        && meta.type_of.get(&a) == Some(&ty)
                     {
                         replace.insert(def, a);
                         st.alg_fold += 1;
@@ -241,8 +242,8 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                     let Some((x, c0)) = match_smax_zero(a, b, meta) else {
                         continue;
                     };
-                    // Rule 1: nonneg SMax(x, 0) -> x.
-                    if nn.contains(&x) {
+                    // Rule 1: nonneg SMax(x, 0) -> x (only when types match).
+                    if nn.contains(&x) && meta.type_of.get(&x) == Some(&ty) {
                         replace.insert(def, x);
                         st.nonneg_smax += 1;
                         continue;
@@ -260,9 +261,12 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                     let base = sub[3];
                     // First: check if SMax(base - k, 0) already exists in a dominating block.
                     if let Some(cands) = existing_smax_sub.get(&(base, k))
-                        && let Some(&(_, dom_def)) = cands
-                            .iter()
-                            .find(|&&(cb, cd)| cd != def && cb != bi && dominates(&idom, cb, bi))
+                        && let Some(&(_, dom_def)) = cands.iter().find(|&&(cb, cd)| {
+                            cd != def
+                                && cb != bi
+                                && meta.type_of.get(&cd) == Some(&ty)
+                                && dominates(&idom, cb, bi)
+                        })
                     {
                         replace.insert(def, dom_def);
                         st.smax_cse += 1;
@@ -281,6 +285,11 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                     } else {
                         continue;
                     };
+                    if meta.type_of.get(&c0) != Some(&ty)
+                        || meta.type_of.get(&len_val) != Some(&ty)
+                    {
+                        continue;
+                    }
                     // Reuse dominating SMax(len_val - k, 0) if available; else materialize at sel_bi?
                     // Only materialize at `bi` (wait: if `len_val` is constant or already dominates `bi`).
                     let dom_safe = existing_smax_sub
@@ -294,7 +303,9 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                     let clamped_len = if let Some(d) = dom_safe {
                         st.smax_cse += 1;
                         d
-                    } else if let Some(&lv) = meta.const_u32.get(&len_val) {
+                    } else if let Some(&lv) = meta.const_u32.get(&len_val)
+                        && meta.u32_ty == Some(ty)
+                    {
                         let cv = (lv as i32).wrapping_sub(k as i32).max(0) as u32;
                         match meta.get_or_add_u32_const(cv) {
                             Some(cid) => cid,
@@ -313,8 +324,12 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta) -> BoundsStats {
                         inserted_at.entry(bi).or_default().push((ii, sub_i));
                         inserted_at.entry(bi).or_default().push((ii, max_i));
                         existing_smax_sub.entry((len_val, k)).or_default().push((bi, m_id));
+                        meta.type_of.insert(m_id, ty);
                         m_id
                     };
+                    if meta.type_of.get(&clamped_len) != Some(&ty) {
+                        continue;
+                    }
                     let sel_id = meta.fresh_id();
                     let (new_t, new_f) = if flip { (c0, clamped_len) } else { (clamped_len, c0) };
                     let new_sel = enc(OP_SELECT, &[ty, sel_id, actual_cond, new_t, new_f]);

@@ -7,7 +7,8 @@ use super::super::guard_spv::{
 };
 use super::ir::{
     OP_CONSTANT_FALSE, OP_CONSTANT_NULL, OP_CONSTANT_TRUE, OP_EXT_INST_IMPORT,
-    OP_MEMBER_DECORATE, OP_TYPE_BOOL, OP_TYPE_POINTER, OP_VARIABLE, enc, inst_op, term_succs,
+    OP_MEMBER_DECORATE, OP_TYPE_BOOL, OP_TYPE_POINTER, OP_VARIABLE, enc, inst_def, inst_op,
+    term_succs,
 };
 use super::super::guard_spv::OP_TYPE_INT;
 
@@ -144,6 +145,8 @@ pub(super) struct ModMeta {
     pub(super) ptr_sc: HashMap<u32, (u32, u32)>,
     pub(super) var_sc: HashMap<u32, u32>,
     pub(super) nonwritable_members: HashSet<(u32, u32)>,
+    pub(super) orig_fn_defs: HashSet<u32>,
+    pub(super) type_of: HashMap<u32, u32>,
 }
 
 impl ModMeta {
@@ -199,16 +202,39 @@ impl ModMeta {
                 OP_CONSTANT if o.len() == 3 => {
                     if int_width.get(&o[0]) == Some(&32) {
                         const_u32.insert(o[1], o[2]);
-                        u32_to_const.entry(o[2]).or_insert(o[1]);
+                        if u32_ty == Some(o[0]) {
+                            u32_to_const.entry(o[2]).or_insert(o[1]);
+                        }
                     }
                 }
                 OP_CONSTANT_NULL if o.len() == 2 && int_width.get(&o[0]) == Some(&32) => {
                     const_u32.insert(o[1], 0);
-                    u32_to_const.entry(0).or_insert(o[1]);
+                    if u32_ty == Some(o[0]) {
+                        u32_to_const.entry(0).or_insert(o[1]);
+                    }
                 }
                 _ => {}
             }
             preamble.push(w[i.at..i.at + i.len].to_vec());
+        }
+
+        let mut type_of = HashMap::new();
+        for &i in &insts {
+            let iw = &w[i.at..i.at + i.len];
+            let has_ty_res = (matches!(
+                victory_spirv::opt::defined_id_index(i.op as u16),
+                Some(Some(1))
+            ) && i.op != OP_TYPE_POINTER)
+                || matches!(i.op, OP_CONSTANT_TRUE | OP_CONSTANT_FALSE | OP_CONSTANT_NULL);
+            if has_ty_res && iw.len() >= 3 {
+                type_of.insert(iw[2], iw[1]);
+            }
+        }
+        let mut orig_fn_defs = HashSet::new();
+        for &i in &insts[first_fn..] {
+            if let Some(d) = inst_def(&w[i.at..i.at + i.len]) {
+                orig_fn_defs.insert(d);
+            }
         }
 
         Some((
@@ -227,6 +253,8 @@ impl ModMeta {
                 ptr_sc,
                 var_sc,
                 nonwritable_members,
+                orig_fn_defs,
+                type_of,
             },
         ))
     }
@@ -247,6 +275,7 @@ impl ModMeta {
         self.preamble.insert(pos, inst);
         self.const_u32.insert(id, val);
         self.u32_to_const.insert(val, id);
+        self.type_of.insert(id, u32_ty);
         Some(id)
     }
 
@@ -267,6 +296,7 @@ impl ModMeta {
         self.preamble.insert(pos, inst);
         self.const_bool.insert(id, val);
         self.bool_to_const.insert(val, id);
+        self.type_of.insert(id, bool_ty);
         Some(id)
     }
 
@@ -277,9 +307,30 @@ impl ModMeta {
     }
 
     pub(super) fn finish(&mut self, fn_words: Vec<Vec<u32>>) -> Vec<u8> {
+        let mut live_fn_defs = HashSet::new();
+        for f in &fn_words {
+            let mut at = 0usize;
+            while at < f.len() {
+                let wc = (f[at] >> 16) as usize;
+                if wc == 0 || at + wc > f.len() {
+                    break;
+                }
+                if let Some(d) = inst_def(&f[at..at + wc]) {
+                    live_fn_defs.insert(d);
+                }
+                at += wc;
+            }
+        }
         let mut out = Vec::with_capacity(self.header.len() + self.preamble.len() * 4);
         out.extend_from_slice(&self.header);
         for p in &self.preamble {
+            if is_id_annotation(inst_op(p))
+                && p.len() >= 2
+                && self.orig_fn_defs.contains(&p[1])
+                && !live_fn_defs.contains(&p[1])
+            {
+                continue;
+            }
             out.extend_from_slice(p);
         }
         for f in fn_words {

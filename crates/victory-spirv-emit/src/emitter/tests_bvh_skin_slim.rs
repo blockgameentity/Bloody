@@ -402,3 +402,131 @@ fn bvh_skin_slim_archdiff_ab() {
     // SAFETY: restore switch.
     unsafe { std::env::remove_var("VICTORY_BVH_SKIN_SLIM") };
 }
+
+#[test]
+fn bvh_skin_slim_remaps_branch_cond_and_strips_dead_decorate() {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::Glsl450);
+    let void_ty = b.void();
+    let bool_ty = b.bool();
+    let u32_ty = b.int(32, false);
+    let c0 = b.constant_u32(0);
+    let c1 = b.constant_u32(1);
+    let c_true = b.constant_bool(true);
+
+    let main_fn = b.function("main", void_ty, &[], 0);
+    b.entry_point(ExecutionModel::GlCompute, main_fn.id, "main", &[]);
+    b.execution_mode(main_fn.id, ExecutionMode::LocalSize, &[64, 1, 1]);
+    let v = b.function_variable(main_fn.entry, u32_ty, StorageClass::Function, None);
+    let then_blk = b.reserve_label();
+    let merge_blk = b.reserve_label();
+    b.store(v, c0);
+    let loaded = b.load(u32_ty, v);
+    let raw_cond = b.iequal(bool_ty, loaded, c0);
+    let folded_and = b.module().id();
+    b.module().op(Op::LogicalAnd, Some(bool_ty), Some(folded_and), &[raw_cond.0, c_true.0]);
+    b.decorate(folded_and, Decoration::NoContraction, &[]);
+    b.selection_merge(merge_blk, 0);
+    b.branch_conditional(folded_and, then_blk, merge_blk);
+    b.label(then_blk.label);
+    b.store(v, c1);
+    b.branch(merge_blk);
+    b.label(merge_blk.label);
+    b.return_void();
+    b.end_function(main_fn);
+
+    let spv = b.module.finish();
+    validate(&spv);
+    let (opt, st) = run(&spv).expect("expected bvh_skin_slim to fold OpLogicalAnd");
+    validate(&opt);
+    assert!(st.bounds.alg_fold >= 1, "{st:?}");
+    let (w, insts) = to_words(&opt).unwrap();
+    assert!(
+        !insts.iter().any(|i| i.op == Op::Decorate as u32 && i.len >= 3 && w[i.at + 1] == folded_and.0),
+        "dangling OpDecorate NoContraction for folded_and was not stripped"
+    );
+}
+
+#[test]
+fn bvh_skin_slim_wf_splice_preserves_first_res_phi_edge() {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::Glsl450);
+    let void_ty = b.void();
+    let bool_ty = b.bool();
+    let u32_ty = b.int(32, false);
+    let c0 = b.constant_u32(0);
+    let c1 = b.constant_u32(1);
+    let c2 = b.constant_u32(2);
+    let c3 = b.constant_u32(3);
+    let fn_id = b.function("main", void_ty, &[], 0);
+    b.entry_point(ExecutionModel::GlCompute, fn_id.id, "main", &[]);
+    b.execution_mode(fn_id.id, ExecutionMode::LocalSize, &[64, 1, 1]);
+    let next = b.reserve_label();
+    b.branch(next);
+    b.label(next.label);
+    b.return_void();
+    b.end_function(fn_id);
+    let spv = b.module.finish();
+
+    let (w, insts, mut meta) = super::ir::ModMeta::parse(&spv).unwrap();
+    let fns = super::super::guard_spv::find_functions(&insts);
+    let fb = super::ir::FnBlocks::split(&w, &insts[fns[0].0..=fns[0].1]).unwrap();
+    let l0 = fb.blocks[0].0;
+    let l1 = meta.fresh_id();
+    let l2 = meta.fresh_id();
+    let lm = meta.fresh_id();
+    let cond = meta.fresh_id();
+    let p_id = meta.fresh_id();
+    let mut mid_blocks = vec![
+        (
+            l1,
+            vec![
+                super::ir::enc(Op::IEqual as u32, &[bool_ty.0, cond, c0.0, c1.0]),
+                super::ir::enc(Op::SelectionMerge as u32, &[lm, 0]),
+                super::ir::enc(Op::BranchConditional as u32, &[cond, l2, lm]),
+            ],
+        ),
+        (l2, vec![super::ir::enc(Op::Branch as u32, &[lm])]),
+        (
+            lm,
+            vec![super::ir::enc(Op::Phi as u32, &[u32_ty.0, p_id, c2.0, l1, c3.0, l2])],
+        ),
+    ];
+    let mut blocks = fb.blocks;
+    let split_at = blocks[0].1.len() - 1;
+    let tail = blocks[0].1.split_off(split_at);
+    let (first_res_lbl, first_res_body) = mid_blocks.remove(0);
+    let first_res_fix = std::collections::HashMap::from([(first_res_lbl, l0)]);
+    for (_, mb) in &mut mid_blocks {
+        for inst in mb {
+            if super::ir::inst_op(inst) == super::ir::OP_PHI {
+                super::ir::remap_labels(inst, &first_res_fix);
+            }
+        }
+    }
+    blocks[0].1.extend(first_res_body);
+    let merge_lbl = mid_blocks.last().unwrap().0;
+    let mid_lbls: std::collections::HashSet<u32> = mid_blocks.iter().map(|(l, _)| *l).collect();
+    mid_blocks.last_mut().unwrap().1.extend(tail);
+    blocks.splice(1..1, mid_blocks);
+    let fix = std::collections::HashMap::from([(l0, merge_lbl)]);
+    for (lbl, body) in &mut blocks {
+        if mid_lbls.contains(lbl) {
+            continue;
+        }
+        for inst in body {
+            if super::ir::inst_op(inst) == super::ir::OP_PHI {
+                super::ir::remap_labels(inst, &fix);
+            }
+        }
+    }
+    let phi = &blocks.iter().find(|(l, _)| *l == lm).unwrap().1[0];
+    assert_eq!(phi.len(), 7, "OpPhi must keep both incoming edges");
+    assert_eq!(phi[4], l0, "first_res_lbl must be remapped to ncd_lbl");
+    assert_eq!(phi[6], l2, "second incoming label must stay l2");
+}
+
+#[path = "tests_w9_bisect.rs"]
+mod w9_bisect;

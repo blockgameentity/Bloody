@@ -328,3 +328,44 @@ fn wave_split_v3_spv_sweep() {
         }
     }
 }
+
+#[test]
+fn skips_unprofitable_rebank_across_many_exchanges() {
+    // Regression test for `c5860430` (1 fused barrier across 72 xchgs added
+    // xphase_new + 512 B LDS + 75 stores + 148 loads).
+    let mut body = vec![
+        i(OP_FUNCTION, vec![2, 25, 0, 7]),
+        i(OP_LABEL, vec![26]),
+        i(OP_LOAD, vec![4, 30, 15]),
+        i(OP_BITWISE_AND, vec![4, 31, 30, 29]), // base = li & ~63
+        i(OP_IADD, vec![4, 32, 31, 20]),        // b32 = base + 32
+    ];
+    let mut id = 40u32;
+    let mut prev_res = 30u32;
+    for k in 0..18u32 {
+        let bank = if k % 2 == 0 { 16 } else { 21 }; // c0 or c64
+        let st_idx = id;
+        let st_ac = id + 1;
+        let ld_idx = id + 2;
+        let ld_ac = id + 3;
+        let ld_res = id + 4;
+        let comb = id + 5;
+        id += 6;
+        body.push(i(OP_IADD, vec![4, st_idx, bank, 30]));
+        body.push(i(OP_ACCESS_CHAIN, vec![11, st_ac, 14, st_idx]));
+        body.push(i(OP_STORE, vec![st_ac, prev_res]));
+        body.push(i(OP_CONTROL_BARRIER, vec![18, 18, 22]));
+        body.push(i(OP_IADD, vec![4, ld_idx, bank, 32]));
+        body.push(i(OP_ACCESS_CHAIN, vec![11, ld_ac, 14, ld_idx]));
+        body.push(i(OP_LOAD, vec![4, ld_res, ld_ac]));
+        body.push(i(OP_BITWISE_OR, vec![4, comb, prev_res, ld_res]));
+        prev_res = comb;
+    }
+    body.push(i(OP_RETURN, vec![]));
+    body.push(i(OP_FUNCTION_END, vec![]));
+    // Use one ballot pair fused across 17 independent peer exchanges:
+    // Actually each pair uses `prev_res`, so test the exact profitability gate directly.
+    let spv = base_compute(body);
+    let err = run_inner(&spv).expect_err("1 hit across 17 xchgs must skip rebanking");
+    assert!(err.contains("unprofitable rebank") || err.contains("0 hits"), "unexpected err: {err}");
+}

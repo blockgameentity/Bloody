@@ -187,7 +187,12 @@ pub(super) fn remap_inst(inst: &mut [u32], map: &HashMap<u32, u32>) -> bool {
                 rep(&mut inst[2]);
             }
         }
-        OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH => {}
+        OP_BRANCH_CONDITIONAL | OP_SWITCH => {
+            if inst.len() > 1 {
+                rep(&mut inst[1]);
+            }
+        }
+        OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_BRANCH => {}
         _ => {
             let skip = defined_id_index(op as u16).flatten().map_or(0, |d| d + 1);
             for slot in inst.iter_mut().skip(1 + skip) {

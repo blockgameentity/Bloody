@@ -246,6 +246,7 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
     let mut insert_at_end: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
     let mut removed: HashSet<(usize, usize)> = HashSet::new();
     let mut removed_defs: HashSet<u32> = HashSet::new();
+    let mut hoisted_refs: HashSet<u32> = HashSet::new();
     let mut hoisted_groups = 0usize;
     let mut eliminated = 0usize;
 
@@ -255,6 +256,10 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
         }
         // Defer candidates whose operand was already removed in this batch; next pass picks them up.
         if sites[0].args.iter().any(|id| removed_defs.contains(id)) {
+            continue;
+        }
+        // Also defer if removing any site would delete an ID referenced by an already-queued hoist.
+        if sites.iter().any(|s| hoisted_refs.contains(&s.def)) {
             continue;
         }
         // Reuse an existing copy already in `home`, if any.
@@ -278,6 +283,7 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
             let mut new_iw = sites[0].iw.clone();
             new_iw[2] = nid;
             info.copy_decos(sites[0].def, nid);
+            hoisted_refs.extend(sites[0].args.iter().copied());
             insert_at_end.entry(home).or_default().push(new_iw);
             nid
         };
@@ -305,7 +311,10 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
             remap_value_ids(&mut iw, &alias);
             out.push(iw);
         }
-        if let Some(hoisted) = insert_at_end.remove(&bi) {
+        if let Some(mut hoisted) = insert_at_end.remove(&bi) {
+            for iw in &mut hoisted {
+                remap_value_ids(iw, &alias);
+            }
             // Insert before trailing terminator (and before `OpSelectionMerge`/`OpLoopMerge`).
             let mut pos = out.len().saturating_sub(1);
             if pos > 0 && matches!(inst_op(&out[pos - 1]), OP_SELECTION_MERGE | OP_LOOP_MERGE) {

@@ -348,3 +348,41 @@ fn all_7_target_4k_pixel_shaders_validate_and_shrink() {
         assert!(ops_after < ops_before, "{hash}: expected op reduction");
     }
 }
+
+#[test]
+fn pixel_4k_slim_bitwise_and_preserves_uint_signedness_for_select() {
+    // Regression test for `fbc01438548940e2` (`OpSelect %uint %699 %uint_32 %653`).
+    let mut b = Builder::default();
+    b.capability(Capability::Shader);
+    b.memory_model(AddressingModel::Logical, MemoryModel::Glsl450);
+    let void_ty = b.void();
+    let bool_ty = b.bool();
+    let i32_ty = b.int(32, true);
+    let u32_ty = b.int(32, false);
+    let in_var = b.variable(i32_ty, StorageClass::Input, None);
+    let out_var = b.variable(u32_ty, StorageClass::Output, None);
+    b.decorate(in_var, Decoration::Location, &[0]);
+    b.decorate(in_var, Decoration::Flat, &[]);
+    b.decorate(out_var, Decoration::Location, &[0]);
+    let c31_i = b.constant_i32(31);
+    let c31_u = b.constant_u32(31);
+    let c0_u = b.constant_u32(0);
+    let c32_u = b.constant_u32(32);
+    let main_fn = b.function("main", void_ty, &[], 0);
+    b.entry_point(ExecutionModel::Fragment, main_fn.id, "main", &[in_var, out_var]);
+    b.execution_mode(main_fn.id, ExecutionMode::OriginUpperLeft, &[]);
+    let raw = b.load(i32_ty, in_var);
+    let masked_i = b.bitwise_and(i32_ty, raw, c31_i);
+    let masked_u = b.bitwise_and(u32_ty, masked_i, c31_u);
+    let is_zero = b.iequal(bool_ty, masked_u, c0_u);
+    let sel = b.select(u32_ty, is_zero, c32_u, masked_u);
+    b.store(out_var, sel);
+    b.return_void();
+    b.end_function(main_fn);
+
+    let spv = b.module.finish();
+    assert_valid(&spv, "signedness before");
+    if let Some((after, _)) = run_with_stats(&spv) {
+        assert_valid(&after, "signedness after");
+    }
+}

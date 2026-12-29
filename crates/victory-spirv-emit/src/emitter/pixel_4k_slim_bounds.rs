@@ -461,7 +461,9 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, BoundsStats)> {
                     _ => {}
                 }
 
-                if let Some(target) = folded_to {
+                if let Some(target) = folded_to
+                    && meta.type_of.get(&target).copied() == Some(ins[1])
+                {
                     repl.insert(ins[2], target);
                     fn_changed = true;
                     continue;

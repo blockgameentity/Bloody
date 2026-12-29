@@ -248,9 +248,16 @@ pub(super) fn scan_mod_meta(w: &[u32], insts: &[Inst]) -> ModMeta {
     for &inst in &insts[..m.first_fn] {
         let o = ops_of(w, inst);
         match inst.op {
-            OP_CONSTANT_TRUE if o.len() == 2 && o[0] == m.bool_ty => m.true_id = o[1],
-            OP_CONSTANT_FALSE if o.len() == 2 && o[0] == m.bool_ty => m.false_id = o[1],
+            OP_CONSTANT_TRUE if o.len() == 2 && o[0] == m.bool_ty => {
+                m.true_id = o[1];
+                m.type_of.insert(o[1], o[0]);
+            }
+            OP_CONSTANT_FALSE if o.len() == 2 && o[0] == m.bool_ty => {
+                m.false_id = o[1];
+                m.type_of.insert(o[1], o[0]);
+            }
             OP_CONSTANT if o.len() == 3 => {
+                m.type_of.insert(o[1], o[0]);
                 if o[0] == m.u32_ty {
                     m.const_u32.insert(o[1], o[2]);
                     if o[2] == 0 {
@@ -266,6 +273,7 @@ pub(super) fn scan_mod_meta(w: &[u32], insts: &[Inst]) -> ModMeta {
                 }
             }
             OP_CONSTANT_NULL if o.len() == 2 => {
+                m.type_of.insert(o[1], o[0]);
                 if o[0] == m.u32_ty {
                     m.const_u32.insert(o[1], 0);
                     m.zero_int_by_ty.entry(o[0]).or_insert(o[1]);

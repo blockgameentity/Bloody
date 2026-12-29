@@ -218,8 +218,8 @@ pub(super) fn remap_inst(inst: &mut [u32], map: &HashMap<u32, u32>) {
                 r(&mut inst[2]);
             }
         }
-        OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_BRANCH | OP_SWITCH => {}
-        OP_BRANCH_CONDITIONAL => {
+        OP_SELECTION_MERGE | OP_LOOP_MERGE | OP_BRANCH => {}
+        OP_BRANCH_CONDITIONAL | OP_SWITCH => {
             if inst.len() >= 2 {
                 r(&mut inst[1]);
             }
