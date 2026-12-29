@@ -65,6 +65,71 @@ fn init_async_compute_fast(slot: &AtomicU8) -> bool {
     on
 }
 
+/// Parses a boolean env flag accepting `1|on|true` (trimmed, ASCII case-insensitive).
+#[inline]
+pub(crate) fn parse_bool_flag(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Whether async present + low-contention lane-order v2 is enabled
+/// (`VICTORY_PRESENT_ASYNC_V2=1|on|true`, trimmed case-insensitive; default OFF).
+///
+/// No shader cache key change.
+#[inline]
+pub fn present_async_v2_enabled() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_present_async_v2(&ON),
+    }
+}
+
+#[cold]
+fn init_present_async_v2(slot: &AtomicU8) -> bool {
+    let on = parse_bool_flag(std::env::var("VICTORY_PRESENT_ASYNC_V2").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Decision for ordering a present's graphics work after prior async compute work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentComputeSync {
+    /// No async compute queue exists on this device/run; skip locking `xqueue` entirely.
+    SkipNoCompute,
+    /// Queue position has no compute dependency (`point[1] == 0`); skip `xqueue`/GPU wait.
+    SkipZeroPoint,
+    /// GPU timeline counter already reached `compute_pos`; skip `xqueue`/GPU wait.
+    SkipCompleted,
+    /// Submit a non-blocking GPU-side timeline semaphore wait for `compute_pos`.
+    GpuWait(u64),
+}
+
+/// Plans whether a present running in queue order needs a GPU-side compute timeline wait.
+///
+/// Never blocks the CPU on the GPU; skips the wait and `xqueue` lock whenever compute is
+/// disabled, the queue has no compute dependency, or the GPU has already completed it.
+#[inline]
+pub(crate) fn plan_present_compute_sync(
+    has_async_compute: bool,
+    compute_pos: u64,
+    completed_compute: Option<u64>,
+) -> PresentComputeSync {
+    if !has_async_compute {
+        return PresentComputeSync::SkipNoCompute;
+    }
+    if compute_pos == 0 {
+        return PresentComputeSync::SkipZeroPoint;
+    }
+    if completed_compute.is_some_and(|done| done >= compute_pos) {
+        return PresentComputeSync::SkipCompleted;
+    }
+    PresentComputeSync::GpuWait(compute_pos)
+}
+
 /// Which Vulkan submission lane executes a D3D12 submission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueLane {
@@ -273,5 +338,32 @@ mod tests {
             dst_access: vk::AccessFlags2::SHADER_STORAGE_READ,
         }]));
         assert_eq!(select_lane(D3D12_COMMAND_LIST_TYPE_COMPUTE, true, &[same_layout]), QueueLane::Compute);
+    }
+
+    #[test]
+    fn present_async_v2_flag_defaults_off_and_accepts_truthy_values() {
+        assert!(!parse_bool_flag(None));
+        assert!(!parse_bool_flag(Some("")));
+        assert!(!parse_bool_flag(Some("0")));
+        assert!(!parse_bool_flag(Some("off")));
+        assert!(!parse_bool_flag(Some("false")));
+        assert!(!parse_bool_flag(Some("2")));
+        assert!(parse_bool_flag(Some("1")));
+        assert!(parse_bool_flag(Some(" 1 ")));
+        assert!(parse_bool_flag(Some("on")));
+        assert!(parse_bool_flag(Some(" ON ")));
+        assert!(parse_bool_flag(Some("true")));
+        assert!(parse_bool_flag(Some("TrUe")));
+    }
+
+    #[test]
+    fn plan_present_compute_sync_skips_unneeded_waits_and_keeps_live_gpu_wait() {
+        assert_eq!(plan_present_compute_sync(false, 42, Some(0)), PresentComputeSync::SkipNoCompute);
+        assert_eq!(plan_present_compute_sync(false, 0, None), PresentComputeSync::SkipNoCompute);
+        assert_eq!(plan_present_compute_sync(true, 0, Some(0)), PresentComputeSync::SkipZeroPoint);
+        assert_eq!(plan_present_compute_sync(true, 10, Some(10)), PresentComputeSync::SkipCompleted);
+        assert_eq!(plan_present_compute_sync(true, 10, Some(25)), PresentComputeSync::SkipCompleted);
+        assert_eq!(plan_present_compute_sync(true, 10, Some(9)), PresentComputeSync::GpuWait(10));
+        assert_eq!(plan_present_compute_sync(true, 10, None), PresentComputeSync::GpuWait(10));
     }
 }

@@ -17,14 +17,73 @@
 //! admission caps of the async submit (`VICTORY_SUBMIT_ASYNC_MAX_SUBS`) instead, as a console
 //! title is by its frame pipeline.
 
+use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::object::This;
+use crate::record::QueueLane;
+use crate::record::submit2::{PresentComputeSync, plan_present_compute_sync, present_async_v2_enabled};
+use crate::record::xqueue::model::Point;
 
 /// Highest frame number already queued onto `xqueue-release` for deferred presentation.
 static LATEST_QUEUED_FRAME: AtomicU64 = AtomicU64::new(0);
-/// Deferred window blits skipped because a newer frame was already queued (`VICTORY_SMOOTH_PACING_V2=1`).
+/// Deferred window blits skipped because a newer frame was already queued (`VICTORY_SMOOTH_PACING_V2=1` or `VICTORY_PRESENT_ASYNC_V2=1`).
 static COALESCED_PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+// `present_async_v2.*` telemetry (registered lazily only when `VICTORY_PRESENT_ASYNC_V2=1`).
+static V2_DEFERRED: AtomicU64 = AtomicU64::new(0);
+static V2_INLINE_IDLE: AtomicU64 = AtomicU64::new(0);
+static V2_OVER_CAP_WAIT: AtomicU64 = AtomicU64::new(0);
+static V2_SYNC_SKIP_NO_COMPUTE: AtomicU64 = AtomicU64::new(0);
+static V2_SYNC_SKIP_ZERO_POINT: AtomicU64 = AtomicU64::new(0);
+static V2_SYNC_SKIP_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static V2_SYNC_GPU_WAIT: AtomicU64 = AtomicU64::new(0);
+static V2_COALESCED: AtomicU64 = AtomicU64::new(0);
+
+fn register_v2_counters() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(v2_counters));
+}
+
+fn v2_counters(out: &mut Vec<(String, u64)>) {
+    out.push(("present_async_v2.deferred".into(), V2_DEFERRED.load(Ordering::Relaxed)));
+    out.push(("present_async_v2.inline_idle".into(), V2_INLINE_IDLE.load(Ordering::Relaxed)));
+    out.push(("present_async_v2.over_cap_wait".into(), V2_OVER_CAP_WAIT.load(Ordering::Relaxed)));
+    out.push(("present_async_v2.sync_skip_no_compute".into(), V2_SYNC_SKIP_NO_COMPUTE.load(Ordering::Relaxed)));
+    out.push(("present_async_v2.sync_skip_zero_point".into(), V2_SYNC_SKIP_ZERO_POINT.load(Ordering::Relaxed)));
+    out.push(("present_async_v2.sync_skip_completed".into(), V2_SYNC_SKIP_COMPLETED.load(Ordering::Relaxed)));
+    out.push(("present_async_v2.sync_gpu_wait".into(), V2_SYNC_GPU_WAIT.load(Ordering::Relaxed)));
+    out.push(("present_async_v2.coalesced".into(), V2_COALESCED.load(Ordering::Relaxed)));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentRoute {
+    /// Queue the present tail behind pending work via `xqueue::run_after` (no CPU futex wait).
+    Defer,
+    /// Queue is idle right now: run sync check + tail inline with zero `xq.present()` wait.
+    InlineIdle(Point),
+    /// Diagnostic mode or genuine `over_cap` backlog: fall back to bounded `sync_present_compute`.
+    SyncWait { over_cap: bool },
+}
+
+/// Decides how `VICTORY_PRESENT_ASYNC_V2=1` handles a present without unnecessary `__futex_wait`.
+pub(crate) fn choose_v2_route(
+    strict_sync_diag: bool,
+    async_present: bool,
+    deferrable: impl FnOnce() -> bool,
+    idle_position: impl FnOnce() -> Option<Point>,
+) -> PresentRoute {
+    if strict_sync_diag {
+        return PresentRoute::SyncWait { over_cap: false };
+    }
+    if async_present || deferrable() {
+        return PresentRoute::Defer;
+    }
+    match idle_position() {
+        Some(point) => PresentRoute::InlineIdle(point),
+        None => PresentRoute::SyncWait { over_cap: true },
+    }
+}
 
 #[inline]
 fn record_queued_frame(slot: &AtomicU64, frame: u64) {
@@ -32,14 +91,55 @@ fn record_queued_frame(slot: &AtomicU64, frame: u64) {
 }
 
 #[inline]
-fn should_coalesce_present(v2: bool, latest_queued: u64, frame: u64) -> bool {
-    v2 && latest_queued > frame
+fn should_coalesce_present(coalesce_enabled: bool, latest_queued: u64, frame: u64) -> bool {
+    coalesce_enabled && latest_queued > frame
+}
+
+#[inline]
+fn record_title_present(frame: u64) {
+    crate::isolator::on_present();
+    crate::skin_alloc::on_present();
+    crate::ab::presented(frame);
+    crate::queue_timeline::presented(frame);
+}
+
+fn sync_present_compute_v2(shared: &crate::record::Shared, queue: usize, point: Point) {
+    let has_compute = shared.has_async_compute();
+    let completed = if has_compute && point[1] > 0 {
+        shared.completed_for(QueueLane::Compute)
+    } else {
+        None
+    };
+    match plan_present_compute_sync(has_compute, point[1], completed) {
+        PresentComputeSync::SkipNoCompute => {
+            V2_SYNC_SKIP_NO_COMPUTE.fetch_add(1, Ordering::Relaxed);
+        }
+        PresentComputeSync::SkipZeroPoint => {
+            V2_SYNC_SKIP_ZERO_POINT.fetch_add(1, Ordering::Relaxed);
+        }
+        PresentComputeSync::SkipCompleted => {
+            V2_SYNC_SKIP_COMPLETED.fetch_add(1, Ordering::Relaxed);
+        }
+        PresentComputeSync::GpuWait(_) => {
+            let _span = crate::critspan::PRESENT_SYNC_COMPUTE.span();
+            V2_SYNC_GPU_WAIT.fetch_add(1, Ordering::Relaxed);
+            shared.sync_present_compute_in_order(queue);
+        }
+    }
 }
 
 /// Runs a present's work for frame `frame` showing `shown` (a resource), on this thread or from the
 /// release worker, in order with the queue `this`'s submissions.
 pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
     let shared = if this.is_null() { None } else { crate::record::shared_if_open() };
+    if let Some(shared) = shared
+        && present_async_v2_enabled()
+    {
+        register_v2_counters();
+        present_frame_v2(shared, this as usize, frame, shown);
+        crate::free_hooks::on_present();
+        return;
+    }
     match shared {
         // `VICTORY_SUBMIT_ASYNC`, or `VICTORY_PRESENT_DEFER=1` on a queue with work still to be issued.
         Some(shared)
@@ -50,10 +150,7 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
             if v2 {
                 record_queued_frame(&LATEST_QUEUED_FRAME, frame);
             }
-            crate::isolator::on_present();
-            crate::skin_alloc::on_present();
-            crate::ab::presented(frame);
-            crate::queue_timeline::presented(frame);
+            record_title_present(frame);
             let queue = this as usize;
             shared.xq().run_after(queue, move |_| {
                 if let Some(shared) = crate::record::shared_if_open() {
@@ -72,15 +169,65 @@ pub(crate) fn present_frame(this: This, frame: u64, shown: Option<usize>) {
                 let _span = crate::critspan::PRESENT_SYNC_COMPUTE.span();
                 shared.sync_present_compute(this as usize);
             }
-            crate::isolator::on_present();
-            crate::skin_alloc::on_present();
-            crate::ab::presented(frame);
-            crate::queue_timeline::presented(frame);
+            record_title_present(frame);
             tail(frame, shown, false);
         }
     }
     // Last: the one place `VICTORY_FREE_HOOKS` flips, between the title's frames.
     crate::free_hooks::on_present();
+}
+
+/// `VICTORY_PRESENT_ASYNC_V2=1` path: defers behind holds/backlogs even when `VICTORY_FRAME_DUMP`
+/// is set (preserving strict queue order for `frame_dump::on_present` inside `run_after`), skips
+/// `xqueue` locks and GPU waits when no compute work is pending, and falls back to bounded
+/// `sync_present_compute` only for strict diagnostic modes or genuine `over_cap` backlogs.
+fn present_frame_v2(shared: &'static crate::record::Shared, queue: usize, frame: u64, shown: Option<usize>) {
+    let strict_sync_diag = crate::framecap::armed() || crate::isolator::active() || crate::fence_serial::on();
+    let async_present = crate::record::xqueue::async_present_on();
+    let route = choose_v2_route(
+        strict_sync_diag,
+        async_present,
+        || shared.xq().present_deferrable(queue),
+        || shared.xq().position(queue),
+    );
+    match route {
+        PresentRoute::Defer => {
+            V2_DEFERRED.fetch_add(1, Ordering::Relaxed);
+            record_queued_frame(&LATEST_QUEUED_FRAME, frame);
+            record_title_present(frame);
+            shared.xq().run_after(queue, move |point| {
+                if let Some(shared) = crate::record::shared_if_open() {
+                    sync_present_compute_v2(shared, queue, point);
+                }
+                let coalesce = should_coalesce_present(
+                    victory_vulkan::presenter::pacing_smooth_on(),
+                    LATEST_QUEUED_FRAME.load(Ordering::Acquire),
+                    frame,
+                );
+                if coalesce {
+                    V2_COALESCED.fetch_add(1, Ordering::Relaxed);
+                }
+                tail(frame, shown, coalesce);
+            });
+        }
+        PresentRoute::InlineIdle(point) => {
+            V2_INLINE_IDLE.fetch_add(1, Ordering::Relaxed);
+            sync_present_compute_v2(shared, queue, point);
+            record_title_present(frame);
+            tail(frame, shown, false);
+        }
+        PresentRoute::SyncWait { over_cap } => {
+            if over_cap {
+                V2_OVER_CAP_WAIT.fetch_add(1, Ordering::Relaxed);
+            }
+            {
+                let _span = crate::critspan::PRESENT_SYNC_COMPUTE.span();
+                shared.sync_present_compute(queue);
+            }
+            record_title_present(frame);
+            tail(frame, shown, false);
+        }
+    }
 }
 
 /// The part of a present that reads the finished frame.
@@ -112,6 +259,9 @@ fn tail(frame: u64, shown: Option<usize>, coalesce_window: bool) {
     // present paces it.
     crate::window::on_present(frame, shown);
 }
+
+#[cfg(test)]
+mod v2_tests;
 
 #[cfg(test)]
 mod tests {
