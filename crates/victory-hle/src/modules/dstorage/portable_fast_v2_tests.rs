@@ -269,6 +269,7 @@ fn bench_fast_v2_read_and_drop_coalesce() {
     let mut dst = vec![0u8; total_bytes];
     // Baseline: per-read zero-fill resize + synchronous posix_fadvise(DONTNEED).
     let t0 = Instant::now();
+    #[allow(unused_mut)]
     let mut legacy_advises = 0u64;
     for i in 0..CHUNKS {
         let off = (i * CHUNK_BYTES) as u64;

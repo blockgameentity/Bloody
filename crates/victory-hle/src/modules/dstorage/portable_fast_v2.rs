@@ -300,6 +300,7 @@ impl<F> DropState<F> {
     }
 }
 
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(super) struct DropQueue<F: Send + 'static> {
     state: Mutex<DropState<F>>,
     wake: Condvar,
@@ -352,6 +353,7 @@ impl<F: Send + 'static> DropQueue<F> {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn spawn_leaked(
         delay: Duration,
         max_ranges: usize,
