@@ -300,13 +300,46 @@ impl Slabs {
         let (range, slot, span, empty) = (slab.range, slab.slot, slab.span, slab.live == 0);
         let open = self.open.entry((at.0.memory_type, slot)).or_default();
         open.remove(&(free, at.0, at.1));
+        if open.is_empty() {
+            self.open.remove(&(at.0.memory_type, slot));
+        }
         if empty {
             self.all.remove(&at);
             self.reserved_bytes -= span;
             return Ok(Back::Emptied(range));
         }
-        open.insert((free + 1, at.0, at.1));
+        self.open
+            .entry((at.0.memory_type, slot))
+            .or_default()
+            .insert((free + 1, at.0, at.1));
         Ok(Back::Kept)
+    }
+
+    /// Removes and returns the backing block range of any empty (`live == 0`) slab,
+    /// and prunes empty open-slab buckets so neither zombie slabs nor empty maps linger.
+    pub fn trim_empty(&mut self) -> Vec<Placed> {
+        let empty: Vec<(Key, u64)> = self
+            .all
+            .iter()
+            .filter(|(_, s)| s.live == 0)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut out = Vec::with_capacity(empty.len());
+        for at in empty {
+            if let Some(slab) = self.all.remove(&at) {
+                self.reserved_bytes = self.reserved_bytes.saturating_sub(slab.span);
+                let bucket = (at.0.memory_type, slab.slot);
+                if let Some(open) = self.open.get_mut(&bucket) {
+                    open.remove(&(slab.slots(), at.0, at.1));
+                    if open.is_empty() {
+                        self.open.remove(&bucket);
+                    }
+                }
+                out.push(slab.range);
+            }
+        }
+        self.open.retain(|_, set| !set.is_empty());
+        out
     }
 
     pub fn count(&self) -> usize {

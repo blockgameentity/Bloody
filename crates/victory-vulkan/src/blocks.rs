@@ -29,10 +29,12 @@ mod memory_types;
 mod slab;
 #[cfg(test)]
 mod slab_tests;
+mod trim;
 
 pub use memory_types::{heap_bytes, homes_images, is_large_bar, is_uma};
 pub use policy::{BudgetProfile, GpuClass, configure_budget_profile, mem_slim_v3, parse_mem_slim_v3};
 use policy::Policy;
+pub use trim::{TrimStats, trim_empty, trim_stats};
 use crate::vram_ledger::Ledger as _;
 
 /// One block's numbers: [`crate::image_alloc`] owns them, so the portable
@@ -232,6 +234,12 @@ struct Pool {
     next_id: u64,
     /// Blocks given back: `next_id - freed` are held.
     freed: u64,
+    /// Cumulative bytes of all blocks returned to the driver (via `release` and `trim_empty`).
+    freed_bytes: u64,
+    blocks_trimmed: u64,
+    blocks_trimmed_bytes: u64,
+    slabs_trimmed: u64,
+    slabs_trimmed_bytes: u64,
 }
 
 impl Pool {
@@ -289,24 +297,6 @@ impl Pool {
         self.blocks.retain(|_, block| block.memory != memory);
     }
 
-    /// Defensively removes and returns any empty blocks held by the pool.
-    fn trim_empty(&mut self) -> Vec<Block> {
-        let empty: Vec<Key> = self
-            .blocks
-            .iter()
-            .filter(|(_, b)| b.is_empty())
-            .map(|(k, _)| *k)
-            .collect();
-        let mut out = Vec::with_capacity(empty.len());
-        for key in empty {
-            if let Some(b) = self.blocks.remove(&key) {
-                self.freed += 1;
-                out.push(b);
-            }
-        }
-        out
-    }
-
     /// The image's part of a range a block gave: all of it, or the first slot of a new slab.
     fn hand_out(&mut self, range: Placed, slot: Option<u64>, request: &Request) -> Option<Placed> {
         let Some(slot) = slot else { return Some(range) };
@@ -334,7 +324,11 @@ impl Pool {
             return Ok(None);
         }
         self.freed += 1;
-        Ok(self.blocks.remove(&range.key))
+        let block = self.blocks.remove(&range.key);
+        if let Some(ref b) = block {
+            self.freed_bytes = self.freed_bytes.saturating_add(b.size);
+        }
+        Ok(block)
     }
 
     fn stats(&self) -> Stats {
@@ -383,24 +377,6 @@ pub struct Stats {
 /// What the allocator holds right now.
 pub fn stats() -> Stats {
     POOL_WAIT.lock(&POOL).stats()
-}
-
-/// Defensively returns any completely empty blocks still held by the pool to the driver,
-/// freeing `VkDeviceMemory` outside `POOL` through `vram_ledger::Ledger`.
-/// Returns `(freed_blocks, freed_bytes)`.
-pub fn trim_empty(device: &ash::Device) -> (u64, u64) {
-    let emptied = POOL_WAIT.lock(&POOL).trim_empty();
-    let count = emptied.len() as u64;
-    let mut bytes = 0u64;
-    for block in emptied {
-        bytes = bytes.saturating_add(block.size);
-        // SAFETY: `Block::is_empty()` confirmed zero live ranges are bound to this memory.
-        unsafe { device.free_counted(block.memory) };
-    }
-    if count > 0 {
-        tracing::info!(freed_blocks = count, freed_mib = bytes >> 20, "image blocks: trimmed empty blocks");
-    }
-    (count, bytes)
 }
 
 /// The blocks of `memory_type` with a hole big enough for `want` bytes, in the order `order` tries

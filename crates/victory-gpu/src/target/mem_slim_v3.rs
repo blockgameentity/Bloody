@@ -287,6 +287,7 @@ fn ledger_totals(fields: &[(String, u64)]) -> (u64, u64, u64) {
 
 pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     let blk = blocks::stats();
+    let trim = blocks::trim_stats();
     let stg = victory_vulkan::staging::stats();
     let ledger = victory_vulkan::vram_ledger::fields();
     let (vram_total, host_total, over_6g) = ledger_totals(&ledger);
@@ -308,10 +309,13 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         ("image_block_small_count", blk.small as u64),
         ("image_block_made", blk.made),
         ("image_block_freed", blk.freed),
+        ("image_block_freed_bytes", trim.freed_bytes),
         ("image_block_slabs", blk.slabs as u64),
         ("image_block_slab_images", blk.slab_images),
-        ("blocks_trimmed", BLOCKS_TRIMMED.load(Relaxed)),
-        ("blocks_trimmed_bytes", BLOCKS_TRIMMED_BYTES.load(Relaxed)),
+        ("blocks_trimmed", BLOCKS_TRIMMED.load(Relaxed).max(trim.blocks_trimmed)),
+        ("blocks_trimmed_bytes", BLOCKS_TRIMMED_BYTES.load(Relaxed).max(trim.blocks_trimmed_bytes)),
+        ("slabs_trimmed", trim.slabs_trimmed),
+        ("slabs_trimmed_bytes", trim.slabs_trimmed_bytes),
         ("staging_ring_bytes", stg.ring_bytes),
         ("staging_ring_high_bytes", stg.ring_high_bytes),
         ("staging_overflow_live_bytes", stg.overflow_live_bytes),

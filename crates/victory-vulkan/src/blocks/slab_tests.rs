@@ -352,3 +352,78 @@ fn mem_slim_v3_slabs_are_zero_tail_across_2k_to_2m_and_scale_by_gpu_tier() {
     assert_eq!((overridden.small, overridden.after, overridden.order), (base.small, base.after, base.order));
     assert!(overridden.mem_slim_v3);
 }
+
+#[test]
+fn trim_empty_reclaims_zombie_empty_slabs_and_blocks_with_exact_accounting() {
+    let mut pool = Pool::default();
+    let mem1 = vk::DeviceMemory::from_raw(11);
+    let key1 = pool.insert(0, Block::new(mem1, 64 << 20));
+    let span = slab_span_for_v3(12 << 10, true, true);
+
+    // Place a live image in one slab.
+    let live_img = pool.find(0, &request(12 << 10, 1024), &MEM_SLIM_V3_SLABS).expect("live");
+
+    // Simulate a zombie empty (`live == 0`) slab holding a range inside the same block.
+    let zombie_ask = Request {
+        size: span,
+        alignment: CLASS,
+        granularity: 1024,
+        kind: Kind::Optimal,
+        prefers_dedicated: false,
+        dedicated_allocation: false,
+    };
+    let zombie_offset = pool.blocks.get_mut(&key1).unwrap().place(&zombie_ask).expect("zombie");
+    pool.slabs.open(
+        Placed {
+            key: key1,
+            memory: mem1,
+            offset: zombie_offset,
+            size: span,
+            need: span,
+        },
+        12 << 10,
+    );
+    assert_eq!(pool.stats().slabs, 2);
+
+    // Also insert a second block pinned solely by a zombie empty slab.
+    let mem2 = vk::DeviceMemory::from_raw(22);
+    let key2 = pool.insert(0, Block::new(mem2, 32 << 20));
+    let z2_off = pool.blocks.get_mut(&key2).unwrap().place(&zombie_ask).expect("z2");
+    pool.slabs.open(
+        Placed {
+            key: key2,
+            memory: mem2,
+            offset: z2_off,
+            size: span,
+            need: span,
+        },
+        16 << 10,
+    );
+    assert_eq!(pool.stats().blocks, 2);
+    assert_eq!(pool.stats().slabs, 3);
+
+    // Trim must reclaim BOTH zombie slabs and block 2, while leaving block 1 and `live_img` intact.
+    let freed_blocks = pool.trim_empty();
+    assert_eq!(freed_blocks.len(), 1);
+    assert_eq!(freed_blocks[0].memory, mem2);
+    assert_eq!(freed_blocks[0].size, 32 << 20);
+    assert_eq!(pool.slabs_trimmed, 2);
+    assert_eq!(pool.slabs_trimmed_bytes, 2 * span);
+    assert_eq!(pool.blocks_trimmed, 1);
+    assert_eq!(pool.blocks_trimmed_bytes, 32 << 20);
+    assert_eq!(pool.freed_bytes, 32 << 20);
+
+    let mid = pool.stats();
+    assert_eq!(mid.blocks, 1);
+    assert_eq!(mid.slabs, 1);
+    assert_eq!(mid.slab_images, 1);
+    assert_eq!(mid.slab_free + mid.block_holes, mid.bytes - mid.used);
+
+    // Releasing the last live image frees block 1 synchronously and updates `freed_bytes` exactly.
+    let gone = pool.give_back(&live_img).expect("live");
+    assert_eq!(gone.unwrap().size, 64 << 20);
+    assert_eq!(pool.freed, 2);
+    assert_eq!(pool.freed_bytes, 96 << 20);
+    let end = pool.stats();
+    assert_eq!((end.blocks, end.slabs, end.used, end.slab_free, end.block_holes), (0, 0, 0, 0, 0));
+}

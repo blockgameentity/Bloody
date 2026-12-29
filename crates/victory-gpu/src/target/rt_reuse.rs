@@ -29,177 +29,16 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{DESCRIPTIONS, TARGETS, UPLOADED};
 
+#[path = "rt_reuse_ledger.rs"]
+mod ledger;
+use ledger::*;
+
 /// Minimum frames between cold RT sweeps.
 const SWEEP_EVERY_FRAMES: u64 = 64;
 /// Maximum pre-world cold RTs retired per sweep (drains splash/menu 4K buffers quickly).
 pub(super) const MAX_RECLAIM_PRE_WORLD_PER_SWEEP: usize = 32;
 /// Maximum in-world cold transient RTs retired per sweep (keeps frame pacing flat).
 pub(super) const MAX_RECLAIM_STEADY_PER_SWEEP: usize = 16;
-/// Minimum allocation size (bytes) eligible for cold RT reclamation.
-/// Keeps small BRDF LUTs, SH probes, and exposure buffers pinned forever.
-pub(super) const MIN_RT_BYTES: u64 = 1 << 20;
-/// Grace period after world entry before pre-world transient RTs may be evicted.
-pub(super) const PRE_WORLD_GRACE_FRAMES: u64 = 600;
-pub(super) const PRE_WORLD_GRACE_MS: u64 = 10_000;
-/// Steady-state idle horizon before an in-world cold transient RT may be evicted.
-pub(super) const STEADY_COLD_FRAMES: u64 = 1800;
-pub(super) const STEADY_COLD_MS: u64 = 30_000;
-/// Hard cap on tracked reuse ledger entries so host tracking stays tiny.
-const MAX_LEDGER_ENTRIES: usize = 4096;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RtShape {
-    pub(super) format_raw: i32,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) usage_raw: u32,
-    pub(super) alloc_bytes: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct PendingRetire {
-    pub(super) key: usize,
-    pub(super) shape: RtShape,
-    pub(super) due_gfx: u64,
-    pub(super) due_compute: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EvictReason {
-    PreWorld,
-    SteadyCold,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RtProbe {
-    pub(super) key: usize,
-    pub(super) shape: RtShape,
-    pub(super) last_used_frame: u64,
-    pub(super) in_uploaded: bool,
-    pub(super) gpu_writable: bool,
-    pub(super) is_mapped: bool,
-    pub(super) is_quiet: bool,
-    pub(super) copied_must_stay: bool,
-    pub(super) has_uav_twin: bool,
-    pub(super) shared_image: bool,
-    pub(super) is_2d: bool,
-    pub(super) array_layers: u32,
-    pub(super) mip_levels: u32,
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-pub(super) struct SkipTally {
-    pub(super) uploaded: u64,
-    pub(super) shared: u64,
-    pub(super) small_or_shaped: u64,
-    pub(super) young: u64,
-    pub(super) pinned: u64,
-    pub(super) protected: u64,
-}
-
-/// Tracks evicted keys, rebind-pinned keys, idle wall-clock timestamps, and
-/// fence-gated retired RT shapes waiting for GPU completion.
-#[derive(Default)]
-pub(super) struct PoolLedger {
-    evicted_keys: FxHashSet<usize>,
-    pinned: FxHashSet<usize>,
-    idle_since: FxHashMap<usize, (u64, u64)>,
-    pending: Vec<PendingRetire>,
-    completed_reused: u64,
-    completed_reused_bytes: u64,
-    recreated_pinned: u64,
-}
-
-impl PoolLedger {
-    /// Marks keys still present after a previous eviction as permanently pinned
-    /// so any persistent buffer is evicted at most once per run.
-    pub(super) fn observe_live(&mut self, live_keys: &[usize]) -> u64 {
-        if self.evicted_keys.is_empty() {
-            return 0;
-        }
-        let mut newly_pinned = 0u64;
-        for &key in live_keys {
-            if self.evicted_keys.remove(&key) && self.pinned.insert(key) {
-                newly_pinned += 1;
-                self.recreated_pinned += 1;
-            }
-        }
-        newly_pinned
-    }
-
-    pub(super) fn is_pinned(&self, key: usize) -> bool {
-        self.pinned.contains(&key)
-    }
-
-    /// Updates and returns how long `key` has stayed at `last_used_frame` (ms).
-    pub(super) fn idle_elapsed_ms(&mut self, key: usize, last_used_frame: u64, now_ms: u64) -> u64 {
-        let entry = self.idle_since.entry(key).or_insert((last_used_frame, now_ms));
-        if entry.0 != last_used_frame {
-            *entry = (last_used_frame, now_ms);
-            return 0;
-        }
-        now_ms.saturating_sub(entry.1)
-    }
-
-    /// Drops `idle_since` entries for keys no longer live in `TARGETS`.
-    pub(super) fn prune_idle(&mut self, live: &FxHashSet<usize>) {
-        if self.idle_since.len() > live.len().saturating_add(256) {
-            self.idle_since.retain(|k, _| live.contains(k));
-        }
-    }
-
-    /// Records a newly retired RT waiting on `(due_gfx, due_compute)`.
-    pub(super) fn note_retired(&mut self, key: usize, shape: RtShape, due_gfx: u64, due_compute: u64) {
-        self.evicted_keys.insert(key);
-        self.idle_since.remove(&key);
-        if self.pending.len() >= MAX_LEDGER_ENTRIES {
-            self.pending.remove(0);
-        }
-        self.pending.push(PendingRetire {
-            key,
-            shape,
-            due_gfx,
-            due_compute,
-        });
-    }
-
-    /// Promotes retired RTs whose `(due_gfx, due_compute)` fence pair has
-    /// strictly completed on both queues.
-    pub(super) fn advance_fences(&mut self, completed_gfx: u64, completed_compute: u64) -> usize {
-        let mut promoted = 0usize;
-        let mut i = 0;
-        while i < self.pending.len() {
-            let p = self.pending[i];
-            if p.due_gfx <= completed_gfx && p.due_compute <= completed_compute {
-                self.pending.swap_remove(i);
-                self.completed_reused = self.completed_reused.saturating_add(1);
-                self.completed_reused_bytes =
-                    self.completed_reused_bytes.saturating_add(p.shape.alloc_bytes);
-                promoted += 1;
-            } else {
-                i += 1;
-            }
-        }
-        promoted
-    }
-
-    pub(super) fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    pub(super) fn completed_reused(&self) -> u64 {
-        self.completed_reused
-    }
-
-    pub(super) fn completed_reused_bytes(&self) -> u64 {
-        self.completed_reused_bytes
-    }
-
-    #[cfg(test)]
-    pub(super) fn recreated_pinned(&self) -> u64 {
-        self.recreated_pinned
-    }
-}
 
 /// Evaluates whether `probe` is a strictly safe cold RT candidate.
 #[allow(clippy::too_many_arguments)]
@@ -347,6 +186,9 @@ static EVICTED_COLD_STEADY: AtomicU64 = AtomicU64::new(0);
 static FREED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECREATED_PINNED: AtomicU64 = AtomicU64::new(0);
 static PENDING_FENCE: AtomicU64 = AtomicU64::new(0);
+static PENDING_FENCE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PENDING_FENCE_GATE_HELD: AtomicU64 = AtomicU64::new(0);
+static FENCE_POLLS: AtomicU64 = AtomicU64::new(0);
 static FENCE_COMPLETED_REUSED: AtomicU64 = AtomicU64::new(0);
 static FENCE_COMPLETED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SKIP_UPLOADED: AtomicU64 = AtomicU64::new(0);
@@ -357,13 +199,58 @@ static SKIP_PINNED: AtomicU64 = AtomicU64::new(0);
 static SKIP_PROTECTED: AtomicU64 = AtomicU64::new(0);
 static SKIP_RACED: AtomicU64 = AtomicU64::new(0);
 
+fn sync_pending_counters(ledger: &PoolLedger) {
+    PENDING_FENCE.store(ledger.pending_len() as u64, Relaxed);
+    PENDING_FENCE_BYTES.store(ledger.pending_bytes(), Relaxed);
+    PENDING_FENCE_GATE_HELD.store(ledger.gate_held_len() as u64, Relaxed);
+    FENCE_COMPLETED_REUSED.store(ledger.completed_reused(), Relaxed);
+    FENCE_COMPLETED_BYTES.store(ledger.completed_reused_bytes(), Relaxed);
+}
+
+fn advance_ledger_fences(ledger: &mut PoolLedger, done_gfx: u64, done_compute: u64) -> usize {
+    if retire_fix_enabled() {
+        ledger.advance_fences_with_gate(
+            done_gfx,
+            done_compute,
+            crate::record::xqueue::passed,
+            crate::remap::bump_after_gate,
+        )
+    } else {
+        ledger.advance_fences_with_gate(done_gfx, done_compute, |_| true, |g, c| (g, c))
+    }
+}
+
+/// Polls completed GPU timelines for pending retired RTs without waiting for
+/// the 64-frame sweep interval. Lock-free fast exit when nothing is pending or
+/// `VICTORY_RT_RETIRE_FIX` / `VICTORY_MEM_SLIM_V3` is off.
+pub(super) fn poll_completed() -> usize {
+    if !retire_fix_enabled() || PENDING_FENCE.load(Relaxed) == 0 {
+        return 0;
+    }
+    FENCE_POLLS.fetch_add(1, Relaxed);
+    let (done_gfx, done_compute) = completed_timelines();
+    let mut guard = LEDGER.lock();
+    let Some(ledger) = guard.as_mut() else {
+        PENDING_FENCE.store(0, Relaxed);
+        PENDING_FENCE_BYTES.store(0, Relaxed);
+        PENDING_FENCE_GATE_HELD.store(0, Relaxed);
+        return 0;
+    };
+    let promoted = advance_ledger_fences(ledger, done_gfx, done_compute);
+    sync_pending_counters(ledger);
+    promoted
+}
+
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
+    poll_completed();
     let retired = FREED_BYTES.load(Relaxed);
     let completed_bytes = FENCE_COMPLETED_BYTES.load(Relaxed);
     let pending = PENDING_FENCE.load(Relaxed);
+    let pending_bytes = PENDING_FENCE_BYTES.load(Relaxed);
     let pinned = RECREATED_PINNED.load(Relaxed);
     let (ledger_total, ledger_images, ledger_over_6g) = vram_ledger_snapshot();
     out.push(("rt_reuse.enabled".into(), u64::from(crate::pipeline::cold_evict::mem_budget_v2())));
+    out.push(("rt_reuse.retire_fix_enabled".into(), u64::from(retire_fix_enabled())));
     out.push(("rt_reuse.sweeps".into(), SWEEPS.load(Relaxed)));
     out.push(("rt_reuse.evicted_pre_world".into(), EVICTED_PRE_WORLD.load(Relaxed)));
     out.push(("rt_reuse.evicted_cold_steady".into(), EVICTED_COLD_STEADY.load(Relaxed)));
@@ -372,6 +259,9 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("rt_reuse.fence_completed_bytes".into(), completed_bytes));
     out.push(("rt_reuse.recreated_pinned".into(), pinned));
     out.push(("rt_reuse.pending_fence_retire".into(), pending));
+    out.push(("rt_reuse.pending_fence_bytes".into(), pending_bytes));
+    out.push(("rt_reuse.fence_gate_held".into(), PENDING_FENCE_GATE_HELD.load(Relaxed)));
+    out.push(("rt_reuse.fence_polls".into(), FENCE_POLLS.load(Relaxed)));
     out.push(("rt_reuse.fence_completed_reused".into(), FENCE_COMPLETED_REUSED.load(Relaxed)));
     out.push(("rt_reuse.vram_ledger_total_bytes".into(), ledger_total));
     out.push(("rt_reuse.vram_ledger_image_block_bytes".into(), ledger_images));
@@ -385,6 +275,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("mem_budget_v2.rt_retired_bytes".into(), retired));
     out.push(("mem_budget_v2.rt_fence_completed_bytes".into(), completed_bytes));
     out.push(("mem_budget_v2.rt_pending_fence".into(), pending));
+    out.push(("mem_budget_v2.rt_pending_fence_bytes".into(), pending_bytes));
     out.push(("mem_budget_v2.rt_recreated_pinned".into(), pinned));
     out.push(("mem_budget_v2.vram_ledger_total_bytes".into(), ledger_total));
     out.push(("mem_budget_v2.vram_ledger_image_block_bytes".into(), ledger_images));
@@ -394,6 +285,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 /// Runs a periodic fence-synchronized cold RT reclamation sweep when
 /// `VICTORY_MEM_BUDGET_V2=1` is enabled. Single relaxed atomic load when off.
 pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
+    poll_completed();
     if !crate::pipeline::cold_evict::mem_budget_v2() || current_frame == 0 {
         return (0, 0);
     }
@@ -453,10 +345,8 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
         }
         ledger.prune_idle(&live_set);
         let (done_gfx, done_compute) = completed_timelines();
-        ledger.advance_fences(done_gfx, done_compute);
-        PENDING_FENCE.store(ledger.pending_len() as u64, Relaxed);
-        FENCE_COMPLETED_REUSED.store(ledger.completed_reused(), Relaxed);
-        FENCE_COMPLETED_BYTES.store(ledger.completed_reused_bytes(), Relaxed);
+        advance_ledger_fences(ledger, done_gfx, done_compute);
+        sync_pending_counters(ledger);
 
         for (key, raw, tracked_refs, last_used_frame, shape, is_2d, array_layers, mip_levels, has_uav_twin) in snapshot {
             let idle_ms = ledger.idle_elapsed_ms(key, last_used_frame, now_ms);
@@ -527,8 +417,13 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
             continue;
         }
         super::super::made::retire(v.key);
-        let (due_gfx, due_compute) = crate::remap::retire_due();
-        retired_records.push((v.key, v.shape, due_gfx, due_compute));
+        let (due_gfx, due_compute, gate) = if retire_fix_enabled() {
+            crate::remap::retire_due_with_gate()
+        } else {
+            let (g, c) = crate::remap::retire_due();
+            (g, c, 0)
+        };
+        retired_records.push((v.key, v.shape, due_gfx, due_compute, gate));
         retired += 1;
         freed = freed.saturating_add(v.shape.alloc_bytes);
         match reason {
@@ -541,10 +436,10 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
         FREED_BYTES.fetch_add(freed, Relaxed);
         let mut guard = LEDGER.lock();
         let ledger = guard.get_or_insert_with(PoolLedger::default);
-        for (key, shape, due_gfx, due_compute) in retired_records {
-            ledger.note_retired(key, shape, due_gfx, due_compute);
+        for (key, shape, due_gfx, due_compute, gate) in retired_records {
+            ledger.note_retired_with_gate(key, shape, due_gfx, due_compute, gate);
         }
-        PENDING_FENCE.store(ledger.pending_len() as u64, Relaxed);
+        sync_pending_counters(ledger);
         tracing::info!(
             retired,
             freed_mib = freed >> 20,

@@ -185,9 +185,70 @@ fn fence_ledger_holds_retired_targets_until_both_queues_complete() {
     assert_eq!(ledger.completed_reused_bytes(), 64 << 20);
     // Both past entry 102.
     assert_eq!(ledger.advance_fences(600, 12), 1);
+    assert!(ledger.pending_bytes() == 0);
     assert_eq!(ledger.pending_len(), 0);
     assert_eq!(ledger.completed_reused(), 2);
     assert_eq!(ledger.completed_reused_bytes(), 96 << 20);
+}
+
+#[test]
+fn retire_fix_switch_defaults_off_and_auto_activates_with_mem_slim_v3() {
+    for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("auto")] {
+        assert!(!parse_retire_fix(off, false), "{off:?}");
+        assert!(parse_retire_fix(off, true), "mem_slim_v3 enables retire fix for {off:?}");
+    }
+    for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some(" True ")] {
+        assert!(parse_retire_fix(on, false), "{on:?}");
+    }
+}
+
+#[test]
+fn fence_ledger_respects_xqueue_gate_and_tracks_exact_pending_bytes() {
+    let mut ledger = PoolLedger::default();
+    let s1 = shape(64 << 20);
+    let s2 = shape(32 << 20);
+    // Entry 201 is held behind xqueue gate 7; entry 202 has no gate.
+    ledger.note_retired_with_gate(201, s1, 100, 10, 7);
+    ledger.note_retired_with_gate(202, s2, 120, 10, 0);
+    assert_eq!(ledger.pending_len(), 2);
+    assert_eq!(ledger.pending_bytes(), 96 << 20);
+    assert_eq!(ledger.gate_held_len(), 1);
+
+    // Even when timelines pass due values, gate-held entry 201 MUST NOT complete.
+    let p = ledger.advance_fences_with_gate(500, 50, |_| false, |g, c| (g.max(600), c.max(20)));
+    assert_eq!(p, 1, "only ungated entry 202 completes");
+    assert_eq!(ledger.pending_len(), 1);
+    assert_eq!(ledger.pending_bytes(), 64 << 20);
+    assert_eq!(ledger.gate_held_len(), 1);
+    assert_eq!(ledger.completed_reused_bytes(), 32 << 20);
+
+    // Gate 7 passes -> bumped to (600, 20); still held while GPU is at (500, 50).
+    let p = ledger.advance_fences_with_gate(500, 50, |g| g == 7, |g, c| (g.max(600), c.max(20)));
+    assert_eq!(p, 0, "must wait for bumped fence after gate clears");
+    assert_eq!(ledger.gate_held_len(), 0);
+    assert_eq!(ledger.pending_bytes(), 64 << 20);
+
+    // GPU reaches (600, 20) -> entry 201 drains cleanly to zero pending bytes.
+    let p = ledger.advance_fences_with_gate(600, 20, |_| true, |g, c| (g, c));
+    assert_eq!(p, 1);
+    assert_eq!(ledger.pending_len(), 0);
+    assert_eq!(ledger.pending_bytes(), 0);
+    assert_eq!(ledger.completed_reused(), 2);
+    assert_eq!(ledger.completed_reused_bytes(), 96 << 20);
+}
+
+#[test]
+fn fence_ledger_eviction_at_cap_keeps_pending_bytes_exact() {
+    let mut ledger = PoolLedger::default();
+    let unit = 2 << 20;
+    for i in 0..=MAX_LEDGER_ENTRIES {
+        ledger.note_retired_with_gate(i, shape(unit), 1000, 1, 0);
+    }
+    assert_eq!(ledger.pending_len(), MAX_LEDGER_ENTRIES);
+    assert_eq!(ledger.pending_bytes(), MAX_LEDGER_ENTRIES as u64 * unit);
+    assert_eq!(ledger.advance_fences(1000, 1), MAX_LEDGER_ENTRIES);
+    assert_eq!(ledger.pending_bytes(), 0);
+    assert_eq!(ledger.completed_reused_bytes(), MAX_LEDGER_ENTRIES as u64 * unit);
 }
 
 #[test]
@@ -249,6 +310,7 @@ fn counters_report_expected_rt_reuse_names() {
     fields(&mut out);
     for name in [
         "rt_reuse.enabled",
+        "rt_reuse.retire_fix_enabled",
         "rt_reuse.sweeps",
         "rt_reuse.evicted_pre_world",
         "rt_reuse.evicted_cold_steady",
@@ -257,6 +319,9 @@ fn counters_report_expected_rt_reuse_names() {
         "rt_reuse.fence_completed_bytes",
         "rt_reuse.recreated_pinned",
         "rt_reuse.pending_fence_retire",
+        "rt_reuse.pending_fence_bytes",
+        "rt_reuse.fence_gate_held",
+        "rt_reuse.fence_polls",
         "rt_reuse.fence_completed_reused",
         "rt_reuse.vram_ledger_total_bytes",
         "rt_reuse.vram_ledger_image_block_bytes",
@@ -270,6 +335,7 @@ fn counters_report_expected_rt_reuse_names() {
         "mem_budget_v2.rt_retired_bytes",
         "mem_budget_v2.rt_fence_completed_bytes",
         "mem_budget_v2.rt_pending_fence",
+        "mem_budget_v2.rt_pending_fence_bytes",
         "mem_budget_v2.rt_recreated_pinned",
         "mem_budget_v2.vram_ledger_total_bytes",
         "mem_budget_v2.vram_ledger_image_block_bytes",
