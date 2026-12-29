@@ -197,7 +197,7 @@ impl Book {
 
     /// Hands every range written down to `drop_range(file, offset, len)`, pausing `pause` after each `step`.
     /// The book is free for new ranges meanwhile.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     fn drain(&self, drop_range: impl Fn(&File, u64, u64), pause: Duration) {
         self.drain_step(drop_range, STEP, pause);
     }
