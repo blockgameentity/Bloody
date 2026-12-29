@@ -40,14 +40,19 @@ use super::TileState;
 
 /// Spin iterations on `tile.gate` before parking in the kernel futex.
 pub(crate) const GATE_SPIN_ITERS: u32 = 64;
-/// First mixed-view quarantine hold under `VICTORY_TILE_ASYNC_DEMOTE=1` (vs 60 default).
-pub(crate) const MIXEDQ_FIRST_HOLD: u64 = 32;
+/// First mixed-view quarantine hold under `VICTORY_TILE_ASYNC_DEMOTE=1` (vs 60 default; `pool_promote`
+/// caps at 30 when enabled). Raised from 32 -> 48 after `r200-w6-rt-all-v2` showed 32 triggered relapses.
+pub(crate) const MIXEDQ_FIRST_HOLD: u64 = 48;
 /// Maximum hold extension for a purely `Cause::Collateral` view (no CPU touch of its own).
-pub(crate) const COLLATERAL_MAX_HOLD: u64 = 32;
-/// First probation hold under `VICTORY_TILE_ASYNC_DEMOTE=1` (vs 120 default; second stays 600, third bans).
-pub(crate) const FIRST_PROBATION_HOLD: u64 = 48;
-/// Default quarantine lease under `VICTORY_TILE_ASYNC_DEMOTE=1` (vs 180 default).
-pub(crate) const LEASE_FRAMES: u64 = 96;
+/// Raised from 32 -> 64 after `r200-w6-rt-all-v2` showed 32 increased fault relapses by +74%.
+pub(crate) const COLLATERAL_MAX_HOLD: u64 = 64;
+/// First probation hold under `VICTORY_TILE_ASYNC_DEMOTE=1`: kept at 120 (matching `pool_promote` /
+/// `vram_tiles_backoff`). Shrinking to 48 doubled `backoff.probations` (434 -> 886) and spiked
+/// `cooling.cpu_bytes` 5.1x in `r200-w6-rt-all-v2`.
+pub(crate) const FIRST_PROBATION_HOLD: u64 = 120;
+/// Default quarantine lease under `VICTORY_TILE_ASYNC_DEMOTE=1` (vs 180 default). Raised from 96 -> 160
+/// after `r200-w6-rt-all-v2` showed 66% relapse (`came_back=25` vs `dropped=13`).
+pub(crate) const LEASE_FRAMES: u64 = 160;
 
 /// Test hook: 0 = env decides, 1 = forced on, 2 = forced off.
 #[cfg(test)]
@@ -62,6 +67,7 @@ static DEAD_GATES_DROPPED: AtomicU64 = AtomicU64::new(0);
 static COLLATERAL_CAPPED: AtomicU64 = AtomicU64::new(0);
 static COOLING_SAVED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static GATE_SPINS_WON: AtomicU64 = AtomicU64::new(0);
+static GATE_CONTENDED: AtomicU64 = AtomicU64::new(0);
 
 /// Parses a boolean runtime switch (`1|on|true`, case-insensitive, trimmed).
 #[inline]
@@ -264,7 +270,7 @@ pub(super) fn lease_frames(default: u64) -> u64 {
 }
 
 /// Spin-then-park acquisition for `tile.gate` when `VICTORY_TILE_ASYNC_DEMOTE=1` is active
-/// (without requiring `VICTORY_TILE_NO_HITCH=1`).
+/// (without double-spinning inside `no_hitch::lock_gate`).
 #[inline]
 pub(crate) fn lock_gate(gate: &parking_lot::Mutex<()>) -> MutexGuard<'_, ()> {
     if !enabled() {
@@ -280,7 +286,17 @@ pub(crate) fn lock_gate(gate: &parking_lot::Mutex<()>) -> MutexGuard<'_, ()> {
             return g;
         }
     }
-    super::written::no_hitch::lock_gate(gate)
+    GATE_CONTENDED.fetch_add(1, Relaxed);
+    let _span = crate::critspan::WAIT_TILE_GATE.span();
+    let in_svc = crate::devmem::svc::in_service();
+    if in_svc {
+        crate::devmem::svc::phase(crate::devmem::svc::Phase::TileGate);
+    }
+    let g = gate.lock();
+    if in_svc {
+        crate::devmem::svc::phase(crate::devmem::svc::Phase::Answer);
+    }
+    g
 }
 
 /// Splits a batch's live indices into `(clean, dirty)` preserving key order.
@@ -312,6 +328,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         ("collateral_capped", COLLATERAL_CAPPED.load(Relaxed)),
         ("cooling_saved_frames", COOLING_SAVED_FRAMES.load(Relaxed)),
         ("gate_spins_won", GATE_SPINS_WON.load(Relaxed)),
+        ("gate_contended", GATE_CONTENDED.load(Relaxed)),
     ];
     for (name, val) in items {
         out.push((format!("vram_tiles.async_demote.{name}"), val));

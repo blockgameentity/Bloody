@@ -148,3 +148,34 @@ fn batch_priority_order_places_pool_buffer_first() {
     set_test_override(None);
     test_reset();
 }
+
+#[test]
+fn pool_fast_allows_one_transient_retry_but_never_retries_after_creation() {
+    let _serial = crate::test_serial::lock();
+    test_reset();
+    let pool_base = 0x70_f462_0000u64;
+    let pool_len = 24 * MIB;
+    crate::devmem::pool::reserved(pool_base, pool_len, 0x2404, 0x23);
+    set_test_override(Some(true));
+    let prev_pf = crate::phys::vram_tiles::pool_fast::FORCE.swap(1, Relaxed);
+
+    assert!(fast_track(pool_base, pool_len, 64 * MIB), "attempt 1");
+    finish_priority(pool_base, pool_len, false);
+    assert!(fast_track(pool_base, pool_len, 64 * MIB), "single retry allowed after transient failure");
+    assert!(is_priority(pool_base, pool_len));
+    finish_priority(pool_base, pool_len, false);
+    assert!(!fast_track(pool_base, pool_len, 64 * MIB), "third attempt blocked (bounded)");
+
+    // Settled (created=true) range never retries even on attempt 1.
+    let pool_base2 = 0x70_f662_0000u64;
+    crate::devmem::pool::reserved(pool_base2, pool_len, 0x2404, 0x23);
+    assert!(fast_track(pool_base2, pool_len, 64 * MIB));
+    finish_priority(pool_base2, pool_len, true);
+    assert!(!fast_track(pool_base2, pool_len, 64 * MIB), "created range never re-fast-tracks");
+
+    crate::phys::vram_tiles::pool_fast::FORCE.store(prev_pf, Relaxed);
+    crate::devmem::pool::released(pool_base2);
+    crate::devmem::pool::released(pool_base);
+    set_test_override(None);
+    test_reset();
+}

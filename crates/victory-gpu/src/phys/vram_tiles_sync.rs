@@ -223,18 +223,17 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
 
 pub(super) fn snapshot_tile_to_read_status(key: PageKey, tile: &Arc<TileState>) -> Result<super::async_demote::SnapshotOutcome, String> {
     use super::async_demote::SnapshotOutcome;
+    let pre_waited = super::pool_fast::pre_wait_snapshot(key, tile);
     // A service thread waits for the gate only so long (`None`: busy, the access faults again).
     let Some(_gate) = fault::lock_gate(tile) else {
         fault::outcome(Outcome::Gate);
         return Ok(SnapshotOutcome::Skipped);
     };
-    if tile.dead.load(SeqCst) {
-        return Ok(SnapshotOutcome::Skipped);
-    }
+    if tile.dead.load(SeqCst) { return Ok(SnapshotOutcome::Skipped); }
     let rearms = REG.lock_for(super::remap_fast::Inflight::None).get(key).map(|e| e.rearms);
     let issued = crate::devmem::issued();
     if super::async_demote::snapshot_needs_readback(tile, issued) {
-        wait_for_tiles(&[(key, tile)]);
+        if !super::pool_fast::wait_covered(pre_waited, issued) { wait_for_tiles(&[(key, tile)]); }
         svc::phase(Phase::Readback);
         let written = readback_tile_to_fd(key, tile);
         svc::phase(Phase::Answer);
@@ -292,9 +291,7 @@ pub(super) fn snapshot_tile_to_read_status(key: PageKey, tile: &Arc<TileState>) 
         );
     }
     let mut reg = REG.lock_for(super::remap_fast::Inflight::None);
-    if tile.dead.load(SeqCst) {
-        return Ok(SnapshotOutcome::Skipped);
-    }
+    if tile.dead.load(SeqCst) { return Ok(SnapshotOutcome::Skipped); }
     let Some(entry) = reg.get(key) else {
         return Ok(SnapshotOutcome::Skipped);
     };

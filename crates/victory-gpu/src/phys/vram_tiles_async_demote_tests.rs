@@ -106,9 +106,9 @@ fn coherency_clean_vs_gpu_dirty_demote_matrix() {
     assert!(needs_readback(true, DemotePolicy::FaultCooldown, true, false, false, false, false, born, same));
     assert!(needs_readback(true, DemotePolicy::HostViewed, true, false, false, false, false, born, same));
 
-    // Explicitly GPU-written tile or policy ALWAYS reads back.
-    assert!(needs_readback(true, DemotePolicy::FaultCooldown, false, true, false, false, false, born, same));
-    assert!(needs_readback(true, DemotePolicy::Written, false, false, false, false, false, born, same));
+        // Explicitly GPU-written tile or policy ALWAYS reads back (W6-04 invariant).
+        assert!(needs_readback(true, DemotePolicy::FaultCooldown, false, true, false, false, false, born, same));
+        assert!(needs_readback(true, DemotePolicy::Written, false, false, false, false, false, born, same));
     assert!(!needs_readback(true, DemotePolicy::HostViewed, false, false, true, true, true, born, gfx_newer));
 }
 
@@ -199,9 +199,9 @@ fn concurrent_fault_threads_proceed_on_clean_tile_while_dirty_tile_waits_on_gpu(
 
 #[test]
 fn cooling_decay_caps_collateral_without_weakening_cpu_strikes() {
-    // Collateral hold is capped to now + COLLATERAL_MAX_HOLD (32) when enabled.
+    // Collateral hold is capped to now + COLLATERAL_MAX_HOLD (64) when enabled.
     assert_eq!(cap_collateral_hold_with(false, 500, 100), (500, 0));
-    assert_eq!(cap_collateral_hold_with(true, 500, 100), (132, 368));
+    assert_eq!(cap_collateral_hold_with(true, 500, 100), (164, 336));
     assert_eq!(cap_collateral_hold_with(true, 120, 100), (120, 0));
 
     with_force(2, || {
@@ -218,16 +218,16 @@ fn cooling_decay_caps_collateral_without_weakening_cpu_strikes() {
         assert_eq!(lease_frames(0), 0);
     });
 
-    // Registry-level proof: collateral page expires after 32 frames while CPU-struck page escalates.
+    // Registry-level proof: collateral page expires after 64 frames while CPU-struck page escalates.
     let mut reg: TileRegistry<u32> = TileRegistry::default();
     let now = 100u64;
     let collateral_key = (1, 1);
     let cpu_key = (1, 2);
     let (capped_until, _) = cap_collateral_hold_with(true, now + 180, now);
     reg.quarantine_pages(&[collateral_key], capped_until, now, now, 64);
-    assert!(reg.is_host_or_cooling(collateral_key, now + 31));
-    assert!(!reg.is_host_or_cooling(collateral_key, now + 32));
-    assert_eq!(reg.sweep_quarantine(now + 32), 1);
+    assert!(reg.is_host_or_cooling(collateral_key, now + COLLATERAL_MAX_HOLD - 1));
+    assert!(!reg.is_host_or_cooling(collateral_key, now + COLLATERAL_MAX_HOLD));
+    assert_eq!(reg.sweep_quarantine(now + COLLATERAL_MAX_HOLD), 1);
 
     // CPU-struck page keeps strikes and doubles cooldown (30 -> 60).
     reg.insert_tile(cpu_key, 0, &[2 * GRANULE], false);

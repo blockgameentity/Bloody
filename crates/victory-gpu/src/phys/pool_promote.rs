@@ -54,6 +54,8 @@ pub(crate) const MIXED_FIRST_HOLD_CAP: u64 = 30;
 
 static FAST_TRACKED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static PRIORITY: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Fast-track attempt counts per range under `VICTORY_TILE_POOL_FAST=1` (`u8::MAX` = settled/created).
+static RETRY_BUDGET: Mutex<Vec<((u64, u64), u8)>> = Mutex::new(Vec::new());
 static PRIORITY_NONEMPTY: AtomicBool = AtomicBool::new(false);
 
 static C_FAST_TRACKED: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +63,7 @@ static C_PRIORITIZED: AtomicU64 = AtomicU64::new(0);
 static C_SHADOWS_CREATED: AtomicU64 = AtomicU64::new(0);
 static C_LATE_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static C_SKIPPED_REPEAT: AtomicU64 = AtomicU64::new(0);
+static C_RETRY_GRANTED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -136,14 +139,34 @@ pub(crate) fn skip_late_penalty(start: u64, len: u64, max_bytes: u64) -> bool {
     true
 }
 
-/// Marks `(start, len)` as fast-tracked (at most once per range) and queued as priority in `batch::in_turn`.
-/// Returns `true` when `delay_ms` may be skipped for this ripe pool buffer.
+/// Marks `(start, len)` as fast-tracked (once per range by default, or up to 2 attempts under
+/// `VICTORY_TILE_POOL_FAST=1` when the first attempt did not settle/create) and queued as priority
+/// in `batch::in_turn`. Returns `true` when `delay_ms` may be skipped for this ripe pool buffer.
 pub(crate) fn fast_track(start: u64, len: u64, max_bytes: u64) -> bool {
     if !enabled() || !qualifies(start, len, min_bytes(), max_bytes, crate::devmem::pool::contains_range(start, len)) {
         return false;
     }
+    let pool_fast = crate::phys::vram_tiles::pool_fast::enabled();
     let mut tried = FAST_TRACKED.lock();
     if tried.contains(&(start, len)) {
+        if pool_fast {
+            let mut budget = RETRY_BUDGET.lock();
+            if let Some(entry) = budget.iter_mut().find(|(r, _)| *r == (start, len))
+                && entry.1 == 1
+            {
+                entry.1 = 2;
+                drop(budget);
+                drop(tried);
+                let mut prio = PRIORITY.lock();
+                if prio.len() < MOST && !prio.contains(&(start, len)) {
+                    prio.push((start, len));
+                    PRIORITY_NONEMPTY.store(true, Release);
+                    C_PRIORITIZED.fetch_add(1, Relaxed);
+                }
+                C_RETRY_GRANTED.fetch_add(1, Relaxed);
+                return true;
+            }
+        }
         C_SKIPPED_REPEAT.fetch_add(1, Relaxed);
         return false;
     }
@@ -152,6 +175,12 @@ pub(crate) fn fast_track(start: u64, len: u64, max_bytes: u64) -> bool {
     }
     tried.push((start, len));
     drop(tried);
+    if pool_fast {
+        let mut budget = RETRY_BUDGET.lock();
+        if budget.len() < MOST {
+            budget.push(((start, len), 1));
+        }
+    }
     let mut prio = PRIORITY.lock();
     if prio.len() < MOST && !prio.contains(&(start, len)) {
         prio.push((start, len));
@@ -172,6 +201,10 @@ pub(crate) fn is_priority(start: u64, len: u64) -> bool {
 pub(crate) fn finish_priority(start: u64, len: u64, created: bool) {
     if created {
         C_SHADOWS_CREATED.fetch_add(1, Relaxed);
+        let mut budget = RETRY_BUDGET.lock();
+        if let Some(entry) = budget.iter_mut().find(|(r, _)| *r == (start, len)) {
+            entry.1 = u8::MAX;
+        }
     }
     if !PRIORITY_NONEMPTY.load(Acquire) {
         return;
@@ -226,6 +259,7 @@ pub(crate) fn cooling_base_frames(default: u64) -> u64 {
 pub(crate) fn test_reset() {
     FAST_TRACKED.lock().clear();
     PRIORITY.lock().clear();
+    RETRY_BUDGET.lock().clear();
     PRIORITY_NONEMPTY.store(false, Release);
 }
 
@@ -237,6 +271,7 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
         ("shadows_created", C_SHADOWS_CREATED.load(Relaxed)),
         ("late_skipped", C_LATE_SKIPPED.load(Relaxed)),
         ("skipped_repeat", C_SKIPPED_REPEAT.load(Relaxed)),
+        ("retry_granted", C_RETRY_GRANTED.load(Relaxed)),
     ] {
         out.push((format!("vram_pool_promote.{name}"), v));
     }

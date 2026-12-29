@@ -204,8 +204,8 @@ fn demote_entry(
                 reg.demote_page_cooldown(key, now, base, if fast_ban { 0 } else { strikes }, false)
             };
             if out.is_some() {
-                // The CPU touched this page: a shadow screen (`vram_shadow/screen.rs`) counts it, not collateral cooling.
-                reg.mark_cpu_struck(key);
+                reg.mark_cpu_struck(key); // CPU-touched: shadow screen counts it, not collateral cooling.
+                super::pool_fast::dampen_fault_storm(reg, key, now);
             }
             out
         },
@@ -356,8 +356,9 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
     let Some(tile) = ready_tile(key) else { return true };
     drop(ready);
 
+    let mut pre_waited = super::pool_fast::pre_wait_single(key, &tile, policy, batch.waited);
     let gating = kw::timed(&kw::DEMOTE_GATE_US);
-    let _gate = lock_gate(&tile);
+    let mut _gate = lock_gate(&tile);
     drop(gating);
     // Keep ownership, protections and the lease intact until every byte is
     // restored. A concurrent remap can change the alias set during the wait.
@@ -371,10 +372,27 @@ fn demote_key_waited(key: PageKey, policy: DemotePolicy, batch: &mut DemoteBatch
         let born_frame = e.tile.born_frame;
         if !restored && must_readback(policy, &tile, e) {
             drop(reg);
-            if !batch.waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
-                let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
-                super::sync::wait_for_tiles(&[(key, &tile)]);
-                drop(gpu);
+            let skip_wait = (batch.waited && super::super::vram_tiles_wait::mode() == super::super::vram_tiles_wait::Mode::Off)
+                || super::pool_fast::wait_covered(pre_waited, crate::devmem::issued());
+            if !skip_wait {
+                if super::pool_fast::enabled() && pre_waited.is_some() {
+                    drop(_gate);
+                    let t = crate::devmem::issued();
+                    let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
+                    super::sync::wait_for_tiles(&[(key, &tile)]);
+                    drop(gpu);
+                    pre_waited = Some(t);
+                    _gate = lock_gate(&tile);
+                    if !tile.dead.load(SeqCst) && !super::pool_fast::wait_covered(pre_waited, crate::devmem::issued()) {
+                        let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
+                        super::sync::wait_for_tiles(&[(key, &tile)]);
+                        drop(gpu);
+                    }
+                } else {
+                    let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
+                    super::sync::wait_for_tiles(&[(key, &tile)]);
+                    drop(gpu);
+                }
                 batch.waited = true;
             }
             let reading = kw::timed_in(&kw::DEMOTE_READBACK_US, &crate::critspan::WAIT_TILE_READBACK);
@@ -531,6 +549,7 @@ fn demote_group(
         }
     }
     drop(ready);
+    let mut pre_waited = super::pool_fast::pre_wait_group(&tiles, policy, *waited);
     let gating = kw::timed(&kw::DEMOTE_GATE_US);
     let mut gates: Vec<Option<_>> = tiles.iter().map(|(_, t)| Some(lock_gate(t))).collect();
     drop(gating);
@@ -566,8 +585,8 @@ fn demote_group(
     let read_n = scratch.read_idx.len();
     kw::DEMOTE_TILES_READBACK.fetch_add(read_n as u64, Relaxed);
     kw::DEMOTE_TILES_CLEAN.fetch_add((live.len() - read_n) as u64, Relaxed);
-    // Phase 1 clean-first split (`VICTORY_TILE_ASYNC_DEMOTE=1`): demote and release gates for all
-    // clean tiles BEFORE waiting on the GPU or reading back the dirty subset.
+    // Phase 1 clean-first split (`VICTORY_TILE_ASYNC_DEMOTE=1`): demote and release clean gates first.
+    let mut dirty_ti: Vec<usize> = Vec::new();
     let (clean_idx, do_split) = super::async_demote::split_clean_dirty(live.len(), &scratch.read_idx);
     if do_split {
         let clean_live: Vec<(PageKey, &Arc<TileState>)> = clean_idx.iter().map(|&i| live[i]).collect();
@@ -623,12 +642,8 @@ fn demote_group(
         }
         if let Some(pool) = POOL.get() {
             for &i in &scratch.gone_idx {
-                let tile = clean_live[i].1;
-                crate::remap::retire(Box::new(TileLease {
-                    pool: pool.clone(),
-                    slab_id: tile.slot.slab_id,
-                    slot_idx: tile.slot.slot_idx,
-                }));
+                let t = clean_live[i].1;
+                crate::remap::retire(Box::new(TileLease { pool: pool.clone(), slab_id: t.slot.slab_id, slot_idx: t.slot.slot_idx }));
             }
         }
         DEMOTED.fetch_add(clean_n as u64, Relaxed);
@@ -636,62 +651,45 @@ fn demote_group(
         super::async_demote::note_clean_first(clean_n);
         done += clean_n;
         let dirty_live: Vec<(PageKey, &Arc<TileState>)> = scratch.read_idx.iter().map(|&i| live[i]).collect();
+        dirty_ti.extend(scratch.read_idx.iter().map(|&i| live_ti[i]));
         live = dirty_live;
         scratch.read_idx.clear();
         scratch.read_idx.extend(0..live.len());
         scratch.again = clean_again;
     }
     let mut deferred_again = if do_split { std::mem::take(&mut scratch.again) } else { Vec::new() };
-    if !reg_merge::keep_guard(reg_merge::enabled(), read_n) {
-        held = None;
-    }
+    if !reg_merge::keep_guard(reg_merge::enabled(), read_n) { held = None; }
     scratch.read_ok.clear();
     scratch.was_read.clear();
     if read_n > 0 {
         scratch.read_ok.resize(live.len(), false);
         scratch.was_read.resize(live.len(), false);
-        for &i in &scratch.read_idx {
-            scratch.was_read[i] = true;
-        }
         if !*waited || super::super::vram_tiles_wait::mode() != super::super::vram_tiles_wait::Mode::Off {
             let wait: Vec<(PageKey, &Arc<TileState>)> = scratch.read_idx.iter().map(|&i| (live[i].0, live[i].1)).collect();
-            let gpu = kw::timed_in(&kw::DEMOTE_GPU_US, &crate::critspan::WAIT_TILE_GPU);
-            super::sync::wait_for_tiles(&wait);
-            drop(gpu);
+            let ti = if do_split { &dirty_ti[..] } else { &live_ti[..] };
+            super::pool_fast::wait_for_dirty_retry(&tiles, &wait, &mut gates, ti, &mut pre_waited);
             *waited = true;
         }
-        let items: Vec<(PageKey, &TileState)> = scratch.read_idx.iter().map(|&i| (live[i].0, &**live[i].1)).collect();
+        let read_live: Vec<usize> = scratch.read_idx.iter().copied().filter(|&i| !live[i].1.dead.load(SeqCst)).collect();
+        for &i in &read_live { scratch.was_read[i] = true; }
+        let items: Vec<(PageKey, &TileState)> = read_live.iter().map(|&i| (live[i].0, &**live[i].1)).collect();
         let reading = kw::timed_in(&kw::DEMOTE_READBACK_US, &crate::critspan::WAIT_TILE_READBACK);
-        let results = readback_tiles_to_fd(&items);
+        let results = if items.is_empty() { Vec::new() } else { readback_tiles_to_fd(&items) };
         drop(reading);
-        for (&i, res) in scratch.read_idx.iter().zip(results) {
+        for (i, res) in read_live.into_iter().zip(results) {
             match res {
-                Ok(written) => {
-                    READBACK_BYTES.fetch_add(written, Relaxed);
-                    scratch.read_ok[i] = true;
-                }
-                Err(why) => {
-                    tracing::error!(why, backing = live[i].0.0, page_idx = live[i].0.1, "tile readback failed, retaining VRAM");
-                }
+                Ok(written) => { READBACK_BYTES.fetch_add(written, Relaxed); scratch.read_ok[i] = true; }
+                Err(why) => tracing::error!(why, backing = live[i].0.0, page_idx = live[i].0.1, "tile readback failed, retaining VRAM"),
             }
         }
     }
-
     let (gone, opening, reg) = loop {
         let reg = match held.take() {
-            Some(guard) => {
-                kw::DEMOTE_REG_MERGED.fetch_add(1, Relaxed);
-                guard
-            }
-            None => {
-                reg_merge::count_scope();
-                REG.lock_for(super::remap_fast::Inflight::None)
-            }
+            Some(guard) => { kw::DEMOTE_REG_MERGED.fetch_add(1, Relaxed); guard }
+            None => { reg_merge::count_scope(); REG.lock_for(super::remap_fast::Inflight::None) }
         };
         let gone = pick_live(&reg, &live, policy, fast, scratch);
-        if scratch.gone_idx.is_empty() || !open::enabled() {
-            break (gone, None, reg);
-        }
+        if scratch.gone_idx.is_empty() || !open::enabled() { break (gone, None, reg); }
         match open::try_open(&scratch.ranges) {
             Some(opening) => break (gone, Some(opening), reg),
             None => {
@@ -731,12 +729,8 @@ fn demote_group(
     }
     if let Some(pool) = POOL.get() {
         for &i in &scratch.gone_idx {
-            let tile = live[i].1;
-            crate::remap::retire(Box::new(TileLease {
-                pool: pool.clone(),
-                slab_id: tile.slot.slab_id,
-                slot_idx: tile.slot.slot_idx,
-            }));
+            let t = live[i].1;
+            crate::remap::retire(Box::new(TileLease { pool: pool.clone(), slab_id: t.slot.slab_id, slot_idx: t.slot.slot_idx }));
         }
     }
     if !deferred_again.is_empty() {
