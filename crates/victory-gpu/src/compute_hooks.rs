@@ -68,6 +68,9 @@ pub(crate) fn tex_trace_active() -> bool {
 /// The hooks of a compute dispatch recorded on `list`; `direct` = the title's `Dispatch` (the indirect path never took the ledger).
 pub(crate) fn run(list: usize, direct: bool) {
     let _call = phase::begin();
+    if crate::list::hooks_memo_v3::enabled() && run_memo_v3(list, direct) {
+        return;
+    }
     if audit_active() {
         crate::indirect_audit::note_compute_dispatch(list);
     }
@@ -88,6 +91,52 @@ pub(crate) fn run(list: usize, direct: bool) {
         crate::skin_alloc::on_dispatch(list);
     }
     phase::mark(Phase::Skin);
+}
+
+#[inline]
+fn placement_due_now() -> bool {
+    static CFG: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let &(every, mask) = CFG.get_or_init(|| {
+        let e = if std::env::var("VICTORY_PLACEMENT_STATS").ok().as_deref() == Some("0") {
+            0
+        } else {
+            std::env::var("VICTORY_PLACEMENT_EVERY")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(crate::placement::DEFAULT_EVERY)
+        };
+        (e, if e.is_power_of_two() { e - 1 } else { u64::MAX })
+    });
+    if every == 0 {
+        return false;
+    }
+    let f = crate::frame::current();
+    if mask != u64::MAX { f & mask == 0 } else { f % every == 0 }
+}
+
+#[inline]
+fn run_memo_v3(list: usize, direct: bool) -> bool {
+    if audit_active()
+        || (direct && crate::devmem::mode() != victory_devmem::Mode::Off)
+        || placement_due_now()
+        || crate::phys::vram_shadow::audit::consumers_active()
+        || skin_active()
+        || crate::phys::vram_tiles_wait::ledger_on()
+    {
+        return false;
+    }
+    use crate::list::hooks_memo_v3::{self as memo, HookProbe};
+    let Some((epochs, probe)) = memo::probe_hooks(list) else {
+        return false;
+    };
+    if probe == HookProbe::Hit {
+        phase::mark(Phase::Handoff);
+        return true;
+    }
+    let before = memo::begin_hooks_miss(list);
+    crate::taint::on_dispatch(list);
+    memo::finish_hooks_miss(list, epochs, before);
+    true
 }
 
 /// Whether the dispatch about to be recorded on `list` never runs and nothing of it is to be noted: the caller leaves (`taint::dead`).

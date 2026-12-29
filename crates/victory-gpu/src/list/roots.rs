@@ -31,7 +31,7 @@ mod last_constants;
 pub(super) use ei_flush_fast::{enabled as ei_flush_fast_enabled, reuse_count_span};
 pub(crate) mod owed;
 pub(crate) mod sampler_heap;
-mod store;
+pub(in crate::list) mod store;
 mod words;
 pub(crate) use store::Root;
 use std::sync::Arc;
@@ -57,7 +57,9 @@ pub(crate) fn clear_list(list: super::This) {
     let id = list as usize;
     set_fast::invalidate_list(id);
     with_list(id, |lists| {
-        lists.remove(&id);
+        if let Some(entry) = lists.remove(&id) {
+            entry.meta.mark_reset();
+        }
     });
     crate::indirect_audit::clear_compute_list(id);
 }
@@ -72,6 +74,7 @@ pub(crate) fn reset_list(list: super::This) {
             if entry.pristine {
                 return;
             }
+            entry.meta.mark_reset();
             owed::forget(entry, 1);
             entry.roots = [[Root::None; SLOTS]; 2];
             entry.addr_mask = [0, 0];
@@ -122,6 +125,9 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
             entry.roots[w] = [Root::None; SLOTS];
             entry.addr_mask[w] = 0;
             entry.meta.clear_offset(w);
+            if w == 1 {
+                entry.meta.bump_root_ver();
+            }
             entry.dirty[w] = false;
             entry.last_needs_sync[w] = true;
             entry.table_mask[w] = 0;
@@ -144,6 +150,9 @@ pub(crate) fn clear_kind(list: super::This, compute: bool) {
             entry.roots[w] = [Root::None; SLOTS];
             entry.addr_mask[w] = 0;
             entry.meta.clear_offset(w);
+            if w == 1 {
+                entry.meta.bump_root_ver();
+            }
             entry.dirty[w] = false;
             entry.last_needs_sync[w] = true;
             entry.table_mask[w] = 0;
@@ -923,5 +932,61 @@ mod fast_tests;
 mod wide_tests;
 pub(crate) mod carry;
 mod mesh;
+
+/// Records a compute pipeline bind on `list` for `hooks_memo_v3` (bumps `pipeline_ver`).
+pub(crate) fn note_compute_pipeline(list: super::This, ready: bool) {
+    let id = list as usize;
+    let fast = LAST_LIST.with_borrow(|last| {
+        let Some((k, meta)) = last.as_ref() else { return false };
+        if *k != id || meta.is_reset() { return false }
+        meta.set_compute_pipeline(ready);
+        true
+    });
+    if !fast {
+        with_list(id, |lists| {
+            let entry = lists.entry(id).or_default();
+            entry.pristine = false;
+            entry.meta.set_compute_pipeline(ready);
+        });
+    }
+}
+
+/// Bumps `root_ver` on `id` without touching `table_cache` (used by barriers under `hooks_memo_v3`).
+pub(super) fn bump_compute_root_ver(id: usize) {
+    let fast = LAST_LIST.with_borrow(|last| {
+        let Some((k, meta)) = last.as_ref() else { return false };
+        if *k != id || meta.is_reset() { return false }
+        meta.bump_root_ver();
+        true
+    });
+    if !fast {
+        with_list(id, |lists| {
+            if let Some(entry) = lists.get(&id) {
+                entry.meta.bump_root_ver();
+            }
+        });
+    }
+}
+
+/// Snapshots `id`'s `ListMeta`, `MemoToken`, and active compute descriptor-table addresses.
+pub(in crate::list) fn capture_compute_memo_state<T>(
+    id: usize,
+    f: impl FnOnce(&[u64]) -> Option<T>,
+) -> Option<(Arc<ListMeta>, super::hooks_memo_v3::MemoToken, T)> {
+    with_list(id, |lists| {
+        let entry = lists.get(&id).filter(|e| !e.pristine)?;
+        let mut addrs = smallvec::SmallVec::<[u64; 8]>::new();
+        let mut mask = entry.table_mask[1];
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Root::Address(addr) = entry.roots[1][slot] && addr >= 0x10000 {
+                addrs.push(addr);
+            }
+        }
+        let extra = f(&addrs)?;
+        Some((Arc::clone(&entry.meta), entry.meta.memo_token(), extra))
+    })
+}
 
 pub(crate) use mesh::publish_with;

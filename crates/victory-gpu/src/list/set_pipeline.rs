@@ -76,6 +76,12 @@ pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
             victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
             // A bind that binds nothing leaves the tables set under it unstamped; a live one pays them (`roots::owed`).
             roots::owed::set_compute_state(this, command.is_none());
+            if crate::list::hooks_memo_v3::enabled() {
+                roots::note_compute_pipeline(this, command.is_some());
+                if command.is_none() && (skip_why.is_none() || !crate::list::hooks_memo_v3::policy_free()) {
+                    crate::list::hooks_memo_v3::note_pending_frame(crate::frame::current());
+                }
+            }
             if let Some(cs) = shaders.iter().find(|s| s.stage == "compute") {
                 let bound = if command.is_some() {
                     crate::taint::Bound::Ready

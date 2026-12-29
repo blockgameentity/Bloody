@@ -374,15 +374,29 @@ fn lean_ranges_access(list: usize, mode: u8, args: Option<u64>) -> Option<victor
     prog.can_resolve(elide, v2).then(|| crate::dispatch_access::access(list, prog, args)).flatten()
 }
 
+#[inline]
+fn lean_ranges_access_memo(list: usize, mode: u8, args: Option<u64>) -> Option<victory_vulkan::barrier_ranges::Access> {
+    if !crate::list::hooks_memo_v3::enabled() { return lean_ranges_access(list, mode, args); }
+    let bv = bound_slot(list).version.load(std::sync::atomic::Ordering::Acquire);
+    let base = crate::list::hooks_memo_v3::probe_hint_access(list, bv, mode).unwrap_or_else(|| {
+        let before = crate::list::hooks_memo_v3::begin_hint_miss(list);
+        let b = lean_ranges_access(list, mode, None);
+        let bv2 = bound_slot(list).version.load(std::sync::atomic::Ordering::Acquire);
+        crate::list::hooks_memo_v3::store_hint_access(list, bv, bv2, mode, before, &b);
+        b
+    });
+    match (base, args) { (Some(b), Some(a)) => Some(with_args_access(&b, a)), (b, _) => b }
+}
+
 /// Fast-path hint for `VICTORY_EI_DISPATCH_V2=1`: uses the lock-free versioned `BoundShard`
 /// TLS cache and cached `HINT_DISJOINT_*` bits on the `HINT_RANGES`-only lean path.
 pub(crate) fn hint_v2(list: usize, args: Option<u64>, _roots_dirty: bool) -> Option<Command> {
     let mode = hint_mode();
     if mode & (HINT_ENABLED | HINT_RANGES) == HINT_RANGES && crate::list::dispatch_lean::enabled() {
-        let access = lean_ranges_access(list, mode, args);
+        let access = lean_ranges_access_memo(list, mode, args);
         return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
     }
-    hint(list, args)
+    hint_memo_full(list, args, mode)
 }
 
 /// Derives `Access` for an indirect dispatch reading 12 bytes at `arg_addr` from `base` (resolved
@@ -422,7 +436,7 @@ pub(crate) fn hint_run_v2(list: usize, address: u64, stride: u32, max: u32, out:
         out.extend((0..max).map(|i| hint(list, Some(address + u64::from(i) * u64::from(stride)))));
         return;
     }
-    let base = lean_ranges_access(list, mode, None);
+    let base = lean_ranges_access_memo(list, mode, None);
     out.extend((0..max).map(|i| {
         let arg = address + u64::from(i) * u64::from(stride);
         Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: Some((arg, 12)), args_in_uav: true, access: base.as_ref().map(|b| with_args_access(b, arg)) }))
@@ -437,14 +451,44 @@ pub(crate) fn clear_bound_for_test(list: usize) {
     shard.version.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+fn hint_memo_full(list: usize, args: Option<u64>, mode: u8) -> Option<Command> {
+    use crate::list::hooks_memo_v3::{self as m, HintStat as S};
+    if !m::enabled() || (mode & HINT_ENABLED) == 0 { return hint(list, args); }
+    let bv = bound_slot(list).version.load(std::sync::atomic::Ordering::Acquire);
+    let (writes, base) = if let Some((w, stat, b)) = m::probe_hint_full(list, bv, mode) {
+        match stat {
+            S::None => NONE.add(1), S::Known => KNOWN.add(1),
+            S::HeapBounded => { HEAP.add(1); BOUNDED.add(1); } S::HeapUnknown => HEAP.add(1),
+            S::UnresolvedBounded => { UNRESOLVED.add(1); BOUNDED.add(1); } S::UnresolvedUnknown => UNRESOLVED.add(1),
+        }
+        (w, b)
+    } else {
+        let before = m::begin_hint_miss(list);
+        let out = hint_inner(list, None, true);
+        let bv2 = bound_slot(list).version.load(std::sync::atomic::Ordering::Acquire);
+        let Some((Command::DispatchHint(h), stat)) = out else { return out.map(|(c, _)| c); };
+        if let Some(s) = stat { m::store_hint_full(list, bv, bv2, mode, before, &h.writes, s, &h.access); }
+        (h.writes, h.access)
+    };
+    let args_in_uav = args.is_none_or(|a| crate::uav_memory::covers(a, 12));
+    if args.is_some() { ARGS.add(1); if !args_in_uav { ARGS_FREE.add(1); } }
+    let access = match (base, args) { (Some(b), Some(a)) => Some(with_args_access(&b, a)), (b, _) => b };
+    Some(Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)), args_in_uav, access }))
+}
+
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
 pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
+    hint_inner(list, args, false).map(|(c, _)| c)
+}
+
+fn hint_inner(list: usize, args: Option<u64>, for_memo: bool) -> Option<(Command, Option<crate::list::hooks_memo_v3::HintStat>)> {
+    use crate::list::hooks_memo_v3::HintStat as S;
     let mode = hint_mode();
     if mode == HINT_INIT { return None; }
     if mode & (HINT_ENABLED | HINT_RANGES) == HINT_RANGES && crate::list::dispatch_lean::enabled() {
         let prog = bound_shard(list).lock().as_ref().and_then(|m| m.get(&list).map(|(_, _, p)| *p)).unwrap_or(crate::dispatch_access::Prog::UNRESOLVABLE);
         let access = prog.can_resolve((mode & HINT_DISJOINT_ELIDE) != 0, (mode & HINT_DISJOINT_V2) != 0).then(|| crate::dispatch_access::access(list, prog, args)).flatten();
-        return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
+        return Some((Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }), None));
     }
     let (fast, bounded_cfg) = (victory_vulkan::pipeline::root_dispatch_fast(), bound_on());
     let (mut heap_bumped, mut flush_pending) = (false, None);
@@ -452,70 +496,38 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
         m.get(&list).map(|(info, h, prog)| {
             let hash = if fast && matches!(info.class, Class::Heap) && (mode & HINT_ENABLED) != 0 {
                 let (hit, flush, miss) = try_bump_hash_local(h, usize::from(!(!info.root_uav && bounded_cfg)));
-                heap_bumped = hit;
-                flush_pending = flush;
-                miss
-            } else {
-                matches!(info.class, Class::Heap | Class::Deep(_)).then(|| Arc::clone(h))
-            };
+                heap_bumped = hit; flush_pending = flush; miss
+            } else { matches!(info.class, Class::Heap | Class::Deep(_)).then(|| Arc::clone(h)) };
             (*info, *prog, hash)
         })
     }).unwrap_or_else(|| (Info { class: Class::Heap, root_uav: true }, crate::dispatch_access::Prog::UNRESOLVABLE, Some(Arc::clone(&UNKNOWN_HASH))));
     if let Some((h, c)) = flush_pending { flush_hash_entry(h, c); }
     let access = ((mode & HINT_RANGES) != 0).then(|| crate::dispatch_access::access(list, prog, args)).flatten();
     if (mode & HINT_ENABLED) == 0 {
-        return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
+        return Some((Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }), None));
     }
     let bounded = !info.root_uav && bounded_cfg;
     let deep = match info.class { Class::Deep(proof) => deep::writes(list, proof), _ => None };
-    let writes = match (info.class, deep) {
-        (_, Some(ranges)) => { KNOWN.add(1); WriteSet::Deep(ranges) }
-        (Class::None, None) => { NONE.add(1); WriteSet::Known(Arc::clone(&EMPTY_RANGES)) }
+    let (writes, stat) = match (info.class, deep) {
+        (_, Some(ranges)) => { KNOWN.add(1); (WriteSet::Deep(ranges), Some(S::Known)) }
+        (Class::None, None) => { NONE.add(1); (WriteSet::Known(Arc::clone(&EMPTY_RANGES)), Some(S::None)) }
+        (Class::Heap | Class::Deep(_), None) if bounded => {
+            HEAP.add(1); BOUNDED.add(1); if !heap_bumped { bump_hash(list, hash, 0); }
+            (WriteSet::Heap(crate::taint::with_dispatch_writes(list, |r| r.map_or_else(|| Arc::clone(&EMPTY_RANGES), arc_ranges))), Some(S::HeapBounded))
+        }
         (Class::Heap | Class::Deep(_), None) => {
-            HEAP.add(1);
-            if bounded {
-                BOUNDED.add(1);
-                if !heap_bumped {
-                    bump_hash(list, hash, 0);
-                }
-                let ranges = crate::taint::with_dispatch_writes(list, |r| r.map_or_else(|| Arc::clone(&EMPTY_RANGES), arc_ranges));
-                WriteSet::Heap(ranges)
-            } else {
-                if !heap_bumped {
-                    bump_hash(list, hash, 1);
-                }
-                WriteSet::Unknown
-            }
+            HEAP.add(1); if !heap_bumped { bump_hash(list, hash, 1); }
+            (WriteSet::Unknown, Some(S::HeapUnknown))
         }
-        (Class::Roots, None) => {
-            let resolved = crate::taint::with_dispatch_writes(list, |r| r.map(arc_ranges));
-            match resolved {
-                Some(r) => {
-                    KNOWN.add(1);
-                    WriteSet::Known(r)
-                }
-                None => {
-                    UNRESOLVED.add(1);
-                    if bounded {
-                        BOUNDED.add(1);
-                        bump_hash(list, hash, 2);
-                        WriteSet::Heap(Arc::clone(&EMPTY_RANGES))
-                    } else {
-                        bump_hash(list, hash, 3);
-                        WriteSet::Unknown
-                    }
-                }
-            }
-        }
+        (Class::Roots, None) => match crate::taint::with_dispatch_writes(list, |r| r.map(arc_ranges)) {
+            Some(r) => { KNOWN.add(1); (WriteSet::Known(r), Some(S::Known)) }
+            None if bounded => { UNRESOLVED.add(1); BOUNDED.add(1); bump_hash(list, hash, 2); (WriteSet::Heap(Arc::clone(&EMPTY_RANGES)), Some(S::UnresolvedBounded)) }
+            None => { UNRESOLVED.add(1); bump_hash(list, hash, 3); (WriteSet::Unknown, Some(S::UnresolvedUnknown)) }
+        },
     };
     let args_in_uav = args.is_none_or(|a| crate::uav_memory::covers(a, 12));
-    if args.is_some() {
-        ARGS.add(1);
-        if !args_in_uav {
-            ARGS_FREE.add(1);
-        }
-    }
-    Some(Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)), args_in_uav, access }))
+    if !for_memo && args.is_some() { ARGS.add(1); if !args_in_uav { ARGS_FREE.add(1); } }
+    Some((Command::DispatchHint(DispatchHint { writes, args: args.map(|a| (a, 12)), args_in_uav, access }), stat))
 }
 
 #[cfg(test)]

@@ -37,6 +37,14 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     } else {
         crate::taint::Bound::Pending
     };
+    if super::hooks_memo_v3::enabled() {
+        roots::note_compute_pipeline(this, command.is_some());
+        if matches!(bound, crate::taint::Bound::Pending)
+            || (matches!(bound, crate::taint::Bound::Policy(_)) && !super::hooks_memo_v3::policy_free())
+        {
+            super::hooks_memo_v3::note_pending_frame(crate::frame::current());
+        }
+    }
     if victory_vulkan::repeat_probe::enabled()
         && let Some(Command::BindPipeline { pipeline, .. }) = &command
         && !f.accumulates()

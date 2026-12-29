@@ -153,6 +153,7 @@ pub(crate) fn set_for(
     let needs_stamp = if super::set_fast::try_dup_hit(id, w, at, root, is_real_table) {
         false
     } else {
+        let mut root_changed = false;
         with_list(id, |lists| {
             let entry = lists.entry(id).or_default();
             entry.pristine = false;
@@ -161,23 +162,31 @@ pub(crate) fn set_for(
                 if is_real_table {
                     if entry.table_mask[w] & bit == 0 {
                         entry.table_mask[w] |= bit;
+                        root_changed = true;
                     }
                 } else if entry.table_mask[w] & bit != 0 {
                     entry.table_mask[w] &= !bit;
+                    root_changed = true;
                 }
                 if address != 0 {
                     if entry.addr_mask[w] & bit == 0 {
                         entry.addr_mask[w] |= bit;
+                        root_changed = true;
                     }
                 } else if entry.addr_mask[w] & bit != 0 {
                     entry.addr_mask[w] &= !bit;
+                    root_changed = true;
                 }
                 if entry.roots[w][at] != root || (!entry.dirty[w] && entry.meta.offset(w).is_none()) {
                     entry.roots[w][at] = root;
+                    root_changed = true;
                     if !entry.dirty[w] {
                         entry.meta.clean[w].store(false, std::sync::atomic::Ordering::Release);
                         entry.dirty[w] = true;
                     }
+                }
+                if w == 1 && root_changed {
+                    entry.meta.bump_root_ver();
                 }
                 // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
                 deferred = owed::note_set(entry, w, at, table_shared);
@@ -267,6 +276,13 @@ pub(crate) fn set_constants_for(
             entry.meta.clean[w].store(false, std::sync::atomic::Ordering::Release);
             entry.dirty[w] = true;
         }
+        if w == 1 {
+            if !was_const {
+                entry.meta.bump_root_ver();
+            } else if changed {
+                entry.meta.bump_const_ver();
+            }
+        }
         let len = usize::from(slot_buf.1).min(MAX_CONSTANTS);
         smallvec::SmallVec::from_slice(&slot_buf.0[..len])
     });
@@ -277,11 +293,14 @@ pub(crate) fn set_constants_for(
 /// Invalidates cached stamped root tables for `list` (called on barriers,
 /// syncs, and copies that could modify descriptors in GPU memory).
 pub(crate) fn invalidate_tables_for(list: crate::list::This) {
+    let id = list as usize;
+    if crate::list::hooks_memo_v3::enabled() {
+        super::bump_compute_root_ver(id);
+    }
     if crate::list::table_shared::enabled() {
         return;
     }
     super::set_fast::invalidate_tables();
-    let id = list as usize;
     with_list(id, |lists| {
         if let Some(entry) = lists.get_mut(&id) {
             entry.table_cache.invalidate();
@@ -300,6 +319,7 @@ pub(crate) fn refresh_compute_roots(list: crate::list::This) {
             return;
         };
         entry.meta.clean[1].store(false, std::sync::atomic::Ordering::Release);
+        entry.meta.bump_root_ver();
         entry.dirty[1] = true;
         entry.table_cache.invalidate();
         let mut mask = entry.table_mask[1];

@@ -1,0 +1,407 @@
+//! Unit tests and pinned-core release microbenchmark for `VICTORY_HOOKS_MEMO_V3`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::*;
+use crate::dispatch_access::Prog;
+use crate::dispatch_hint::{Class, Info};
+use crate::list::roots;
+use crate::object::This;
+use victory_vulkan::indirect_clamp::precise::DispatchHint;
+use victory_vulkan::stream::Command;
+
+struct Fixture {
+    list: This,
+    _mem: Vec<u64>,
+    base: u64,
+    _table: Vec<u8>,
+    tbase: u64,
+    _table2: Vec<u8>,
+    tbase2: u64,
+    _buf: usize,
+}
+
+impl Fixture {
+    fn new(id_seed: u64) -> Self {
+        while crate::frame::current() % crate::placement::DEFAULT_EVERY == 0 {
+            crate::frame::test_advance();
+        }
+        let mem = vec![0u64; 16384];
+        let base = (mem.as_ptr() as u64 + 0xfff) & !0xfff;
+        crate::resource::hold_import(base, 0x8000, id_seed, 0xd800_0000_0000 + id_seed * 0x10_0000);
+        let list = Box::into_raw(crate::list::boxed(1, std::ptr::null(), false)) as This;
+        let buf = crate::resource::test_buffer(0x4000) as usize;
+        let mut table = vec![0u8; 8 * 32];
+        let tbase = (table.as_mut_ptr() as u64 + 31) & !31;
+        for i in 0..4u64 {
+            crate::descriptor::test_record(tbase + i * 32, crate::descriptor::View::Unordered(buf, 0, None));
+        }
+        let mut table2 = vec![0u8; 8 * 32];
+        let tbase2 = (table2.as_mut_ptr() as u64 + 31) & !31;
+        for i in 0..4u64 {
+            crate::descriptor::test_record(tbase2 + i * 32, crate::descriptor::View::Unordered(buf, 0, None));
+        }
+        let prog = Prog { ok: true, root_uav: false, read_only: true, heap_reads: false, proof: None };
+        roots::set_for(list, true, 0, tbase, true);
+        roots::note_compute_pipeline(list, true);
+        crate::dispatch_hint::set_bound(
+            list as usize,
+            &(Info { class: Class::Roots, root_uav: false }, Arc::from("memo_v3_test"), prog),
+        );
+        let _ = crate::list::state::flush_roots_cmd(list, true);
+        Self { list, _mem: mem, base, _table: table, tbase, _table2: table2, tbase2, _buf: buf }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        crate::dispatch_hint::clear_bound_for_test(self.list as usize);
+        roots::clear_list(self.list);
+        // SAFETY: allocated by `Box::into_raw(crate::list::boxed(...))` in `Fixture::new`.
+        unsafe { drop(Box::from_raw(self.list as *mut crate::list::List)) };
+    }
+}
+
+fn delta(a: (u64, u64, u64, u64, u64), b: (u64, u64, u64, u64, u64)) -> (u64, u64, u64, u64, u64) {
+    (b.0 - a.0, b.1 - a.1, b.2 - a.2, b.3 - a.3, b.4 - a.4)
+}
+
+fn hint_shape(cmd: Option<Command>) -> Option<DispatchHint> {
+    match cmd {
+        Some(Command::DispatchHint(h)) => Some(h),
+        None => None,
+        Some(_) => panic!("unexpected non-DispatchHint command"),
+    }
+}
+
+#[test]
+fn parses_trimmed_ascii_case_insensitive_flags() {
+    assert!(!parse_flag(None));
+    for off in ["", "0", "off", "false", "no", "2", " OFF ", "False\n"] {
+        assert!(!parse_flag(Some(off)), "expected false for {off:?}");
+    }
+    for on in ["1", " 1 ", "on", "ON", " On ", "true", "TRUE", " True\n"] {
+        assert!(parse_flag(Some(on)), "expected true for {on:?}");
+    }
+}
+
+#[test]
+fn disabled_keeps_legacy_behavior_and_zero_hits() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(false));
+    let fx = Fixture::new(101);
+    let c0 = counters_for_test();
+    for _ in 0..5 {
+        crate::compute_hooks::run(fx.list as usize, true);
+        let _ = crate::dispatch_hint::hint_v2(fx.list as usize, Some(fx.base), false);
+    }
+    assert_eq!(delta(c0, counters_for_test()), (0, 0, 0, 0, 0));
+    force_for_test(None);
+}
+
+#[test]
+fn consecutive_identical_dispatches_and_hints_hit_memo() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(true));
+    let fx = Fixture::new(102);
+
+    // Capture baseline hint result with memo OFF.
+    force_for_test(Some(false));
+    let expected_none = hint_shape(crate::dispatch_hint::hint_v2(fx.list as usize, None, false));
+    let expected_some = hint_shape(crate::dispatch_hint::hint_v2(fx.list as usize, Some(fx.base + 32), false));
+
+    force_for_test(Some(true));
+    let c0 = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let h0 = hint_shape(crate::dispatch_hint::hint_v2(fx.list as usize, None, false));
+    let d1 = delta(c0, counters_for_test());
+    assert_eq!(d1.0, 0, "first call must miss hooks memo");
+    assert_eq!(d1.3, 0, "first call must miss hint memo");
+    assert_eq!(h0, expected_none);
+
+    let c1 = counters_for_test();
+    for _ in 0..4 {
+        crate::compute_hooks::run(fx.list as usize, true);
+        crate::compute_hooks::run(fx.list as usize, false);
+    }
+    let h1 = hint_shape(crate::dispatch_hint::hint_v2(fx.list as usize, Some(fx.base + 32), false));
+    let h2 = hint_shape(crate::dispatch_hint::hint_v2(fx.list as usize, None, false));
+    let d2 = delta(c1, counters_for_test());
+    assert_eq!(d2.0, 8, "all 8 consecutive compute_hooks::run calls hit memo");
+    assert_eq!(d2.4, 8, "saved_walks must match hits");
+    assert_eq!(d2.3, 2, "both hint_v2 calls hit memo (even with varying args)");
+    assert_eq!(h1, expected_some);
+    assert_eq!(h2, expected_none);
+
+    // hint_run_v2 also hits memo cleanly.
+    let c2 = counters_for_test();
+    let mut out = smallvec::SmallVec::new();
+    crate::dispatch_hint::hint_run_v2(fx.list as usize, fx.base, 16, 4, &mut out);
+    assert_eq!(out.len(), 4);
+    assert_eq!(delta(c2, counters_for_test()).3, 1);
+
+    force_for_test(None);
+}
+
+#[test]
+fn root_constant_only_updates_preserve_memo_but_slot_transition_invalidates() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(true));
+    let fx = Fixture::new(103);
+    // Slot 2 starts as Constants.
+    roots::set_constants_for(fx.list, true, 2, 0, &[1, 2]);
+    let _ = crate::list::state::flush_roots_cmd(fx.list, true);
+
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+
+    // Updating inline dwords on an existing Constants slot keeps root_ver unchanged -> HIT!
+    roots::set_constants_for(fx.list, true, 2, 0, &[99, 100]);
+    let c0 = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d0 = delta(c0, counters_for_test());
+    assert_eq!(d0.0, 1, "constant-only update should still hit hooks memo");
+    assert_eq!(d0.3, 1, "constant-only update should still hit hint memo");
+
+    // Transitioning slot 3 from None -> Constants MUST bump root_ver -> MISS!
+    roots::set_constants_for(fx.list, true, 3, 0, &[7]);
+    let c1 = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d1 = delta(c1, counters_for_test());
+    assert_eq!(d1.0, 0, "slot kind transition must miss hooks memo");
+    assert_eq!(d1.1, 1, "slot kind transition must count miss_ver");
+    assert_eq!(d1.3, 0, "slot kind transition must miss hint memo");
+
+    force_for_test(None);
+}
+
+#[test]
+fn invalidates_on_pipeline_root_barrier_reset_clear_and_all_epochs() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(true));
+    let fx = Fixture::new(104);
+    let warm = |list: This| {
+        crate::compute_hooks::run(list as usize, true);
+        let _ = crate::dispatch_hint::hint_v2(list as usize, None, false);
+        crate::compute_hooks::run(list as usize, true);
+        let _ = crate::dispatch_hint::hint_v2(list as usize, None, false);
+    };
+
+    // 1. Pipeline change invalidates.
+    warm(fx.list);
+    roots::note_compute_pipeline(fx.list, true);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.1, d.3), (0, 1, 0), "pipeline change must invalidate");
+
+    // 2. Non-ready pipeline NEVER hits memo.
+    roots::note_compute_pipeline(fx.list, false);
+    warm(fx.list);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    assert_eq!(delta(c, counters_for_test()).0, 0, "non-ready pipeline must not hit hooks memo");
+    roots::note_compute_pipeline(fx.list, true);
+
+    // 3. Root table change invalidates.
+    warm(fx.list);
+    roots::set_for(fx.list, true, 0, fx.tbase2, true);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.1, d.3), (0, 1, 0), "root table change must invalidate");
+
+    // 4. Barrier (`invalidate_tables_for`) invalidates even when `table_shared::enabled()` is true.
+    warm(fx.list);
+    roots::invalidate_tables_for(fx.list);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.1, d.3), (0, 1, 0), "barrier must invalidate");
+
+    // 5. `refresh_compute_roots` invalidates.
+    warm(fx.list);
+    roots::refresh_compute_roots(fx.list);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.1), (0, 1), "refresh_compute_roots must invalidate");
+
+    // 6. In-place descriptor table write (`bump_range` -> `write_gen`) invalidates.
+    warm(fx.list);
+    table_cache::bump_range(fx.tbase2, fx.tbase2 + 32);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.2, d.3), (0, 1, 0), "in-place table write must invalidate");
+
+    // 7. Import retire / meaning_gen bump (`bump_generation`) invalidates.
+    warm(fx.list);
+    table_cache::bump_generation();
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.2, d.3), (0, 1, 0), "bump_generation must invalidate");
+
+    // 8. Tile epoch bump (`test_begin_publish` odd rejected, `test_end_publish` even misses).
+    warm(fx.list);
+    crate::phys::vram_tiles::test_begin_publish();
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    assert_eq!(delta(c, counters_for_test()).0, 0, "in-flight odd tile publish must miss");
+    crate::phys::vram_tiles::test_end_publish();
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.2, d.3), (0, 1, 0), "tile epoch bump must invalidate");
+
+    // 9. Shadow publish (`pub_seq` bump) invalidates.
+    warm(fx.list);
+    crate::phys::vram_shadow::publish_for_test(fx.base + 0x5000, 0x1000);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.2, d.3), (0, 1, 0), "shadow pub_seq bump must invalidate");
+
+    // 10. Frame advance invalidates (advance past any census frame).
+    warm(fx.list);
+    crate::frame::test_advance();
+    if crate::frame::current() % crate::placement::DEFAULT_EVERY == 0 {
+        crate::frame::test_advance();
+    }
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d = delta(c, counters_for_test());
+    assert_eq!((d.0, d.2, d.3), (0, 1, 0), "frame advance must invalidate");
+
+    // 10b. Census frame (`frame % DEFAULT_EVERY == 0`) bypasses hooks memo so census never skips.
+    while crate::frame::current() % crate::placement::DEFAULT_EVERY != 0 {
+        crate::frame::test_advance();
+    }
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    crate::compute_hooks::run(fx.list as usize, true);
+    assert_eq!(delta(c, counters_for_test()).0, 0, "census frame must bypass hooks memo");
+    crate::frame::test_advance();
+
+    // 11. Pending compute pipeline bound in this frame disables hooks memo bypass.
+    warm(fx.list);
+    note_pending_frame(crate::frame::current());
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    assert_eq!(delta(c, counters_for_test()).0, 0, "pending frame must bypass hooks memo");
+    clear_pending_frame_for_test();
+
+    // 12. `reset_list` invalidates (even while TLS memo holds an `Arc<ListMeta>` clone!).
+    warm(fx.list);
+    roots::reset_list(fx.list);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    assert_eq!(delta(c, counters_for_test()).0, 0, "reset_list must invalidate");
+
+    // 13. `dispatch_hint::set_bound` invalidates hint memo directly.
+    roots::set_for(fx.list, true, 0, fx.tbase, true);
+    roots::note_compute_pipeline(fx.list, true);
+    warm(fx.list);
+    let prog = Prog { ok: true, root_uav: false, read_only: true, heap_reads: false, proof: None };
+    crate::dispatch_hint::set_bound(
+        fx.list as usize,
+        &(Info { class: Class::Roots, root_uav: false }, Arc::from("memo_v3_test_b"), prog),
+    );
+    let c = counters_for_test();
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    assert_eq!(delta(c, counters_for_test()).3, 0, "set_bound must invalidate hint memo");
+
+    // 14. `clear_list` invalidates.
+    warm(fx.list);
+    roots::clear_list(fx.list);
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    assert_eq!(delta(c, counters_for_test()).0, 0, "clear_list must invalidate");
+
+    force_for_test(None);
+}
+
+#[cfg(target_os = "linux")]
+fn pin_core(core: usize) {
+    // SAFETY: valid cpu_set_t for this thread on Linux.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(core, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+/// Run: `taskset -c 0 cargo test -p victory-gpu --lib --release -- --ignored --nocapture bench_hooks_memo_v3`
+#[test]
+#[ignore = "timing: pinned-core CPU bench for VICTORY_HOOKS_MEMO_V3 off vs on"]
+fn bench_hooks_memo_v3() {
+    let _serial = crate::test_serial::lock();
+    #[cfg(target_os = "linux")]
+    pin_core(0);
+    let fx = Fixture::new(201);
+    crate::phys::vram_shadow::publish_for_test(fx.base + 0x6000, 0x1000);
+    let iters = 200_000u64;
+
+    let bench = |name: &str, f: &mut dyn FnMut()| {
+        let mut ns = [0.0f64; 2];
+        for round in 0..6 {
+            for side in [round % 2, 1 - round % 2] {
+                let on = side == 1;
+                force_for_test(Some(on));
+                clear_caches_for_test();
+                for _ in 0..4_000 { f(); }
+                let t0 = Instant::now();
+                for _ in 0..iters { f(); }
+                ns[side] += t0.elapsed().as_nanos() as f64 / iters as f64;
+            }
+        }
+        let (off, on) = (ns[0] / 6.0, ns[1] / 6.0);
+        let pct = (on - off) / off * 100.0;
+        println!("{name:42}: off {off:7.1} ns | v3 {on:7.1} ns ({pct:+5.1}%)");
+    };
+
+    bench("compute_hooks::run(true)", &mut || {
+        crate::compute_hooks::run(fx.list as usize, true);
+    });
+    bench("compute_hooks::run(false)", &mut || {
+        crate::compute_hooks::run(fx.list as usize, false);
+    });
+    bench("dispatch_hint::hint_v2(Some)", &mut || {
+        std::hint::black_box(crate::dispatch_hint::hint_v2(fx.list as usize, Some(fx.base), false));
+    });
+    bench("dispatch_hint::hint_run_v2(4)", &mut || {
+        let mut out = smallvec::SmallVec::new();
+        crate::dispatch_hint::hint_run_v2(fx.list as usize, fx.base, 16, 4, &mut out);
+        std::hint::black_box(out);
+    });
+    bench("compute_hooks::run + hint_v2(Some)", &mut || {
+        crate::compute_hooks::run(fx.list as usize, false);
+        std::hint::black_box(crate::dispatch_hint::hint_v2(fx.list as usize, Some(fx.base), false));
+    });
+    bench("roots::flush_if_dirty(true, clean)", &mut || {
+        std::hint::black_box(roots::flush_if_dirty(fx.list, true));
+    });
+
+    force_for_test(None);
+}

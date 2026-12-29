@@ -51,9 +51,11 @@ pub(crate) enum Root {
     Constants = 2,
 }
 
+static NEXT_META_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-list published slice metadata shared by `Arc` so `write_and_record` can update
 /// `offsets`, `heap_dev` and slice history without re-locking `SHARD`.
-pub(super) struct ListMeta {
+pub(in crate::list) struct ListMeta {
     /// `0` = `None`, `offset + 1` = `Some(offset)` (lossless for all `u32` values).
     offsets: [AtomicU64; 2],
     pub(super) clean: [std::sync::atomic::AtomicBool; 2],
@@ -64,6 +66,12 @@ pub(super) struct ListMeta {
     /// The device address of that heap when each bind point's slice was written (`sampler_heap::moved`).
     pub(super) sampler_dev: [AtomicU64; 2],
     pub(super) history: super::carry::History,
+    pub(in crate::list) meta_id: u64,
+    pub(in crate::list) pipeline_ver: AtomicU64,
+    pub(in crate::list) root_ver: AtomicU64,
+    pub(in crate::list) const_ver: AtomicU64,
+    pub(in crate::list) compute_ready: std::sync::atomic::AtomicBool,
+    reset_flag: std::sync::atomic::AtomicBool,
 }
 
 impl ListMeta {
@@ -76,45 +84,52 @@ impl ListMeta {
             samplers: AtomicU64::new(0),
             sampler_dev: [AtomicU64::new(0), AtomicU64::new(0)],
             history: super::carry::History::new(),
+            meta_id: NEXT_META_ID.fetch_add(1, Ordering::Relaxed),
+            pipeline_ver: AtomicU64::new(0),
+            root_ver: AtomicU64::new(0),
+            const_ver: AtomicU64::new(0),
+            compute_ready: std::sync::atomic::AtomicBool::new(false),
+            reset_flag: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     #[inline]
-    pub(super) fn offset(&self, w: usize) -> Option<u32> {
-        let v = self.offsets[w].load(Ordering::Relaxed);
-        (v != 0).then(|| (v - 1) as u32)
+    pub(in crate::list) fn memo_token(&self) -> crate::list::hooks_memo_v3::MemoToken {
+        crate::list::hooks_memo_v3::MemoToken {
+            meta_id: self.meta_id,
+            pipeline_ver: self.pipeline_ver.load(Ordering::Acquire),
+            root_ver: self.root_ver.load(Ordering::Acquire),
+            compute_ready: self.compute_ready.load(Ordering::Acquire),
+        }
+    }
+    #[inline] pub(super) fn bump_root_ver(&self) { self.root_ver.fetch_add(1, Ordering::Release); }
+    #[inline] pub(super) fn bump_const_ver(&self) { self.const_ver.fetch_add(1, Ordering::Release); }
+    #[inline] pub(super) fn is_reset(&self) -> bool { self.reset_flag.load(Ordering::Acquire) }
+    #[inline]
+    pub(super) fn set_compute_pipeline(&self, ready: bool) {
+        self.reset_flag.store(false, Ordering::Release);
+        self.compute_ready.store(ready, Ordering::Release);
+        self.pipeline_ver.fetch_add(1, Ordering::Release);
+    }
+    #[inline]
+    pub(super) fn mark_reset(&self) {
+        self.reset_flag.store(true, Ordering::Release);
+        self.compute_ready.store(false, Ordering::Release);
+        self.pipeline_ver.fetch_add(1, Ordering::Release);
+        self.root_ver.fetch_add(1, Ordering::Release);
     }
 
-    #[inline]
-    pub(super) fn set_offset(&self, w: usize, at: u32) {
-        self.offsets[w].store(u64::from(at) + 1, Ordering::Relaxed);
+    #[inline] pub(super) fn offset(&self, w: usize) -> Option<u32> {
+        let v = self.offsets[w].load(Ordering::Relaxed); (v != 0).then(|| (v - 1) as u32)
     }
-
-    #[inline]
-    pub(super) fn clear_offset(&self, w: usize) {
-        self.clean[w].store(false, Ordering::Release);
-        self.offsets[w].store(0, Ordering::Relaxed);
+    #[inline] pub(super) fn set_offset(&self, w: usize, at: u32) { self.offsets[w].store(u64::from(at) + 1, Ordering::Relaxed); }
+    #[inline] pub(super) fn clear_offset(&self, w: usize) {
+        self.clean[w].store(false, Ordering::Release); self.offsets[w].store(0, Ordering::Relaxed);
     }
-
-    #[inline]
-    pub(super) fn heap_dev(&self, w: usize) -> u64 {
-        self.heap_dev[w].load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub(super) fn set_heap_dev(&self, w: usize, dev: u64) {
-        self.heap_dev[w].store(dev, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub(super) fn samplers(&self) -> u64 {
-        self.samplers.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub(super) fn set_samplers(&self, heap: u64) {
-        self.samplers.store(heap, Ordering::Relaxed);
-    }
+    #[inline] pub(super) fn heap_dev(&self, w: usize) -> u64 { self.heap_dev[w].load(Ordering::Relaxed) }
+    #[inline] pub(super) fn set_heap_dev(&self, w: usize, dev: u64) { self.heap_dev[w].store(dev, Ordering::Relaxed); }
+    #[inline] pub(super) fn samplers(&self) -> u64 { self.samplers.load(Ordering::Relaxed) }
+    #[inline] pub(super) fn set_samplers(&self, heap: u64) { self.samplers.store(heap, Ordering::Relaxed); }
 
     pub(super) fn reset(&self) {
         self.samplers.store(0, Ordering::Relaxed);
@@ -154,6 +169,7 @@ impl Drop for ListRoots {
     fn drop(&mut self) {
         // A thread may retain the metadata after Reset or Release, even at a recycled id.
         (0..2).for_each(|w| self.meta.clear_offset(w));
+        self.meta.mark_reset();
     }
 }
 
