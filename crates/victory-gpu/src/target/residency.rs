@@ -88,16 +88,31 @@ pub fn mark_wanted(slot: u32) {
 /// Atomically drains every wanted slot index set since the last drain.
 pub fn drain_wanted() -> Vec<u32> {
     let mut out = Vec::new();
-    for (w, cell) in WANTED.iter().enumerate() {
-        if cell.load(Ordering::Relaxed) == 0 {
-            continue;
-        }
-        let mut bits = cell.swap(0, Ordering::AcqRel);
+    let mut drain_word = |w: usize| {
+        let mut bits = WANTED[w].swap(0, Ordering::AcqRel);
         let base = (w as u32) * 64;
         while bits != 0 {
-            let tz = bits.trailing_zeros();
-            out.push(base + tz);
+            out.push(base + bits.trailing_zeros());
             bits &= bits - 1;
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `WANTED` is a static `[AtomicU64; BITMAP_WORDS]`; on x86-64 aligned 64-bit loads are
+    // atomic and `drain_word` uses `swap(0, AcqRel)` on each reported index so no bit is lost.
+    if victory_blood::placed_fast::enabled()
+        && unsafe {
+            victory_blood::placed_fast::find_nz_u64_collect_raw(
+                WANTED.as_ptr().cast::<u64>(),
+                BITMAP_WORDS,
+                &mut drain_word,
+            )
+        }
+    {
+        return out;
+    }
+    for (w, cell) in WANTED.iter().enumerate() {
+        if cell.load(Ordering::Relaxed) != 0 {
+            drain_word(w);
         }
     }
     out

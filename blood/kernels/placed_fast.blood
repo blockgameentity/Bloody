@@ -1,0 +1,877 @@
+/// Zero-trap, 100%-safe AVX2/BMI1/BMI2 Blood kernels for W6-17 (`victory-gpu::target`
+/// and `victory-gpu::list::heap_scan` hot loops):
+/// - `victory_blood_pf_heap_scan_32_avx2`: 4-slot-per-iter `u64x4` descriptor-heap scanner.
+/// - `victory_blood_pf_heap_scan_32_masked`: masked 32-byte descriptor-heap scanner with
+///   1-cycle 64-slot transient-word skip, unmasked SIMD fast path, and `tzcnt`/`blsr` partial walk.
+/// - `victory_blood_pf_merge_ranges`: O(N) sorted-check + 2-pass 11-bit LSD radix sort + coalesce.
+/// - `victory_blood_pf_subtract_ranges`: sorted disjoint half-open interval subtraction.
+/// - `victory_blood_pf_find_nz_u64`: 2x-unrolled AVX2 `u64x4` nonzero-word scanner (64 B/iter).
+/// - `victory_blood_pf_fill_page_bdas`: 2x-unrolled AVX2 `u64x4` 64 KiB page BDA table filler.
+/// - `victory_blood_pf_overlap_scan`: 4x-unrolled `(key, start, end)` bucket overlap scanner.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`,
+/// NO `std.Unsafe`, zero `ud2`, zero `__blood_trap*`, zero allocations.
+namespace kernels
+
+const PF_FAIL: u64 = 0xffff_ffff_ffff_ffff
+const PF_PAGE_BYTES: u64 = 65536
+const PF_RADIX_BUCKETS: u64 = 2048
+const PF_RADIX_MASK: u64 = 2047
+const PF_RADIX_MAX: u64 = 4194304 // 1 << 22 (covers all heap indices < 1 << 21)
+
+/// 16-byte emitted dirty/open descriptor job matching Rust `PfHeapJob`.
+@repr(C) @derive(Copy)
+pub struct PfHeapJob {
+    idx: u32
+    w0: u32
+    w1: u32
+    w2: u32
+}
+
+@inline(always) @overflow(wrap)
+fn pf_resolve_high4(heap: [u8], group_idx: u64, base_idx: u64) -> u64 {
+    let h_off = group_idx * 32
+    if heap.len() < 128 || h_off > heap.len() - 128 { return 0 }
+    let hw = heap[h_off..h_off + 128]
+    if (std.bytes.load_u32_le(hw, 96) | std.bytes.load_u32_le(hw, 100) | std.bytes.load_u32_le(hw, 104)) != 0 {
+        return base_idx + group_idx + 4
+    }
+    if (std.bytes.load_u32_le(hw, 64) | std.bytes.load_u32_le(hw, 68) | std.bytes.load_u32_le(hw, 72)) != 0 {
+        return base_idx + group_idx + 3
+    }
+    if (std.bytes.load_u32_le(hw, 32) | std.bytes.load_u32_le(hw, 36) | std.bytes.load_u32_le(hw, 40)) != 0 {
+        return base_idx + group_idx + 2
+    }
+    base_idx + group_idx + 1
+}
+
+@inline(always) @overflow(wrap)
+fn pf_emit_group4(
+    hw: [u8],
+    m0: u32,
+    m1: u32,
+    m2: u32,
+    m3: u32,
+    base_idx: u64,
+    group_idx: u64,
+    mut out_jobs: [PfHeapJob],
+    emitted_in: u64,
+) -> u64 {
+    if hw.len() < 128 { return (emitted_in << 3) | 1 }
+    let emitted = emitted_in
+    let cap = out_jobs.len()
+    if (m0 & 0x1fff) != 0x0fff {
+        if emitted >= cap { return (emitted << 3) | 1 }
+        out_jobs[emitted] = PfHeapJob {
+            idx: (base_idx + group_idx).to_u32(),
+            w0: std.bytes.load_u32_le(hw, 0),
+            w1: std.bytes.load_u32_le(hw, 4),
+            w2: std.bytes.load_u32_le(hw, 8),
+        }
+        emitted += 1
+    }
+    if (m1 & 0x1fff) != 0x0fff {
+        if emitted >= cap { return (emitted << 3) | 3 }
+        out_jobs[emitted] = PfHeapJob {
+            idx: (base_idx + group_idx + 1).to_u32(),
+            w0: std.bytes.load_u32_le(hw, 32),
+            w1: std.bytes.load_u32_le(hw, 36),
+            w2: std.bytes.load_u32_le(hw, 40),
+        }
+        emitted += 1
+    }
+    if (m2 & 0x1fff) != 0x0fff {
+        if emitted >= cap { return (emitted << 3) | 5 }
+        out_jobs[emitted] = PfHeapJob {
+            idx: (base_idx + group_idx + 2).to_u32(),
+            w0: std.bytes.load_u32_le(hw, 64),
+            w1: std.bytes.load_u32_le(hw, 68),
+            w2: std.bytes.load_u32_le(hw, 72),
+        }
+        emitted += 1
+    }
+    if (m3 & 0x1fff) != 0x0fff {
+        if emitted >= cap { return (emitted << 3) | 7 }
+        out_jobs[emitted] = PfHeapJob {
+            idx: (base_idx + group_idx + 3).to_u32(),
+            w0: std.bytes.load_u32_le(hw, 96),
+            w1: std.bytes.load_u32_le(hw, 100),
+            w2: std.bytes.load_u32_le(hw, 104),
+        }
+        emitted += 1
+    }
+    emitted << 3
+}
+
+/// 4-slot-per-iter `u64x4` descriptor-heap scanner (unmasked `step == 32`).
+/// Tracks 1-based `high` and emits dirty/open `PfHeapJob`s.
+@c_fn("victory_blood_pf_heap_scan_32_avx2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pf_heap_scan_32_avx2(
+    heap: [u8],
+    seen: [u8],
+    base_idx: u64,
+    count: u64,
+    mut out_jobs: [PfHeapJob],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 3 {
+        return 2
+    }
+    if count == 0 {
+        out_meta[0] = 0
+        out_meta[1] = 0
+        out_meta[2] = 0
+        return 0
+    }
+    if count > 0x07ff_ffff || heap.len() < count * 32 || seen.len() < count * 16 {
+        return 2
+    }
+    let h_slice = heap[0..count * 32]
+    let s_slice = seen[0..count * 16]
+
+    let zero4 = std.simd.u64x4.splat(0u64)
+    let low32_mask = std.simd.u64x4.splat(0x0000_0000_ffff_ffffu64)
+    let state_mask = std.simd.u64x4.splat(0x0000_00ff_0000_0000u64)
+    let emitted: u64 = 0
+    let last_nz_plus1: u64 = 0
+    let i: u64 = 0
+
+    while i + 4 <= count {
+        let hw = h_slice[i * 32..i * 32 + 128]
+        let sw = s_slice[i * 16..i * 16 + 64]
+
+        let h0 = std.bytes.load_u64_le(hw, 0)
+        let h0_hi = std.bytes.load_u32_le(hw, 8).to_u64()
+        let h1 = std.bytes.load_u64_le(hw, 32)
+        let h1_hi = std.bytes.load_u32_le(hw, 40).to_u64()
+        let h2 = std.bytes.load_u64_le(hw, 64)
+        let h2_hi = std.bytes.load_u32_le(hw, 72).to_u64()
+        let h3 = std.bytes.load_u64_le(hw, 96)
+        let h3_hi = std.bytes.load_u32_le(hw, 104).to_u64()
+
+        let hv_lo = std.simd.u64x4.from_array([h0, h1, h2, h3])
+        let hv_hi = std.simd.u64x4.from_array([h0_hi, h1_hi, h2_hi, h3_hi])
+        let z_or = hv_lo | hv_hi
+        if std.simd.boolx4.any(z_or != zero4) {
+            last_nz_plus1 = i + 1
+        }
+
+        let s0_lo = std.bytes.load_u64_le(sw, 0)
+        let s0_hi = std.bytes.load_u64_le(sw, 8)
+        let s1_lo = std.bytes.load_u64_le(sw, 16)
+        let s1_hi = std.bytes.load_u64_le(sw, 24)
+        let s2_lo = std.bytes.load_u64_le(sw, 32)
+        let s2_hi = std.bytes.load_u64_le(sw, 40)
+        let s3_lo = std.bytes.load_u64_le(sw, 48)
+        let s3_hi = std.bytes.load_u64_le(sw, 56)
+
+        let sv_lo = std.simd.u64x4.from_array([s0_lo, s1_lo, s2_lo, s3_lo])
+        let sv_hi = std.simd.u64x4.from_array([s0_hi, s1_hi, s2_hi, s3_hi])
+        let open_hit = (sv_hi & state_mask) == zero4
+        let d_mask = std.simd.boolx4.bitmask((hv_lo != sv_lo) | (hv_hi != (sv_hi & low32_mask)) | open_hit)
+        if d_mask != 0 {
+            let m0 = if (d_mask & 1) != 0 { 0u32 } else { 0x0fffu32 }
+            let m1 = if (d_mask & 2) != 0 { 0u32 } else { 0x0fffu32 }
+            let m2 = if (d_mask & 4) != 0 { 0u32 } else { 0x0fffu32 }
+            let m3 = if (d_mask & 8) != 0 { 0u32 } else { 0x0fffu32 }
+            let res = pf_emit_group4(hw, m0, m1, m2, m3, base_idx, i, mut out_jobs, emitted)
+            emitted = res >> 3
+            if (res & 1) != 0 {
+                let high = if last_nz_plus1 != 0 {
+                    pf_resolve_high4(h_slice, last_nz_plus1 - 1, base_idx)
+                } else {
+                    0
+                }
+                out_meta[0] = emitted
+                out_meta[1] = high
+                out_meta[2] = i + ((res >> 1) & 3)
+                return 1
+            }
+        }
+        i += 4
+    }
+
+    let high = if last_nz_plus1 != 0 {
+        pf_resolve_high4(h_slice, last_nz_plus1 - 1, base_idx)
+    } else {
+        0
+    }
+
+    while i < count {
+        let hw = h_slice[i * 32..i * 32 + 16]
+        let sw = s_slice[i * 16..i * 16 + 16]
+        let w0 = std.bytes.load_u32_le(hw, 0)
+        let w1 = std.bytes.load_u32_le(hw, 4)
+        let w2 = std.bytes.load_u32_le(hw, 8)
+        if (w0 | w1 | w2) != 0 {
+            high = base_idx + i + 1
+        }
+        let t0 = std.bytes.load_u32_le(sw, 0)
+        let t1 = std.bytes.load_u32_le(sw, 4)
+        let t2 = std.bytes.load_u32_le(sw, 8)
+        let st = sw[12]
+        if w0 != t0 || w1 != t1 || w2 != t2 || st == 0 {
+            if emitted >= out_jobs.len() {
+                out_meta[0] = emitted
+                out_meta[1] = high
+                out_meta[2] = i
+                return 1
+            }
+            out_jobs[emitted] = PfHeapJob { idx: (base_idx + i).to_u32(), w0, w1, w2 }
+            emitted += 1
+        }
+        i += 1
+    }
+
+    out_meta[0] = emitted
+    out_meta[1] = high
+    out_meta[2] = count
+    0
+}
+
+/// Scans `count` 32-byte descriptor slots starting at `base_idx` against `seen`
+/// while skipping slots whose bit is set in `skip_bits`.
+/// Handles full-skipped 64-slot words (1-cycle skip), unmasked 64-slot words
+/// (4-slot SIMD fast path), and partial words (`tzcnt`/`blsr` over unset bits)
+/// in a single FFI call.
+///
+/// Note: `out_meta = [emitted, high, next_slot_offset]`.
+/// Returns `0` when finished, `1` if `out_jobs` filled (resume from `next_slot_offset`),
+/// `2` on invalid slice lengths.
+@c_fn("victory_blood_pf_heap_scan_32_masked", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pf_heap_scan_32_masked(
+    heap: [u8],
+    seen: [u8],
+    skip_bits: [u64],
+    base_idx: u64,
+    count: u64,
+    mut out_jobs: [PfHeapJob],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 3 {
+        return 2
+    }
+    if count == 0 {
+        out_meta[0] = 0
+        out_meta[1] = 0
+        out_meta[2] = 0
+        return 0
+    }
+    if count > 0x07ff_ffff || heap.len() < count * 32 || seen.len() < count * 16 {
+        return 2
+    }
+    let h_slice = heap[0..count * 32]
+    let s_slice = seen[0..count * 16]
+    let cap = out_jobs.len()
+    let skip_len = skip_bits.len()
+    let mask12 = std.simd.u8x16.from_array([
+        0xffu8, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff,
+        0, 0, 0, 0,
+    ])
+    let zero16 = std.simd.u8x16.splat(0u8)
+
+    let emitted: u64 = 0
+    let high: u64 = 0
+    let rel: u64 = 0
+
+    while rel < count {
+        let idx = base_idx + rel
+        let word_idx = idx >> 6
+        let bit = (idx & 63).to_u32()
+        let take_rem = 64 - bit.to_u64()
+        let take = if take_rem < (count - rel) { take_rem } else { count - rel }
+        let mask = if take == 64 {
+            0xffff_ffff_ffff_ffffu64
+        } else {
+            ((1u64 << take.to_u32()) - 1u64) << bit
+        }
+        let raw_w = if word_idx < skip_len { skip_bits[word_idx] } else { 0u64 }
+        let w = raw_w & mask
+
+        if w == mask {
+            rel += take
+            continue
+        }
+
+        if w == 0 {
+            let end_rel = rel + take
+            let local_nz_plus1: u64 = 0
+            while rel + 4 <= end_rel {
+                let h_off4 = rel * 32
+                let s_off4 = rel * 16
+                if h_slice.len() < 128 || s_slice.len() < 64 || h_off4 > h_slice.len() - 128 || s_off4 > s_slice.len() - 64 { break }
+                let hw = h_slice[h_off4..h_off4 + 128]
+                let sw = s_slice[s_off4..s_off4 + 64]
+
+                let h0 = std.simd.u8x16.load(hw, 0) & mask12
+                let h1 = std.simd.u8x16.load(hw, 32) & mask12
+                let h2 = std.simd.u8x16.load(hw, 64) & mask12
+                let h3 = std.simd.u8x16.load(hw, 96) & mask12
+
+                let s0 = std.simd.u8x16.load(sw, 0)
+                let s1 = std.simd.u8x16.load(sw, 16)
+                let s2 = std.simd.u8x16.load(sw, 32)
+                let s3 = std.simd.u8x16.load(sw, 48)
+
+                let any_nz = (h0 | h1) | (h2 | h3)
+                if std.simd.boolx16.bitmask(any_nz == zero16) != 0xffff {
+                    local_nz_plus1 = rel + 1
+                }
+
+                let m0 = std.simd.boolx16.bitmask(h0 == s0)
+                let m1 = std.simd.boolx16.bitmask(h1 == s1)
+                let m2 = std.simd.boolx16.bitmask(h2 == s2)
+                let m3 = std.simd.boolx16.bitmask(h3 == s3)
+                let diff = ((m0 ^ 0x0fff) | (m1 ^ 0x0fff) | (m2 ^ 0x0fff) | (m3 ^ 0x0fff)) & 0x1fff
+                if diff != 0 {
+                    let res = pf_emit_group4(hw, m0, m1, m2, m3, base_idx, rel, mut out_jobs, emitted)
+                    emitted = res >> 3
+                    if (res & 1) != 0 {
+                        if local_nz_plus1 != 0 {
+                            let h2_val = pf_resolve_high4(h_slice, local_nz_plus1 - 1, base_idx)
+                            if h2_val > high { high = h2_val }
+                        }
+                        out_meta[0] = emitted
+                        out_meta[1] = high
+                        out_meta[2] = rel + ((res >> 1) & 3)
+                        return 1
+                    }
+                }
+                rel += 4
+            }
+            if local_nz_plus1 != 0 {
+                let h2_val = pf_resolve_high4(h_slice, local_nz_plus1 - 1, base_idx)
+                if h2_val > high { high = h2_val }
+            }
+            while rel < end_rel {
+                let h_off1 = rel * 32
+                let s_off1 = rel * 16
+                if h_slice.len() < 16 || s_slice.len() < 16 || h_off1 > h_slice.len() - 16 || s_off1 > s_slice.len() - 16 { break }
+                let hw = h_slice[h_off1..h_off1 + 16]
+                let sw = s_slice[s_off1..s_off1 + 16]
+                let w0 = std.bytes.load_u32_le(hw, 0)
+                let w1 = std.bytes.load_u32_le(hw, 4)
+                let w2 = std.bytes.load_u32_le(hw, 8)
+                if (w0 | w1 | w2) != 0 {
+                    high = base_idx + rel + 1
+                }
+                let t0 = std.bytes.load_u32_le(sw, 0)
+                let t1 = std.bytes.load_u32_le(sw, 4)
+                let t2 = std.bytes.load_u32_le(sw, 8)
+                let st = sw[12]
+                if w0 != t0 || w1 != t1 || w2 != t2 || st == 0 {
+                    if emitted >= cap {
+                        out_meta[0] = emitted
+                        out_meta[1] = high
+                        out_meta[2] = rel
+                        return 1
+                    }
+                    out_jobs[emitted] = PfHeapJob { idx: (base_idx + rel).to_u32(), w0, w1, w2 }
+                    emitted += 1
+                }
+                rel += 1
+            }
+            continue
+        }
+
+        // Partial word: walk only the UNSET (active) bits using tzcnt + blsr.
+        let active = mask ^ w
+        while active != 0 {
+            let b = active.trailing_zeros()
+            let cur_rel = rel + (b - bit.to_u64())
+            if cur_rel >= count { break }
+            let h_off = cur_rel * 32
+            let s_off = cur_rel * 16
+            if h_slice.len() < 16 || s_slice.len() < 16 || h_off > h_slice.len() - 16 || s_off > s_slice.len() - 16 { break }
+            let hw = h_slice[h_off..h_off + 16]
+            let sw = s_slice[s_off..s_off + 16]
+            let w0 = std.bytes.load_u32_le(hw, 0)
+            let w1 = std.bytes.load_u32_le(hw, 4)
+            let w2 = std.bytes.load_u32_le(hw, 8)
+            if (w0 | w1 | w2) != 0 {
+                let h_val = base_idx + cur_rel + 1
+                if h_val > high { high = h_val }
+            }
+            let t0 = std.bytes.load_u32_le(sw, 0)
+            let t1 = std.bytes.load_u32_le(sw, 4)
+            let t2 = std.bytes.load_u32_le(sw, 8)
+            let st = sw[12]
+            if w0 != t0 || w1 != t1 || w2 != t2 || st == 0 {
+                if emitted >= cap {
+                    out_meta[0] = emitted
+                    out_meta[1] = high
+                    out_meta[2] = cur_rel
+                    return 1
+                }
+                out_jobs[emitted] = PfHeapJob { idx: (base_idx + cur_rel).to_u32(), w0, w1, w2 }
+                emitted += 1
+            }
+            active &= active - 1
+        }
+        rel += take
+    }
+
+    out_meta[0] = emitted
+    out_meta[1] = high
+    out_meta[2] = count
+    0
+}
+
+/// Coalesces interleaved `[lo, hi]` half-open intervals in `in_pairs` (len >= 2 * count).
+/// Uses O(N) single-pass coalesce when already sorted; otherwise performs a 2-pass 11-bit
+/// LSD radix sort on `lo` (valid for `lo < 1 << 22`, all heap slots) then linear coalesce.
+/// Returns merged interval count, or `u64::MAX` to request Rust fallback (`lo >= 1 << 22` or bad lens).
+@c_fn("victory_blood_pf_merge_ranges", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pf_merge_ranges(
+    in_pairs: [u64],
+    count: u64,
+    mut scratch: [u64],
+    mut counts: [u32],
+    mut out: [u64],
+) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    let need = count * 2
+    if count > 0x0fff_ffff || in_pairs.len() < need || out.len() < need {
+        return PF_FAIL
+    }
+    let in_s = in_pairs[0..need]
+    let out_len = out.len()
+
+    let kept: u64 = 0
+    let sorted = true
+    let prev_lo: u64 = 0
+    let max_lo: u64 = 0
+    let i: u64 = 0
+    while i < count {
+        let idx = i * 2
+        if idx + 1 >= need { break }
+        let lo = in_s[idx]
+        let hi = in_s[idx + 1]
+        if lo < hi {
+            if kept != 0 && lo < prev_lo {
+                sorted = false
+            }
+            if lo > max_lo {
+                max_lo = lo
+            }
+            prev_lo = lo
+            let k_idx = kept * 2
+            if k_idx + 1 >= out_len { return PF_FAIL }
+            out[k_idx] = lo
+            out[k_idx + 1] = hi
+            kept += 1
+        }
+        i += 1
+    }
+
+    if kept <= 1 {
+        return kept
+    }
+
+    let k_need = kept * 2
+    if k_need < 2 || k_need > out_len {
+        return PF_FAIL
+    }
+
+    if !sorted {
+        let scr_len = scratch.len()
+        let cnt_len = counts.len()
+        if max_lo >= PF_RADIX_MAX || scr_len < k_need || cnt_len < PF_RADIX_BUCKETS {
+            return PF_FAIL
+        }
+        let b: u64 = 0
+        while b < PF_RADIX_BUCKETS {
+            if b >= cnt_len { return PF_FAIL }
+            counts[b] = 0u32
+            b += 1
+        }
+        i = 0
+        while i < kept {
+            let idx = i * 2
+            if idx >= out_len { break }
+            let bucket = out[idx] & PF_RADIX_MASK
+            if bucket >= cnt_len { return PF_FAIL }
+            counts[bucket] += 1u32
+            i += 1
+        }
+        let sum: u32 = 0u32
+        b = 0
+        while b < PF_RADIX_BUCKETS {
+            if b >= cnt_len { return PF_FAIL }
+            let c = counts[b]
+            counts[b] = sum
+            sum += c
+            b += 1
+        }
+        i = 0
+        while i < kept {
+            let idx = i * 2
+            if idx + 1 >= out_len { break }
+            let lo = out[idx]
+            let hi = out[idx + 1]
+            let bucket = lo & PF_RADIX_MASK
+            if bucket >= cnt_len { return PF_FAIL }
+            let dst = counts[bucket].to_u64()
+            counts[bucket] = (dst + 1).to_u32()
+            let d_idx = dst * 2
+            if d_idx + 1 < scr_len {
+                scratch[d_idx] = lo
+                scratch[d_idx + 1] = hi
+            }
+            i += 1
+        }
+
+        if max_lo >= PF_RADIX_BUCKETS {
+            b = 0
+            while b < PF_RADIX_BUCKETS {
+                if b >= cnt_len { return PF_FAIL }
+                counts[b] = 0u32
+                b += 1
+            }
+            i = 0
+            while i < kept {
+                let idx = i * 2
+                if idx >= scr_len { break }
+                let bucket = (scratch[idx] >> 11) & PF_RADIX_MASK
+                if bucket >= cnt_len { return PF_FAIL }
+                counts[bucket] += 1u32
+                i += 1
+            }
+            sum = 0u32
+            b = 0
+            while b < PF_RADIX_BUCKETS {
+                if b >= cnt_len { return PF_FAIL }
+                let c = counts[b]
+                counts[b] = sum
+                sum += c
+                b += 1
+            }
+            i = 0
+            while i < kept {
+                let idx = i * 2
+                if idx + 1 >= scr_len { break }
+                let lo = scratch[idx]
+                let hi = scratch[idx + 1]
+                let bucket = (lo >> 11) & PF_RADIX_MASK
+                if bucket >= cnt_len { return PF_FAIL }
+                let dst = counts[bucket].to_u64()
+                counts[bucket] = (dst + 1).to_u32()
+                let d_idx = dst * 2
+                if d_idx + 1 < out_len {
+                    out[d_idx] = lo
+                    out[d_idx + 1] = hi
+                }
+                i += 1
+            }
+        } else {
+            let j: u64 = 0
+            while j < k_need {
+                if j >= out_len || j >= scr_len { break }
+                out[j] = scratch[j]
+                j += 1
+            }
+        }
+    }
+
+    let w: u64 = 0
+    if out_len < 2 { return PF_FAIL }
+    let cur_lo = out[0]
+    let cur_hi = out[1]
+    i = 1
+    while i < kept {
+        let idx = i * 2
+        if idx + 1 >= out_len { break }
+        let lo = out[idx]
+        let hi = out[idx + 1]
+        if lo <= cur_hi {
+            if hi > cur_hi { cur_hi = hi }
+        } else {
+            let w_idx = w * 2
+            if w_idx + 1 >= out_len { return PF_FAIL }
+            out[w_idx] = cur_lo
+            out[w_idx + 1] = cur_hi
+            w += 1
+            cur_lo = lo
+            cur_hi = hi
+        }
+        i += 1
+    }
+    let w_idx = w * 2
+    if w_idx + 1 >= out_len { return PF_FAIL }
+    out[w_idx] = cur_lo
+    out[w_idx + 1] = cur_hi
+    w + 1
+}
+
+/// Subtracts sorted disjoint half-open intervals `cut` from sorted disjoint `from`.
+/// All slices hold interleaved `[lo, hi]` pairs. Returns output interval count,
+/// or `u64::MAX` if `out` is too short or slice lengths are invalid.
+@c_fn("victory_blood_pf_subtract_ranges", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pf_subtract_ranges(
+    from_pairs: [u64],
+    from_count: u64,
+    cut_pairs: [u64],
+    cut_count: u64,
+    mut out: [u64],
+) -> u64 {
+    if from_count == 0 {
+        return 0
+    }
+    if from_count > 0x0fff_ffff || cut_count > 0x0fff_ffff
+        || from_pairs.len() < from_count * 2
+        || cut_pairs.len() < cut_count * 2
+    {
+        return PF_FAIL
+    }
+    let out_cap = out.len() >> 1
+    let ci: u64 = 0
+    let emitted: u64 = 0
+    let fi: u64 = 0
+    while fi < from_count {
+        let lo = from_pairs[fi * 2]
+        let hi = from_pairs[fi * 2 + 1]
+        while ci < cut_count && cut_pairs[ci * 2 + 1] <= lo {
+            ci += 1
+        }
+        let k = ci
+        while k < cut_count {
+            let c_lo = cut_pairs[k * 2]
+            let c_hi = cut_pairs[k * 2 + 1]
+            if c_lo >= hi {
+                break
+            }
+            if c_lo > lo {
+                if emitted >= out_cap { return PF_FAIL }
+                out[emitted * 2] = lo
+                out[emitted * 2 + 1] = c_lo
+                emitted += 1
+            }
+            if c_hi > lo { lo = c_hi }
+            if lo >= hi {
+                break
+            }
+            k += 1
+        }
+        if lo < hi {
+            if emitted >= out_cap { return PF_FAIL }
+            out[emitted * 2] = lo
+            out[emitted * 2 + 1] = hi
+            emitted += 1
+        }
+        fi += 1
+    }
+    emitted
+}
+
+/// 2x-unrolled AVX2 `u64x4` nonzero-word scanner (64 bytes/iter) for `residency::drain_wanted`.
+/// Writes indices of all nonzero `u64` words into `out_idx`.
+/// Returns number of emitted indices, or `u64::MAX` if `out_idx` overflows.
+@c_fn("victory_blood_pf_find_nz_u64", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pf_find_nz_u64(
+    words: [u64],
+    mut out_idx: [u32],
+) -> u64 {
+    let n = words.len()
+    let cap = out_idx.len()
+    let zero4 = std.simd.u64x4.splat(0u64)
+    let emitted: u64 = 0
+    let i: u64 = 0
+
+    while i + 8 <= n {
+        let v0 = std.simd.u64x4.load_slice(words, i)
+        let v1 = std.simd.u64x4.load_slice(words, i + 4)
+        let any = v0 | v1
+        if std.simd.boolx4.any(any != zero4) {
+            let m0 = std.simd.boolx4.bitmask(v0 != zero4).to_u64()
+            while m0 != 0 {
+                let lane = m0.trailing_zeros()
+                if emitted >= cap { return PF_FAIL }
+                out_idx[emitted] = (i + lane).to_u32()
+                emitted += 1
+                m0 &= m0 - 1
+            }
+            let m1 = std.simd.boolx4.bitmask(v1 != zero4).to_u64()
+            while m1 != 0 {
+                let lane = m1.trailing_zeros()
+                if emitted >= cap { return PF_FAIL }
+                out_idx[emitted] = (i + 4 + lane).to_u32()
+                emitted += 1
+                m1 &= m1 - 1
+            }
+        }
+        i += 8
+    }
+    while i + 4 <= n {
+        let v = std.simd.u64x4.load_slice(words, i)
+        let m = std.simd.boolx4.bitmask(v != zero4).to_u64()
+        while m != 0 {
+            let lane = m.trailing_zeros()
+            if emitted >= cap { return PF_FAIL }
+            out_idx[emitted] = (i + lane).to_u32()
+            emitted += 1
+            m &= m - 1
+        }
+        i += 4
+    }
+    while i < n {
+        if words[i] != 0u64 {
+            if emitted >= cap { return PF_FAIL }
+            out_idx[emitted] = i.to_u32()
+            emitted += 1
+        }
+        i += 1
+    }
+    emitted
+}
+
+/// 2x-unrolled AVX2 `u64x4` linear 64 KiB page BDA filler for `gpu_detile::source::resolve_scattered_pages`.
+/// Writes `out[i] = base + i * 65536` for `0..count`. Returns `1` on success, `0` on short `out`.
+@c_fn("victory_blood_pf_fill_page_bdas", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pf_fill_page_bdas(
+    base: u64,
+    count: u64,
+    mut out: [u64],
+) -> u32 {
+    if out.len() < count {
+        return 0u32
+    }
+    let step4 = std.simd.u64x4.splat(PF_PAGE_BYTES * 4)
+    let step8 = std.simd.u64x4.splat(PF_PAGE_BYTES * 8)
+    let v0 = std.simd.u64x4.from_array([
+        base,
+        base + PF_PAGE_BYTES,
+        base + PF_PAGE_BYTES * 2,
+        base + PF_PAGE_BYTES * 3,
+    ])
+    let v1 = v0 + step4
+    let i: u64 = 0
+    while i + 8 <= count {
+        std.simd.u64x4.store_slice(v0, mut out, i)
+        std.simd.u64x4.store_slice(v1, mut out, i + 4)
+        v0 = v0 + step8
+        v1 = v1 + step8
+        i += 8
+    }
+    while i + 4 <= count {
+        std.simd.u64x4.store_slice(v0, mut out, i)
+        v0 = v0 + step4
+        i += 4
+    }
+    let cur = base + i * PF_PAGE_BYTES
+    while i < count {
+        out[i] = cur
+        cur += PF_PAGE_BYTES
+        i += 1
+    }
+    1u32
+}
+
+/// 4x-unrolled `(key, start, end)` bucket overlap scanner for `target/made.rs::overlapping_made`.
+/// `entries` stores interleaved triples `[key, start, end, ...]` (len >= 3 * count).
+/// Writes matching `key`s where `start < q_end && q_start < end` into `out_keys`.
+/// Returns match count, or `u64::MAX` on overflow / invalid slice lengths.
+@c_fn("victory_blood_pf_overlap_scan", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_pf_overlap_scan(
+    entries: [u64],
+    count: u64,
+    q_start: u64,
+    q_end: u64,
+    mut out_keys: [u64],
+) -> u64 {
+    if count == 0 || q_end <= q_start {
+        return 0
+    }
+    if count > 0x0aaa_aaaa || entries.len() < count * 3 {
+        return PF_FAIL
+    }
+    let e_slice = entries[0..count * 3]
+    let cap = out_keys.len()
+    let emitted: u64 = 0
+    let i: u64 = 0
+
+    while i + 4 <= count {
+        let base = i * 3
+        let s0 = e_slice[base + 1]
+        let e0 = e_slice[base + 2]
+        let s1 = e_slice[base + 4]
+        let e1 = e_slice[base + 5]
+        let s2 = e_slice[base + 7]
+        let e2 = e_slice[base + 8]
+        let s3 = e_slice[base + 10]
+        let e3 = e_slice[base + 11]
+
+        let h0 = s0 < q_end && q_start < e0
+        let h1 = s1 < q_end && q_start < e1
+        let h2 = s2 < q_end && q_start < e2
+        let h3 = s3 < q_end && q_start < e3
+
+        if h0 || h1 || h2 || h3 {
+            if h0 {
+                if emitted >= cap { return PF_FAIL }
+                out_keys[emitted] = e_slice[base]
+                emitted += 1
+            }
+            if h1 {
+                if emitted >= cap { return PF_FAIL }
+                out_keys[emitted] = e_slice[base + 3]
+                emitted += 1
+            }
+            if h2 {
+                if emitted >= cap { return PF_FAIL }
+                out_keys[emitted] = e_slice[base + 6]
+                emitted += 1
+            }
+            if h3 {
+                if emitted >= cap { return PF_FAIL }
+                out_keys[emitted] = e_slice[base + 9]
+                emitted += 1
+            }
+        }
+        i += 4
+    }
+    while i < count {
+        let base = i * 3
+        let s = e_slice[base + 1]
+        let e = e_slice[base + 2]
+        if s < q_end && q_start < e {
+            if emitted >= cap { return PF_FAIL }
+            out_keys[emitted] = e_slice[base]
+            emitted += 1
+        }
+        i += 1
+    }
+    emitted
+}
+
+extern service PlacedFastSyms {
+    @c_symbol("victory_blood_pf_heap_scan_32_avx2")
+    fn heap_scan_32_avx2() -> std.ffi.CFn<fn([u8], [u8], u64, u64, mut [PfHeapJob], mut [u64]) -> u32>
+    @c_symbol("victory_blood_pf_heap_scan_32_masked")
+    fn heap_scan_32_masked() -> std.ffi.CFn<fn([u8], [u8], [u64], u64, u64, mut [PfHeapJob], mut [u64]) -> u32>
+    @c_symbol("victory_blood_pf_merge_ranges")
+    fn merge_ranges() -> std.ffi.CFn<fn([u64], u64, mut [u64], mut [u32], mut [u64]) -> u64>
+    @c_symbol("victory_blood_pf_subtract_ranges")
+    fn subtract_ranges() -> std.ffi.CFn<fn([u64], u64, [u64], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_pf_find_nz_u64")
+    fn find_nz_u64() -> std.ffi.CFn<fn([u64], mut [u32]) -> u64>
+    @c_symbol("victory_blood_pf_fill_page_bdas")
+    fn fill_page_bdas() -> std.ffi.CFn<fn(u64, u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_pf_overlap_scan")
+    fn overlap_scan() -> std.ffi.CFn<fn([u64], u64, u64, u64, mut [u64]) -> u64>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_placed_fast_anchor")
+pub fn victory_blood_placed_fast_anchor() -> u64 needs { PlacedFastSyms } {
+    std.ffi.CFn.raw(PlacedFastSyms.heap_scan_32_avx2())
+        ^ std.ffi.CFn.raw(PlacedFastSyms.heap_scan_32_masked())
+        ^ std.ffi.CFn.raw(PlacedFastSyms.merge_ranges())
+        ^ std.ffi.CFn.raw(PlacedFastSyms.subtract_ranges())
+        ^ std.ffi.CFn.raw(PlacedFastSyms.find_nz_u64())
+        ^ std.ffi.CFn.raw(PlacedFastSyms.fill_page_bdas())
+        ^ std.ffi.CFn.raw(PlacedFastSyms.overlap_scan())
+}

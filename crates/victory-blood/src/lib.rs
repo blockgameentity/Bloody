@@ -60,6 +60,7 @@ pub mod taint_fast;
 pub mod stream_dsp;
 pub mod roots_flush_v2;
 pub mod vk_replay_v2;
+pub mod placed_fast;
 
 pub use tile_fast::tile_fast;
 

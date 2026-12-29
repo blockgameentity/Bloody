@@ -326,6 +326,9 @@ fn place_of(ptr: *const u8, desc: &ResourceDesc) -> Option<(u64, u64)> {
 }
 
 pub(super) fn hash_of(bytes: &[u8]) -> u64 {
+    if victory_blood::placed_fast::enabled() {
+        return super::content_hash::hash_slice(bytes);
+    }
     xxhash_rust::xxh3::xxh3_64(bytes)
 }
 

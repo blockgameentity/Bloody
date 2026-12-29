@@ -35,6 +35,9 @@ fn scan_pool() -> Option<&'static rayon::ThreadPool> {
 /// Normalizes half-open `[start, end)` descriptor index ranges by dropping
 /// empty ones, sorting, and coalescing overlapping or adjacent intervals.
 pub(super) fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() >= 256 && victory_blood::placed_fast::enabled() && victory_blood::placed_fast::merge_ranges_usize(&mut ranges) {
+        return ranges;
+    }
     ranges.retain(|&(start, end)| start < end);
     if ranges.len() <= 1 {
         return ranges;
@@ -236,18 +239,19 @@ fn scan_chunk_into<J>(
             high = high.max(scan_unmasked_into(seen, start, step, r_lo, r_hi, jobs, build_job));
         }
         if w != mask {
+            if step == 32 && end - cur >= 16 && victory_blood::placed_fast::enabled() && let Some(h) = unsafe {
+                let hb = std::slice::from_raw_parts((start + cur as u64 * 32) as *const u8, (end - cur) * 32);
+                let ss = std::slice::from_raw_parts(seen[cur..end].as_ptr().cast(), end - cur);
+                victory_blood::placed_fast::heap_scan_32_masked_into_raw(hb, ss, bits.as_ptr().cast(), bits.len(), cur, jobs, build_job)
+            } { high = high.max(h); cur = end; continue; }
             let mut addr = start + cur as u64 * step;
             for (i, &Seen(then, state)) in seen[cur..end].iter().enumerate() {
                 let idx = cur + i;
                 if (w >> (idx & 63)) & 1 == 0 {
                     // SAFETY: `idx` is within the readable descriptor range starting at `start`.
                     let words = unsafe { (addr as *const [u32; 3]).read_unaligned() };
-                    if (words[0] | words[1] | words[2]) != 0 {
-                        high = idx + 1;
-                    }
-                    if then != words || state == State::Open {
-                        jobs.push(build_job(idx, words));
-                    }
+                    if (words[0] | words[1] | words[2]) != 0 { high = idx + 1; }
+                    if then != words || state == State::Open { jobs.push(build_job(idx, words)); }
                 }
                 addr = addr.wrapping_add(step);
             }

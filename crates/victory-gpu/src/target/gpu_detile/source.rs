@@ -172,6 +172,34 @@ pub(super) fn resolve_scattered_pages<T>(
         };
         page_bdas.push(page_base);
         k += 1;
+        if k < num_pages {
+            let first_rem_va = base_page_va + (k as u64) * PAGE_BYTES;
+            if first_rem_va < covered_end_va {
+                let full_pages = ((covered_end_va - first_rem_va) / PAGE_BYTES) as usize;
+                let run = if covered_end_va >= end_va {
+                    num_pages - k
+                } else {
+                    full_pages.min(num_pages - k)
+                };
+                if run >= 16
+                    && victory_blood::placed_fast::enabled()
+                    && let Some(start_bda) = seg_bda.checked_add(first_rem_va - seg_va)
+                    && start_bda.checked_add(((run - 1) as u64).saturating_mul(PAGE_BYTES)).is_some()
+                {
+                    let old_len = page_bdas.len();
+                    page_bdas.resize(old_len + run, 0);
+                    if victory_blood::placed_fast::fill_page_bdas(
+                        start_bda,
+                        run,
+                        &mut page_bdas[old_len..old_len + run],
+                    ) {
+                        k += run;
+                    } else {
+                        page_bdas.truncate(old_len);
+                    }
+                }
+            }
+        }
         while k < num_pages {
             let next_va = base_page_va + (k as u64) * PAGE_BYTES;
             let next_seg_len = (end_va - next_va).min(PAGE_BYTES);
