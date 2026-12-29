@@ -112,6 +112,29 @@ pub(super) fn plan(
     })
 }
 
+/// The destination rectangle `(x, y, w, h)` in destination texels for a planned region,
+/// scaled by source/destination block dimensions and clamped to the destination mip size.
+pub(super) fn dst_rect(
+    from_format: i32,
+    to_format: i32,
+    boxed: [u32; 4],
+    at: (u32, u32),
+    dst_size: (u32, u32),
+) -> (u32, u32, u32, u32) {
+    let (sw, sh) = (boxed[2] - boxed[0], boxed[3] - boxed[1]);
+    let (dw, dh) = match (
+        victory_vulkan::footprint::block_size(handles::format(from_format)),
+        victory_vulkan::footprint::block_size(handles::format(to_format)),
+    ) {
+        (Some((sbx, sby, _)), Some((dbx, dby, _))) => (
+            sw.div_ceil(sbx as u32) * dbx as u32,
+            sh.div_ceil(sby as u32) * dby as u32,
+        ),
+        _ => (sw, sh),
+    };
+    (at.0, at.1, dw.min(dst_size.0.saturating_sub(at.0)), dh.min(dst_size.1.saturating_sub(at.1)))
+}
+
 /// Copies recorded by `(source format, destination format)`, and refusals by reason.
 static RECORDED: Mutex<Option<rustc_hash::FxHashMap<(i32, i32), u64>>> = Mutex::new(None);
 static TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -151,18 +174,7 @@ pub(super) fn record_with(
     copied::mark_copy_dst(to_key, dst_ptr as u64, dst_desc, "copy_placed_dst");
     drop(_held);
     let memory = (dst_ptr as u64, dst_ptr as u64 + crate::resource::texture_layout(dst_desc).map_or(0, |l| l.size));
-    let (sw, sh) = (boxed[2] - boxed[0], boxed[3] - boxed[1]);
-    let (dw, dh) = match (
-        victory_vulkan::footprint::block_size(handles::format(from.format)),
-        victory_vulkan::footprint::block_size(handles::format(to.format)),
-    ) {
-        (Some((sbx, sby, _)), Some((dbx, dby, _))) => (
-            sw.div_ceil(sbx as u32) * dbx as u32,
-            sh.div_ceil(sby as u32) * dby as u32,
-        ),
-        _ => (sw, sh),
-    };
-    let rect = (at.0, at.1, dw.min(subs.1.width.saturating_sub(at.0)), dh.min(subs.1.height.saturating_sub(at.1)));
+    let rect = dst_rect(from.format, to.format, boxed, at, (subs.1.width, subs.1.height));
     super::bake_witness::copied(list, to_key as This, memory, from_key as This, region.to_sub.0, rect);
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));

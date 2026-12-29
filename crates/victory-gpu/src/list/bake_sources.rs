@@ -180,11 +180,13 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool
     let mut bytes = UNREPORTED_BYTES;
     let mut gone = Vec::new();
     let mut old = 0;
+    let mut timed_out = false;
     for (i, s) in sources.iter().enumerate() {
         if !seen.insert(s.key) || (i >= AGAIN && !crate::target::is_dirty(s.key)) {
             continue;
         }
         if Instant::now() >= deadline {
+            timed_out = true;
             break;
         }
         // Held: a committed texture's key is its resource, and the title may release it meanwhile.
@@ -213,7 +215,7 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool
         let slots: Vec<(u64, [u32; 3])> = sources.iter().filter(|s| gone.contains(&s.key)).map(|s| (s.slot, s.words)).collect();
         restamp_slots(&slots, deadline).1
     };
-    (old, done)
+    (old, !timed_out && done)
 }
 
 /// Re-stamps source slots that still hold the stand-in (`+24 == 0`) after waiting for the

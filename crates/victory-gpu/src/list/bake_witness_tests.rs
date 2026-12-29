@@ -113,3 +113,52 @@ fn pair_source_runs_without_tex_prep_smooth_gate() {
     let mip1 = pair::source(1, (0, 0, 128, 128), (256, 256), [(1, rt)].into_iter());
     assert_eq!(mip1.map(|(k, _, lvl)| (k, lvl)), Some((1, 4)));
 }
+
+#[test]
+fn bc1_bc3_bc7_mip_levels_read_exact_center_crops_and_tail_blocks() {
+    use ash::vk::Format as F;
+    // BC3 256x256 (16 B/block, 9 mips): mip 0/1 center 64x64, mip 2 whole 64x64, mip 7/8 single tail block.
+    let bc3 = image(F::BC3_SRGB_BLOCK, (256, 256), 9);
+    assert_eq!(part_in(&bc3, 0, Some((0, 0, 256, 256))), Some(((96, 96), (64, 64), (0, 0), 4096, 16)));
+    assert_eq!(part_in(&bc3, 1, Some((0, 0, 128, 128))), Some(((32, 32), (64, 64), (0, 0), 4096, 16)));
+    assert_eq!(part_in(&bc3, 2, Some((0, 0, 64, 64))), Some(((0, 0), (64, 64), (0, 0), 4096, 16)));
+    assert_eq!(part_in(&bc3, 6, Some((0, 0, 4, 4))), Some(((0, 0), (4, 4), (0, 0), 16, 16)));
+    assert_eq!(part_in(&bc3, 7, Some((0, 0, 2, 2))), Some(((0, 0), (2, 2), (0, 0), 16, 16)));
+    assert_eq!(part_in(&bc3, 8, Some((0, 0, 1, 1))), Some(((0, 0), (1, 1), (0, 0), 16, 16)));
+
+    // BC1 256x256 (8 B/block, 9 mips): mip 0..8 fit inside PIECE, mip 8 is 1 block = 8 bytes.
+    let bc1 = image(F::BC1_RGBA_SRGB_BLOCK, (256, 256), 9);
+    assert_eq!(part_in(&bc1, 0, Some((0, 0, 256, 256))), Some(((96, 96), (64, 64), (0, 0), 2048, 8)));
+    assert_eq!(part_in(&bc1, 1, Some((0, 0, 128, 128))), Some(((32, 32), (64, 64), (0, 0), 2048, 8)));
+    assert_eq!(part_in(&bc1, 8, Some((0, 0, 1, 1))), Some(((0, 0), (1, 1), (0, 0), 8, 8)));
+
+    // BC7 256x256 (16 B/block, 9 mips) and BC3 1024x1024 (11 mips) mip 1 full-mip pairing.
+    let bc7 = image(F::BC7_SRGB_BLOCK, (256, 256), 9);
+    let rt = image(F::R8G8B8A8_SRGB, (2048, 2048), 12);
+    assert_eq!(part_in(&bc7, 1, Some((0, 0, 128, 128))), Some(((32, 32), (64, 64), (0, 0), 4096, 16)));
+    assert_eq!(pair::source(1, (0, 0, 128, 128), bc7.size, [(9, rt)].into_iter()).map(|(k, _, l)| (k, l)), Some((9, 4)));
+
+    let bc3_1k = image(F::BC3_SRGB_BLOCK, (1024, 1024), 11);
+    assert_eq!(part_in(&bc3_1k, 1, Some((0, 0, 512, 512))), Some(((224, 224), (64, 64), (0, 0), 4096, 16)));
+    assert_eq!(pair::source(1, (0, 0, 512, 512), bc3_1k.size, [(9, rt)].into_iter()).map(|(k, _, l)| (k, l)), Some((9, 2)));
+}
+
+#[test]
+fn release_keeps_copy_baselines_for_in_flight_later_reads() {
+    let mut seen = FxHashMap::default();
+    let old_img = 100u64;
+    let done_img = 101u64;
+    let other_key = 0x200usize;
+    seen.insert((0x100, old_img, 0), Held::Zero);
+    seen.insert((0x100, old_img, 1), Held::Zero);
+    seen.insert((0x100, done_img, 0), Held::Flat);
+    seen.insert((other_key, done_img, 0), Held::Zero);
+
+    let in_flight: FxHashSet<u64> = [old_img].into_iter().collect();
+    retain_seen_copy(&mut seen, 0x100, &in_flight);
+
+    assert_eq!(seen.get(&(0x100, old_img, 0)), Some(&Held::Zero), "in-flight image kept for pending later read");
+    assert_eq!(seen.get(&(0x100, old_img, 1)), Some(&Held::Zero));
+    assert_eq!(seen.get(&(0x100, done_img, 0)), None, "idle released image dropped");
+    assert_eq!(seen.get(&(other_key, done_img, 0)), Some(&Held::Zero), "other resource untouched");
+}

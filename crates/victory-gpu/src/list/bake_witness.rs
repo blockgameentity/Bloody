@@ -183,13 +183,13 @@ fn read_paired(
     what: &'static str,
     program: &'static str,
     pair: u64,
-) {
-    let Some((offset, extent, grid, len, block)) = part_in(&s, level, rect) else { return };
+) -> bool {
+    let Some((offset, extent, grid, len, block)) = part_in(&s, level, rect) else { return false };
     let mut ring = RING.lock();
-    let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return };
+    let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return false };
     let Some(piece) = ring.free.pop() else {
         tally::full.fetch_add(1, Relaxed);
-        return;
+        return false;
     };
     ring.piece(piece).fill(UNREAD);
     let copy = ImageToBuffer::rect(handles::image(s.image), handles::format(s.format), extent, ring.staging.buffer(), (piece * PIECE) as u64)
@@ -198,6 +198,7 @@ fn read_paired(
         .grid(grid.0, grid.1);
     stream.push(Command::CopyImageToBuffer(copy));
     ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now(), pair });
+    true
 }
 
 /// The mip level of `t` whose dimensions match the copied rectangle (or `size` when empty).
@@ -249,7 +250,7 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     let stream = recorded.stream_mut();
     let source = pair::source(level, rect, s.size, targets.iter().filter_map(|&t| shown(t).map(|s| (t, s))));
     let id = if source.is_some() { pair::next() } else { 0 };
-    read_paired(stream, key, s, level, Some(rect), "copy", program, id);
+    let copy_queued = read_paired(stream, key, s, level, Some(rect), "copy", program, id);
     if let Some((target, t, at)) = source {
         read_paired(stream, target, t, at, Some(rect), pair::BESIDE, program, id);
     }
@@ -265,7 +266,9 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     drop(recorded);
     let now = Instant::now();
     let mut baked = BAKED.lock();
-    let bit = if level < 32 { 1u32 << level } else { 0 };
+    // Only monitor levels in `later` that actually got a `copy` baseline queued;
+    // otherwise ring-full drops produce un-deduplicated false `later` warnings.
+    let bit = if copy_queued && level < 32 { 1u32 << level } else { 0 };
     if let Some(b) = baked.iter_mut().find(|b| b.key == key) {
         let again = b.looks != 0 || b.image != s.image;
         (b.image, b.memory, b.program, b.copied, b.looks) = (s.image, memory, program, now, 0);
@@ -387,6 +390,10 @@ pub(crate) fn retiring(key: usize) {
     }
 }
 
+fn retain_seen_copy(seen: &mut FxHashMap<(usize, u64, u32), Held>, key: usize, in_flight: &FxHashSet<u64>) {
+    seen.retain(|&(k, img, _), _| k != key || in_flight.contains(&img));
+}
+
 /// The title released resource `key`.
 pub(crate) fn released(key: usize) {
     if COUNT.load(Acquire) != 0 {
@@ -394,8 +401,20 @@ pub(crate) fn released(key: usize) {
         baked.retain(|b| b.key != key);
         COUNT.store(baked.len(), Release);
     }
+    // Keep copy baselines while `later` reads for that `(key, image)` are still in flight
+    // so pooled resource reuse cannot trigger false-positive `later` Zero/Flat warnings.
+    let has_seen = SEEN_COPY.lock().as_ref().is_some_and(|m| !m.is_empty());
+    if !has_seen {
+        return;
+    }
+    let in_flight: FxHashSet<u64> = RING
+        .lock()
+        .as_ref()
+        .and_then(|o| o.as_ref())
+        .map(|ring| ring.reads.iter().filter(|r| r.key == key).map(|r| r.shown.image).collect())
+        .unwrap_or_default();
     if let Some(seen) = SEEN_COPY.lock().as_mut() {
-        seen.retain(|&(k, _, _), _| k != key);
+        retain_seen_copy(seen, key, &in_flight);
     }
 }
 
@@ -519,7 +538,7 @@ fn look() {
         };
         if key_ok && SHOWN[logged as usize].fetch_add(1, Relaxed) < LINES {
             tracing::warn!(
-                what = r.what, ?held, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program, image = ?r.shown,
+                what = r.what, ?held, key = format_args!("{:#x}", r.key), level = r.level, blocks = r.len / r.block.max(1), frame = r.frame, program = r.program, image = ?r.shown,
                 common = format_args!("{common:02x?}"), "a baked texture holds no picture"
             );
         }

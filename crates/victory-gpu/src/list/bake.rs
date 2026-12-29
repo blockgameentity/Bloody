@@ -407,15 +407,33 @@ fn verdict(s: &Source, now: Option<([u32; 3], u32)>, hash: Option<u64>) -> (bool
     (!s.shown && tex != 0, matches!((s.hash, hash), (Some(a), Some(b)) if a != b))
 }
 
+/// Per-`(kind, key)` warning cap so repeating dynamic pool textures cannot starve other leads
+/// inside the global [`LOGGED`] budget.
+const LOGGED_PER_KEY: u32 = 4;
+
+fn allow_warn(counts: &mut FxHashMap<(u8, usize), u32>, kind: u8, key: usize, cap: u32) -> bool {
+    let n = counts.entry((kind, key)).or_insert(0);
+    if *n >= cap {
+        return false;
+    }
+    *n += 1;
+    true
+}
+
 fn check(s: &Source, frame: u64, seen_rewritten: &mut rustc_hash::FxHashSet<usize>) {
     tally::checked.fetch_add(1, Relaxed);
     let (late, rewritten) = verdict(s, look(s.slot), memory_hash(s.at, s.len));
     let rewritten = rewritten && seen_rewritten.insert(s.key);
-    for (is, count, what) in [
-        (late, &tally::source_late, "a bake read a stand-in: its source had no image yet"),
-        (rewritten, &tally::source_rewritten, "the memory of a bake's source changed after the bake"),
+    static PER_KEY: Mutex<Option<FxHashMap<(u8, usize), u32>>> = Mutex::new(None);
+    for (kind, is, count, what) in [
+        (0u8, late, &tally::source_late, "a bake read a stand-in: its source had no image yet"),
+        (1u8, rewritten, &tally::source_rewritten, "the memory of a bake's source changed after the bake"),
     ] {
-        if is && count.fetch_add(1, Relaxed) < LOGGED {
+        if !is {
+            continue;
+        }
+        let key_ok = allow_warn(PER_KEY.lock().get_or_insert_default(), kind, s.key, LOGGED_PER_KEY);
+        if count.fetch_add(1, Relaxed) < LOGGED && key_ok {
             let (slot, at) = (s.slot, s.at);
             tracing::warn!(program = s.program, frame, slot = format_args!("{slot:#x}"), memory = format_args!("{at:#x}"), "{what}");
         }

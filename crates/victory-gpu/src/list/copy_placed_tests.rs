@@ -97,3 +97,27 @@ fn mismatched_images_and_formats_are_refused() {
     let e = plan(&from, &to, Sub { layer: 1, ..sub(0, 512, 512) }, sub(0, 2048, 2048), [0, 0, 512, 512], (0, 0));
     assert_eq!(e, Err("the source image is not the shape of the source"));
 }
+
+#[test]
+fn dst_rect_pairs_bc1_bc3_bc7_mip_dimensions_and_clamps_tail_mips() {
+    const BC3: i32 = 138;
+    // BC1 256x256 (8 B/block) <- RGBA16_UINT 64x64: mip 0, mip 1, and 1x1 tail mip 8.
+    assert_eq!(dst_rect(RGBA16_UINT, BC1, [0, 0, 64, 64], (0, 0), (256, 256)), (0, 0, 256, 256));
+    assert_eq!(dst_rect(RGBA16_UINT, BC1, [0, 0, 32, 32], (0, 0), (128, 128)), (0, 0, 128, 128));
+    assert_eq!(dst_rect(RGBA16_UINT, BC1, [0, 0, 1, 1], (0, 0), (1, 1)), (0, 0, 1, 1));
+
+    // BC3 1024x1024 (16 B/block) <- RGBA32_UINT 256x256: mip 0 and mip 1 full-mip rects.
+    assert_eq!(dst_rect(RGBA32_UINT, BC3, [0, 0, 256, 256], (0, 0), (1024, 1024)), (0, 0, 1024, 1024));
+    assert_eq!(dst_rect(RGBA32_UINT, BC3, [0, 0, 128, 128], (0, 0), (512, 512)), (0, 0, 512, 512));
+
+    // BC7 2048x2048 streamed (mip_shift=2, image level 0 is 512x512): plan maps console mip 2 -> to_sub 0.
+    let from = side(RGBA32_UINT, 512, 512, 10);
+    let streamed = CopySide { width: 512, height: 512, mips: 10, mip_shift: 2, ..side(BC7, 2048, 2048, 12) };
+    let r = plan(&from, &streamed, sub(2, 128, 128), sub(2, 512, 512), [0, 0, 128, 128], (0, 0)).unwrap();
+    assert_eq!(r.to_sub, (0, 0));
+    assert_eq!(dst_rect(RGBA32_UINT, BC7, [0, 0, 128, 128], (0, 0), (512, 512)), (0, 0, 512, 512));
+
+    // Atlas sub-rectangle preserves offset and clamps at edge.
+    assert_eq!(dst_rect(RGBA16_UINT, BC1, [0, 0, 330, 330], (1320, 2640), (5808, 5808)), (1320, 2640, 1320, 1320));
+    assert_eq!(dst_rect(RGBA16_UINT, BC1, [0, 0, 1, 1], (5804, 5804), (5806, 5806)), (5804, 5804, 2, 2));
+}

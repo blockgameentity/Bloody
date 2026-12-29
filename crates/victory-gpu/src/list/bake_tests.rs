@@ -129,6 +129,44 @@ fn check_deduplicates_rewritten_warnings_per_key_in_one_submission() {
 }
 
 #[test]
+fn decoration_blend_source_change_tracks_rewrite_and_caps_repeating_warnings() {
+    let _serial = crate::test_serial::lock();
+    let slot = [VIEW_TAG, 7, 1, 0, 0, 0, 11, 0];
+    let mut tex = vec![5u8; 4 << 10];
+    let at = tex.as_ptr() as u64;
+    let hash_before = memory_hash(at, Some(4 << 10));
+    tex[128] ^= 0xFF;
+    let s = Source {
+        slot: slot.as_ptr() as u64,
+        key: 0x730a_6f00_00usize,
+        placed: true,
+        words: [VIEW_TAG, 7, 1],
+        program: "PS_DecorationBlend_1010",
+        shown: true,
+        at,
+        len: Some(4 << 10),
+        hash: hash_before,
+    };
+    assert_eq!(verdict(&s, look(s.slot), memory_hash(s.at, s.len)), (false, true));
+    // Once the descriptor slot is reused for another view, the old source no longer reports rewritten.
+    let reused_slot = [VIEW_TAG, 8, 1, 0, 0, 0, 11, 0];
+    assert_eq!(verdict(&s, look(reused_slot.as_ptr() as u64), memory_hash(s.at, s.len)), (false, false));
+
+    let before = tally::source_rewritten.load(Relaxed);
+    let mut seen = rustc_hash::FxHashSet::default();
+    check(&s, 11083, &mut seen);
+    assert_eq!(tally::source_rewritten.load(Relaxed), before + 1);
+
+    let mut counts = FxHashMap::default();
+    for _ in 0..LOGGED_PER_KEY {
+        assert!(allow_warn(&mut counts, 1, s.key, LOGGED_PER_KEY));
+    }
+    assert!(!allow_warn(&mut counts, 1, s.key, LOGGED_PER_KEY), "repeating dynamic key stops exhausting log budget");
+    assert!(allow_warn(&mut counts, 1, 0x730a_7000_00usize, LOGGED_PER_KEY), "other source keys still log");
+    assert!(allow_warn(&mut counts, 0, s.key, LOGGED_PER_KEY), "late warnings have their own cap");
+}
+
+#[test]
 fn settle_stand_ins_skips_slots_that_already_hold_a_texture() {
     let slot = [VIEW_TAG, 5, 1, 0, 0, 0, 42, 0];
     let s = Source {
