@@ -66,11 +66,22 @@ pub(crate) fn submission() -> u64 {
 /// `unmet` waits of a submission of `lists` on `queue`, at its issue. Answers those a hold needs:
 /// `>=` waits of class `other` or `none`.
 pub(crate) fn unmet_at_submit(queue: usize, lists: &[This], unmet: &[ValueWait]) -> Vec<ValueWait> {
+    unmet_at_submit_with_values(queue, lists, unmet, None)
+}
+
+/// As [`unmet_at_submit`], reusing already-read `observed` values when provided
+/// (`VICTORY_FENCE_WAKE_V2=1`) so we do not re-lock `IN_FLIGHT` or re-read memory per unmet wait.
+pub(crate) fn unmet_at_submit_with_values(
+    queue: usize,
+    lists: &[This],
+    unmet: &[ValueWait],
+    observed: Option<&[Option<u64>]>,
+) -> Vec<ValueWait> {
     let mut holds = Vec::new();
     static ONCE: Once = Once::new();
     ONCE.call_once(|| crate::counters::register_provider(fields));
     let seq = SUBMITS.load(Relaxed);
-    for wait in unmet {
+    for (idx, wait) in unmet.iter().enumerate() {
         let n = UNMET.fetch_add(1, Relaxed) + 1;
         let held = crate::fence_serial::held_values_at(wait.address);
         let meets = |&(_, v): &(usize, u64)| wait.holds_for(v);
@@ -95,6 +106,9 @@ pub(crate) fn unmet_at_submit(queue: usize, lists: &[This], unmet: &[ValueWait])
             dump_events(queue, seq, lists);
         }
         if n <= 40 || n % 256 == 0 {
+            let now = observed
+                .and_then(|o| o.get(idx).copied())
+                .unwrap_or_else(|| wait.current());
             tracing::info!(
                 n,
                 class,
@@ -105,7 +119,7 @@ pub(crate) fn unmet_at_submit(queue: usize, lists: &[This], unmet: &[ValueWait])
                 comparison = wait.comparison,
                 reference = wait.reference,
                 wide = wait.wide,
-                now = format_args!("{:?}", wait.current()),
+                now = format_args!("{now:?}"),
                 held = held.len(),
                 "value wait unmet at submit"
             );
@@ -116,6 +130,9 @@ pub(crate) fn unmet_at_submit(queue: usize, lists: &[This], unmet: &[ValueWait])
 
 /// A label write of `value` landed at `address` (held or immediate).
 pub(crate) fn wrote(address: u64, value: u64) {
+    if crate::fence_async::wake_v2_on() {
+        crate::fence_async::wake_v2::hub().notify_addr(address);
+    }
     if !WATCHING.load(Relaxed) {
         return;
     }

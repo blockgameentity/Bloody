@@ -24,8 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex};
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+use super::wake_v2;
 use crate::queue::Written;
 
 /// `(address, what, bytes)`: one label write of a submission.
@@ -148,6 +150,15 @@ struct State {
     pending: Vec<Entry>,
     /// Reusable buffer swapped with `pending` during `scan` (avoids per-scan heap allocation).
     scratch: Vec<Entry>,
+    /// Reusable batch buffer drained by `step` (avoids per-scan heap allocation under `wake_v2`).
+    batch_buf: Vec<Due>,
+    /// Reusable conflict sets for O(1) fence blocking checks under `wake_v2`.
+    blocked_fences: FxHashSet<usize>,
+    blocked_ranges: Vec<(u64, u64)>,
+    /// Reusable two-lane unmet pair buffer for hitting-set `need` computation under `wake_v2`.
+    both_buf: Vec<(u64, u64)>,
+    /// Preferred lane for covering two-lane unmet dues (`0` = graphics, `1` = compute).
+    bias_lane: usize,
     /// Keys of the batch the worker is telling now.
     telling: Vec<Keys>,
     /// The wake counter's value (raised only while the worker waits on the GPU).
@@ -178,6 +189,8 @@ pub(super) fn should_wake_push(ooo: bool, waiting_need: [u64; 2], due: &Due) -> 
 
 /// What the worker does with a due that is complete and unblocked.
 pub(super) type Tell = Box<dyn Fn(Due) + Send + Sync>;
+/// What the worker does with a whole ready batch under `wake_v2` (optional coalescing).
+pub(super) type TellBatch = Box<dyn Fn(Vec<Due>) + Send + Sync>;
 
 pub(super) struct Engine<G: Gpu> {
     st: Mutex<State>,
@@ -185,7 +198,9 @@ pub(super) struct Engine<G: Gpu> {
     gpu: G,
     ooo: bool,
     smart_wake: bool,
+    wake_v2: bool,
     tell: Tell,
+    tell_batch: Option<TellBatch>,
     pub timing: Timing,
 }
 
@@ -195,17 +210,36 @@ const SAMPLE: Duration = Duration::from_secs(1);
 impl<G: Gpu> Engine<G> {
     #[cfg(test)]
     pub(super) fn new(gpu: G, ooo: bool, tell: Tell) -> Self {
-        Self::with_smart_wake(gpu, ooo, false, tell)
+        Self::with_options(gpu, ooo, false, false, tell, None)
     }
 
+    #[cfg(test)]
     pub(super) fn with_smart_wake(gpu: G, ooo: bool, smart_wake: bool, tell: Tell) -> Self {
+        Self::with_options(gpu, ooo, smart_wake, false, tell, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_wake_v2(gpu: G, ooo: bool, smart_wake: bool, wake_v2: bool, tell: Tell) -> Self {
+        Self::with_options(gpu, ooo, smart_wake, wake_v2, tell, None)
+    }
+
+    pub(super) fn with_options(
+        gpu: G,
+        ooo: bool,
+        smart_wake: bool,
+        wake_v2: bool,
+        tell: Tell,
+        tell_batch: Option<TellBatch>,
+    ) -> Self {
         Engine {
             st: Mutex::new(State::default()),
             idle: Condvar::new(),
             gpu,
             ooo,
             smart_wake,
+            wake_v2,
             tell,
+            tell_batch,
             timing: Timing::default(),
         }
     }
@@ -214,8 +248,11 @@ impl<G: Gpu> Engine<G> {
     /// nothing earlier is waiting that must be told first.
     pub(super) fn at_once_ok(&self, fence: usize, writes: &[Write]) -> bool {
         let st = self.st.lock();
+        if st.pending.is_empty() && st.telling.is_empty() {
+            return true;
+        }
         if !self.ooo {
-            return st.pending.is_empty() && st.telling.is_empty();
+            return false;
         }
         let keys = Keys::new(fence, writes);
         !st.pending.iter().any(|e| e.keys.meets(&keys)) && !st.telling.iter().any(|k| k.meets(&keys))
@@ -259,8 +296,13 @@ impl<G: Gpu> Engine<G> {
 
     /// Blocks until at least one due is complete and unblocked; returns every such due in push order
     /// (the batch is marked as being told) along with the `mono::ns()` wake timestamp.
-    fn next_batch(&self) -> (Vec<Due>, u64) {
+    /// When `clear_telling` is true, clears `st.telling` under the same lock acquisition (saving one
+    /// lock/unlock pair per batch under `wake_v2`).
+    fn next_batch(&self, clear_telling: bool) -> (Vec<Due>, u64) {
         let mut st = self.st.lock();
+        if clear_telling {
+            st.telling.clear();
+        }
         let mut last_ns = 0u64;
         loop {
             while st.pending.is_empty() {
@@ -302,28 +344,63 @@ impl<G: Gpu> Engine<G> {
                 st.lost = true;
             } else if st.signals < target {
                 self.timing.wakes_gpu.fetch_add(1, Relaxed);
+                if self.wake_v2 {
+                    // Track empty GPU wakes on two-lane waits and bias toward the lagging lane.
+                    let cur = if st.lost { [u64::MAX; 2] } else { self.gpu.completed() };
+                    let gfx_hit = need[0] != 0 && cur[0] >= need[0];
+                    let cmp_hit = need[1] != 0 && cur[1] >= need[1];
+                    if gfx_hit && !cmp_hit && need[1] == 0 {
+                        st.bias_lane = 1;
+                        wake_v2::STATS.empty_gpu_wakes.fetch_add(1, Relaxed);
+                    } else if cmp_hit && !gfx_hit && need[0] == 0 {
+                        st.bias_lane = 0;
+                        wake_v2::STATS.empty_gpu_wakes.fetch_add(1, Relaxed);
+                    }
+                }
             }
         }
     }
 
     /// Splits the pending dues: the ready ones (complete, nothing unfinished before them that they
-    /// must follow) come out in push order; `need` is the smallest unmet point of each lane.
+    /// must follow) come out in push order; `need` is the smallest unmet point of each lane (or a
+    /// minimal hitting-set when `wake_v2` is enabled).
     /// Returns the lazily read `mono::ns()` if a late due was seen (0 otherwise).
     fn scan(&self, st: &mut State, completed: [u64; 2]) -> (Vec<Due>, [u64; 2], u64) {
         self.timing.scans.fetch_add(1, Relaxed);
         let mut entries = std::mem::take(&mut st.pending);
         let mut keep = std::mem::take(&mut st.scratch);
         keep.clear();
-        let mut batch = Vec::new();
+        let mut batch = if self.wake_v2 {
+            let mut b = std::mem::take(&mut st.batch_buf);
+            b.clear();
+            b
+        } else {
+            Vec::new()
+        };
+        let mut blocked_fences = std::mem::take(&mut st.blocked_fences);
+        let mut blocked_ranges = std::mem::take(&mut st.blocked_ranges);
+        let mut both = std::mem::take(&mut st.both_buf);
+        blocked_fences.clear();
+        blocked_ranges.clear();
+        both.clear();
         let mut need = [0u64; 2];
         let mut late_now = 0u64;
         let mut iter = entries.drain(..);
         let unmet = |due: &Due| [due.graphics != 0 && completed[0] < due.graphics, due.compute != 0 && completed[1] < due.compute];
         while let Some(mut e) = iter.next() {
             let [g, c] = unmet(&e.due);
-            // Only scan `keep` when this due's own GPU points are already complete:
-            // unfinished dues are O(1) and `keep` already holds all earlier blocked `Keys`.
-            let held_by_earlier = !g && !c && keep.iter().any(|b| b.keys.meets(&e.keys));
+            let held_by_earlier = if !g && !c {
+                if self.wake_v2 {
+                    (e.keys.fence != 0 && blocked_fences.contains(&e.keys.fence))
+                        || (!e.keys.ranges.is_empty()
+                            && !blocked_ranges.is_empty()
+                            && e.keys.ranges.iter().any(|&(a, b)| blocked_ranges.iter().any(|&(c, d)| a < d && c < b)))
+                } else {
+                    keep.iter().any(|b| b.keys.meets(&e.keys))
+                }
+            } else {
+                false
+            };
             if !g && !c && !held_by_earlier {
                 if !e.scanned {
                     if late_now == 0 {
@@ -343,11 +420,27 @@ impl<G: Gpu> Engine<G> {
             if !g && !c {
                 self.timing.blocked_n.fetch_add(1, Relaxed);
             }
-            if g && (need[0] == 0 || e.due.graphics < need[0]) {
-                need[0] = e.due.graphics;
-            }
-            if c && (need[1] == 0 || e.due.compute < need[1]) {
-                need[1] = e.due.compute;
+            if self.wake_v2 {
+                if g && c {
+                    both.push((e.due.graphics, e.due.compute));
+                } else if g && (need[0] == 0 || e.due.graphics < need[0]) {
+                    need[0] = e.due.graphics;
+                } else if c && (need[1] == 0 || e.due.compute < need[1]) {
+                    need[1] = e.due.compute;
+                }
+                if e.keys.fence != 0 {
+                    blocked_fences.insert(e.keys.fence);
+                }
+                if !e.keys.ranges.is_empty() {
+                    blocked_ranges.extend_from_slice(&e.keys.ranges);
+                }
+            } else {
+                if g && (need[0] == 0 || e.due.graphics < need[0]) {
+                    need[0] = e.due.graphics;
+                }
+                if c && (need[1] == 0 || e.due.compute < need[1]) {
+                    need[1] = e.due.compute;
+                }
             }
             keep.push(e);
             if !self.ooo {
@@ -357,13 +450,31 @@ impl<G: Gpu> Engine<G> {
             }
         }
         drop(iter);
+        if self.wake_v2 && !both.is_empty() {
+            let (hs_need, saved) = wake_v2::compute_need_hitting_set(need, &both, st.bias_lane);
+            need = hs_need;
+            if saved > 0 {
+                wake_v2::STATS.dual_lane_saved.fetch_add(saved, Relaxed);
+            }
+        }
         st.pending = keep;
         st.scratch = entries;
+        st.blocked_fences = blocked_fences;
+        st.blocked_ranges = blocked_ranges;
+        st.both_buf = both;
         (batch, need, late_now)
     }
 
     /// The worker: scan, tell, wait.
     pub(super) fn run(&self) -> ! {
+        if self.wake_v2 {
+            // Clear `st.telling` inside the next iteration's `next_batch` lock to save one lock/unlock per batch.
+            let mut clear = false;
+            loop {
+                self.step_inner(clear);
+                clear = true;
+            }
+        }
         loop {
             self.step();
         }
@@ -371,7 +482,50 @@ impl<G: Gpu> Engine<G> {
 
     /// One batch: waits for it, tells it.
     pub(super) fn step(&self) {
-        let (batch, woke) = self.next_batch();
+        self.step_inner(false);
+        if self.wake_v2 {
+            self.st.lock().telling.clear();
+        }
+    }
+
+    fn step_inner(&self, clear_telling: bool) {
+        let (mut batch, woke) = self.next_batch(clear_telling);
+        if self.wake_v2 {
+            wake_v2::STATS.batches.fetch_add(1, Relaxed);
+            let mut prev = woke;
+            let count = batch.len() as u64;
+            for due in &batch {
+                let queued_us = woke.saturating_sub(due.pushed_ns) / 1000;
+                self.timing.queue_us.fetch_add(queued_us, Relaxed);
+                self.timing.queue_max_us.fetch_max(queued_us, Relaxed);
+            }
+            if let Some(tell_batch) = &self.tell_batch {
+                let taken = std::mem::take(&mut batch);
+                tell_batch(taken);
+                let end = crate::mono::ns();
+                prev = end;
+                let told_us = end.saturating_sub(woke) / 1000;
+                self.timing.told_n.fetch_add(count, Relaxed);
+                self.timing.told_us.fetch_add(told_us, Relaxed);
+                self.timing.told_max_us.fetch_max(told_us, Relaxed);
+            } else {
+                for due in batch.drain(..) {
+                    let began = prev;
+                    (self.tell)(due);
+                    let end = crate::mono::ns();
+                    prev = end;
+                    let told_us = end.saturating_sub(began) / 1000;
+                    self.timing.told_n.fetch_add(1, Relaxed);
+                    self.timing.told_us.fetch_add(told_us, Relaxed);
+                    self.timing.told_max_us.fetch_max(told_us, Relaxed);
+                }
+                self.st.lock().batch_buf = batch;
+            }
+            let scan_us = prev.saturating_sub(woke) / 1000;
+            self.timing.scan_us.fetch_add(scan_us, Relaxed);
+            self.timing.scan_max_us.fetch_max(scan_us, Relaxed);
+            return;
+        }
         let mut prev = woke;
         for due in batch {
             let queued_us = woke.saturating_sub(due.pushed_ns) / 1000;

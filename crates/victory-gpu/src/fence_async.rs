@@ -35,6 +35,9 @@
 mod engine;
 #[cfg(test)]
 mod engine_tests;
+pub(crate) mod wake_v2;
+#[cfg(test)]
+mod wake_v2_tests;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -139,10 +142,48 @@ fn tell(due: Due) {
     });
 }
 
+/// `VICTORY_FENCE_WAKE_V2`: coalesces redundant pure-fence dues targeting the same fence within one
+/// batch, publishes inside a single `fence_publication` scope, and wakes address-keyed waiters.
+fn tell_batch_v2(batch: Vec<Due>) {
+    let (batch, coalesced) = wake_v2::coalesce_fence_dues(batch);
+    if coalesced > 0 {
+        wake_v2::STATS.coalesced_fences.fetch_add(coalesced, Relaxed);
+    }
+    let hub = wake_v2::hub();
+    victory_core::critpath::fence_publication(|| {
+        for due in batch {
+            if due.writes.is_empty() {
+                if crate::fence::set_if_live(due.fence, due.value) {
+                    hub.notify_fence(due.fence);
+                }
+            } else {
+                write_now(due.writes);
+            }
+        }
+    });
+}
+
+/// Whether `VICTORY_FENCE_WAKE_V2` is enabled (cached `AtomicU8`, default OFF).
+#[inline]
+pub(crate) fn wake_v2_on() -> bool {
+    wake_v2::enabled()
+}
+
+/// Blocks until `pred()` returns `true` or `timeout` elapses, waking immediately when a label
+/// write lands at `addr` (under `VICTORY_FENCE_WAKE_V2=1`). Returns `true` if `pred()` is met.
+#[inline]
+pub(crate) fn wait_for_value(addr: u64, timeout: Duration, pred: impl FnMut() -> bool) -> bool {
+    wake_v2::hub().wait_until_met(addr, timeout, pred) == wake_v2::WaitOutcome::Met
+}
+
 /// The engine, made (and its worker started) once the queues exist; `None` before.
 fn engine() -> Option<&'static Engine<RealGpu>> {
     let shared = crate::record::shared_if_open()?;
-    let engine = ENGINE.get_or_init(|| Engine::with_smart_wake(RealGpu::new(shared), ooo(), smart_wake(), Box::new(tell)));
+    let engine = ENGINE.get_or_init(|| {
+        let v2 = wake_v2::enabled();
+        let batch_fn = v2.then(|| Box::new(tell_batch_v2) as engine::TellBatch);
+        Engine::with_options(RealGpu::new(shared), ooo(), smart_wake(), v2, Box::new(tell), batch_fn)
+    });
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("fence-async".into()).spawn(|| {
@@ -159,7 +200,9 @@ fn engine() -> Option<&'static Engine<RealGpu>> {
 
 /// `(name, value)` of the timing counters (`fence_async.*`).
 pub(crate) fn timing() -> Vec<(&'static str, u64)> {
-    ENGINE.get().map_or_else(|| engine::Timing::default().counters(), |e| e.timing.counters())
+    let mut out = ENGINE.get().map_or_else(|| engine::Timing::default().counters(), |e| e.timing.counters());
+    out.extend(wake_v2::STATS.counters());
+    out
 }
 
 /// Whether work on `fence` / `writes` whose points are complete (`complete`) may be told at the call:
@@ -276,8 +319,18 @@ pub(crate) fn write_after(point: [u64; 2], writes: Vec<Write>) {
 type InFlightQueue = std::collections::VecDeque<(u64, bool)>;
 static IN_FLIGHT: Mutex<std::collections::BTreeMap<u64, InFlightQueue>> = Mutex::new(std::collections::BTreeMap::new());
 static IN_FLIGHT_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static IN_FLIGHT_V2: OnceLock<wake_v2::ShardedInFlight> = OnceLock::new();
+
+#[inline]
+fn in_flight_v2() -> &'static wake_v2::ShardedInFlight {
+    IN_FLIGHT_V2.get_or_init(wake_v2::ShardedInFlight::new)
+}
 
 pub(crate) fn note_in_flight(writes: &[Write]) {
+    if wake_v2::enabled() {
+        in_flight_v2().note(writes);
+        return;
+    }
     if !writes.iter().any(|&(_, what, _)| matches!(what, Written::Value(_))) {
         return;
     }
@@ -303,10 +356,14 @@ pub(crate) fn in_flight(at: u64) -> Option<u64> {
 /// 4 bytes if false). A 32-bit in-flight write preserves memory's high 32 bits for a 64-bit read.
 #[inline]
 pub(crate) fn in_flight_for(at: u64, ask_wide: bool) -> Option<u64> {
-    if IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
-        return None;
-    }
-    let (v, written_wide) = IN_FLIGHT.lock().get(&at)?.back().copied()?;
+    let (v, written_wide) = if wake_v2::enabled() {
+        IN_FLIGHT_V2.get()?.get_raw(at)?
+    } else {
+        if IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return None;
+        }
+        IN_FLIGHT.lock().get(&at)?.back().copied()?
+    };
     if !ask_wide {
         Some(v & 0xFFFF_FFFF)
     } else if written_wide {
@@ -323,6 +380,7 @@ pub(crate) fn in_flight_for(at: u64, ask_wide: bool) -> Option<u64> {
 }
 
 fn write_now(writes: Vec<Write>) {
+    let v2 = wake_v2::enabled();
     let mut landed_vals: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
     for (at, what, bytes) in writes {
         what.write(at as *mut u8, bytes);
@@ -331,19 +389,29 @@ fn write_now(writes: Vec<Write>) {
             landed_vals.push((at, val));
         }
     }
-    if !landed_vals.is_empty() && IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
-        let mut m = IN_FLIGHT.lock();
-        for (at, v) in landed_vals {
-            if let Some(q) = m.get_mut(&at)
-                && q.front().is_some_and(|&(fv, _)| fv == v)
-            {
-                q.pop_front();
-                if q.is_empty() {
-                    m.remove(&at);
+    if !landed_vals.is_empty() {
+        if v2 {
+            if let Some(sharded) = IN_FLIGHT_V2.get() {
+                sharded.pop_landed(&landed_vals);
+            }
+            let hub = wake_v2::hub();
+            for &(at, _) in &landed_vals {
+                hub.notify_addr(at);
+            }
+        } else if IN_FLIGHT_LEN.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            let mut m = IN_FLIGHT.lock();
+            for (at, v) in landed_vals {
+                if let Some(q) = m.get_mut(&at)
+                    && q.front().is_some_and(|&(fv, _)| fv == v)
+                {
+                    q.pop_front();
+                    if q.is_empty() {
+                        m.remove(&at);
+                    }
                 }
             }
+            IN_FLIGHT_LEN.store(m.len(), std::sync::atomic::Ordering::Release);
         }
-        IN_FLIGHT_LEN.store(m.len(), std::sync::atomic::Ordering::Release);
     }
 }
 

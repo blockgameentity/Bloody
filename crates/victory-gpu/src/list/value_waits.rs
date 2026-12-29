@@ -54,6 +54,21 @@ impl ValueWait {
         self.address == 0 || self.current().is_none_or(|v| self.holds_for(v))
     }
 
+    /// Blocks until this wait is met or `timeout` elapses, waking immediately when a label write
+    /// lands at `self.address` (`VICTORY_FENCE_WAKE_V2`). Portable (Linux + Windows), zero `Sleep(0)`.
+    #[allow(dead_code)]
+    pub(crate) fn wait_until_met(&self, timeout: std::time::Duration) -> bool {
+        if self.address == 0 {
+            return true;
+        }
+        crate::fence_async::wait_for_value(self.address, timeout, || self.holds())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, comparison: u32, reference: u64, wide: bool) -> Self {
+        ValueWait { seq: 0, address, comparison, reference, wide }
+    }
+
     /// Whether the wait is met with `value` at its address (its low half
     /// for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
@@ -103,6 +118,21 @@ struct Taken {
 impl Taken {
     pub(super) fn met_now(&self) -> bool {
         self.read_locked.unwrap_or_else(|| self.wait.met())
+    }
+
+    /// Reads the value at most once (under `VICTORY_FENCE_WAKE_V2=1`), returning `(met, observed_value)`.
+    /// Eliminates the redundant `wait.current()` call in `value_wait_diag::unmet_at_submit` and fixes
+    /// the stale `reference=X now=Some(X)` log mismatch.
+    pub(super) fn check_once(&self) -> (bool, Option<u64>) {
+        if let Some(met) = self.read_locked {
+            return (met, None);
+        }
+        if self.wait.address == 0 {
+            return (true, None);
+        }
+        let cur = self.wait.current();
+        let met = cur.is_none_or(|v| self.wait.holds_for(v));
+        (met, cur)
     }
 }
 
@@ -264,10 +294,31 @@ pub(crate) fn take_value_waits(queue: usize, lists: &[This]) -> (bool, Vec<Vec<V
         return (false, per);
     }
     let (found, taken) = take_waits_of(lists);
-    let unmet: Vec<(usize, ValueWait)> = taken.into_iter().filter(|t| !t.met_now()).map(|t| (t.index, t.wait)).collect();
+    let wake_v2 = crate::fence_async::wake_v2_on();
+    let (unmet, observed): (Vec<(usize, ValueWait)>, Vec<Option<u64>>) = if wake_v2 {
+        let mut u = Vec::new();
+        let mut obs = Vec::new();
+        for t in taken {
+            let (met, val) = t.check_once();
+            if !met {
+                u.push((t.index, t.wait));
+                obs.push(val);
+            }
+        }
+        (u, obs)
+    } else {
+        (taken.into_iter().filter(|t| !t.met_now()).map(|t| (t.index, t.wait)).collect(), Vec::new())
+    };
     if !unmet.is_empty() {
         let all: Vec<ValueWait> = unmet.iter().map(|u| u.1).collect();
-        let diag_holds = value_wait_diag::unmet_at_submit(queue, lists, &all);
+        let diag_holds = if wake_v2 {
+            crate::fence_async::wake_v2::STATS
+                .single_read_saved
+                .fetch_add(all.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            value_wait_diag::unmet_at_submit_with_values(queue, lists, &all, Some(&observed))
+        } else {
+            value_wait_diag::unmet_at_submit(queue, lists, &all)
+        };
         if super::stamp_late::hitch_free() {
             let ge_count = unmet.iter().filter(|(_, w)| w.comparison == 7).count();
             if diag_holds.len() == ge_count {
