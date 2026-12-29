@@ -239,6 +239,20 @@ impl FlatTail {
     pub fn heap_bytes(&self) -> usize {
         self.block.capacity() * size_of::<u64>()
     }
+
+    /// Test helper: decrements the first stored `(entry, free_count)` expected count to simulate a free.
+    #[doc(hidden)]
+    pub fn bump_first_free_for_test(&mut self) -> bool {
+        if self.n_frees == 0 {
+            return false;
+        }
+        let at = self.n_ranges as usize * 2;
+        let bytes = self.block[at].to_ne_bytes();
+        let idx = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let cnt = u32::from_ne_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        self.block[at] = pair([idx, cnt.wrapping_sub(1)]);
+        true
+    }
 }
 
 /// Two `u32`s as they lie in memory.

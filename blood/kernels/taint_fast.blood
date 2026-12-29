@@ -1,0 +1,390 @@
+/// Zero-trap, 100%-safe AVX2 Blood kernels for remaining `victory-gpu::taint` and
+/// `readable_memo` hot loops (W5-15):
+/// - `taint/index.rs::RangeList::push` (`victory_blood_tf_pair_find`): 4/8-wide `u64x4` SoA exact `(start, end)` lookup.
+/// - `taint/index.rs::Index::maybe` (`victory_blood_tf_page_filter_maybe`): 4-level page-filter bitmap probe.
+/// - `taint/walk_memo.rs` L0 / `extra_memo_apply` (`victory_blood_tf_l0_verify`): AVX2 `u32x8` words eq + `frees_table` check in one call.
+/// - `taint/drop_fast.rs::seen` (`victory_blood_tf_pairs_eq2`): dual `(u64, u64)` slice eq via AVX2 `u64x4`.
+/// - `taint/note_group.rs::key_of` (`victory_blood_tf_note_ranges_hash`): parallel AVX2 `u32x8` range-list hash (order & len sensitive, non-zero).
+/// - `readable_memo.rs::Memo::get` (`victory_blood_tf_readable_memo_get`): 4-way AVX2 `u64x4` `[lo, hi)` lookup.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`, NO `std.Unsafe`,
+/// zero `ud2`, zero `__blood_trap*`, zero allocations.
+namespace kernels
+
+const TF_MISS: u64 = 0xffff_ffff_ffff_ffff
+const TF_HASH_K: u64 = 0x9e37_79b9_7f4a_7c15
+const TF_K1: u64 = 0xbf58_476d_1ce4_e5b9
+const TF_K2: u64 = 0x94d0_49bb_1331_11eb
+const TF_FREES_LEN: u64 = 262144
+const TF_FREES_MASK: u32 = 0x3_ffff
+const TF_MAX_PAGES: u64 = 64
+
+pub const TF_L0_MISMATCH: u32 = 0
+pub const TF_L0_HIT: u32 = 1
+pub const TF_L0_STALE: u32 = 2
+pub const TF_L0_ERR: u32 = 3
+
+/// Exact `(s0, e0)` pair search over SoA `(starts, ends)` using AVX2 `u64x4` (2x unrolled fast path).
+/// Returns the first matching index `i`, or `u64::MAX` on miss.
+@c_fn("victory_blood_tf_pair_find", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf_pair_find(
+    starts: [u64],
+    ends: [u64],
+    s0: u64,
+    e0: u64,
+) -> u64 {
+    let n = starts.len()
+    if n == 0 || ends.len() < n {
+        return TF_MISS
+    }
+    let vs0 = std.simd.u64x4.splat(s0)
+    let ve0 = std.simd.u64x4.splat(e0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let s_a = std.simd.u64x4.load_slice(starts, i)
+        let e_a = std.simd.u64x4.load_slice(ends, i)
+        let s_b = std.simd.u64x4.load_slice(starts, i + 4)
+        let e_b = std.simd.u64x4.load_slice(ends, i + 4)
+        let h_a = (s_a == vs0) & (e_a == ve0)
+        let h_b = (s_b == vs0) & (e_b == ve0)
+        if std.simd.boolx4.any(h_a | h_b) {
+            if std.simd.boolx4.any(h_a) {
+                return i + std.simd.boolx4.bitmask(h_a).trailing_zeros().to_u64()
+            }
+            return i + 4 + std.simd.boolx4.bitmask(h_b).trailing_zeros().to_u64()
+        }
+        i += 8
+    }
+    while i + 4 <= n {
+        let vs = std.simd.u64x4.load_slice(starts, i)
+        let ve = std.simd.u64x4.load_slice(ends, i)
+        let hit = (vs == vs0) & (ve == ve0)
+        if std.simd.boolx4.any(hit) {
+            return i + std.simd.boolx4.bitmask(hit).trailing_zeros().to_u64()
+        }
+        i += 4
+    }
+    while i < n {
+        if starts[i] == s0 && ends[i] == e0 {
+            return i
+        }
+        i += 1
+    }
+    TF_MISS
+}
+
+/// Checks one page-filter bitmap level covering `2^bits` entries (stored in `2^(bits - 6)` `u64` words).
+/// Returns `true` if any page in `lo..=hi` has its hashed bit set, or if `hi - lo >= TF_MAX_PAGES`
+/// or `filter` is shorter than required (conservative "maybe").
+@inline(always) @overflow(wrap)
+fn tf_level_maybe(
+    filter: [u64],
+    shift: u32,
+    bits: u32,
+    need_words: u64,
+    start: u64,
+    end_m1: u64,
+) -> bool {
+    let lo = start >> shift
+    let hi = end_m1 >> shift
+    if hi - lo >= TF_MAX_PAGES || filter.len() < need_words {
+        return true
+    }
+    let w_mask = need_words - 1
+    let rsh = 64 - bits
+    let p = lo
+    while p + 4 <= hi + 1 {
+        let h0 = (p * TF_HASH_K) >> rsh
+        let h1 = ((p + 1) * TF_HASH_K) >> rsh
+        let h2 = ((p + 2) * TF_HASH_K) >> rsh
+        let h3 = ((p + 3) * TF_HASH_K) >> rsh
+        let b0 = (filter[(h0 >> 6) & w_mask] & (1u64 << (h0 & 63))) != 0
+        let b1 = (filter[(h1 >> 6) & w_mask] & (1u64 << (h1 & 63))) != 0
+        let b2 = (filter[(h2 >> 6) & w_mask] & (1u64 << (h2 & 63))) != 0
+        let b3 = (filter[(h3 >> 6) & w_mask] & (1u64 << (h3 & 63))) != 0
+        if b0 || b1 || b2 || b3 {
+            return true
+        }
+        p += 4
+    }
+    while p <= hi {
+        let h = (p * TF_HASH_K) >> rsh
+        if (filter[(h >> 6) & w_mask] & (1u64 << (h & 63))) != 0 {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+/// Single-level page-filter probe (5 register args, zero stack spill) for `taint/index.rs::Index::maybe`.
+/// `bits` is the log2 table size (`need_words = 1 << (bits - 6)`).
+/// Returns `1` if any page in `lo..=hi` has its bit set (or if `hi - lo >= 64` / short slice), `0` otherwise.
+@c_fn("victory_blood_tf_page_level_maybe", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf_page_level_maybe(
+    filter: [u64],
+    lo: u64,
+    hi: u64,
+    bits: u32,
+) -> u32 {
+    if hi < lo || hi - lo >= TF_MAX_PAGES || bits < 6u32 || bits > 28u32 {
+        return 1u32
+    }
+    let need_words = 1u64 << (bits - 6u32)
+    if filter.len() < need_words {
+        return 1u32
+    }
+    let w_mask = need_words - 1u64
+    let rsh = 64u32 - bits
+    let p = lo
+    while p + 4u64 <= hi + 1u64 {
+        let h0 = (p * TF_HASH_K) >> rsh
+        let h1 = ((p + 1u64) * TF_HASH_K) >> rsh
+        let h2 = ((p + 2u64) * TF_HASH_K) >> rsh
+        let h3 = ((p + 3u64) * TF_HASH_K) >> rsh
+        let b0 = (filter[(h0 >> 6) & w_mask] & (1u64 << (h0 & 63u64))) != 0u64
+        let b1 = (filter[(h1 >> 6) & w_mask] & (1u64 << (h1 & 63u64))) != 0u64
+        let b2 = (filter[(h2 >> 6) & w_mask] & (1u64 << (h2 & 63u64))) != 0u64
+        let b3 = (filter[(h3 >> 6) & w_mask] & (1u64 << (h3 & 63u64))) != 0u64
+        if b0 || b1 || b2 || b3 {
+            return 1u32
+        }
+        p += 4u64
+    }
+    while p <= hi {
+        let h = (p * TF_HASH_K) >> rsh
+        if (filter[(h >> 6) & w_mask] & (1u64 << (h & 63u64))) != 0u64 {
+            return 1u32
+        }
+        p += 1u64
+    }
+    0u32
+}
+
+/// 4-level page-filter probe matching `victory_gpu::taint::index::Index::maybe(start, end)`.
+/// `held_mask` has bit `l` set when level `l` holds at least one entry.
+/// Shifts: `[12, 21, 30, 39]`, bits: `[20, 16, 12, 12]`, word counts: `[16384, 1024, 64, 64]`.
+/// Returns `1` if an overlap cannot be ruled out, `0` if definitely no overlap.
+@c_fn("victory_blood_tf_page_filter_maybe", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf_page_filter_maybe(
+    f0: [u64],
+    f1: [u64],
+    f2: [u64],
+    f3: [u64],
+    held_mask: u32,
+    start: u64,
+    end: u64,
+) -> u32 {
+    if held_mask == 0u32 {
+        return 0u32
+    }
+    let end_sub = if end == 0u64 { 0u64 } else { end - 1u64 }
+    let end_m1 = if end_sub > start { end_sub } else { start }
+    if (held_mask & 1u32) != 0u32 && tf_level_maybe(f0, 12u32, 20u32, 16384u64, start, end_m1) {
+        return 1u32
+    }
+    if (held_mask & 2u32) != 0u32 && tf_level_maybe(f1, 21u32, 16u32, 1024u64, start, end_m1) {
+        return 1u32
+    }
+    if (held_mask & 4u32) != 0u32 && tf_level_maybe(f2, 30u32, 12u32, 64u64, start, end_m1) {
+        return 1u32
+    }
+    if (held_mask & 8u32) != 0u32 && tf_level_maybe(f3, 39u32, 12u32, 64u64, start, end_m1) {
+        return 1u32
+    }
+    0u32
+}
+
+/// Combined L0 / ExtraMemo verification: compares `words` against `slot_words` using AVX2 `u32x8`
+/// (32 B/iter) and validates `[idx, expected]` pairs in `frees` against `frees_table`.
+/// Returns `TF_L0_MISMATCH` (0), `TF_L0_HIT` (1), `TF_L0_STALE` (2), or `TF_L0_ERR` (3).
+@c_fn("victory_blood_tf_l0_verify", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf_l0_verify(
+    slot_words: [u32],
+    words: [u32],
+    frees: [u32],
+    frees_table: [u32],
+) -> u32 {
+    let n = words.len()
+    if slot_words.len() < n || frees_table.len() != TF_FREES_LEN {
+        return TF_L0_ERR
+    }
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = std.simd.u32x8.load_slice(slot_words, i)
+        let b = std.simd.u32x8.load_slice(words, i)
+        if std.simd.boolx8.any(a != b) {
+            return TF_L0_MISMATCH
+        }
+        i += 8
+    }
+    if i + 4 <= n {
+        let a4 = std.simd.u32x4.load_slice(slot_words, i)
+        let b4 = std.simd.u32x4.load_slice(words, i)
+        if std.simd.boolx4.any(a4 != b4) {
+            return TF_L0_MISMATCH
+        }
+        i += 4
+    }
+    while i < n {
+        if slot_words[i] != words[i] {
+            return TF_L0_MISMATCH
+        }
+        i += 1
+    }
+    let f_len = frees.len()
+    let f: u64 = 1
+    while f < f_len {
+        if frees_table[(frees[f - 1] & TF_FREES_MASK).to_u64()] != frees[f] {
+            return TF_L0_STALE
+        }
+        f += 2
+    }
+    TF_L0_HIT
+}
+
+/// Checks equality of one flat `u64` slice pair using AVX2 `u64x4` (32 B/iter).
+@inline(always) @overflow(wrap)
+fn tf_u64_eq(a: [u64], b: [u64]) -> bool {
+    let n = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i + 4 <= n {
+        let va = std.simd.u64x4.load_slice(a, i)
+        let vb = std.simd.u64x4.load_slice(b, i)
+        if std.simd.boolx4.any(va != vb) {
+            return false
+        }
+        i += 4
+    }
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Dual `(u64, u64)` slice equality check for `victory_gpu::taint::drop_fast::seen`.
+/// Returns `1` iff `a0 == b0 && a1 == b1`, else `0`.
+@c_fn("victory_blood_tf_pairs_eq2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf_pairs_eq2(
+    a0: [u64],
+    b0: [u64],
+    a1: [u64],
+    b1: [u64],
+) -> u32 {
+    if tf_u64_eq(a0, b0) && tf_u64_eq(a1, b1) {
+        return 1u32
+    }
+    0u32
+}
+
+@inline(always) @overflow(wrap)
+fn tf_mix64(x: u64) -> u64 {
+    let h = (x ^ (x >> 30)) * TF_K1
+    h = (h ^ (h >> 27)) * TF_K2
+    h ^ (h >> 31)
+}
+
+/// Parallel AVX2 `u32x8` hash over a flat `(start, len)` `u64` slice (`2 * n` words).
+/// Order-sensitive, length-sensitive, and always non-zero (`| 1`) for `taint::note_group::key_of`.
+@c_fn("victory_blood_tf_note_ranges_hash", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf_note_ranges_hash(
+    words: [u64],
+) -> u64 {
+    let n = words.len()
+    if n == 0u64 {
+        return 1u64
+    }
+    let k0 = std.simd.u32x8.from_array([
+        0x9e37_79b1u32, 0x85eb_ca77u32, 0xc2b2_ae3du32, 0x27d4_eb2fu32,
+        0x1656_67b1u32, 0x9fb2_1c65u32, 0x2545_f491u32, 0x6c8e_9cf5u32,
+    ])
+    let k1 = std.simd.u32x8.from_array([
+        0x7f4a_7c15u32, 0x94d0_49bbu32, 0xd6e8_feb9u32, 0xa076_1d65u32,
+        0xe703_7ed1u32, 0x8ebc_6af1u32, 0x5899_65cdu32, 0x1d8e_4e27u32,
+    ])
+    let acc = std.simd.u32x8.splat(n.to_u32()) ^ k0
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let w0 = words[i]
+        let w1 = words[i + 1u64]
+        let w2 = words[i + 2u64]
+        let w3 = words[i + 3u64]
+        let v = std.simd.u32x8.from_array([
+            w0.to_u32(), (w0 >> 32).to_u32(),
+            w1.to_u32(), (w1 >> 32).to_u32(),
+            w2.to_u32(), (w2 >> 32).to_u32(),
+            w3.to_u32(), (w3 >> 32).to_u32(),
+        ])
+        acc = std.simd.u32x8.rotate_left((acc ^ v) * k1, 13) + (v ^ k0)
+        i += 4u64
+    }
+    let tail: u64 = n * TF_HASH_K
+    while i < n {
+        let r = (tail << 29) | (tail >> 35)
+        tail = (r ^ words[i]) * TF_K1
+        i += 1u64
+    }
+    let a = std.simd.u32x8.to_array(acc)
+    let x0 = a[0].to_u64() | (a[1].to_u64() << 32)
+    let x1 = a[2].to_u64() | (a[3].to_u64() << 32)
+    let x2 = a[4].to_u64() | (a[5].to_u64() << 32)
+    let x3 = a[6].to_u64() | (a[7].to_u64() << 32)
+    tf_mix64((x0 ^ x2) * TF_K1 + (x1 ^ x3) * TF_K2 + tail) | 1u64
+}
+
+/// 4-way AVX2 `u64x4` lookup for `victory_gpu::readable_memo::Memo::get`.
+/// Returns the first `ends[i]` where `starts[i] <= address && address < ends[i]`, or `0` on miss.
+@c_fn("victory_blood_tf_readable_memo_get", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf_readable_memo_get(
+    starts: [u64],
+    ends: [u64],
+    address: u64,
+) -> u64 {
+    if starts.len() < 4u64 || ends.len() < 4u64 {
+        return 0u64
+    }
+    let vs = std.simd.u64x4.load_slice(starts, 0u64)
+    let ve = std.simd.u64x4.load_slice(ends, 0u64)
+    let va = std.simd.u64x4.splat(address)
+    let hit = (vs <= va) & (va < ve)
+    if std.simd.boolx4.any(hit) {
+        let idx = std.simd.boolx4.bitmask(hit).trailing_zeros().to_u64()
+        return ends[idx & 3u64]
+    }
+    0u64
+}
+
+extern service TaintFastSyms {
+    @c_symbol("victory_blood_tf_pair_find")
+    fn pair_find() -> std.ffi.CFn<fn([u64], [u64], u64, u64) -> u64>
+    @c_symbol("victory_blood_tf_page_level_maybe")
+    fn page_level_maybe() -> std.ffi.CFn<fn([u64], u64, u64, u32) -> u32>
+    @c_symbol("victory_blood_tf_page_filter_maybe")
+    fn page_filter_maybe() -> std.ffi.CFn<fn([u64], [u64], [u64], [u64], u32, u64, u64) -> u32>
+    @c_symbol("victory_blood_tf_l0_verify")
+    fn l0_verify() -> std.ffi.CFn<fn([u32], [u32], [u32], [u32]) -> u32>
+    @c_symbol("victory_blood_tf_pairs_eq2")
+    fn pairs_eq2() -> std.ffi.CFn<fn([u64], [u64], [u64], [u64]) -> u32>
+    @c_symbol("victory_blood_tf_note_ranges_hash")
+    fn note_ranges_hash() -> std.ffi.CFn<fn([u64]) -> u64>
+    @c_symbol("victory_blood_tf_readable_memo_get")
+    fn readable_memo_get() -> std.ffi.CFn<fn([u64], [u64], u64) -> u64>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_taint_fast_anchor")
+pub fn victory_blood_taint_fast_anchor() -> u64 needs { TaintFastSyms } {
+    std.ffi.CFn.raw(TaintFastSyms.pair_find())
+        ^ std.ffi.CFn.raw(TaintFastSyms.page_level_maybe())
+        ^ std.ffi.CFn.raw(TaintFastSyms.page_filter_maybe())
+        ^ std.ffi.CFn.raw(TaintFastSyms.l0_verify())
+        ^ std.ffi.CFn.raw(TaintFastSyms.pairs_eq2())
+        ^ std.ffi.CFn.raw(TaintFastSyms.note_ranges_hash())
+        ^ std.ffi.CFn.raw(TaintFastSyms.readable_memo_get())
+}

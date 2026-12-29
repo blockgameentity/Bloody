@@ -180,11 +180,20 @@ fn slot_of(ranges: &[(u64, u64)], inputs: &[(u64, u64)]) -> usize {
 pub(super) fn seen(frame: u64, epoch: u64, ranges: &[(u64, u64)], inputs: &[(u64, u64)]) -> bool {
     SEEN_MEMO.with(|m| {
         let mut m = m.borrow_mut();
+        let use_blood = victory_blood::taint_fast::enabled();
         let hit = m
             .slots
             .get(slot_of(ranges, inputs))
             .and_then(Option::as_ref)
-            .is_some_and(|s| s.frame == frame && s.epoch == epoch && s.ranges == ranges && s.inputs == inputs);
+            .is_some_and(|s| {
+                s.frame == frame
+                    && s.epoch == epoch
+                    && if use_blood {
+                        victory_blood::taint_fast::pairs_eq2(&s.ranges, ranges, &s.inputs, inputs)
+                    } else {
+                        s.ranges == ranges && s.inputs == inputs
+                    }
+            });
         m.bump_stat(hit);
         hit
     })

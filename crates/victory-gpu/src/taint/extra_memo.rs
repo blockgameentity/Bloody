@@ -59,19 +59,29 @@ struct Tail {
     seen: u64,
     /// Misses in a row.
     misses: u8,
+    /// Single-allocation packed representation for `victory_blood::taint_tail`.
+    flat: victory_blood::taint_tail::FlatTail,
+}
+
+/// The tails, reusable learn scratch buffers, and unflushed `[hit, miss, learned]` counts.
+struct Memo {
+    tails: Vec<Tail>,
     words: Vec<[u32; 3]>,
     frees: Vec<(u32, u32)>,
     ranges: Vec<(u64, u64)>,
-}
-
-/// The tails, and unflushed `[hit, miss, learned]`.
-struct Memo {
-    tails: Vec<Tail>,
     counts: [u32; 3],
 }
 
 thread_local! {
-    static MEMO: RefCell<Memo> = const { RefCell::new(Memo { tails: Vec::new(), counts: [0; 3] }) };
+    static MEMO: RefCell<Memo> = const {
+        RefCell::new(Memo {
+            tails: Vec::new(),
+            words: Vec::new(),
+            frees: Vec::new(),
+            ranges: Vec::new(),
+            counts: [0; 3],
+        })
+    };
 }
 
 static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -129,11 +139,26 @@ pub(super) unsafe fn walk(addr: u64, from: u64, to: u64, out: &mut Vec<(u64, u64
         let at = ((addr >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - SLOTS.trailing_zeros())) as usize;
         let tail = &mut m.tails[at];
         if tail.addr == addr {
-            // SAFETY: the caller's.
-            let same = unsafe { records(addr, from, to) }.eq(tail.words.iter().copied());
-            if same && tail.frees.iter().all(|&(i, f)| crate::descriptor::entry_frees(i) == f) {
+            use victory_blood::taint_tail::{FREES_LEN, Verdict};
+            // SAFETY: `addr + from*32 .. addr + to*32` is readable (`readable_end`).
+            let table_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (addr + from * 32) as *const u8,
+                    to.saturating_sub(from) as usize * 32,
+                )
+            };
+            // SAFETY: `frees_ptr()` points to `FREES_LEN` (`1 << 18`) readable `u32`s.
+            let frees_table = unsafe { &*crate::descriptor::frees_ptr().cast::<[u32; FREES_LEN]>() };
+            let verdict = if victory_blood::taint_fast::enabled() {
+                tail.flat
+                    .verify_blood(table_bytes, frees_table)
+                    .unwrap_or_else(|| tail.flat.verify_rust(table_bytes, frees_table))
+            } else {
+                tail.flat.verify_rust(table_bytes, frees_table)
+            };
+            if verdict == Verdict::Hit {
                 tail.misses = 0;
-                out.extend_from_slice(&tail.ranges);
+                tail.flat.append(out);
                 m.count(0);
                 return true;
             }
@@ -150,31 +175,32 @@ pub(super) unsafe fn walk(addr: u64, from: u64, to: u64, out: &mut Vec<(u64, u64
             tail.misses = 0;
         }
         tail.addr = 0;
-        tail.words.clear();
+        m.words.clear();
         // SAFETY: the caller's.
-        tail.words.extend(unsafe { records(addr, from, to) }.take(MOST));
-        tail.frees.clear();
-        tail.frees.extend(
-            tail.words
+        m.words.extend(unsafe { records(addr, from, to) }.take(MOST));
+        m.frees.clear();
+        m.frees.extend(
+            m.words
                 .iter()
                 .filter_map(crate::descriptor::batch_memo::kind0_entry)
                 .map(|i| (i, crate::descriptor::entry_frees(i))),
         );
-        tail.frees.sort_unstable();
-        tail.frees.dedup();
-        tail.ranges.clear();
+        m.frees.sort_unstable();
+        m.frees.dedup();
+        m.ranges.clear();
         let mut valid = true;
-        for words in tail.words.chunks(CHUNK) {
+        for words in m.words.chunks(CHUNK) {
             resolve_records_each(words, bufs_of, |item| match item {
-                Some((Slim::Unordered(..), bufs)) => tail.ranges.extend(bufs.into_iter().flatten()),
-                Some((Slim::PlacedUav(Some(range)), _)) => tail.ranges.push(range),
+                Some((Slim::Unordered(..), bufs)) => m.ranges.extend(bufs.into_iter().flatten()),
+                Some((Slim::PlacedUav(Some(range)), _)) => m.ranges.push(range),
                 Some(_) => {}
                 None => valid = false,
             });
         }
-        out.extend_from_slice(&tail.ranges);
+        out.extend_from_slice(&m.ranges);
         // A stale record is not learned from (its answer changes with no free of the entry it names now).
         if valid {
+            tail.flat.fill(&m.words, &m.frees, &m.ranges);
             tail.addr = addr;
             m.count(2);
         } else {

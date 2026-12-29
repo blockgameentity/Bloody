@@ -16,6 +16,7 @@ use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use victory_blood::range_scan::EytzRanges;
+use victory_blood::taint_fast;
 use victory_blood::taint_scan;
 
 /// Queries the page filters answered "no overlap" / queries that needed an exact scan of the entries.
@@ -247,11 +248,18 @@ impl RangeList {
 
     /// Appends unique `[start, end)` ranges from `ranges`, capped at `cap`.
     pub(super) fn push(&mut self, producer: &str, ranges: &[(u64, u64)], cap: usize) {
+        let use_fast = taint_fast::enabled();
         for &(start, len) in ranges {
             let end = end_of(start, len);
-            if self.starts.len() >= cap
-                || self.starts.iter().zip(&self.ends).any(|(&s, &e)| s == start && e == end)
-            {
+            if self.starts.len() >= cap {
+                continue;
+            }
+            let dup = if use_fast {
+                taint_fast::pair_find(&self.starts, &self.ends, start, end).is_some()
+            } else {
+                self.starts.iter().zip(&self.ends).any(|(&s, &e)| s == start && e == end)
+            };
+            if dup {
                 continue;
             }
             self.starts.push(start);
@@ -401,17 +409,25 @@ impl Index {
 
     /// Whether the filters cannot rule out an overlap with `[start, end)`.
     fn maybe(&self, start: u64, end: u64) -> bool {
+        let use_fast = taint_fast::enabled();
         (0..SHIFTS.len()).any(|l| {
             if self.held[l] == 0 {
                 return false;
             }
             let p = pages(start, end, SHIFTS[l]);
+            let span = p.1 - p.0;
             // A query too wide for a filter cannot be ruled out by it.
-            p.1 - p.0 >= MAX_PAGES
-                || (p.0..=p.1).any(|page| {
-                    let (w, m) = slot(page, BITS[l]);
-                    self.filters[l][w] & m != 0
-                })
+            if span >= MAX_PAGES {
+                return true;
+            }
+            // Blood `page_level_maybe` beats Rust from 16 pages up; Rust wins below 16.
+            if use_fast && span >= 16 {
+                return taint_fast::page_level_maybe(&self.filters[l], p.0, p.1, BITS[l]);
+            }
+            (p.0..=p.1).any(|page| {
+                let (w, m) = slot(page, BITS[l]);
+                self.filters[l][w] & m != 0
+            })
         })
     }
 

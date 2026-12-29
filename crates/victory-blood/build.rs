@@ -67,6 +67,7 @@ const KERNEL_FILES: &[&str] = &[
     "root_args.blood",
     "hooks_fast.blood",
     "record_fast.blood",
+    "taint_fast.blood",
 ];
 
 fn main() {

@@ -76,8 +76,7 @@ fn a_freed_entry_expires_the_tail() {
     MEMO.with(|m| {
         let mut m = m.borrow_mut();
         let t = m.tails.iter_mut().find(|t| t.addr == base).expect("learned");
-        assert!(!t.frees.is_empty(), "a resource's view names an entry");
-        t.frees[0].1 = t.frees[0].1.wrapping_sub(1);
+        assert!(t.flat.bump_first_free_for_test(), "a resource's view names an entry");
     });
     let t = thread_counts();
     assert_eq!(walk(), extra_compute_uavs_each(LIST));

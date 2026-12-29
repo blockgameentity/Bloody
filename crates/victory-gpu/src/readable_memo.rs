@@ -36,17 +36,31 @@ impl State {
 #[derive(Clone, Copy)]
 struct Memo {
     state: State,
-    /// `(first address asked, end)`; an empty way holds no address.
-    ways: [(u64, u64); WAYS],
+    /// SoA `(first address asked, end)` for zero-copy AVX2 Blood lookup; an empty way holds `0..0`.
+    starts: [u64; WAYS],
+    ends: [u64; WAYS],
     next: usize,
 }
 
 impl Memo {
-    const EMPTY: Memo = Memo { state: State { maps: 0, holes: 0, shadows: 0, tiles: 1 }, ways: [(0, 0); WAYS], next: 0 };
+    const EMPTY: Memo = Memo {
+        state: State { maps: 0, holes: 0, shadows: 0, tiles: 1 },
+        starts: [0; WAYS],
+        ends: [0; WAYS],
+        next: 0,
+    };
 
     #[inline]
     fn get(&self, state: State, address: u64) -> Option<u64> {
-        (self.state == state).then(|| self.ways.iter().find(|w| w.0 <= address && address < w.1).map(|w| w.1)).flatten()
+        if self.state != state {
+            return None;
+        }
+        if victory_blood::taint_fast::enabled() {
+            return victory_blood::taint_fast::readable_memo_get(&self.starts, &self.ends, address);
+        }
+        (0..WAYS)
+            .find(|&i| self.starts[i] <= address && address < self.ends[i])
+            .map(|i| self.ends[i])
     }
 
     fn put(&mut self, state: State, address: u64, end: u64) {
@@ -54,11 +68,13 @@ impl Memo {
             *self = Self { state, ..Self::EMPTY };
         }
         // The same boundary asked from further down: one longer stretch.
-        if let Some(w) = self.ways.iter_mut().find(|w| w.1 == end) {
-            w.0 = w.0.min(address);
+        if let Some(i) = (0..WAYS).find(|&i| self.ends[i] == end) {
+            self.starts[i] = self.starts[i].min(address);
             return;
         }
-        self.ways[self.next % WAYS] = (address, end);
+        let slot = self.next % WAYS;
+        self.starts[slot] = address;
+        self.ends[slot] = end;
         self.next = self.next.wrapping_add(1);
     }
 }
