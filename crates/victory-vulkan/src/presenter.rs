@@ -23,6 +23,7 @@ mod blit;
 mod capture;
 mod overlay;
 mod overlay_spv;
+pub mod reflex;
 mod retire;
 mod smooth;
 pub mod stats;
@@ -75,6 +76,10 @@ pub struct Presenter {
     pending_acquire: Option<(usize, Status)>,
     /// Lazily-initialized 2D overlay renderer (Rule 2: `None` until first non-empty draw).
     overlay: Option<overlay::OverlayRenderer>,
+    /// Lazily-initialized Reflex 2 Frame Warp compute pass (`None` when disabled).
+    frame_warp: Option<crate::frame_warp::FrameWarpPass>,
+    /// NVIDIA Reflex 2 (`VK_NV_low_latency2`) sleep + marker state.
+    reflex: reflex::ReflexState,
     /// Cached `(format, filter)` result from `get_physical_device_format_properties`.
     blit_filter_cache: Option<(vk::Format, vk::Filter)>,
     /// Dedicated background present worker (`VICTORY_PACING_SMOOTH=1`).
@@ -190,6 +195,8 @@ impl Presenter {
             acquire_fence: vk::Fence::null(),
             pending_acquire: None,
             overlay: None,
+            frame_warp: None,
+            reflex: reflex::ReflexState::default(),
             blit_filter_cache: None,
             smooth: smooth::SmoothPresent::default(),
             owned,
@@ -506,6 +513,8 @@ impl Drop for Presenter {
         if let Some(mut capture) = self.capture.take() {
             capture.destroy(&self.device);
         }
+        self.frame_warp = None;
+        self.reflex.destroy(&self.device);
         self.release();
         // SAFETY: the pool is ours and its command buffers are gone.
         unsafe {

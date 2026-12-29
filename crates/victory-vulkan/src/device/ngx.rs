@@ -95,7 +95,7 @@ pub(super) fn plan_from_support(
     present_id_feat: bool,
     present_wait_feat: bool,
 ) -> Offered {
-    if vendor_id != NVIDIA_VENDOR_ID || !ngx_lib_present {
+    if vendor_id != NVIDIA_VENDOR_ID {
         return Offered {
             vendor_id,
             ngx_lib_present,
@@ -108,16 +108,16 @@ pub(super) fn plan_from_support(
     Offered {
         vendor_id,
         ngx_lib_present,
-        binary_import: has(vk::NVX_BINARY_IMPORT_NAME),
-        image_view_handle: has(vk::NVX_IMAGE_VIEW_HANDLE_NAME),
+        binary_import: ngx_lib_present && has(vk::NVX_BINARY_IMPORT_NAME),
+        image_view_handle: ngx_lib_present && has(vk::NVX_IMAGE_VIEW_HANDLE_NAME),
+        // `VK_NV_low_latency2` is a pure Vulkan driver extension and works without `libnvidia-ngx`.
         low_latency2: has(vk::NV_LOW_LATENCY2_NAME),
         present_id,
         present_wait,
     }
 }
 
-/// Queries physical device support for NGX/Reflex extensions when NVIDIA +
-/// `libnvidia-ngx.so.1` are present.
+/// Queries physical device support for NGX/Reflex extensions on NVIDIA GPUs.
 pub(super) fn query(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -132,12 +132,9 @@ pub(super) fn query(
     }
     let ngx_lib_present = library_present();
     if !ngx_lib_present {
-        tracing::info!("NVIDIA GPU detected without {NGX_LIB_NAME}; NGX extensions skipped");
-        return Offered {
-            vendor_id,
-            ngx_lib_present: false,
-            ..Offered::default()
-        };
+        tracing::info!(
+            "NVIDIA GPU detected without {NGX_LIB_NAME}; NGX DLSS extensions skipped (VK_NV_low_latency2 still probed)"
+        );
     }
     let has = |name: &CStr| available.iter().any(|a| name.to_string_lossy() == *a);
     let want_id = has(vk::KHR_PRESENT_ID_NAME);
@@ -165,7 +162,7 @@ pub(super) fn query(
     }
     let offered = plan_from_support(
         vendor_id,
-        true,
+        ngx_lib_present,
         available,
         id_feat.present_id == vk::TRUE,
         wait_feat.present_wait == vk::TRUE,
@@ -342,6 +339,33 @@ impl super::Device {
             )
         };
     }
+
+    /// Queries the latest completed frame latency timings via `vkGetLatencyTimingsNV`.
+    /// Returns `(present_id, pc_latency_us)` of the most recent valid sample, if any.
+    pub fn latest_latency_us_nv(&self, swapchain_raw: u64) -> Option<(u64, u64)> {
+        use ash::vk::Handle as _;
+        if !self.low_latency2_enabled() || swapchain_raw == 0 {
+            return None;
+        }
+        let ptr = self.device_proc_addr(c"vkGetLatencyTimingsNV")?;
+        let pfn: vk::PFN_vkGetLatencyTimingsNV = unsafe { std::mem::transmute(ptr) };
+        let mut samples = [vk::LatencyTimingsFrameReportNV::default(); 16];
+        let mut info = vk::GetLatencyMarkerInfoNV::default().timings(&mut samples);
+        // SAFETY: `self.device` and `swapchain_raw` are valid handles; `samples` outlives the call.
+        unsafe {
+            pfn(
+                self.device.handle(),
+                vk::SwapchainKHR::from_raw(swapchain_raw),
+                &mut info,
+            );
+        }
+        let n = (info.timing_count as usize).min(samples.len());
+        samples[..n].iter().rev().find_map(|s| {
+            let start = s.input_sample_time_us.max(s.sim_start_time_us);
+            let end = s.gpu_render_end_time_us.max(s.present_end_time_us);
+            (s.present_id != 0 && start != 0 && end > start).then_some((s.present_id, end - start))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -374,12 +398,16 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_without_ngx_library_skips_ngx_extensions() {
+    fn nvidia_without_ngx_library_skips_ngx_but_keeps_low_latency2() {
         let avail = all_ngx_names();
         let offered = plan_from_support(NVIDIA_VENDOR_ID, false, &avail, true, true);
         assert!(!offered.ngx_extensions_enabled());
-        assert!(!offered.low_latency2_enabled());
-        assert!(offered.extensions().is_empty());
+        assert!(offered.low_latency2_enabled());
+        assert!(offered.present_id_wait_enabled());
+        let exts = offered.extensions();
+        assert!(!exts.contains(&vk::NVX_BINARY_IMPORT_NAME));
+        assert!(!exts.contains(&vk::NVX_IMAGE_VIEW_HANDLE_NAME));
+        assert!(exts.contains(&vk::NV_LOW_LATENCY2_NAME));
     }
 
     #[test]

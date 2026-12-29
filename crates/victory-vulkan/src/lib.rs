@@ -63,6 +63,7 @@ pub mod dynamic;
 pub mod footprint;
 pub mod format;
 pub mod frame;
+pub mod frame_warp;
 pub mod gather;
 pub mod scatter;
 pub mod frame_graph;

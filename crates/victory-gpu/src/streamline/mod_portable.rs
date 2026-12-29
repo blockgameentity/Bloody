@@ -3,6 +3,8 @@
 
 #[path = "abi.rs"]
 pub(crate) mod abi;
+#[path = "latewarp_abi.rs"]
+pub mod latewarp_abi;
 #[path = "plan.rs"]
 pub mod plan;
 

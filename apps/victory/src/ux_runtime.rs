@@ -158,10 +158,18 @@ pub fn on_frame(
     note_gamepad_activity(pad_buttons, pad_left, pad_right, pad_triggers.0, pad_triggers.1);
 
     let Some(rt) = RUNTIME.get() else {
+        if victory_vulkan::presenter::reflex::frame_warp_active() {
+            victory_vulkan::frame_warp::push_stick_look(pad_right.0, pad_right.1, dt_ms, presenter.size());
+        }
         return;
     };
     let now = Instant::now();
     let mut s = rt.lock();
+    if s.menu.is_open() {
+        victory_vulkan::frame_warp::clear_pending_delta();
+    } else if victory_vulkan::presenter::reflex::frame_warp_active() {
+        victory_vulkan::frame_warp::push_stick_look(pad_right.0, pad_right.1, dt_ms, presenter.size());
+    }
     s.cursor_pos = cursor_pos;
     if !s.first_frame_cleared {
         s.first_frame_cleared = true;
@@ -380,6 +388,16 @@ fn apply_menu_action(
                 s.measure.begin("Ray Reconstruction", now);
                 s.toasts.push(format!("Ray Reconstruction: {value}"), now);
             }
+            "VICTORY_REFLEX" => {
+                victory_gpu::ngx::latewarp::set_reflex_mode_name(&value);
+                s.measure.begin("NVIDIA Reflex 2", now);
+                s.toasts.push(format!("NVIDIA Reflex 2: {value}"), now);
+            }
+            "VICTORY_FRAME_WARP" => {
+                victory_gpu::ngx::latewarp::set_frame_warp_mode_name(&value);
+                s.measure.begin("Frame Warp", now);
+                s.toasts.push(format!("Frame Warp: {value}"), now);
+            }
             _ => {
                 s.measure.begin(key, now);
                 s.toasts.push(format!("{key} = {value}"), now);
@@ -427,6 +445,12 @@ fn apply_snapshot_live_settings(snap: &victory_settings::Settings) {
         victory_gpu::ngx::set_dynamic_fg_target_name(target);
     }
     victory_gpu::ngx::set_ray_reconstruction_enabled(snap.is_on("VICTORY_RAY_RECONSTRUCTION"));
+    if let Some(reflex) = snap.value("VICTORY_REFLEX") {
+        victory_gpu::ngx::latewarp::set_reflex_mode_name(reflex);
+    }
+    if let Some(fw) = snap.value("VICTORY_FRAME_WARP") {
+        victory_gpu::ngx::latewarp::set_frame_warp_mode_name(fw);
+    }
 }
 
 #[cfg(target_os = "linux")]

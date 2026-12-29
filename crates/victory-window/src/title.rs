@@ -12,14 +12,14 @@
 //! after the body has finished or the window was closed.
 
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU64,
-    Ordering::{AcqRel, Acquire, Release},
+    AtomicBool, AtomicI32, AtomicI64, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
@@ -45,6 +45,9 @@ pub struct Shared {
     pending_click: Mutex<Option<(f32, f32)>>,
     /// Mouse wheel notches since the last [`Shared::take_scroll`] (up is positive).
     scroll: AtomicI32,
+    /// Accumulated raw relative mouse motion (`dx`, `dy` * 1e6) for Reflex 2 Frame Warp.
+    motion_x_micro: AtomicI64,
+    motion_y_micro: AtomicI64,
     /// Whether the first key press was said in the log.
     heard: AtomicBool,
 }
@@ -84,6 +87,14 @@ impl Shared {
     /// Whether the window has keyboard focus.
     pub fn focused(&self) -> bool {
         self.focused.load(Acquire)
+    }
+
+    /// Atomically drains raw relative mouse motion `(dx, dy)` accumulated while
+    /// the window had focus (for NVIDIA Reflex 2 Frame Warp late input sampling).
+    pub fn take_mouse_motion(&self) -> (f64, f64) {
+        let x = self.motion_x_micro.swap(0, Relaxed);
+        let y = self.motion_y_micro.swap(0, Relaxed);
+        (x as f64 / 1_000_000.0, y as f64 / 1_000_000.0)
     }
 
     /// The keys held now as `(scan code, virtual key)`, for the title'"'"'s keyboard
@@ -312,6 +323,23 @@ impl ApplicationHandler<Done> for App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            let shared = shared();
+            if shared.focused() && dx.is_finite() && dy.is_finite() {
+                let mx = (dx.clamp(-4096.0, 4096.0) * 1_000_000.0).round() as i64;
+                let my = (dy.clamp(-4096.0, 4096.0) * 1_000_000.0).round() as i64;
+                shared.motion_x_micro.fetch_add(mx, Relaxed);
+                shared.motion_y_micro.fetch_add(my, Relaxed);
+            }
         }
     }
 

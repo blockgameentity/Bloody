@@ -16,6 +16,7 @@ pub const NGX_RESULT_SUCCESS: c_int = 1;
 pub const NGX_RESULT_FAIL: c_int = 0xBAD0_0000_u32 as c_int;
 pub const NGX_FEATURE_SUPER_SAMPLING: c_int = 1;
 pub const NGX_FEATURE_FRAME_GENERATION: c_int = 12;
+pub const NGX_FEATURE_LATEWARP: c_int = 15;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

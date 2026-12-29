@@ -9,6 +9,7 @@
 pub mod dlss_fg;
 pub mod dlss_rr;
 pub mod dlss_sr;
+pub mod latewarp;
 pub mod loader;
 #[cfg(test)]
 mod tests;

@@ -70,7 +70,11 @@ pub fn category_of_key(key: &str) -> Category {
             || k.contains("QUALITY")
             || matches!(
                 k,
-                "VICTORY_REFLECTIONS" | "VICTORY_VOLUMETRICS" | "VICTORY_VIGNETTE"
+                "VICTORY_REFLECTIONS"
+                    | "VICTORY_VOLUMETRICS"
+                    | "VICTORY_VIGNETTE"
+                    | "VICTORY_REFLEX"
+                    | "VICTORY_FRAME_WARP"
             ) =>
         {
             Category::Graphics
@@ -111,6 +115,8 @@ mod tests {
         assert_eq!(category_of_key("VICTORY_DLSS_PRESET"), Category::Graphics);
         assert_eq!(category_of_key("VICTORY_AUDIO_MASTER_VOLUME"), Category::Audio);
         assert_eq!(category_of_key("VICTORY_BOOT_WARM"), Category::Performance);
+        assert_eq!(category_of_key("VICTORY_REFLEX"), Category::Graphics);
+        assert_eq!(category_of_key("VICTORY_FRAME_WARP"), Category::Graphics);
     }
 
     #[test]

@@ -161,6 +161,10 @@ impl Sink for WindowSink {
         );
 
         let win_size = title::shared().size();
+        let (mx, my) = title::shared().take_mouse_motion();
+        if mx != 0.0 || my != 0.0 {
+            victory_vulkan::frame_warp::push_mouse_motion(mx, my);
+        }
         let _budget = victory_gpu::counters::time(victory_gpu::counters::Stage::Present);
         let test_spike = overlay_test_enabled();
         let presented = if test_spike {

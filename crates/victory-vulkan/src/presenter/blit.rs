@@ -122,6 +122,7 @@ impl Presenter {
         if window != self.size {
             self.rebuild(window.0, window.1)?;
         }
+        let reflex_pid = self.reflex.begin_frame(&self.device, self.swapchain.handle());
         let filter = self.blit_filter(source.format)?;
         let device = self.device.device().clone();
         let smooth = super::pacing_smooth_on()
@@ -163,7 +164,20 @@ impl Presenter {
         if let Some(capture) = self.capture.as_mut() {
             capture.write();
         }
-        self.record_blit(buffer, index, source, filter, overlay, atlas)?;
+        let sc = self.swapchain.handle();
+        self.reflex
+            .mark(&self.device, sc, reflex_pid, super::reflex::Marker::SimulationEnd);
+        self.reflex
+            .mark(&self.device, sc, reflex_pid, super::reflex::Marker::RenderSubmitStart);
+        let warped = self.record_blit(buffer, index, source, filter, overlay, atlas)?;
+        if warped {
+            self.reflex.mark(
+                &self.device,
+                sc,
+                reflex_pid,
+                super::reflex::Marker::OutOfBandRenderSubmitStart,
+            );
+        }
 
         let queue = self.device.queue_access();
         submit2::submit(
@@ -173,17 +187,33 @@ impl Presenter {
             &[Sem::binary(self.rendered[index])],
             self.in_flight,
         )?;
+        if warped {
+            self.reflex.mark(
+                &self.device,
+                sc,
+                reflex_pid,
+                super::reflex::Marker::OutOfBandRenderSubmitEnd,
+            );
+        }
+        self.reflex
+            .mark(&self.device, sc, reflex_pid, super::reflex::Marker::RenderSubmitEnd);
         let extras = self.present_extras(index);
         if smooth {
             drop(queue);
+            self.reflex.poll_timings(&self.device, sc, reflex_pid);
             return self.smooth_finish_frame(index, extras, acquire_status, began, blocked);
         }
+        self.reflex
+            .mark(&self.device, sc, reflex_pid, super::reflex::Marker::PresentStart);
         let present = self.swapchain.present_with(
             self.device.queue(),
             index as u32,
             self.rendered[index],
             extras,
         );
+        self.reflex
+            .mark(&self.device, sc, reflex_pid, super::reflex::Marker::PresentEnd);
+        self.reflex.poll_timings(&self.device, sc, reflex_pid);
         drop(queue);
         if present.is_ok() {
             self.present_queued(index);
@@ -249,8 +279,9 @@ impl Presenter {
         Err("the swapchain stayed out of date through three rebuilds".to_owned())
     }
 
-    /// Records the copy of `source` into swapchain image `index`, plus an
-    /// optional 2D overlay pass when `overlay` is non-empty.
+    /// Records the copy of `source` into swapchain image `index`, optionally
+    /// running the Reflex 2 Frame Warp compute pass before the 2D overlay.
+    /// Returns `Ok(true)` when the Frame Warp compute pass executed.
     fn record_blit(
         &mut self,
         buffer: vk::CommandBuffer,
@@ -259,7 +290,7 @@ impl Presenter {
         filter: vk::Filter,
         overlay: Option<&crate::overlay::OverlayDrawList>,
         atlas: Option<&crate::overlay::GlyphAtlas>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let shared = std::sync::Arc::clone(&self.device);
         let device = self.device.device().clone();
         let begin = vk::CommandBufferBeginInfo::default()
@@ -357,41 +388,68 @@ impl Presenter {
                 )],
             );
         }
-        let region = vk::ImageBlit::default()
-            .src_subresource(layers())
-            .src_offsets([
-                vk::Offset3D { x: 0, y: 0, z: 0 },
-                vk::Offset3D {
-                    x: source.extent.width as i32,
-                    y: source.extent.height as i32,
-                    z: 1,
-                },
-            ])
-            .dst_subresource(layers())
-            .dst_offsets([
-                vk::Offset3D {
-                    x: x as i32,
-                    y: y as i32,
-                    z: 0,
-                },
-                vk::Offset3D {
-                    x: (x + w) as i32,
-                    y: (y + h) as i32,
-                    z: 1,
-                },
-            ]);
-        // SAFETY: both images are in the layouts named, with the usages the
-        // swapchain and the title's targets were created with.
-        unsafe {
-            device.cmd_blit_image(
-                buffer,
-                source.image,
-                src_layout,
-                dst,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[region],
-                filter,
-            );
+        let mut warped = false;
+        if super::reflex::frame_warp_active() {
+            let shift_uv = crate::frame_warp::sample_and_consume_uv(vk::Extent2D {
+                width: w,
+                height: h,
+            });
+            if shift_uv[0].hypot(shift_uv[1]) >= 1e-6 || crate::frame_warp::force_dispatch_on() {
+                if self.frame_warp.is_none() {
+                    self.frame_warp =
+                        Some(crate::frame_warp::FrameWarpPass::new(std::sync::Arc::clone(&shared))?);
+                }
+                if let Some(pass) = self.frame_warp.as_mut() {
+                    warped = pass.record_into_swapchain(
+                        buffer,
+                        source.image,
+                        source.extent,
+                        src_layout,
+                        filter,
+                        dst,
+                        (x, y, w, h),
+                        shift_uv,
+                    )?;
+                }
+            }
+        }
+        if !warped {
+            let region = vk::ImageBlit::default()
+                .src_subresource(layers())
+                .src_offsets([
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: source.extent.width as i32,
+                        y: source.extent.height as i32,
+                        z: 1,
+                    },
+                ])
+                .dst_subresource(layers())
+                .dst_offsets([
+                    vk::Offset3D {
+                        x: x as i32,
+                        y: y as i32,
+                        z: 0,
+                    },
+                    vk::Offset3D {
+                        x: (x + w) as i32,
+                        y: (y + h) as i32,
+                        z: 1,
+                    },
+                ]);
+            // SAFETY: both images are in the layouts named, with the usages the
+            // swapchain and the title's targets were created with.
+            unsafe {
+                device.cmd_blit_image(
+                    buffer,
+                    source.image,
+                    src_layout,
+                    dst,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                    filter,
+                );
+            }
         }
         // The title's image goes back where it was and is free for its next
         // pass once the blit has read it; the swapchain image goes to the
@@ -480,7 +538,9 @@ impl Presenter {
             )],
         );
         // SAFETY: the buffer is recording.
-        unsafe { device.end_command_buffer(buffer) }.map_err(|e| format!("vkEndCommandBuffer: {e}"))
+        unsafe { device.end_command_buffer(buffer) }
+            .map_err(|e| format!("vkEndCommandBuffer: {e}"))?;
+        Ok(warped)
     }
 }
 

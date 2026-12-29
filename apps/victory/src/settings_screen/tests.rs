@@ -222,3 +222,35 @@ fn row_text_fits_its_row_with_the_longest_value() {
         assert!(need < lay.rows[0].w, "{} / {} needs {need} of {}", r.label, r.value, lay.rows[0].w);
     }
 }
+
+#[test]
+fn reflex2_and_frame_warp_are_live_adjustable_in_graphics_video_settings() {
+    let mut rig = Rig::new();
+    let labels = rig.labels(Category::Graphics);
+    let reflex_idx = labels.iter().position(|l| l == "NVIDIA Reflex 2").expect("Reflex 2 in Graphics");
+    let fw_idx = labels.iter().position(|l| l == "Frame Warp").expect("Frame Warp in Graphics");
+
+    rig.screen.show(Category::Graphics);
+    rig.nav(Nav::Confirm);
+    for _ in 0..reflex_idx {
+        rig.nav(Nav::Down);
+    }
+    let acts = rig.nav(Nav::Right);
+    assert!(matches!(
+        acts.as_slice(),
+        [victory_settings::MenuAction::AppliedLive { key: "VICTORY_REFLEX", .. }]
+    ));
+    assert_eq!(rig.store.snapshot().value("VICTORY_REFLEX"), Some("on"));
+
+    rig.screen.show(Category::Graphics);
+    rig.nav(Nav::Confirm);
+    for _ in 0..fw_idx {
+        rig.nav(Nav::Down);
+    }
+    let acts = rig.nav(Nav::Right);
+    assert!(matches!(
+        acts.as_slice(),
+        [victory_settings::MenuAction::AppliedLive { key: "VICTORY_FRAME_WARP", .. }]
+    ));
+    assert_eq!(rig.store.snapshot().value("VICTORY_FRAME_WARP"), Some("off"));
+}

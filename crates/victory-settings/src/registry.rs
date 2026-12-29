@@ -37,6 +37,8 @@ pub struct Capabilities {
     pub dlss_reason: Option<String>,
     pub frame_gen_reason: Option<String>,
     pub ray_reconstruction_reason: Option<String>,
+    pub reflex_reason: Option<String>,
+    pub frame_warp_reason: Option<String>,
     pub hdr_reason: Option<String>,
 }
 
@@ -47,6 +49,8 @@ impl Capabilities {
             "VICTORY_DLSS" => self.dlss_reason.as_deref(),
             "VICTORY_FRAMEGEN" => self.frame_gen_reason.as_deref(),
             "VICTORY_RAY_RECONSTRUCTION" => self.ray_reconstruction_reason.as_deref(),
+            "VICTORY_REFLEX" => self.reflex_reason.as_deref(),
+            "VICTORY_FRAME_WARP" => self.frame_warp_reason.as_deref(),
             "VICTORY_HDR" => self.hdr_reason.as_deref(),
             _ => None,
         }
@@ -422,6 +426,32 @@ pub static REGISTRY: &[SettingMeta] = &[
             Choice { value: "1", label: "On" },
         ],
         default: "0",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_REFLEX",
+        label: "NVIDIA Reflex 2",
+        help: "Minimize system latency via VK_NV_low_latency2, optionally with Reflex 2 Frame Warp.",
+        values: &[
+            Choice { value: "off", label: "Off" },
+            Choice { value: "on", label: "On (Low Latency)" },
+            Choice { value: "boost", label: "On + Boost" },
+            Choice { value: "reflex2", label: "Reflex 2 (Frame Warp)" },
+            Choice { value: "reflex2_boost", label: "Reflex 2 + Boost" },
+        ],
+        default: "off",
+        apply: Apply::Live,
+    },
+    SettingMeta {
+        key: "VICTORY_FRAME_WARP",
+        label: "Frame Warp",
+        help: "Late-input camera reprojection before present (Auto follows Reflex 2; On forces Vulkan compute).",
+        values: &[
+            Choice { value: "auto", label: "Auto (Follow Reflex 2)" },
+            Choice { value: "off", label: "Off" },
+            Choice { value: "on", label: "On (Vulkan Compute)" },
+        ],
+        default: "auto",
         apply: Apply::Live,
     },
     SettingMeta {
