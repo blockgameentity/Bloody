@@ -15,17 +15,17 @@
 //!    sub-region cloning (never cloning `s_barrier` blocks) so every selection
 //!    header dominates its entire selection construct.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use victory_spirv::det::HashMap;
 
 use victory_shader::structure::LaneExit;
 
+mod csr;
+mod csr_post;
 mod sink;
 
-use super::cfg_graph::{
-    bit_is_set, loops_by, reducible_by, post_dominators,
-    reachable_from_entry, reachable_preds,
-};
+use csr::{CsrCfg, DomCsr};
+use csr_post::{LoopCsr, PostCsr};
 
 /// Maximum instructions in a shared terminating (`End`) block to clone per edge.
 const MAX_TERM_CLONE_INSTS: usize = 48;
@@ -34,14 +34,9 @@ const MAX_SPLIT_REGION_INSTS: usize = 160;
 /// Minimum clone instruction budget (scales to 75% of original shader size).
 const MIN_CLONE_BUDGET_INSTS: usize = 320;
 /// Minimum cap on total normalized nodes (prevents blowup on pathological
-/// CFGs). The cap a program gets scales with its size ([`node_cap`]): a fixed
-/// 768 stopped normalizing a 662-block pixel shader after a few of its ~40
-/// multi-exit loops, so its structured module failed validation and the whole
-/// program ran as the per-lane state machine at ~860 ms per draw
-/// (`ps_light_proxy_conservative`, `target/loop/world-rel-161-skiptl`).
+/// CFGs). The cap a program gets scales with its size ([`node_cap`]).
 const MAX_NORM_NODES: usize = 768;
-/// Multi-exit loops normalized per program: one per pass, each pass re-derives
-/// the loops of the changed graph. It was 16, fewer than such a shader has.
+/// Multi-exit loops normalized per program.
 const MAX_LOOP_PASSES: usize = 512;
 
 /// The node cap for a program of `blocks` IR blocks.
@@ -50,6 +45,7 @@ fn node_cap(blocks: usize) -> usize {
 }
 /// Maximum cross-arm split iterations.
 const MAX_SPLIT_ITERS: usize = 64;
+const NONE: u32 = u32::MAX;
 
 /// What a normalized CFG node emits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,26 +87,17 @@ pub struct NormCfg {
     once: bool,
     /// Cross-arm join splitting may clone a region that holds whole loops.
     clone_loops: bool,
-    /// Barrier blocks may be sunk (sinking moves a block, it makes no copy): with `held` blocks only, so
-    /// that programs without them keep their graph.
+    /// Barrier blocks may be sunk (sinking moves a block, it makes no copy).
     sink_barriers: bool,
 }
 
 impl NormCfg {
     /// Builds and normalizes a virtual CFG from the IR blocks and lane exits.
-    #[allow(dead_code)] pub fn build(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
+    #[allow(dead_code)]
+    pub fn build(blocks: &[victory_shader::ir::Block], exits: &[LaneExit]) -> Self {
         Self::build_with(blocks, exits, 0, &[])
     }
 
-    /// [`Self::build`], with retry-level loop normalization: every multi-exit
-    /// loop of a large program, not the first 16 within 768 nodes. Only a
-    /// retry: as the first attempt it made ~370 more pixel programs fail
-    /// validation archive-wide (their loops nest fine through trampolines
-    /// without an exit dispatcher), so the driver asks for it only after the
-    /// default nesting was refused.
-    ///
-    /// `held[b]`: the emitter may put a workgroup barrier into block `b` (`lds_no_skip::held_blocks`). A copy
-    /// for each incoming edge would let lanes of one workgroup wait at different barriers (Xid 109).
     pub fn build_with(
         blocks: &[victory_shader::ir::Block],
         exits: &[LaneExit],
@@ -173,69 +160,101 @@ impl NormCfg {
         let clone_budget = MIN_CLONE_BUDGET_INSTS.max((orig_insts * 3) / 4);
         let mut cloned_insts = 0usize;
 
-        // A program with a barrier keeps what the earlier levels decided: cloning a
-        // loop would run its code under another path of the workgroup.
         cfg.clone_loops &= !cfg.nodes.iter().any(|n| n.has_barrier);
-        // Each of the next three transforms must add at least one node.
-        // On large first attempts even the input already exceeds the cap.
         if cfg.nodes.len() >= cfg.cap && !extended {
             return cfg;
         }
-        cfg.normalize_multi_exit_loops();
-        cfg.clone_shared_terminators(&mut cloned_insts, clone_budget);
+        let mut csr = CsrCfg::default();
+        let mut dom = DomCsr::default();
+        let mut post = PostCsr::default();
+        let mut loops = LoopCsr::default();
+        let mut red_state = Vec::new();
+        let mut red_stack = Vec::new();
+
+        cfg.normalize_multi_exit_loops(&mut csr, &mut dom, &mut loops, &mut red_state, &mut red_stack);
+        cfg.clone_shared_terminators(&mut csr, &mut post, &mut cloned_insts, clone_budget);
         if level == super::structure::EARLY_JOIN {
-            cfg.unshare_setters();
+            cfg.unshare_setters(&mut csr);
             return cfg;
         }
         if !sink_first {
-            cfg.split_cross_arm_joins(&mut cloned_insts, clone_budget);
+            cfg.split_cross_arm_joins(
+                &mut csr,
+                &mut dom,
+                &mut post,
+                &mut loops,
+                &mut red_state,
+                &mut red_stack,
+                &mut cloned_insts,
+                clone_budget,
+            );
         }
         if extended {
-            cfg.sink_shared_tails();
+            cfg.sink_shared_tails(&mut csr, &mut dom, &mut post, &mut loops, &mut red_state, &mut red_stack);
         }
         if level >= 2 {
-            cfg.unshare_setters();
+            cfg.unshare_setters(&mut csr);
         }
         cfg
     }
 
-    fn succs_vec(&self) -> Vec<Vec<usize>> {
-        self.nodes.iter().map(|n| n.succs.clone()).collect()
-    }
-
     /// Transform 1: unify every multi-exit natural loop (`exits.len() >= 2`)
     /// through a single `SetExitVar` -> `TestExitVar` dispatcher outside the loop.
-    fn normalize_multi_exit_loops(&mut self) {
+    fn normalize_multi_exit_loops(
+        &mut self,
+        csr: &mut CsrCfg,
+        dom: &mut DomCsr,
+        loops: &mut LoopCsr,
+        red_state: &mut Vec<u8>,
+        red_stack: &mut Vec<(u32, u32)>,
+    ) {
         let mut done: BTreeSet<usize> = BTreeSet::new();
+        let mut in_body = Vec::<u32>::new();
+        let mut body_epoch = 0u32;
+        let mut exit_list = Vec::<usize>::new();
+
         for _ in 0..self.passes {
-            let succs = self.succs_vec();
-            let reach = reachable_from_entry(&succs);
-            let preds = reachable_preds(&succs, &reach);
-            let (dom, _, _) = super::cfg_dom::Intervals::build(&reach, &preds);
-            if !reducible_by(&succs, &reach, |h, u| dom.contains(h, u)) {
+            csr.rebuild(&self.nodes);
+            dom.build(csr);
+            if !csr.is_reducible(dom, red_state, red_stack) {
                 return;
             }
-            let loops = loops_by(&succs, &reach, &preds, |h, u| dom.contains(h, u));
-            let mut ordered: Vec<(usize, BTreeSet<usize>)> = loops.into_iter().collect();
-            ordered.sort_by_key(|(h, body)| (body.len(), *h));
+            loops.build(csr, dom, true);
+            if in_body.len() < csr.n {
+                in_body.resize(csr.n, 0);
+            }
 
             let mut changed = false;
-            for (header, body) in ordered {
+            for &idx in &loops.order {
+                let header = loops.headers[idx] as usize;
                 if self.once && done.contains(&header) {
                     continue;
                 }
-                let mut exits: BTreeSet<usize> = BTreeSet::new();
-                for &u in &body {
-                    for &t in &self.nodes[u].succs {
-                        if !body.contains(&t) {
-                            exits.insert(t);
+                let body = loops.body(idx);
+                body_epoch = body_epoch.wrapping_add(1);
+                if body_epoch == 0 {
+                    in_body[..csr.n].fill(0);
+                    body_epoch = 1;
+                }
+                for &bu in body {
+                    in_body[bu as usize] = body_epoch;
+                }
+                exit_list.clear();
+                for &bu in body {
+                    for &t in &self.nodes[bu as usize].succs {
+                        if in_body[t] != body_epoch {
+                            exit_list.push(t);
                         }
                     }
                 }
-                if exits.len() < 2 {
+                if exit_list.len() < 2 {
                     continue;
                 }
-                let exit_list: Vec<usize> = exits.into_iter().collect();
+                exit_list.sort_unstable();
+                exit_list.dedup();
+                if exit_list.len() < 2 {
+                    continue;
+                }
                 if self.nodes.len() + exit_list.len() * 3 > self.cap {
                     return;
                 }
@@ -259,10 +278,11 @@ impl NormCfg {
                     dispatch_entry = test_idx;
                 }
 
-                for &u in &body {
+                for &bu in body {
+                    let u = bu as usize;
                     for slot in 0..self.nodes[u].succs.len() {
                         let t = self.nodes[u].succs[slot];
-                        if let Some(val) = exit_list.iter().position(|&e| e == t) {
+                        if let Ok(val) = exit_list.binary_search(&t) {
                             let setter = self.nodes.len();
                             self.nodes.push(NormNode {
                                 kind: NormKind::SetExitVar {
@@ -288,29 +308,35 @@ impl NormCfg {
 
     /// Transform 2: clone small shared terminating (`End`) blocks that do not
     /// post-dominate entry (typical early-return/discard epilogues).
-    fn clone_shared_terminators(&mut self, cloned_insts: &mut usize, budget: usize) {
-        let succs = self.succs_vec();
-        let reach = reachable_from_entry(&succs);
-        let preds = reachable_preds(&succs, &reach);
-        let post = post_dominators(&succs, &reach);
+    fn clone_shared_terminators(
+        &mut self,
+        csr: &mut CsrCfg,
+        post: &mut PostCsr,
+        cloned_insts: &mut usize,
+        budget: usize,
+    ) {
+        csr.rebuild(&self.nodes);
+        post.build(csr);
         let orig_len = self.nodes.len();
         for t in 0..orig_len {
-            if !reach[t]
+            let preds = csr.preds(t);
+            if !csr.reach[t]
                 || !self.nodes[t].succs.is_empty()
                 || self.nodes[t].has_barrier
                 || self.nodes[t].inst_cost > MAX_TERM_CLONE_INSTS
-                || preds[t].len() < 2
-                || bit_is_set(&post[0], t)
+                || preds.len() < 2
+                || post.contains(t, 0)
             {
                 continue;
             }
-            let extra_clones = preds[t].len() - 1;
+            let extra_clones = preds.len() - 1;
             let cost = extra_clones * self.nodes[t].inst_cost;
             if *cloned_insts + cost > budget || self.nodes.len() + extra_clones > self.cap {
                 continue;
             }
             let template = self.nodes[t].clone();
-            for &p in preds[t].iter().skip(1) {
+            for &pu in preds.iter().skip(1) {
+                let p = pu as usize;
                 let clone_idx = self.nodes.len();
                 self.nodes.push(template.clone());
                 for slot in 0..self.nodes[p].succs.len() {
@@ -326,76 +352,129 @@ impl NormCfg {
     /// Transform 3: split cross-arm DAG tail joins where a block `u` inside a
     /// selection headed by `H` branches to a node `X` that is neither `H`'s
     /// merge nor dominated by `H`.
-    fn split_cross_arm_joins(&mut self, cloned_insts: &mut usize, budget: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn split_cross_arm_joins(
+        &mut self,
+        csr: &mut CsrCfg,
+        dom: &mut DomCsr,
+        post: &mut PostCsr,
+        loops: &mut LoopCsr,
+        red_state: &mut Vec<u8>,
+        red_stack: &mut Vec<(u32, u32)>,
+        cloned_insts: &mut usize,
+        budget: usize,
+    ) {
+        let mut region_nodes = Vec::new();
+        let mut loop_idx_of = Vec::<u32>::new();
+        let mut loop_exit = Vec::<u32>::new();
+        let mut in_loop_mark = Vec::<u32>::new();
+        let mut loop_epoch = 0u32;
+        let mut seen = Vec::<u32>::new();
+        let mut seen_epoch = 0u32;
+        let mut q = Vec::<usize>::new();
+
         for _ in 0..MAX_SPLIT_ITERS {
-            let succs = self.succs_vec();
-            let reach = reachable_from_entry(&succs);
-            let preds = reachable_preds(&succs, &reach);
-            let (dom, children, _) = super::cfg_dom::Intervals::build(&reach, &preds);
-            if !reducible_by(&succs, &reach, |h, u| dom.contains(h, u)) {
+            csr.rebuild(&self.nodes);
+            dom.build(csr);
+            if !csr.is_reducible(dom, red_state, red_stack) {
                 return;
             }
-            let sel_merge = super::cfg_dom::merge_parents(&succs, &reach);
-            let loops = loops_by(&succs, &reach, &preds, |h, u| dom.contains(h, u));
+            post.build(csr);
+            loops.build(csr, dom, true);
             let n = self.nodes.len();
-
-            let mut loop_order: Vec<usize> = loops.keys().copied().collect();
-            loop_order.sort_by_key(|&h| (loops[&h].len(), h));
-            let mut inner_loop: Vec<Option<usize>> = vec![None; n];
-            let mut loop_exit: HashMap<usize, Option<usize>> = HashMap::default();
-            for &h in &loop_order {
-                let body = &loops[&h];
-                for &b in body {
-                    if inner_loop[b].is_none() {
-                        inner_loop[b] = Some(h);
+            if in_loop_mark.len() < n {
+                in_loop_mark.resize(n, 0);
+                seen.resize(n, 0);
+            }
+            loop_idx_of.clear();
+            loop_idx_of.resize(n, NONE);
+            loop_exit.clear();
+            loop_exit.resize(loops.headers.len(), NONE);
+            for (li, &hu) in loops.headers.iter().enumerate() {
+                loop_idx_of[hu as usize] = li as u32;
+                let body = loops.body(li);
+                loop_epoch = loop_epoch.wrapping_add(1);
+                if loop_epoch == 0 {
+                    in_loop_mark[..n].fill(0);
+                    loop_epoch = 1;
+                }
+                for &bu in body {
+                    in_loop_mark[bu as usize] = loop_epoch;
+                }
+                'find_ex: for &bu in body {
+                    for &t in &self.nodes[bu as usize].succs {
+                        if in_loop_mark[t] != loop_epoch {
+                            loop_exit[li] = t as u32;
+                            break 'find_ex;
+                        }
                     }
                 }
-                let ex = body
-                    .iter()
-                    .flat_map(|&u| self.nodes[u].succs.iter().copied())
-                    .find(|t| !body.contains(t));
-                loop_exit.insert(h, ex);
             }
 
             let mut best: Option<(usize, usize, usize, Vec<usize>)> = None;
-            let mut region_nodes = Vec::new();
             for h in 0..n {
-                if !reach[h] || self.nodes[h].succs.len() < 2 {
+                if !csr.reach[h] || self.nodes[h].succs.len() < 2 {
                     continue;
                 }
-                let m_h = sel_merge[h];
-                let enc = inner_loop[h];
-                // Never visit the remainder of the function past this
-                // selection's merge. Its whole subtree was discarded below.
+                let m_h = post.parent(h);
+                let enc = (loops.inner[h] != NONE).then_some(loops.inner[h] as usize);
                 region_nodes.clear();
                 region_nodes.push(h);
                 let mut cursor = 0;
                 while cursor < region_nodes.len() {
                     let u = region_nodes[cursor];
                     cursor += 1;
-                    region_nodes.extend(children[u].iter().copied().filter(|&v| Some(v) != m_h));
+                    for &vu in dom.children(u) {
+                        let v = vu as usize;
+                        if Some(v) != m_h {
+                            region_nodes.push(v);
+                        }
+                    }
                 }
                 region_nodes.sort_unstable();
+                let enc_mark = if let Some(lh) = enc {
+                    let li = loop_idx_of[lh] as usize;
+                    loop_epoch = loop_epoch.wrapping_add(1);
+                    if loop_epoch == 0 {
+                        in_loop_mark[..n].fill(0);
+                        loop_epoch = 1;
+                    }
+                    for &bu in loops.body(li) {
+                        in_loop_mark[bu as usize] = loop_epoch;
+                    }
+                    Some((lh, li, loop_epoch))
+                } else {
+                    None
+                };
                 for &u in &region_nodes {
                     if m_h.is_some_and(|m| dom.contains(m, u))
-                        || enc.is_some_and(|lh| !loops[&lh].contains(&u))
+                        || enc_mark.is_some_and(|(_, _, ep)| in_loop_mark[u] != ep)
                     {
                         continue;
                     }
                     for &x in &self.nodes[u].succs {
                         if Some(x) == m_h
                             || dom.contains(h, x)
-                            || enc.is_some_and(|lh| {
-                                x == lh || loop_exit.get(&lh).copied().flatten() == Some(x)
+                            || enc_mark.is_some_and(|(lh, li, _)| {
+                                x == lh || (loop_exit[li] != NONE && loop_exit[li] as usize == x)
                             })
                         {
                             continue;
                         }
-                        let Some((region, cost)) =
-                            collect_clone_region(
-                                &self.nodes, &reach, &dom, &loops, x, m_h, enc, self.clone_loops,
-                            )
-                        else {
+                        let Some((region, cost)) = collect_clone_region(
+                            &self.nodes,
+                            &csr.reach,
+                            dom,
+                            loops,
+                            x,
+                            m_h,
+                            enc_mark.map(|(_, _, ep)| ep),
+                            &in_loop_mark,
+                            self.clone_loops,
+                            &mut seen,
+                            &mut seen_epoch,
+                            &mut q,
+                        ) else {
                             continue;
                         };
                         if cost > MAX_SPLIT_REGION_INSTS
@@ -414,8 +493,8 @@ impl NormCfg {
             let Some((cost, u, x, region)) = best else {
                 break;
             };
-            let region_set: BTreeSet<usize> = region.iter().copied().collect();
-            let mut remap: HashMap<usize, usize> = HashMap::with_capacity_and_hasher(region.len(), Default::default());
+            let mut remap: HashMap<usize, usize> =
+                HashMap::with_capacity_and_hasher(region.len(), Default::default());
             for &old in &region {
                 let new_id = self.nodes.len();
                 self.nodes.push(self.nodes[old].clone());
@@ -425,8 +504,8 @@ impl NormCfg {
                 let new_id = remap[&old];
                 for slot in 0..self.nodes[new_id].succs.len() {
                     let t = self.nodes[new_id].succs[slot];
-                    if region_set.contains(&t) {
-                        self.nodes[new_id].succs[slot] = remap[&t];
+                    if let Some(&mapped) = remap.get(&t) {
+                        self.nodes[new_id].succs[slot] = mapped;
                     }
                 }
             }
@@ -443,27 +522,40 @@ impl NormCfg {
 
 /// Collects the acyclic dominated sub-region rooted at `x` stopping before
 /// `stop_at` (never cloning barriers or loop headers).
-#[allow(clippy::too_many_arguments)] fn collect_clone_region(
+#[allow(clippy::too_many_arguments)]
+fn collect_clone_region(
     nodes: &[NormNode],
     reach: &[bool],
-    dom: &super::cfg_dom::Intervals,
-    loops: &HashMap<usize, BTreeSet<usize>>,
+    dom: &DomCsr,
+    loops: &LoopCsr,
     x: usize,
     stop_at: Option<usize>,
-    enc_loop: Option<usize>,
+    enc_epoch: Option<u32>,
+    in_loop_mark: &[u32],
     clone_loops: bool,
+    seen: &mut [u32],
+    seen_epoch: &mut u32,
+    q: &mut Vec<usize>,
 ) -> Option<(Vec<usize>, usize)> {
-    if (!clone_loops && loops.contains_key(&x)) || nodes[x].has_barrier {
+    if (!clone_loops && loops.contains_header(x)) || nodes[x].has_barrier {
         return None;
     }
+    *seen_epoch = seen_epoch.wrapping_add(1);
+    if *seen_epoch == 0 {
+        seen.fill(0);
+        *seen_epoch = 1;
+    }
+    let sep = *seen_epoch;
     let mut region = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut q = VecDeque::new();
-    seen.insert(x);
-    q.push_back(x);
+    q.clear();
+    seen[x] = sep;
+    q.push(x);
+    let mut head = 0usize;
     let mut cost = 0usize;
-    while let Some(u) = q.pop_front() {
-        if (!clone_loops && loops.contains_key(&u)) || nodes[u].has_barrier {
+    while head < q.len() {
+        let u = q[head];
+        head += 1;
+        if (!clone_loops && loops.contains_header(u)) || nodes[u].has_barrier {
             return None;
         }
         region.push(u);
@@ -475,23 +567,19 @@ impl NormCfg {
             if !reach[t]
                 || Some(t) == stop_at
                 || stop_at.is_some_and(|m| dom.contains(m, t))
-                || enc_loop.is_some_and(|lh| !loops[&lh].contains(&t))
+                || enc_epoch.is_some_and(|ep| in_loop_mark[t] != ep)
             {
                 continue;
             }
-            if dom.contains(x, t) && seen.insert(t) {
-                q.push_back(t);
+            if dom.contains(x, t) && seen[t] != sep {
+                seen[t] = sep;
+                q.push(t);
             }
         }
     }
     Some((region, cost))
 }
 
-/// `VICTORY_NORM_ONCE_L1` (default on, `=0` = old): retry level 1 normalizes each multi-exit loop once, like
-/// level 2. Before, a loop kept its (setter) exits after normalization, so the first loop in size order was
-/// re-normalized in every one of the 512 passes (+3 nodes and a fresh exit variable each: `19f092b5c239b260`
-/// spent 45 s of an 83 s translation in 512 whole-graph dominator passes over one 2-node loop) and no other
-/// loop was ever reached.
 fn once_at_level1() -> bool {
     std::env::var("VICTORY_NORM_ONCE_L1").as_deref() != Ok("0")
 }

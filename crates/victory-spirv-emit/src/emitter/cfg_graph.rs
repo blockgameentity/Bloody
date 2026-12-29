@@ -32,14 +32,17 @@ pub(crate) fn reachable_from_entry(succs: &[Vec<usize>]) -> Vec<bool> {
     if n == 0 {
         return seen;
     }
-    let mut q = VecDeque::new();
+    let mut q = Vec::with_capacity(n.min(256));
     seen[0] = true;
-    q.push_back(0);
-    while let Some(u) = q.pop_front() {
+    q.push(0usize);
+    let mut head = 0usize;
+    while head < q.len() {
+        let u = q[head];
+        head += 1;
         for &v in &succs[u] {
             if v < n && !seen[v] {
                 seen[v] = true;
-                q.push_back(v);
+                q.push(v);
             }
         }
     }
@@ -50,12 +53,14 @@ pub(crate) fn reachable_from_entry(succs: &[Vec<usize>]) -> Vec<bool> {
 pub(crate) fn reachable_preds(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<Vec<usize>> {
     let n = succs.len();
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut last = vec![usize::MAX; n];
     for (u, targets) in succs.iter().enumerate() {
         if !reachable[u] {
             continue;
         }
         for &v in targets {
-            if reachable[v] && !preds[v].contains(&u) {
+            if reachable[v] && last[v] != u {
+                last[v] = u;
                 preds[v].push(u);
             }
         }
@@ -63,7 +68,7 @@ pub(crate) fn reachable_preds(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<V
     preds
 }
 
-pub(crate) use super::cfg_dom::{dom_children, dominated_by, dominators_with_idom};
+pub(crate) use super::cfg_dom::{dom_children, dominators_with_idom};
 
 /// Greatest-fixpoint dominator bitsets over reachable blocks: the definition
 /// [`dominators`] is checked against.
@@ -115,6 +120,7 @@ pub(crate) fn dominators_fixpoint(reachable: &[bool], preds: &[Vec<usize>]) -> V
 
 /// Returns `true` iff the reachable CFG is reducible (acyclic once dominating
 /// back-edges are removed).
+#[cfg(test)]
 pub(crate) fn reducible_by(succs: &[Vec<usize>], reachable: &[bool], dominates: impl Fn(usize, usize) -> bool) -> bool {
     let n = succs.len();
     if n == 0 {
@@ -172,23 +178,38 @@ pub(crate) fn loops_by(
         }
     }
     let mut out = HashMap::default();
+    let n = succs.len();
+    let mut seen = vec![0u32; n];
+    let mut epoch = 0u32;
+    let mut body_vec = Vec::new();
+    let mut stack = Vec::new();
     for (header, latches) in back {
-        let mut body = BTreeSet::new();
-        body.insert(header);
-        let mut stack = Vec::new();
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            seen.fill(0);
+            epoch = 1;
+        }
+        body_vec.clear();
+        stack.clear();
+        seen[header] = epoch;
+        body_vec.push(header);
         for l in latches {
-            if body.insert(l) {
+            if seen[l] != epoch {
+                seen[l] = epoch;
+                body_vec.push(l);
                 stack.push(l);
             }
         }
         while let Some(u) = stack.pop() {
             for &p in &preds[u] {
-                if body.insert(p) {
+                if seen[p] != epoch {
+                    seen[p] = epoch;
+                    body_vec.push(p);
                     stack.push(p);
                 }
             }
         }
-        out.insert(header, body);
+        out.insert(header, body_vec.iter().copied().collect());
     }
     out
 }

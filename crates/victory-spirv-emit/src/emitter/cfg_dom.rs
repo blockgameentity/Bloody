@@ -49,84 +49,117 @@ pub(crate) fn dominators_with_idom(
     (dom, idom)
 }
 
+#[derive(Default)]
+struct ForwardScratch {
+    succ_cnt: Vec<u32>,
+    succ_off: Vec<u32>,
+    succ_cur: Vec<u32>,
+    succ_dst: Vec<u32>,
+    seen: Vec<u32>,
+    seen_epoch: u32,
+    stack: Vec<(usize, u32)>,
+    rpo: Vec<usize>,
+}
+
+thread_local! {
+    static FWD_SCRATCH: std::cell::RefCell<ForwardScratch> = std::cell::RefCell::new(ForwardScratch::default());
+}
+
 fn forward_tree(reachable: &[bool], preds: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
     let n = reachable.len();
-    if n == 0 { return (Vec::new(), Vec::new()); }
-    // Successors of the reachable subgraph in flat CSR (avoids `n` heap allocations per call).
-    let mut succ_cnt = vec![0u32; n];
-    for (v, ps) in preds.iter().enumerate() {
-        if v == 0 || !reachable[v] {
-            continue;
-        }
-        for &p in ps {
-            succ_cnt[p] += 1;
-        }
+    if n == 0 {
+        return (Vec::new(), Vec::new());
     }
-    let mut succ_off = vec![0u32; n + 1];
-    for i in 0..n {
-        succ_off[i + 1] = succ_off[i] + succ_cnt[i];
-    }
-    let mut succ_cur = succ_off[..n].to_vec();
-    let mut succ_dst = vec![0u32; succ_off[n] as usize];
-    for (v, ps) in preds.iter().enumerate() {
-        if v == 0 || !reachable[v] {
-            continue;
-        }
-        for &p in ps {
-            let pos = succ_cur[p] as usize;
-            succ_cur[p] += 1;
-            succ_dst[pos] = v as u32;
-        }
-    }
-    // Reverse post-order by an iterative DFS from the entry. (An edge into
-    // node 0 is ignored: the fixpoint never visits the entry either.)
-    let mut order: Vec<usize> = Vec::with_capacity(n);
-    let mut seen = vec![false; n];
-    let mut stack: Vec<(usize, u32)> = vec![(0, succ_off[0])];
-    seen[0] = true;
-    while let Some(top) = stack.last_mut() {
-        let (u, cur) = *top;
-        if cur < succ_off[u + 1] {
-            top.1 = cur + 1;
-            let v = succ_dst[cur as usize] as usize;
-            if !seen[v] {
-                seen[v] = true;
-                stack.push((v, succ_off[v]));
+    FWD_SCRATCH.with(|cell| {
+        let sc = &mut *cell.borrow_mut();
+        sc.succ_cnt.clear();
+        sc.succ_cnt.resize(n, 0);
+        for (v, ps) in preds.iter().enumerate().skip(1) {
+            if !reachable[v] {
+                continue;
             }
-        } else {
-            order.push(u);
-            stack.pop();
+            for &p in ps {
+                sc.succ_cnt[p] += 1;
+            }
         }
-    }
-    order.reverse();
-    let mut rpo = vec![usize::MAX; n];
-    for (k, &u) in order.iter().enumerate() {
-        rpo[u] = k;
-    }
-    let mut idom = vec![usize::MAX; n];
-    idom[0] = 0;
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &v in order.iter().skip(1) {
-            let mut new = usize::MAX;
-            for &p in &preds[v] {
-                if idom[p] == usize::MAX {
-                    continue;
+        sc.succ_off.clear();
+        sc.succ_off.reserve(n + 1);
+        sc.succ_off.push(0);
+        for i in 0..n {
+            sc.succ_off.push(sc.succ_off[i] + sc.succ_cnt[i]);
+        }
+        sc.succ_cur.clear();
+        sc.succ_cur.extend_from_slice(&sc.succ_off[..n]);
+        sc.succ_dst.resize(sc.succ_off[n] as usize, 0);
+        for (v, ps) in preds.iter().enumerate().skip(1) {
+            if !reachable[v] {
+                continue;
+            }
+            let v32 = v as u32;
+            for &p in ps {
+                let pos = sc.succ_cur[p] as usize;
+                sc.succ_cur[p] += 1;
+                sc.succ_dst[pos] = v32;
+            }
+        }
+        if sc.seen.len() < n {
+            sc.seen.resize(n, 0);
+        }
+        sc.seen_epoch = sc.seen_epoch.wrapping_add(1);
+        if sc.seen_epoch == 0 {
+            sc.seen[..n].fill(0);
+            sc.seen_epoch = 1;
+        }
+        let ep = sc.seen_epoch;
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        sc.stack.clear();
+        sc.seen[0] = ep;
+        sc.stack.push((0, sc.succ_off[0]));
+        while let Some(top) = sc.stack.last_mut() {
+            let (u, cur) = *top;
+            if cur < sc.succ_off[u + 1] {
+                top.1 = cur + 1;
+                let v = sc.succ_dst[cur as usize] as usize;
+                if sc.seen[v] != ep {
+                    sc.seen[v] = ep;
+                    sc.stack.push((v, sc.succ_off[v]));
                 }
-                new = if new == usize::MAX {
-                    p
-                } else {
-                    intersect(&idom, &rpo, p, new)
-                };
-            }
-            if new != usize::MAX && idom[v] != new {
-                idom[v] = new;
-                changed = true;
+            } else {
+                order.push(u);
+                sc.stack.pop();
             }
         }
-    }
-    (idom, order)
+        order.reverse();
+        sc.rpo.clear();
+        sc.rpo.resize(n, usize::MAX);
+        for (k, &u) in order.iter().enumerate() {
+            sc.rpo[u] = k;
+        }
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &v in order.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[v] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        intersect(&idom, &sc.rpo, p, new)
+                    };
+                }
+                if new != usize::MAX && idom[v] != new {
+                    idom[v] = new;
+                    changed = true;
+                }
+            }
+        }
+        (idom, order)
+    })
 }
 
 /// Half-open DFS intervals represent an entire dominance relation in O(n)
@@ -190,6 +223,7 @@ pub(crate) fn dom_children(idom: &[usize]) -> Vec<Vec<usize>> {
 
 /// Every node `h` dominates (itself included), ascending: the `u` with
 /// `reach[u] && bit_is_set(&dom[u], h)`, without scanning all nodes.
+#[cfg(test)]
 pub(crate) fn dominated_by(children: &[Vec<usize>], h: usize) -> Vec<usize> {
     let mut out = vec![h];
     let mut i = 0;
@@ -229,27 +263,62 @@ pub(crate) fn post_with_parents(
     reverse_tree(succs, reachable, true)
 }
 
+#[cfg(test)]
 pub(crate) fn merge_parents(succs: &[Vec<usize>], reachable: &[bool]) -> Vec<Option<usize>> {
     reverse_tree(succs, reachable, false).1
 }
 
 /// A non-terminating region has no reverse tree. Keep its exact fixpoint
 /// sets rather than treating an endless loop as a path to the virtual exit.
+#[cfg(test)]
 pub(crate) enum Post {
     Tree(Intervals),
     Sets(Vec<Vec<u64>>),
 }
 
+#[cfg(test)]
 impl Post {
     pub(crate) fn build(succs: &[Vec<usize>], reach: &[bool]) -> (Self, Vec<Option<usize>>) {
         let (sets, parents) = reverse_tree(succs, reach, false);
         if !sets.is_empty() { return (Self::Sets(sets), parents); }
         let exit = parents.len();
-        let mut children = vec![Vec::new(); exit + 1];
+        let m = exit + 1;
+        let mut child_cnt = vec![0u32; m];
         for (u, parent) in parents.iter().enumerate() {
-            if reach[u] { children[parent.unwrap_or(exit)].push(u); }
+            if reach[u] {
+                child_cnt[parent.unwrap_or(exit)] += 1;
+            }
         }
-        (Self::Tree(Intervals::from_root(&children, exit)), parents)
+        let mut child_off = vec![0u32; m + 1];
+        for i in 0..m {
+            child_off[i + 1] = child_off[i] + child_cnt[i];
+        }
+        let mut child_cur = child_off[..m].to_vec();
+        let mut child_dst = vec![0u32; child_off[m] as usize];
+        for (u, parent) in parents.iter().enumerate() {
+            if reach[u] {
+                let p = parent.unwrap_or(exit);
+                let pos = child_cur[p] as usize;
+                child_cur[p] += 1;
+                child_dst[pos] = u as u32;
+            }
+        }
+        let mut spans = vec![(usize::MAX, usize::MAX); m];
+        let mut stack = vec![(exit, false)];
+        let mut next = 0usize;
+        while let Some((u, closing)) = stack.pop() {
+            if closing {
+                spans[u].1 = next;
+            } else {
+                spans[u].0 = next;
+                next += 1;
+                stack.push((u, true));
+                for &v in &child_dst[child_off[u] as usize..child_off[u + 1] as usize] {
+                    stack.push((v as usize, false));
+                }
+            }
+        }
+        (Self::Tree(Intervals(spans)), parents)
     }
 
     pub(crate) fn contains(&self, h: usize, u: usize) -> bool {
@@ -263,30 +332,57 @@ impl Post {
 fn reverse_tree(succs: &[Vec<usize>], reachable: &[bool], sets_needed: bool) -> (Vec<Vec<u64>>, Vec<Option<usize>>) {
     let n = succs.len();
     let words = (n + 1).div_ceil(64);
-    // Reverse-graph DFS from the exit: its successors are forward predecessors.
-    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    // Reverse-graph CSR DFS from the exit: its successors are forward predecessors.
+    let m = n + 1;
+    let mut rev_cnt = vec![0u32; m];
+    let mut last_rev = vec![usize::MAX; m];
     for u in (0..n).filter(|&u| reachable[u]) {
-        if succs[u].is_empty() {
-            rev[n].push(u);
+        if succs[u].is_empty() && last_rev[n] != u {
+            last_rev[n] = u;
+            rev_cnt[n] += 1;
         }
         for &t in &succs[u] {
-            if !rev[t].contains(&u) {
-                rev[t].push(u);
+            if last_rev[t] != u {
+                last_rev[t] = u;
+                rev_cnt[t] += 1;
             }
         }
     }
-    let mut order: Vec<usize> = Vec::new();
-    let mut seen = vec![false; n + 1];
-    let mut stack: Vec<(usize, usize)> = vec![(n, 0)];
+    let mut rev_off = vec![0u32; m + 1];
+    for i in 0..m {
+        rev_off[i + 1] = rev_off[i] + rev_cnt[i];
+    }
+    let mut rev_cur = rev_off[..m].to_vec();
+    let mut rev_dst = vec![0u32; rev_off[m] as usize];
+    last_rev.fill(usize::MAX);
+    for u in (0..n).filter(|&u| reachable[u]) {
+        if succs[u].is_empty() && last_rev[n] != u {
+            last_rev[n] = u;
+            let pos = rev_cur[n] as usize;
+            rev_cur[n] += 1;
+            rev_dst[pos] = u as u32;
+        }
+        for &t in &succs[u] {
+            if last_rev[t] != u {
+                last_rev[t] = u;
+                let pos = rev_cur[t] as usize;
+                rev_cur[t] += 1;
+                rev_dst[pos] = u as u32;
+            }
+        }
+    }
+    let mut order: Vec<usize> = Vec::with_capacity(m);
+    let mut seen = vec![false; m];
+    let mut stack: Vec<(usize, u32)> = vec![(n, rev_off[n])];
     seen[n] = true;
     while let Some(top) = stack.last_mut() {
-        let (u, i) = *top;
-        if i < rev[u].len() {
-            top.1 += 1;
-            let v = rev[u][i];
+        let (u, cur) = *top;
+        if cur < rev_off[u + 1] {
+            top.1 = cur + 1;
+            let v = rev_dst[cur as usize] as usize;
             if !seen[v] {
                 seen[v] = true;
-                stack.push((v, 0));
+                stack.push((v, rev_off[v]));
             }
         } else {
             order.push(u);

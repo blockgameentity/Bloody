@@ -13,8 +13,10 @@
 
 mod arith;
 mod atomics;
+mod const_cache;
 mod constants;
 mod decorate;
+use const_cache::{ConstantCache, ConstantKey, hash_of};
 mod fold;
 pub use fold::FoldGuard;
 mod function;
@@ -80,6 +82,10 @@ struct Declared {
     bool_false: Option<Id>,
     /// By `(bits, signed)`.
     ints: rustc_hash::FxHashMap<(u32, bool), Id>,
+    /// Cached common scalar types to avoid map lookups in hot folding/constant paths.
+    int_u32: Option<Id>,
+    int_i32: Option<Id>,
+    f32_: Option<Id>,
     floats: rustc_hash::FxHashMap<u32, Id>,
     /// By the component id and the count.
     vectors: rustc_hash::FxHashMap<(u32, u32), Id>,
@@ -106,153 +112,15 @@ pub struct Builder {
     pub module: Module,
     declared: Declared,
     /// Every `OpConstant` emitted, by `(type, literal words)`.
-    ///
-    /// Keyed by the constant's own value, never by its `Id` (which differs per
-    /// insertion); an open-addressed table, so a lookup touches one cache line
-    /// instead of walking a bucket pointer.
-    pub(super) constant_cache: ConstantCache,
-    /// One-word scalar constants by id: `(type, word)`, for [`fold`].
-    pub(super) scalar32: rustc_hash::FxHashMap<u32, (u32, u32)>,
+    constant_cache: ConstantCache,
+    /// One-word scalar constants by id: `(type, word)`, for [`fold`] (`(0, _)` = empty).
+    pub(super) scalar32: Vec<(u32, u32)>,
     /// Module-scope variables referenced by the entry point (SPIR-V 1.4+).
     interface: Vec<Id>,
     /// Input/output globals, the only interface allowed before SPIR-V 1.4.
     io_interface: Vec<Id>,
     /// The `Id` of the most recently emitted `OpLabel` in the current function.
     pub(super) current_label: Option<Id>,
-}
-
-/// A table this many quarters full grows before the next insert.
-const LOAD_QUARTERS: usize = 3;
-
-/// `(type, literal words)` to the id that declares it.
-///
-/// Linear probing over a `Vec<Option<Slot>>`: the key is at most three words
-/// after the type, so the whole probe is a handful of loads, and a scalar
-/// constant's key never allocates. Two constants share a slot only when their
-/// `FxHasher` output collides; they then sit next to each other and are told
-/// apart by comparing keys, so the answer stays exact.
-///
-/// The cache is asked once per literal in a module, so this must not be a scan:
-/// a `Vec` searched per constant is quadratic in the module's constant count.
-#[derive(Default)]
-pub(super) struct ConstantCache {
-    /// Slot `hash & mask` first, then the next slots, wrapping.
-    slots: Vec<Option<Slot>>,
-    /// How many slots hold a constant (a count, never a scan).
-    len: usize,
-    /// Cached from `slots.len()`, which is zero until the first insert.
-    mask: usize,
-}
-
-/// One slot: the key's precomputed hash and the value it maps to.
-#[derive(Clone)]
-struct Slot {
-    key: ConstantKey,
-    /// The same hash the slot was placed with, so a probe never re-hashes.
-    tag: u32,
-    value: Id,
-}
-
-impl ConstantCache {
-    /// The id `key` already declares, if a lookup has settled one.
-    pub(super) fn get(&self, key: &ConstantKey, hash: u32) -> Option<Id> {
-        let mut index = hash as usize & self.mask;
-        for _ in 0..self.slots.len() {
-            let slot = self.slots[index].as_ref()?;
-            if slot.tag == hash && slot.key == *key {
-                return Some(slot.value);
-            }
-            index = (index + 1) & self.mask;
-        }
-        None
-    }
-
-    /// Records that `key` (hashed to `hash`) declares `id`.
-    pub(super) fn insert(&mut self, key: ConstantKey, hash: u32, id: Id) {
-        // Keep a quarter of the table empty, so every probe ends at a slot.
-        if (self.len + 1) * 4 > self.slots.len() * LOAD_QUARTERS {
-            self.grow();
-        }
-        let mut index = hash as usize & self.mask;
-        loop {
-            let slot = &mut self.slots[index];
-            if slot.is_none() {
-                *slot = Some(Slot {
-                    key,
-                    tag: hash,
-                    value: id,
-                });
-                self.len += 1;
-                return;
-            }
-            index = (index + 1) & self.mask;
-        }
-    }
-
-    /// Doubles the table and re-places every constant it holds.
-    fn grow(&mut self) {
-        let capacity = (self.slots.len() * 2).max(16);
-        let mask = capacity - 1;
-        let mut slots: Vec<Option<Slot>> = std::iter::repeat_with(|| None).take(capacity).collect();
-        for slot in std::mem::take(&mut self.slots).into_iter().flatten() {
-            let mut index = slot.tag as usize & mask;
-            while slots[index].is_some() {
-                index = (index + 1) & mask;
-            }
-            slots[index] = Some(slot);
-        }
-        self.slots = slots;
-        self.mask = mask;
-    }
-}
-
-/// The hash a key is looked up by: the type and the literal words, in order.
-pub(super) fn hash_of(key: &ConstantKey) -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    let mut hasher = rustc_hash::FxBuildHasher.build_hasher();
-    for word in key.words {
-        hasher.write(&word.to_le_bytes());
-    }
-    match &key.extra {
-        Some(extra) => {
-            for word in extra.iter() {
-                hasher.write(&word.to_le_bytes());
-            }
-        }
-        None => hasher.write_u8(0xFF),
-    }
-    hasher.finish() as u32
-}
-
-/// A constant's identity: its type and its literal words.
-///
-/// Inline, not a `Vec<u32>`: every scalar constant is one word after its type,
-/// and a `Vec` key makes each lookup allocate and each entry allocate again.
-/// Slot 0 holds `ty`, slots 1..=2 hold up to two inline literal words (so a
-/// 64-bit constant stays inline), and slot 3 records `words.len()`, so keys
-/// sharing a prefix of different lengths are never equal. Anything longer than
-/// the inline words spills, so the key stays exact rather than truncated.
-/// (`OpConstantComposite` is not cached.)
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ConstantKey {
-    words: [u32; 4],
-    extra: Option<Box<[u32]>>,
-}
-
-impl ConstantKey {
-    /// The key of `ty` with the literal `words`.
-    pub(super) fn new(ty: Id, words: &[u32]) -> ConstantKey {
-        let mut key = ConstantKey {
-            words: [ty.0, 0, 0, words.len() as u32],
-            extra: None,
-        };
-        let inline = words.len().min(2);
-        key.words[1..1 + inline].copy_from_slice(&words[..inline]);
-        if words.len() > inline {
-            key.extra = Some(words[inline..].into());
-        }
-        key
-    }
 }
 
 impl Builder {
@@ -353,24 +221,42 @@ impl Builder {
 
     /// An integer of `bits`, `signed` or unsigned.
     pub fn int(&mut self, bits: u32, signed: bool) -> Id {
-        if let Some(&t) = self.declared.ints.get(&(bits, signed)) {
+        if bits == 32 {
+            if let Some(t) = if signed { self.declared.int_i32 } else { self.declared.int_u32 } {
+                return t;
+            }
+        } else if let Some(&t) = self.declared.ints.get(&(bits, signed)) {
             return t;
         }
         let t = self.module.id();
         self.module
             .op(Op::TypeInt, None, Some(t), &[bits, u32::from(signed)]);
         self.declared.ints.insert((bits, signed), t);
+        if bits == 32 {
+            if signed {
+                self.declared.int_i32 = Some(t);
+            } else {
+                self.declared.int_u32 = Some(t);
+            }
+        }
         t
     }
 
     /// A float of `bits`.
     pub fn float(&mut self, bits: u32) -> Id {
-        if let Some(&t) = self.declared.floats.get(&bits) {
+        if bits == 32 {
+            if let Some(t) = self.declared.f32_ {
+                return t;
+            }
+        } else if let Some(&t) = self.declared.floats.get(&bits) {
             return t;
         }
         let t = self.module.id();
         self.module.op(Op::TypeFloat, None, Some(t), &[bits]);
         self.declared.floats.insert(bits, t);
+        if bits == 32 {
+            self.declared.f32_ = Some(t);
+        }
         t
     }
 

@@ -93,11 +93,32 @@ impl OpInfo {
     }
 }
 
+const LUT_LEN: usize = 384;
+
+const OP_INFO_LUT: [Option<OpInfo>; LUT_LEN] = {
+    let mut table = [None; LUT_LEN];
+    let mut i = 0u16;
+    while i < LUT_LEN as u16 {
+        table[i as usize] = op_info_compute(i);
+        i += 1;
+    }
+    table
+};
+
 /// Returns descriptor for every opcode that may appear in `Section::Function`,
 /// or `None` for an unknown opcode (causing the optimizer to bail out safely).
+#[inline]
 pub(super) fn op_info(op: u16) -> Option<OpInfo> {
+    if (op as usize) < LUT_LEN {
+        OP_INFO_LUT[op as usize]
+    } else {
+        op_info_compute(op)
+    }
+}
+
+const fn op_info_compute(op: u16) -> Option<OpInfo> {
     use OperandKind::*;
-    let x = u32::from(op);
+    let x = op as u32;
     Some(match x {
         _ if x == Op::Nop as u32
             || x == Op::FunctionEnd as u32
@@ -145,7 +166,7 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             || x == Op::AtomicLoad as u32
             || x == Op::AtomicExchange as u32
             || x == Op::AtomicCompareExchange as u32
-            || (Op::AtomicIIncrement as u32..=Op::AtomicXor as u32).contains(&x)
+            || (x >= Op::AtomicIIncrement as u32 && x <= Op::AtomicXor as u32)
             || x == Op::GroupNonUniformElect as u32
             || x == Op::GroupNonUniformBroadcastFirst as u32
             || x == Op::GroupNonUniformBallot as u32
@@ -157,7 +178,7 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             OpInfo::res(false, AllIdsFrom(2))
         }
         _ if x == Op::GroupNonUniformBallotBitCount as u32
-            || (Op::GroupNonUniformIAdd as u32..=Op::GroupNonUniformBitwiseXor as u32).contains(&x) =>
+            || (x >= Op::GroupNonUniformIAdd as u32 && x <= Op::GroupNonUniformBitwiseXor as u32) =>
         {
             OpInfo::res(false, GroupOpWithLit)
         }
@@ -219,8 +240,8 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             || x == Op::CopyObject as u32
             || x == Op::Transpose as u32
             || x == Op::Phi as u32
-            || (Op::ConvertFToU as u32..=Op::BitCount as u32).contains(&x)
-            || (Op::DPdx as u32..=Op::FwidthCoarse as u32).contains(&x) =>
+            || (x >= Op::ConvertFToU as u32 && x <= Op::BitCount as u32)
+            || (x >= Op::DPdx as u32 && x <= Op::FwidthCoarse as u32) =>
         {
             OpInfo::res(true, AllIdsFrom(2))
         }

@@ -11,7 +11,7 @@
 //!   `OpBranch %taken` (removing dead `OpSelectionMerge` and unreachable blocks
 //!   while updating `OpPhi`s cleanly).
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 
@@ -48,25 +48,26 @@ enum BoolDef {
 
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let (mut w, insts) = to_words(bytes)?;
+    let bound = (w[3] as usize).max(1) + 1;
     let mut bool_ty = 0u32;
-    let mut int_widths: HashMap<u32, u32> = HashMap::new();
-    let mut cinfo = ConstInfo { true_id: None, false_id: None, int_const: HashMap::new() };
-    let mut decorated: HashSet<u32> = HashSet::new();
+    let mut int_widths: Vec<u32> = vec![0; bound];
+    let mut cinfo = ConstInfo { true_id: None, false_id: None, int_const: HashMap::default() };
+    let mut decorated = vec![false; bound];
     for &i in &insts {
         let o = ops_of(&w, i);
         match i.op {
             OP_FUNCTION => break,
             OP_TYPE_BOOL if !o.is_empty() => bool_ty = o[0],
-            OP_TYPE_INT if o.len() >= 2 => _ = int_widths.insert(o[0], o[1]),
+            OP_TYPE_INT if o.len() >= 2 && (o[0] as usize) < bound => int_widths[o[0] as usize] = o[1],
             OP_CONSTANT_TRUE if o.len() == 2 => cinfo.true_id = Some(o[1]),
             OP_CONSTANT_FALSE if o.len() == 2 => cinfo.false_id = Some(o[1]),
-            OP_CONSTANT if o.len() == 3 && int_widths.get(&o[0]) == Some(&32) => {
+            OP_CONSTANT if o.len() == 3 && (o[0] as usize) < bound && int_widths[o[0] as usize] == 32 => {
                 cinfo.int_const.insert(o[1], (o[0], u64::from(o[2])));
             }
-            OP_CONSTANT if o.len() == 4 && int_widths.get(&o[0]) == Some(&64) => {
+            OP_CONSTANT if o.len() == 4 && (o[0] as usize) < bound && int_widths[o[0] as usize] == 64 => {
                 cinfo.int_const.insert(o[1], (o[0], u64::from(o[2]) | (u64::from(o[3]) << 32)));
             }
-            op if is_id_annotation(op) && !o.is_empty() => _ = decorated.insert(o[0]),
+            op if is_id_annotation(op) && !o.is_empty() && (o[0] as usize) < bound => decorated[o[0] as usize] = true,
             _ => {}
         }
     }
@@ -75,8 +76,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
 
     let mut total_folded = 0usize;
-    let mut drop_inst: HashSet<usize> = HashSet::new();
-    let mut replace_inst: HashMap<usize, Vec<u32>> = HashMap::new();
+    let mut drop_inst = vec![false; insts.len()];
+    let mut replace_inst: HashMap<usize, [u32; 2]> = HashMap::default();
     let mut fn_remaps: Vec<(usize, usize, HashMap<u32, u32>)> = Vec::new();
     let mut need_true = false;
     let mut need_false = false;
@@ -94,19 +95,36 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         id
     });
 
+    let mut lbl_to_bi = vec![u32::MAX; bound];
+    let mut bdefs: HashMap<u32, BoolDef> = HashMap::default();
+    let mut facts: HashMap<u32, bool> = HashMap::default();
+    let mut eq_const: HashMap<u32, (u32, u64)> = HashMap::default();
+    let mut ne_const: HashSet<(u32, u32, u64)> = HashSet::default();
+    let mut undo_f = Vec::new();
+    let mut undo_eq = Vec::new();
+    let mut undo_ne = Vec::new();
+    let mut dead_blks = Vec::new();
+    let mut stack: Vec<(usize, bool, [usize; 3])> = Vec::new();
+    let mut pred_cnt = Vec::new();
+    let mut edge_fact: Vec<Option<(u32, bool)>> = Vec::new();
     for (fs, fe) in find_functions(&insts) {
         let Some(cfg) = build_cfg(&w, &insts, fs + 1, fe) else { continue };
         let n = cfg.blocks.len();
-        let lbl_to_bi: HashMap<u32, usize> = cfg.blocks.iter().enumerate().map(|(k, b)| (b.0, k)).collect();
-        let mut preds = vec![Vec::new(); n];
+        for (k, b) in cfg.blocks.iter().enumerate() {
+            if (b.0 as usize) < bound {
+                lbl_to_bi[b.0 as usize] = k as u32;
+            }
+        }
+        pred_cnt.clear();
+        pred_cnt.resize(n, 0u32);
         for u in 0..n {
             if cfg.reachable[u] {
                 for &v in &cfg.succs[u] {
-                    preds[v].push(u);
+                    pred_cnt[v] += 1;
                 }
             }
         }
-        let mut bdefs: HashMap<u32, BoolDef> = HashMap::new();
+        bdefs.clear();
         for &i in &insts[fs + 1..fe] {
             let o = ops_of(&w, i);
             match i.op {
@@ -118,8 +136,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 _ => {}
             }
         }
-        // Index single-predecessor arm edges -> (cond, val).
-        let mut edge_fact: Vec<Option<(u32, bool)>> = vec![None; n];
+        edge_fact.clear();
+        edge_fact.resize(n, None);
         for h in 0..n {
             if !cfg.reachable[h] {
                 continue;
@@ -137,23 +155,25 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             if t_lbl == f_lbl {
                 continue;
             }
-            if let Some(&t) = lbl_to_bi.get(&t_lbl)
-                && preds[t].len() == 1
-            {
-                edge_fact[t] = Some((cond, true));
+            if (t_lbl as usize) < bound {
+                let t = lbl_to_bi[t_lbl as usize];
+                if t != u32::MAX && pred_cnt[t as usize] == 1 {
+                    edge_fact[t as usize] = Some((cond, true));
+                }
             }
-            if let Some(&f) = lbl_to_bi.get(&f_lbl)
-                && preds[f].len() == 1
-            {
-                edge_fact[f] = Some((cond, false));
+            if (f_lbl as usize) < bound {
+                let f = lbl_to_bi[f_lbl as usize];
+                if f != u32::MAX && pred_cnt[f as usize] == 1 {
+                    edge_fact[f as usize] = Some((cond, false));
+                }
             }
         }
 
         // Scoped dominator-tree walk with boolean + integer equality facts.
-        let mut facts: HashMap<u32, bool> = HashMap::new();
-        let mut eq_const: HashMap<u32, (u32, u64)> = HashMap::new(); // x -> (ty, c) known x == c
-        let mut ne_const: HashSet<(u32, u32, u64)> = HashSet::new(); // (x, ty, c) known x != c
-        let mut remap: HashMap<u32, u32> = HashMap::new();
+        facts.clear();
+        eq_const.clear();
+        ne_const.clear();
+        let mut remap: HashMap<u32, u32> = HashMap::default();
         let mut folded_here = 0usize;
 
         #[allow(clippy::too_many_arguments)] fn assert_fact(
@@ -302,11 +322,13 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             }
         }
 
-        let mut undo_f = Vec::new();
-        let mut undo_eq = Vec::new();
-        let mut undo_ne = Vec::new();
-        let mut dead_blks: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<(usize, bool, [usize; 3])> = vec![(0, false, [0; 3])];
+        undo_f.clear();
+        undo_eq.clear();
+        undo_ne.clear();
+        dead_blks.clear();
+        dead_blks.resize(n, false);
+        stack.clear();
+        stack.push((0, false, [0; 3]));
         while let Some((bi, exit, [mf, me, mn])) = stack.pop() {
             if exit {
                 while undo_f.len() > mf {
@@ -320,7 +342,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 }
                 continue;
             }
-            if dead_blks.contains(&bi) {
+            if dead_blks[bi] {
                 continue;
             }
             let marks = [undo_f.len(), undo_eq.len(), undo_ne.len()];
@@ -343,18 +365,18 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             for k in bs..be {
                 let i = insts[k];
                 let o = ops_of(&w, i);
-                if i.op == OP_SELECT && o.len() == 5 && !decorated.contains(&o[1]) {
+                if i.op == OP_SELECT && o.len() == 5 && ((o[1] as usize) >= bound || !decorated[o[1] as usize]) {
                     if let Some(v) = eval_bool(o[2], &bdefs, &cinfo, &facts, &eq_const, &ne_const, 0) {
                         let chosen = if v { o[3] } else { o[4] };
                         remap.insert(o[1], chosen);
-                        drop_inst.insert(k);
+                        drop_inst[k] = true;
                         folded_here += 1;
                     }
-                } else if matches!(i.op, OP_LOGICAL_AND | OP_LOGICAL_OR) && o.len() == 4 && !decorated.contains(&o[1]) {
+                } else if matches!(i.op, OP_LOGICAL_AND | OP_LOGICAL_OR) && o.len() == 4 && ((o[1] as usize) >= bound || !decorated[o[1] as usize]) {
                     if let Some(v) = eval_bool(o[1], &bdefs, &cinfo, &facts, &eq_const, &ne_const, 0) {
                         let chosen = if v { true_id } else { false_id };
                         remap.insert(o[1], chosen);
-                        drop_inst.insert(k);
+                        drop_inst[k] = true;
                         folded_here += 1;
                     }
                 } else if i.op == OP_BRANCH_CONDITIONAL
@@ -363,20 +385,21 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 {
                     let taken_lbl = if v { o[1] } else { o[2] };
                     let untaken_lbl = if v { o[2] } else { o[1] };
-                    // Only fold when the selection merge is clean (no loop headers).
                     if k > bs && insts[k - 1].op == OP_SELECTION_MERGE && insts[k - 1].op != OP_LOOP_MERGE {
                         let merge_lbl = ops_of(&w, insts[k - 1])[0];
-                        // Safe fast case: `if (c) { T } merge` or `if (c) { T } else { F } merge` where
-                        // each arm is a single plain block branching to `merge` (no nested merges).
+                        let lookup_bi = |lbl: u32| -> Option<usize> {
+                            let v = *lbl_to_bi.get(lbl as usize)?;
+                            (v != u32::MAX).then_some(v as usize)
+                        };
                         let taken_ok = taken_lbl == merge_lbl
-                            || lbl_to_bi.get(&taken_lbl).is_some_and(|&tb| {
-                                preds[tb].len() == 1
+                            || lookup_bi(taken_lbl).is_some_and(|tb| {
+                                pred_cnt[tb] == 1
                                     && insts[cfg.blocks[tb].2 - 1].op == OP_BRANCH
                                     && ops_of(&w, insts[cfg.blocks[tb].2 - 1])[0] == merge_lbl
                             });
                         let untaken_ok = untaken_lbl == merge_lbl
-                            || lbl_to_bi.get(&untaken_lbl).is_some_and(|&ub| {
-                                preds[ub].len() == 1
+                            || lookup_bi(untaken_lbl).is_some_and(|ub| {
+                                pred_cnt[ub] == 1
                                     && insts[cfg.blocks[ub].2 - 1].op == OP_BRANCH
                                     && ops_of(&w, insts[cfg.blocks[ub].2 - 1])[0] == merge_lbl
                                     && !insts[cfg.blocks[ub].1..cfg.blocks[ub].2]
@@ -384,11 +407,10 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                                         .any(|i| matches!(i.op, OP_SELECTION_MERGE | OP_LOOP_MERGE))
                             });
                         if taken_ok && untaken_ok && taken_lbl != untaken_lbl {
-                            drop_inst.insert(k - 1);
-                            replace_inst.insert(k, encode(OP_BRANCH, &[taken_lbl]));
-                            // Collapse OpPhis in `merge` to the taken incoming edge.
-                            if let Some(&mb) = lbl_to_bi.get(&merge_lbl)
-                                && preds[mb].len() == 2
+                            drop_inst[k - 1] = true;
+                            replace_inst.insert(k, [(2u32 << 16) | OP_BRANCH, taken_lbl]);
+                            if let Some(mb) = lookup_bi(merge_lbl)
+                                && pred_cnt[mb] == 2
                             {
                                 let taken_pred = if taken_lbl == merge_lbl {
                                     cfg.blocks[bi].0
@@ -403,16 +425,16 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                                     let po = ops_of(&w, pi);
                                     if let Some(pair) = po[2..].as_chunks::<2>().0.iter().find(|p| p[1] == taken_pred) {
                                         remap.insert(po[1], pair[0]);
-                                        drop_inst.insert(pk);
+                                        drop_inst[pk] = true;
                                     }
                                 }
                             }
                             if untaken_lbl != merge_lbl
-                                && let Some(&ub) = lbl_to_bi.get(&untaken_lbl)
+                                && let Some(ub) = lookup_bi(untaken_lbl)
                             {
-                                dead_blks.insert(ub);
-                                for uk in cfg.blocks[ub].1..cfg.blocks[ub].2 {
-                                    drop_inst.insert(uk);
+                                dead_blks[ub] = true;
+                                for slot in &mut drop_inst[cfg.blocks[ub].1..cfg.blocks[ub].2] {
+                                    *slot = true;
                                 }
                             }
                             folded_here += 1;
@@ -425,6 +447,11 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 stack.push((ch, false, [0; 3]));
             }
         }
+        for b in &cfg.blocks {
+            if (b.0 as usize) < bound {
+                lbl_to_bi[b.0 as usize] = u32::MAX;
+            }
+        }
         if folded_here > 0 {
             total_folded += folded_here;
             fn_remaps.push((fs, fe, remap));
@@ -434,7 +461,6 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         return None;
     }
 
-    // Apply value remaps per function.
     let resolve = |map: &HashMap<u32, u32>, mut id: u32| -> u32 {
         for _ in 0..32 {
             match map.get(&id) {
@@ -444,10 +470,10 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
         }
         id
     };
-    let mut dropped_ids: HashSet<u32> = HashSet::new();
-    for &k in &drop_inst {
-        if let Some(id) = def_id(&w, insts[k]) {
-            dropped_ids.insert(id);
+    let mut dropped_ids = vec![false; bound];
+    for (k, &d) in drop_inst.iter().enumerate() {
+        if d && let Some(id) = def_id(&w, insts[k]) && (id as usize) < bound {
+            dropped_ids[id as usize] = true;
         }
     }
     for (fs, fe, map) in &fn_remaps {
@@ -461,7 +487,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
 
     let first_fn = insts.iter().position(|i| i.op == OP_FUNCTION).unwrap_or(insts.len());
-    let mut out = w[..5].to_vec();
+    let mut out = Vec::with_capacity(w.len() + 6);
+    out.extend_from_slice(&w[..5]);
     out[3] = next_id;
     let mut uses_true = false;
     let mut uses_false = false;
@@ -480,10 +507,10 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 out.extend(encode(OP_CONSTANT_FALSE, &[bool_ty, false_id]));
             }
         }
-        if drop_inst.contains(&k) {
+        if drop_inst[k] {
             continue;
         }
-        if is_id_annotation(i.op) && ops_of(&w, i).first().is_some_and(|id| dropped_ids.contains(id)) {
+        if is_id_annotation(i.op) && ops_of(&w, i).first().is_some_and(|&id| (id as usize) < bound && dropped_ids[id as usize]) {
             continue;
         }
         if let Some(rep) = replace_inst.get(&k) {

@@ -16,15 +16,19 @@ use super::Builder;
 
 impl Builder {
     /// The `(type, word)` of a one-word scalar constant this builder made.
+    #[inline]
     fn scalar32_of(&self, id: Id) -> Option<(u32, u32)> {
-        self.scalar32.get(&id.0).copied()
+        let entry = *self.scalar32.get(id.0 as usize)?;
+        (entry.0 != 0).then_some(entry)
     }
 
     /// The value of a 32-bit integer constant this builder made (signed or not).
+    #[inline]
     pub fn int32_value(&self, id: Id) -> Option<u32> {
         let (ty, word) = self.scalar32_of(id)?;
-        let ints = [self.declared.ints.get(&(32, true)), self.declared.ints.get(&(32, false))];
-        ints.iter().any(|t| t.is_some_and(|t| t.0 == ty)).then_some(word)
+        let is_i = self.declared.int_i32.is_some_and(|t| t.0 == ty)
+            || self.declared.int_u32.is_some_and(|t| t.0 == ty);
+        is_i.then_some(word)
     }
 
     /// The value of a boolean constant.
@@ -39,10 +43,11 @@ impl Builder {
     }
 
     /// Whether `ty` is a 32-bit integer or float scalar type.
+    #[inline]
     fn is_scalar32_type(&self, ty: Id) -> bool {
-        self.declared.ints.get(&(32, true)) == Some(&ty)
-            || self.declared.ints.get(&(32, false)) == Some(&ty)
-            || self.declared.floats.get(&32) == Some(&ty)
+        self.declared.int_i32 == Some(ty)
+            || self.declared.int_u32 == Some(ty)
+            || self.declared.f32_ == Some(ty)
     }
 
     /// `OpBitcast`: the same bits under another type. A constant is declared
@@ -63,7 +68,7 @@ impl Builder {
 
     /// `OpFOrdEqual`; two `f32` constants compare now.
     pub fn ford_equal(&mut self, ty: Id, a: Id, b: Id) -> Id {
-        let float = self.declared.floats.get(&32).map(|t| t.0);
+        let float = self.declared.f32_.map(|t| t.0);
         if let (Some((ta, wa)), Some((tb, wb))) = (self.scalar32_of(a), self.scalar32_of(b))
             && Some(ta) == float
             && Some(tb) == float
@@ -239,8 +244,9 @@ impl Builder {
     }
 
     /// Whether `ty` is a 32-bit integer scalar type.
+    #[inline]
     fn is_int32_type(&self, ty: Id) -> bool {
-        self.declared.ints.get(&(32, true)) == Some(&ty) || self.declared.ints.get(&(32, false)) == Some(&ty)
+        self.declared.int_i32 == Some(ty) || self.declared.int_u32 == Some(ty)
     }
 }
 

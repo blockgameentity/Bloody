@@ -407,16 +407,28 @@ impl Module {
     /// specification fixes.
     pub fn finish(self) -> Vec<u8> {
         let total: usize = self.sections.iter().map(|s| s.len()).sum();
-        let mut all = Vec::with_capacity(total + 5);
-        all.push(MAGIC);
-        all.push(self.version);
-        all.push(0); // generator: none, deliberately
-        all.push(self.bound.max(1));
-        all.push(0); // schema
-        for section in self.sections.iter() {
-            all.extend_from_slice(section);
+        let mut out = Vec::with_capacity((total + 5) * 4);
+        let header = [MAGIC, self.version, 0, self.bound.max(1), 0];
+        for w in header {
+            out.extend_from_slice(&w.to_le_bytes());
         }
-        all.iter().flat_map(|w| w.to_le_bytes()).collect()
+        for section in &self.sections {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `section` is initialized `[u32]` and little-endian byte order matches `to_le_bytes`.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(section.as_ptr().cast::<u8>(), section.len() * 4)
+                };
+                out.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &w in section {
+                    out.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        out
     }
 }
 

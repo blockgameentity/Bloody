@@ -16,14 +16,11 @@ pub enum Operands<'a> {
 }
 
 impl Operands<'_> {
-    fn words(self) -> Vec<u32> {
-        match self {
-            Operands::None => Vec::new(),
-            Operands::Some(mask, ids) => {
-                let mut out = vec![mask];
-                out.extend(ids.iter().map(|i| i.0));
-                out
-            }
+    #[inline]
+    fn push_into(self, o: &mut crate::module::Operands) {
+        if let Operands::Some(mask, ids) = self {
+            o.push(mask);
+            o.extend_ids(ids);
         }
     }
 }
@@ -52,11 +49,13 @@ impl Builder {
         coordinate: Id,
         operands: Operands<'_>,
     ) -> Id {
-        let mut words = vec![sampled.0, coordinate.0];
-        words.extend(operands.words());
         let id = self.module.id();
         self.module
-            .op(Op::ImageSampleImplicitLod, Some(ty), Some(id), &words);
+            .op_with(Op::ImageSampleImplicitLod, Some(ty), Some(id), |o| {
+                o.push(sampled.0);
+                o.push(coordinate.0);
+                operands.push_into(o);
+            });
         id
     }
 
@@ -69,11 +68,13 @@ impl Builder {
         coordinate: Id,
         operands: Operands<'_>,
     ) -> Id {
-        let mut words = vec![sampled.0, coordinate.0];
-        words.extend(operands.words());
         let id = self.module.id();
         self.module
-            .op(Op::ImageSampleExplicitLod, Some(ty), Some(id), &words);
+            .op_with(Op::ImageSampleExplicitLod, Some(ty), Some(id), |o| {
+                o.push(sampled.0);
+                o.push(coordinate.0);
+                operands.push_into(o);
+            });
         id
     }
 
@@ -86,11 +87,14 @@ impl Builder {
         dref: Id,
         operands: Operands<'_>,
     ) -> Id {
-        let mut words = vec![sampled.0, coordinate.0, dref.0];
-        words.extend(operands.words());
         let id = self.module.id();
         self.module
-            .op(Op::ImageSampleDrefImplicitLod, Some(ty), Some(id), &words);
+            .op_with(Op::ImageSampleDrefImplicitLod, Some(ty), Some(id), |o| {
+                o.push(sampled.0);
+                o.push(coordinate.0);
+                o.push(dref.0);
+                operands.push_into(o);
+            });
         id
     }
 
@@ -103,20 +107,26 @@ impl Builder {
         dref: Id,
         operands: Operands<'_>,
     ) -> Id {
-        let mut words = vec![sampled.0, coordinate.0, dref.0];
-        words.extend(operands.words());
         let id = self.module.id();
         self.module
-            .op(Op::ImageSampleDrefExplicitLod, Some(ty), Some(id), &words);
+            .op_with(Op::ImageSampleDrefExplicitLod, Some(ty), Some(id), |o| {
+                o.push(sampled.0);
+                o.push(coordinate.0);
+                o.push(dref.0);
+                operands.push_into(o);
+            });
         id
     }
 
     /// `OpImageFetch`, which reads a texel without a sampler.
     pub fn image_fetch(&mut self, ty: Id, image: Id, coordinate: Id, operands: Operands<'_>) -> Id {
-        let mut words = vec![image.0, coordinate.0];
-        words.extend(operands.words());
         let id = self.module.id();
-        self.module.op(Op::ImageFetch, Some(ty), Some(id), &words);
+        self.module
+            .op_with(Op::ImageFetch, Some(ty), Some(id), |o| {
+                o.push(image.0);
+                o.push(coordinate.0);
+                operands.push_into(o);
+            });
         id
     }
 
@@ -129,19 +139,26 @@ impl Builder {
         component: Id,
         operands: Operands<'_>,
     ) -> Id {
-        let mut words = vec![sampled.0, coordinate.0, component.0];
-        words.extend(operands.words());
         let id = self.module.id();
-        self.module.op(Op::ImageGather, Some(ty), Some(id), &words);
+        self.module
+            .op_with(Op::ImageGather, Some(ty), Some(id), |o| {
+                o.push(sampled.0);
+                o.push(coordinate.0);
+                o.push(component.0);
+                operands.push_into(o);
+            });
         id
     }
 
     /// `OpImageRead` of `ty` from a storage image.
     pub fn image_read(&mut self, ty: Id, image: Id, coordinate: Id, operands: Operands<'_>) -> Id {
-        let mut words = vec![image.0, coordinate.0];
-        words.extend(operands.words());
         let id = self.module.id();
-        self.module.op(Op::ImageRead, Some(ty), Some(id), &words);
+        self.module
+            .op_with(Op::ImageRead, Some(ty), Some(id), |o| {
+                o.push(image.0);
+                o.push(coordinate.0);
+                operands.push_into(o);
+            });
         id
     }
 

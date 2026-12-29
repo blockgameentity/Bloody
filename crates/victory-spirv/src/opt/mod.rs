@@ -408,7 +408,7 @@ fn filter_section(section: &mut Vec<u32>, keep: impl Fn(u32, &[u32]) -> bool) {
     if section.is_empty() {
         return;
     }
-    let mut out = Vec::with_capacity(section.len());
+    let mut out: Vec<u32> = Vec::new();
     let mut at = 0usize;
     while at < section.len() {
         let head = section[at];
@@ -418,11 +418,16 @@ fn filter_section(section: &mut Vec<u32>, keep: impl Fn(u32, &[u32]) -> bool) {
         }
         let op = head & 0xFFFF;
         if keep(op, &section[at + 1..at + len]) {
-            out.extend_from_slice(&section[at..at + len]);
+            if !out.is_empty() {
+                out.extend_from_slice(&section[at..at + len]);
+            }
+        } else if out.is_empty() {
+            out = Vec::with_capacity(section.len() - len);
+            out.extend_from_slice(&section[..at]);
         }
         at += len;
     }
-    if out.len() != section.len() {
+    if !out.is_empty() {
         *section = out;
     }
 }

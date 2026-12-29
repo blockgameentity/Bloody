@@ -138,8 +138,11 @@ pub(super) fn pass_forward_and_fold(
 ) {
     let mut alias = vec![0u32; meta.bound];
     let mut bitcast_src = vec![0u32; meta.bound];
-    let mut bb_val: FxHashMap<u32, u32> = FxHashMap::default();
-    let mut bb_last_store: FxHashMap<u32, usize> = FxHashMap::default();
+    let mut bb_val = vec![0u32; meta.bound];
+    let mut bb_val_epoch = vec![0u32; meta.bound];
+    let mut bb_last_store = vec![0usize; meta.bound];
+    let mut bb_store_epoch = vec![0u32; meta.bound];
+    let mut bb_epoch = 1u32;
     let mut bb_bitcast: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     let mut bb_cse: FxHashMap<CseKey, u32> = FxHashMap::default();
     let mut fn_blocks = vec![0u32; meta.bound];
@@ -165,8 +168,12 @@ pub(super) fn pass_forward_and_fold(
             cur_ext = fn_external.get(fn_id).copied().unwrap_or(false);
             cur_multi_block = fn_blocks.get(fn_id).copied().unwrap_or(0) > 1;
             block_idx = 0;
-            bb_val.clear();
-            bb_last_store.clear();
+            bb_epoch = bb_epoch.wrapping_add(1);
+            if bb_epoch == 0 {
+                bb_val_epoch.fill(0);
+                bb_store_epoch.fill(0);
+                bb_epoch = 1;
+            }
             bb_bitcast.clear();
             bb_cse.clear();
             continue;
@@ -179,8 +186,12 @@ pub(super) fn pass_forward_and_fold(
             } else {
                 block_idx += 1;
             }
-            bb_val.clear();
-            bb_last_store.clear();
+            bb_epoch = bb_epoch.wrapping_add(1);
+            if bb_epoch == 0 {
+                bb_val_epoch.fill(0);
+                bb_store_epoch.fill(0);
+                bb_epoch = 1;
+            }
             bb_bitcast.clear();
             bb_cse.clear();
             continue;
@@ -188,32 +199,32 @@ pub(super) fn pass_forward_and_fold(
         let ops = inst.ops_mut(func_buf);
         if op == Op::Load as u32 && ops.len() >= 3 {
             let (ty, res, ptr) = (ops[0], ops[1], ops[2]);
-            if cur_ext
-                && (ptr as usize) < meta.bound
-                && simple_var[ptr as usize]
-                && !meta.decorated[res as usize]
-            {
-                if let Some(&val) = bb_val.get(&ptr) {
-                    let val = resolve(&mut alias, val);
+            let p = ptr as usize;
+            if cur_ext && p < meta.bound && simple_var[p] && !meta.decorated[res as usize] {
+                if bb_val_epoch[p] == bb_epoch {
+                    let val = resolve(&mut alias, bb_val[p]);
                     if meta.res_type.get(val as usize).copied().unwrap_or(0) == ty {
                         alias[res as usize] = val;
                         dead[i] = true;
                         continue;
                     }
                 }
-                bb_val.insert(ptr, res);
+                bb_val_epoch[p] = bb_epoch;
+                bb_val[p] = res;
             }
         } else if op == Op::Store as u32 && ops.len() >= 2 {
             let ptr = ops[0];
-            if cur_ext && (ptr as usize) < meta.bound && simple_var[ptr as usize] {
+            let p = ptr as usize;
+            if cur_ext && p < meta.bound && simple_var[p] {
                 let val = resolve(&mut alias, ops[1]);
                 let in_prologue = cur_multi_block && block_idx == 1;
-                if let Some(prev) = bb_last_store.insert(ptr, i)
-                    && !in_prologue
-                {
-                    dead[prev] = true;
+                if bb_store_epoch[p] == bb_epoch && !in_prologue {
+                    dead[bb_last_store[p]] = true;
                 }
-                bb_val.insert(ptr, val);
+                bb_store_epoch[p] = bb_epoch;
+                bb_last_store[p] = i;
+                bb_val_epoch[p] = bb_epoch;
+                bb_val[p] = val;
             }
         } else if op == Op::Bitcast as u32 && ops.len() == 3 {
             let (ty, res) = (ops[0], ops[1]);
@@ -334,6 +345,8 @@ pub(super) fn pass_dce_and_prune(
     let mut use_count = vec![0u32; meta.bound];
     let mut load_count = vec![0u32; meta.bound];
     let mut inst_in_ext_fn = vec![false; insts.len()];
+    let mut ext_stores: Vec<usize> = Vec::new();
+    let mut ext_vars: Vec<usize> = Vec::new();
     let mut cur_ext = false;
 
     for (i, (&inst, &info)) in insts.iter().zip(infos).enumerate() {
@@ -350,6 +363,13 @@ pub(super) fn pass_dce_and_prune(
         inst_in_ext_fn[i] = cur_ext;
         if dead[i] {
             continue;
+        }
+        if cur_ext {
+            if op == Op::Store as u32 && ops.len() >= 2 && (ops[0] as usize) < meta.bound && simple_var[ops[0] as usize] {
+                ext_stores.push(i);
+            } else if op == Op::Variable as u32 && ops.len() >= 2 && (ops[1] as usize) < meta.bound && is_fn_var[ops[1] as usize] {
+                ext_vars.push(i);
+            }
         }
         if info.has_res_ty_and_id && ops.len() >= 2 && (ops[1] as usize) < meta.bound {
             def_inst[ops[1] as usize] = i as u32;
@@ -443,16 +463,12 @@ pub(super) fn pass_dce_and_prune(
     // Function variables that have 0 remaining loads, cascading into DCE.
     loop {
         let mut removed_store = false;
-        for (i, (&inst, &info)) in insts.iter().zip(infos).enumerate() {
-            if dead[i] || !inst_in_ext_fn[i] || u32::from(inst.op) != Op::Store as u32 {
+        for &i in &ext_stores {
+            if dead[i] {
                 continue;
             }
-            let ops = inst.ops(func_buf);
-            if ops.len() >= 2
-                && (ops[0] as usize) < meta.bound
-                && simple_var[ops[0] as usize]
-                && load_count[ops[0] as usize] == 0
-            {
+            let ops = insts[i].ops(func_buf);
+            if load_count[ops[0] as usize] == 0 {
                 dead[i] = true;
                 removed_store = true;
                 dec_operands(
@@ -461,7 +477,7 @@ pub(super) fn pass_dce_and_prune(
                     infos,
                     func_buf,
                     &def_inst,
-                    info,
+                    infos[i],
                     ops,
                     &mut use_count,
                     dead,
@@ -488,16 +504,12 @@ pub(super) fn pass_dce_and_prune(
     // Pass 3b: Prune any Function OpVariable with 0 remaining uses (in
     // functions with external effects, preserving register slots for void
     // simulator tests).
-    for (i, &inst) in insts.iter().enumerate() {
-        if dead[i] || !inst_in_ext_fn[i] || u32::from(inst.op) != Op::Variable as u32 {
+    for &i in &ext_vars {
+        if dead[i] {
             continue;
         }
-        let ops = inst.ops(func_buf);
-        if ops.len() >= 2
-            && (ops[1] as usize) < meta.bound
-            && is_fn_var[ops[1] as usize]
-            && use_count[ops[1] as usize] == 0
-        {
+        let ops = insts[i].ops(func_buf);
+        if use_count[ops[1] as usize] == 0 {
             dead[i] = true;
         }
     }

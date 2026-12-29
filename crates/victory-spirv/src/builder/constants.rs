@@ -125,7 +125,11 @@ impl Builder {
         self.module.op(Op::Constant, Some(ty), Some(id), words);
         self.constant_cache.insert(key, hash, id);
         if let [word] = words {
-            self.scalar32.insert(id.0, (ty.0, *word));
+            let idx = id.0 as usize;
+            if self.scalar32.len() <= idx {
+                self.scalar32.resize(idx + 1, (0, 0));
+            }
+            self.scalar32[idx] = (ty.0, *word);
         }
         id
     }
