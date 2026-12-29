@@ -370,6 +370,8 @@ const KEYED: &[&str] = &[
     "VICTORY_BVH_SKIN_SLIM",
     // `1`: smh_sim hair physics monotone bool mask-tree factoring, exact NaN-preserving clamp collapse, PackHalf2x16 pair merge, exact FLT_MIN test elimination, scalar Function-var fwd/diamond-phi/liveness-DSE, dominated unsigned bounds & LICM, and pure GVN (`emitter/hair_sim_slim.rs`).
     "VICTORY_HAIR_SIM_SLIM",
+    // `1`: ScreenProbes raybin/gather/resolve loop unswitching, descriptor/invariant hoisting, exact FP/int/select folds, immutable UC/NW-SB/PSB load CSE, and pure GVN (`emitter/screenprobes_slim.rs`).
+    "VICTORY_SCREENPROBES_SLIM",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).

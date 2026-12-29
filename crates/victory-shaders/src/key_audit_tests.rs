@@ -176,6 +176,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_MESH_GBUF_4K_SLIM",
         "VICTORY_BVH_SKIN_SLIM",
         "VICTORY_HAIR_SIM_SLIM",
+        "VICTORY_SCREENPROBES_SLIM",
         "VICTORY_REG_SINK_COMPUTE",
         "VICTORY_BRANCH_FUSE",
         "VICTORY_IMG_DESC_CSE",
