@@ -190,6 +190,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_ATOMIC_FOLD",
         "VICTORY_WAVE_BARRIER_OPT",
         "VICTORY_WAVE_SPLIT_SLIM",
+        "VICTORY_WAVE_SPLIT_V3",
         "VICTORY_INTERP_F16_KEEP",
         "VICTORY_INTERP_MOV_F16",
         "VICTORY_BOUNDS_UNSWITCH_MIN_PCT",

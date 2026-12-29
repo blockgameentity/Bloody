@@ -148,6 +148,7 @@ fn finish_with(
     super::lane_batch::apply(&mut spirv);
     super::wave_barrier_opt::apply(stage, &mut spirv);
     super::wave_split_slim::apply(stage, &mut spirv);
+    super::wave_split_v3::apply(stage, &mut spirv);
     super::guard_coalesce::apply_post_lane_batch(&mut spirv);
     super::flag_pack::apply(&mut spirv, protected);
     super::fn_mem_opt::apply_post_flag_pack(&mut spirv);
