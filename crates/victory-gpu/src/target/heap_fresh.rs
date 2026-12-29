@@ -17,12 +17,12 @@
 //! (made again too often). The log names the textures made again most often once a minute.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
 
 use super::freshen::{Fresh, freshen_with};
-use super::{dirty, made};
+use super::{dirty, low_latency_v3, made};
 
 #[path = "heap_fresh_pace.rs"]
 mod pace;
@@ -36,6 +36,7 @@ const HASH_BYTES: u64 = 64 << 20;
 const REMAKE_BYTES: u64 = 16 << 20;
 /// A remake costs no less than this many bytes, however small the texture (0.7 ms each in w421, mostly finding its memory).
 const REMAKE_LEAST: u64 = 128 << 10;
+const SKIP_RECHECK_MS: u64 = 1000;
 const HOTTEST_MS: u64 = 60_000;
 const LOGGED: u64 = 64;
 
@@ -60,7 +61,7 @@ pub(crate) fn start() {
         crate::counters::register_provider(fields);
         let run = || {
             super::content_hash::BESIDE_TITLE.set(true);
-            let mut looked = Looked::default();
+            let mut looked = Looked::with_low_latency(low_latency_v3::enabled());
             loop {
                 std::thread::sleep(EVERY);
                 if crate::record::shared().is_some() {
@@ -89,30 +90,58 @@ struct Looked {
     hash: Budget,
     remake: Budget,
     told: u64,
+    v3: bool,
+    v3_policy: low_latency_v3::Policy,
 }
 
-impl Default for Looked {
-    fn default() -> Self {
+impl Looked {
+    fn with_low_latency(v3: bool) -> Self {
+        let pol = low_latency_v3::policy();
+        let (hash, remake) = if v3 {
+            (
+                Budget::new(pol.heap_fresh_hash_bytes_per_pass, pol.heap_fresh_hash_bytes_per_pass),
+                Budget::new(pol.heap_fresh_remake_bytes_per_pass, pol.heap_fresh_remake_bytes_max),
+            )
+        } else {
+            (Budget::new(HASH_BYTES, HASH_BYTES), Budget::new(REMAKE_BYTES, 4 * REMAKE_BYTES))
+        };
         Self {
             skip: FxHashMap::default(),
             skip_until: 0,
             pace: Pace::default(),
-            hash: Budget::new(HASH_BYTES, HASH_BYTES),
-            remake: Budget::new(REMAKE_BYTES, 4 * REMAKE_BYTES),
+            hash,
+            remake,
             told: 0,
+            v3,
+            v3_policy: pol,
         }
+    }
+}
+
+impl Default for Looked {
+    fn default() -> Self {
+        Self::with_low_latency(false)
     }
 }
 
 /// One look at the marks; how many images were not those of their memory.
 fn pass(looked: &mut Looked, now: u64, named: impl Fn(usize) -> bool, mut fresh: impl FnMut(usize) -> Fresh) -> usize {
-    let Looked { skip, skip_until, pace, hash, remake, told } = looked;
+    let Looked { skip, skip_until, pace, hash, remake, told, v3, v3_policy } = looked;
+    let v3 = *v3;
+    let pol = *v3_policy;
+    let pass_began = v3.then(Instant::now);
+    let mut chunk_began = pass_began;
+    let mut chunk_items = 0usize;
+    let mut evaluated = 0usize;
+    let mut time_stopped = false;
+    let mut deferred = 0u64;
     hash.next_pass();
     remake.next_pass();
     if now >= *skip_until {
         // The heap may name one again without a stamp that looks at the mark.
         skip.clear();
-        *skip_until = now + 1000;
+        let recheck_ms = if v3 { pol.heap_fresh_unnamed_recheck_ms } else { SKIP_RECHECK_MS };
+        *skip_until = now + recheck_ms;
     }
     let mut then = std::mem::take(skip);
     let mut held = 0;
@@ -121,6 +150,9 @@ fn pass(looked: &mut Looked, now: u64, named: impl Fn(usize) -> bool, mut fresh:
         let key = m.key;
         if then.remove(&key) == Some(m.seq) {
             skip.insert(key, m.seq);
+            if v3 {
+                low_latency_v3::record_unnamed_skip();
+            }
             continue;
         }
         let desc = super::DESCRIPTIONS.get(key).filter(|d| !d.gpu_writable() && crate::list::heap_owners::has(key as u64));
@@ -136,7 +168,9 @@ fn pass(looked: &mut Looked, now: u64, named: impl Fn(usize) -> bool, mut fresh:
     tally::held.store(held, Relaxed);
     turns.sort_unstable_by_key(|(turn, _, m)| (*turn, m.key));
     let (mut old, mut waiting) = (0, 0);
-    for (_, desc, m) in turns {
+    let mut skipped_probe = 0usize;
+    let total_turns = turns.len();
+    for (idx, (_, desc, m)) in turns.into_iter().enumerate() {
         let key = m.key;
         let Some((start, end)) = made::span_of_made(key) else { continue };
         let size = end - start;
@@ -147,10 +181,33 @@ fn pass(looked: &mut Looked, now: u64, named: impl Fn(usize) -> bool, mut fresh:
             waiting += 1;
             continue;
         }
+        if v3
+            && evaluated > 0
+            && let Some(began) = pass_began
+            && began.elapsed().as_micros() as u64 >= pol.heap_fresh_pass_time_budget_us
+        {
+            time_stopped = true;
+            deferred = (total_turns - idx) as u64;
+            waiting += deferred;
+            break;
+        }
         let kept = made::copied::must_stay(key);
         if kept || !named(key) {
             (if kept { &tally::kept } else { &tally::unnamed }).fetch_add(1, Relaxed);
             skip.insert(key, m.seq);
+            if v3 {
+                skipped_probe += 1;
+                if (skipped_probe & 63) == 0
+                    && evaluated > 0
+                    && let Some(began) = pass_began
+                    && began.elapsed().as_micros() as u64 >= pol.heap_fresh_pass_time_budget_us
+                {
+                    time_stopped = true;
+                    deferred = (total_turns - (idx + 1)) as u64;
+                    waiting += deferred;
+                    break;
+                }
+            }
             continue;
         }
         if crate::resource::readable_end(start).is_none_or(|r| r < end) {
@@ -159,6 +216,8 @@ fn pass(looked: &mut Looked, now: u64, named: impl Fn(usize) -> bool, mut fresh:
         }
         let shape = super::TARGETS.with_ref(key, |t| t.image.description());
         let got = fresh(key);
+        evaluated += 1;
+        chunk_items += 1;
         hash.take(size);
         tally::hashed_bytes.fetch_add(size, Relaxed);
         let again = pace.looked(key, &desc, got != Fresh::Same, now);
@@ -168,22 +227,48 @@ fn pass(looked: &mut Looked, now: u64, named: impl Fn(usize) -> bool, mut fresh:
             Fresh::Gone => &tally::gone,
         };
         let n = n.fetch_add(1, Relaxed);
-        if got == Fresh::Same {
-            continue;
+        if got != Fresh::Same {
+            remake.take(cost);
+            tally::remade_bytes.fetch_add(size, Relaxed);
+            tally::again.fetch_add(u64::from(again), Relaxed);
+            old += 1;
+            let layers = shape.map_or(0, |d| d.layers);
+            let array = layers > 1 && tally::arrays.fetch_add(1, Relaxed) < LOGGED;
+            if n < LOGGED || array {
+                tracing::info!(
+                    memory = format_args!("{start:#x}..{end:#x}"), format = shape.map_or(0, |d| d.format.as_raw()),
+                    size = ?shape.map_or((0, 0), |d| (d.width, d.height)), mips = shape.map_or(0, |d| d.mips), layers, ?got,
+                    first_write_ms_ago = now.saturating_sub(m.first_ms), last_write_ms_ago = now.saturating_sub(m.last_ms),
+                    frame = crate::frame::current(), "a heap texture was older than its memory"
+                );
+            }
         }
-        remake.take(cost);
-        tally::remade_bytes.fetch_add(size, Relaxed);
-        tally::again.fetch_add(u64::from(again), Relaxed);
-        old += 1;
-        let layers = shape.map_or(0, |d| d.layers);
-        let array = layers > 1 && tally::arrays.fetch_add(1, Relaxed) < LOGGED;
-        if n < LOGGED || array {
-            tracing::info!(
-                memory = format_args!("{start:#x}..{end:#x}"), format = shape.map_or(0, |d| d.format.as_raw()),
-                size = ?shape.map_or((0, 0), |d| (d.width, d.height)), mips = shape.map_or(0, |d| d.mips), layers, ?got,
-                first_write_ms_ago = now.saturating_sub(m.first_ms), last_write_ms_ago = now.saturating_sub(m.last_ms),
-                frame = crate::frame::current(), "a heap texture was older than its memory"
-            );
+        if v3 && let Some(cbegan) = chunk_began {
+            let chunk_us = cbegan.elapsed().as_micros() as u64;
+            let max_items = pol.heap_fresh_max_items_per_chunk.max(1);
+            if chunk_items >= max_items || chunk_us >= pol.heap_fresh_chunk_time_budget_us {
+                low_latency_v3::record_chunk(chunk_us);
+                chunk_items = 0;
+                let more = idx + 1 < total_turns;
+                if more && let Some(pbegan) = pass_began {
+                    if pbegan.elapsed().as_micros() as u64 >= pol.heap_fresh_pass_time_budget_us {
+                        time_stopped = true;
+                        deferred = (total_turns - (idx + 1)) as u64;
+                        waiting += deferred;
+                        break;
+                    }
+                    low_latency_v3::yield_between_chunks(chunk_us, pol.heap_fresh_yield_pause_us);
+                    chunk_began = Some(Instant::now());
+                }
+            }
+        }
+    }
+    if v3 {
+        if chunk_items > 0 && let Some(cbegan) = chunk_began {
+            low_latency_v3::record_chunk(cbegan.elapsed().as_micros() as u64);
+        }
+        if let Some(pbegan) = pass_began {
+            low_latency_v3::record_pass(pbegan.elapsed().as_micros() as u64, time_stopped, deferred);
         }
     }
     tally::waiting.store(waiting, Relaxed);
@@ -326,6 +411,82 @@ mod tests {
         pass(&mut looked, LATER, |k| k != key, |k| if k == key { panic!("looked at") } else { freshen_as(k) });
         assert!(dirty::is_dirty(key), "the bind still sees the mark");
         assert_eq!(asked(&mut looked, LATER + 1000, &[key]), [key], "named again");
+        crate::list::heap_owners::take(key as u64);
+        crate::target::retire(key);
+    }
+
+    #[test]
+    fn low_latency_v3_micro_chunks_and_defers_without_losing_marks() {
+        let _serial = crate::test_serial::lock();
+        let keys: Vec<usize> = (0..6).map(|i| 0xF4E8_0000 + i * 0x100).collect();
+        let mut bufs = vec![vec![0u8; 0x2000]; keys.len()];
+        for (i, (&key, buf)) in keys.iter().zip(&mut bufs).enumerate() {
+            let start = image(key, buf, Some(0x7600 + i as u64 * 32));
+            buf.fill(i as u8 + 1);
+            std::hint::black_box(buf.as_slice());
+            made::memory_changed(start, start + 0x2000);
+        }
+        let mut looked = Looked::with_low_latency(true);
+        looked.v3_policy.heap_fresh_max_items_per_chunk = 1;
+        looked.v3_policy.heap_fresh_chunk_time_budget_us = 1;
+        looked.v3_policy.heap_fresh_pass_time_budget_us = 2_000;
+        looked.v3_policy.heap_fresh_yield_pause_us = 0;
+        let before = low_latency_v3::snapshot();
+
+        let mut seen = Vec::new();
+        let mut passes = 0usize;
+        while seen.len() < keys.len() {
+            passes += 1;
+            pass(&mut looked, LATER, |_| true, |key| {
+                if keys.contains(&key) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    seen.push(key);
+                }
+                freshen_as(key)
+            });
+            if seen.len() < keys.len() {
+                assert!(tally::waiting.load(Relaxed) > 0, "deferred items must be counted");
+            }
+            assert!(passes <= keys.len() + 1);
+        }
+        let after = low_latency_v3::snapshot();
+        seen.sort_unstable();
+        assert_eq!(seen, keys, "100% of dirty textures refreshed across bounded passes");
+        assert!(passes >= 3, "expected bounded multi-pass execution, got {passes}");
+        assert!(after.heap_fresh_time_stops > before.heap_fresh_time_stops);
+        assert!(after.heap_fresh_chunks > before.heap_fresh_chunks);
+        for key in keys {
+            assert!(!dirty::is_dirty(key));
+            crate::list::heap_owners::take(key as u64);
+            crate::target::retire(key);
+        }
+    }
+
+    #[test]
+    fn low_latency_v3_extends_unnamed_recheck_interval_to_four_seconds() {
+        let _serial = crate::test_serial::lock();
+        let key = 0xF4E8_1000usize;
+        let mut buf = vec![0u8; 0x2000];
+        let start = image(key, &buf, Some(0x7700));
+        buf.fill(5);
+        std::hint::black_box(&buf);
+        made::memory_changed(start, start + 0x2000);
+        let mut looked = Looked::with_low_latency(true);
+        let calls = std::cell::Cell::new(0usize);
+        pass(&mut looked, LATER, |k| {
+            if k == key { calls.set(calls.get() + 1); }
+            k != key
+        }, freshen_as);
+        assert_eq!(calls.get(), 1);
+        // At +1s (baseline would re-check), V3 keeps skipping unnamed marks.
+        pass(&mut looked, LATER + 1000, |k| {
+            if k == key { calls.set(calls.get() + 1); }
+            true
+        }, freshen_as);
+        assert_eq!(calls.get(), 1, "V3 must not re-check unnamed texture at +1s");
+        assert!(dirty::is_dirty(key));
+        // At +4s, V3 re-checks and refreshes it cleanly.
+        assert_eq!(asked(&mut looked, LATER + 4000, &[key]), [key]);
         crate::list::heap_owners::take(key as u64);
         crate::target::retire(key);
     }

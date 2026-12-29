@@ -135,6 +135,7 @@ mod beside_title_tests;
 mod dirty;
 pub(crate) mod freshen;
 pub(crate) mod heap_fresh;
+pub(crate) mod low_latency_v3;
 /// Benches: marks `keys` dirty / forgets them, and picks the filter mode (`dirty::TEST_MODE`).
 #[cfg(test)]
 pub(crate) mod dirty_bench {
