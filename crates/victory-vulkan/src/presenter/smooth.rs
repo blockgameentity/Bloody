@@ -18,7 +18,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -32,25 +32,36 @@ use crate::swapchain::object::PresentHandle;
 
 /// Maximum time `drain()` waits for an in-flight `vkQueuePresentKHR` before giving up.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum queued (not-yet-started) presents allowed under `VICTORY_SMOOTH_PACING_V2=1`.
+const MAX_QUEUED_PRESENTS: usize = 1;
 
+/// Whether `VICTORY_SMOOTH_PACING_V2` is enabled (default OFF; `1|on|true` enables).
+#[inline]
+pub fn smooth_pacing_v2_on() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) { 2 => true, 1 => false, _ => init_smooth_pacing_v2(&ON) }
+}
+#[cold]
+fn init_smooth_pacing_v2(slot: &AtomicU8) -> bool {
+    let on = smooth_pacing_v2_setting(std::env::var("VICTORY_SMOOTH_PACING_V2").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    if on { tracing::info!("VICTORY_SMOOTH_PACING_V2=1: lock-free pacing, wake-outside-lock, and backlog cap enabled"); }
+    on
+}
+pub(crate) fn smooth_pacing_v2_setting(value: Option<&str>) -> bool {
+    value.is_some_and(|v| { let v = v.trim(); v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") })
+}
 /// Whether `VICTORY_PACING_SMOOTH` is enabled (default ON; `0|off|false` disables).
 #[inline]
 pub fn pacing_smooth_on() -> bool {
     static ON: AtomicU8 = AtomicU8::new(0);
-    match ON.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => init_pacing_smooth(&ON),
-    }
+    match ON.load(Relaxed) { 2 => true, 1 => false, _ => init_pacing_smooth(&ON) }
 }
-
 #[cold]
 fn init_pacing_smooth(slot: &AtomicU8) -> bool {
     let on = pacing_smooth_setting(std::env::var("VICTORY_PACING_SMOOTH").ok().as_deref());
     slot.store(if on { 2 } else { 1 }, Relaxed);
-    if on {
-        tracing::info!("VICTORY_PACING_SMOOTH=1: non-blocking acquire/present pacing enabled");
-    }
+    if on { tracing::info!("VICTORY_PACING_SMOOTH=1: non-blocking acquire/present pacing enabled"); }
     on
 }
 
@@ -94,52 +105,47 @@ struct QueueState<J> {
     stopping: bool,
     enqueued: u64,
     completed: u64,
-    dropped_in_flight: u64,
-    dropped_acquire: u64,
-    dropped_fence: u64,
 }
 
 impl<J> Default for QueueState<J> {
     fn default() -> Self {
-        Self {
-            queue: VecDeque::new(),
-            pending_indices: Vec::new(),
-            in_flight: 0,
-            last_status: None,
-            last_error: None,
-            stopping: false,
-            enqueued: 0,
-            completed: 0,
-            dropped_in_flight: 0,
-            dropped_acquire: 0,
-            dropped_fence: 0,
-        }
+        Self { queue: VecDeque::new(), pending_indices: Vec::new(), in_flight: 0, last_status: None, last_error: None, stopping: false, enqueued: 0, completed: 0 }
     }
 }
-
 impl<J> QueueState<J> {
-    fn idle(&self) -> bool {
-        self.queue.is_empty() && self.in_flight == 0
-    }
-
+    fn idle(&self) -> bool { self.queue.is_empty() && self.in_flight == 0 }
     fn bump_pending(&mut self, index: usize) {
-        if self.pending_indices.len() <= index {
-            self.pending_indices.resize(index + 1, 0);
-        }
+        if self.pending_indices.len() <= index { self.pending_indices.resize(index + 1, 0); }
         self.pending_indices[index] += 1;
     }
-
-    fn clear_pending(&mut self, index: usize) {
-        if let Some(count) = self.pending_indices.get_mut(index) {
-            *count = count.saturating_sub(1);
+    /// Decrements `pending_indices[index]` and returns `true` when it reaches zero.
+    fn clear_pending(&mut self, index: usize) -> bool {
+        match self.pending_indices.get_mut(index) {
+            Some(count) => { *count = count.saturating_sub(1); *count == 0 }
+            None => true,
         }
     }
 }
-
 struct Inner<J> {
     state: Mutex<QueueState<J>>,
     wake: Condvar,
     drained: Condvar,
+    queued_depth: AtomicUsize,
+    pending_mask: AtomicU64,
+    has_feedback: AtomicBool,
+    dropped_in_flight: AtomicU64,
+    dropped_acquire: AtomicU64,
+    dropped_fence: AtomicU64,
+    dropped_backlog: AtomicU64,
+}
+impl<J> Default for Inner<J> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(QueueState::default()), wake: Condvar::new(), drained: Condvar::new(),
+            queued_depth: AtomicUsize::new(0), pending_mask: AtomicU64::new(0), has_feedback: AtomicBool::new(false),
+            dropped_in_flight: AtomicU64::new(0), dropped_acquire: AtomicU64::new(0), dropped_fence: AtomicU64::new(0), dropped_backlog: AtomicU64::new(0),
+        }
+    }
 }
 
 /// Generic FIFO background present worker (unit-testable without a Vulkan driver).
@@ -150,14 +156,7 @@ struct Worker<J: Send + 'static> {
 
 impl<J: Send + 'static> Default for Worker<J> {
     fn default() -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                state: Mutex::new(QueueState::default()),
-                wake: Condvar::new(),
-                drained: Condvar::new(),
-            }),
-            thread: None,
-        }
+        Self { inner: Arc::new(Inner::default()), thread: None }
     }
 }
 
@@ -175,6 +174,7 @@ impl<J: Send + 'static> Worker<J> {
                     loop {
                         if let Some(next) = st.queue.pop_front() {
                             st.in_flight += 1;
+                            inner.queued_depth.store(st.queue.len(), Release);
                             break next;
                         }
                         if st.idle() {
@@ -189,50 +189,75 @@ impl<J: Send + 'static> Worker<J> {
                 let result = run(job);
                 let mut st = inner.state.lock();
                 st.in_flight = st.in_flight.saturating_sub(1);
-                st.clear_pending(index);
+                if st.clear_pending(index) && index < 64 {
+                    inner.pending_mask.fetch_and(!(1u64 << index), Release);
+                }
                 st.completed += 1;
                 match result {
                     Ok(Status::Ok) | Ok(Status::NotReady) => {}
-                    Ok(status) => st.last_status = Some(status),
-                    Err(err) => st.last_error = Some(err),
+                    Ok(status) => {
+                        st.last_status = Some(status);
+                        inner.has_feedback.store(true, Release);
+                    }
+                    Err(err) => {
+                        st.last_error = Some(err);
+                        inner.has_feedback.store(true, Release);
+                    }
                 }
-                if st.idle() {
+                let idle = st.idle();
+                if smooth_pacing_v2_on() {
+                    drop(st);
+                    if idle { inner.drained.notify_all(); }
+                } else if idle {
                     inner.drained.notify_all();
                 }
             }) {
             Ok(handle) => self.thread = Some(handle),
-            Err(why) => {
-                tracing::error!(%why, "present-worker: failed to spawn thread");
-            }
+            Err(why) => tracing::error!(%why, "present-worker: failed to spawn thread"),
         }
     }
 
     fn enqueue(&mut self, index: usize, job: J, run: fn(J) -> Result<Status, String>) -> bool {
+        self.enqueue_mode(index, job, run, smooth_pacing_v2_on())
+    }
+
+    fn enqueue_mode(&mut self, index: usize, job: J, run: fn(J) -> Result<Status, String>, unlock_notify: bool) -> bool {
         self.ensure_started(run);
         if self.thread.is_none() {
             return false;
         }
         let mut st = self.inner.state.lock();
         st.bump_pending(index);
+        if index < 64 {
+            self.inner.pending_mask.fetch_or(1u64 << index, Release);
+        }
         st.enqueued += 1;
         st.queue.push_back((index, job));
+        self.inner.queued_depth.store(st.queue.len(), Release);
+        if unlock_notify {
+            drop(st);
+        }
         self.inner.wake.notify_one();
         true
     }
 
+    fn has_queued_backlog(&self, max_queued: usize) -> bool {
+        self.inner.queued_depth.load(Acquire) >= max_queued
+    }
+
     fn is_index_pending(&self, index: usize) -> bool {
-        self.inner
-            .state
-            .lock()
-            .pending_indices
-            .get(index)
-            .copied()
-            .unwrap_or(0)
-            > 0
+        if smooth_pacing_v2_on() && index < 64 {
+            return (self.inner.pending_mask.load(Acquire) & (1u64 << index)) != 0;
+        }
+        self.inner.state.lock().pending_indices.get(index).copied().unwrap_or(0) > 0
     }
 
     fn take_feedback(&self) -> (Option<Status>, Option<String>) {
+        if smooth_pacing_v2_on() && !self.inner.has_feedback.load(Acquire) {
+            return (None, None);
+        }
         let mut st = self.inner.state.lock();
+        self.inner.has_feedback.store(false, Release);
         (st.last_status.take(), st.last_error.take())
     }
 
@@ -261,8 +286,8 @@ impl<J: Send + 'static> Worker<J> {
             {
                 let mut st = self.inner.state.lock();
                 st.stopping = true;
-                self.inner.wake.notify_all();
             }
+            self.inner.wake.notify_all();
             let _ = handle.join();
         }
     }
@@ -281,46 +306,21 @@ pub(super) struct SmoothPresent {
 }
 
 impl SmoothPresent {
-    pub(super) fn enqueue(&mut self, job: PresentJob) -> bool {
-        self.worker
-            .enqueue(job.index(), job, PresentJob::execute)
-    }
-
-    pub(super) fn is_index_pending(&self, index: usize) -> bool {
-        self.worker.is_index_pending(index)
-    }
-
-    pub(super) fn take_feedback(&self) -> (Option<Status>, Option<String>) {
-        self.worker.take_feedback()
-    }
-
-    pub(super) fn drain(&self) {
-        self.worker.drain(DRAIN_TIMEOUT);
-    }
-
-    pub(super) fn note_dropped_in_flight(&self) {
-        self.worker.inner.state.lock().dropped_in_flight += 1;
-    }
-
-    pub(super) fn note_dropped_acquire(&self) {
-        self.worker.inner.state.lock().dropped_acquire += 1;
-    }
-
-    pub(super) fn note_dropped_fence(&self) {
-        self.worker.inner.state.lock().dropped_fence += 1;
-    }
-
+    pub(super) fn enqueue(&mut self, job: PresentJob) -> bool { self.worker.enqueue(job.index(), job, PresentJob::execute) }
+    pub(super) fn is_index_pending(&self, index: usize) -> bool { self.worker.is_index_pending(index) }
+    pub(super) fn take_feedback(&self) -> (Option<Status>, Option<String>) { self.worker.take_feedback() }
+    pub(super) fn drain(&self) { self.worker.drain(DRAIN_TIMEOUT); }
+    pub(super) fn note_dropped_in_flight(&self) { self.worker.inner.dropped_in_flight.fetch_add(1, Relaxed); }
+    pub(super) fn note_dropped_acquire(&self) { self.worker.inner.dropped_acquire.fetch_add(1, Relaxed); }
+    pub(super) fn note_dropped_fence(&self) { self.worker.inner.dropped_fence.fetch_add(1, Relaxed); }
+    pub(super) fn note_dropped_backlog(&self) { self.worker.inner.dropped_backlog.fetch_add(1, Relaxed); }
+    pub(super) fn has_queued_backlog(&self, max_queued: usize) -> bool { self.worker.has_queued_backlog(max_queued) }
     #[cfg(test)]
     #[allow(dead_code)]
     pub(super) fn counts(&self) -> (u64, u64, u64, u64, u64) {
         let st = self.worker.inner.state.lock();
-        (
-            st.enqueued,
-            st.completed,
-            st.dropped_in_flight,
-            st.dropped_acquire,
-            st.dropped_fence,
-        )
+        let i = &self.worker.inner;
+        (st.enqueued, st.completed, i.dropped_in_flight.load(Relaxed), i.dropped_acquire.load(Relaxed), i.dropped_fence.load(Relaxed))
     }
 }
 
@@ -346,6 +346,12 @@ impl super::Presenter {
         }
         if let Some(err) = fb_err {
             return Err(err);
+        }
+        if smooth_pacing_v2_on() && self.smooth.has_queued_backlog(MAX_QUEUED_PRESENTS) {
+            self.smooth.note_dropped_backlog();
+            self.stats.dropped += 1;
+            self.stats.publish(self.size);
+            return Ok(None);
         }
         // SAFETY: the fence is ours and valid.
         if !unsafe { device.get_fence_status(self.in_flight) }
@@ -541,5 +547,38 @@ mod tests {
         let (status, err) = w.take_feedback();
         assert_eq!(status, Some(Status::Suboptimal));
         assert!(err.is_none());
+    }
+
+    #[test]
+    fn smooth_pacing_v2_defaults_off_and_accepts_truthy_values() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false")] { assert!(!smooth_pacing_v2_setting(off)); }
+        for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("True")] { assert!(smooth_pacing_v2_setting(on)); }
+    }
+
+    #[test]
+    fn lockfree_pending_mask_and_backlog_cap_track_worker_depth() {
+        static GATE2: AtomicBool = AtomicBool::new(false);
+        static IN2: AtomicUsize = AtomicUsize::new(0);
+        GATE2.store(false, SeqCst);
+        IN2.store(0, SeqCst);
+        fn run(block: bool) -> Result<Status, String> {
+            if block {
+                IN2.fetch_add(1, SeqCst);
+                while !GATE2.load(SeqCst) { std::thread::sleep(Duration::from_millis(1)); }
+            }
+            Ok(Status::Ok)
+        }
+        let mut w = Worker::default();
+        assert!(!w.has_queued_backlog(MAX_QUEUED_PRESENTS));
+        assert!(w.enqueue_mode(2, true, run, true));
+        while IN2.load(SeqCst) == 0 { std::thread::sleep(Duration::from_millis(1)); }
+        assert!(!w.has_queued_backlog(MAX_QUEUED_PRESENTS));
+        assert!(w.enqueue_mode(3, false, run, true));
+        assert!(w.has_queued_backlog(MAX_QUEUED_PRESENTS));
+        assert_eq!(w.inner.pending_mask.load(Acquire) & ((1 << 2) | (1 << 3)), (1 << 2) | (1 << 3));
+        GATE2.store(true, SeqCst);
+        assert!(w.drain(Duration::from_secs(2)));
+        assert_eq!(w.inner.pending_mask.load(Acquire), 0);
+        assert!(!w.has_queued_backlog(MAX_QUEUED_PRESENTS));
     }
 }
