@@ -1,6 +1,6 @@
 //! The blocks of one function for [`super`]: its selections, what each instruction does to memory, and the way back to words.
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::enums::StorageClass;
 use victory_spirv::ops::Op;
@@ -99,28 +99,30 @@ impl<'a> Function<'a> {
         for (k, b) in blocks.iter().enumerate() {
             for &i in &b.insts {
                 let o = ops_of(w, i);
-                let targets: Vec<u32> = match i.op {
-                    OP_BRANCH => vec![o[0]],
-                    OP_BRANCH_CONDITIONAL => o[1..3].to_vec(),
+                match i.op {
+                    OP_BRANCH => preds.entry(o[0]).or_default().push(k),
+                    OP_BRANCH_CONDITIONAL => {
+                        preds.entry(o[1]).or_default().push(k);
+                        preds.entry(o[2]).or_default().push(k);
+                    }
                     // The literals are one word or two: any word may be a label, so all count as one.
-                    OP_SWITCH => o[1..].to_vec(),
+                    OP_SWITCH => {
+                        for &t in &o[1..] {
+                            preds.entry(t).or_default().push(k);
+                        }
+                    }
                     OP_SELECTION_MERGE => {
                         *named.entry(o[0]).or_default() += 1;
-                        continue;
                     }
                     OP_LOOP_MERGE => {
                         *named.entry(o[0]).or_default() += 1;
                         *named.entry(o[1]).or_default() += 1;
-                        continue;
                     }
-                    _ => continue,
-                };
-                for t in targets {
-                    preds.entry(t).or_default().push(k);
+                    _ => {}
                 }
             }
         }
-        Self { w, blocks, at, preds, named, glsl, classes, pointers, decorated, gone: HashMap::new(), failed: false }
+        Self { w, blocks, at, preds, named, glsl, classes, pointers, decorated, gone: HashMap::default(), failed: false }
     }
 
     pub(super) fn ops(&self, i: Inst) -> &[u32] {
@@ -213,22 +215,32 @@ impl<'a> Function<'a> {
     /// Block `r` went into `m`: its successors now come from there.
     pub(super) fn follow(&mut self, r: usize, m: usize, r_label: u32, m_label: u32) {
         let Some(&end) = self.blocks[m].insts.last() else { return };
-        let targets: Vec<u32> = match end.op {
-            OP_BRANCH => vec![self.ops(end)[0]],
-            OP_BRANCH_CONDITIONAL => self.ops(end)[1..3].to_vec(),
-            OP_SWITCH => self.ops(end)[1..].to_vec(),
-            _ => Vec::new(),
+        let (inline, count, switch_targets): ([u32; 2], usize, Vec<u32>) = match end.op {
+            OP_BRANCH => ([self.ops(end)[0], 0], 1, Vec::new()),
+            OP_BRANCH_CONDITIONAL => {
+                let o = self.ops(end);
+                ([o[1], o[2]], 2, Vec::new())
+            }
+            OP_SWITCH => ([0, 0], 0, self.ops(end)[1..].to_vec()),
+            _ => return,
         };
-        for t in targets {
+        let iter_targets = inline[..count].iter().copied().chain(switch_targets);
+        for t in iter_targets {
             for p in self.preds.get_mut(&t).into_iter().flatten() {
                 if *p == r {
                     *p = m;
                 }
             }
             let Some(&k) = self.at.get(&t) else { continue };
-            let phis: Vec<Inst> = self.blocks[k].insts.iter().take_while(|i| i.op == OP_PHI).copied().collect();
-            for i in phis {
-                self.rename_parent(i, r_label, m_label);
+            let insts = &self.blocks[k].insts;
+            let nphi = insts.iter().take_while(|i| i.op == OP_PHI).count();
+            for phi in insts.iter().take(nphi) {
+                for q in (phi.at + 4..phi.at + phi.len).step_by(2) {
+                    if self.w[q] == r_label {
+                        self.w[q] = m_label;
+                        break;
+                    }
+                }
             }
         }
     }

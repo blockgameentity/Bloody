@@ -27,6 +27,7 @@
 //!      `OpDecorateId` annotations targeting deleted IDs so `spirv-val` stays
 //!      100% happy.
 
+mod cse;
 mod info;
 mod liveness;
 mod passes;
@@ -365,6 +366,18 @@ fn classify_fn_vars(
         }
     }
     (is_fn_var, simple_var)
+}
+
+/// Visits every id an instruction *uses* (result type, result id, and literal words excluded).
+/// Returns `false` when the opcode is unknown or is `OpSwitch` (whose literal width requires type
+/// tables), in which case no callback invocations occur.
+pub fn visit_uses(op: u16, ops: &[u32], mut visit: impl FnMut(u32)) -> bool {
+    let Some(info) = op_info(op) else { return false };
+    if matches!(info.operands, info::OperandKind::Switch) {
+        return false;
+    }
+    info::for_each_id_pos(info, ops, &[], &[], |idx| visit(ops[idx]));
+    true
 }
 
 /// For a pass outside the optimizer that copies a function body (the emitter's loop inliner):

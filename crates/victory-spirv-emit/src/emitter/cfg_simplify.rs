@@ -12,12 +12,13 @@
 //! 4. **Unreachable block removal** (skipping any block referenced as a merge/continue target)
 //!    and dead-`OpLabel` annotation cleanup.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 
+use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 
 use super::guard_spv::{
-    OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_LABEL, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_SWITCH,
+    Inst, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_LABEL, OP_LOOP_MERGE, OP_SELECTION_MERGE, OP_SWITCH,
     find_functions, is_id_annotation, ops_of, rewrite_values, to_bytes, to_words,
 };
 
@@ -43,18 +44,34 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 
 /// Simplifies structured CFGs across all functions; returns `None` if nothing changed.
 pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut cur = bytes.to_vec();
+    let (mut words, mut insts) = to_words(bytes)?;
     let mut changed = false;
     for _ in 0..MAX_ROUNDS {
-        match simplify_once(&cur) {
-            Some(next) => {
-                cur = next;
+        match simplify_once_words(&mut words, &insts) {
+            Some((next_words, next_insts)) => {
+                words = next_words;
+                insts = next_insts;
                 changed = true;
             }
             None => break,
         }
     }
-    changed.then_some(cur)
+    changed.then(|| to_bytes(&words))
+}
+
+fn index_insts(words: &[u32]) -> Option<Vec<Inst>> {
+    let mut out = Vec::with_capacity(words.len() / 3);
+    let mut at = 5usize;
+    while at < words.len() {
+        let head = words[at];
+        let len = (head >> 16) as usize;
+        if len == 0 || at + len > words.len() {
+            return None;
+        }
+        out.push(Inst { at, len, op: head & 0xffff });
+        at += len;
+    }
+    Some(out)
 }
 
 fn switch_targets(o: &[u32]) -> Vec<u32> {
@@ -69,24 +86,23 @@ fn switch_targets(o: &[u32]) -> Vec<u32> {
     out
 }
 
-fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
-    let (mut w, insts) = to_words(bytes)?;
-    let fns = find_functions(&insts);
+fn simplify_once_words(w: &mut [u32], insts: &[Inst]) -> Option<(Vec<u32>, Vec<Inst>)> {
+    let fns = find_functions(insts);
     if fns.is_empty() {
         return None;
     }
 
     let mut dead = vec![false; insts.len()];
-    let mut deleted_labels: HashSet<u32> = HashSet::new();
+    let mut deleted_labels: HashSet<u32> = HashSet::default();
     let mut any_change = false;
-    let mut extra_repl: HashMap<usize, Vec<u32>> = HashMap::new(); // replace inst at idx with words
+    let mut extra_repl: HashMap<usize, Vec<u32>> = HashMap::default(); // replace inst at idx with words
 
     for &(fs, fe) in &fns {
         let mut blocks: Vec<(u32, usize, usize)> = Vec::new();
         let mut bi = fs + 1;
         while bi < fe {
             if insts[bi].op == OP_LABEL {
-                let lbl = ops_of(&w, insts[bi])[0];
+                let lbl = ops_of(w, insts[bi])[0];
                 let mut bj = bi + 1;
                 while bj < fe && insts[bj].op != OP_LABEL {
                     bj += 1;
@@ -105,11 +121,11 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
             blocks.iter().enumerate().map(|(k, b)| (b.0, k)).collect();
 
         // Collect protected labels: selection/loop merge targets, loop continue targets, loop headers.
-        let mut protected: HashSet<u32> = HashSet::new();
-        let mut phi_preds_of_lbl: HashSet<u32> = HashSet::new();
+        let mut protected: HashSet<u32> = HashSet::default();
+        let mut phi_preds_of_lbl: HashSet<u32> = HashSet::default();
         for &(lbl, bs, be) in &blocks {
             for &inst in &insts[bs + 1..be] {
-                let o = ops_of(&w, inst);
+                let o = ops_of(w, inst);
                 match inst.op {
                     OP_SELECTION_MERGE if !o.is_empty() => {
                         protected.insert(o[0]);
@@ -136,8 +152,8 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
                 let merge = insts[be - 2];
                 let term = insts[be - 1];
                 if merge.op == OP_SELECTION_MERGE && term.op == OP_BRANCH_CONDITIONAL {
-                    let mo = ops_of(&w, merge);
-                    let to = ops_of(&w, term);
+                    let mo = ops_of(w, merge);
+                    let to = ops_of(w, term);
                     if !mo.is_empty() && to.len() >= 3 && to[1] == to[2] && to[1] == mo[0] {
                         dead[be - 2] = true;
                         extra_repl.insert(be - 1, vec![(2u32 << 16) | OP_BRANCH, to[1]]);
@@ -161,7 +177,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
                 continue;
             }
             let term = insts[be - 1];
-            let o = ops_of(&w, term);
+            let o = ops_of(w, term);
             let mut add = |to: u32| {
                 if let Some(&t) = lbl_to_bi.get(&to) {
                     preds_count[t] += 1;
@@ -189,14 +205,14 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
         }
 
         // 2. Trampoline threading: empty `OpBranch %T` blocks not protected and not in OpPhi.
-        let mut tramp: HashMap<u32, u32> = HashMap::new();
+        let mut tramp: HashMap<u32, u32> = HashMap::default();
         for (k, &(lbl, bs, be)) in blocks.iter().enumerate() {
             if k == 0 || be - bs != 2 || protected.contains(&lbl) || phi_preds_of_lbl.contains(&lbl) {
                 continue;
             }
             let term = insts[bs + 1];
             if term.op == OP_BRANCH {
-                let tgt = ops_of(&w, term)[0];
+                let tgt = ops_of(w, term)[0];
                 if tgt != lbl {
                     tramp.insert(lbl, tgt);
                 }
@@ -292,17 +308,17 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
         // 4. Merge single-predecessor unconditional-OpBranch block `B` into `A`.
         // Note: if `B` is referenced in any OpPhi of its successors, only merge if `B`'s
         // sole predecessor `A` is not already referenced by that OpPhi.
-        let mut phi_lbl_owners: HashMap<u32, Vec<usize>> = HashMap::new(); // pred_lbl -> phi inst indices
-        let mut phi_sets: HashMap<usize, HashSet<u32>> = HashMap::new();
+        let mut phi_lbl_owners: HashMap<u32, Vec<usize>> = HashMap::default(); // pred_lbl -> phi inst indices
+        let mut phi_sets: HashMap<usize, HashSet<u32>> = HashMap::default();
         for &(_, bs, be) in &blocks {
             #[allow(clippy::needless_range_loop)] for idx in bs + 1..be {
                 let inst = insts[idx];
                 if inst.op != OP_PHI {
                     break;
                 }
-                let o = ops_of(&w, inst);
+                let o = ops_of(w, inst);
                 if o.len() >= 4 {
-                    let mut set = HashSet::new();
+                    let mut set = HashSet::default();
                     for pair in o[2..].as_chunks::<2>().0.iter() {
                         set.insert(pair[1]);
                         phi_lbl_owners.entry(pair[1]).or_default().push(idx);
@@ -313,8 +329,8 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
         }
 
         let mut merged_any = false;
-        let mut touched: HashSet<usize> = HashSet::new();
-        let mut phi_alias: HashMap<u32, u32> = HashMap::new();
+        let mut touched: HashSet<usize> = HashSet::default();
+        let mut phi_alias: HashMap<u32, u32> = HashMap::default();
         for (a, &(a_lbl, a_bs, a_be)) in blocks.iter().enumerate() {
             if !reachable[a] || touched.contains(&a) || a_be <= a_bs + 1 {
                 continue;
@@ -329,7 +345,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
             {
                 continue;
             }
-            let b_lbl = ops_of(&w, a_term)[0];
+            let b_lbl = ops_of(w, a_term)[0];
             let Some(&b) = lbl_to_bi.get(&b_lbl) else { continue };
             if b == 0 || b == a || touched.contains(&b) || !reachable[b] {
                 continue;
@@ -358,7 +374,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
                 if inst.op != OP_PHI {
                     break;
                 }
-                let o = ops_of(&w, inst);
+                let o = ops_of(w, inst);
                 if o.len() == 4 && o[3] == a_lbl {
                     local_phis.push((idx, o[1], o[2]));
                 } else {
@@ -433,7 +449,7 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         if is_id_annotation(inst.op)
-            && let Some(&tgt) = ops_of(&w, inst).first()
+            && let Some(&tgt) = ops_of(w, inst).first()
             && deleted_labels.contains(&tgt)
         {
             continue;
@@ -444,5 +460,6 @@ fn simplify_once(bytes: &[u8]) -> Option<Vec<u8>> {
             out.extend_from_slice(&w[inst.at..inst.at + inst.len]);
         }
     }
-    Some(to_bytes(&out))
+    let next_insts = index_insts(&out)?;
+    Some((out, next_insts))
 }

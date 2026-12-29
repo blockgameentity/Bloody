@@ -21,9 +21,11 @@ pub(super) mod remat;
 use super::reg_opt_meta::{
     Meta, OP_BITCAST, OP_CONTROL_BARRIER, OP_COPY_OBJECT, OP_DECORATE, OP_DECORATE_ID, OP_FUNCTION,
     OP_FUNCTION_END, OP_FUNCTION_PARAMETER, OP_LABEL, OP_LOAD, OP_MEMORY_BARRIER, OP_NAME, OP_SELECT,
-    OP_STORE, OP_SWITCH, OP_VARIABLE, SC_FUNCTION, Span, collect_meta, fn_has_external_effect, inst_uses,
-    parse_insts, resolve,
+    OP_STORE, OP_SWITCH, OP_VARIABLE, SC_FUNCTION, Span, collect_meta, fn_has_external_effect,
+    parse_insts, resolve, visit_inst_uses,
 };
+
+const NONE_U32: u32 = u32::MAX;
 
 /// Whether post-expand register variable optimization runs (`=0` opt-out).
 pub(crate) fn enabled() -> bool {
@@ -117,13 +119,13 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
                     {
                         simple_var[ops[2] as usize] = false;
                     }
-                    if let Some(uses) = inst_uses(sp.op, ops) {
-                        for &u in uses.iter().skip(1) {
-                            if (u as usize) < meta.bound {
-                                simple_var[u as usize] = false;
-                            }
+                    let mut i = 0usize;
+                    visit_inst_uses(sp.op, ops, |u| {
+                        if i >= 1 && (u as usize) < meta.bound {
+                            simple_var[u as usize] = false;
                         }
-                    }
+                        i += 1;
+                    });
                 }
                 OP_STORE if ops.len() >= 2 => {
                     if ops.get(2).is_some_and(|&m| m & memory_access::VOLATILE != 0)
@@ -134,22 +136,20 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
                     if (ops[1] as usize) < meta.bound {
                         simple_var[ops[1] as usize] = false;
                     }
-                    if let Some(uses) = inst_uses(sp.op, ops) {
-                        for &u in uses.iter().skip(2) {
-                            if (u as usize) < meta.bound {
-                                simple_var[u as usize] = false;
-                            }
+                    let mut i = 0usize;
+                    visit_inst_uses(sp.op, ops, |u| {
+                        if i >= 2 && (u as usize) < meta.bound {
+                            simple_var[u as usize] = false;
                         }
-                    }
+                        i += 1;
+                    });
                 }
                 _ => {
-                    if let Some(uses) = inst_uses(sp.op, ops) {
-                        for u in uses {
-                            if (u as usize) < meta.bound {
-                                simple_var[u as usize] = false;
-                            }
+                    if !visit_inst_uses(sp.op, ops, |u| {
+                        if (u as usize) < meta.bound {
+                            simple_var[u as usize] = false;
                         }
-                    } else {
+                    }) {
                         for &w in ops {
                             if (w as usize) < meta.bound {
                                 simple_var[w as usize] = false;
@@ -164,6 +164,8 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let mut dead = vec![false; spans.len()];
     let mut stats = Stats::default();
     let mut alias = vec![0u32; meta.bound];
+    let mut var_dense = vec![NONE_U32; meta.bound];
+    let mut bitcast_src = vec![0u32; meta.bound];
 
     for &(fs, fe) in &funcs {
         // Bail cleanly on any function with OpSwitch or an unknown opcode.
@@ -171,7 +173,7 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
             let sp = spans[idx];
             sp.op != OP_SWITCH
                 && defined_id_index(sp.op as u16).is_some()
-                && inst_uses(sp.op, &words[sp.start + 1..sp.start + sp.words]).is_some()
+                && visit_inst_uses(sp.op, &words[sp.start + 1..sp.start + sp.words], |_| {})
         });
         if !safe {
             continue;
@@ -188,6 +190,8 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, Stats)> {
             &spans,
             &mut words,
             &mut alias,
+            &mut var_dense,
+            &mut bitcast_src,
             &mut dead,
             &mut stats,
         );
@@ -240,6 +244,8 @@ fn optimize_function(
     spans: &[Span],
     words: &mut [u32],
     alias: &mut [u32],
+    var_dense: &mut [u32],
+    bitcast_src: &mut [u32],
     dead: &mut [bool],
     stats: &mut Stats,
 ) {
@@ -247,7 +253,6 @@ fn optimize_function(
     let mut blocks: Vec<(usize, usize)> = Vec::new();
     let mut label_to_blk: HashMap<u32, usize> = HashMap::default();
     let mut vars: Vec<u32> = Vec::new();
-    let mut var_dense: HashMap<u32, usize> = HashMap::default();
 
     #[allow(clippy::needless_range_loop)] for idx in fs + 1..fe {
         let sp = spans[idx];
@@ -264,25 +269,35 @@ fn optimize_function(
             } else {
                 words[sp.start + 1]
             };
-            if (ptr as usize) < meta.bound && simple_var[ptr as usize] && !var_dense.contains_key(&ptr) {
-                var_dense.insert(ptr, vars.len());
+            if (ptr as usize) < meta.bound && simple_var[ptr as usize] && var_dense[ptr as usize] == NONE_U32 {
+                var_dense[ptr as usize] = vars.len() as u32;
                 vars.push(ptr);
             }
         }
     }
     if blocks.is_empty() {
+        for &v in &vars {
+            var_dense[v as usize] = NONE_U32;
+        }
         return;
     }
 
     // 2. Intra-block pass: CopyObject/Bitcast/Select folding + same-block forwarding + overwritten DSE.
     let multi_block = blocks.len() > 1;
-    let mut bb_val: HashMap<usize, u32> = HashMap::default();
-    let mut bb_last_store: HashMap<usize, usize> = HashMap::default();
-    let mut bitcast_src: HashMap<u32, u32> = HashMap::default();
+    let nv = vars.len();
+    let mut bb_val = vec![0u32; nv];
+    let mut bb_val_gen = vec![0u32; nv];
+    let mut bb_last_store = vec![0usize; nv];
+    let mut bb_store_gen = vec![0u32; nv];
+    let mut epoch = 0u32;
 
     for (bi, &(bs, be)) in blocks.iter().enumerate() {
-        bb_val.clear();
-        bb_last_store.clear();
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            bb_val_gen.fill(0);
+            bb_store_gen.fill(0);
+            epoch = 1;
+        }
         for idx in bs..be {
             let sp = spans[idx];
             if dead[idx] {
@@ -295,12 +310,14 @@ fn optimize_function(
                 }
                 OP_LOAD if ops.len() >= 3 => {
                     let (ty, res, ptr) = (ops[0], ops[1], ops[2]);
-                    if let Some(&k) = var_dense.get(&ptr)
+                    let k = if (ptr as usize) < var_dense.len() { var_dense[ptr as usize] } else { NONE_U32 };
+                    if k != NONE_U32
                         && (res as usize) < meta.bound
                         && !meta.decorated[res as usize]
                     {
-                        if let Some(&val) = bb_val.get(&k) {
-                            let val = resolve(alias, val);
+                        let ku = k as usize;
+                        if bb_val_gen[ku] == epoch {
+                            let val = resolve(alias, bb_val[ku]);
                             if meta.res_type.get(val as usize).copied().unwrap_or(0) == ty {
                                 alias[res as usize] = val;
                                 dead[idx] = true;
@@ -308,21 +325,25 @@ fn optimize_function(
                                 continue;
                             }
                         }
-                        bb_val.insert(k, res);
-                        bb_last_store.remove(&k);
+                        bb_val[ku] = res;
+                        bb_val_gen[ku] = epoch;
+                        bb_store_gen[ku] = 0;
                     }
                 }
                 OP_STORE if ops.len() >= 2 => {
                     let ptr = ops[0];
-                    if let Some(&k) = var_dense.get(&ptr) {
+                    let k = if (ptr as usize) < var_dense.len() { var_dense[ptr as usize] } else { NONE_U32 };
+                    if k != NONE_U32 {
+                        let ku = k as usize;
                         let val = resolve(alias, ops[1]);
-                        if let Some(prev) = bb_last_store.insert(k, idx)
-                            && !(multi_block && bi == 0)
-                        {
-                            dead[prev] = true;
+                        if bb_store_gen[ku] == epoch && !(multi_block && bi == 0) {
+                            dead[bb_last_store[ku]] = true;
                             stats.dead_stores += 1;
                         }
-                        bb_val.insert(k, val);
+                        bb_last_store[ku] = idx;
+                        bb_store_gen[ku] = epoch;
+                        bb_val[ku] = val;
+                        bb_val_gen[ku] = epoch;
                     }
                 }
                 OP_COPY_OBJECT if ops.len() == 3 => {
@@ -346,7 +367,12 @@ fn optimize_function(
                             stats.folded_copies += 1;
                             continue;
                         }
-                        if let Some(&inner) = bitcast_src.get(&src) {
+                        let inner = if (src as usize) < bitcast_src.len() {
+                            bitcast_src[src as usize]
+                        } else {
+                            0
+                        };
+                        if inner != 0 {
                             let inner = resolve(alias, inner);
                             if meta.res_type.get(inner as usize).copied().unwrap_or(0) == ty {
                                 alias[res as usize] = inner;
@@ -357,7 +383,7 @@ fn optimize_function(
                             src = inner;
                             ops[2] = src;
                         }
-                        bitcast_src.insert(res, src);
+                        bitcast_src[res as usize] = src;
                     }
                 }
                 OP_SELECT if ops.len() == 5 => {
@@ -391,13 +417,12 @@ fn optimize_function(
 
     // 3. Cross-block dominator-verified availability forwarding when CFG has multiple blocks & vars.
     let nb = blocks.len();
-    let nv = vars.len();
     if nb > 1 && nv > 0 {
         super::reg_opt_cfg::cfg_forward(
             meta,
             &blocks,
             &label_to_blk,
-            &var_dense,
+            var_dense,
             nv,
             spans,
             words,
@@ -416,7 +441,7 @@ fn optimize_function(
         allow_dse,
         &blocks,
         &label_to_blk,
-        &var_dense,
+        var_dense,
         nv,
         fs,
         fe,
@@ -425,6 +450,9 @@ fn optimize_function(
         dead,
         stats,
     );
+    for &v in &vars {
+        var_dense[v as usize] = NONE_U32;
+    }
 }
 
 fn rewrite_fn_uses(

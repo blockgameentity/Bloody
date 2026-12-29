@@ -20,7 +20,7 @@
 //! memory of its own, title memory one, images one), and never when it is a call, a write to an image, an atomic, a barrier, a
 //! subgroup operation, a derivative or a sample with an implicit level. An arm is one block.
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use super::compute_opt::visit_value_uses;
 use super::guard_spv::{
@@ -28,6 +28,33 @@ use super::guard_spv::{
     to_bytes, to_words,
 };
 use blocks::*;
+
+/// Inline instruction key avoiding heap allocation in `Function::settle`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum InstKey {
+    Inline { len: u8, words: [u32; 8] },
+    Heap(Box<[u32]>),
+}
+
+impl InstKey {
+    #[inline]
+    fn from_inst(op: u32, ty: u32, args: &[u32]) -> Self {
+        let len = 2 + args.len();
+        if len <= 8 {
+            let mut words = [0u32; 8];
+            words[0] = op;
+            words[1] = ty;
+            words[2..len].copy_from_slice(args);
+            Self::Inline { len: len as u8, words }
+        } else {
+            let mut v = Vec::with_capacity(len);
+            v.push(op);
+            v.push(ty);
+            v.extend_from_slice(args);
+            Self::Heap(v.into_boxed_slice())
+        }
+    }
+}
 
 mod blocks;
 
@@ -52,8 +79,8 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let (mut w, insts) = to_words(bytes)?;
     let meta = scan_meta(&w, &insts);
-    let (mut classes, mut pointers) = (HashMap::new(), HashMap::new());
-    let mut decorated = HashSet::new();
+    let (mut classes, mut pointers) = (HashMap::default(), HashMap::default());
+    let mut decorated = HashSet::default();
     for &i in &insts {
         let o = ops_of(&w, i);
         match i.op {
@@ -69,7 +96,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     }
     let mut out = w[..5].to_vec();
     let (mut from, mut fused) = (5, 0);
-    let mut lost = HashSet::new();
+    let mut lost = HashSet::default();
     for (start, end) in find_functions(&insts) {
         let mut f = Function::read(&mut w, &insts[start..end], meta.glsl_id, &classes, &pointers, &decorated);
         let n = f.fuse_all();
@@ -92,12 +119,23 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 /// The module without the names and decorations of labels that went.
 fn without_names(w: &[u32], lost: &HashSet<u32>) -> Option<Vec<u8>> {
-    let (w, insts) = to_words(&to_bytes(w))?;
-    let mut out = w[..5].to_vec();
-    for i in insts {
-        if !(is_id_annotation(i.op) && lost.contains(&ops_of(&w, i)[0])) {
-            out.extend_from_slice(&w[i.at..i.at + i.len]);
+    if w.len() < 5 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(w.len());
+    out.extend_from_slice(&w[..5]);
+    let mut at = 5usize;
+    while at < w.len() {
+        let head = w[at];
+        let len = (head >> 16) as usize;
+        if len == 0 || at + len > w.len() {
+            return None;
         }
+        let op = head & 0xffff;
+        if !(is_id_annotation(op) && len >= 2 && lost.contains(&w[at + 1])) {
+            out.extend_from_slice(&w[at..at + len]);
+        }
+        at += len;
     }
     Some(to_bytes(&out))
 }
@@ -127,7 +165,7 @@ impl Function<'_> {
         let phis = self.blocks[m].insts.iter().take_while(|i| i.op == OP_PHI).count();
         let body = self.blocks[m].insts[phis..self.blocks[m].insts.len() - 2].to_vec();
         // The values of the first merge's phis, by arm.
-        let mut arrived = [HashMap::new(), HashMap::new()];
+        let mut arrived = [HashMap::default(), HashMap::default()];
         for &i in &self.blocks[m].insts[..phis] {
             for (side, arrived) in arrived.iter_mut().enumerate() {
                 let v = self.incoming(i, label(self, one.arms[side], h))?;
@@ -286,7 +324,7 @@ impl Function<'_> {
     /// Ends the fused arm `k` in a branch to `merge`, gives it the values its first half brought, and drops its repeated reads.
     fn settle(&mut self, k: usize, arrived: &HashMap<u32, u32>, merge: u32) {
         let insts = std::mem::take(&mut self.blocks[k].insts);
-        let mut seen: HashMap<Vec<u32>, u32> = HashMap::new();
+        let mut seen: HashMap<InstKey, u32> = HashMap::default();
         let mut kept = Vec::with_capacity(insts.len());
         for i in insts {
             let gone = &self.gone;
@@ -310,7 +348,7 @@ impl Function<'_> {
                 && !self.decorated.contains(&id)
             {
                 let o = self.ops(i);
-                let key = [&[i.op, o[0]], &o[2..]].concat();
+                let key = InstKey::from_inst(i.op, o[0], &o[2..]);
                 if let Some(&first) = seen.get(&key) {
                     self.gone.insert(id, first);
                     continue;

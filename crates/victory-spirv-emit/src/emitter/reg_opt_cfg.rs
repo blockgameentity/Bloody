@@ -10,9 +10,17 @@ use victory_spirv::opt::defined_id_index;
 
 use super::reg_opt::Stats;
 use super::reg_opt_meta::{
-    BOT, Meta, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_LOAD, OP_STORE, OP_VARIABLE, Span, TOP, inst_uses,
-    is_pure_op, resolve,
+    BOT, Meta, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_LOAD, OP_STORE, OP_VARIABLE, Span, TOP,
+    is_pure_op, resolve, visit_inst_uses,
 };
+
+const NONE_U32: u32 = u32::MAX;
+
+#[inline]
+fn var_of(var_dense: &[u32], ptr: u32) -> Option<usize> {
+    let v = *var_dense.get(ptr as usize)?;
+    (v != NONE_U32).then_some(v as usize)
+}
 
 #[allow(clippy::type_complexity)] fn build_cfg(
     blocks: &[(usize, usize)],
@@ -123,7 +131,7 @@ pub(super) fn cfg_forward(
     meta: &Meta,
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
-    var_dense: &HashMap<u32, usize>,
+    var_dense: &[u32],
     nv: usize,
     spans: &[Span],
     words: &[u32],
@@ -160,12 +168,12 @@ pub(super) fn cfg_forward(
                 def_blk[id as usize] = bi;
             }
             if sp.op == OP_STORE && ops.len() >= 2 {
-                if let Some(&k) = var_dense.get(&ops[0]) {
+                if let Some(k) = var_of(var_dense, ops[0]) {
                     blk_kill[bi * nv + k] = true;
                     blk_gen[bi * nv + k] = ops[1];
                 }
             } else if sp.op == OP_LOAD && ops.len() >= 3
-                && let Some(&k) = var_dense.get(&ops[2])
+                && let Some(k) = var_of(var_dense, ops[2])
                     && !blk_kill[bi * nv + k]
                     && blk_gen[bi * nv + k] == 0
                 {
@@ -207,7 +215,7 @@ pub(super) fn cfg_forward(
             let ops = &words[sp.start + 1..sp.start + sp.words];
             if sp.op == OP_LOAD && ops.len() >= 3 {
                 let (ty, res, ptr) = (ops[0], ops[1], ops[2]);
-                if let Some(&k) = var_dense.get(&ptr)
+                if let Some(k) = var_of(var_dense, ptr)
                     && (res as usize) < meta.bound
                     && !meta.decorated[res as usize]
                 {
@@ -224,7 +232,7 @@ pub(super) fn cfg_forward(
                     cur[k] = res;
                 }
             } else if sp.op == OP_STORE && ops.len() >= 2
-                && let Some(&k) = var_dense.get(&ops[0]) {
+                && let Some(k) = var_of(var_dense, ops[0]) {
                     cur[k] = resolve(alias, ops[1]);
                 }
         }
@@ -283,7 +291,7 @@ pub(super) fn dce_and_prune(
     allow_dse: bool,
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
-    var_dense: &HashMap<u32, usize>,
+    var_dense: &[u32],
     nv: usize,
     fs: usize,
     fe: usize,
@@ -312,13 +320,11 @@ pub(super) fn dce_and_prune(
         if sp.op == OP_LOAD && ops.len() >= 3 && (ops[2] as usize) < meta.bound {
             load_count[ops[2] as usize] += 1;
         }
-        if let Some(uses) = inst_uses(sp.op, ops) {
-            for u in uses {
-                if (u as usize) < meta.bound {
-                    use_count[u as usize] += 1;
-                }
+        visit_inst_uses(sp.op, ops, |u| {
+            if (u as usize) < meta.bound {
+                use_count[u as usize] += 1;
             }
-        }
+        });
     }
 
     let mut work = VecDeque::new();
@@ -397,7 +403,7 @@ pub(super) fn dce_and_prune(
 fn cfg_dead_stores(
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
-    var_dense: &HashMap<u32, usize>,
+    var_dense: &[u32],
     nv: usize,
     spans: &[Span],
     words: &[u32],
@@ -440,14 +446,14 @@ fn cfg_dead_stores(
             let sp = spans[idx];
             let ops = &words[sp.start + 1..sp.start + sp.words];
             if sp.op == OP_LOAD && ops.len() >= 3 {
-                if let Some(&d) = var_dense.get(&ops[2]) {
+                if let Some(d) = var_of(var_dense, ops[2]) {
                     let (w, m) = (d / 64, 1u64 << (d % 64));
                     if kill[b * wlen + w] & m == 0 {
                         gen_live[b * wlen + w] |= m;
                     }
                 }
             } else if sp.op == OP_STORE && !ops.is_empty()
-                && let Some(&d) = var_dense.get(&ops[0]) {
+                && let Some(d) = var_of(var_dense, ops[0]) {
                     kill[b * wlen + d / 64] |= 1u64 << (d % 64);
                 }
         }
@@ -486,7 +492,7 @@ fn cfg_dead_stores(
             let sp = spans[idx];
             let ops = &words[sp.start + 1..sp.start + sp.words];
             if sp.op == OP_STORE && !ops.is_empty() {
-                if let Some(&d) = var_dense.get(&ops[0]) {
+                if let Some(d) = var_of(var_dense, ops[0]) {
                     if (live[d / 64] >> (d % 64)) & 1 == 0 {
                         out.push(idx);
                     } else {
@@ -494,7 +500,7 @@ fn cfg_dead_stores(
                     }
                 }
             } else if sp.op == OP_LOAD && ops.len() >= 3
-                && let Some(&d) = var_dense.get(&ops[2]) {
+                && let Some(d) = var_of(var_dense, ops[2]) {
                     live[d / 64] |= 1u64 << (d % 64);
                 }
         }
@@ -514,23 +520,21 @@ fn dec_uses(
     dead: &[bool],
     work: &mut VecDeque<usize>,
 ) {
-    if let Some(uses) = inst_uses(op, ops) {
-        for u in uses {
-            let uid = u as usize;
-            if uid < meta.bound && use_count[uid] > 0 {
-                use_count[uid] -= 1;
-                if use_count[uid] == 0 {
-                    let di = def_inst[uid];
-                    if di != usize::MAX && !dead[di] {
-                        let dsp = spans[di];
-                        if is_pure_op(meta, dsp.op, &words[dsp.start + 1..dsp.start + dsp.words]) {
-                            work.push_back(di);
-                        }
+    visit_inst_uses(op, ops, |u| {
+        let uid = u as usize;
+        if uid < meta.bound && use_count[uid] > 0 {
+            use_count[uid] -= 1;
+            if use_count[uid] == 0 {
+                let di = def_inst[uid];
+                if di != usize::MAX && !dead[di] {
+                    let dsp = spans[di];
+                    if is_pure_op(meta, dsp.op, &words[dsp.start + 1..dsp.start + dsp.words]) {
+                        work.push_back(di);
                     }
                 }
             }
         }
-    }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

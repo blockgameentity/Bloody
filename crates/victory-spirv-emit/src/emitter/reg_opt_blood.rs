@@ -91,12 +91,18 @@ fn build_csr(
     (succ_off, succ_dst, pred_off, pred_dst)
 }
 
+#[inline]
+fn var_of(var_dense: &[u32], ptr: u32) -> Option<usize> {
+    let v = *var_dense.get(ptr as usize)?;
+    (v != NONE_U32).then_some(v as usize)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn cfg_forward(
     meta: &Meta,
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
-    var_dense: &HashMap<u32, usize>,
+    var_dense: &[u32],
     nv: usize,
     spans: &[Span],
     words: &[u32],
@@ -152,7 +158,7 @@ pub(super) fn cfg_forward(
                 def_blk[id as usize] = bi as u32;
             }
             if sp.op == OP_STORE && ops.len() >= 2 {
-                if let Some(&k) = var_dense.get(&ops[0]) {
+                if let Some(k) = var_of(var_dense, ops[0]) {
                     let ti = touch_idx[k];
                     if ti == NONE_U32 {
                         touch_idx[k] = blk_touch.len() as u32;
@@ -164,7 +170,7 @@ pub(super) fn cfg_forward(
                     }
                 }
             } else if sp.op == OP_LOAD && ops.len() >= 3
-                && let Some(&k) = var_dense.get(&ops[2]) {
+                && let Some(k) = var_of(var_dense, ops[2]) {
                     let ti = touch_idx[k];
                     if ti == NONE_U32 {
                         touch_idx[k] = blk_touch.len() as u32;
@@ -260,7 +266,7 @@ pub(super) fn cfg_forward(
             let ops = &words[sp.start + 1..sp.start + sp.words];
             if sp.op == OP_LOAD && ops.len() >= 3 {
                 let (ty, res, ptr) = (ops[0], ops[1], ops[2]);
-                if let Some(&k) = var_dense.get(&ptr)
+                if let Some(k) = var_of(var_dense, ptr)
                     && (res as usize) < meta.bound
                     && !meta.decorated[res as usize]
                 {
@@ -278,7 +284,7 @@ pub(super) fn cfg_forward(
                     cur_gen[k] = epoch;
                 }
             } else if sp.op == OP_STORE && ops.len() >= 2
-                && let Some(&k) = var_dense.get(&ops[0]) {
+                && let Some(k) = var_of(var_dense, ops[0]) {
                     cur_val[k] = resolve(alias, ops[1]);
                     cur_gen[k] = epoch;
                 }
@@ -291,7 +297,7 @@ pub(super) fn cfg_forward(
 pub(super) fn cfg_dead_stores(
     blocks: &[(usize, usize)],
     label_to_blk: &HashMap<u32, usize>,
-    var_dense: &HashMap<u32, usize>,
+    var_dense: &[u32],
     nv: usize,
     spans: &[Span],
     words: &[u32],
@@ -359,12 +365,12 @@ pub(super) fn cfg_dead_stores(
             let sp = spans[idx];
             let ops = &words[sp.start + 1..sp.start + sp.words];
             if sp.op == OP_STORE && !ops.is_empty() {
-                if let Some(&d) = var_dense.get(&ops[0]) {
+                if let Some(d) = var_of(var_dense, ops[0]) {
                     evt_kind_var.push(0x8000_0000 | d as u32);
                     evt_inst.push(idx as u32);
                 }
             } else if sp.op == OP_LOAD && ops.len() >= 3
-                && let Some(&d) = var_dense.get(&ops[2]) {
+                && let Some(d) = var_of(var_dense, ops[2]) {
                     evt_kind_var.push(d as u32);
                     evt_inst.push(idx as u32);
                 }

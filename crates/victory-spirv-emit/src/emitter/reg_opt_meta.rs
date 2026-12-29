@@ -2,7 +2,7 @@
 
 use victory_spirv::enums::{Decoration, StorageClass, memory_access};
 use victory_spirv::ops::Op;
-use victory_spirv::opt::rewrite_uses;
+use victory_spirv::opt::visit_uses;
 use victory_spirv::parse::read_string;
 
 pub(super) const OP_NAME: u32 = Op::Name as u32;
@@ -226,16 +226,17 @@ pub(super) fn is_pure_op(meta: &Meta, op: u32, ops: &[u32]) -> bool {
         || (Op::DPdx as u32..=Op::FwidthCoarse as u32).contains(&op)
 }
 
+/// Visits every operand ID read by `op` without heap allocation. Returns `false` for unknown
+/// opcodes or `OpSwitch`.
+#[inline]
+pub(super) fn visit_inst_uses(op: u32, ops: &[u32], f: impl FnMut(u32)) -> bool {
+    visit_uses(op as u16, ops, f)
+}
+
+/// Collects operand IDs read by `op` (kept for callers outside `reg_opt*`).
 pub(super) fn inst_uses(op: u32, ops: &[u32]) -> Option<Vec<u32>> {
-    let mut copy = ops.to_vec();
     let mut out = Vec::with_capacity(ops.len());
-    if !rewrite_uses(op as u16, &mut copy, |id| {
-        out.push(id);
-        id
-    }) {
-        return None;
-    }
-    Some(out)
+    visit_uses(op as u16, ops, |id| out.push(id)).then_some(out)
 }
 
 #[cfg(test)]

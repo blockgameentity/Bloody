@@ -10,7 +10,8 @@ use crate::ops::Op;
 
 use super::Meta;
 use super::info::{Inst, OpInfo, for_each_id_pos, rewrite_id_operands};
-use super::liveness::dead_stores;
+use super::cse::{CseKey, cse_candidate};
+use super::liveness::{LivenessScratch, dead_stores};
 
 /// Resolves an ID through the alias table with path compression.
 #[inline]
@@ -140,7 +141,7 @@ pub(super) fn pass_forward_and_fold(
     let mut bb_val: FxHashMap<u32, u32> = FxHashMap::default();
     let mut bb_last_store: FxHashMap<u32, usize> = FxHashMap::default();
     let mut bb_bitcast: FxHashMap<(u32, u32), u32> = FxHashMap::default();
-    let mut bb_cse: FxHashMap<Vec<u32>, u32> = FxHashMap::default();
+    let mut bb_cse: FxHashMap<CseKey, u32> = FxHashMap::default();
     let mut fn_blocks = vec![0u32; meta.bound];
     let mut scan_fn = 0usize;
     for &inst in insts {
@@ -286,11 +287,7 @@ pub(super) fn pass_forward_and_fold(
                         cur
                     }
                 });
-                let mut key = Vec::with_capacity(ops.len());
-                key.push(op);
-                key.push(ops[0]);
-                key.push(u32::from(meta.exact[res as usize]));
-                key.extend_from_slice(&ops[2..]);
+                let key = CseKey::from_parts(op, ops[0], u32::from(meta.exact[res as usize]), &ops[2..]);
                 match bb_cse.get(&key) {
                     Some(&existing) => {
                         alias[res as usize] = existing;
@@ -396,8 +393,10 @@ pub(super) fn pass_dce_and_prune(
 
     // Pass 2b: stores no later load can observe (liveness over the CFG),
     // then the loads and values that only they kept alive.
+    let mut lv_scratch = LivenessScratch::default();
+    let mut dead_store_list = Vec::new();
     for _ in 0..4 {
-        let stores = dead_stores(
+        dead_stores(
             meta,
             insts,
             infos,
@@ -405,11 +404,13 @@ pub(super) fn pass_dce_and_prune(
             &inst_in_ext_fn,
             func_buf,
             dead,
+            &mut lv_scratch,
+            &mut dead_store_list,
         );
-        if stores.is_empty() {
+        if dead_store_list.is_empty() {
             break;
         }
-        for i in stores {
+        for &i in &dead_store_list {
             dead[i] = true;
             let ops = insts[i].ops(func_buf);
             dec_operands(
@@ -561,24 +562,4 @@ fn drain_dce(
             meta, insts, infos, func_buf, def_inst, infos[i], ops, use_count, dead, worklist,
         );
     }
-}
-
-/// Whether `inst` is a pure value whose twin in the same block can stand in
-/// for it (`pass_forward_and_fold`'s intra-block CSE). Loads, pointers, phis,
-/// derivatives (which depend on the neighbouring invocations) and the
-/// instructions the pass already forwards by their own rules are left out.
-fn cse_candidate(meta: &Meta, inst: Inst, info: OpInfo, buf: &[u32]) -> bool {
-    let op = u32::from(inst.op);
-    info.has_res_ty_and_id
-        && inst.words >= 4
-        && op != Op::Load as u32
-        && op != Op::Variable as u32
-        && op != Op::Phi as u32
-        && op != Op::AccessChain as u32
-        && op != Op::InBoundsAccessChain as u32
-        && op != Op::UntypedAccessChainKHR as u32
-        && op != Op::Bitcast as u32
-        && op != Op::CopyObject as u32
-        && !(Op::DPdx as u32..=Op::FwidthCoarse as u32).contains(&op)
-        && meta.is_pure_inst(inst, info, buf)
 }

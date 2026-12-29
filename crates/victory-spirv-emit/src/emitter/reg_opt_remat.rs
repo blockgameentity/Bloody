@@ -10,8 +10,7 @@
 //! The estimate is this module's own (SSA values and `Function` variables, bools free), not a
 //! driver register count, and a driver may merge the copies again.
 
-use std::collections::{HashMap, HashSet};
-
+use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::enums::{Decoration, StorageClass};
 use victory_spirv::ops::Op;
 
@@ -22,7 +21,7 @@ use crate::emitter::guard_spv::{
 
 #[path = "reg_opt_remat_live.rs"]
 mod live;
-use live::{Body, Node, add, del, has};
+use live::{BitGrid, Body, LiveScratch, NONE_U32, Node, add, cross_block_map, del, has};
 
 /// Estimated live dwords above which a function is rewritten (the hoist's `DEFAULT_PEAK`).
 pub(super) const PEAK: usize = 160;
@@ -32,44 +31,45 @@ const MAX_BLOCKS: usize = 8;
 const MAX_SET_WORDS: usize = 1 << 24;
 
 /// GLSL.std.450 operations that cost about one ALU instruction (no transcendentals).
+#[inline]
 fn cheap_ext(op: u32) -> bool {
     matches!(op, 1..=5 | 8..=10 | 37..=46 | 50 | 73..=75 | 79..=81)
 }
 
+#[inline]
 fn cheap(op: u32) -> bool {
-    [
-        Op::IAdd,
-        Op::ISub,
-        Op::IMul,
-        Op::SNegate,
-        Op::Not,
-        Op::BitwiseAnd,
-        Op::BitwiseOr,
-        Op::BitwiseXor,
-        Op::ShiftLeftLogical,
-        Op::ShiftRightLogical,
-        Op::ShiftRightArithmetic,
-        Op::BitFieldUExtract,
-        Op::BitFieldSExtract,
-        Op::BitFieldInsert,
-        Op::Bitcast,
-        Op::UConvert,
-        Op::SConvert,
-        Op::FConvert,
-        Op::ConvertUToF,
-        Op::ConvertSToF,
-        Op::ConvertFToU,
-        Op::ConvertFToS,
-        Op::CompositeExtract,
-        Op::Select,
-        Op::FAdd,
-        Op::FSub,
-        Op::FMul,
-        Op::FNegate,
-        Op::ExtInst,
-    ]
-    .iter()
-    .any(|&c| c as u32 == op)
+    matches!(
+        op,
+        x if x == Op::IAdd as u32
+            || x == Op::ISub as u32
+            || x == Op::IMul as u32
+            || x == Op::SNegate as u32
+            || x == Op::Not as u32
+            || x == Op::BitwiseAnd as u32
+            || x == Op::BitwiseOr as u32
+            || x == Op::BitwiseXor as u32
+            || x == Op::ShiftLeftLogical as u32
+            || x == Op::ShiftRightLogical as u32
+            || x == Op::ShiftRightArithmetic as u32
+            || x == Op::BitFieldUExtract as u32
+            || x == Op::BitFieldSExtract as u32
+            || x == Op::BitFieldInsert as u32
+            || x == Op::Bitcast as u32
+            || x == Op::UConvert as u32
+            || x == Op::SConvert as u32
+            || x == Op::FConvert as u32
+            || x == Op::ConvertUToF as u32
+            || x == Op::ConvertSToF as u32
+            || x == Op::ConvertFToU as u32
+            || x == Op::ConvertFToS as u32
+            || x == Op::CompositeExtract as u32
+            || x == Op::Select as u32
+            || x == Op::FAdd as u32
+            || x == Op::FSub as u32
+            || x == Op::FMul as u32
+            || x == Op::FNegate as u32
+            || x == Op::ExtInst as u32
+    )
 }
 
 #[derive(Default)]
@@ -129,42 +129,66 @@ fn globals(w: &[u32], insts: &[Inst]) -> Globals {
 
 /// A value that may be copied: where it is defined and the node of its first use per block.
 struct Candidate {
+    val: u32,
     node: usize,
     first: Vec<usize>,
 }
 
-fn body_of(w: &[u32], insts: &[Inst], g: &Globals) -> Option<(Body, HashMap<u32, Candidate>, Vec<u32>)> {
-    // Number the priced values.
-    let mut index: HashMap<u32, u32> = HashMap::new();
+struct FnBody {
+    body: Body,
+    cands: Vec<Candidate>,
+    ids: Vec<u32>,
+    gmap: Vec<u32>,
+    gvals: Vec<u32>,
+}
+
+fn body_of(w: &[u32], insts: &[Inst], g: &Globals, bound: usize) -> Option<FnBody> {
+    // Dense numbering of priced values.
+    let mut index = vec![NONE_U32; bound];
     let mut ids: Vec<u32> = Vec::new();
     let mut cost: Vec<usize> = Vec::new();
-    let mut vars: HashSet<u32> = HashSet::new();
+    let mut vars = vec![false; bound];
+    let mut is_var_val: Vec<bool> = Vec::new();
     for &inst in insts {
         let o = ops_of(w, inst);
-        let priced = if inst.op == Op::Variable as u32 {
-            vars.insert(o[1]);
-            Some((o[1], g.var_words.get(&o[0]).copied().unwrap_or(0)))
+        let (priced, is_var) = if inst.op == Op::Variable as u32 {
+            if (o[1] as usize) < bound {
+                vars[o[1] as usize] = true;
+            }
+            (Some((o[1], g.var_words.get(&o[0]).copied().unwrap_or(0))), true)
         } else {
-            def_id(w, inst)
-                .filter(|&id| o.len() >= 2 && o[1] == id)
-                .map(|id| (id, g.words.get(&o[0]).copied().unwrap_or(0)))
+            (
+                def_id(w, inst)
+                    .filter(|&id| o.len() >= 2 && o[1] == id)
+                    .map(|id| (id, g.words.get(&o[0]).copied().unwrap_or(0))),
+                false,
+            )
         };
         if let Some((id, n)) = priced
             && n > 0
+            && (id as usize) < bound
         {
-            index.insert(id, cost.len() as u32);
+            index[id as usize] = cost.len() as u32;
             ids.push(id);
             cost.push(n);
+            is_var_val.push(is_var);
         }
     }
+    let nvals = cost.len();
+    let get_idx = |id: u32| -> Option<u32> {
+        let v = *index.get(id as usize)?;
+        (v != NONE_U32).then_some(v)
+    };
 
-    let mut nodes = Vec::new();
+    let mut nodes: Vec<Node> = Vec::with_capacity(insts.len());
+    let mut uses_pool: Vec<u32> = Vec::with_capacity(insts.len() * 2);
     let mut blocks: Vec<(usize, usize)> = Vec::new();
-    let mut labels: HashMap<u32, usize> = HashMap::new();
-    let mut block_of = Vec::new();
-    // Ids read where this pass cannot rewrite them.
-    let mut blocked: HashSet<u32> = HashSet::new();
+    let mut labels: HashMap<u32, usize> = HashMap::default();
+    let mut block_of: Vec<usize> = Vec::with_capacity(insts.len());
+    let mut blocked = vec![false; nvals];
     let mut phis: Vec<(u32, u32)> = Vec::new();
+    let mut scratch: Vec<u32> = Vec::with_capacity(16);
+
     for &inst in insts {
         if inst.op == OP_LABEL {
             labels.insert(ops_of(w, inst)[0], blocks.len());
@@ -175,32 +199,51 @@ fn body_of(w: &[u32], insts: &[Inst], g: &Globals) -> Option<(Body, HashMap<u32,
             continue;
         }
         let o = ops_of(w, inst);
-        let mut def = def_id(w, inst).filter(|&id| o.len() >= 2 && o[1] == id).and_then(|id| index.get(&id).copied());
-        let mut uses = Vec::new();
+        let mut def = def_id(w, inst).filter(|&id| o.len() >= 2 && o[1] == id).and_then(get_idx);
+        let use_start = uses_pool.len() as u32;
         if inst.op == Op::Phi as u32 {
             for pair in o.get(2..)?.as_chunks::<2>().0.iter() {
-                if let Some(&v) = index.get(&pair[0]) {
+                if let Some(v) = get_idx(pair[0]) {
                     phis.push((v, pair[1]));
-                    blocked.insert(v);
+                    blocked[v as usize] = true;
                 }
             }
         } else if inst.op != Op::Variable as u32 {
-            let mut scratch = o.to_vec();
+            scratch.clear();
+            scratch.extend_from_slice(o);
             let known = rewrite_values(inst.op, &mut scratch, |id| {
-                uses.extend(index.get(&id).copied());
+                if let Some(v) = get_idx(id) {
+                    uses_pool.push(v);
+                }
                 id
             });
             if !known {
                 let skip = if def_id(w, inst).is_some() { 2 } else { 0 };
-                blocked.extend(o.iter().skip(skip).filter_map(|id| index.get(id).copied()));
+                for &id in o.iter().skip(skip) {
+                    if let Some(v) = get_idx(id) {
+                        blocked[v as usize] = true;
+                    }
+                }
             }
-            if inst.op == Op::Store as u32 && vars.contains(&o[0]) {
-                def = index.get(&o[0]).copied();
-                uses.retain(|&u| Some(u) != def);
+            if inst.op == Op::Store as u32 && (o[0] as usize) < bound && vars[o[0] as usize] {
+                def = get_idx(o[0]);
+                if let Some(d) = def {
+                    let s = use_start as usize;
+                    let mut write = s;
+                    for read in s..uses_pool.len() {
+                        let u = uses_pool[read];
+                        if u != d {
+                            uses_pool[write] = u;
+                            write += 1;
+                        }
+                    }
+                    uses_pool.truncate(write);
+                }
             }
         }
+        let use_len = uses_pool.len() as u32 - use_start;
         block_of.push(blocks.len() - 1);
-        nodes.push(Node { at: inst.at, def, uses });
+        nodes.push(Node { at: inst.at, def, use_start, use_len });
         blocks.last_mut()?.1 = nodes.len();
     }
 
@@ -212,95 +255,192 @@ fn body_of(w: &[u32], insts: &[Inst], g: &Globals) -> Option<(Body, HashMap<u32,
         let at = nodes[end - 1].at;
         let (op, len) = (w[at] & 0xffff, (w[at] >> 16) as usize);
         let o = &w[at + 1..at + len];
-        let targets: Vec<u32> = match op {
-            x if x == Op::Branch as u32 => vec![o[0]],
-            x if x == Op::BranchConditional as u32 => vec![o[1], o[2]],
-            OP_SWITCH => std::iter::once(o[1]).chain(o[2..].as_chunks::<2>().0.iter().map(|p| p[1])).collect(),
-            _ => Vec::new(),
-        };
-        succ[b] = targets.iter().filter_map(|t| labels.get(t).copied()).collect();
+        match op {
+            x if x == Op::Branch as u32 => {
+                if let Some(&t) = labels.get(&o[0]) {
+                    succ[b].push(t);
+                }
+            }
+            x if x == Op::BranchConditional as u32 => {
+                for &lbl in &[o[1], o[2]] {
+                    if let Some(&t) = labels.get(&lbl) {
+                        succ[b].push(t);
+                    }
+                }
+            }
+            OP_SWITCH => {
+                if let Some(&t) = labels.get(&o[1]) {
+                    succ[b].push(t);
+                }
+                for pair in o[2..].as_chunks::<2>().0.iter() {
+                    if let Some(&t) = labels.get(&pair[1]) {
+                        succ[b].push(t);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     let mut phi_out = vec![Vec::new(); blocks.len()];
     for (v, pred) in phis {
         phi_out[*labels.get(&pred)?].push(v);
     }
 
-    let mut candidates: HashMap<u32, Candidate> = HashMap::new();
+    let mut cand_of = vec![NONE_U32; nvals];
+    let mut cands: Vec<Candidate> = Vec::new();
     for (k, node) in nodes.iter().enumerate() {
         let Some(d) = node.def else { continue };
         let at = node.at;
         let (op, len) = (w[at] & 0xffff, (w[at] >> 16) as usize);
         let o = &w[at + 1..at + len];
         let ext_ok = op != Op::ExtInst as u32 || (o.len() >= 4 && o[2] == g.glsl && cheap_ext(o[3]));
-        if cheap(op) && ext_ok && !blocked.contains(&d) && !g.pinned.contains(&ids[d as usize]) {
-            candidates.insert(d, Candidate { node: k, first: Vec::new() });
+        if cheap(op) && ext_ok && !blocked[d as usize] && !g.pinned.contains(&ids[d as usize]) {
+            cand_of[d as usize] = cands.len() as u32;
+            cands.push(Candidate { val: d, node: k, first: Vec::new() });
         }
     }
     for (k, node) in nodes.iter().enumerate() {
-        for u in &node.uses {
-            if let Some(c) = candidates.get_mut(u)
-                && c.first.last().is_none_or(|&f| block_of[f] != block_of[k])
-            {
-                c.first.push(k);
+        let s = node.use_start as usize;
+        for &u in &uses_pool[s..s + node.use_len as usize] {
+            let ci = cand_of[u as usize];
+            if ci != NONE_U32 {
+                let c = &mut cands[ci as usize];
+                if c.first.last().is_none_or(|&f| block_of[f] != block_of[k]) {
+                    c.first.push(k);
+                }
             }
         }
     }
-    candidates.retain(|_, c| {
+    cands.retain(|c| {
         !c.first.is_empty() && c.first.len() <= MAX_BLOCKS && c.first.iter().any(|&f| block_of[f] != block_of[c.node])
     });
-    let body = Body { nodes, blocks, block_of, succ, phi_out, cost };
-    Some((body, candidates, ids))
+    let body = Body::new(nodes, uses_pool, blocks, block_of, &succ, &phi_out, cost);
+    let (gmap, gvals) = cross_block_map(&body, &is_var_val, &phi_out);
+    Some(FnBody { body, cands, ids, gmap, gvals })
 }
 
-/// The values to copy: each operand of one is live at every insertion point through
-/// instructions that stay, and is itself not copied.
-fn choose(body: &Body, candidates: &HashMap<u32, Candidate>) -> HashSet<u32> {
-    let mut moving = HashSet::new();
-    // First round: as if nothing moved. Each later round drops what the moves themselves unsupport.
-    let mut pool: HashSet<u32> = candidates.keys().copied().collect();
-    loop {
-        let live_out = body.live_out(&moving);
-        // Live before each first use, block by block, walking backwards once.
-        let mut wanted: HashMap<usize, Vec<u32>> = HashMap::new();
-        for &v in &pool {
-            for &f in &candidates[&v].first {
-                wanted.entry(f).or_default().push(v);
+/// The candidate indices to copy: each operand of one is live at every insertion point through
+/// instructions that stay, and is itself not copied. Uses a compact bitset restricted strictly to
+/// the distinct operand values of `cands`.
+fn choose(body: &Body, cands: &[Candidate]) -> Vec<usize> {
+    let nvals = body.cost.len();
+    let nc = cands.len();
+
+    // Restrict liveness strictly to operands referenced by `cands` (typically 20-60x fewer bits!).
+    let mut qmap = vec![NONE_U32; nvals];
+    let mut nquery = 0u32;
+    for c in cands {
+        for &x in body.node_uses(&body.nodes[c.node]) {
+            if qmap[x as usize] == NONE_U32 {
+                qmap[x as usize] = nquery;
+                nquery += 1;
             }
         }
-        let mut bad: HashSet<u32> = HashSet::new();
+    }
+    let qwords = (nquery as usize).div_ceil(64);
+    let mut live_out = BitGrid::new(body.blocks.len(), qwords);
+    let mut scratch = LiveScratch::new(body.blocks.len(), qwords);
+
+    let mut moving = vec![false; nvals];
+    let mut pool = vec![true; nc];
+    let mut bad = vec![false; nc];
+    let mut next = vec![false; nc];
+    let mut val_to_cand = vec![NONE_U32; nvals];
+    for (ci, c) in cands.iter().enumerate() {
+        val_to_cand[c.val as usize] = ci as u32;
+    }
+
+    // Flat intrusive linked list for `wanted[node_idx] -> list of cand indices`.
+    let nn = body.nodes.len();
+    let mut head = vec![NONE_U32; nn];
+    let total_first: usize = cands.iter().map(|c| c.first.len()).sum();
+    let mut list_cand = Vec::with_capacity(total_first);
+    let mut list_next = Vec::with_capacity(total_first);
+
+    // Order candidates ascending by `val` once (matches `order.sort_unstable()`).
+    let mut order: Vec<usize> = (0..nc).collect();
+    order.sort_unstable_by_key(|&ci| cands[ci].val);
+
+    loop {
+        body.live_out_mapped(&qmap, &moving, &mut live_out, &mut scratch);
+
+        head.fill(NONE_U32);
+        list_cand.clear();
+        list_next.clear();
+        for (ci, c) in cands.iter().enumerate() {
+            if !pool[ci] {
+                continue;
+            }
+            for &f in &c.first {
+                let idx = list_cand.len() as u32;
+                list_cand.push(ci as u32);
+                list_next.push(head[f]);
+                head[f] = idx;
+            }
+        }
+
+        bad.fill(false);
+        let live = &mut scratch.live;
         for (b, &(first, end)) in body.blocks.iter().enumerate() {
-            let mut live = live_out[b].clone();
+            live.copy_from_slice(live_out.row(b));
             for k in (first..end).rev() {
                 let node = &body.nodes[k];
                 if let Some(d) = node.def {
-                    del(&mut live, d);
+                    let md = qmap[d as usize];
+                    if md != NONE_U32 {
+                        del(live, md);
+                    }
                 }
-                if !node.def.is_some_and(|d| moving.contains(&d)) {
-                    node.uses.iter().for_each(|&u| add(&mut live, u));
+                if !node.def.is_some_and(|d| moving[d as usize]) {
+                    for &u in body.node_uses(node) {
+                        let mu = qmap[u as usize];
+                        if mu != NONE_U32 {
+                            add(live, mu);
+                        }
+                    }
                 }
-                for &v in wanted.get(&k).into_iter().flatten() {
-                    if body.nodes[candidates[&v].node].uses.iter().any(|&x| !has(&live, x)) {
-                        bad.insert(v);
+                let mut cur = head[k];
+                while cur != NONE_U32 {
+                    let ci = list_cand[cur as usize] as usize;
+                    if !bad[ci] {
+                        let def_node = &body.nodes[cands[ci].node];
+                        if body.node_uses(def_node).iter().any(|&x| !has(live, qmap[x as usize])) {
+                            bad[ci] = true;
+                        }
+                    }
+                    cur = list_next[cur as usize];
+                }
+            }
+        }
+
+        for ci in 0..nc {
+            next[ci] = pool[ci] && !bad[ci];
+        }
+        // A copied value is no one's operand: drop the operand, keep the user.
+        for &ci in &order {
+            if next[ci] {
+                for &x in body.node_uses(&body.nodes[cands[ci].node]) {
+                    let xci = val_to_cand[x as usize];
+                    if xci != NONE_U32 {
+                        next[xci as usize] = false;
                     }
                 }
             }
         }
-        let mut next: HashSet<u32> = pool.difference(&bad).copied().collect();
-        let mut order: Vec<u32> = next.iter().copied().collect();
-        order.sort_unstable();
-        // A copied value is no one's operand: drop the operand, keep the user.
-        for v in order {
-            if next.contains(&v) {
-                for x in &body.nodes[candidates[&v].node].uses {
-                    next.remove(x);
-                }
+        let mut same = true;
+        for (ci, c) in cands.iter().enumerate() {
+            if next[ci] != moving[c.val as usize] {
+                same = false;
+                break;
             }
         }
-        if next == moving {
-            return moving;
+        if same {
+            return (0..nc).filter(|&ci| moving[cands[ci].val as usize]).collect();
         }
-        moving = next.clone();
-        pool = next;
+        for (ci, c) in cands.iter().enumerate() {
+            moving[c.val as usize] = next[ci];
+            pool[ci] = next[ci];
+        }
     }
 }
 
@@ -315,40 +455,58 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 pub(super) fn run(bytes: &[u8], peak: usize) -> Option<Vec<u8>> {
     let (mut w, insts) = to_words(bytes)?;
     let g = globals(&w, &insts);
+    let orig_bound = (w[3] as usize).max(1) + 1;
     let mut bound = w[3];
     // By word offset: instructions to put before, and the ones to drop.
-    let mut insert: HashMap<usize, Vec<u32>> = HashMap::new();
-    let mut dead: HashSet<usize> = HashSet::new();
-    let mut gone: HashSet<u32> = HashSet::new();
+    let mut insert: HashMap<usize, Vec<u32>> = HashMap::default();
+    let mut dead: HashSet<usize> = HashSet::default();
+    let mut gone = vec![false; orig_bound];
+    let mut any_gone = false;
     let mut decorate: Vec<u32> = Vec::new();
 
     for (fs, fe) in find_functions(&insts) {
-        let Some((body, mut candidates, ids)) = body_of(&w, &insts[fs..=fe], &g) else { continue };
+        let Some(FnBody { body, mut cands, ids, gmap, gvals }) =
+            body_of(&w, &insts[fs..=fe], &g, orig_bound)
+        else {
+            continue;
+        };
         if body.blocks.len() * body.cost.len().div_ceil(64) > MAX_SET_WORDS {
             continue;
         }
-        let live_out = body.live_out(&HashSet::new());
-        let peaks = body.peaks(&live_out);
+        let gwords = gvals.len().div_ceil(64);
+        let mut live_out = BitGrid::new(body.blocks.len(), gwords);
+        let mut scratch = LiveScratch::new(body.blocks.len(), gwords);
+        let no_moving = vec![false; body.cost.len()];
+        body.live_out_mapped(&gmap, &no_moving, &mut live_out, &mut scratch);
+        let peaks = body.peaks_mapped(&gmap, &gvals, &live_out, &mut scratch.live);
         if peaks.iter().all(|&p| p <= peak) {
             continue;
         }
         // Only values that are live somewhere the pressure is high.
-        let mut hot = vec![0u64; body.cost.len().div_ceil(64)];
-        for (out, &p) in live_out.iter().zip(&peaks) {
+        let mut hot = vec![0u64; gwords];
+        for (b, &p) in peaks.iter().enumerate() {
             if p > peak {
-                hot.iter_mut().zip(out).for_each(|(a, b)| *a |= b);
+                hot.iter_mut().zip(live_out.row(b)).for_each(|(a, x)| *a |= x);
             }
         }
-        candidates.retain(|&v, _| has(&hot, v));
-        let mut moving: Vec<u32> = choose(&body, &candidates).into_iter().collect();
+        cands.retain(|c| {
+            let mg = gmap[c.val as usize];
+            mg != NONE_U32 && has(&hot, mg)
+        });
+        if cands.is_empty() {
+            continue;
+        }
+        drop(live_out);
+        drop(scratch);
+        let mut moving = choose(&body, &cands);
         // Definition order, so that new ids do not depend on hashing.
-        moving.sort_unstable_by_key(|v| candidates[v].node);
+        moving.sort_unstable_by_key(|&ci| cands[ci].node);
 
         // Block -> old id -> its copy there.
-        let mut renames: HashMap<usize, HashMap<u32, u32>> = HashMap::new();
-        for v in moving {
-            let c = &candidates[&v];
-            let (id, at) = (ids[v as usize], body.nodes[c.node].at);
+        let mut renames: HashMap<usize, HashMap<u32, u32>> = HashMap::default();
+        for ci in moving {
+            let c = &cands[ci];
+            let (id, at) = (ids[c.val as usize], body.nodes[c.node].at);
             let len = (w[at] >> 16) as usize;
             for &f in &c.first {
                 let b = body.block_of[f];
@@ -359,17 +517,21 @@ pub(super) fn run(bytes: &[u8], peak: usize) -> Option<Vec<u8>> {
                         before = prev;
                     }
                 }
-                let mut copy = w[at..at + len].to_vec();
-                copy[2] = bound;
+                let entry = insert.entry(before).or_default();
+                let start = entry.len();
+                entry.extend_from_slice(&w[at..at + len]);
+                entry[start + 2] = bound;
                 if g.no_contraction.contains(&id) {
                     decorate.extend(encode(OP_DECORATE, &[bound, Decoration::NoContraction as u32]));
                 }
-                insert.entry(before).or_default().extend(copy);
                 renames.entry(b).or_default().insert(id, bound);
                 bound += 1;
             }
             dead.insert(at);
-            gone.insert(id);
+            if (id as usize) < gone.len() {
+                gone[id as usize] = true;
+            }
+            any_gone = true;
         }
         for (b, map) in renames {
             let (first, end) = body.blocks[b];
@@ -382,7 +544,7 @@ pub(super) fn run(bytes: &[u8], peak: usize) -> Option<Vec<u8>> {
             }
         }
     }
-    if gone.is_empty() {
+    if !any_gone {
         return None;
     }
 
@@ -397,7 +559,10 @@ pub(super) fn run(bytes: &[u8], peak: usize) -> Option<Vec<u8>> {
         if let Some(words) = insert.get(&inst.at) {
             out.extend_from_slice(words);
         }
-        let annotates_gone = is_id_annotation(inst.op) && ops_of(&w, inst).first().is_some_and(|t| gone.contains(t));
+        let annotates_gone = is_id_annotation(inst.op)
+            && ops_of(&w, inst)
+                .first()
+                .is_some_and(|&t| (t as usize) < gone.len() && gone[t as usize]);
         if !dead.contains(&inst.at) && !annotates_gone {
             out.extend_from_slice(&w[inst.at..inst.at + inst.len]);
         }

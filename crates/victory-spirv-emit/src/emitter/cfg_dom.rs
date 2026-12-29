@@ -52,30 +52,46 @@ pub(crate) fn dominators_with_idom(
 fn forward_tree(reachable: &[bool], preds: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
     let n = reachable.len();
     if n == 0 { return (Vec::new(), Vec::new()); }
-    // Successors of the reachable subgraph, from the predecessor lists.
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // Successors of the reachable subgraph in flat CSR (avoids `n` heap allocations per call).
+    let mut succ_cnt = vec![0u32; n];
     for (v, ps) in preds.iter().enumerate() {
         if v == 0 || !reachable[v] {
             continue;
         }
         for &p in ps {
-            succs[p].push(v);
+            succ_cnt[p] += 1;
+        }
+    }
+    let mut succ_off = vec![0u32; n + 1];
+    for i in 0..n {
+        succ_off[i + 1] = succ_off[i] + succ_cnt[i];
+    }
+    let mut succ_cur = succ_off[..n].to_vec();
+    let mut succ_dst = vec![0u32; succ_off[n] as usize];
+    for (v, ps) in preds.iter().enumerate() {
+        if v == 0 || !reachable[v] {
+            continue;
+        }
+        for &p in ps {
+            let pos = succ_cur[p] as usize;
+            succ_cur[p] += 1;
+            succ_dst[pos] = v as u32;
         }
     }
     // Reverse post-order by an iterative DFS from the entry. (An edge into
     // node 0 is ignored: the fixpoint never visits the entry either.)
-    let mut order: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
     let mut seen = vec![false; n];
-    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut stack: Vec<(usize, u32)> = vec![(0, succ_off[0])];
     seen[0] = true;
     while let Some(top) = stack.last_mut() {
-        let (u, i) = *top;
-        if i < succs[u].len() {
-            top.1 += 1;
-            let v = succs[u][i];
+        let (u, cur) = *top;
+        if cur < succ_off[u + 1] {
+            top.1 = cur + 1;
+            let v = succ_dst[cur as usize] as usize;
             if !seen[v] {
                 seen[v] = true;
-                stack.push((v, 0));
+                stack.push((v, succ_off[v]));
             }
         } else {
             order.push(u);
