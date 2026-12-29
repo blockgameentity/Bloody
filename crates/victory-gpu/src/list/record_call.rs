@@ -25,6 +25,7 @@ pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_
         return;
     }
     super::state::flush_roots(this, false);
+    repair_pending_bind(this);
     crate::devmem::on_draw(this as usize);
     crate::placement::on_draw(this as usize);
     if crate::phys::vram_shadow::audit::consumers_active() {
@@ -59,6 +60,7 @@ pub(super) fn draw_indexed(
         return;
     }
     super::state::flush_roots(this, false);
+    repair_pending_bind(this);
     crate::devmem::on_draw(this as usize);
     crate::placement::on_draw(this as usize);
     if crate::phys::vram_shadow::audit::consumers_active() {
@@ -121,6 +123,7 @@ pub(super) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
     if crate::mesh_fallback::enabled() && crate::mesh_fallback::record(this, crate::mesh_fallback::Work::Direct { x, y, z }) {
         return;
     }
+    repair_pending_bind(this);
     super::note_policy_draw(this);
     record(this, Command::DrawMeshTasks { x, y, z });
     crate::skin_alloc::on_draw(this);
@@ -275,6 +278,7 @@ pub(super) fn execute_indirect(
                     count: max,
                 },
             };
+            repair_pending_bind(this);
             if let Some(mut list) = super::vulkan(this) {
                 let stream = list.stream_mut();
                 if let Some(sets) = sets {
@@ -303,6 +307,7 @@ pub(super) fn execute_indirect(
                     count: max,
                 },
             };
+            repair_pending_bind(this);
             if let Some(mut list) = super::vulkan(this) {
                 let stream = list.stream_mut();
                 if let Some(sets) = sets {
@@ -377,6 +382,7 @@ pub(super) fn execute_indirect(
                     count: max,
                 },
             };
+            repair_pending_bind(this);
             if let Some(mut list) = super::vulkan(this) {
                 let stream = list.stream_mut();
                 if let Some(sets) = sets {
@@ -471,5 +477,111 @@ fn refused_copy(why: &'static str, src: u64, dst: u64, size: u64) {
             why,
             "a buffer copy left out of the stream"
         );
+    }
+}
+
+/// Returns `(state, shaders)` when `draw` currently holds an unbound graphics
+/// placeholder with known pass formats (eligible to re-check worker readiness
+/// before emitting a draw).
+fn pending_null_bind(
+    draw: &crate::pipeline::draw_state::State,
+) -> Option<(
+    std::sync::Arc<crate::pipeline::draw_state::State>,
+    crate::pipeline::draw_state::Shaders,
+)> {
+    let (cmd, shaders) = draw.bind.as_ref()?;
+    let gfx = victory_vulkan::stream::handles::graphics();
+    let is_null = matches!(
+        cmd,
+        Command::BindPipeline { point, pipeline, .. }
+            if *point == gfx && victory_vulkan::stream::handles::pipeline_raw(*pipeline) == 0
+    );
+    if !is_null || shaders.is_empty() || draw.formats.is_none() {
+        return None;
+    }
+    Some((std::sync::Arc::new(draw.clone()), std::sync::Arc::clone(shaders)))
+}
+
+/// If `set_pipeline` emitted a null placeholder for an async-compiling warm
+/// pipeline and the worker finished before this draw was recorded, emits the
+/// real pipeline bind, root sets, and dynamic state right before the draw.
+/// Policy-skipped lists (e.g. skipped movies) are ignored in one atomic load,
+/// and earlier `unbind` commands stay intact so `inject::passes` keeps its
+/// ordinal alignment with `nulls`.
+fn repair_pending_bind(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let policy = unsafe { (*this.cast::<super::List>()).policy_draw.load(std::sync::atomic::Ordering::Relaxed) };
+    if policy != crate::work_books::DRAW_NONE {
+        return;
+    }
+    let Some((state, shaders)) =
+        crate::pipeline::draw_state::with_existing(this, |d| pending_null_bind(d)).flatten()
+    else {
+        return;
+    };
+    if crate::pipeline::skipped_among(&shaders).is_some() {
+        return;
+    }
+    let Some(command) = crate::pipeline::vulkan::bind_command(&state, &shaders) else {
+        return;
+    };
+    let is_real = matches!(
+        &command,
+        Command::BindPipeline { pipeline, .. }
+            if victory_vulkan::stream::handles::pipeline_raw(*pipeline) != 0
+    );
+    if !is_real {
+        return;
+    }
+    // Match `set_pipeline.rs` lock order: publish roots outside `list.vulkan`,
+    // then push bind + sets + dynamic delta under `list.vulkan`.
+    let offset = super::roots::ensure_published(this, false);
+    let sets = crate::pipeline::vulkan::sets_command_at(offset);
+    if let Some(mut list) = super::vulkan(this) {
+        let stream = list.stream_mut();
+        stream.push(command.clone());
+        if let Some(sets) = sets {
+            stream.push(sets);
+        }
+        crate::pipeline::draw_state::set_bind_and_delta(this, command, &shaders, |c| stream.push(c));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pipeline::draw_state::State;
+    use ash::vk::Handle as _;
+    use victory_vulkan::stream::handles;
+
+    #[test]
+    fn pending_null_bind_filters_real_empty_and_no_format_states() {
+        let mut state = State::default();
+        assert!(pending_null_bind(&state).is_none());
+
+        let pipe = crate::pipeline::tests_graphics_pipeline(&["pixel"], 7);
+        let shaders = crate::pipeline::shaders_of(pipe);
+
+        // Null bind without pass formats stays waiting for pass open.
+        state.bind = Some((Command::unbind(handles::graphics()), std::sync::Arc::clone(&shaders)));
+        assert!(pending_null_bind(&state).is_none());
+
+        // Null bind with pass formats is eligible for readiness re-check.
+        state.formats = Some(std::sync::Arc::new((vec![97], Some(130))));
+        assert!(pending_null_bind(&state).is_some());
+
+        // Already-bound non-null pipeline is ignored cleanly.
+        state.bind = Some((
+            Command::BindPipeline {
+                point: handles::graphics(),
+                pipeline: ash::vk::Pipeline::from_raw(0x1234),
+                layout: Default::default(),
+            },
+            shaders,
+        ));
+        assert!(pending_null_bind(&state).is_none());
     }
 }
