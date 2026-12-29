@@ -376,6 +376,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_RT_GI_SLIM",
     // `1`: RTGI/lighting hot-loop pass: exact algebraic folds, pressure-gated loop-invariant hoisting, dominator-tree GVN + OpAccessChain/ConvertUToPtr CSE, and sound read-only PSB load CSE (`emitter/rtgi_loop_slim.rs`).
     "VICTORY_RTGI_LOOP_SLIM",
+    // `1`: scattering/transmittance compute pass: exact algebraic folds + Function-local fwd/DSE, same-condition diamond fusion, both-arms hoisting, OpImageQuery* OpPhi reuse, GVN + UC descriptor/PSB load CSE, and pressure-gated LICM (`emitter/scattering_slim.rs`).
+    "VICTORY_SCATTERING_SLIM",
     // `1`: interproc nonneg SMax/UMin, sel-sub-smax reuse, bitcast collapse, nested Select/FAbs/guard-range folds, and sibling LCA hoist (`emitter/mesh_gbuf_4k_slim.rs`).
     "VICTORY_MESH_GBUF_4K_SLIM",
     // `1`: BVH skinning bit-cascade collapse, duplicate waterfall descriptor-resolve hoisting/unwrap, typed_st ncomp gating, SMax-Select pushdown/CSE, and Function-local fwd/DSE (`emitter/bvh_skin_slim.rs`).

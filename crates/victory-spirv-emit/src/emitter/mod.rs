@@ -210,6 +210,7 @@ pub(crate) mod rt_shadow_slim;
 pub(crate) mod shadowmask_loop_opt;
 pub(crate) mod rt_gi_slim;
 pub(crate) mod rtgi_loop_slim;
+pub(crate) mod scattering_slim;
 pub(crate) mod mesh_gbuf_4k_slim;
 pub(crate) mod bvh_skin_slim;
 pub(crate) mod hair_sim_slim;
