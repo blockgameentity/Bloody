@@ -26,6 +26,7 @@ use super::stamp_stall::{self, Phase};
 mod bind_lazy;
 pub(crate) mod blood;
 mod ei_flush_fast;
+pub(crate) mod fast_v3;
 mod last_constants;
 pub(super) use ei_flush_fast::{enabled as ei_flush_fast_enabled, reuse_count_span};
 pub(crate) mod owed;
@@ -45,6 +46,7 @@ fn which(compute: bool) -> usize {
 }
 
 mod set;
+mod set_fast;
 mod slice_same;
 pub(crate) use set::{invalidate_tables_for, refresh_compute_roots, set_constants_for, set_for};
 #[allow(unused_imports)]
@@ -53,6 +55,7 @@ pub(crate) use set::set;
 /// Clears all root arguments for `list` (called on `Release`).
 pub(crate) fn clear_list(list: super::This) {
     let id = list as usize;
+    set_fast::invalidate_list(id);
     with_list(id, |lists| {
         lists.remove(&id);
     });
@@ -63,6 +66,7 @@ pub(crate) fn clear_list(list: super::This) {
 /// churn and `Arc<ListMeta>` reallocation when `meta` is unshared.
 pub(crate) fn reset_list(list: super::This) {
     let id = list as usize;
+    set_fast::invalidate_list(id);
     with_list(id, |lists| {
         if let Some(entry) = lists.get_mut(&id) {
             if entry.pristine {
@@ -99,6 +103,9 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
     let id = list as usize;
     let w = which(compute);
     let sig_id = sig as usize;
+    if w == 0 {
+        set_fast::invalidate_list(id);
+    }
     with_list(id, |lists| {
         let entry = if sig_id == 0 {
             let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) else {
@@ -129,6 +136,9 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
 pub(crate) fn clear_kind(list: super::This, compute: bool) {
     let id = list as usize;
     let w = which(compute);
+    if w == 0 {
+        set_fast::invalidate_list(id);
+    }
     with_list(id, |lists| {
         if let Some(entry) = lists.get_mut(&id) {
             entry.roots[w] = [Root::None; SLOTS];

@@ -49,7 +49,7 @@ fn init_defer_wanted(slot: &std::sync::atomic::AtomicU8) -> bool {
 pub fn present_defer_on() -> bool {
     defer_wanted()
         && !crate::framecap::armed()
-        && !crate::frame_dump::enabled()
+        && !super::super::dump_gate::blocks_async()
         && !crate::isolator::active()
         && !crate::fence_serial::on()
 }

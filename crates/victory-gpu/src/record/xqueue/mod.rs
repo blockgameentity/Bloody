@@ -45,6 +45,7 @@
 
 mod batch;
 mod drain;
+mod dump_gate;
 mod fuse;
 mod live;
 pub mod model;

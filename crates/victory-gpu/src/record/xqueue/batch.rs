@@ -35,7 +35,7 @@ pub(super) fn enabled() -> bool {
     };
     enabled
         && !crate::framecap::armed()
-        && !crate::frame_dump::enabled()
+        && !super::dump_gate::blocks_async()
         && !crate::isolator::active()
 }
 
@@ -57,7 +57,7 @@ pub(super) fn merge_enabled() -> bool {
     };
     enabled
         && !crate::framecap::armed()
-        && !crate::frame_dump::enabled()
+        && !super::dump_gate::blocks_async()
         && !crate::isolator::active()
 }
 

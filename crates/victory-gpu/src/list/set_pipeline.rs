@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "set_pipeline_fast.rs"]
+mod fast;
+
 pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
     if defer::take(this, || defer::Op::Pipeline(pipeline)) {
         return;
@@ -201,9 +204,17 @@ fn finish_graphics_bind(
     if !draw.blend_rest.is_empty() && !skipped {
         crate::pipeline::independent_blend::note_bind();
     }
-    let command = match keys {
-        Some(keys) => crate::pipeline::vulkan::kept::bind_checked(&draw, shaders, keys, skipped),
-        None => crate::pipeline::vulkan::kept::bind(&draw, shaders, None).filter(|_| !skipped),
+    let command = if let Some(cmd) = fast::try_bind(&draw, shaders, skipped) {
+        Some(cmd)
+    } else {
+        let cmd = match keys {
+            Some(keys) => crate::pipeline::vulkan::kept::bind_checked(&draw, shaders, keys, skipped),
+            None => crate::pipeline::vulkan::kept::bind(&draw, shaders, None).filter(|_| !skipped),
+        };
+        if let Some(ref c) = cmd {
+            fast::remember(&draw, shaders, skipped, c);
+        }
+        cmd
     };
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
     if let Some(command) = command {

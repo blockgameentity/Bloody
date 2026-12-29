@@ -17,7 +17,7 @@ pub fn async_on() -> bool {
     };
     enabled
         && !crate::framecap::armed()
-        && !crate::frame_dump::enabled()
+        && !super::super::dump_gate::blocks_async()
         && !crate::isolator::active()
         && !crate::fence_serial::on()
 }

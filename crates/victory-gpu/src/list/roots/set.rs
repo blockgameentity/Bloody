@@ -23,9 +23,16 @@ fn exclude_table_if_needed(address: u64) {
     if !victory_vulkan::sparse_window::tiles_requested() {
         return;
     }
+    let fast_v3 = super::fast_v3::enabled();
+    if fast_v3 && super::set_fast::exclude_page_hit(address) {
+        return;
+    }
     const TABLE_BYTES: u64 = 8192;
     let v5 = crate::list::table_stamp_v2::v5::enabled();
     if v5 && crate::list::table_stamp_v2::v5::last_excluded_hit(address, TABLE_BYTES) {
+        if fast_v3 {
+            super::set_fast::note_exclude_page(address);
+        }
         return;
     }
     let pages = crate::phys::vram_tiles::host_pages(address, TABLE_BYTES);
@@ -68,6 +75,9 @@ fn exclude_table_if_needed(address: u64) {
         if v5 {
             crate::list::table_stamp_v2::v5::note_excluded_page(address, TABLE_BYTES);
         }
+        if fast_v3 {
+            super::set_fast::note_exclude_page(address);
+        }
         return;
     }
     let fresh = SEEN.with(|s| {
@@ -95,6 +105,9 @@ fn exclude_table_if_needed(address: u64) {
     }
     if v5 {
         crate::list::table_stamp_v2::v5::note_excluded_page(address, TABLE_BYTES);
+    }
+    if fast_v3 {
+        super::set_fast::note_exclude_page(address);
     }
     if fresh {
         crate::phys::vram_tiles::exclude_host_range(address, TABLE_BYTES);
@@ -137,43 +150,50 @@ pub(crate) fn set_for(
         Root::Address(address)
     };
     let mut deferred = false;
-    let needs_stamp = with_list(id, |lists| {
-        let entry = lists.entry(id).or_default();
-        entry.pristine = false;
-        if at < SLOTS {
-            let bit = 1u64 << at;
-            if is_real_table {
-                if entry.table_mask[w] & bit == 0 {
-                    entry.table_mask[w] |= bit;
+    let needs_stamp = if super::set_fast::try_dup_hit(id, w, at, root, is_real_table) {
+        false
+    } else {
+        with_list(id, |lists| {
+            let entry = lists.entry(id).or_default();
+            entry.pristine = false;
+            if at < SLOTS {
+                let bit = 1u64 << at;
+                if is_real_table {
+                    if entry.table_mask[w] & bit == 0 {
+                        entry.table_mask[w] |= bit;
+                    }
+                } else if entry.table_mask[w] & bit != 0 {
+                    entry.table_mask[w] &= !bit;
                 }
-            } else if entry.table_mask[w] & bit != 0 {
-                entry.table_mask[w] &= !bit;
-            }
-            if address != 0 {
-                if entry.addr_mask[w] & bit == 0 {
-                    entry.addr_mask[w] |= bit;
+                if address != 0 {
+                    if entry.addr_mask[w] & bit == 0 {
+                        entry.addr_mask[w] |= bit;
+                    }
+                } else if entry.addr_mask[w] & bit != 0 {
+                    entry.addr_mask[w] &= !bit;
                 }
-            } else if entry.addr_mask[w] & bit != 0 {
-                entry.addr_mask[w] &= !bit;
-            }
-            if entry.roots[w][at] != root || (!entry.dirty[w] && entry.meta.offset(w).is_none()) {
-                entry.roots[w][at] = root;
-                if !entry.dirty[w] {
-                    entry.meta.clean[w].store(false, std::sync::atomic::Ordering::Release);
-                    entry.dirty[w] = true;
+                if entry.roots[w][at] != root || (!entry.dirty[w] && entry.meta.offset(w).is_none()) {
+                    entry.roots[w][at] = root;
+                    if !entry.dirty[w] {
+                        entry.meta.clean[w].store(false, std::sync::atomic::Ordering::Release);
+                        entry.dirty[w] = true;
+                    }
+                }
+                // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
+                deferred = owed::note_set(entry, w, at, table_shared);
+                if w == 0 && super::fast_v3::enabled() && entry.meta.offset(0).is_some() {
+                    super::set_fast::remember_slot(id, w, at, root, is_real_table, &entry.meta);
                 }
             }
-            // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
-            deferred = owed::note_set(entry, w, at, table_shared);
-        }
-        check_table && !entry.table_cache.contains(address, cur_gen)
-    });
+            check_table && !entry.table_cache.contains(address, cur_gen)
+        })
+    };
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_ROOT_LOCK);
     if at < SLOTS {
         store::set_last(w, at, root);
     }
     if table_shared && !deferred {
-        owed::stamp(address);
+        super::set_fast::ensure_table_stamped(address);
     }
     if needs_stamp && table_cache::stamp_table_slots(address) {
         with_list(id, |lists| {
@@ -204,6 +224,7 @@ pub(crate) fn set_constants_for(
     }
     let id = list as usize;
     let w = which(compute);
+    super::set_fast::clear_slot(id, w, at);
     let slot_u8 = slot as u8;
     let updated: smallvec::SmallVec<[u32; MAX_CONSTANTS]> = with_list(id, |lists| {
         let entry = lists.entry(id).or_default();
@@ -259,6 +280,7 @@ pub(crate) fn invalidate_tables_for(list: crate::list::This) {
     if crate::list::table_shared::enabled() {
         return;
     }
+    super::set_fast::invalidate_tables();
     let id = list as usize;
     with_list(id, |lists| {
         if let Some(entry) = lists.get_mut(&id) {
@@ -270,6 +292,7 @@ pub(crate) fn invalidate_tables_for(list: crate::list::This) {
 /// Marks compute roots dirty and re-stamps bound compute descriptor tables on `list`
 /// after `taint::on_dispatch` demotes VRAM tiles, before the dispatch flushes its roots.
 pub(crate) fn refresh_compute_roots(list: crate::list::This) {
+    super::set_fast::invalidate_tables();
     let id = list as usize;
     let mut tables = smallvec::SmallVec::<[u64; 8]>::new();
     with_list(id, |lists| {

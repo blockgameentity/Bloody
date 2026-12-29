@@ -82,7 +82,7 @@ fn init_wanted(slot: &AtomicU8) -> bool {
 pub(crate) fn enabled() -> bool {
     wanted()
         && !crate::framecap::armed()
-        && !crate::frame_dump::enabled()
+        && !super::dump_gate::blocks_async()
         && !crate::isolator::active()
         && !crate::fence_serial::on()
 }
