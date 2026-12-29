@@ -39,7 +39,7 @@ thread_local! {
     static RECENT: Recent = Recent::new();
 }
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -55,6 +55,83 @@ const LOG_MOST: usize = 1024;
 const MERGE_GAP: u64 = 1024;
 /// Ranges logged per retire before every table cache is made stale instead.
 const TABLE_BUMPS_MOST: usize = 64;
+/// Minimum `SmallVec` length before dispatching `unlink` to AVX2 Blood `find_u64`.
+const BLOOD_UNLINK_MIN: usize = 16;
+/// Minimum retire batch length before dispatching `reopen` to Blood radix sort+dedup+merge.
+const BLOOD_REOPEN_MIN: usize = 256;
+
+struct RetireLog {
+    epochs: Box<[u64]>,
+    starts: Box<[u64]>,
+    ends: Box<[u64]>,
+    head: usize,
+    len: usize,
+}
+
+impl RetireLog {
+    fn new() -> Self {
+        Self {
+            epochs: vec![0u64; LOG_MOST].into_boxed_slice(),
+            starts: vec![0u64; LOG_MOST].into_boxed_slice(),
+            ends: vec![0u64; LOG_MOST].into_boxed_slice(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, epoch: u64, start: u64, end: u64) {
+        if self.len == LOG_MOST {
+            let i = self.head;
+            self.epochs[i] = epoch;
+            self.starts[i] = start;
+            self.ends[i] = end;
+            self.head = (i + 1) % LOG_MOST;
+        } else {
+            let i = (self.head + self.len) % LOG_MOST;
+            self.epochs[i] = epoch;
+            self.starts[i] = start;
+            self.ends[i] = end;
+            self.len += 1;
+        }
+    }
+
+    fn overlap(&self, since: u64, target: u64, target_end: u64) -> bool {
+        if self.len == 0 || self.epochs[self.head] > since + 1 {
+            return true;
+        }
+        if victory_blood::table_scan_v2::enabled() {
+            return victory_blood::table_scan_v2::log_overlap(
+                &self.epochs,
+                &self.starts,
+                &self.ends,
+                self.head,
+                self.len,
+                since,
+                target,
+                target_end,
+            );
+        }
+        for step in 0..self.len {
+            let i = (self.head + self.len - 1 - step) % LOG_MOST;
+            if self.epochs[i] <= since {
+                return false;
+            }
+            if self.starts[i] < target_end && target < self.ends[i] {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+struct ReopenScratch {
+    scratch: Vec<u64>,
+    counts: Box<[u32; victory_blood::table_scan_v2::TSV2_RADIX_BUCKETS]>,
+}
+
+thread_local! {
+    static REOPEN_SCRATCH: std::cell::RefCell<Option<ReopenScratch>> = const { std::cell::RefCell::new(None) };
+}
 
 #[derive(Default)]
 struct Shard {
@@ -71,7 +148,12 @@ impl Shard {
         // removing a hot binding need neither scan nor shift the tail.
         if let Entry::Occupied(mut entry) = self.by_target.entry(target) {
             let slots = entry.get_mut();
-            if let Some(i) = slots.iter().position(|&s| s == slot) {
+            let pos = if slots.len() >= BLOOD_UNLINK_MIN && victory_blood::table_scan_v2::enabled() {
+                victory_blood::table_scan_v2::find_u64(slots, slot)
+            } else {
+                slots.iter().position(|&s| s == slot)
+            };
+            if let Some(i) = pos {
                 slots.swap_remove(i);
             }
             if slots.is_empty() {
@@ -84,8 +166,8 @@ impl Shard {
 static INDEX: [Mutex<Option<Shard>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
 
 static EPOCH: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(0));
-/// `(epoch after it, start, end)` of the latest retires, oldest first.
-static LOG: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+/// `(epoch after it, start, end)` of the latest retires, oldest first (flat SoA ring for AVX2 scan).
+static LOG: Mutex<Option<RetireLog>> = Mutex::new(None);
 
 static RETIRES: AtomicU64 = AtomicU64::new(0);
 static REOPENED: AtomicU64 = AtomicU64::new(0);
@@ -278,11 +360,11 @@ fn retired_since(since: u64, target: u64, len: u64) -> bool {
         return false;
     }
     let log = LOG.lock();
-    if log.front().is_none_or(|&(oldest, ..)| oldest > since + 1) {
+    let Some(ring) = log.as_ref() else {
         return true;
-    }
+    };
     let target_end = target.saturating_add(len.max(1));
-    log.iter().rev().take_while(|e| e.0 > since).any(|&(_, s, e)| s < target_end && target < e)
+    ring.overlap(since, target, target_end)
 }
 
 /// The import covering title addresses `start..end` was retired or replaced:
@@ -308,10 +390,7 @@ fn take_and_reopen(start: u64, end: u64, gap: bool) -> usize {
     {
         let mut log = LOG.lock();
         let e = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-        if log.len() >= LOG_MOST {
-            log.pop_front();
-        }
-        log.push_back((e, start, end));
+        log.get_or_insert_with(RetireLog::new).push(e, start, end);
     }
     let slots = take_range(start, end);
     let n = slots.len();
@@ -393,6 +472,47 @@ fn take_range(start: u64, end: u64) -> Vec<u64> {
 
 /// Hands `slots` to the heap scan and makes the root tables over them stale.
 fn reopen(mut slots: Vec<u64>) {
+    if slots.len() >= BLOOD_REOPEN_MIN && victory_blood::table_scan_v2::enabled() {
+        let mut out_ranges = [0u64; TABLE_BUMPS_MOST * 2];
+        let blood_out = REOPEN_SCRATCH.with(|cell| {
+            let mut opt = cell.borrow_mut();
+            let buf = opt.get_or_insert_with(|| ReopenScratch {
+                scratch: Vec::new(),
+                counts: Box::new([0u32; victory_blood::table_scan_v2::TSV2_RADIX_BUCKETS]),
+            });
+            let n = slots.len();
+            if buf.scratch.len() < n {
+                buf.scratch.resize(n, 0);
+            }
+            victory_blood::table_scan_v2::sort_dedup_merge_slots(
+                &mut slots,
+                &mut buf.scratch[..n],
+                &mut buf.counts,
+                &mut out_ranges,
+                TABLE_BUMPS_MOST,
+                MERGE_GAP,
+            )
+        });
+        if let Some(res) = blood_out {
+            use victory_blood::table_scan_v2::MergeSlotsOut;
+            match res {
+                MergeSlotsOut::Ranges { dedup_len, range_count } => {
+                    slots.truncate(dedup_len);
+                    super::heap_roots::retry_retired(&slots);
+                    for i in 0..range_count {
+                        super::table_cache::bump_meaning_range(out_ranges[i * 2], out_ranges[i * 2 + 1]);
+                    }
+                    return;
+                }
+                MergeSlotsOut::Overflow { dedup_len } => {
+                    slots.truncate(dedup_len);
+                    super::heap_roots::retry_retired(&slots);
+                    super::table_cache::bump_generation();
+                    return;
+                }
+            }
+        }
+    }
     slots.sort_unstable();
     slots.dedup();
     super::heap_roots::retry_retired(&slots);

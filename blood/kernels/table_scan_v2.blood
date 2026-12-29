@@ -1,0 +1,567 @@
+/// Zero-trap, 100%-safe AVX2/BMI1/BMI2 Blood kernels for W8-13 (`victory-gpu::list`
+/// remaining `table_stamp` loops: `stamp_index`, `table_slots`, and `stamp_cbv` runs).
+///
+/// Kernels:
+/// - `victory_blood_tsv2_log_overlap`: reverse AVX2 `u64x4` scan over the SoA retire ring
+///   buffer `(epochs, starts, ends)` with wrap handling and monotonic early exit.
+/// - `victory_blood_tsv2_find_u64`: 2x-unrolled AVX2 `u64x4` equality search (64 B/iter)
+///   for `stamp_index::Shard::unlink`.
+/// - `victory_blood_tsv2_sort_dedup_merge_slots`: adaptive insertion / diff-masked 11-bit
+///   LSD radix sort + in-place dedup + `MERGE_GAP` range coalescing for `stamp_index::reopen`.
+/// - `victory_blood_tsv2_digest_slots_xxh3`: bit-exact XXH3-64 batch digester for 32-byte
+///   descriptor slots (`table_slots::digests` / `table_slots::digest`).
+/// - `victory_blood_tsv2_digest_slots_fast`: single-slot 256-bit AVX2 ARX+mul digester
+///   for 32-byte descriptor slots (benchmarked head-to-head against XXH3-64).
+/// - `victory_blood_tsv2_find_run_avx2`: AVX2 `u64x4` SoA range check (`lo <= buf && end <= hi`)
+///   for `stamp_cbv` run cache lookup (benchmarked head-to-head against Rust AoS/SoA).
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`,
+/// ZERO `std.Unsafe`, zero `ud2`, zero `__blood_trap*`, zero allocations.
+namespace kernels
+
+const TSV2_NOT_FOUND: u64 = 0xffff_ffff_ffff_ffff
+const TSV2_FAIL: u64 = 0xffff_ffff_ffff_ffff
+const TSV2_RADIX_BUCKETS: u64 = 2048
+const TSV2_RADIX_MASK: u64 = 2047
+const TSV2_INSERT_LIMIT: u64 = 96
+
+// Default XXH3-64 constants for 32-byte inputs (secret bytes 0..32, LE).
+const TSV2_XXH_INIT32: u64 = 0xc6ef_3630_bd79_50e0 // 32 * 0x9E37_79B1_85EB_CA87
+const TSV2_XXH_MX1: u64 = 0x1656_6791_9e37_79f9
+const TSV2_XXH_S0: u64 = 0xbe4b_a423_396c_feb8
+const TSV2_XXH_S1: u64 = 0x1cad_21f7_2c81_017c
+const TSV2_XXH_S2: u64 = 0xdb97_9083_e96d_d4de
+const TSV2_XXH_S3: u64 = 0x1f67_b3b7_a4a4_4072
+
+@inline(always) @overflow(wrap)
+fn tsv2_sat_add(a: u64, b: u64) -> u64 {
+    let s = a + b
+    if s < a { TSV2_NOT_FOUND } else { s }
+}
+
+/// Exact `(a * b)_lo ^ (a * b)_hi` for unsigned 64-bit integers using 32-bit partial products.
+@inline(always) @overflow(wrap)
+fn tsv2_mul64_fold64(a: u64, b: u64) -> u64 {
+    let al = a & 0xffff_ffffu64
+    let ah = a >> 32
+    let bl = b & 0xffff_ffffu64
+    let bh = b >> 32
+    let ll = al * bl
+    let lh = al * bh
+    let hl = ah * bl
+    let hh = ah * bh
+    let mid1 = (ll >> 32) + (lh & 0xffff_ffffu64) + (hl & 0xffff_ffffu64)
+    let lo = (ll & 0xffff_ffffu64) | (mid1 << 32)
+    let hi = hh + (lh >> 32) + (hl >> 32) + (mid1 >> 32)
+    lo ^ hi
+}
+
+@inline(always) @overflow(wrap)
+fn tsv2_xxh3_avalanche(h: u64) -> u64 {
+    let x = h ^ (h >> 37)
+    let y = x * TSV2_XXH_MX1
+    y ^ (y >> 32)
+}
+
+@inline(always) @overflow(wrap)
+fn tsv2_xxh3_32_words(w0: u64, w1: u64, w2: u64, w3: u64) -> u64 {
+    let p0 = tsv2_mul64_fold64(w0 ^ TSV2_XXH_S0, w1 ^ TSV2_XXH_S1)
+    let p1 = tsv2_mul64_fold64(w2 ^ TSV2_XXH_S2, w3 ^ TSV2_XXH_S3)
+    tsv2_xxh3_avalanche(TSV2_XXH_INIT32 + p0 + p1)
+}
+
+/// Reverse scan over a contiguous range `[base, base + len)` of the SoA retire log.
+/// Returns: 0 = no overlap & reached `epoch <= since` (stop), 1 = overlap found,
+///          2 = all scanned entries had `epoch > since` and no overlap (continue older segment).
+@inline(always) @overflow(wrap)
+fn tsv2_scan_log_seg(
+    epochs: [u64],
+    starts: [u64],
+    ends: [u64],
+    base: u64,
+    seg_len: u64,
+    since: u64,
+    target: u64,
+    target_end: u64,
+) -> u32 {
+    if seg_len == 0 {
+        return 2
+    }
+    let e_len = epochs.len()
+    let s_len = starts.len()
+    let d_len = ends.len()
+    if base > e_len || seg_len > e_len - base
+        || base > s_len || seg_len > s_len - base
+        || base > d_len || seg_len > d_len - base
+    {
+        return 1
+    }
+    let es = epochs[base..base + seg_len]
+    let ss = starts[base..base + seg_len]
+    let ds = ends[base..base + seg_len]
+    let v_since = std.simd.u64x4.splat(since)
+    let v_target = std.simd.u64x4.splat(target)
+    let v_tend = std.simd.u64x4.splat(target_end)
+    let rem = seg_len
+    while rem >= 4 {
+        let idx = rem - 4
+        if idx + 4 > es.len() || idx + 4 > ss.len() || idx + 4 > ds.len() {
+            return 1
+        }
+        let ve = std.simd.u64x4.load_slice(es, idx)
+        let ok_mask = std.simd.boolx4.bitmask(ve > v_since)
+        if ok_mask == 0u32 {
+            return 0
+        }
+        let vs = std.simd.u64x4.load_slice(ss, idx)
+        let vd = std.simd.u64x4.load_slice(ds, idx)
+        let hit = (ve > v_since) & (vs < v_tend) & (vd > v_target)
+        if std.simd.boolx4.any(hit) {
+            return 1
+        }
+        if ok_mask != 0xfu32 {
+            return 0
+        }
+        rem -= 4
+    }
+    while rem > 0 {
+        rem -= 1
+        if rem >= es.len() || rem >= ss.len() || rem >= ds.len() {
+            return 1
+        }
+        if es[rem] <= since {
+            return 0
+        }
+        if ss[rem] < target_end && target < ds[rem] {
+            return 1
+        }
+    }
+    2
+}
+
+/// Checks whether any retire entry in the SoA ring buffer `(epochs, starts, ends)` of
+/// capacity `cap` (with oldest at `head`, `count` live entries) has `epoch > since` and
+/// overlaps `[target, target_end)`. Returns 1 if overlap (or stale log / invalid args), 0 otherwise.
+@c_fn("victory_blood_tsv2_log_overlap", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv2_log_overlap(
+    epochs: [u64],
+    starts: [u64],
+    ends: [u64],
+    head: u64,
+    count: u64,
+    since: u64,
+    target: u64,
+    target_end: u64,
+) -> u32 {
+    if count == 0 {
+        return 1
+    }
+    let cap = epochs.len()
+    if cap == 0 || starts.len() < cap || ends.len() < cap || head >= cap || count > cap {
+        return 1
+    }
+    // If oldest logged entry is strictly newer than `since + 1`, older retires were evicted.
+    if epochs[head] > since + 1 {
+        return 1
+    }
+    let tail = head + count
+    if tail <= cap {
+        let r = tsv2_scan_log_seg(epochs, starts, ends, head, count, since, target, target_end)
+        return if r == 1 { 1u32 } else { 0u32 }
+    }
+    // Wrapped ring: newest segment is `[0, wrap_len)`, older segment is `[head, cap)`.
+    let wrap_len = tail - cap
+    let r1 = tsv2_scan_log_seg(epochs, starts, ends, 0, wrap_len, since, target, target_end)
+    if r1 != 2 {
+        return r1
+    }
+    let old_len = cap - head
+    let r2 = tsv2_scan_log_seg(epochs, starts, ends, head, old_len, since, target, target_end)
+    if r2 == 1 { 1u32 } else { 0u32 }
+}
+
+/// 2x-unrolled AVX2 `u64x4` equality search (64 B/iter) over `words`.
+/// Returns first index where `words[i] == target`, or `u64::MAX` if not found.
+@c_fn("victory_blood_tsv2_find_u64", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv2_find_u64(words: [u64], target: u64) -> u64 {
+    let n = words.len()
+    let vt = std.simd.u64x4.splat(target)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v0 = std.simd.u64x4.load_slice(words, i)
+        let v1 = std.simd.u64x4.load_slice(words, i + 4)
+        let m0 = v0 == vt
+        let m1 = v1 == vt
+        if std.simd.boolx4.any(m0 | m1) {
+            if std.simd.boolx4.any(m0) {
+                return i + std.simd.boolx4.bitmask(m0).trailing_zeros().to_u64()
+            }
+            return i + 4 + std.simd.boolx4.bitmask(m1).trailing_zeros().to_u64()
+        }
+        i += 8
+    }
+    while i + 4 <= n {
+        let v = std.simd.u64x4.load_slice(words, i)
+        let m = v == vt
+        if std.simd.boolx4.any(m) {
+            return i + std.simd.boolx4.bitmask(m).trailing_zeros().to_u64()
+        }
+        i += 4
+    }
+    while i < n {
+        if words[i] == target {
+            return i
+        }
+        i += 1
+    }
+    TSV2_NOT_FOUND
+}
+
+/// Runs one 11-bit LSD radix pass from `src[0..count]` to `dst[0..count]`.
+@inline(always) @overflow(wrap)
+fn tsv2_radix_pass(
+    src: [u64],
+    mut dst: [u64],
+    mut counts: [u32],
+    count: u64,
+    shift: u32,
+) -> bool {
+    let s_len = src.len()
+    let d_len = dst.len()
+    let c_len = counts.len()
+    if count > s_len || count > d_len || c_len < TSV2_RADIX_BUCKETS {
+        return false
+    }
+    let b: u64 = 0
+    while b < TSV2_RADIX_BUCKETS {
+        counts[b] = 0u32
+        b += 1
+    }
+    let i: u64 = 0
+    while i < count {
+        let bucket = (src[i] >> shift) & TSV2_RADIX_MASK
+        counts[bucket] += 1u32
+        i += 1
+    }
+    let sum: u32 = 0u32
+    b = 0
+    while b < TSV2_RADIX_BUCKETS {
+        let c = counts[b]
+        counts[b] = sum
+        sum += c
+        b += 1
+    }
+    i = 0
+    while i < count {
+        let v = src[i]
+        let bucket = (v >> shift) & TSV2_RADIX_MASK
+        let pos = counts[bucket].to_u64()
+        counts[bucket] = (pos + 1).to_u32()
+        if pos < d_len {
+            dst[pos] = v
+        }
+        i += 1
+    }
+    true
+}
+
+/// Sorts `slots[0..count]` (adaptive insertion sort or diff-masked 11-bit LSD radix sort),
+/// deduplicates in place, and merges adjacent slots separated by at most `merge_gap` into
+/// `(lo, hi)` pairs written to `out_ranges[0..2*range_count]` (each slot covers `s..sat_add(s, 32)`).
+///
+/// Return encoding:
+/// - `u64::MAX` (`TSV2_FAIL`): invalid buffer lengths (caller falls back to Rust).
+/// - `(dedup_len << 8) | range_count` when `range_count <= max_ranges`.
+/// - `(dedup_len << 8) | 0xff` when `range_count > max_ranges` (`slots[0..dedup_len]` is
+///   still sorted and deduplicated!).
+@c_fn("victory_blood_tsv2_sort_dedup_merge_slots", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv2_sort_dedup_merge_slots(
+    mut slots: [u64],
+    count: u64,
+    mut scratch: [u64],
+    mut counts: [u32],
+    mut out_ranges: [u64],
+    max_ranges: u64,
+    merge_gap: u64,
+) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    let sl_len = slots.len()
+    if count > sl_len || max_ranges > 254 || max_ranges * 2 > out_ranges.len() {
+        return TSV2_FAIL
+    }
+    if count == 1 {
+        let s0 = slots[0]
+        if max_ranges >= 1 {
+            out_ranges[0] = s0
+            out_ranges[1] = tsv2_sat_add(s0, 32)
+            return (1u64 << 8) | 1u64
+        }
+        return (1u64 << 8) | 0xffu64
+    }
+
+    // Pass 1: check sortedness + collect XOR bitmask of all differing bits vs slots[0].
+    let first = slots[0]
+    let prev = first
+    let sorted = true
+    let diff_mask: u64 = 0
+    let i: u64 = 1
+    while i < count {
+        let v = slots[i]
+        if v < prev {
+            sorted = false
+        }
+        diff_mask |= v ^ first
+        prev = v
+        i += 1
+    }
+
+    if !sorted {
+        if count <= TSV2_INSERT_LIMIT {
+            i = 1
+            while i < count {
+                let key = slots[i]
+                let j = i
+                while j > 0 && slots[j - 1] > key {
+                    slots[j] = slots[j - 1]
+                    j -= 1
+                }
+                slots[j] = key
+                i += 1
+            }
+        } else {
+            if scratch.len() < count || counts.len() < TSV2_RADIX_BUCKETS {
+                return TSV2_FAIL
+            }
+            let in_scratch = false
+            let shift: u32 = 0
+            while shift < 64 {
+                if ((diff_mask >> shift) & TSV2_RADIX_MASK) != 0 {
+                    let ok = if in_scratch {
+                        tsv2_radix_pass(scratch, mut slots, mut counts, count, shift)
+                    } else {
+                        tsv2_radix_pass(slots, mut scratch, mut counts, count, shift)
+                    }
+                    if !ok {
+                        return TSV2_FAIL
+                    }
+                    in_scratch = !in_scratch
+                }
+                shift += 11
+            }
+            if in_scratch {
+                i = 0
+                while i < count {
+                    slots[i] = scratch[i]
+                    i += 1
+                }
+            }
+        }
+    }
+
+    // Single-pass in-place dedup + range merge.
+    let s0 = slots[0]
+    let out_idx: u64 = 1
+    let cur_lo = s0
+    let cur_hi = tsv2_sat_add(s0, 32)
+    let r_count: u64 = 0
+    let overflow = false
+    i = 1
+    while i < count {
+        let s = slots[i]
+        if s != slots[out_idx - 1] {
+            slots[out_idx] = s
+            out_idx += 1
+            if !overflow {
+                if s <= tsv2_sat_add(cur_hi, merge_gap) {
+                    cur_hi = tsv2_sat_add(s, 32)
+                } else if r_count < max_ranges {
+                    let ri = r_count * 2
+                    out_ranges[ri] = cur_lo
+                    out_ranges[ri + 1] = cur_hi
+                    r_count += 1
+                    cur_lo = s
+                    cur_hi = tsv2_sat_add(s, 32)
+                } else {
+                    overflow = true
+                }
+            }
+        }
+        i += 1
+    }
+    if !overflow {
+        if r_count < max_ranges {
+            let ri = r_count * 2
+            out_ranges[ri] = cur_lo
+            out_ranges[ri + 1] = cur_hi
+            r_count += 1
+        } else {
+            overflow = true
+        }
+    }
+    if overflow {
+        (out_idx << 8) | 0xffu64
+    } else {
+        (out_idx << 8) | r_count
+    }
+}
+
+/// Bit-exact XXH3-64 batch digester for `n_slots` contiguous 32-byte descriptor slots.
+/// Returns 1 on success, 0 on length mismatch.
+@c_fn("victory_blood_tsv2_digest_slots_xxh3", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv2_digest_slots_xxh3(
+    table: [u8],
+    n_slots: u64,
+    mut out_digests: [u64],
+) -> u32 {
+    if n_slots == 0 {
+        return 1
+    }
+    if n_slots > out_digests.len() || n_slots > (table.len() >> 5) {
+        return 0
+    }
+    let i: u64 = 0
+    while i + 2 <= n_slots {
+        let o0 = i << 5
+        let a0 = std.bytes.load_u64_le(table, o0)
+        let a1 = std.bytes.load_u64_le(table, o0 + 8)
+        let a2 = std.bytes.load_u64_le(table, o0 + 16)
+        let a3 = std.bytes.load_u64_le(table, o0 + 24)
+        let o1 = o0 + 32
+        let b0 = std.bytes.load_u64_le(table, o1)
+        let b1 = std.bytes.load_u64_le(table, o1 + 8)
+        let b2 = std.bytes.load_u64_le(table, o1 + 16)
+        let b3 = std.bytes.load_u64_le(table, o1 + 24)
+        out_digests[i] = tsv2_xxh3_32_words(a0, a1, a2, a3)
+        out_digests[i + 1] = tsv2_xxh3_32_words(b0, b1, b2, b3)
+        i += 2
+    }
+    while i < n_slots {
+        let off = i << 5
+        let w0 = std.bytes.load_u64_le(table, off)
+        let w1 = std.bytes.load_u64_le(table, off + 8)
+        let w2 = std.bytes.load_u64_le(table, off + 16)
+        let w3 = std.bytes.load_u64_le(table, off + 24)
+        out_digests[i] = tsv2_xxh3_32_words(w0, w1, w2, w3)
+        i += 1
+    }
+    1
+}
+
+/// Computes bit-exact XXH3-64 of a single 32-byte slot (`table_slots::digest`).
+@c_fn("victory_blood_tsv2_digest_slot32_xxh3", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv2_digest_slot32_xxh3(slot: [u8]) -> u64 {
+    if slot.len() < 32 {
+        return 0
+    }
+    let w0 = std.bytes.load_u64_le(slot, 0)
+    let w1 = std.bytes.load_u64_le(slot, 8)
+    let w2 = std.bytes.load_u64_le(slot, 16)
+    let w3 = std.bytes.load_u64_le(slot, 24)
+    tsv2_xxh3_32_words(w0, w1, w2, w3)
+}
+
+/// 256-bit AVX2 ARX+mul single-slot digest (32 bytes -> 64 bits) for benchmarking vs XXH3-64.
+@inline(always) @overflow(wrap)
+fn tsv2_fast_slot32_hash(v: simd<u32, 8>, k0: simd<u32, 8>, k1: simd<u32, 8>) -> u64 {
+    let m = std.simd.u32x8.rotate_left((v ^ k0) * k1, 13)
+    let w = std.simd.u32x8.to_array(m)
+    let x0 = w[0].to_u64() | (w[1].to_u64() << 32)
+    let x1 = w[2].to_u64() | (w[3].to_u64() << 32)
+    let x2 = w[4].to_u64() | (w[5].to_u64() << 32)
+    let x3 = w[6].to_u64() | (w[7].to_u64() << 32)
+    let h = (x0 ^ x2) * 0xbf58_476d_1ce4_e5b9u64 + (x1 ^ x3) * 0x94d0_49bb_1331_11ebu64
+    let y = h ^ (h >> 30)
+    let z = y * 0xd6e8_feb8_6659_fd93u64
+    z ^ (z >> 31)
+}
+
+/// Fast 256-bit AVX2 batch digester for `n_slots` contiguous 32-byte descriptor slots.
+@c_fn("victory_blood_tsv2_digest_slots_fast", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv2_digest_slots_fast(
+    table: [u8],
+    n_slots: u64,
+    mut out_digests: [u64],
+) -> u32 {
+    if n_slots == 0 {
+        return 1
+    }
+    if n_slots > out_digests.len() || n_slots > (table.len() >> 5) {
+        return 0
+    }
+    let k0 = std.simd.u32x8.from_array([0x9e37_79b1, 0x85eb_ca77, 0xc2b2_ae3d, 0x27d4_eb2f, 0x1656_67b1, 0x9fb2_1c65, 0x2545_f491, 0x6c8e_9cf5])
+    let k1 = std.simd.u32x8.from_array([0x7f4a_7c15, 0x94d0_49bb, 0xd6e8_feb9, 0xa076_1d65, 0xe703_7ed1, 0x8ebc_6af1, 0x5899_65cd, 0x1d8e_4e27])
+    let i: u64 = 0
+    while i < n_slots {
+        let v = std.simd.u32x8.load(table, i << 5)
+        out_digests[i] = tsv2_fast_slot32_hash(v, k0, k1)
+        i += 1
+    }
+    1
+}
+
+/// AVX2 `u64x4` SoA run lookup for `stamp_cbv` (checks `lo[i] <= buf && end <= hi[i] && valid_mask & (1 << i)`).
+/// Returns matching lane index `0..len`, or `u64::MAX` if no run matches.
+@c_fn("victory_blood_tsv2_find_run_avx2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tsv2_find_run_avx2(
+    lo: [u64],
+    hi: [u64],
+    valid_mask: u64,
+    buf: u64,
+    end: u64,
+    len: u64,
+) -> u64 {
+    if len == 0 || valid_mask == 0 || lo.len() < len || hi.len() < len {
+        return TSV2_NOT_FOUND
+    }
+    let vb = std.simd.u64x4.splat(buf)
+    let ve = std.simd.u64x4.splat(end)
+    let i: u64 = 0
+    while i + 4 <= len {
+        let vlo = std.simd.u64x4.load_slice(lo, i)
+        let vhi = std.simd.u64x4.load_slice(hi, i)
+        let m = std.simd.boolx4.bitmask((vlo <= vb) & (ve <= vhi)).to_u64()
+        let ok = m & ((valid_mask >> i) & 0xfu64)
+        if ok != 0 {
+            return i + ok.trailing_zeros()
+        }
+        i += 4
+    }
+    while i < len {
+        if ((valid_mask >> i) & 1u64) != 0 && lo[i] <= buf && end <= hi[i] {
+            return i
+        }
+        i += 1
+    }
+    TSV2_NOT_FOUND
+}
+
+extern service TableScanV2Syms {
+    @c_symbol("victory_blood_tsv2_log_overlap")
+    fn log_overlap() -> std.ffi.CFn<fn([u64], [u64], [u64], u64, u64, u64, u64, u64) -> u32>
+    @c_symbol("victory_blood_tsv2_find_u64")
+    fn find_u64() -> std.ffi.CFn<fn([u64], u64) -> u64>
+    @c_symbol("victory_blood_tsv2_sort_dedup_merge_slots")
+    fn sort_dedup_merge_slots() -> std.ffi.CFn<fn(mut [u64], u64, mut [u64], mut [u32], mut [u64], u64, u64) -> u64>
+    @c_symbol("victory_blood_tsv2_digest_slots_xxh3")
+    fn digest_slots_xxh3() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_tsv2_digest_slot32_xxh3")
+    fn digest_slot32_xxh3() -> std.ffi.CFn<fn([u8]) -> u64>
+    @c_symbol("victory_blood_tsv2_digest_slots_fast")
+    fn digest_slots_fast() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_tsv2_find_run_avx2")
+    fn find_run_avx2() -> std.ffi.CFn<fn([u64], [u64], u64, u64, u64, u64) -> u64>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_table_scan_v2_anchor")
+pub fn victory_blood_table_scan_v2_anchor() -> u64 needs { TableScanV2Syms } {
+    std.ffi.CFn.raw(TableScanV2Syms.log_overlap())
+        ^ std.ffi.CFn.raw(TableScanV2Syms.find_u64())
+        ^ std.ffi.CFn.raw(TableScanV2Syms.sort_dedup_merge_slots())
+        ^ std.ffi.CFn.raw(TableScanV2Syms.digest_slots_xxh3())
+        ^ std.ffi.CFn.raw(TableScanV2Syms.digest_slot32_xxh3())
+        ^ std.ffi.CFn.raw(TableScanV2Syms.digest_slots_fast())
+        ^ std.ffi.CFn.raw(TableScanV2Syms.find_run_avx2())
+}

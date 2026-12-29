@@ -166,12 +166,56 @@ pub(super) const FLUSH_AT: u32 = 512;
 
 pub(super) struct RunCache {
     pub(super) runs: [Run; RUNS],
+    pub(super) lo: [u64; RUNS],
+    pub(super) hi: [u64; RUNS],
+    pub(super) pub_lo: [u64; RUNS],
+    pub(super) pub_hi: [u64; RUNS],
     pub(super) len: usize,
 }
 
 impl RunCache {
     pub(super) const fn new() -> Self {
-        Self { runs: [EMPTY_RUN; RUNS], len: 0 }
+        Self {
+            runs: [EMPTY_RUN; RUNS],
+            lo: [0; RUNS],
+            hi: [0; RUNS],
+            pub_lo: [0; RUNS],
+            pub_hi: [0; RUNS],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn set(&mut self, i: usize, r: Run) {
+        self.runs[i] = r;
+        self.lo[i] = r.lo;
+        self.hi[i] = r.hi;
+        self.pub_lo[i] = r.pub_lo;
+        self.pub_hi[i] = r.pub_hi;
+    }
+
+    #[inline]
+    pub(super) fn swap(&mut self, a: usize, b: usize) {
+        self.runs.swap(a, b);
+        self.lo.swap(a, b);
+        self.hi.swap(a, b);
+        self.pub_lo.swap(a, b);
+        self.pub_hi.swap(a, b);
+    }
+
+    #[inline]
+    pub(super) fn rotate_head(&mut self, victim: usize) {
+        self.runs[..=victim].rotate_right(1);
+        self.lo[..=victim].rotate_right(1);
+        self.hi[..=victim].rotate_right(1);
+        self.pub_lo[..=victim].rotate_right(1);
+        self.pub_hi[..=victim].rotate_right(1);
+    }
+
+    #[inline]
+    pub(super) fn sync_pub(&mut self, i: usize) {
+        self.pub_lo[i] = self.runs[i].pub_lo;
+        self.pub_hi[i] = self.runs[i].pub_hi;
     }
 }
 

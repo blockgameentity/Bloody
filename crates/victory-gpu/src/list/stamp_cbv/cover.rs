@@ -20,13 +20,30 @@ pub(super) fn lookup_tagged(keys: &Keys, buf: u64, size: u32, win_gen: u64, fast
                 .then(|| victory_shader::emit::TITLE_ADDR_TAG | (buf - victory_shader::emit::TITLE_WINDOW_BASE));
             return Some((dev, tag));
         }
+        if len >= 4 && victory_blood::table_scan_v2::enabled() {
+            let mut valid = 0u64;
+            for i in 1..len {
+                if c.runs[i].keys == *keys {
+                    valid |= 1u64 << i;
+                }
+            }
+            if let Some(i) = victory_blood::table_scan_v2::find_run_avx2(&c.lo, &c.hi, valid, buf, end, len) {
+                let r = &c.runs[i];
+                let dev = r.device + (buf - r.lo);
+                let tag = (fast_on && r.pub_lo <= buf && end <= r.pub_hi && r.win_gen == win_gen)
+                    .then(|| victory_shader::emit::TITLE_ADDR_TAG | (buf - victory_shader::emit::TITLE_WINDOW_BASE));
+                c.swap(0, i);
+                return Some((dev, tag));
+            }
+            return None;
+        }
         for i in 1..len {
             let r = &c.runs[i];
             if r.lo <= buf && end <= r.hi && r.keys == *keys {
                 let dev = r.device + (buf - r.lo);
                 let tag = (fast_on && r.pub_lo <= buf && end <= r.pub_hi && r.win_gen == win_gen)
                     .then(|| victory_shader::emit::TITLE_ADDR_TAG | (buf - victory_shader::emit::TITLE_WINDOW_BASE));
-                c.runs.swap(0, i);
+                c.swap(0, i);
                 return Some((dev, tag));
             }
         }
@@ -44,7 +61,8 @@ pub(super) fn update_run_published(keys: &Keys, buf: u64, size: u32, pub_lo: u64
     RUNS_HERE.with(|cell| {
         let mut c = cell.borrow_mut();
         let len = c.len;
-        for r in &mut c.runs[..len] {
+        for idx in 0..len {
+            let r = &mut c.runs[idx];
             if r.lo <= buf && end <= r.hi && r.keys == *keys {
                 let clo = pub_lo.max(r.lo);
                 let chi = pub_hi.min(r.hi);
@@ -64,6 +82,7 @@ pub(super) fn update_run_published(keys: &Keys, buf: u64, size: u32, pub_lo: u64
                     r.pub_hi = chi;
                     r.win_gen = win_gen;
                 }
+                c.sync_pub(idx);
                 return;
             }
         }
@@ -100,10 +119,23 @@ fn run_covers_tagged(keys: &Keys, title: u64, size: u32, win_gen: u64) -> bool {
         if r0.pub_lo <= title && end <= r0.pub_hi && r0.win_gen == win_gen && r0.keys == *keys {
             return true;
         }
+        if len >= 4 && victory_blood::table_scan_v2::enabled() {
+            let mut valid = 0u64;
+            for i in 1..len {
+                if c.runs[i].win_gen == win_gen && c.runs[i].keys == *keys {
+                    valid |= 1u64 << i;
+                }
+            }
+            if let Some(i) = victory_blood::table_scan_v2::find_run_avx2(&c.pub_lo, &c.pub_hi, valid, title, end, len) {
+                c.swap(0, i);
+                return true;
+            }
+            return false;
+        }
         for i in 1..len {
             let r = &c.runs[i];
             if r.pub_lo <= title && end <= r.pub_hi && r.win_gen == win_gen && r.keys == *keys {
-                c.runs.swap(0, i);
+                c.swap(0, i);
                 return true;
             }
         }
@@ -232,21 +264,21 @@ pub(super) fn build(keys: Keys, buf: u64, size: u32, dev: u64, placed: bool, pub
                 merged.pub_lo = prev.pub_lo.min(pub_lo);
                 merged.pub_hi = prev.pub_hi.max(pub_hi);
             }
-            c.runs[at] = merged;
+            c.set(at, merged);
             if at > 0 {
-                c.runs.swap(0, at);
+                c.swap(0, at);
             }
         } else if len < RUNS {
-            c.runs[len] = entry;
+            c.set(len, entry);
             if len > 0 {
-                c.runs.swap(0, len);
+                c.swap(0, len);
             }
             c.len = len + 1;
         } else {
             // Prefer replacing a stale run from an older key generation; otherwise evict the tail.
             let victim = (0..RUNS).rev().find(|&i| c.runs[i].keys != keys).unwrap_or(RUNS - 1);
-            c.runs[victim] = entry;
-            c.runs[..=victim].rotate_right(1);
+            c.set(victim, entry);
+            c.rotate_head(victim);
         }
     });
     count(if placed { PLACED + RUN_BUILT } else { RUN_BUILT });

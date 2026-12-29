@@ -97,11 +97,28 @@ fn index(table: u64, n: usize) -> usize {
 #[inline]
 pub(super) fn digest(slot: u64) -> u64 {
     // SAFETY: a 32-byte descriptor slot of a readable table (`max_slots_at`).
-    xxhash_rust::xxh3::xxh3_64(unsafe { std::slice::from_raw_parts(slot as *const u8, 32) })
+    let bytes: &[u8; 32] = unsafe { &*(slot as *const [u8; 32]) };
+    if victory_blood::table_scan_v2::enabled() {
+        victory_blood::table_scan_v2::digest_slot32_xxh3(bytes)
+    } else {
+        xxhash_rust::xxh3::xxh3_64(bytes)
+    }
 }
 
 /// The digests of the first `len` slots of `table` (the bytes `table_shared` hashes).
 pub(super) fn digests(table: u64, len: u64) -> Vec<u64> {
+    let n = len as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    if victory_blood::table_scan_v2::enabled() {
+        let mut out = vec![0u64; n];
+        // SAFETY: `n` 32-byte descriptor slots of a readable table (`max_slots_at`).
+        let bytes = unsafe { std::slice::from_raw_parts(table as *const u8, n * 32) };
+        if victory_blood::table_scan_v2::digest_slots_xxh3(bytes, &mut out) {
+            return out;
+        }
+    }
     (0..len).map(|i| digest(table + i * 32)).collect()
 }
 

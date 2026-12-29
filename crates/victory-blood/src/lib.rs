@@ -66,6 +66,7 @@ pub mod roots_flush_v2;
 pub mod vk_replay_v2;
 pub mod barrier_v2;
 pub mod placed_fast;
+pub mod table_scan_v2;
 
 pub use tile_fast::tile_fast;
 
