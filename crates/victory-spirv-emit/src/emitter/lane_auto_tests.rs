@@ -120,6 +120,37 @@ fn the_heaviest_path_ends_at_a_back_edge() {
     // 0 -> 1 -> {2, 3} -> 4 -> {1, 5}
     let succs = vec![vec![1], vec![2, 3], vec![4], vec![4], vec![1, 5], vec![]];
     assert_eq!(heaviest_path(&succs, 0, &[0, 1, 1, 2, 0, 1]), 4);
+    // Repeated calls reuse thread-local scratch without leaking prior stamps or weights.
+    assert_eq!(heaviest_path(&succs, 1, &[9, 2, 3, 1, 5, 0]), 10);
+    assert_eq!(heaviest_path(&[vec![]], 0, &[7]), 7);
+}
+
+#[test]
+fn replay_picks_earliest_auto_switch() {
+    use super::super::lane_auto::{Replay, replay};
+    let set = |k: &str, v: Option<&str>| unsafe {
+        match v {
+            Some(v) => std::env::set_var(k, v),
+            None => std::env::remove_var(k),
+        }
+    };
+    let clear = || {
+        for k in ["VICTORY_INLOOP_RESOLVE_LCA", "VICTORY_LANE_UNIFORM", "VICTORY_LANE_FF1_REUSE"] {
+            set(k, None);
+        }
+    };
+    clear();
+    assert_eq!(replay(), Replay::None);
+    set("VICTORY_LANE_FF1_REUSE", Some("auto"));
+    assert_eq!(replay(), Replay::TailOnly);
+    assert_eq!(matched(replay), Replay::None);
+    set("VICTORY_LANE_UNIFORM", Some("auto"));
+    assert_eq!(replay(), Replay::FromLaneBatch);
+    assert_eq!(matched(replay), Replay::None);
+    set("VICTORY_INLOOP_RESOLVE_LCA", Some("auto"));
+    assert_eq!(replay(), Replay::FromInloopLca);
+    assert_eq!(matched(replay), Replay::None);
+    clear();
 }
 
 /// `0`, `1` and unset mean what they did; `auto` is on only for a program judged to have the shape.

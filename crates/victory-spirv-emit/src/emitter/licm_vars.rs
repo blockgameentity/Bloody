@@ -49,30 +49,51 @@ pub(crate) fn mode() -> Mode {
 /// The dwords of the variable state live into each block. `spans[b]` is `(first, end)` of block `b` in
 /// `body`, `succ[b]` its successors, `words` the dwords of each tracked variable (id -> dwords).
 pub(crate) fn live_in(body: &[Instruction<'_>], spans: &[(usize, usize)], succ: &[&[usize]], words: &HashMap<u32, usize>) -> Vec<usize> {
-    let index: HashMap<u32, usize> = words.keys().copied().enumerate().map(|(n, v)| (v, n)).collect();
-    let width: Vec<usize> = {
-        let mut w = vec![0; index.len()];
-        for (v, &n) in &index {
-            w[n] = words[v];
+    let n_vars = words.len();
+    if n_vars == 0 || spans.is_empty() {
+        return vec![0; spans.len()];
+    }
+    let max_id = words.keys().copied().max().unwrap_or(0) as usize;
+    let mut width: Vec<usize> = Vec::with_capacity(n_vars);
+    let dense = max_id < 4 * 1024 * 1024;
+    let mut dense_idx: Vec<u32> = if dense { vec![u32::MAX; max_id + 1] } else { Vec::new() };
+    let mut sparse_idx: victory_spirv::det::HashMap<u32, u32> =
+        if dense { victory_spirv::det::HashMap::default() } else { victory_spirv::det::HashMap::with_capacity_and_hasher(n_vars, Default::default()) };
+    for (&v, &w) in words {
+        let idx = width.len() as u32;
+        width.push(w);
+        if dense {
+            dense_idx[v as usize] = idx;
+        } else {
+            sparse_idx.insert(v, idx);
         }
-        w
+    }
+    let lookup = |id: u32| -> Option<usize> {
+        let v = if dense { dense_idx.get(id as usize).copied()? } else { sparse_idx.get(&id).copied()? };
+        (v != u32::MAX).then_some(v as usize)
     };
-    let lanes = index.len().div_ceil(64).max(1);
+    let lanes = n_vars.div_ceil(64);
     let n = spans.len();
-    // use[b]: loaded before any store in b; kill[b]: stored in b.
-    let (mut used, mut kill) = (vec![vec![0u64; lanes]; n], vec![vec![0u64; lanes]; n]);
+    // Flat 2D bitsets `[b * lanes + l]`: `used` = loaded before any store in b, `kill` = stored in b.
+    let mut used = vec![0u64; n * lanes];
+    let mut kill = vec![0u64; n * lanes];
     for (b, &(first, end)) in spans.iter().enumerate() {
+        let base = b * lanes;
         for i in &body[first..end] {
             let o = i.operands();
             if i.op == Op::Load as u32 && o.len() >= 3 {
-                if let Some(&x) = index.get(&o[2])
-                    && kill[b][x / 64] >> (x % 64) & 1 == 0 {
-                        used[b][x / 64] |= 1 << (x % 64);
+                if let Some(x) = lookup(o[2]) {
+                    let word = base + x / 64;
+                    let bit = 1u64 << (x % 64);
+                    if kill[word] & bit == 0 {
+                        used[word] |= bit;
                     }
-            } else if i.op == Op::Store as u32
-                && let Some(&x) = index.get(&o[0]) {
-                    kill[b][x / 64] |= 1 << (x % 64);
                 }
+            } else if i.op == Op::Store as u32
+                && let Some(x) = lookup(o[0])
+            {
+                kill[base + x / 64] |= 1u64 << (x % 64);
+            }
         }
     }
     let mut live = used.clone();
@@ -80,19 +101,34 @@ pub(crate) fn live_in(body: &[Instruction<'_>], spans: &[(usize, usize)], succ: 
     while changed {
         changed = false;
         for b in (0..n).rev() {
+            let base = b * lanes;
+            let sb = succ[b];
             for l in 0..lanes {
-                let out = succ[b].iter().fold(0u64, |a, &s| a | live[s][l]);
-                let v = used[b][l] | (out & !kill[b][l]);
-                if v != live[b][l] {
-                    live[b][l] = v;
+                let mut out = 0u64;
+                for &s in sb {
+                    out |= live[s * lanes + l];
+                }
+                let v = used[base + l] | (out & !kill[base + l]);
+                if v != live[base + l] {
+                    live[base + l] = v;
                     changed = true;
                 }
             }
         }
     }
-    live.iter()
-        .map(|bits| {
-            (0..width.len()).filter(|&x| bits[x / 64] >> (x % 64) & 1 == 1).map(|x| width[x]).sum()
+    (0..n)
+        .map(|b| {
+            let base = b * lanes;
+            let mut sum = 0usize;
+            for l in 0..lanes {
+                let mut bits = live[base + l];
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    sum += width[l * 64 + tz];
+                    bits &= bits - 1;
+                }
+            }
+            sum
         })
         .collect()
 }

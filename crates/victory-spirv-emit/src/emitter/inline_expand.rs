@@ -7,10 +7,11 @@
 //! they call inside loops) removes every `OpFunctionCall` from loops and exposes their bodies and
 //! local `OpVariable`s to [`super::reg_opt`] and driver load scheduling.
 
-use std::collections::{HashMap, HashSet};
-
+use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::enums::function_control::{DONT_INLINE, INLINE};
 use victory_spirv::opt::{defined_id_index, rewrite_uses};
+
+use super::inline_loops::{DenseU32, ModuleInsts};
 
 const OP_NAME: u32 = 5;
 const OP_ENTRY_POINT: u32 = 15;
@@ -23,10 +24,8 @@ const OP_DECORATE: u32 = 71;
 const OP_DECORATE_ID: u32 = 332;
 const OP_PHI: u32 = 245;
 const OP_LOOP_MERGE: u32 = 246;
-const OP_SELECTION_MERGE: u32 = 247;
 const OP_LABEL: u32 = 248;
 const OP_BRANCH: u32 = 249;
-const OP_BRANCH_CONDITIONAL: u32 = 250;
 const OP_RETURN: u32 = 253;
 const OP_RETURN_VALUE: u32 = 254;
 const FUNCTION_CLASS: u32 = 7;
@@ -51,69 +50,24 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 }
 
 struct Func {
+    id: u32,
     first: usize,
     end: usize,
     control: u32,
 }
 
-#[derive(Clone)]
-struct ModuleInsts {
-    words: Vec<u32>,
-    at: Vec<usize>,
-}
-
-impl ModuleInsts {
-    fn parse(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() % 4 != 0 || bytes.len() < 20 {
-            return None;
-        }
-        let words: Vec<u32> = bytes
-            .as_chunks::<4>().0.iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-        let mut at = Vec::with_capacity(words.len() / 3);
-        let mut p = 5;
-        while p < words.len() {
-            let n = (words[p] >> 16) as usize;
-            if n == 0 || p + n > words.len() {
-                return None;
-            }
-            at.push(p);
-            p += n;
-        }
-        Some(Self { words, at })
-    }
-
-    fn op(&self, i: usize) -> u32 {
-        self.words[self.at[i]] & 0xffff
-    }
-
-    fn ops(&self, i: usize) -> &[u32] {
-        let end = self.at.get(i + 1).copied().unwrap_or(self.words.len());
-        &self.words[self.at[i] + 1..end]
-    }
-
-    fn raw(&self, i: usize) -> &[u32] {
-        let end = self.at.get(i + 1).copied().unwrap_or(self.words.len());
-        &self.words[self.at[i]..end]
-    }
-
-    fn bytes(&self) -> Vec<u8> {
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
-    }
-}
-
 /// Checks that `func` has supported instructions, Function-class locals only, and a single
-/// `OpReturn`/`OpReturnValue` terminator at its last block, returning `(multi_block, params, vars, ret_val)`.
-fn inspect_callee(m: &ModuleInsts, f: &Func) -> Option<(bool, usize)> {
+/// `OpReturn`/`OpReturnValue` terminator at its last block, returning `multi_block`.
+fn inspect_callee(m: &ModuleInsts, f: &Func, scratch: &mut Vec<u32>) -> Option<bool> {
     let mut labels = 0usize;
     let mut ends = 0usize;
     for i in f.first + 1..f.end - 1 {
         let op = m.op(i);
         defined_id_index(op as u16)?;
         let ops = m.ops(i);
-        let mut test = ops.to_vec();
-        if !rewrite_uses(op as u16, &mut test, |id| id) {
+        scratch.clear();
+        scratch.extend_from_slice(ops);
+        if !rewrite_uses(op as u16, scratch, |id| id) {
             return None;
         }
         if op == OP_LABEL {
@@ -125,16 +79,6 @@ fn inspect_callee(m: &ModuleInsts, f: &Func) -> Option<(bool, usize)> {
             if i + 2 != f.end {
                 return None;
             }
-        } else if !matches!(
-            op,
-            OP_FUNCTION_PARAMETER
-                | OP_LOOP_MERGE
-                | OP_SELECTION_MERGE
-                | OP_BRANCH
-                | OP_BRANCH_CONDITIONAL
-                | OP_PHI
-        ) {
-            // Non-terminator ok; any unknown terminator in earlier blocks would break structured CFG.
         }
         if labels == 1 && op == OP_PHI {
             return None;
@@ -143,57 +87,36 @@ fn inspect_callee(m: &ModuleInsts, f: &Func) -> Option<(bool, usize)> {
     if ends != 1 || labels == 0 {
         return None;
     }
-    Some((labels > 1, labels))
+    Some(labels > 1)
 }
 
-fn find_loop_spans(m: &ModuleInsts, main: &Func) -> Vec<(usize, usize)> {
-    let mut label_at: HashMap<u32, usize> = HashMap::new();
-    for i in main.first..main.end {
-        if m.op(i) == OP_LABEL {
-            label_at.insert(m.ops(i)[0], i);
-        }
-    }
-    let mut spans = Vec::new();
-    let mut header = main.first;
-    for i in main.first..main.end {
-        match m.op(i) {
-            OP_LABEL => header = i,
-            OP_LOOP_MERGE => {
-                if let Some(&merge_idx) = label_at.get(&m.ops(i)[0]).filter(|&&idx| idx > header) {
-                    spans.push((header, merge_idx));
-                }
-            }
-            _ => {}
-        }
-    }
-    spans
-}
-
-fn collect_functions(m: &ModuleInsts) -> Option<(u32, HashMap<u32, Func>, Vec<u32>)> {
-    let mut funcs = HashMap::new();
-    let mut order = Vec::new();
+fn collect_functions(m: &ModuleInsts) -> Option<(usize, HashMap<u32, usize>, Vec<Func>)> {
+    let mut func_idx = HashMap::default();
+    let mut funcs = Vec::new();
     let mut entry = None;
     let mut open: Option<(u32, usize, u32)> = None;
     for i in 0..m.at.len() {
         match m.op(i) {
             OP_ENTRY_POINT if entry.is_none() => entry = Some(m.ops(i)[1]),
             OP_FUNCTION => {
-                let id = m.ops(i)[1];
-                open = Some((id, i, m.ops(i)[2]));
-                order.push(id);
+                let ops = m.ops(i);
+                open = Some((ops[1], i, ops[2]));
             }
             OP_FUNCTION_END => {
                 let (id, first, control) = open.take()?;
-                funcs.insert(id, Func { first, end: i + 1, control });
+                func_idx.insert(id, funcs.len());
+                funcs.push(Func { id, first, end: i + 1, control });
             }
             _ => {}
         }
     }
-    Some((entry?, funcs, order))
+    let &entry_idx = func_idx.get(&entry?)?;
+    Some((entry_idx, func_idx, funcs))
 }
 
-fn resolve_id(map: &HashMap<u32, u32>, mut id: u32) -> u32 {
-    while let Some(&next) = map.get(&id) {
+#[inline]
+fn resolve_id(map: &DenseU32, mut id: u32) -> u32 {
+    while let Some(next) = map.get(id) {
         if next == id {
             break;
         }
@@ -202,40 +125,75 @@ fn resolve_id(map: &HashMap<u32, u32>, mut id: u32) -> u32 {
     id
 }
 
+#[inline]
 fn emit_inst(out: &mut Vec<u32>, op: u32, operands: &[u32]) {
     out.push(((operands.len() as u32 + 1) << 16) | op);
     out.extend_from_slice(operands);
 }
 
 /// Runs one expansion pass over all loop calls in the entry point whose callee is `Inline`.
-fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> {
-    let m = ModuleInsts::parse(bytes)?;
-    let (entry, funcs, fn_order) = collect_functions(&m)?;
-    let main = funcs.get(&entry)?;
-    let spans = find_loop_spans(&m, main);
-    if spans.is_empty() {
+fn expand_once(m: &ModuleInsts, pinned: &HashSet<u32>) -> Option<(ModuleInsts, usize)> {
+    let orig_bound = m.words[3] as usize;
+    let (entry_idx, func_idx, funcs) = collect_functions(m)?;
+    let main = &funcs[entry_idx];
+    let main_len = main.end - main.first;
+
+    // Build loop coverage using O(main_len) difference array.
+    let mut label_at: HashMap<u32, usize> = HashMap::default();
+    for i in main.first..main.end {
+        if m.op(i) == OP_LABEL {
+            label_at.insert(m.ops(i)[0], i);
+        }
+    }
+    let mut diff = vec![0i32; main_len + 1];
+    let mut header = main.first;
+    let mut has_loop = false;
+    for i in main.first..main.end {
+        match m.op(i) {
+            OP_LABEL => header = i,
+            OP_LOOP_MERGE => {
+                if let Some(&m_idx) = label_at.get(&m.ops(i)[0]).filter(|&&idx| idx > header) {
+                    diff[header - main.first] += 1;
+                    diff[m_idx - main.first] -= 1;
+                    has_loop = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_loop {
         return None;
     }
-    let in_loop = |i: usize| spans.iter().any(|&(h, end)| h <= i && i < end);
 
-    let mut expandable: HashMap<u32, bool> = HashMap::new();
-    for (&fid, func) in &funcs {
-        if fid == entry
+    let mut expandable = vec![-1i8; funcs.len()]; // -1 = no, 0 = single-block, 1 = multi-block
+    let mut scratch = Vec::with_capacity(16);
+    for (fi, func) in funcs.iter().enumerate() {
+        if fi == entry_idx
             || (func.control & INLINE) == 0
             || (func.control & DONT_INLINE) != 0
-            || pinned.contains(&fid)
+            || pinned.contains(&func.id)
         {
             continue;
         }
-        if let Some((multi_block, _)) = inspect_callee(&m, func) {
-            expandable.insert(fid, multi_block);
+        if let Some(multi) = inspect_callee(m, func, &mut scratch) {
+            expandable[fi] = i8::from(multi);
         }
     }
 
-    let sites: HashSet<usize> = (main.first..main.end)
-        .filter(|&i| m.op(i) == OP_FUNCTION_CALL && in_loop(i) && expandable.contains_key(&m.ops(i)[2]))
-        .collect();
-    if sites.is_empty() {
+    let mut is_site = vec![false; main_len];
+    let mut site_count = 0usize;
+    let mut depth = 0i32;
+    for i in main.first..main.end {
+        depth += diff[i - main.first];
+        if depth > 0
+            && m.op(i) == OP_FUNCTION_CALL
+            && func_idx.get(&m.ops(i)[2]).is_some_and(|&fi| expandable[fi] >= 0)
+        {
+            is_site[i - main.first] = true;
+            site_count += 1;
+        }
+    }
+    if site_count == 0 {
         return None;
     }
 
@@ -246,8 +204,8 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
         id
     };
 
-    // Index OpDecorate / OpDecorateId for copying onto cloned instructions.
-    let mut target_decos: HashMap<u32, Vec<usize>> = HashMap::new();
+    // Index OpDecorate / OpDecorateId for copying onto cloned instructions (sparse: few targets).
+    let mut target_decos: HashMap<u32, Vec<usize>> = HashMap::default();
     for i in 0..m.at.len() {
         if matches!(m.op(i), OP_DECORATE | OP_DECORATE_ID)
             && let Some(&target) = m.ops(i).first()
@@ -258,12 +216,17 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
 
     let mut hoisted_vars: Vec<u32> = Vec::new();
     let mut new_decos: Vec<u32> = Vec::new();
-    let mut value_remap: HashMap<u32, u32> = HashMap::new();
-    let mut dead_call_results: HashSet<u32> = HashSet::new();
-    let mut exit_label_map: HashMap<u32, u32> = HashMap::new();
-    let mut main_body: Vec<u32> = Vec::new();
+    let mut value_remap = DenseU32::new(orig_bound, 0);
+    let mut has_value_remap = false;
+    let mut dead_call_results: HashSet<u32> = HashSet::default();
+    let mut exit_label_map: HashMap<u32, u32> = HashMap::default();
+    let mut remap = DenseU32::new(orig_bound, 0);
+    let mut remap_dirty: Vec<u32> = Vec::new();
+    let mut inst_buf: Vec<u32> = Vec::with_capacity(16);
+    let mut main_body: Vec<u32> = Vec::with_capacity(
+        m.at.get(main.end).copied().unwrap_or(m.words.len()) - m.at[main.first],
+    );
 
-    // Split main into header (`OpFunction`..entry `OpVariable`s) and basic blocks.
     let mut cur_i = main.first;
     while cur_i < main.end && matches!(m.op(cur_i), OP_FUNCTION | OP_FUNCTION_PARAMETER) {
         main_body.extend_from_slice(m.raw(cur_i));
@@ -272,7 +235,6 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
     if cur_i >= main.end || m.op(cur_i) != OP_LABEL {
         return None;
     }
-    // Emit entry label and existing entry Function variables, reserving a placeholder for hoisted_vars.
     main_body.extend_from_slice(m.raw(cur_i));
     cur_i += 1;
     while cur_i < main.end && m.op(cur_i) == OP_VARIABLE {
@@ -280,7 +242,6 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
         cur_i += 1;
     }
     let vars_insert_at = main_body.len();
-    // Emit the rest of the entry block cleanly (note: entry block has no loop calls, spans start at OpLabel).
     let mut first_block = true;
     while cur_i < main.end - 1 {
         let blk_start = if first_block {
@@ -300,29 +261,37 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
         }
         cur_i = blk_end;
 
-        let blk_sites: Vec<usize> = (blk_start..blk_end).filter(|i| sites.contains(i)).collect();
-        if blk_sites.is_empty() {
-            for k in blk_start..blk_end {
-                main_body.extend_from_slice(m.raw(k));
+        let mut has_site = false;
+        let mut has_multi = false;
+        let mut loop_merge_at = None;
+        for k in blk_start..blk_end {
+            let op = m.op(k);
+            if op == OP_LOOP_MERGE && loop_merge_at.is_none() {
+                loop_merge_at = Some(k);
             }
+            if is_site[k - main.first] {
+                has_site = true;
+                if let Some(&fi) = func_idx.get(&m.ops(k)[2])
+                    && expandable[fi] == 1
+                {
+                    has_multi = true;
+                }
+            }
+        }
+        if !has_site {
+            let w_start = m.at[blk_start];
+            let w_end = m.at.get(blk_end).copied().unwrap_or(m.words.len());
+            main_body.extend_from_slice(&m.words[w_start..w_end]);
             continue;
         }
 
-        let orig_lbl = if m.op(blk_start) == OP_LABEL {
-            Some(m.ops(blk_start)[0])
-        } else {
-            None
-        };
-        let has_multi = blk_sites.iter().any(|&s| expandable[&m.ops(s)[2]]);
-        let loop_merge_at = (blk_start..blk_end).find(|&k| m.op(k) == OP_LOOP_MERGE);
+        let orig_lbl = (m.op(blk_start) == OP_LABEL).then(|| m.ops(blk_start)[0]);
         let mut cur_lbl = orig_lbl.unwrap_or(0);
         let mut pos = blk_start;
 
-        // If a multi-block call sits inside a loop header, keep Phis + OpLoopMerge in the header
-        // and branch to a fresh body label where multi-block expansion is legal.
         if has_multi
             && let Some(lm_idx) = loop_merge_at
-            && let Some(_hdr_lbl) = orig_lbl
+            && orig_lbl.is_some()
         {
             main_body.extend_from_slice(m.raw(blk_start));
             pos = blk_start + 1;
@@ -341,49 +310,58 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
             if Some(k) == loop_merge_at && has_multi {
                 continue;
             }
-            if !sites.contains(&k) {
+            if !is_site[k - main.first] {
                 main_body.extend_from_slice(m.raw(k));
                 continue;
             }
             let call_ops = m.ops(k);
             let call_res = call_ops[1];
-            let callee_id = call_ops[2];
+            let &fi = func_idx.get(&call_ops[2])?;
             let args = &call_ops[3..];
-            let callee = &funcs[&callee_id];
-            let multi = expandable[&callee_id];
+            let callee = &funcs[fi];
+            let multi = expandable[fi] == 1;
 
-            let mut remap: HashMap<u32, u32> = HashMap::new();
+            for id in remap_dirty.drain(..) {
+                remap.clear_key(id);
+            }
             let mut param_idx = 0usize;
             for ci in callee.first + 1..callee.end - 1 {
                 let cop = m.op(ci);
                 if cop == OP_FUNCTION_PARAMETER {
-                    let arg = resolve_id(&value_remap, *args.get(param_idx)?);
-                    remap.insert(m.ops(ci)[1], arg);
+                    let arg = if has_value_remap {
+                        resolve_id(&value_remap, *args.get(param_idx)?)
+                    } else {
+                        *args.get(param_idx)?
+                    };
+                    let pid = m.ops(ci)[1];
+                    remap.insert(pid, arg);
+                    remap_dirty.push(pid);
                     param_idx += 1;
                 } else if let Some(Some(idx)) = defined_id_index(cop as u16) {
                     let cid = m.ops(ci)[idx];
                     let fresh = new_id();
                     remap.insert(cid, fresh);
+                    remap_dirty.push(cid);
                     if let Some(dlist) = target_decos.get(&cid) {
                         for &di in dlist {
-                            let mut inst = m.raw(di).to_vec();
-                            inst[1] = fresh;
-                            new_decos.extend_from_slice(&inst);
+                            inst_buf.clear();
+                            inst_buf.extend_from_slice(m.raw(di));
+                            inst_buf[1] = fresh;
+                            new_decos.extend_from_slice(&inst_buf);
                         }
                     }
                 }
             }
 
-            // Determine callee entry label (first OpLabel) and continuation label if multi-block.
             let mut callee_entry_lbl = None;
             for ci in callee.first + 1..callee.end - 1 {
                 if m.op(ci) == OP_LABEL {
-                    callee_entry_lbl = Some(remap[&m.ops(ci)[0]]);
+                    callee_entry_lbl = remap.get(m.ops(ci)[0]);
                     break;
                 }
             }
             let callee_entry_lbl = callee_entry_lbl?;
-            let cont_lbl = if multi { Some(new_id()) } else { None };
+            let cont_lbl = multi.then(&mut new_id);
             if multi {
                 emit_inst(&mut main_body, OP_BRANCH, &[callee_entry_lbl]);
             }
@@ -394,15 +372,14 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
                 if cop == OP_FUNCTION_PARAMETER {
                     continue;
                 }
-                let mut words = m.raw(ci).to_vec();
+                inst_buf.clear();
+                inst_buf.extend_from_slice(m.raw(ci));
                 if let Some(Some(idx)) = defined_id_index(cop as u16) {
-                    words[1 + idx] = remap[&words[1 + idx]];
+                    inst_buf[1 + idx] = remap.get(inst_buf[1 + idx])?;
                 }
-                rewrite_uses(cop as u16, &mut words[1..], |id| {
-                    remap.get(&id).copied().unwrap_or(id)
-                });
+                rewrite_uses(cop as u16, &mut inst_buf[1..], |id| remap.get(id).unwrap_or(id));
                 if cop == OP_VARIABLE {
-                    hoisted_vars.extend_from_slice(&words);
+                    hoisted_vars.extend_from_slice(&inst_buf);
                     continue;
                 }
                 if cop == OP_LABEL && !multi && !skipped_entry_label {
@@ -411,8 +388,8 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
                 }
                 if matches!(cop, OP_RETURN | OP_RETURN_VALUE) {
                     if cop == OP_RETURN_VALUE {
-                        let ret_val = words[1];
-                        value_remap.insert(call_res, ret_val);
+                        value_remap.insert(call_res, inst_buf[1]);
+                        has_value_remap = true;
                     }
                     dead_call_results.insert(call_res);
                     if let Some(clbl) = cont_lbl {
@@ -420,7 +397,7 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
                     }
                     continue;
                 }
-                main_body.extend_from_slice(&words);
+                main_body.extend_from_slice(&inst_buf);
             }
 
             if let Some(clbl) = cont_lbl {
@@ -435,37 +412,39 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
             exit_label_map.insert(orig, cur_lbl);
         }
     }
-    main_body.extend_from_slice(m.raw(main.end - 1)); // OpFunctionEnd
+    main_body.extend_from_slice(m.raw(main.end - 1));
 
-    // Splice hoisted Function OpVariables into main's entry block and rewrite main's uses & OpPhis.
     let mut spliced = Vec::with_capacity(main_body.len() + hoisted_vars.len());
     spliced.extend_from_slice(&main_body[..vars_insert_at]);
     spliced.extend_from_slice(&hoisted_vars);
     spliced.extend_from_slice(&main_body[vars_insert_at..]);
 
-    let mut at = 0usize;
-    while at < spliced.len() {
-        let head = spliced[at];
-        let wc = (head >> 16) as usize;
-        if wc == 0 || at + wc > spliced.len() {
-            return None;
-        }
-        let op = (head & 0xffff) as u16;
-        let ops = &mut spliced[at + 1..at + wc];
-        rewrite_uses(op, ops, |id| resolve_id(&value_remap, id));
-        if u32::from(op) == OP_PHI {
-            let mut k = 3usize;
-            while k < ops.len() {
-                if let Some(&new_pred) = exit_label_map.get(&ops[k]) {
-                    ops[k] = new_pred;
-                }
-                k += 2;
+    if has_value_remap || !exit_label_map.is_empty() {
+        let mut at = 0usize;
+        while at < spliced.len() {
+            let head = spliced[at];
+            let wc = (head >> 16) as usize;
+            if wc == 0 || at + wc > spliced.len() {
+                return None;
             }
+            let op = (head & 0xffff) as u16;
+            let ops = &mut spliced[at + 1..at + wc];
+            if has_value_remap {
+                rewrite_uses(op, ops, |id| resolve_id(&value_remap, id));
+            }
+            if !exit_label_map.is_empty() && u32::from(op) == OP_PHI {
+                let mut k = 3usize;
+                while k < ops.len() {
+                    if let Some(&new_pred) = exit_label_map.get(&ops[k]) {
+                        ops[k] = new_pred;
+                    }
+                    k += 2;
+                }
+            }
+            at += wc;
         }
-        at += wc;
     }
 
-    // Reassemble the module replacing `main` and inserting new decorations.
     let note_end = (0..m.at.len())
         .take_while(|&i| m.op(i) < OP_FUNCTION)
         .filter(|&i| matches!(m.op(i), 71..=75 | 332 | 333))
@@ -505,37 +484,39 @@ fn expand_once(bytes: &[u8], pinned: &HashSet<u32>) -> Option<(Vec<u8>, usize)> 
     if note_end >= m.at.len() {
         out.extend_from_slice(&new_decos);
     }
-    let _ = fn_order;
-    let m2 = ModuleInsts { words: out, at: Vec::new() };
-    Some((m2.bytes(), sites.len()))
+    Some((ModuleInsts::from_words(out)?, site_count))
 }
 
 /// Removes non-entry `OpFunction`s unreachable from the entry point and strips their annotations.
-fn prune_dead_functions(bytes: &[u8]) -> Option<Vec<u8>> {
-    let m = ModuleInsts::parse(bytes)?;
-    let (entry, funcs, fn_order) = collect_functions(&m)?;
-    let mut live: HashSet<u32> = HashSet::new();
-    let mut work = vec![entry];
-    while let Some(fid) = work.pop() {
-        if !live.insert(fid) {
+fn prune_dead_functions(m: &ModuleInsts) -> Option<ModuleInsts> {
+    let (entry_idx, func_idx, funcs) = collect_functions(m)?;
+    let mut live = vec![false; funcs.len()];
+    let mut live_count = 0usize;
+    let mut work = vec![entry_idx];
+    while let Some(fi) = work.pop() {
+        if live[fi] {
             continue;
         }
-        let Some(f) = funcs.get(&fid) else { continue };
+        live[fi] = true;
+        live_count += 1;
+        let f = &funcs[fi];
         for i in f.first..f.end {
-            if m.op(i) == OP_FUNCTION_CALL {
-                work.push(m.ops(i)[2]);
+            if m.op(i) == OP_FUNCTION_CALL
+                && let Some(&ci) = func_idx.get(&m.ops(i)[2])
+            {
+                work.push(ci);
             }
         }
     }
-    if live.len() == fn_order.len() {
+    if live_count == funcs.len() {
         return None;
     }
-    let mut dead_ids: HashSet<u32> = HashSet::new();
-    for (&fid, f) in &funcs {
-        if live.contains(&fid) {
+    let mut dead_ids: HashSet<u32> = HashSet::default();
+    for (fi, f) in funcs.iter().enumerate() {
+        if live[fi] {
             continue;
         }
-        dead_ids.insert(fid);
+        dead_ids.insert(f.id);
         for i in f.first + 1..f.end {
             if let Some(Some(idx)) = defined_id_index(m.op(i) as u16)
                 && let Some(&id) = m.ops(i).get(idx)
@@ -550,7 +531,7 @@ fn prune_dead_functions(bytes: &[u8]) -> Option<Vec<u8>> {
     for i in 0..m.at.len() {
         let op = m.op(i);
         if op == OP_FUNCTION {
-            in_dead_fn = !live.contains(&m.ops(i)[1]);
+            in_dead_fn = func_idx.get(&m.ops(i)[1]).is_none_or(|&fi| !live[fi]);
         }
         if in_dead_fn {
             if op == OP_FUNCTION_END {
@@ -565,12 +546,12 @@ fn prune_dead_functions(bytes: &[u8]) -> Option<Vec<u8>> {
         }
         out.extend_from_slice(m.raw(i));
     }
-    Some(ModuleInsts { words: out, at: Vec::new() }.bytes())
+    ModuleInsts::from_words(out)
 }
 
 pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, usize)> {
     let pinned = super::inline_auto::pinned_ids(spirv);
-    let mut cur = spirv.to_vec();
+    let mut cur = ModuleInsts::parse(spirv)?;
     let mut total = 0usize;
     for _ in 0..MAX_PASSES {
         let Some((next, count)) = expand_once(&cur, &pinned) else { break };
@@ -583,5 +564,5 @@ pub(crate) fn run(spirv: &[u8]) -> Option<(Vec<u8>, usize)> {
     if let Some(pruned) = prune_dead_functions(&cur) {
         cur = pruned;
     }
-    Some((cur, total))
+    Some((cur.bytes(), total))
 }

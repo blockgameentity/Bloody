@@ -60,19 +60,19 @@ pub(crate) fn max_bytes() -> usize {
 /// Ids of the functions that stay `DontInline` whatever the module's size: the guard's one `ptr_check_search`
 /// (the table's binary-search loop; pinned when `VICTORY_GUARD_SPLIT_SEARCH=1` or when unset and
 /// `VICTORY_COMPUTE_OPT=1` on a compute module, unless `VICTORY_GUARD_SPLIT_SEARCH=0`). Found by `OpName`.
-pub(crate) fn pinned_ids(spirv: &[u8]) -> std::collections::HashSet<u32> {
+pub(crate) fn pinned_ids(spirv: &[u8]) -> victory_spirv::det::HashSet<u32> {
     // `VICTORY_TYPED_COLD_PIN`: the cold converting bodies of a giant compute module's typed accesses.
     pinned(spirv, super::typed_pin::applies(spirv))
 }
 
 /// [`pinned_ids`] without the typed bodies: the search loops an opt-in switch pins, which stay calls in the finished
 /// module too ([`super::call_free`]).
-pub(crate) fn pinned_by_switch(spirv: &[u8]) -> std::collections::HashSet<u32> {
+pub(crate) fn pinned_by_switch(spirv: &[u8]) -> victory_spirv::det::HashSet<u32> {
     pinned(spirv, false)
 }
 
-fn pinned(spirv: &[u8], pin_typed: bool) -> std::collections::HashSet<u32> {
-    let mut out = std::collections::HashSet::new();
+fn pinned(spirv: &[u8], pin_typed: bool) -> victory_spirv::det::HashSet<u32> {
+    let mut out = victory_spirv::det::HashSet::default();
     let pin = match std::env::var("VICTORY_GUARD_SPLIT_SEARCH").as_deref() {
         Ok("1") => true,
         Ok("0") => false,
@@ -112,7 +112,7 @@ pub(crate) fn inline_helpers(spirv: &mut [u8]) -> usize {
 }
 
 /// Rewrites every `DontInline` function of `spirv` outside `pinned` to `Inline`; answers how many.
-pub(crate) fn inline_all_but(spirv: &mut [u8], pinned: &std::collections::HashSet<u32>) -> usize {
+pub(crate) fn inline_all_but(spirv: &mut [u8], pinned: &victory_spirv::det::HashSet<u32>) -> usize {
     let mut n = 0;
     let mut at = 20; // after the header
     while at + 4 <= spirv.len() {

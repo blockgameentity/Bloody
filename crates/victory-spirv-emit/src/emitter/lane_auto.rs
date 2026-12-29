@@ -12,15 +12,35 @@
 //! `finish` (`post_licm.rs`) asks where `lane_ff1_reuse` stands, on the module it would rewrite. If the shape is there,
 //! the passes start over from the hoisted module with the switches on, as two of the three act earlier.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// Later exchanges one mask must answer. 3971f541 has four; the programs without a measured gain have one.
 pub(crate) const MIN_REUSED: usize = 3;
 
-const SWITCHES: [&str; 3] = ["VICTORY_LANE_UNIFORM", "VICTORY_INLOOP_RESOLVE_LCA", "VICTORY_LANE_FF1_REUSE"];
+/// Earliest pass in `post_licm::finish` whose behavior changes once `auto` matches.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Replay {
+    /// No `auto` switch still needs deciding (either none is `auto`, or `MATCHED` is already set).
+    None,
+    /// `VICTORY_INLOOP_RESOLVE_LCA=auto`: replay from `inloop_lca::apply`.
+    FromInloopLca,
+    /// `VICTORY_LANE_UNIFORM=auto` (without `inloop_lca=auto`): replay from early `lane_batch::apply`.
+    FromLaneBatch,
+    /// Only `VICTORY_LANE_FF1_REUSE=auto`: no pre-check pass changes, go straight to `lane_ff1_reuse`.
+    TailOnly,
+}
+
+#[derive(Default)]
+struct PathScratch {
+    best: Vec<usize>,
+    seen_stamp: Vec<u32>,
+    stamp: u32,
+    stack: Vec<(usize, usize)>,
+}
 
 thread_local! {
     static MATCHED: Cell<bool> = const { Cell::new(false) };
+    static PATH_SCRATCH: RefCell<PathScratch> = RefCell::new(PathScratch::default());
 }
 
 fn is_auto(switch: &str) -> bool {
@@ -32,9 +52,26 @@ pub(crate) fn on(switch: &str) -> bool {
     MATCHED.get() && is_auto(switch)
 }
 
+/// The earliest `post_licm::finish` point that must replay if [`holds`] returns `true`.
+pub(crate) fn replay() -> Replay {
+    if MATCHED.get() {
+        return Replay::None;
+    }
+    if is_auto("VICTORY_INLOOP_RESOLVE_LCA") {
+        Replay::FromInloopLca
+    } else if is_auto("VICTORY_LANE_UNIFORM") {
+        Replay::FromLaneBatch
+    } else if is_auto("VICTORY_LANE_FF1_REUSE") {
+        Replay::TailOnly
+    } else {
+        Replay::None
+    }
+}
+
 /// Whether the program being finished still has to be judged: some switch is `auto` and this is the first pass.
+#[cfg(test)]
 pub(crate) fn undecided() -> bool {
-    !MATCHED.get() && SWITCHES.iter().any(|s| is_auto(s))
+    replay() != Replay::None
 }
 
 /// Whether `spirv`, as it stands before `lane_ff1_reuse`, has the shape.
@@ -61,21 +98,43 @@ pub(crate) fn matched<R>(f: impl FnOnce() -> R) -> R {
 
 /// The largest sum of `weight` over one path of the graph `succs` from `from`; a back edge ends the path.
 pub(crate) fn heaviest_path(succs: &[Vec<usize>], from: usize, weight: &[usize]) -> usize {
-    let mut best = vec![0; succs.len()];
-    let mut seen = vec![false; succs.len()];
-    seen[from] = true;
-    let mut stack = vec![(from, 0)];
-    while let Some((block, next)) = stack.last_mut() {
-        let block = *block;
-        if let Some(&to) = succs[block].get(*next) {
-            *next += 1;
-            if !std::mem::replace(&mut seen[to], true) {
-                stack.push((to, 0));
-            }
-        } else {
-            best[block] = weight[block] + succs[block].iter().map(|&s| best[s]).max().unwrap_or(0);
-            stack.pop();
+    let n = succs.len();
+    PATH_SCRATCH.with(|cell| {
+        let mut s = cell.borrow_mut();
+        if s.best.len() < n {
+            s.best.resize(n, 0);
+            s.seen_stamp.resize(n, 0);
         }
-    }
-    best[from]
+        s.stamp = s.stamp.wrapping_add(1);
+        if s.stamp == 0 {
+            s.seen_stamp.fill(0);
+            s.stamp = 1;
+        }
+        let stamp = s.stamp;
+        s.best[from] = 0;
+        s.seen_stamp[from] = stamp;
+        s.stack.clear();
+        s.stack.push((from, 0));
+        while let Some((block, next)) = s.stack.last_mut() {
+            let block = *block;
+            if let Some(&to) = succs[block].get(*next) {
+                *next += 1;
+                if s.seen_stamp[to] != stamp {
+                    s.seen_stamp[to] = stamp;
+                    s.best[to] = 0;
+                    s.stack.push((to, 0));
+                }
+            } else {
+                let mut mx = 0;
+                for &succ in &succs[block] {
+                    if s.seen_stamp[succ] == stamp && s.best[succ] > mx {
+                        mx = s.best[succ];
+                    }
+                }
+                s.best[block] = weight[block] + mx;
+                s.stack.pop();
+            }
+        }
+        s.best[from]
+    })
 }

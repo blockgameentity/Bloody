@@ -18,7 +18,9 @@
 //! Only control words change (as `auto`): the module computes the same, so the only risks are the driver's
 //! compile time and register allocation, which a live A/B reads. Unset, `0` or not a number = the byte cap here.
 
-use std::collections::HashMap;
+use victory_spirv::det::HashSet;
+
+use super::inline_loops::DenseU32;
 
 const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_END: u32 = 56;
@@ -41,63 +43,104 @@ pub(crate) fn expanded(spirv: &[u8]) -> Option<usize> {
 
 /// [`expanded`] with every function counted, pinned or not (what [`super::typed_pin`] measures a module by).
 pub(crate) fn expanded_raw(spirv: &[u8]) -> Option<usize> {
-    expanded_skipping(spirv, &std::collections::HashSet::new())
+    expanded_skipping(spirv, &HashSet::default())
 }
 
-fn expanded_skipping(spirv: &[u8], skip: &std::collections::HashSet<u32>) -> Option<usize> {
-    if spirv.len() < 20 || spirv.len() % 4 != 0 {
+#[inline]
+fn read_word(spirv: &[u8], idx: usize) -> u32 {
+    let off = idx * 4;
+    u32::from_le_bytes(spirv[off..off + 4].try_into().unwrap())
+}
+
+fn expanded_skipping(spirv: &[u8], skip: &HashSet<u32>) -> Option<usize> {
+    if spirv.len() < 20 || !spirv.len().is_multiple_of(4) {
         return None;
     }
-    let w: Vec<u32> = spirv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-    // id -> (own instructions, callees)
-    let mut funcs: HashMap<u32, (usize, Vec<u32>)> = HashMap::new();
-    let (mut entry, mut cur) = (None, None::<u32>);
+    let word_len = spirv.len() / 4;
+    let bound = read_word(spirv, 3) as usize;
+    let mut fn_idx = DenseU32::new(bound, u32::MAX);
+    let mut own: Vec<usize> = Vec::new();
+    let mut calls: Vec<Vec<u32>> = Vec::new();
+    let mut skip_mask: Vec<bool> = Vec::new();
+    let (mut entry, mut cur) = (None, None::<usize>);
     let mut at = 5;
-    while at < w.len() {
-        let (n, op) = ((w[at] >> 16) as usize, w[at] & 0xffff);
-        if n == 0 || at + n > w.len() {
+    while at < word_len {
+        let head = read_word(spirv, at);
+        let (n, op) = ((head >> 16) as usize, head & 0xffff);
+        if n == 0 || at + n > word_len {
             return None;
         }
         match op {
-            OP_ENTRY_POINT => entry = w.get(at + 2).copied(),
+            OP_ENTRY_POINT => {
+                if at + 2 < word_len {
+                    entry = Some(read_word(spirv, at + 2));
+                }
+            }
             OP_FUNCTION => {
-                cur = Some(w[at + 2]);
-                funcs.entry(w[at + 2]).or_default();
+                let fid = read_word(spirv, at + 2);
+                let idx = if let Some(i) = fn_idx.get(fid) {
+                    i as usize
+                } else {
+                    let i = own.len();
+                    own.push(0);
+                    calls.push(Vec::new());
+                    skip_mask.push(skip.contains(&fid));
+                    fn_idx.insert(fid, i as u32);
+                    i
+                };
+                cur = Some(idx);
             }
             OP_FUNCTION_END => cur = None,
             _ => {
-                if let Some(f) = cur.and_then(|id| funcs.get_mut(&id)) {
+                if let Some(idx) = cur {
                     if op != OP_LABEL && op != 55 {
-                        f.0 += 1;
+                        own[idx] += 1;
                     }
                     if op == OP_FUNCTION_CALL {
-                        f.1.push(w[at + 3]);
+                        calls[idx].push(read_word(spirv, at + 3));
                     }
                 }
             }
         }
         at += n;
     }
+    let Some(entry_idx) = fn_idx.get(entry?).map(|v| v as usize) else {
+        return Some(0);
+    };
+    let call_idxs: Vec<Vec<usize>> = calls
+        .iter()
+        .map(|list| list.iter().filter_map(|&cid| fn_idx.get(cid).map(|v| v as usize)).collect())
+        .collect();
     fn walk(
-        id: u32,
-        funcs: &HashMap<u32, (usize, Vec<u32>)>,
-        skip: &std::collections::HashSet<u32>,
-        memo: &mut HashMap<u32, usize>,
+        idx: usize,
+        own: &[usize],
+        calls: &[Vec<usize>],
+        skip_mask: &[bool],
+        memo: &mut [usize],
         depth: u32,
     ) -> usize {
-        if let Some(&v) = memo.get(&id) {
-            return v;
+        if memo[idx] != usize::MAX {
+            return memo[idx];
         }
-        if depth > 0 && skip.contains(&id) {
+        if depth > 0 && skip_mask[idx] {
             return 0;
         }
-        let Some((own, calls)) = funcs.get(&id) else { return 0 };
+        let own_n = own[idx];
         // A recursive module is not valid SPIR-V; the depth bound keeps a bad one finite.
-        let total = if depth > 32 { *own } else { own + calls.iter().map(|c| walk(*c, funcs, skip, memo, depth + 1)).sum::<usize>() };
-        memo.insert(id, total);
+        let total = if depth > 32 {
+            own_n
+        } else {
+            let mut sum = own_n;
+            for &c in &calls[idx] {
+                sum += walk(c, own, calls, skip_mask, memo, depth + 1);
+            }
+            sum
+        };
+        memo[idx] = total;
         total
     }
-    Some(walk(entry?, &funcs, skip, &mut HashMap::new(), 0))
+    let mut memo = vec![usize::MAX; own.len()];
+    Some(walk(entry_idx, &own, &call_idxs, &skip_mask, &mut memo, 0))
 }
 
 /// Whether a compute module of these bytes is inlined whole under the switch: `Some(true/false)`,

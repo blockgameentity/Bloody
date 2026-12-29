@@ -39,8 +39,30 @@ pub(crate) fn finish_all(
     }
 }
 
+/// Entry point into [`finish_with`] when `lane_auto` replays from the earliest affected pass.
+#[derive(Clone, Copy)]
+enum Resume {
+    Full,
+    FromInloopLca(bool),
+    FromLaneBatch,
+    Tail,
+}
+
 /// The passes after the hoist; `hoisted`: the hoist ran, so the lane-condition pass runs again.
 fn finish(
+    stage: Stage,
+    program: &Program,
+    spirv: Vec<u8>,
+    roles: &Roles,
+    protected: &victory_spirv::det::HashSet<u32>,
+    interlock: bool,
+    hoisted: bool,
+) -> Vec<u8> {
+    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, Resume::Full)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_with(
     stage: Stage,
     program: &Program,
     mut spirv: Vec<u8>,
@@ -48,51 +70,79 @@ fn finish(
     protected: &victory_spirv::det::HashSet<u32>,
     interlock: bool,
     hoisted: bool,
+    resume: Resume,
 ) -> Vec<u8> {
-    let start = super::lane_auto::undecided().then(|| spirv.clone());
-    if hoisted {
-        super::compute_opt::apply_lca(stage, &mut spirv, roles);
-    }
-    super::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
-    super::typed_once::apply(&mut spirv, roles);
-    super::typed_zero_st::apply(&mut spirv);
-    if super::dead_calls::enabled() {
-        spirv = super::dead_calls::run(spirv);
-    }
-    super::resolve_hoist::hoist_root_reach(&mut spirv, roles);
-    let above_cap = super::inline_auto::apply(stage, &mut spirv);
-    super::inloop_lca::apply(stage, &mut spirv, roles);
-    super::inline_loops::apply(&mut spirv, above_cap);
-    if stage != Stage::Mesh {
-        super::inline_expand::apply(&mut spirv);
-    }
-    if super::lane_uniform::enabled() || super::wave_barrier_opt::enabled() {
-        super::lane_batch::apply(&mut spirv);
-    }
-    super::reg_opt::apply(&mut spirv);
-    super::const_branches::settle(&mut spirv);
-    super::mem2reg::apply(&mut spirv);
-    if super::image_query_cse::enabled() {
-        spirv = super::image_query_cse::run(spirv);
-    }
-    if super::gvn::late_enabled() {
-        spirv = super::gvn::run(spirv, roles);
-    }
-    super::compute_opt::apply_post(stage, &mut spirv);
-    super::compute_opt::apply_speculate(stage, &mut spirv, roles);
-    super::licm_cluster::apply(stage, &mut spirv, roles);
-    super::compute_opt::apply_calls(stage, &mut spirv, roles);
-    if super::dead_calls::fold_all()
-        && let Some(folded) = super::dead_branches::fold(&spirv)
-    {
-        spirv = folded;
-    }
-    super::guard_coalesce::apply(&mut spirv);
-    super::finite_flow_spv::apply(&mut spirv);
-    if let Some(start) = start
-        && super::lane_auto::holds(&spirv)
-    {
-        return super::lane_auto::matched(|| finish(stage, program, start, roles, protected, interlock, hoisted));
+    use super::lane_auto::Replay;
+    let replay = if matches!(resume, Resume::Full) { super::lane_auto::replay() } else { Replay::None };
+    let mut checkpoint_inloop: Option<(Vec<u8>, bool)> = None;
+    let mut checkpoint_batch: Option<Vec<u8>> = None;
+    if !matches!(resume, Resume::Tail) {
+        let mut above_cap = match resume {
+            Resume::FromInloopLca(cap) => cap,
+            _ => false,
+        };
+        if matches!(resume, Resume::Full) {
+            if hoisted {
+                super::compute_opt::apply_lca(stage, &mut spirv, roles);
+            }
+            super::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
+            super::typed_once::apply(&mut spirv, roles);
+            super::typed_zero_st::apply(&mut spirv);
+            if super::dead_calls::enabled() {
+                spirv = super::dead_calls::run(spirv);
+            }
+            super::resolve_hoist::hoist_root_reach(&mut spirv, roles);
+            above_cap = super::inline_auto::apply(stage, &mut spirv);
+        }
+        if matches!(resume, Resume::Full | Resume::FromInloopLca(_)) {
+            if replay == Replay::FromInloopLca {
+                checkpoint_inloop = Some((spirv.clone(), above_cap));
+            }
+            super::inloop_lca::apply(stage, &mut spirv, roles);
+            super::inline_loops::apply(&mut spirv, above_cap);
+            if stage != Stage::Mesh {
+                super::inline_expand::apply(&mut spirv);
+            }
+        }
+        if replay == Replay::FromLaneBatch {
+            checkpoint_batch = Some(spirv.clone());
+        }
+        if super::lane_uniform::enabled() || super::wave_barrier_opt::enabled() {
+            super::lane_batch::apply(&mut spirv);
+        }
+        super::reg_opt::apply(&mut spirv);
+        super::const_branches::settle(&mut spirv);
+        super::mem2reg::apply(&mut spirv);
+        if super::image_query_cse::enabled() {
+            spirv = super::image_query_cse::run(spirv);
+        }
+        if super::gvn::late_enabled() {
+            spirv = super::gvn::run(spirv, roles);
+        }
+        super::compute_opt::apply_post(stage, &mut spirv);
+        super::compute_opt::apply_speculate(stage, &mut spirv, roles);
+        super::licm_cluster::apply(stage, &mut spirv, roles);
+        super::compute_opt::apply_calls(stage, &mut spirv, roles);
+        if super::dead_calls::fold_all()
+            && let Some(folded) = super::dead_branches::fold(&spirv)
+        {
+            spirv = folded;
+        }
+        super::guard_coalesce::apply(&mut spirv);
+        super::finite_flow_spv::apply(&mut spirv);
+        if replay != Replay::None && super::lane_auto::holds(&spirv) {
+            return super::lane_auto::matched(|| match (checkpoint_inloop, checkpoint_batch) {
+                (Some((saved, cap)), _) => {
+                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, Resume::FromInloopLca(cap))
+                }
+                (_, Some(saved)) => {
+                    finish_with(stage, program, saved, roles, protected, interlock, hoisted, Resume::FromLaneBatch)
+                }
+                (None, None) => {
+                    finish_with(stage, program, spirv, roles, protected, interlock, hoisted, Resume::Tail)
+                }
+            });
+        }
     }
     super::lane_ff1_reuse::apply(&mut spirv);
     super::lane_batch::apply(&mut spirv);
