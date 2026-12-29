@@ -24,12 +24,20 @@ pub(super) struct Shard {
     pub(super) map: Mutex<Option<Map>>,
     /// Entries in `map`, stored under its lock (for the counters).
     pub(super) len: AtomicU32,
+    /// Hooked (`fill_gen != 0`) entries in `map`, stored under its lock so hooked
+    /// `miss_new` probes skip cold `seen[bucket]` cache lines when zero.
+    hooked_len: AtomicU32,
     /// Tables in `map` per bucket (at most [`MAP_MOST`], so it cannot wrap).
     seen: [AtomicU16; 1 << BUCKETS_LOG2],
 }
 
 pub(super) static SHARDS: [Shard; MAP_SHARDS] = [const {
-    Shard { map: Mutex::new(None), len: AtomicU32::new(0), seen: [const { AtomicU16::new(0) }; 1 << BUCKETS_LOG2] }
+    Shard {
+        map: Mutex::new(None),
+        len: AtomicU32::new(0),
+        hooked_len: AtomicU32::new(0),
+        seen: [const { AtomicU16::new(0) }; 1 << BUCKETS_LOG2],
+    }
 }; MAP_SHARDS];
 
 pub(super) fn shard(table: u64) -> usize {
@@ -46,6 +54,22 @@ fn bucket(table: u64) -> usize {
 pub(super) fn maybe(table: u64) -> Option<&'static Shard> {
     let s = &SHARDS[shard(table)];
     (s.seen[bucket(table)].load(Relaxed) != 0).then_some(s)
+}
+
+/// Like [`maybe`], but skips the cold `seen[bucket]` load when the shard holds no hooked (`fill_gen != 0`) entry.
+#[inline]
+pub(super) fn maybe_hooked(table: u64) -> Option<&'static Shard> {
+    let s = &SHARDS[shard(table)];
+    if s.hooked_len.load(Relaxed) == 0 {
+        return None;
+    }
+    (s.seen[bucket(table)].load(Relaxed) != 0).then_some(s)
+}
+
+/// Adds `d` to `hooked_len`. The caller holds the shard's lock, the only writer.
+fn hooked_delta(s: &Shard, d: i32) {
+    let cur = s.hooked_len.load(Relaxed);
+    s.hooked_len.store(cur.wrapping_add_signed(d), Relaxed);
 }
 
 /// Adds `d` to the count of `table`'s bucket. The caller holds the shard's lock, the only writer.
@@ -69,9 +93,22 @@ pub(super) fn insert(table: u64, value: (Entry, u64)) -> bool {
     if full {
         m.clear();
         forget_all(s);
+        s.hooked_len.store(0, Relaxed);
     }
-    if m.insert(table, value).is_none() {
-        count(s, table, 1);
+    let new_hooked = value.1 != 0;
+    match m.insert(table, value) {
+        None => {
+            count(s, table, 1);
+            if new_hooked {
+                hooked_delta(s, 1);
+            }
+        }
+        Some((_, old_fg)) => {
+            let old_hooked = old_fg != 0;
+            if new_hooked != old_hooked {
+                hooked_delta(s, if new_hooked { 1 } else { -1 });
+            }
+        }
     }
     s.len.store(m.len() as u32, Relaxed);
     full
@@ -81,8 +118,11 @@ pub(super) fn remove(table: u64) {
     let Some(s) = maybe(table) else { return };
     let mut g = s.map.lock();
     let Some(m) = g.as_mut() else { return };
-    if m.remove(&table).is_some() {
+    if let Some((_, old_fg)) = m.remove(&table) {
         count(s, table, -1);
+        if old_fg != 0 {
+            hooked_delta(s, -1);
+        }
         s.len.store(m.len() as u32, Relaxed);
     }
 }
@@ -95,5 +135,6 @@ pub(super) fn clear() {
         *g = None;
         forget_all(s);
         s.len.store(0, Relaxed);
+        s.hooked_len.store(0, Relaxed);
     }
 }

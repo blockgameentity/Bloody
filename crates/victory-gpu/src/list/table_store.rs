@@ -288,6 +288,12 @@ pub(super) fn recent_on() -> bool {
 /// The entry of `table`, whose fill record says `fill` (`None` = the hook knows nothing of it) in frame `frame`.
 #[inline]
 pub(super) fn find(table: u64, fill: Option<u64>, frame: u64) -> Found {
+    find_with_gate(table, fill, frame, false)
+}
+
+/// Like [`find`], skipping cold `maps::seen` loads on hooked misses when `hooked_gate` is set and the shard holds no hooked map entry.
+#[inline]
+pub(super) fn find_with_gate(table: u64, fill: Option<u64>, frame: u64, hooked_gate: bool) -> Found {
     if let Some(fill) = fill
         && recent_on()
     {
@@ -296,7 +302,7 @@ pub(super) fn find(table: u64, fill: Option<u64>, frame: u64) -> Found {
             recent::Got::Refilled => Found::Refilled,
             recent::Got::Absent => Found::Absent,
         };
-        return get_in_maps(table).map_or(miss, |(e, fg, home)| Found::Entry(e, fg, home));
+        return get_in_maps(table, hooked_gate).map_or(miss, |(e, fg, home)| Found::Entry(e, fg, home));
     }
     get_with_fill_big(table).map_or(Found::Absent, |(e, fg, home)| Found::Entry(e, fg, home))
 }
@@ -317,12 +323,8 @@ fn get_slot(arr: &[Slot], table: u64, tagged: bool) -> Option<(Entry, u64, Home)
             let meta = s.meta.load(Relaxed);
             let n = ((meta >> 32) as usize).min(INLINE_TEX);
             let mut e = Entry {
-                hash: s.hash.load(Relaxed),
-                len: meta as u16,
-                max: (meta >> 16) as u16,
-                meaning_gen: s.meaning_gen.load(Relaxed),
-                frame: s.frame.load(Relaxed),
-                tex: Default::default(),
+                hash: s.hash.load(Relaxed), len: meta as u16, max: (meta >> 16) as u16,
+                meaning_gen: s.meaning_gen.load(Relaxed), frame: s.frame.load(Relaxed), tex: Default::default(),
             };
             for k in 0..n {
                 let v = s.tex[2 * k + 1].load(Relaxed);
@@ -348,30 +350,17 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
 
 /// The entry of `table` in the map shards.
 #[inline]
-fn get_in_maps(table: u64) -> Option<(Entry, u64, Home)> {
-    if let Some(shard) = maps::maybe(table) {
-        let found = shard.map.lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| {
-            let mut tex = super::table_shared::take_tex_buf(e.tex.len());
-            tex.extend_from_slice(&e.tex);
-            (
-                Entry {
-                    hash: e.hash,
-                    len: e.len,
-                    max: e.max,
-                    meaning_gen: e.meaning_gen,
-                    frame: e.frame,
-                    tex,
-                },
-                *fg,
-                Home::Map,
-            )
-        });
-        if found.is_some() {
-            MAP_HITS.add(1);
-            return found;
-        }
+fn get_in_maps(table: u64, hooked_only: bool) -> Option<(Entry, u64, Home)> {
+    let shard = if hooked_only { maps::maybe_hooked(table) } else { maps::maybe(table) }?;
+    let found = shard.map.lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| {
+        let mut tex = super::table_shared::take_tex_buf(e.tex.len());
+        tex.extend_from_slice(&e.tex);
+        (Entry { hash: e.hash, len: e.len, max: e.max, meaning_gen: e.meaning_gen, frame: e.frame, tex }, *fg, Home::Map)
+    });
+    if found.is_some() {
+        MAP_HITS.add(1);
     }
-    None
+    found
 }
 
 /// The entry and `fill_gen` of `table` in the big array or the maps, if read whole.
@@ -379,7 +368,7 @@ fn get_with_fill_big(table: u64) -> Option<(Entry, u64, Home)> {
     if let found @ Some(_) = get_slot(slots(), table, tagged()) {
         return found;
     }
-    if let found @ Some(_) = get_in_maps(table) {
+    if let found @ Some(_) = get_in_maps(table, false) {
         return found;
     }
     if let Some(g) = ghost()
@@ -448,6 +437,12 @@ fn remove_slot(arr: &[Slot], i: usize, s1: u32, tagged: bool) {
         }
         s.unlock(s1);
     }
+}
+
+/// Zero-copy insert into [`recent`] directly from a `Tex` slice (`tex.len() <= INLINE_TEX`).
+#[inline]
+pub(super) fn try_put_recent_slice(table: u64, len: u16, meaning_gen: u64, frame: u64, tex: &[Tex], fill_gen: u64) -> bool {
+    fill_gen != 0 && recent_on() && recent::array().put_slice(table, len, meaning_gen, frame, tex, fill_gen)
 }
 
 /// Stores `e` and `fill_gen` for `table` into the 4-way set (or map shard).

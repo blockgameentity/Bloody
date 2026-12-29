@@ -506,13 +506,19 @@ fn check_fast(e: &mut Entry, fill_gen: u64, fg_now: Option<u64>, table: u64, fra
     validate(e, table, frame)
 }
 
-/// What a cached entry says about the table now (WC `content_hash` fallback).
-fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), MissKind> {
-    if u64::from(e.max) != max || content_hash(table, u64::from(e.len)) != e.hash {
+/// What a cached entry says about the table now (WC `content_hash` fallback), reusing `known_hash` when computed.
+fn check_with_hash(e: &mut Entry, table: u64, max: u64, frame: u64, known_hash: Option<(u16, u64)>) -> Result<(), MissKind> {
+    let h = match known_hash {
+        Some((len, h)) if len == e.len => h,
+        _ => content_hash(table, u64::from(e.len)),
+    };
+    if u64::from(e.max) != max || h != e.hash {
         return Err(MissKind::Content);
     }
     validate(e, table, frame)
 }
+#[cfg(test)]
+fn check(e: &mut Entry, table: u64, max: u64, frame: u64) -> Result<(), MissKind> { check_with_hash(e, table, max, frame, None) }
 
 /// What the bytes do not show, for every way an entry is found again: no import under the table retired or moved
 /// (the meaning log), no texture it used retired, and once a frame what a stamp does per texture (a CPU-rewritten
@@ -690,56 +696,69 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
         None => super::table_fill::fill_gen_at(table),
     };
     let hooked = fg.is_some();
-    if v6 && let Some(fg_val) = fg && coalesce_v6::table_hit(table, fg_val, frame) {
-        HITS.add(1);
-        FILL_HITS.add(1);
-        return Lookup::Done;
+    let mut known_hash = None;
+    if v6 {
+        match coalesce_v6::table_hit_any(table, fg, frame) {
+            coalesce_v6::TableHit::Hit => {
+                HITS.add(1);
+                if hooked { FILL_HITS.add(1); }
+                return Lookup::Done;
+            }
+            coalesce_v6::TableHit::StaleHash { len, hash } => known_hash = Some((len, hash)),
+            coalesce_v6::TableHit::Miss => {}
+        }
     }
-    // The filled tables' own array answers in as few lines as the Blood level (w335: 1,482 hits of 15.8M probes there).
     let blood = !super::table_store::recent_on() || super::table_shared_blood::admit_first();
-    let wide_hit = if victory_vulkan::pipeline::root_dispatch_fast() || super::table_stamp_v2::v5::enabled() {
+    let wide_hit = if v6 {
+        match wide::try_hit_probe(table, Some(fg), known_hash, frame) {
+            wide::WideProbe::Hit => true,
+            wide::WideProbe::Stale { known_hash: h } => { known_hash = h.or(known_hash); false }
+            wide::WideProbe::Absent => false,
+        }
+    } else if victory_vulkan::pipeline::root_dispatch_fast() || super::table_stamp_v2::v5::enabled() {
         wide::try_hit_with_fill(table, Some(fg), frame)
     } else {
         wide::try_hit(table, frame)
     };
-    if wide_hit
-        || (blood && fg.is_some_and(|fg| super::table_shared_blood::try_hit_with_fill(table, fg, frame)))
-    {
+    if wide_hit || (blood && fg.is_some_and(|fg| super::table_shared_blood::try_hit_with_fill(table, fg, frame))) {
         HITS.add(1);
-        if hooked {
-            FILL_HITS.add(1);
-        }
+        if hooked { FILL_HITS.add(1); }
         return Lookup::Done;
     }
     let mut max_opt: Option<u64> = None;
     let mut prev = PrevState::None;
-    let found = super::table_store::find(table, fg, frame);
+    let found = super::table_store::find_with_gate(table, fg, frame, v6);
     let refilled = matches!(found, super::table_store::Found::Refilled);
     if let super::table_store::Found::Entry(mut e, fill_gen, home) = found {
         let (frame_before, gen_before) = (e.frame, e.meaning_gen);
         let fast = fill_gen != 0;
-        let kg_before = if v6 && fast { keys_generation() } else { 0 };
+        let kg_before = if v6 { keys_generation() } else { 0 };
+        let mut readable = None;
         let res = if fast {
             check_fast(&mut e, fill_gen, fg, table, frame)
         } else {
-            let Some(max) = super::table_cache::max_slots_at(table) else {
+            let max_info = if v6 { coalesce_v6::max_slots_verified(table) } else { super::table_cache::max_slots_at(table).map(|m| (m, None)) };
+            let Some((max, r)) = max_info else {
                 recycle_tex_buf(e.tex);
                 return Lookup::Done;
             };
+            readable = r;
             max_opt = Some(max);
-            check(&mut e, table, max, frame)
+            check_with_hash(&mut e, table, max, frame, known_hash)
         };
         match res {
             Ok(()) => {
                 HITS.add(1);
-                if fast {
-                    FILL_HITS.add(1);
-                }
+                if fast { FILL_HITS.add(1); }
                 if e.frame != frame_before || e.meaning_gen != gen_before {
                     super::table_store::refresh(table, home, &e);
                 }
-                if v6 && fast {
-                    coalesce_v6::table_put(table, fill_gen, e.len, e.meaning_gen, kg_before, e.frame, e.tex.iter().any(|t| t.volatile));
+                if v6 {
+                    coalesce_v6::table_put_any(coalesce_v6::TablePut {
+                        table, fill_gen, hash: e.hash, len: e.len, max: e.max, readable,
+                        meaning_gen: e.meaning_gen, keys_gen: kg_before, frame: e.frame,
+                        has_volatile: e.tex.iter().any(|t| t.volatile),
+                    });
                 }
                 if fast && e.tex.len() <= super::table_shared_blood::MOST_TEXTURES {
                     if blood {
@@ -850,12 +869,8 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) -> bool {
         {
             Some(m) => m,
             None => {
-                if let Some(p) = partial_prev {
-                    recycle_tex_buf(p.tex);
-                }
-                if let Some(t) = reuse_tex {
-                    recycle_tex_buf(t);
-                }
+                if let Some(p) = partial_prev { recycle_tex_buf(p.tex); }
+                if let Some(t) = reuse_tex { recycle_tex_buf(t); }
                 return true;
             }
         },
@@ -879,15 +894,11 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) -> bool {
             partial_prev.as_ref().map(|p| &p.digests[..]),
         )
     };
-    let tex = used_textures(partial_prev, reuse_tex);
     if had_prev {
         super::table_slots::TABLES.fetch_add(1, Ordering::Relaxed);
         super::table_slots::SKIPPED.fetch_add(scanned.skipped, Ordering::Relaxed);
         super::table_slots::STAMPED.fetch_add(scanned.len.saturating_sub(scanned.skipped), Ordering::Relaxed);
     }
-    // Hashed before the generations are verified below, so a write the hooks saw meanwhile leaves the entry uncached
-    // (a refill compares bytes with this hash: [`refill_same`]). An entry of a table the fill hook tells of is checked by
-    // its generations and read for its hash by those two switches only: `0` (no hash) without them.
     let hash = if needs_hash(fg_before.is_some()) { content_hash(table, scanned.len) } else { 0 };
     // Only a table the title's fill hook tells of leaves digests (its writes are verified below).
     let digests = (fg_before.is_some() && !late && super::table_slots::enabled()).then(|| super::table_slots::digests(table, scanned.len));
@@ -895,45 +906,32 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) -> bool {
     // epoch's read: such a stamp is used once and not kept.
     if once || !scanned.settled || KEYS_GEN.load(Ordering::Acquire) != keys_gen {
         UNCACHED.add(1);
-        recycle_tex_buf(tex);
+        coalesce_v6::clear_used();
+        for t in partial_prev.map(|p| p.tex).into_iter().chain(reuse_tex) { recycle_tex_buf(t); }
         return true;
     }
     let fill_gen = if let (Some(fg), Some(wb)) = (fg_before, wg_before) {
-        // Never sample the cached generation *after* verifying the stamp.
-        // A concurrent write could then certify an old stamp with its new
-        // generation. Check the full scanned bound last, including on an
-        // early stop, and don't cache a hash of raced contents either.
-        let digest = if scanned.len == eff_max {
-            wb
-        } else {
-            super::table_cache::write_gen_for(table, scanned.len * 32)
-        };
-        if scanned.len > eff_max || super::table_fill::fill_gen_at(table) != Some(fg)
-            || super::table_cache::write_gen_for(table, eff_max * 32) != wb
-        {
+        let digest = if scanned.len == eff_max { wb } else { super::table_cache::write_gen_for(table, scanned.len * 32) };
+        if scanned.len > eff_max || super::table_fill::fill_gen_at(table) != Some(fg) || super::table_cache::write_gen_for(table, eff_max * 32) != wb {
             UNCACHED.add(1);
-            recycle_tex_buf(tex);
+            coalesce_v6::clear_used();
+            for t in partial_prev.map(|p| p.tex).into_iter().chain(reuse_tex) { recycle_tex_buf(t); }
             return true;
         }
         (fg << 32) | u64::from(digest)
     } else {
         0
     };
-    let entry = Entry {
-        hash,
-        len: scanned.len as u16,
-        max: max as u16,
-        meaning_gen,
-        frame,
-        tex,
-    };
-    if fill_gen != 0
-        && let Some(d) = digests
-    {
+    if fill_gen != 0 && let Some(d) = digests {
         super::table_slots::put(table, hash, d);
     }
-    // Not put in the per-thread level: nearly every table is written once, bound once and never seen again
-    // (`table_shared_blood`), and only the store can tell which is.
+    if cached_fill.is_some() && fill_gen != 0 && !had_prev && reuse_tex.is_none() && !super::table_shared_blood::admit_first()
+        && coalesce_v6::try_put_recent_from_used(table, scanned.len as u16, meaning_gen, frame, fill_gen)
+    {
+        return true;
+    }
+    let tex = used_textures(partial_prev, reuse_tex);
+    let entry = Entry { hash, len: scanned.len as u16, max: max as u16, meaning_gen, frame, tex };
     if super::table_shared_blood::admit_first() {
         super::table_shared_blood::put(table, fill_gen, entry.meaning_gen, entry.frame, entry.len, &entry.tex);
     }
@@ -988,16 +986,10 @@ fn used_textures(prev: Option<Prev>, reuse: Option<SmallVec<[Tex; 16]>>) -> Smal
             None => {
                 if u.items.is_empty() {
                     u.bloom_active = false;
-                    return reuse.map(|mut b| {
-                        b.clear();
-                        b
-                    }).unwrap_or_default();
+                    return reuse.map(|mut b| { b.clear(); b }).unwrap_or_default();
                 }
                 let mut buf = match reuse {
-                    Some(mut b) => {
-                        b.clear();
-                        b
-                    }
+                    Some(mut b) => { b.clear(); b }
                     None => take_tex_buf(u.items.len()),
                 };
                 buf.extend_from_slice(&u.items);

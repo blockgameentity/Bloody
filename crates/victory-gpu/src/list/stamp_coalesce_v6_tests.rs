@@ -153,13 +153,7 @@ fn note_texture_pair_known_matches_v6_off_exactly() {
         }
 
         RECORDING.with(|r| r.set(false));
-        let out = USED.with(|u| {
-            u.borrow()
-                .items
-                .iter()
-                .map(|t| (t.key, t.epoch, t.volatile))
-                .collect()
-        });
+        let out = USED.with(|u| u.borrow().items.iter().map(|t| (t.key, t.epoch, t.volatile)).collect());
         USED.with(|u| u.borrow_mut().clear());
         out
     };
@@ -211,14 +205,7 @@ impl LowPage {
         let len = (len + 4095) & !4095;
         // SAFETY: anonymous private mapping for unit tests.
         let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT,
-                -1,
-                0,
-            )
+            libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT, -1, 0)
         };
         assert_ne!(p, libc::MAP_FAILED, "mmap MAP_32BIT failed");
         Self { ptr: p as u64, len }
@@ -349,6 +336,119 @@ fn stamp_late_coalesces_proven_frame_table_hit() {
     assert!(after[8] > before[8], "expected stamp_late late_coalesced > 0");
     assert!(after[0] > before[0], "expected frame_table_hit > 0");
 
+    retire_imports(buf, buf + 4096);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_hooked_wide_tables_hit_v6_coalesce_touch_and_invalidate() {
+    let _serial = crate::test_serial::lock();
+    let _g = V6Guard;
+    table_shared::test_on(true);
+    table_store::clear();
+    clear_all();
+    TEST_ON.with(|t| t.set(Some(true)));
+
+    // Tables above 2^40 are non-hooked (`fill_gen == 0`), matching 99.88% of live hits.
+    let mut mem: Vec<[u64; 4]> = (0..2 * 16).map(|i| [i as u64 * 0x9E37 + 7, 2, 3, i as u64]).collect();
+    let t0 = mem.as_ptr() as u64;
+    let t1 = t0 + 16 * 32;
+    assert!(table_fill::fill_gen_at(t0).is_none());
+
+    // 10 shared texture keys (> INLINE_TEX=8 so both live in `maps` and `wide`).
+    let keys: Vec<usize> = (0..10).map(|i| 0x7_2000_0000 + i * 0x1000).collect();
+    let make_entry = |tbl: u64, frame: u64| table_shared::Entry {
+        hash: table_shared::content_hash(tbl, 16),
+        len: 16,
+        max: table_cache::max_slots_at(tbl).unwrap() as u16,
+        meaning_gen: table_cache::meaning_generation(),
+        frame,
+        tex: keys.iter().map(|&k| Tex::new(k, key_epoch(k), false)).collect(),
+    };
+    table_store::put_with_fill(t0, make_entry(t0, 10), 0);
+    table_store::put_with_fill(t1, make_entry(t1, 10), 0);
+
+    let before = counters_snapshot();
+    // 1st bind hits `maps` and populates both `wide` and V6.
+    assert!(matches!(table_shared::lookup(t0, 10), table_shared::Lookup::Done));
+    assert!(matches!(table_shared::lookup(t1, 10), table_shared::Lookup::Done));
+    // 2nd & 3rd binds hit V6 directly (`frame_table_hit`).
+    assert!(matches!(table_shared::lookup(t0, 10), table_shared::Lookup::Done));
+    assert!(matches!(table_shared::lookup(t0, 10), table_shared::Lookup::Done));
+    assert!(matches!(table_shared::lookup(t1, 10), table_shared::Lookup::Done));
+    let mid = counters_snapshot();
+    assert!(mid[1] >= before[1] + 2, "expected non-hooked frame_table_put >= 2, got {}", mid[1] - before[1]);
+    assert!(mid[0] >= before[0] + 3, "expected non-hooked frame_table_hit >= 3, got {}", mid[0] - before[0]);
+
+    // Advance frame: V6 misses -> `wide::unmoved` runs `touch_coalesced` and re-populates V6.
+    // Unregistered test keys make `target::touch` return `false`, so they must miss and NOT be cached.
+    assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Done));
+    assert!(matches!(table_shared::lookup(t1, 11), table_shared::Lookup::Done));
+    let after_f = counters_snapshot();
+    assert!(after_f[5] >= mid[5] + 20, "expected touch_miss >= 20 from wide::unmoved");
+    assert_eq!(after_f[4], mid[4], "missing target must not be cached as touch_hit");
+    assert!(matches!(table_hit_any(t0, None, 11), TableHit::Hit));
+    assert!(matches!(table_hit_any(t1, None, 11), TableHit::Hit));
+
+    // Byte mutation returns `StaleHash` and invalidates lookup.
+    mem[5][2] ^= 0x10;
+    let stale_hash = table_shared::content_hash(t0, 16);
+    assert_eq!(table_hit_any(t0, None, 11), TableHit::StaleHash { len: 16, hash: stale_hash });
+    table_store::put_with_fill(t0, make_entry(t0, 11), 0);
+    assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Done));
+    assert!(matches!(table_hit_any(t0, None, 11), TableHit::Hit));
+
+    // Meaning bump + texture retire invalidate V6 cleanly.
+    table_cache::bump_meaning_range(t0, t0 + 32);
+    assert_eq!(table_hit_any(t0, None, 11), TableHit::Miss);
+    assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Stamp(_)));
+    table_store::put_with_fill(t0, make_entry(t0, 11), 0);
+    assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Done));
+    table_shared::bump_key(keys[3]);
+    assert_eq!(table_hit_any(t0, None, 11), TableHit::Miss);
+    assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Stamp(_)));
+
+    // Seed a proven touched entry to verify `touch_hit`, unrelated `keys_gen` refresh, and invalidation.
+    let (tk, te) = (keys[0], key_epoch(keys[0]));
+    TLS.with(|c| {
+        let mut g = c.borrow_mut();
+        let st = g.get_or_insert_with(TlsState::new);
+        st.touched[touch_idx(tk)] = TouchEntry { key: tk, frame: 11, keys_gen: keys_generation(), epoch: te, _pad: 0 };
+    });
+    assert!(touch_coalesced(tk, te, 11));
+    table_shared::bump_key(0x9_9999_0000);
+    assert!(touch_coalesced(tk, te, 11), "unrelated retire preserves touch_hit via KEY_EPOCH");
+    let after_t = counters_snapshot();
+    assert!(after_t[4] >= after_f[4] + 2, "expected touch_hit >= 2");
+    assert!(!touch_coalesced(tk, te, 12), "frame change must miss touch_coalesced");
+    table_shared::bump_key(tk);
+    assert!(!touch_coalesced(tk, te, 11), "key retire must invalidate touch_coalesced");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recent_fast_put_and_hooked_map_gate() {
+    use crate::resource::{hold_import, retire_imports};
+    let _serial = crate::test_serial::lock();
+    let _g = V6Guard;
+    table_shared::test_on(true);
+    table_store::clear();
+    clear_all();
+    TEST_ON.with(|t| t.set(Some(true)));
+
+    let buf = 0x6f00_3000_0000u64;
+    let dev = 0xd300_1000_0000u64;
+    hold_import(buf, 4096, 8, dev);
+    let page = LowPage::new(4096);
+    for s in 0..4usize {
+        page.write_cbv(s, buf + (s * 64) as u64, 64);
+    }
+    table_fill::note_count(page.ptr, 4);
+    let before = counters_snapshot();
+    table_shared::ensure(page.ptr);
+    let after = counters_snapshot();
+    assert!(after[9] > before[9], "expected recent_fast_put > 0 on hooked <=8-tex miss_new");
+    assert!(matches!(table_shared::lookup(page.ptr, crate::frame::current()), table_shared::Lookup::Done));
     retire_imports(buf, buf + 4096);
 }
 

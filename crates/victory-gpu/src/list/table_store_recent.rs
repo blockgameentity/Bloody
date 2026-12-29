@@ -210,10 +210,23 @@ impl Recent {
 
     /// Keeps `e` for `table`. `false` = not one for this array (`fill_gen` is `fill << 32 | digest`).
     pub(super) fn put(&self, table: u64, e: &Entry, fill_gen: u64) -> bool {
-        let Some(key) = key_of(table, fill_gen >> 32).filter(|_| e.tex.len() <= INLINE_TEX) else { return false };
+        self.put_slice(table, e.len, e.meaning_gen, e.frame, &e.tex, fill_gen)
+    }
+
+    /// Zero-copy [`Self::put`] from a raw `Tex` slice (`tex.len() <= INLINE_TEX`).
+    pub(super) fn put_slice(
+        &self,
+        table: u64,
+        len: u16,
+        meaning_gen: u64,
+        frame: u64,
+        tex: &[Tex],
+        fill_gen: u64,
+    ) -> bool {
+        let Some(key) = key_of(table, fill_gen >> 32).filter(|_| tex.len() <= INLINE_TEX) else { return false };
         let at = self.set_of(table);
         let set = &self.sets[at];
-        let w = victim(set, key, e.frame);
+        let w = victim(set, key, frame);
         let b = &self.bodies[at * WAYS + w];
         let s = b.seq.load(Relaxed);
         // (A way another thread is writing: this entry is not kept.)
@@ -222,8 +235,8 @@ impl Recent {
             if was != 0 && (was ^ key) & TABLE_MASK != 0 {
                 EVICTED.add(1);
             }
-            b.write(key, e, fill_gen as u32);
-            set.frames[w].store(e.frame as u32, Relaxed);
+            b.write_slice(key, len, meaning_gen, frame, tex, fill_gen as u32);
+            set.frames[w].store(frame as u32, Relaxed);
             set.keys[w].store(key, Relaxed);
             b.unlock(s);
         }
@@ -361,15 +374,15 @@ impl Body {
         (self.seq.load(Relaxed) == s1).then_some((e, digest, s1))
     }
 
-    fn write(&self, key: u64, e: &Entry, digest: u32) {
+    fn write_slice(&self, key: u64, len: u16, meaning_gen: u64, frame: u64, tex: &[Tex], digest: u32) {
         self.key.store(key, Relaxed);
         self.digest.store(digest, Relaxed);
-        self.meaning_gen.store(e.meaning_gen, Relaxed);
-        self.frame.store(e.frame as u32, Relaxed);
-        self.len.store(e.len, Relaxed);
-        self.n_tex.store(e.tex.len() as u8, Relaxed);
+        self.meaning_gen.store(meaning_gen, Relaxed);
+        self.frame.store(frame as u32, Relaxed);
+        self.len.store(len, Relaxed);
+        self.n_tex.store(tex.len() as u8, Relaxed);
         let mut volatile = 0;
-        for (k, t) in e.tex.iter().enumerate() {
+        for (k, t) in tex.iter().enumerate() {
             self.tex[k].store(t.key as u64, Relaxed);
             self.epochs[k].store(t.epoch, Relaxed);
             volatile |= u8::from(t.volatile) << k;

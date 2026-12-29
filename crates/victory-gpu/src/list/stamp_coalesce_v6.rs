@@ -1,39 +1,47 @@
 //! Frame-local & batch coalescing for `table_stamp` (`VICTORY_STAMP_COALESCE_V6=1`, default **OFF**,
 //! runtime, no warm, no shader cache key change).
 //!
-//! Live evidence (`r200-w7-rt-safe`, `VICTORY_STAMP_FAST_V5=1`):
-//! - `table_stamp` is #1 CPU hotspot: `4.48 ms/f` crit (`1,084` calls @ `4.14 us`), `32.7 ms/f` total
-//!   across `guest-23..27` (`24.0 s` in `table_stamp` vs `3.56 s` in `stamp` = 85% overhead).
-//! - `table_shared.miss_new` = `3,176,165` (`table_store.recent_evicted` = `3,121,873`, 98.3% evicted),
-//!   `table_shared.miss_content` = `245,209`, `table_shared.wide_hit` = `1,377,455` (97% of `1,420,806`
-//!   hits), `table_shared.wide_stale` = `41,201` of `42,471` `wide_put`s.
-//! - `stamp_memo.miss_frame` = `668,928`, `frame_refresh` = `198,208`, `frame_shared` = `369,027`,
-//!   `retire_scoped` = `4,127,827`, `tile_revalidated` = `526,382`, `host_revalidated` = `220,928`.
+//! Live audit (`r200-w8-rt-warm`, `r200-w8-shaders-14`):
+//! - `table_stamp` is #1 CPU hotspot: `32.8 ms/f` total, `4.85 ms/f` crit (`1,026` calls @ `4.73 us`).
+//! - `table_shared.hit` = `1,502,163` (`fill_hit` = `1,863` -> **99.88% are non-hooked `fill_gen == 0`**),
+//!   `wide_hit` = `1,457,265` (**97.0%** of all hits), `wide_stale` = `42,801` of `44,033` `wide_put`s.
+//! - `table_shared.miss_new` = `3,314,533` (`recent_evicted` = `3,260,658`, 98.4% single-use).
+//! - Why V6 had `frame_table_hit = frame_table_put = touch_hit = shared_put_skipped = 0`:
+//!   1. `frame_table_*` only admitted/probed hooked `fill_gen != 0` tables (0.12% of hits).
+//!   2. `touch_coalesced` was only wired in `table_shared::validate`, bypassed by `wide::unmoved`.
+//!   3. `LOCAL_COUNTS` batched at 256 without flushing on thread exit or in `fields()`.
+//!   4. `stamp_memo::should_put_shared` runs on `m.frame != now` immediately before `m.frame = now`
+//!      is stored locally, so same-thread repeat calls only occur after L1 eviction with an older frame.
 //!
-//! Five strictly-sound, lock-free thread-local optimizations behind `VICTORY_STAMP_COALESCE_V6=1`:
-//! 1. **Frame-local 2-way table-hit cache** (512 entries, 256 sets x 2 ways, lazy Box): caches settled
-//!    non-volatile `fill_gen != 0` tables verified in the current frame, skipping `wide`, `table_store`,
-//!    `maps` mutex locks, and `SmallVec` clones on repeat binds (including >8-tex tables).
-//!    Every hit verifies `(table, fill_gen, frame, meaning_gen, keys_gen, write_gen)`.
-//! 2. **`table_fill::record_at` reuse** across `table_shared::lookup` -> `stamp_miss` on inline stamps
-//!    (saves ~3.42M redundant 4-way `SETS_ARR` probes per run; deferred/late stamps always re-read).
-//! 3. **Frame-local `target::touch` coalescing** (512 entries direct-mapped, lazy Box): avoids repeated
-//!    `TARGETS` shard `RwLock::read()` + `last_used_frame` atomic stores for textures already touched
-//!    in the same `(frame, epoch)` while **never** skipping `is_dirty`.
-//! 4. **Fused `note_texture_pair_known`**: records both placed-texture keys `(k0, k1)` from a
-//!    `stamp_memo` hit under one `RECORDING` check and one `USED` borrow, reusing the already-verified
-//!    epochs (zero extra `KEY_EPOCH` Acquire loads) with a fast last-key dedup check.
-//! 5. **Frame-local `shared::put` coalescing** (256 entries direct-mapped, lazy Box): suppresses
-//!    redundant `shared::matches_current` / `shared::put` CAS traffic when this thread already
-//!    confirmed a refreshed texture record in the current frame.
+//! Six strictly-sound, lock-free thread-local optimizations behind `VICTORY_STAMP_COALESCE_V6=1`:
+//! 1. **Frame-local 2-way tag-separated table-hit cache** ([`tables`], 512 entries): covers **both**
+//!    hooked (`fill_gen != 0`) and non-hooked (`fill_gen == 0`, validated via `readable_gens` +
+//!    `content_hash`) tables, propagating `StaleHash` so descriptor bytes are hashed at most once.
+//! 2. **`table_fill::record_at` reuse** across `table_shared::lookup` -> `stamp_miss` (inline stamps).
+//! 3. **Frame-local `target::touch` coalescing** (512 direct-mapped): wired in both `table_shared::validate`
+//!    and `table_shared_wide::unmoved`; **never** skips `is_dirty`.
+//! 4. **Fused `note_texture_pair_known`**: one `RECORDING` check and `USED` borrow, reusing epochs.
+//! 5. **Frame-local `shared::put` coalescing** (256 direct-mapped): suppresses redundant CAS traffic.
+//! 6. **Zero-copy `recent` slice put** on hooked `<= 8`-tex `miss_new` stamps (skips `SmallVec` copy
+//!    and `Entry` construction straight from `USED`), plus `maps::maybe_hooked` shard gate.
 //!
 //! Counters: `stamp_coalesce_v6.*` in `counters-*.json`.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use super::{KEY_EPOCH, RECORDING, Tex, USED, bucket, keys_generation};
 use crate::sharded::Sharded;
+
+#[path = "stamp_coalesce_v6_tables.rs"]
+mod tables;
+
+#[cfg(test)]
+use tables::table_put;
+pub(super) use tables::max_slots_verified;
+#[cfg(test)]
+use tables::table_set;
+pub(in crate::list) use tables::{TableHit, TablePut, table_hit, table_hit_any, table_put_any};
 
 #[cfg(test)]
 thread_local! {
@@ -42,9 +50,9 @@ thread_local! {
 }
 
 #[cfg(test)]
-static TEST_CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TEST_CLEAR_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-const N_COUNTS: usize = 9;
+const N_COUNTS: usize = 10;
 const C_TABLE_HIT: usize = 0;
 const C_TABLE_PUT: usize = 1;
 const C_TABLE_EVICT: usize = 2;
@@ -54,6 +62,9 @@ const C_TOUCH_MISS: usize = 5;
 const C_SHARED_SKIP: usize = 6;
 const C_SHARED_SENT: usize = 7;
 const C_LATE_COALESCED: usize = 8;
+const C_RECENT_FAST_PUT: usize = 9;
+
+const COUNT_FLUSH_AT: u32 = 64;
 
 const COUNT_NAMES: [&str; N_COUNTS] = [
     "frame_table_hit",
@@ -65,21 +76,47 @@ const COUNT_NAMES: [&str; N_COUNTS] = [
     "shared_put_skipped",
     "shared_put_sent",
     "late_coalesced",
+    "recent_fast_put",
 ];
 
 static TOTALS: [Sharded; N_COUNTS] = [const { Sharded::new() }; N_COUNTS];
 
+struct LocalCounts([Cell<u32>; N_COUNTS]);
+
+impl LocalCounts {
+    const fn new() -> Self {
+        Self([const { Cell::new(0) }; N_COUNTS])
+    }
+
+    #[inline]
+    fn flush(&self) {
+        for (i, cell) in self.0.iter().enumerate() {
+            let n = cell.replace(0);
+            if n != 0 {
+                TOTALS[i].add(u64::from(n));
+            }
+        }
+    }
+}
+
+impl Drop for LocalCounts {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 thread_local! {
-    /// Per-thread batched counters: zero `LOCK XADD` on the hot path (flushed every 256).
-    static LOCAL_COUNTS: [Cell<u32>; N_COUNTS] = const { [const { Cell::new(0) }; N_COUNTS] };
+    /// Per-thread batched counters: zero `LOCK XADD` on the hot path; flushed every 64,
+    /// on thread exit (`Drop`), and for the reporting thread in [`fields`].
+    static LOCAL_COUNTS: LocalCounts = const { LocalCounts::new() };
 }
 
 #[inline]
 fn count_add(idx: usize, delta: u32) {
-    LOCAL_COUNTS.with(|c| {
-        let cell = &c[idx];
+    let _ = LOCAL_COUNTS.try_with(|c| {
+        let cell = &c.0[idx];
         let next = cell.get() + delta;
-        if next >= 256 {
+        if next >= COUNT_FLUSH_AT {
             cell.set(0);
             TOTALS[idx].add(u64::from(next));
         } else {
@@ -95,6 +132,7 @@ fn register_counters() {
 }
 
 fn fields(out: &mut Vec<(String, u64)>) {
+    let _ = LOCAL_COUNTS.try_with(LocalCounts::flush);
     for (name, v) in COUNT_NAMES.iter().zip(&TOTALS) {
         out.push((format!("stamp_coalesce_v6.{name}"), v.get()));
     }
@@ -126,38 +164,6 @@ pub(in crate::list) fn enabled() -> bool {
         2 => true,
         _ => init_enabled(&ON),
     }
-}
-
-// ---------------------------------------------------------------------------
-// 1. Frame-local 2-way table-hit cache (256 sets x 2 ways = 512 entries)
-// ---------------------------------------------------------------------------
-
-const TABLE_SETS: usize = 256;
-const TABLE_WAYS: usize = 2;
-
-#[derive(Clone, Copy)]
-struct TableEntry {
-    table: u64,
-    fill_gen: u64,
-    meaning_gen: u64,
-    keys_gen: u64,
-    frame: u64,
-    write_gen: u32,
-    len: u16,
-    _pad: u16,
-}
-
-impl TableEntry {
-    const EMPTY: Self = Self {
-        table: 0,
-        fill_gen: 0,
-        meaning_gen: 0,
-        keys_gen: 0,
-        frame: 0,
-        write_gen: 0,
-        len: 0,
-        _pad: 0,
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +216,8 @@ impl SharedSent {
 
 /// All V6 per-thread state in one lazy heap box (8 bytes in `PT_TLS` when unused or V6=0).
 struct TlsState {
-    tables: [TableEntry; TABLE_SETS * TABLE_WAYS],
+    table_tags: [u64; tables::TABLE_LEN],
+    tables: [tables::TableEntry; tables::TABLE_LEN],
     touched: [TouchEntry; TOUCH_ENTRIES],
     shared_sent: [SharedSent; SHARED_SENT_ENTRIES],
     #[cfg(test)]
@@ -220,7 +227,8 @@ struct TlsState {
 impl TlsState {
     fn new() -> Box<Self> {
         Box::new(Self {
-            tables: [TableEntry::EMPTY; TABLE_SETS * TABLE_WAYS],
+            table_tags: [0; tables::TABLE_LEN],
+            tables: [tables::TableEntry::EMPTY; tables::TABLE_LEN],
             touched: [TouchEntry::EMPTY; TOUCH_ENTRIES],
             shared_sent: [SharedSent::EMPTY; SHARED_SENT_ENTRIES],
             #[cfg(test)]
@@ -234,7 +242,8 @@ impl TlsState {
         {
             let cur = TEST_CLEAR_EPOCH.load(Relaxed);
             if self.clear_epoch != cur {
-                self.tables = [TableEntry::EMPTY; TABLE_SETS * TABLE_WAYS];
+                self.table_tags = [0; tables::TABLE_LEN];
+                self.tables = [tables::TableEntry::EMPTY; tables::TABLE_LEN];
                 self.touched = [TouchEntry::EMPTY; TOUCH_ENTRIES];
                 self.shared_sent = [SharedSent::EMPTY; SHARED_SENT_ENTRIES];
                 self.clear_epoch = cur;
@@ -245,13 +254,6 @@ impl TlsState {
 
 thread_local! {
     static TLS: RefCell<Option<Box<TlsState>>> = const { RefCell::new(None) };
-}
-
-#[inline]
-fn table_set(table: u64) -> usize {
-    let x = table >> 5;
-    let h = (x ^ (x >> 16)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    ((h >> 56) as usize) * TABLE_WAYS
 }
 
 #[inline]
@@ -266,107 +268,6 @@ fn shared_idx(words: [u32; 2]) -> usize {
     (h >> 56) as usize & (SHARED_SENT_ENTRIES - 1)
 }
 
-/// Checks whether `(table, fg)` is a proven non-volatile hit in `frame` on this thread.
-///
-/// Soundness: only non-volatile `fill_gen != 0` entries are admitted. Every hit verifies
-/// `fill_gen >> 32 == fg`, `frame`, `meaning_gen`, `keys_gen`, and `write_gen_for(table, len * 32)`.
-#[inline]
-pub(in crate::list) fn table_hit(table: u64, fg: u64, frame: u64) -> bool {
-    if !enabled() || fg == 0 || table < 0x10000 {
-        return false;
-    }
-    let set = table_set(table);
-    let candidate = TLS.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let state = guard.as_deref_mut()?;
-        state.sync_clear();
-        for w in 0..TABLE_WAYS {
-            let idx = set + w;
-            let e = state.tables[idx];
-            if e.table == table && e.fill_gen == fg && e.frame == frame {
-                if e.meaning_gen != super::super::table_cache::meaning_generation()
-                    || e.keys_gen != keys_generation()
-                {
-                    return None;
-                }
-                if w != 0 {
-                    state.tables.swap(set, idx);
-                }
-                return Some((e.len, e.write_gen));
-            }
-        }
-        None
-    });
-    let Some((len, write_gen)) = candidate else {
-        return false;
-    };
-    if super::super::table_cache::write_gen_for(table, u64::from(len) * 32) != write_gen {
-        // Descriptor bytes changed: evict stale entry immediately.
-        TLS.with(|cell| {
-            if let Some(state) = cell.borrow_mut().as_deref_mut() {
-                for w in 0..TABLE_WAYS {
-                    let e = &mut state.tables[set + w];
-                    if e.table == table {
-                        *e = TableEntry::EMPTY;
-                    }
-                }
-            }
-        });
-        return false;
-    }
-    count_add(C_TABLE_HIT, 1);
-    true
-}
-
-/// Inserts a settled, non-volatile `fill_gen != 0` table entry into the thread-local hit cache.
-/// Volatile entries, zero-length entries, and untracked (`fill_gen == 0`) entries are refused.
-#[inline]
-pub(super) fn table_put(
-    table: u64,
-    fill_gen: u64,
-    len: u16,
-    meaning_gen: u64,
-    keys_gen: u64,
-    frame: u64,
-    has_volatile: bool,
-) {
-    if !enabled() || has_volatile || fill_gen == 0 || len == 0 || table < 0x10000 {
-        return;
-    }
-    let entry = TableEntry {
-        table,
-        fill_gen: fill_gen >> 32,
-        meaning_gen,
-        keys_gen,
-        frame,
-        write_gen: fill_gen as u32,
-        len,
-        _pad: 0,
-    };
-    let set = table_set(table);
-    let evicted = TLS.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let state = guard.get_or_insert_with(TlsState::new);
-        state.sync_clear();
-        let mut ev = false;
-        if state.tables[set].table == table {
-            state.tables[set] = entry;
-        } else if state.tables[set + 1].table == table {
-            state.tables[set + 1] = entry;
-            state.tables.swap(set, set + 1);
-        } else {
-            ev = state.tables[set + 1].table != 0;
-            state.tables[set + 1] = state.tables[set];
-            state.tables[set] = entry;
-        }
-        ev
-    });
-    count_add(C_TABLE_PUT, 1);
-    if evicted {
-        count_add(C_TABLE_EVICT, 1);
-    }
-}
-
 /// Records that `stamp_miss` reused the `table_fill::record_at` result from `lookup`.
 #[inline]
 pub(super) fn note_fill_rec_reused() {
@@ -377,6 +278,40 @@ pub(super) fn note_fill_rec_reused() {
 #[inline]
 pub(in crate::list) fn note_late_coalesced() {
     count_add(C_LATE_COALESCED, 1);
+}
+
+/// Zero-copy insert into `table_store::recent` directly from TLS `USED`, bypassing `SmallVec`
+/// cloning and `Entry` construction on the 98.4%-evicted hooked ring-buffer `miss_new` path.
+/// Returns `true` if `recent` handled the entry (and `USED` was cleared).
+#[inline]
+pub(super) fn try_put_recent_from_used(
+    table: u64,
+    len: u16,
+    meaning_gen: u64,
+    frame: u64,
+    fill_gen: u64,
+) -> bool {
+    let ok = USED.with(|u| {
+        let mut u = u.borrow_mut();
+        if u.items.len() > super::super::table_store::INLINE_TEX {
+            return false;
+        }
+        if super::super::table_store::try_put_recent_slice(table, len, meaning_gen, frame, &u.items, fill_gen) {
+            u.clear();
+            return true;
+        }
+        false
+    });
+    if ok {
+        count_add(C_RECENT_FAST_PUT, 1);
+    }
+    ok
+}
+
+/// Drops any pending `USED` texture list after an uncached/raced stamp exits early.
+#[inline]
+pub(super) fn clear_used() {
+    USED.with(|u| u.borrow_mut().clear());
 }
 
 /// Coalesced `target::touch(key)` for `(frame, epoch)`.
@@ -531,7 +466,8 @@ pub(in crate::list) fn clear_all() {
 pub(in crate::list) fn clear_here() {
     TLS.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_deref_mut() {
-            state.tables = [TableEntry::EMPTY; TABLE_SETS * TABLE_WAYS];
+            state.table_tags = [0; tables::TABLE_LEN];
+            state.tables = [tables::TableEntry::EMPTY; tables::TABLE_LEN];
             state.touched = [TouchEntry::EMPTY; TOUCH_ENTRIES];
             state.shared_sent = [SharedSent::EMPTY; SHARED_SENT_ENTRIES];
             state.clear_epoch = TEST_CLEAR_EPOCH.load(Relaxed);
@@ -543,8 +479,8 @@ pub(in crate::list) fn clear_here() {
 pub(in crate::list) fn counters_snapshot() -> [u64; N_COUNTS] {
     let mut out = [0u64; N_COUNTS];
     LOCAL_COUNTS.with(|c| {
-        for i in 0..N_COUNTS {
-            out[i] = TOTALS[i].get() + u64::from(c[i].get());
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = TOTALS[i].get() + u64::from(c.0[i].get());
         }
     });
     out

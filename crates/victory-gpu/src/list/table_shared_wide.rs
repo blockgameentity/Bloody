@@ -92,23 +92,44 @@ fn set_of(table: u64) -> usize {
     (mix(table) >> 57) as usize * WAYS
 }
 
+/// Outcome of probing the per-thread wide cache.
+pub(super) enum WideProbe {
+    Hit,
+    Absent,
+    /// Tag matched, entry invalidated; carries `(len, hash)` when `content_hash` already ran.
+    Stale { known_hash: Option<(u16, u64)> },
+}
+
 /// Whether `table` still holds the stamp this thread remembers.
 #[inline]
 pub(super) fn try_hit(table: u64, frame: u64) -> bool {
-    try_hit_with_fill(table, None, frame)
+    matches!(try_hit_probe(table, None, None, frame), WideProbe::Hit)
 }
 
 /// Like [`try_hit`], reusing an already-fetched `table_fill::fill_gen_at(table)` when `known_fg`
 /// is `Some(fg)` so filled-table hits skip a second `table_fill` shard lookup.
 #[inline]
 pub(super) fn try_hit_with_fill(table: u64, known_fg: Option<Option<u64>>, frame: u64) -> bool {
+    matches!(try_hit_probe(table, known_fg, None, frame), WideProbe::Hit)
+}
+
+/// Probes `wide`, reusing `known_fg` and `known_hash` (from `coalesce_v6`) and returning any
+/// computed `(len, hash)` on a stale miss so downstream `table_shared::check` never re-hashes.
+#[inline]
+pub(super) fn try_hit_probe(
+    table: u64,
+    known_fg: Option<Option<u64>>,
+    known_hash: Option<(u16, u64)>,
+    frame: u64,
+) -> WideProbe {
     if !enabled() {
-        return false;
+        return WideProbe::Absent;
     }
-    LEVEL.with(|level| {
+    let v6 = super::coalesce_v6::enabled();
+    let res = LEVEL.with(|level| {
         let mut level = level.borrow_mut();
         let Some(level) = level.as_deref_mut() else {
-            return false;
+            return Err(None);
         };
         let set = set_of(table);
         let at = if level.tags[set] == table {
@@ -116,45 +137,85 @@ pub(super) fn try_hit_with_fill(table: u64, known_fg: Option<Option<u64>>, frame
         } else if level.tags[set + 1] == table {
             set + 1
         } else {
-            return false;
+            return Err(None);
         };
-        if holds(&mut level.entries[at], table, known_fg, frame) {
+        let (ok, out_hash) = holds(&mut level.entries[at], table, known_fg, known_hash, frame);
+        if ok {
             HITS.add(1);
+            let put_v6 = (v6 && !level.entries[at].volatile).then(|| {
+                let e = &level.entries[at];
+                super::coalesce_v6::TablePut {
+                    table,
+                    fill_gen: e.fill_gen,
+                    hash: e.hash,
+                    len: e.len,
+                    max: e.max,
+                    readable: e.readable,
+                    meaning_gen: e.meaning_gen,
+                    keys_gen: e.keys_gen,
+                    frame: e.frame,
+                    has_volatile: false,
+                }
+            });
             // The other entry of the set is the one a put replaces.
             if at != set {
                 level.tags.swap(set, at);
                 level.entries.swap(set, at);
             }
-            return true;
+            return Ok(put_v6);
         }
         STALE.add(1);
         level.tags[at] = 0;
-        false
-    })
+        Err(Some(out_hash))
+    });
+    match res {
+        Ok(put_v6) => {
+            // Insert outside the `LEVEL` borrow to keep TLS borrows disjoint and shallow.
+            if let Some(p) = put_v6 {
+                super::coalesce_v6::table_put_any(p);
+            }
+            WideProbe::Hit
+        }
+        Err(None) => WideProbe::Absent,
+        Err(Some(out_hash)) => WideProbe::Stale { known_hash: out_hash },
+    }
 }
 
-fn holds(e: &mut Wide, table: u64, known_fg: Option<Option<u64>>, frame: u64) -> bool {
-    let same = if e.fill_gen != 0 {
+fn holds(
+    e: &mut Wide,
+    table: u64,
+    known_fg: Option<Option<u64>>,
+    known_hash: Option<(u16, u64)>,
+    frame: u64,
+) -> (bool, Option<(u16, u64)>) {
+    let (same, out_hash) = if e.fill_gen != 0 {
         let cur = match known_fg {
             Some(fg) => super::current_fill_gen_with(fg, table, u64::from(e.len)),
             None => super::current_fill_gen(table, u64::from(e.len)),
         };
-        cur == e.fill_gen
+        (cur == e.fill_gen, None)
     } else {
-        same_bytes(e, table)
+        same_bytes(e, table, known_hash)
     };
-    same && unmoved(e, table, frame)
+    if !same {
+        return (false, out_hash);
+    }
+    (unmoved(e, table, frame), out_hash)
 }
 
-fn same_bytes(e: &mut Wide, table: u64) -> bool {
+fn same_bytes(e: &mut Wide, table: u64, known_hash: Option<(u16, u64)>) -> (bool, Option<(u16, u64)>) {
     let gens = crate::list::indirect_stats::readable_gens_quiescent();
     if gens.is_none() || gens != e.readable {
         if crate::list::table_cache::max_slots_at(table) != Some(u64::from(e.max)) {
-            return false;
+            return (false, None);
         }
         e.readable = gens.filter(|_| crate::list::indirect_stats::readable_gens_quiescent() == gens);
     }
-    super::content_hash(table, u64::from(e.len)) == e.hash
+    let h = match known_hash {
+        Some((len, h)) if len == e.len => h,
+        _ => super::content_hash(table, u64::from(e.len)),
+    };
+    (h == e.hash, Some((e.len, h)))
 }
 
 /// What neither the bytes nor the fill generation show (`table_shared::validate`).
@@ -187,7 +248,7 @@ fn unmoved(e: &mut Wide, table: u64, frame: u64) -> bool {
                 return false;
             }
             for t in &e.tex {
-                crate::target::touch(t.key);
+                super::coalesce_v6::touch_coalesced(t.key, t.epoch, frame);
             }
             checked.store(word, Ordering::Release);
         }
