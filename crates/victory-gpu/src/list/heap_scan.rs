@@ -176,13 +176,14 @@ fn scan_unmasked_into<J>(
     if step == 32 && count >= 16 && blood_heap_scan_enabled() {
         let base = start + lo as u64 * 32;
         // SAFETY: `lo..hi` is readable 32B-strided heap memory; `Seen` matches `SeenSlot` layout.
-        let heap_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, count * 32) };
-        let seen_slots = unsafe {
-            std::slice::from_raw_parts(seen[lo..hi].as_ptr().cast::<victory_blood::heap_scan::SeenSlot>(), count)
+        let (hb, ss) = unsafe {
+            (std::slice::from_raw_parts(base as *const u8, count * 32),
+             std::slice::from_raw_parts(seen[lo..hi].as_ptr().cast::<victory_blood::heap_scan::SeenSlot>(), count))
         };
-        if let Some(high) = victory_blood::heap_scan::scan_32_into(heap_bytes, seen_slots, lo, jobs, build_job) {
-            return high;
-        }
+        if victory_blood::heap_scan_v2::enabled()
+            && let Some(high) = victory_blood::heap_scan_v2::scan_32_into(hb, ss, lo, jobs, build_job)
+        { return high; }
+        if let Some(high) = victory_blood::heap_scan::scan_32_into(hb, ss, lo, jobs, build_job) { return high; }
     }
     let mut high = 0usize;
     let mut addr = start + lo as u64 * step;
@@ -191,12 +192,8 @@ fn scan_unmasked_into<J>(
         let words = unsafe { (addr as *const [u32; 3]).read_unaligned() };
         addr = addr.wrapping_add(step);
         let idx = lo + i;
-        if (words[0] | words[1] | words[2]) != 0 {
-            high = idx + 1;
-        }
-        if then != words || state == State::Open {
-            jobs.push(build_job(idx, words));
-        }
+        if (words[0] | words[1] | words[2]) != 0 { high = idx + 1; }
+        if then != words || state == State::Open { jobs.push(build_job(idx, words)); }
     }
     high
 }
@@ -214,6 +211,13 @@ fn scan_chunk_into<J>(
     let Some(bits) = skip_bits else {
         return scan_unmasked_into(seen, start, step, lo, hi, jobs, build_job);
     };
+    if step == 32 && hi - lo >= 16 && blood_heap_scan_enabled() && victory_blood::heap_scan_v2::enabled()
+        && let Some(h) = unsafe {
+            let hb = std::slice::from_raw_parts((start + lo as u64 * 32) as *const u8, (hi - lo) * 32);
+            let ss = std::slice::from_raw_parts(seen[lo..hi].as_ptr().cast(), hi - lo);
+            victory_blood::heap_scan_v2::scan_32_masked_into_raw(hb, ss, bits.as_ptr().cast(), bits.len(), lo, jobs, build_job)
+        }
+    { return h; }
     let mut high = 0usize;
     let mut cur = lo;
     let mut zero_run: Option<(usize, usize)> = None;
@@ -292,8 +296,7 @@ pub(super) fn scan_ranges_skip<J: Send>(
         return (Vec::new(), 0, 0);
     }
     if looked < PARALLEL_SCAN_MIN || (ranges.len() == 1 && looked <= SCAN_CHUNK) {
-        let mut jobs = Vec::new();
-        let mut high = 0usize;
+        let (mut jobs, mut high) = (Vec::new(), 0usize);
         for &(lo, hi) in ranges {
             high = high.max(scan_chunk_into(seen, start, step, lo, hi, skip_bits, &mut jobs, &build_job));
         }
@@ -358,8 +361,7 @@ pub(super) fn scan_ranges_skip<J: Send>(
     }
 
     if batches.len() <= 1 {
-        let mut jobs = Vec::new();
-        let mut high = 0usize;
+        let (mut jobs, mut high) = (Vec::new(), 0usize);
         for &(lo, hi) in &spans {
             high = high.max(scan_chunk_into(seen, start, step, lo, hi, skip_bits, &mut jobs, &build_job));
         }

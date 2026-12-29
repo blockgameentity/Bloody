@@ -86,6 +86,7 @@ const KERNEL_FILES: &[&str] = &[
     "dxr_fast.blood",
     "target_layout_v2.blood",
     "stream_opt_v2.blood",
+    "heap_scan_v2.blood",
 ];
 
 fn main() {

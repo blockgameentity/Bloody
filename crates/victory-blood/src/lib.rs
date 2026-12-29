@@ -74,6 +74,7 @@ pub mod table_scan_v3;
 pub mod dxr_fast;
 pub mod target_layout_v2;
 pub mod stream_opt_v2;
+pub mod heap_scan_v2;
 
 pub use tile_fast::tile_fast;
 
