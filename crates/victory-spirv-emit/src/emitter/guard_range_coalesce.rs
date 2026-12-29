@@ -102,11 +102,19 @@ pub(super) fn preds_and_nests(w: &[u32], insts: &[Inst], cfg: &FnCfg) -> (Vec<Ve
 
 /// Runs the pass and returns `(new_bytes, stats)` when anything changed.
 pub(super) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
+    run_with_stats_mode(bytes, super::spirv_v7_common_blood::enabled())
+}
+
+fn run_with_stats_mode(bytes: &[u8], use_blood: bool) -> Option<(Vec<u8>, Stats)> {
     let mut cur = bytes.to_vec();
     let mut stats = Stats::default();
 
     let run_round = |input: &[u8], stats: &mut Stats| -> Option<Vec<u8>> {
-        let (next, n) = dom_range_and_fold(input)?;
+        let (next, n) = if use_blood {
+            super::guard_range_coalesce_blood::dom_range_and_fold_blood(input)?
+        } else {
+            dom_range_and_fold(input)?
+        };
         stats.smax_folded += n.smax_folded;
         stats.dom_eliminated += n.dom_eliminated;
         stats.logic_simplified += n.logic_simplified;

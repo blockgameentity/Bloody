@@ -98,6 +98,13 @@ pub(crate) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub(super) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
+    if super::spirv_v7_common_blood::enabled() {
+        return super::lca_hoist_blood::run_with_stats(bytes);
+    }
+    run_with_stats_rust(bytes)
+}
+
+pub(super) fn run_with_stats_rust(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let (w, insts) = to_words(bytes)?;
     let fns = find_functions(&insts);
     if fns.is_empty() {

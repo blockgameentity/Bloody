@@ -1,0 +1,2473 @@
+/// Zero-allocation, zero-trap AVX2 SPIR-V kernels for W7-11:
+/// Accelerates `lca_hoist`, `ptr_guard_hoist`, and `guard_range_coalesce`:
+/// 1. `victory_blood_v7_fill_u32`: AVX2 `u32x8` vectorized fill (4x unrolled).
+/// 2. `victory_blood_v7_copy_u32`: AVX2 `u32x8` vectorized word copy (4x unrolled).
+/// 3. `victory_blood_v7_parse_module`: single-pass SPIR-V parser, globals/decorations/
+///    scalar/wide/const/width tables, `def_idx`, and function ranges (zero `HashMap`/`HashSet`).
+/// 4. `victory_blood_v7_build_fn_blocks`: single-pass flat block table + CSR preds/succs +
+///    BFS reachability + `def_blk` builder for one function.
+/// 5. `victory_blood_v7_loop_nests`: Euler-tour O(sum of loop sizes) loop-nest hash, depth,
+///    and exact CSR header lists.
+/// 6. `victory_blood_v7_group_exprs`: flat open-addressed expression grouper directly over raw
+///    `words` (zero `Vec<u32>` keys, zero `HashMap`), returning only `count >= 2` groups in
+///    exact first-appearance order.
+/// 7. `victory_blood_v7_single_load_addrs`: single-pass `ptr_guard_hoist::find_single_load_addrs`.
+/// 8. `victory_blood_v7_build_live_csr`: direct-from-`words` `FastGate` CSR use builder.
+/// 9. `victory_blood_v7_live_gate_init`: AVX2-cleared backward liveness with consecutive-block dedup.
+/// 10. `victory_blood_v7_compute_peaks`: epoch-stamped reverse block scan over raw `words`.
+/// 11. `victory_blood_v7_rewrite_all`: direct-from-`words` alias rewriter via `op_use_info`.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`, zero traps.
+namespace kernels
+
+const V7_NONE: u32 = 0xffff_ffffu32
+const V7_ERR: u32 = 0xffff_ffffu32
+const V7_END_BIT: u32 = 0x8000_0000u32
+const V7_BLK_MASK: u32 = 0x7fff_ffffu32
+
+// op_class bits
+const V7_CLS_DEF0: u8 = 0x02u8
+const V7_CLS_DEF1: u8 = 0x04u8
+const V7_CLS_CSE: u8 = 0x08u8
+const V7_CLS_COMM: u8 = 0x10u8
+const V7_CLS_PTR_GUARD: u8 = 0x20u8
+const V7_CLS_LICM_GUARD: u8 = 0x40u8
+const V7_CLS_ID_ANN: u8 = 0x80u8
+
+// SPIR-V opcodes used directly
+const V7_OP_EXT_INST_IMPORT: u32 = 11u32
+const V7_OP_EXT_INST: u32 = 12u32
+const V7_OP_TYPE_BOOL: u32 = 20u32
+const V7_OP_TYPE_INT: u32 = 21u32
+const V7_OP_TYPE_FLOAT: u32 = 22u32
+const V7_OP_TYPE_VECTOR: u32 = 23u32
+const V7_OP_TYPE_STRUCT: u32 = 30u32
+const V7_OP_TYPE_POINTER: u32 = 32u32
+const V7_OP_CONSTANT_TRUE: u32 = 41u32
+const V7_OP_CONSTANT_FALSE: u32 = 42u32
+const V7_OP_CONSTANT: u32 = 43u32
+const V7_OP_CONSTANT_NULL: u32 = 46u32
+const V7_OP_SPEC_CONSTANT: u32 = 50u32
+const V7_OP_FUNCTION: u32 = 54u32
+const V7_OP_FUNCTION_END: u32 = 56u32
+const V7_OP_VARIABLE: u32 = 59u32
+const V7_OP_LOAD: u32 = 61u32
+const V7_OP_DECORATE: u32 = 71u32
+const V7_OP_GROUP_DECORATE: u32 = 74u32
+const V7_OP_GROUP_MEMBER_DECORATE: u32 = 75u32
+const V7_OP_COMPOSITE_EXTRACT: u32 = 81u32
+const V7_OP_COMPOSITE_INSERT: u32 = 82u32
+const V7_OP_VECTOR_SHUFFLE: u32 = 79u32
+const V7_OP_UMUL_EXTENDED: u32 = 151u32
+const V7_OP_CONVERT_U_TO_PTR: u32 = 120u32
+const V7_OP_SELECT: u32 = 169u32
+const V7_OP_PHI: u32 = 245u32
+const V7_OP_LOOP_MERGE: u32 = 246u32
+const V7_OP_LABEL: u32 = 248u32
+const V7_OP_BRANCH: u32 = 249u32
+const V7_OP_BRANCH_CONDITIONAL: u32 = 250u32
+const V7_OP_SWITCH: u32 = 251u32
+const V7_OP_DECORATE_ID: u32 = 332u32
+const V7_OP_DECORATE_STRING: u32 = 5632u32
+
+const V7_DEC_NO_CONTRACTION: u32 = 42u32
+const V7_SC_PSB: u32 = 5349u32
+
+// "GLSL", ".std", ".450" in little-endian u32
+const V7_GLSL_0: u32 = 0x4c53_4c47u32
+const V7_GLSL_1: u32 = 0x6474_732eu32
+const V7_GLSL_2: u32 = 0x3035_342eu32
+
+// op_use_info modes
+const V7_UM_NONE: u32 = 0u32
+const V7_UM_ALL_FROM: u32 = 1u32
+const V7_UM_RANGE: u32 = 2u32
+const V7_UM_SKIP_ONE: u32 = 3u32
+const V7_UM_FUNC_VAR: u32 = 4u32
+const V7_UM_PHI: u32 = 5u32
+const V7_UM_SWITCH: u32 = 6u32
+const V7_UM_LOAD_STORE: u32 = 7u32
+const V7_UF_STORE: u32 = 0x0800u32
+const V7_UF_COMPLEX: u32 = 0x1000u32
+
+@inline(always) @overflow(wrap)
+fn v7_g32(arr: [u32], at: u64) -> u32 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u32
+}
+
+@inline(always) @overflow(wrap)
+fn v7_gnone(arr: [u32], at: u64) -> u32 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    V7_NONE
+}
+
+@inline(always) @overflow(wrap)
+fn v7_g8(arr: [u8], at: u64) -> u8 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u8
+}
+
+@inline(always) @overflow(wrap)
+fn v7_s32(mut arr: [u32], at: u64, v: u32) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_s8(mut arr: [u8], at: u64, v: u8) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_s64(mut arr: [u64], at: u64, v: u64) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_g64(arr: [u64], at: u64) -> u64 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u64
+}
+
+@inline(always) @overflow(wrap)
+fn v7_u8_fill(mut dst: [u8], val: u8, n: u64) {
+    let lim = if n < dst.len() { n } else { dst.len() }
+    let v = std.simd.u8x16.splat(val)
+    let i: u64 = 0
+    while i + 64 <= lim {
+        std.simd.u8x16.store_slice(v, mut dst, i)
+        std.simd.u8x16.store_slice(v, mut dst, i + 16)
+        std.simd.u8x16.store_slice(v, mut dst, i + 32)
+        std.simd.u8x16.store_slice(v, mut dst, i + 48)
+        i = i + 64
+    }
+    while i + 16 <= lim {
+        std.simd.u8x16.store_slice(v, mut dst, i)
+        i = i + 16
+    }
+    while i < lim {
+        dst[i] = val
+        i = i + 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_u32_fill_in(mut dst: [u32], val: u32, n: u64) {
+    let lim = if n < dst.len() { n } else { dst.len() }
+    let v = std.simd.u32x8.splat(val)
+    let i: u64 = 0
+    while i + 32 <= lim {
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        std.simd.u32x8.store_slice(v, mut dst, i + 8)
+        std.simd.u32x8.store_slice(v, mut dst, i + 16)
+        std.simd.u32x8.store_slice(v, mut dst, i + 24)
+        i = i + 32
+    }
+    while i + 8 <= lim {
+        std.simd.u32x8.store_slice(v, mut dst, i)
+        i = i + 8
+    }
+    while i < lim {
+        dst[i] = val
+        i = i + 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_copy_u32_in(src: [u32], so: u64, mut dst: [u32], do_: u64, cnt: u64) {
+    if so >= src.len() || do_ >= dst.len() {
+        return
+    }
+    let s_rem = src.len() - so
+    let d_rem = dst.len() - do_
+    let lim = cnt
+    if s_rem < lim {
+        lim = s_rem
+    }
+    if d_rem < lim {
+        lim = d_rem
+    }
+    let i: u64 = 0
+    while i + 32 <= lim {
+        let si = so + i
+        let di = do_ + i
+        if si + 32 <= src.len() && di + 32 <= dst.len() {
+            let v0 = std.simd.u32x8.load_slice(src, si)
+            let v1 = std.simd.u32x8.load_slice(src, si + 8)
+            let v2 = std.simd.u32x8.load_slice(src, si + 16)
+            let v3 = std.simd.u32x8.load_slice(src, si + 24)
+            std.simd.u32x8.store_slice(v0, mut dst, di)
+            std.simd.u32x8.store_slice(v1, mut dst, di + 8)
+            std.simd.u32x8.store_slice(v2, mut dst, di + 16)
+            std.simd.u32x8.store_slice(v3, mut dst, di + 24)
+        }
+        i = i + 32
+    }
+    while i + 8 <= lim {
+        let si = so + i
+        let di = do_ + i
+        if si + 8 <= src.len() && di + 8 <= dst.len() {
+            let v = std.simd.u32x8.load_slice(src, si)
+            std.simd.u32x8.store_slice(v, mut dst, di)
+        }
+        i = i + 8
+    }
+    while i < lim {
+        v7_s32(mut dst, do_ + i, v7_g32(src, so + i))
+        i = i + 1
+    }
+}
+
+/// AVX2 `u32x8` vectorized fill of `dst[..n]` with `val`.
+@c_fn("victory_blood_v7_fill_u32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_fill_u32(mut dst: [u32], val: u32, n: u32) -> u32 {
+    let cnt = n.to_u64()
+    if cnt > dst.len() {
+        return V7_ERR
+    }
+    v7_u32_fill_in(mut dst, val, cnt)
+    n
+}
+
+/// AVX2 `u32x8` vectorized copy of `src[src_off..src_off+n]` into `dst[dst_off..dst_off+n]`.
+@c_fn("victory_blood_v7_copy_u32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_copy_u32(
+    src: [u32],
+    src_off: u32,
+    mut dst: [u32],
+    dst_off: u32,
+    n: u32,
+) -> u32 {
+    let so = src_off.to_u64()
+    let do_ = dst_off.to_u64()
+    let cnt = n.to_u64()
+    if so + cnt < so || so + cnt > src.len() || do_ + cnt < do_ || do_ + cnt > dst.len() {
+        return V7_ERR
+    }
+    v7_copy_u32_in(src, so, mut dst, do_, cnt)
+    n
+}
+
+@inline(always) @overflow(wrap)
+fn v7_cls(op_class: [u8], op: u32) -> u8 {
+    let i = op.to_u64()
+    if i < op_class.len() {
+        return op_class[i]
+    }
+    0u8
+}
+
+@inline(always) @overflow(wrap)
+fn v7_uinfo(op_use: [u32], op: u32) -> u32 {
+    let i = op.to_u64()
+    if i < op_use.len() {
+        return op_use[i]
+    }
+    V7_UF_COMPLEX
+}
+
+@inline(always) @overflow(wrap)
+fn v7_resolve(alias: [u32], id_in: u32) -> u32 {
+    let id = id_in
+    let alen = alias.len()
+    let steps: u32 = 0
+    while steps < 1024u32 {
+        let idx = id.to_u64()
+        if idx >= alen {
+            break
+        }
+        let nxt = alias[idx]
+        if nxt == V7_NONE || nxt == id {
+            break
+        }
+        id = nxt
+        steps = steps + 1u32
+    }
+    id
+}
+
+@inline(always) @overflow(wrap)
+fn v7_is_lit_tail(op: u32, pos: u64) -> bool {
+    if op == V7_OP_EXT_INST {
+        return pos == 1
+    }
+    if op == V7_OP_COMPOSITE_EXTRACT {
+        return pos >= 1
+    }
+    if op == V7_OP_COMPOSITE_INSERT || op == V7_OP_VECTOR_SHUFFLE {
+        return pos >= 2
+    }
+    false
+}
+
+@inline(always) @overflow(wrap)
+fn v7_is_pure_glsl(ext_op: u32) -> bool {
+    if (ext_op >= 1u32 && ext_op <= 5u32)
+        || (ext_op >= 8u32 && ext_op <= 15u32)
+        || (ext_op >= 27u32 && ext_op <= 32u32)
+        || (ext_op >= 37u32 && ext_op <= 46u32)
+        || ext_op == 50u32
+        || (ext_op >= 56u32 && ext_op <= 65u32)
+        || (ext_op >= 73u32 && ext_op <= 75u32)
+        || (ext_op >= 79u32 && ext_op <= 81u32)
+    {
+        return true
+    }
+    false
+}
+
+@inline(always) @overflow(wrap)
+fn v7_is_ptr_guard_glsl(ext_op: u32) -> bool {
+    ext_op == 38u32 || ext_op == 39u32 || ext_op == 41u32 || ext_op == 42u32
+}
+
+@inline(always) @overflow(wrap)
+fn v7_mix64(h_in: u64, v: u32) -> u64 {
+    let h = h_in ^ v.to_u64()
+    h = h * 0x0100_0000_01b3u64
+    h
+}
+
+@inline(always) @overflow(wrap)
+fn v7_mix_hdr(h_in: u64, v: u32) -> u64 {
+    let x = h_in ^ (v.to_u64() + 0x9e37_79b9_7f4a_7c15u64)
+    x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9u64
+    x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11ebu64
+    x ^ (x >> 31)
+}
+
+@inline(always) @overflow(wrap)
+fn v7_fmix64(h_in: u64) -> u64 {
+    let x = h_in ^ (h_in >> 33)
+    x = x * 0xff51_afd7_ed55_8ccdu64
+    x = x ^ (x >> 33)
+    x = x * 0xc4ce_b9fe_1a85_ec53u64
+    x ^ (x >> 33)
+}
+
+/// Single-pass SPIR-V parser, globals/decorations/widths/constants/def_idx scanner.
+/// `out_meta[0..10]` = `[glsl_id, first_fn_inst, n_insts, n_fns, has_group_dec,
+///                        bool_ty, u32_ty, i32_ty, u64_ty, false_id]`.
+/// Returns `1` on success, `0` on invalid module, `V7_ERR` on buffer too small.
+@c_fn("victory_blood_v7_parse_module", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_parse_module(
+    words: [u32],
+    op_class: [u8],
+    bound_in: u32,
+    hg_bool: u32,
+    mut inst_op: [u32],
+    mut inst_at: [u32],
+    mut inst_len: [u32],
+    mut fn_start: [u32],
+    mut fn_end: [u32],
+    mut def_idx: [u32],
+    mut dec_state: [u8],
+    mut scalar_types: [u8],
+    mut type_words: [u32],
+    mut is_wide: [u8],
+    mut is_const: [u8],
+    mut const_u32: [u32],
+    mut has_u32: [u8],
+    mut const_i32: [u32],
+    mut has_i32: [u8],
+    mut out_meta: [u32],
+) -> u32 {
+    let wlen = words.len()
+    let bnd = bound_in.to_u64()
+    if wlen < 6 || out_meta.len() < 10 {
+        return 0u32
+    }
+    if def_idx.len() < bnd
+        || dec_state.len() < bnd
+        || scalar_types.len() < bnd
+        || type_words.len() < bnd
+        || is_wide.len() < bnd
+        || is_const.len() < bnd
+        || const_u32.len() < bnd
+        || has_u32.len() < bnd
+        || const_i32.len() < bnd
+        || has_i32.len() < bnd
+    {
+        return V7_ERR
+    }
+    v7_u32_fill_in(mut def_idx, V7_NONE, bnd)
+    v7_u32_fill_in(mut type_words, 0u32, bnd)
+    v7_u8_fill(mut dec_state, 0u8, bnd)
+    v7_u8_fill(mut scalar_types, 0u8, bnd)
+    v7_u8_fill(mut is_wide, 0u8, bnd)
+    v7_u8_fill(mut is_const, 0u8, bnd)
+    v7_u8_fill(mut has_u32, 0u8, bnd)
+    v7_u8_fill(mut has_i32, 0u8, bnd)
+
+    let max_i = inst_op.len()
+    if inst_at.len() < max_i || inst_len.len() < max_i {
+        return V7_ERR
+    }
+    let max_f = if fn_start.len() < fn_end.len() { fn_start.len() } else { fn_end.len() }
+
+    let glsl_id: u32 = 0
+    let bool_ty: u32 = 0
+    let u32_ty: u32 = 0
+    let i32_ty: u32 = 0
+    let u64_ty: u32 = 0
+    let false_id: u32 = 0
+    let has_group_dec: u32 = 0
+    let first_fn: u32 = V7_NONE
+    let in_fn = false
+    let cur_fstart: u32 = 0
+    let nf: u64 = 0
+    let ni: u64 = 0
+    let at: u64 = 5
+
+    while at < wlen {
+        let head = v7_g32(words, at)
+        let len = (head >> 16).to_u64()
+        let op = head & 0xffffu32
+        if len == 0 || len > wlen - at {
+            return 0u32
+        }
+        if ni >= max_i {
+            return V7_ERR
+        }
+        let idx = ni.to_u32()
+        v7_s32(mut inst_op, ni, op)
+        v7_s32(mut inst_at, ni, at.to_u32())
+        v7_s32(mut inst_len, ni, len.to_u32())
+        let olen = len - 1
+        let cls = v7_cls(op_class, op)
+
+        if (cls & V7_CLS_DEF0) != 0u8 && olen >= 1 {
+            let d = v7_g32(words, at + 1).to_u64()
+            if d < bnd {
+                v7_s32(mut def_idx, d, idx)
+            }
+        } else if (cls & V7_CLS_DEF1) != 0u8 && olen >= 2 {
+            let d = v7_g32(words, at + 2).to_u64()
+            if d < bnd {
+                v7_s32(mut def_idx, d, idx)
+            }
+        }
+
+        if first_fn == V7_NONE {
+            if op == V7_OP_FUNCTION {
+                first_fn = idx
+                in_fn = true
+                cur_fstart = idx
+            } else if op == V7_OP_EXT_INST_IMPORT && olen >= 5 {
+                if v7_g32(words, at + 2) == V7_GLSL_0
+                    && v7_g32(words, at + 3) == V7_GLSL_1
+                    && v7_g32(words, at + 4) == V7_GLSL_2
+                    && v7_g32(words, at + 5) == 0u32
+                {
+                    glsl_id = v7_g32(words, at + 1)
+                }
+            } else if op == V7_OP_TYPE_BOOL && olen >= 1 {
+                let tid = v7_g32(words, at + 1)
+                let tu = tid.to_u64()
+                if olen == 1 {
+                    bool_ty = tid
+                }
+                if tu < bnd {
+                    v7_s8(mut scalar_types, tu, 1u8)
+                    v7_s32(mut type_words, tu, hg_bool)
+                }
+            } else if op == V7_OP_TYPE_INT && olen >= 2 {
+                let tid = v7_g32(words, at + 1)
+                let bw = v7_g32(words, at + 2)
+                let tu = tid.to_u64()
+                if tu < bnd {
+                    v7_s8(mut scalar_types, tu, 1u8)
+                    let dw = (bw + 31u32) >> 5
+                    v7_s32(mut type_words, tu, dw)
+                    if bw == 64u32 {
+                        v7_s8(mut is_wide, tu, 1u8)
+                    }
+                }
+                if olen == 3 {
+                    let sg = v7_g32(words, at + 3)
+                    if bw == 32u32 && sg == 0u32 {
+                        u32_ty = tid
+                    } else if bw == 32u32 && sg == 1u32 {
+                        i32_ty = tid
+                    } else if bw == 64u32 && sg == 0u32 {
+                        u64_ty = tid
+                    }
+                }
+            } else if op == V7_OP_TYPE_FLOAT && olen >= 2 {
+                let tid = v7_g32(words, at + 1)
+                let bw = v7_g32(words, at + 2)
+                let tu = tid.to_u64()
+                if tu < bnd {
+                    v7_s8(mut scalar_types, tu, 1u8)
+                    let dw = (bw + 31u32) >> 5
+                    v7_s32(mut type_words, tu, dw)
+                }
+            } else if op == V7_OP_TYPE_VECTOR && olen >= 3 {
+                let tu = v7_g32(words, at + 1).to_u64()
+                let elem = v7_g32(words, at + 2).to_u64()
+                let cnt = v7_g32(words, at + 3)
+                if tu < bnd {
+                    let ew = v7_g32(type_words, elem)
+                    v7_s32(mut type_words, tu, ew * cnt)
+                }
+            } else if op == V7_OP_TYPE_STRUCT && olen >= 1 {
+                let tu = v7_g32(words, at + 1).to_u64()
+                if tu < bnd {
+                    let sum: u32 = 0
+                    let mi: u64 = 2
+                    while mi <= olen {
+                        let mt = v7_g32(words, at + mi).to_u64()
+                        sum = sum + v7_g32(type_words, mt)
+                        mi = mi + 1
+                    }
+                    v7_s32(mut type_words, tu, sum)
+                }
+            } else if op == V7_OP_TYPE_POINTER && olen >= 2 {
+                if v7_g32(words, at + 2) == V7_SC_PSB {
+                    let tu = v7_g32(words, at + 1).to_u64()
+                    if tu < bnd {
+                        v7_s32(mut type_words, tu, 2u32)
+                    }
+                }
+            } else if op == V7_OP_CONSTANT && olen >= 2 {
+                let ty = v7_g32(words, at + 1)
+                let id = v7_g32(words, at + 2).to_u64()
+                if id < bnd {
+                    v7_s8(mut is_const, id, 1u8)
+                    if olen == 3 {
+                        let val = v7_g32(words, at + 3)
+                        if ty == u32_ty {
+                            v7_s32(mut const_u32, id, val)
+                            v7_s8(mut has_u32, id, 1u8)
+                        } else if ty == i32_ty {
+                            v7_s32(mut const_i32, id, val)
+                            v7_s8(mut has_i32, id, 1u8)
+                        }
+                    }
+                }
+            } else if op == V7_OP_CONSTANT_FALSE && olen == 2 {
+                if v7_g32(words, at + 1) == bool_ty {
+                    false_id = v7_g32(words, at + 2)
+                }
+            } else if (op == V7_OP_SPEC_CONSTANT || op == V7_OP_CONSTANT_NULL) && olen >= 2 {
+                let id = v7_g32(words, at + 2).to_u64()
+                if id < bnd {
+                    v7_s8(mut is_const, id, 1u8)
+                }
+            } else if op == V7_OP_DECORATE && olen >= 2 {
+                let tgt = v7_g32(words, at + 1).to_u64()
+                if tgt < bnd {
+                    let cur = v7_g8(dec_state, tgt)
+                    if v7_g32(words, at + 2) == V7_DEC_NO_CONTRACTION && cur <= 1u8 {
+                        v7_s8(mut dec_state, tgt, 1u8)
+                    } else {
+                        v7_s8(mut dec_state, tgt, 2u8)
+                    }
+                }
+            } else if (op == V7_OP_DECORATE_ID || op == V7_OP_DECORATE_STRING) && olen >= 1 {
+                let tgt = v7_g32(words, at + 1).to_u64()
+                if tgt < bnd {
+                    v7_s8(mut dec_state, tgt, 2u8)
+                }
+            } else if op == V7_OP_GROUP_DECORATE || op == V7_OP_GROUP_MEMBER_DECORATE {
+                has_group_dec = 1u32
+            }
+        } else {
+            if op == V7_OP_FUNCTION {
+                in_fn = true
+                cur_fstart = idx
+            } else if op == V7_OP_FUNCTION_END && in_fn {
+                if nf >= max_f {
+                    return V7_ERR
+                }
+                v7_s32(mut fn_start, nf, cur_fstart)
+                v7_s32(mut fn_end, nf, idx)
+                nf = nf + 1
+                in_fn = false
+            }
+        }
+        ni = ni + 1
+        at = at + len
+    }
+
+    if first_fn == V7_NONE {
+        first_fn = ni.to_u32()
+    }
+    v7_s32(mut out_meta, 0, glsl_id)
+    v7_s32(mut out_meta, 1, first_fn)
+    v7_s32(mut out_meta, 2, ni.to_u32())
+    v7_s32(mut out_meta, 3, nf.to_u32())
+    v7_s32(mut out_meta, 4, has_group_dec)
+    v7_s32(mut out_meta, 5, bool_ty)
+    v7_s32(mut out_meta, 6, u32_ty)
+    v7_s32(mut out_meta, 7, i32_ty)
+    v7_s32(mut out_meta, 8, u64_ty)
+    v7_s32(mut out_meta, 9, false_id)
+    1u32
+}
+
+/// Splits function `[fstart, fend)` into blocks, builds `lbl_to_blk`, CSR `preds`,
+/// BFS `reachable`, and `def_blk` (only for reachable blocks).
+/// Returns `nb` (number of blocks), or `V7_ERR` if a buffer is too small.
+/// `out_misc[0]` = `first_lbl_inst`, `out_misc[1]` = `total_pred_edges`.
+@c_fn("victory_blood_v7_build_fn_blocks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_build_fn_blocks(
+    words: [u32],
+    op_class: [u8],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    fstart: u32,
+    fend: u32,
+    bound_in: u32,
+    mut blk_lbl: [u32],
+    mut blk_bs: [u32],
+    mut blk_be: [u32],
+    mut lbl_to_blk: [u32],
+    mut pred_off: [u32],
+    mut pred_dst: [u32],
+    mut succ_off: [u32],
+    mut succ_dst: [u32],
+    mut cursor: [u32],
+    mut reachable: [u8],
+    mut bfs_q: [u32],
+    mut def_blk: [u32],
+    mut out_misc: [u32],
+) -> u32 {
+    let bnd = bound_in.to_u64()
+    if lbl_to_blk.len() < bnd || def_blk.len() < bnd || out_misc.len() < 2 {
+        return V7_ERR
+    }
+    let fs = fstart.to_u64()
+    let fe = fend.to_u64()
+    let ni = inst_op.len()
+    if fs > fe || fe > ni || inst_at.len() < ni || inst_len.len() < ni {
+        return V7_ERR
+    }
+    let max_b = blk_lbl.len()
+    if blk_bs.len() < max_b || blk_be.len() < max_b {
+        return V7_ERR
+    }
+
+    // Find first OpLabel (skip prefix instructions)
+    let idx = fs
+    while idx < fe && v7_g32(inst_op, idx) != V7_OP_LABEL {
+        idx = idx + 1
+    }
+    v7_s32(mut out_misc, 0, idx.to_u32())
+    if idx >= fe {
+        v7_s32(mut out_misc, 1, 0u32)
+        return 0u32
+    }
+
+    v7_u32_fill_in(mut lbl_to_blk, V7_NONE, bnd)
+    v7_u32_fill_in(mut def_blk, V7_NONE, bnd)
+
+    let nb: u64 = 0
+    while idx < fe {
+        if v7_g32(inst_op, idx) != V7_OP_LABEL {
+            // Unexpected non-label outside block
+            return 0u32
+        }
+        if nb >= max_b {
+            return V7_ERR
+        }
+        let lbl = v7_g32(words, v7_g32(inst_at, idx).to_u64() + 1)
+        let bs = idx
+        idx = idx + 1
+        while idx < fe && v7_g32(inst_op, idx) != V7_OP_LABEL {
+            idx = idx + 1
+        }
+        v7_s32(mut blk_lbl, nb, lbl)
+        v7_s32(mut blk_bs, nb, bs.to_u32())
+        v7_s32(mut blk_be, nb, idx.to_u32())
+        let lu = lbl.to_u64()
+        if lu < bnd {
+            v7_s32(mut lbl_to_blk, lu, nb.to_u32())
+        }
+        nb = nb + 1
+    }
+
+    if pred_off.len() < nb + 1
+        || succ_off.len() < nb + 1
+        || cursor.len() < nb
+        || reachable.len() < nb
+        || bfs_q.len() < nb
+    {
+        return V7_ERR
+    }
+    v7_u32_fill_in(mut pred_off, 0u32, nb + 1)
+    v7_u32_fill_in(mut succ_off, 0u32, nb + 1)
+    v7_u8_fill(mut reachable, 0u8, nb)
+
+    // Count pass for succ_off and pred_off
+    let b: u64 = 0
+    while b < nb {
+        let bs = v7_g32(blk_bs, b).to_u64()
+        let be = v7_g32(blk_be, b).to_u64()
+        if be > bs + 1 {
+            let ti = be - 1
+            let op = v7_g32(inst_op, ti)
+            let at = v7_g32(inst_at, ti).to_u64()
+            let olen = v7_g32(inst_len, ti).to_u64() - 1
+            if op == V7_OP_BRANCH && olen >= 1 {
+                let t = v7_gnone(lbl_to_blk, v7_g32(words, at + 1).to_u64())
+                if t != V7_NONE {
+                    v7_s32(mut succ_off, b + 1, v7_g32(succ_off, b + 1) + 1u32)
+                    v7_s32(mut pred_off, t.to_u64() + 1, v7_g32(pred_off, t.to_u64() + 1) + 1u32)
+                }
+            } else if op == V7_OP_BRANCH_CONDITIONAL && olen >= 3 {
+                let t1 = v7_gnone(lbl_to_blk, v7_g32(words, at + 2).to_u64())
+                if t1 != V7_NONE {
+                    v7_s32(mut succ_off, b + 1, v7_g32(succ_off, b + 1) + 1u32)
+                    v7_s32(mut pred_off, t1.to_u64() + 1, v7_g32(pred_off, t1.to_u64() + 1) + 1u32)
+                }
+                let t2 = v7_gnone(lbl_to_blk, v7_g32(words, at + 3).to_u64())
+                if t2 != V7_NONE {
+                    v7_s32(mut succ_off, b + 1, v7_g32(succ_off, b + 1) + 1u32)
+                    v7_s32(mut pred_off, t2.to_u64() + 1, v7_g32(pred_off, t2.to_u64() + 1) + 1u32)
+                }
+            } else if op == V7_OP_SWITCH && olen >= 2 {
+                let td = v7_gnone(lbl_to_blk, v7_g32(words, at + 2).to_u64())
+                if td != V7_NONE {
+                    v7_s32(mut succ_off, b + 1, v7_g32(succ_off, b + 1) + 1u32)
+                    v7_s32(mut pred_off, td.to_u64() + 1, v7_g32(pred_off, td.to_u64() + 1) + 1u32)
+                }
+                let k: u64 = 2
+                while k + 1 < olen {
+                    let tc = v7_gnone(lbl_to_blk, v7_g32(words, at + 1 + k + 1).to_u64())
+                    if tc != V7_NONE {
+                        v7_s32(mut succ_off, b + 1, v7_g32(succ_off, b + 1) + 1u32)
+                        v7_s32(mut pred_off, tc.to_u64() + 1, v7_g32(pred_off, tc.to_u64() + 1) + 1u32)
+                    }
+                    k = k + 2
+                }
+            }
+        }
+        b = b + 1
+    }
+
+    // Prefix sum
+    let acc_p: u32 = 0
+    let acc_s: u32 = 0
+    b = 0
+    while b < nb {
+        acc_p = acc_p + v7_g32(pred_off, b + 1)
+        acc_s = acc_s + v7_g32(succ_off, b + 1)
+        v7_s32(mut pred_off, b + 1, acc_p)
+        v7_s32(mut succ_off, b + 1, acc_s)
+        b = b + 1
+    }
+    let total_e = acc_p.to_u64()
+    if pred_dst.len() < total_e || succ_dst.len() < total_e {
+        return V7_ERR
+    }
+
+    // Fill pred_dst
+    v7_copy_u32_in(pred_off, 0, mut cursor, 0, nb)
+    b = 0
+    while b < nb {
+        let bs = v7_g32(blk_bs, b).to_u64()
+        let be = v7_g32(blk_be, b).to_u64()
+        if be > bs + 1 {
+            let ti = be - 1
+            let op = v7_g32(inst_op, ti)
+            let at = v7_g32(inst_at, ti).to_u64()
+            let olen = v7_g32(inst_len, ti).to_u64() - 1
+            let b32 = b.to_u32()
+            if op == V7_OP_BRANCH && olen >= 1 {
+                let t = v7_gnone(lbl_to_blk, v7_g32(words, at + 1).to_u64())
+                if t != V7_NONE {
+                    let pos = v7_g32(cursor, t.to_u64()).to_u64()
+                    v7_s32(mut pred_dst, pos, b32)
+                    v7_s32(mut cursor, t.to_u64(), pos.to_u32() + 1u32)
+                }
+            } else if op == V7_OP_BRANCH_CONDITIONAL && olen >= 3 {
+                let t1 = v7_gnone(lbl_to_blk, v7_g32(words, at + 2).to_u64())
+                if t1 != V7_NONE {
+                    let pos = v7_g32(cursor, t1.to_u64()).to_u64()
+                    v7_s32(mut pred_dst, pos, b32)
+                    v7_s32(mut cursor, t1.to_u64(), pos.to_u32() + 1u32)
+                }
+                let t2 = v7_gnone(lbl_to_blk, v7_g32(words, at + 3).to_u64())
+                if t2 != V7_NONE {
+                    let pos = v7_g32(cursor, t2.to_u64()).to_u64()
+                    v7_s32(mut pred_dst, pos, b32)
+                    v7_s32(mut cursor, t2.to_u64(), pos.to_u32() + 1u32)
+                }
+            } else if op == V7_OP_SWITCH && olen >= 2 {
+                let td = v7_gnone(lbl_to_blk, v7_g32(words, at + 2).to_u64())
+                if td != V7_NONE {
+                    let pos = v7_g32(cursor, td.to_u64()).to_u64()
+                    v7_s32(mut pred_dst, pos, b32)
+                    v7_s32(mut cursor, td.to_u64(), pos.to_u32() + 1u32)
+                }
+                let k: u64 = 2
+                while k + 1 < olen {
+                    let tc = v7_gnone(lbl_to_blk, v7_g32(words, at + 1 + k + 1).to_u64())
+                    if tc != V7_NONE {
+                        let pos = v7_g32(cursor, tc.to_u64()).to_u64()
+                        v7_s32(mut pred_dst, pos, b32)
+                        v7_s32(mut cursor, tc.to_u64(), pos.to_u32() + 1u32)
+                    }
+                    k = k + 2
+                }
+            }
+        }
+        b = b + 1
+    }
+
+    // Fill succ_dst
+    v7_copy_u32_in(succ_off, 0, mut cursor, 0, nb)
+    b = 0
+    while b < nb {
+        let bs = v7_g32(blk_bs, b).to_u64()
+        let be = v7_g32(blk_be, b).to_u64()
+        if be > bs + 1 {
+            let ti = be - 1
+            let op = v7_g32(inst_op, ti)
+            let at = v7_g32(inst_at, ti).to_u64()
+            let olen = v7_g32(inst_len, ti).to_u64() - 1
+            if op == V7_OP_BRANCH && olen >= 1 {
+                let t = v7_gnone(lbl_to_blk, v7_g32(words, at + 1).to_u64())
+                if t != V7_NONE {
+                    let pos = v7_g32(cursor, b).to_u64()
+                    v7_s32(mut succ_dst, pos, t)
+                    v7_s32(mut cursor, b, pos.to_u32() + 1u32)
+                }
+            } else if op == V7_OP_BRANCH_CONDITIONAL && olen >= 3 {
+                let t1 = v7_gnone(lbl_to_blk, v7_g32(words, at + 2).to_u64())
+                if t1 != V7_NONE {
+                    let pos = v7_g32(cursor, b).to_u64()
+                    v7_s32(mut succ_dst, pos, t1)
+                    v7_s32(mut cursor, b, pos.to_u32() + 1u32)
+                }
+                let t2 = v7_gnone(lbl_to_blk, v7_g32(words, at + 3).to_u64())
+                if t2 != V7_NONE {
+                    let pos = v7_g32(cursor, b).to_u64()
+                    v7_s32(mut succ_dst, pos, t2)
+                    v7_s32(mut cursor, b, pos.to_u32() + 1u32)
+                }
+            } else if op == V7_OP_SWITCH && olen >= 2 {
+                let td = v7_gnone(lbl_to_blk, v7_g32(words, at + 2).to_u64())
+                if td != V7_NONE {
+                    let pos = v7_g32(cursor, b).to_u64()
+                    v7_s32(mut succ_dst, pos, td)
+                    v7_s32(mut cursor, b, pos.to_u32() + 1u32)
+                }
+                let k: u64 = 2
+                while k + 1 < olen {
+                    let tc = v7_gnone(lbl_to_blk, v7_g32(words, at + 1 + k + 1).to_u64())
+                    if tc != V7_NONE {
+                        let pos = v7_g32(cursor, b).to_u64()
+                        v7_s32(mut succ_dst, pos, tc)
+                        v7_s32(mut cursor, b, pos.to_u32() + 1u32)
+                    }
+                    k = k + 2
+                }
+            }
+        }
+        b = b + 1
+    }
+
+    // BFS reachability from block 0
+    v7_s8(mut reachable, 0, 1u8)
+    v7_s32(mut bfs_q, 0, 0u32)
+    let qh: u64 = 0
+    let qt: u64 = 1
+    while qh < qt {
+        let u = v7_g32(bfs_q, qh).to_u64()
+        qh = qh + 1
+        let ss = v7_g32(succ_off, u).to_u64()
+        let se = v7_g32(succ_off, u + 1).to_u64()
+        let k = ss
+        while k < se {
+            let v = v7_g32(succ_dst, k).to_u64()
+            if v < nb && v7_g8(reachable, v) == 0u8 {
+                v7_s8(mut reachable, v, 1u8)
+                v7_s32(mut bfs_q, qt, v.to_u32())
+                qt = qt + 1
+            }
+            k = k + 1
+        }
+    }
+
+    // Populate def_blk for reachable blocks
+    b = 0
+    while b < nb {
+        if v7_g8(reachable, b) != 0u8 {
+            let bs = v7_g32(blk_bs, b).to_u64() + 1
+            let be = v7_g32(blk_be, b).to_u64()
+            let b32 = b.to_u32()
+            let i = bs
+            while i < be {
+                let op = v7_g32(inst_op, i)
+                let cls = v7_cls(op_class, op)
+                let at = v7_g32(inst_at, i).to_u64()
+                let olen = v7_g32(inst_len, i).to_u64() - 1
+                if (cls & V7_CLS_DEF0) != 0u8 && olen >= 1 {
+                    let d = v7_g32(words, at + 1).to_u64()
+                    if d < bnd {
+                        v7_s32(mut def_blk, d, b32)
+                    }
+                } else if (cls & V7_CLS_DEF1) != 0u8 && olen >= 2 {
+                    let d = v7_g32(words, at + 2).to_u64()
+                    if d < bnd {
+                        v7_s32(mut def_blk, d, b32)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        b = b + 1
+    }
+
+    v7_s32(mut out_misc, 1, acc_p)
+    nb.to_u32()
+}
+
+/// Computes exact loop nests using the Euler tour (`tour_blk[span_s[b]] = b`),
+/// turning O(num_loops * num_blocks) into O(sum of loop sizes) while keeping exact
+/// ascending header order.
+/// Writes `nest_hash[0..nb]`, `nest_depth[0..nb]`, `nest_inner[0..nb]`, and
+/// exact CSR `nest_off[0..nb+1]`, `nest_hdrs[0..total]`.
+/// Returns `total` headers written, or `V7_ERR` if `nest_hdrs` is too small.
+@c_fn("victory_blood_v7_loop_nests", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_loop_nests(
+    nb_in: u32,
+    words: [u32],
+    inst_op: [u32],
+    inst_at: [u32],
+    blk_bs: [u32],
+    blk_be: [u32],
+    lbl_to_blk: [u32],
+    idom: [u32],
+    span_s: [u32],
+    span_e: [u32],
+    mut tour_blk: [u32],
+    mut loop_hdrs: [u32],
+    mut loop_after: [u32],
+    mut nest_hash: [u64],
+    mut nest_depth: [u32],
+    mut nest_inner: [u32],
+    mut nest_off: [u32],
+    mut nest_hdrs: [u32],
+    mut cursor: [u32],
+) -> u32 {
+    let nb = nb_in.to_u64()
+    if nb == 0 {
+        return 0u32
+    }
+    if tour_blk.len() < nb
+        || loop_hdrs.len() < nb
+        || loop_after.len() < nb
+        || nest_hash.len() < nb
+        || nest_depth.len() < nb
+        || nest_inner.len() < nb
+        || nest_off.len() < nb + 1
+        || cursor.len() < nb
+    {
+        return V7_ERR
+    }
+
+    // Build Euler-tour inverse map and initialize nest outputs
+    let max_t: u64 = 0
+    let b: u64 = 0
+    while b < nb {
+        v7_s64(mut nest_hash, b, 0xcbf2_9ce4_8422_2325u64)
+        v7_s32(mut nest_depth, b, 0u32)
+        v7_s32(mut nest_inner, b, V7_NONE)
+        if v7_gnone(idom, b) != V7_NONE {
+            let ss = v7_g32(span_s, b).to_u64()
+            let se = v7_g32(span_e, b).to_u64()
+            if ss < nb {
+                v7_s32(mut tour_blk, ss, b.to_u32())
+            }
+            if se > max_t {
+                max_t = se
+            }
+        }
+        b = b + 1
+    }
+
+    // Collect reachable loop headers in ascending block order
+    let nl: u64 = 0
+    let h: u64 = 0
+    while h < nb {
+        if v7_gnone(idom, h) != V7_NONE {
+            let bs = v7_g32(blk_bs, h).to_u64() + 1
+            let be = v7_g32(blk_be, h).to_u64()
+            let i = bs
+            while i < be {
+                if v7_g32(inst_op, i) == V7_OP_LOOP_MERGE {
+                    let at = v7_g32(inst_at, i).to_u64()
+                    let after_lbl = v7_g32(words, at + 1).to_u64()
+                    let after_b = v7_gnone(lbl_to_blk, after_lbl)
+                    if after_b != V7_NONE && v7_gnone(idom, after_b.to_u64()) == V7_NONE {
+                        after_b = V7_NONE
+                    }
+                    v7_s32(mut loop_hdrs, nl, h.to_u32())
+                    v7_s32(mut loop_after, nl, after_b)
+                    nl = nl + 1
+                    break
+                }
+                i = i + 1
+            }
+        }
+        h = h + 1
+    }
+
+    // Pass 1: count depth, compute hash & innermost header
+    let li: u64 = 0
+    while li < nl {
+        let hb = v7_g32(loop_hdrs, li)
+        let ab = v7_g32(loop_after, li)
+        let hs = v7_g32(span_s, hb.to_u64()).to_u64()
+        let he = v7_g32(span_e, hb.to_u64()).to_u64()
+        if he > max_t {
+            he = max_t
+        }
+        let has_after = ab != V7_NONE
+        let as_ = if has_after { v7_g32(span_s, ab.to_u64()).to_u64() } else { 0 }
+        let ae_ = if has_after { v7_g32(span_e, ab.to_u64()).to_u64() } else { 0 }
+        let t = hs
+        while t < he {
+            if has_after && t >= as_ && t < ae_ {
+                t = ae_
+                continue
+            }
+            let bb = v7_g32(tour_blk, t).to_u64()
+            v7_s64(mut nest_hash, bb, v7_mix_hdr(v7_g64(nest_hash, bb), hb))
+            v7_s32(mut nest_depth, bb, v7_g32(nest_depth, bb) + 1u32)
+            v7_s32(mut nest_inner, bb, hb)
+            t = t + 1
+        }
+        li = li + 1
+    }
+
+    // Prefix sum for nest_off
+    let acc: u32 = 0
+    v7_s32(mut nest_off, 0, 0u32)
+    b = 0
+    while b < nb {
+        v7_s32(mut cursor, b, acc)
+        acc = acc + v7_g32(nest_depth, b)
+        v7_s32(mut nest_off, b + 1, acc)
+        b = b + 1
+    }
+    if acc.to_u64() > nest_hdrs.len() {
+        return V7_ERR
+    }
+
+    // Pass 2: fill exact nest_hdrs in ascending header order
+    li = 0
+    while li < nl {
+        let hb = v7_g32(loop_hdrs, li)
+        let ab = v7_g32(loop_after, li)
+        let hs = v7_g32(span_s, hb.to_u64()).to_u64()
+        let he = v7_g32(span_e, hb.to_u64()).to_u64()
+        if he > max_t {
+            he = max_t
+        }
+        let has_after = ab != V7_NONE
+        let as_ = if has_after { v7_g32(span_s, ab.to_u64()).to_u64() } else { 0 }
+        let ae_ = if has_after { v7_g32(span_e, ab.to_u64()).to_u64() } else { 0 }
+        let t = hs
+        while t < he {
+            if has_after && t >= as_ && t < ae_ {
+                t = ae_
+                continue
+            }
+            let bb = v7_g32(tour_blk, t).to_u64()
+            let pos = v7_g32(cursor, bb).to_u64()
+            v7_s32(mut nest_hdrs, pos, hb)
+            v7_s32(mut cursor, bb, pos.to_u32() + 1u32)
+            t = t + 1
+        }
+        li = li + 1
+    }
+
+    acc
+}
+
+@inline(always) @overflow(wrap)
+fn v7_expr_eligible(
+    mode: u32,
+    op: u32,
+    ty: u32,
+    at: u64,
+    olen: u64,
+    glsl_id: u32,
+    allow_umul: u32,
+    op_class: [u8],
+    scalar_types: [u8],
+    words: [u32],
+) -> bool {
+    if olen < 2 {
+        return false
+    }
+    let nargs = olen - 2
+    let cls = v7_cls(op_class, op)
+    let ok = false
+    if op == V7_OP_EXT_INST {
+        if glsl_id != 0u32 && nargs >= 2 {
+            let set_id = v7_g32(words, at + 3)
+            let ext_op = v7_g32(words, at + 4)
+            if set_id == glsl_id {
+                if mode == 0u32 {
+                    ok = v7_is_pure_glsl(ext_op)
+                } else {
+                    ok = nargs >= 4 && v7_is_ptr_guard_glsl(ext_op)
+                }
+            }
+        }
+        return ok
+    }
+    if mode == 0u32 {
+        if op == V7_OP_UMUL_EXTENDED {
+            return allow_umul != 0u32
+        }
+        return (cls & V7_CLS_CSE) != 0u8
+    }
+    // mode == 1: ptr_guard_hoist::is_ptr_guard_op
+    if (cls & V7_CLS_CSE) == 0u8 {
+        return false
+    }
+    if op == V7_OP_SELECT {
+        return v7_g8(scalar_types, ty.to_u64()) != 0u8
+    }
+    (cls & V7_CLS_PTR_GUARD) != 0u8
+}
+
+@inline(always) @overflow(wrap)
+fn v7_expr_eq(
+    words: [u32],
+    alias: [u32],
+    dec_state: [u8],
+    op: u32,
+    ty: u32,
+    dec: u8,
+    at: u64,
+    nargs: u64,
+    a0: u32,
+    a1: u32,
+    comm2: bool,
+    rep_at: u64,
+    rep_op: u32,
+    rep_len: u64,
+) -> bool {
+    if rep_op != op || rep_len != nargs + 3 {
+        return false
+    }
+    let rty = v7_g32(words, rep_at + 1)
+    let rres = v7_g32(words, rep_at + 2)
+    if rty != ty {
+        return false
+    }
+    let rdec = v7_g8(dec_state, rres.to_u64())
+    if rdec != dec {
+        return false
+    }
+    if comm2 {
+        let b0 = v7_resolve(alias, v7_g32(words, rep_at + 3))
+        let b1 = v7_resolve(alias, v7_g32(words, rep_at + 4))
+        if b0 > b1 {
+            let tmp = b0
+            b0 = b1
+            b1 = tmp
+        }
+        return a0 == b0 && a1 == b1
+    }
+    let p: u64 = 0
+    while p < nargs {
+        let av = if p == 0 {
+            a0
+        } else if p == 1 {
+            a1
+        } else {
+            let raw_a = v7_g32(words, at + 3 + p)
+            if v7_is_lit_tail(op, p) { raw_a } else { v7_resolve(alias, raw_a) }
+        }
+        let raw_b = v7_g32(words, rep_at + 3 + p)
+        let bv = if v7_is_lit_tail(op, p) { raw_b } else { v7_resolve(alias, raw_b) }
+        if av != bv {
+            return false
+        }
+        p = p + 1
+    }
+    true
+}
+
+/// Flat open-addressed expression grouper over `blk_insts[blk_off[b]..blk_end[b]]`.
+/// `mode`: 0 = `lca_hoist`, 1 = `ptr_guard_hoist`.
+/// Outputs ONLY candidate groups with `grp_cnt >= 2` into `cand_grps[0..n_cand]` in exact
+/// first-appearance order. Returns `n_cand`, or `V7_ERR` if a buffer needs growing.
+/// `out_misc[0]` = `n_groups`, `out_misc[1]` = `n_occs`.
+@c_fn("victory_blood_v7_group_exprs", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_group_exprs(
+    mode: u32,
+    nb_in: u32,
+    glsl_id: u32,
+    allow_umul: u32,
+    words: [u32],
+    op_class: [u8],
+    scalar_types: [u8],
+    dec_state: [u8],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    blk_off: [u32],
+    blk_end: [u32],
+    blk_insts: [u32],
+    idom: [u32],
+    alias: [u32],
+    mut ht_grp: [u32],
+    mut ht_hash: [u64],
+    mut grp_rep: [u32],
+    mut grp_head: [u32],
+    mut grp_tail: [u32],
+    mut grp_cnt: [u32],
+    mut occ_next: [u32],
+    mut occ_blk: [u32],
+    mut occ_pos: [u32],
+    mut occ_id: [u32],
+    mut occ_res: [u32],
+    mut cand_grps: [u32],
+    mut out_misc: [u32],
+) -> u32 {
+    let nb = nb_in.to_u64()
+    let ht_cap = ht_grp.len()
+    if ht_cap < 16 || (ht_cap & (ht_cap - 1)) != 0 || ht_hash.len() < ht_cap || out_misc.len() < 2 {
+        return V7_ERR
+    }
+    let mask = ht_cap - 1
+    let max_g = grp_rep.len()
+    let max_o = occ_next.len()
+    if grp_head.len() < max_g
+        || grp_tail.len() < max_g
+        || grp_cnt.len() < max_g
+        || occ_blk.len() < max_o
+        || occ_pos.len() < max_o
+        || occ_id.len() < max_o
+        || occ_res.len() < max_o
+    {
+        return V7_ERR
+    }
+    v7_u32_fill_in(mut ht_grp, V7_NONE, ht_cap)
+
+    let ng: u64 = 0
+    let no: u64 = 0
+    let b: u64 = 0
+    while b < nb {
+        if v7_gnone(idom, b) == V7_NONE {
+            b = b + 1
+            continue
+        }
+        let s = v7_g32(blk_off, b).to_u64()
+        let e = v7_g32(blk_end, b).to_u64()
+        let b32 = b.to_u32()
+        let pos: u32 = 0
+        let k = s
+        while k < e {
+            let id = v7_g32(blk_insts, k)
+            let idu = id.to_u64()
+            let op = v7_g32(inst_op, idu)
+            let at = v7_g32(inst_at, idu).to_u64()
+            let len = v7_g32(inst_len, idu).to_u64()
+            if len >= 3 {
+                let olen = len - 1
+                let ty = v7_g32(words, at + 1)
+                if v7_expr_eligible(mode, op, ty, at, olen, glsl_id, allow_umul, op_class, scalar_types, words) {
+                    let res = v7_g32(words, at + 2)
+                    let dec = v7_g8(dec_state, res.to_u64())
+                    if dec < 2u8 {
+                        let nargs = olen - 2
+                        let comm2 = nargs == 2
+                            && ((v7_cls(op_class, op) & V7_CLS_COMM) != 0u8
+                                || (op == V7_OP_UMUL_EXTENDED && allow_umul != 0u32))
+                        let a0: u32 = 0
+                        let a1: u32 = 0
+                        if nargs >= 1 {
+                            let r0 = v7_g32(words, at + 3)
+                            a0 = if v7_is_lit_tail(op, 0) { r0 } else { v7_resolve(alias, r0) }
+                        }
+                        if nargs >= 2 {
+                            let r1 = v7_g32(words, at + 4)
+                            a1 = if v7_is_lit_tail(op, 1) { r1 } else { v7_resolve(alias, r1) }
+                        }
+                        if comm2 && a0 > a1 {
+                            let tmp = a0
+                            a0 = a1
+                            a1 = tmp
+                        }
+                        let h: u64 = 0xcbf2_9ce4_8422_2325u64
+                        h = v7_mix64(h, op)
+                        h = v7_mix64(h, ty)
+                        h = v7_mix64(h, dec.to_u32())
+                        h = v7_mix64(h, nargs.to_u32())
+                        if nargs >= 1 {
+                            h = v7_mix64(h, a0)
+                        }
+                        if nargs >= 2 {
+                            h = v7_mix64(h, a1)
+                        }
+                        let p: u64 = 2
+                        while p < nargs {
+                            let rp = v7_g32(words, at + 3 + p)
+                            let av = if v7_is_lit_tail(op, p) { rp } else { v7_resolve(alias, rp) }
+                            h = v7_mix64(h, av)
+                            p = p + 1
+                        }
+                        h = v7_fmix64(h)
+
+                        let slot = h & mask
+                        let found_g = V7_NONE
+                        let probes: u64 = 0
+                        while probes < ht_cap {
+                            let g = v7_gnone(ht_grp, slot)
+                            if g == V7_NONE {
+                                break
+                            }
+                            if v7_g64(ht_hash, slot) == h {
+                                let rep_id = v7_g32(grp_rep, g.to_u64()).to_u64()
+                                if v7_expr_eq(
+                                    words,
+                                    alias,
+                                    dec_state,
+                                    op,
+                                    ty,
+                                    dec,
+                                    at,
+                                    nargs,
+                                    a0,
+                                    a1,
+                                    comm2,
+                                    v7_g32(inst_at, rep_id).to_u64(),
+                                    v7_g32(inst_op, rep_id),
+                                    v7_g32(inst_len, rep_id).to_u64(),
+                                ) {
+                                    found_g = g
+                                    break
+                                }
+                            }
+                            slot = (slot + 1) & mask
+                            probes = probes + 1
+                        }
+                        if probes >= ht_cap || no >= max_o {
+                            return V7_ERR
+                        }
+                        let oi = no.to_u32()
+                        v7_s32(mut occ_next, no, V7_NONE)
+                        v7_s32(mut occ_blk, no, b32)
+                        v7_s32(mut occ_pos, no, pos)
+                        v7_s32(mut occ_id, no, id)
+                        v7_s32(mut occ_res, no, res)
+                        no = no + 1
+                        if found_g == V7_NONE {
+                            // Keep load factor <= 0.70
+                            if ng >= max_g || (ng + 1) * 10 > ht_cap * 7 {
+                                return V7_ERR
+                            }
+                            let g = ng.to_u32()
+                            v7_s32(mut ht_grp, slot, g)
+                            v7_s64(mut ht_hash, slot, h)
+                            v7_s32(mut grp_rep, ng, id)
+                            v7_s32(mut grp_head, ng, oi)
+                            v7_s32(mut grp_tail, ng, oi)
+                            v7_s32(mut grp_cnt, ng, 1u32)
+                            ng = ng + 1
+                        } else {
+                            let gu = found_g.to_u64()
+                            let tail = v7_g32(grp_tail, gu).to_u64()
+                            v7_s32(mut occ_next, tail, oi)
+                            v7_s32(mut grp_tail, gu, oi)
+                            v7_s32(mut grp_cnt, gu, v7_g32(grp_cnt, gu) + 1u32)
+                        }
+                    }
+                }
+            }
+            pos = pos + 1u32
+            k = k + 1
+        }
+        b = b + 1
+    }
+
+    let nc: u64 = 0
+    let max_c = cand_grps.len()
+    let gi: u64 = 0
+    while gi < ng {
+        if v7_g32(grp_cnt, gi) >= 2u32 {
+            if nc >= max_c {
+                return V7_ERR
+            }
+            v7_s32(mut cand_grps, nc, gi.to_u32())
+            nc = nc + 1
+        }
+        gi = gi + 1
+    }
+    v7_s32(mut out_misc, 0, ng.to_u32())
+    v7_s32(mut out_misc, 1, no.to_u32())
+    nc.to_u32()
+}
+
+/// Visits every value-use operand offset (relative to `at + 1`) via `op_use_info`.
+/// Returns `false` if the opcode is flagged `V7_UF_COMPLEX` (caller falls back to Rust for that inst).
+@inline(always) @overflow(wrap)
+fn v7_count_load_store_ok(words: [u32], at: u64, olen: u64, is_store: bool) -> bool {
+    let mask_idx = if is_store { 2 } else { 3 }
+    if olen <= mask_idx {
+        return true
+    }
+    let m = v7_g32(words, at + 1 + mask_idx)
+    (m & 0xffff_fff8u32) == 0u32
+}
+
+/// Replaces `ptr_guard_hoist_cfg::find_single_load_addrs` directly over raw `words`.
+/// Writes `single_load[addr] = 1` for every matching address ID.
+/// Returns number of complex opcodes written to `complex_out`, or `V7_ERR` on overflow.
+@c_fn("victory_blood_v7_single_load_addrs", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_single_load_addrs(
+    nb_in: u32,
+    bound_in: u32,
+    words: [u32],
+    op_use: [u32],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    blk_off: [u32],
+    blk_end: [u32],
+    blk_insts: [u32],
+    idom: [u32],
+    alias: [u32],
+    mut use_cnt: [u32],
+    mut u2p_ptr: [u32],
+    mut u2p_addrs: [u32],
+    mut ptr_load: [u8],
+    mut single_load: [u8],
+    mut complex_out: [u32],
+) -> u32 {
+    let nb = nb_in.to_u64()
+    let bnd = bound_in.to_u64()
+    if use_cnt.len() < bnd
+        || u2p_ptr.len() < bnd
+        || ptr_load.len() < bnd
+        || single_load.len() < bnd
+    {
+        return V7_ERR
+    }
+    v7_u32_fill_in(mut use_cnt, 0u32, bnd)
+    v7_u32_fill_in(mut u2p_ptr, V7_NONE, bnd)
+    v7_u8_fill(mut ptr_load, 0u8, bnd)
+    v7_u8_fill(mut single_load, 0u8, bnd)
+
+    let n_u2p: u64 = 0
+    let n_cx: u64 = 0
+    let b: u64 = 0
+    while b < nb {
+        if v7_gnone(idom, b) == V7_NONE {
+            b = b + 1
+            continue
+        }
+        let s = v7_g32(blk_off, b).to_u64()
+        let e = v7_g32(blk_end, b).to_u64()
+        let k = s
+        while k < e {
+            let id = v7_g32(blk_insts, k)
+            let idu = id.to_u64()
+            let op = v7_g32(inst_op, idu)
+            let at = v7_g32(inst_at, idu).to_u64()
+            let olen = v7_g32(inst_len, idu).to_u64() - 1
+            if op == V7_OP_CONVERT_U_TO_PTR && olen >= 3 {
+                let addr = v7_resolve(alias, v7_g32(words, at + 3))
+                let ptr = v7_g32(words, at + 2)
+                let au = addr.to_u64()
+                if au < bnd {
+                    if v7_gnone(u2p_ptr, au) == V7_NONE && n_u2p < u2p_addrs.len() {
+                        v7_s32(mut u2p_addrs, n_u2p, addr)
+                        n_u2p = n_u2p + 1
+                    }
+                    v7_s32(mut u2p_ptr, au, ptr)
+                }
+            } else if op == V7_OP_LOAD && olen >= 3 {
+                let ptr = v7_resolve(alias, v7_g32(words, at + 3)).to_u64()
+                if ptr < bnd {
+                    v7_s8(mut ptr_load, ptr, 1u8)
+                }
+            }
+            let info = v7_uinfo(op_use, op)
+            let mode = (info >> 8) & 7u32
+            let st = (info & 0xfu32).to_u64()
+            let en = ((info >> 4) & 0xfu32).to_u64()
+            if (info & V7_UF_COMPLEX) != 0u32 {
+                if n_cx >= complex_out.len() {
+                    return V7_ERR
+                }
+                v7_s32(mut complex_out, n_cx, id)
+                n_cx = n_cx + 1
+            } else if mode == V7_UM_ALL_FROM {
+                let p = st
+                while p < olen {
+                    let u = v7_resolve(alias, v7_g32(words, at + 1 + p)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_RANGE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let u = v7_resolve(alias, v7_g32(words, at + 1 + p)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_SKIP_ONE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let u = v7_resolve(alias, v7_g32(words, at + 1 + p)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                    p = p + 1
+                }
+                let q = en + 1
+                while q < olen {
+                    let u = v7_resolve(alias, v7_g32(words, at + 1 + q)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                    q = q + 1
+                }
+            } else if mode == V7_UM_FUNC_VAR {
+                if olen >= 4 {
+                    let u = v7_resolve(alias, v7_g32(words, at + 4)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                }
+            } else if mode == V7_UM_PHI {
+                let p: u64 = 2
+                while p + 1 < olen {
+                    let u = v7_resolve(alias, v7_g32(words, at + 1 + p)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                    p = p + 2
+                }
+            } else if mode == V7_UM_SWITCH {
+                if olen >= 1 {
+                    let u = v7_resolve(alias, v7_g32(words, at + 1)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                }
+            } else if mode == V7_UM_LOAD_STORE {
+                let is_store = (info & V7_UF_STORE) != 0u32
+                if !v7_count_load_store_ok(words, at, olen, is_store) {
+                    if n_cx >= complex_out.len() {
+                        return V7_ERR
+                    }
+                    v7_s32(mut complex_out, n_cx, id)
+                    n_cx = n_cx + 1
+                } else if is_store {
+                    if olen >= 2 {
+                        let u0 = v7_resolve(alias, v7_g32(words, at + 1)).to_u64()
+                        let u1 = v7_resolve(alias, v7_g32(words, at + 2)).to_u64()
+                        if u0 < bnd {
+                            v7_s32(mut use_cnt, u0, v7_g32(use_cnt, u0) + 1u32)
+                        }
+                        if u1 < bnd {
+                            v7_s32(mut use_cnt, u1, v7_g32(use_cnt, u1) + 1u32)
+                        }
+                    }
+                } else if olen >= 3 {
+                    let u = v7_resolve(alias, v7_g32(words, at + 3)).to_u64()
+                    if u < bnd {
+                        v7_s32(mut use_cnt, u, v7_g32(use_cnt, u) + 1u32)
+                    }
+                }
+            }
+            k = k + 1
+        }
+        b = b + 1
+    }
+
+    // If n_cx == 0, caller can use single_load directly; otherwise caller adds complex uses
+    // and runs the final mark check using `u2p_addrs[0..n_u2p]`.
+    let ui: u64 = 0
+    if n_cx == 0 {
+        while ui < n_u2p {
+            let addr = v7_g32(u2p_addrs, ui).to_u64()
+            let ptr = v7_gnone(u2p_ptr, addr).to_u64()
+            if ptr < bnd
+                && v7_g32(use_cnt, addr) == 1u32
+                && v7_g8(ptr_load, ptr) != 0u8
+                && v7_g32(use_cnt, ptr) == 1u32
+            {
+                v7_s8(mut single_load, addr, 1u8)
+            }
+            ui = ui + 1
+        }
+    }
+    n_cx.to_u32()
+}
+
+/// Builds `FastGate`'s dense value tables and flat CSR use arrays directly from raw `words`.
+/// Writes `out_misc[0]` = `m` (value count), `out_misc[1]` = `total_uses`, `out_misc[2]` = `n_cx`.
+/// Returns `1` on success, `V7_ERR` on buffer overflow.
+@c_fn("victory_blood_v7_build_live_csr", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_build_live_csr(
+    nb_in: u32,
+    bound_in: u32,
+    words: [u32],
+    op_class: [u8],
+    op_use: [u32],
+    type_words: [u32],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    blk_off: [u32],
+    blk_end: [u32],
+    blk_insts: [u32],
+    lbl_to_blk: [u32],
+    mut id_to_idx: [u32],
+    mut val_def: [u32],
+    mut val_w: [u32],
+    mut use_off: [u32],
+    mut cursor: [u32],
+    mut use_raw: [u64],
+    mut use_blk: [u32],
+    mut out_misc: [u32],
+) -> u32 {
+    let nb = nb_in.to_u64()
+    let bnd = bound_in.to_u64()
+    if id_to_idx.len() < bnd || out_misc.len() < 3 {
+        return V7_ERR
+    }
+    v7_u32_fill_in(mut id_to_idx, V7_NONE, bnd)
+    let max_m = val_def.len()
+    if val_w.len() < max_m || use_off.len() < max_m + 1 || cursor.len() < max_m {
+        return V7_ERR
+    }
+
+    // Pass 1: collect non-Variable, non-Label defs
+    let m: u64 = 0
+    let b: u64 = 0
+    while b < nb {
+        let s = v7_g32(blk_off, b).to_u64()
+        let e = v7_g32(blk_end, b).to_u64()
+        let b32 = b.to_u32()
+        let k = s
+        while k < e {
+            let idu = v7_g32(blk_insts, k).to_u64()
+            let op = v7_g32(inst_op, idu)
+            if op != V7_OP_VARIABLE && op != V7_OP_LABEL {
+                let cls = v7_cls(op_class, op)
+                let at = v7_g32(inst_at, idu).to_u64()
+                let olen = v7_g32(inst_len, idu).to_u64() - 1
+                let did = V7_NONE
+                if (cls & V7_CLS_DEF0) != 0u8 && olen >= 1 {
+                    did = v7_g32(words, at + 1)
+                } else if (cls & V7_CLS_DEF1) != 0u8 && olen >= 2 {
+                    did = v7_g32(words, at + 2)
+                }
+                if did != V7_NONE {
+                    let du = did.to_u64()
+                    if du < bnd {
+                        if m >= max_m {
+                            return V7_ERR
+                        }
+                        v7_s32(mut id_to_idx, du, m.to_u32())
+                        v7_s32(mut val_def, m, b32)
+                        let ty = v7_g32(words, at + 1).to_u64()
+                        v7_s32(mut val_w, m, v7_g32(type_words, ty))
+                        m = m + 1
+                    }
+                }
+            }
+            k = k + 1
+        }
+        b = b + 1
+    }
+
+    // Pass 2: count uses per value
+    v7_u32_fill_in(mut use_off, 0u32, m + 1)
+    let n_cx: u32 = 0
+    b = 0
+    while b < nb {
+        let s = v7_g32(blk_off, b).to_u64()
+        let e = v7_g32(blk_end, b).to_u64()
+        let k = s
+        while k < e {
+            let idu = v7_g32(blk_insts, k).to_u64()
+            let op = v7_g32(inst_op, idu)
+            let at = v7_g32(inst_at, idu).to_u64()
+            let olen = v7_g32(inst_len, idu).to_u64() - 1
+            let info = v7_uinfo(op_use, op)
+            let mode = (info >> 8) & 7u32
+            let st = (info & 0xfu32).to_u64()
+            let en = ((info >> 4) & 0xfu32).to_u64()
+            if (info & V7_UF_COMPLEX) != 0u32 {
+                n_cx = n_cx + 1u32
+            } else if mode == V7_UM_PHI {
+                let p: u64 = 2
+                while p + 1 < olen {
+                    let vid = v7_g32(words, at + 1 + p).to_u64()
+                    let lid = v7_g32(words, at + 2 + p).to_u64()
+                    if vid < bnd && lid < bnd && v7_gnone(lbl_to_blk, lid) != V7_NONE {
+                        let vi = v7_gnone(id_to_idx, vid)
+                        if vi != V7_NONE {
+                            v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                        }
+                    }
+                    p = p + 2
+                }
+            } else if mode == V7_UM_ALL_FROM {
+                let p = st
+                while p < olen {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_RANGE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_SKIP_ONE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                    }
+                    p = p + 1
+                }
+                let q = en + 1
+                while q < olen {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + q).to_u64())
+                    if vi != V7_NONE {
+                        v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                    }
+                    q = q + 1
+                }
+            } else if mode == V7_UM_FUNC_VAR {
+                if olen >= 4 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 4).to_u64())
+                    if vi != V7_NONE {
+                        v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                    }
+                }
+            } else if mode == V7_UM_SWITCH {
+                if olen >= 1 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1).to_u64())
+                    if vi != V7_NONE {
+                        v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                    }
+                }
+            } else if mode == V7_UM_LOAD_STORE {
+                let is_store = (info & V7_UF_STORE) != 0u32
+                if !v7_count_load_store_ok(words, at, olen, is_store) {
+                    n_cx = n_cx + 1u32
+                } else if is_store {
+                    if olen >= 2 {
+                        let v0 = v7_gnone(id_to_idx, v7_g32(words, at + 1).to_u64())
+                        let v1 = v7_gnone(id_to_idx, v7_g32(words, at + 2).to_u64())
+                        if v0 != V7_NONE {
+                            v7_s32(mut use_off, v0.to_u64() + 1, v7_g32(use_off, v0.to_u64() + 1) + 1u32)
+                        }
+                        if v1 != V7_NONE {
+                            v7_s32(mut use_off, v1.to_u64() + 1, v7_g32(use_off, v1.to_u64() + 1) + 1u32)
+                        }
+                    }
+                } else if olen >= 3 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 3).to_u64())
+                    if vi != V7_NONE {
+                        v7_s32(mut use_off, vi.to_u64() + 1, v7_g32(use_off, vi.to_u64() + 1) + 1u32)
+                    }
+                }
+            }
+            k = k + 1
+        }
+        b = b + 1
+    }
+
+    if n_cx != 0u32 {
+        v7_s32(mut out_misc, 0, m.to_u32())
+        v7_s32(mut out_misc, 1, 0u32)
+        v7_s32(mut out_misc, 2, n_cx)
+        return 0u32
+    }
+
+    let acc: u32 = 0
+    let mi: u64 = 0
+    while mi < m {
+        acc = acc + v7_g32(use_off, mi + 1)
+        v7_s32(mut use_off, mi + 1, acc)
+        mi = mi + 1
+    }
+    if acc.to_u64() > use_raw.len() || acc.to_u64() > use_blk.len() {
+        return V7_ERR
+    }
+
+    // Pass 3: fill use_raw and use_blk
+    v7_copy_u32_in(use_off, 0, mut cursor, 0, m)
+    b = 0
+    while b < nb {
+        let s = v7_g32(blk_off, b).to_u64()
+        let e = v7_g32(blk_end, b).to_u64()
+        let b64 = b << 32
+        let b32 = b.to_u32()
+        let pos: u32 = 0
+        let k = s
+        while k < e {
+            let idu = v7_g32(blk_insts, k).to_u64()
+            let op = v7_g32(inst_op, idu)
+            let at = v7_g32(inst_at, idu).to_u64()
+            let olen = v7_g32(inst_len, idu).to_u64() - 1
+            let info = v7_uinfo(op_use, op)
+            let mode = (info >> 8) & 7u32
+            let st = (info & 0xfu32).to_u64()
+            let en = ((info >> 4) & 0xfu32).to_u64()
+            let raw_here = b64 | pos.to_u64()
+            if mode == V7_UM_PHI {
+                let p: u64 = 2
+                while p + 1 < olen {
+                    let vid = v7_g32(words, at + 1 + p).to_u64()
+                    let lid = v7_g32(words, at + 2 + p).to_u64()
+                    if vid < bnd && lid < bnd {
+                        let pb = v7_gnone(lbl_to_blk, lid)
+                        let vi = v7_gnone(id_to_idx, vid)
+                        if pb != V7_NONE && vi != V7_NONE {
+                            let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                            v7_s64(mut use_raw, cpos, (pb.to_u64() << 32) | V7_NONE.to_u64())
+                            v7_s32(mut use_blk, cpos, pb | V7_END_BIT)
+                            v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                        }
+                    }
+                    p = p + 2
+                }
+            } else if mode == V7_UM_ALL_FROM {
+                let p = st
+                while p < olen {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                        v7_s64(mut use_raw, cpos, raw_here)
+                        v7_s32(mut use_blk, cpos, b32)
+                        v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_RANGE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                        v7_s64(mut use_raw, cpos, raw_here)
+                        v7_s32(mut use_blk, cpos, b32)
+                        v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_SKIP_ONE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                        v7_s64(mut use_raw, cpos, raw_here)
+                        v7_s32(mut use_blk, cpos, b32)
+                        v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                    }
+                    p = p + 1
+                }
+                let q = en + 1
+                while q < olen {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + q).to_u64())
+                    if vi != V7_NONE {
+                        let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                        v7_s64(mut use_raw, cpos, raw_here)
+                        v7_s32(mut use_blk, cpos, b32)
+                        v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                    }
+                    q = q + 1
+                }
+            } else if mode == V7_UM_FUNC_VAR {
+                if olen >= 4 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 4).to_u64())
+                    if vi != V7_NONE {
+                        let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                        v7_s64(mut use_raw, cpos, raw_here)
+                        v7_s32(mut use_blk, cpos, b32)
+                        v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                    }
+                }
+            } else if mode == V7_UM_SWITCH {
+                if olen >= 1 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1).to_u64())
+                    if vi != V7_NONE {
+                        let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                        v7_s64(mut use_raw, cpos, raw_here)
+                        v7_s32(mut use_blk, cpos, b32)
+                        v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                    }
+                }
+            } else if mode == V7_UM_LOAD_STORE {
+                let is_store = (info & V7_UF_STORE) != 0u32
+                if is_store {
+                    if olen >= 2 {
+                        let v0 = v7_gnone(id_to_idx, v7_g32(words, at + 1).to_u64())
+                        let v1 = v7_gnone(id_to_idx, v7_g32(words, at + 2).to_u64())
+                        if v0 != V7_NONE {
+                            let cpos = v7_g32(cursor, v0.to_u64()).to_u64()
+                            v7_s64(mut use_raw, cpos, raw_here)
+                            v7_s32(mut use_blk, cpos, b32)
+                            v7_s32(mut cursor, v0.to_u64(), cpos.to_u32() + 1u32)
+                        }
+                        if v1 != V7_NONE {
+                            let cpos = v7_g32(cursor, v1.to_u64()).to_u64()
+                            v7_s64(mut use_raw, cpos, raw_here)
+                            v7_s32(mut use_blk, cpos, b32)
+                            v7_s32(mut cursor, v1.to_u64(), cpos.to_u32() + 1u32)
+                        }
+                    }
+                } else if olen >= 3 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 3).to_u64())
+                    if vi != V7_NONE {
+                        let cpos = v7_g32(cursor, vi.to_u64()).to_u64()
+                        v7_s64(mut use_raw, cpos, raw_here)
+                        v7_s32(mut use_blk, cpos, b32)
+                        v7_s32(mut cursor, vi.to_u64(), cpos.to_u32() + 1u32)
+                    }
+                }
+            }
+            pos = pos + 1u32
+            k = k + 1
+        }
+        b = b + 1
+    }
+
+    v7_s32(mut out_misc, 0, m.to_u32())
+    v7_s32(mut out_misc, 1, acc)
+    v7_s32(mut out_misc, 2, 0u32)
+    1u32
+}
+
+/// Computes exact `peak[0..nb]` directly from raw `words` and `(pair_blk, pair_val)`.
+/// Uses AVX2-cleared `end_off` and epoch-stamped `in_set`.
+@c_fn("victory_blood_v7_compute_peaks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_compute_peaks(
+    nb_in: u32,
+    m_in: u32,
+    pair_n_in: u32,
+    words: [u32],
+    op_class: [u8],
+    op_use: [u32],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    blk_off: [u32],
+    blk_end: [u32],
+    blk_insts: [u32],
+    id_to_idx: [u32],
+    val_w: [u32],
+    top: [u32],
+    end: [u32],
+    pair_blk: [u32],
+    pair_val: [u32],
+    mut end_off: [u32],
+    mut end_cur: [u32],
+    mut end_vals: [u32],
+    mut in_set: [u32],
+    mut peak: [u32],
+) -> u32 {
+    let nb = nb_in.to_u64()
+    let m = m_in.to_u64()
+    let pn = pair_n_in.to_u64()
+    if end_off.len() < nb + 1
+        || end_cur.len() < nb
+        || end_vals.len() < pn
+        || in_set.len() < m
+        || peak.len() < nb
+    {
+        return V7_ERR
+    }
+    v7_u32_fill_in(mut end_off, 0u32, nb + 1)
+    let pi: u64 = 0
+    while pi < pn {
+        let bb = v7_g32(pair_blk, pi).to_u64()
+        if bb < nb {
+            v7_s32(mut end_off, bb + 1, v7_g32(end_off, bb + 1) + 1u32)
+        }
+        pi = pi + 1
+    }
+    let acc: u32 = 0
+    let b: u64 = 0
+    while b < nb {
+        v7_s32(mut end_cur, b, acc)
+        acc = acc + v7_g32(end_off, b + 1)
+        v7_s32(mut end_off, b + 1, acc)
+        b = b + 1
+    }
+    pi = 0
+    while pi < pn {
+        let bb = v7_g32(pair_blk, pi).to_u64()
+        if bb < nb {
+            let pos = v7_g32(end_cur, bb).to_u64()
+            v7_s32(mut end_vals, pos, v7_g32(pair_val, pi))
+            v7_s32(mut end_cur, bb, pos.to_u32() + 1u32)
+        }
+        pi = pi + 1
+    }
+    v7_u32_fill_in(mut in_set, 0u32, m)
+    let epoch: u32 = 0
+    b = 0
+    while b < nb {
+        epoch = epoch + 1u32
+        if epoch == 0u32 {
+            v7_u32_fill_in(mut in_set, 0u32, m)
+            epoch = 1u32
+        }
+        let es = v7_g32(end_off, b).to_u64()
+        let ee = v7_g32(end_off, b + 1).to_u64()
+        let ei = es
+        while ei < ee {
+            let vi = v7_g32(end_vals, ei).to_u64()
+            v7_s32(mut in_set, vi, epoch)
+            ei = ei + 1
+        }
+        let now = v7_g32(end, b)
+        let best = now
+        let s = v7_g32(blk_off, b).to_u64()
+        let e = v7_g32(blk_end, b).to_u64()
+        let k = e
+        while k > s {
+            k = k - 1
+            let idu = v7_g32(blk_insts, k).to_u64()
+            let op = v7_g32(inst_op, idu)
+            if op == V7_OP_PHI {
+                continue
+            }
+            let at = v7_g32(inst_at, idu).to_u64()
+            let olen = v7_g32(inst_len, idu).to_u64() - 1
+            let cls = v7_cls(op_class, op)
+            let did = V7_NONE
+            if (cls & V7_CLS_DEF0) != 0u8 && olen >= 1 {
+                did = v7_g32(words, at + 1)
+            } else if (cls & V7_CLS_DEF1) != 0u8 && olen >= 2 {
+                did = v7_g32(words, at + 2)
+            }
+            if did != V7_NONE {
+                let vi = v7_gnone(id_to_idx, did.to_u64())
+                if vi != V7_NONE && v7_g32(in_set, vi.to_u64()) == epoch {
+                    v7_s32(mut in_set, vi.to_u64(), 0u32)
+                    now = now - v7_g32(val_w, vi.to_u64())
+                }
+            }
+            let info = v7_uinfo(op_use, op)
+            let mode = (info >> 8) & 7u32
+            let st = (info & 0xfu32).to_u64()
+            let en = ((info >> 4) & 0xfu32).to_u64()
+            if mode == V7_UM_ALL_FROM {
+                let p = st
+                while p < olen {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        let w = v7_g32(val_w, vi.to_u64())
+                        if w > 0u32 && v7_g32(in_set, vi.to_u64()) != epoch {
+                            v7_s32(mut in_set, vi.to_u64(), epoch)
+                            now = now + w
+                        }
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_RANGE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        let w = v7_g32(val_w, vi.to_u64())
+                        if w > 0u32 && v7_g32(in_set, vi.to_u64()) != epoch {
+                            v7_s32(mut in_set, vi.to_u64(), epoch)
+                            now = now + w
+                        }
+                    }
+                    p = p + 1
+                }
+            } else if mode == V7_UM_SKIP_ONE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + p).to_u64())
+                    if vi != V7_NONE {
+                        let w = v7_g32(val_w, vi.to_u64())
+                        if w > 0u32 && v7_g32(in_set, vi.to_u64()) != epoch {
+                            v7_s32(mut in_set, vi.to_u64(), epoch)
+                            now = now + w
+                        }
+                    }
+                    p = p + 1
+                }
+                let q = en + 1
+                while q < olen {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1 + q).to_u64())
+                    if vi != V7_NONE {
+                        let w = v7_g32(val_w, vi.to_u64())
+                        if w > 0u32 && v7_g32(in_set, vi.to_u64()) != epoch {
+                            v7_s32(mut in_set, vi.to_u64(), epoch)
+                            now = now + w
+                        }
+                    }
+                    q = q + 1
+                }
+            } else if mode == V7_UM_FUNC_VAR {
+                if olen >= 4 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 4).to_u64())
+                    if vi != V7_NONE {
+                        let w = v7_g32(val_w, vi.to_u64())
+                        if w > 0u32 && v7_g32(in_set, vi.to_u64()) != epoch {
+                            v7_s32(mut in_set, vi.to_u64(), epoch)
+                            now = now + w
+                        }
+                    }
+                }
+            } else if mode == V7_UM_SWITCH {
+                if olen >= 1 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 1).to_u64())
+                    if vi != V7_NONE {
+                        let w = v7_g32(val_w, vi.to_u64())
+                        if w > 0u32 && v7_g32(in_set, vi.to_u64()) != epoch {
+                            v7_s32(mut in_set, vi.to_u64(), epoch)
+                            now = now + w
+                        }
+                    }
+                }
+            } else if mode == V7_UM_LOAD_STORE {
+                let is_store = (info & V7_UF_STORE) != 0u32
+                if is_store {
+                    if olen >= 2 {
+                        let v0 = v7_gnone(id_to_idx, v7_g32(words, at + 1).to_u64())
+                        let v1 = v7_gnone(id_to_idx, v7_g32(words, at + 2).to_u64())
+                        if v0 != V7_NONE {
+                            let w = v7_g32(val_w, v0.to_u64())
+                            if w > 0u32 && v7_g32(in_set, v0.to_u64()) != epoch {
+                                v7_s32(mut in_set, v0.to_u64(), epoch)
+                                now = now + w
+                            }
+                        }
+                        if v1 != V7_NONE {
+                            let w = v7_g32(val_w, v1.to_u64())
+                            if w > 0u32 && v7_g32(in_set, v1.to_u64()) != epoch {
+                                v7_s32(mut in_set, v1.to_u64(), epoch)
+                                now = now + w
+                            }
+                        }
+                    }
+                } else if olen >= 3 {
+                    let vi = v7_gnone(id_to_idx, v7_g32(words, at + 3).to_u64())
+                    if vi != V7_NONE {
+                        let w = v7_g32(val_w, vi.to_u64())
+                        if w > 0u32 && v7_g32(in_set, vi.to_u64()) != epoch {
+                            v7_s32(mut in_set, vi.to_u64(), epoch)
+                            now = now + w
+                        }
+                    }
+                }
+            }
+            if now > best {
+                best = now
+            }
+        }
+        let tb = v7_g32(top, b)
+        v7_s32(mut peak, b, if best > tb { best } else { tb })
+        b = b + 1
+    }
+    1u32
+}
+
+/// Rewrites all value-use operands in place across `blk_insts[blk_off[b]..blk_end[b]]`.
+/// Returns number of complex instructions written to `complex_out`, or `V7_ERR` on overflow.
+@c_fn("victory_blood_v7_rewrite_all", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_rewrite_all(
+    nb_in: u32,
+    mut words: [u32],
+    op_use: [u32],
+    inst_op: [u32],
+    inst_at: [u32],
+    inst_len: [u32],
+    blk_off: [u32],
+    blk_end: [u32],
+    blk_insts: [u32],
+    alias: [u32],
+    mut complex_out: [u32],
+) -> u32 {
+    let nb = nb_in.to_u64()
+    let n_cx: u64 = 0
+    let b: u64 = 0
+    while b < nb {
+        let s = v7_g32(blk_off, b).to_u64()
+        let e = v7_g32(blk_end, b).to_u64()
+        let k = s
+        while k < e {
+            let id = v7_g32(blk_insts, k)
+            let idu = id.to_u64()
+            let op = v7_g32(inst_op, idu)
+            let at = v7_g32(inst_at, idu).to_u64()
+            let olen = v7_g32(inst_len, idu).to_u64() - 1
+            let info = v7_uinfo(op_use, op)
+            let mode = (info >> 8) & 7u32
+            let st = (info & 0xfu32).to_u64()
+            let en = ((info >> 4) & 0xfu32).to_u64()
+            if (info & V7_UF_COMPLEX) != 0u32 {
+                if n_cx >= complex_out.len() {
+                    return V7_ERR
+                }
+                v7_s32(mut complex_out, n_cx, id)
+                n_cx = n_cx + 1
+            } else if mode == V7_UM_ALL_FROM {
+                let p = st
+                while p < olen {
+                    let wp = at + 1 + p
+                    v7_s32(mut words, wp, v7_resolve(alias, v7_g32(words, wp)))
+                    p = p + 1
+                }
+            } else if mode == V7_UM_RANGE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let wp = at + 1 + p
+                    v7_s32(mut words, wp, v7_resolve(alias, v7_g32(words, wp)))
+                    p = p + 1
+                }
+            } else if mode == V7_UM_SKIP_ONE {
+                let hi = if en < olen { en } else { olen }
+                let p = st
+                while p < hi {
+                    let wp = at + 1 + p
+                    v7_s32(mut words, wp, v7_resolve(alias, v7_g32(words, wp)))
+                    p = p + 1
+                }
+                let q = en + 1
+                while q < olen {
+                    let wp = at + 1 + q
+                    v7_s32(mut words, wp, v7_resolve(alias, v7_g32(words, wp)))
+                    q = q + 1
+                }
+            } else if mode == V7_UM_FUNC_VAR {
+                if olen >= 4 {
+                    let wp = at + 4
+                    v7_s32(mut words, wp, v7_resolve(alias, v7_g32(words, wp)))
+                }
+            } else if mode == V7_UM_PHI {
+                let p: u64 = 2
+                while p + 1 < olen {
+                    let wp = at + 1 + p
+                    v7_s32(mut words, wp, v7_resolve(alias, v7_g32(words, wp)))
+                    p = p + 2
+                }
+            } else if mode == V7_UM_SWITCH {
+                if olen >= 1 {
+                    let wp = at + 1
+                    v7_s32(mut words, wp, v7_resolve(alias, v7_g32(words, wp)))
+                }
+            } else if mode == V7_UM_LOAD_STORE {
+                let is_store = (info & V7_UF_STORE) != 0u32
+                if !v7_count_load_store_ok(words, at, olen, is_store) {
+                    if n_cx >= complex_out.len() {
+                        return V7_ERR
+                    }
+                    v7_s32(mut complex_out, n_cx, id)
+                    n_cx = n_cx + 1
+                } else if is_store {
+                    if olen >= 2 {
+                        v7_s32(mut words, at + 1, v7_resolve(alias, v7_g32(words, at + 1)))
+                        v7_s32(mut words, at + 2, v7_resolve(alias, v7_g32(words, at + 2)))
+                    }
+                } else if olen >= 3 {
+                    v7_s32(mut words, at + 3, v7_resolve(alias, v7_g32(words, at + 3)))
+                }
+            }
+            k = k + 1
+        }
+        b = b + 1
+    }
+    n_cx.to_u32()
+}
+
+/// Computes `top[0..nb]`, `end[0..nb]`, and `(pair_blk, pair_val)` for `FastGate` init.
+/// Same semantics as `spirv_opt::live_gate_init`, with AVX2 fills and consecutive-block dedup.
+@c_fn("victory_blood_v7_live_gate_init", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v7_live_gate_init(
+    nb_in: u32,
+    m_in: u32,
+    pred_off: [u32],
+    pred_dst: [u32],
+    val_def: [u32],
+    val_w: [u32],
+    use_off: [u32],
+    use_blk: [u32],
+    mut seen_top: [u32],
+    mut seen_end: [u32],
+    mut stack: [u32],
+    mut top: [u32],
+    mut end: [u32],
+    mut pair_blk: [u32],
+    mut pair_val: [u32],
+) -> u64 {
+    let n = nb_in.to_u64()
+    let m = m_in.to_u64()
+    let e_cap = pred_dst.len()
+    let u_cap = use_blk.len()
+    let p_cap = pair_blk.len()
+    if n == 0
+        || pred_off.len() < n + 1
+        || top.len() < n
+        || end.len() < n
+        || seen_top.len() < n
+        || seen_end.len() < n
+        || stack.len() < n
+        || val_def.len() < m
+        || val_w.len() < m
+        || use_off.len() < m + 1
+        || pair_val.len() < p_cap
+    {
+        return 0xffff_ffff_ffff_ffffu64
+    }
+    v7_u32_fill_in(mut top, 0u32, n)
+    v7_u32_fill_in(mut end, 0u32, n)
+    v7_u32_fill_in(mut seen_top, 0u32, n)
+    v7_u32_fill_in(mut seen_end, 0u32, n)
+
+    let gen: u32 = 0
+    let pair_n: u64 = 0
+    let vi: u64 = 0
+    while vi < m {
+        let w = v7_g32(val_w, vi)
+        let us = v7_g32(use_off, vi).to_u64()
+        let ue = v7_g32(use_off, vi + 1).to_u64()
+        if w != 0u32 && us < ue {
+            if ue > u_cap {
+                return 0xffff_ffff_ffff_ffffu64
+            }
+            let def = v7_g32(val_def, vi).to_u64()
+            if def >= n {
+                return 0xffff_ffff_ffff_ffffu64
+            }
+            let local_only = true
+            let ui = us
+            while ui < ue {
+                let raw = v7_g32(use_blk, ui)
+                if (raw & V7_END_BIT) != 0u32 || raw.to_u64() != def {
+                    local_only = false
+                    break
+                }
+                ui = ui + 1
+            }
+            if !local_only {
+                gen = gen + 1u32
+                if gen == 0u32 {
+                    v7_u32_fill_in(mut seen_top, 0u32, n)
+                    v7_u32_fill_in(mut seen_end, 0u32, n)
+                    gen = 1u32
+                }
+                let sp: u64 = 0
+                let vi32 = vi.to_u32()
+                let prev_raw: u32 = V7_NONE
+                ui = us
+                while ui < ue {
+                    let raw = v7_g32(use_blk, ui)
+                    if raw == prev_raw {
+                        ui = ui + 1
+                        continue
+                    }
+                    prev_raw = raw
+                    let is_end = (raw & V7_END_BIT) != 0u32
+                    let b = (raw & V7_BLK_MASK).to_u64()
+                    if b >= n {
+                        return 0xffff_ffff_ffff_ffffu64
+                    }
+                    if is_end && v7_g32(seen_end, b) != gen {
+                        v7_s32(mut seen_end, b, gen)
+                        v7_s32(mut end, b, v7_g32(end, b) + w)
+                        if pair_n < p_cap {
+                            v7_s32(mut pair_blk, pair_n, b.to_u32())
+                            v7_s32(mut pair_val, pair_n, vi32)
+                        }
+                        pair_n = pair_n + 1
+                    }
+                    if b != def && v7_g32(seen_top, b) != gen {
+                        v7_s32(mut seen_top, b, gen)
+                        v7_s32(mut top, b, v7_g32(top, b) + w)
+                        if sp < n {
+                            v7_s32(mut stack, sp, b.to_u32())
+                            sp = sp + 1
+                        }
+                    }
+                    ui = ui + 1
+                }
+                while sp > 0 {
+                    sp = sp - 1
+                    let u = v7_g32(stack, sp).to_u64()
+                    let ps = v7_g32(pred_off, u).to_u64()
+                    let pe = v7_g32(pred_off, u + 1).to_u64()
+                    let k = ps
+                    while k < pe && k < e_cap {
+                        let p = v7_g32(pred_dst, k).to_u64()
+                        if p < n {
+                            if v7_g32(seen_end, p) != gen {
+                                v7_s32(mut seen_end, p, gen)
+                                v7_s32(mut end, p, v7_g32(end, p) + w)
+                                if pair_n < p_cap {
+                                    v7_s32(mut pair_blk, pair_n, p.to_u32())
+                                    v7_s32(mut pair_val, pair_n, vi32)
+                                }
+                                pair_n = pair_n + 1
+                            }
+                            if p != def && v7_g32(seen_top, p) != gen {
+                                v7_s32(mut seen_top, p, gen)
+                                v7_s32(mut top, p, v7_g32(top, p) + w)
+                                if sp < n {
+                                    v7_s32(mut stack, sp, p.to_u32())
+                                    sp = sp + 1
+                                }
+                            }
+                        }
+                        k = k + 1
+                    }
+                }
+            }
+        }
+        vi = vi + 1
+    }
+    pair_n
+}
