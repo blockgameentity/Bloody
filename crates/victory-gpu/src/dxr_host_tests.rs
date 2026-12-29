@@ -112,3 +112,34 @@ fn hooks_stay_unbound_without_the_switch() {
         assert_eq!(hook(REAL_SYMBOLS[0], 0x1234), None);
     }
 }
+
+#[test]
+fn compact_4k_promotes_static_blas_only_and_upgrades_clone_copies() {
+    let static_blas = Inputs { top: false, flags: 4, count: 1, pointers: false, descs: 0x1000 };
+    let updatable_blas = Inputs { top: false, flags: 1 | 4, count: 1, pointers: false, descs: 0x2000 };
+    let top_level = Inputs { top: true, flags: 4, count: 4, pointers: false, descs: 0x3000 };
+
+    // Disabled: untouched.
+    assert_eq!(compact_flags(&static_blas, false), (static_blas, false));
+
+    // Enabled: only static BLAS gains ALLOW_COMPACTION | MINIMIZE_MEMORY.
+    let (promoted, changed) = compact_flags(&static_blas, true);
+    assert!(changed);
+    assert_eq!(promoted.flags, 4 | AS_FLAG_ALLOW_COMPACTION | AS_FLAG_MINIMIZE_MEMORY);
+    assert_eq!(compact_flags(&promoted, true), (promoted, false), "idempotent");
+    assert_eq!(compact_flags(&updatable_blas, true), (updatable_blas, false), "updatable untouched");
+    assert_eq!(compact_flags(&top_level, true), (top_level, false), "TLAS untouched");
+
+    // Copy upgrade tracking: only tracked static BLAS Clone -> Compact; rebuild as TLAS/updatable clears.
+    let mut set = CompactSet::default();
+    set.note_build(0xA000, &promoted);
+    assert_eq!(set.resolve_copy(0xB000, 0xA000, CopyMode::Clone, false), (CopyMode::Clone, false));
+    assert_eq!(set.resolve_copy(0xB000, 0xA000, CopyMode::Clone, true), (CopyMode::Compact, true));
+    // Compacted destination is not re-compacted on a second copy.
+    assert_eq!(set.resolve_copy(0xC000, 0xB000, CopyMode::Clone, true), (CopyMode::Clone, false));
+    // Untracked source stays Clone.
+    assert_eq!(set.resolve_copy(0xD000, 0x9999, CopyMode::Clone, true), (CopyMode::Clone, false));
+    // Rebuilding 0xA000 as updatable removes it from the static compactable set.
+    set.note_build(0xA000, &updatable_blas);
+    assert_eq!(set.resolve_copy(0xE000, 0xA000, CopyMode::Clone, true), (CopyMode::Clone, false));
+}

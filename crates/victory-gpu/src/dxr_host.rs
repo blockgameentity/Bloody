@@ -23,12 +23,99 @@
 //! `crates/larp-gpu/src/bvh.rs` (the four entry points), `rt.rs` `prebuild`
 //! (host sizes, scratch at least 256 bytes for a structure that is built).
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use parking_lot::Mutex;
+
 use crate::dxr::{self, Inputs, INPUTS_BYTES};
 use crate::dxr_vk::{self, Options};
+
+/// D3D12 / Vulkan shared acceleration-structure build flag bits.
+const AS_FLAG_ALLOW_UPDATE: u32 = 0x1;
+const AS_FLAG_ALLOW_COMPACTION: u32 = 0x2;
+const AS_FLAG_MINIMIZE_MEMORY: u32 = 0x10;
+
+/// Whether `VICTORY_VRAM_COMPACT_4K=1` is active for host RT builds/copies.
+pub fn compact_4k() -> bool {
+    victory_vulkan::vram_ledger::compact_4k()
+}
+
+/// Under `compact`, static (non-updatable) bottom-level acceleration structures
+/// are promoted with `ALLOW_COMPACTION | MINIMIZE_MEMORY` so the existing
+/// query/copy compaction path in `dxr_record` shrinks BLAS storage and build
+/// scratch without ever touching updatable BLASes or top-level structures.
+pub fn compact_flags(inputs: &Inputs, compact: bool) -> (Inputs, bool) {
+    if !compact || inputs.top || (inputs.flags & AS_FLAG_ALLOW_UPDATE) != 0 {
+        return (*inputs, false);
+    }
+    let extra = AS_FLAG_ALLOW_COMPACTION | AS_FLAG_MINIMIZE_MEMORY;
+    let changed = (inputs.flags & extra) != extra;
+    let mut out = *inputs;
+    out.flags |= extra;
+    (out, changed)
+}
+
+/// Tracks title addresses holding static compactable BLASes so a later
+/// `CopyRaytracingAccelerationStructure(..., Clone)` can be upgraded to
+/// `CopyMode::Compact` safely under `VICTORY_VRAM_COMPACT_4K=1`.
+#[derive(Default)]
+struct CompactSet {
+    static_blas: BTreeSet<u64>,
+}
+
+impl CompactSet {
+    fn note_build(&mut self, dest: u64, inputs: &Inputs) {
+        if dest == 0 {
+            return;
+        }
+        if !inputs.top && (inputs.flags & AS_FLAG_ALLOW_UPDATE) == 0 && (inputs.flags & AS_FLAG_ALLOW_COMPACTION) != 0 {
+            self.static_blas.insert(dest);
+        } else {
+            self.static_blas.remove(&dest);
+        }
+    }
+
+    fn resolve_copy(&mut self, dest: u64, source: u64, mode: CopyMode, compact: bool) -> (CopyMode, bool) {
+        if !compact {
+            return (mode, false);
+        }
+        if mode == CopyMode::Clone && self.static_blas.contains(&source) {
+            if dest != 0 {
+                // Destination holds the compacted BLAS; do not re-compact it unnecessarily.
+                self.static_blas.remove(&dest);
+            }
+            return (CopyMode::Compact, true);
+        }
+        if dest != 0 {
+            self.static_blas.remove(&dest);
+        }
+        (mode, false)
+    }
+}
+
+static COMPACT_SET: Mutex<Option<CompactSet>> = Mutex::new(None);
+
+/// Records batch scratch demand (`sum` vs `max` single element) so W5-14 can
+/// measure pooled/ringed scratch savings against per-build allocations.
+fn record_batch_scratch_stats(elements: &[dxr::Element]) {
+    let mut sum = 0u64;
+    let mut peak = 0u64;
+    for e in elements {
+        let s = e.desc.scratch;
+        if s != 0 {
+            sum = sum.saturating_add(s);
+            peak = peak.max(s);
+        }
+    }
+    if sum > peak {
+        count(C::ScratchSumBytes, sum);
+        count(C::ScratchPeakBytes, peak);
+        count(C::ScratchSavedBytes, sum.saturating_sub(peak));
+    }
+}
 
 /// `VICTORY_HOST_RT`'s meaning: default ON unless explicitly disabled
 /// (`VICTORY_HOST_RT=0|off|false`) or ray tracing is off (`VICTORY_RAYTRACING=0|off|false`).
@@ -204,8 +291,16 @@ pub(crate) enum C {
     /// their storage bytes queued for reclamation.
     Released,
     ReleasedBytes,
+    /// `VICTORY_VRAM_COMPACT_4K=1` BLAS compaction and scratch-reuse telemetry.
+    Compact4kOn,
+    CompactPromoted,
+    CopyPromoted,
+    PrebuildScratchBytes,
+    ScratchSumBytes,
+    ScratchPeakBytes,
+    ScratchSavedBytes,
 }
-const NAMES: [&str; 30] = [
+const NAMES: [&str; 37] = [
     "prebuild_top",
     "prebuild_bottom",
     "prebuild_refused",
@@ -236,8 +331,15 @@ const NAMES: [&str; 30] = [
     "instance_tally_bad",
     "released",
     "released_bytes",
+    "compact_4k_on",
+    "compact_promoted",
+    "copy_promoted",
+    "prebuild_scratch_bytes",
+    "scratch_sum_bytes",
+    "scratch_peak_bytes",
+    "scratch_saved_bytes",
 ];
-static COUNTS: [AtomicU64; 30] = [const { AtomicU64::new(0) }; 30];
+static COUNTS: [AtomicU64; 37] = [const { AtomicU64::new(0) }; 37];
 
 pub(crate) fn count(c: C, n: u64) {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -292,7 +394,12 @@ extern "win64" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *co
         count(C::PrebuildStream, 1);
     }
     let read = dxr::title_bytes(inputs as u64, INPUTS_BYTES).as_deref().and_then(Inputs::parse);
+    let compact = compact_4k();
     let answer = read.and_then(|i| Some((i, dxr::geometries(&i)?))).map(|(i, g)| {
+        let (i, promoted) = compact_flags(&i, compact);
+        if promoted {
+            count(C::CompactPromoted, 1);
+        }
         let options = options();
         let sized = prebuild_answer(&i, &g, &options, |plan| {
             let device = crate::record::shared()?.device();
@@ -300,10 +407,14 @@ extern "win64" fn prebuild(this: *mut c_void, inputs: *const c_void, stream: *co
             victory_vulkan::accel::build_sizes(device, plan.top, plan.flags, &geometries, &primitives)
         });
         count(if i.top { C::PrebuildTop } else { C::PrebuildBottom }, 1);
-        sized.unwrap_or_else(|_| {
+        let out = sized.unwrap_or_else(|_| {
             count(C::PrebuildRefused, 1);
             [0; 3]
-        })
+        });
+        if out[1] > 0 {
+            count(C::PrebuildScratchBytes, out[1]);
+        }
+        out
     });
     let answer = answer.unwrap_or_else(|| {
         count(C::Unreadable, 1);
@@ -335,6 +446,7 @@ extern "win64" fn build(this: *mut c_void, list: *mut c_void, n: u32, descs: *co
         .filter_map(|b| dxr::Element::parse(b))
         .collect();
     count(C::BuildElements, elements.len() as u64);
+    record_batch_scratch_stats(&elements);
     let jobs = elements
         .iter()
         .map(|e| (e.desc.dest, job(e.desc.dest, &e.desc.inputs, e.desc.source, e.desc.scratch, false)))
@@ -375,9 +487,17 @@ extern "win64" fn copy(this: *mut c_void, list: *mut c_void, dest: u64, source: 
         return;
     }
     count(C::Copies, 1);
-    let mode = CopyMode::of(mode_word);
-    if matches!(mode, CopyMode::Other(_)) {
+    let raw_mode = CopyMode::of(mode_word);
+    if matches!(raw_mode, CopyMode::Other(_)) {
         count(C::CopyOtherMode, 1);
+    }
+    let compact = compact_4k();
+    let (mode, promoted) = COMPACT_SET
+        .lock()
+        .get_or_insert_with(CompactSet::default)
+        .resolve_copy(dest, source, raw_mode, compact);
+    if promoted {
+        count(C::CopyPromoted, 1);
     }
     crate::dxr_record::copy(list as usize, dest, source, mode);
 }
@@ -405,6 +525,20 @@ fn job(dest: u64, inputs: &Inputs, source: u64, scratch: u64, rehydrate: bool) -
     if rehydrate {
         // A rehydrate is a full build.
         inputs.flags &= !0x20;
+    }
+    let compact = compact_4k();
+    if compact {
+        COUNTS[C::Compact4kOn as usize].store(1, Ordering::Relaxed);
+    }
+    let (inputs, promoted) = compact_flags(&inputs, compact);
+    if promoted {
+        count(C::CompactPromoted, 1);
+    }
+    if compact {
+        COMPACT_SET
+            .lock()
+            .get_or_insert_with(CompactSet::default)
+            .note_build(dest, &inputs);
     }
     let Some(geometries) = dxr::geometries(&inputs) else {
         crate::dxr_record::refused(dest, "its geometry descriptions are unreadable");

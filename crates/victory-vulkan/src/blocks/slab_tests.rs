@@ -3,11 +3,19 @@
 use ash::vk;
 use ash::vk::Handle as _;
 
-use super::slab::{MEDIUM_MAX, SLAB, slab_span_for, slot_size, slot_size_with};
+use super::slab::{EXTENDED_MAX, MEDIUM_MAX, SLAB, slab_span_for, slab_span_for_mode, slot_size, slot_size_for, slot_size_with};
 use super::*;
 
 const SLABS: Policy = Policy { slabs: true, ..Policy::DEFAULT };
 const MEDIUM_SLABS: Policy = Policy { slabs: true, medium_slabs: true, ..Policy::DEFAULT };
+const COMPACT_4K_SLABS: Policy = Policy {
+    slabs: true,
+    medium_slabs: true,
+    compact_4k: true,
+    order: policy::Order::Oldest,
+    after: 512 << 20,
+    ..Policy::DEFAULT
+};
 
 fn request(size: u64, alignment: u64) -> Request {
     Request {
@@ -120,7 +128,13 @@ fn medium_slab_variable_span_never_aliases_and_frees_cleanly() {
 
 #[test]
 fn a_random_run_never_shares_a_byte_and_ends_with_nothing() {
-    for (seed, policy) in [(1u64, SLABS), (77, SLABS), (99, MEDIUM_SLABS), (3, Policy::DEFAULT)] {
+    for (seed, policy) in [
+        (1u64, SLABS),
+        (77, SLABS),
+        (99, MEDIUM_SLABS),
+        (123, COMPACT_4K_SLABS),
+        (3, Policy::DEFAULT),
+    ] {
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let mut pool = Pool::default();
         // Every live range by memory and offset: images in use, and images in flight, are both just live.
@@ -213,4 +227,55 @@ fn a_slab_stays_until_its_last_image_and_a_wrong_free_changes_nothing() {
     assert_eq!(whole.offset, 0, "an empty slab is room for anything");
     pool.give_back(&more).expect("live");
     assert_eq!(pool.stats().slabs, 0);
+}
+
+#[test]
+fn compact_4k_slabs_are_smaller_zero_tail_and_cover_extended_medium_range() {
+    // Every small slot [4, 60] KiB is exact CLASS-aligned (0 tail waste) and strictly <= 1 MiB.
+    for slot in (4096..CLASS).step_by(4096) {
+        let span = slab_span_for_mode(slot, true);
+        let old_span = slab_span_for_mode(slot, false);
+        assert!(span <= old_span, "compact span {span} <= legacy {old_span} for {slot}");
+        assert_eq!(span % CLASS, 0, "64 KiB aligned span for {slot}");
+        assert_eq!(span % slot, 0, "zero tail waste for {slot} (span={span})");
+        assert!(span / slot >= 4, "at least 4 slots per slab for {slot}");
+    }
+    // Extended [512, 1024) KiB images with 32 KiB steps get 2-slot zero-tail slabs.
+    assert_eq!(slot_size_for(&request(660 << 10, 1024), true, false), None);
+    assert_eq!(slot_size_for(&request(660 << 10, 1024), true, true), Some(672 << 10));
+    assert_eq!(slot_size_for(&request(688 << 10, 1024), true, true), None, "rounds to 704 KiB (11 * 64 KiB), goes to block");
+    assert_eq!(slot_size_for(&request(672 << 10, 1024), true, true), Some(672 << 10));
+    assert_eq!(slot_size_for(&request(672 << 10, 1024), true, true).map(|s| slab_span_for_mode(s, true)), Some(1344 << 10));
+    assert_eq!(slot_size_for(&request(EXTENDED_MAX, 1024), true, true), None);
+    assert_eq!(slot_size_for(&request(640 << 10, 1024), true, true), None, "exact 64 KiB multiple goes to block");
+    for slot in ((MEDIUM_MAX + (32 << 10))..EXTENDED_MAX).step_by(32 << 10).filter(|s| s % CLASS != 0) {
+        let span = slab_span_for_mode(slot, true);
+        assert_eq!(span % CLASS, 0, "64 KiB aligned extended span for {slot}");
+        assert_eq!(span % slot, 0, "zero tail waste for extended {slot} (span={span})");
+        assert_eq!(span / slot, 2, "extended slots use fast-draining 2-slot slabs for {slot}");
+    }
+    // Sparse 12 KiB slab pins 192 KiB instead of 1 MiB (832 KiB saved per sparse slab).
+    let mut legacy = Pool::default();
+    let mut compact = Pool::default();
+    let ask12 = request(12 << 10, 1024);
+    let _a = place_cpu(&mut legacy, 0, &ask12, &SLABS);
+    let _b = place_cpu(&mut compact, 0, &ask12, &COMPACT_4K_SLABS);
+    assert_eq!(legacy.slabs.tail_bytes(), 4096, "legacy 1 MiB slab wastes 4 KiB tail on 12 KiB slots");
+    assert_eq!(compact.slabs.tail_bytes(), 0, "compact slab has zero tail waste");
+    assert_eq!(legacy.stats().slab_free - compact.stats().slab_free, (1024 - 192) << 10);
+    // Policy parsing: default OFF, accepts 1|on|true.
+    let base = Policy::DEFAULT.with_slabs(None);
+    assert!(!base.with_compact_4k(None).compact_4k);
+    assert!(!base.with_compact_4k(Some("0")).compact_4k);
+    for on in ["1", "on", "true", "TRUE"] {
+        let p = base.with_compact_4k(Some(on));
+        assert!(p.compact_4k && p.medium_slabs);
+        assert_eq!(p.order, policy::Order::Oldest);
+        assert_eq!(p.after, 512 << 20);
+    }
+    // Empty block trimming returns empty blocks cleanly.
+    let mut trim_pool = Pool::default();
+    trim_pool.insert(0, Block::new(vk::DeviceMemory::from_raw(7), BLOCK));
+    assert_eq!(trim_pool.trim_empty().len(), 1);
+    assert_eq!(trim_pool.stats().blocks, 0);
 }

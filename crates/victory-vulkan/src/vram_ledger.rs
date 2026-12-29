@@ -17,6 +17,30 @@ use ash::VkResult;
 use ash::vk::{self, Handle as _};
 use parking_lot::Mutex;
 
+/// Whether `VICTORY_VRAM_COMPACT_4K` is enabled by an env value (default OFF;
+/// accepts `1|on|true`, trimmed and ASCII case-insensitive).
+pub fn parse_compact_4k(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on" | "true")
+    )
+}
+
+/// Whether `VICTORY_VRAM_COMPACT_4K=1` is active for this process (default OFF).
+pub fn compact_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_compact_4k(std::env::var("VICTORY_VRAM_COMPACT_4K").ok().as_deref());
+        if on {
+            tracing::info!(
+                "VRAM compact 4K mode enabled (VICTORY_VRAM_COMPACT_4K=1): compact slabs, \
+                 oldest-first block packing, dead/covered target reclaim, static BLAS compaction"
+            );
+        }
+        on
+    })
+}
+
 /// Where the bytes of an allocation are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place {
@@ -28,7 +52,14 @@ enum Place {
     Import,
 }
 
+/// Reference 6 GiB discrete-GPU VRAM budget (GTX 1060 6 GB target).
+pub const BUDGET_6GIB: u64 = 6 << 30;
+
 impl Place {
+    fn index(self) -> usize {
+        self as usize
+    }
+
     fn prefix(self) -> &'static str {
         match self {
             Place::Vram => "vram_alloc",
@@ -48,7 +79,49 @@ struct Entry {
 /// Live allocations by `(device, memory)`.
 type Live = HashMap<(u64, u64), Entry>;
 
-static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+#[derive(Default)]
+struct Tracker {
+    live: Live,
+    live_total: [u64; 3],
+    peak_total: [u64; 3],
+    live_owner: BTreeMap<(Place, &'static str), u64>,
+    peak_owner: BTreeMap<(Place, &'static str), u64>,
+}
+
+impl Tracker {
+    fn insert(&mut self, key: (u64, u64), entry: Entry) {
+        if let Some(prev) = self.live.insert(key, entry) {
+            self.sub_totals(prev);
+        }
+        let p = entry.place.index();
+        self.live_total[p] = self.live_total[p].saturating_add(entry.bytes);
+        if self.live_total[p] > self.peak_total[p] {
+            self.peak_total[p] = self.live_total[p];
+        }
+        let cur = self.live_owner.entry((entry.place, entry.owner)).or_default();
+        *cur = cur.saturating_add(entry.bytes);
+        let peak = self.peak_owner.entry((entry.place, entry.owner)).or_default();
+        if *cur > *peak {
+            *peak = *cur;
+        }
+    }
+
+    fn remove(&mut self, key: (u64, u64)) {
+        if let Some(prev) = self.live.remove(&key) {
+            self.sub_totals(prev);
+        }
+    }
+
+    fn sub_totals(&mut self, prev: Entry) {
+        let p = prev.place.index();
+        self.live_total[p] = self.live_total[p].saturating_sub(prev.bytes);
+        if let Some(cur) = self.live_owner.get_mut(&(prev.place, prev.owner)) {
+            *cur = cur.saturating_sub(prev.bytes);
+        }
+    }
+}
+
+static LIVE: Mutex<Option<Tracker>> = Mutex::new(None);
 /// One bit a memory type: its heap is device-local.
 static LOCAL_TYPES: AtomicU32 = AtomicU32::new(0);
 
@@ -74,8 +147,8 @@ fn note(key: (u64, u64), entry: Entry) {
 }
 
 fn forget(key: (u64, u64)) {
-    if let Some(live) = LIVE.lock().as_mut() {
-        live.remove(&key);
+    if let Some(tracker) = LIVE.lock().as_mut() {
+        tracker.remove(key);
     }
 }
 
@@ -175,9 +248,39 @@ fn fields_of(live: &Live) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// `vram_alloc.<owner>.{bytes,n}`, `vk_host.*` and `vk_import.*`, each with a `total`.
+fn peak_fields_of(tracker: &Tracker) -> Vec<(String, u64)> {
+    let mut out = Vec::new();
+    for place in [Place::Vram, Place::Host, Place::Import] {
+        let peak = tracker.peak_total[place.index()];
+        if peak > 0 {
+            out.push((format!("{}.peak_total.bytes", place.prefix()), peak));
+        }
+    }
+    let mut vram_owner_peaks: BTreeMap<String, u64> = BTreeMap::new();
+    for (&(place, owner), &peak) in &tracker.peak_owner {
+        if place == Place::Vram && peak > 0 {
+            let e = vram_owner_peaks.entry(owner_name(owner)).or_default();
+            *e = (*e).max(peak);
+        }
+    }
+    for (name, peak) in vram_owner_peaks {
+        out.push((format!("vram_alloc.{name}.peak_bytes"), peak));
+    }
+    out.push(("vram_alloc.over_6gib_bytes".to_owned(), tracker.live_total[Place::Vram.index()].saturating_sub(BUDGET_6GIB)));
+    out.push(("compact_4k.on".to_owned(), u64::from(compact_4k())));
+    out
+}
+
+/// `vram_alloc.<owner>.{bytes,n,peak_bytes}`, `vk_host.*`, `vk_import.*`, each with a `total` and `peak_total`.
 pub fn fields() -> Vec<(String, u64)> {
-    LIVE.lock().as_ref().map(fields_of).unwrap_or_default()
+    LIVE.lock()
+        .as_ref()
+        .map(|tracker| {
+            let mut out = fields_of(&tracker.live);
+            out.extend(peak_fields_of(tracker));
+            out
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

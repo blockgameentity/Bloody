@@ -27,12 +27,46 @@ fn bytes_are_summed_by_owner_and_place() {
 #[test]
 fn a_freed_allocation_leaves_the_ledger() {
     let key = (u64::MAX, 77);
-    let has = || LIVE.lock().as_ref().is_some_and(|l| l.contains_key(&key));
+    let has = || LIVE.lock().as_ref().is_some_and(|l| l.live.contains_key(&key));
     note(key, Entry { owner: "x", place: Place::Vram, bytes: 1 });
     assert!(has());
     forget(key);
     assert!(!has());
     forget(key);
+}
+
+#[test]
+fn peak_bytes_and_6gib_headroom_track_transient_spikes() {
+    let mut t = Tracker::default();
+    t.insert((1, 1), Entry { owner: "image_block", place: Place::Vram, bytes: 4 << 30 });
+    t.insert((1, 2), Entry { owner: "dxr_record_storage", place: Place::Vram, bytes: 3 << 30 });
+    t.insert((1, 3), Entry { owner: "staging", place: Place::Host, bytes: 128 << 20 });
+    // Release the transient spike: live drops, peak stays high.
+    t.remove((1, 2));
+    assert_eq!(t.live_total[Place::Vram.index()], 4 << 30);
+    assert_eq!(t.peak_total[Place::Vram.index()], 7 << 30);
+    assert_eq!(t.live_total[Place::Host.index()], 128 << 20);
+    let pf = peak_fields_of(&t);
+    assert_eq!(get(&pf, "vram_alloc.peak_total.bytes"), Some(7 << 30));
+    assert_eq!(get(&pf, "vram_alloc.dxr_record_storage.peak_bytes"), Some(3 << 30));
+    assert_eq!(get(&pf, "vram_alloc.image_block.peak_bytes"), Some(4 << 30));
+    assert_eq!(get(&pf, "vk_host.peak_total.bytes"), Some(128 << 20));
+    assert_eq!(get(&pf, "vram_alloc.over_6gib_bytes"), Some(0));
+    // Push live over 6 GiB to verify exact delta reporting.
+    t.insert((1, 4), Entry { owner: "image_block", place: Place::Vram, bytes: 3 << 30 });
+    let pf = peak_fields_of(&t);
+    assert_eq!(get(&pf, "vram_alloc.over_6gib_bytes"), Some(1 << 30));
+    assert_eq!(get(&pf, "vram_alloc.image_block.peak_bytes"), Some(7 << 30));
+}
+
+#[test]
+fn compact_4k_switch_defaults_off_and_accepts_truthy_values() {
+    for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("junk")] {
+        assert!(!parse_compact_4k(off), "{off:?}");
+    }
+    for on in [Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some(" True ")] {
+        assert!(parse_compact_4k(on), "{on:?}");
+    }
 }
 
 #[test]

@@ -95,3 +95,64 @@ fn every_line_of_the_table_has_the_columns_of_its_head() {
     let lines: Vec<_> = text.lines().skip(1).map(|l| l.split('\t').count()).collect();
     assert_eq!(lines, [22, 22]);
 }
+
+#[test]
+fn reclaim_candidates_pick_only_dead_covered_or_stale_unshared_targets() {
+    let now = 2000;
+    let mut dead_sig = Signals::default();
+    dead_sig.note(Signal::On, 100);
+    dead_sig.note(Signal::Off, now - DEAD_COMPACT_FRAMES);
+
+    let mut dead_row = row(1, 0..2, now - DEAD_COMPACT_FRAMES);
+    dead_row.signals = Some(dead_sig);
+    dead_row.alloc = 8 * MIB;
+
+    // Shared image handle must never be reclaimed.
+    let mut shared_dead = row(2, 2..4, now - DEAD_COMPACT_FRAMES);
+    shared_dead.signals = Some(dead_sig);
+    shared_dead.shared_image = true;
+    shared_dead.alloc = 16 * MIB;
+
+    // Used again after `last_off`: not dead.
+    let mut revived = row(3, 4..6, now - 10);
+    revived.signals = Some(dead_sig);
+
+    // Idle and fully covered by active newer target `5` and `6`.
+    let mut covered = row(4, 10..14, now - COVERED_COMPACT_FRAMES);
+    covered.alloc = 4 * MIB;
+    let active_a = row(5, 10..12, now - 5);
+    let active_b = row(6, 12..14, now - 1);
+
+    // Idle but only partially covered: keep.
+    let partial = row(7, 13..16, now - COVERED_COMPACT_FRAMES);
+
+    // Same start + identical pages as active newer row `9`: stale duplicate `8`.
+    let mut dup_old = row(8, 20..22, now - DEAD_COMPACT_FRAMES);
+    dup_old.start = 0x7000_0000;
+    dup_old.alloc = 6 * MIB;
+    let mut dup_new = row(9, 20..22, now - 2);
+    dup_new.start = 0x7000_0000;
+
+    // Too recent to reclaim.
+    let mut too_fresh = row(10, 20..22, now - DEAD_COMPACT_FRAMES + 1);
+    too_fresh.start = 0x7000_0000;
+
+    let rows = [dead_row, shared_dead, revived, covered, active_a, active_b, partial, dup_old, dup_new, too_fresh];
+    let picked = reclaim_candidates(&rows, now, ReclaimPolicy::COMPACT_4K);
+    assert_eq!(
+        picked,
+        vec![
+            ReclaimCandidate { key: 1, bytes: 8 * MIB, expected_last_use: now - DEAD_COMPACT_FRAMES, reason: ReclaimReason::DeadBarrier },
+            ReclaimCandidate { key: 8, bytes: 6 * MIB, expected_last_use: now - DEAD_COMPACT_FRAMES, reason: ReclaimReason::SameStartStale },
+            ReclaimCandidate { key: 4, bytes: 4 * MIB, expected_last_use: now - COVERED_COMPACT_FRAMES, reason: ReclaimReason::IdleCovered },
+        ]
+    );
+    let total_bytes: u64 = picked.iter().map(|c| c.bytes).sum();
+    assert_eq!(total_bytes, 18 * MIB, "largest-first reclaim preserves exact byte sum");
+
+    // Per-sweep cap keeps only the largest targets.
+    let capped = reclaim_candidates(&rows, now, ReclaimPolicy { max_per_sweep: 2, ..ReclaimPolicy::COMPACT_4K });
+    assert_eq!(capped.len(), 2);
+    assert_eq!(capped[0].key, 1);
+    assert_eq!(capped[1].key, 8);
+}

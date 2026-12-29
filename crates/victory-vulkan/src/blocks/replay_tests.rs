@@ -155,7 +155,7 @@ fn replay(ops: &[Op], loaded: usize, policy: Policy, alignment: u64) -> Cost {
 }
 
 fn with(small: u64, after: u64, order: Order) -> Policy {
-    Policy { small: small * MIB, after: after * MIB, order, slabs: false, medium_slabs: false }
+    Policy { small: small * MIB, after: after * MIB, order, slabs: false, medium_slabs: false, compact_4k: false }
 }
 
 /// `--no-capture` prints the table the default was chosen from.
@@ -246,5 +246,11 @@ fn slabs_hold_the_logged_textures_with_a_tenth_of_rounding() {
         let round_med = med.used_end - med.needed_end;
         assert_eq!(med.needed_end, new.needed_end, "the same images");
         assert!(round_med < round_small / 2, "medium rounding {round_med} should beat half of {round_small}");
+        // Compact 4K slabs strictly reduce total reserved + slack over legacy small slabs.
+        let compact_policy = slabs.with_compact_4k(Some("1"));
+        let compact = run("slabs+compact4k", compact_policy, 1024);
+        assert_eq!(compact.needed_end, new.needed_end, "the same images");
+        assert!(compact.used_end <= med.used_end, "compact used {} <= medium {}", compact.used_end, med.used_end);
+        assert!(compact.used_end + compact.dead_end <= new.used_end + new.dead_end, "compact reserved <= legacy");
     }
 }

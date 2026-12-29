@@ -23,11 +23,58 @@ use crate::object::This;
 const PAGE: u64 = 64 << 10;
 /// Frames without a use (or since the title's `off`) before an image counts as idle (or dead).
 const IDLE_FRAMES: u64 = 600;
+/// Tighter barrier-dead horizon under `VICTORY_VRAM_COMPACT_4K=1`.
+const DEAD_COMPACT_FRAMES: u64 = 120;
+/// Conservative idle horizon before reclaiming an aliased target whose pages are overwritten by an active target.
+const COVERED_COMPACT_FRAMES: u64 = 300;
+/// Cap retirements per periodic sweep so frame pacing never spikes.
+const MAX_RECLAIM_PER_SWEEP: usize = 64;
 const UNDEFINED: u32 = u32::MAX;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_CENSUS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_ALIAS_CENSUS").is_ok_and(|v| v.trim() == "1")
+            || victory_vulkan::vram_ledger::compact_4k()
+    })
+}
+
+fn compact_reclaim_on() -> bool {
+    victory_vulkan::vram_ledger::compact_4k()
+}
+
+/// Reclaim policy parameters (deterministic for CPU tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReclaimPolicy {
+    dead_frames: u64,
+    covered_frames: u64,
+    max_per_sweep: usize,
+}
+
+impl ReclaimPolicy {
+    const COMPACT_4K: Self = Self {
+        dead_frames: DEAD_COMPACT_FRAMES,
+        covered_frames: COVERED_COMPACT_FRAMES,
+        max_per_sweep: MAX_RECLAIM_PER_SWEEP,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReclaimReason {
+    /// Title signalled `LayoutAfter = UNDEFINED` on all subresources and never reused it.
+    DeadBarrier,
+    /// Idle target whose entire backing page set is actively used by newer target(s).
+    IdleCovered,
+    /// Older duplicate image at the exact same console address and identical backing pages.
+    SameStartStale,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReclaimCandidate {
+    key: u64,
+    bytes: u64,
+    expected_last_use: u64,
+    reason: ReclaimReason,
 }
 
 /// What the title's barriers said of one resource.
@@ -74,6 +121,12 @@ fn signal_of(layout_before: u32, layout_after: u32, range: [u32; 6]) -> Option<S
 static SIGNALS: Mutex<Option<FxHashMap<usize, Signals>>> = Mutex::new(None);
 /// Signals of some subresources only: left out.
 static PARTIAL: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_N: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_BYTES: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_DEAD_N: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_COVERED_N: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_SAME_START_N: AtomicU64 = AtomicU64::new(0);
+static RECLAIMED_SKIPPED_RACED_N: AtomicU64 = AtomicU64::new(0);
 
 /// One texture barrier of the title: `resource` is live for the call.
 pub(crate) fn note_barrier(resource: This, header: [u32; 6], range: [u32; 6]) {
@@ -107,6 +160,8 @@ struct Row {
     texels: u64,
     last_use: u64,
     signals: Option<Signals>,
+    /// True when multiple live keys in `TARGETS` reference the same `VkImage`.
+    shared_image: bool,
     shape: String,
 }
 
@@ -117,7 +172,11 @@ impl Row {
 
     /// Declared dead by the title for [`IDLE_FRAMES`], and not used by us since.
     fn dead(&self, now: u64) -> bool {
-        self.signals.is_some_and(|s| s.dead && now.saturating_sub(s.last_off) >= IDLE_FRAMES && self.last_use <= s.last_off)
+        self.dead_after(now, IDLE_FRAMES)
+    }
+
+    fn dead_after(&self, now: u64, frames: u64) -> bool {
+        self.signals.is_some_and(|s| s.dead && s.offs > 0 && now.saturating_sub(s.last_off) >= frames && self.last_use <= s.last_off)
     }
 }
 
@@ -203,7 +262,98 @@ fn summarize(rows: &[Row], now: u64) -> (Summary, Vec<u64>) {
     (s, shared_pages)
 }
 
-/// The distinct 64 KiB pages behind `[start, start + len)`.
+/// Selects provably dead or aliased-overwritten writable targets for safe deferred retirement.
+/// Never picks rows sharing a `VkImage` handle with another live key, and sorts largest-first.
+fn reclaim_candidates(rows: &[Row], now: u64, policy: ReclaimPolicy) -> Vec<ReclaimCandidate> {
+    // Track the newest active `last_use` per backing 64 KiB page.
+    let mut page_newest_active: FxHashMap<(u64, u64), u64> = FxHashMap::default();
+    let mut by_start_active: FxHashMap<u64, Vec<(u64, &[ (u64, u64) ])>> = FxHashMap::default();
+    for r in rows {
+        let active = now.saturating_sub(r.last_use) < policy.dead_frames;
+        if active {
+            for &p in &r.pages {
+                let entry = page_newest_active.entry(p).or_insert(0);
+                *entry = (*entry).max(r.last_use);
+            }
+            if r.start != 0 && !r.pages.is_empty() {
+                by_start_active.entry(r.start).or_default().push((r.last_use, &r.pages));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for r in rows {
+        if r.shared_image || r.key == 0 {
+            continue;
+        }
+        let reason = if r.dead_after(now, policy.dead_frames) {
+            Some(ReclaimReason::DeadBarrier)
+        } else if r.start != 0
+            && !r.pages.is_empty()
+            && now.saturating_sub(r.last_use) >= policy.dead_frames
+            && by_start_active
+                .get(&r.start)
+                .is_some_and(|others| others.iter().any(|&(lu, ps)| lu > r.last_use && ps == r.pages.as_slice()))
+        {
+            Some(ReclaimReason::SameStartStale)
+        } else if !r.pages.is_empty()
+            && now.saturating_sub(r.last_use) >= policy.covered_frames
+            && r.pages
+                .iter()
+                .all(|p| page_newest_active.get(p).is_some_and(|&lu| lu > r.last_use))
+        {
+            Some(ReclaimReason::IdleCovered)
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            out.push(ReclaimCandidate {
+                key: r.key,
+                bytes: r.alloc,
+                expected_last_use: r.last_use,
+                reason,
+            });
+        }
+    }
+    // Reclaim largest dead targets first to drop VRAM peak fastest under the per-sweep cap.
+    out.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key.cmp(&b.key)));
+    out.truncate(policy.max_per_sweep);
+    out
+}
+
+fn reclaim(candidates: &[ReclaimCandidate]) {
+    let mut retired = 0u64;
+    let mut bytes = 0u64;
+    for c in candidates {
+        let key = c.key as usize;
+        // Re-check `last_used_frame` right before retiring so a concurrent bind never loses its target.
+        let still_stale = TARGETS
+            .with_ref(key, |t| t.last_used_frame.load(Relaxed) == c.expected_last_use)
+            .unwrap_or(false);
+        if !still_stale {
+            RECLAIMED_SKIPPED_RACED_N.fetch_add(1, Relaxed);
+            continue;
+        }
+        super::made::retire(key);
+        retired += 1;
+        bytes = bytes.saturating_add(c.bytes);
+        match c.reason {
+            ReclaimReason::DeadBarrier => RECLAIMED_DEAD_N.fetch_add(1, Relaxed),
+            ReclaimReason::IdleCovered => RECLAIMED_COVERED_N.fetch_add(1, Relaxed),
+            ReclaimReason::SameStartStale => RECLAIMED_SAME_START_N.fetch_add(1, Relaxed),
+        };
+    }
+    if retired > 0 {
+        RECLAIMED_N.fetch_add(retired, Relaxed);
+        RECLAIMED_BYTES.fetch_add(bytes, Relaxed);
+        tracing::info!(
+            retired,
+            reclaimed_mib = bytes / (1 << 20),
+            "compact 4K: reclaimed dead/aliased render targets via deferred retirement"
+        );
+    }
+}
+
+/// The distinct 64 KiB pages behind `[start, start + len)`, sorted for deterministic comparison.
 fn pages_of(start: u64, len: u64) -> Vec<(u64, u64)> {
     let mut seen = FxHashSet::default();
     if let Some(backing) = crate::phys::backing_of(start, len) {
@@ -211,19 +361,27 @@ fn pages_of(start: u64, len: u64) -> Vec<(u64, u64)> {
             seen.insert(p);
         });
     }
-    seen.into_iter().collect()
+    let mut out: Vec<(u64, u64)> = seen.into_iter().collect();
+    out.sort_unstable();
+    out
 }
 
 fn scan() -> Vec<Row> {
     let mut images = Vec::new();
-    TARGETS.for_each(|key, t| images.push((key, std::sync::Arc::clone(&t.image), t.vram_bytes, t.last_used_frame.load(Relaxed))));
+    let mut raw_refs: FxHashMap<u64, u32> = FxHashMap::default();
+    TARGETS.for_each(|key, t| {
+        let raw = t.image.raw();
+        *raw_refs.entry(raw).or_default() += 1;
+        images.push((key, std::sync::Arc::clone(&t.image), t.vram_bytes, t.last_used_frame.load(Relaxed)));
+    });
     let signals = SIGNALS.lock().clone().unwrap_or_default();
     let by_start: FxHashMap<u64, Signals> = signals.values().map(|s| (s.start, *s)).collect();
     let mut seen = FxHashSet::default();
     let mut rows = Vec::new();
     for (key, image, texels, last_use) in images {
         let Some(desc) = DESCRIPTIONS.get(key).filter(|d| d.gpu_writable()) else { continue };
-        if !seen.insert(image.raw()) {
+        let raw = image.raw();
+        if !seen.insert(raw) {
             continue;
         }
         let own = signals.get(&key).copied();
@@ -244,6 +402,7 @@ fn scan() -> Vec<Row> {
             texels,
             last_use,
             signals: own.or_else(|| by_start.get(&start).copied()),
+            shared_image: raw_refs.get(&raw).is_some_and(|&n| n > 1),
             shape: format!("{w}x{h}\t{}\t{mips}\t{dxgi}\t{:#x}\t{:?}\t{:#x}", d.array_layers(), flags, d.format, d.usage.as_raw()),
         });
     }
@@ -284,6 +443,12 @@ fn measure() -> Vec<(String, u64)> {
     let now = crate::frame::current();
     let rows = scan();
     let (s, shared) = summarize(&rows, now);
+    if compact_reclaim_on() {
+        let candidates = reclaim_candidates(&rows, now, ReclaimPolicy::COMPACT_4K);
+        if !candidates.is_empty() {
+            reclaim(&candidates);
+        }
+    }
     if let Some(path) = std::env::var_os("VICTORY_COUNTERS") {
         let path = std::path::Path::new(&path).with_file_name("alias-census.tsv");
         if let Err(error) = std::fs::write(&path, table(&rows, &shared, now)) {
@@ -310,6 +475,13 @@ fn measure() -> Vec<(String, u64)> {
         ("shown_bytes", s.shown_bytes),
         ("union_bytes", s.union_bytes),
         ("partial_signals", PARTIAL.load(Relaxed)),
+        ("compact_4k_on", u64::from(compact_reclaim_on())),
+        ("reclaimed_n", RECLAIMED_N.load(Relaxed)),
+        ("reclaimed_bytes", RECLAIMED_BYTES.load(Relaxed)),
+        ("reclaimed_dead_n", RECLAIMED_DEAD_N.load(Relaxed)),
+        ("reclaimed_covered_n", RECLAIMED_COVERED_N.load(Relaxed)),
+        ("reclaimed_same_start_n", RECLAIMED_SAME_START_N.load(Relaxed)),
+        ("reclaimed_skipped_raced_n", RECLAIMED_SKIPPED_RACED_N.load(Relaxed)),
     ] {
         out.push((format!("alias_census.{name}"), v));
     }

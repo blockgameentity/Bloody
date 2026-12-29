@@ -288,6 +288,25 @@ impl Pool {
         self.blocks.retain(|_, block| block.memory != memory);
     }
 
+    /// Defensively removes and returns any empty blocks held by the pool.
+    #[cfg(test)]
+    fn trim_empty(&mut self) -> Vec<Block> {
+        let empty: Vec<Key> = self
+            .blocks
+            .iter()
+            .filter(|(_, b)| b.is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        let mut out = Vec::with_capacity(empty.len());
+        for key in empty {
+            if let Some(b) = self.blocks.remove(&key) {
+                self.freed += 1;
+                out.push(b);
+            }
+        }
+        out
+    }
+
     /// The image's part of a range a block gave: all of it, or the first slot of a new slab.
     fn hand_out(&mut self, range: Placed, slot: Option<u64>, request: &Request) -> Option<Placed> {
         let Some(slot) = slot else { return Some(range) };
