@@ -8,6 +8,13 @@ use rustc_hash::FxHashMap;
 
 use super::Shader;
 
+#[path = "pc_graphics_sr_miss.rs"]
+mod sr_miss;
+pub use sr_miss::{
+    is_bvh_raytrace_vbuffer_name, is_sr_ray_miss_name, parse_skip_miss_sr_tracing,
+    skip_miss_sr_tracing,
+};
+
 static VIGNETTE_ENABLED: AtomicBool = AtomicBool::new(true);
 static RAYTRACING_ENABLED: AtomicBool = AtomicBool::new(true);
 
@@ -278,7 +285,11 @@ pub fn rt_family_of(name: &str) -> Option<RtFamily> {
         || name.contains("GatherAlphaVBuffer")
     {
         Some(RtFamily::Gi)
-    } else if name.contains("CS_PPR_Raytrace") || name.contains("CS_RaytracingResolve") {
+    } else if name.contains("CS_PPR_Raytrace")
+        || name.contains("CS_RaytracingResolve")
+        || is_bvh_raytrace_vbuffer_name(name)
+        || is_sr_ray_miss_name(name)
+    {
         Some(RtFamily::Reflections)
     } else if name.contains("CS_CollisionRaytraced") {
         Some(RtFamily::Particles)
@@ -332,6 +343,9 @@ fn rt_shader_skipped_with(
     }
     if is_tabled_rt_shader(hash) {
         return false;
+    }
+    if sr_miss::should_skip_active(hash, name, host_rt_query) {
+        return true;
     }
     !rt_on && is_skipped_when_rt_off(name)
 }
@@ -482,6 +496,13 @@ mod tests {
         assert_eq!(rt_family_of("indirect_diffuse_lighting:CS_DeferredGather_Shared"), Some(RtFamily::Gi));
         assert_eq!(rt_family_of("indirect_diffuse_lighting:CS_PPR_Raytrace"), Some(RtFamily::Reflections));
         assert_eq!(rt_family_of("standard_vehicle:CS_RaytracingResolve"), Some(RtFamily::Reflections));
+        assert_eq!(
+            rt_family_of("sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar"),
+            Some(RtFamily::Reflections)
+        );
+        assert_eq!(rt_family_of("sr_tracing:CS_RayMiss"), Some(RtFamily::Reflections));
+        assert_eq!(rt_family_of("sr_tracing:CS_RayMiss_Volumetrics"), None);
+        assert_eq!(rt_family_of("sr_tracing:CS_RaytraceVBuffer_Voxels"), None);
         assert_eq!(rt_family_of("GpuParticleCollision:CS_CollisionRaytraced"), Some(RtFamily::Particles));
         assert_eq!(rt_family_of("CS_Lighting_Tiled"), None);
 
@@ -511,8 +532,12 @@ mod tests {
         assert!(rt_shader_skipped_with(&gi_hash, gi_name, true, true, parse_rt_families(Some("shadows"))));
 
         // Non-tabled resolve shader respects family filter and legacy rt_on gate.
+        // With `VICTORY_SKIP_MISS_SR_TRACING` default-on and no tabled VBuffer, host RT skips it.
         assert!(rt_shader_skipped_with(untabled_hash, resolve_name, false, true, RtFamilies::ALL));
-        assert!(!rt_shader_skipped_with(untabled_hash, resolve_name, true, true, RtFamilies::ALL));
+        assert_eq!(
+            rt_shader_skipped_with(untabled_hash, resolve_name, true, true, RtFamilies::ALL),
+            skip_miss_sr_tracing() && victory_shader::bvh_miss::miss() && !sr_miss::has_tabled_raytrace_vbuffer()
+        );
         assert!(rt_shader_skipped_with(untabled_hash, resolve_name, true, true, parse_rt_families(Some("shadows"))));
 
         // BVH skinning stays active while any RT family is enabled under host RT.
