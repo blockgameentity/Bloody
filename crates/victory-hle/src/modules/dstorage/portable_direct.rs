@@ -172,9 +172,23 @@ impl AlignedBuf {
         self.ptr as usize
     }
 
-    #[cfg(test)]
+    #[inline]
     pub(super) fn cap(&self) -> usize {
         self.cap
+    }
+
+    /// Shrinks capacity back to `keep_cap` only if it exceeds `max_cap`.
+    pub(super) fn shrink_if_over(&mut self, max_cap: usize, keep_cap: usize) {
+        if self.cap > max_cap {
+            self.realloc_to(keep_cap);
+            self.len = self.len.min(keep_cap);
+        }
+    }
+
+    /// Clears the logical length without releasing the aligned allocation.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
     }
 }
 

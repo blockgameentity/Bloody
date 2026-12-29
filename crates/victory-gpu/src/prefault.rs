@@ -26,6 +26,7 @@
 //! file first, without the lock (`backing`, `VICTORY_PREFAULT_BACKING`). `VICTORY_IMPORT_SMOOTH=1` (`smooth`) does so for every import, and warms the low arena.
 
 mod backing;
+mod batch;
 mod skip;
 mod smooth;
 
@@ -196,21 +197,44 @@ fn populate_with_policy(
     sleep_us: u64,
     persist: Option<&AtomicU64>,
 ) -> (u64, bool) {
-    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::Prefault);
-    const PAGE: u64 = 4096;
-    if slice == 0 || len == 0 {
-        return (0, true);
-    }
-    let base = slice.max(PAGE) & !(PAGE - 1);
+    let base = slice.max(4096) & !(4096 - 1);
     let floor = if use_coop { COOP_MIN_SLICE.min(base) } else { MIN_SLICE.min(base) };
-    let mut slice = if adapt && use_coop {
+    let initial = if adapt && use_coop {
         match persist.map(|p| p.load(Relaxed)).filter(|&v| v != 0) {
-            Some(prev) => prev.clamp(floor, base) & !(PAGE - 1),
+            Some(prev) => prev.clamp(floor, base) & !(4096 - 1),
             None => base,
         }
     } else {
         base
     };
+    let (done, all, end_slice) = populate_with_start(ptr, len, slice, initial, adapt, use_coop, sleep_us);
+    if adapt && use_coop && let Some(p) = persist {
+        p.store(end_slice, Relaxed);
+    }
+    (done, all)
+}
+
+/// As [`populate_with_policy`], taking the caller's starting slice and returning the
+/// adapted ending slice (used by `batch` for thread-local adaptive slices with zero
+/// cross-thread poisoning).
+#[cfg(target_os = "linux")]
+pub(super) fn populate_with_start(
+    ptr: usize,
+    len: u64,
+    max_slice: u64,
+    start_slice: u64,
+    adapt: bool,
+    use_coop: bool,
+    sleep_us: u64,
+) -> (u64, bool, u64) {
+    let _census = victory_core::mmap_census::enter_if_none(victory_core::mmap_census::Op::Prefault);
+    const PAGE: u64 = 4096;
+    if max_slice == 0 || len == 0 {
+        return (0, true, start_slice);
+    }
+    let base = max_slice.max(PAGE) & !(PAGE - 1);
+    let floor = if use_coop { COOP_MIN_SLICE.min(base) } else { MIN_SLICE.min(base) };
+    let mut slice = start_slice.clamp(floor, base) & !(PAGE - 1);
     let start = ptr as u64 & !(PAGE - 1);
     let end = (ptr as u64 + len + PAGE - 1) & !(PAGE - 1);
     let mut at = start;
@@ -262,10 +286,7 @@ fn populate_with_policy(
             }
         }
     }
-    if adapt && use_coop && let Some(p) = persist {
-        p.store(slice, Relaxed);
-    }
-    (done, at >= end)
+    (done, at >= end, slice)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -289,38 +310,62 @@ fn prepare(ptr: usize, len: u64, file: Option<(i32, u64)>) {
         return;
     }
     let first = ptr as u64;
+    let use_batch = cfg!(target_os = "linux") && crate::import_dedup::batch_enabled();
+    let use_smooth = !use_batch && smooth::on();
     // Ranges a live import covers are pinned already: only the rest is walked (`skip`).
-    let parts = if skip::on() {
-        let (base, end) = (ptr as u64, ptr as u64 + len);
-        skip::plan(base, len, &crate::resource::imported_overlaps(base, end))
-    } else {
-        vec![(ptr as u64, ptr as u64 + len)]
-    };
     let mut n = 0;
-    for (lo, hi) in parts {
-        if smooth::on() {
-            n += smooth::prepare(lo, hi, file.map(|(fd, at)| (fd, at + (lo - first))), s);
-            continue;
+    if skip::on() {
+        let end = first + len;
+        let covered = crate::resource::imported_overlaps(first, end);
+        if covered.is_empty() {
+            n += prepare_one(first, end, first, file, s, use_batch, use_smooth);
+        } else {
+            let mut parts = Vec::with_capacity(covered.len() + 1);
+            skip::gaps_into(first, end, &covered, &mut parts);
+            skip::record_skipped(len, &parts);
+            for (lo, hi) in parts {
+                n += prepare_one(lo, hi, first, file, s, use_batch, use_smooth);
+            }
         }
-        let (ptr, len) = (lo as usize, hi - lo);
-        if let Some((fd, at)) = file {
-            backing::commit(fd, at + (lo - first), len);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let adapt = adaptive();
-            let use_coop = adapt && coop();
-            let sleep_us = if use_coop { backoff_us() } else { 0 };
-            let persist = use_coop.then_some(&LAST_SLICE);
-            n += populate_with_policy(ptr, len, s, adapt, use_coop, sleep_us, persist).0;
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            n += populate_sliced(ptr, len, s);
-        }
+    } else {
+        n += prepare_one(first, first + len, first, file, s, use_batch, use_smooth);
     }
     if n > 0 {
         crate::counters::prefault(n);
+    }
+}
+
+fn prepare_one(
+    lo: u64,
+    hi: u64,
+    first: u64,
+    file: Option<(i32, u64)>,
+    s: u64,
+    use_batch: bool,
+    use_smooth: bool,
+) -> u64 {
+    let rel_file = file.map(|(fd, at)| (fd, at + (lo - first)));
+    if use_batch {
+        return batch::prepare(lo, hi, rel_file);
+    }
+    if use_smooth {
+        return smooth::prepare(lo, hi, rel_file, s);
+    }
+    let (ptr, len) = (lo as usize, hi - lo);
+    if let Some((fd, at)) = rel_file {
+        backing::commit(fd, at, len);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let adapt = adaptive();
+        let use_coop = adapt && coop();
+        let sleep_us = if use_coop { backoff_us() } else { 0 };
+        let persist = use_coop.then_some(&LAST_SLICE);
+        populate_with_policy(ptr, len, s, adapt, use_coop, sleep_us, persist).0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        populate_sliced(ptr, len, s)
     }
 }
 

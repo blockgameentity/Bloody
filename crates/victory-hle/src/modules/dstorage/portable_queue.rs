@@ -259,12 +259,13 @@ impl QueueState {
 
     /// As [`Self::new`], with `Submit`'s mode named.
     pub fn with_mode(source_type: u64, capacity: u16, priority: i8, name: *const c_char, asynchronous: bool) -> Self {
+        let cap_limit = if super::exec::spans::batch_enabled() { 1024 } else { 256 };
         Self {
             source_type,
             capacity,
             priority,
             name,
-            pending: Mutex::new(Vec::with_capacity(usize::from(capacity).min(256))),
+            pending: Mutex::new(Vec::with_capacity(usize::from(capacity).min(cap_limit))),
             errors: Arc::new(ErrorState::new()),
             asynchronous,
             worker: OnceLock::new(),
@@ -366,19 +367,23 @@ extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64)
 extern "win64" fn submit(this: QueueRef) {
     let started = std::time::Instant::now();
     let q = &unsafe { &*this }.state;
-    let cap = usize::from(q.capacity).min(256);
+    let batch = super::exec::spans::batch_enabled();
+    let cap = usize::from(q.capacity).min(if batch { 1024 } else { 256 });
     match q.executor() {
         // The command list is taken and handed over under one lock, so two
         // threads submitting on one queue cannot swap their submissions.
+        // In batch mode, fetch the recycled vec before taking `q.pending` to
+        // avoid nesting `q.pending` -> `exec.inner`.
         Some(exec) => {
+            let fresh = batch.then(|| exec.take_vec(cap));
             let mut pending = q.pending.lock();
             if pending.is_empty() {
                 drop(pending);
                 super::portable_reads::submitted(started);
                 return;
             }
-            let fresh = exec.take_vec(cap);
-            let cmds = std::mem::replace(&mut *pending, fresh);
+            let next = fresh.unwrap_or_else(|| exec.take_vec(cap));
+            let cmds = std::mem::replace(&mut *pending, next);
             super::portable_reads::unsubmitted(-(cmds.len() as i64));
             drop(pending);
             exec.push(cmds);

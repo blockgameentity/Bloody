@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Bytes a call: the file's lock is free between two.
 const SLICE: u64 = 1 << 20;
+/// Larger starting batch slice when `VICTORY_IMPORT_BATCH=1` (adapts down on slow calls).
+const BATCH_SLICE: u64 = 4 << 20;
 /// The shortest call of an adapting commit.
 const MIN_SLICE: u64 = 64 << 10;
 
@@ -47,9 +49,22 @@ pub(super) fn commit(fd: i32, at: u64, len: u64) -> bool {
 /// [`commit`]; `adapt`: slow calls get shorter, as the populate's do (whoever else wants the file's lock waits for one call).
 #[cfg(target_os = "linux")]
 pub(super) fn commit_in(fd: i32, at: u64, len: u64, adapt: bool) -> bool {
+    commit_with_slice(fd, at, len, SLICE, adapt)
+}
+
+/// Batched adaptive `fallocate` (`VICTORY_IMPORT_BATCH=1`): starts at 4 MiB for
+/// fewer inode-lock acquisitions and syscalls on fast tmpfs/memfd, and adapts
+/// down to 64 KiB when a call slows past 750 us / 3 ms.
+#[cfg(target_os = "linux")]
+pub(super) fn commit_batched(fd: i32, at: u64, len: u64) -> bool {
+    commit_with_slice(fd, at, len, BATCH_SLICE, true)
+}
+
+#[cfg(target_os = "linux")]
+fn commit_with_slice(fd: i32, at: u64, len: u64, start_slice: u64, adapt: bool) -> bool {
     let end = at + len;
     let mut from = at;
-    let mut slice = SLICE;
+    let mut slice = start_slice;
     while from < end {
         let n = slice.min(end - from);
         let began = std::time::Instant::now();
@@ -68,7 +83,7 @@ pub(super) fn commit_in(fd: i32, at: u64, len: u64, adapt: bool) -> bool {
         BYTES.fetch_add(n, Relaxed);
         from += n;
         if adapt {
-            slice = super::next_slice_coop(slice, us, SLICE).max(MIN_SLICE);
+            slice = super::next_slice_coop(slice, us, start_slice).max(MIN_SLICE);
         }
     }
     true
@@ -81,6 +96,11 @@ pub(super) fn commit(_fd: i32, _at: u64, _len: u64) -> bool {
 
 #[cfg(not(target_os = "linux"))]
 pub(super) fn commit_in(_fd: i32, _at: u64, _len: u64, _adapt: bool) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn commit_batched(_fd: i32, _at: u64, _len: u64) -> bool {
     false
 }
 

@@ -162,10 +162,17 @@ impl Pipe {
                 let span = &job.plan.spans[n];
                 let buf = job.marks.around(|| catch_unwind(|| read_span(span)).ok().flatten());
                 let items = &job.plan.items[span.first..span.first + span.count];
+                // Take the first item for this worker directly; queue the rest in file order.
+                let (own, rest) = if super::exec::spans::batch_enabled() {
+                    let (first, tail) = items.split_first().map_or((None, &[][..]), |(f, t)| (Some(f), t));
+                    (first.map(|i| (i.idx, buf.as_ref().map(|b| part(span, i, b)))), tail)
+                } else {
+                    (None, items)
+                };
                 // Popped from the back, so in file order.
                 let mut reads: Vec<_> =
-                    items.iter().rev().map(|i| (i.idx, buf.as_ref().map(|b| part(span, i, b)))).collect();
-                let own = reads.pop();
+                    rest.iter().rev().map(|i| (i.idx, buf.as_ref().map(|b| part(span, i, b)))).collect();
+                let own = own.or_else(|| reads.pop());
                 drop(buf);
                 if !reads.is_empty() {
                     let n = reads.len();
@@ -182,15 +189,20 @@ impl Pipe {
 
     fn enqueue_job(&self, reads: &[Request], coalesce: bool, completion: Completion) -> Arc<Job> {
         let plan = if coalesce { plan(reads) } else { Plan::default() };
-        let mut spanned = vec![false; reads.len()];
-        for span in &plan.spans {
-            for item in &plan.items[span.first..span.first + span.count] {
-                spanned[item.idx] = true;
+        let single = if plan.spans.is_empty() {
+            (0..reads.len()).collect()
+        } else {
+            let mut spanned = vec![false; reads.len()];
+            for span in &plan.spans {
+                for item in &plan.items[span.first..span.first + span.count] {
+                    spanned[item.idx] = true;
+                }
             }
-        }
+            (0..reads.len()).filter(|&i| !spanned[i]).collect()
+        };
         let job = Arc::new(Job {
             reads: reads.to_vec(),
-            single: (0..reads.len()).filter(|&i| !spanned[i]).collect(),
+            single,
             results: reads.iter().map(|_| AtomicI32::new(E_PENDING)).collect(),
             left: AtomicUsize::new(reads.len()),
             marks: Marks::new(),

@@ -32,6 +32,13 @@ pub(super) fn fields() -> [(&'static str, u64); 3] {
 /// The parts of `base..end` outside `covered` (sorted by start, not overlapping).
 pub(super) fn gaps(base: u64, end: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
+    gaps_into(base, end, covered, &mut out);
+    out
+}
+
+/// Fills `out` with the parts of `base..end` outside `covered` (sorted by start, not overlapping).
+pub(super) fn gaps_into(base: u64, end: u64, covered: &[(u64, u64)], out: &mut Vec<(u64, u64)>) {
+    out.clear();
     let mut at = base;
     for &(start, stop) in covered {
         if start > at {
@@ -39,18 +46,16 @@ pub(super) fn gaps(base: u64, end: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64
         }
         at = at.max(stop);
         if at >= end {
-            return out;
+            return;
         }
     }
     if at < end {
         out.push((at, end));
     }
-    out
 }
 
-/// The parts of `[base, base + len)` to populate, counting what is left out.
-pub(super) fn plan(base: u64, len: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let out = gaps(base, base + len, covered);
+/// Counts bytes skipped for `base..base+len` given uncovered `out`.
+pub(super) fn record_skipped(len: u64, out: &[(u64, u64)]) {
     let skipped = len - out.iter().map(|&(a, b)| b - a).sum::<u64>();
     if skipped > 0 {
         CALLS.fetch_add(1, Relaxed);
@@ -59,5 +64,11 @@ pub(super) fn plan(base: u64, len: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64
             WHOLE.fetch_add(1, Relaxed);
         }
     }
+}
+
+/// The parts of `[base, base + len)` to populate, counting what is left out.
+pub(super) fn plan(base: u64, len: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let out = gaps(base, base + len, covered);
+    record_skipped(len, &out);
     out
 }
