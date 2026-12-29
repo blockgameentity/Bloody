@@ -22,6 +22,8 @@ use super::Shader;
 use super::compute_fold::Siblings;
 #[path = "compute_inline.rs"]
 mod compute_inline;
+#[path = "content_key.rs"]
+pub(crate) mod content_key;
 
 mod priority;
 pub(crate) use priority::{args_producer, is_deferred_hash};
@@ -408,6 +410,10 @@ fn make(
     let key = hash.to_string();
     let spirv = super::spirv_override::apply("compute", &key, &translation.spirv);
     let spirv = compute_inline::tune(device, spirv);
+    let ck = content_key::enabled().then(|| content_key::compute_pipeline_key(device, &spirv, heap_form));
+    if let Some(ck) = ck && let Some((pipeline, store_backed)) = content_key::try_reuse_compute(ck, spirv.len()) {
+        return Built::Done(Some(pipeline), store_backed);
+    }
     let module = match device.shader_module(&spirv) {
         Ok(module) => module,
         Err(e) => {
@@ -423,6 +429,10 @@ fn make(
         let hit = super::giant_probe::try_cached(ask, &hash.to_string(), spirv_bytes);
         if let Some(pipeline) = hit {
             let store_backed = compute_store_backed(false, true, victory_vulkan::pipeline_binary::active(device), true);
+            let pipeline = Arc::new(pipeline);
+            if let Some(ck) = ck {
+                content_key::record_compute_outcome(device, ck, &pipeline, spirv.len(), began.elapsed().as_millis() as u64, store_backed);
+            }
             super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline, siblings);
             super::store_prefetch::boot_fast_v2::record_compute_outcome(store_backed);
             super::store_prefetch::boot_fast_v2::trim_after_cache_hit();
@@ -475,6 +485,10 @@ fn make(
     super::store_prefetch::boot_fast_v2::trim_after_pipeline(spirv_bytes, store_backed);
     match result {
         Ok(pipeline) => {
+            let pipeline = Arc::new(pipeline);
+            if let Some(ck) = ck {
+                content_key::record_compute_outcome(device, ck, &pipeline, spirv.len(), compile_ms as u64, store_backed);
+            }
             if !heap_form {
                 super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline, siblings);
             }
@@ -494,7 +508,7 @@ fn made(
     device: &victory_vulkan::device::Device,
     shader: &Shader,
     spirv: &[u8],
-    pipeline: Pipeline,
+    pipeline: Arc<Pipeline>,
     began: std::time::Instant,
     cached: bool,
     store_backed: bool,
@@ -523,7 +537,7 @@ fn made(
         cached,
         "a title compute pipeline is now a Vulkan pipeline"
     );
-    Built::Done(Some(Arc::new(pipeline)), store_backed)
+    Built::Done(Some(pipeline), store_backed)
 }
 
 /// The slots an eviction pass may look at, and how many it leaves alone: one the last loads dispatched (`keeps`) waits for its scene, however late.

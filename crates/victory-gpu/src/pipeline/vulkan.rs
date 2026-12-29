@@ -1000,40 +1000,29 @@ fn make(
     // (amplification, domain, hull, geometry, or mesh when disabled via
     // VICTORY_MESH_SHADERS=0 or unsupported by the device) instead of skipping
     // the stage and compiling a broken fragment-only pipeline.
-    // The compute mesh fallback takes the mesh stage as a pull vertex shader (`crate::mesh_fallback`).
     let fallback = victory_shader::emit::mesh_fallback();
-    let mesh_enabled = fallback
-        || (device.extensions.mesh_shader && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0"));
+    let mesh_enabled = fallback || (device.extensions.mesh_shader && !std::env::var_os("VICTORY_MESH_SHADERS").is_some_and(|v| v == "0"));
     if let Some(stage) = unsupported_graphics_stage(shaders, mesh_enabled) {
-        refused(
-            shaders,
-            &format!("graphics pipeline stage {stage} is not translated yet"),
-        );
+        refused(shaders, &format!("graphics pipeline stage {stage} is not translated yet"));
         return None;
     }
     let shape = super::topology::of(topology);
-    // Linked libraries (the default, `VICTORY_GPL=0` off): the vertex and pixel shader are each
-    // compiled once however many keys they appear in, and the pipeline is the
-    // link. A shape it cannot take (a stage other than VS and PS, a refused
-    // part) falls through to the whole pipeline below.
     if super::linked::enabled() {
         let began = std::time::Instant::now();
-        let (linked, transient) = super::driver_retry::scoped(|| {
-            super::linked::make(device, layout, shaders, color, depth, &shape, elements, dual)
-        });
+        let (linked, transient) = super::driver_retry::scoped(|| super::linked::make(device, layout, shaders, color, depth, &shape, elements, dual));
         if let Some((pipeline, linked)) = linked {
             let store_backed = linked.store_backed;
+            super::compute::content_key::record_graphics_outcome(device, &linked.stages, color, depth, topology, elements, dual, store_backed, began.elapsed().as_millis() as u64);
             let pipeline = made_ok(pipeline, topology, linked.stages.clone(), shaders, spirv_bytes, began);
             return Some((pipeline, Some(linked), store_backed));
         }
         if transient && super::driver_retry::enabled() {
-            // The driver refused a part or the link with VK_ERROR_UNKNOWN: the
-            // whole pipeline would meet the same driver now. Asked again later.
             refused(shaders, "a GPL part or the link was refused with ERROR_UNKNOWN");
             return None;
         }
     }
     let (pipeline, stages, began, store_backed) = whole::build(device, layout, shaders, color, depth, topology, elements, dual, false)?;
+    super::compute::content_key::record_graphics_outcome(device, &stages, color, depth, topology, elements, dual, store_backed, began.elapsed().as_millis() as u64);
     Some((made_ok(pipeline, topology, stages, shaders, spirv_bytes, began), None, store_backed))
 }
 
