@@ -16,6 +16,7 @@
 //! (default 2) stale snapshots of one tile in a row the snapshot is accepted (the next rearm re-traps it, as
 //! it would any exposed tile); `inf` = the old unbounded retry.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
@@ -76,17 +77,87 @@ pub(super) static READAHEAD_TILES: AtomicU64 = AtomicU64::new(0);
 pub(super) static WRITE_AHEAD_TILES: AtomicU64 = AtomicU64::new(0);
 pub(super) static WRITE_AHEAD_CALLS: AtomicU64 = AtomicU64::new(0);
 
-/// A snapshot of `key` went stale. `true`: expose it anyway (bounded retries, see the module docs).
-pub(super) fn stale_accept(key: PageKey) -> bool {
-    let limit = stale_limit();
+thread_local! {
+    /// Depth of `read_ahead` -> `snapshot_batch` on this thread, proving `stale_accept` follows `wait_tiles`.
+    static IN_BATCH_SNAPSHOT: Cell<u32> = const { Cell::new(0) };
+}
+
+struct InBatchSnapshot;
+
+impl InBatchSnapshot {
+    fn enter() -> Self {
+        IN_BATCH_SNAPSHOT.with(|c| c.set(c.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for InBatchSnapshot {
+    fn drop(&mut self) {
+        IN_BATCH_SNAPSHOT.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+#[inline]
+fn in_batch_snapshot() -> bool {
+    IN_BATCH_SNAPSHOT.with(Cell::get) > 0
+}
+
+fn stale_accept_with(
+    key: PageKey,
+    limit: u32,
+    check_last_wait: bool,
+    streaks: &mut StaleStreaks,
+    last_wait_clean: impl FnOnce() -> Option<bool>,
+    on_avoided: impl FnOnce(),
+    on_forced: impl FnOnce(),
+) -> bool {
+    if check_last_wait && last_wait_clean() == Some(true) {
+        streaks.exposed(key);
+        on_avoided();
+        return true;
+    }
     if limit == u32::MAX {
         return false;
     }
-    let accept = STREAKS.lock().get_or_insert_with(Default::default).stale(key, limit);
+    let accept = streaks.stale(key, limit);
     if accept {
-        STALE_FORCED.fetch_add(1, Relaxed);
+        on_forced();
     }
     accept
+}
+
+/// A snapshot of `key` went stale. `true`: expose it anyway (soundly via `vram_tiles_wait` under
+/// `VICTORY_FAULT_FAST_V2=1` for `snapshot_batch` callers, or after bounded retries).
+pub(super) fn stale_accept(key: PageKey) -> bool {
+    let fast_v2 = super::super::vram_tiles_wait::fast_v2_enabled();
+    let check_last = fast_v2 && (in_batch_snapshot() || !svc::in_service());
+    let limit = stale_limit();
+    if !check_last && limit == u32::MAX {
+        return false;
+    }
+    if check_last && super::super::vram_tiles_wait::last_wait_not_written_since() == Some(true) {
+        if let Some(s) = STREAKS.lock().as_mut() {
+            s.exposed(key);
+        }
+        super::super::vram_tiles_wait::note_stale_avoided();
+        return true;
+    }
+    if limit == u32::MAX {
+        return false;
+    }
+    let mut g = STREAKS.lock();
+    let streaks = g.get_or_insert_with(Default::default);
+    stale_accept_with(
+        key,
+        limit,
+        false,
+        streaks,
+        || None,
+        super::super::vram_tiles_wait::note_stale_avoided,
+        || {
+            STALE_FORCED.fetch_add(1, Relaxed);
+        },
+    )
 }
 
 pub(super) fn exposed(key: PageKey) {
@@ -267,6 +338,7 @@ pub(super) fn read_ahead(addr: u64, f: Fault) {
     }
     READAHEAD_CALLS.fetch_add(1, Relaxed);
     let before = super::SNAPSHOT_READS.load(Relaxed);
+    let _batch = InBatchSnapshot::enter();
     super::sync::snapshot_batch((addr & !(GRANULE - 1)) + GRANULE, u64::from(n) * GRANULE);
     READAHEAD_TILES.fetch_add(super::SNAPSHOT_READS.load(Relaxed).saturating_sub(before), Relaxed);
 }
@@ -361,5 +433,47 @@ mod tests {
         let mut q = Sequence::default();
         q.observe(1, base, 0, 2);
         assert_eq!(q.observe(1, base + g, 1, 2), 2);
+    }
+
+    #[test]
+    fn stale_accept_avoids_forced_when_last_wait_is_clean_and_clears_streak() {
+        let mut s = StaleStreaks::default();
+        let k = (42, 7);
+        let mut avoided = 0u32;
+        let mut forced = 0u32;
+
+        // First two stales with no proof accumulate streak.
+        assert!(!stale_accept_with(k, 2, true, &mut s, || Some(false), || avoided += 1, || forced += 1));
+        assert!(!stale_accept_with(k, 2, true, &mut s, || None, || avoided += 1, || forced += 1));
+        assert_eq!((avoided, forced), (0, 0));
+
+        // Clean proof accepts immediately, increments stale_avoided, clears streak, never forces.
+        assert!(stale_accept_with(k, 2, true, &mut s, || Some(true), || avoided += 1, || forced += 1));
+        assert_eq!((avoided, forced), (1, 0));
+
+        // Because the streak was cleared, the next unproven stale must NOT force-accept yet.
+        assert!(!stale_accept_with(k, 2, true, &mut s, || Some(false), || avoided += 1, || forced += 1));
+        assert_eq!((avoided, forced), (1, 0));
+
+        // When check_last_wait is false (e.g. non-batch service fault), never consult last_wait_clean.
+        assert!(!stale_accept_with(k, 2, false, &mut s, || panic!("must not query"), || avoided += 1, || forced += 1));
+        // Third consecutive unproven stale forces acceptance as before.
+        assert!(stale_accept_with(k, 2, false, &mut s, || panic!("must not query"), || avoided += 1, || forced += 1));
+        assert_eq!((avoided, forced), (1, 1));
+    }
+
+    #[test]
+    fn in_batch_snapshot_guard_nests_and_resets_cleanly() {
+        assert!(!in_batch_snapshot());
+        {
+            let _outer = InBatchSnapshot::enter();
+            assert!(in_batch_snapshot());
+            {
+                let _inner = InBatchSnapshot::enter();
+                assert!(in_batch_snapshot());
+            }
+            assert!(in_batch_snapshot());
+        }
+        assert!(!in_batch_snapshot());
     }
 }

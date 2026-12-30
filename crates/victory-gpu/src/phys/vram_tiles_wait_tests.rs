@@ -263,3 +263,32 @@ fn fault_fast_v2_written_since_proves_unrelated_submissions_not_stale() {
     l.note_view(va(1), 16);
     assert!(l.written_since(&[va(1)], [10, 0], [10, 0]));
 }
+
+#[test]
+fn ledger_written_since_survives_prune_of_unrelated_batches() {
+    let mut l = Ledger::default();
+    l.on_issued(0, 11, Writes::of(vec![(va(2), 64)]));
+    l.on_issued(1, 5, Writes::of(vec![(va(3), 128)]));
+    l.prune([11, 5]);
+    // Both post-anchor batches completed and were pruned, yet neither wrote va(1).
+    assert!(!l.written_since(&[va(1)], [10, 4], [11, 5]));
+    // Tiles that were written by the pruned batches stay conservatively true.
+    assert!(l.written_since(&[va(2)], [10, 4], [11, 5]));
+    assert!(l.written_since(&[va(3)], [10, 4], [11, 5]));
+    // An opaque pruned batch still forces true for anything before it.
+    l.on_issued(0, 12, Writes::Opaque);
+    l.prune([12, 5]);
+    assert!(l.written_since(&[va(1)], [10, 4], [12, 5]));
+    assert!(!l.written_since(&[va(1)], [12, 5], [12, 5]));
+}
+
+#[test]
+fn sub_granule_views_in_same_page_coalesce_to_one_entry() {
+    let mut l = Ledger::default();
+    for off in (0..GRANULE).step_by(256) {
+        l.note_view(va(7) + off, 16);
+    }
+    assert_eq!(l.views.len(), 1);
+    assert!(l.viewed(va(7)));
+    assert!(!l.viewed(va(6)) && !l.viewed(va(8)));
+}

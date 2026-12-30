@@ -172,14 +172,34 @@ pub(in crate::phys) fn prepare_snapshot<'a>(
 /// Checks whether a snapshot read back at `issued_anchor` can be accepted without `StaleRetry`.
 #[inline]
 pub(in crate::phys) fn snapshot_accept(key: PageKey, vas: &[u64], issued_anchor: Lanes) -> bool {
-    if crate::devmem::issued() == issued_anchor {
+    snapshot_accept_with(
+        key,
+        vas,
+        issued_anchor,
+        crate::devmem::issued(),
+        vram_tiles_wait::written_since,
+        vram_tiles_wait::note_stale_avoided,
+        fault::stale_accept,
+    )
+}
+
+fn snapshot_accept_with(
+    key: PageKey,
+    vas: &[u64],
+    issued_anchor: Lanes,
+    issued_now: Lanes,
+    written_since: impl FnOnce(&[u64], Lanes) -> bool,
+    on_avoided: impl FnOnce(),
+    fallback_stale: impl FnOnce(PageKey) -> bool,
+) -> bool {
+    if issued_now == issued_anchor {
         return true;
     }
-    if !vram_tiles_wait::written_since(vas, issued_anchor) {
-        vram_tiles_wait::note_stale_avoided();
+    if !written_since(vas, issued_anchor) {
+        on_avoided();
         return true;
     }
-    fault::stale_accept(key)
+    fallback_stale(key)
 }
 
 /// Acquires `gates` (already in ascending key order) without holding lower-key gates across a
@@ -315,5 +335,22 @@ mod tests {
             h1.join().unwrap()
         });
         assert!(waiter);
+    }
+
+    #[test]
+    fn snapshot_accept_records_stale_avoided_when_unwritten_since_anchor() {
+        let mut avoided = 0u32;
+        let mut fallback = 0u32;
+        // Same issued: accepted without consulting ledger or stale fallback.
+        assert!(snapshot_accept_with((1, 1), &[0x10000], [5, 2], [5, 2], |_, _| panic!("unused"), || avoided += 1, |_| { fallback += 1; false }));
+        assert_eq!((avoided, fallback), (0, 0));
+
+        // Advanced issued, unwritten since anchor: accepted and counted as stale_avoided.
+        assert!(snapshot_accept_with((1, 1), &[0x10000], [5, 2], [6, 2], |_, _| false, || avoided += 1, |_| { fallback += 1; false }));
+        assert_eq!((avoided, fallback), (1, 0));
+
+        // Advanced issued, possibly written: delegates to stale_accept fallback.
+        assert!(!snapshot_accept_with((1, 1), &[0x10000], [5, 2], [6, 2], |_, _| true, || avoided += 1, |_| { fallback += 1; false }));
+        assert_eq!((avoided, fallback), (1, 1));
     }
 }

@@ -28,6 +28,9 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use victory_devmem::GRANULE;
 
+#[path = "vram_tiles_wait_fast.rs"]
+mod fast_hub;
+
 /// Timeline values per lane: `[graphics, compute]`.
 pub(crate) type Lanes = [u64; 2];
 
@@ -151,6 +154,14 @@ impl Writes {
             }
         }
     }
+
+    pub(super) fn hits_any(&self, vas: &[u64]) -> bool {
+        match self {
+            Writes::Opaque => true,
+            Writes::Ranges(r) if r.is_empty() => false,
+            Writes::Ranges(_) => vas.iter().any(|&va| self.hits(va)),
+        }
+    }
 }
 
 struct Batch {
@@ -160,12 +171,13 @@ struct Batch {
 }
 
 /// Most UAV-view ranges kept before every tile counts as viewed.
-const VIEWS_MOST: usize = 8192;
+const VIEWS_MOST: usize = 32_768;
 
 /// The in-flight submissions with their declared writes, and the ranges any UAV view named.
 #[derive(Default)]
 pub(crate) struct Ledger {
     batches: VecDeque<Batch>,
+    pruned: fast_hub::PrunedRing,
     views: BTreeMap<u64, u64>,
     all_views: bool,
 }
@@ -183,15 +195,27 @@ impl Ledger {
     }
 
     /// Submissions the GPU finished are no writers in flight any more.
+    /// Finished non-empty range batches move into [`fast_hub::PrunedRing`] so `written_since`
+    /// keeps exact range precision after completion advances past `since_issued`.
     pub(crate) fn prune(&mut self, completed: Lanes) {
-        self.batches.retain(|b| b.value > completed[b.lane]);
+        let mut i = 0;
+        while i < self.batches.len() {
+            if self.batches[i].value <= completed[self.batches[i].lane] {
+                if let Some(b) = self.batches.remove(i) {
+                    self.pruned.push(b.lane, b.value, b.writes);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.pruned.mark_pruned(completed);
     }
 
     pub(crate) fn note_view(&mut self, start: u64, len: u64) {
         if len == 0 || self.all_views {
             return;
         }
-        let (mut s, mut e) = (start, start.saturating_add(len));
+        let (mut s, mut e) = fast_hub::align_view_range(start, len, GRANULE);
         // Merge with whatever it touches.
         let touching: smallvec::SmallVec<[u64; 8]> =
             self.views.range(..=e).rev().take_while(|&(_, &ve)| ve >= s).map(|(&vs, _)| vs).collect();
@@ -204,6 +228,7 @@ impl Ledger {
         if self.views.len() > VIEWS_MOST {
             self.all_views = true;
             self.views.clear();
+            fast_hub::VIEWS_OVERFLOWED.store(1, Relaxed);
         }
     }
 
@@ -248,18 +273,22 @@ impl Ledger {
     }
 
     /// Returns `true` if any submission issued strictly after `since_issued` may have written `vas`.
-    /// Sound under pruning: if `completed[l] > since_issued[l]`, a post-`since_issued` batch may
-    /// already have been pruned, so this conservatively returns `true`.
+    /// Uses [`fast_hub::PrunedRing`] so pruned unrelated batches do not force false staleness.
     pub(crate) fn written_since(&self, vas: &[u64], since_issued: Lanes, completed: Lanes) -> bool {
+        fast_hub::WRITTEN_SINCE_CALLS.fetch_add(1, Relaxed);
         if vas.is_empty() || vas.iter().any(|&va| self.viewed(va)) {
+            fast_hub::WRITTEN_SINCE_VIEWED.fetch_add(1, Relaxed);
             return true;
         }
-        if (0..2).any(|l| completed[l] > since_issued[l]) {
+        if self.pruned.may_have_written(vas, since_issued, completed) {
             return true;
         }
-        self.batches
-            .iter()
-            .any(|b| b.value > since_issued[b.lane] && vas.iter().any(|&va| b.writes.hits(va)))
+        if self.batches.iter().any(|b| b.value > since_issued[b.lane] && b.writes.hits_any(vas)) {
+            fast_hub::WRITTEN_SINCE_BATCH_HIT.fetch_add(1, Relaxed);
+            return true;
+        }
+        fast_hub::WRITTEN_SINCE_CLEAN.fetch_add(1, Relaxed);
+        false
     }
 }
 
@@ -400,7 +429,7 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
         ("already_complete", &DRAINED),
         ("lag_full", &LAG_FULL),
         ("lag_exact", &LAG_EXACT),
-        ("fault_wait_timeouts", &FAULT_WAIT_TIMEOUTS),
+        ("fault_wait_timeouts", &fast_hub::FAULT_WAIT_TIMEOUTS),
     ] {
         out.push((format!("tiles_wait.{n}"), v.load(Relaxed)));
     }
@@ -417,6 +446,10 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("fault_fast_v2.{n}"), v.load(Relaxed)));
     }
+    let (entries, overflow) = LEDGER.lock().as_ref().map_or((0, 0), |l| (l.views.len() as u64, u64::from(l.all_views)));
+    out.push(("tiles_wait.views_entries".into(), entries));
+    out.push(("tiles_wait.views_all_overflow".into(), overflow));
+    fast_hub::push_counts(out);
 }
 
 /// One tile of a wait: its `born` mark and its alias granules.
@@ -487,60 +520,28 @@ fn lag(t: Lanes, completed: Lanes) -> u64 {
     (0..2).map(|l| t[l].saturating_sub(completed[l])).sum()
 }
 
+/// Soundly checks whether the tiles waited for by the most recent `wait_tiles` call on this thread
+/// have NOT been written by any submission issued since that wait (`Some(true)` = provably clean).
+pub(crate) fn last_wait_not_written_since() -> Option<bool> {
+    if !fast_v2_enabled() || !ledger_on() {
+        return None;
+    }
+    let (issued_at, vas) = fast_hub::take_last_wait_snapshot()?;
+    Some(!written_since(&vas, issued_at))
+}
+
+/// Wakes any `vram_tiles_wait` waiters parked on `lane` once the GPU reaches `value`.
+#[allow(dead_code)]
+pub(crate) fn notify_completed(lane: usize, value: u64) {
+    fast_hub::notify_completed(lane, value);
+}
+
 fn completed_now() -> Lanes {
-    use crate::record::QueueLane;
-    let at = |lane| crate::record::shared().and_then(|q| q.completed_for(lane)).unwrap_or(u64::MAX);
-    [at(QueueLane::Graphics), at(QueueLane::Compute)]
+    fast_hub::completed_now()
 }
 
 fn wait_lanes(t: Lanes) {
-    if t == [0, 0] {
-        return;
-    }
-    use crate::record::QueueLane;
-    let Some(q) = crate::record::shared() else { return };
-    if !crate::devmem::svc::in_service() {
-        q.wait_lane_value(QueueLane::Graphics, t[0]);
-        q.wait_lane_value(QueueLane::Compute, t[1]);
-        return;
-    }
-    // A fault-service thread waits for the GPU only so long (`VICTORY_VRAM_TILES_FAULT_WAIT_MS`, default
-    // 4000): a submission that cannot finish until the parked title thread does something would otherwise
-    // hold the service, and the title behind it, for good. After the bound the readback goes ahead (the
-    // bytes may then miss that submission's writes: counted, and logged once in a while).
-    crate::devmem::svc::phase(crate::devmem::svc::Phase::GpuWait);
-    let began = std::time::Instant::now();
-    let limit = fault_wait_limit();
-    for (lane, v) in [(QueueLane::Graphics, t[0]), (QueueLane::Compute, t[1])] {
-        if !q.wait_lane_value_for(lane, v, limit.saturating_sub(began.elapsed())) {
-            let n = FAULT_WAIT_TIMEOUTS.fetch_add(1, Relaxed);
-            if n.is_power_of_two() {
-                tracing::warn!(?lane, wanted = v, completed = ?completed_now(), n = n + 1, "a fault's GPU wait ran out: reading the tile back without it");
-            }
-            break;
-        }
-    }
-    crate::devmem::svc::phase(crate::devmem::svc::Phase::Answer);
-}
-
-static FAULT_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
-
-#[inline]
-fn fault_wait_limit() -> std::time::Duration {
-    static MS: AtomicU64 = AtomicU64::new(u64::MAX);
-    let ms = MS.load(Relaxed);
-    let ms = if ms != u64::MAX { ms } else { init_fault_wait_ms(&MS) };
-    std::time::Duration::from_millis(ms)
-}
-
-#[cold]
-fn init_fault_wait_ms(slot: &AtomicU64) -> u64 {
-    let ms = std::env::var("VICTORY_VRAM_TILES_FAULT_WAIT_MS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(4000);
-    slot.store(ms, Relaxed);
-    ms
+    fast_hub::wait_lanes(t);
 }
 
 /// Waits until the GPU has finished every submission that may have written one of `tiles`.
@@ -548,6 +549,7 @@ pub(crate) fn wait_tiles(tiles: &[Tile<'_>]) {
     use victory_devmem::vram::Mover as _;
     let mode = mode();
     if mode == Mode::Off || tiles.is_empty() {
+        fast_hub::clear_last_wait();
         super::vram_host::Mover.wait_gpu();
         return;
     }
@@ -578,6 +580,11 @@ pub(crate) fn wait_tiles(tiles: &[Tile<'_>]) {
         }
     }
     wait_lanes(if mode == Mode::Check { issued } else { lanes });
+    if mode != Mode::Check && fast_v2_enabled() {
+        fast_hub::record_last_wait(issued, tracked, tiles);
+    } else {
+        fast_hub::clear_last_wait();
+    }
 }
 
 #[cfg(test)]
