@@ -96,6 +96,7 @@ const KERNEL_FILES: &[&str] = &[
     "dstorage_fast.blood",
     "bcn_decode_v2.blood",
     "table_store_v2.blood",
+    "vk_replay_v3.blood",
 ];
 
 fn main() {

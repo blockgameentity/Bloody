@@ -3,6 +3,7 @@
 
 pub(crate) mod binds;
 mod blood_v2;
+pub(crate) mod dedup_v3;
 pub(crate) mod narrow_v3;
 mod pass;
 pub(crate) mod pass_lean;
