@@ -96,6 +96,80 @@ fn memo_misses_when_off_and_hits_only_on_exact_shape_and_ttl() {
 }
 
 #[test]
+fn two_way_set_associativity_survives_hash_collision() {
+    let _serial = crate::test_serial::lock();
+    let _guard = Guard;
+    clear_for_test();
+    super::super::roots::fast_v3::force_for_test(Some(true));
+    let fmts = Arc::new((vec![97, 37], Some(126)));
+    let topo = topology::DEFAULT;
+    let first_shaders = make_shaders("aa00000000000010", "bb00000000000010");
+    let target_idx = slot_of(
+        Arc::as_ptr(&first_shaders).cast::<()>() as usize,
+        Arc::as_ptr(&fmts).cast::<()>() as usize,
+        State { topology: Some(topo), ..State::default() }.topology_class(),
+    );
+    let mut second_shaders = None;
+    let mut kept_probes = Vec::new();
+    for i in 1..10_000u64 {
+        let s = make_shaders(&format!("aa0000000001{i:04x}"), &format!("bb0000000001{i:04x}"));
+        let idx = slot_of(
+            Arc::as_ptr(&s).cast::<()>() as usize,
+            Arc::as_ptr(&fmts).cast::<()>() as usize,
+            State { topology: Some(topo), ..State::default() }.topology_class(),
+        );
+        if idx == target_idx {
+            second_shaders = Some(s);
+            break;
+        }
+        kept_probes.push(s);
+    }
+    let second_shaders = second_shaders.expect("find colliding set index");
+    let draw = State { formats: Some(fmts), ..base_state() };
+    remember_at(&draw, &first_shaders, false, &bind_cmd(0x1111), 10);
+    remember_at(&draw, &second_shaders, false, &bind_cmd(0x2222), 10);
+
+    let c0 = counters_for_test();
+    assert_eq!(pipeline_raw(try_bind_at(&draw, &first_shaders, false, 11, 64)), Some(0x1111));
+    assert_eq!(pipeline_raw(try_bind_at(&draw, &second_shaders, false, 11, 64)), Some(0x2222));
+    assert_eq!(pipeline_raw(try_bind_at(&draw, &first_shaders, false, 11, 64)), Some(0x1111));
+    let c1 = counters_for_test();
+    assert_eq!(c1.0 - c0.0, 3, "both colliding pipelines must hit in 2-way set");
+    assert_eq!(c1.1 - c0.1, 0, "no conflict miss");
+    assert_eq!(c1.2 - c0.2, 3, "all hits use raw blend/depth fast path");
+    assert!(c1.3 - c0.3 >= 1, "way 1 must be exercised");
+
+    // In-place TTL refresh of first_shaders must not evict second_shaders.
+    remember_at(&draw, &first_shaders, false, &bind_cmd(0x3333), 50);
+    assert_eq!(pipeline_raw(try_bind_at(&draw, &first_shaders, false, 51, 64)), Some(0x3333));
+    assert_eq!(pipeline_raw(try_bind_at(&draw, &second_shaders, false, 51, 64)), Some(0x2222));
+}
+
+#[test]
+fn raw_blend_depth_fast_hit_and_lazy_fallback() {
+    let _serial = crate::test_serial::lock();
+    let _guard = Guard;
+    clear_for_test();
+    super::super::roots::fast_v3::force_for_test(Some(true));
+    let shaders = make_shaders("ee00000000000001", "ff00000000000002");
+    let draw = State { blend: Some(0), depth_stencil: Some([0b10, 0, 0]), ..base_state() };
+    remember_at(&draw, &shaders, false, &bind_cmd(0x5555), 10);
+
+    // Exact raw blend & depth_stencil takes the zero-decode fast path.
+    let c0 = counters_for_test();
+    assert_eq!(pipeline_raw(try_bind_at(&draw, &shaders, false, 11, 64)), Some(0x5555));
+    let c1 = counters_for_test();
+    assert_eq!((c1.0 - c0.0, c1.2 - c0.2), (1, 1));
+
+    // Different non-dual blend (still no SRC1_*) hits via lazy decode without incrementing raw_hit.
+    let other_blend = State { formats: draw.formats.clone(), blend: None, ..draw.clone() };
+    let c2 = counters_for_test();
+    assert_eq!(pipeline_raw(try_bind_at(&other_blend, &shaders, false, 11, 64)), Some(0x5555));
+    let c3 = counters_for_test();
+    assert_eq!((c3.0 - c2.0, c3.2 - c2.2), (1, 0));
+}
+
+#[test]
 fn memo_refuses_non_bind_pipeline_commands() {
     let _serial = crate::test_serial::lock();
     let _guard = Guard;
@@ -168,5 +242,45 @@ fn bench_set_pipeline_key_vs_fast_v3() {
     eprintln!(
         "BENCH set_pipeline.key (64 pipelines, {iters} iters): baseline={off_ns:.1} ns/call  fast_v3={on_ns:.1} ns/call  speedup={:.2}x",
         off_ns / on_ns.max(0.1)
+    );
+
+    // 256-pipeline stress (2-way associativity + raw blend/depth fast path).
+    let pairs256: Vec<(Shaders, State)> = (0..256u64)
+        .map(|i| {
+            let s = make_shaders(&format!("300000000000{i:04x}"), &format!("400000000000{i:04x}"));
+            let d = State {
+                formats: Some(Arc::clone(&fmts)),
+                blend: Some(0),
+                depth_stencil: Some([0b10, 0, 0]),
+                topology: Some(topology::DEFAULT),
+                int_inputs: 0,
+                elements: vec![(42, 0, 0)].into(),
+                ..State::default()
+            };
+            (s, d)
+        })
+        .collect();
+    clear_for_test();
+    for (i, (s, d)) in pairs256.iter().enumerate() {
+        remember_at(d, s, false, &bind_cmd(0x8000 + i as u64), 1);
+    }
+    let c0 = counters_for_test();
+    let t2 = Instant::now();
+    let mut hits256 = 0u64;
+    for i in 0..iters {
+        let (s, d) = &pairs256[i & 255];
+        if try_bind_at(d, s, false, 2, 64).is_some() {
+            hits256 += 1;
+        }
+    }
+    let ns256 = t2.elapsed().as_nanos() as f64 / iters as f64;
+    let c1 = counters_for_test();
+    eprintln!(
+        "BENCH set_pipeline.key (256 pipelines, {iters} iters): fast_v3={ns256:.1} ns/call  hit={}/{} ({:.1}%)  raw_hit={}  way1_hit={}",
+        hits256,
+        iters,
+        100.0 * hits256 as f64 / iters as f64,
+        c1.2 - c0.2,
+        c1.3 - c0.3,
     );
 }

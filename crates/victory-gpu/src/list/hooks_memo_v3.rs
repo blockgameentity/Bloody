@@ -2,6 +2,10 @@
 //! per-command-list monotonic `(meta_id, pipeline_ver, root_ver)` memoization for
 //! `compute_hooks::run` and `dispatch_hint::hint_v2` / `hint_run_v2`.
 //!
+//! Uses 16-entry LRU TLS caches (`hooks_memo_v3_cache.rs`) with address-scoped
+//! `meaning_gen` validation (`table_cache::meaning_untouched`) and `owns_generation()`
+//! so interleaved lists and unrelated descriptor/tile-prot churn keep hitting.
+//!
 //! No shader cache key or translation output changes. When disabled (`=0` / unset),
 //! all callers follow their exact legacy paths with zero extra locks or allocations.
 
@@ -14,7 +18,13 @@ use victory_vulkan::indirect_clamp::precise::WriteSet;
 
 use super::roots::store::ListMeta;
 use super::{table_cache, write_gen};
-use crate::sharded::Sharded;
+
+#[path = "hooks_memo_v3_cache.rs"]
+mod cache;
+use cache::{
+    HINT_HITS, HINT_MISSES, HITS, HintCache, HintEntry, HooksCache, HooksEntry, MISS_EPOCH,
+    MISS_EPOCH_TILES, MISS_VER, SAVED_WALKS, TableSet, TableSnap,
+};
 
 const MAX_TABLES: usize = 8;
 const TABLE_SPAN_BYTES: u64 = 256 * 32;
@@ -25,12 +35,6 @@ static POLICY_FREE: AtomicU8 = AtomicU8::new(0);
 /// pipeline was last bound. `u64::MAX` means none yet.
 static PENDING_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static COUNTERS_ONCE: Once = Once::new();
-
-static HITS: Sharded = Sharded::new();
-static MISS_VER: Sharded = Sharded::new();
-static MISS_EPOCH: Sharded = Sharded::new();
-static HINT_HITS: Sharded = Sharded::new();
-static SAVED_WALKS: Sharded = Sharded::new();
 
 #[cfg(test)]
 pub(crate) static TEST_FORCE: AtomicU8 = AtomicU8::new(0);
@@ -45,21 +49,9 @@ pub(crate) fn parse_flag(value: Option<&str>) -> bool {
     )
 }
 
-fn fields(out: &mut Vec<(String, u64)>) {
-    for (name, c) in [
-        ("hooks_memo_v3.hit", &HITS),
-        ("hooks_memo_v3.miss_ver", &MISS_VER),
-        ("hooks_memo_v3.miss_epoch", &MISS_EPOCH),
-        ("hooks_memo_v3.hint_hit", &HINT_HITS),
-        ("hooks_memo_v3.saved_walks", &SAVED_WALKS),
-    ] {
-        out.push((name.to_owned(), c.get()));
-    }
-}
-
 #[cold]
 fn init() -> bool {
-    COUNTERS_ONCE.call_once(|| crate::counters::register_provider(fields));
+    COUNTERS_ONCE.call_once(|| crate::counters::register_provider(cache::push_fields));
     let on = parse_flag(std::env::var("VICTORY_HOOKS_MEMO_V3").ok().as_deref());
     STATE.store(if on { 2 } else { 1 }, Relaxed);
     on
@@ -117,7 +109,10 @@ impl GlobalEpochs {
     /// publish is mid-flight.
     #[inline]
     pub(crate) fn now() -> Option<Self> {
-        let tiles_gen = crate::phys::vram_tiles::generation();
+        if crate::phys::vram_tiles::generation() & 1 != 0 {
+            return None;
+        }
+        let tiles_gen = crate::phys::vram_tiles::owns_generation();
         if tiles_gen & 1 != 0 {
             return None;
         }
@@ -156,31 +151,6 @@ pub(crate) struct MemoToken {
     pub compute_ready: bool,
 }
 
-#[derive(Clone, Copy, Default)]
-struct TableSnap {
-    addr: u64,
-    write_gen: u32,
-}
-
-#[derive(Clone, Copy, Default)]
-struct TableSet {
-    items: [TableSnap; MAX_TABLES],
-    len: u8,
-}
-
-impl TableSet {
-    #[inline]
-    fn unchanged(&self) -> bool {
-        let n = usize::from(self.len);
-        for t in &self.items[..n] {
-            if write_gen::write_gen_for(t.addr, TABLE_SPAN_BYTES) != t.write_gen {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 /// Captures `list`'s bound compute root tables and their current `write_gen` digests.
 /// Returns `None` if the list has more than [`MAX_TABLES`] descriptor tables.
 #[inline]
@@ -201,27 +171,6 @@ fn capture_tables(list: usize) -> Option<(Arc<ListMeta>, MemoToken, TableSet)> {
     })
 }
 
-struct HooksEntry {
-    list: usize,
-    meta: Arc<ListMeta>,
-    token: MemoToken,
-    epochs: GlobalEpochs,
-    tables: TableSet,
-}
-
-struct HintEntry {
-    list: usize,
-    meta: Arc<ListMeta>,
-    token: MemoToken,
-    bound_ver: u64,
-    mode: u8,
-    epochs: GlobalEpochs,
-    tables: TableSet,
-    access: Option<Access>,
-    /// Populated only when `HINT_ENABLED` full write-set memoization is active.
-    writes: Option<(WriteSet, HintStat)>,
-}
-
 /// Counter kind to replay on a full `HINT_ENABLED` memo hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HintStat {
@@ -234,8 +183,9 @@ pub(crate) enum HintStat {
 }
 
 thread_local! {
-    static HOOKS_MEMO: RefCell<Option<HooksEntry>> = const { RefCell::new(None) };
-    static HINT_MEMO: RefCell<Option<HintEntry>> = const { RefCell::new(None) };
+    /// Heap-boxed 16-entry LRU caches (keeps `PT_TLS` at 8 bytes each).
+    static HOOKS_MEMO: RefCell<Option<Box<HooksCache>>> = const { RefCell::new(None) };
+    static HINT_MEMO: RefCell<Option<Box<HintCache>>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,23 +201,15 @@ pub(crate) enum HookProbe {
 pub(crate) fn probe_hooks(list: usize) -> Option<(GlobalEpochs, HookProbe)> {
     let Some(epochs) = GlobalEpochs::now_for_hooks() else {
         MISS_EPOCH.add(1);
+        MISS_EPOCH_TILES.add(1);
         return None;
     };
-    let probe = HOOKS_MEMO.with_borrow(|slot| {
-        let Some(e) = slot.as_ref() else {
-            return HookProbe::MissEpoch;
-        };
-        if e.list != list || e.epochs != epochs {
-            return HookProbe::MissEpoch;
+    let probe = HOOKS_MEMO.with_borrow_mut(|slot| match slot.as_mut() {
+        Some(c) => c.probe(list, epochs),
+        None => {
+            cache::MISS_LIST.add(1);
+            HookProbe::MissEpoch
         }
-        let cur = e.meta.memo_token();
-        if cur != e.token || !cur.compute_ready {
-            return HookProbe::MissVer;
-        }
-        if !e.tables.unchanged() {
-            return HookProbe::MissEpoch;
-        }
-        HookProbe::Hit
     });
     match probe {
         HookProbe::Hit => {
@@ -307,7 +249,8 @@ pub(crate) fn finish_hooks_miss(list: usize, epochs: GlobalEpochs, before: Optio
         return;
     }
     HOOKS_MEMO.with_borrow_mut(|slot| {
-        *slot = Some(HooksEntry { list, meta, token, epochs, tables });
+        let cache = slot.get_or_insert_with(|| Box::new(HooksCache::new()));
+        cache.insert(HooksEntry { stamp: 0, list, meta, token, epochs, tables });
     });
 }
 
@@ -319,21 +262,15 @@ pub(crate) fn probe_hint_access(
     mode: u8,
 ) -> Option<Option<Access>> {
     let epochs = GlobalEpochs::now()?;
-    let hit = HINT_MEMO.with_borrow(|slot| {
-        let e = slot.as_ref()?;
-        if e.list != list
-            || e.bound_ver != bound_ver
-            || e.mode != mode
-            || e.epochs != epochs
-            || e.meta.memo_token() != e.token
-            || !e.tables.unchanged()
-        {
-            return None;
-        }
-        Some(e.access.clone())
-    })?;
-    HINT_HITS.add(1);
-    Some(hit)
+    let hit = HINT_MEMO.with_borrow_mut(|slot| {
+        slot.as_mut()?.probe_access(list, bound_ver, mode, epochs)
+    });
+    if hit.is_some() {
+        HINT_HITS.add(1);
+    } else {
+        HINT_MISSES.add(1);
+    }
+    hit
 }
 
 /// Looks up a memoized full `(WriteSet, HintStat, Option<Access>)` for `dispatch_hint::hint`.
@@ -344,22 +281,15 @@ pub(crate) fn probe_hint_full(
     mode: u8,
 ) -> Option<(WriteSet, HintStat, Option<Access>)> {
     let epochs = GlobalEpochs::now()?;
-    let hit = HINT_MEMO.with_borrow(|slot| {
-        let e = slot.as_ref()?;
-        if e.list != list
-            || e.bound_ver != bound_ver
-            || e.mode != mode
-            || e.epochs != epochs
-            || e.meta.memo_token() != e.token
-            || !e.tables.unchanged()
-        {
-            return None;
-        }
-        let (ws, stat) = e.writes.as_ref()?;
-        Some((ws.clone(), *stat, e.access.clone()))
-    })?;
-    HINT_HITS.add(1);
-    Some(hit)
+    let hit = HINT_MEMO.with_borrow_mut(|slot| {
+        slot.as_mut()?.probe_full(list, bound_ver, mode, epochs)
+    });
+    if hit.is_some() {
+        HINT_HITS.add(1);
+    } else {
+        HINT_MISSES.add(1);
+    }
+    hit
 }
 
 /// Captures `(meta, token, tables, epochs)` before resolving a `dispatch_hint` miss.
@@ -368,6 +298,42 @@ pub(crate) fn begin_hint_miss(list: usize) -> Option<HintMiss> {
     let epochs = GlobalEpochs::now()?;
     let (meta, token, tables) = capture_tables(list)?;
     Some(HintMiss(epochs, meta, token, tables))
+}
+
+#[inline]
+fn commit_hint(
+    list: usize,
+    bound_ver: u64,
+    bound_ver_after: u64,
+    mode: u8,
+    before: Option<HintMiss>,
+    access: &Option<Access>,
+    writes: Option<(WriteSet, HintStat)>,
+) {
+    if bound_ver != bound_ver_after {
+        return;
+    }
+    let Some(HintMiss(epochs, meta, token, tables)) = before else {
+        return;
+    };
+    if GlobalEpochs::now() != Some(epochs) || meta.memo_token() != token || !tables.unchanged() {
+        return;
+    }
+    HINT_MEMO.with_borrow_mut(|slot| {
+        let cache = slot.get_or_insert_with(|| Box::new(HintCache::new()));
+        cache.insert(HintEntry {
+            stamp: 0,
+            list,
+            mode,
+            meta,
+            token,
+            bound_ver,
+            epochs,
+            tables,
+            access: access.clone(),
+            writes,
+        });
+    });
 }
 
 /// Stores a resolved lean `Option<Access>` in `HINT_MEMO` if nothing invalidated mid-resolve.
@@ -380,28 +346,7 @@ pub(crate) fn store_hint_access(
     before: Option<HintMiss>,
     access: &Option<Access>,
 ) {
-    if bound_ver != bound_ver_after {
-        return;
-    }
-    let Some(HintMiss(epochs, meta, token, tables)) = before else {
-        return;
-    };
-    if GlobalEpochs::now() != Some(epochs) || meta.memo_token() != token || !tables.unchanged() {
-        return;
-    }
-    HINT_MEMO.with_borrow_mut(|slot| {
-        *slot = Some(HintEntry {
-            list,
-            meta,
-            token,
-            bound_ver,
-            mode,
-            epochs,
-            tables,
-            access: access.clone(),
-            writes: None,
-        });
-    });
+    commit_hint(list, bound_ver, bound_ver_after, mode, before, access, None);
 }
 
 /// Stores a resolved full `(WriteSet, HintStat, Option<Access>)` in `HINT_MEMO`.
@@ -417,28 +362,15 @@ pub(crate) fn store_hint_full(
     stat: HintStat,
     access: &Option<Access>,
 ) {
-    if bound_ver != bound_ver_after {
-        return;
-    }
-    let Some(HintMiss(epochs, meta, token, tables)) = before else {
-        return;
-    };
-    if GlobalEpochs::now() != Some(epochs) || meta.memo_token() != token || !tables.unchanged() {
-        return;
-    }
-    HINT_MEMO.with_borrow_mut(|slot| {
-        *slot = Some(HintEntry {
-            list,
-            meta,
-            token,
-            bound_ver,
-            mode,
-            epochs,
-            tables,
-            access: access.clone(),
-            writes: Some((writes.clone(), stat)),
-        });
-    });
+    commit_hint(
+        list,
+        bound_ver,
+        bound_ver_after,
+        mode,
+        before,
+        access,
+        Some((writes.clone(), stat)),
+    );
 }
 
 /// Clears TLS memo slots (tests and benches).
@@ -466,10 +398,25 @@ pub(crate) fn counters_for_test() -> (u64, u64, u64, u64, u64) {
     )
 }
 
+/// Extra breakdown counters for tests/benches:
+/// `(saved_multi_slot, saved_meaning_scope, hint_saved_multi_slot, hint_saved_meaning_scope, miss_ver_pver, miss_ver_rver, miss_epoch_meaning)`.
+#[cfg(test)]
+pub(crate) fn extra_counters_for_test() -> (u64, u64, u64, u64, u64, u64, u64) {
+    (
+        cache::SAVED_MULTI_SLOT.get(),
+        cache::SAVED_MEANING_SCOPE.get(),
+        cache::HINT_SAVED_MULTI_SLOT.get(),
+        cache::HINT_SAVED_MEANING_SCOPE.get(),
+        cache::MISS_VER_PVER.get(),
+        cache::MISS_VER_RVER.get(),
+        cache::MISS_EPOCH_MEANING.get(),
+    )
+}
+
 /// Test/bench override: `Some(true)` = ON, `Some(false)` = OFF, `None` = env.
 #[cfg(test)]
 pub(crate) fn force_for_test(on: Option<bool>) {
-    COUNTERS_ONCE.call_once(|| crate::counters::register_provider(fields));
+    COUNTERS_ONCE.call_once(|| crate::counters::register_provider(cache::push_fields));
     TEST_FORCE.store(
         match on {
             Some(true) => 1,

@@ -341,6 +341,154 @@ fn invalidates_on_pipeline_root_barrier_reset_clear_and_all_epochs() {
     force_for_test(None);
 }
 
+fn delta7(
+    a: (u64, u64, u64, u64, u64, u64, u64),
+    b: (u64, u64, u64, u64, u64, u64, u64),
+) -> (u64, u64, u64, u64, u64, u64, u64) {
+    (b.0 - a.0, b.1 - a.1, b.2 - a.2, b.3 - a.3, b.4 - a.4, b.5 - a.5, b.6 - a.6)
+}
+
+#[test]
+fn interleaved_16_lists_hit_and_17th_evicts_lru() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(true));
+
+    let fixtures: Vec<Fixture> = (0..17u64).map(|i| Fixture::new(300 + i)).collect();
+    // Warm lists 0..16 (fills all 16 LRU slots).
+    for fx in &fixtures[..16] {
+        crate::compute_hooks::run(fx.list as usize, true);
+        let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    }
+
+    // Interleave all 16 lists in reverse order: every single call MUST hit!
+    let c0 = counters_for_test();
+    let e0 = extra_counters_for_test();
+    for round in 0..3 {
+        for i in 0..16 {
+            let idx = if round % 2 == 0 { i } else { 15 - i };
+            let fx = &fixtures[idx];
+            crate::compute_hooks::run(fx.list as usize, true);
+            let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+        }
+    }
+    let d = delta(c0, counters_for_test());
+    let ed = delta7(e0, extra_counters_for_test());
+    assert_eq!(d.0, 48, "all 48 interleaved hooks probes across 16 lists must hit");
+    assert_eq!(d.3, 48, "all 48 interleaved hint probes across 16 lists must hit");
+    assert_eq!((d.1, d.2), (0, 0), "zero misses among 16 resident lists");
+    assert!(ed.0 >= 40, "multi-slot cache saved interleaved hooks hits: {}", ed.0);
+    assert!(ed.2 >= 40, "multi-slot cache saved interleaved hint hits: {}", ed.2);
+
+    // After round 2 (forward 0..16), list 0 is LRU and list 15 is MRU.
+    // Touch list 0 so list 1 becomes LRU, then warm 17th list (evicts list 1).
+    crate::compute_hooks::run(fixtures[0].list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fixtures[0].list as usize, None, false);
+    crate::compute_hooks::run(fixtures[16].list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fixtures[16].list as usize, None, false);
+
+    // List 15 must still hit; list 1 must miss as evicted LRU.
+    let c1 = counters_for_test();
+    crate::compute_hooks::run(fixtures[15].list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fixtures[15].list as usize, None, false);
+    let d1 = delta(c1, counters_for_test());
+    assert_eq!((d1.0, d1.3), (1, 1), "non-LRU list 15 must remain resident");
+
+    let c2 = counters_for_test();
+    crate::compute_hooks::run(fixtures[1].list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fixtures[1].list as usize, None, false);
+    let d2 = delta(c2, counters_for_test());
+    assert_eq!((d2.0, d2.2, d2.3), (0, 1, 0), "LRU list 1 must have been evicted");
+
+    force_for_test(None);
+}
+
+#[test]
+fn scoped_meaning_gen_ignores_unrelated_range_but_invalidates_overlap() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(true));
+    let fx = Fixture::new(350);
+
+    // Warm hooks and hint memos.
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+
+    // Unrelated meaning-range bump (4 MiB away; avoids write_gen's 16 MiB bucket alias) MUST preserve hits.
+    let unrelated = fx.tbase.wrapping_add(0x0040_0000);
+    table_cache::bump_meaning_range(unrelated, unrelated + 32);
+    let c0 = counters_for_test();
+    let e0 = extra_counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d0 = delta(c0, counters_for_test());
+    let ed0 = delta7(e0, extra_counters_for_test());
+    assert_eq!((d0.0, d0.2, d0.3), (1, 0, 1), "unrelated meaning bump must hit");
+    assert_eq!((ed0.1, ed0.3), (1, 1), "saved_by_meaning_scope must increment");
+
+    // Overlapping meaning-range bump on fx.tbase MUST invalidate with MissEpoch.
+    table_cache::bump_meaning_range(fx.tbase, fx.tbase + 32);
+    let c1 = counters_for_test();
+    let e1 = extra_counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d1 = delta(c1, counters_for_test());
+    let ed1 = delta7(e1, extra_counters_for_test());
+    assert_eq!((d1.0, d1.2, d1.3), (0, 1, 0), "overlapping meaning bump must miss");
+    // Note: write_gen also bumped by bump_meaning_range, so MissEpoch fires either via table write_gen or meaning_log.
+    let _ = ed1;
+
+    // Re-warm and verify global bump_generation still invalidates.
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    table_cache::bump_generation();
+    let c2 = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let d2 = delta(c2, counters_for_test());
+    assert_eq!((d2.0, d2.2, d2.3), (0, 1, 0), "global bump_generation must miss");
+
+    force_for_test(None);
+}
+
+#[test]
+fn miss_ver_distinguishes_pipeline_ver_and_root_ver_and_owns_gen() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(true));
+    let fx = Fixture::new(360);
+    crate::compute_hooks::run(fx.list as usize, true);
+
+    // Pipeline change -> miss_ver_pver.
+    roots::note_compute_pipeline(fx.list, true);
+    let e0 = extra_counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let ed0 = delta7(e0, extra_counters_for_test());
+    assert_eq!(ed0.4, 1, "pipeline bind must increment miss_ver_pver");
+
+    // Root change -> miss_ver_rver.
+    roots::invalidate_tables_for(fx.list);
+    let e1 = extra_counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    let ed1 = delta7(e1, extra_counters_for_test());
+    assert_eq!(ed1.5, 1, "barrier must increment miss_ver_rver");
+
+    // Light PROT_NONE <-> PROT_READ flip preserves memo when owns_gen is enabled.
+    crate::phys::vram_tiles::test_force_owns_gen(1);
+    clear_caches_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    crate::phys::vram_tiles::test_store_map_prot_flip();
+    let c = counters_for_test();
+    crate::compute_hooks::run(fx.list as usize, true);
+    assert_eq!(delta(c, counters_for_test()).0, 1, "light prot flip must keep memo hit");
+    crate::phys::vram_tiles::test_force_owns_gen(0);
+
+    force_for_test(None);
+}
+
 #[cfg(target_os = "linux")]
 fn pin_core(core: usize) {
     // SAFETY: valid cpu_set_t for this thread on Linux.
@@ -402,6 +550,19 @@ fn bench_hooks_memo_v3() {
     bench("roots::flush_if_dirty(true, clean)", &mut || {
         std::hint::black_box(roots::flush_if_dirty(fx.list, true));
     });
+
+    // Interleaved 16-list bench (proves 16-entry LRU TLS cache eliminates thrashing).
+    let lists: Vec<Fixture> = (0..16u64).map(|i| Fixture::new(400 + i)).collect();
+    let mut seq_idx = 0usize;
+    let c0 = counters_for_test();
+    bench("compute_hooks::run(16 lists interleaved)", &mut || {
+        let f = &lists[seq_idx & 15];
+        seq_idx = seq_idx.wrapping_add(1);
+        crate::compute_hooks::run(f.list as usize, true);
+    });
+    let d_int = delta(c0, counters_for_test());
+    let hit_pct = 100.0 * d_int.0 as f64 / (d_int.0 + d_int.1 + d_int.2).max(1) as f64;
+    println!("  interleaved 16-list hit={hit_pct:.1}% ({}/{})", d_int.0, d_int.0 + d_int.1 + d_int.2);
 
     force_for_test(None);
 }
