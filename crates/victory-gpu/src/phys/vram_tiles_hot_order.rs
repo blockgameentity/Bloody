@@ -251,6 +251,18 @@ static COLD_BACKLOG_MAX: AtomicU64 = AtomicU64::new(0);
 static PICK_MAX_US: AtomicU64 = AtomicU64::new(0);
 static DRAIN_MAX_US: AtomicU64 = AtomicU64::new(0);
 
+/// Current `(hot_backlog_tiles, cold_backlog_tiles)` snapshot (relaxed, lock-free).
+#[inline]
+pub(in super::super) fn backlog_tiles() -> (u64, u64) {
+    (HOT_BACKLOG.load(Relaxed), COLD_BACKLOG.load(Relaxed))
+}
+
+#[cfg(test)]
+pub(in super::super) fn set_test_backlog_tiles(hot: u64, cold: u64) {
+    HOT_BACKLOG.store(hot, Relaxed);
+    COLD_BACKLOG.store(cold, Relaxed);
+}
+
 /// The queue's choice for the next drain (called under the queue's lock, by the worker alone).
 pub(in super::super) fn pick(pending: &BTreeMap<u64, u64>) -> Vec<Piece> {
     let t = Instant::now();

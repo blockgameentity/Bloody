@@ -27,6 +27,8 @@ static C_ADMIT_SUBPAGE_MATE: AtomicU64 = AtomicU64::new(0);
 static C_ADMIT_LARGE_EXEMPT: AtomicU64 = AtomicU64::new(0);
 static C_BLOCK_EXACT: AtomicU64 = AtomicU64::new(0);
 static C_STALE_LOCAL_IGNORED: AtomicU64 = AtomicU64::new(0);
+static C_STALE_PAGE_GUARD: AtomicU64 = AtomicU64::new(0);
+static C_PERM_PAGE_GUARD: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `vram_shadow::args::split` (`VICTORY_ARGS_SHADOW_SPLIT=1`) is enabled.
 #[inline]
@@ -45,6 +47,11 @@ pub(crate) const fn large_buffer_exempt_bytes() -> u64 {
 /// live hit (for example when `vram_shadow::args::note` was not armed).
 #[inline]
 pub(crate) fn admit_range(start: u64, len: u64) -> (GranuleSplit, AdmitDecision) {
+    admit_range_at(start, len, super::local_now_ms())
+}
+
+#[inline]
+fn admit_range_at(start: u64, len: u64, now_ms: u64) -> (GranuleSplit, AdmitDecision) {
     if len == 0 {
         return (GranuleSplit::Clear, AdmitDecision::AdmitClear);
     }
@@ -60,7 +67,7 @@ pub(crate) fn admit_range(start: u64, len: u64) -> (GranuleSplit, AdmitDecision)
     let (gs, decision) = split::admit_against_args(start, len);
     let (gs, decision) = if gs == GranuleSplit::ExactArgs {
         (gs, decision)
-    } else if let Some(local_gs) = classify_local_byte_ranges(start, len) {
+    } else if let Some(local_gs) = classify_local_byte_ranges_at(start, len, now_ms) {
         match local_gs {
             GranuleSplit::ExactArgs => (GranuleSplit::ExactArgs, AdmitDecision::BlockExactArgs),
             GranuleSplit::SubpageMateDisjoint if gs != GranuleSplit::SubpageMateDisjoint => {
@@ -101,10 +108,6 @@ fn record_decision(decision: AdmitDecision) {
 /// precision, ignoring entries older than `BYTE_RANGES_KEEP_MS` so ranges already expired in
 /// `vram_shadow::args::split` do not permanently downgrade `Clear` back to mate/exact blocks.
 /// Returns `None` if no fresh recorded byte range touches any overlapping 64 KiB granule.
-fn classify_local_byte_ranges(start: u64, len: u64) -> Option<GranuleSplit> {
-    classify_local_byte_ranges_at(start, len, super::local_now_ms())
-}
-
 fn classify_local_byte_ranges_at(start: u64, len: u64, now_ms: u64) -> Option<GranuleSplit> {
     if len == 0 {
         return None;
@@ -237,14 +240,60 @@ pub(crate) fn arena_blocks_range(start: u64, len: u64) -> bool {
     !decision.allows_shadow()
 }
 
+/// Whether any 64 KiB page of `[start, start + len)` is held in `vram_tiles_args::PAGES`
+/// (bounded scan for diagnostic accuracy; large ranges short-circuit on `edge_only_disjoint`).
+fn any_page_in_args(start: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let (lo, hi) = super::pages_of(start, len);
+    if hi.saturating_sub(lo) < 64 {
+        (lo..=hi).any(|p| super::contains(p.saturating_mul(GRANULE)))
+    } else {
+        super::edge_only_disjoint(start, len)
+    }
+}
+
+/// Whether a stale (older than `BYTE_RANGES_KEEP_MS`) local byte range touches any granule of `[start, start + len)`.
+fn has_stale_local_on_granule_at(start: u64, len: u64, now_ms: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let (lo_page, hi_page) = super::pages_of(start, len);
+    super::with_timed_byte_ranges(|ranges| {
+        ranges.iter().any(|&(a, b, last_ms)| {
+            if a >= b || now_ms.saturating_sub(last_ms) <= super::BYTE_RANGES_KEEP_MS {
+                return false;
+            }
+            let (r_lo, r_hi) = super::pages_of(a, b.saturating_sub(a));
+            r_hi >= lo_page && r_lo <= hi_page
+        })
+    })
+}
+
 /// Diagnostic `(decision_label, args_exempt_flag)` for `placement_kernels.rs` when split mode is on.
+/// When `admit_range` reports `AdmitClear` because `BYTE_RANGES` expired/is absent while permanent
+/// `args::PAGES` still blocks sparse 64 KiB tiles, reports `stale_page_guard` or `perm_page_guard`
+/// instead of misleadingly printing `clear`.
 #[inline]
 pub(crate) fn split_diag(start: u64, len: u64) -> Option<(&'static str, u8)> {
+    split_diag_at(start, len, super::local_now_ms())
+}
+
+fn split_diag_at(start: u64, len: u64, now_ms: u64) -> Option<(&'static str, u8)> {
     if !enabled() || len == 0 {
         return None;
     }
-    let (gs, decision) = admit_range(start, len);
+    let (gs, decision) = admit_range_at(start, len, now_ms);
     let exempt = u8::from(is_args_arena_exempt_classified(len, gs));
+    if decision == AdmitDecision::AdmitClear && any_page_in_args(start, len) {
+        if has_stale_local_on_granule_at(start, len, now_ms) {
+            C_STALE_PAGE_GUARD.fetch_add(1, Relaxed);
+            return Some(("stale_page_guard", exempt));
+        }
+        C_PERM_PAGE_GUARD.fetch_add(1, Relaxed);
+        return Some(("perm_page_guard", exempt));
+    }
     Some((decision.label(), exempt))
 }
 
@@ -258,6 +307,8 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         ("split_admit_large_exempt", C_ADMIT_LARGE_EXEMPT.load(Relaxed)),
         ("split_block_exact", C_BLOCK_EXACT.load(Relaxed)),
         ("split_stale_local_ignored", C_STALE_LOCAL_IGNORED.load(Relaxed)),
+        ("split_stale_page_guarded", C_STALE_PAGE_GUARD.load(Relaxed)),
+        ("split_perm_page_guarded", C_PERM_PAGE_GUARD.load(Relaxed)),
     ] {
         out.push((format!("vram_tiles.args_host.{name}"), v));
     }

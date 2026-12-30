@@ -27,6 +27,16 @@ use parking_lot::Mutex;
 
 /// Microseconds a hot tile costs at least: 2,000 tiles (125 MB) a second at most, four times the flat price's rate.
 const FLOOR_US: u64 = 500;
+/// Adaptive hot-tile floor under `VICTORY_TILES_QUIET_V2` / `VICTORY_PROMOTE_V4` when `VICTORY_PROMOTE_HOT_US`
+/// is unset: 10,000 tiles/s (625 MB/s) ceiling while fault rate stays healthy (doubles back to `ceil` on storms).
+const HOT_FLOOR_V2_US: u64 = 100;
+/// Adaptive cold-tile starting price (500 us = 2,000 tiles/s), floor when backlog is deep (250 us = 4,000 tiles/s),
+/// and idle floor when backlog is light (500 us).
+const COLD_START_US: u64 = 500;
+const COLD_FLOOR_V2_US: u64 = 250;
+const COLD_IDLE_FLOOR_US: u64 = 500;
+/// Cold backlog threshold (16 MiB = 256 tiles) above which the cold governor may drop to [`COLD_FLOOR_V2_US`].
+const COLD_BACKLOG_ACCEL_TILES: u64 = 256;
 /// CPU-fault demotions a second past which hot tiles get dearer (w240: 55 on average, 0.3 ms/frame of its critical path; w138's loss: ~140).
 const FAULTS_S: u64 = 100;
 /// How often the price is looked at.
@@ -40,6 +50,12 @@ static PRICE_US: AtomicU64 = AtomicU64::new(0);
 static PRICE_MAX_US: AtomicU64 = AtomicU64::new(0);
 static RAISED: AtomicU64 = AtomicU64::new(0);
 static LOWERED: AtomicU64 = AtomicU64::new(0);
+static COLD_PRICE_US: AtomicU64 = AtomicU64::new(0);
+static COLD_PRICE_MAX_US: AtomicU64 = AtomicU64::new(0);
+static COLD_RAISED: AtomicU64 = AtomicU64::new(0);
+static COLD_LOWERED: AtomicU64 = AtomicU64::new(0);
+static COLD_OWED_US: AtomicU64 = AtomicU64::new(0);
+static COLD_SAVED_US: AtomicU64 = AtomicU64::new(0);
 static CREDIT_US: AtomicU64 = AtomicU64::new(0);
 static RELIEF_SLEPT_US: AtomicU64 = AtomicU64::new(0);
 static HOT_OWED_US: AtomicU64 = AtomicU64::new(0);
@@ -51,6 +67,30 @@ pub(in super::super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PROMOTE_GOVERN").map_or(true, |v| v.trim() != "0"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ADAPTIVE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_adaptive(val: Option<bool>) {
+    TEST_ADAPTIVE.set(val);
+}
+
+/// Whether adaptive hot/cold governing is active (`VICTORY_TILES_QUIET_V2=1` or `VICTORY_PROMOTE_V4=1`).
+/// When off, cold tiles keep the legacy flat price (`VICTORY_SEEK_PACE_US`) and hot tiles keep `FLOOR_US`.
+fn adaptive_mode() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ADAPTIVE.get() {
+        return v;
+    }
+    static PROMOTE_V4_ON: OnceLock<bool> = OnceLock::new();
+    let v4 = *PROMOTE_V4_ON.get_or_init(|| {
+        super::super::hot::quiet::parse_enabled(std::env::var("VICTORY_PROMOTE_V4").ok().as_deref())
+    });
+    super::super::hot::quiet::enabled() || v4
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) struct Limits {
     pub floor: u64,
@@ -59,13 +99,37 @@ pub(in super::super) struct Limits {
     pub faults_s: u64,
 }
 
-fn limits() -> Limits {
-    static L: OnceLock<Limits> = OnceLock::new();
+fn base_limits() -> (Limits, bool) {
+    static L: OnceLock<(Limits, bool)> = OnceLock::new();
     *L.get_or_init(|| {
-        let var = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
+        let var = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse().ok());
         let ceil = crate::phys::vram_seek_lock::pace_us_per_tile();
-        Limits { floor: var("VICTORY_PROMOTE_HOT_US", FLOOR_US).min(ceil), ceil, faults_s: var("VICTORY_PROMOTE_FAULTS_S", FAULTS_S) }
+        let explicit_hot = var("VICTORY_PROMOTE_HOT_US");
+        let floor = explicit_hot.unwrap_or(FLOOR_US).min(ceil);
+        let faults_s = var("VICTORY_PROMOTE_FAULTS_S").unwrap_or(FAULTS_S);
+        (Limits { floor, ceil, faults_s }, explicit_hot.is_some())
     })
+}
+
+fn hot_limits(adaptive: bool) -> Limits {
+    let (mut l, explicit_hot) = base_limits();
+    if adaptive && !explicit_hot {
+        l.floor = HOT_FLOOR_V2_US.min(l.ceil);
+    }
+    l
+}
+
+/// Fault-guarded cold-tile limits under adaptive mode: backs off at 80% of `FAULTS_S` (before hot tiles
+/// get throttled) and drops to [`COLD_FLOOR_V2_US`] only while cold backlog >= [`COLD_BACKLOG_ACCEL_TILES`].
+fn cold_limits(base: Limits, cold_backlog_tiles: u64) -> Limits {
+    let floor = if cold_backlog_tiles >= COLD_BACKLOG_ACCEL_TILES {
+        COLD_FLOOR_V2_US
+    } else {
+        COLD_IDLE_FLOOR_US
+    }
+    .min(base.ceil);
+    let faults_s = (base.faults_s.saturating_mul(4) / 5).max(1);
+    Limits { floor, ceil: base.ceil, faults_s }
 }
 
 /// The hot tile's price and what it was last decided on.
@@ -77,7 +141,11 @@ pub(in super::super) struct Governor {
 
 impl Governor {
     pub(in super::super) const fn new() -> Self {
-        Self { price: 0, seen: None }
+        Self::with_start(0)
+    }
+
+    pub(in super::super) const fn with_start(price: u64) -> Self {
+        Self { price, seen: None }
     }
 
     /// Looks at the price once a [`WINDOW`]; `faults` = CPU-fault demotions of the run so far.
@@ -104,6 +172,7 @@ impl Governor {
 }
 
 static GOVERNOR: Mutex<Governor> = Mutex::new(Governor::new());
+static COLD_GOVERNOR: Mutex<Governor> = Mutex::new(Governor::with_start(COLD_START_US));
 
 thread_local! {
     /// The worker is walking a hot piece.
@@ -123,14 +192,40 @@ pub(in super::super) fn note_protect(us: u64) {
 
 /// `pace` (tiles at the old price) at the price of the piece the worker is walking.
 pub(in super::super) fn charge(pace: Duration) -> Duration {
-    if !enabled() || !HOT.get() {
+    if !enabled() {
         return pace;
     }
-    let l = limits();
+    let adaptive = adaptive_mode();
+    let now = Instant::now();
+    let faults = super::super::hot::fault_demotions();
+    if !HOT.get() {
+        if !adaptive {
+            return pace;
+        }
+        let (base, _) = base_limits();
+        let (_, cold_backlog) = super::super::hot::order::backlog_tiles();
+        let l = cold_limits(base, cold_backlog);
+        let price = {
+            let mut g = COLD_GOVERNOR.lock();
+            let was = g.price;
+            g.step(now, faults, l);
+            if was != 0 && g.price != was {
+                if g.price > was { &COLD_RAISED } else { &COLD_LOWERED }.fetch_add(1, Relaxed);
+            }
+            g.price
+        };
+        COLD_PRICE_US.store(price, Relaxed);
+        COLD_PRICE_MAX_US.fetch_max(price, Relaxed);
+        let owed = priced(pace, price, l.ceil);
+        COLD_OWED_US.fetch_add(owed.as_micros() as u64, Relaxed);
+        COLD_SAVED_US.fetch_add(pace.saturating_sub(owed).as_micros() as u64, Relaxed);
+        return owed;
+    }
+    let l = hot_limits(adaptive);
     let price = {
         let mut g = GOVERNOR.lock();
         let was = g.price;
-        g.step(Instant::now(), super::super::hot::fault_demotions(), l);
+        g.step(now, faults, l);
         if was != 0 && g.price != was {
             if g.price > was { &RAISED } else { &LOWERED }.fetch_add(1, Relaxed);
         }
@@ -177,10 +272,17 @@ fn settled(owed: Duration, work: Duration, protect_us: u64) -> (Duration, Durati
 pub(in super::super) fn push(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
         ("on", u64::from(enabled())),
+        ("adaptive_on", u64::from(adaptive_mode())),
         ("price_us", PRICE_US.load(Relaxed)),
         ("price_max_us", PRICE_MAX_US.load(Relaxed)),
         ("raised", RAISED.load(Relaxed)),
         ("lowered", LOWERED.load(Relaxed)),
+        ("cold_price_us", COLD_PRICE_US.load(Relaxed)),
+        ("cold_price_max_us", COLD_PRICE_MAX_US.load(Relaxed)),
+        ("cold_raised", COLD_RAISED.load(Relaxed)),
+        ("cold_lowered", COLD_LOWERED.load(Relaxed)),
+        ("cold_owed_us", COLD_OWED_US.load(Relaxed)),
+        ("cold_saved_us", COLD_SAVED_US.load(Relaxed)),
         ("hot_owed_us", HOT_OWED_US.load(Relaxed)),
         ("credit_us", CREDIT_US.load(Relaxed)),
         ("relief_us", RELIEF_SLEPT_US.load(Relaxed)),

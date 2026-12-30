@@ -110,3 +110,66 @@ fn a_protect_wait_is_settled_once_by_the_thread_that_waited() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn adaptive_cold_governor_cuts_backlog_sleep_and_backs_off_on_fault_storms() {
+    let base = Limits { floor: 500, ceil: 2000, faults_s: 100 };
+    let idle = cold_limits(base, COLD_BACKLOG_ACCEL_TILES - 1);
+    let deep = cold_limits(base, COLD_BACKLOG_ACCEL_TILES);
+    assert_eq!(idle.floor, COLD_IDLE_FLOOR_US);
+    assert_eq!(deep.floor, COLD_FLOOR_V2_US);
+    assert_eq!(deep.faults_s, 80, "cold backs off before hot (100/s)");
+
+    // Quiet steady-state (e.g. r200's ~37 faults/s <= 80/2): drops 500 -> 250 us/tile.
+    let (mut g, t) = (Governor::with_start(COLD_START_US), Instant::now());
+    g.step(t, 0, deep);
+    assert_eq!(g.price, COLD_START_US);
+    g.step(t + MS(500), 18, deep); // 36 faults/s
+    assert_eq!(g.price, COLD_FLOOR_V2_US);
+
+    // Fault storm (> 80 faults/s): doubles straight back up to legacy ceiling 2000 us/tile.
+    g.step(t + MS(1000), 70, deep); // 104 faults/s
+    assert_eq!(g.price, 500);
+    g.step(t + MS(1500), 130, deep); // 120 faults/s
+    assert_eq!(g.price, 1000);
+    g.step(t + MS(2000), 200, deep); // 140 faults/s
+    assert_eq!(g.price, 2000);
+
+    // When backlog drains below threshold, floor rises back to COLD_IDLE_FLOOR_US.
+    g.step(t + MS(5000), 200, idle);
+    assert_eq!(g.price, COLD_IDLE_FLOOR_US);
+}
+
+#[test]
+fn adaptive_mode_charges_cold_and_hot_at_governed_floors_and_exports_counters() {
+    let _serial = crate::test_serial::lock();
+    set_test_adaptive(Some(true));
+    super::super::super::hot::order::set_test_backlog_tiles(0, 1024);
+
+    // Cold piece under adaptive mode no longer pays the full un-governed 2000 us ceiling.
+    set_hot(false);
+    let cold_owed = charge(MS(8));
+    assert!(cold_owed <= MS(2), "expected cold tile <= 500 us/tile (2 ms for 8 ms), got {cold_owed:?}");
+
+    // Hot piece under adaptive mode drops to HOT_FLOOR_V2_US (100 us/tile -> 0.4 ms for 8 ms).
+    set_hot(true);
+    let hot_owed = charge(MS(8));
+    assert_eq!(hot_owed, priced(MS(8), HOT_FLOOR_V2_US, 2000));
+    set_hot(false);
+
+    let mut out = Vec::new();
+    push(&mut out);
+    super::super::super::hot::order::set_test_backlog_tiles(0, 0);
+    set_test_adaptive(None);
+    for key in [
+        "vram_tiles.govern.adaptive_on",
+        "vram_tiles.govern.cold_price_us",
+        "vram_tiles.govern.cold_price_max_us",
+        "vram_tiles.govern.cold_raised",
+        "vram_tiles.govern.cold_lowered",
+        "vram_tiles.govern.cold_owed_us",
+        "vram_tiles.govern.cold_saved_us",
+    ] {
+        assert!(out.iter().any(|(k, _)| k == key), "missing counter {key}");
+    }
+}

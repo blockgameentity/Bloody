@@ -137,6 +137,8 @@ fn quiet_v2_exports_counters() {
         "vram_tiles.quiet_v2.on",
         "vram_tiles.quiet_v2.taint_recorded",
         "vram_tiles.quiet_v2.taint_escalated",
+        "vram_tiles.quiet_v2.taint_same_frame_dedup",
+        "vram_tiles.quiet_v2.taint_expired_reset",
         "vram_tiles.quiet_v2.heat_suppressed",
         "vram_tiles.quiet_v2.blocked_hard",
         "vram_tiles.quiet_v2.blocked_mixed_hold",
@@ -224,4 +226,47 @@ fn suppressed_window_mask_isolates_tainted_windows_and_preserves_clean_siblings(
         b.windows.clear();
     }
     set_test_override(None);
+}
+
+#[test]
+fn taint_book_dedups_same_frame_aliases_and_resets_after_expiry() {
+    let mut book = TaintBook::default();
+    let g = super::super::GRANULE;
+    let base = 0x73_6000_0000u64;
+    // One collateral MixedHold demoting 8 contiguous 64 KiB granules in the SAME frame
+    // must count as ONE strike (150 frames), NEVER self-escalating straight to 600 frames!
+    let aliases: Vec<u64> = (0..8).map(|i| base + i * g).collect();
+    book.note_aliases(DemotePolicy::MixedHold(1), &aliases, 100);
+    assert_eq!(book.range_taint(base, 8 * g, 100 + MIXED_HOLD_TAINT_FRAMES - 1), Some(TaintKind::MixedHold));
+    assert_eq!(book.range_taint(base, 8 * g, 100 + MIXED_HOLD_TAINT_FRAMES), None);
+
+    // Clean sibling granules 8..16 inside the SAME 1 MiB window are NOT poisoned!
+    assert_eq!(book.range_taint(base + 8 * g, 8 * g, 100), None);
+
+    // After expiry (frame 300 > 250), a new demotion starts fresh at strike 1 (base 150 frames),
+    // NOT escalated from the expired boot event.
+    book.note_aliases(DemotePolicy::MixedHold(1), &[base], 300);
+    assert_eq!(book.range_taint(base, g, 300 + MIXED_HOLD_TAINT_FRAMES - 1), Some(TaintKind::MixedHold));
+    assert_eq!(book.range_taint(base, g, 300 + MIXED_HOLD_TAINT_FRAMES), None);
+}
+
+#[test]
+fn taint_book_granule_masks_isolate_hard_mixed_and_clean_siblings() {
+    let mut book = TaintBook::default();
+    let g = super::super::GRANULE;
+    let base = 0x73_7000_0000u64;
+    // Granule 0 = Hard, Granule 2 = MixedHold, Granule 5 = Soft, others = clean.
+    book.note_aliases(DemotePolicy::FaultCooldown, &[base], 100);
+    book.note_aliases(DemotePolicy::MixedHold(1), &[base + 2 * g], 101);
+    book.note_aliases(DemotePolicy::Written, &[base + 5 * g], 102);
+
+    assert_eq!(book.range_taint(base, g, 105), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(base + g, g, 105), None);
+    assert_eq!(book.range_taint(base + 2 * g, g, 105), Some(TaintKind::MixedHold));
+    assert_eq!(book.range_taint(base + 3 * g, 2 * g, 105), None);
+    assert_eq!(book.range_taint(base + 5 * g, g, 105), Some(TaintKind::Soft));
+    assert_eq!(book.range_taint(base + 6 * g, 10 * g, 105), None);
+    // A range spanning both granule 0 and 2 returns the strongest kind (Hard).
+    assert_eq!(book.range_taint(base, 3 * g, 105), Some(TaintKind::Hard));
+    assert_eq!(book.range_taint(base + g, 5 * g, 105), Some(TaintKind::MixedHold));
 }

@@ -79,7 +79,7 @@ const LARGE_REASK_BYTES: u64 = 64 << 10;
 
 /// Parses `1|on|true` (trimmed, ASCII case-insensitive). Everything else is off.
 #[inline]
-pub(super) fn parse_enabled(value: Option<&str>) -> bool {
+pub(in super::super) fn parse_enabled(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         let v = v.trim();
         v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
@@ -105,7 +105,7 @@ fn init_enabled(cell: &AtomicU8) -> bool {
 
 /// Whether `VICTORY_TILES_QUIET_V2` is enabled (default OFF).
 #[inline]
-pub(super) fn enabled() -> bool {
+pub(in super::super) fn enabled() -> bool {
     #[cfg(test)]
     if let Some(v) = TEST_OVERRIDE.with(std::cell::Cell::get) {
         return v;
@@ -143,8 +143,28 @@ pub(super) fn taint_for(policy: DemotePolicy) -> Option<(TaintKind, u64)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TaintEntry {
     until: u64,
-    kind: TaintKind,
+    last_frame: u64,
     strikes: u32,
+    /// Per-64 KiB granule masks inside the 1 MiB window (16 granules per window).
+    /// Prevents a single faulted/collateral granule from poisoning 15 clean sibling granules.
+    hard_granules: u16,
+    mixed_granules: u16,
+    soft_granules: u16,
+}
+
+#[inline]
+fn granule_mask_in_window(w: u64, start: u64, end: u64) -> u16 {
+    let w_start = w.saturating_mul(TAINT_WINDOW);
+    let w_end = w_start.saturating_add(TAINT_WINDOW);
+    let lo = start.max(w_start);
+    let hi = end.min(w_end);
+    if lo >= hi {
+        return 0;
+    }
+    let g_lo = ((lo - w_start) / super::GRANULE) as u32;
+    let g_hi = ((hi - 1 - w_start) / super::GRANULE) as u32;
+    let bits = (g_hi - g_lo + 1).min(16);
+    if bits == 16 { u16::MAX } else { ((1u16 << bits) - 1) << g_lo }
 }
 
 fn max_taint_frames(kind: TaintKind) -> u64 {
@@ -155,7 +175,7 @@ fn max_taint_frames(kind: TaintKind) -> u64 {
     }
 }
 
-/// Tracks 1 MiB windows tainted by recent demotions (bounded, lock-leaf).
+/// Tracks 1 MiB windows tainted by recent demotions (bounded, lock-leaf, 64 KiB granule masks).
 #[derive(Default)]
 pub(super) struct TaintBook {
     windows: FxHashMap<u64, TaintEntry>,
@@ -179,41 +199,73 @@ impl TaintBook {
         }
         for &va in aliases {
             let w = Self::window_of(va);
-            let e = self.windows.entry(w).or_insert(TaintEntry { until: now, kind, strikes: 0 });
-            e.strikes = e.strikes.saturating_add(1);
-            if matches!(kind, TaintKind::Hard)
-                || matches!((e.kind, kind), (TaintKind::Soft, TaintKind::MixedHold))
-            {
-                e.kind = kind;
+            let e = self.windows.entry(w).or_insert(TaintEntry {
+                until: now,
+                last_frame: u64::MAX,
+                strikes: 0,
+                hard_granules: 0,
+                mixed_granules: 0,
+                soft_granules: 0,
+            });
+            if e.until <= now && e.strikes > 0 {
+                e.strikes = 0;
+                e.hard_granules = 0;
+                e.mixed_granules = 0;
+                e.soft_granules = 0;
+                C_TAINT_EXPIRED_RESET.fetch_add(1, Relaxed);
             }
-            // Escalate repeat offenders: 1st strike uses base cooldown, 2nd 2x, 3rd+ capped at max.
+            // Deduplicate multi-alias demotions within the same frame so one collateral event
+            // never self-escalates a window straight to max cooldown (r200: 64,553 vs 26,143).
+            let same_frame_strike = e.last_frame == now && e.strikes > 0;
+            if !same_frame_strike {
+                e.strikes = e.strikes.saturating_add(1);
+                e.last_frame = now;
+            } else {
+                C_TAINT_SAME_FRAME_DEDUP.fetch_add(1, Relaxed);
+            }
+            let g_bit = 1u16 << (((va % TAINT_WINDOW) / super::GRANULE) as u32).min(15);
+            match kind {
+                TaintKind::Hard => e.hard_granules |= g_bit,
+                TaintKind::MixedHold => e.mixed_granules |= g_bit,
+                TaintKind::Soft => e.soft_granules |= g_bit,
+            }
+            let strongest = if e.hard_granules != 0 {
+                TaintKind::Hard
+            } else if e.mixed_granules != 0 {
+                TaintKind::MixedHold
+            } else {
+                TaintKind::Soft
+            };
+            // Escalate repeat offenders across distinct frames: 1st 1x, 2nd 2x, 3rd+ capped at max.
             let shift = e.strikes.saturating_sub(1).min(2);
-            let frames = base_frames.saturating_mul(1u64 << shift).min(max_taint_frames(e.kind));
-            if e.strikes >= 2 {
+            let frames = base_frames.saturating_mul(1u64 << shift).min(max_taint_frames(strongest));
+            if !same_frame_strike && e.strikes >= 2 {
                 C_TAINT_ESCALATED.fetch_add(1, Relaxed);
             }
             e.until = e.until.max(now.saturating_add(frames));
         }
     }
 
-    /// Returns the strongest active taint overlapping `[address, address + len)` at `now`.
+    /// Returns the strongest active taint overlapping `[address, address + len)` at `now`,
+    /// checked at 64 KiB granule precision inside each 1 MiB window entry.
     pub(super) fn range_taint(&self, address: u64, len: u64, now: u64) -> Option<TaintKind> {
         if len == 0 || self.windows.is_empty() {
             return None;
         }
+        let end = address.saturating_add(len);
         let first = Self::window_of(address);
-        let last = Self::window_of(address.saturating_add(len - 1)).min(first + MAX_WINDOWS_TOUCHED - 1);
+        let last = Self::window_of(end.saturating_sub(1)).min(first + MAX_WINDOWS_TOUCHED - 1);
         let mut found: Option<TaintKind> = None;
         for w in first..=last {
             if let Some(e) = self.windows.get(&w) && e.until > now {
-                match e.kind {
-                    TaintKind::Hard => return Some(TaintKind::Hard),
-                    TaintKind::MixedHold => found = Some(TaintKind::MixedHold),
-                    TaintKind::Soft => {
-                        if found.is_none() {
-                            found = Some(TaintKind::Soft);
-                        }
-                    }
+                let q_mask = granule_mask_in_window(w, address, end);
+                if (e.hard_granules & q_mask) != 0 {
+                    return Some(TaintKind::Hard);
+                }
+                if (e.mixed_granules & q_mask) != 0 {
+                    found = Some(TaintKind::MixedHold);
+                } else if (e.soft_granules & q_mask) != 0 && found.is_none() {
+                    found = Some(TaintKind::Soft);
                 }
             }
         }
@@ -279,6 +331,8 @@ static REASKS: Mutex<Option<ReaskGate>> = Mutex::new(None);
 
 static C_TAINT_RECORDED: AtomicU64 = AtomicU64::new(0);
 static C_TAINT_ESCALATED: AtomicU64 = AtomicU64::new(0);
+static C_TAINT_SAME_FRAME_DEDUP: AtomicU64 = AtomicU64::new(0);
+static C_TAINT_EXPIRED_RESET: AtomicU64 = AtomicU64::new(0);
 static C_HEAT_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 static C_BLOCKED_HARD: AtomicU64 = AtomicU64::new(0);
 static C_BLOCKED_MIXED_HOLD: AtomicU64 = AtomicU64::new(0);
@@ -406,6 +460,8 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
         ("on", u64::from(enabled())),
         ("taint_recorded", C_TAINT_RECORDED.load(Relaxed)),
         ("taint_escalated", C_TAINT_ESCALATED.load(Relaxed)),
+        ("taint_same_frame_dedup", C_TAINT_SAME_FRAME_DEDUP.load(Relaxed)),
+        ("taint_expired_reset", C_TAINT_EXPIRED_RESET.load(Relaxed)),
         ("heat_suppressed", C_HEAT_SUPPRESSED.load(Relaxed)),
         ("blocked_hard", C_BLOCKED_HARD.load(Relaxed)),
         ("blocked_mixed_hold", C_BLOCKED_MIXED_HOLD.load(Relaxed)),

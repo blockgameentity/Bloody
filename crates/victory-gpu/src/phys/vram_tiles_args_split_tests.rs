@@ -230,6 +230,8 @@ fn exports_new_split_wire_and_no_hitch_counters() {
         "vram_tiles.args_host.split_admit_large_exempt",
         "vram_tiles.args_host.split_block_exact",
         "vram_tiles.args_host.split_stale_local_ignored",
+        "vram_tiles.args_host.split_stale_page_guarded",
+        "vram_tiles.args_host.split_perm_page_guarded",
     ] {
         assert!(out.iter().any(|(k, _)| k == key), "missing counter {key}");
     }
@@ -274,6 +276,12 @@ fn stale_local_byte_ranges_expire_in_split_mode_while_fresh_exact_stays_blocked(
     // Sparse 64 KiB tiles remain page-wide guarded while the page is in PAGES.
     assert!(args::contains(fresh_page_mate));
     assert!(args::contains(stale_mate));
+
+    // split_diag accurately distinguishes stale_page_guard from genuinely clear pages.
+    assert_eq!(split_diag_at(stale_args, 12, now_ms), Some(("stale_page_guard", 0)));
+    assert_eq!(split_diag_at(stale_mate, 6144, now_ms), Some(("stale_page_guard", 0)));
+    assert_eq!(split_diag_at(fresh_args, 12, now_ms), Some(("exact_args", 0)));
+    assert_eq!(split_diag_at(0x73_5900_0000, 480, now_ms), Some(("clear", 0)));
 
     args::test_forget_page(stale_page, 1);
     args::test_forget_page(fresh_page, 1);
