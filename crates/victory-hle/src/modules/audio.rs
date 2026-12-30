@@ -523,6 +523,42 @@ impl Xma {
     }
 }
 
+/// Packs up to `SAMPLES_PER_BLOCK` samples from `pcm` into little-endian bytes in `out`
+/// (zero-padding any short tail) and returns the max `saturating_abs()` sample seen.
+fn pack_pcm_block(pcm: &mut VecDeque<i16>, out: &mut [u8]) -> i16 {
+    if victory_blood::audio_dsp_v2::enabled() {
+        let want = (out.len() / 2).min(SAMPLES_PER_BLOCK);
+        let (a, b) = pcm.as_slices();
+        let n1 = a.len().min(want);
+        let mut peak = if n1 > 0 {
+            victory_blood::audio_dsp_v2::pcm_i16_pack_peak_le(&a[..n1], &mut out[..n1 * 2])
+        } else {
+            0
+        };
+        let n2 = b.len().min(want - n1);
+        if n2 > 0 {
+            let p2 = victory_blood::audio_dsp_v2::pcm_i16_pack_peak_le(
+                &b[..n2],
+                &mut out[n1 * 2..(n1 + n2) * 2],
+            );
+            peak = peak.max(p2);
+        }
+        let written = (n1 + n2) * 2;
+        if written < out.len() {
+            out[written..].fill(0);
+        }
+        pcm.drain(..(n1 + n2));
+        return peak;
+    }
+    let mut peak = 0i16;
+    for pair in out.as_chunks_mut::<2>().0 {
+        let sample = pcm.pop_front().unwrap_or(0);
+        peak = peak.max(sample.saturating_abs());
+        pair.copy_from_slice(&sample.to_le_bytes());
+    }
+    peak
+}
+
 fn pump(context: Context, voice: &mut Voice) {
     let size = context.field(0, 22, 5);
     if size == 0 {
@@ -548,11 +584,7 @@ fn pump(context: Context, voice: &mut Voice) {
         let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
             return;
         };
-        for pair in out.as_chunks_mut::<2>().0 {
-            let sample = voice.pcm.pop_front().unwrap_or(0);
-            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
-            pair.copy_from_slice(&sample.to_le_bytes());
-        }
+        voice.trace.peak = voice.trace.peak.max(pack_pcm_block(&mut voice.pcm, out));
         voice.trace.produced += SAMPLES_PER_BLOCK / context.channels();
         let write = (write + 1) % size;
         context.set_field(0, 27, 5, write);

@@ -164,7 +164,20 @@ impl Convolver {
     }
 
     fn process_rust(&mut self, input: &[f32], output: &mut [f32], gain: f32) {
-        let silent = input.iter().all(|&v| v == 0.0 || !v.is_finite());
+        let mut re = [0f32; N];
+        let mut im = [0f32; N];
+        let silent = if victory_blood::audio_dsp_v2::enabled() && input.len() <= B {
+            victory_blood::audio_dsp_v2::f32_sanitize_blendv(input, &mut re[..input.len()])
+                .is_some_and(|active| !active)
+        } else {
+            let s = input.iter().all(|&v| v == 0.0 || !v.is_finite());
+            if !s {
+                for (r, &v) in re.iter_mut().zip(input) {
+                    *r = if v.is_finite() { v } else { 0.0 };
+                }
+            }
+            s
+        };
         self.quiet = if silent {
             self.quiet.saturating_add(1)
         } else {
@@ -180,11 +193,6 @@ impl Convolver {
                 return;
             }
         } else {
-            let mut re = [0f32; N];
-            let mut im = [0f32; N];
-            for (r, &v) in re.iter_mut().zip(input) {
-                *r = if v.is_finite() { v } else { 0.0 };
-            }
             fft().run(&mut re, &mut im, false);
             self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
             self.x_im[slot..slot + B].copy_from_slice(&im[..B]);

@@ -89,6 +89,7 @@ pub mod vk_replay_v3;
 pub mod spirv_opt_v11;
 pub mod pixel_pack_v2;
 pub mod indirect_fast_v2;
+pub mod audio_dsp_v2;
 
 pub use tile_fast::tile_fast;
 

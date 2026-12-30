@@ -101,6 +101,7 @@ const KERNEL_FILES: &[&str] = &[
     "spirv_opt_v11.blood",
     "pixel_pack_v2.blood",
     "indirect_fast_v2.blood",
+    "audio_dsp_v2.blood",
 ];
 
 fn main() {

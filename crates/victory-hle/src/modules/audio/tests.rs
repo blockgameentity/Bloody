@@ -477,3 +477,54 @@ fn startup_as_fmod_does_it() {
     (m.release)(acp);
     assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
 }
+
+#[test]
+fn pack_pcm_block_matches_scalar_across_ring_wrap_and_tail() {
+    // Force a split VecDeque (`as_slices()` returns two non-empty slices).
+    let mut ring = VecDeque::with_capacity(160);
+    for i in 0..80 {
+        ring.push_back(i);
+    }
+    ring.drain(..80);
+    let mut expected_samples = Vec::new();
+    for i in 0..SAMPLES_PER_BLOCK + 37 {
+        let s = match i {
+            5 => i16::MIN,
+            79 => -32000,
+            80 => 32000,
+            _ => ((i as i32 * 571) % 65535 - 32767) as i16,
+        };
+        ring.push_back(s);
+        expected_samples.push(s);
+    }
+    // First full block straddling the VecDeque wrap point.
+    let mut got_full = [0xAAu8; BLOCK_BYTES];
+    let peak_full = pack_pcm_block(&mut ring, &mut got_full);
+    let mut want_full = [0xAAu8; BLOCK_BYTES];
+    let mut want_peak_full = 0i16;
+    for (s, pair) in expected_samples[..SAMPLES_PER_BLOCK]
+        .iter()
+        .zip(want_full.as_chunks_mut::<2>().0)
+    {
+        want_peak_full = want_peak_full.max(s.saturating_abs());
+        pair.copy_from_slice(&s.to_le_bytes());
+    }
+    assert_eq!(peak_full, want_peak_full);
+    assert_eq!(got_full, want_full);
+
+    // Second short tail block (37 samples + 91 zero-padded samples).
+    let mut got_tail = [0x55u8; BLOCK_BYTES];
+    let peak_tail = pack_pcm_block(&mut ring, &mut got_tail);
+    let mut want_tail = [0u8; BLOCK_BYTES];
+    let mut want_peak_tail = 0i16;
+    for (s, pair) in expected_samples[SAMPLES_PER_BLOCK..]
+        .iter()
+        .zip(want_tail.as_chunks_mut::<2>().0)
+    {
+        want_peak_tail = want_peak_tail.max(s.saturating_abs());
+        pair.copy_from_slice(&s.to_le_bytes());
+    }
+    assert_eq!(peak_tail, want_peak_tail);
+    assert_eq!(got_tail, want_tail);
+    assert!(ring.is_empty());
+}
