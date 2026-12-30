@@ -830,6 +830,9 @@ impl Heap {
                     if i < readable && due <= now {
                         self.seen[i].1 = State::Open;
                         ranges.push((i, i + 1));
+                        if pdf_on {
+                            publish_detile_fast::note_dirty_indices(i, i + 1);
+                        }
                     }
                     next_due = Some(next_due.map_or(due, |cur| cur.min(due)));
                     bounds = Some(bounds.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
@@ -838,7 +841,7 @@ impl Heap {
                 self.next_retry_due = next_due;
                 self.retry_bounds = bounds;
             }
-            if pdf_on && !split && ranges.is_empty() && retry_slots.is_empty() && self.retry_bounds.is_none() {
+            if pdf_on && !split && ranges.is_empty() && retry_slots.is_empty() {
                 pure_sweep = true;
             }
             if fast_scan() {
@@ -872,7 +875,7 @@ impl Heap {
                 publish_detile_fast::filter_sweep_ranges(&mut sweep, pdf_now_ms);
             }
             let out = heap_scan::scan_ranges_skip(&self.seen, self.start, self.step, &sweep, skip_bits, |i, words| Job { i, words });
-            if pdf_on && out.0.is_empty() && self.retry_bounds.is_none() && !sweep.is_empty() {
+            if pdf_on && out.0.is_empty() && !sweep.is_empty() {
                 publish_detile_fast::mark_sweep_ranges_clean(&sweep, pdf_now_ms);
             }
             out
@@ -944,6 +947,9 @@ impl Heap {
                     map.insert(i, (words, attempts + 1, due));
                     self.next_retry_due = Some(self.next_retry_due.map_or(due, |cur| cur.min(due)));
                     self.retry_bounds = Some(self.retry_bounds.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
+                    if publish_detile_fast::enabled() {
+                        publish_detile_fast::note_dirty_indices(i, i + 1);
+                    }
                 }
             }
             _ => {
@@ -951,6 +957,9 @@ impl Heap {
                     map.insert(i, (words, 1, due));
                     self.next_retry_due = Some(self.next_retry_due.map_or(due, |cur| cur.min(due)));
                     self.retry_bounds = Some(self.retry_bounds.map_or((i, i), |(lo, hi)| (lo.min(i), hi.max(i))));
+                    if publish_detile_fast::enabled() {
+                        publish_detile_fast::note_dirty_indices(i, i + 1);
+                    }
                 }
             }
         }

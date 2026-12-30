@@ -714,3 +714,60 @@ fn parse_timing_overrides_default_and_clamp() {
     assert_eq!(parse_sweep_ms(Some("999")), 250);
 }
 
+#[test]
+fn pending_future_retry_does_not_block_clean_sweep_skipping_and_due_retry_still_restamps() {
+    let _serial = crate::test_serial::lock();
+    crate::counters::reset_heap_marks_for_test();
+    publish_detile_fast::TEST_ON.with(|c| c.set(Some(true)));
+    publish_detile_fast::clear_clean_blocks();
+    publish_detile_fast::clear_leftover();
+
+    let mut mem = vec![[0u32; 8]; 5000];
+    let words = [0x4549_5676u32, 0xBEEF_0001, 0x0000_0001];
+    mem[4000][0..3].copy_from_slice(&words);
+    let mut heap = heap_over(&mem);
+    let t0 = std::time::Instant::now();
+    let (jobs, _) = heap.gather_at(t0);
+    for j in &jobs {
+        heap.seen[j.i] = Seen(j.words, State::Done);
+    }
+    heap.last_sweep = Some(t0);
+    heap.cursor = 0;
+    heap.record_retry(4000, words, t0);
+    assert!(heap.retry_bounds.is_some());
+
+    let (_, _, skipped_before) = publish_detile_fast::local_stats();
+    // Sweep clean block 0..1024 while retry at slot 4000 is not yet due: marks block clean.
+    let (j1, looked1) = heap.gather_at(t0 + sweep_interval());
+    assert!(j1.is_empty());
+    assert_eq!(looked1, FAST_WINDOW);
+    // Rewind cursor to 0 and sweep again within CLEAN_TTL_MS: must skip 0..1024 despite retry_bounds.is_some().
+    heap.cursor = 0;
+    heap.last_sweep = Some(t0);
+    let (j2, looked2) = heap.gather_at(t0 + sweep_interval());
+    assert!(j2.is_empty());
+    assert_eq!(looked2, 0, "clean block must be skipped even while non-due retry exists");
+    let (_, _, skipped_after) = publish_detile_fast::local_stats();
+    assert_eq!(skipped_after - skipped_before, FAST_WINDOW as u64);
+
+    // Split-sweep mode must also mark clean blocks even while retry_bounds.is_some().
+    heap.cursor = 1024;
+    let (j3, later3, looked3) = heap.gather_split(t0 + 2 * sweep_interval(), true);
+    assert!(j3.is_empty() && later3.is_empty());
+    assert_eq!(looked3, FAST_WINDOW);
+    heap.cursor = 1024;
+    heap.last_sweep = Some(t0 + sweep_interval());
+    let (_, _, looked4) = heap.gather_split(t0 + 2 * sweep_interval(), true);
+    assert_eq!(looked4, 0, "split sweep must skip clean block while non-due retry exists");
+    let (_, _, skipped_split) = publish_detile_fast::local_stats();
+    assert_eq!(skipped_split - skipped_after, FAST_WINDOW as u64);
+
+    // Once RETRY_DELAY elapses, slot 4000 must still be scanned and restamped even if block 3 was clean.
+    let now_ms = fast_now_ms();
+    publish_detile_fast::mark_sweep_ranges_clean(&[(3072, 4096)], now_ms);
+    let (due_jobs, _) = heap.gather_at(t0 + RETRY_DELAY);
+    assert_eq!(due_jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [4000]);
+
+    publish_detile_fast::clear_clean_blocks();
+    publish_detile_fast::TEST_ON.with(|c| c.set(None));
+}

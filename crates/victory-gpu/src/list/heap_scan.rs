@@ -180,9 +180,10 @@ fn scan_unmasked_into<J>(
             (std::slice::from_raw_parts(base as *const u8, count * 32),
              std::slice::from_raw_parts(seen[lo..hi].as_ptr().cast::<victory_blood::heap_scan::SeenSlot>(), count))
         };
+        if victory_blood::heap_scan_v3::enabled()
+            && let Some(high) = victory_blood::heap_scan_v3::scan_32_into(hb, ss, lo, jobs, build_job) { return high; }
         if victory_blood::heap_scan_v2::enabled()
-            && let Some(high) = victory_blood::heap_scan_v2::scan_32_into(hb, ss, lo, jobs, build_job)
-        { return high; }
+            && let Some(high) = victory_blood::heap_scan_v2::scan_32_into(hb, ss, lo, jobs, build_job) { return high; }
         if let Some(high) = victory_blood::heap_scan::scan_32_into(hb, ss, lo, jobs, build_job) { return high; }
     }
     let mut high = 0usize;

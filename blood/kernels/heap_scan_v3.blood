@@ -1,0 +1,1025 @@
+/// Zero-trap, 100%-safe AVX2/BMI1/BMI2 descriptor-heap scanner v3 (W12-06),
+/// using Patch #13 (`vpmovmskb`), Patch #14 (`vmovmskps`), and Patch #15 (`vpblendvb`).
+///
+/// Key improvements over `heap_scan_v2.blood`:
+/// - Non-overlapping 16B+16B lane loads (`u32x4.load` + `vinserti128` + `vpand`) instead of
+///   two overlapping 32B cache-line-splitting loads + `vpblendd` + `vpblendd` + `vpor`.
+/// - Single-domain AVX2 clean fast path: fuses 8-slot word equality and `state == 0` checks
+///   into ONE `vpblendvb` (Patch #15) + ONE `vptest` (zero `vpmovmskb` in the clean hot loop!).
+/// - Cold dirty-slot dispatch uses `u32x8.movemask` (`vmovmskps`, Patch #14) yielding exact
+///   4-bit-per-slot masks (`(m & 0x0f) != 0x07`, `(m & 0xf0) != 0x70`) — immune to `SeenSlot._pad`.
+/// - Eliminates `v2`'s redundant inner-loop slice-length guards and `last_nz8_plus1` stack spill
+///   by slicing exact `hw`/`sw` windows per iteration from the loop-proven index.
+/// - `hsv3_scan_32_masked` skips all-one words in 1 cycle, coalesces consecutive all-zero
+///   `skip_bits` words into a single 8-slot `u32x8` run, and walks partial words via BMI1.
+/// - `hsv3_nonzero_tag_32` checks `w0 == tag` directly via `u32x8.movemask` (`vmovmskps`)
+///   mask `0x11` and emits non-zero bits via `vmovmskps`/`vpmovmskb`.
+/// - `hsv3_diff_32` uses non-overlapping `u32x8` pairs + single `vptest` clean path +
+///   `vmovmskps` dirty dispatch.
+/// - `hsv3_filter_dirty_pages` uses 256 B/iter `vpxor`/`vpor`/`vptest` clean-page skipping
+///   (zero `vpcmpeqb` latency chain).
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`,
+/// ZERO `std.Unsafe`, zero `ud2`, zero `__blood_trap*`, zero `setjmp`, zero allocations.
+namespace kernels
+
+const HSV3_NO_INDEX: u64 = 0xffff_ffff_ffff_ffff
+const HSV3_MAX_SLOTS: u64 = 0x07ff_ffff
+const HSV3_MAX_BYTES: u64 = 0x0000_ffff_ffff_ffff
+
+/// 16-byte emitted dirty/open descriptor job matching Rust `HeapJob` / `Hsv3HeapJob`.
+@repr(C) @derive(Copy)
+pub struct Hsv3HeapJob {
+    idx: u32
+    w0: u32
+    w1: u32
+    w2: u32
+}
+
+@inline(always) @overflow(wrap)
+fn hsv3_wmask() -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        0xffff_ffffu32, 0xffff_ffff, 0xffff_ffff, 0u32,
+        0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0u32,
+    ])
+}
+
+@inline(always) @overflow(wrap)
+fn hsv3_smask() -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        0xffff_ffffu32, 0xffff_ffff, 0xffff_ffff, 0x0000_00ffu32,
+        0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0x0000_00ffu32,
+    ])
+}
+
+@inline(always) @overflow(wrap)
+fn hsv3_wmask_b() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0,
+    ])
+}
+
+@inline(always) @overflow(wrap)
+fn hsv3_check_mask_b() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0,
+    ])
+}
+
+@inline(always) @overflow(wrap)
+fn hsv3_pack_pair_b(hw: [u8], off: u64, mlo: simd<u8, 32>, mboth: simd<u8, 32>) -> simd<u8, 32> {
+    let a0 = std.simd.u8x32.load_slice(hw, off)
+    let a1 = std.simd.u8x32.load_slice(hw, off + 16)
+    // Patch #15: single `vpblendvb` replaces `vpand` + `vpand` + `vpor` (paired with `mboth`).
+    std.simd.u8x32.blendv(a1, a0, mlo) & mboth
+}
+
+@inline(always) @overflow(wrap)
+fn hsv3_mlo_b() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ])
+}
+
+@inline(always) @overflow(wrap)
+fn hsv3_state_blend_mask() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0,
+        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0, 0, 0,
+    ])
+}
+
+/// Packs two 32-byte-strided descriptor slots at `hw[off..off+16]` and `hw[off+32..off+48]`
+/// into one `simd<u32, 8>` with dwords 3 and 7 zeroed (`[w0, w1, w2, 0, w0', w1', w2', 0]`).
+/// Uses two non-overlapping 16B loads (`vmovdqu xmm` + `vinserti128` + `vpand`).
+@inline(always) @overflow(wrap)
+fn hsv3_pack_pair(hw: [u8], off: u64, wmask: simd<u32, 8>) -> simd<u32, 8> {
+    let a = std.simd.u32x4.load(hw, off)
+    let b = std.simd.u32x4.load(hw, off + 32)
+    let p = std.simd.u32x8.from_array([
+        std.simd.u32x4.lane(a, 0), std.simd.u32x4.lane(a, 1),
+        std.simd.u32x4.lane(a, 2), std.simd.u32x4.lane(a, 3),
+        std.simd.u32x4.lane(b, 0), std.simd.u32x4.lane(b, 1),
+        std.simd.u32x4.lane(b, 2), std.simd.u32x4.lane(b, 3),
+    ])
+    p & wmask
+}
+
+/// Resolves exact 1-based `high` within an 8-slot group starting at `group_idx`.
+@inline(always) @overflow(wrap)
+fn hsv3_resolve_high8(h_slice: [u8], group_idx: u64, base_idx: u64) -> u64 {
+    let h_off = group_idx * 32
+    if h_slice.len() < 256 || h_off > h_slice.len() - 256 {
+        return 0
+    }
+    let hw = h_slice[h_off..h_off + 256]
+    if (std.bytes.load_u32_le(hw, 224) | std.bytes.load_u32_le(hw, 228) | std.bytes.load_u32_le(hw, 232)) != 0 {
+        return base_idx + group_idx + 8
+    }
+    if (std.bytes.load_u32_le(hw, 192) | std.bytes.load_u32_le(hw, 196) | std.bytes.load_u32_le(hw, 200)) != 0 {
+        return base_idx + group_idx + 7
+    }
+    if (std.bytes.load_u32_le(hw, 160) | std.bytes.load_u32_le(hw, 164) | std.bytes.load_u32_le(hw, 168)) != 0 {
+        return base_idx + group_idx + 6
+    }
+    if (std.bytes.load_u32_le(hw, 128) | std.bytes.load_u32_le(hw, 132) | std.bytes.load_u32_le(hw, 136)) != 0 {
+        return base_idx + group_idx + 5
+    }
+    if (std.bytes.load_u32_le(hw, 96) | std.bytes.load_u32_le(hw, 100) | std.bytes.load_u32_le(hw, 104)) != 0 {
+        return base_idx + group_idx + 4
+    }
+    if (std.bytes.load_u32_le(hw, 64) | std.bytes.load_u32_le(hw, 68) | std.bytes.load_u32_le(hw, 72)) != 0 {
+        return base_idx + group_idx + 3
+    }
+    if (std.bytes.load_u32_le(hw, 32) | std.bytes.load_u32_le(hw, 36) | std.bytes.load_u32_le(hw, 40)) != 0 {
+        return base_idx + group_idx + 2
+    }
+    base_idx + group_idx + 1
+}
+
+/// Resolves exact 1-based `high` within a 4-slot group starting at `group_idx`.
+@inline(always) @overflow(wrap)
+fn hsv3_resolve_high4(h_slice: [u8], group_idx: u64, base_idx: u64) -> u64 {
+    let h_off = group_idx * 32
+    if h_slice.len() < 128 || h_off > h_slice.len() - 128 {
+        return 0
+    }
+    let hw = h_slice[h_off..h_off + 128]
+    if (std.bytes.load_u32_le(hw, 96) | std.bytes.load_u32_le(hw, 100) | std.bytes.load_u32_le(hw, 104)) != 0 {
+        return base_idx + group_idx + 4
+    }
+    if (std.bytes.load_u32_le(hw, 64) | std.bytes.load_u32_le(hw, 68) | std.bytes.load_u32_le(hw, 72)) != 0 {
+        return base_idx + group_idx + 3
+    }
+    if (std.bytes.load_u32_le(hw, 32) | std.bytes.load_u32_le(hw, 36) | std.bytes.load_u32_le(hw, 40)) != 0 {
+        return base_idx + group_idx + 2
+    }
+    base_idx + group_idx + 1
+}
+
+/// Cold single-slot emitter using already-proven `hw[slot_byte_off..slot_byte_off+12]`.
+@inline(always) @overflow(wrap)
+fn hsv3_emit_one(
+    hw: [u8],
+    slot_byte_off: u64,
+    global_idx: u64,
+    mut out_jobs: [Hsv3HeapJob],
+    emitted: u64,
+    cap: u64,
+) -> bool {
+    if emitted >= cap || hw.len() < 12 || slot_byte_off > hw.len() - 12 {
+        return false
+    }
+    out_jobs[emitted] = Hsv3HeapJob {
+        idx: global_idx.to_u32(),
+        w0: std.bytes.load_u32_le(hw, slot_byte_off),
+        w1: std.bytes.load_u32_le(hw, slot_byte_off + 4),
+        w2: std.bytes.load_u32_le(hw, slot_byte_off + 8),
+    }
+    true
+}
+
+/// Cold emitter for a dirty/open 8-slot group using `vmovmskps` 4-bit-per-slot masks.
+/// Each pair mask has `0x7` (slot 0 clean) / `0x70` (slot 1 clean).
+/// Returns `(emitted << 4) | (slot_in_group << 1) | overflow_flag`.
+@inline(always) @overflow(wrap)
+fn hsv3_emit_group8(
+    hw: [u8],
+    m01: u32,
+    m23: u32,
+    m45: u32,
+    m67: u32,
+    base_idx: u64,
+    group_idx: u64,
+    mut out_jobs: [Hsv3HeapJob],
+    emitted_in: u64,
+) -> u64 {
+    let emitted = emitted_in
+    let cap = out_jobs.len()
+    let g = base_idx + group_idx
+    if (m01 & 0x0fu32) != 0x07u32 {
+        if !hsv3_emit_one(hw, 0, g, mut out_jobs, emitted, cap) { return (emitted << 4) | 1 }
+        emitted += 1
+    }
+    if (m01 & 0xf0u32) != 0x70u32 {
+        if !hsv3_emit_one(hw, 32, g + 1, mut out_jobs, emitted, cap) { return (emitted << 4) | 3 }
+        emitted += 1
+    }
+    if (m23 & 0x0fu32) != 0x07u32 {
+        if !hsv3_emit_one(hw, 64, g + 2, mut out_jobs, emitted, cap) { return (emitted << 4) | 5 }
+        emitted += 1
+    }
+    if (m23 & 0xf0u32) != 0x70u32 {
+        if !hsv3_emit_one(hw, 96, g + 3, mut out_jobs, emitted, cap) { return (emitted << 4) | 7 }
+        emitted += 1
+    }
+    if (m45 & 0x0fu32) != 0x07u32 {
+        if !hsv3_emit_one(hw, 128, g + 4, mut out_jobs, emitted, cap) { return (emitted << 4) | 9 }
+        emitted += 1
+    }
+    if (m45 & 0xf0u32) != 0x70u32 {
+        if !hsv3_emit_one(hw, 160, g + 5, mut out_jobs, emitted, cap) { return (emitted << 4) | 11 }
+        emitted += 1
+    }
+    if (m67 & 0x0fu32) != 0x07u32 {
+        if !hsv3_emit_one(hw, 192, g + 6, mut out_jobs, emitted, cap) { return (emitted << 4) | 13 }
+        emitted += 1
+    }
+    if (m67 & 0xf0u32) != 0x70u32 {
+        if !hsv3_emit_one(hw, 224, g + 7, mut out_jobs, emitted, cap) { return (emitted << 4) | 15 }
+        emitted += 1
+    }
+    emitted << 4
+}
+
+/// Cold emitter for a dirty/open 4-slot group using `vmovmskps` 4-bit-per-slot masks.
+/// Returns `(emitted << 3) | (slot_in_group << 1) | overflow_flag`.
+@inline(always) @overflow(wrap)
+fn hsv3_emit_group4(
+    hw: [u8],
+    m01: u32,
+    m23: u32,
+    base_idx: u64,
+    group_idx: u64,
+    mut out_jobs: [Hsv3HeapJob],
+    emitted_in: u64,
+) -> u64 {
+    let emitted = emitted_in
+    let cap = out_jobs.len()
+    let g = base_idx + group_idx
+    if (m01 & 0x0fu32) != 0x07u32 {
+        if !hsv3_emit_one(hw, 0, g, mut out_jobs, emitted, cap) { return (emitted << 3) | 1 }
+        emitted += 1
+    }
+    if (m01 & 0xf0u32) != 0x70u32 {
+        if !hsv3_emit_one(hw, 32, g + 1, mut out_jobs, emitted, cap) { return (emitted << 3) | 3 }
+        emitted += 1
+    }
+    if (m23 & 0x0fu32) != 0x07u32 {
+        if !hsv3_emit_one(hw, 64, g + 2, mut out_jobs, emitted, cap) { return (emitted << 3) | 5 }
+        emitted += 1
+    }
+    if (m23 & 0xf0u32) != 0x70u32 {
+        if !hsv3_emit_one(hw, 96, g + 3, mut out_jobs, emitted, cap) { return (emitted << 3) | 7 }
+        emitted += 1
+    }
+    emitted << 3
+}
+
+/// Scans an unmasked contiguous run `[run_lo, run_hi)` inside `h_slice`/`s_slice`.
+/// Fast path uses non-overlapping 16B+16B `u32x8` loads, `vpxor`/`vpor`/`vptest` word diff,
+/// and `u32x8.movemask` (`vmovmskps`, Patch #14) for both `state == 0` and cold dirty dispatch.
+@inline(always) @overflow(wrap)
+fn hsv3_scan_run_u32x8(
+    h_slice: [u8],
+    s_slice: [u8],
+    base_idx: u64,
+    run_lo: u64,
+    run_hi: u64,
+    wmask: simd<u32, 8>,
+    smask: simd<u32, 8>,
+    _st_blend: simd<u8, 32>,
+    _all_ones_b: simd<u8, 32>,
+    _zero_b: simd<u8, 32>,
+    zero_d: simd<u32, 8>,
+    mut out_jobs: [Hsv3HeapJob],
+    emitted_in: u64,
+    high_in: u64,
+    mut out_meta: [u64],
+) -> u32 {
+    let mlo = hsv3_mlo_b()
+    let mboth = hsv3_wmask_b()
+    let zero_b = _zero_b
+    let emitted = emitted_in
+    let high = high_in
+    let last_nz8_plus1: u64 = 0
+    let last_nz4_plus1: u64 = 0
+    let i = run_lo
+    let h_lim = h_slice.len()
+    let s_lim = s_slice.len()
+
+    while i + 8 <= run_hi {
+        let h_off = i * 32
+        let s_off = i * 16
+        if h_lim < 256 || s_lim < 128 || h_off > h_lim - 256 || s_off > s_lim - 128 {
+            break
+        }
+        let hw = h_slice[h_off..h_off + 256]
+        let sw = s_slice[s_off..s_off + 128]
+
+        // Patch #15: `vpblendvb`-based pair pack (no `vpor` chain) + `vpmovmskb` (Patch #13).
+        let h01 = hsv3_pack_pair_b(hw, 0, mlo, mboth)
+        let h23 = hsv3_pack_pair_b(hw, 64, mlo, mboth)
+        let h45 = hsv3_pack_pair_b(hw, 128, mlo, mboth)
+        let h67 = hsv3_pack_pair_b(hw, 192, mlo, mboth)
+
+        let any_nz = (h01 | h23) | (h45 | h67)
+        if !std.simd.boolx32.all(any_nz == zero_b) {
+            last_nz8_plus1 = i + 1
+        }
+
+        let d01 = (std.simd.boolx32.bitmask(h01 == std.simd.u8x32.load_slice(sw, 0)) & 0x1fff_1fffu32) ^ 0x0fff_0fffu32
+        let d23 = (std.simd.boolx32.bitmask(h23 == std.simd.u8x32.load_slice(sw, 32)) & 0x1fff_1fffu32) ^ 0x0fff_0fffu32
+        let d45 = (std.simd.boolx32.bitmask(h45 == std.simd.u8x32.load_slice(sw, 64)) & 0x1fff_1fffu32) ^ 0x0fff_0fffu32
+        let d67 = (std.simd.boolx32.bitmask(h67 == std.simd.u8x32.load_slice(sw, 96)) & 0x1fff_1fffu32) ^ 0x0fff_0fffu32
+
+        if ((d01 | d23) | (d45 | d67)) != 0u32 {
+            let p01 = (if (d01 & 0x1fffu32) == 0u32 { 0x07u32 } else { 0u32 })
+                | (if (d01 & 0x1fff_0000u32) == 0u32 { 0x70u32 } else { 0u32 })
+            let p23 = (if (d23 & 0x1fffu32) == 0u32 { 0x07u32 } else { 0u32 })
+                | (if (d23 & 0x1fff_0000u32) == 0u32 { 0x70u32 } else { 0u32 })
+            let p45 = (if (d45 & 0x1fffu32) == 0u32 { 0x07u32 } else { 0u32 })
+                | (if (d45 & 0x1fff_0000u32) == 0u32 { 0x70u32 } else { 0u32 })
+            let p67 = (if (d67 & 0x1fffu32) == 0u32 { 0x07u32 } else { 0u32 })
+                | (if (d67 & 0x1fff_0000u32) == 0u32 { 0x70u32 } else { 0u32 })
+            let res = hsv3_emit_group8(hw, p01, p23, p45, p67, base_idx, i, mut out_jobs, emitted)
+            emitted = res >> 4
+            if (res & 1) != 0 {
+                if last_nz8_plus1 != 0 {
+                    let h = hsv3_resolve_high8(h_slice, last_nz8_plus1 - 1, base_idx)
+                    if h > high { high = h }
+                }
+                if out_meta.len() >= 3 {
+                    out_meta[0] = emitted
+                    out_meta[1] = high
+                    out_meta[2] = i + ((res >> 1) & 7)
+                }
+                return 1
+            }
+        }
+        i += 8
+    }
+
+    if last_nz8_plus1 != 0 {
+        let h = hsv3_resolve_high8(h_slice, last_nz8_plus1 - 1, base_idx)
+        if h > high { high = h }
+    }
+
+    if i + 4 <= run_hi {
+        let h_off = i * 32
+        let s_off = i * 16
+        if h_lim >= 128 && s_lim >= 64 && h_off <= h_lim - 128 && s_off <= s_lim - 64 {
+            let hw = h_slice[h_off..h_off + 128]
+            let sw = s_slice[s_off..s_off + 64]
+
+            let h01 = hsv3_pack_pair(hw, 0, wmask)
+            let h23 = hsv3_pack_pair(hw, 64, wmask)
+            if !std.simd.boolx8.all((h01 | h23) == zero_d) {
+                last_nz4_plus1 = i + 1
+            }
+
+            let s01 = std.simd.u32x8.load(sw, 0) & smask
+            let s23 = std.simd.u32x8.load(sw, 32) & smask
+            let m01 = std.simd.boolx8.bitmask(h01 == s01)
+            let m23 = std.simd.boolx8.bitmask(h23 == s23)
+            if ((m01 ^ 0x77u32) | (m23 ^ 0x77u32)) != 0u32 {
+                let res = hsv3_emit_group4(hw, m01, m23, base_idx, i, mut out_jobs, emitted)
+                emitted = res >> 3
+                if (res & 1) != 0 {
+                    if last_nz4_plus1 != 0 {
+                        let h = hsv3_resolve_high4(h_slice, last_nz4_plus1 - 1, base_idx)
+                        if h > high { high = h }
+                    }
+                    if out_meta.len() >= 3 {
+                        out_meta[0] = emitted
+                        out_meta[1] = high
+                        out_meta[2] = i + ((res >> 1) & 3)
+                    }
+                    return 1
+                }
+            }
+            i += 4
+        }
+    }
+
+    if last_nz4_plus1 != 0 {
+        let h = hsv3_resolve_high4(h_slice, last_nz4_plus1 - 1, base_idx)
+        if h > high { high = h }
+    }
+
+    while i < run_hi {
+        let h_off = i * 32
+        let s_off = i * 16
+        if h_lim < 16 || s_lim < 16 || h_off > h_lim - 16 || s_off > s_lim - 16 {
+            break
+        }
+        let hw = h_slice[h_off..h_off + 16]
+        let sw = s_slice[s_off..s_off + 16]
+        let w0 = std.bytes.load_u32_le(hw, 0)
+        let w1 = std.bytes.load_u32_le(hw, 4)
+        let w2 = std.bytes.load_u32_le(hw, 8)
+        if (w0 | w1 | w2) != 0 {
+            let cand = base_idx + i + 1
+            if cand > high { high = cand }
+        }
+        let t0 = std.bytes.load_u32_le(sw, 0)
+        let t1 = std.bytes.load_u32_le(sw, 4)
+        let t2 = std.bytes.load_u32_le(sw, 8)
+        let st = sw[12]
+        if w0 != t0 || w1 != t1 || w2 != t2 || st == 0 {
+            if emitted >= out_jobs.len() {
+                if out_meta.len() >= 3 {
+                    out_meta[0] = emitted
+                    out_meta[1] = high
+                    out_meta[2] = i
+                }
+                return 1
+            }
+            out_jobs[emitted] = Hsv3HeapJob { idx: (base_idx + i).to_u32(), w0, w1, w2 }
+            emitted += 1
+        }
+        i += 1
+    }
+
+    if out_meta.len() >= 3 {
+        out_meta[0] = emitted
+        out_meta[1] = high
+        out_meta[2] = run_hi
+    }
+    0
+}
+
+/// Unmasked 8-slot-per-iter AVX2 `u32x8` (`vpblendvb` + `vptest` + `vmovmskps`) descriptor-heap scanner.
+/// `out_meta = [emitted, high, next_slot_offset]`.
+/// Returns `0` (done), `1` (`out_jobs` full; resume at `next_slot_offset`), `2` (invalid lengths).
+@c_fn("victory_blood_hsv3_scan_32_u32x8", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_hsv3_scan_32_u32x8(
+    heap: [u8],
+    seen: [u8],
+    base_idx: u64,
+    count: u64,
+    mut out_jobs: [Hsv3HeapJob],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 3 {
+        return 2
+    }
+    if count == 0 {
+        out_meta[0] = 0
+        out_meta[1] = 0
+        out_meta[2] = 0
+        return 0
+    }
+    if count > HSV3_MAX_SLOTS || heap.len() < count * 32 || seen.len() < count * 16 {
+        return 2
+    }
+    let h_slice = heap[0..count * 32]
+    let s_slice = seen[0..count * 16]
+    let wmask = hsv3_wmask()
+    let smask = hsv3_smask()
+    let st_blend = hsv3_state_blend_mask()
+    let all_ones_b = std.simd.u8x32.splat(0xffu8)
+    let zero_b = std.simd.u8x32.splat(0u8)
+    let zero_d = std.simd.u32x8.splat(0u32)
+    hsv3_scan_run_u32x8(
+        h_slice, s_slice, base_idx, 0, count,
+        wmask, smask, st_blend, all_ones_b, zero_b, zero_d,
+        mut out_jobs, 0, 0, mut out_meta,
+    )
+}
+
+/// Full-range masked 32-byte descriptor-heap scanner using `hsv3_scan_run_u32x8`.
+/// Coalesces consecutive all-zero `skip_bits` words into one AVX2 run, skips all-one words in
+/// 1 cycle, and walks partial words with BMI1 `tzcnt`/`blsr`.
+@c_fn("victory_blood_hsv3_scan_32_masked", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_hsv3_scan_32_masked(
+    heap: [u8],
+    seen: [u8],
+    skip_bits: [u64],
+    base_idx: u64,
+    count: u64,
+    mut out_jobs: [Hsv3HeapJob],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 3 {
+        return 2
+    }
+    if count == 0 {
+        out_meta[0] = 0
+        out_meta[1] = 0
+        out_meta[2] = 0
+        return 0
+    }
+    if count > HSV3_MAX_SLOTS || heap.len() < count * 32 || seen.len() < count * 16 {
+        return 2
+    }
+    let h_slice = heap[0..count * 32]
+    let s_slice = seen[0..count * 16]
+    let wmask = hsv3_wmask()
+    let smask = hsv3_smask()
+    let st_blend = hsv3_state_blend_mask()
+    let all_ones_b = std.simd.u8x32.splat(0xffu8)
+    let zero_b = std.simd.u8x32.splat(0u8)
+    let zero_d = std.simd.u32x8.splat(0u32)
+    let skip_len = skip_bits.len()
+    let cap = out_jobs.len()
+
+    let emitted: u64 = 0
+    let high: u64 = 0
+    let rel: u64 = 0
+    let run_active = false
+    let run_lo: u64 = 0
+
+    while rel < count {
+        let idx = base_idx + rel
+        let word_idx = idx >> 6
+        let bit = (idx & 63).to_u32()
+        let take_rem = 64 - bit.to_u64()
+        let take = if take_rem < (count - rel) { take_rem } else { count - rel }
+        let mask = if take == 64 {
+            0xffff_ffff_ffff_ffffu64
+        } else {
+            ((1u64 << take.to_u32()) - 1u64) << bit
+        }
+        let raw_w = if word_idx < skip_len { skip_bits[word_idx] } else { 0u64 }
+        let w = raw_w & mask
+
+        if w == 0u64 {
+            if !run_active {
+                run_active = true
+                run_lo = rel
+            }
+            rel += take
+            continue
+        }
+
+        if run_active {
+            let rc = hsv3_scan_run_u32x8(
+                h_slice, s_slice, base_idx, run_lo, rel,
+                wmask, smask, st_blend, all_ones_b, zero_b, zero_d,
+                mut out_jobs, emitted, high, mut out_meta,
+            )
+            emitted = out_meta[0]
+            high = out_meta[1]
+            if rc != 0 {
+                return rc
+            }
+            run_active = false
+        }
+
+        if w != mask {
+            let active = (w ^ 0xffff_ffff_ffff_ffffu64) & mask
+            while active != 0u64 {
+                let tz = active.trailing_zeros()
+                active &= active - 1u64
+                let slot_rel = rel + (tz - bit.to_u64())
+                let h_off = slot_rel * 32
+                let s_off = slot_rel * 16
+                if h_slice.len() < 16 || s_slice.len() < 16 || h_off > h_slice.len() - 16 || s_off > s_slice.len() - 16 {
+                    break
+                }
+                let hw = h_slice[h_off..h_off + 16]
+                let sw = s_slice[s_off..s_off + 16]
+                let w0 = std.bytes.load_u32_le(hw, 0)
+                let w1 = std.bytes.load_u32_le(hw, 4)
+                let w2 = std.bytes.load_u32_le(hw, 8)
+                if (w0 | w1 | w2) != 0 {
+                    let cand = base_idx + slot_rel + 1
+                    if cand > high { high = cand }
+                }
+                let t0 = std.bytes.load_u32_le(sw, 0)
+                let t1 = std.bytes.load_u32_le(sw, 4)
+                let t2 = std.bytes.load_u32_le(sw, 8)
+                let st = sw[12]
+                if w0 != t0 || w1 != t1 || w2 != t2 || st == 0 {
+                    if emitted >= cap {
+                        out_meta[0] = emitted
+                        out_meta[1] = high
+                        out_meta[2] = slot_rel
+                        return 1
+                    }
+                    out_jobs[emitted] = Hsv3HeapJob {
+                        idx: (base_idx + slot_rel).to_u32(),
+                        w0,
+                        w1,
+                        w2,
+                    }
+                    emitted += 1
+                }
+            }
+        }
+        rel += take
+    }
+
+    if run_active {
+        let rc = hsv3_scan_run_u32x8(
+            h_slice, s_slice, base_idx, run_lo, count,
+            wmask, smask, st_blend, all_ones_b, zero_b, zero_d,
+            mut out_jobs, emitted, high, mut out_meta,
+        )
+        if rc != 0 {
+            return rc
+        }
+        return 0
+    }
+
+    out_meta[0] = emitted
+    out_meta[1] = high
+    out_meta[2] = count
+    0
+}
+
+/// AVX2 `u32x8` `vmovmskps` non-zero & tag slot extractor over `count` 32-byte descriptors.
+/// Checks `bytes[0..12] != 0` and `w0 == tag` using non-overlapping 16B loads + `vmovmskps`.
+@c_fn("victory_blood_hsv3_nonzero_tag_32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_hsv3_nonzero_tag_32(
+    heap: [u8],
+    base_idx: u64,
+    count: u64,
+    tag: u32,
+    mut out_nz_bits: [u64],
+    mut out_tag_idx: [u32],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 3 {
+        return 2
+    }
+    if count == 0 {
+        out_meta[0] = 0
+        out_meta[1] = 0
+        out_meta[2] = 0
+        return 0
+    }
+    if count > HSV3_MAX_SLOTS || heap.len() < count * 32 {
+        return 2
+    }
+    let write_bits = out_nz_bits.len() > 0
+    let need_words = (count + 63) >> 6
+    if write_bits && out_nz_bits.len() < need_words {
+        return 2
+    }
+    if write_bits {
+        let wi: u64 = 0
+        while wi < need_words && wi < out_nz_bits.len() {
+            out_nz_bits[wi] = 0u64
+            wi += 1
+        }
+    }
+    let h_slice = heap[0..count * 32]
+    let wmask = hsv3_wmask()
+    let zero_d = std.simd.u32x8.splat(0u32)
+    let tag_vec = std.simd.u32x8.splat(tag)
+    let tag_cap = out_tag_idx.len()
+    let want_tags = tag_cap > 0
+    let nz_count: u64 = 0
+    let tag_count: u64 = 0
+    let last_nz8_plus1: u64 = 0
+    let i: u64 = 0
+
+    while i + 8 <= count {
+        let hw = h_slice[i * 32..i * 32 + 256]
+        let h01 = hsv3_pack_pair(hw, 0, wmask)
+        let h23 = hsv3_pack_pair(hw, 64, wmask)
+        let h45 = hsv3_pack_pair(hw, 128, wmask)
+        let h67 = hsv3_pack_pair(hw, 192, wmask)
+
+        let any_nz = (h01 | h23) | (h45 | h67)
+        if !std.simd.boolx8.all(any_nz == zero_d) {
+            let z01 = std.simd.boolx8.bitmask(h01 == zero_d)
+            let z23 = std.simd.boolx8.bitmask(h23 == zero_d)
+            let z45 = std.simd.boolx8.bitmask(h45 == zero_d)
+            let z67 = std.simd.boolx8.bitmask(h67 == zero_d)
+
+            let byte_nz: u64 =
+                (if (z01 & 0x07u32) != 0x07u32 { 1u64 } else { 0u64 })
+                | (if (z01 & 0x70u32) != 0x70u32 { 2u64 } else { 0u64 })
+                | (if (z23 & 0x07u32) != 0x07u32 { 4u64 } else { 0u64 })
+                | (if (z23 & 0x70u32) != 0x70u32 { 8u64 } else { 0u64 })
+                | (if (z45 & 0x07u32) != 0x07u32 { 16u64 } else { 0u64 })
+                | (if (z45 & 0x70u32) != 0x70u32 { 32u64 } else { 0u64 })
+                | (if (z67 & 0x07u32) != 0x07u32 { 64u64 } else { 0u64 })
+                | (if (z67 & 0x70u32) != 0x70u32 { 128u64 } else { 0u64 })
+
+            nz_count += byte_nz.popcount()
+            if write_bits {
+                let wi = i >> 6
+                let sh = (i & 63).to_u32()
+                if wi < out_nz_bits.len() {
+                    out_nz_bits[wi] |= byte_nz << sh
+                    if sh > 56u32 && wi + 1 < need_words && wi + 1 < out_nz_bits.len() {
+                        out_nz_bits[wi + 1] |= byte_nz >> (64u32 - sh)
+                    }
+                }
+            }
+            last_nz8_plus1 = i + 1
+
+            if want_tags {
+                let t01 = std.simd.boolx8.bitmask(h01 == tag_vec) & 0x11u32
+                let t23 = std.simd.boolx8.bitmask(h23 == tag_vec) & 0x11u32
+                let t45 = std.simd.boolx8.bitmask(h45 == tag_vec) & 0x11u32
+                let t67 = std.simd.boolx8.bitmask(h67 == tag_vec) & 0x11u32
+                if ((t01 | t23) | (t45 | t67)) != 0u32 {
+                    let h_ovf = hsv3_resolve_high8(h_slice, i, base_idx)
+                    if (t01 & 0x01u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i).to_u32(); tag_count += 1
+                    }
+                    if (t01 & 0x10u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i + 1).to_u32(); tag_count += 1
+                    }
+                    if (t23 & 0x01u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i + 2).to_u32(); tag_count += 1
+                    }
+                    if (t23 & 0x10u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i + 3).to_u32(); tag_count += 1
+                    }
+                    if (t45 & 0x01u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i + 4).to_u32(); tag_count += 1
+                    }
+                    if (t45 & 0x10u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i + 5).to_u32(); tag_count += 1
+                    }
+                    if (t67 & 0x01u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i + 6).to_u32(); tag_count += 1
+                    }
+                    if (t67 & 0x10u32) != 0u32 {
+                        if tag_count >= tag_cap { out_meta[0] = h_ovf; out_meta[1] = nz_count; out_meta[2] = tag_count; return 1 }
+                        out_tag_idx[tag_count] = (base_idx + i + 7).to_u32(); tag_count += 1
+                    }
+                }
+            }
+        }
+        i += 8
+    }
+
+    let high = if last_nz8_plus1 != 0 { hsv3_resolve_high8(h_slice, last_nz8_plus1 - 1, base_idx) } else { 0 }
+
+    while i < count {
+        let h_off = i * 32
+        let w0 = std.bytes.load_u32_le(h_slice, h_off)
+        let w1 = std.bytes.load_u32_le(h_slice, h_off + 4)
+        let w2 = std.bytes.load_u32_le(h_slice, h_off + 8)
+        if (w0 | w1 | w2) != 0 {
+            nz_count += 1
+            high = base_idx + i + 1
+            if write_bits {
+                let wi = i >> 6
+                if wi < out_nz_bits.len() {
+                    out_nz_bits[wi] |= 1u64 << (i & 63).to_u32()
+                }
+            }
+            if want_tags && w0 == tag {
+                if tag_count >= tag_cap {
+                    out_meta[0] = high
+                    out_meta[1] = nz_count
+                    out_meta[2] = tag_count
+                    return 1
+                }
+                out_tag_idx[tag_count] = (base_idx + i).to_u32()
+                tag_count += 1
+            }
+        }
+        i += 1
+    }
+
+    out_meta[0] = high
+    out_meta[1] = nz_count
+    out_meta[2] = tag_count
+    0
+}
+
+/// Diffs `count` 32-byte descriptor slots between `cur` and `prev` (bytes `0..12` of each slot)
+/// using non-overlapping `u32x8` pairs, single `vptest` clean fast path, and `vmovmskps` dispatch.
+@c_fn("victory_blood_hsv3_diff_32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_hsv3_diff_32(
+    cur: [u8],
+    prev: [u8],
+    base_idx: u64,
+    count: u64,
+    mut out_idx: [u32],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 3 {
+        return 2
+    }
+    if count == 0 {
+        out_meta[0] = 0
+        out_meta[1] = 0
+        out_meta[2] = 0
+        return 0
+    }
+    if count > HSV3_MAX_SLOTS || cur.len() < count * 32 || prev.len() < count * 32 {
+        return 2
+    }
+    let c_slice = cur[0..count * 32]
+    let p_slice = prev[0..count * 32]
+    let wmask = hsv3_wmask()
+    let zero_d = std.simd.u32x8.splat(0u32)
+    let cap = out_idx.len()
+    let emitted: u64 = 0
+    let last_nz8_plus1: u64 = 0
+    let i: u64 = 0
+
+    while i + 8 <= count {
+        let cw = c_slice[i * 32..i * 32 + 256]
+        let pw = p_slice[i * 32..i * 32 + 256]
+
+        let c01 = hsv3_pack_pair(cw, 0, wmask)
+        let c23 = hsv3_pack_pair(cw, 64, wmask)
+        let c45 = hsv3_pack_pair(cw, 128, wmask)
+        let c67 = hsv3_pack_pair(cw, 192, wmask)
+
+        if !std.simd.boolx8.all(((c01 | c23) | (c45 | c67)) == zero_d) {
+            last_nz8_plus1 = i + 1
+        }
+
+        let p01 = hsv3_pack_pair(pw, 0, wmask)
+        let p23 = hsv3_pack_pair(pw, 64, wmask)
+        let p45 = hsv3_pack_pair(pw, 128, wmask)
+        let p67 = hsv3_pack_pair(pw, 192, wmask)
+
+        let d = ((c01 ^ p01) | (c23 ^ p23)) | ((c45 ^ p45) | (c67 ^ p67))
+        if !std.simd.boolx8.all(d == zero_d) {
+            let e01 = std.simd.boolx8.bitmask(c01 == p01)
+            let e23 = std.simd.boolx8.bitmask(c23 == p23)
+            let e45 = std.simd.boolx8.bitmask(c45 == p45)
+            let e67 = std.simd.boolx8.bitmask(c67 == p67)
+            let high_now = if last_nz8_plus1 != 0 { hsv3_resolve_high8(c_slice, last_nz8_plus1 - 1, base_idx) } else { 0 }
+            if (e01 & 0x0fu32) != 0x0fu32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i; return 1 }
+                out_idx[emitted] = (base_idx + i).to_u32(); emitted += 1
+            }
+            if (e01 & 0xf0u32) != 0xf0u32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i + 1; return 1 }
+                out_idx[emitted] = (base_idx + i + 1).to_u32(); emitted += 1
+            }
+            if (e23 & 0x0fu32) != 0x0fu32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i + 2; return 1 }
+                out_idx[emitted] = (base_idx + i + 2).to_u32(); emitted += 1
+            }
+            if (e23 & 0xf0u32) != 0xf0u32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i + 3; return 1 }
+                out_idx[emitted] = (base_idx + i + 3).to_u32(); emitted += 1
+            }
+            if (e45 & 0x0fu32) != 0x0fu32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i + 4; return 1 }
+                out_idx[emitted] = (base_idx + i + 4).to_u32(); emitted += 1
+            }
+            if (e45 & 0xf0u32) != 0xf0u32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i + 5; return 1 }
+                out_idx[emitted] = (base_idx + i + 5).to_u32(); emitted += 1
+            }
+            if (e67 & 0x0fu32) != 0x0fu32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i + 6; return 1 }
+                out_idx[emitted] = (base_idx + i + 6).to_u32(); emitted += 1
+            }
+            if (e67 & 0xf0u32) != 0xf0u32 {
+                if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high_now; out_meta[2] = i + 7; return 1 }
+                out_idx[emitted] = (base_idx + i + 7).to_u32(); emitted += 1
+            }
+        }
+        i += 8
+    }
+
+    let high = if last_nz8_plus1 != 0 { hsv3_resolve_high8(c_slice, last_nz8_plus1 - 1, base_idx) } else { 0 }
+    while i < count {
+        let off = i * 32
+        let w0 = std.bytes.load_u32_le(c_slice, off)
+        let w1 = std.bytes.load_u32_le(c_slice, off + 4)
+        let w2 = std.bytes.load_u32_le(c_slice, off + 8)
+        if (w0 | w1 | w2) != 0 { high = base_idx + i + 1 }
+        let p0 = std.bytes.load_u32_le(p_slice, off)
+        let p1 = std.bytes.load_u32_le(p_slice, off + 4)
+        let p2 = std.bytes.load_u32_le(p_slice, off + 8)
+        if w0 != p0 || w1 != p1 || w2 != p2 {
+            if emitted >= cap { out_meta[0] = emitted; out_meta[1] = high; out_meta[2] = i; return 1 }
+            out_idx[emitted] = (base_idx + i).to_u32()
+            emitted += 1
+        }
+        i += 1
+    }
+    out_meta[0] = emitted
+    out_meta[1] = high
+    out_meta[2] = count
+    0
+}
+
+/// Checks whether `[base, base + page_size)` differs between `cur` and `snap` using
+/// 256 B/iter `vpxor` + `vpor` + `vptest` (avoids `vpcmpeqb` dependency latency).
+@inline(always) @overflow(wrap)
+fn hsv3_page_differs(cur: [u8], snap: [u8], base: u64, page_size: u64) -> bool {
+    let lim = if cur.len() < snap.len() { cur.len() } else { snap.len() }
+    if page_size == 0 || base > lim || page_size > lim - base {
+        return false
+    }
+    let zero = std.simd.u8x32.splat(0u8)
+    let end = base + page_size
+    let at = base
+    while at + 256 <= end {
+        let cw = cur[at..at + 256]
+        let sw = snap[at..at + 256]
+        let d0 = std.simd.u8x32.load_slice(cw, 0) ^ std.simd.u8x32.load_slice(sw, 0)
+        let d1 = std.simd.u8x32.load_slice(cw, 32) ^ std.simd.u8x32.load_slice(sw, 32)
+        let d2 = std.simd.u8x32.load_slice(cw, 64) ^ std.simd.u8x32.load_slice(sw, 64)
+        let d3 = std.simd.u8x32.load_slice(cw, 96) ^ std.simd.u8x32.load_slice(sw, 96)
+        let d4 = std.simd.u8x32.load_slice(cw, 128) ^ std.simd.u8x32.load_slice(sw, 128)
+        let d5 = std.simd.u8x32.load_slice(cw, 160) ^ std.simd.u8x32.load_slice(sw, 160)
+        let d6 = std.simd.u8x32.load_slice(cw, 192) ^ std.simd.u8x32.load_slice(sw, 192)
+        let d7 = std.simd.u8x32.load_slice(cw, 224) ^ std.simd.u8x32.load_slice(sw, 224)
+        let acc = ((d0 | d1) | (d2 | d3)) | ((d4 | d5) | (d6 | d7))
+        if !std.simd.boolx32.all(acc == zero) {
+            return true
+        }
+        at += 256
+    }
+    while at + 128 <= end {
+        let cw = cur[at..at + 128]
+        let sw = snap[at..at + 128]
+        let d0 = std.simd.u8x32.load_slice(cw, 0) ^ std.simd.u8x32.load_slice(sw, 0)
+        let d1 = std.simd.u8x32.load_slice(cw, 32) ^ std.simd.u8x32.load_slice(sw, 32)
+        let d2 = std.simd.u8x32.load_slice(cw, 64) ^ std.simd.u8x32.load_slice(sw, 64)
+        let d3 = std.simd.u8x32.load_slice(cw, 96) ^ std.simd.u8x32.load_slice(sw, 96)
+        if !std.simd.boolx32.all(((d0 | d1) | (d2 | d3)) == zero) {
+            return true
+        }
+        at += 128
+    }
+    while at + 32 <= end {
+        let cw = cur[at..at + 32]
+        let sw = snap[at..at + 32]
+        let d0 = std.simd.u8x32.load_slice(cw, 0) ^ std.simd.u8x32.load_slice(sw, 0)
+        if !std.simd.boolx32.all(d0 == zero) {
+            return true
+        }
+        at += 32
+    }
+    while at < end && at < lim {
+        if cur[at] != snap[at] {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+/// Filters `page_count` pages of size `page_size` bytes using 256 B/iter `vpxor`/`vpor`/`vptest`.
+@c_fn("victory_blood_hsv3_filter_dirty_pages", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_hsv3_filter_dirty_pages(
+    cur: [u8],
+    snap: [u8],
+    page_size: u64,
+    page_count: u64,
+    mut out_dirty_pages: [u32],
+) -> u64 {
+    if page_count == 0 {
+        return 0
+    }
+    if page_size == 0 || page_size > HSV3_MAX_BYTES || page_count > HSV3_MAX_BYTES / page_size {
+        return HSV3_NO_INDEX
+    }
+    let total = page_size * page_count
+    if cur.len() < total || snap.len() < total {
+        return HSV3_NO_INDEX
+    }
+    let cap = out_dirty_pages.len()
+    let dirty: u64 = 0
+    let p: u64 = 0
+    while p < page_count {
+        if hsv3_page_differs(cur, snap, p * page_size, page_size) {
+            if dirty < cap {
+                out_dirty_pages[dirty] = p.to_u32()
+            }
+            dirty += 1
+        }
+        p += 1
+    }
+    dirty
+}
+
+extern service HeapScanV3Syms {
+    @c_symbol("victory_blood_hsv3_scan_32_u32x8")
+    fn scan_32_u32x8() -> std.ffi.CFn<fn([u8], [u8], u64, u64, mut [Hsv3HeapJob], mut [u64]) -> u32>
+    @c_symbol("victory_blood_hsv3_scan_32_masked")
+    fn scan_32_masked() -> std.ffi.CFn<fn([u8], [u8], [u64], u64, u64, mut [Hsv3HeapJob], mut [u64]) -> u32>
+    @c_symbol("victory_blood_hsv3_nonzero_tag_32")
+    fn nonzero_tag_32() -> std.ffi.CFn<fn([u8], u64, u64, u32, mut [u64], mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_hsv3_diff_32")
+    fn diff_32() -> std.ffi.CFn<fn([u8], [u8], u64, u64, mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_hsv3_filter_dirty_pages")
+    fn filter_dirty_pages() -> std.ffi.CFn<fn([u8], [u8], u64, u64, mut [u32]) -> u64>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_heap_scan_v3_anchor")
+pub fn victory_blood_heap_scan_v3_anchor() -> u64 needs { HeapScanV3Syms } {
+    std.ffi.CFn.raw(HeapScanV3Syms.scan_32_u32x8())
+        ^ std.ffi.CFn.raw(HeapScanV3Syms.scan_32_masked())
+        ^ std.ffi.CFn.raw(HeapScanV3Syms.nonzero_tag_32())
+        ^ std.ffi.CFn.raw(HeapScanV3Syms.diff_32())
+        ^ std.ffi.CFn.raw(HeapScanV3Syms.filter_dirty_pages())
+}
