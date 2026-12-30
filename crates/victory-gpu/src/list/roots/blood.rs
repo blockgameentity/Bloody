@@ -46,6 +46,45 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
+/// Whether the Blood `root_args_v2` AVX2+P13-16 kernels & lock-free root paths are enabled
+/// (default ON when supported; `VICTORY_BLOOD_ROOT_ARGS_V2=0|off|false` disables).
+#[inline]
+pub(crate) fn v2_enabled() -> bool {
+    victory_blood::root_args_v2::enabled()
+}
+
+/// Exact 64-slot `[Root; 64]` dirty-diff returning the bitmask of changed slots (`0` = identical).
+#[allow(dead_code)]
+#[inline]
+pub(super) fn diff_mask_64(prev: &[Root; SLOTS], cur: &[Root; SLOTS]) -> u64 {
+    if v2_enabled() {
+        // SAFETY: `Root` is `#[repr(C, u64)]` (16 B, 1024 B total); size/align/SLOTS asserted above.
+        return unsafe {
+            victory_blood::root_args_v2::diff_mask_64_raw(
+                prev.as_ptr().cast::<u64>(),
+                cur.as_ptr().cast::<u64>(),
+            )
+        };
+    }
+    let mut m = 0u64;
+    for slot in 0..SLOTS {
+        if prev[slot] != cur[slot] {
+            m |= 1u64 << slot;
+        }
+    }
+    m
+}
+
+/// Fast AVX2 64-slot root-arg hash over `[Root; 64]` (1024 B).
+#[allow(dead_code)]
+#[inline]
+pub(super) fn hash_64(roots: &[Root; SLOTS]) -> u64 {
+    // SAFETY: `Root` is `#[repr(C, u64)]` (16 B * 64 = 1024 B).
+    let bytes: &[u8; victory_blood::root_args_v2::RA2_ROOT_BYTES] =
+        unsafe { &*roots.as_ptr().cast() };
+    victory_blood::root_args_v2::hash_64(bytes)
+}
+
 /// AVX2 64-slot `Root::Address` discriminant scan via Blood.
 #[inline]
 pub(super) fn address_mask(roots: &[Root; SLOTS]) -> u64 {

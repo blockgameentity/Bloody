@@ -53,8 +53,15 @@ thread_local! {
     static LAST_EXCLUDED_PAGE: Cell<u64> = const { Cell::new(u64::MAX) };
     /// Heap-boxed active graphics list cache (keeps `PT_TLS` at 8 bytes).
     static ACTIVE_GFX: RefCell<Option<Box<ActiveList>>> = const { RefCell::new(None) };
+    /// Heap-boxed active compute list cache (`VICTORY_BLOOD_ROOT_ARGS_V2`, keeps `PT_TLS` at 8 bytes).
+    static ACTIVE_CMP: RefCell<Option<Box<ActiveList>>> = const { RefCell::new(None) };
     /// Heap-boxed direct-mapped stamp hit cache (keeps `PT_TLS` at 8 bytes).
     static STAMP_HITS: RefCell<Option<StampTable>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn fast_on() -> bool {
+    super::fast_v3::enabled() || super::blood::v2_enabled()
 }
 
 /// Fast 1-entry intra-64KiB-granule exclude hit for `exclude_table_if_needed`.
@@ -77,16 +84,22 @@ pub(super) fn note_exclude_page(address: u64) {
     }
 }
 
-/// Returns `true` if `set_for(id, false, at, root, is_real_table)` is guaranteed to be a no-op
+/// Returns `true` if `set_for(id, w != 0, at, root, is_real_table)` is guaranteed to be a no-op
 /// on `ListRoots` (caller still calls `store::set_last` and stamps tables as needed).
 #[inline]
 pub(super) fn try_dup_hit(id: usize, w: usize, at: usize, root: Root, is_real_table: bool) -> bool {
-    if w != 0 || at >= SLOTS || !super::fast_v3::enabled() {
+    let v2 = super::blood::v2_enabled();
+    let v3 = super::fast_v3::enabled();
+    if at >= SLOTS || !(v3 || v2) || (w != 0 && !v2) {
+        return false;
+    }
+    if is_real_table && !crate::list::table_shared::enabled() {
         return false;
     }
     let bit = 1u64 << at;
     let is_addr = !matches!(root, Root::None);
-    ACTIVE_GFX.with(|cell| {
+    let tls = if w == 0 { &ACTIVE_GFX } else { &ACTIVE_CMP };
+    tls.with(|cell| {
         let borrow = cell.borrow();
         let Some(active) = borrow.as_ref() else {
             return false;
@@ -100,14 +113,21 @@ pub(super) fn try_dup_hit(id: usize, w: usize, at: usize, root: Root, is_real_ta
         {
             return false;
         }
-        // If `reset_list`/`clear_list`/`set_root_signature`/`clear_kind` ran on any thread,
-        // `meta` has its offset cleared (and `reset_list` swaps in a new `Arc` when shared).
-        active.meta.offset(0).is_some()
+        if active.meta.offset(w).is_none() {
+            return false;
+        }
+        if w == 1 {
+            use std::sync::atomic::Ordering::Acquire;
+            if active.meta.owes_tables.load(Acquire) || active.meta.compute_dead.load(Acquire) {
+                return false;
+            }
+        }
+        true
     })
 }
 
-/// Updates the TLS active graphics slot cache after `set_for` holds `ListRoots`.
-/// Only caches a slot when `meta.offset(0).is_some()` so subsequent hits can validate liveness.
+/// Updates the TLS active list slot cache after `set_for` holds `ListRoots`.
+/// Only caches a slot when `meta.offset(w).is_some()` so subsequent hits can validate liveness.
 #[inline]
 pub(super) fn remember_slot(
     id: usize,
@@ -117,15 +137,18 @@ pub(super) fn remember_slot(
     is_real_table: bool,
     meta: &Arc<ListMeta>,
 ) {
-    if w != 0 || at >= SLOTS || !super::fast_v3::enabled() {
+    let v2 = super::blood::v2_enabled();
+    let v3 = super::fast_v3::enabled();
+    if at >= SLOTS || !(v3 || v2) || (w != 0 && !v2) {
         return;
     }
-    if meta.offset(0).is_none() {
+    if meta.offset(w).is_none() {
         return;
     }
     let bit = 1u64 << at;
     let is_addr = !matches!(root, Root::None);
-    ACTIVE_GFX.with(|cell| {
+    let tls = if w == 0 { &ACTIVE_GFX } else { &ACTIVE_CMP };
+    tls.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let active = match borrow.as_mut() {
             Some(a) if a.id == id && Arc::ptr_eq(&a.meta, meta) => a,
@@ -167,11 +190,12 @@ pub(super) fn remember_slot(
 /// Clears one cached slot after `set_constants_for` mutates it.
 #[inline]
 pub(super) fn clear_slot(id: usize, w: usize, at: usize) {
-    if w != 0 || at >= SLOTS || !super::fast_v3::enabled() {
+    if at >= SLOTS || !fast_on() {
         return;
     }
     let bit = 1u64 << at;
-    ACTIVE_GFX.with(|cell| {
+    let tls = if w == 0 { &ACTIVE_GFX } else { &ACTIVE_CMP };
+    tls.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(active) = borrow.as_mut()
             && active.id == id
@@ -181,26 +205,28 @@ pub(super) fn clear_slot(id: usize, w: usize, at: usize) {
     });
 }
 
-/// Drops the TLS active graphics cache if it names `id` (called on reset/clear/root-sig).
+/// Drops the TLS active caches if they name `id` (called on reset/clear/root-sig).
 #[inline]
 pub(crate) fn invalidate_list(id: usize) {
-    if !super::fast_v3::enabled() {
+    if !fast_on() {
         return;
     }
-    ACTIVE_GFX.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        if let Some(active) = borrow.as_ref()
-            && active.id == id
-        {
-            *borrow = None;
-        }
-    });
+    for tls in [&ACTIVE_GFX, &ACTIVE_CMP] {
+        tls.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if let Some(active) = borrow.as_ref()
+                && active.id == id
+            {
+                *borrow = None;
+            }
+        });
+    }
 }
 
 /// Clears the TLS stamp hit cache (called on barrier/sync/copy invalidations & tile refreshes).
 #[inline]
 pub(super) fn invalidate_tables() {
-    if !super::fast_v3::enabled() {
+    if !fast_on() {
         return;
     }
     STAMP_HITS.with(|cell| {
@@ -217,12 +243,12 @@ fn stamp_slot(address: u64) -> usize {
 }
 
 /// Fast path for `owed::stamp(address)` when `table_shared && !deferred` and
-/// `VICTORY_RECORD_FAST_V3=1` (inline stamping mode only; defers/traces fall through).
+/// `VICTORY_RECORD_FAST_V3=1` or `VICTORY_BLOOD_ROOT_ARGS_V2` is enabled (inline stamping only).
 #[inline]
 pub(super) fn ensure_table_stamped(address: u64) {
-    use crate::list::{stamp_defer, stamp_late, table_fill, table_shared};
+    use crate::list::{stamp_defer, stamp_late, table_fill};
 
-    if !super::fast_v3::enabled()
+    if !fast_on()
         || stamp_late::enabled()
         || stamp_defer::enabled()
         || crate::desc_trace::enabled()
@@ -290,5 +316,6 @@ pub(super) fn ensure_table_stamped_with(address: u64, fg: u64) {
 pub(super) fn clear_for_test() {
     LAST_EXCLUDED_PAGE.with(|c| c.set(u64::MAX));
     ACTIVE_GFX.with(|c| *c.borrow_mut() = None);
+    ACTIVE_CMP.with(|c| *c.borrow_mut() = None);
     STAMP_HITS.with(|c| *c.borrow_mut() = None);
 }

@@ -71,6 +71,8 @@ pub(in crate::list) struct ListMeta {
     pub(in crate::list) root_ver: AtomicU64,
     pub(in crate::list) const_ver: AtomicU64,
     pub(in crate::list) compute_ready: std::sync::atomic::AtomicBool,
+    /// Mirrors `ListRoots::compute_dead` so `set_fast` can dup-hit compute slots lock-free.
+    pub(super) compute_dead: std::sync::atomic::AtomicBool,
     reset_flag: std::sync::atomic::AtomicBool,
 }
 
@@ -89,6 +91,7 @@ impl ListMeta {
             root_ver: AtomicU64::new(0),
             const_ver: AtomicU64::new(0),
             compute_ready: std::sync::atomic::AtomicBool::new(false),
+            compute_dead: std::sync::atomic::AtomicBool::new(false),
             reset_flag: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -138,6 +141,7 @@ impl ListMeta {
         self.offsets[0].store(0, Ordering::Relaxed);
         self.offsets[1].store(0, Ordering::Relaxed);
         self.owes_tables.store(false, Ordering::Release);
+        self.compute_dead.store(false, Ordering::Release);
         self.heap_dev[0].store(0, Ordering::Relaxed);
         self.heap_dev[1].store(0, Ordering::Relaxed);
         self.history.clear();

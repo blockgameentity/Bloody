@@ -190,7 +190,10 @@ pub(crate) fn set_for(
                 }
                 // A compute table set while the bind point binds nothing is owed, not stamped (`owed`).
                 deferred = owed::note_set(entry, w, at, table_shared);
-                if w == 0 && super::fast_v3::enabled() && entry.meta.offset(0).is_some() {
+                if (w == 0 || (w == 1 && !entry.compute_dead && entry.owed == 0))
+                    && (super::fast_v3::enabled() || super::blood::v2_enabled())
+                    && entry.meta.offset(w).is_some()
+                {
                     super::set_fast::remember_slot(id, w, at, root, is_real_table, &entry.meta);
                 }
             }
@@ -313,6 +316,7 @@ pub(crate) fn invalidate_tables_for(list: crate::list::This) {
 pub(crate) fn refresh_compute_roots(list: crate::list::This) {
     super::set_fast::invalidate_tables();
     let id = list as usize;
+    super::set_fast::invalidate_list(id);
     let mut tables = smallvec::SmallVec::<[u64; 8]>::new();
     with_list(id, |lists| {
         let Some(entry) = lists.get_mut(&id) else {

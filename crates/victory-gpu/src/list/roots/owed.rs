@@ -129,8 +129,10 @@ pub(crate) fn set_compute_state(list: crate::object::This, dead: bool) {
             let entry = lists.entry(id).or_default();
             entry.pristine = false;
             entry.compute_dead = true;
+            entry.meta.compute_dead.store(true, std::sync::atomic::Ordering::Release);
         } else if let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) {
             entry.compute_dead = false;
+            entry.meta.compute_dead.store(false, std::sync::atomic::Ordering::Release);
         }
     });
 }

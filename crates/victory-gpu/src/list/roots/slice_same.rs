@@ -59,7 +59,8 @@ impl Last {
             && words.len() >= 16
             && std::mem::size_of::<(u32, u64)>() == 16
             && std::mem::align_of::<(u32, u64)>() == 8
-            && victory_blood::roots_flush_v2::enabled()
+            && (victory_blood::root_args_v2::enabled()
+                || victory_blood::roots_flush_v2::enabled())
         {
             let slot_off = std::mem::offset_of!((u32, u64), 0);
             let val_off = std::mem::offset_of!((u32, u64), 1);
@@ -68,12 +69,21 @@ impl Last {
                 // SAFETY: layout of `(u32, u64)` is checked above (16 B, align 8, offsets (0,8) or
                 // (8,0)), both slices have equal length `words.len()`, and Blood masks padding bytes.
                 unsafe {
-                    victory_blood::roots_flush_v2::pairs_eq_raw(
-                        self.words.as_ptr().cast::<u64>(),
-                        words.as_ptr().cast::<u64>(),
-                        words.len(),
-                        slot_first,
-                    )
+                    if victory_blood::root_args_v2::enabled() {
+                        victory_blood::root_args_v2::pairs_eq_raw(
+                            self.words.as_ptr().cast::<u64>(),
+                            words.as_ptr().cast::<u64>(),
+                            words.len(),
+                            slot_first,
+                        )
+                    } else {
+                        victory_blood::roots_flush_v2::pairs_eq_raw(
+                            self.words.as_ptr().cast::<u64>(),
+                            words.as_ptr().cast::<u64>(),
+                            words.len(),
+                            slot_first,
+                        )
+                    }
                 }
             } else {
                 self.words[..] == *words

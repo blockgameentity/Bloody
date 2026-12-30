@@ -201,35 +201,34 @@ pub(super) fn after_flush_with(
                 && !filter.trace
                 && slots >= 16
                 && (base as usize).is_multiple_of(4)
-                && victory_blood::roots_flush_v2::enabled()
+                && (victory_blood::root_args_v2::enabled()
+                    || victory_blood::roots_flush_v2::enabled())
                 && ((filter.watched && most <= u64::from(u32::MAX))
                     || (!filter.watched && filter.bytes <= u64::from(u32::MAX)))
             {
+                let ra2 = victory_blood::root_args_v2::enabled();
                 // SAFETY: `max_slots_at(base)` guarantees `slots * 32` readable bytes and 4 B aligned.
                 let table = unsafe { std::slice::from_raw_parts(base as *const u32, (slots * 8) as usize) };
-                let (cands, zero_tag) = if filter.watched {
-                    if look.is_some() {
-                        let (sm, zm, _, _) = victory_blood::roots_flush_v2::desc_size_and_tag_mask(
-                            table,
-                            slots as usize,
-                            most as u32,
-                            VIEW_TAG,
-                        );
-                        (sm, Some(zm))
+                let (cands, zero_tag) = if filter.watched && look.is_some() {
+                    let (sm, zm, _, _) = if ra2 {
+                        victory_blood::root_args_v2::desc_size_and_tag_mask(table, slots as usize, most as u32, VIEW_TAG)
                     } else {
-                        let (sm, _) = victory_blood::roots_flush_v2::desc_size_mask(
-                            table,
-                            slots as usize,
-                            most as u32,
-                        );
-                        (sm, None)
-                    }
+                        victory_blood::roots_flush_v2::desc_size_and_tag_mask(table, slots as usize, most as u32, VIEW_TAG)
+                    };
+                    (sm, Some(zm))
+                } else if filter.watched {
+                    let (sm, _) = if ra2 {
+                        victory_blood::root_args_v2::desc_size_mask(table, slots as usize, most as u32)
+                    } else {
+                        victory_blood::roots_flush_v2::desc_size_mask(table, slots as usize, most as u32)
+                    };
+                    (sm, None)
                 } else {
-                    let (em, _) = victory_blood::roots_flush_v2::desc_exact_mask(
-                        table,
-                        slots as usize,
-                        filter.bytes as u32,
-                    );
+                    let (em, _) = if ra2 {
+                        victory_blood::root_args_v2::desc_exact_mask(table, slots as usize, filter.bytes as u32)
+                    } else {
+                        victory_blood::roots_flush_v2::desc_exact_mask(table, slots as usize, filter.bytes as u32)
+                    };
                     (em, None)
                 };
                 let ctx = SlotCtx { filter, id, root, base, count, offset, published, compiled, hash: &hash, slice, watch: &watch, resolve };

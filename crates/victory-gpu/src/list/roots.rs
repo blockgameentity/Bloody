@@ -106,9 +106,7 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
     let id = list as usize;
     let w = which(compute);
     let sig_id = sig as usize;
-    if w == 0 {
-        set_fast::invalidate_list(id);
-    }
+    set_fast::invalidate_list(id);
     with_list(id, |lists| {
         let entry = if sig_id == 0 {
             let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) else {
@@ -142,9 +140,7 @@ pub(super) fn set_root_signature(list: super::This, compute: bool, sig: super::T
 pub(crate) fn clear_kind(list: super::This, compute: bool) {
     let id = list as usize;
     let w = which(compute);
-    if w == 0 {
-        set_fast::invalidate_list(id);
-    }
+    set_fast::invalidate_list(id);
     with_list(id, |lists| {
         if let Some(entry) = lists.get_mut(&id) {
             entry.roots[w] = [Root::None; SLOTS];
@@ -656,7 +652,7 @@ fn write_and_record_same_last(
     #[cfg(test)]
     record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
     let need_key = !(victory_vulkan::pipeline::root_dispatch_fast() && !slice_same::enabled());
-    if super::dispatch_lean::enabled() {
+    if super::dispatch_lean::enabled() || ei_flush_fast::enabled() {
         if let Some(at) = LAST_LIST.with_borrow(|last| {
             let (k, meta) = last.as_ref()?;
             if *k != id {

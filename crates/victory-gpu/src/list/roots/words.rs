@@ -124,6 +124,43 @@ fn finish(
 /// Packs inline 32-bit root constants into `u64` slots `64..128` of the
 /// parameter slice and writes each slot's starting `u64` index at `block[slot]`.
 fn pack_constants(consts: &ConstantSnapshot, out: &mut SmallVec<[(u32, u64); 16]>) {
+    if victory_blood::root_args_v2::enabled()
+        && consts.len() <= SLOTS
+        && std::mem::size_of::<(u32, u64)>() == 16
+        && std::mem::align_of::<(u32, u64)>() == 8
+    {
+        let slot_off = std::mem::offset_of!((u32, u64), 0);
+        let val_off = std::mem::offset_of!((u32, u64), 1);
+        let slot_first = slot_off == 0 && val_off == 8;
+        if slot_first || (val_off == 0 && slot_off == 8) {
+            let mut slot_ids = [0u32; SLOTS];
+            let mut slot_lens = [0u32; SLOTS];
+            let mut max_out = 0usize;
+            for (i, (slot, ws)) in consts.iter().enumerate() {
+                slot_ids[i] = slot;
+                slot_lens[i] = ws.len() as u32;
+                max_out += ws.len().min(MAX_CONSTANTS).div_ceil(2) + 1;
+            }
+            let base = out.len();
+            out.reserve(max_out);
+            // SAFETY: `(u32, u64)` layout verified above (16 B, align 8, offsets (0,8) or (8,0)),
+            // `out.reserve(max_out)` ensures room, and Blood writes both full 8-byte words.
+            let n = unsafe {
+                victory_blood::root_args_v2::pack_constants_pairs_raw(
+                    &slot_ids[..consts.len()],
+                    &slot_lens[..consts.len()],
+                    consts.raw_words(),
+                    out.as_mut_ptr().add(base).cast::<u64>(),
+                    max_out,
+                    slot_first,
+                )
+            };
+            debug_assert!(n <= max_out);
+            // SAFETY: Blood initialized `base..base + n`.
+            unsafe { out.set_len(base + n) };
+            return;
+        }
+    }
     if victory_blood::hooks_fast::enabled() && consts.len() >= 2 && consts.len() <= SLOTS {
         let mut slot_ids = [0u32; SLOTS];
         let mut slot_lens = [0u32; SLOTS];

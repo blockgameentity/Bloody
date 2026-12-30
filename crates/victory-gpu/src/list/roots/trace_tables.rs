@@ -101,11 +101,16 @@ fn scan(base: u64, count: u64, most: u64, watch: &Watch) -> (Marks, bool) {
     if count >= 16
         && most <= u64::from(u32::MAX)
         && (base as usize).is_multiple_of(4)
-        && victory_blood::roots_flush_v2::enabled()
+        && (victory_blood::root_args_v2::enabled()
+            || victory_blood::roots_flush_v2::enabled())
     {
         // SAFETY: the caller's table is readable to `count * 32` bytes (`count * 8` u32s).
         let table = unsafe { std::slice::from_raw_parts(base as *const u32, (count * 8) as usize) };
-        let (cands, hits) = victory_blood::roots_flush_v2::desc_size_mask(table, count as usize, most as u32);
+        let (cands, hits) = if victory_blood::root_args_v2::enabled() {
+            victory_blood::root_args_v2::desc_size_mask(table, count as usize, most as u32)
+        } else {
+            victory_blood::roots_flush_v2::desc_size_mask(table, count as usize, most as u32)
+        };
         if hits == 0 {
             return (marks, true);
         }

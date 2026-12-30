@@ -129,3 +129,18 @@ fn exclude_cache_parity_on_and_off() {
         exclude_table_if_needed_for_test(0x5000_0000);
     }
 }
+
+#[test]
+fn ra2_diff_hash_and_compute_dup_hit_parity() {
+    let mut a = [Root::None; SLOTS];
+    a[0] = Root::Address(0x1000_0000);
+    a[17] = Root::Constants;
+    a[63] = Root::Address(0x2000_0000);
+    let mut b = a;
+    assert_eq!(super::diff_mask_64(&a, &b), 0);
+    let h0 = super::hash_64(&a);
+    b[17] = Root::Address(0x3000_0000);
+    b[42] = Root::Address(0x4000_0000);
+    assert_eq!(super::diff_mask_64(&a, &b), (1u64 << 17) | (1u64 << 42));
+    assert_ne!(h0, super::hash_64(&b));
+}

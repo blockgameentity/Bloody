@@ -112,8 +112,10 @@ pub(in crate::list::roots) fn add_slice(pending: &mut Samples, key: Slice, new: 
                 && before >= 16
                 && before <= SAMPLES_MOST
                 && new.len() >= 2
-                && victory_blood::roots_flush_v2::enabled()
+                && (victory_blood::root_args_v2::enabled()
+                    || victory_blood::roots_flush_v2::enabled())
             {
+                let use_ra2 = victory_blood::root_args_v2::enabled();
                 let mut pos_buf = [0u32; SAMPLES_MOST];
                 let mut base_i = 0usize;
                 for chunk in new.chunks(SAMPLES_MOST) {
@@ -121,13 +123,15 @@ pub(in crate::list::roots) fn add_slice(pending: &mut Samples, key: Slice, new: 
                     // SAFETY: `Sample` layout is compile-time asserted on little-endian to match
                     // stride-6 `u64` (`at` at +0, `root` byte at +44); slices are live & disjoint.
                     unsafe {
-                        victory_blood::roots_flush_v2::pending_match_samples_raw(
-                            slots.as_ptr().cast::<u64>(),
-                            before,
-                            chunk.as_ptr().cast::<u64>(),
-                            n,
-                            &mut pos_buf[..n],
-                        );
+                        if use_ra2 {
+                            victory_blood::root_args_v2::pending_match_samples_raw(
+                                slots.as_ptr().cast::<u64>(), before, chunk.as_ptr().cast::<u64>(), n, &mut pos_buf[..n],
+                            );
+                        } else {
+                            victory_blood::roots_flush_v2::pending_match_samples_raw(
+                                slots.as_ptr().cast::<u64>(), before, chunk.as_ptr().cast::<u64>(), n, &mut pos_buf[..n],
+                            );
+                        }
                     }
                     for (j, &sample) in chunk.iter().enumerate() {
                         let pos = pos_buf[j];
