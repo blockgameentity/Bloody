@@ -96,6 +96,7 @@ const KERNEL_FILES: &[&str] = &[
     "devmem_v2.blood",
     "dstorage_fast.blood",
     "bcn_decode_v2.blood",
+    "bcn_decode_v3.blood",
     "table_store_v2.blood",
     "vk_replay_v3.blood",
     "spirv_opt_v11.blood",
