@@ -21,6 +21,10 @@ use super::ir::{
 };
 use super::meta::{compute_dom_depth, dominates};
 
+#[path = "rt_resolve_slim_fn_gate.rs"]
+mod gate;
+pub(super) use self::gate::{run_dse_only, run_gated};
+
 const MAX_FWD_ROUNDS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -143,8 +143,26 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             }
         }
 
+        let mut fn_done = false;
         for do_fwd in [true, false] {
             if let Some((next, fst)) = fn_opt::run(&cur, do_fwd) {
+                let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);
+                if let Some(pk) = accept(&mut cur, cleaned) {
+                    stats.fn_opt.add(fst);
+                    stats.after_peak = pk;
+                    changed = true;
+                    fn_done = true;
+                    break;
+                }
+            }
+        }
+        if !fn_done {
+            let fn_fallbacks = [
+                fn_opt::run_gated(&cur, initial_peak),
+                fn_opt::run_dse_only(&cur),
+            ];
+            for cand in fn_fallbacks.into_iter().flatten() {
+                let (next, fst) = cand;
                 let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);
                 if let Some(pk) = accept(&mut cur, cleaned) {
                     stats.fn_opt.add(fst);
@@ -155,7 +173,8 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             }
         }
 
-        // Read-only memory GVN: Full -> Near (<=64 blocks) -> ImmutableOnly -> LocalOnly.
+        // Read-only memory GVN: Full -> Near -> Gated -> ImmutableOnly -> LocalOnly.
+        let mut mem_done = false;
         for mode in [
             mem::MemMode::Full,
             mem::MemMode::Near,
@@ -168,8 +187,19 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
                     stats.mem.add(mst);
                     stats.after_peak = pk;
                     changed = true;
+                    mem_done = true;
                     break;
                 }
+            }
+        }
+        if !mem_done
+            && let Some((next, mst)) = mem::run_gated(&cur, initial_peak)
+        {
+            let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);
+            if let Some(pk) = accept(&mut cur, cleaned) {
+                stats.mem.add(mst);
+                stats.after_peak = pk;
+                changed = true;
             }
         }
 
@@ -184,10 +214,21 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
 
         // Common-dominator (LCA) sibling hoisting with pressure-aware fallbacks.
         for hcfg in [
-            hoist::HoistCfg { min_sites: 2, allow_entry: true, max_span: None },
-            hoist::HoistCfg { min_sites: 2, allow_entry: false, max_span: None },
-            hoist::HoistCfg { min_sites: 3, allow_entry: false, max_span: None },
-            hoist::HoistCfg { min_sites: 2, allow_entry: false, max_span: Some(64) },
+            hoist::HoistCfg { min_sites: 2, allow_entry: true, max_span: None, gated_cap: None },
+            hoist::HoistCfg {
+                min_sites: 2,
+                allow_entry: true,
+                max_span: None,
+                gated_cap: Some(initial_peak),
+            },
+            hoist::HoistCfg { min_sites: 2, allow_entry: false, max_span: None, gated_cap: None },
+            hoist::HoistCfg { min_sites: 3, allow_entry: false, max_span: None, gated_cap: None },
+            hoist::HoistCfg {
+                min_sites: 2,
+                allow_entry: false,
+                max_span: Some(64),
+                gated_cap: None,
+            },
         ] {
             if let Some((next, hst)) = hoist::run(&cur, hcfg) {
                 let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);

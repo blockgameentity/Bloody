@@ -28,6 +28,7 @@ use super::super::guard_spv::{find_functions, to_words};
 #[path = "pixel_pbr_v2_licm_gated.rs"]
 mod gated;
 pub(super) use self::gated::run_gated;
+use super::alias::AliasInfo;
 use super::ir::{
     Cfg, FnBlock, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FLOOR, GLSL_FMA, GLSL_FRACT,
     GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SIN, GLSL_SMAX,
@@ -150,10 +151,9 @@ fn find_natural_loops(blocks: &[FnBlock], cfg: &Cfg) -> Vec<NatLoop> {
 fn inst_is_licm_safe(
     ins: &[u32],
     meta: &ModMeta,
-    var_sc: &HashMap<u32, u32>,
-    const_nw_ptrs: &HashSet<u32>,
+    alias: &AliasInfo,
     read_only_fns: &HashSet<u32>,
-    no_global_writes: bool,
+    ro_loop: bool,
     mode: LicmMode,
 ) -> bool {
     let op = ins[0] & 0xffff;
@@ -162,10 +162,12 @@ fn inst_is_licm_safe(
             if ins.get(4).is_some_and(|&f| (f & 1) != 0) {
                 return false;
             }
-            let sc = var_sc.get(&ins[3]).copied();
-            sc == Some(StorageClass::UniformConstant as u32) || const_nw_ptrs.contains(&ins[3])
+            let sc = alias.var_sc.get(&ins[3]).copied();
+            sc == Some(StorageClass::UniformConstant as u32)
+                || alias.imm_ptrs.contains(&ins[3])
+                || (ro_loop && alias.psb_ptrs.contains(&ins[3]))
         }
-        OP_CALL => no_global_writes && ins.len() >= 4 && read_only_fns.contains(&ins[3]),
+        OP_CALL => ro_loop && ins.len() >= 4 && read_only_fns.contains(&ins[3]),
         OP_CONVERT_U_TO_PTR => ins.len() == 4,
         OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN | OP_COMPOSITE_EXTRACT
         | OP_COMPOSITE_CONSTRUCT => ins.len() >= 4,
@@ -368,30 +370,17 @@ fn run_mode(bytes: &[u8], mode: LicmMode, max_peak: Option<u32>) -> Option<(Vec<
             fn_words.push(serialize_fn(&header, &blocks));
             continue;
         }
-        let mut var_sc = global_sc.clone();
-        let mut const_nw_ptrs = global_const_nw.clone();
-        for b in &blocks {
-            for ins in &b.insts {
-                let op = ins[0] & 0xffff;
-                if op == OP_VARIABLE && ins.len() >= 4 {
-                    var_sc.insert(ins[2], ins[3]);
-                } else if op == OP_CONVERT_U_TO_PTR && ins.len() == 4 {
-                    var_sc.insert(ins[2], StorageClass::PhysicalStorageBuffer as u32);
-                } else if matches!(op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN) && ins.len() >= 4
-                {
-                    if let Some(&sc) = var_sc.get(&ins[3]) {
-                        var_sc.insert(ins[2], sc);
-                    }
-                    if const_nw_ptrs.contains(&ins[3])
-                        && ins[4..].iter().all(|id| const_ids.contains(id))
-                    {
-                        const_nw_ptrs.insert(ins[2]);
-                    }
-                }
-            }
-        }
-
+        let _ = &const_ids;
         let cfg = build_cfg(&blocks);
+        let alias = AliasInfo::build(
+            &blocks,
+            &cfg,
+            &meta,
+            &facts.read_only,
+            facts.no_global_writes,
+            &global_sc,
+            &global_const_nw,
+        );
         let loops = find_natural_loops(&blocks, &cfg);
         if loops.is_empty() {
             fn_words.push(serialize_fn(&header, &blocks));
@@ -399,6 +388,7 @@ fn run_mode(bytes: &[u8], mode: LicmMode, max_peak: Option<u32>) -> Option<(Vec<
         }
         let mut fn_changed = false;
         for lp in loops {
+            let ro_loop = alias.is_loop_read_only(&lp.blocks, facts.no_global_writes);
             let mut loop_defs: HashSet<u32> = HashSet::default();
             for &bi in &lp.blocks {
                 for ins in &blocks[bi].insts {
@@ -426,10 +416,9 @@ fn run_mode(bytes: &[u8], mode: LicmMode, max_peak: Option<u32>) -> Option<(Vec<
                         if !inst_is_licm_safe(
                             ins,
                             &meta,
-                            &var_sc,
-                            &const_nw_ptrs,
+                            &alias,
                             &facts.read_only,
-                            facts.no_global_writes,
+                            ro_loop,
                             mode,
                         ) {
                             continue;

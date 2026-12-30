@@ -386,9 +386,17 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
     let mut alias: HashMap<u32, u32> = HashMap::default();
     let mut replace: HashMap<usize, Vec<Vec<u32>>> = HashMap::default();
     let mut stats = AlgStats::default();
+    let mut not_of: HashMap<u32, u32> = HashMap::default();
 
     for (idx, &i) in insts.iter().enumerate().skip(first_fn) {
+        if i.op == Op::Label as u32 {
+            not_of.clear();
+            continue;
+        }
         let iw = &w[i.at..i.at + i.len];
+        if i.op == Op::LogicalNot as u32 && iw.len() == 4 {
+            not_of.insert(iw[3], iw[2]);
+        }
         if iw.len() < 3 || !matches!(defined_id_index(i.op as u16), Some(Some(1))) {
             continue;
         }
@@ -468,6 +476,41 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
             continue;
         }
         // Rule E2: Select / Logical / Bitwise identities.
+        if i.op == OP_SELECT && iw.len() == 6 && m.bool_ty != 0 && ty == m.bool_ty {
+            let (c, t, f_) = (iw[3], iw[4], iw[5]);
+            if m.true_id != 0 && m.false_id != 0 {
+                if t == m.true_id && f_ == m.false_id {
+                    alias.insert(id, c);
+                    replace.insert(idx, Vec::new());
+                    stats.identity += 1;
+                    continue;
+                }
+                if f_ == m.false_id {
+                    replace.insert(idx, vec![encode(OP_LOGICAL_AND, &[ty, id, c, t])]);
+                    stats.identity += 1;
+                    continue;
+                }
+                if t == m.true_id {
+                    replace.insert(idx, vec![encode(OP_LOGICAL_OR, &[ty, id, c, f_])]);
+                    stats.identity += 1;
+                    continue;
+                }
+                if t == m.false_id
+                    && let Some(&nc) = not_of.get(&c)
+                {
+                    replace.insert(idx, vec![encode(OP_LOGICAL_AND, &[ty, id, nc, f_])]);
+                    stats.identity += 1;
+                    continue;
+                }
+                if f_ == m.true_id
+                    && let Some(&nc) = not_of.get(&c)
+                {
+                    replace.insert(idx, vec![encode(OP_LOGICAL_OR, &[ty, id, nc, t])]);
+                    stats.identity += 1;
+                    continue;
+                }
+            }
+        }
         let id_rep = match i.op {
             OP_SELECT if iw.len() == 6 => {
                 if iw[4] == iw[5] || (m.true_id != 0 && iw[3] == m.true_id) {

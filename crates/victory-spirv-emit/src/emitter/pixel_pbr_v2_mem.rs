@@ -154,6 +154,10 @@ pub(super) fn run_no_phi(bytes: &[u8]) -> Option<(Vec<u8>, MemStats)> {
     run_inner(bytes, false)
 }
 
+#[path = "pixel_pbr_v2_mem_gate.rs"]
+mod gate;
+pub(super) use self::gate::run_gated;
+
 fn run_inner(bytes: &[u8], allow_phi: bool) -> Option<(Vec<u8>, MemStats)> {
     let (w, insts) = to_words(bytes)?;
     let mut meta = scan_mod_meta(&w, &insts);

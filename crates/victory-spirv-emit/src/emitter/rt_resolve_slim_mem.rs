@@ -30,6 +30,10 @@ use super::meta::{
     OP_COPY_OBJECT, OP_IN_BOUNDS_ACCESS_CHAIN,
 };
 
+#[path = "rt_resolve_slim_mem_gate.rs"]
+mod gate;
+pub(super) use self::gate::run_gated;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MemStats {
     pub(crate) ac_deduped: usize,

@@ -41,6 +41,8 @@
 //! Global gate: prunes dangling `OpDecorate NoContraction`, runs `pure_dce`, and
 //! reverts to input bytes if `after_peak > initial_peak`.
 
+#[path = "pixel_pbr_v2_alias.rs"]
+mod alias;
 #[path = "pixel_pbr_v2_cse.rs"]
 mod cse;
 #[path = "pixel_pbr_v2_dom.rs"]
@@ -174,6 +176,14 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             total.mem_vars_dropped += st.vars_dropped;
             cur = cleaned;
             changed = true;
+        } else if let Some((next, st)) = mem::run_gated(&cur, initial_peak)
+            && let Some((cleaned, _)) = finish_cand(next)
+        {
+            total.mem_loads_fwd += st.loads_fwd;
+            total.mem_stores_dead += st.stores_dead;
+            total.mem_vars_dropped += st.vars_dropped;
+            cur = cleaned;
+            changed = true;
         }
         if let Some((next, st)) = dom::run(&cur)
             && let Some((cleaned, _)) = finish_cand(next)
@@ -214,12 +224,30 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             cur = cleaned;
             changed = true;
         }
-        // Dominator-tree LCA hoisting across sibling blocks: try per-candidate
-        // slack-gated full LCA first, then coarse leverage fallbacks.
+        // Dominator-tree LCA hoisting across sibling blocks: try full LCA first,
+        // then per-candidate slack-gated modes (with safety-margin fallback for
+        // `SlowGate` estimates), then coarse leverage fallbacks.
+        let tight_cap = initial_peak.saturating_sub(2);
         let lca_try = lca::run(&cur)
             .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
             .or_else(|| {
                 lca::run_gated(&cur, initial_peak)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            })
+            .or_else(|| {
+                lca::run_gated_high_leverage(&cur, initial_peak)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            })
+            .or_else(|| {
+                lca::run_gated_loads_and_calls(&cur, initial_peak)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            })
+            .or_else(|| {
+                lca::run_gated_dominated(&cur, initial_peak)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            })
+            .or_else(|| {
+                lca::run_gated(&cur, tight_cap)
                     .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
             })
             .or_else(|| {

@@ -10,6 +10,7 @@ use super::super::ir::{
     OP_ACCESS_CHAIN, OP_CONVERT_U_TO_PTR, OP_IN_BOUNDS_ACCESS_CHAIN, OP_PHI, OP_VARIABLE,
     analyze_fns, build_cfg, def_id_of, rebuild_module, scan_mod_meta, serialize_fn, split_fn,
 };
+use super::super::alias::AliasInfo;
 use super::{LicmMode, LicmStats, find_natural_loops, inst_is_licm_safe};
 
 /// Tries hoisting each invariant op individually using `hoist_gate::Gate::admit`,
@@ -56,29 +57,17 @@ pub(in super::super) fn run_gated(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8
             fn_words.push(serialize_fn(&header, &blocks));
             continue;
         }
-        let mut var_sc = global_sc.clone();
-        let mut const_nw_ptrs = global_const_nw.clone();
-        for b in &blocks {
-            for ins in &b.insts {
-                let op = ins[0] & 0xffff;
-                if op == OP_VARIABLE && ins.len() >= 4 {
-                    var_sc.insert(ins[2], ins[3]);
-                } else if op == OP_CONVERT_U_TO_PTR && ins.len() == 4 {
-                    var_sc.insert(ins[2], StorageClass::PhysicalStorageBuffer as u32);
-                } else if matches!(op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN) && ins.len() >= 4
-                {
-                    if let Some(&sc) = var_sc.get(&ins[3]) {
-                        var_sc.insert(ins[2], sc);
-                    }
-                    if const_nw_ptrs.contains(&ins[3])
-                        && ins[4..].iter().all(|id| const_ids.contains(id))
-                    {
-                        const_nw_ptrs.insert(ins[2]);
-                    }
-                }
-            }
-        }
+        let _ = &const_ids;
         let cfg = build_cfg(&blocks);
+        let alias = AliasInfo::build(
+            &blocks,
+            &cfg,
+            &meta,
+            &facts.read_only,
+            facts.no_global_writes,
+            &global_sc,
+            &global_const_nw,
+        );
         let loops = find_natural_loops(&blocks, &cfg);
         if loops.is_empty() {
             fn_words.push(serialize_fn(&header, &blocks));
@@ -96,6 +85,7 @@ pub(in super::super) fn run_gated(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8
         let mut moved_ids: HashSet<u32> = HashSet::default();
         let mut to_ph: Vec<Vec<Vec<u32>>> = vec![Vec::new(); blocks.len()];
         for lp in loops {
+            let ro_loop = alias.is_loop_read_only(&lp.blocks, facts.no_global_writes);
             let mut loop_defs: HashSet<u32> = HashSet::default();
             for &bi in &lp.blocks {
                 for (ii, ins) in blocks[bi].insts.iter().enumerate() {
@@ -110,6 +100,7 @@ pub(in super::super) fn run_gated(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8
             let mut progress = true;
             while progress {
                 progress = false;
+                let mut ready: Vec<(u8, u32, usize, usize, u32)> = Vec::new();
                 for &bi in &lp.blocks {
                     for (ii, ins) in blocks[bi].insts.iter().enumerate() {
                         if moved_pos.contains(&(bi, ii)) {
@@ -124,34 +115,46 @@ pub(in super::super) fn run_gated(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8
                         if !inst_is_licm_safe(
                             ins,
                             &meta,
-                            &var_sc,
-                            &const_nw_ptrs,
+                            &alias,
                             &facts.read_only,
-                            facts.no_global_writes,
+                            ro_loop,
                             LicmMode::All,
                         ) {
                             continue;
                         }
-                        let mut args = Vec::new();
                         let mut ok = true;
                         visit_value_uses((ins[0] & 0xffff) as u16, &ins[1..], |u| {
                             if loop_defs.contains(&u) && !moved_ids.contains(&u) {
                                 ok = false;
                             }
-                            args.push(u);
                         });
                         if !ok {
                             continue;
                         }
-                        if !gate.admit(lp.preheader, None, &[(bi, ii, res)], &args) {
-                            continue;
-                        }
-                        moved_pos.insert((bi, ii));
-                        moved_ids.insert(res);
-                        to_ph[lp.preheader].push(ins.clone());
-                        lp_hoisted += 1;
-                        progress = true;
+                        let op = ins[0] & 0xffff;
+                        let tier = match op {
+                            super::super::ir::OP_CALL => 0u8,
+                            super::super::ir::OP_LOAD => 1,
+                            OP_CONVERT_U_TO_PTR | OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => 2,
+                            _ => 3,
+                        };
+                        let wd = widths.word_of(ins[1]).max(1);
+                        ready.push((tier, wd, bi, ii, res));
                     }
+                }
+                ready.sort();
+                for (_, _, bi, ii, res) in ready {
+                    let ins = &blocks[bi].insts[ii];
+                    let mut args = Vec::new();
+                    visit_value_uses((ins[0] & 0xffff) as u16, &ins[1..], |u| args.push(u));
+                    if !gate.admit(lp.preheader, None, &[(bi, ii, res)], &args) {
+                        continue;
+                    }
+                    moved_pos.insert((bi, ii));
+                    moved_ids.insert(res);
+                    to_ph[lp.preheader].push(ins.clone());
+                    lp_hoisted += 1;
+                    progress = true;
                 }
             }
             if lp_hoisted > 0 {

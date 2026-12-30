@@ -25,6 +25,7 @@ use victory_spirv::enums::StorageClass;
 use super::super::compute_opt::visit_value_uses;
 use super::super::guard_spv::{find_functions, to_words};
 use super::super::hoist_gate::{Gate, Widths};
+use super::alias::AliasInfo;
 use super::ir::{
     GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FLOOR, GLSL_FMA, GLSL_FRACT,
     GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SIN, GLSL_SMAX,
@@ -69,33 +70,29 @@ struct LcaKey {
 fn key_of(
     ins: &[u32],
     meta: &ModMeta,
-    var_sc: &HashMap<u32, u32>,
-    const_nw_ptrs: &HashSet<u32>,
+    alias: &AliasInfo,
     read_only_fns: &HashSet<u32>,
     no_global_writes: bool,
     mode: LcaMode,
-) -> Option<LcaKey> {
+) -> Option<(LcaKey, bool)> {
     let op = ins[0] & 0xffff;
+    let mut needs_write_check = false;
     let is_high = match op {
         OP_LOAD if ins.len() >= 4 => {
             if ins.get(4).is_some_and(|&f| (f & 1) != 0) {
                 return None;
             }
-            let sc = var_sc.get(&ins[3]).copied();
-            if sc == Some(StorageClass::UniformConstant as u32)
-                || const_nw_ptrs.contains(&ins[3])
-                || (no_global_writes
-                    && sc == Some(StorageClass::StorageBuffer as u32)
-                    && const_nw_ptrs.contains(&ins[3]))
-            {
+            if alias.imm_ptrs.contains(&ins[3]) {
+                true
+            } else if alias.psb_ptrs.contains(&ins[3]) {
+                needs_write_check = !no_global_writes;
                 true
             } else {
                 return None;
             }
         }
-        OP_CALL
-            if no_global_writes && ins.len() >= 4 && read_only_fns.contains(&ins[3]) =>
-        {
+        OP_CALL if ins.len() >= 4 && read_only_fns.contains(&ins[3]) => {
+            needs_write_check = !no_global_writes;
             true
         }
         OP_CONVERT_U_TO_PTR if ins.len() == 4 => true,
@@ -122,12 +119,12 @@ fn key_of(
         if matches!(op, OP_IADD | OP_IMUL) && args.len() == 2 && args[0] > args[1] {
             args.swap(0, 1);
         }
-        return Some(LcaKey { op, ty: ins[1], args });
+        return Some((LcaKey { op, ty: ins[1], args }, needs_write_check));
     }
     if mode != LcaMode::Full {
         return None;
     }
-    match op {
+    let key = match op {
         OP_IADD | OP_IMUL | OP_BITWISE_AND | OP_BITWISE_OR | OP_BITWISE_XOR | OP_LOGICAL_AND
         | OP_LOGICAL_OR | OP_IEQUAL | OP_INOT_EQUAL | OP_FORD_EQ | OP_FORD_NE
             if ins.len() == 5 =>
@@ -186,7 +183,8 @@ fn key_of(
             Some(LcaKey { op, ty: ins[1], args: ins[3..].to_vec() })
         }
         _ => None,
-    }
+    }?;
+    Some((key, false))
 }
 
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, LcaStats)> {
@@ -198,6 +196,21 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, LcaStats)> {
 /// hoisting all duplicates at once would exceed `max_peak`.
 pub(super) fn run_gated(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8>, LcaStats)> {
     run_mode(bytes, LcaMode::Full, false, 2, Some(max_peak))
+}
+
+pub(super) fn run_gated_high_leverage(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8>, LcaStats)> {
+    run_mode(bytes, LcaMode::HighLeverage, false, 2, Some(max_peak))
+}
+
+pub(super) fn run_gated_loads_and_calls(
+    bytes: &[u8],
+    max_peak: u32,
+) -> Option<(Vec<u8>, LcaStats)> {
+    run_mode(bytes, LcaMode::LoadsAndCalls, false, 2, Some(max_peak))
+}
+
+pub(super) fn run_gated_dominated(bytes: &[u8], max_peak: u32) -> Option<(Vec<u8>, LcaStats)> {
+    run_mode(bytes, LcaMode::Full, true, 2, Some(max_peak))
 }
 
 pub(super) fn run_high_leverage(bytes: &[u8]) -> Option<(Vec<u8>, LcaStats)> {
@@ -268,34 +281,26 @@ fn run_mode(
             fn_words.push(serialize_fn(&header, &blocks));
             continue;
         }
-        let mut var_sc = global_sc.clone();
-        let mut const_nw_ptrs = global_const_nw.clone();
+        let _ = &const_ids;
         let mut def_blk: HashMap<u32, usize> = HashMap::default();
         for (bi, b) in blocks.iter().enumerate() {
             for ins in &b.insts {
-                let op = ins[0] & 0xffff;
                 if let Some(id) = def_id_of(ins) {
                     def_blk.insert(id, bi);
-                }
-                if op == OP_VARIABLE && ins.len() >= 4 {
-                    var_sc.insert(ins[2], ins[3]);
-                } else if op == OP_CONVERT_U_TO_PTR && ins.len() == 4 {
-                    var_sc.insert(ins[2], StorageClass::PhysicalStorageBuffer as u32);
-                } else if matches!(op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN) && ins.len() >= 4
-                {
-                    if let Some(&sc) = var_sc.get(&ins[3]) {
-                        var_sc.insert(ins[2], sc);
-                    }
-                    if const_nw_ptrs.contains(&ins[3])
-                        && ins[4..].iter().all(|id| const_ids.contains(id))
-                    {
-                        const_nw_ptrs.insert(ins[2]);
-                    }
                 }
             }
         }
 
         let cfg = build_cfg(&blocks);
+        let alias = AliasInfo::build(
+            &blocks,
+            &cfg,
+            &meta,
+            &facts.read_only,
+            facts.no_global_writes,
+            &global_sc,
+            &global_const_nw,
+        );
         let mut gate = widths.as_ref().map(|ws| {
             let views: Vec<_> = blocks
                 .iter()
@@ -310,29 +315,47 @@ fn run_mode(
             id: u32,
         }
         let mut order: Vec<LcaKey> = Vec::new();
-        let mut groups: HashMap<LcaKey, Vec<Occ>> = HashMap::default();
+        let mut groups: HashMap<LcaKey, (bool, Vec<Occ>)> = HashMap::default();
         for &bi in &cfg.rpo {
             if cfg.tin[bi] == 0 {
                 continue;
             }
             for (ii, ins) in blocks[bi].insts.iter().enumerate() {
-                if let Some(k) = key_of(
-                    ins,
-                    &meta,
-                    &var_sc,
-                    &const_nw_ptrs,
-                    &facts.read_only,
-                    facts.no_global_writes,
-                    mode,
-                ) && let Some(id) = def_id_of(ins)
+                if let Some((k, needs_wc)) =
+                    key_of(ins, &meta, &alias, &facts.read_only, facts.no_global_writes, mode)
+                    && let Some(id) = def_id_of(ins)
                 {
                     let v = groups.entry(k.clone()).or_insert_with(|| {
                         order.push(k);
-                        Vec::new()
+                        (needs_wc, Vec::new())
                     });
-                    v.push(Occ { bi, ii, id });
+                    v.0 |= needs_wc;
+                    v.1.push(Occ { bi, ii, id });
                 }
             }
+        }
+
+        // Pressure-aware scheduling when `gate_cap` is active: admit high-leverage
+        // descriptor loads / read-only calls / address ops & high fan-in before cheap ALU.
+        if let Some(ws) = widths.as_ref() {
+            order.sort_by_key(|k| {
+                let (_, occs) = &groups[k];
+                let tier = match k.op {
+                    OP_CALL => 0u8,
+                    OP_LOAD => 1,
+                    OP_CONVERT_U_TO_PTR | OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN => 2,
+                    OP_COMPOSITE_EXTRACT | OP_COMPOSITE_CONSTRUCT => 3,
+                    _ => 4,
+                };
+                let wd = ws.word_of(k.ty).max(1);
+                let span = occs
+                    .iter()
+                    .map(|o| o.bi)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_sub(occs.iter().map(|o| o.bi).min().unwrap_or(0));
+                (tier, std::cmp::Reverse(occs.len()), wd, span)
+            });
         }
 
         let mut repl: HashMap<u32, u32> = HashMap::default();
@@ -341,7 +364,7 @@ fn run_mode(
         let mut fn_changed = false;
 
         for k in order {
-            let occs = &groups[&k];
+            let (needs_wc, occs) = &groups[&k];
             if occs.len() < min_occs {
                 continue;
             }
@@ -359,6 +382,12 @@ fn run_mode(
             }
             if !ok {
                 continue;
+            }
+            if *needs_wc {
+                let site_blks: Vec<usize> = occs.iter().map(|o| o.bi).collect();
+                if !alias.can_hoist_read(lca, &site_blks, facts.no_global_writes) {
+                    continue;
+                }
             }
             // If an occurrence is already in `lca`, keep it in place and only rewrite others.
             let canon_idx = occs.iter().position(|o| o.bi == lca).unwrap_or(0);
@@ -386,7 +415,8 @@ fn run_mode(
                     continue;
                 }
             }
-            // Per-candidate register-pressure admission when `gate_cap` is active.
+            // When `gate_cap` is set, re-check `lca` admission strictly with `need_move`
+            // semantics; `HighLeverage`/`LoadsAndCalls` also avoid pulling in wide ALU ops.
             if let Some(g) = gate.as_mut() {
                 let mut list: Vec<(usize, usize, u32)> = Vec::with_capacity(occs.len());
                 for (idx, o) in occs.iter().enumerate() {

@@ -31,6 +31,8 @@ mod alg;
 mod blk;
 #[path = "rt_shadow_slim_extra.rs"]
 mod extra;
+#[path = "rt_shadow_slim_licm.rs"]
+mod licm;
 #[path = "rt_shadow_slim_nonneg.rs"]
 mod nonneg;
 
@@ -143,11 +145,27 @@ fn run_mode(
             break;
         }
     }
+    if use_extra
+        && let Some((next, _)) = super::rt_resolve_slim::run(&cur)
+        && max_peak_dwords(&next).is_some_and(|p| p <= initial_peak)
+    {
+        cur = next;
+    }
+    if use_extra {
+        for cap in [initial_peak, initial_peak.saturating_sub(2)] {
+            if let Some((next, _)) = licm::run(&cur, cap)
+                && max_peak_dwords(&next).is_some_and(|p| p <= initial_peak)
+            {
+                cur = next;
+                break;
+            }
+        }
+    }
     if let Some((pruned, n)) = extra::prune_dangling_decorations(&cur) {
         total.extra.dangling_dec += n;
         cur = pruned;
     }
-    if !total.any() && cur.len() >= bytes.len() {
+    if !total.any() && cur == bytes {
         return None;
     }
     let after_peak = max_peak_dwords(&cur)?;
@@ -247,3 +265,6 @@ fn build_preds(blocks: &[(u32, Vec<Vec<u32>>)]) -> Vec<Vec<usize>> {
 #[cfg(test)]
 #[path = "tests_rt_shadow_slim.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "rt_shadow_slim_w13_tests.rs"]
+mod w13_tests;

@@ -25,12 +25,13 @@ use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::ops::Op;
 
 use super::super::guard_spv::{OP_DECORATE, OP_LOOP_MERGE, OP_SELECTION_MERGE};
+use super::super::hoist_gate::{Gate, Widths};
 use super::ir::{
     FnIr, ModIr, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR, OP_COMPOSITE_EXTRACT,
     OP_CONVERT_UTOPTR, OP_EXT_INST, OP_FNEGATE, OP_IADD, OP_IEQ, OP_IMUL, OP_INEQ, OP_ISUB,
     OP_LOAD, OP_LOG_AND, OP_LOG_NOT, OP_LOG_OR, OP_SCONVERT, OP_SELECT, OP_SGE, OP_SGT, OP_SHL,
-    OP_SHR_A, OP_SHR_L, OP_SLE, OP_SLT, OP_UCONVERT, OP_UGE, OP_UGT, OP_ULE, OP_ULT, compute_idom,
-    enc, inst_def, inst_op, is_pure_ext_id, rewrite_map, visit_inst_values,
+    OP_SHR_A, OP_SHR_L, OP_SLE, OP_SLT, OP_UCONVERT, OP_UGE, OP_UGT, OP_ULE, OP_ULT, build_cfg,
+    compute_idom, enc, inst_def, inst_op, is_pure_ext_id, rewrite_map, visit_inst_values,
 };
 use super::meta::{DEC_NON_UNIFORM, MemMeta, compute_dom_depth, compute_loop_depth, dom_lca, dominates};
 
@@ -134,9 +135,14 @@ pub(super) struct HoistCfg {
     pub(super) min_sites: usize,
     pub(super) allow_entry: bool,
     pub(super) max_span: Option<usize>,
+    pub(super) gated_cap: Option<u32>,
 }
 
 pub(super) fn run(bytes: &[u8], cfg: HoistCfg) -> Option<(Vec<u8>, HoistStats)> {
+    let widths = cfg
+        .gated_cap
+        .and_then(|_| super::super::guard_spv::to_words(bytes))
+        .map(|(w, insts)| Widths::of(&w, &insts));
     let mut m = ModIr::parse(bytes)?;
     let meta = MemMeta::from_mod(&m);
     let glsl = m.glsl_ext;
@@ -156,6 +162,7 @@ pub(super) fn run(bytes: &[u8], cfg: HoistCfg) -> Option<(Vec<u8>, HoistStats)> 
                 &meta,
                 glsl,
                 cfg,
+                widths.as_ref(),
                 &mut nu_ids,
                 &mut promote_nc,
                 &mut promote_nu,
@@ -195,6 +202,7 @@ fn hoist_fn_round(
     meta: &MemMeta,
     glsl: u32,
     cfg: HoistCfg,
+    widths: Option<&Widths>,
     nu_ids: &mut HashSet<u32>,
     promote_nc: &mut Vec<u32>,
     promote_nu: &mut Vec<u32>,
@@ -203,6 +211,18 @@ fn hoist_fn_round(
     let (idom, _) = compute_idom(&f.blocks);
     let dom_d = compute_dom_depth(&idom);
     let loop_d = compute_loop_depth(f);
+    let mut gate = match (cfg.gated_cap, widths) {
+        (Some(cap), Some(ws)) => {
+            let (_, preds) = build_cfg(&f.blocks);
+            let views: Vec<_> = f
+                .blocks
+                .iter()
+                .map(|(l, body)| (*l, body.iter().map(Vec::as_slice)))
+                .collect();
+            Some(Gate::new(ws, &views, preds, Some(cap)))
+        }
+        _ => None,
+    };
 
     // Build def -> (bi, ii) and immutable pointer set (forward order covers most chains; 2 passes).
     let mut imm_ptrs: HashSet<u32> = HashSet::default();
@@ -264,6 +284,21 @@ fn hoist_fn_round(
         }
         at
     };
+
+    // When pressure-gated, order candidates by leverage (loads & address ops
+    // first, high fan-in, narrow width) so high-value hoists get slack first.
+    if let Some(ws) = widths {
+        group_order.sort_by_key(|k| {
+            let tier = match k.op {
+                OP_LOAD => 0u8,
+                OP_CONVERT_UTOPTR | OP_COMPOSITE_EXTRACT => 1,
+                _ => 2,
+            };
+            let n_sites = groups.get(k).map_or(0, Vec::len);
+            let w = ws.word_of(k.ty).max(1);
+            (tier, std::cmp::Reverse(n_sites), w, k.op)
+        });
+    }
 
     let mut remap: HashMap<u32, u32> = HashMap::default();
     let mut to_insert: HashMap<usize, Vec<Vec<u32>>> = HashMap::default();
@@ -368,9 +403,22 @@ fn hoist_fn_round(
             if template_site.1 != earliest_in_home {
                 continue;
             }
-            // Also check all operands of existing_in_home are already defined before it (trivially true).
+            if let Some(g) = gate.as_mut() {
+                let mut args = Vec::new();
+                visit_inst_values(template, |u| args.push(u));
+                if !g.admit(home, Some(eid), sites, &args) {
+                    continue;
+                }
+            }
             eid
         } else {
+            if let Some(g) = gate.as_mut() {
+                let mut args = Vec::new();
+                visit_inst_values(template, |u| args.push(u));
+                if !g.admit(home, None, sites, &args) {
+                    continue;
+                }
+            }
             // Emit hoisted clone into `home` right before merges/terminator.
             let winner = template[2];
             let hoisted_inst = template.clone();
