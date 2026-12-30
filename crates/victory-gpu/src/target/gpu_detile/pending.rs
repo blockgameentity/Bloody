@@ -1099,8 +1099,8 @@ mod tests {
         let owner = std::thread::spawn(move || {
             mark_pending_owner(0xF8000, 0xF8001);
             ready_tx.send(()).unwrap();
-            // Hold past at least two 2 ms re-probe slices before flushing.
-            std::thread::sleep(Duration::from_millis(8));
+            // Hold past at least two wake slices even under Windows's 15.6 ms timer tick.
+            std::thread::sleep(Duration::from_millis(40));
             clear_thread_pending(my_tid());
         });
         ready_rx.recv().unwrap();
