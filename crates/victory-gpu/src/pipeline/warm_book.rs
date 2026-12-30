@@ -321,7 +321,8 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         publish_status(WarmStatus::default());
         return;
     }
-    let fast_mode = fast::enabled();
+    let v3_mode = super::store_prefetch::boot_fast_v2::v3::enabled();
+    let fast_mode = fast::enabled() || v3_mode;
     let rt_max = if fast_mode { fast::rt_max_bytes() } else { 0 };
     if fast_mode {
         fast::prioritize_entries(&mut entries);
@@ -347,12 +348,28 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         eta_secs: None,
     });
     let mut tally = Tally { total, ..Tally::default() };
-    tracing::info!(fast = fast_mode, "warm book started {}", tally.describe(0));
+    tracing::info!(fast = fast_mode, v3 = v3_mode, "warm book started {}", tally.describe(0));
 
-    let mut shader_file = book.open_shaders();
-    let mut seen_shaders = rustc_hash::FxHashSet::<[u8; 32]>::default();
     let skip_rt = skip_rt_enabled();
     let max_bytes = max_container_bytes();
+    if v3_mode {
+        let cfg = fast::WarmV3Config { rt_max, max_bytes, skip_rt, allow_world };
+        let (done, translated, cached, refused, stopped) = fast::run_warm_v3(
+            book_dir, &book, &entries, &mut cached_idx, &mut known_non_dxbc, cfg, refused_set(), began,
+        );
+        tally.done = done;
+        tally.translated = translated;
+        tally.cached = cached;
+        tally.refused = refused;
+        if stopped {
+            tracing::info!(done, total, ms = began.elapsed().as_millis() as u64, "warm book stopped: in-world gameplay started (VICTORY_WARM_BOOK_IN_WORLD=1 keeps running)");
+        }
+        tracing::info!("warm book finished {}", tally.describe(began.elapsed().as_millis() as u64));
+        publish_status(WarmStatus { active: false, done, total, refused, eta_secs: None });
+        return;
+    }
+    let mut shader_file = book.open_shaders();
+    let mut seen_shaders = rustc_hash::FxHashSet::<[u8; 32]>::default();
     let mut skipped_rt = 0usize;
     let mut skipped_large = 0usize;
     let mut stopped_in_world = false;

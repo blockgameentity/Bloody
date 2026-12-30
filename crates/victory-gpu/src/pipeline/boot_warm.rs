@@ -268,34 +268,67 @@ fn prime_hot_compute(
     if !prime_compute() {
         return;
     }
+    let v3_on = super::store_prefetch::boot_fast_v2::v3::enabled();
+    let mut deferred_ms = 0u64;
+    if v3_on {
+        let wait_began = Instant::now();
+        while super::store_prefetch::boot_fast_v2::v3::should_wait_for_first_present(
+            crate::queue::frame_count(),
+            wait_began.elapsed(),
+        ) {
+            if super::bg_world::world_now() {
+                return;
+            }
+            std::thread::sleep(super::store_prefetch::boot_fast_v2::v3::FIRST_PRESENT_POLL);
+        }
+        deferred_ms = wait_began.elapsed().as_millis() as u64;
+    }
     let waited = victory_core::Config::load()
         .ok()
         .and_then(|cfg| std::fs::read_to_string(cfg.cache_dir.join(super::waited_book::FILE)).ok())
         .map(|text| super::waited_book::parse_compute(&text))
         .unwrap_or_default();
-    let max_prime = prime_compute_max();
-    // Complete the queues before any worker pops, so priority decides the order.
-    let _hold = super::async_make::hold_compute();
+    let explicit_max = std::env::var("VICTORY_PRIME_COMPUTE_MAX")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let max_prime = if v3_on && !explicit_max {
+        super::store_prefetch::boot_fast_v2::v3::prime_max()
+    } else {
+        prime_compute_max()
+    };
     let began = Instant::now();
-    let mut seen = FxHashSet::default();
     let rt_enabled = super::pc_graphics::raytracing_enabled();
-    let mut candidates: Vec<((bool, usize, usize), usize)> = Vec::new();
-    for (idx, job) in jobs.iter().enumerate() {
-        let Some(bytes) = job.bytes() else { continue };
-        let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
-        if wanted.contains(&hash)
-            && seen.insert(hash.clone())
-            && (rt_enabled
-                || !victory_shaders::names::name_of(&hash)
-                    .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name)))
-            && super::compute::is_compute_container(&bytes)
-        {
-            candidates.push((prime_rank(&hash, &waited, hot_order), idx));
+    let (mut candidates, scan_workers): (Vec<((bool, usize, usize), usize)>, usize) = if v3_on {
+        super::store_prefetch::boot_fast_v2::v3::prime_candidates_v3(
+            jobs, wanted, &waited, hot_order, rt_enabled, prime_rank,
+        )
+    } else {
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        for (idx, job) in jobs.iter().enumerate() {
+            let Some(bytes) = job.bytes() else { continue };
+            let hash = victory_core::hash::hash(&bytes).to_hex()[..16].to_owned();
+            if wanted.contains(&hash)
+                && seen.insert(hash.clone())
+                && (rt_enabled
+                    || !victory_shaders::names::name_of(&hash)
+                        .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name)))
+                && super::compute::is_compute_container(&bytes)
+            {
+                out.push((prime_rank(&hash, &waited, hot_order), idx));
+            }
         }
+        (out, 1)
+    };
+    let scan_ms = began.elapsed().as_millis() as u64;
+    if v3_on {
+        super::store_prefetch::boot_fast_v2::v3::note_prime_scan(scan_ms, deferred_ms, scan_workers);
     }
     candidates.sort_unstable_by_key(|&(rank, idx)| (rank, idx));
     let total_candidates = candidates.len();
     let limit = prime_compute_limit(total_candidates, max_prime);
+    // Complete the queues before any worker pops, so priority decides the order.
+    let _hold = super::async_make::hold_compute();
     let mut primed = 0usize;
     for &(_, idx) in candidates.iter().take(limit) {
         if let Some(bytes) = jobs[idx].bytes()
@@ -308,6 +341,9 @@ fn prime_hot_compute(
         primed,
         candidates = total_candidates,
         max_prime,
+        v3 = v3_on,
+        scan_workers,
+        deferred_ms,
         ms = began.elapsed().as_millis() as u64,
         "boot warmer queued the hot compute pipelines"
     );

@@ -48,6 +48,7 @@ const USER: std::ops::Range<u64> = 0x10000..0x0000_8000_0000_0000;
 struct Watch {
     addr: AtomicU64,
     hits: AtomicU64,
+    logged: AtomicU64,
     max_hits: AtomicU64,
     last: AtomicU64,
 }
@@ -56,6 +57,7 @@ static WATCHES: [Watch; MAX_WATCHES] = [const {
     Watch {
         addr: AtomicU64::new(0),
         hits: AtomicU64::new(0),
+        logged: AtomicU64::new(0),
         max_hits: AtomicU64::new(0),
         last: AtomicU64::new(0),
     }
@@ -167,6 +169,7 @@ fn arm_loop(specs: &[Spec], image: u64) {
 
 /// Records the target and its current value before any thread can trap on it.
 fn begin(i: usize, addr: u64) {
+    WATCHES[i].logged.store(0, Ordering::Relaxed);
     WATCHES[i]
         .last
         .store(hits::read64(addr).unwrap_or(0), Ordering::Relaxed);
@@ -220,6 +223,21 @@ fn dr7_mask(i: usize) -> u64 {
     (0b11 << (2 * i)) | (0b1111 << (16 + 4 * i))
 }
 
+/// Clears debug register `i`'s address, enable/condition bits in `Dr7`, and status
+/// bit in `Dr6`, ensuring `CONTEXT_DEBUG_REGISTERS_AMD64` is flagged so Windows
+/// applies the disarm on `SetThreadContext` and `EXCEPTION_CONTINUE_EXECUTION`.
+fn clear_dr(context: &mut CONTEXT, i: usize) {
+    match i {
+        0 => context.Dr0 = 0,
+        1 => context.Dr1 = 0,
+        2 => context.Dr2 = 0,
+        _ => context.Dr3 = 0,
+    }
+    context.Dr7 &= !dr7_mask(i);
+    context.Dr6 &= !(1 << i);
+    context.ContextFlags |= CONTEXT_DEBUG_REGISTERS_AMD64;
+}
+
 /// `GetThreadContext` / `SetThreadContext` require a 16-byte aligned `CONTEXT` on x86_64.
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
@@ -238,37 +256,41 @@ fn set_debug_register(tid: u32, i: usize, setting: Option<(u64, u64)>) -> Result
         return Err(format!("OpenThread: {}", std::io::Error::last_os_error()));
     }
     // SAFETY: a zeroed CONTEXT is valid and 16-byte aligned; it is read and written only while
-    // the thread is suspended, and a suspend that fails changes nothing.
+    // the thread is suspended, and `ResumeThread` is only called after a successful suspend.
     let result = unsafe {
         let mut aligned: AlignedContext = std::mem::zeroed();
         let context = &mut aligned.0;
         context.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
         let failed = |what: &str| Err(format!("{what}: {}", std::io::Error::last_os_error()));
-        let result = if SuspendThread(thread) == u32::MAX {
+        if SuspendThread(thread) == u32::MAX {
             failed("SuspendThread")
-        } else if GetThreadContext(thread, context) == 0 {
-            failed("GetThreadContext")
         } else {
-            match setting {
-                Some((addr, len)) => {
-                    match i {
-                        0 => context.Dr0 = addr,
-                        1 => context.Dr1 = addr,
-                        2 => context.Dr2 = addr,
-                        _ => context.Dr3 = addr,
-                    }
-                    context.Dr7 = (context.Dr7 & !dr7_mask(i)) | dr7_bits(i, len);
-                }
-                None => context.Dr7 &= !dr7_mask(i),
-            }
-            if SetThreadContext(thread, context) == 0 {
-                failed("SetThreadContext")
+            let result = if GetThreadContext(thread, context) == 0 {
+                failed("GetThreadContext")
             } else {
-                Ok(())
-            }
-        };
-        ResumeThread(thread);
-        result
+                match setting {
+                    Some((addr, len)) => {
+                        match i {
+                            0 => context.Dr0 = addr,
+                            1 => context.Dr1 = addr,
+                            2 => context.Dr2 = addr,
+                            _ => context.Dr3 = addr,
+                        }
+                        context.Dr7 = (context.Dr7 & !dr7_mask(i)) | dr7_bits(i, len);
+                        context.Dr6 &= !(1 << i);
+                        context.ContextFlags |= CONTEXT_DEBUG_REGISTERS_AMD64;
+                    }
+                    None => clear_dr(context, i),
+                }
+                if SetThreadContext(thread, context) == 0 {
+                    failed("SetThreadContext")
+                } else {
+                    Ok(())
+                }
+            };
+            ResumeThread(thread);
+            result
+        }
     };
     // SAFETY: we opened it.
     unsafe { CloseHandle(thread) };
@@ -327,11 +349,15 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let n = watch.hits.fetch_add(1, Ordering::Relaxed) + 1;
     let max = watch.max_hits.load(Ordering::Relaxed);
     if n >= max {
-        // This thread stops trapping; the arming thread disarms the rest.
-        context.Dr7 &= !dr7_mask(i);
+        // Disarm both the address register and Dr7 on this thread (and flag
+        // CONTEXT_DEBUG_REGISTERS_AMD64) so Windows/Hyper-V stops trapping;
+        // the arming thread disarms the rest.
+        clear_dr(context, i);
+    } else {
+        context.Dr6 &= !(1 << i);
     }
-    context.Dr6 = 0;
     if n <= max {
+        watch.logged.fetch_add(1, Ordering::Relaxed);
         log_hit(i, n, context);
     }
     EXCEPTION_CONTINUE_EXECUTION
@@ -374,15 +400,47 @@ mod tests {
         assert_eq!(dr7_mask(0) & dr7_mask(1), 0);
     }
 
-    /// Arms Dr0 of every thread (this one included) on a local and writes it
-    /// five times: the first `count` writes trap and are logged with the
-    /// value before and after, the rest run free, and the written values
-    /// are all intact (the trap is after the store).
+    #[test]
+    fn clear_dr_zeroes_only_the_target_debug_register_slot() {
+        // SAFETY: zeroed CONTEXT is valid POD.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Dr0 = 0x1000;
+        ctx.Dr1 = 0x2000;
+        ctx.Dr6 = 0b0011;
+        ctx.Dr7 = dr7_bits(0, 8) | dr7_bits(1, 4);
+        clear_dr(&mut ctx, 0);
+        assert_eq!(ctx.Dr0, 0);
+        assert_eq!(ctx.Dr1, 0x2000);
+        assert_eq!(ctx.Dr6, 0b0010);
+        assert_eq!(ctx.Dr7, dr7_bits(1, 4));
+        assert_ne!(ctx.ContextFlags & CONTEXT_DEBUG_REGISTERS_AMD64, 0);
+    }
+
+    struct WatchGuard {
+        tid: u32,
+    }
+
+    impl Drop for WatchGuard {
+        fn drop(&mut self) {
+            COUNT.store(0, Ordering::Release);
+            WATCHES[0].addr.store(0, Ordering::Release);
+            let tid = self.tid;
+            let _ = std::thread::spawn(move || set_debug_register(tid, 0, None)).join();
+        }
+    }
+
+    /// Arms Dr0 of this thread on a local and writes it ten times: the first
+    /// `count` writes are logged with the value before and after, disarm clears
+    /// Dr0+Dr7 so later writes stop trapping, and every written value is intact
+    /// (the trap is after the store).
     #[test]
     fn a_hardware_watchpoint_catches_the_first_count_writes() {
         // Eight aligned bytes of our own.
         let cell: &'static mut u64 = Box::leak(Box::new(0u64));
         let addr = std::ptr::from_mut(cell) as u64;
+        // SAFETY: a plain query.
+        let me = unsafe { GetCurrentThreadId() };
+        let _guard = WatchGuard { tid: me };
         register_handler();
         COUNT.store(1, Ordering::Release);
         WATCHES[0].max_hits.store(2, Ordering::Relaxed);
@@ -392,8 +450,6 @@ mod tests {
         // Threads of other tests may be exiting while this scans (their
         // `OpenThread` fails), so it asks again until this one is armed, as
         // the arming loop does every 20 ms.
-        // SAFETY: a plain query.
-        let me = unsafe { GetCurrentThreadId() };
         let armed = std::thread::spawn(move || {
             let mut last = Ok(());
             for _ in 0..50 {
@@ -415,9 +471,28 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { p.read_volatile() }, v);
         }
-        assert_eq!(WATCHES[0].hits.load(Ordering::Relaxed), 2);
+        assert_eq!(WATCHES[0].logged.load(Ordering::Relaxed), 2);
         // The last logged write is the second one.
         assert_eq!(WATCHES[0].last.load(Ordering::Relaxed), 2);
-        COUNT.store(0, Ordering::Release);
+        // Verify hardware disarm actually stopped trapping. On Hyper-V VMs
+        // (GitHub Actions Windows runners, run 52604734758) one in-flight #DB
+        // can arrive before the cleared DR7/DR0 syncs across a VM exit, so
+        // allow 2..=3 on the first burst and assert zero further traps on 6..=10.
+        let hits_after_5 = WATCHES[0].hits.load(Ordering::Relaxed);
+        assert!(
+            (2..=3).contains(&hits_after_5),
+            "expected watchpoint to stop after 2 hits (<=3 with Hyper-V sync), got {hits_after_5}"
+        );
+        for v in 6..=10u64 {
+            // SAFETY: `p` is our own leaked allocation.
+            unsafe { p.write_volatile(v) };
+            // SAFETY: as above.
+            assert_eq!(unsafe { p.read_volatile() }, v);
+        }
+        assert_eq!(
+            WATCHES[0].hits.load(Ordering::Relaxed),
+            hits_after_5,
+            "watchpoint kept trapping after disarm"
+        );
     }
 }

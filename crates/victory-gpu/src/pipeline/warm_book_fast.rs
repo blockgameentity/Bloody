@@ -370,6 +370,216 @@ pub(super) fn append_file(path: &Path, buf: &mut Vec<u8>) {
     }
 }
 
+/// Parameters for [`run_warm_v3`].
+pub(super) struct WarmV3Config {
+    pub rt_max: usize,
+    pub max_bytes: usize,
+    pub skip_rt: bool,
+    pub allow_world: bool,
+}
+
+/// `VICTORY_BOOT_FAST_V3=1` two-phase warm pass:
+/// - Phase A: zero-sleep, single-thread scan across all records skipping
+///   refused, non-DXBC, RT-policy, oversized, and already-cached shaders
+///   without stalling on `graphics_busy()`.
+/// - Phase B: parallel low-priority translation of only uncached DXBC shaders
+///   across `1..=4` scoped workers using `5 ms` busy backoff.
+pub(super) fn run_warm_v3(
+    book_dir: &Path,
+    book: &Book,
+    entries: &[Recording],
+    cached_idx: &mut Option<CachedIndex>,
+    known_non_dxbc: &mut FxHashSet<[u8; 32]>,
+    cfg: WarmV3Config,
+    refused_set: &parking_lot::Mutex<FxHashSet<String>>,
+    began: std::time::Instant,
+) -> (usize, usize, usize, usize, bool) {
+    use crate::pipeline::store_prefetch::boot_fast_v2::v3;
+    use crate::pipeline::warm_tally;
+    use crate::pipeline::{async_make, bg_world};
+    use super::{WarmStatus, compute_eta_secs, publish_status, should_skip_large, should_skip_rt_shader};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::Instant;
+
+    let total = entries.len();
+    let rt_enabled = pc_graphics::raytracing_enabled();
+    let mut seen_shaders = FxHashSet::<[u8; 32]>::default();
+    let mut uncached: Vec<(u8, [u8; 32], [u8; 16], String)> = Vec::new();
+    let (mut done, mut cached, mut refused) = (0usize, 0usize, 0usize);
+    let (mut skipped_non_dxbc, mut skipped_rt, mut skipped_rt_large, mut skipped_large) = (0usize, 0usize, 0usize, 0usize);
+    let mut stopped_in_world = false;
+
+    for rec in entries {
+        if !cfg.allow_world && bg_world::world_now() {
+            stopped_in_world = true;
+            break;
+        }
+        if refused_any() && refused_set.lock().contains(&rec.key) {
+            done += 1;
+            continue;
+        }
+        let mut failed = false;
+        for &(stage, ref hash) in &rec.shaders {
+            if !seen_shaders.insert(*hash) {
+                continue;
+            }
+            if known_non_dxbc.contains(hash) {
+                skipped_non_dxbc += 1;
+                failed = true;
+                break;
+            }
+            let hex_buf = hash16_buf(hash);
+            let hex16 = hash16_str(&hex_buf);
+            if should_skip_rt_shader(stage, hex16, rt_enabled, cfg.skip_rt) {
+                skipped_rt += 1;
+                continue;
+            }
+            let is_cached = match cached_idx.as_ref() {
+                Some(idx) => idx.contains(&hex_buf),
+                None => victory_shaders::fast_cache::is_cached(hex16),
+            };
+            if is_cached {
+                warm_tally::note(true);
+                cached += 1;
+                continue;
+            }
+            let clen = book.container_len(hash);
+            if clen.is_some_and(|len| should_skip_large(len, cfg.max_bytes)) {
+                skipped_large += 1;
+                continue;
+            }
+            if clen.is_some_and(|len| should_skip_rt_large(stage, hex16, len, cfg.rt_max)) {
+                skipped_rt_large += 1;
+                continue;
+            }
+            uncached.push((stage, *hash, hex_buf, rec.key.clone()));
+        }
+        if failed {
+            refused += 1;
+        }
+        done += 1;
+    }
+
+    let fast_pass_ms = began.elapsed().as_millis() as u64;
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let workers = v3::warm_workers_for(cpus, uncached.len());
+    v3::note_warm_pass(fast_pass_ms, uncached.len(), workers);
+    publish_status(WarmStatus {
+        active: !stopped_in_world && !uncached.is_empty(),
+        done: done.saturating_sub(uncached.len()),
+        total,
+        refused,
+        eta_secs: compute_eta_secs(done, total, began.elapsed()),
+    });
+
+    let translated = AtomicUsize::new(0);
+    let cached_more = AtomicUsize::new(0);
+    let refused_more = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(stopped_in_world);
+    let state = parking_lot::Mutex::new((cached_idx, known_non_dxbc, false, 0usize, 0usize));
+
+    if !stopped_in_world && workers > 0 {
+        let next = AtomicUsize::new(0);
+        let backoff = v3::warm_busy_backoff(true);
+        std::thread::scope(|s| {
+            for n in 0..workers {
+                let (next, uncached, state, stopped) = (&next, &uncached, &state, &stopped);
+                let (translated, cached_more, refused_more) = (&translated, &cached_more, &refused_more);
+                let _ = std::thread::Builder::new()
+                    .name(format!("warm-v3-{n}"))
+                    .spawn_scoped(s, move || {
+                        crate::host_os::idle_priority();
+                        crate::host_os::lowest_priority();
+                        let mut shader_file = book.open_shaders();
+                        loop {
+                            if stopped.load(Relaxed) || (!cfg.allow_world && bg_world::world_now()) {
+                                stopped.store(true, Relaxed);
+                                break;
+                            }
+                            let yield_began = Instant::now();
+                            while async_make::graphics_busy() {
+                                if !cfg.allow_world && bg_world::world_now() {
+                                    stopped.store(true, Relaxed);
+                                    v3::add_warm_busy_yield_ms(yield_began.elapsed().as_millis() as u64);
+                                    return;
+                                }
+                                std::thread::sleep(backoff);
+                            }
+                            v3::add_warm_busy_yield_ms(yield_began.elapsed().as_millis() as u64);
+                            let idx = next.fetch_add(1, Relaxed);
+                            let Some((_, hash, hex_buf, key)) = uncached.get(idx) else { break };
+                            let bytes = match read_valid_dxbc(book, &mut shader_file, hash, cfg.max_bytes) {
+                                Ok(Some(b)) => b,
+                                Ok(None) => {
+                                    state.lock().4 += 1;
+                                    continue;
+                                }
+                                Err(is_non_dxbc) => {
+                                    let mut g = state.lock();
+                                    if is_non_dxbc && g.1.insert(*hash) {
+                                        g.2 = true;
+                                        g.3 += 1;
+                                    }
+                                    drop(g);
+                                    mark_refused_any();
+                                    refused_set.lock().insert(key.clone());
+                                    refused_more.fetch_add(1, Relaxed);
+                                    continue;
+                                }
+                            };
+                            match victory_shaders::fast_cache::precompile_container(&bytes) {
+                                Ok(hit) => {
+                                    warm_tally::note(hit);
+                                    if let Some(cidx) = state.lock().0.as_mut() {
+                                        cidx.insert(*hex_buf);
+                                    }
+                                    if hit {
+                                        cached_more.fetch_add(1, Relaxed);
+                                    } else {
+                                        translated.fetch_add(1, Relaxed);
+                                    }
+                                }
+                                Err(_) => {
+                                    mark_refused_any();
+                                    refused_set.lock().insert(key.clone());
+                                    refused_more.fetch_add(1, Relaxed);
+                                }
+                            }
+                            victory_core::arena::trim_thread_soon();
+                        }
+                    });
+            }
+        });
+    }
+
+    let g = state.into_inner();
+    if g.2 {
+        save_non_dxbc(book_dir, g.1);
+    }
+    let total_translated = translated.load(Relaxed);
+    let total_cached = cached + cached_more.load(Relaxed);
+    let total_refused = refused + refused_more.load(Relaxed);
+    let total_non_dxbc = skipped_non_dxbc + g.3;
+    let total_large = skipped_large + g.4;
+    if skipped_rt > 0 {
+        tracing::info!(skipped_rt, "warm book skipped RT-policy compute shaders (VICTORY_RAYTRACING=off)");
+    }
+    if total_non_dxbc > 0 {
+        tracing::info!(skipped_non_dxbc = total_non_dxbc, "warm book fast-skipped non-DXBC blobs");
+    }
+    if skipped_rt_large > 0 {
+        tracing::info!(
+            skipped_rt_large,
+            rt_max_kib = cfg.rt_max / 1024,
+            "warm book skipped large uncached RT-policy compute shaders during live fast warm"
+        );
+    }
+    if total_large > 0 {
+        tracing::info!(skipped_large = total_large, max_kib = cfg.max_bytes / 1024, "warm book skipped giant shader containers during live warm");
+    }
+    (done, total_translated, total_cached, total_refused, stopped.load(Relaxed))
+}
+
 #[cfg(test)]
 #[path = "warm_book_fast_tests.rs"]
 mod tests;

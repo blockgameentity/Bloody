@@ -79,6 +79,13 @@ pub(crate) fn enabled() -> bool {
     cached_bool(&ON, enabled_from, "VICTORY_BOOT_FAST_V2")
 }
 
+/// Effective fast-boot gate: true when either `VICTORY_BOOT_FAST_V2` or
+/// `VICTORY_BOOT_FAST_V3` is enabled.
+#[inline]
+pub(crate) fn enabled_effective() -> bool {
+    v3::effective_v2(enabled(), v3::enabled())
+}
+
 /// Whether `VICTORY_BOOT_FAST_V2_PREFETCH_HOT` appends deduped `hot-pipelines.txt`
 /// entries beyond `recent_book` (default OFF; cached `AtomicU8`).
 #[inline]
@@ -151,7 +158,7 @@ static PREFETCH_PART_DUPS_AVOIDED: AtomicU64 = AtomicU64::new(0);
 /// keeping trimming strictly for genuine cold driver compiles.
 #[inline]
 pub(crate) fn trim_after_pipeline(spirv_bytes: usize, store_backed: bool) {
-    match trim_action_for(enabled(), spirv_bytes, store_backed) {
+    match trim_action_for(enabled_effective(), spirv_bytes, store_backed) {
         TrimAction::SkipStoreHit => {
             TRIM_SKIPPED_STORE_HITS.fetch_add(1, Relaxed);
         }
@@ -169,7 +176,7 @@ pub(crate) fn trim_after_pipeline(spirv_bytes: usize, store_backed: bool) {
 /// Skips `arena::trim_soon()` on a confirmed cache / binary-store hit when `VICTORY_BOOT_FAST_V2=1`.
 #[inline]
 pub(crate) fn trim_after_cache_hit() {
-    if enabled() {
+    if enabled_effective() {
         TRIM_SKIPPED_STORE_HITS.fetch_add(1, Relaxed);
     } else {
         victory_core::arena::trim_soon();
@@ -179,7 +186,7 @@ pub(crate) fn trim_after_cache_hit() {
 /// Final `store_prefetch` heap trim: under `VICTORY_BOOT_FAST_V2=1`, only trims when
 /// `shaders.rpf` was scanned (temporary decompression buffers allocated), not on pure store hits.
 pub(crate) fn trim_after_prefetch_done(imported: u64, scanned: bool) {
-    if prefetch_final_trim_needed(enabled(), imported, scanned) {
+    if prefetch_final_trim_needed(enabled_effective(), imported, scanned) {
         victory_core::arena::trim();
     } else if imported > 0 {
         TRIM_SKIPPED_PREFETCH.fetch_add(1, Relaxed);
@@ -200,7 +207,7 @@ pub(crate) fn record_compute_outcome(store_backed: bool) {
 /// `VICTORY_PIPELINE_LOAD_FAST=1` or `VICTORY_BOOT_FAST_V2=1`.
 pub(crate) fn maybe_warm_index(device: &victory_vulkan::device::Device, threads: usize) {
     static WARMED: std::sync::Once = std::sync::Once::new();
-    if !should_warm_index_for(enabled(), victory_pipeline::load_fast_enabled()) {
+    if !should_warm_index_for(enabled_effective(), victory_pipeline::load_fast_enabled()) {
         return;
     }
     WARMED.call_once(|| {
@@ -417,7 +424,11 @@ pub(crate) fn append_counters(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("boot_fast_v2.{name}"), cell.load(Relaxed)));
     }
+    v3::append_counters(out);
 }
+
+#[path = "boot_fast_v3.rs"]
+pub(crate) mod v3;
 
 #[cfg(test)]
 #[path = "boot_fast_v2_tests.rs"]
