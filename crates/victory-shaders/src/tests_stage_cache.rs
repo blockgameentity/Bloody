@@ -7,8 +7,9 @@ use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 use victory_spirv_emit::Stage;
 
 use super::stage_cache::{
-    CORE_TRANSLATOR_HASH, CORE_TRANSLATOR_HASH16, PostPass, base_subdir_with, final_subdir_with,
-    post_passes, stage_key_with,
+    CORE_TRANSLATOR_HASH, CORE_TRANSLATOR_HASH16, PostPass, all_active_stage_dirs,
+    apply_after_base_emit_with, base_subdir_with, final_dir_for_stage, final_subdir_with,
+    has_interlock_ext, post_passes, replay_with_post_fn, stage_key_with,
 };
 
 static ENV_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -311,4 +312,269 @@ fn base_cache_hit_skips_full_translate_and_records_counters() {
             assert_eq!(super::load_in(&final_dir, hash), Some(hit));
         },
     );
+}
+
+fn minimal_interlock_ps_spirv() -> Vec<u8> {
+    let ext = b"SPV_EXT_fragment_shader_interlock\0\0\0";
+    let mut words = vec![
+        0x0723_0203u32,
+        0x0001_0300,
+        0,
+        1,
+        0,
+    ];
+    let wc = 1 + (ext.len() / 4);
+    words.push(((wc as u32) << 16) | 10); // OpExtension
+    for chunk in ext.as_chunks::<4>().0 {
+        words.push(u32::from_le_bytes(*chunk));
+    }
+    words.push((3 << 16) | 14); // OpMemoryModel Logical GLSL450
+    words.push(0);
+    words.push(1);
+    words.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+#[test]
+fn stage_aware_is_cached_load_bytes_and_cached_hashes() {
+    let _guard = ENV_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cs_entry = super::CachedSpirv {
+        spirv: vec![1, 2, 3, 4],
+        vertex_inputs: vec![],
+        vertex_outputs: vec![],
+        mesh_pull: vec![],
+        root_cbvs: vec![0],
+        root_srvs: vec![],
+    };
+    let ps_entry = super::CachedSpirv {
+        spirv: vec![5, 6, 7, 8, 9, 10, 11, 12],
+        vertex_inputs: vec![(0, 4)],
+        vertex_outputs: vec![],
+        mesh_pull: vec![],
+        root_cbvs: vec![],
+        root_srvs: vec![1],
+    };
+    let cs_hash = "aa11223344556677";
+    let ps_hash = "bb11223344556688";
+
+    with_env(
+        &[
+            ("VICTORY_SPIRV_CACHE_DIR", Some(dir.path().to_str().unwrap())),
+            ("VICTORY_SPIRV_CACHE", None),
+            ("VICTORY_SPIRV_STAGE_CACHE", None),
+            ("VICTORY_SKINNING_SLIM", Some("1")),
+            ("VICTORY_PIXEL_4K_SLIM", None),
+            ("VICTORY_REG_SINK_MESH", None),
+            ("VICTORY_FRAGMENT_TEST", None),
+            ("VICTORY_FRAGMENT_TEST_ONLY", None),
+            ("VICTORY_FRAGMENT_PROBE", None),
+        ],
+        || {
+            // Read-only directory discovery must not create directories on disk.
+            let active_before = all_active_stage_dirs();
+            assert_eq!(active_before.len(), 2, "expected [default, compute], got {active_before:?}");
+            for d in &active_before {
+                assert!(!d.exists(), "all_active_stage_dirs must not create {}", d.display());
+            }
+
+            // Compute-only override must not pollute unaffected stages' directory names.
+            let vs_dir = final_dir_for_stage(Stage::Vertex).expect("vs dir");
+            let ps_dir = final_dir_for_stage(Stage::Pixel).expect("ps dir");
+            let ms_dir = final_dir_for_stage(Stage::Mesh).expect("ms dir");
+            let cs_dir = final_dir_for_stage(Stage::Compute).expect("cs dir");
+            assert_eq!(vs_dir, ps_dir);
+            assert_eq!(ps_dir, ms_dir);
+            assert_ne!(cs_dir, ps_dir);
+            let expected_default = format!(
+                "spirv-{}",
+                super::TRANSLATOR_HASH
+            );
+            assert!(
+                ps_dir.file_name().unwrap().to_string_lossy().starts_with(&expected_default),
+                "unaffected stage dir should stay on default key: {}",
+                ps_dir.display()
+            );
+
+            assert!(!super::is_cached(cs_hash));
+            assert!(!super::is_cached(ps_hash));
+
+            super::save_in(&cs_dir, cs_hash, &cs_entry);
+            super::save_in(&ps_dir, ps_hash, &ps_entry);
+
+            assert!(super::is_cached(cs_hash));
+            assert!(super::is_cached(ps_hash));
+            assert!(super::is_cached_for_stage(cs_hash, Stage::Compute));
+            assert!(!super::is_cached_for_stage(cs_hash, Stage::Pixel));
+            assert!(super::is_cached_for_stage(ps_hash, Stage::Pixel));
+            assert!(!super::is_cached_for_stage(ps_hash, Stage::Compute));
+            assert!(super::entry_bytes(cs_hash) > 0);
+            assert!(super::entry_bytes(ps_hash) > 0);
+            assert_eq!(super::entry_bytes("0000000000000000"), 0);
+            assert_eq!(super::load_spirv(cs_hash), Some(cs_entry.clone()));
+            assert_eq!(super::load_spirv(ps_hash), Some(ps_entry.clone()));
+            assert_eq!(super::cached_hashes(), vec![cs_hash.to_owned(), ps_hash.to_owned()]);
+        },
+    );
+
+    with_env(
+        &[
+            ("VICTORY_SPIRV_CACHE_DIR", Some(dir.path().to_str().unwrap())),
+            ("VICTORY_SPIRV_CACHE", Some("0")),
+            ("VICTORY_SKINNING_SLIM", Some("1")),
+        ],
+        || {
+            assert!(all_active_stage_dirs().is_empty());
+            assert!(!super::is_cached(cs_hash));
+            assert_eq!(super::entry_bytes(cs_hash), 0);
+            assert_eq!(super::load_spirv(cs_hash), None);
+        },
+    );
+}
+
+#[test]
+fn replay_rolls_back_to_valid_base_when_post_pass_breaks_validation() {
+    let _guard = ENV_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base_dir = dir.path().join("base");
+    let final_dir = dir.path().join("final");
+    let hash = "280dbe2298c76016";
+    let base_entry = super::CachedSpirv {
+        spirv: vec![0x03, 0x02, 0x23, 0x07, 1, 2, 3, 4],
+        vertex_inputs: vec![],
+        vertex_outputs: vec![],
+        mesh_pull: vec![],
+        root_cbvs: vec![0],
+        root_srvs: vec![],
+    };
+    super::save_in(&base_dir, hash, &base_entry);
+
+    let before = super::stage_cache::stats();
+    let got = replay_with_post_fn(
+        Stage::Compute,
+        hash,
+        &base_dir,
+        &final_dir,
+        false,
+        |_s, spv| spv.push(0xff),
+        |spv| (spv.last() == Some(&0xff)).then(|| "ID '31184' has not been defined".to_owned()),
+    )
+    .expect("must roll back to valid base instead of forcing full translate");
+    let after = super::stage_cache::stats();
+
+    assert_eq!(got, base_entry);
+    assert_eq!(super::load_in(&final_dir, hash), Some(base_entry));
+    assert_eq!(after.base_hit, before.base_hit + 1);
+    assert_eq!(after.saved_full_translates, before.saved_full_translates + 1);
+    assert_eq!(after.post_replay_rollbacks, before.post_replay_rollbacks + 1);
+}
+
+#[test]
+fn replay_falls_back_on_corrupt_base_interlock_or_blocked() {
+    let _guard = ENV_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base_dir = dir.path().join("base");
+    let final_dir = dir.path().join("final");
+
+    // 1. Corrupt base entry must return None and leave final_dir empty.
+    let bad_hash = "1111111111111111";
+    let bad_entry = super::CachedSpirv {
+        spirv: vec![0xde, 0xad],
+        vertex_inputs: vec![],
+        vertex_outputs: vec![],
+        mesh_pull: vec![],
+        root_cbvs: vec![],
+        root_srvs: vec![],
+    };
+    super::save_in(&base_dir, bad_hash, &bad_entry);
+    let before = super::stage_cache::stats();
+    assert!(
+        replay_with_post_fn(
+            Stage::Compute,
+            bad_hash,
+            &base_dir,
+            &final_dir,
+            false,
+            |_s, _spv| {},
+            |_spv| Some("invalid header".to_owned()),
+        )
+        .is_none()
+    );
+    let after = super::stage_cache::stats();
+    assert_eq!(after.base_hit, before.base_hit + 1);
+    assert_eq!(after.saved_full_translates, before.saved_full_translates);
+    assert_eq!(after.post_replay_rollbacks, before.post_replay_rollbacks);
+    assert!(super::load_in(&final_dir, bad_hash).is_none());
+
+    // 2. Interlock Pixel module must not bypass interlock::wrap via rollback.
+    let il_hash = "2222222222222222";
+    let il_spirv = minimal_interlock_ps_spirv();
+    assert!(has_interlock_ext(Stage::Pixel, &il_spirv));
+    let il_entry = super::CachedSpirv {
+        spirv: il_spirv,
+        vertex_inputs: vec![],
+        vertex_outputs: vec![],
+        mesh_pull: vec![],
+        root_cbvs: vec![],
+        root_srvs: vec![],
+    };
+    super::save_in(&base_dir, il_hash, &il_entry);
+    assert!(
+        replay_with_post_fn(
+            Stage::Pixel,
+            il_hash,
+            &base_dir,
+            &final_dir,
+            false,
+            |_s, spv| spv.push(0xaa),
+            |spv| (spv.last() == Some(&0xaa)).then(|| "broken post".to_owned()),
+        )
+        .is_none()
+    );
+    assert!(super::load_in(&final_dir, il_hash).is_none());
+
+    // 3. Blocked replay must return None without invoking apply_fn.
+    let mut called = false;
+    assert!(
+        replay_with_post_fn(
+            Stage::Pixel,
+            il_hash,
+            &base_dir,
+            &final_dir,
+            true,
+            |_s, _spv| called = true,
+            |_spv| None,
+        )
+        .is_none()
+    );
+    assert!(!called);
+}
+
+#[test]
+fn apply_after_base_emit_keeps_validated_base_when_tail_pass_breaks() {
+    let _guard = ENV_LOCK.lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let final_dir = dir.path().join("final");
+    let hash = "6776381b4464461e";
+    let orig = super::CachedSpirv {
+        spirv: vec![0x03, 0x02, 0x23, 0x07, 9, 8, 7, 6],
+        vertex_inputs: vec![],
+        vertex_outputs: vec![],
+        mesh_pull: vec![],
+        root_cbvs: vec![],
+        root_srvs: vec![],
+    };
+    let mut entry = orig.clone();
+    let before = super::stage_cache::stats();
+    apply_after_base_emit_with(
+        Stage::Compute,
+        hash,
+        &final_dir,
+        &mut entry,
+        |_s, spv| spv.extend_from_slice(&[0xfe, 0xed]),
+        |spv| spv.ends_with(&[0xfe, 0xed]).then(|| "ID '33989' has not been defined".to_owned()),
+    );
+    let after = super::stage_cache::stats();
+    assert_eq!(entry, orig);
+    assert_eq!(super::load_in(&final_dir, hash), Some(orig));
+    assert_eq!(after.post_replay_rollbacks, before.post_replay_rollbacks + 1);
 }

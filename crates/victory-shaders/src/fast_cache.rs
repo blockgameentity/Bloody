@@ -643,28 +643,31 @@ pub(crate) fn entry_path_in(dir: &std::path::Path, hash: &str) -> PathBuf {
     entry_path(dir, hash)
 }
 
-/// Fast existence check for a cached SPIR-V entry (checks `shaders.pack` via
-/// O(log N) binary search, then `<prefix>/<hash>.zst` via `exists()`).
+pub(crate) fn is_cached_in(dir: &std::path::Path, hash: &str) -> bool {
+    crate::packfile::contains(dir, hash) || entry_path(dir, hash).exists()
+}
+
+/// Fast existence check for a cached SPIR-V entry (stage-aware when `stage_cache`
+/// post-pass overrides are active; checks `shaders.pack` then `<prefix>/<hash>.zst`).
 pub fn is_cached(hash: &str) -> bool {
-    let Some(dir) = spirv_cache_dir() else {
-        return false;
-    };
-    crate::packfile::contains(&dir, hash) || entry_path(&dir, hash).exists()
+    stage_cache::is_cached_any(hash)
+}
+
+/// Stage-aware existence check when the caller already knows the shader's stage.
+pub fn is_cached_for_stage(hash: &str, stage: victory_spirv_emit::Stage) -> bool {
+    stage_cache::is_cached_for_stage(hash, stage)
 }
 
 /// The size of the entry file of `hash`; 0 without one.
 pub fn entry_bytes(hash: &str) -> u64 {
-    spirv_cache_dir().and_then(|dir| std::fs::metadata(entry_path(&dir, hash)).ok()).map_or(0, |m| m.len())
+    stage_cache::entry_bytes_any(hash)
 }
 
 /// Loads a cached SPIR-V entry by hex `hash`, if present and valid.
 /// Checks the O8 single `mmap` packfile (`shaders.pack`) first, falling back
-/// to per-file `<prefix>/<hash>.zst`.
+/// to per-file `<prefix>/<hash>.zst` across active stage directories.
 pub fn load_spirv(hash: &str) -> Option<CachedSpirv> {
-    if probed(hash) {
-        return None;
-    }
-    load_in(&spirv_cache_dir()?, hash)
+    stage_cache::load_any(hash)
 }
 
 /// [`load_spirv`] from a named folder.
@@ -733,29 +736,12 @@ pub(crate) fn maybe_dump_spirv(hash: &str, spirv: &[u8]) {
 /// `victory precompile` makes pipeline parts from). Empty when the cache is
 /// off or not there yet.
 pub fn cached_hashes() -> Vec<String> {
-    let Some(dir) = spirv_cache_dir() else {
-        return Vec::new();
-    };
-    let mut hashes: Vec<String> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|prefix| prefix.file_type().is_ok_and(|t| t.is_dir()))
-        .flat_map(|prefix| {
-            std::fs::read_dir(prefix.path())
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-        })
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()?
-                .strip_suffix(".zst")
-                .map(str::to_owned)
-        })
-        .collect();
+    let mut hashes = Vec::new();
+    for dir in stage_cache::all_active_stage_dirs() {
+        stage_cache::cached_hashes_in_dir(&dir, &mut hashes);
+    }
     hashes.sort_unstable();
+    hashes.dedup();
     hashes
 }
 

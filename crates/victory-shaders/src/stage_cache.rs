@@ -20,6 +20,15 @@ use victory_core::hash::Hasher;
 use victory_shader::native::HwStage;
 use victory_spirv_emit::Stage;
 
+#[path = "stage_cache_replay.rs"]
+mod replay;
+
+pub(crate) use replay::translate_or_cached_staged;
+#[cfg(test)]
+pub(crate) use replay::{
+    apply_after_base_emit_with, has_interlock_ext, replay_from_base, replay_with_post_fn,
+};
+
 /// Full 32-hex `xxh3_128` hash of core translator sources (excluding registered post-emit passes).
 pub const CORE_TRANSLATOR_HASH: &str = env!("VICTORY_CORE_TRANSLATOR_HASH");
 /// 16-hex prefix of [`CORE_TRANSLATOR_HASH`] for directory names.
@@ -48,12 +57,14 @@ pub struct Stats {
     pub base_miss: u64,
     pub post_only_ms: f64,
     pub saved_full_translates: u64,
+    pub post_replay_rollbacks: u64,
 }
 
 static BASE_HIT: AtomicU64 = AtomicU64::new(0);
 static BASE_MISS: AtomicU64 = AtomicU64::new(0);
 static POST_ONLY_US: AtomicU64 = AtomicU64::new(0);
 static SAVED_FULL: AtomicU64 = AtomicU64::new(0);
+static POST_ROLLBACKS: AtomicU64 = AtomicU64::new(0);
 
 pub fn stats() -> Stats {
     Stats {
@@ -61,6 +72,7 @@ pub fn stats() -> Stats {
         base_miss: BASE_MISS.load(Ordering::Relaxed),
         post_only_ms: POST_ONLY_US.load(Ordering::Relaxed) as f64 / 1000.0,
         saved_full_translates: SAVED_FULL.load(Ordering::Relaxed),
+        post_replay_rollbacks: POST_ROLLBACKS.load(Ordering::Relaxed),
     }
 }
 
@@ -78,6 +90,10 @@ pub(crate) fn record_post_only(elapsed: Duration) {
 
 pub(crate) fn record_saved_full_translate() {
     SAVED_FULL.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_post_replay_rollback() {
+    POST_ROLLBACKS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Whether the two-stage base + post-opt cache is enabled (default ON; `0|off|false` disables).
@@ -250,6 +266,20 @@ pub fn has_any_pass_override() -> bool {
     post_passes().iter().any(|p| pass_enabled(p, |k| std::env::var(k).ok()) != p.default_on)
 }
 
+/// Returns the ordered IDs of all active pure-tail passes applicable to `stage`.
+pub(crate) fn active_tail_pass_ids(stage: Stage) -> Vec<&'static str> {
+    let bit = stage_bit(stage);
+    post_passes()
+        .iter()
+        .filter(|p| {
+            !p.in_base_prefix
+                && (p.stage_mask & bit) != 0
+                && pass_enabled(p, |k| std::env::var(k).ok())
+        })
+        .map(|p| p.id)
+        .collect()
+}
+
 /// Returns `true` if any pure-tail pass applicable to `stage` is currently enabled.
 pub fn any_tail_pass_active(stage: Stage) -> bool {
     let bit = stage_bit(stage);
@@ -342,7 +372,7 @@ pub fn final_subdir_with(
     }
 }
 
-fn cache_root_dir(subdir: &str) -> Option<PathBuf> {
+fn cache_root_dir_impl(subdir: &str, create: bool) -> Option<PathBuf> {
     if std::env::var_os("VICTORY_SPIRV_CACHE").is_some_and(|v| v == "0") {
         return None;
     }
@@ -351,26 +381,27 @@ fn cache_root_dir(subdir: &str) -> Option<PathBuf> {
     }
     if let Some(custom) = std::env::var_os("VICTORY_SPIRV_CACHE_DIR").filter(|c| !c.is_empty()) {
         let dir = PathBuf::from(custom).join(subdir);
-        let _ = std::fs::create_dir_all(&dir);
+        if create {
+            let _ = std::fs::create_dir_all(&dir);
+        }
         return Some(dir);
     }
     let cfg = victory_core::Config::load().ok()?;
     let dir = cfg.cache_subdir(subdir).ok()?;
-    let _ = std::fs::create_dir_all(&dir);
+    if create {
+        let _ = std::fs::create_dir_all(&dir);
+    }
     Some(dir)
 }
 
 /// Base cache directory for `stage`, or `None` when caching is disabled or probed.
 pub fn base_dir_for_stage(stage: Stage) -> Option<PathBuf> {
     let sub = base_subdir_with(post_passes(), CORE_TRANSLATOR_HASH, stage, |k| std::env::var(k).ok());
-    cache_root_dir(&sub)
+    cache_root_dir_impl(&sub, true)
 }
 
-/// Final stage-aware cache directory for `stage`.
-/// When all applicable passes are default, returns `fast_cache::spirv_cache_dir()` for full legacy parity.
-pub fn final_dir_for_stage(stage: Stage) -> Option<PathBuf> {
-    let sk = stage_key(stage);
-    if sk.is_default_passes {
+fn final_dir_for_stage_mode(stage: Stage, create: bool) -> Option<PathBuf> {
+    if !enabled() || !has_any_pass_override() {
         return super::spirv_cache_dir();
     }
     let sub = final_subdir_with(
@@ -380,7 +411,96 @@ pub fn final_dir_for_stage(stage: Stage) -> Option<PathBuf> {
         stage,
         |k| std::env::var(k).ok(),
     );
-    cache_root_dir(&sub)
+    cache_root_dir_impl(&sub, create)
+}
+
+/// Final stage-aware cache directory for `stage`.
+/// When `stage_cache` is disabled or no post-pass override is active, returns
+/// `fast_cache::spirv_cache_dir()` for full legacy parity. When another stage has
+/// an override, unaffected stages still resolve to the un-shifted default dir.
+pub fn final_dir_for_stage(stage: Stage) -> Option<PathBuf> {
+    final_dir_for_stage_mode(stage, true)
+}
+
+/// Returns deduplicated active final cache directories across all four stages
+/// without creating directories on disk (safe for read-only lookup paths).
+pub fn all_active_stage_dirs() -> Vec<PathBuf> {
+    if !enabled() || !has_any_pass_override() {
+        return super::spirv_cache_dir().into_iter().collect();
+    }
+    let mut dirs = Vec::with_capacity(4);
+    for stage in [Stage::Vertex, Stage::Pixel, Stage::Compute, Stage::Mesh] {
+        if let Some(d) = final_dir_for_stage_mode(stage, false)
+            && !dirs.contains(&d)
+        {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// Stage-aware existence check for a cached entry when the caller knows `stage`.
+pub fn is_cached_for_stage(hash: &str, stage: Stage) -> bool {
+    if super::probed_hash(hash) {
+        return false;
+    }
+    final_dir_for_stage_mode(stage, false).is_some_and(|d| super::is_cached_in(&d, hash))
+}
+
+pub(crate) fn is_cached_any(hash: &str) -> bool {
+    if super::probed_hash(hash) {
+        return false;
+    }
+    if enabled() && has_any_pass_override() {
+        return all_active_stage_dirs().iter().any(|d| super::is_cached_in(d, hash));
+    }
+    super::spirv_cache_dir().is_some_and(|d| super::is_cached_in(&d, hash))
+}
+
+pub(crate) fn entry_bytes_any(hash: &str) -> u64 {
+    if super::probed_hash(hash) {
+        return 0;
+    }
+    for dir in all_active_stage_dirs() {
+        if let Ok(meta) = std::fs::metadata(super::entry_path_in(&dir, hash)) {
+            return meta.len();
+        }
+    }
+    0
+}
+
+pub(crate) fn load_any(hash: &str) -> Option<super::CachedSpirv> {
+    if super::probed_hash(hash) {
+        return None;
+    }
+    for dir in all_active_stage_dirs() {
+        if let Some(entry) = super::load_in(&dir, hash) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+pub(crate) fn cached_hashes_in_dir(dir: &Path, out: &mut Vec<String>) {
+    let entries = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|prefix| prefix.file_type().is_ok_and(|t| t.is_dir()))
+        .flat_map(|prefix| {
+            std::fs::read_dir(prefix.path())
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+        })
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()?
+                .strip_suffix(".zst")
+                .map(str::to_owned)
+        });
+    out.extend(entries);
 }
 
 /// Resolves the final cache directory for `container` (peeking stage only when overrides are active).
@@ -392,165 +512,4 @@ pub fn final_dir_for_container(container: &[u8]) -> Option<PathBuf> {
         return final_dir_for_stage(stage);
     }
     super::spirv_cache_dir()
-}
-
-/// Returns `true` if a Pixel module declares `SPV_EXT_fragment_shader_interlock`.
-pub(crate) fn has_interlock_ext(stage: Stage, spirv: &[u8]) -> bool {
-    if stage != Stage::Pixel {
-        return false;
-    }
-    const OP_EXTENSION: u32 = 10;
-    const OP_MEMORY_MODEL: u32 = 14;
-    let needle = b"SPV_EXT_fragment_shader_interlock";
-    let mut at = 20usize; // past 5-word SPIR-V header
-    while at + 4 <= spirv.len() {
-        let first = u32::from_le_bytes([spirv[at], spirv[at + 1], spirv[at + 2], spirv[at + 3]]);
-        let (wc, op) = ((first >> 16) as usize, first & 0xffff);
-        if wc == 0 || op == OP_MEMORY_MODEL || at + wc * 4 > spirv.len() {
-            break;
-        }
-        if op == OP_EXTENSION {
-            let payload = &spirv[at + 4..at + wc * 4];
-            if payload.starts_with(needle) && payload.get(needle.len()) == Some(&0) {
-                return true;
-            }
-        }
-        at += wc * 4;
-    }
-    false
-}
-
-/// Populates `base_dir` from `final_dir` via hard link (zero extra disk bytes), falling back to write.
-pub(crate) fn link_or_save(final_dir: &Path, base_dir: &Path, hash: &str, entry: &super::CachedSpirv) {
-    let dst = super::entry_path_in(base_dir, hash);
-    if dst.exists() {
-        return;
-    }
-    if let Some(parent) = dst.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let src = super::entry_path_in(final_dir, hash);
-    if src.exists() && std::fs::hard_link(&src, &dst).is_ok() {
-        return;
-    }
-    super::save_in(base_dir, hash, entry);
-}
-
-/// Attempts to satisfy `hash` from `base_dir` by running only [`victory_spirv_emit::apply_post_passes`]
-/// and validating the output. Returns `Some(entry)` on a valid base-cache replay.
-pub(crate) fn replay_from_base(
-    stage: Stage,
-    hash: &str,
-    base_dir: &Path,
-    final_dir: &Path,
-    blocked: bool,
-) -> Option<super::CachedSpirv> {
-    if let Some(mut base_entry) = super::load_in(base_dir, hash) {
-        record_base_hit();
-        if !blocked {
-            let t0 = std::time::Instant::now();
-            victory_spirv_emit::apply_post_passes(stage, &mut base_entry.spirv);
-            let valid = victory_spirv_emit::validate::validate(&base_entry.spirv).reason().is_none();
-            record_post_only(t0.elapsed());
-            if valid {
-                record_saved_full_translate();
-                super::save_in(final_dir, hash, &base_entry);
-                super::maybe_dump_spirv(hash, &base_entry.spirv);
-                return Some(base_entry);
-            }
-            tracing::warn!(hash, ?stage, "post-pass replay failed validation; falling back to full translate");
-        }
-    } else {
-        record_base_miss();
-    }
-    None
-}
-
-/// Attempts a two-stage lookup/translation for `container` when `stage_cache` is enabled.
-/// Returns `Some(res)` when handled, or `None` to fall back to the legacy single-stage path.
-pub(crate) fn translate_or_cached_staged(
-    hash: &str,
-    container: &[u8],
-) -> Option<Result<(super::CachedSpirv, bool), victory_spirv_emit::Error>> {
-    if !enabled() || super::probed_hash(hash) || super::unscoped_probe_active() {
-        return None;
-    }
-    if std::env::var_os("VICTORY_SPIRV_CACHE").is_some_and(|v| v == "0") {
-        return None;
-    }
-    let override_active = has_any_pass_override();
-    let stage_opt = if override_active { peek_stage(container) } else { None };
-    let final_dir = match stage_opt {
-        Some(s) => final_dir_for_stage(s),
-        None => super::spirv_cache_dir(),
-    }?;
-    if let Some(hit) = super::load_in(&final_dir, hash) {
-        return Some(Ok((hit, true)));
-    }
-    let stage = stage_opt.or_else(|| peek_stage(container))?;
-    let base_dir = base_dir_for_stage(stage)?;
-    let blocked = post_replay_blocked();
-
-    // Base cache hit: run only the pure tail post-emit passes and validate.
-    if let Some(replayed) = replay_from_base(stage, hash, &base_dir, &final_dir, blocked) {
-        return Some(Ok((replayed, false)));
-    }
-
-    // Base miss with active pure-tail passes: emit and checkpoint base first, then apply tail passes.
-    if any_tail_pass_active(stage) && !blocked {
-        let began = std::time::Instant::now();
-        let res = super::translate_guarded(&hash[..hash.len().min(16)], || {
-            victory_spirv_emit::emit_base(container)
-        });
-        tracing::info!(
-            hash,
-            translate_ms = began.elapsed().as_secs_f64() * 1e3,
-            spirv_bytes = res.as_ref().map_or(0, |b| b.translation.spirv.len()),
-            ok = res.is_ok(),
-            stage_cache = "base_emit",
-            "shader translation time"
-        );
-        let base = match res {
-            Ok(b) => b,
-            Err(e) => return Some(Err(e)),
-        };
-        if base.is_post_cacheable() {
-            let mut entry = super::cached_from_translation(base.translation);
-            super::save_in(&base_dir, hash, &entry);
-            let t0 = std::time::Instant::now();
-            victory_spirv_emit::apply_post_passes(stage, &mut entry.spirv);
-            let valid = victory_spirv_emit::validate::validate(&entry.spirv).reason().is_none();
-            record_post_only(t0.elapsed());
-            if valid {
-                super::save_in(&final_dir, hash, &entry);
-                super::maybe_dump_spirv(hash, &entry.spirv);
-                return Some(Ok((entry, false)));
-            }
-            tracing::warn!(hash, ?stage, "tail pass broke validation after emit_base; falling back to full translate");
-        }
-    }
-
-    // Full translate path (no tail pass active, interlock/vk_memory/opt, or validation fallback).
-    let began = std::time::Instant::now();
-    let res = super::translate_guarded(&hash[..hash.len().min(16)], || {
-        victory_spirv_emit::translate(container)
-    });
-    tracing::info!(
-        hash,
-        translate_ms = began.elapsed().as_secs_f64() * 1e3,
-        spirv_bytes = res.as_ref().map_or(0, |t| t.spirv.len()),
-        ok = res.is_ok(),
-        "shader translation time"
-    );
-    let t = match res {
-        Ok(t) => t,
-        Err(e) => return Some(Err(e)),
-    };
-    let entry = super::cached_from_translation(t);
-    super::save_in(&final_dir, hash, &entry);
-    if !any_tail_pass_active(stage) && !blocked && !has_interlock_ext(stage, &entry.spirv) {
-        link_or_save(&final_dir, &base_dir, hash, &entry);
-    }
-    super::maybe_dump_spirv(hash, &entry.spirv);
-    Some(Ok((entry, false)))
 }
