@@ -293,5 +293,5 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
 #[path = "tests_tiled_dof_slim.rs"]
 mod tests;
 #[cfg(test)]
-#[path = "tiled_dof_slim_verify.rs"]
+#[path = "tiled_dof_slim_verify_tests.rs"]
 mod verify;
