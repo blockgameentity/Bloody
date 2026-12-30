@@ -4,6 +4,9 @@
 use super::{C, MEMO, Memo, count, shared};
 use crate::phys::vram_tiles;
 
+#[path = "stamp_memo_reval_flight.rs"]
+mod reval_flight;
+
 #[derive(Clone, Copy)]
 pub(super) struct Tile {
     generation: u64,
@@ -367,6 +370,10 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
     if m.gens == u64::MAX || m.tile.is_some() || m.size != full || m.dev == 0 || m.dev == m.target || !host_on() {
         return false;
     }
+    if vram_tiles::is_window_bda(m.dev) {
+        reval_flight::note_window_bda_skip();
+        return false;
+    }
     let len = u64::from(full);
     // (A texture view's size is 0: its own address must be covered.)
     let want = len.max(1);
@@ -378,7 +385,6 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
     // Nothing this view lies in changed (`retired`): no table is asked. An alias of a promoted page is named by no range.
     if super::retired::enabled()
         && super::retired::unchanged_since(m.target, want, m.gens)
-        && !vram_tiles::is_window_bda(m.dev)
         && (if v5 { owns_none_cached_with_gen(m.target, want, tiles_gen) } else { owns_none_cached(m.target, want) })
     {
         renew(s, w, m, gens);
@@ -395,11 +401,23 @@ pub(super) fn revalidate_host(s: usize, w: usize, m: &Memo, gens: u64) -> bool {
         None => {
             use super::super::stamp_stall::{Phase, table_phase};
             let _phase = table_phase(Phase::Revalidate, m.target);
-            vram_tiles::keep_whole(m.target, len);
-            crate::resource::covered_device_address(m.target, want).filter(|_| owns_none_cached(m.target, want))
+            let unowned = if v5 { owns_none_cached_with_gen(m.target, want, tiles_gen) } else { owns_none_cached(m.target, want) };
+            if unowned {
+                let dev = crate::resource::covered_device_address(m.target, want);
+                if dev != Some(m.dev) {
+                    reval_flight::note_moved_skip();
+                    return false;
+                }
+                vram_tiles::keep_whole(m.target, len);
+                dev.filter(|_| owns_none_cached(m.target, want))
+            } else if reval_flight::run_or_wait(m.target, len, || vram_tiles::keep_whole(m.target, len)) {
+                crate::resource::covered_device_address(m.target, want).filter(|_| owns_none_cached(m.target, want))
+            } else {
+                return false;
+            }
         }
     };
-    if dev != Some(m.dev) || vram_tiles::is_window_bda(m.dev) {
+    if dev != Some(m.dev) {
         return false;
     }
     renew(s, w, m, gens);

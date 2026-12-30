@@ -29,6 +29,7 @@ const KERNEL_FILES: &[&str] = &[
     "stamp_v4.blood",
     "stamp_v5.blood",
     "stamp_v6.blood",
+    "stamp_v7.blood",
     "range_scan.blood",
     "table_shared.blood",
     "table_shared_ops.blood",

@@ -1,0 +1,1376 @@
+/// Zero-trap, 100%-safe AVX2 Blood v7 kernels for `table_stamp`
+/// (Patch #13 `u8x{16,32}.movemask`, Patch #14 `u8x32.shuffle_bytes` (`vpshufb`) /
+/// `u32x8.movemask` (`vmovmskps`), Patch #15 `u8x32.blendv` (`vpblendvb`),
+/// Patch #16 `u8x32.sad_u64` (`vpsadbw`)).
+///
+/// Key upgrades over `stamp_v6.blood`:
+/// 1. Hoisted loop-invariant `kind_lo`/`kind_lim`/`title_mask` replaces the 7-instruction
+///    per-slot `kind0_on` + `title_fast` branch chain with a 2-instruction range test
+///    `(w2 - kind_lo) >= kind_lim` in `scan_fast`, `scan_skip`, and `classify_batch`.
+/// 2. `victory_blood_stamp_v7_scan_fast` / `scan_skip`: lean single `v7_validate_slot`
+///    call site, 16-byte `vpmovmskb` group-0 probe, 4-slot zero-run skip, `out_slow`
+///    written only on misses, `std.core.prefetch_read_u8` lookahead in `scan_skip`,
+///    and branchless XOR-OR inline `UNOWNED` / `UNOWNED_GRANULE` / `PROMOTE_SEEN` / `miss_v2`.
+/// 3. `victory_blood_stamp_v7_classify_batch`: zero-trap branchless `kind_lo`/`kind_lim`
+///    classifier for 1..=512 slots with no `vpinsrd` packing overhead and no `vzeroupper`.
+/// 4. `victory_blood_stamp_v7_diff_batch`: masked 32-byte/slot table diff using
+///    Patch #15 `std.simd.u8x32.blendv` (`vpblendvb`) + Patch #16 `std.simd.u8x32.sad_u64`
+///    (`vpsadbw`) for branchless exact byte-difference bitmasks.
+/// 5. `victory_blood_stamp_v7_pack_headers`: compacts each 32-byte descriptor slot's
+///    `(w0, w1, w2, w5)` header words into 16 contiguous bytes using Patch #14
+///    `std.simd.u8x32.shuffle_bytes` (`vpshufb`).
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)` and `@overflow(wrap)`.
+/// 100% safe Blood (no `std.Unsafe`), 0 `ud2`, 0 `__blood_trap*`.
+namespace kernels
+
+const V7_VIEW_TAG: u32 = 0x4549_5676
+const V7_KIND_SHIFT: u32 = 30
+const V7_FX_K: u64 = 0xf135_7aea_2e62_a9c5
+const V7_FREES_MASK: u32 = 0x3_ffff
+const V7_EPOCH_MASK: u64 = 0xffff
+const V7_DIRTY_MASK: u64 = 0x0f_ffff
+const V7_UNINDEXED_GRANULES: u64 = 65521
+const V7_SLOT_MARK: u32 = 0x4d54_5376
+const V7_U64_MAX: u64 = 0xffff_ffff_ffff_ffff
+const V7_REQ_BIT: u64 = 1u64 << 63
+
+const V7_AREA_SHIFT: u32 = 20
+const V7_AREAS_MASK: u64 = 16383
+const V7_VIEW_AREAS: u64 = 4
+const V7_MAX_SLOTS: u64 = 512
+
+const V7_CFG_DIRTY_ANY: u32 = 1
+const V7_CFG_DIRTY_FILTER: u32 = 2
+const V7_CFG_KIND0_ON: u32 = 4
+const V7_CFG_LIVE_VULKAN: u32 = 8
+const V7_CFG_RECORDING: u32 = 16
+const V7_CFG_TRACK_UNINDEXED: u32 = 64
+const V7_CFG_TRANS_ON: u32 = 128
+const V7_CFG_TITLE_FAST: u32 = 256
+const V7_CFG_REVAL_TILE: u32 = 1024
+const V7_CFG_FRAME_INLINE: u32 = 2048
+const V7_CFG_RETIRE_SCOPED: u32 = 4096
+const V7_CFG_PROMOTE_CHECK: u32 = 16384
+const V7_CFG_PROMOTE_OFF: u32 = 32768
+const V7_CFG_HOST_REVAL_ON: u32 = 65536
+
+const V7_CB_TILE: u64 = 1u64 << 36
+const V7_CB_GENS: u64 = 1u64 << 37
+const V7_CB_FRAME: u64 = 1u64 << 38
+const V7_CB_KIND0: u64 = 1u64 << 39
+const V7_CB_HAS_KEYS: u64 = 1u64 << 40
+const V7_CB_HAS_K1: u64 = 1u64 << 41
+const V7_CB_VOLATILE: u64 = 1u64 << 42
+
+/// Read-only configuration block shared with `victory_blood::stamp_v7::StampV7Cfg` (320 bytes).
+@repr(C) @derive(Copy)
+pub struct StampV7Cfg {
+    frees_ptr: u64
+    key_epochs_ptr: u64
+    dirty_bits_ptr: u64
+    unindexed_bits_ptr: u64
+    trans_bits_ptr: u64
+    table_words_ptr: u64
+    out_slow_ptr: u64
+    out_tex_ptr: u64
+    out_cb_ptr: u64
+    out_renew_ptr: u64
+    retired_ptr: u64
+    unowned_ptr: u64
+    miss_v2_ptr: u64
+    tile_cache_ptr: u64
+    mask: u64
+    n_slots: u64
+    out_slow_cap: u64
+    out_tex_cap: u64
+    out_cb_cap: u64
+    out_renew_cap: u64
+    trans_bits_len: u64
+    cur_gens: u64
+    cur_frame: u64
+    win_base: u64
+    win_size: u64
+    table_addr: u64
+    heap_start: u64
+    heap_end: u64
+    tile_gen: u64
+    tile_mirrors: u64
+    unowned_tiles_gen: u64
+    front_epoch: u64
+    skip0: u64
+    skip1: u64
+    skip2: u64
+    skip3: u64
+    skip_base: u64
+    cfg_flags: u32
+    pad0: u32
+    unowned_granule_ptr: u64
+    promote_seen_ptr: u64
+}
+
+@inline(always) @overflow(wrap)
+fn v7_seal_of(i: u32, generation: u32) -> u32 {
+    let r = (generation << 13) | (generation >> 19)
+    V7_SLOT_MARK ^ (i * 0x9e37_79b1u32) ^ (r * 0x85eb_ca6bu32)
+}
+
+@inline(always) @overflow(wrap)
+fn v7_epoch_bucket(key: u64) -> u64 {
+    ((key * 0x9e37_79b9_7f4a_7c15u64) >> 48) & V7_EPOCH_MASK
+}
+
+@inline(always) @overflow(wrap)
+fn v7_dirty_bucket(key: u64) -> u64 {
+    let x = key >> 4
+    x = x ^ (x >> 33)
+    x = x * 0xff51_afd7_ed55_8ccdu64
+    x = x ^ (x >> 33)
+    x = x * 0xc4ce_b9fe_1a85_ec53u64
+    (x >> 32) & V7_DIRTY_MASK
+}
+
+@inline(always) @overflow(wrap)
+fn v7_unowned_idx(target: u64, want: u64) -> u64 {
+    let h = (target * 0x9e37_79b9_7f4a_7c15u64) ^ (want * 0xbf58_476d_1ce4_e5b9u64)
+    h >> 54
+}
+
+@inline(always) @overflow(wrap)
+fn v7_granule_idx(page: u64) -> u64 {
+    ((page >> 16) * 0x9e37_79b9_7f4a_7c15u64) >> 52
+}
+
+@inline(always) @overflow(wrap)
+fn v7_promote_idx(start_page: u64, end_page: u64) -> u64 {
+    let h = ((start_page >> 16) * 0x9e37_79b9_7f4a_7c15u64)
+        ^ ((end_page >> 16) * 0xbf58_476d_1ce4_e5b9u64)
+    h >> 53
+}
+
+@inline(always) @overflow(wrap)
+fn v7_miss_slot_v2(page: u64) -> u64 {
+    ((page >> 16) * 0x9e37_79b9_7f4a_7c15u64) >> 54
+}
+
+@inline(always) @overflow(wrap)
+fn v7_retired_entry(retired_ptr: u64, area: u64) -> u64 {
+    let shifted = area + ((area >> 14) * 0x9e5u64)
+    std.core.atomic_load_u64_acq(retired_ptr + ((shifted & V7_AREAS_MASK) << 3))
+}
+
+@inline(always) @overflow(wrap)
+fn v7_is_window_bda(win_base: u64, win_size: u64, addr: u64) -> bool {
+    win_size != 0 && addr >= win_base && (addr - win_base) < win_size
+}
+
+@inline(always) @overflow(wrap)
+fn v7_kind_ok(w2: u32, kind0_on: bool) -> bool {
+    if kind0_on {
+        (w2 & 0xc000_0000u32) != 0xc000_0000u32
+    } else {
+        ((w2 ^ (w2 << 1)) & 0x8000_0000u32) != 0u32
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_heap_all_trans(ctx: StampV7Cfg, n_slots: u64) -> bool {
+    let tb_ptr = ctx.trans_bits_ptr
+    let tb_len = ctx.trans_bits_len
+    let heap_start = ctx.heap_start
+    let heap_end = ctx.heap_end
+    let table_addr = ctx.table_addr
+    if (ctx.cfg_flags & V7_CFG_TRANS_ON) == 0 || tb_ptr == 0 || tb_len == 0 || table_addr < heap_start {
+        return false
+    }
+    let delta = table_addr - heap_start
+    if (delta & 31) != 0 { return false }
+    let span = n_slots << 5
+    if span > heap_end - heap_start || table_addr > heap_end - span { return false }
+    let first = delta >> 5
+    let end_idx = first + n_slots
+    if end_idx > (tb_len << 6) { return false }
+    let idx = first
+    while idx < end_idx {
+        let wi = idx >> 6
+        let bi = idx & 63
+        let rem = end_idx - idx
+        let room = 64 - bi
+        let take = std.core.select_u64(rem < room, rem, room)
+        let m = if take == 64 { V7_U64_MAX } else { ((1u64 << take) - 1u64) << bi }
+        if (std.core.unaligned_load_u64(tb_ptr + (wi << 3)) & m) != m { return false }
+        idx += take
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn v7_slot_is_trans(ctx: StampV7Cfg, i: u64) -> bool {
+    let slot_addr = ctx.table_addr + (i << 5)
+    let heap_start = ctx.heap_start
+    if slot_addr < heap_start || slot_addr >= ctx.heap_end { return true }
+    if (ctx.cfg_flags & V7_CFG_TRANS_ON) == 0 || ctx.trans_bits_ptr == 0 || ctx.trans_bits_len == 0 {
+        return false
+    }
+    let delta = slot_addr - heap_start
+    if (delta & 31) != 0 { return false }
+    let idx = delta >> 5
+    let wi = idx >> 6
+    if wi >= ctx.trans_bits_len { return false }
+    ((std.core.unaligned_load_u64(ctx.trans_bits_ptr + (wi << 3)) >> (idx & 63)) & 1) != 0
+}
+
+@inline(never) @overflow(wrap)
+fn v7_try_inline_retire_multi(retired_ptr: u64, first: u64, last: u64, gens: u64) -> bool {
+    if last - first >= V7_VIEW_AREAS { return false }
+    let a = first
+    while a <= last {
+        if v7_retired_entry(retired_ptr, a) > gens { return false }
+        a += 1
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn v7_granules_unowned_hit(granule_ptr: u64, e_target: u64, last_addr: u64, tg: u64) -> bool {
+    let first = e_target & 0xffff_ffff_ffff_0000u64
+    let last = last_addr & 0xffff_ffff_ffff_0000u64
+    if first == last {
+        let ep = granule_ptr + (v7_granule_idx(first) << 4)
+        return ((std.core.unaligned_load_u64(ep) ^ first)
+            | (std.core.unaligned_load_u64(ep + 8) ^ tg)) == 0u64
+    }
+    if ((last - first) >> 16) >= 4u64 {
+        return false
+    }
+    let p = first
+    loop {
+        let ep = granule_ptr + (v7_granule_idx(p) << 4)
+        if ((std.core.unaligned_load_u64(ep) ^ p)
+            | (std.core.unaligned_load_u64(ep + 8) ^ tg)) != 0u64
+        {
+            return false
+        }
+        if p == last { return true }
+        p += 0x1_0000u64
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_promote_check(ctx: StampV7Cfg, e_target: u64, want: u64, tg: u64) -> bool {
+    let start_page = e_target & 0xffff_ffff_ffff_0000u64
+    if (ctx.cfg_flags & V7_CFG_PROMOTE_CHECK) != 0 && ctx.miss_v2_ptr != 0 {
+        let end_addr = e_target + want
+        if end_addr >= e_target && ((end_addr - 1u64) & 0xffff_ffff_ffff_0000u64) == start_page {
+            let mp = ctx.miss_v2_ptr + (v7_miss_slot_v2(start_page) << 5)
+            let diff = (std.core.unaligned_load_u64(mp) ^ start_page)
+                | (std.core.unaligned_load_u64(mp + 8) ^ ctx.front_epoch)
+                | (std.core.unaligned_load_u64(mp + 16) ^ (ctx.cur_frame | V7_REQ_BIT))
+                | std.core.unaligned_load_u64(mp + 24)
+            if diff == 0u64 {
+                return true
+            }
+        }
+    }
+    let promote_ptr = ctx.promote_seen_ptr
+    if promote_ptr == 0 || (tg & 1) != 0 {
+        return false
+    }
+    let s1 = e_target + want
+    let s2 = std.core.select_u64(s1 < e_target, V7_U64_MAX, s1)
+    let s3 = s2 + 0xffffu64
+    let end_page = std.core.select_u64(s3 < s2, V7_U64_MAX, s3) & 0xffff_ffff_ffff_0000u64
+    let ep = promote_ptr + (v7_promote_idx(start_page, end_page) << 5)
+    ((std.core.unaligned_load_u64(ep) ^ start_page)
+        | (std.core.unaligned_load_u64(ep + 8) ^ end_page)
+        | (std.core.unaligned_load_u64(ep + 16) ^ ctx.cur_frame)
+        | (std.core.unaligned_load_u64(ep + 24) ^ tg)) == 0u64
+}
+
+@inline(always) @overflow(wrap)
+fn v7_try_inline_retire(
+    ctx: StampV7Cfg,
+    e_target: u64,
+    e_size: u32,
+    c_full: u32,
+    exp_dev: u64,
+    h_gens: u64,
+    has_keys: bool,
+) -> bool {
+    let cfg = ctx.cfg_flags
+    let retired_ptr = ctx.retired_ptr
+    let unowned_ptr = ctx.unowned_ptr
+    let granule_ptr = ctx.unowned_granule_ptr
+    if retired_ptr == 0 || (unowned_ptr == 0 && granule_ptr == 0) || (cfg & V7_CFG_HOST_REVAL_ON) == 0 {
+        return false
+    }
+    let full_len = std.core.select_u32(c_full == 0u32, e_size, c_full)
+    if e_size != full_len || exp_dev == 0 || exp_dev == e_target {
+        return false
+    }
+    if v7_is_window_bda(ctx.win_base, ctx.win_size, exp_dev) {
+        return false
+    }
+    let len = full_len.to_u64()
+    let want = std.core.select_u64(len == 0, 1u64, len)
+    let end_minus_1 = e_target + (want - 1u64)
+    let no_ovf = end_minus_1 >= e_target
+    let last_addr = std.core.select_u64(no_ovf, end_minus_1, V7_U64_MAX)
+    let first = e_target >> V7_AREA_SHIFT
+    let last = last_addr >> V7_AREA_SHIFT
+    if first == last {
+        if v7_retired_entry(retired_ptr, first) > h_gens { return false }
+    } else if !v7_try_inline_retire_multi(retired_ptr, first, last, h_gens) {
+        return false
+    }
+    let tg = ctx.unowned_tiles_gen
+    let ok_unowned = false
+    if unowned_ptr != 0 {
+        let up = unowned_ptr + v7_unowned_idx(e_target, want) * 24u64
+        ok_unowned = ((std.core.unaligned_load_u64(up) ^ e_target)
+            | (std.core.unaligned_load_u64(up + 8) ^ want)
+            | (std.core.unaligned_load_u64(up + 16) ^ tg)) == 0u64
+    }
+    if !ok_unowned && granule_ptr != 0 && no_ovf && (tg & 1) == 0 {
+        ok_unowned = v7_granules_unowned_hit(granule_ptr, e_target, last_addr, tg)
+    }
+    if !ok_unowned { return false }
+    if !has_keys && (cfg & V7_CFG_PROMOTE_OFF) == 0 {
+        return v7_promote_check(ctx, e_target, want, tg)
+    }
+    true
+}
+
+@inline(never) @overflow(wrap)
+fn v7_try_inline_tile_rest(
+    tile_cache_ptr: u64,
+    p_tile_gen: u64,
+    target: u64,
+    end_addr: u64,
+    exp_dev: u64,
+) -> bool {
+    let ti: u64 = 1
+    while ti < 8u64 {
+        let ep = tile_cache_ptr + (ti << 5)
+        if std.core.unaligned_load_u64(ep) == p_tile_gen {
+            let lo = std.core.unaligned_load_u64(ep + 8)
+            let end = std.core.unaligned_load_u64(ep + 16)
+            if lo <= target && end_addr <= end {
+                return std.core.unaligned_load_u64(ep + 24) + (target - lo) == exp_dev
+            }
+        }
+        ti += 1
+    }
+    false
+}
+
+@inline(always) @overflow(wrap)
+fn v7_try_inline_tile(
+    tile_cache_ptr: u64,
+    p_tile_gen: u64,
+    target: u64,
+    size: u32,
+    exp_dev: u64,
+) -> bool {
+    if tile_cache_ptr == 0 || (p_tile_gen & 1) != 0 { return false }
+    let end_addr = target + size.to_u64()
+    if end_addr < target { return false }
+    if std.core.unaligned_load_u64(tile_cache_ptr) == p_tile_gen {
+        let lo = std.core.unaligned_load_u64(tile_cache_ptr + 8)
+        let end = std.core.unaligned_load_u64(tile_cache_ptr + 16)
+        if lo <= target && end_addr <= end {
+            return std.core.unaligned_load_u64(tile_cache_ptr + 24) + (target - lo) == exp_dev
+        }
+    }
+    v7_try_inline_tile_rest(tile_cache_ptr, p_tile_gen, target, end_addr, exp_dev)
+}
+
+@inline(always) @overflow(wrap)
+fn v7_push_renew(
+    ctx: StampV7Cfg,
+    mut out: StampV4Out,
+    slot: u64,
+    e_size: u32,
+    act: u32,
+) -> bool {
+    let ti = std.core.select_u64((act & 1u32) != 0, 1u64, 0u64)
+    let ri = std.core.select_u64((act & 2u32) != 0, 1u64, 0u64)
+    let rn = out.out_renew_count
+    if rn + ti + ri > ctx.out_renew_cap {
+        return false
+    }
+    let rp = ctx.out_renew_ptr
+    if ti != 0 {
+        std.core.unaligned_store_u32(rp + (rn << 2), slot.to_u32() | 0x4000_0000u32)
+        rn += 1
+        out.out_tile_inline += 1
+    }
+    if ri != 0 {
+        std.core.unaligned_store_u32(rp + (rn << 2), slot.to_u32() | 0x1000_0000u32)
+        rn += 1
+        out.out_retire_inline += 1
+        out.out_note_stamps += 1
+        out.out_note_bytes += e_size.to_u64()
+    }
+    out.out_renew_count = rn
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn v7_validate_slot(
+    hot_w: [StampHot],
+    cold_w: [StampCold],
+    ctx: StampV7Cfg,
+    mut out: StampV4Out,
+    slot: u64,
+    slot_ptr: u64,
+    i: u64,
+    w1: u32,
+    w2: u32,
+    slot_size: u32,
+    is_kind0: bool,
+    tex_count: u64,
+    cb_tex_reserved: u64,
+    cb_count: u64,
+) -> u64 {
+    let cfg = ctx.cfg_flags
+    if is_kind0
+        && std.core.unaligned_load_u32(ctx.frees_ptr + ((w1 & V7_FREES_MASK).to_u64() << 2))
+            != hot_w[slot].frees
+    {
+        return 0
+    }
+    let e_size = hot_w[slot].size
+    if slot_size != e_size {
+        return 0
+    }
+    let fl = hot_w[slot].flags
+    let e_target = hot_w[slot].target
+    let exp_dev: u64 = 0
+    let act: u32 = 0
+    let has_keys = (fl & STAMP_FLAG_HAS_KEYS) != 0
+
+    if e_target >= 0x10000 {
+        exp_dev = hot_w[slot].dev
+        if (fl & STAMP_FLAG_HAS_TILE) != 0 {
+            let c_full = cold_w[slot].full
+            let tile_gen = ctx.tile_gen
+            if (tile_gen & 1) != 0
+                || cold_w[slot].tile_mirrors != ctx.tile_mirrors
+                || (c_full != 0 && c_full != e_size)
+            {
+                return 0
+            }
+            if cold_w[slot].tile_gen != tile_gen {
+                if (cfg & V7_CFG_REVAL_TILE) != 0 && exp_dev != 0 {
+                    if v7_try_inline_tile(ctx.tile_cache_ptr, tile_gen, e_target, e_size, exp_dev) {
+                        act = act | 1u32
+                    } else if cb_count < ctx.out_cb_cap {
+                        act = act | 4u32
+                    } else {
+                        return 0
+                    }
+                } else {
+                    return 0
+                }
+            }
+        } else {
+            let h_gens = hot_w[slot].gens
+            if h_gens == V7_U64_MAX {
+                return 0
+            }
+            if h_gens != ctx.cur_gens {
+                if (cfg & V7_CFG_RETIRE_SCOPED) != 0 && exp_dev != 0 && exp_dev != e_target {
+                    if v7_try_inline_retire(ctx, e_target, e_size, cold_w[slot].full, exp_dev, h_gens, has_keys) {
+                        act = act | 2u32
+                    } else if cb_count < ctx.out_cb_cap {
+                        act = act | 8u32
+                    } else {
+                        return 0
+                    }
+                } else {
+                    return 0
+                }
+            }
+        }
+    }
+
+    if e_size != 0
+        && (fl & STAMP_FLAG_TEX_NZ) == 0
+        && e_target >= 0x10000
+        && (exp_dev == 0 || (exp_dev == e_target && (cfg & V7_CFG_LIVE_VULKAN) != 0))
+    {
+        return 0
+    }
+
+    let w45 = std.core.unaligned_load_u64(slot_ptr + 16)
+    let w67 = std.core.unaligned_load_u64(slot_ptr + 24)
+    let exp_w67 = hot_w[slot].word6.to_u64() | (v7_seal_of(w1, w2).to_u64() << 32)
+    if ((w45 ^ exp_dev) | (w67 ^ exp_w67)) != 0 {
+        return 0
+    }
+
+    let recording = (cfg & V7_CFG_RECORDING) != 0
+    let has_k1 = (fl & STAMP_FLAG_HAS_KEY1) != 0
+    let need_tex: u64 = 0
+    let emit_k0: u64 = 0
+    let emit_k1: u64 = 0
+
+    if has_keys {
+        let dirty_any = (cfg & V7_CFG_DIRTY_ANY) != 0
+        if dirty_any && (cfg & V7_CFG_DIRTY_FILTER) == 0 {
+            return 0
+        }
+        if recording {
+            need_tex = std.core.select_u64(has_k1, 2u64, 1u64)
+            if tex_count + cb_tex_reserved + need_tex > ctx.out_tex_cap {
+                return 0
+            }
+        }
+        if hot_w[slot].frame != ctx.cur_frame {
+            if (cfg & V7_CFG_FRAME_INLINE) == 0 || cb_count >= ctx.out_cb_cap {
+                return 0
+            }
+            act = act | 16u32
+        }
+        let k0 = cold_w[slot].key0
+        if std.core.unaligned_load_u32(ctx.key_epochs_ptr + (v7_epoch_bucket(k0) << 2))
+            != hot_w[slot].epoch0
+        {
+            return 0
+        }
+        if dirty_any {
+            let d0b = v7_dirty_bucket(k0)
+            if (std.core.unaligned_load_u64(ctx.dirty_bits_ptr + ((d0b >> 6) << 3))
+                & (1u64 << (d0b & 63))) != 0
+            {
+                return 0
+            }
+        }
+        if has_k1 {
+            let k1 = cold_w[slot].key1
+            if std.core.unaligned_load_u32(ctx.key_epochs_ptr + (v7_epoch_bucket(k1) << 2))
+                != hot_w[slot].epoch1
+            {
+                return 0
+            }
+            if dirty_any {
+                let d1b = v7_dirty_bucket(k1)
+                if (std.core.unaligned_load_u64(ctx.dirty_bits_ptr + ((d1b >> 6) << 3))
+                    & (1u64 << (d1b & 63))) != 0
+                {
+                    return 0
+                }
+            }
+            emit_k1 = k1
+        }
+        if recording {
+            emit_k0 = k0
+        }
+    }
+
+    if (cfg & V7_CFG_TRACK_UNINDEXED) != 0 && e_target >= 0x10000 {
+        let needs_marks = if (fl & STAMP_FLAG_HAS_TILE) != 0 {
+            e_size.to_u64() > 0x10000 - (e_target & 0xffff)
+        } else {
+            v7_is_window_bda(ctx.win_base, ctx.win_size, exp_dev) && e_size > 1
+        }
+        if needs_marks {
+            return 0
+        }
+        let gr = (e_target >> 12) % V7_UNINDEXED_GRANULES
+        if (std.core.unaligned_load_u64(ctx.unindexed_bits_ptr + ((gr >> 6) << 3))
+            & (1u64 << (gr & 63))) == 0
+        {
+            return 0
+        }
+    }
+
+    if (act & 28u32) != 0 {
+        if cb_count >= ctx.out_cb_cap { return 0 }
+        let flags = slot | (i << 28)
+        if (act & 5u32) != 0 { flags = flags | V7_CB_TILE }
+        if (act & 10u32) != 0 { flags = flags | V7_CB_GENS }
+        if (act & 16u32) != 0 { flags = flags | V7_CB_FRAME }
+        if is_kind0 { flags = flags | V7_CB_KIND0 }
+        if has_keys { flags = flags | V7_CB_HAS_KEYS }
+        if has_k1 { flags = flags | V7_CB_HAS_K1 }
+        if (fl & STAMP_FLAG_VOLATILE) != 0 { flags = flags | V7_CB_VOLATILE }
+        std.core.unaligned_store_u64(ctx.out_cb_ptr + (cb_count << 3), flags)
+        return 4 + need_tex
+    }
+
+    if (act & 3u32) != 0 && !v7_push_renew(ctx, mut out, slot, e_size, act) {
+        return 0
+    }
+    if need_tex != 0 {
+        let volatile: u32 = std.core.select_u32((fl & STAMP_FLAG_VOLATILE) != 0, 1u32, 0u32)
+        let out_p = ctx.out_tex_ptr + (tex_count << 4)
+        std.core.unaligned_store_u64(out_p, emit_k0)
+        std.core.unaligned_store_u32(out_p + 8, hot_w[slot].epoch0)
+        std.core.unaligned_store_u32(out_p + 12, volatile)
+        if need_tex == 2 {
+            let out_p2 = out_p + 16
+            std.core.unaligned_store_u64(out_p2, emit_k1)
+            std.core.unaligned_store_u32(out_p2 + 8, hot_w[slot].epoch1)
+            std.core.unaligned_store_u32(out_p2 + 12, volatile)
+        }
+    }
+    1 + need_tex
+}
+
+@inline(never) @overflow(wrap)
+fn v7_find_slot_collision(
+    ctrl_w: [u8],
+    hot_w: [StampHot],
+    mask: u64,
+    k: u64,
+    tag: u8,
+    start_pos: u64,
+) -> u64 {
+    if hot_w.len() <= mask { return V7_U64_MAX }
+    let hot_s = hot_w[0..mask + 1]
+    let tag32 = std.simd.u8x32.splat(tag)
+    let tag16 = std.simd.u8x16.splat(tag)
+    let step: u64 = 16
+    let cur_pos = (start_pos + step) & mask
+    let clen = ctrl_w.len()
+    loop {
+        if cur_pos < clen && clen - cur_pos >= 32 {
+            let g32 = std.simd.u8x32.load(ctrl_w, cur_pos)
+            let mm32 = std.simd.boolx32.bitmask(g32 == tag32)
+            let mm0 = mm32 & 0xffffu32
+            while mm0 != 0u32 {
+                let tz = mm0.trailing_zeros().to_u64()
+                let slot = (cur_pos + tz) & mask
+                if slot < hot_s.len() && hot_s[slot].key == k {
+                    return slot
+                }
+                mm0 = mm0 & (mm0 - 1u32)
+            }
+            let em32 = std.simd.u8x32.movemask(g32)
+            if (em32 & 0xffffu32) != 0u32 { return V7_U64_MAX }
+            let mm1 = mm32 >> 16
+            while mm1 != 0u32 {
+                let tz = mm1.trailing_zeros().to_u64()
+                let slot = (cur_pos + 16 + tz) & mask
+                if slot < hot_s.len() && hot_s[slot].key == k {
+                    return slot
+                }
+                mm1 = mm1 & (mm1 - 1u32)
+            }
+            if (em32 >> 16) != 0u32 { return V7_U64_MAX }
+            step += 32
+            cur_pos = (cur_pos + step) & mask
+            continue
+        }
+        if cur_pos >= clen || clen - cur_pos < 16 { return V7_U64_MAX }
+        let g = std.simd.u8x16.load(ctrl_w, cur_pos)
+        let mm = std.simd.boolx16.bitmask(g == tag16)
+        while mm != 0u32 {
+            let tz = mm.trailing_zeros().to_u64()
+            let slot = (cur_pos + tz) & mask
+            if slot < hot_s.len() && hot_s[slot].key == k {
+                return slot
+            }
+            mm = mm & (mm - 1u32)
+        }
+        if std.simd.u8x16.movemask(g) != 0u32 { return V7_U64_MAX }
+        step += 16
+        cur_pos = (cur_pos + step) & mask
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_find_slot(
+    ctrl_w: [u8],
+    hot_w: [StampHot],
+    mask: u64,
+    k: u64,
+) -> u64 {
+    let h = k * V7_FX_K
+    let tag = (h >> 57).to_u8()
+    let pos = (h >> 26) & mask
+    if pos + 16 > ctrl_w.len() {
+        return V7_U64_MAX
+    }
+    let g = std.simd.u8x16.load(ctrl_w, pos)
+    let mm = std.simd.boolx16.bitmask(g == std.simd.u8x16.splat(tag))
+    while mm != 0u32 {
+        let tz = mm.trailing_zeros().to_u64()
+        let slot = (pos + tz) & mask
+        if hot_w[slot].key == k {
+            return slot
+        }
+        mm = mm & (mm - 1u32)
+    }
+    if std.simd.u8x16.movemask(g) != 0u32 {
+        return V7_U64_MAX
+    }
+    v7_find_slot_collision(ctrl_w, hot_w, mask, k, tag, pos)
+}
+
+@inline(always) @overflow(wrap)
+fn v7_prefetch_slot_ctrl(ctrl_w: [u8], mask: u64, sp: u64) {
+    let w01 = std.core.unaligned_load_u64(sp)
+    let w2 = std.core.unaligned_load_u32(sp + 8)
+    let k = (w01 >> 32) | (w2.to_u64() << 32)
+    let pos = ((k * V7_FX_K) >> 26) & mask
+    if pos < ctrl_w.len() {
+        std.core.prefetch_read_u8(ctrl_w, pos)
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v7_probe_and_validate(
+    ctrl_w: [u8],
+    hot_w: [StampHot],
+    cold_w: [StampCold],
+    ctx: StampV7Cfg,
+    mut out: StampV4Out,
+    mask: u64,
+    slot_ptr: u64,
+    i: u64,
+    w1: u32,
+    w2: u32,
+    slot_size: u32,
+    is_kind0: bool,
+    tex_count: u64,
+    cb_tex_reserved: u64,
+    cb_count: u64,
+) -> u64 {
+    let k = w1.to_u64() | (w2.to_u64() << 32)
+    let found = v7_find_slot(ctrl_w, hot_w, mask, k)
+    if found == V7_U64_MAX {
+        return 0
+    }
+    let slot = found & mask
+    v7_validate_slot(
+        hot_w, cold_w, ctx, mut out,
+        slot, slot_ptr, i, w1, w2, slot_size, is_kind0,
+        tex_count, cb_tex_reserved, cb_count,
+    )
+}
+
+@inline(always) @overflow(wrap)
+fn v7_skip_word(s0: u64, s1: u64, s2: u64, s3: u64, wi: u64) -> u64 {
+    let w01 = std.core.select_u64((wi & 1) != 0, s1, s0)
+    let w23 = std.core.select_u64((wi & 1) != 0, s3, s2)
+    std.core.select_u64((wi & 2) != 0, w23, w01)
+}
+
+@inline(always) @overflow(wrap)
+fn v7_next_unskipped(ctx: StampV7Cfg, i: u64, n_slots: u64) -> u64 {
+    let cur = i
+    while cur < n_slots {
+        let abs = ctx.skip_base + cur
+        let wi = abs >> 6
+        if wi >= 4 { return cur }
+        let bi = abs & 63
+        let todo = (v7_skip_word(ctx.skip0, ctx.skip1, ctx.skip2, ctx.skip3, wi) ^ V7_U64_MAX) >> bi
+        if todo != 0 {
+            return cur + todo.trailing_zeros()
+        }
+        cur += 64 - bi
+    }
+    n_slots
+}
+
+@inline(never) @overflow(wrap)
+fn v7_scan_general(
+    ctx: StampV7Cfg,
+    mut out: StampV4Out,
+    ctrl_w: [u8],
+    hot_w: [StampHot],
+    cold_w: [StampCold],
+    mask: u64,
+    has_skip: bool,
+    heap_active: bool,
+) -> u32 {
+    let n_slots = ctx.n_slots
+    let mask = mask & 0x0fff_ffff
+    if ctrl_w.len() < mask + 17 { return 0 }
+    if hot_w.len() <= mask { return 0 }
+    if cold_w.len() <= mask { return 0 }
+    let cap = mask + 1
+    let ctrl_w = ctrl_w[0..mask + 17]
+    let hot_w = hot_w[0..cap]
+    let cold_w = cold_w[0..cap]
+    let cfg = ctx.cfg_flags
+    let kind0_on = (cfg & V7_CFG_KIND0_ON) != 0
+    let kind_lo = std.core.select_u32(kind0_on, 0u32, 0x4000_0000u32)
+    let kind_lim = std.core.select_u32(kind0_on, 0xc000_0000u32, 0x8000_0000u32)
+    let title_mask = std.core.select_u32((cfg & V7_CFG_TITLE_FAST) != 0, 0x8000_0000u32, 0u32)
+    let tw_ptr = ctx.table_words_ptr
+    let out_slow_ptr = ctx.out_slow_ptr
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+    let tex_count: u64 = 0
+    let cb_tex_reserved: u64 = 0
+    let cb_count: u64 = 0
+    out.out_renew_count = 0
+    out.out_retire_inline = 0
+    out.out_tile_inline = 0
+    out.out_note_stamps = 0
+    out.out_note_bytes = 0
+    let tb_ptr = ctx.trans_bits_ptr
+    let tb_len = ctx.trans_bits_len
+    let heap_start = ctx.heap_start
+    let heap_end = ctx.heap_end
+    let table_addr = ctx.table_addr
+    let trans_on = (cfg & V7_CFG_TRANS_ON) != 0 && tb_ptr != 0 && tb_len != 0
+
+    let i: u64 = 0
+    if has_skip && ctx.skip_base + n_slots <= 64 {
+        let len_mask = if n_slots == 64 { V7_U64_MAX } else { (1u64 << n_slots) - 1u64 }
+        let todo = ((ctx.skip0 >> ctx.skip_base) ^ V7_U64_MAX) & len_mask
+        while todo != 0 {
+            let idx_s = todo.trailing_zeros()
+            todo = todo & (todo - 1u64)
+            if todo != 0 {
+                let ntz = todo.trailing_zeros()
+                v7_prefetch_slot_ctrl(ctrl_w, mask, tw_ptr + (ntz << 5))
+            }
+            let slot_ptr = tw_ptr + (idx_s << 5)
+            let w01 = std.core.unaligned_load_u64(slot_ptr)
+            let w23 = std.core.unaligned_load_u64(slot_ptr + 8)
+            let w0 = w01.to_u32()
+            let w2 = w23.to_u32()
+            if w0 != V7_VIEW_TAG {
+                if w01 == 0 && w2 == 0 {
+                    zeros += 1
+                    continue
+                }
+                scanned_len = idx_s + 1
+                stopped_foreign = 1
+                break
+            }
+            let w1 = (w01 >> 32).to_u32()
+            let slot_size = (w23 >> 32).to_u32()
+            let is_kind0 = (w2 >> V7_KIND_SHIFT) == 0u32
+            if (w2 - kind_lo) >= kind_lim
+                || (std.core.unaligned_load_u32(slot_ptr + 20) & title_mask) != 0u32
+            {
+                std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), idx_s.to_u32())
+                slow_count += 1
+                continue
+            }
+            if heap_active {
+                let slot_addr = table_addr + (idx_s << 5)
+                if slot_addr >= heap_start && slot_addr < heap_end {
+                    let delta = slot_addr - heap_start
+                    let is_tr = trans_on && (delta & 31) == 0 && {
+                        let hi = delta >> 5
+                        let wi = hi >> 6
+                        wi < tb_len && ((std.core.unaligned_load_u64(tb_ptr + (wi << 3)) >> (hi & 63)) & 1) != 0
+                    }
+                    if !is_tr {
+                        std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), idx_s.to_u32())
+                        slow_count += 1
+                        continue
+                    }
+                }
+            }
+            let res = v7_probe_and_validate(
+                ctrl_w, hot_w, cold_w, ctx, mut out,
+                mask, slot_ptr, idx_s, w1, w2, slot_size, is_kind0,
+                tex_count, cb_tex_reserved, cb_count,
+            )
+            if res == 0 {
+                std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), idx_s.to_u32())
+                slow_count += 1
+            } else if res < 4 {
+                tex_count += res - 1
+                hits += 1
+                kind0_hits += std.core.select_u64(is_kind0, 1u64, 0u64)
+            } else {
+                cb_tex_reserved += res - 4
+                cb_count += 1
+            }
+        }
+        out.out_scanned_len = scanned_len
+        out.out_slow_count = slow_count
+        out.out_hits = hits
+        out.out_kind0_hits = kind0_hits
+        out.out_zeros = zeros
+        out.out_stopped_foreign = stopped_foreign
+        out.out_tex_count = tex_count
+        out.out_cb_count = cb_count
+        return 1
+    }
+
+    loop {
+        if has_skip {
+            i = v7_next_unskipped(ctx, i, n_slots)
+        }
+        if i >= n_slots { break }
+        let slot_ptr = tw_ptr + (i << 5)
+        let w01 = std.core.unaligned_load_u64(slot_ptr)
+        let w23 = std.core.unaligned_load_u64(slot_ptr + 8)
+        let w0 = w01.to_u32()
+        let w2 = w23.to_u32()
+        if w0 != V7_VIEW_TAG {
+            if w01 == 0 && w2 == 0 {
+                zeros += 1
+                i += 1
+                continue
+            }
+            scanned_len = i + 1
+            stopped_foreign = 1
+            break
+        }
+        let w1 = (w01 >> 32).to_u32()
+        let slot_size = (w23 >> 32).to_u32()
+        let is_kind0 = (w2 >> V7_KIND_SHIFT) == 0u32
+        if (w2 - kind_lo) >= kind_lim
+            || (std.core.unaligned_load_u32(slot_ptr + 20) & title_mask) != 0u32
+            || (heap_active && !v7_slot_is_trans(ctx, i))
+        {
+            std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), i.to_u32())
+            slow_count += 1
+            i += 1
+            continue
+        }
+        let res = v7_probe_and_validate(
+            ctrl_w, hot_w, cold_w, ctx, mut out,
+            mask, slot_ptr, i, w1, w2, slot_size, is_kind0,
+            tex_count, cb_tex_reserved, cb_count,
+        )
+        if res == 0 {
+            std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), i.to_u32())
+            slow_count += 1
+        } else if res < 4 {
+            tex_count += res - 1
+            hits += 1
+            kind0_hits += std.core.select_u64(is_kind0, 1u64, 0u64)
+        } else {
+            cb_tex_reserved += res - 4
+            cb_count += 1
+        }
+        i += 1
+    }
+    out.out_scanned_len = scanned_len
+    out.out_slow_count = slow_count
+    out.out_hits = hits
+    out.out_kind0_hits = kind0_hits
+    out.out_zeros = zeros
+    out.out_stopped_foreign = stopped_foreign
+    out.out_tex_count = tex_count
+    out.out_cb_count = cb_count
+    1
+}
+
+/// Lean fast scanner (1..=512 slots) with hoisted `kind_lo`/`kind_lim`/`title_mask`,
+/// 4-slot zero-run skip, single `v7_validate_slot` site, 16-byte `vpmovmskb` probe,
+/// and inline `UNOWNED` / `UNOWNED_GRANULE` / `PROMOTE_SEEN` / `miss_v2`.
+@c_fn("victory_blood_stamp_v7_scan_fast", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_v7_scan_fast(
+    ctx: StampV7Cfg,
+    mut out: StampV4Out,
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+) -> u32 {
+    let mask = ctx.mask
+    let n_slots = ctx.n_slots
+    if mask > 0x0fff_ffff { return 0 }
+    if n_slots == 0 { return 0 }
+    if n_slots > V7_MAX_SLOTS { return 0 }
+    if ctrl.len() < mask + 17 { return 0 }
+    if hot.len() <= mask { return 0 }
+    if cold.len() <= mask { return 0 }
+    if ctx.out_slow_cap < n_slots { return 0 }
+    let mask = mask & 0x0fff_ffff
+    let cap = mask + 1
+    let ctrl_w = ctrl[0..mask + 17]
+    let hot_w = hot[0..cap]
+    let cold_w = cold[0..cap]
+    if ctx.heap_start != ctx.heap_end && !v7_heap_all_trans(ctx, n_slots) {
+        return v7_scan_general(ctx, mut out, ctrl_w, hot_w, cold_w, mask, false, true)
+    }
+
+    let cfg = ctx.cfg_flags
+    let kind0_on = (cfg & V7_CFG_KIND0_ON) != 0
+    let kind_lo = std.core.select_u32(kind0_on, 0u32, 0x4000_0000u32)
+    let kind_lim = std.core.select_u32(kind0_on, 0xc000_0000u32, 0x8000_0000u32)
+    let title_mask = std.core.select_u32((cfg & V7_CFG_TITLE_FAST) != 0, 0x8000_0000u32, 0u32)
+    let tw_ptr = ctx.table_words_ptr
+    let out_slow_ptr = ctx.out_slow_ptr
+
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+    let tex_count: u64 = 0
+    let cb_tex_reserved: u64 = 0
+    let cb_count: u64 = 0
+    out.out_renew_count = 0
+    out.out_retire_inline = 0
+    out.out_tile_inline = 0
+    out.out_note_stamps = 0
+    out.out_note_bytes = 0
+
+    let i: u64 = 0
+    let slot_ptr = tw_ptr
+    while i < n_slots {
+        let w01 = std.core.unaligned_load_u64(slot_ptr)
+        let w23 = std.core.unaligned_load_u64(slot_ptr + 8)
+        let w0 = w01.to_u32()
+        let w2 = w23.to_u32()
+        if w0 != V7_VIEW_TAG {
+            if w01 == 0 && w2 == 0 {
+                if i + 4 <= n_slots {
+                    let z = (std.core.unaligned_load_u64(slot_ptr + 32)
+                        | std.core.unaligned_load_u32(slot_ptr + 40).to_u64())
+                        | (std.core.unaligned_load_u64(slot_ptr + 64)
+                        | std.core.unaligned_load_u32(slot_ptr + 72).to_u64())
+                        | (std.core.unaligned_load_u64(slot_ptr + 96)
+                        | std.core.unaligned_load_u32(slot_ptr + 104).to_u64())
+                    if z == 0 {
+                        zeros += 4
+                        i += 4
+                        slot_ptr += 128
+                        continue
+                    }
+                }
+                zeros += 1
+                i += 1
+                slot_ptr += 32
+                continue
+            }
+            scanned_len = i + 1
+            stopped_foreign = 1
+            break
+        }
+        let w1 = (w01 >> 32).to_u32()
+        let slot_size = (w23 >> 32).to_u32()
+        let is_kind0 = (w2 & 0xc000_0000u32) == 0u32
+        if (w2 - kind_lo) >= kind_lim
+            || (std.core.unaligned_load_u32(slot_ptr + 20) & title_mask) != 0u32
+        {
+            std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), i.to_u32())
+            slow_count += 1
+            i += 1
+            slot_ptr += 32
+            continue
+        }
+        let res = v7_probe_and_validate(
+            ctrl_w, hot_w, cold_w, ctx, mut out,
+            mask, slot_ptr, i, w1, w2, slot_size, is_kind0,
+            tex_count, cb_tex_reserved, cb_count,
+        )
+        if res == 0 {
+            std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), i.to_u32())
+            slow_count += 1
+        } else if res < 4 {
+            tex_count += res - 1
+            hits += 1
+            kind0_hits += std.core.select_u64(is_kind0, 1u64, 0u64)
+        } else {
+            cb_tex_reserved += res - 4
+            cb_count += 1
+        }
+        i += 1
+        slot_ptr += 32
+    }
+
+    out.out_scanned_len = scanned_len
+    out.out_slow_count = slow_count
+    out.out_hits = hits
+    out.out_kind0_hits = kind0_hits
+    out.out_zeros = zeros
+    out.out_stopped_foreign = stopped_foreign
+    out.out_tex_count = tex_count
+    out.out_cb_count = cb_count
+    1
+}
+
+/// Lean `skip_done` scanner (1..=512 slots) with 16-byte `vpmovmskb` probing,
+/// lookahead `prefetch_read_u8`, hoisted `kind_lo`/`kind_lim`/`title_mask`, and
+/// single `v7_validate_slot` site.
+@c_fn("victory_blood_stamp_v7_scan_skip", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_v7_scan_skip(
+    ctx: StampV7Cfg,
+    mut out: StampV4Out,
+    ctrl: [u8],
+    hot: [StampHot],
+    cold: [StampCold],
+) -> u32 {
+    let mask = ctx.mask
+    let n_slots = ctx.n_slots
+    if mask > 0x0fff_ffff { return 0 }
+    if n_slots == 0 { return 0 }
+    if n_slots > V7_MAX_SLOTS { return 0 }
+    if ctrl.len() < mask + 17 { return 0 }
+    if hot.len() <= mask { return 0 }
+    if cold.len() <= mask { return 0 }
+    if ctx.out_slow_cap < n_slots { return 0 }
+    let mask = mask & 0x0fff_ffff
+    let cap = mask + 1
+    let ctrl_w = ctrl[0..mask + 17]
+    let hot_w = hot[0..cap]
+    let cold_w = cold[0..cap]
+    let heap_active = ctx.heap_start != ctx.heap_end && !v7_heap_all_trans(ctx, n_slots)
+    if heap_active || ctx.skip_base + n_slots > 64 {
+        return v7_scan_general(ctx, mut out, ctrl_w, hot_w, cold_w, mask, true, heap_active)
+    }
+
+    let cfg = ctx.cfg_flags
+    let kind0_on = (cfg & V7_CFG_KIND0_ON) != 0
+    let kind_lo = std.core.select_u32(kind0_on, 0u32, 0x4000_0000u32)
+    let kind_lim = std.core.select_u32(kind0_on, 0xc000_0000u32, 0x8000_0000u32)
+    let title_mask = std.core.select_u32((cfg & V7_CFG_TITLE_FAST) != 0, 0x8000_0000u32, 0u32)
+    let tw_ptr = ctx.table_words_ptr
+    let out_slow_ptr = ctx.out_slow_ptr
+
+    let scanned_len = n_slots
+    let slow_count: u64 = 0
+    let hits: u64 = 0
+    let kind0_hits: u64 = 0
+    let zeros: u64 = 0
+    let stopped_foreign: u64 = 0
+    let tex_count: u64 = 0
+    let cb_tex_reserved: u64 = 0
+    let cb_count: u64 = 0
+    out.out_renew_count = 0
+    out.out_retire_inline = 0
+    out.out_tile_inline = 0
+    out.out_note_stamps = 0
+    out.out_note_bytes = 0
+
+    let len_mask = if n_slots == 64 { V7_U64_MAX } else { (1u64 << n_slots) - 1u64 }
+    let todo = ((ctx.skip0 >> ctx.skip_base) ^ V7_U64_MAX) & len_mask
+    while todo != 0 {
+        let i = todo.trailing_zeros()
+        todo = todo & (todo - 1u64)
+        if todo != 0 {
+            let ntz = todo.trailing_zeros()
+            v7_prefetch_slot_ctrl(ctrl_w, mask, tw_ptr + (ntz << 5))
+        }
+        let slot_ptr = tw_ptr + (i << 5)
+        let w01 = std.core.unaligned_load_u64(slot_ptr)
+        let w23 = std.core.unaligned_load_u64(slot_ptr + 8)
+        let w0 = w01.to_u32()
+        let w2 = w23.to_u32()
+        if w0 != V7_VIEW_TAG {
+            if w01 == 0 && w2 == 0 {
+                zeros += 1
+                continue
+            }
+            scanned_len = i + 1
+            stopped_foreign = 1
+            break
+        }
+        let w1 = (w01 >> 32).to_u32()
+        let slot_size = (w23 >> 32).to_u32()
+        let is_kind0 = (w2 & 0xc000_0000u32) == 0u32
+        if (w2 - kind_lo) >= kind_lim
+            || (std.core.unaligned_load_u32(slot_ptr + 20) & title_mask) != 0u32
+        {
+            std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), i.to_u32())
+            slow_count += 1
+            continue
+        }
+        let res = v7_probe_and_validate(
+            ctrl_w, hot_w, cold_w, ctx, mut out,
+            mask, slot_ptr, i, w1, w2, slot_size, is_kind0,
+            tex_count, cb_tex_reserved, cb_count,
+        )
+        if res == 0 {
+            std.core.unaligned_store_u32(out_slow_ptr + (slow_count << 2), i.to_u32())
+            slow_count += 1
+        } else if res < 4 {
+            tex_count += res - 1
+            hits += 1
+            kind0_hits += std.core.select_u64(is_kind0, 1u64, 0u64)
+        } else {
+            cb_tex_reserved += res - 4
+            cb_count += 1
+        }
+    }
+
+    out.out_scanned_len = scanned_len
+    out.out_slow_count = slow_count
+    out.out_hits = hits
+    out.out_kind0_hits = kind0_hits
+    out.out_zeros = zeros
+    out.out_stopped_foreign = stopped_foreign
+    out.out_tex_count = tex_count
+    out.out_cb_count = cb_count
+    1
+}
+
+/// Zero-trap branchless descriptor-table classifier (1..=512 slots) using hoisted
+/// `kind_lo`/`kind_lim`/`title_mask` with zero `vpinsrd` packing and zero `vzeroupper`.
+@c_fn("victory_blood_stamp_v7_classify_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_v7_classify_batch(
+    table_words_ptr: u64,
+    n_slots: u64,
+    cfg_flags: u32,
+    mut out_view: [u64],
+    mut out_zero: [u64],
+    mut out_cand: [u64],
+) -> u64 {
+    if n_slots == 0 || n_slots > V7_MAX_SLOTS { return 0 }
+    let words = (n_slots + 63) >> 6
+    if out_view.len() < words || out_zero.len() < words || out_cand.len() < words { return 0 }
+    let kind0_on = (cfg_flags & V7_CFG_KIND0_ON) != 0
+    let kind_lo = std.core.select_u32(kind0_on, 0u32, 0x4000_0000u32)
+    let kind_lim = std.core.select_u32(kind0_on, 0xc000_0000u32, 0x8000_0000u32)
+    let title_mask = std.core.select_u32((cfg_flags & V7_CFG_TITLE_FAST) != 0, 0x8000_0000u32, 0u32)
+    let scanned_len = n_slots
+    let stopped_foreign: u64 = 0
+    let wi: u64 = 0
+    let i: u64 = 0
+    let sp = table_words_ptr
+    while i < n_slots && stopped_foreign == 0 && wi < words {
+        let vm: u64 = 0
+        let zm: u64 = 0
+        let cm: u64 = 0
+        let end = i + 64
+        if end > n_slots { end = n_slots }
+        let sh: u64 = 0
+        while i < end {
+            let w01 = std.core.unaligned_load_u64(sp)
+            let w2 = std.core.unaligned_load_u32(sp + 8)
+            let is_view = w01.to_u32() == V7_VIEW_TAG
+            let is_zero = (w01 | w2.to_u64()) == 0u64
+            if !is_view && !is_zero {
+                scanned_len = i + 1
+                stopped_foreign = 1
+                break
+            }
+            let ok_k = (w2 - kind_lo) < kind_lim
+            let ok_t = (std.core.unaligned_load_u32(sp + 20) & title_mask) == 0u32
+            let vb = std.core.select_u64(is_view, 1u64, 0u64)
+            let zb = std.core.select_u64(is_zero, 1u64, 0u64)
+            let cb = std.core.select_u64(is_view && ok_k && ok_t, 1u64, 0u64)
+            vm = vm | (vb << sh)
+            zm = zm | (zb << sh)
+            cm = cm | (cb << sh)
+            i += 1
+            sp += 32
+            sh += 1
+        }
+        if wi >= out_view.len() || wi >= out_zero.len() || wi >= out_cand.len() { break }
+        out_view[wi] = vm
+        out_zero[wi] = zm
+        out_cand[wi] = cm
+        wi += 1
+    }
+    while wi < words {
+        if wi >= out_view.len() || wi >= out_zero.len() || wi >= out_cand.len() { break }
+        out_view[wi] = 0
+        out_zero[wi] = 0
+        out_cand[wi] = 0
+        wi += 1
+    }
+    scanned_len | (stopped_foreign << 32)
+}
+
+/// Masked 32-byte/slot descriptor table diff using Patch #15 `std.simd.u8x32.blendv`
+/// (`vpblendvb`) to zero ignored bytes and Patch #16 `std.simd.u8x32.sad_u64` (`vpsadbw`)
+/// for exact branchless per-slot byte difference detection.
+@c_fn("victory_blood_stamp_v7_diff_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_v7_diff_batch(
+    a: [u8],
+    b: [u8],
+    cmp_mask: [u8],
+    n_slots: u64,
+    mut out_diff: [u64],
+) -> u64 {
+    if n_slots == 0 || n_slots > V7_MAX_SLOTS { return V7_U64_MAX }
+    let need_bytes = n_slots << 5
+    let words = (n_slots + 63) >> 6
+    if a.len() < need_bytes || b.len() < need_bytes || cmp_mask.len() < 32 || out_diff.len() < words {
+        return V7_U64_MAX
+    }
+    let zero32 = std.simd.u8x32.splat(0u8)
+    let mask32 = std.simd.u8x32.load(cmp_mask, 0)
+    let changed: u64 = 0
+    let wi: u64 = 0
+    let i: u64 = 0
+    while wi < words {
+        let dm: u64 = 0
+        let end = i + 64
+        if end > n_slots { end = n_slots }
+        while i < end {
+            let off = i << 5
+            let va = std.simd.u8x32.load(a, off)
+            let vb = std.simd.u8x32.load(b, off)
+            let ma = std.simd.u8x32.blendv(zero32, va, mask32)
+            let mb = std.simd.u8x32.blendv(zero32, vb, mask32)
+            let sad = std.simd.u8x32.sad_u64(ma, mb)
+            let sa = std.simd.u64x4.to_array(sad)
+            let diff = (sa[0] | sa[1] | sa[2] | sa[3]) != 0u64
+            let dbit = std.core.select_u64(diff, 1u64, 0u64)
+            dm = dm | (dbit << (i & 63))
+            changed += dbit
+            i += 1
+        }
+        out_diff[wi] = dm
+        wi += 1
+    }
+    changed
+}
+
+/// Packs each 32-byte descriptor slot's key header words `(w0, w1, w2, w5)` into 16
+/// contiguous bytes using Patch #14 `std.simd.u8x32.shuffle_bytes` (`vpshufb`).
+@c_fn("victory_blood_stamp_v7_pack_headers", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_stamp_v7_pack_headers(
+    table_bytes: [u8],
+    n_slots: u64,
+    mut out_headers: [u8],
+) -> u64 {
+    if n_slots == 0 || n_slots > V7_MAX_SLOTS { return 0 }
+    if table_bytes.len() < (n_slots << 5) || out_headers.len() < (n_slots << 4) { return 0 }
+    let shuf = std.simd.u8x32.from_array([
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        4u8, 5u8, 6u8, 7u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+        0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8,
+    ])
+    let i: u64 = 0
+    while i < n_slots {
+        let v = std.simd.u8x32.load(table_bytes, i << 5)
+        let s = std.simd.u8x32.shuffle_bytes(v, shuf)
+        let sa: [u8; 32] = std.simd.u8x32.to_array(s)
+        let packed = std.simd.u8x16.from_array([
+            sa[0], sa[1], sa[2], sa[3],
+            sa[4], sa[5], sa[6], sa[7],
+            sa[8], sa[9], sa[10], sa[11],
+            sa[16], sa[17], sa[18], sa[19],
+        ])
+        std.simd.u8x16.store(packed, mut out_headers, i << 4)
+        i += 1
+    }
+    n_slots
+}
+
+extern service StampV7Syms {
+    @c_symbol("victory_blood_stamp_v7_scan_fast")
+    fn scan_fast() -> std.ffi.CFn<fn(StampV7Cfg, mut StampV4Out, [u8], [StampHot], [StampCold]) -> u32>
+    @c_symbol("victory_blood_stamp_v7_scan_skip")
+    fn scan_skip() -> std.ffi.CFn<fn(StampV7Cfg, mut StampV4Out, [u8], [StampHot], [StampCold]) -> u32>
+    @c_symbol("victory_blood_stamp_v7_classify_batch")
+    fn classify_batch() -> std.ffi.CFn<fn(u64, u64, u32, mut [u64], mut [u64], mut [u64]) -> u64>
+    @c_symbol("victory_blood_stamp_v7_diff_batch")
+    fn diff_batch() -> std.ffi.CFn<fn([u8], [u8], [u8], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_stamp_v7_pack_headers")
+    fn pack_headers() -> std.ffi.CFn<fn([u8], u64, mut [u8]) -> u64>
+}
+
+@export("victory_blood_stamp_v7_anchor")
+pub fn victory_blood_stamp_v7_anchor() -> u64 needs { StampV7Syms } {
+    std.ffi.CFn.raw(StampV7Syms.scan_fast())
+        ^ std.ffi.CFn.raw(StampV7Syms.scan_skip())
+        ^ std.ffi.CFn.raw(StampV7Syms.classify_batch())
+        ^ std.ffi.CFn.raw(StampV7Syms.diff_batch())
+        ^ std.ffi.CFn.raw(StampV7Syms.pack_headers())
+}
