@@ -103,6 +103,7 @@ const KERNEL_FILES: &[&str] = &[
     "indirect_fast_v2.blood",
     "audio_dsp_v2.blood",
     "taint_fast_v2.blood",
+    "dxr_fast_v2.blood",
 ];
 
 fn main() {

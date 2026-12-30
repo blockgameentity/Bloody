@@ -26,7 +26,9 @@ struct OverlapScratch {
 /// Which of `spans` (destination, size; `None` = size unknown) to refuse:
 /// the ones that overlap an earlier span that was not refused.
 pub fn refused(spans: &[(u64, Option<u64>)]) -> Vec<usize> {
-    if spans.len() >= 16 && victory_blood::dxr_fast::enabled() {
+    let use_v2 = spans.len() >= 16 && victory_blood::dxr_fast_v2::enabled();
+    let use_v1 = !use_v2 && spans.len() >= 16 && victory_blood::dxr_fast::enabled();
+    if use_v2 || use_v1 {
         std::thread_local! {
             static SCRATCH: std::cell::RefCell<OverlapScratch> = std::cell::RefCell::new(OverlapScratch::default());
         }
@@ -50,15 +52,27 @@ pub fn refused(spans: &[(u64, Option<u64>)]) -> Vec<usize> {
                 s.kept_ends.resize(n, 0);
                 s.out_refused.resize(n, 0);
             }
-            let got = victory_blood::dxr_fast::refused_overlaps(
-                &s.dests,
-                &s.ends,
-                &s.has_size,
-                n,
-                &mut s.kept_dests,
-                &mut s.kept_ends,
-                &mut s.out_refused,
-            )?;
+            let got = if use_v2 {
+                victory_blood::dxr_fast_v2::refused_overlaps(
+                    &s.dests,
+                    &s.ends,
+                    &s.has_size,
+                    n,
+                    &mut s.kept_dests,
+                    &mut s.kept_ends,
+                    &mut s.out_refused,
+                )
+            } else {
+                victory_blood::dxr_fast::refused_overlaps(
+                    &s.dests,
+                    &s.ends,
+                    &s.has_size,
+                    n,
+                    &mut s.kept_dests,
+                    &mut s.kept_ends,
+                    &mut s.out_refused,
+                )
+            }?;
             Some(s.out_refused[..got].iter().map(|&k| k as usize).collect())
         });
         if let Some(out) = fast {

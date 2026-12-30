@@ -91,6 +91,7 @@ pub mod pixel_pack_v2;
 pub mod indirect_fast_v2;
 pub mod audio_dsp_v2;
 pub mod taint_fast_v2;
+pub mod dxr_fast_v2;
 
 pub use tile_fast::tile_fast;
 

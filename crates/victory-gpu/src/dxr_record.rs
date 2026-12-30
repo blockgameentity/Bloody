@@ -322,6 +322,31 @@ fn build_op_conflicts(a: &BatchOp, b: &BatchOp) -> bool {
 /// breaks before/after every TLAS, on overlapping `dst`/`src`/`scratch` byte
 /// ranges, and at every `Copy`, `Publish`, or `CompactedSizes`.
 pub fn plan_op_batches(ops: &[BatchOp]) -> Vec<PlannedBatch> {
+    if ops.len() >= 16 && victory_blood::dxr_fast_v2::enabled() {
+        type S = (Vec<u8>, [Vec<u64>; 6], Vec<u32>);
+        std::thread_local! { static SC: std::cell::RefCell<S> = const { std::cell::RefCell::new((Vec::new(), [const { Vec::new() }; 6], Vec::new())) }; }
+        if let Some(plan) = SC.with(|c| {
+            let ((k, r, out), n) = (&mut *c.borrow_mut(), ops.len());
+            k.clear(); r.iter_mut().for_each(Vec::clear);
+            for op in ops {
+                let (kind, d, s, sc) = match *op {
+                    BatchOp::Build { top: false, dst, src, scratch, .. } => (0, dst, src, scratch),
+                    BatchOp::Build { top: true, .. } => (1, (0, 0), (0, 0), (0, 0)),
+                    BatchOp::Copy { .. } => (2, (0, 0), (0, 0), (0, 0)),
+                    BatchOp::Publish { .. } => (3, (0, 0), (0, 0), (0, 0)),
+                    BatchOp::CompactedSizes => (4, (0, 0), (0, 0), (0, 0)),
+                };
+                k.push(kind);
+                for (v, x) in r.iter_mut().zip([d.0, d.0.saturating_add(d.1), s.0, s.0.saturating_add(s.1), sc.0, sc.0.saturating_add(sc.1)]) { v.push(x); }
+            }
+            if out.len() < n { out.resize(n, 0); }
+            let nb = victory_blood::dxr_fast_v2::plan_op_batches(k, &r[0], &r[1], &r[2], &r[3], &r[4], &r[5], n, out)?;
+            Some((0..nb).map(|b| {
+                let (st, en) = (out[b] as usize, if b + 1 < nb { out[b + 1] as usize } else { n });
+                match ops[st] { BatchOp::Build { .. } => PlannedBatch::Builds((st..en).collect()), BatchOp::Copy { .. } => PlannedBatch::Copy(st), BatchOp::Publish { .. } => PlannedBatch::Publish(st), BatchOp::CompactedSizes => PlannedBatch::CompactedSizes(st) }
+            }).collect())
+        }) { return plan; }
+    }
     let (mut plan, mut cur) = (Vec::new(), Vec::<usize>::new());
     let flush = |cur: &mut Vec<usize>, out: &mut Vec<PlannedBatch>| {
         if !cur.is_empty() { out.push(PlannedBatch::Builds(std::mem::take(cur))); }

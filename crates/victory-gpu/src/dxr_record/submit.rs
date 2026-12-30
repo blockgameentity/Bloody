@@ -182,16 +182,38 @@ impl Submission {
             }
         }
         let count = u32::try_from(bottom.len()).ok()?;
-        let mut words = Vec::with_capacity(bottom.len() * 16);
-        let mut keep = Vec::with_capacity(bottom.len());
-        for (addr, obj) in bottom {
-            words.extend_from_slice(&addr.to_le_bytes());
-            words.extend_from_slice(&obj.structure.address.to_le_bytes());
-            keep.push(obj);
-        }
-        let table = if words.is_empty() {
+        let n = bottom.len();
+        let mut keep = Vec::with_capacity(n);
+        let table = if n == 0 {
             0
+        } else if n >= 32 && victory_blood::dxr_fast_v2::enabled() {
+            type PackS = (Vec<u64>, Vec<u64>, Vec<u8>);
+            std::thread_local! { static PACK: std::cell::RefCell<PackS> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) }; }
+            PACK.with(|cell| {
+                let (titles, hosts, words) = &mut *cell.borrow_mut();
+                titles.clear();
+                hosts.clear();
+                titles.reserve(n);
+                hosts.reserve(n);
+                for (addr, obj) in bottom {
+                    titles.push(addr);
+                    hosts.push(obj.structure.address);
+                    keep.push(obj);
+                }
+                words.resize(n * 16, 0);
+                if victory_blood::dxr_fast_v2::pack_blas_table_bytes(titles, hosts, n, words) {
+                    self.flight.resources.upload(&mut state.pool, d, words)
+                } else {
+                    None
+                }
+            })?
         } else {
+            let mut words = Vec::with_capacity(n * 16);
+            for (addr, obj) in bottom {
+                words.extend_from_slice(&addr.to_le_bytes());
+                words.extend_from_slice(&obj.structure.address.to_le_bytes());
+                keep.push(obj);
+            }
             self.flight.resources.upload(&mut state.pool, d, &words)?
         };
         self.table = Some((table, count, Arc::new(keep)));
