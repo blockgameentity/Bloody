@@ -41,6 +41,16 @@ pub(super) static SAVED_MULTI_SLOT: Sharded = Sharded::new();
 pub(super) static HINT_MISSES: Sharded = Sharded::new();
 pub(super) static HINT_SAVED_MULTI_SLOT: Sharded = Sharded::new();
 pub(super) static HINT_SAVED_MEANING_SCOPE: Sharded = Sharded::new();
+pub(super) static HINT_MISS_LIST: Sharded = Sharded::new();
+pub(super) static HINT_MISS_BOUND: Sharded = Sharded::new();
+pub(super) static HINT_MISS_PVER: Sharded = Sharded::new();
+pub(super) static HINT_MISS_RVER: Sharded = Sharded::new();
+pub(super) static HINT_MISS_READY: Sharded = Sharded::new();
+pub(super) static HINT_MISS_TABLES: Sharded = Sharded::new();
+pub(super) static HINT_MISS_MEANING: Sharded = Sharded::new();
+pub(super) static HINT_MISS_EPOCH_OTHER: Sharded = Sharded::new();
+pub(super) static HINT_MISS_FLIGHT: Sharded = Sharded::new();
+pub(super) static STORE_SKIP_MAX_TABLES: Sharded = Sharded::new();
 
 pub(super) fn push_fields(out: &mut Vec<(String, u64)>) {
     for (name, c) in [
@@ -64,6 +74,16 @@ pub(super) fn push_fields(out: &mut Vec<(String, u64)>) {
         ("hooks_memo_v3.hint_miss", &HINT_MISSES),
         ("hooks_memo_v3.hint_saved_by_multi_slot", &HINT_SAVED_MULTI_SLOT),
         ("hooks_memo_v3.hint_saved_by_meaning_scope", &HINT_SAVED_MEANING_SCOPE),
+        ("hooks_memo_v3.hint_miss_list", &HINT_MISS_LIST),
+        ("hooks_memo_v3.hint_miss_bound", &HINT_MISS_BOUND),
+        ("hooks_memo_v3.hint_miss_pver", &HINT_MISS_PVER),
+        ("hooks_memo_v3.hint_miss_rver", &HINT_MISS_RVER),
+        ("hooks_memo_v3.hint_miss_ready", &HINT_MISS_READY),
+        ("hooks_memo_v3.hint_miss_tables", &HINT_MISS_TABLES),
+        ("hooks_memo_v3.hint_miss_meaning", &HINT_MISS_MEANING),
+        ("hooks_memo_v3.hint_miss_epoch_other", &HINT_MISS_EPOCH_OTHER),
+        ("hooks_memo_v3.hint_miss_flight", &HINT_MISS_FLIGHT),
+        ("hooks_memo_v3.store_skip_max_tables", &STORE_SKIP_MAX_TABLES),
     ] {
         out.push((name.to_owned(), c.get()));
     }
@@ -306,14 +326,36 @@ impl HintCache {
         mode: u8,
         epochs: GlobalEpochs,
     ) -> Option<&HintEntry> {
-        let idx = self.find_slot(list, mode)?;
+        let Some(idx) = self.find_slot(list, mode) else {
+            HINT_MISS_LIST.add(1);
+            return None;
+        };
         let e = self.entries[idx].as_mut()?;
-        if e.bound_ver != bound_ver
-            || check_fixed_epochs(&e.epochs, &epochs).is_err()
-            || e.meta.memo_token() != e.token
-            || !e.tables.unchanged()
-            || !check_meaning_scoped(&mut e.epochs, epochs.meaning_gen, &e.tables, &HINT_SAVED_MEANING_SCOPE)
-        {
+        if e.bound_ver != bound_ver {
+            HINT_MISS_BOUND.add(1);
+            return None;
+        }
+        if check_fixed_epochs(&e.epochs, &epochs).is_err() {
+            HINT_MISS_EPOCH_OTHER.add(1);
+            return None;
+        }
+        let cur = e.meta.memo_token();
+        if cur != e.token {
+            if cur.compute_ready != e.token.compute_ready {
+                HINT_MISS_READY.add(1);
+            } else if cur.pipeline_ver != e.token.pipeline_ver {
+                HINT_MISS_PVER.add(1);
+            } else {
+                HINT_MISS_RVER.add(1);
+            }
+            return None;
+        }
+        if !e.tables.unchanged() {
+            HINT_MISS_TABLES.add(1);
+            return None;
+        }
+        if !check_meaning_scoped(&mut e.epochs, epochs.meaning_gen, &e.tables, &HINT_SAVED_MEANING_SCOPE) {
+            HINT_MISS_MEANING.add(1);
             return None;
         }
         self.clock = self.clock.wrapping_add(1);

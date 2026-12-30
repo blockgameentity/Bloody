@@ -151,6 +151,7 @@ impl Slot {
                 self.last_used_ms.store(now_ms(), Ordering::Release);
                 self.live.store(Some(pipeline));
                 self.state.store(STATE_READY, Ordering::Release);
+                super::super::bind_wait::notify_ready();
                 if self.evicted.swap(false, Ordering::AcqRel) {
                     super::super::cold_evict::note_slot_reloaded(&self.reload_count);
                 }
@@ -159,6 +160,7 @@ impl Slot {
                 self.store_backed.store(false, Ordering::Release);
                 self.live.store(None);
                 self.state.store(STATE_REFUSED, Ordering::Release);
+                super::super::bind_wait::notify_ready();
             }
         }
     }
@@ -172,6 +174,7 @@ impl Slot {
         if ok {
             self.store_backed.store(false, Ordering::Release);
             self.live.store(None);
+            super::super::bind_wait::notify_ready();
         }
         ok
     }
@@ -268,6 +271,7 @@ impl Slot {
         self.retry_at_ms.store(now_ms() + wait.as_millis() as u64, Ordering::Release);
         self.handed.store(false, Ordering::Release);
         self.started.store(false, Ordering::Release);
+        super::super::bind_wait::notify_ready();
     }
 
     /// Retries so far.

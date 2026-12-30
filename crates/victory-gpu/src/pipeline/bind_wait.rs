@@ -11,14 +11,57 @@
 //! real compiles of seconds each) no bind waits any more. With a warm cache every reload fits (w288: 65 compute waits, 7-376 ms).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release, SeqCst}, fence};
 use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
 
 const DEFAULT_MS: u64 = 400;
 const MOST_MS: u64 = 2_000;
 /// Time all waits of a run may lose to pipelines that did not come in time.
 const BUDGET: Duration = Duration::from_secs(4);
-const POLL: Duration = Duration::from_micros(200);
+
+/// Leaf wakeup signal shared by all `bind_wait` waiters; `WAITERS` skips locking when nobody waits.
+struct ReadySignal {
+    lock: Mutex<()>,
+    cv: Condvar,
+    waiters: AtomicUsize,
+}
+
+static READY: ReadySignal = ReadySignal {
+    lock: Mutex::new(()),
+    cv: Condvar::new(),
+    waiters: AtomicUsize::new(0),
+};
+
+struct WaiterGuard;
+
+impl WaiterGuard {
+    #[inline]
+    fn enter() -> Self {
+        READY.waiters.fetch_add(1, SeqCst);
+        Self
+    }
+}
+
+impl Drop for WaiterGuard {
+    #[inline]
+    fn drop(&mut self) {
+        READY.waiters.fetch_sub(1, Relaxed);
+    }
+}
+
+/// Wakes any thread blocked in [`wait`], [`wait_drawn`], or [`wait_baked`].
+/// Must be called after publishing the slot's finished/stopped state with `Release` ordering.
+#[inline]
+pub(super) fn notify_ready() {
+    fence(SeqCst);
+    if READY.waiters.load(SeqCst) == 0 {
+        return;
+    }
+    let _guard = READY.lock.lock();
+    READY.cv.notify_all();
+}
 
 /// Whether a draw with these programs is one the title makes once: `*_BakeDecorations*` and `PS_DecorationBlend_*` paint badges, name plates
 /// and tattoos into a character's textures (w290: five late pipelines of it, 1-14 ms each, one bind each). Such a graphics bind waits as a
@@ -97,9 +140,20 @@ fn wait_in(tally: &Tally, hash: &str, limit: Duration, late: &AtomicBool, ready:
     }
     let began = Instant::now();
     let mut done = ready();
-    while !done && began.elapsed() < limit && !late.load(Acquire) {
-        std::thread::sleep(POLL);
-        done = ready();
+    if !done {
+        let deadline = began + limit;
+        let mut guard = READY.lock.lock();
+        let _waiter = WaiterGuard::enter();
+        loop {
+            done = ready();
+            if done || late.load(Acquire) {
+                break;
+            }
+            if READY.cv.wait_until(&mut guard, deadline).timed_out() {
+                done = ready();
+                break;
+            }
+        }
     }
     let us = began.elapsed().as_micros() as u64;
     let (count, total) = if done { (&tally.made, &tally.made_us) } else { (&tally.late, &tally.late_us) };
@@ -108,6 +162,7 @@ fn wait_in(tally: &Tally, hash: &str, limit: Duration, late: &AtomicBool, ready:
     tally.longest_us.fetch_max(us, Relaxed);
     if !done {
         late.store(true, Release);
+        notify_ready();
     }
     if n <= 8 || n.is_power_of_two() {
         tracing::info!(hash, made = done, us, n, "a bind waited for its pipeline");
@@ -130,19 +185,57 @@ mod tests {
     #[test]
     fn a_bake_waits_at_its_submission_although_its_bind_waited_in_vain() {
         let _serial = crate::test_serial::lock();
-        let (late, calls) = (AtomicBool::new(true), AtomicU64::new(0));
-        let comes = || calls.fetch_add(1, Relaxed) >= 3;
+        let (late, ready) = (AtomicBool::new(true), std::sync::Arc::new(AtomicBool::new(false)));
+        let r = std::sync::Arc::clone(&ready);
         DRAWN.late_us.store(BUDGET.as_micros() as u64, Relaxed);
-        assert!(!wait_drawn("aa", Duration::from_secs(5), &late, comes), "the old wait answers at once");
-        assert!(wait_baked("aa", Duration::from_secs(5), comes));
+        assert!(!wait_drawn("aa", Duration::from_secs(5), &late, || ready.load(Acquire)), "the old wait answers at once");
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            r.store(true, Release);
+            notify_ready();
+        });
+        assert!(wait_baked("aa", Duration::from_secs(5), || ready.load(Acquire)));
+        t.join().unwrap();
         DRAWN.late_us.store(0, Relaxed);
     }
 
     #[test]
     fn a_pipeline_that_arrives_is_waited_for() {
-        let (t, late, calls) = (Tally::default(), AtomicBool::new(false), AtomicU64::new(0));
-        assert!(wait_in(&t, "aa", Duration::from_secs(5), &late, || calls.fetch_add(1, Relaxed) >= 3));
+        let (t, late, ready) = (Tally::default(), AtomicBool::new(false), std::sync::Arc::new(AtomicBool::new(false)));
+        let r = std::sync::Arc::clone(&ready);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            r.store(true, Release);
+            notify_ready();
+        });
+        let began = Instant::now();
+        assert!(wait_in(&t, "aa", Duration::from_secs(5), &late, || ready.load(Acquire)));
+        assert!(began.elapsed() < Duration::from_secs(2), "condvar wakeup must beat timeout");
+        worker.join().unwrap();
         assert_eq!((t.made.load(Relaxed), t.late.load(Relaxed), late.load(Relaxed)), (1, 0, false));
+    }
+
+    #[test]
+    fn notify_ready_wakes_waiter_without_polling_delay() {
+        let (t, late, ready) = (Tally::default(), AtomicBool::new(false), std::sync::Arc::new(AtomicBool::new(false)));
+        let r = std::sync::Arc::clone(&ready);
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = std::sync::Arc::clone(&started);
+        let worker = std::thread::spawn(move || {
+            while !s.load(Acquire) || READY.waiters.load(Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            r.store(true, Release);
+            notify_ready();
+        });
+        let began = Instant::now();
+        let ok = wait_in(&t, "aa", Duration::from_secs(5), &late, || {
+            started.store(true, Release);
+            ready.load(Acquire)
+        });
+        assert!(ok, "waiter must observe notified ready state");
+        assert!(began.elapsed() < Duration::from_secs(2), "must wake promptly on notify_ready");
+        worker.join().unwrap();
     }
 
     #[test]

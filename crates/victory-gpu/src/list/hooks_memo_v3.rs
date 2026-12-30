@@ -26,7 +26,7 @@ use cache::{
     MISS_EPOCH_TILES, MISS_VER, SAVED_WALKS, TableSet, TableSnap,
 };
 
-const MAX_TABLES: usize = 8;
+const MAX_TABLES: usize = 16;
 const TABLE_SPAN_BYTES: u64 = 256 * 32;
 
 static STATE: AtomicU8 = AtomicU8::new(0);
@@ -157,6 +157,7 @@ pub(crate) struct MemoToken {
 fn capture_tables(list: usize) -> Option<(Arc<ListMeta>, MemoToken, TableSet)> {
     super::roots::capture_compute_memo_state(list, |addrs| {
         if addrs.len() > MAX_TABLES {
+            cache::STORE_SKIP_MAX_TABLES.add(1);
             return None;
         }
         let mut set = TableSet::default();
@@ -196,7 +197,8 @@ pub(crate) enum HookProbe {
 }
 
 /// Attempts a zero-lock memo hit for `compute_hooks::run(list, _)`.
-/// Caller must verify no audit/placement/skin/devmem/ledger/shadow-audit hook is active.
+/// Caller must verify no audit/placement/skin/devmem/shadow-audit hook is active
+/// (`vram_tiles_wait::record_list` is idempotent per list recording before reset).
 #[inline]
 pub(crate) fn probe_hooks(list: usize) -> Option<(GlobalEpochs, HookProbe)> {
     let Some(epochs) = GlobalEpochs::now_for_hooks() else {
@@ -261,9 +263,16 @@ pub(crate) fn probe_hint_access(
     bound_ver: u64,
     mode: u8,
 ) -> Option<Option<Access>> {
-    let epochs = GlobalEpochs::now()?;
-    let hit = HINT_MEMO.with_borrow_mut(|slot| {
-        slot.as_mut()?.probe_access(list, bound_ver, mode, epochs)
+    let Some(epochs) = GlobalEpochs::now() else {
+        cache::HINT_MISS_FLIGHT.add(1);
+        return None;
+    };
+    let hit = HINT_MEMO.with_borrow_mut(|slot| match slot.as_mut() {
+        Some(c) => c.probe_access(list, bound_ver, mode, epochs),
+        None => {
+            cache::HINT_MISS_LIST.add(1);
+            None
+        }
     });
     if hit.is_some() {
         HINT_HITS.add(1);
@@ -280,9 +289,16 @@ pub(crate) fn probe_hint_full(
     bound_ver: u64,
     mode: u8,
 ) -> Option<(WriteSet, HintStat, Option<Access>)> {
-    let epochs = GlobalEpochs::now()?;
-    let hit = HINT_MEMO.with_borrow_mut(|slot| {
-        slot.as_mut()?.probe_full(list, bound_ver, mode, epochs)
+    let Some(epochs) = GlobalEpochs::now() else {
+        cache::HINT_MISS_FLIGHT.add(1);
+        return None;
+    };
+    let hit = HINT_MEMO.with_borrow_mut(|slot| match slot.as_mut() {
+        Some(c) => c.probe_full(list, bound_ver, mode, epochs),
+        None => {
+            cache::HINT_MISS_LIST.add(1);
+            None
+        }
     });
     if hit.is_some() {
         HINT_HITS.add(1);
@@ -410,6 +426,24 @@ pub(crate) fn extra_counters_for_test() -> (u64, u64, u64, u64, u64, u64, u64) {
         cache::MISS_VER_PVER.get(),
         cache::MISS_VER_RVER.get(),
         cache::MISS_EPOCH_MEANING.get(),
+    )
+}
+
+/// Hint miss breakdown counters for tests:
+/// `(list, bound, pver, rver, ready, tables, meaning, epoch_other, flight, store_skip_max_tables)`.
+#[cfg(test)]
+pub(crate) fn hint_miss_counters_for_test() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+    (
+        cache::HINT_MISS_LIST.get(),
+        cache::HINT_MISS_BOUND.get(),
+        cache::HINT_MISS_PVER.get(),
+        cache::HINT_MISS_RVER.get(),
+        cache::HINT_MISS_READY.get(),
+        cache::HINT_MISS_TABLES.get(),
+        cache::HINT_MISS_MEANING.get(),
+        cache::HINT_MISS_EPOCH_OTHER.get(),
+        cache::HINT_MISS_FLIGHT.get(),
+        cache::STORE_SKIP_MAX_TABLES.get(),
     )
 }
 

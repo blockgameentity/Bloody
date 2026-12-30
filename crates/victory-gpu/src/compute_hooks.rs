@@ -116,19 +116,22 @@ fn placement_due_now() -> bool {
 
 #[inline]
 fn run_memo_v3(list: usize, direct: bool) -> bool {
+    // Note: `vram_tiles_wait::ledger_on()` (enabled globally under `VICTORY_FAULT_FAST_V2=1`)
+    // intentionally stays eligible: `record_list` accumulates the union of written ranges per
+    // list until `Reset` (which also calls `roots::reset_list` -> `meta.mark_reset()`), so on a
+    // memo hit those exact ranges were already recorded on the preceding miss.
     if audit_active()
         || (direct && crate::devmem::mode() != victory_devmem::Mode::Off)
         || placement_due_now()
         || crate::phys::vram_shadow::audit::consumers_active()
         || skin_active()
-        || crate::phys::vram_tiles_wait::ledger_on()
     {
         return false;
     }
     use crate::list::hooks_memo_v3::{self as memo, HookProbe};
     let Some((epochs, probe)) = memo::probe_hooks(list) else {
         // Outer guards already proved audit, devmem, placement census, shadow audit,
-        // skin alloc, and ledger are inactive for this dispatch; run only taint directly
+        // and skin alloc are inactive for this dispatch; run only taint directly
         // instead of bouncing back through the full hook chain (~959k wasted calls in
         // r200-w10-all-warm when a pending compute pipeline poisoned PENDING_FRAME).
         crate::taint::on_dispatch(list);

@@ -489,6 +489,36 @@ fn miss_ver_distinguishes_pipeline_ver_and_root_ver_and_owns_gen() {
     force_for_test(None);
 }
 
+#[test]
+fn hint_miss_breakdowns_and_nine_table_capture() {
+    let _serial = crate::test_serial::lock();
+    clear_caches_for_test();
+    clear_pending_frame_for_test();
+    force_for_test(Some(true));
+    let fx = Fixture::new(370);
+    let extra: Vec<Vec<u8>> = (0..8).map(|_| vec![0u8; 32]).collect();
+    for (i, t) in extra.iter().enumerate() {
+        roots::set_for(fx.list, true, (i + 1) as u32, (t.as_ptr() as u64 + 31) & !31, true);
+    }
+    let h0 = hint_miss_counters_for_test();
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    assert_eq!(hint_miss_counters_for_test().0 - h0.0, 1, "first hint records hint_miss_list");
+    assert_eq!(hint_miss_counters_for_test().9 - h0.9, 0, "9 tables fit in MAX_TABLES=16");
+    let c0 = counters_for_test();
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    assert_eq!(delta(c0, counters_for_test()).3, 1, "9-table dispatch hits hint memo");
+    let h1 = hint_miss_counters_for_test();
+    roots::invalidate_tables_for(fx.list);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    assert_eq!(hint_miss_counters_for_test().3 - h1.3, 1, "barrier records hint_miss_rver");
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    let h2 = hint_miss_counters_for_test();
+    table_cache::bump_range(fx.tbase, fx.tbase + 32);
+    let _ = crate::dispatch_hint::hint_v2(fx.list as usize, None, false);
+    assert_eq!(hint_miss_counters_for_test().5 - h2.5, 1, "table write records hint_miss_tables");
+    force_for_test(None);
+}
+
 #[cfg(target_os = "linux")]
 fn pin_core(core: usize) {
     // SAFETY: valid cpu_set_t for this thread on Linux.
