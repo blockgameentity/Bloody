@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 
-use super::{both, fast_get, fast_slot, memoised_gen_key};
+use super::{both, fast_get, fast_get_pair, fast_slot, memoised_gen_key};
 use crate::phys::vram_tiles::written::args;
 
 const _: () = assert!(victory_devmem::GRANULE == (1 << 16));
@@ -168,7 +168,7 @@ pub(super) fn note(address: u64, bytes: u64, counter: Option<u64>) {
                 SLIM_CACHE.with(|c| c.insert(page, gen_before, false));
                 return;
             }
-            memoised_gen_key(
+            if memoised_gen_key(
                 address,
                 bytes,
                 ak,
@@ -177,8 +177,7 @@ pub(super) fn note(address: u64, bytes: u64, counter: Option<u64>) {
                 both,
                 crate::phys::vram_tiles::owns,
                 crate::phys::vram_tiles::owns_generation,
-            );
-            if fast_get(fast_slot(ak.0, ak.1)) == (ak.0, ak.1, gen_before) {
+            ) {
                 SLIM_CACHE.with(|c| c.insert(page, gen_before, false));
             }
             return;
@@ -217,40 +216,34 @@ pub(super) fn note(address: u64, bytes: u64, counter: Option<u64>) {
             let ak = page_key(ap);
             if fast_get(fast_slot(ak.0, ak.1)) == (ak.0, ak.1, gen_before) {
                 SLIM_CACHE.with(|c| c.insert(ap, gen_before, false));
-            } else {
-                memoised_gen_key(
-                    address,
-                    bytes,
-                    ak,
-                    true,
-                    gen_before,
-                    both,
-                    crate::phys::vram_tiles::owns,
-                    crate::phys::vram_tiles::owns_generation,
-                );
-                if fast_get(fast_slot(ak.0, ak.1)) == (ak.0, ak.1, gen_before) {
-                    SLIM_CACHE.with(|c| c.insert(ap, gen_before, false));
-                }
+            } else if memoised_gen_key(
+                address,
+                bytes,
+                ak,
+                true,
+                gen_before,
+                both,
+                crate::phys::vram_tiles::owns,
+                crate::phys::vram_tiles::owns_generation,
+            ) {
+                SLIM_CACHE.with(|c| c.insert(ap, gen_before, false));
             }
         }
         if !ch && ap != cp {
             let ck = page_key(cp);
             if fast_get(fast_slot(ck.0, ck.1)) == (ck.0, ck.1, gen_before) {
                 SLIM_CACHE.with(|c| c.insert(cp, gen_before, true));
-            } else {
-                memoised_gen_key(
-                    ctr,
-                    4,
-                    ck,
-                    true,
-                    gen_before,
-                    both,
-                    crate::phys::vram_tiles::owns,
-                    crate::phys::vram_tiles::owns_generation,
-                );
-                if fast_get(fast_slot(ck.0, ck.1)) == (ck.0, ck.1, gen_before) {
-                    SLIM_CACHE.with(|c| c.insert(cp, gen_before, true));
-                }
+            } else if memoised_gen_key(
+                ctr,
+                4,
+                ck,
+                true,
+                gen_before,
+                both,
+                crate::phys::vram_tiles::owns,
+                crate::phys::vram_tiles::owns_generation,
+            ) {
+                SLIM_CACHE.with(|c| c.insert(cp, gen_before, true));
             }
         }
         return;
@@ -272,11 +265,19 @@ pub(super) fn note(address: u64, bytes: u64, counter: Option<u64>) {
     let same_exact = !page_keyed && address == ctr && bytes == 4;
     let dedup = same_page_key || same_exact;
 
-    if even && address != 0 && fast_get(fast_slot(ak.0, ak.1)) == (ak.0, ak.1, gen_before) {
-        if dedup || (ctr != 0 && fast_get(fast_slot(ck.0, ck.1)) == (ck.0, ck.1, gen_before)) {
-            return;
-        }
+    let (ah, ch) = if even {
+        let (fa, fc) = fast_get_pair(fast_slot(ak.0, ak.1), fast_slot(ck.0, ck.1));
+        (
+            address != 0 && fa == (ak.0, ak.1, gen_before),
+            ctr != 0 && fc == (ck.0, ck.1, gen_before),
+        )
     } else {
+        (false, false)
+    };
+    if ah && (dedup || ch) {
+        return;
+    }
+    if !ah {
         memoised_gen_key(
             address,
             bytes,
@@ -288,10 +289,7 @@ pub(super) fn note(address: u64, bytes: u64, counter: Option<u64>) {
             crate::phys::vram_tiles::owns_generation,
         );
     }
-    if !dedup && ctr != 0 {
-        if even && fast_get(fast_slot(ck.0, ck.1)) == (ck.0, ck.1, gen_before) {
-            return;
-        }
+    if !dedup && ctr != 0 && !ch {
         memoised_gen_key(
             ctr,
             4,
@@ -329,8 +327,8 @@ pub(super) fn memoised_slim(
             return;
         }
         let key = page_key(page);
-        memoised_gen_key(start, len, key, true, gen_before, full, owns, tiles_gen);
-        if even && fast_get(fast_slot(key.0, key.1)) == (key.0, key.1, gen_before) {
+        let cached = memoised_gen_key(start, len, key, true, gen_before, full, owns, tiles_gen);
+        if even && cached {
             SLIM_CACHE.with(|c| c.insert(page, gen_before, false));
         }
         return;

@@ -66,6 +66,15 @@ fn fast_get(slot: usize) -> (u64, u64, u64) {
 }
 
 #[inline]
+fn fast_get_pair(s1: usize, s2: usize) -> ((u64, u64, u64), (u64, u64, u64)) {
+    FAST_MISS.with(|c| {
+        c.borrow()
+            .as_deref()
+            .map_or(((0, 0, 0), (0, 0, 0)), |a| (a[s1], a[s2]))
+    })
+}
+
+#[inline]
 fn fast_set(slot: usize, entry: (u64, u64, u64)) {
     FAST_MISS.with(|c| {
         let mut guard = c.borrow_mut();
@@ -229,15 +238,16 @@ fn memoised_gen_key(
     full: impl FnOnce(u64, u64),
     owns: impl Fn(u64, u64) -> bool,
     tiles_gen: impl Fn() -> u64,
-) {
+) -> bool {
     if active && start != 0 {
         if DONE.with(|d| d.borrow().contains(&key)) {
             let g_owns = if gen_before & 1 == 0 { gen_before } else { tiles_gen() };
             if !owns(start, len) {
                 if g_owns & 1 == 0 && tiles_gen() == g_owns {
                     fast_set(fast_slot(key.0, key.1), (key.0, key.1, g_owns));
+                    return g_owns == gen_before;
                 }
-                return;
+                return false;
             }
         }
         full(start, len);
@@ -252,12 +262,13 @@ fn memoised_gen_key(
             });
             if g_after & 1 == 0 && tiles_gen() == g_after {
                 fast_set(fast_slot(key.0, key.1), (key.0, key.1, g_after));
+                return g_after == gen_before;
             }
         }
-        return;
+        return false;
     }
     if active && DONE.with(|d| d.borrow().contains(&key)) && !owns(start, len) {
-        return;
+        return false;
     }
     full(start, len);
     if active && !owns(start, len) {
@@ -269,6 +280,7 @@ fn memoised_gen_key(
             d.insert(key);
         });
     }
+    false
 }
 
 #[cfg(test)]

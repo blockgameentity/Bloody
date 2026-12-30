@@ -315,9 +315,10 @@ pub(crate) fn begin() -> Call {
 /// Charges the time since the previous mark (or the start of the call) to `phase`, on a sampled call.
 #[inline]
 pub(crate) fn mark(phase: Phase) {
-    // Under `VICTORY_HOOKS_SLIM_V2=1` with `ei_phase` off, skip `LOCAL.try_with` completely
-    // (saves TLS destructor-guard traffic across all 13 EI marks and unrelated `flush_roots` marks).
-    if super::dispatch_lean::hooks_slim_v2::enabled() && mode() == Mode::Off {
+    // Skip `LOCAL.try_with` completely whenever `ei_phase` is off (explicit `VICTORY_EI_PHASES=0`
+    // or unset under `VICTORY_HOOKS_SLIM_V2=1`). One `mode()` check avoids reloading
+    // `hooks_slim_v2::enabled()` twice per mark.
+    if mode() == Mode::Off {
         return;
     }
     // Only begin() can set sampled, and only for an active, timed call.

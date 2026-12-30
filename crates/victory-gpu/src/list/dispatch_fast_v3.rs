@@ -28,7 +28,7 @@
 //!    - Measured 9.1 ns vs 13.4 ns for a separate `pub_seq`-gated duplicate cache on a
 //!      pinned core, so V3 keeps V2's verified span cache directly.
 
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -130,116 +130,137 @@ fn stable_shadow_seq(before: u64) -> bool {
 const ARGS_SLOTS: usize = 32;
 const ARGS_MASK: usize = ARGS_SLOTS - 1;
 
-#[derive(Clone, Copy)]
-struct ArgsNoteEntry {
+/// Compact per-entry key (40 bytes vs 96 bytes previously: shared epoch hoisted to cache header,
+/// `(stride, count)` packed into one `u64`). `buf == 0` is the empty sentinel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ArgsNoteKey {
     buf: u64,
     offset: u64,
     address: u64,
     len: u64,
-    stride: u64,
-    count: u32,
-    frame: u64,
-    gens: u64,
-    tiles: u64,
-    shadow_seq: u64,
-    watch_ptr: usize,
-    watch_names: u64,
+    stride_count: u64,
 }
 
-impl ArgsNoteEntry {
-    const EMPTY: Self = Self {
-        buf: 0, offset: 0, address: 0, len: 0, stride: 0, count: 0,
-        frame: u64::MAX, gens: u64::MAX, tiles: u64::MAX, shadow_seq: u64::MAX,
-        watch_ptr: 0, watch_names: 0,
-    };
+impl ArgsNoteKey {
+    const EMPTY: Self = Self { buf: 0, offset: 0, address: 0, len: 0, stride_count: 0 };
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn matches(
-        &self,
-        buf: u64,
-        offset: u64,
-        address: u64,
-        len: u64,
-        stride: u64,
-        count: u32,
-        frame: u64,
-        ep: Epoch,
-        watch_ptr: usize,
-        watch_names: u64,
-    ) -> bool {
-        self.buf == buf
-            && self.offset == offset
-            && self.address == address
-            && self.len == len
-            && self.stride == stride
-            && self.count == count
-            && self.frame == frame
-            && self.gens == ep.gens
-            && self.tiles == ep.tiles
-            && self.shadow_seq == ep.shadow_seq
-            && self.watch_ptr == watch_ptr
-            && self.watch_names == watch_names
+    fn make(buf: u64, offset: u64, address: u64, len: u64, stride: u64, count: u32) -> Option<Self> {
+        if buf == 0 || stride > u32::MAX as u64 {
+            return None;
+        }
+        Some(Self {
+            buf,
+            offset,
+            address,
+            len,
+            stride_count: stride | (u64::from(count) << 32),
+        })
+    }
+
+    #[inline]
+    fn slot(&self) -> usize {
+        let h = self.buf.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.offset.rotate_left(17)
+            ^ self.address.rotate_left(33);
+        (h.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 59) as usize & ARGS_MASK
     }
 }
 
+/// Zero-`RefCell`, epoch-hoisted TLS cache with split `last_args`/`last_ctr` slots so counted
+/// indirect draws never evict their own argument record from the MRU slot.
 struct ArgsNoteCache {
-    last: ArgsNoteEntry,
-    slots: [ArgsNoteEntry; ARGS_SLOTS],
+    frame: Cell<u64>,
+    gens: Cell<u64>,
+    tiles: Cell<u64>,
+    shadow_seq: Cell<u64>,
+    watch_ptr: Cell<usize>,
+    watch_names: Cell<u64>,
+    last_args: Cell<ArgsNoteKey>,
+    last_ctr: Cell<ArgsNoteKey>,
+    slots: [Cell<ArgsNoteKey>; ARGS_SLOTS],
 }
 
 impl ArgsNoteCache {
     const fn new() -> Self {
-        Self { last: ArgsNoteEntry::EMPTY, slots: [ArgsNoteEntry::EMPTY; ARGS_SLOTS] }
+        Self {
+            frame: Cell::new(u64::MAX),
+            gens: Cell::new(u64::MAX),
+            tiles: Cell::new(u64::MAX),
+            shadow_seq: Cell::new(u64::MAX),
+            watch_ptr: Cell::new(0),
+            watch_names: Cell::new(0),
+            last_args: Cell::new(ArgsNoteKey::EMPTY),
+            last_ctr: Cell::new(ArgsNoteKey::EMPTY),
+            slots: [const { Cell::new(ArgsNoteKey::EMPTY) }; ARGS_SLOTS],
+        }
     }
 
     #[inline]
-    fn slot(buf: u64, offset: u64, address: u64) -> usize {
-        let h = buf.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ offset.rotate_left(17) ^ address.rotate_left(33);
-        (h.wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 59) as usize & ARGS_MASK
+    fn epoch_matches(&self, frame: u64, ep: Epoch, watch_ptr: usize, watch_names: u64) -> bool {
+        self.frame.get() == frame
+            && self.gens.get() == ep.gens
+            && self.tiles.get() == ep.tiles
+            && self.shadow_seq.get() == ep.shadow_seq
+            && self.watch_ptr.get() == watch_ptr
+            && self.watch_names.get() == watch_names
     }
 
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn hit(
-        &mut self,
-        buf: u64,
-        offset: u64,
-        address: u64,
-        len: u64,
-        stride: u64,
-        count: u32,
-        frame: u64,
-        ep: Epoch,
-        watch_ptr: usize,
-        watch_names: u64,
-    ) -> bool {
-        if self.last.matches(buf, offset, address, len, stride, count, frame, ep, watch_ptr, watch_names) {
+    fn reset_epoch(&self, frame: u64, ep: Epoch, watch_ptr: usize, watch_names: u64) {
+        self.frame.set(frame);
+        self.gens.set(ep.gens);
+        self.tiles.set(ep.tiles);
+        self.shadow_seq.set(ep.shadow_seq);
+        self.watch_ptr.set(watch_ptr);
+        self.watch_names.set(watch_names);
+        self.last_args.set(ArgsNoteKey::EMPTY);
+        self.last_ctr.set(ArgsNoteKey::EMPTY);
+        for s in &self.slots {
+            s.set(ArgsNoteKey::EMPTY);
+        }
+    }
+
+    #[inline]
+    fn hit_one(&self, key: ArgsNoteKey, is_ctr: bool) -> bool {
+        let last = if is_ctr { &self.last_ctr } else { &self.last_args };
+        if last.get() == key {
             return true;
         }
-        let e = self.slots[Self::slot(buf, offset, address)];
-        if e.matches(buf, offset, address, len, stride, count, frame, ep, watch_ptr, watch_names) {
-            self.last = e;
+        let s = self.slots[key.slot()].get();
+        if s == key {
+            last.set(key);
             return true;
         }
         false
     }
 
     #[inline]
-    fn put(&mut self, entry: ArgsNoteEntry) {
-        self.last = entry;
-        self.slots[Self::slot(entry.buf, entry.offset, entry.address)] = entry;
+    fn put(&self, key: ArgsNoteKey, frame: u64, ep: Epoch, watch_ptr: usize, watch_names: u64, is_ctr: bool) {
+        if !self.epoch_matches(frame, ep, watch_ptr, watch_names) {
+            self.reset_epoch(frame, ep, watch_ptr, watch_names);
+        }
+        self.slots[key.slot()].set(key);
+        if is_ctr {
+            self.last_ctr.set(key);
+        } else {
+            self.last_args.set(key);
+        }
     }
 
     #[cfg(test)]
-    fn clear(&mut self) {
-        self.last = ArgsNoteEntry::EMPTY;
-        self.slots = [ArgsNoteEntry::EMPTY; ARGS_SLOTS];
+    fn clear(&self) {
+        self.reset_epoch(
+            u64::MAX,
+            Epoch { gens: u64::MAX, tiles: u64::MAX, shadow_seq: u64::MAX },
+            0,
+            0,
+        );
     }
 }
 
 thread_local! {
-    static ARGS_NOTE_CACHE: RefCell<ArgsNoteCache> = const { RefCell::new(ArgsNoteCache::new()) };
+    static ARGS_NOTE_CACHE: ArgsNoteCache = const { ArgsNoteCache::new() };
 }
 
 /// Resolves `(args_span, count_span)` via V2's verified span cache (fastest measured path).
@@ -278,15 +299,19 @@ pub(in crate::list) fn note_args_pair(
     let watch = crate::phys::vram_shadow::counters::watching();
     let (watch_ptr, watch_names) = (Arc::as_ptr(&watch) as usize, watch.names());
     drop(watch);
+    let args_key = ArgsNoteKey::make(args_place.0, args_place.1, address, bytes, stride, records);
+    let ctr_key = counter.and_then(|(at, span)| ArgsNoteKey::make(span.0, span.1, at, 4, 0, 1));
     let tiles_even = ep.tiles & 1 == 0;
 
     let (args_hit, ctr_hit) = if tiles_even {
-        ARGS_NOTE_CACHE.with(|cell| {
-            let mut c = cell.borrow_mut();
-            let ah = args_place.0 != 0
-                && c.hit(args_place.0, args_place.1, address, bytes, stride, records, frame, ep, watch_ptr, watch_names);
+        ARGS_NOTE_CACHE.with(|c| {
+            if !c.epoch_matches(frame, ep, watch_ptr, watch_names) {
+                c.reset_epoch(frame, ep, watch_ptr, watch_names);
+                return (false, counter.is_none());
+            }
+            let ah = args_key.is_some_and(|k| c.hit_one(k, false));
             let ch = match counter {
-                Some((at, span)) => span.0 != 0 && c.hit(span.0, span.1, at, 4, 0, 1, frame, ep, watch_ptr, watch_names),
+                Some(_) => ctr_key.is_some_and(|k| c.hit_one(k, true)),
                 None => true,
             };
             (ah, ch)
@@ -303,26 +328,22 @@ pub(in crate::list) fn note_args_pair(
         && crate::phys::vram_tiles::generation() == ep.tiles;
     if !args_hit {
         crate::phys::vram_shadow::args::note(args_place, address, bytes, stride, records);
-        if still_stable && args_place.0 != 0 && crate::phys::vram_shadow::pub_seq() == ep.shadow_seq {
-            ARGS_NOTE_CACHE.with(|c| {
-                c.borrow_mut().put(ArgsNoteEntry {
-                    buf: args_place.0, offset: args_place.1, address, len: bytes, stride, count: records,
-                    frame, gens: ep.gens, tiles: ep.tiles, shadow_seq: ep.shadow_seq, watch_ptr, watch_names,
-                })
-            });
+        if still_stable
+            && let Some(k) = args_key
+            && crate::phys::vram_shadow::pub_seq() == ep.shadow_seq
+        {
+            ARGS_NOTE_CACHE.with(|c| c.put(k, frame, ep, watch_ptr, watch_names, false));
         }
     }
     if !ctr_hit
         && let Some((at, span)) = counter
     {
         crate::phys::vram_shadow::args::note((span.0, span.1), at, 4, 0, 1);
-        if still_stable && span.0 != 0 && crate::phys::vram_shadow::pub_seq() == ep.shadow_seq {
-            ARGS_NOTE_CACHE.with(|c| {
-                c.borrow_mut().put(ArgsNoteEntry {
-                    buf: span.0, offset: span.1, address: at, len: 4, stride: 0, count: 1,
-                    frame, gens: ep.gens, tiles: ep.tiles, shadow_seq: ep.shadow_seq, watch_ptr, watch_names,
-                })
-            });
+        if still_stable
+            && let Some(k) = ctr_key
+            && crate::phys::vram_shadow::pub_seq() == ep.shadow_seq
+        {
+            ARGS_NOTE_CACHE.with(|c| c.put(k, frame, ep, watch_ptr, watch_names, true));
         }
     }
 }
@@ -459,17 +480,23 @@ pub(in crate::list) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
 
 #[cfg(test)]
 pub(super) fn clear_caches_for_test() {
-    ARGS_NOTE_CACHE.with(|c| c.borrow_mut().clear());
+    ARGS_NOTE_CACHE.with(|c| c.clear());
 }
 
 #[cfg(test)]
 pub(super) fn args_note_cached_for_test(buf: u64, offset: u64, address: u64, len: u64, stride: u64, count: u32) -> bool {
+    let Some(key) = ArgsNoteKey::make(buf, offset, address, len, stride, count) else {
+        return false;
+    };
     let ep = Epoch::now();
     let frame = crate::frame::current();
     let watch = crate::phys::vram_shadow::counters::watching();
     let (watch_ptr, watch_names) = (Arc::as_ptr(&watch) as usize, watch.names());
     drop(watch);
-    ARGS_NOTE_CACHE.with(|c| c.borrow_mut().hit(buf, offset, address, len, stride, count, frame, ep, watch_ptr, watch_names))
+    ARGS_NOTE_CACHE.with(|c| {
+        c.epoch_matches(frame, ep, watch_ptr, watch_names)
+            && (c.hit_one(key, false) || c.hit_one(key, true))
+    })
 }
 
 #[cfg(test)]

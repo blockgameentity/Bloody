@@ -100,6 +100,7 @@ const KERNEL_FILES: &[&str] = &[
     "vk_replay_v3.blood",
     "spirv_opt_v11.blood",
     "pixel_pack_v2.blood",
+    "indirect_fast_v2.blood",
 ];
 
 fn main() {
