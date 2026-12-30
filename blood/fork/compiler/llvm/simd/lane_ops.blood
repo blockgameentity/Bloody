@@ -379,20 +379,21 @@ priv fn emit_lane_fma(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Opti
     bind_lane_vec(mut out, fe, d, ctx.vt, res, ctx.al)
 }
 
-/// Lowers `(a | b) - ((a ^ b) >> 1)` on `u8x16` / `u8x32` directly to x86
-/// `@llvm.x86.sse2.pavg.b` / `@llvm.x86.avx2.pavg.b` (`pavgb` / `vpavgb`).
-pub fn maybe_emit_x86_pavgb(
+/// Lowers `(a | b) - ((a ^ b) >> 1)` on `u8x16`/`u8x32` and `u16x8`/`u16x16` directly to x86
+/// `@llvm.x86.sse2.pavg.b` / `@llvm.x86.avx2.pavg.b` / `@llvm.x86.sse2.pavg.w` /
+/// `@llvm.x86.avx2.pavg.w` (`pavgb`/`vpavgb`/`pavgw`/`vpavgw`).
+pub fn maybe_emit_x86_pavg(
     mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, parts: LaneEmit,
     op: BirBinOp, dst: u32, lhs: u32, rhs: u32,
 ) -> bool {
-    if parts.bool_lane || !(parts.scalar is .U8) { return false }
+    if parts.bool_lane { return false }
     if !(op is (.IntSubWrap | .IntSubNoWrap | .IntSubChecked)) { return false }
-    let (vt, intr): (str, str) = if parts.width == 16u32 && x86_has_tier(c, .Sse2) {
-        ("<16 x i8>", "llvm.x86.sse2.pavg.b")
-    } else if parts.width == 32u32 && x86_has_tier(c, .Avx2) {
-        ("<32 x i8>", "llvm.x86.avx2.pavg.b")
-    } else {
-        return false
+    let (sc, vt, intr): (BirScalar, str, str) = match (parts.scalar, parts.width) {
+        (.U8, 16u32) if x86_has_tier(c, .Sse2) => (.U8, "<16 x i8>", "llvm.x86.sse2.pavg.b")
+        (.U8, 32u32) if x86_has_tier(c, .Avx2) => (.U8, "<32 x i8>", "llvm.x86.avx2.pavg.b")
+        (.U16, 8u32) if x86_has_tier(c, .Sse2) => (.U16, "<8 x i16>", "llvm.x86.sse2.pavg.w")
+        (.U16, 16u32) if x86_has_tier(c, .Avx2) => (.U16, "<16 x i16>", "llvm.x86.avx2.pavg.w")
+        _ => return false
     }
     let .Some(pos) = fe.at else { return false }
     let bi = pos.block
@@ -407,7 +408,7 @@ pub fn maybe_emit_x86_pavgb(
         return false
     }
     if sd != sh_r { return false }
-    match lane_int_splat_const_in(c.f, bi_u, sh_idx, amt_r, .U8) {
+    match lane_int_splat_const_in(c.f, bi_u, sh_idx, amt_r, sc) {
         .Some(1u64) => ()
         _ => return false
     }
@@ -420,8 +421,8 @@ pub fn maybe_emit_x86_pavgb(
     let aty = body_reg_ty(c, a_r).to_u64()
     let bty = body_reg_ty(c, b_r).to_u64()
     if aty >= m.types.len() || bty >= m.types.len() { return false }
-    if !(m.types[aty] is .Simd { lane: .U8, width: aw } && aw == parts.width) { return false }
-    if !(m.types[bty] is .Simd { lane: .U8, width: bw } && bw == parts.width) { return false }
+    if !(m.types[aty] is .Simd { lane: al_sc, width: aw } && al_sc == sc && aw == parts.width) { return false }
+    if !(m.types[bty] is .Simd { lane: bl_sc, width: bw } && bl_sc == sc && bw == parts.width) { return false }
     let a_ok = match lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, a_r) {
         .Some(ap) => ap.index < or_idx
         .None => true
@@ -1025,16 +1026,32 @@ priv enum SwizzleIdxMode {
 }
 
 /// Returns the low bits of the nearest earlier integer scalar `Const` matching `want`'s width
-/// defining `reg` before `limit` in `insts`, failing closed on any other definition of `reg`.
+/// defining `reg` before `limit` in `insts` (unwrapping up to 4 `Copy` / integer negation hops),
+/// failing closed on any other definition of `reg`.
 priv fn lane_int_const_before(insts: Vec<BirInst>, limit: u64, reg: u32, want: BirScalar) -> Option<u64> {
-    let i = limit
-    while i > 0u64 {
-        i -= 1u64
-        let op = insts[i].op
-        let (d0, d1) = op_defs(op)
-        if !((d0 is .Some(v) && v == reg) || (d1 is .Some(v) && v == reg)) { continue }
-        match op {
-            .Const { dst, value: .Scalar { scalar, bits } } if dst == reg => {
+    let mask: u64 = match want {
+        .U8 | .I8 => 0xffu64
+        .U16 | .I16 => 0xffffu64
+        .U32 | .I32 => 0xffff_ffffu64
+        _ => return .None
+    }
+    let cur = reg
+    let lim = limit
+    let neg = false
+    for _ in 0..4 {
+        let found: Option<u64> = .None
+        let i = lim
+        while i > 0u64 {
+            i -= 1u64
+            let (d0, d1) = op_defs(insts[i].op)
+            if (d0 is .Some(v) && v == cur) || (d1 is .Some(v) && v == cur) {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = found else { return .None }
+        match insts[idx].op {
+            .Const { dst, value: .Scalar { scalar, bits } } if dst == cur => {
                 let ok = match want {
                     .U8 | .I8 => scalar is (.U8 | .I8)
                     .U16 | .I16 => scalar is (.U16 | .I16)
@@ -1042,12 +1059,14 @@ priv fn lane_int_const_before(insts: Vec<BirInst>, limit: u64, reg: u32, want: B
                     _ => false
                 }
                 if !ok { return .None }
-                let mask: u64 = match want {
-                    .U8 | .I8 => 0xffu64
-                    .U16 | .I16 => 0xffffu64
-                    _ => 0xffff_ffffu64
-                }
-                return .Some(bits & mask)
+                let v = bits & mask
+                return .Some(if neg { ((v ^ mask) + 1u64) & mask } else { v })
+            }
+            .Copy { dst, src } if dst == cur => { cur = src; lim = idx }
+            .Unary { dst, op: (.IntNegWrap | .IntNegNoWrap | .IntNegChecked), src, .. } if dst == cur => {
+                cur = src
+                lim = idx
+                neg = !neg
             }
             _ => return .None
         }
