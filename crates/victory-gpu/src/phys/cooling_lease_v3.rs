@@ -39,15 +39,16 @@
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 /// Maximum total hold (frames) from `admitted_at` for a collateral view with zero own faults.
-pub(crate) const COLLATERAL_MAX_HOLD_FRAMES: u64 = 64;
+/// Aligned with `cooling_slim_v2::COLLATERAL_CAP_FRAMES` (24) so collateral views exit promptly.
+pub(crate) const COLLATERAL_MAX_HOLD_FRAMES: u64 = 24;
 /// Maximum lease extensions allowed for a clean collateral view (never re-extends).
 pub(crate) const COLLATERAL_MAX_EXT: u16 = 0;
 /// Maximum total hold (frames) from `admitted_at` for a rooted view with transient cooldowns.
-pub(crate) const ROOT_MAX_HOLD_FRAMES: u64 = 256;
+pub(crate) const ROOT_MAX_HOLD_FRAMES: u64 = 128;
 /// Maximum total hold (frames) from `admitted_at` for a rooted view with a direct banned/excluded page.
-pub(crate) const HARD_MAX_HOLD_FRAMES: u64 = 384;
+pub(crate) const HARD_MAX_HOLD_FRAMES: u64 = 192;
 /// Maximum lease extensions allowed for a rooted view in one hold episode.
-pub(crate) const ROOT_MAX_EXT: u16 = 2;
+pub(crate) const ROOT_MAX_EXT: u16 = 1;
 /// Minimum extension delta (frames) required to trigger a root lease extension (hysteresis).
 pub(crate) const MIN_EXTEND_DELTA_FRAMES: u64 = 16;
 /// Proactive `join()` page limit under v3 (0 = never blast overlapping clean neighbours).
@@ -174,10 +175,24 @@ pub(crate) fn decide_settle(in_: ViewInput) -> (SettleDecision, SettleNotes) {
     }
 
     // Case 2: Rooted view or view directly containing a struck/cooling/banned page.
+    // Once `look()` has run near expiry (`until <= near`), a rooted view with zero live own
+    // cooldown/strike and no banned/excluded page is clean: drop it immediately rather than
+    // holding all clean pages (e.g. 208-page `fa264909` / 97-page `eed314ce`) until `initial_until`.
+    if !has_own_cooldown && !in_.hard && in_.until <= in_.near {
+        notes.collateral_exited_clean = true;
+        return (SettleDecision::Drop { clean_collateral: true }, notes);
+    }
     let max_hold = if in_.hard { HARD_MAX_HOLD_FRAMES } else { ROOT_MAX_HOLD_FRAMES };
     let cap = in_.admitted_at.saturating_add(max_hold).max(in_.initial_until.min(in_.admitted_at.saturating_add(HARD_MAX_HOLD_FRAMES)));
     let own_block = in_.own.max(in_.cools).max(in_.struck);
-    let raw_block = own_block.max(in_.neigh_root_block);
+    // Never inherit a neighbour root's hold deadline onto a rooted view: `ExtendFaultedOnly`
+    // only keeps faulted pages anyway, and inflating `v.blocked` traps all clean pages of the
+    // rooted view in `drain`'s `need` mask (`r200-w11-rt-warm`: 615 root_ext_capped, 4598
+    // hysteresis skips, 857 MB quarantine vs 2.6 MB CPU bytes).
+    let raw_block = own_block;
+    if in_.neigh_root_block > own_block && in_.neigh_root_block > in_.until {
+        notes.collateral_ext_blocked = true;
+    }
     let blocked = if raw_block > cap {
         notes.root_ext_capped = true;
         cap

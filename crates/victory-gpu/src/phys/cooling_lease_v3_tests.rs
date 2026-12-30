@@ -224,19 +224,19 @@ fn pure_decide_settle_enforces_anchored_caps_and_hysteresis() {
 fn v3_drops_clean_collateral_chain_immediately_when_root_settles() {
     with_switches(true, true, || {
         let (l, mut reg) = (Leases::new(), Reg::default());
-        // Root 0..3 (active until 240), collateral 2..6 and hop-2 5..9 (capped to 164 by v3 admit).
+        // Root 0..3 (active until 240), collateral 2..6 and hop-2 5..9 (capped to 124 by v3 admit).
         fall(&l, &mut reg, 0..3, 240, true, 100);
         fall(&l, &mut reg, 2..6, 240, false, 100);
         fall(&l, &mut reg, 5..9, 240, false, 100);
-        // Only collateral views remain touched; root goes unused past the 40-frame lease at t=150
-        // (while collateral holds would otherwise still run until t=164).
-        touch(&l, 2..6, 150);
-        touch(&l, 5..9, 150);
-        let s = l.sweep(&mut reg, 150, 40, CAP, key_of);
+        // Only collateral views remain touched; root goes unused past the 15-frame lease at t=120
+        // (while collateral holds would otherwise still run until t=124).
+        touch(&l, 2..6, 120);
+        touch(&l, 5..9, 120);
+        let s = l.sweep(&mut reg, 120, 15, CAP, key_of);
         assert_eq!(s.dropped, 1, "root must drop");
         assert_eq!(s.unrooted, 2, "both clean collateral views must unroot immediately");
         assert_eq!(s.freed, 9, "all 9 clean pages must exit quarantine immediately");
-        assert!((0..9).all(|p| !cools(&reg, p, 150)));
+        assert!((0..9).all(|p| !cools(&reg, p, 120)));
     });
 }
 
@@ -323,6 +323,98 @@ fn v3_cap_hard_renew_blocks_collateral_and_caps_root() {
     assert_eq!(cap_hard_renew(true, 100, 160, ROOT_MAX_EXT, 9999), None);
     assert_eq!(cap_hard_renew(true, 100, 160, 0, 9999), Some(100 + HARD_MAX_HOLD_FRAMES));
     assert_eq!(cap_hard_renew(true, 100, 100 + HARD_MAX_HOLD_FRAMES, 0, 9999), None);
+}
+
+#[test]
+fn v3_blocks_root_to_root_neighbor_contagion_and_drops_clean_rooted_views() {
+    // Reproduces `fa264909` (208 pages) / `eed314ce` (97 pages) sharing one edge page with a
+    // long-held root neighbour: rooted view A must NOT inherit B's `neigh_root_block`.
+    let (dec, notes) = decide_settle(ViewInput {
+        now: 140,
+        near: 204,
+        admitted_at: 100,
+        initial_until: 160,
+        until: 160,
+        own: 160,
+        cools: 180,
+        struck: 0,
+        hard: false,
+        root_owned: true,
+        ext_count: 0,
+        neigh_root_block: 900,
+    });
+    // Only A's own cooldown (180), NOT neighbour's 900, is allowed to extend A (and 180-160 >= 16).
+    assert_eq!(dec, SettleDecision::ExtendFaulted { new_until: 180 });
+    assert!(notes.root_extended && notes.collateral_ext_blocked && !notes.root_ext_capped);
+
+    // Once A's own cooldowns/strikes expire and `!hard` near expiry (`until <= near`), A drops
+    // immediately instead of trapping all 208 clean pages until `initial_until`.
+    let (dec, notes) = decide_settle(ViewInput {
+        now: 140,
+        near: 204,
+        admitted_at: 100,
+        initial_until: 160,
+        until: 160,
+        own: 160,
+        cools: 120,
+        struck: 0,
+        hard: false,
+        root_owned: true,
+        ext_count: 0,
+        neigh_root_block: 900,
+    });
+    assert_eq!(dec, SettleDecision::Drop { clean_collateral: true });
+    assert!(notes.collateral_exited_clean);
+
+    // Hard-edge rooted view ignores neighbour's hold and caps to its own `own` deadline.
+    let (dec, notes) = decide_settle(ViewInput {
+        now: 140,
+        near: 204,
+        admitted_at: 100,
+        initial_until: 160,
+        until: 160,
+        own: 160,
+        cools: 0,
+        struck: 0,
+        hard: true,
+        root_owned: true,
+        ext_count: 0,
+        neigh_root_block: 900,
+    });
+    assert_eq!(dec, SettleDecision::Keep { blocked: 160 });
+    assert!(notes.collateral_ext_blocked && !notes.root_extended);
+}
+
+#[test]
+fn v3_caps_collateral_admit_to_24_frames_and_unblocks_208_page_clean_sibling() {
+    assert_eq!(COLLATERAL_MAX_HOLD_FRAMES, 24);
+    assert_eq!(cap_collateral_admit(160, 100), 124);
+    assert_eq!(cap_collateral_admit(116, 100), 116);
+
+    with_switches(true, true, || {
+        let (l, mut reg) = (Leases::new(), Reg::default());
+        // Simulate `fa264909`: 0x731a68f000 (209 pages) with 1 banned edge page + 0x731b382000 (208 pages)
+        // sharing edge page 208.
+        reg.mark_host((1, 0));
+        fall(&l, &mut reg, 0..209, 600, true, 100);
+        let capped = cap_collateral_admit(160, 100);
+        assert_eq!(capped, 124);
+        fall(&l, &mut reg, 208..416, capped, false, 100);
+        // Collateral sibling must be capped to 100 + 24 = 124 immediately at admission.
+        let book_until = {
+            let book = l.book.lock();
+            book.views.iter().flatten().find(|v| v.lo == va(208)).unwrap().until
+        };
+        assert_eq!(book_until, 124);
+        // At frame 120 (within 24-frame cap), if root drops (unused past lease=15), all 207
+        // non-edge pages must unroot and free immediately.
+        touch(&l, 208..416, 120);
+        let s = l.sweep(&mut reg, 120, 15, CAP, key_of);
+        assert_eq!(s.dropped, 1, "root must drop");
+        assert_eq!(s.unrooted, 1, "208-page clean sibling must unroot immediately");
+        assert!((209..416).all(|p| !cools(&reg, p, 120)), "all 207 non-edge pages must be free");
+        assert!(reg.is_host((1, 0)), "banned edge page stays permanently host-resident");
+    });
 }
 
 #[test]

@@ -155,6 +155,7 @@ fn telemetry_exports_cooling_slim_v2_namespace() {
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_released_bytes"));
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_changed_pinned"));
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_changed_evicted"));
+    assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_ineligible_dropped"));
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.probe_cursor_wraps"));
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.pool_mega_prioritized"));
     assert!(out.iter().any(|(k, _)| k == "vram_tiles.cooling_slim_v2.pool_giant_prioritized"));
@@ -212,7 +213,7 @@ fn rotating_probe_cursor_sweeps_past_front_slice_and_changed_evicts_under_pressu
     let da = SubpageDigest::of_page(&page_a);
     let db = SubpageDigest::of_page(&page_b);
 
-    // Fill with 1200 old changed entries and 848 clean entries (at PROBE_SLOTS=2048).
+    // Fill with 1200 old changed entries and remaining clean entries up to PROBE_SLOTS.
     for i in 0..1200u64 {
         let k = (0x50, i);
         assert_eq!(book.observe(k, base_va + i * GRANULE, da, 100), ProbeVerdict::Pending);
@@ -225,7 +226,7 @@ fn rotating_probe_cursor_sweeps_past_front_slice_and_changed_evicts_under_pressu
     assert_eq!(book.entries.len(), PROBE_SLOTS);
     assert_eq!(book.changed_count(), 1200);
 
-    // Inserting a new clean page at frame 200 evicts aged changed entries (> 64 frames old)
+    // Inserting a new clean page at frame 200 evicts aged changed entries (> 32 frames old)
     // instead of silently dropping the clean candidate.
     let k_new = (0x50, 9999);
     assert_eq!(book.observe(k_new, base_va + 9999 * GRANULE, da, 200), ProbeVerdict::Pending);
@@ -233,7 +234,8 @@ fn rotating_probe_cursor_sweeps_past_front_slice_and_changed_evicts_under_pressu
     assert_eq!(book.changed_count(), 0);
 
     // Verify rotating cursor visits held_vas past the first batch without getting stuck at index 0.
-    let held: Vec<u64> = (0..600u64).map(|i| 0x74_0000_0000 + i * GRANULE).collect();
+    let total_held = PROBE_BATCH * 2 + 88;
+    let held: Vec<u64> = (0..total_held as u64).map(|i| 0x74_0000_0000 + i * GRANULE).collect();
     let key_at = |va: u64| Some((0x74, (va - 0x74_0000_0000) / GRANULE));
     let (c1, cur1, wrap1) = probe::select_candidates(None, 200, &held, 0, PROBE_BATCH, 128, &key_at);
     assert_eq!(c1.len(), PROBE_BATCH);
@@ -245,12 +247,13 @@ fn rotating_probe_cursor_sweeps_past_front_slice_and_changed_evicts_under_pressu
     assert!(!wrap2);
     let (_c3, cur3, wrap3) = probe::select_candidates(None, 200, &held, cur2, PROBE_BATCH, 128, &key_at);
     assert!(wrap3);
-    assert!(cur3 < 600);
+    assert!(cur3 < total_held);
 }
 
 #[test]
 fn cooling_hold_time_model_shrinks_collateral_and_releases_clean_cohort_in_two_ticks() {
-    // Model 512 quarantined collateral pages across 2 ticks (~18 frames/tick) at 18 fps.
+    let _serial = crate::test_serial::lock();
+    // Model 256 quarantined collateral pages across 2 ticks (~18 frames/tick) at 18 fps.
     let mut reg: TileRegistry<u32> = TileRegistry::default();
     let base_va = 0x73_5000_0000u64;
     let total = 256u64;
@@ -284,28 +287,25 @@ fn cooling_hold_time_model_shrinks_collateral_and_releases_clean_cohort_in_two_t
     );
     assert!(!r1);
 
-    // Tick 2 (frame 118, +18 frames): releases 128 pages (PROBE_VERIFY_CAP) immediately;
-    // Tick 3 (frame 136): releases the remaining 128 pages -> 100% freed!
-    for now in [118u64, 136u64] {
-        let released = probe_and_release_with(
-            now,
-            &held_vas,
-            key_at,
-            |cands| {
-                let r = reg_cell.borrow();
-                cands.iter().copied().filter(|&(k, _)| may_probe_release(&r, k, now)).collect()
-            },
-            |_va, _buf| Some(clean),
-            |ks| {
-                let mut r = reg_cell.borrow_mut();
-                ks.iter().filter(|&&k| may_probe_release(&r, k, now) && r.shorten_quarantine(k, 0, now)).count() as u64
-            },
-        );
-        assert!(released);
-    }
+    // Tick 2 (frame 118, +18 frames): PROBE_VERIFY_CAP=256 releases all 256 pages in ONE tick!
+    let released = probe_and_release_with(
+        118,
+        &held_vas,
+        key_at,
+        |cands| {
+            let r = reg_cell.borrow();
+            cands.iter().copied().filter(|&(k, _)| may_probe_release(&r, k, 118)).collect()
+        },
+        |_va, _buf| Some(clean),
+        |ks| {
+            let mut r = reg_cell.borrow_mut();
+            ks.iter().filter(|&&k| may_probe_release(&r, k, 118) && r.shorten_quarantine(k, 0, 118)).count() as u64
+        },
+    );
+    assert!(released);
     let r = reg_cell.borrow();
-    let still_held = keys.iter().filter(|&&k| r.is_host_or_cooling(k, 136)).count();
-    assert_eq!(still_held, 0, "all 256 unchanged collateral pages released within 2 ticks");
+    let still_held = keys.iter().filter(|&&k| r.is_host_or_cooling(k, 118)).count();
+    assert_eq!(still_held, 0, "all 256 unchanged collateral pages released in 1 verify tick");
     if let Some(b) = PROBE_BOOK.lock().as_mut() {
         b.drop_keys(&keys);
     }
@@ -313,6 +313,7 @@ fn cooling_hold_time_model_shrinks_collateral_and_releases_clean_cohort_in_two_t
 
 #[test]
 fn probe_and_release_with_frees_unchanged_collateral_and_keeps_dirty_page_held() {
+    let _serial = crate::test_serial::lock();
     let mut reg: TileRegistry<u32> = TileRegistry::default();
     let (k_clean, k_dirty) = ((99, 1), (99, 2));
     let (va_clean, va_dirty) = (0x99_0001_0000u64, 0x99_0002_0000u64);
@@ -369,5 +370,70 @@ fn probe_and_release_with_frees_unchanged_collateral_and_keeps_dirty_page_held()
     // Clean up static probe book entry for k_dirty so tests stay isolated.
     if let Some(b) = PROBE_BOOK.lock().as_mut() {
         b.drop_keys(&[k_clean, k_dirty]);
+    }
+}
+
+#[test]
+fn probe_drops_ineligible_entries_and_uses_leftover_batch_budget() {
+    let _serial = crate::test_serial::lock();
+    let mut reg: TileRegistry<u32> = TileRegistry::default();
+    let (k_stale, k_live) = ((0xab, 1), (0xab, 2));
+    let (va_stale, va_live) = (0xab_0001_0000u64, 0xab_0002_0000u64);
+    reg.quarantine_pages(&[k_stale, k_live], 500, 100, 100, 64);
+    let key_at = |va: u64| match va {
+        v if v == va_stale => Some(k_stale),
+        v if v == va_live => Some(k_live),
+        _ => None,
+    };
+    let clean = SubpageDigest::of_page(&vec![0x44u8; GRANULE as usize]);
+    let reg_cell = std::cell::RefCell::new(reg);
+
+    // Tick 1: both pages enter PROBE_BOOK.
+    probe_and_release_with(
+        100,
+        &[va_stale, va_live],
+        key_at,
+        |cands| {
+            let r = reg_cell.borrow();
+            cands.iter().copied().filter(|&(k, _)| may_probe_release(&r, k, 100)).collect()
+        },
+        |_va, _buf| Some(clean),
+        |_| 0,
+    );
+    assert!(PROBE_BOOK.lock().as_ref().is_some_and(|b| b.entries.contains_key(&k_stale)));
+
+    // External promotion/ban makes k_stale ineligible before tick 2.
+    reg_cell.borrow_mut().mark_host(k_stale);
+    let now = 100 + PROBE_MIN_GAP_FRAMES;
+    let released = probe_and_release_with(
+        now,
+        &[va_live],
+        key_at,
+        |cands| {
+            let r = reg_cell.borrow();
+            cands.iter().copied().filter(|&(k, _)| may_probe_release(&r, k, now)).collect()
+        },
+        |_va, _buf| Some(clean),
+        |ks| {
+            let mut r = reg_cell.borrow_mut();
+            ks.iter().filter(|&&k| may_probe_release(&r, k, now) && r.shorten_quarantine(k, 0, now)).count() as u64
+        },
+    );
+    assert!(released, "live clean page must still release");
+    assert!(
+        PROBE_BOOK.lock().as_ref().is_none_or(|b| !b.entries.contains_key(&k_stale)),
+        "ineligible entry must be dropped immediately instead of pinning a probe slot"
+    );
+    assert!(reg_cell.borrow().is_host(k_stale), "banned page stays protected");
+
+    // Leftover batch budget drains ready unchanged entries beyond `verify_cap`.
+    let mut book = ProbeBook::default();
+    for i in 0..10u64 {
+        book.observe((0xac, i), 0xac_0000_0000 + i * GRANULE, clean, 100);
+    }
+    let (cands, _, _) = probe::select_candidates(Some(&book), 120, &[], 0, 8, 2, &|_| None);
+    assert_eq!(cands.len(), 8, "should fill leftover batch budget beyond verify_cap=2");
+    if let Some(b) = PROBE_BOOK.lock().as_mut() {
+        b.drop_keys(&[k_stale, k_live]);
     }
 }

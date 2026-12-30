@@ -27,20 +27,21 @@ use rustc_hash::FxHashMap;
 use victory_devmem::GRANULE;
 use victory_devmem::vram_tiles::{PageKey, TileRegistry};
 
-/// Bounded active content-probe table (2,048 × ~160 B ≈ 320 KiB).
-pub(crate) const PROBE_SLOTS: usize = 2048;
-/// Pages read per tick (256 × 64 KiB = 16 MiB/s max of memfd `pread`, zero page faults).
-pub(crate) const PROBE_BATCH: usize = 256;
+/// Bounded active content-probe table (4,096 × ~160 B ≈ 640 KiB, fits all 3,633 active pages
+/// seen in `r200-w11-rt-warm`).
+pub(crate) const PROBE_SLOTS: usize = 4096;
+/// Pages read per tick (512 × 64 KiB = 32 MiB/s max of memfd `pread`, zero page faults).
+pub(crate) const PROBE_BATCH: usize = 512;
 /// Maximum ready pending pages verified first in one batch so the rest feeds fresh pages.
-const PROBE_VERIFY_CAP: usize = 128;
+const PROBE_VERIFY_CAP: usize = 256;
 /// Minimum frames between two unchanged content probes before releasing a non-struck quarantine.
 pub(crate) const PROBE_MIN_GAP_FRAMES: u64 = 16;
 /// Minimum frames before re-checking an unchanged pending entry.
 const PROBE_RECHECK_GAP_FRAMES: u64 = PROBE_MIN_GAP_FRAMES / 2;
 /// Stale entry age (frames) for pruning untouched entries when the book fills.
-const PROBE_STALE_FRAMES: u64 = 256;
+const PROBE_STALE_FRAMES: u64 = 64;
 /// Earlier eviction age (frames) for `changed` entries under slot pressure.
-const PROBE_CHANGED_EVICT_FRAMES: u64 = 64;
+const PROBE_CHANGED_EVICT_FRAMES: u64 = 32;
 /// Sub-page granularity (4 KiB) -> 16 sub-pages per 64 KiB granule.
 pub(crate) const SUBPAGE_BYTES: usize = 4096;
 const SUBPAGES: usize = (GRANULE as usize) / SUBPAGE_BYTES;
@@ -50,6 +51,7 @@ static C_PROBE_SAMPLED: AtomicU64 = AtomicU64::new(0);
 static C_PROBE_UNCHANGED: AtomicU64 = AtomicU64::new(0);
 static C_PROBE_CHANGED: AtomicU64 = AtomicU64::new(0);
 static C_PROBE_CHANGED_EVICTED: AtomicU64 = AtomicU64::new(0);
+static C_PROBE_INELIGIBLE_DROPPED: AtomicU64 = AtomicU64::new(0);
 static C_PROBE_RELEASED: AtomicU64 = AtomicU64::new(0);
 static C_PROBE_BYTES_READ: AtomicU64 = AtomicU64::new(0);
 static C_PROBE_US: AtomicU64 = AtomicU64::new(0);
@@ -287,6 +289,23 @@ pub(crate) fn select_candidates(
         }
         next_cursor = idx;
     }
+    // If fresh `held_vas` did not fill the batch, drain additional ready unchanged entries
+    // instead of leaving batch budget unused.
+    if let Some(b) = book
+        && candidates.len() < batch
+    {
+        for (&k, e) in &b.entries {
+            if candidates.len() >= batch {
+                break;
+            }
+            if !e.changed
+                && now.saturating_sub(e.first_frame) >= PROBE_MIN_GAP_FRAMES
+                && !candidates.iter().any(|&(ck, _)| ck == k)
+            {
+                candidates.push((k, e.va));
+            }
+        }
+    }
     (candidates, next_cursor, wrapped)
 }
 
@@ -334,17 +353,40 @@ pub(crate) fn probe_and_release_with(
         return false;
     }
     // 2. Filter under a short REG lock (never held across pread/hashing).
+    // Immediately drop ineligible entries from PROBE_BOOK so promoted, expired, banned, or
+    // CPU-struck pages never stay pinned and starve live quarantined pages in `select_candidates`.
     let eligible = filter_eligible(&candidates);
+    if eligible.len() < candidates.len() {
+        let keep: rustc_hash::FxHashSet<PageKey> = eligible.iter().map(|&(k, _)| k).collect();
+        let stale: Vec<PageKey> = candidates.iter().map(|&(k, _)| k).filter(|k| !keep.contains(k)).collect();
+        if !stale.is_empty() {
+            let n = stale.len() as u64;
+            if let Some(book) = PROBE_BOOK.lock().as_mut() {
+                book.drop_keys(&stale);
+            }
+            C_PROBE_INELIGIBLE_DROPPED.fetch_add(n, Relaxed);
+        }
+    }
     if eligible.is_empty() {
         return false;
     }
     // 3. Read backing memfd & hash with zero locks held.
     let mut buf = vec![0u8; GRANULE as usize];
     let mut probed: Vec<(PageKey, u64, SubpageDigest)> = Vec::with_capacity(eligible.len());
+    let mut unreadable: Vec<PageKey> = Vec::new();
     for (key, va) in eligible {
         if let Some(d) = read_page(va, &mut buf) {
             probed.push((key, va, d));
+        } else {
+            unreadable.push(key);
         }
+    }
+    if !unreadable.is_empty() {
+        let n = unreadable.len() as u64;
+        if let Some(book) = PROBE_BOOK.lock().as_mut() {
+            book.drop_keys(&unreadable);
+        }
+        C_PROBE_INELIGIBLE_DROPPED.fetch_add(n, Relaxed);
     }
     if probed.is_empty() {
         return false;
@@ -393,6 +435,7 @@ pub(crate) fn probe_counts(out: &mut Vec<(String, u64)>) {
         ("probe_changed", C_PROBE_CHANGED.load(Relaxed)),
         ("probe_changed_pinned", changed_pinned),
         ("probe_changed_evicted", C_PROBE_CHANGED_EVICTED.load(Relaxed)),
+        ("probe_ineligible_dropped", C_PROBE_INELIGIBLE_DROPPED.load(Relaxed)),
         ("probe_released", released),
         ("probe_released_bytes", released.saturating_mul(GRANULE)),
         ("probe_bytes_read", C_PROBE_BYTES_READ.load(Relaxed)),
