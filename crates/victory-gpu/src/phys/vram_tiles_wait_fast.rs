@@ -37,7 +37,8 @@ pub(super) static FAULT_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 #[derive(Default)]
 struct HubState {
     completed: Lanes,
-    leader_active: [bool; 2],
+    /// `0` = no active leader on this lane; `> 0` = timeline value the leader is waiting for.
+    leader_target: [u64; 2],
 }
 
 /// Coalesced timeline waiter hub backed by `parking_lot::Condvar`.
@@ -49,7 +50,7 @@ pub(super) struct WaitHub {
 impl WaitHub {
     pub(super) const fn new() -> Self {
         Self {
-            state: Mutex::new(HubState { completed: [0, 0], leader_active: [false, false] }),
+            state: Mutex::new(HubState { completed: [0, 0], leader_target: [0, 0] }),
             cv: Condvar::new(),
         }
     }
@@ -75,9 +76,9 @@ impl WaitHub {
 
     /// Waits until `lane` reaches `target`, or `limit` elapses.
     ///
-    /// At most one thread per lane calls `driver_wait` at a time; concurrent callers park on
-    /// `parking_lot::Condvar` and wake immediately when `notify_completed` advances or the leader
-    /// exits (including on timeout or panic).
+    /// Coalesces concurrent waiters only when the active leader is waiting for `<= target`,
+    /// preventing priority inversion where an urgent earlier-target wait (e.g. a fault handler)
+    /// would stall behind a far-future submission.
     pub(super) fn wait_lane(
         &self,
         lane: usize,
@@ -99,7 +100,8 @@ impl WaitHub {
             if g.completed[lane] >= target {
                 return true;
             }
-            if !g.leader_active[lane] {
+            let leader = g.leader_target[lane];
+            if leader == 0 || leader > target {
                 drop(g);
                 let live = poll_completed();
                 if live > 0 {
@@ -122,22 +124,36 @@ impl WaitHub {
                 if g.completed[lane] >= target {
                     return true;
                 }
-                if g.leader_active[lane] {
+                let leader_now = g.leader_target[lane];
+                if leader_now > 0 && leader_now <= target {
                     continue;
                 }
-                g.leader_active[lane] = true;
+                // Only claim leadership if no leader is active; if a later-target leader is active,
+                // wait directly for our earlier target without blocking behind it.
+                let claim_leader = leader_now == 0;
+                if claim_leader {
+                    g.leader_target[lane] = target;
+                }
                 drop(g);
 
-                let mut guard = LeaderGuard { hub: self, lane, reached: None };
+                let mut guard = claim_leader.then(|| LeaderGuard { hub: self, lane, reached: None });
                 let reached = driver_wait(remaining);
                 if reached {
-                    guard.reached = Some(target);
+                    if let Some(ref mut gd) = guard {
+                        gd.reached = Some(target);
+                    } else {
+                        self.notify_completed(lane, target);
+                    }
                     drop(guard);
                     return true;
                 }
                 let live_after = poll_completed();
                 if live_after > 0 {
-                    guard.reached = Some(live_after);
+                    if let Some(ref mut gd) = guard {
+                        gd.reached = Some(live_after);
+                    } else {
+                        self.notify_completed(lane, live_after);
+                    }
                 }
                 drop(guard);
                 if live_after >= target {
@@ -188,7 +204,7 @@ impl Drop for LeaderGuard<'_> {
             g.completed[self.lane] = value;
             WAIT_CV_WAKEUPS.fetch_add(1, Relaxed);
         }
-        g.leader_active[self.lane] = false;
+        g.leader_target[self.lane] = 0;
         self.hub.cv.notify_all();
     }
 }
@@ -235,9 +251,14 @@ pub(super) fn wait_lanes(t: Lanes) {
     }
     use crate::record::QueueLane;
     let Some(q) = crate::record::shared() else { return };
+    let use_hub = super::fast_v2_enabled();
     let poll = |lane| q.completed_for(lane).unwrap_or(u64::MAX);
     if !crate::devmem::svc::in_service() {
         for (idx, (lane, v)) in [(QueueLane::Graphics, t[0]), (QueueLane::Compute, t[1])].into_iter().enumerate() {
+            if !use_hub {
+                q.wait_lane_value(lane, v);
+                continue;
+            }
             HUB.wait_lane(idx, v, None, || poll(lane), |_| {
                 q.wait_lane_value(lane, v);
                 true
@@ -253,9 +274,13 @@ pub(super) fn wait_lanes(t: Lanes) {
     let limit = fault_wait_limit();
     for (idx, (lane, v)) in [(QueueLane::Graphics, t[0]), (QueueLane::Compute, t[1])].into_iter().enumerate() {
         let rem = limit.saturating_sub(began.elapsed());
-        let ok = HUB.wait_lane(idx, v, Some(rem), || poll(lane), |d| {
-            q.wait_lane_value_for(lane, v, d.unwrap_or(rem))
-        });
+        let ok = if !use_hub {
+            q.wait_lane_value_for(lane, v, rem)
+        } else {
+            HUB.wait_lane(idx, v, Some(rem), || poll(lane), |d| {
+                q.wait_lane_value_for(lane, v, d.unwrap_or(rem))
+            })
+        };
         if !ok {
             let n = FAULT_WAIT_TIMEOUTS.fetch_add(1, Relaxed);
             if n.is_power_of_two() {
@@ -474,7 +499,15 @@ mod tests {
             std::hint::spin_loop();
         }
 
-        // Second waiter targeting <= 10 coalesces onto the Condvar without calling driver_wait.
+        // Equal-target follower coalesces onto the Condvar without calling driver_wait;
+        // an earlier-target waiter (`8 < 10`) completes directly without priority inversion!
+        let hub_earlier = hub.clone();
+        assert!(hub_earlier.wait_lane(0, 8, None, || 0, |_| {
+            driver_calls.fetch_add(1, SeqCst);
+            true
+        }));
+        assert_eq!(hub.cached(0), 8);
+
         let hub_follower = hub.clone();
         let calls_f = driver_calls.clone();
         let ready_f = waiter_ready.clone();
@@ -482,7 +515,7 @@ mod tests {
             ready_f.store(true, SeqCst);
             hub_follower.wait_lane(
                 0,
-                8,
+                10,
                 None,
                 || 0,
                 |_| {
@@ -495,11 +528,11 @@ mod tests {
             std::hint::spin_loop();
         }
 
-        // Release leader: both wake immediately via Condvar and driver_wait ran exactly ONCE.
+        // Release leader: both wake immediately via Condvar; driver_wait ran once for 10 + once for 8.
         release_driver.store(true, SeqCst);
         assert!(h_leader.join().unwrap());
         assert!(h_follower.join().unwrap());
-        assert_eq!(driver_calls.load(SeqCst), 1);
+        assert_eq!(driver_calls.load(SeqCst), 2);
         assert_eq!(hub.cached(0), 10);
 
         // Subsequent wait <= cached completes immediately with zero driver calls.
