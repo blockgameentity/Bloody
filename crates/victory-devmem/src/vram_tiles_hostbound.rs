@@ -45,6 +45,15 @@ pub(super) fn union_arc(a: &[(u64, u64)], b: &[(u64, u64)]) -> Arc<Vec<(u64, u64
 
 /// Merged union of two sorted, merged interval lists.
 fn union(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let imbalanced = (a.len() >= b.len().saturating_mul(4) && a.len() >= 32)
+        || (b.len() >= a.len().saturating_mul(4) && b.len() >= 32);
+    if imbalanced && victory_blood::devmem_v2::enabled() {
+        let mut out = vec![(0u64, 0u64); a.len() + b.len()];
+        if let Some(n) = victory_blood::devmem_v2::spans_union(a, b, &mut out) {
+            out.truncate(n);
+            return out;
+        }
+    }
     if victory_blood::devmem_ops::enabled() {
         let mut out = vec![(0u64, 0u64); a.len() + b.len()];
         if let Some(n) = victory_blood::devmem_ops::spans_union(a, b, &mut out) {

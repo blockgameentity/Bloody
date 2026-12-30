@@ -91,6 +91,7 @@ const KERNEL_FILES: &[&str] = &[
     "xxh3_fast.blood",
     "table_shared_v2.blood",
     "barrier_fast_v3.blood",
+    "devmem_v2.blood",
 ];
 
 fn main() {

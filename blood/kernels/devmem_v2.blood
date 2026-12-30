@@ -1,0 +1,1421 @@
+/// Zero-trap, 100%-safe AVX2 kernels for `victory-devmem` (W11-06), using
+/// Patch #14 `std.simd.u32x8.movemask` (`vmovmskps`), `std.simd.u8x32.movemask`
+/// (`vpmovmskb`), and `std.simd.u64x4`:
+/// - `victory_blood_dm2_bitmap_nz_words`: 32-word packed `u32x8.movemask` nonzero-word collector
+/// - `victory_blood_dm2_bitmap_scan_bits`: 32-word packed `u32x8.movemask` set-bit collector
+/// - `victory_blood_dm2_bitmap_popcount`: 4x-unrolled `u32x8.movemask` zero-skipping popcount
+/// - `victory_blood_dm2_readable_end_in_one`: `u64x4`/branchless binary search over `(start, len)`
+/// - `victory_blood_dm2_readable_end_in_batch`: 4-way interleaved batch `readable_end_in`
+/// - `victory_blood_dm2_cap_spans_one`: `u64x4`/branchless binary search over `[lo, hi)` spans
+/// - `victory_blood_dm2_cap_spans_batch`: 4-way interleaved batch `PROT_NONE` cap
+/// - `victory_blood_dm2_gap_in_spans`: fast-edge + branchless binary search gap lookup
+/// - `victory_blood_dm2_spans_union`: galloping binary search + 2x-unrolled `u64x4` union
+/// - `victory_blood_dm2_zero_blocks`: 4x-unrolled `u8x32.movemask` zero-block scan
+/// - `victory_blood_dm2_seam_delta_ranges`: 64 B/iter `u8x32.movemask` byte-diff range extractor
+/// - `victory_blood_dm2_pack_state_transitions`: 128 B/iter `u8x32.movemask` state diff collector
+/// - `victory_blood_dm2_granule_pages_coalesce`: `u64x4` sorted 64 KiB page -> `[lo, hi)` spans
+///
+/// Zero `std.Unsafe`, `@c_fn(..., signal_safe: true, trusted_abi: true)`, `@overflow(wrap)`.
+namespace kernels
+
+const DM2_ERR: u64 = 0xffff_ffff_ffff_ffff
+const DM2_GRANULE: u64 = 65536
+const DM2_GRANULE_MASK: u64 = 0xffff_ffff_ffff_0000
+
+@inline(always) @overflow(wrap)
+fn dm2_max(a: u64, b: u64) -> u64 {
+    std.core.select_u64(a > b, a, b)
+}
+
+@inline(always) @overflow(wrap)
+fn dm2_min(a: u64, b: u64) -> u64 {
+    std.core.select_u64(a < b, a, b)
+}
+
+/// Bit `l` (`0..8`) is 1 iff lane `l` of `v` is nonzero, using Patch #14 `u32x8.movemask`
+/// (`vmovmskps`). Identity: `(x | -x)` has bit 31 set iff `x != 0` for all `u32`.
+@inline(always) @overflow(wrap)
+fn dm2_nz_mask_u32x8(v: simd<u32, 8>, zero: simd<u32, 8>) -> u32 {
+    std.simd.u32x8.movemask(v | std.simd.u32x8.wrapping_sub(zero, v))
+}
+
+/// Bit `j` (`0..32`) is 1 iff byte `j` of `v` is nonzero, using `u8x32.movemask` (`vpmovmskb`).
+@inline(always) @overflow(wrap)
+fn dm2_nz_mask_u8x32(v: simd<u8, 32>, zero: simd<u8, 32>) -> u32 {
+    std.simd.u8x32.movemask(v | std.simd.u8x32.wrapping_sub(zero, v))
+}
+
+/// Copies `words` u64 elements from `src[src_at..]` to `out[dst_at..]` using 2x-unrolled
+/// AVX2 `u64x4` loads/stores (64 B/iter).
+@inline(always) @overflow(wrap)
+fn dm2_copy_u64x4(src: [u64], src_at: u64, mut out: [u64], dst_at: u64, words: u64) {
+    let s_len = src.len()
+    let d_len = out.len()
+    if words == 0 || src_at > s_len || words > s_len - src_at || dst_at > d_len || words > d_len - dst_at {
+        return
+    }
+    let s = src_at
+    let d = dst_at
+    let s_end = src_at + words
+    let d_end = dst_at + words
+    while s + 8 <= s_end && d + 8 <= d_end {
+        let v0 = std.simd.u64x4.load_slice(src, s)
+        let v1 = std.simd.u64x4.load_slice(src, s + 4)
+        std.simd.u64x4.store_slice(v0, mut out, d)
+        std.simd.u64x4.store_slice(v1, mut out, d + 4)
+        s += 8
+        d += 8
+    }
+    while s + 4 <= s_end && d + 4 <= d_end {
+        let v = std.simd.u64x4.load_slice(src, s)
+        std.simd.u64x4.store_slice(v, mut out, d)
+        s += 4
+        d += 4
+    }
+    while s < s_end && d < d_end {
+        out[d] = src[s]
+        s += 1
+        d += 1
+    }
+}
+
+/// Emits every set bit index `(word_idx << 5) | bit` from `word_in` into `out_idx`.
+@inline(always) @overflow(wrap)
+fn dm2_emit_word_bits(word_idx: u64, word_in: u32, mut out_idx: [u32], emitted_in: u64) -> u64 {
+    let base = (word_idx << 5).to_u32()
+    let w = word_in
+    let emitted = emitted_in
+    let cap = out_idx.len()
+    while w != 0 && emitted < cap {
+        let b = w.trailing_zeros()
+        out_idx[emitted] = base | b
+        emitted += 1
+        w = w & (w - 1)
+    }
+    emitted
+}
+
+/// 1. Nonzero-word bitmap scanner using Patch #14 `std.simd.u32x8.movemask` (`vmovmskps`).
+/// Packs four 8-bit lane masks into a single `u32` (32 words = 128 B/iter), eliminating
+/// per-chunk loop duplication and density branches.
+/// Writes `out_meta[0] = total_popcount`, `out_meta[1] = emitted_count`.
+/// Returns `0` on full scan, `1` if `out_words` filled up, `2` if `out_meta.len() < 2`.
+@c_fn("victory_blood_dm2_bitmap_nz_words", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_bitmap_nz_words(
+    words: [u32],
+    mut out_words: [u32],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 2 {
+        return 2
+    }
+    let n = words.len()
+    let cap = out_words.len()
+    let zero = std.simd.u32x8.splat(0u32)
+    let emitted: u64 = 0
+    let pop: u64 = 0
+    let i: u64 = 0
+
+    while i + 32 <= n {
+        let v0 = std.simd.u32x8.load_slice(words, i)
+        let v1 = std.simd.u32x8.load_slice(words, i + 8)
+        let v2 = std.simd.u32x8.load_slice(words, i + 16)
+        let v3 = std.simd.u32x8.load_slice(words, i + 24)
+        let any = (v0 | v1) | (v2 | v3)
+        if std.simd.boolx8.bitmask(any == zero) != 0xff {
+            let m0 = dm2_nz_mask_u32x8(v0, zero)
+            let m1 = dm2_nz_mask_u32x8(v1, zero)
+            let m2 = dm2_nz_mask_u32x8(v2, zero)
+            let m3 = dm2_nz_mask_u32x8(v3, zero)
+            let mask32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
+            while mask32 != 0 {
+                let l = mask32.trailing_zeros().to_u64()
+                let wi = i + l
+                if wi >= n {
+                    break
+                }
+                if emitted >= cap {
+                    out_meta[0] = pop
+                    out_meta[1] = emitted
+                    return 1
+                }
+                pop += words[wi].popcount().to_u64()
+                out_words[emitted] = wi.to_u32()
+                emitted += 1
+                mask32 = mask32 & (mask32 - 1)
+            }
+        }
+        i += 32
+    }
+
+    while i + 8 <= n {
+        let v = std.simd.u32x8.load_slice(words, i)
+        let m = dm2_nz_mask_u32x8(v, zero)
+        while m != 0 {
+            let l = m.trailing_zeros().to_u64()
+            let wi = i + l
+            if wi >= n {
+                break
+            }
+            if emitted >= cap {
+                out_meta[0] = pop
+                out_meta[1] = emitted
+                return 1
+            }
+            pop += words[wi].popcount().to_u64()
+            out_words[emitted] = wi.to_u32()
+            emitted += 1
+            m = m & (m - 1)
+        }
+        i += 8
+    }
+
+    while i < n {
+        let w = words[i]
+        if w != 0 {
+            if emitted >= cap {
+                out_meta[0] = pop
+                out_meta[1] = emitted
+                return 1
+            }
+            pop += w.popcount().to_u64()
+            out_words[emitted] = i.to_u32()
+            emitted += 1
+        }
+        i += 1
+    }
+
+    out_meta[0] = pop
+    out_meta[1] = emitted
+    0
+}
+
+/// 2. Set-bit bitmap scanner using Patch #14 `std.simd.u32x8.movemask` (`vmovmskps`).
+/// Emits sorted bit indices `(word_idx << 5) | bit` into `out_idx`.
+/// Writes `out_meta[0] = total_popcount`, `out_meta[1] = emitted_count`.
+/// Returns `0` on full scan, `1` if `out_idx` filled up, `2` if `out_meta.len() < 2`.
+@c_fn("victory_blood_dm2_bitmap_scan_bits", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_bitmap_scan_bits(
+    words: [u32],
+    mut out_idx: [u32],
+    mut out_meta: [u64],
+) -> u32 {
+    if out_meta.len() < 2 {
+        return 2
+    }
+    let n = words.len()
+    let cap = out_idx.len()
+    let zero = std.simd.u32x8.splat(0u32)
+    let emitted: u64 = 0
+    let pop: u64 = 0
+    let i: u64 = 0
+
+    while i + 32 <= n {
+        let v0 = std.simd.u32x8.load_slice(words, i)
+        let v1 = std.simd.u32x8.load_slice(words, i + 8)
+        let v2 = std.simd.u32x8.load_slice(words, i + 16)
+        let v3 = std.simd.u32x8.load_slice(words, i + 24)
+        let any = (v0 | v1) | (v2 | v3)
+        if std.simd.boolx8.bitmask(any == zero) != 0xff {
+            let m0 = dm2_nz_mask_u32x8(v0, zero)
+            let m1 = dm2_nz_mask_u32x8(v1, zero)
+            let m2 = dm2_nz_mask_u32x8(v2, zero)
+            let m3 = dm2_nz_mask_u32x8(v3, zero)
+            let mask32 = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24)
+            while mask32 != 0 {
+                let l = mask32.trailing_zeros().to_u64()
+                let wi = i + l
+                if wi >= n {
+                    break
+                }
+                let w = words[wi]
+                let p = w.popcount().to_u64()
+                pop += p
+                if emitted + p > cap {
+                    out_meta[0] = pop
+                    out_meta[1] = emitted
+                    return 1
+                }
+                emitted = dm2_emit_word_bits(wi, w, mut out_idx, emitted)
+                mask32 = mask32 & (mask32 - 1)
+            }
+        }
+        i += 32
+    }
+
+    while i + 8 <= n {
+        let v = std.simd.u32x8.load_slice(words, i)
+        let m = dm2_nz_mask_u32x8(v, zero)
+        while m != 0 {
+            let l = m.trailing_zeros().to_u64()
+            let wi = i + l
+            if wi >= n {
+                break
+            }
+            let w = words[wi]
+            let p = w.popcount().to_u64()
+            pop += p
+            if emitted + p > cap {
+                out_meta[0] = pop
+                out_meta[1] = emitted
+                return 1
+            }
+            emitted = dm2_emit_word_bits(wi, w, mut out_idx, emitted)
+            m = m & (m - 1)
+        }
+        i += 8
+    }
+
+    while i < n {
+        let w = words[i]
+        if w != 0 {
+            let p = w.popcount().to_u64()
+            pop += p
+            if emitted + p > cap {
+                out_meta[0] = pop
+                out_meta[1] = emitted
+                return 1
+            }
+            emitted = dm2_emit_word_bits(i, w, mut out_idx, emitted)
+        }
+        i += 1
+    }
+
+    out_meta[0] = pop
+    out_meta[1] = emitted
+    0
+}
+
+/// 3. Zero-skipping AVX2 bitmap popcount using Patch #14 `u32x8.movemask` (`vmovmskps`).
+@c_fn("victory_blood_dm2_bitmap_popcount", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_bitmap_popcount(words: [u32]) -> u64 {
+    let n = words.len()
+    let zero = std.simd.u32x8.splat(0u32)
+    let total: u64 = 0
+    let i: u64 = 0
+    while i + 32 <= n {
+        let v0 = std.simd.u32x8.load_slice(words, i)
+        let v1 = std.simd.u32x8.load_slice(words, i + 8)
+        let v2 = std.simd.u32x8.load_slice(words, i + 16)
+        let v3 = std.simd.u32x8.load_slice(words, i + 24)
+        let any = (v0 | v1) | (v2 | v3)
+        if dm2_nz_mask_u32x8(any, zero) != 0 {
+            let p = (std.simd.u32x8.popcount(v0) + std.simd.u32x8.popcount(v1))
+                + (std.simd.u32x8.popcount(v2) + std.simd.u32x8.popcount(v3))
+            total += std.simd.u32x8.reduce_add(p).to_u64()
+        }
+        i += 32
+    }
+    while i < n {
+        total += words[i].popcount().to_u64()
+        i += 1
+    }
+    total
+}
+
+/// Helper: single-query `readable_end_in` over sorted `(start, len)` AoS pairs (`rl = 2 * n`).
+@inline(always) @overflow(wrap)
+fn dm2_readable_end_in_core(ranges: [u64], n: u64, va: u64, end: u64) -> u64 {
+    if n == 0 {
+        return end
+    }
+    let rl = ranges.len()
+    let g0 = va & DM2_GRANULE_MASK
+    let a: u64 = 0
+    if n <= 8 {
+        let i: u64 = 0
+        while i < n {
+            let idx = i << 1
+            if idx + 1 >= rl {
+                return end
+            }
+            let s = ranges[idx]
+            let e = s + ranges[idx + 1]
+            if e > g0 {
+                if s <= g0 {
+                    return dm2_min(e, end)
+                }
+                if s < end {
+                    return dm2_max(s, va)
+                }
+                return end
+            }
+            i += 1
+        }
+        return end
+    }
+    let size = n
+    while size > 1 {
+        let half = size >> 1
+        let mid = a + half
+        let idx = mid << 1
+        if idx + 1 >= rl {
+            break
+        }
+        let m_end = ranges[idx] + ranges[idx + 1]
+        a = std.core.select_u64(m_end <= g0, mid, a)
+        size = size - half
+    }
+    let c_idx = a << 1
+    if c_idx + 1 < rl && ranges[c_idx] + ranges[c_idx + 1] <= g0 {
+        a += 1
+    }
+    if a < n {
+        let r_idx = a << 1
+        if r_idx + 1 < rl {
+            let s = ranges[r_idx]
+            let e = s + ranges[r_idx + 1]
+            if s <= g0 {
+                return dm2_min(e, end)
+            }
+            if s < end {
+                return dm2_max(s, va)
+            }
+        }
+    }
+    end
+}
+
+/// 4. Single-query `victory_devmem::vram::readable_end_in` over interleaved `(start, len)` pairs.
+@c_fn("victory_blood_dm2_readable_end_in_one", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_readable_end_in_one(ranges: [u64], va: u64, end: u64) -> u64 {
+    let rl = ranges.len()
+    if (rl & 1) != 0 {
+        return end
+    }
+    dm2_readable_end_in_core(ranges, rl >> 1, va, end)
+}
+
+/// 5. 4-way interleaved branchless batch `readable_end_in` over `(start, len)` pairs.
+@c_fn("victory_blood_dm2_readable_end_in_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_readable_end_in_batch(
+    ranges: [u64],
+    vas: [u64],
+    ends: [u64],
+    mut out_ends: [u64],
+) -> u32 {
+    let rl = ranges.len()
+    let ql = vas.len()
+    if (rl & 1) != 0 || ends.len() < ql || out_ends.len() < ql {
+        return 0
+    }
+    let n = rl >> 1
+    if n == 0 {
+        let q: u64 = 0
+        while q < ql {
+            out_ends[q] = ends[q]
+            q += 1
+        }
+        return 1
+    }
+    let q: u64 = 0
+    if n > 8 {
+        while q + 4 <= ql {
+            let va0 = vas[q]
+            let va1 = vas[q + 1]
+            let va2 = vas[q + 2]
+            let va3 = vas[q + 3]
+            let g0 = va0 & DM2_GRANULE_MASK
+            let g1 = va1 & DM2_GRANULE_MASK
+            let g2 = va2 & DM2_GRANULE_MASK
+            let g3 = va3 & DM2_GRANULE_MASK
+            let a0: u64 = 0
+            let a1: u64 = 0
+            let a2: u64 = 0
+            let a3: u64 = 0
+            let size = n
+            while size > 1 {
+                let half = size >> 1
+                let m0 = (a0 + half) << 1
+                let m1 = (a1 + half) << 1
+                let m2 = (a2 + half) << 1
+                let m3 = (a3 + half) << 1
+                if m0 + 1 >= rl || m1 + 1 >= rl || m2 + 1 >= rl || m3 + 1 >= rl {
+                    break
+                }
+                a0 = std.core.select_u64(ranges[m0] + ranges[m0 + 1] <= g0, a0 + half, a0)
+                a1 = std.core.select_u64(ranges[m1] + ranges[m1 + 1] <= g1, a1 + half, a1)
+                a2 = std.core.select_u64(ranges[m2] + ranges[m2 + 1] <= g2, a2 + half, a2)
+                a3 = std.core.select_u64(ranges[m3] + ranges[m3 + 1] <= g3, a3 + half, a3)
+                size = size - half
+            }
+            let e0 = ends[q]
+            let e1 = ends[q + 1]
+            let e2 = ends[q + 2]
+            let e3 = ends[q + 3]
+            if (a0 << 1) + 1 < rl && ranges[a0 << 1] + ranges[(a0 << 1) + 1] <= g0 { a0 += 1 }
+            if (a1 << 1) + 1 < rl && ranges[a1 << 1] + ranges[(a1 << 1) + 1] <= g1 { a1 += 1 }
+            if (a2 << 1) + 1 < rl && ranges[a2 << 1] + ranges[(a2 << 1) + 1] <= g2 { a2 += 1 }
+            if (a3 << 1) + 1 < rl && ranges[a3 << 1] + ranges[(a3 << 1) + 1] <= g3 { a3 += 1 }
+            let r0 = e0
+            if a0 < n && (a0 << 1) + 1 < rl {
+                let s = ranges[a0 << 1]
+                let re = s + ranges[(a0 << 1) + 1]
+                r0 = if s <= g0 { dm2_min(re, e0) } else if s < e0 { dm2_max(s, va0) } else { e0 }
+            }
+            let r1 = e1
+            if a1 < n && (a1 << 1) + 1 < rl {
+                let s = ranges[a1 << 1]
+                let re = s + ranges[(a1 << 1) + 1]
+                r1 = if s <= g1 { dm2_min(re, e1) } else if s < e1 { dm2_max(s, va1) } else { e1 }
+            }
+            let r2 = e2
+            if a2 < n && (a2 << 1) + 1 < rl {
+                let s = ranges[a2 << 1]
+                let re = s + ranges[(a2 << 1) + 1]
+                r2 = if s <= g2 { dm2_min(re, e2) } else if s < e2 { dm2_max(s, va2) } else { e2 }
+            }
+            let r3 = e3
+            if a3 < n && (a3 << 1) + 1 < rl {
+                let s = ranges[a3 << 1]
+                let re = s + ranges[(a3 << 1) + 1]
+                r3 = if s <= g3 { dm2_min(re, e3) } else if s < e3 { dm2_max(s, va3) } else { e3 }
+            }
+            out_ends[q] = r0
+            out_ends[q + 1] = r1
+            out_ends[q + 2] = r2
+            out_ends[q + 3] = r3
+            q += 4
+        }
+    }
+    while q < ql {
+        out_ends[q] = dm2_readable_end_in_core(ranges, n, vas[q], ends[q])
+        q += 1
+    }
+    1
+}
+
+/// Helper: single-query `TileMap::readable_end` cap over sorted disjoint `[lo, hi)` spans.
+@inline(always) @overflow(wrap)
+fn dm2_cap_spans_core(spans: [u64], n: u64, start: u64, end: u64) -> u64 {
+    if n == 0 || start >= end {
+        return end
+    }
+    let sl = spans.len()
+    let last_hi_idx = (n << 1) - 1
+    if last_hi_idx >= sl {
+        return end
+    }
+    if end <= spans[0] || start >= spans[last_hi_idx] {
+        return end
+    }
+    if n <= 8 {
+        let i: u64 = 0
+        while i < n {
+            let idx = i << 1
+            if idx + 1 >= sl {
+                return end
+            }
+            if spans[idx + 1] > start {
+                let lo = spans[idx]
+                return if lo < end { dm2_max(lo, start) } else { end }
+            }
+            i += 1
+        }
+        return end
+    }
+    let a: u64 = 0
+    let size = n
+    while size > 1 {
+        let half = size >> 1
+        let mid = a + half
+        let hi_idx = (mid << 1) + 1
+        if hi_idx >= sl {
+            break
+        }
+        a = std.core.select_u64(spans[hi_idx] <= start, mid, a)
+        size = size - half
+    }
+    let c_hi_idx = (a << 1) + 1
+    if c_hi_idx < sl && spans[c_hi_idx] <= start {
+        a += 1
+    }
+    if a < n {
+        let lo_idx = a << 1
+        if lo_idx < sl {
+            let lo = spans[lo_idx]
+            if lo < end {
+                return dm2_max(lo, start)
+            }
+        }
+    }
+    end
+}
+
+/// 6. Single-query `PROT_NONE` span cap over sorted disjoint `[lo, hi)` spans.
+@c_fn("victory_blood_dm2_cap_spans_one", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_cap_spans_one(spans: [u64], start: u64, end: u64) -> u64 {
+    let sl = spans.len()
+    if (sl & 1) != 0 {
+        return end
+    }
+    dm2_cap_spans_core(spans, sl >> 1, start, end)
+}
+
+/// 7. 4-way interleaved batch `PROT_NONE` span cap over sorted disjoint `[lo, hi)` spans.
+@c_fn("victory_blood_dm2_cap_spans_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_cap_spans_batch(
+    spans: [u64],
+    starts: [u64],
+    ends: [u64],
+    mut out_ends: [u64],
+) -> u32 {
+    let sl = spans.len()
+    let ql = starts.len()
+    if (sl & 1) != 0 || ends.len() < ql || out_ends.len() < ql {
+        return 0
+    }
+    let n = sl >> 1
+    if n == 0 {
+        let q: u64 = 0
+        while q < ql {
+            out_ends[q] = ends[q]
+            q += 1
+        }
+        return 1
+    }
+    let q: u64 = 0
+    if n > 8 {
+        while q + 4 <= ql {
+            let s0 = starts[q]
+            let s1 = starts[q + 1]
+            let s2 = starts[q + 2]
+            let s3 = starts[q + 3]
+            let a0: u64 = 0
+            let a1: u64 = 0
+            let a2: u64 = 0
+            let a3: u64 = 0
+            let size = n
+            while size > 1 {
+                let half = size >> 1
+                let h0 = ((a0 + half) << 1) + 1
+                let h1 = ((a1 + half) << 1) + 1
+                let h2 = ((a2 + half) << 1) + 1
+                let h3 = ((a3 + half) << 1) + 1
+                if h0 >= sl || h1 >= sl || h2 >= sl || h3 >= sl {
+                    break
+                }
+                a0 = std.core.select_u64(spans[h0] <= s0, a0 + half, a0)
+                a1 = std.core.select_u64(spans[h1] <= s1, a1 + half, a1)
+                a2 = std.core.select_u64(spans[h2] <= s2, a2 + half, a2)
+                a3 = std.core.select_u64(spans[h3] <= s3, a3 + half, a3)
+                size = size - half
+            }
+            if (a0 << 1) + 1 < sl && spans[(a0 << 1) + 1] <= s0 { a0 += 1 }
+            if (a1 << 1) + 1 < sl && spans[(a1 << 1) + 1] <= s1 { a1 += 1 }
+            if (a2 << 1) + 1 < sl && spans[(a2 << 1) + 1] <= s2 { a2 += 1 }
+            if (a3 << 1) + 1 < sl && spans[(a3 << 1) + 1] <= s3 { a3 += 1 }
+            let e0 = ends[q]
+            let e1 = ends[q + 1]
+            let e2 = ends[q + 2]
+            let e3 = ends[q + 3]
+            let r0 = e0
+            if s0 < e0 && a0 < n && (a0 << 1) < sl {
+                let lo = spans[a0 << 1]
+                r0 = if lo < e0 { dm2_max(lo, s0) } else { e0 }
+            }
+            let r1 = e1
+            if s1 < e1 && a1 < n && (a1 << 1) < sl {
+                let lo = spans[a1 << 1]
+                r1 = if lo < e1 { dm2_max(lo, s1) } else { e1 }
+            }
+            let r2 = e2
+            if s2 < e2 && a2 < n && (a2 << 1) < sl {
+                let lo = spans[a2 << 1]
+                r2 = if lo < e2 { dm2_max(lo, s2) } else { e2 }
+            }
+            let r3 = e3
+            if s3 < e3 && a3 < n && (a3 << 1) < sl {
+                let lo = spans[a3 << 1]
+                r3 = if lo < e3 { dm2_max(lo, s3) } else { e3 }
+            }
+            out_ends[q] = r0
+            out_ends[q + 1] = r1
+            out_ends[q + 2] = r2
+            out_ends[q + 3] = r3
+            q += 4
+        }
+    }
+    while q < ql {
+        out_ends[q] = dm2_cap_spans_core(spans, n, starts[q], ends[q])
+        q += 1
+    }
+    1
+}
+
+/// 8. Fast-edge + branchless binary search gap lookup over sorted disjoint `[lo, hi)` spans.
+/// Writes `out[0] = gap_lo`, `out[1] = gap_hi` and returns `1` on gap found, else `0`.
+@c_fn("victory_blood_dm2_gap_in_spans", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_gap_in_spans(
+    spans: [u64],
+    address: u64,
+    lo: u64,
+    hi: u64,
+    mut out: [u64],
+) -> u32 {
+    if hi <= lo || address < lo || address >= hi || out.len() < 2 {
+        return 0
+    }
+    let sl = spans.len()
+    if (sl & 1) != 0 {
+        return 0
+    }
+    let ns = sl >> 1
+    if ns == 0 {
+        out[0] = lo
+        out[1] = hi
+        return 1
+    }
+    if hi <= spans[0] {
+        out[0] = lo
+        out[1] = hi
+        return 1
+    }
+    let last_hi = spans[(ns << 1) - 1]
+    if lo >= last_hi {
+        out[0] = lo
+        out[1] = hi
+        return 1
+    }
+    let a: u64 = 0
+    if ns <= 8 {
+        while a < ns {
+            let h_idx = (a << 1) + 1
+            if h_idx >= sl || spans[h_idx] > address {
+                break
+            }
+            a += 1
+        }
+    } else {
+        let size = ns
+        while size > 1 {
+            let half = size >> 1
+            let mid = a + half
+            let hi_idx = (mid << 1) + 1
+            if hi_idx >= sl {
+                break
+            }
+            a = std.core.select_u64(spans[hi_idx] <= address, mid, a)
+            size = size - half
+        }
+        let check_idx = (a << 1) + 1
+        if check_idx < sl && spans[check_idx] <= address {
+            a += 1
+        }
+    }
+    let prev_hi = lo
+    if a > 0 {
+        let p_hi_idx = ((a - 1) << 1) + 1
+        if p_hi_idx < sl {
+            prev_hi = spans[p_hi_idx]
+        }
+    }
+    let gap_lo = dm2_max(lo, prev_hi)
+    let gap_hi = hi
+    if a < ns {
+        let s_lo_idx = a << 1
+        if s_lo_idx < sl {
+            let s_lo = spans[s_lo_idx]
+            if s_lo <= address {
+                return 0
+            }
+            gap_hi = dm2_min(hi, s_lo)
+        }
+    }
+    if address >= gap_lo && address < gap_hi {
+        out[0] = gap_lo
+        out[1] = gap_hi
+        return 1
+    }
+    0
+}
+
+/// Finds first index `idx` in `[lo, n)` with `spans[2*idx + 1] >= target_lo` (gallop + bsearch).
+@inline(always) @overflow(wrap)
+fn dm2_gallop_hi_ge(spans: [u64], lo: u64, n: u64, target_lo: u64) -> u64 {
+    let sl = spans.len()
+    let step: u64 = 4
+    let cur = lo
+    while cur < n {
+        let hi_idx = (cur << 1) + 1
+        if hi_idx >= sl {
+            return n
+        }
+        if spans[hi_idx] >= target_lo {
+            break
+        }
+        let next = cur + step
+        cur = std.core.select_u64(next < cur, n, next)
+        step = step << 1
+    }
+    let a = lo
+    let b = dm2_min(cur, n)
+    let rem = b - a
+    while rem > 0 {
+        let half = rem >> 1
+        let mid = a + half
+        let hi_idx = (mid << 1) + 1
+        if hi_idx >= sl {
+            return n
+        }
+        let lt = spans[hi_idx] < target_lo
+        a = std.core.select_u64(lt, mid + 1, a)
+        rem = std.core.select_u64(lt, rem - half - 1, half)
+    }
+    a
+}
+
+/// Helper for `victory_blood_dm2_spans_union` when `na >= 4 * nb` and `na >= 32`.
+@inline(always) @overflow(wrap)
+fn dm2_spans_union_gallop(a: [u64], na: u64, b: [u64], nb: u64, mut out: [u64]) -> u64 {
+    let al = a.len()
+    let bl = b.len()
+    let ol = out.len()
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let k: u64 = 0
+    while ib < nb && ia < na {
+        let b_idx = ib << 1
+        if b_idx + 1 >= bl {
+            return DM2_ERR
+        }
+        let b_lo = b[b_idx]
+        let b_hi = b[b_idx + 1]
+        let hit = dm2_gallop_hi_ge(a, ia, na, b_lo)
+        if hit > ia {
+            dm2_copy_u64x4(a, ia << 1, mut out, k << 1, (hit - ia) << 1)
+            k += hit - ia
+            ia = hit
+        }
+        if ia >= na {
+            break
+        }
+        let a_idx = ia << 1
+        if a_idx + 1 >= al {
+            return DM2_ERR
+        }
+        let cur_lo: u64 = 0
+        let cur_hi: u64 = 0
+        if a[a_idx] <= b_lo {
+            cur_lo = a[a_idx]
+            cur_hi = a[a_idx + 1]
+            ia += 1
+        } else {
+            cur_lo = b_lo
+            cur_hi = b_hi
+            ib += 1
+        }
+        let merged_more: u64 = 1
+        while merged_more != 0 {
+            merged_more = 0
+            while ia < na {
+                let ai = ia << 1
+                if ai + 1 >= al {
+                    return DM2_ERR
+                }
+                if a[ai] <= cur_hi {
+                    cur_hi = dm2_max(cur_hi, a[ai + 1])
+                    ia += 1
+                    merged_more = 1
+                } else {
+                    break
+                }
+            }
+            while ib < nb {
+                let bi = ib << 1
+                if bi + 1 >= bl {
+                    return DM2_ERR
+                }
+                if b[bi] <= cur_hi {
+                    cur_hi = dm2_max(cur_hi, b[bi + 1])
+                    ib += 1
+                    merged_more = 1
+                } else {
+                    break
+                }
+            }
+        }
+        let d = k << 1
+        if d + 1 >= ol {
+            return DM2_ERR
+        }
+        out[d] = cur_lo
+        out[d + 1] = cur_hi
+        k += 1
+    }
+    if ia < na {
+        dm2_copy_u64x4(a, ia << 1, mut out, k << 1, (na - ia) << 1)
+        k += na - ia
+    }
+    if ib < nb {
+        dm2_copy_u64x4(b, ib << 1, mut out, k << 1, (nb - ib) << 1)
+        k += nb - ib
+    }
+    k
+}
+
+/// 9. Galloping binary-search + 2x-unrolled AVX2 `u64x4` merged union of two sorted, merged
+/// `[lo, hi)` interval lists interleaved as `[lo0, hi0, ...]`.
+/// When one list is >= 4x larger than the other, gallops directly to each overlap window and
+/// bulk-copies untouched prefixes at 64 B/iter.
+@c_fn("victory_blood_dm2_spans_union", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_spans_union(a: [u64], b: [u64], mut out: [u64]) -> u64 {
+    let al = a.len()
+    let bl = b.len()
+    let ol = out.len()
+    if (al & 1) != 0 || (bl & 1) != 0 {
+        return DM2_ERR
+    }
+    let na = al >> 1
+    let nb = bl >> 1
+    if na > 0x3fff_ffff_ffff_ffff || nb > 0x3fff_ffff_ffff_ffff - na {
+        return DM2_ERR
+    }
+    if (ol >> 1) < na + nb {
+        return DM2_ERR
+    }
+    if na == 0 {
+        dm2_copy_u64x4(b, 0, mut out, 0, bl)
+        return nb
+    }
+    if nb == 0 {
+        dm2_copy_u64x4(a, 0, mut out, 0, al)
+        return na
+    }
+    if nb >= (na << 2) && nb >= 32 {
+        return dm2_spans_union_gallop(b, nb, a, na, mut out)
+    }
+    if na >= (nb << 2) && na >= 32 {
+        return dm2_spans_union_gallop(a, na, b, nb, mut out)
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let k: u64 = 0
+    // Balanced linear merge with `u64x4` tail copy.
+    let cur_lo: u64 = 0
+    let cur_hi: u64 = 0
+    if a[0] <= b[0] {
+        cur_lo = a[0]
+        cur_hi = a[1]
+        ia = 1
+    } else {
+        cur_lo = b[0]
+        cur_hi = b[1]
+        ib = 1
+    }
+    while ia < na && ib < nb {
+        let a_idx = ia << 1
+        let b_idx = ib << 1
+        let a_lo = a[a_idx]
+        let b_lo = b[b_idx]
+        let n_lo: u64 = 0
+        let n_hi: u64 = 0
+        if a_lo <= b_lo {
+            n_lo = a_lo
+            n_hi = a[a_idx + 1]
+            ia += 1
+        } else {
+            n_lo = b_lo
+            n_hi = b[b_idx + 1]
+            ib += 1
+        }
+        if n_lo <= cur_hi {
+            cur_hi = dm2_max(cur_hi, n_hi)
+        } else {
+            let d = k << 1
+            if d + 1 >= ol {
+                return DM2_ERR
+            }
+            out[d] = cur_lo
+            out[d + 1] = cur_hi
+            k += 1
+            cur_lo = n_lo
+            cur_hi = n_hi
+        }
+    }
+    while ia < na {
+        let a_idx = ia << 1
+        let n_lo = a[a_idx]
+        let n_hi = a[a_idx + 1]
+        if n_lo <= cur_hi {
+            cur_hi = dm2_max(cur_hi, n_hi)
+            ia += 1
+        } else {
+            let d = k << 1
+            if d + 1 >= ol {
+                return DM2_ERR
+            }
+            out[d] = cur_lo
+            out[d + 1] = cur_hi
+            k += 1
+            dm2_copy_u64x4(a, a_idx, mut out, k << 1, (na - ia) << 1)
+            k += na - ia
+            return k
+        }
+    }
+    while ib < nb {
+        let b_idx = ib << 1
+        let n_lo = b[b_idx]
+        let n_hi = b[b_idx + 1]
+        if n_lo <= cur_hi {
+            cur_hi = dm2_max(cur_hi, n_hi)
+            ib += 1
+        } else {
+            let d = k << 1
+            if d + 1 >= ol {
+                return DM2_ERR
+            }
+            out[d] = cur_lo
+            out[d + 1] = cur_hi
+            k += 1
+            dm2_copy_u64x4(b, b_idx, mut out, k << 1, (nb - ib) << 1)
+            k += nb - ib
+            return k
+        }
+    }
+    let d = k << 1
+    if d + 1 >= ol {
+        return DM2_ERR
+    }
+    out[d] = cur_lo
+    out[d + 1] = cur_hi
+    k + 1
+}
+
+/// Helper: checks whether `buf[start..end]` is all zero using 4x-unrolled `u8x32.movemask`.
+@inline(always) @overflow(wrap)
+fn dm2_is_zero_slice(buf: [u8], start: u64, end: u64) -> u8 {
+    let n = buf.len()
+    if start >= end || end > n {
+        return 1
+    }
+    let zero = std.simd.u8x32.splat(0u8)
+    let i = start
+    while i + 128 <= end {
+        let v0 = std.simd.u8x32.load_slice(buf, i)
+        let v1 = std.simd.u8x32.load_slice(buf, i + 32)
+        let v2 = std.simd.u8x32.load_slice(buf, i + 64)
+        let v3 = std.simd.u8x32.load_slice(buf, i + 96)
+        let any = (v0 | v1) | (v2 | v3)
+        if dm2_nz_mask_u8x32(any, zero) != 0 {
+            return 0
+        }
+        i += 128
+    }
+    while i + 32 <= end {
+        let v = std.simd.u8x32.load_slice(buf, i)
+        if dm2_nz_mask_u8x32(v, zero) != 0 {
+            return 0
+        }
+        i += 32
+    }
+    while i < end {
+        if buf[i] != 0u8 {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+/// 10. All-zero block scan using 4x-unrolled `u8x32.movemask` (`vpmovmskb`).
+@c_fn("victory_blood_dm2_zero_blocks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_zero_blocks(vram: [u8], block: u64, mut out_is_zero: [u8]) -> u64 {
+    if block == 0 {
+        return DM2_ERR
+    }
+    let n = vram.len()
+    if n == 0 {
+        return 0
+    }
+    let blocks = (n - 1) / block + 1
+    if out_is_zero.len() < blocks {
+        return DM2_ERR
+    }
+    let i: u64 = 0
+    let bi: u64 = 0
+    while bi < blocks {
+        let end = i + dm2_min(n - i, block)
+        out_is_zero[bi] = dm2_is_zero_slice(vram, i, end)
+        i = end
+        bi += 1
+    }
+    blocks
+}
+
+/// Emits `(start, end)` runs for a 64-bit diff mask `m_in` starting at `base`.
+/// Returns `(k, in_run, run_start)` via `state[0..3]`. Returns `DM2_ERR` on capacity overflow.
+@inline(always) @overflow(wrap)
+fn dm2_emit_diff_mask64(
+    base: u64,
+    m_in: u64,
+    width: u64,
+    cap: u64,
+    mut out_starts: [u64],
+    mut out_ends: [u64],
+    mut state: [u64],
+) -> u64 {
+    let k = state[0]
+    let in_run = state[1]
+    let run_start = state[2]
+    let m = m_in
+    if m == 0 {
+        if in_run != 0 {
+            if k >= cap {
+                return DM2_ERR
+            }
+            out_starts[k] = run_start
+            out_ends[k] = base
+            k += 1
+            in_run = 0
+        }
+        state[0] = k
+        state[1] = in_run
+        state[2] = run_start
+        return k
+    }
+    let full_mask: u64 = if width >= 64 { DM2_ERR } else { (1u64 << width) - 1 }
+    if m == full_mask {
+        if in_run == 0 {
+            run_start = base
+            in_run = 1
+        }
+        state[0] = k
+        state[1] = in_run
+        state[2] = run_start
+        return k
+    }
+    if in_run != 0 {
+        if (m & 1) == 0 {
+            if k >= cap {
+                return DM2_ERR
+            }
+            out_starts[k] = run_start
+            out_ends[k] = base
+            k += 1
+            in_run = 0
+        } else {
+            let rlen = (m ^ DM2_ERR).trailing_zeros()
+            if rlen >= width {
+                state[0] = k
+                state[1] = in_run
+                state[2] = run_start
+                return k
+            }
+            if k >= cap {
+                return DM2_ERR
+            }
+            out_starts[k] = run_start
+            out_ends[k] = base + rlen
+            k += 1
+            in_run = 0
+            m = m & (DM2_ERR << rlen)
+        }
+    }
+    while m != 0 {
+        let tz = m.trailing_zeros()
+        let s = base + tz
+        let rlen = ((m ^ DM2_ERR) >> tz).trailing_zeros()
+        let e_bit = tz + rlen
+        if e_bit >= width {
+            run_start = s
+            in_run = 1
+            break
+        }
+        if k >= cap {
+            return DM2_ERR
+        }
+        out_starts[k] = s
+        out_ends[k] = base + e_bit
+        k += 1
+        m = m & (DM2_ERR << e_bit)
+    }
+    state[0] = k
+    state[1] = in_run
+    state[2] = run_start
+    k
+}
+
+/// 11. Exact `(start, end)` diff ranges using 128 B/iter `vptest` fast-skip + 64 B/iter
+/// `u8x32.movemask` (`vpmovmskb`) single `u64` mask emission (no `half` inner loop).
+@c_fn("victory_blood_dm2_seam_delta_ranges", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_seam_delta_ranges(
+    shadow: [u8],
+    mem: [u8],
+    mut out_starts: [u64],
+    mut out_ends: [u64],
+) -> u64 {
+    let n = shadow.len()
+    if mem.len() != n {
+        return DM2_ERR
+    }
+    let cap = dm2_min(out_starts.len(), out_ends.len())
+    let zero = std.simd.u8x32.splat(0u8)
+    let state: [u64; 3] = [0u64, 0u64, 0u64]
+    let i: u64 = 0
+
+    while i + 128 <= n {
+        let x0 = std.simd.u8x32.load_slice(shadow, i) ^ std.simd.u8x32.load_slice(mem, i)
+        let x1 = std.simd.u8x32.load_slice(shadow, i + 32) ^ std.simd.u8x32.load_slice(mem, i + 32)
+        let x2 = std.simd.u8x32.load_slice(shadow, i + 64) ^ std.simd.u8x32.load_slice(mem, i + 64)
+        let x3 = std.simd.u8x32.load_slice(shadow, i + 96) ^ std.simd.u8x32.load_slice(mem, i + 96)
+        let any = (x0 | x1) | (x2 | x3)
+        if std.simd.boolx32.any(any != zero) {
+            let ma = dm2_nz_mask_u8x32(x0, zero).to_u64() | (dm2_nz_mask_u8x32(x1, zero).to_u64() << 32)
+            if dm2_emit_diff_mask64(i, ma, 64, cap, mut out_starts, mut out_ends, mut state) == DM2_ERR {
+                return DM2_ERR
+            }
+            let mb = dm2_nz_mask_u8x32(x2, zero).to_u64() | (dm2_nz_mask_u8x32(x3, zero).to_u64() << 32)
+            if dm2_emit_diff_mask64(i + 64, mb, 64, cap, mut out_starts, mut out_ends, mut state) == DM2_ERR {
+                return DM2_ERR
+            }
+        } else if state[1] != 0 {
+            let k = state[0]
+            if k >= cap {
+                return DM2_ERR
+            }
+            out_starts[k] = state[2]
+            out_ends[k] = i
+            state[0] = k + 1
+            state[1] = 0
+        }
+        i += 128
+    }
+
+    while i + 64 <= n {
+        let x0 = std.simd.u8x32.load_slice(shadow, i) ^ std.simd.u8x32.load_slice(mem, i)
+        let x1 = std.simd.u8x32.load_slice(shadow, i + 32) ^ std.simd.u8x32.load_slice(mem, i + 32)
+        let m = dm2_nz_mask_u8x32(x0, zero).to_u64() | (dm2_nz_mask_u8x32(x1, zero).to_u64() << 32)
+        if dm2_emit_diff_mask64(i, m, 64, cap, mut out_starts, mut out_ends, mut state) == DM2_ERR {
+            return DM2_ERR
+        }
+        i += 64
+    }
+
+    while i + 32 <= n {
+        let x = std.simd.u8x32.load_slice(shadow, i) ^ std.simd.u8x32.load_slice(mem, i)
+        let m = dm2_nz_mask_u8x32(x, zero).to_u64()
+        if dm2_emit_diff_mask64(i, m, 32, cap, mut out_starts, mut out_ends, mut state) == DM2_ERR {
+            return DM2_ERR
+        }
+        i += 32
+    }
+
+    let k = state[0]
+    let in_run = state[1]
+    let run_start = state[2]
+    while i < n {
+        if shadow[i] != mem[i] {
+            if in_run == 0 {
+                run_start = i
+                in_run = 1
+            }
+        } else if in_run != 0 {
+            if k >= cap {
+                return DM2_ERR
+            }
+            out_starts[k] = run_start
+            out_ends[k] = i
+            k += 1
+            in_run = 0
+        }
+        i += 1
+    }
+    if in_run != 0 {
+        if k >= cap {
+            return DM2_ERR
+        }
+        out_starts[k] = run_start
+        out_ends[k] = n
+        k += 1
+    }
+    k
+}
+
+/// 12. Bulk page state diff collector using 128 B/iter `u8x32.movemask` (`vpmovmskb`).
+/// Emits every index `i` where `prev_state[i] != next_state[i]` into `out_idx`.
+/// Returns emitted count, or `DM2_ERR` on mismatched lengths / short output.
+@c_fn("victory_blood_dm2_pack_state_transitions", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_pack_state_transitions(
+    prev_state: [u8],
+    next_state: [u8],
+    mut out_idx: [u32],
+) -> u64 {
+    let n = prev_state.len()
+    if next_state.len() != n {
+        return DM2_ERR
+    }
+    let cap = out_idx.len()
+    let zero = std.simd.u8x32.splat(0u8)
+    let k: u64 = 0
+    let i: u64 = 0
+
+    while i + 64 <= n {
+        let d0 = std.simd.u8x32.load_slice(prev_state, i) ^ std.simd.u8x32.load_slice(next_state, i)
+        let d1 = std.simd.u8x32.load_slice(prev_state, i + 32) ^ std.simd.u8x32.load_slice(next_state, i + 32)
+        let m0 = dm2_nz_mask_u8x32(d0, zero).to_u64()
+        let m1 = dm2_nz_mask_u8x32(d1, zero).to_u64()
+        let m = m0 | (m1 << 32)
+        while m != 0 {
+            if k >= cap {
+                return DM2_ERR
+            }
+            let b = m.trailing_zeros()
+            out_idx[k] = (i + b).to_u32()
+            k += 1
+            m = m & (m - 1)
+        }
+        i += 64
+    }
+
+    while i + 32 <= n {
+        let d = std.simd.u8x32.load_slice(prev_state, i) ^ std.simd.u8x32.load_slice(next_state, i)
+        let m = dm2_nz_mask_u8x32(d, zero)
+        while m != 0 {
+            if k >= cap {
+                return DM2_ERR
+            }
+            let b = m.trailing_zeros().to_u64()
+            out_idx[k] = (i + b).to_u32()
+            k += 1
+            m = m & (m - 1)
+        }
+        i += 32
+    }
+
+    while i < n {
+        if prev_state[i] != next_state[i] {
+            if k >= cap {
+                return DM2_ERR
+            }
+            out_idx[k] = i.to_u32()
+            k += 1
+        }
+        i += 1
+    }
+    k
+}
+
+/// 13. Coalesces sorted 64 KiB-aligned page addresses `vas` (duplicates allowed) into
+/// `[lo, hi)` spans interleaved in `out_spans` (`2 * count` words), using AVX2 `u64x4`.
+/// Returns output span count, or `DM2_ERR` if `out_spans.len() < 2 * max_possible`.
+@c_fn("victory_blood_dm2_granule_pages_coalesce", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_dm2_granule_pages_coalesce(vas: [u64], mut out_spans: [u64]) -> u64 {
+    let n = vas.len()
+    let cap = out_spans.len()
+    if n == 0 {
+        return 0
+    }
+    if cap < 2 {
+        return DM2_ERR
+    }
+    let g4 = std.simd.u64x4.splat(DM2_GRANULE)
+    let lo = vas[0]
+    let hi = lo + DM2_GRANULE
+    let k: u64 = 0
+    let p: u64 = 0
+
+    while p + 4 < n {
+        let cur = std.simd.u64x4.load_slice(vas, p)
+        let nxt = std.simd.u64x4.load_slice(vas, p + 1)
+        if std.simd.boolx4.bitmask((nxt - cur) == g4) == 15 {
+            hi += 262144
+            p += 4
+            continue
+        }
+        let i = p + 1
+        let stop = p + 5
+        while i < stop && i < n {
+            let v = vas[i]
+            if v == hi {
+                hi += DM2_GRANULE
+            } else if v > hi {
+                let d = k << 1
+                if d + 1 >= cap {
+                    return DM2_ERR
+                }
+                out_spans[d] = lo
+                out_spans[d + 1] = hi
+                k += 1
+                lo = v
+                hi = v + DM2_GRANULE
+            }
+            i += 1
+        }
+        p += 4
+    }
+
+    let i = p + 1
+    while i < n {
+        let v = vas[i]
+        if v == hi {
+            hi += DM2_GRANULE
+        } else if v > hi {
+            let d = k << 1
+            if d + 1 >= cap {
+                return DM2_ERR
+            }
+            out_spans[d] = lo
+            out_spans[d + 1] = hi
+            k += 1
+            lo = v
+            hi = v + DM2_GRANULE
+        }
+        i += 1
+    }
+
+    let d = k << 1
+    if d + 1 >= cap {
+        return DM2_ERR
+    }
+    out_spans[d] = lo
+    out_spans[d + 1] = hi
+    k + 1
+}
+
+extern service DevmemV2Syms {
+    @c_symbol("victory_blood_dm2_bitmap_nz_words")
+    fn bitmap_nz_words() -> std.ffi.CFn<fn([u32], mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_dm2_bitmap_scan_bits")
+    fn bitmap_scan_bits() -> std.ffi.CFn<fn([u32], mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_dm2_bitmap_popcount")
+    fn bitmap_popcount() -> std.ffi.CFn<fn([u32]) -> u64>
+    @c_symbol("victory_blood_dm2_readable_end_in_one")
+    fn readable_end_in_one() -> std.ffi.CFn<fn([u64], u64, u64) -> u64>
+    @c_symbol("victory_blood_dm2_readable_end_in_batch")
+    fn readable_end_in_batch() -> std.ffi.CFn<fn([u64], [u64], [u64], mut [u64]) -> u32>
+    @c_symbol("victory_blood_dm2_cap_spans_one")
+    fn cap_spans_one() -> std.ffi.CFn<fn([u64], u64, u64) -> u64>
+    @c_symbol("victory_blood_dm2_cap_spans_batch")
+    fn cap_spans_batch() -> std.ffi.CFn<fn([u64], [u64], [u64], mut [u64]) -> u32>
+    @c_symbol("victory_blood_dm2_gap_in_spans")
+    fn gap_in_spans() -> std.ffi.CFn<fn([u64], u64, u64, u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_dm2_spans_union")
+    fn spans_union() -> std.ffi.CFn<fn([u64], [u64], mut [u64]) -> u64>
+    @c_symbol("victory_blood_dm2_zero_blocks")
+    fn zero_blocks() -> std.ffi.CFn<fn([u8], u64, mut [u8]) -> u64>
+    @c_symbol("victory_blood_dm2_seam_delta_ranges")
+    fn seam_delta_ranges() -> std.ffi.CFn<fn([u8], [u8], mut [u64], mut [u64]) -> u64>
+    @c_symbol("victory_blood_dm2_pack_state_transitions")
+    fn pack_state_transitions() -> std.ffi.CFn<fn([u8], [u8], mut [u32]) -> u64>
+    @c_symbol("victory_blood_dm2_granule_pages_coalesce")
+    fn granule_pages_coalesce() -> std.ffi.CFn<fn([u64], mut [u64]) -> u64>
+}
+
+/// Roots the `@c_fn` symbols in the staticlib.
+@export("victory_blood_devmem_v2_anchor")
+pub fn victory_blood_devmem_v2_anchor() -> u64 needs { DevmemV2Syms } {
+    std.ffi.CFn.raw(DevmemV2Syms.bitmap_nz_words())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.bitmap_scan_bits())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.bitmap_popcount())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.readable_end_in_one())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.readable_end_in_batch())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.cap_spans_one())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.cap_spans_batch())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.gap_in_spans())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.spans_union())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.zero_blocks())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.seam_delta_ranges())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.pack_state_transitions())
+        ^ std.ffi.CFn.raw(DevmemV2Syms.granule_pages_coalesce())
+}

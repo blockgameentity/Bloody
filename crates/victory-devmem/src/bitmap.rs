@@ -154,7 +154,11 @@ fn decode_blood(words: &[u32], windows: &[Window]) -> Option<Decoded> {
         if nz.len() < words.len() {
             nz.resize(words.len(), 0);
         }
-        let (set_bits, emitted) = victory_blood::bitmap_scan::scan_nz_words(words, &mut nz)?;
+        let (set_bits, emitted) = if victory_blood::devmem_v2::enabled() {
+            victory_blood::devmem_v2::bitmap_nz_words(words, &mut nz)?
+        } else {
+            victory_blood::bitmap_scan::scan_nz_words(words, &mut nz)?
+        };
         let mut out = Decoded { set_bits, ..Default::default() };
         if ranges.is_empty() || emitted == 0 {
             if !ranges.is_empty() {
