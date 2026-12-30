@@ -191,6 +191,28 @@ impl Pipe {
         let plan = if coalesce { plan(reads) } else { Plan::default() };
         let single = if plan.spans.is_empty() {
             (0..reads.len()).collect()
+        } else if cfg!(target_pointer_width = "64") && victory_blood::dstorage_fast::enabled() {
+            let mut spanned = vec![0u8; reads.len()];
+            for span in &plan.spans {
+                for item in &plan.items[span.first..span.first + span.count] {
+                    spanned[item.idx] = 1u8;
+                }
+            }
+            let mut out = vec![0usize; reads.len()];
+            #[cfg(target_pointer_width = "64")]
+            let written = {
+                // SAFETY: `usize` and `u64` have identical size and alignment on 64-bit targets.
+                let out_u64 = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u64>(), out.len()) };
+                victory_blood::dstorage_fast::mark_unspanned(&spanned, out_u64)
+            };
+            #[cfg(not(target_pointer_width = "64"))]
+            let written: Option<usize> = None;
+            if let Some(w) = written {
+                out.truncate(w);
+                out
+            } else {
+                (0..reads.len()).filter(|&i| spanned[i] == 0).collect()
+            }
         } else {
             let mut spanned = vec![false; reads.len()];
             for span in &plan.spans {

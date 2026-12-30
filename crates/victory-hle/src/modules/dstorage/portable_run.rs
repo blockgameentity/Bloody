@@ -95,7 +95,11 @@ pub(super) fn can_fuse_across_status(cmds: &[Command]) -> bool {
         }
     }
     ranges.sort_unstable_by_key(|&(s, _)| s);
-    ranges.windows(2).all(|w| w[0].1 <= w[1].0)
+    if victory_blood::dstorage_fast::enabled() {
+        victory_blood::dstorage_fast::ranges_disjoint(&ranges)
+    } else {
+        ranges.windows(2).all(|w| w[0].1 <= w[1].0)
+    }
 }
 
 /// Signals `fence` with `value` and drops the reference `enqueue_signal` took.

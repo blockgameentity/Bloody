@@ -108,7 +108,13 @@ pub(super) fn unpack_bcpack(source: &[u8], fmt: u8, out: &mut [u8]) -> Result<()
 
 fn unpack_bcpack_with(tables: &Tables, source: &[u8], fmt: u8, out: &mut [u8]) -> Result<(), i32> {
     match (bcpack_lanes(tables), bcpack_blocks(tables)) {
-        (Some(lanes), Some(blocks)) => victory_blood::bcpack_blocks::decode_with_blocks(fmt, source, out, lanes, blocks),
+        (Some(lanes), Some(blocks)) => {
+            if victory_blood::dstorage_fast::enabled() {
+                victory_blood::dstorage_fast::decode_bcpack_v2(fmt, source, out, lanes, blocks)
+            } else {
+                victory_blood::bcpack_blocks::decode_with_blocks(fmt, source, out, lanes, blocks)
+            }
+        }
         (Some(lanes), None) => victory_blood::bcpack::decode(fmt, source, out, tables, lanes),
         (None, Some(blocks)) => {
             let layout = bcpack::Layout::of(fmt, out.len()).map_err(|_| INVALID_DATA)?;

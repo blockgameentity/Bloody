@@ -1,0 +1,751 @@
+/// Zero-trap, 100%-safe AVX2 Blood kernels for DirectStorage (`victory-hle::modules::dstorage`),
+/// using Patch #13 (`std.simd.u8x32.movemask` -> `vpmovmskb`) and Patch #14
+/// (`std.simd.u8x{16,32}.shuffle_bytes` -> `vpshufb`, `std.simd.i32x8.movemask` -> `vmovmskps`).
+///
+/// Kernels:
+/// - `victory_blood_ds_bcpack_lanes_v2`: BCPack 12/16-lane rANS decoder using Patch #14
+///   `shuffle_bytes` (zero `paddusb 112` bias before `pshufb`/`vpshufb`) and `i32x8.movemask`
+///   (`vmovmskps` directly on `-1`/`0` sign masks).
+/// - `victory_blood_ds_ranges_disjoint`: checks sorted interleaved `(start, end)` pairs satisfy
+///   `end[i] <= start[i+1]` with 256-bit `u64x4` compares (zero SoA unpack).
+/// - `victory_blood_ds_ranges_overlap`: checks whether two sorted non-overlapping interleaved
+///   `(start, end)` range slices intersect (bounding-box fast reject, O(log n) binary-search
+///   prefix skip, branchless two-pointer scan).
+/// - `victory_blood_ds_coalesce_spans`: coalesces sorted 32-byte `Item`s (`[file, start, end, idx]`)
+///   into 40-byte `Span`s (`[file, start, end, first, count]`) matching `portable_spans::plan_with_limits`.
+/// - `victory_blood_ds_mark_unspanned`: Patch #13 `u8x32.movemask` (`vpmovmskb`) scanner converting
+///   `spanned` flags (0/1) into unspanned indices 32 items at a time.
+/// - `victory_blood_ds_copy_avx2`: 128 B/iter 4x-unrolled `u8x32` copy for benchmark comparison
+///   against `memcpy` (only wired if pinned-core release bench wins).
+///
+/// 100% safe Blood (ZERO `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+/// `@overflow(wrap)`, zero `ud2`, zero `__blood_trap*`, zero `setjmp`/`longjmp`.
+namespace kernels
+
+const DS_BCPACK_LOW: i32 = 0x0100_0000
+const DS_U64_MAX: u64 = 0xffff_ffff_ffff_ffffu64
+
+// ---- 1. BCPack rANS lanes v2 (Patch #14 vpshufb + vmovmskps) ----------------
+
+struct DsBcHalf {
+    x: simd<i32, 8>
+    left: simd<i32, 8>
+    lat: simd<i32, 8>
+    pend: simd<i32, 8>
+    take: u32
+    dec: u32
+    empty: u32
+}
+
+@inline(always) @overflow(wrap)
+fn ds_bc_i32(v: simd<u64, 4>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u64x4.store(v, mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always) @overflow(wrap)
+fn ds_bc_bytes(v: simd<i32, 8>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(v, mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always) @overflow(wrap)
+fn ds_bc_lanes(m: u32) -> simd<bool, 8> {
+    let bits = std.simd.i32x8.from_array([1i32, 2i32, 4i32, 8i32, 16i32, 32i32, 64i32, 128i32])
+    (std.simd.i32x8.splat((m & 255).to_i32()) & bits) == bits
+}
+
+@inline(always) @overflow(wrap)
+fn ds_bc_widen(v: simd<i16, 16>) -> (simd<i32, 8>, simd<i32, 8>) {
+    let t: [i16; 16] = std.simd.i16x16.to_array(v)
+    (
+        std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(t, 0)),
+        std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(t, 8)),
+    )
+}
+
+@inline(always) @overflow(wrap)
+fn ds_bc_step(
+    ent: [u64],
+    starts: [i32],
+    at: u64,
+    x0: simd<i32, 8>,
+    left0: simd<i32, 8>,
+    lat0: simd<i32, 8>,
+    pend0: simd<i32, 8>,
+    base: simd<i32, 8>,
+    active: u32,
+) -> DsBcHalf {
+    let zero = std.simd.i32x8.splat(0i32)
+    let one = std.simd.i32x8.splat(1i32)
+    let ones = std.simd.i32x8.splat(-1i32)
+    let low16 = std.simd.i32x8.splat(0xffffi32)
+    let k8 = std.simd.i32x8.splat(8i32)
+    let k16 = std.simd.i32x8.splat(16i32)
+    let top = std.simd.i32x8.splat(-16777216i32)
+    let av = std.simd.i32x8.select(ds_bc_lanes(active), ones, zero)
+    let take = (std.simd.i32x8.select((x0 & top) == zero, ones, zero) & av)
+        & std.simd.i32x8.select(lat0 == zero, zero, ones)
+    let x = std.simd.i32x8.select(
+        take < zero,
+        (x0 << k8) | (lat0 & std.simd.i32x8.splat(255i32)),
+        x0,
+    )
+    let left = left0 + take
+    let lat = lat0 & ~take
+    let dec = (std.simd.i32x8.select((x & top) == zero, zero, ones) & av)
+        & std.simd.i32x8.select(x == std.simd.i32x8.splat(DS_BCPACK_LOW), zero, ones)
+    let slot = x & low16
+    let c = zero
+    let q: u64 = 0
+    while q < 8 {
+        c = c + std.simd.i32x8.select(std.simd.i32x8.load_slice(starts, at + q * 8) > slot, zero, one)
+        q += 1
+    }
+    let ix = std.simd.i32x8.to_array(base + c)
+    let ea = std.simd.u64x4.from_array([
+        ent[(ix[0] & 2047).to_u64()],
+        ent[(ix[2] & 2047).to_u64()],
+        ent[(ix[4] & 2047).to_u64()],
+        ent[(ix[6] & 2047).to_u64()],
+    ])
+    let eb = std.simd.u64x4.from_array([
+        ent[(ix[1] & 2047).to_u64()],
+        ent[(ix[3] & 2047).to_u64()],
+        ent[(ix[5] & 2047).to_u64()],
+        ent[(ix[7] & 2047).to_u64()],
+    ])
+    let lo32 = std.simd.u64x4.splat(0xffff_ffffu64)
+    let s32 = std.simd.u64x4.splat(32u64)
+    let sf = ds_bc_i32((ea & lo32) | (eb << s32))
+    let rc = ds_bc_i32((ea >> s32) | (eb & (lo32 << s32)))
+    let f = (sf >> k16) & low16
+    let off = slot - (sf & low16)
+    let k = (((off * rc) >> one) & std.simd.i32x8.splat(0x7fff_ffffi32))
+        >> ((std.simd.i32x8.splat(32i32) - c) & std.simd.i32x8.splat(31i32))
+    let nx = ((x >> k16) & low16) * f + (off - k * f)
+    let sym = ((one << c) >> one) + k
+    DsBcHalf {
+        x: std.simd.i32x8.select(dec < zero, nx, x),
+        left: left,
+        lat: lat,
+        pend: std.simd.i32x8.select(dec < zero, sym, pend0),
+        // Patch #14: direct `vmovmskps` on `-1`/`0` sign masks.
+        take: std.simd.i32x8.movemask(take),
+        dec: std.simd.i32x8.movemask(dec),
+        empty: std.simd.boolx8.bitmask(left == zero),
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn ds_bc_rows(
+    ent: [u64],
+    starts: [i32],
+    keep: [u8],
+    spread: [u64],
+    widths: [u8],
+    src: [u8],
+    mut out: [u8],
+    lanes: u32,
+    pairs: bool,
+) -> u32 {
+    if ent.len() < 2048 || starts.len() < 1024 || keep.len() < 2304 || spread.len() < 256 || widths.len() < 16 {
+        return 2
+    }
+    let chunk: u64 = if pairs { 32 } else { 16 }
+    if lanes < 1 || lanes > 16 || out.len() < chunk || (out.len() & (chunk - 1)) != 0 {
+        return 2
+    }
+    let last = out.len() - chunk
+    let full: u32 = (1u32 << lanes) - 1
+    let zero = std.simd.i32x8.splat(0i32)
+    let k8 = std.simd.i32x8.splat(8i32)
+    let k16 = std.simd.i32x8.splat(16i32)
+    let x0 = zero
+    let x1 = zero
+    let left0 = zero
+    let left1 = zero
+    let lat0 = zero
+    let lat1 = zero
+    let base0 = zero
+    let base1 = zero
+    let pend0 = zero
+    let pend1 = zero
+    let cur0 = zero
+    let cur1 = zero
+    let old0 = zero
+    let old1 = zero
+    let st: [i32; 128] = [0i32; 128]
+    let phase: [u8; 16] = [0u8; 16]
+    let flags: [u8; 16] = [0u8; 16]
+    let latched: u32 = 0
+    let need: u32 = full
+    let held: u32 = 0
+    let stalled: u32 = 0
+    let paying: u32 = 0
+    let done: u32 = 0
+    let i: u64 = 0
+    let n = src.len()
+    let at: u64 = 0
+    let odd: bool = false
+    let idle: u32 = 0
+    while at <= last {
+        let live = full & ~stalled
+        let ap = live & paying
+        let head = live & ~paying & latched
+        let a = ds_bc_step(ent, st, 0, x0, left0, lat0, pend0, base0, ap)
+        let b = ds_bc_step(ent, st, 64, x1, left1, lat1, pend1, base1, ap >> 8)
+        x0 = a.x
+        x1 = b.x
+        left0 = a.left
+        left1 = b.left
+        lat0 = a.lat
+        lat1 = b.lat
+        pend0 = a.pend
+        pend1 = b.pend
+        let decoded = a.dec | (b.dec << 8)
+        let empty = a.empty | (b.empty << 8)
+        let took = a.take | (b.take << 8)
+        latched = latched & ~took
+        need = (need & ~ap) | (ap & ~empty & ~latched)
+        held = held | decoded
+        let end = ap & empty & ~decoded
+        if (end | head) != 0 {
+            let xs: [i32; 16] = [0i32; 16]
+            let ls: [i32; 16] = [0i32; 16]
+            let ts: [i32; 16] = [0i32; 16]
+            let bs: [i32; 16] = [0i32; 16]
+            std.simd.i32x8.store_slice(x0, mut xs, 0)
+            std.simd.i32x8.store_slice(x1, mut xs, 8)
+            std.simd.i32x8.store_slice(left0, mut ls, 0)
+            std.simd.i32x8.store_slice(left1, mut ls, 8)
+            std.simd.i32x8.store_slice(lat0, mut ts, 0)
+            std.simd.i32x8.store_slice(lat1, mut ts, 8)
+            std.simd.i32x8.store_slice(base0, mut bs, 0)
+            std.simd.i32x8.store_slice(base1, mut bs, 8)
+            while end != 0 {
+                let j = (end.trailing_zeros() & 15).to_u64()
+                let bit = end & (0u32 - end)
+                end = end & (end - 1)
+                paying = paying & ~bit
+                phase[j] = 0
+                need = (need & ~bit) | (bit & ~latched)
+                if (took & bit) != 0 {
+                    xs[j] = (xs[j] >> 8) & 0x00ff_ffff
+                }
+                if (flags[j] & 0x10) != 0 {
+                    xs[j] = 0
+                }
+            }
+            while head != 0 {
+                let j = (head.trailing_zeros() & 15).to_u64()
+                let bit = head & (0u32 - head)
+                head = head & (head - 1)
+                latched = latched & ~bit
+                need = need | bit
+                let v = ts[j] & 255
+                ts[j] = 0
+                if phase[j] == 0 {
+                    let model = ((widths[j].to_i32() - (v >> 6)) * 16 + (v & 15)) & 127
+                    bs[j] = model * 16
+                    let q: u64 = 0
+                    while q < 8 {
+                        st[(((j & 8) << 3) + q * 8 + (j & 7)) & 127] = starts[(model.to_u64() * 8 + q) & 1023]
+                        q += 1
+                    }
+                    flags[j] = v.to_u8()
+                    ls[j] = 0
+                    phase[j] = 1
+                } else if phase[j] == 1 {
+                    if (flags[j] & 0x20) != 0 {
+                        ls[j] = v
+                        phase[j] = 2
+                    } else {
+                        ls[j] = v + 1
+                        paying = paying | bit
+                    }
+                } else {
+                    ls[j] = ((v << 8) | ls[j]) + 257
+                    paying = paying | bit
+                }
+            }
+            x0 = std.simd.i32x8.load_slice(xs, 0)
+            x1 = std.simd.i32x8.load_slice(xs, 8)
+            left0 = std.simd.i32x8.load_slice(ls, 0)
+            left1 = std.simd.i32x8.load_slice(ls, 8)
+            lat0 = std.simd.i32x8.load_slice(ts, 0)
+            lat1 = std.simd.i32x8.load_slice(ts, 8)
+            base0 = std.simd.i32x8.load_slice(bs, 0)
+            base1 = std.simd.i32x8.load_slice(bs, 8)
+        }
+        let waiting = held & done
+        let ask = need & ~waiting
+        let rest = n - i
+        let room: u64 = if rest < 8 { rest } else { 8 }
+        let g0 = keep[room * 256 + (ask & 255).to_u64()].to_u32()
+        let n0 = g0.popcount().to_u64()
+        let room1: u64 = if n0 < room { room - n0 } else { 0 }
+        let g1 = keep[room1 * 256 + ((ask >> 8) & 255).to_u64()].to_u32()
+        let got = n0 + g1.popcount().to_u64()
+        let given = g0 | (g1 << 8)
+        let bytes = std.simd.u8x16.splat(0u8)
+        if n >= 16 && i <= n - 16 {
+            bytes = std.simd.u8x16.load_slice(src, i)
+        } else {
+            let t: [u8; 16] = [0u8; 16]
+            let k: u64 = 0
+            while k < 8 {
+                if i + k < n {
+                    t[k] = src[i + k]
+                }
+                k += 1
+            }
+            bytes = std.simd.u8x16.load_slice(t, 0)
+        }
+        let it: [u8; 16] = [0u8; 16]
+        std.simd.u64x2.store(
+            std.simd.u64x2.from_array([
+                spread[g0.to_u64() & 255],
+                spread[g1.to_u64() & 255] + 0x0101_0101_0101_0101u64 * n0,
+            ]),
+            mut it,
+            0,
+        )
+        let idx = std.simd.u8x16.load_slice(it, 0)
+        // Patch #14: single `pshufb` with zero `paddusb 112` saturation bias.
+        let wide = std.simd.i16x16.widen_u8(std.simd.u8x16.shuffle_bytes(bytes, idx))
+            | (((std.simd.i16x16.widen_u8(idx) ^ std.simd.i16x16.splat(0x80i16)) << std.simd.i16x16.splat(1i16))
+                & std.simd.i16x16.splat(0x100i16))
+        let (w0, w1) = ds_bc_widen(wide)
+        lat0 = lat0 | w0
+        lat1 = lat1 | w1
+        i += got
+        latched = latched | given
+        stalled = waiting | (if got == 8 { ask & ~given } else { 0 })
+        let out_now = held & ~stalled
+        held = held & ~out_now
+        done = done | out_now
+        cur0 = std.simd.i32x8.select(ds_bc_lanes(out_now), pend0, cur0)
+        cur1 = std.simd.i32x8.select(ds_bc_lanes(out_now >> 8), pend1, cur1)
+        idle = if (given | out_now) != 0 { 0 } else { idle + 1 }
+        if done == full {
+            done = 0
+            idle = 0
+            if !pairs {
+                // Patch #14: single `vpshufb` with zero `vpaddusb 112` bias.
+                let p = std.simd.u8x32.shuffle_bytes(
+                    ds_bc_bytes(cur0 | (cur1 << k8)),
+                    std.simd.u8x32.from_array([
+                        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+                        0u8, 4u8, 8u8, 12u8, 1u8, 5u8, 9u8, 13u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8,
+                    ]),
+                )
+                let t: [u8; 32] = [0u8; 32]
+                std.simd.u8x32.store(p, mut t, 0)
+                let w = std.simd.u32x8.to_array(std.simd.u32x8.load(t, 0))
+                std.simd.u32x4.store(std.simd.u32x4.from_array([w[0], w[4], w[1], w[5]]), mut out, at)
+                at += 16
+            } else if odd {
+                // Patch #14: single `vpshufb` with zero `vpaddusb 112` bias.
+                let p = std.simd.u8x32.shuffle_bytes(
+                    ds_bc_bytes((old0 | (cur0 << k8)) | ((old1 | (cur1 << k8)) << k16)),
+                    std.simd.u8x32.from_array([
+                        0u8, 1u8, 4u8, 5u8, 8u8, 9u8, 12u8, 13u8, 2u8, 3u8, 6u8, 7u8, 10u8, 11u8, 14u8, 15u8,
+                        0u8, 1u8, 4u8, 5u8, 8u8, 9u8, 12u8, 13u8, 2u8, 3u8, 6u8, 7u8, 10u8, 11u8, 14u8, 15u8,
+                    ]),
+                )
+                let t: [u8; 32] = [0u8; 32]
+                std.simd.u8x32.store(p, mut t, 0)
+                let w = std.simd.u64x4.to_array(std.simd.u64x4.load(t, 0))
+                std.simd.u64x4.store(std.simd.u64x4.from_array([w[0], w[2], w[1], w[3]]), mut out, at)
+                odd = false
+                at += 32
+            } else {
+                old0 = cur0
+                old1 = cur1
+                odd = true
+            }
+        }
+        if idle > 3 {
+            return 1
+        }
+    }
+    0
+}
+
+@c_fn("victory_blood_ds_bcpack_lanes_v2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ds_bcpack_lanes_v2(
+    ent: [u64],
+    starts: [i32],
+    keep: [u8],
+    spread: [u64],
+    widths: [u8],
+    src: [u8],
+    mut out: [u8],
+    lanes: u32,
+    per: u32,
+) -> u32 {
+    if per == 1 {
+        ds_bc_rows(ent, starts, keep, spread, widths, src, mut out, lanes, false)
+    } else if per == 2 {
+        ds_bc_rows(ent, starts, keep, spread, widths, src, mut out, lanes, true)
+    } else {
+        2
+    }
+}
+
+// ---- 2. Interleaved (start, end) range disjointness & overlap ---------------
+
+/// Returns 1 if sorted interleaved `(start, end)` pairs satisfy `end[i] <= start[i + 1]`
+/// for every adjacent pair, 0 if any pair overlaps.
+@c_fn("victory_blood_ds_ranges_disjoint", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ds_ranges_disjoint(ranges: [u64], count: u64) -> u32 {
+    if count < 2 {
+        return 1
+    }
+    let len = ranges.len()
+    if count > (len >> 1) {
+        return 0
+    }
+    let i: u64 = 0
+    // Each `u64x4` pair compare checks lanes 0 and 2 (`end[k] <= start[k+1]`).
+    if count >= 5 {
+        let end4 = count - 5
+        while i <= end4 {
+            let off = i * 2
+            let a0 = std.simd.u64x4.load_slice(ranges, off + 1)
+            let b0 = std.simd.u64x4.load_slice(ranges, off + 2)
+            let a1 = std.simd.u64x4.load_slice(ranges, off + 5)
+            let b1 = std.simd.u64x4.load_slice(ranges, off + 6)
+            let m0 = std.simd.boolx4.bitmask(a0 > b0) & 5u32
+            let m1 = std.simd.boolx4.bitmask(a1 > b1) & 5u32
+            if (m0 | m1) != 0u32 {
+                return 0
+            }
+            i += 4
+        }
+    }
+    let last = count - 1
+    while i < last {
+        let off = i * 2
+        if off + 2 >= len {
+            return 0
+        }
+        if ranges[off + 1] > ranges[off + 2] {
+            return 0
+        }
+        i += 1
+    }
+    1
+}
+
+/// First index `idx` in `lo..n` whose `end` (`ranges[2*idx + 1]`) is `> target`, else `n`.
+@inline(always) @overflow(wrap)
+fn ds_lower_bound_end(ranges: [u64], lo_in: u64, n: u64, target: u64) -> u64 {
+    let lo = lo_in
+    let hi = n
+    let max_idx = (ranges.len() >> 1)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if mid >= max_idx {
+            break
+        }
+        let end = ranges[mid * 2 + 1]
+        lo = std.core.select_u64(end <= target, mid + 1, lo)
+        hi = std.core.select_u64(end <= target, hi, mid)
+    }
+    lo
+}
+
+/// Returns 1 if two sorted, non-overlapping half-open `(start, end)` range slices intersect.
+/// Skips empty ranges (`start >= end`), matching `portable_pipeline::ranges_overlap`.
+@c_fn("victory_blood_ds_ranges_overlap", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ds_ranges_overlap(a: [u64], na: u64, b: [u64], nb: u64) -> u32 {
+    if na == 0 || nb == 0 {
+        return 0
+    }
+    let al = a.len() >> 1
+    let bl = b.len() >> 1
+    if na > al || nb > bl {
+        return 0
+    }
+    // Fast bounding-box reject when endpoints are non-empty.
+    let a_first = a[0]
+    let a_last = a[(na - 1) * 2 + 1]
+    let b_first = b[0]
+    let b_last = b[(nb - 1) * 2 + 1]
+    if a_last <= b_first || b_last <= a_first {
+        return 0
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    // Binary-search prefix skip for skewed lengths (e.g., 1 new read vs 256 in-flight).
+    if na >= 16 && a[1] < b_first && a[1] > a[0] {
+        i = ds_lower_bound_end(a, 0, na, b_first)
+    }
+    if nb >= 16 && b[1] < a_first && b[1] > b[0] {
+        j = ds_lower_bound_end(b, 0, nb, a_first)
+    }
+    while i < na && j < nb {
+        let sa = a[i * 2]
+        let ea = a[i * 2 + 1]
+        if sa >= ea {
+            i += 1
+            continue
+        }
+        let sb = b[j * 2]
+        let eb = b[j * 2 + 1]
+        if sb >= eb {
+            j += 1
+            continue
+        }
+        if sa < eb && sb < ea {
+            return 1
+        }
+        if ea <= sb {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    0
+}
+
+// ---- 3. Coalescing planner (`portable_spans::plan_with_limits`) -------------
+
+/// Coalesces sorted 32-byte `Item`s (`[file, start, end, idx]`, stride 4 u64s)
+/// into 40-byte `Span`s (`[file, start, end, first, count]`, stride 5 u64s).
+/// Returns span count, or `DS_U64_MAX` on malformed slice bounds.
+@c_fn("victory_blood_ds_coalesce_spans", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ds_coalesce_spans(
+    items: [u64],
+    item_count: u64,
+    base_gap: u64,
+    hard_gap: u64,
+    max_span: u64,
+    amortize_extra_gap: u32,
+    mut out_spans: [u64],
+    span_cap: u64,
+) -> u64 {
+    if item_count < 2 {
+        return 0
+    }
+    let ic = items.len() >> 2
+    let oc = out_spans.len() / 5
+    if item_count > ic || span_cap > oc {
+        return DS_U64_MAX
+    }
+    let amort = amortize_extra_gap != 0u32
+    let sc: u64 = 0
+    let i: u64 = 0
+    while i < item_count {
+        let base = i * 4
+        let file = items[base]
+        let start = items[base + 1]
+        let end = items[base + 2]
+        let prev_len = end - start
+        let j = i + 1
+        while j < item_count {
+            let nb = j * 4
+            let nfile = items[nb]
+            if nfile != file {
+                break
+            }
+            let nstart = items[nb + 1]
+            let nend = items[nb + 2]
+            let gap = std.core.select_u64(nstart > end, nstart - end, 0)
+            let next_len = nend - nstart
+            let allowed = base_gap
+            if amort {
+                let sum_len = prev_len + next_len
+                let sum_sat = std.core.select_u64(sum_len < prev_len, DS_U64_MAX, sum_len)
+                let clamped = std.core.select_u64(sum_sat < hard_gap, sum_sat, hard_gap)
+                allowed = std.core.select_u64(clamped > base_gap, clamped, base_gap)
+            }
+            if gap > allowed {
+                break
+            }
+            let new_end = std.core.select_u64(nend > end, nend, end)
+            if new_end - start > max_span {
+                break
+            }
+            end = new_end
+            prev_len = next_len
+            j += 1
+        }
+        let count = j - i
+        if count >= 2 {
+            if sc >= span_cap {
+                return DS_U64_MAX
+            }
+            let ob = sc * 5
+            out_spans[ob] = file
+            out_spans[ob + 1] = start
+            out_spans[ob + 2] = end
+            out_spans[ob + 3] = i
+            out_spans[ob + 4] = count
+            sc += 1
+        }
+        i = j
+    }
+    sc
+}
+
+// ---- 4. Unspanned index compaction (`portable_pipe::enqueue_job`) -----------
+
+/// Scans `spanned[0..n]` (each byte 0 or 1) using Patch #13 `u8x32.movemask`
+/// (`vpmovmskb`) and writes every index with `spanned[i] == 0` into `out_idx`.
+/// Returns count written, or `DS_U64_MAX` if `out_idx` is too small.
+@c_fn("victory_blood_ds_mark_unspanned", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ds_mark_unspanned(
+    spanned: [u8],
+    n: u64,
+    mut out_idx: [u64],
+) -> u64 {
+    if n == 0 {
+        return 0
+    }
+    let sl = spanned.len()
+    let ol = out_idx.len()
+    if n > sl || n > ol {
+        return DS_U64_MAX
+    }
+    let one = std.simd.u8x32.splat(1u8)
+    let w: u64 = 0
+    let i: u64 = 0
+    if n >= 32 {
+        let end32 = n - 32
+        while i <= end32 {
+            let v = std.simd.u8x32.load_slice(spanned, i)
+            // `0u8 - 1 = 0xff` (MSB=1), `1u8 - 1 = 0x00` (MSB=0) -> single `vpmovmskb` finds unspanned!
+            let m = std.simd.u8x32.movemask(std.simd.u8x32.wrapping_sub(v, one))
+            if m == 0xffff_ffffu32 {
+                let k: u64 = 0
+                while k < 32 {
+                    if w + k >= ol {
+                        return DS_U64_MAX
+                    }
+                    out_idx[w + k] = i + k
+                    k += 1
+                }
+                w += 32
+            } else {
+                while m != 0u32 {
+                    if w >= ol {
+                        return DS_U64_MAX
+                    }
+                    out_idx[w] = i + m.trailing_zeros().to_u64()
+                    w += 1
+                    m = m & (m - 1u32)
+                }
+            }
+            i += 32
+        }
+    }
+    while i < n {
+        if spanned[i] == 0u8 {
+            if w >= ol {
+                return DS_U64_MAX
+            }
+            out_idx[w] = i
+            w += 1
+        }
+        i += 1
+    }
+    w
+}
+
+// ---- 5. AVX2 streaming copy (benchmark candidate vs `memcpy`) ---------------
+
+/// 128 B/iter 4x-unrolled AVX2 `u8x32` copy for non-overlapping `src` -> `dst`.
+/// Returns 1 on success, 0 if `dst.len() < src.len()`.
+@c_fn("victory_blood_ds_copy_avx2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_ds_copy_avx2(src: [u8], mut dst: [u8]) -> u32 {
+    let n = src.len()
+    let dl = dst.len()
+    if n > dl {
+        return 0
+    }
+    let i: u64 = 0
+    if n >= 262144 {
+        let pf_end = n - 2048
+        while i < pf_end {
+            std.core.prefetch_read_u8(src, i + 1024)
+            std.core.prefetch_read_u8(src, i + 1088)
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32)
+            let v2 = std.simd.u8x32.load_slice(src, i + 64)
+            let v3 = std.simd.u8x32.load_slice(src, i + 96)
+            std.simd.u8x32.store_slice(v0, mut dst, i)
+            std.simd.u8x32.store_slice(v1, mut dst, i + 32)
+            std.simd.u8x32.store_slice(v2, mut dst, i + 64)
+            std.simd.u8x32.store_slice(v3, mut dst, i + 96)
+            i += 128
+        }
+    }
+    if n >= 128 {
+        let end128 = n - 128
+        while i <= end128 {
+            let v0 = std.simd.u8x32.load_slice(src, i)
+            let v1 = std.simd.u8x32.load_slice(src, i + 32)
+            let v2 = std.simd.u8x32.load_slice(src, i + 64)
+            let v3 = std.simd.u8x32.load_slice(src, i + 96)
+            std.simd.u8x32.store_slice(v0, mut dst, i)
+            std.simd.u8x32.store_slice(v1, mut dst, i + 32)
+            std.simd.u8x32.store_slice(v2, mut dst, i + 64)
+            std.simd.u8x32.store_slice(v3, mut dst, i + 96)
+            i += 128
+        }
+    }
+    if n >= 32 {
+        let end32 = n - 32
+        while i <= end32 {
+            std.simd.u8x32.store_slice(std.simd.u8x32.load_slice(src, i), mut dst, i)
+            i += 32
+        }
+    }
+    if n >= 8 {
+        let end8 = n - 8
+        while i <= end8 {
+            std.bytes.store_u64_le_slice(mut dst, i, std.bytes.load_u64_le(src, i))
+            i += 8
+        }
+    }
+    while i < n {
+        if i >= dl {
+            return 0
+        }
+        dst[i] = src[i]
+        i += 1
+    }
+    1
+}
+
+// ---- Anchor -----------------------------------------------------------------
+
+extern service DstorageFastSyms {
+    @c_symbol("victory_blood_ds_bcpack_lanes_v2")
+    fn bcpack_lanes_v2() -> std.ffi.CFn<fn([u64], [i32], [u8], [u64], [u8], [u8], mut [u8], u32, u32) -> u32>
+    @c_symbol("victory_blood_ds_ranges_disjoint")
+    fn ranges_disjoint() -> std.ffi.CFn<fn([u64], u64) -> u32>
+    @c_symbol("victory_blood_ds_ranges_overlap")
+    fn ranges_overlap() -> std.ffi.CFn<fn([u64], u64, [u64], u64) -> u32>
+    @c_symbol("victory_blood_ds_coalesce_spans")
+    fn coalesce_spans() -> std.ffi.CFn<fn([u64], u64, u64, u64, u64, u32, mut [u64], u64) -> u64>
+    @c_symbol("victory_blood_ds_mark_unspanned")
+    fn mark_unspanned() -> std.ffi.CFn<fn([u8], u64, mut [u64]) -> u64>
+    @c_symbol("victory_blood_ds_copy_avx2")
+    fn copy_avx2() -> std.ffi.CFn<fn([u8], mut [u8]) -> u32>
+}
+
+@export("victory_blood_dstorage_fast_anchor")
+pub fn victory_blood_dstorage_fast_anchor() -> u64 needs { DstorageFastSyms } {
+    std.ffi.CFn.raw(DstorageFastSyms.bcpack_lanes_v2())
+        ^ std.ffi.CFn.raw(DstorageFastSyms.ranges_disjoint())
+        ^ std.ffi.CFn.raw(DstorageFastSyms.ranges_overlap())
+        ^ std.ffi.CFn.raw(DstorageFastSyms.coalesce_spans())
+        ^ std.ffi.CFn.raw(DstorageFastSyms.mark_unspanned())
+        ^ std.ffi.CFn.raw(DstorageFastSyms.copy_avx2())
+}

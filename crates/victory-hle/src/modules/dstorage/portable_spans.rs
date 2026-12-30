@@ -223,6 +223,8 @@ impl Prefetched {
 }
 
 /// One file read that serves the reads `items[first..first + count]` of its [`Plan`].
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(in crate::modules::dstorage) struct Span {
     pub(in crate::modules::dstorage) file: usize,
     pub(in crate::modules::dstorage) start: u64,
@@ -232,12 +234,28 @@ pub(in crate::modules::dstorage) struct Span {
 }
 
 /// A read inside a span: where its bytes are in the file, and its index in the submission.
+#[repr(C)]
 pub(in crate::modules::dstorage) struct Item {
     file: usize,
     pub(in crate::modules::dstorage) start: u64,
     pub(in crate::modules::dstorage) end: u64,
     pub(in crate::modules::dstorage) idx: usize,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Item>() == std::mem::size_of::<[u64; 4]>());
+    assert!(std::mem::offset_of!(Item, file) == 0);
+    assert!(std::mem::offset_of!(Item, start) == 8);
+    assert!(std::mem::offset_of!(Item, end) == 16);
+    assert!(std::mem::offset_of!(Item, idx) == 24);
+    assert!(std::mem::size_of::<Span>() == std::mem::size_of::<[u64; 5]>());
+    assert!(std::mem::offset_of!(Span, file) == 0);
+    assert!(std::mem::offset_of!(Span, start) == 8);
+    assert!(std::mem::offset_of!(Span, end) == 16);
+    assert!(std::mem::offset_of!(Span, first) == 24);
+    assert!(std::mem::offset_of!(Span, count) == 32);
+};
 
 #[derive(Default)]
 pub(in crate::modules::dstorage) struct Plan {
@@ -288,6 +306,26 @@ pub(in crate::modules::dstorage) fn plan_with_limits(
         return Plan::default();
     }
     items.sort_unstable_by_key(|i| (i.file, i.start));
+
+    #[cfg(target_pointer_width = "64")]
+    if victory_blood::dstorage_fast::enabled() {
+        let cap = items.len() / 2;
+        let mut spans: Vec<Span> = vec![Span { file: 0, start: 0, end: 0, first: 0, count: 0 }; cap];
+        // SAFETY: compile-time assertions verify `Item` == `[u64; 4]` and `Span` == `[u64; 5]` on 64-bit.
+        let raw_items = unsafe { std::slice::from_raw_parts(items.as_ptr().cast::<[u64; 4]>(), items.len()) };
+        let raw_spans = unsafe { std::slice::from_raw_parts_mut(spans.as_mut_ptr().cast::<[u64; 5]>(), spans.len()) };
+        if let Some(count) = victory_blood::dstorage_fast::coalesce_spans(
+            raw_items,
+            base_gap,
+            hard_gap,
+            max_span,
+            amortize_extra_gap,
+            raw_spans,
+        ) {
+            spans.truncate(count);
+            return Plan { items, spans };
+        }
+    }
 
     let mut spans: Vec<Span> = Vec::new();
     let mut i = 0;

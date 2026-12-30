@@ -95,7 +95,12 @@ pub(super) fn extract_disjoint_ranges(cmds: &[Command]) -> Option<Vec<(usize, us
         }
     }
     ranges.sort_unstable_by_key(|&(s, _)| s);
-    if !ranges.windows(2).all(|w| w[0].1 <= w[1].0) {
+    let disjoint = if victory_blood::dstorage_fast::enabled() {
+        victory_blood::dstorage_fast::ranges_disjoint(&ranges)
+    } else {
+        ranges.windows(2).all(|w| w[0].1 <= w[1].0)
+    };
+    if !disjoint {
         return None;
     }
     Some(ranges)
@@ -103,6 +108,9 @@ pub(super) fn extract_disjoint_ranges(cmds: &[Command]) -> Option<Vec<(usize, us
 
 /// True when two sorted, non-overlapping half-open destination range lists intersect.
 pub(super) fn ranges_overlap(a: &[(usize, usize)], b: &[(usize, usize)]) -> bool {
+    if victory_blood::dstorage_fast::enabled() {
+        return victory_blood::dstorage_fast::ranges_overlap(a, b);
+    }
     let (mut i, mut j) = (0usize, 0usize);
     while i < a.len() && j < b.len() {
         let (sa, ea) = a[i];

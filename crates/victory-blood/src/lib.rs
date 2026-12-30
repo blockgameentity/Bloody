@@ -81,6 +81,7 @@ pub mod xxh3_fast;
 pub mod table_shared_v2;
 pub mod barrier_fast_v3;
 pub mod devmem_v2;
+pub mod dstorage_fast;
 
 pub use tile_fast::tile_fast;
 
