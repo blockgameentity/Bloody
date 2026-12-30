@@ -281,6 +281,9 @@ pub(super) fn reused(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
 
 /// The first and last byte at which `now` and `then` differ, or `None` if equal.
 fn changed_span(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
+    if victory_blood::mapped_diff_v3::enabled() {
+        return victory_blood::mapped_diff_v3::changed_span(now, then);
+    }
     if victory_blood::mapped_diff_v2::enabled() {
         return victory_blood::mapped_diff_v2::changed_span(now, then);
     }

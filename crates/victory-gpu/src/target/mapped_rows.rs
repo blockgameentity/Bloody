@@ -146,7 +146,11 @@ pub(super) fn compare_snapshot_v2(
     }
     match now {
         Cow::Owned(owned) => {
-            let span = victory_blood::mapped_diff_v2::changed_span(&owned, then)?;
+            let span = if victory_blood::mapped_diff_v3::enabled() {
+                victory_blood::mapped_diff_v3::changed_span(&owned, then)?
+            } else {
+                victory_blood::mapped_diff_v2::changed_span(&owned, then)?
+            };
             Some((owned, span))
         }
         Cow::Borrowed(raw) => victory_blood::mapped_diff_v2::changed_span_snapshot(raw, then),
