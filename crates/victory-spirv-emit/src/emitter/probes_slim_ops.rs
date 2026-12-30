@@ -73,14 +73,71 @@ pub(super) fn subst_uses(words: &mut [u32], subst: &HashMap<u32, u32>) -> bool {
             for slot in &mut words[1..end] {
                 rep(slot);
             }
+            if words.len() > 5 {
+                for slot in &mut words[5..] {
+                    rep(slot);
+                }
+            }
         }
         OP_IMAGE_FETCH => {
             let end = words.len().min(5);
             for slot in &mut words[3..end] {
                 rep(slot);
             }
-            if words.len() >= 7 {
-                rep(&mut words[6]);
+            if words.len() > 6 {
+                for slot in &mut words[6..] {
+                    rep(slot);
+                }
+            }
+        }
+        79 | 82 => {
+            // OpVectorShuffle / OpCompositeInsert: two value IDs at 3..5, then literal indices.
+            let end = words.len().min(5);
+            for slot in &mut words[3..end] {
+                rep(slot);
+            }
+        }
+        87..=94 | 97 | 98 => {
+            // OpImageSample* / OpImageGather / OpImageDrefGather / OpImageRead:
+            // mask literal sits at word 6 for Dref/Gather (89, 90, 93, 94, 97) else word 5.
+            let mask_pos = if matches!(op, 89 | 90 | 93 | 94 | 97) { 6 } else { 5 };
+            let end = words.len().min(mask_pos);
+            for slot in &mut words[3..end] {
+                rep(slot);
+            }
+            if words.len() > mask_pos + 1 {
+                for slot in &mut words[mask_pos + 1..] {
+                    rep(slot);
+                }
+            }
+        }
+        228 => {
+            // OpAtomicStore: ptr, scope, semantics, value (all IDs at 1..).
+            for slot in &mut words[1..] {
+                rep(slot);
+            }
+        }
+        227 | 229..=242 | 6035..=6037 => {
+            // Result-producing OpAtomic* (including EXT float atomics): all operands at 3.. are IDs.
+            for slot in &mut words[3..] {
+                rep(slot);
+            }
+        }
+        349..=364 => {
+            // OpGroupNonUniform* reductions/scans: scope at 3, literal GroupOperation at 4, value at 5..
+            if words.len() >= 4 {
+                rep(&mut words[3]);
+            }
+            if words.len() > 5 {
+                for slot in &mut words[5..] {
+                    rep(slot);
+                }
+            }
+        }
+        66 | 86 => {
+            // OpInBoundsAccessChain / OpSampledImage
+            for slot in &mut words[3..] {
+                rep(slot);
             }
         }
         _ if op == Op::CompositeExtract as u32 => {
