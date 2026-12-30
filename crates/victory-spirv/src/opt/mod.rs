@@ -245,43 +245,105 @@ pub fn optimize(module: &mut Module) {
         &mut dead,
     );
 
-    let mut deleted_id = vec![false; meta.bound];
+    let mut deleted_id = vec![0u8; meta.bound];
     let mut any_dead = false;
     let mut kept_words = 0usize;
-    for (i, (&inst, &info)) in insts.iter().zip(&infos).enumerate() {
-        if dead[i] {
-            any_dead = true;
-            let ops = inst.ops(func_buf);
-            if info.has_res_ty_and_id && ops.len() >= 2 && (ops[1] as usize) < meta.bound {
-                deleted_id[ops[1] as usize] = true;
+    let mut soa: Option<(Vec<u32>, Vec<u32>)> = None;
+    let mut marked_blood = false;
+    if insts.len() >= 256 && victory_blood::spirv_opt_v10::enabled() {
+        let mut inst_off = Vec::with_capacity(insts.len());
+        let mut inst_head = Vec::with_capacity(insts.len());
+        let mut all_in_lut = true;
+        for &inst in &insts {
+            all_in_lut &= (inst.op as usize) < OP_HAS_RES_LEN;
+            inst_off.push(inst.offset);
+            inst_head.push((u32::from(inst.words) << 16) | u32::from(inst.op));
+        }
+        // SAFETY: `bool` has size 1, align 1, and only bit patterns 0/1; `infos` shares the same length.
+        let dead_u8 = unsafe { std::slice::from_raw_parts(dead.as_ptr().cast::<u8>(), dead.len()) };
+        let op_has_res = op_has_res_lut();
+        let mut out_meta = [0u32; 3];
+        if all_in_lut
+            && victory_blood::spirv_opt_v10::mark_deleted_and_count(
+                func_buf, &inst_off, &inst_head, op_has_res, dead_u8, &mut deleted_id, &mut out_meta,
+            )
+        {
+            any_dead = out_meta[0] != 0;
+            kept_words = out_meta[1] as usize;
+            soa = Some((inst_off, inst_head));
+            marked_blood = true;
+        }
+    }
+    if !marked_blood {
+        for (i, (&inst, &info)) in insts.iter().zip(&infos).enumerate() {
+            if dead[i] {
+                any_dead = true;
+                let ops = inst.ops(func_buf);
+                if info.has_res_ty_and_id && ops.len() >= 2 && (ops[1] as usize) < meta.bound {
+                    deleted_id[ops[1] as usize] = 1;
+                }
+            } else {
+                kept_words += inst.words as usize;
             }
-        } else {
-            kept_words += inst.words as usize;
         }
     }
     if !any_dead {
         return;
     }
 
-    let mut compacted = Vec::with_capacity(kept_words);
-    for (i, &inst) in insts.iter().enumerate() {
-        if !dead[i] {
-            let start = inst.offset as usize;
-            compacted.extend_from_slice(&func_buf[start..start + inst.words as usize]);
+    let compacted_blood = if let Some((ref inst_off, ref inst_head)) = soa {
+        // SAFETY: `bool` has size 1, align 1, and only bit patterns 0/1.
+        let dead_u8 = unsafe { std::slice::from_raw_parts(dead.as_ptr().cast::<u8>(), dead.len()) };
+        let mut compacted = vec![0u32; kept_words];
+        if victory_blood::spirv_opt_v10::compact_live_words(
+            func_buf, inst_off, inst_head, dead_u8, &mut compacted,
+        ) == Some(kept_words)
+        {
+            Some(compacted)
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    if let Some(compacted) = compacted_blood {
+        *func_buf = compacted;
+    } else {
+        let mut compacted = Vec::with_capacity(kept_words);
+        for (i, &inst) in insts.iter().enumerate() {
+            if !dead[i] {
+                let start = inst.offset as usize;
+                compacted.extend_from_slice(&func_buf[start..start + inst.words as usize]);
+            }
+        }
+        *func_buf = compacted;
     }
-    *func_buf = compacted;
 
     filter_section(module.section_mut(Section::Debug), |op, ops| {
         !(op == Op::Name as u32
             && !ops.is_empty()
-            && deleted_id.get(ops[0] as usize).copied().unwrap_or(false))
+            && deleted_id.get(ops[0] as usize).copied().unwrap_or(0) != 0)
     });
     filter_section(module.section_mut(Section::Annotation), |op, ops| {
         !((op == Op::Decorate as u32 || op == Op::DecorateId as u32)
             && !ops.is_empty()
-            && deleted_id.get(ops[0] as usize).copied().unwrap_or(false))
+            && deleted_id.get(ops[0] as usize).copied().unwrap_or(0) != 0)
     });
+}
+
+const OP_HAS_RES_LEN: usize = 6144;
+
+fn op_has_res_lut() -> &'static [u8; OP_HAS_RES_LEN] {
+    static LUT: std::sync::LazyLock<Box<[u8; OP_HAS_RES_LEN]>> = std::sync::LazyLock::new(|| {
+        let mut t = Box::new([0u8; OP_HAS_RES_LEN]);
+        for (op, slot) in t.iter_mut().enumerate() {
+            if let Some(info) = op_info(op as u16) {
+                *slot = u8::from(info.has_res_ty_and_id);
+            }
+        }
+        t
+    });
+    &LUT
 }
 
 fn index_function_section(func_words: &[u32]) -> Option<(Vec<Inst>, Vec<OpInfo>)> {

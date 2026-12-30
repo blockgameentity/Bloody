@@ -377,30 +377,61 @@ fn function_dead_stores(
             sc.block_in.resize(words, 0);
             sc.live.resize(words, 0);
         }
-        while let Some(bu) = sc.work.pop() {
-            let b = bu as usize;
-            sc.queued[b] = 0;
-            let brow = b * words;
-            let ps = sc.pred_off[b] as usize;
-            let pe = sc.pred_off[b + 1] as usize;
-            for w in 0..words {
-                sc.block_in[w] = sc.gen_[brow + w] | (sc.live_out[brow + w] & !sc.kill[brow + w]);
+        let ran_blood = if words >= 3 && victory_blood::spirv_opt_v10::enabled() {
+            let init_len = sc.work.len();
+            if sc.work.len() < nb {
+                sc.work.resize(nb, 0);
             }
-            for &pu in &sc.pred_dst[ps..pe] {
-                let p = pu as usize;
-                let prow = p * words;
-                let mut grew = false;
+            let ok = victory_blood::spirv_opt_v10::liveness_fixpoint(
+                nb,
+                words,
+                &sc.pred_off,
+                &sc.pred_dst,
+                &sc.gen_,
+                &sc.kill,
+                &mut sc.live_out,
+                &mut sc.block_in,
+                &mut sc.queued,
+                qep,
+                &mut sc.work,
+                init_len,
+            );
+            if ok {
+                sc.work.clear();
+                true
+            } else {
+                sc.work.truncate(init_len);
+                false
+            }
+        } else {
+            false
+        };
+        if !ran_blood {
+            while let Some(bu) = sc.work.pop() {
+                let b = bu as usize;
+                sc.queued[b] = 0;
+                let brow = b * words;
+                let ps = sc.pred_off[b] as usize;
+                let pe = sc.pred_off[b + 1] as usize;
                 for w in 0..words {
-                    let nw = sc.block_in[w];
-                    let prev = sc.live_out[prow + w];
-                    if nw & !prev != 0 {
-                        sc.live_out[prow + w] = prev | nw;
-                        grew = true;
-                    }
+                    sc.block_in[w] = sc.gen_[brow + w] | (sc.live_out[brow + w] & !sc.kill[brow + w]);
                 }
-                if grew && sc.queued[p] != qep {
-                    sc.queued[p] = qep;
-                    sc.work.push(pu);
+                for &pu in &sc.pred_dst[ps..pe] {
+                    let p = pu as usize;
+                    let prow = p * words;
+                    let mut grew = false;
+                    for w in 0..words {
+                        let nw = sc.block_in[w];
+                        let prev = sc.live_out[prow + w];
+                        if nw & !prev != 0 {
+                            sc.live_out[prow + w] = prev | nw;
+                            grew = true;
+                        }
+                    }
+                    if grew && sc.queued[p] != qep {
+                        sc.queued[p] = qep;
+                        sc.work.push(pu);
+                    }
                 }
             }
         }

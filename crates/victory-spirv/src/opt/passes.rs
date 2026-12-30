@@ -386,17 +386,35 @@ pub(super) fn pass_dce_and_prune(
     }
 
     let mut worklist = Vec::new();
-    for (i, (&inst, &info)) in insts.iter().zip(infos).enumerate() {
-        if dead[i] || !info.has_res_ty_and_id {
-            continue;
+    let seeded_blood = if meta.bound >= 256 && victory_blood::spirv_opt_v10::enabled() {
+        let mut zeros = vec![0u32; meta.bound];
+        if let Some(nz) = victory_blood::spirv_opt_v10::u32_collect_zero(&use_count, &mut zeros) {
+            for &id in &zeros[..nz] {
+                let d = def_inst[id as usize];
+                if d != u32::MAX && !dead[d as usize] && meta.is_pure_inst(insts[d as usize], infos[d as usize], func_buf) {
+                    worklist.push(d as usize);
+                }
+            }
+            true
+        } else {
+            false
         }
-        let ops = inst.ops(func_buf);
-        if ops.len() >= 2
-            && (ops[1] as usize) < meta.bound
-            && use_count[ops[1] as usize] == 0
-            && meta.is_pure_inst(inst, info, func_buf)
-        {
-            worklist.push(i);
+    } else {
+        false
+    };
+    if !seeded_blood {
+        for (i, (&inst, &info)) in insts.iter().zip(infos).enumerate() {
+            if dead[i] || !info.has_res_ty_and_id {
+                continue;
+            }
+            let ops = inst.ops(func_buf);
+            if ops.len() >= 2
+                && (ops[1] as usize) < meta.bound
+                && use_count[ops[1] as usize] == 0
+                && meta.is_pure_inst(inst, info, func_buf)
+            {
+                worklist.push(i);
+            }
         }
     }
     drain_dce(

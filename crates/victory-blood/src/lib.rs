@@ -50,6 +50,7 @@ pub mod spirv_opt_v6;
 pub mod spirv_opt_v7;
 pub mod spirv_opt_v8;
 pub mod spirv_opt_v9;
+pub mod spirv_opt_v10;
 pub mod core_fast;
 pub mod spirv_scan;
 pub mod mapped_diff;
