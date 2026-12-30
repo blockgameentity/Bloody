@@ -311,3 +311,50 @@ fn lows_v4_subblock_clean_tracking_skips_partial_ranges_and_isolates_writes() {
     assert!(!blocks.is_range_clean_sub(0, 64, t0 + 1));
     assert!(!blocks.is_range_clean_sub(64, 128, t0 + 1));
 }
+
+#[test]
+fn filter_sweep_ranges_splits_mixed_window_and_counts_subblock_skips() {
+    let _serial = crate::test_serial::lock();
+    clear_clean_blocks();
+    lows_v4::TEST_ON.with(|c| c.set(Some(true)));
+    let mut before_fields = Vec::new();
+    lows_v4::export_counters(&mut before_fields);
+    let skips_before = before_fields
+        .iter()
+        .find(|(k, _)| k == "lows_v4.publish_subblock_skips")
+        .map_or(0, |(_, v)| *v);
+
+    let t0 = 2_000u64;
+    mark_sweep_ranges_clean(&[(0, 1024)], t0);
+    // Dirty a single slot inside sub-block 4 (256..320); other 15 sub-blocks stay clean.
+    note_dirty_indices(300, 301);
+    let mut ranges = vec![(0, 1024)];
+    filter_sweep_ranges(&mut ranges, t0 + 50);
+    assert_eq!(ranges, vec![(256, 320)]);
+
+    let mut after_fields = Vec::new();
+    lows_v4::export_counters(&mut after_fields);
+    let skips_after = after_fields
+        .iter()
+        .find(|(k, _)| k == "lows_v4.publish_subblock_skips")
+        .map_or(0, |(_, v)| *v);
+    assert_eq!(skips_after - skips_before, 960);
+
+    lows_v4::TEST_ON.with(|c| c.set(None));
+    clear_clean_blocks();
+}
+
+#[test]
+fn mark_sweep_clean_sub_ttl_refreshes_half_aged_block() {
+    let blocks = CleanBlocks::new();
+    let t0 = 5_000u64;
+    blocks.mark_sweep_clean_sub_ttl(0, 64, t0, CLEAN_TTL_SUBBLOCK_MS);
+    assert!(blocks.is_range_clean_sub(0, 64, t0 + 100));
+
+    // At t0 + 150 (> 50% of 250 ms aged), marking sub-block 1 must start a fresh window
+    // instead of truncating sub-block 1 to t0 + 250.
+    blocks.mark_sweep_clean_sub_ttl(64, 128, t0 + 150, CLEAN_TTL_SUBBLOCK_MS);
+    assert!(blocks.is_range_clean_sub(64, 128, t0 + 350));
+    assert!(!blocks.is_range_clean_sub(0, 64, t0 + 350));
+    assert!(!blocks.is_range_clean_sub(64, 128, t0 + 150 + CLEAN_TTL_SUBBLOCK_MS));
+}

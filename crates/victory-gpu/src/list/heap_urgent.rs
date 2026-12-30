@@ -187,9 +187,15 @@ impl Batch {
             std::hint::spin_loop();
         }
         let began = std::time::Instant::now();
+        let bounded = crate::target::gpu_detile::lows_v4::enabled();
         let mut gate = self.gate.lock();
         while !self.finished.load(Ordering::Acquire) {
-            self.woken.wait(&mut gate);
+            if bounded {
+                // Bounded wake slice prevents lost-wakeup hangs under heavy contention.
+                self.woken.wait_for(&mut gate, crate::target::gpu_detile::lows_v4::PENDING_WAIT_SLICE);
+            } else {
+                self.woken.wait(&mut gate);
+            }
         }
         drop(gate);
         let us = began.elapsed().as_micros() as u64;
@@ -269,7 +275,9 @@ impl Urgent {
     /// Every slot queued before this call is stamped, or handed over, when it returns.
     #[inline]
     pub(super) fn flush<W: Work>(&self, help: bool, work: impl FnOnce() -> W) {
-        self.flush_with(help, victory_vulkan::xqueue_fast::enabled(), work);
+        let fast = victory_vulkan::xqueue_fast::enabled()
+            || crate::target::gpu_detile::lows_v4::enabled();
+        self.flush_with(help, fast, work);
     }
 
     #[inline]

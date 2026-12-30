@@ -27,6 +27,10 @@ const MAX_BLOCKS: usize = (1 << 21) / SKIP_BLOCK_SLOTS;
 /// Short safety TTL (ms) before a verified-clean block is re-swept to catch
 /// any unannounced guest descriptor writes (8x the 4 ms sweep interval).
 pub(super) const CLEAN_TTL_MS: u64 = 32;
+/// Extended sub-block clean TTL under `VICTORY_LOWS_V4=1` so verified-clean
+/// 64-slot sub-blocks survive between streaming bursts while still re-sweeping
+/// at least 4x per second.
+pub(super) const CLEAN_TTL_SUBBLOCK_MS: u64 = 250;
 
 static REGISTER_COUNTERS: Once = Once::new();
 static PUBLISH_CHUNKS: AtomicU64 = AtomicU64::new(0);
@@ -402,16 +406,24 @@ impl CleanBlocks {
     }
 
     /// Marks every full aligned 64-slot sub-block contained in `[lo, hi)` as clean
-    /// until `now_ms + CLEAN_TTL_MS` using a single CAS loop (`VICTORY_LOWS_V4=1`).
+    /// until `now_ms + ttl_ms` using a single CAS loop (`VICTORY_LOWS_V4=1`).
     #[inline]
-    pub(super) fn mark_sweep_clean_sub(&self, lo: usize, hi: usize, now_ms: u64) {
+    pub(super) fn mark_sweep_clean_sub_ttl(
+        &self,
+        lo: usize,
+        hi: usize,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) {
         if hi.saturating_sub(lo) < SUB_BLOCK_SLOTS || lo >= MAX_BLOCKS * SKIP_BLOCK_SLOTS {
             return;
         }
         let hi_clamped = hi.min(MAX_BLOCKS * SKIP_BLOCK_SLOTS);
         let b0 = lo / SKIP_BLOCK_SLOTS;
         let b1 = (hi_clamped - 1) / SKIP_BLOCK_SLOTS;
-        let expiry = now_ms.saturating_add(CLEAN_TTL_MS).max(1);
+        let ttl = ttl_ms.max(1);
+        let expiry = now_ms.saturating_add(ttl).max(1);
+        let half_exp = now_ms.saturating_add(ttl / 2);
         for b in b0..=b1 {
             let base = b * SKIP_BLOCK_SLOTS;
             let blo = lo.max(base) - base;
@@ -428,15 +440,71 @@ impl CleanBlocks {
             let mut cur = self.sub_state[b].load(Relaxed);
             loop {
                 let cur_exp = cur >> 16;
-                let base_mask = if cur_exp <= now_ms { 0 } else { cur & 0xFFFF };
-                let next_exp = if cur_exp <= now_ms { expiry } else { cur_exp };
-                let next = (next_exp << 16) | base_mask | add;
+                let cur_mask = cur & 0xFFFF;
+                // Reset expired masks; if adding new bits to a >50%-aged block,
+                // start a fresh window so new sub-blocks do not inherit a tiny TTL.
+                let fresh = cur_exp <= now_ms || ((add & !cur_mask) != 0 && cur_exp < half_exp);
+                let next = if fresh {
+                    (expiry << 16) | add
+                } else {
+                    (cur_exp << 16) | cur_mask | add
+                };
                 match self.sub_state[b].compare_exchange_weak(cur, next, Relaxed, Relaxed) {
                     Ok(_) => break,
                     Err(v) => cur = v,
                 }
             }
         }
+    }
+
+    /// Marks every full aligned 64-slot sub-block contained in `[lo, hi)` as clean
+    /// until `now_ms + CLEAN_TTL_MS` (`VICTORY_LOWS_V4=1`).
+    #[inline]
+    pub(super) fn mark_sweep_clean_sub(&self, lo: usize, hi: usize, now_ms: u64) {
+        self.mark_sweep_clean_sub_ttl(lo, hi, now_ms, CLEAN_TTL_MS);
+    }
+
+    /// Trims/splits `[lo, hi)` around clean 64-slot sub-blocks, appending only
+    /// non-clean sub-ranges to `out` and returning the exact number of skipped slots.
+    pub(super) fn filter_range_sub(
+        &self,
+        lo: usize,
+        hi: usize,
+        now_ms: u64,
+        out: &mut Vec<(usize, usize)>,
+    ) -> u64 {
+        if lo >= hi {
+            return 0;
+        }
+        if hi > MAX_BLOCKS * SKIP_BLOCK_SLOTS {
+            out.push((lo, hi));
+            return 0;
+        }
+        let mut skipped = 0u64;
+        let mut run_start: Option<usize> = None;
+        let mut pos = lo;
+        while pos < hi {
+            let next = ((pos / SUB_BLOCK_SLOTS) + 1)
+                .saturating_mul(SUB_BLOCK_SLOTS)
+                .min(hi);
+            let b = pos / SKIP_BLOCK_SLOTS;
+            let bit = 1u64 << ((pos % SKIP_BLOCK_SLOTS) / SUB_BLOCK_SLOTS);
+            let packed = self.sub_state[b].load(Relaxed);
+            let clean = (packed >> 16) > now_ms && (packed & bit) != 0;
+            if clean {
+                if let Some(rs) = run_start.take() {
+                    out.push((rs, pos));
+                }
+                skipped = skipped.saturating_add((next - pos) as u64);
+            } else if run_start.is_none() {
+                run_start = Some(pos);
+            }
+            pos = next;
+        }
+        if let Some(rs) = run_start {
+            out.push((rs, hi));
+        }
+        skipped
     }
 }
 
@@ -457,24 +525,28 @@ pub(super) fn note_dirty_indices(first: usize, end: usize) {
     CLEAN_BLOCKS.mark_dirty_indices(first, end);
 }
 
-/// Filters out background sweep ranges whose covering blocks are still verified
-/// clean at `now_ms`, counting skipped slots in `publish_detile_fast.scan_skipped`.
+/// Filters out background sweep ranges (or clean 64-slot sub-blocks under
+/// `VICTORY_LOWS_V4=1`) still verified clean at `now_ms`, counting skipped slots
+/// in `publish_detile_fast.scan_skipped` and `lows_v4.publish_subblock_skips`.
 pub(super) fn filter_sweep_ranges(ranges: &mut Vec<(usize, usize)>, now_ms: u64) {
     let sub = lows_v4::enabled();
     let mut skipped = 0u64;
-    ranges.retain(|&(lo, hi)| {
-        let clean = if sub {
-            CLEAN_BLOCKS.is_range_clean_sub(lo, hi, now_ms)
-        } else {
-            CLEAN_BLOCKS.is_range_clean(lo, hi, now_ms)
-        };
-        if clean {
-            skipped = skipped.saturating_add((hi - lo) as u64);
-            false
-        } else {
-            true
+    if sub {
+        let mut kept = Vec::with_capacity(ranges.len());
+        for &(lo, hi) in ranges.iter() {
+            skipped = skipped.saturating_add(CLEAN_BLOCKS.filter_range_sub(lo, hi, now_ms, &mut kept));
         }
-    });
+        *ranges = kept;
+    } else {
+        ranges.retain(|&(lo, hi)| {
+            if CLEAN_BLOCKS.is_range_clean(lo, hi, now_ms) {
+                skipped = skipped.saturating_add((hi - lo) as u64);
+                false
+            } else {
+                true
+            }
+        });
+    }
     if skipped != 0 {
         SCAN_SKIPPED.fetch_add(skipped, Relaxed);
         if sub {
@@ -483,12 +555,12 @@ pub(super) fn filter_sweep_ranges(ranges: &mut Vec<(usize, usize)>, now_ms: u64)
     }
 }
 
-/// Marks swept ranges that yielded zero jobs as clean until `now_ms + CLEAN_TTL_MS`.
+/// Marks swept ranges that yielded zero jobs as clean until `now_ms + TTL`.
 pub(super) fn mark_sweep_ranges_clean(ranges: &[(usize, usize)], now_ms: u64) {
     let sub = lows_v4::enabled();
     for &(lo, hi) in ranges {
         if sub {
-            CLEAN_BLOCKS.mark_sweep_clean_sub(lo, hi, now_ms);
+            CLEAN_BLOCKS.mark_sweep_clean_sub_ttl(lo, hi, now_ms, CLEAN_TTL_SUBBLOCK_MS);
         } else {
             CLEAN_BLOCKS.mark_sweep_clean(lo, hi, now_ms);
         }

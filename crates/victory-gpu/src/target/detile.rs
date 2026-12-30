@@ -275,7 +275,11 @@ pub(super) fn detile_placed_with_layout(
         }
         // SAFETY: caller verified `addr..addr+needed` lies in readable mappings.
         let raw = unsafe { std::slice::from_raw_parts(addr as *const u8, needed as usize) };
-        Some(victory_core::nt_copy::copy_from_wc_to_vec(raw))
+        if super::gpu_detile::lows_v4::enabled() {
+            Some(super::gpu_detile::lows_v4::copy_from_wc_parallel_to_vec(raw))
+        } else {
+            Some(victory_core::nt_copy::copy_from_wc_to_vec(raw))
+        }
     };
 
     let desc = texture.desc;
@@ -363,14 +367,15 @@ pub(super) fn detile_placed_with_layout(
     };
 
     let in_rayon = rayon::current_thread_index().is_some();
-    // Not from inside a rayon pool (`heap-scan-N`): its busy workers would run other
-    // stamp jobs while waiting for these (`victory_formats` `worth_splitting`).
-    let split = specs.len() > 1 && total_bytes >= 256 * 1024 && !in_rayon;
-    let detiled_all: Result<Vec<_>, _> = if split {
+    let v4 = super::gpu_detile::lows_v4::enabled();
+    // Under `VICTORY_LOWS_V4=1`, always route multi-slice heavy detiles through the
+    // bounded scoped fan-out (including `heap-publish`, avoiding both serial stalls
+    // and global rayon pool contention).
+    let detiled_all: Result<Vec<_>, _> = if v4 {
+        super::gpu_detile::lows_v4::run_detile_specs(&specs, total_bytes, in_rayon, detile_one)
+    } else if specs.len() > 1 && total_bytes >= 256 * 1024 && !in_rayon {
         use rayon::prelude::*;
         specs.par_iter().copied().map(detile_one).collect()
-    } else if super::gpu_detile::lows_v4::enabled() {
-        super::gpu_detile::lows_v4::run_detile_specs(&specs, total_bytes, in_rayon, detile_one)
     } else {
         specs.into_iter().map(detile_one).collect()
     };

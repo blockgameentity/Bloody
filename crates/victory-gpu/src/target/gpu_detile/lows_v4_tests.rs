@@ -30,6 +30,11 @@ fn counters_export_all_lows_v4_fields() {
         "lows_v4.detile_heavy_max_us",
         "lows_v4.detile_wc_buf_reuses",
         "lows_v4.detile_wc_bytes_reused",
+        "lows_v4.detile_wc_parallel_pulls",
+        "gpu_detile.fb_not_2d",
+        "gpu_detile.fb_not_compat",
+        "gpu_detile.fb_no_view_fmt",
+        "gpu_detile.viewless_route_ok",
         "lows_v4.source_fast_retries",
         "lows_v4.source_fast_retry_hits",
         "lows_v4.source_slow_imports_over_10ms",
@@ -187,4 +192,120 @@ fn test_override_is_thread_local_and_does_not_leak() {
     assert!(!enabled());
     TEST_ON.with(|c| c.set(None));
     assert_eq!(enabled(), before);
+}
+
+#[test]
+fn wc_pull_buf_avoids_doubling_drop_and_reuses_oversized_pool() {
+    let _serial = crate::test_serial::lock();
+    WC_PULL_BUF.with(|c| *c.borrow_mut() = Vec::new());
+    *OVERSIZED_WC_BUF.lock() = None;
+
+    // 9 MiB followed by 10 MiB used to double capacity to 18 MiB (> 16 MiB cap) and drop!
+    let a = vec![0x11u8; 9 << 20];
+    let b = vec![0x22u8; 10 << 20];
+    with_wc_pull_buf(&a, |s| assert_eq!(s.len(), a.len()));
+    let cap_a = WC_PULL_BUF.with(|c| c.borrow().capacity());
+    assert!(cap_a >= a.len() && cap_a <= MAX_WC_BUF_BYTES, "cap_a={cap_a}");
+
+    with_wc_pull_buf(&b, |s| {
+        assert_eq!(s.len(), b.len());
+        assert_eq!(s[0], 0x22);
+        assert_eq!(s[s.len() - 1], 0x22);
+    });
+    let cap_b = WC_PULL_BUF.with(|c| c.borrow().capacity());
+    assert!(cap_b >= b.len() && cap_b <= MAX_WC_BUF_BYTES, "cap_b={cap_b}");
+
+    // Smaller pull reuses the 10 MiB buffer and increments reuse counters.
+    let c_buf = vec![0x33u8; 4 << 20];
+    let reuses_before = DETILE_WC_BUF_REUSES.load(Ordering::Relaxed);
+    let bytes_before = DETILE_WC_BYTES_REUSED.load(Ordering::Relaxed);
+    with_wc_pull_buf(&c_buf, |s| assert_eq!(s[0], 0x33));
+    assert_eq!(DETILE_WC_BUF_REUSES.load(Ordering::Relaxed), reuses_before + 1);
+    assert_eq!(
+        DETILE_WC_BYTES_REUSED.load(Ordering::Relaxed) - bytes_before,
+        c_buf.len() as u64
+    );
+
+    // Oversized (20 MiB > 16 MiB TLS cap) uses the single shared oversized slot and reuses it.
+    let big = vec![0x44u8; 20 << 20];
+    let p1 = with_wc_pull_buf(&big, |s| {
+        assert_eq!(s.len(), big.len());
+        assert_eq!(s[0], 0x44);
+        assert_eq!(s[s.len() - 1], 0x44);
+        s.as_ptr() as usize
+    });
+    let ov_reuses_before = DETILE_WC_BUF_REUSES.load(Ordering::Relaxed);
+    let p2 = with_wc_pull_buf(&big, |s| s.as_ptr() as usize);
+    assert_eq!(p1, p2, "second oversized pull must reuse shared buffer");
+    assert_eq!(DETILE_WC_BUF_REUSES.load(Ordering::Relaxed), ov_reuses_before + 1);
+    WC_PULL_BUF.with(|c| assert!(c.borrow().capacity() <= MAX_WC_BUF_BYTES));
+    *OVERSIZED_WC_BUF.lock() = None;
+}
+
+#[test]
+fn copy_from_wc_parallel_matches_bytes_and_handles_unaligned_tails() {
+    let _serial = crate::test_serial::lock();
+    let len = (6 << 20) + 1234;
+    let src: Vec<u8> = (0..len).map(|i: usize| (i.wrapping_mul(37) ^ (i >> 9) ^ 0xA7) as u8).collect();
+    let mut dst = vec![0u8; len];
+    let pulls_before = DETILE_WC_PARALLEL_PULLS.load(Ordering::Relaxed);
+    copy_from_wc_parallel(&mut dst, &src);
+    assert_eq!(dst, src);
+    assert!(
+        DETILE_WC_PARALLEL_PULLS.load(Ordering::Relaxed) > pulls_before,
+        "expected >= 2 MiB WC pull to fan out"
+    );
+}
+
+#[test]
+fn non_rayon_thread_fans_out_heavy_multi_slice_detile() {
+    let _serial = crate::test_serial::lock();
+    let runs_before = DETILE_FANOUT_RUNS.load(Ordering::Relaxed);
+    let slices_before = DETILE_FANOUT_SLICES.load(Ordering::Relaxed);
+    let (out, elapsed_ms) = std::thread::Builder::new()
+        .name("fake-heap-publish".into())
+        .spawn(|| {
+            assert!(rayon::current_thread_index().is_none());
+            let specs: Vec<u32> = (0..8).collect();
+            let t0 = Instant::now();
+            let res = run_detile_specs(&specs, HEAVY_DETILE_BYTES * 2, false, |x| {
+                std::thread::sleep(Duration::from_millis(6));
+                Ok::<_, ()>(x * 11 + 3)
+            })
+            .unwrap();
+            (res, t0.elapsed().as_secs_f64() * 1000.0)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(out, (0..8u32).map(|x| x * 11 + 3).collect::<Vec<_>>());
+    assert!(DETILE_FANOUT_RUNS.load(Ordering::Relaxed) > runs_before);
+    assert!(DETILE_FANOUT_SLICES.load(Ordering::Relaxed) >= slices_before + 8);
+    assert!(
+        elapsed_ms < 36.0,
+        "non-rayon 8x6ms fanout should beat 48ms serial, got {elapsed_ms:.1} ms"
+    );
+}
+
+#[test]
+fn can_view_without_block_flag_accepts_only_vuid_safe_images() {
+    use ash::vk;
+    let mut d = victory_vulkan::image::Description::sampled_2d(vk::Format::R32_UINT, 64, 64);
+    // No STORAGE usage -> must reject.
+    d.usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+    assert!(!can_view_without_block_flag_with(&d, vk::Format::R32_UINT, |_| true));
+
+    // Same-format STORAGE -> legal without MUTABLE_FORMAT or block_view_compatible.
+    d.usage |= vk::ImageUsageFlags::STORAGE;
+    assert!(can_view_without_block_flag_with(&d, vk::Format::R32_UINT, |_| false));
+
+    // Different format without MUTABLE_FORMAT -> must reject (avoid VUID).
+    d.format = vk::Format::R8G8B8A8_UNORM;
+    d.mutable_format = false;
+    assert!(!can_view_without_block_flag_with(&d, vk::Format::R32_UINT, |_| true));
+
+    // Different compatible format with MUTABLE_FORMAT + STORAGE_IMAGE support -> safe.
+    d.mutable_format = true;
+    assert!(can_view_without_block_flag_with(&d, vk::Format::R32_UINT, |_| true));
+    assert!(!can_view_without_block_flag_with(&d, vk::Format::R32_UINT, |_| false));
 }

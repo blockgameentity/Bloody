@@ -38,11 +38,15 @@ pub(crate) const PUBLISH_YIELD_CHUNK_US: u64 = 1_000;
 
 /// Heavy CPU detile thresholds and concurrency bounds.
 pub(crate) const HEAVY_DETILE_BYTES: usize = 512 * 1024;
+/// Minimum WC pull size to parallelize AVX2 `MOVNTDQA` streaming loads across scoped threads.
+pub(crate) const PARALLEL_WC_BYTES: usize = 2 << 20;
 pub(crate) const MAX_FANOUT_PERMITS: usize = 2;
 pub(crate) const MAX_FANOUT_THREADS: usize = 4;
 pub(crate) const MAX_HEAVY_DETILES: usize = 4;
 /// Upper bound on per-thread retained WC pull scratch buffer (16 MiB).
 pub(crate) const MAX_WC_BUF_BYTES: usize = 16 << 20;
+/// Upper bound on the single shared oversized WC pull buffer (64 MiB).
+pub(crate) const MAX_OVERSIZED_WC_BUF_BYTES: usize = 64 << 20;
 
 /// Bounded fast-source seqlock retries when `vram_tiles::generation()` is odd or changes.
 pub(crate) const FAST_SOURCE_MAX_RETRIES: usize = 4;
@@ -57,6 +61,7 @@ static DETILE_HEAVY_WAITS: AtomicU64 = AtomicU64::new(0);
 static DETILE_HEAVY_MAX_US: AtomicU64 = AtomicU64::new(0);
 static DETILE_WC_BUF_REUSES: AtomicU64 = AtomicU64::new(0);
 static DETILE_WC_BYTES_REUSED: AtomicU64 = AtomicU64::new(0);
+static DETILE_WC_PARALLEL_PULLS: AtomicU64 = AtomicU64::new(0);
 static SOURCE_FAST_RETRIES: AtomicU64 = AtomicU64::new(0);
 static SOURCE_FAST_RETRY_HITS: AtomicU64 = AtomicU64::new(0);
 static SOURCE_SLOW_IMPORTS_OVER_10MS: AtomicU64 = AtomicU64::new(0);
@@ -127,6 +132,8 @@ pub(crate) fn export_counters(out: &mut Vec<(String, u64)>) {
     push(out, "detile_heavy_max_us", &DETILE_HEAVY_MAX_US);
     push(out, "detile_wc_buf_reuses", &DETILE_WC_BUF_REUSES);
     push(out, "detile_wc_bytes_reused", &DETILE_WC_BYTES_REUSED);
+    push(out, "detile_wc_parallel_pulls", &DETILE_WC_PARALLEL_PULLS);
+    super::export_fallback_counters(out);
     push(out, "source_fast_retries", &SOURCE_FAST_RETRIES);
     push(out, "source_fast_retry_hits", &SOURCE_FAST_RETRY_HITS);
     push(out, "source_slow_imports_over_10ms", &SOURCE_SLOW_IMPORTS_OVER_10MS);
@@ -219,35 +226,131 @@ thread_local! {
     static WC_PULL_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Single process-wide reusable buffer for oversized (`16..=64 MiB`) WC pulls so
+/// 4K/uncompressed textures avoid repeated `mmap`/`munmap` churn without inflating TLS.
+static OVERSIZED_WC_BUF: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct SendPtr(*mut u8);
+// SAFETY: callers partition output into strictly disjoint byte ranges across threads.
+unsafe impl Send for SendPtr {}
+#[derive(Clone, Copy)]
+struct SendConstPtr(*const u8);
+// SAFETY: source buffer outlives scoped threads and is read-only.
+unsafe impl Send for SendConstPtr {}
+
+/// Parallel AVX2 `MOVNTDQA` streaming copy for `len >= PARALLEL_WC_BYTES`.
+///
+/// # Safety
+/// `dst` and `src` must be valid for `len` bytes and non-overlapping.
+unsafe fn copy_from_wc_parallel_raw(dst: *mut u8, src: *const u8, len: usize) {
+    let serial = || unsafe { victory_core::nt_copy::copy_from_wc_raw(dst, src, len) };
+    if len < PARALLEL_WC_BYTES { return serial(); }
+    let Some(_permit) = FanoutPermit::try_acquire() else { return serial(); };
+    let threads = (len / PARALLEL_WC_BYTES).clamp(2, MAX_FANOUT_THREADS);
+    let chunk = (len.div_ceil(threads) + 4095) & !4095;
+    if chunk >= len { return serial(); }
+    DETILE_WC_PARALLEL_PULLS.fetch_add(1, Ordering::Relaxed);
+    let (base_d, base_s) = (SendPtr(dst), SendConstPtr(src));
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+        let mut off = chunk;
+        while off < len {
+            let n = (len - off).min(chunk);
+            let (dp, sp) = (base_d, base_s);
+            handles.push(scope.spawn(move || {
+                let (d, s) = (dp, sp);
+                // SAFETY: disjoint `[off..off+n)` slice within caller-guaranteed bounds.
+                unsafe { victory_core::nt_copy::copy_from_wc_raw(d.0.add(off), s.0.add(off), n) };
+            }));
+            off += n;
+        }
+        // SAFETY: disjoint `[0..len.min(chunk))` slice within caller-guaranteed bounds.
+        unsafe { victory_core::nt_copy::copy_from_wc_raw(base_d.0, base_s.0, len.min(chunk)) };
+        for h in handles { let _ = h.join(); }
+    });
+}
+
+/// Copies `src` into `dst` (same length), fanning out AVX2 `MOVNTDQA` streaming
+/// loads across up to `MAX_FANOUT_THREADS` scoped OS threads when `src.len() >= PARALLEL_WC_BYTES`
+/// and a fan-out permit is available.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn copy_from_wc_parallel(dst: &mut [u8], src: &[u8]) {
+    assert_eq!(dst.len(), src.len(), "copy_from_wc_parallel length mismatch");
+    // SAFETY: `dst` and `src` are disjoint valid slices of identical length.
+    unsafe { copy_from_wc_parallel_raw(dst.as_mut_ptr(), src.as_ptr(), src.len()) };
+}
+
+/// Parallel streaming pull from WC/UC memory into a newly allocated cached `Vec<u8>`
+/// without zero-initializing the output buffer first.
+pub(crate) fn copy_from_wc_parallel_to_vec(src: &[u8]) -> Vec<u8> {
+    if src.len() < PARALLEL_WC_BYTES {
+        return victory_core::nt_copy::copy_from_wc_to_vec(src);
+    }
+    let mut out = Vec::with_capacity(src.len());
+    // SAFETY: `out` has capacity >= `src.len()`, and `copy_from_wc_parallel_raw`
+    // writes every byte in `0..src.len()` before `set_len`.
+    unsafe {
+        copy_from_wc_parallel_raw(out.as_mut_ptr(), src.as_ptr(), src.len());
+        out.set_len(src.len());
+    }
+    out
+}
+
+#[inline]
+fn fill_wc_buf(buf: &mut Vec<u8>, raw: &[u8]) -> bool {
+    let reused = buf.capacity() >= raw.len() && !raw.is_empty();
+    buf.clear();
+    if buf.capacity() < raw.len() {
+        // `len` is 0 after `clear()`, so `reserve_exact(raw.len())` avoids both
+        // under-reserving and Vec's 2x doubling past the retention cap.
+        buf.reserve_exact(raw.len());
+    }
+    // SAFETY: `buf.capacity() >= raw.len()` and `copy_from_wc_parallel_raw`
+    // initializes every byte in `0..raw.len()` before `set_len`.
+    unsafe {
+        copy_from_wc_parallel_raw(buf.as_mut_ptr(), raw.as_ptr(), raw.len());
+        buf.set_len(raw.len());
+    }
+    if reused {
+        DETILE_WC_BUF_REUSES.fetch_add(1, Ordering::Relaxed);
+        DETILE_WC_BYTES_REUSED.fetch_add(raw.len() as u64, Ordering::Relaxed);
+    }
+    reused
+}
+
 /// Copies `raw` from WC/UC memory into a reusable thread-local buffer (capped at
-/// `MAX_WC_BUF_BYTES` retention on return) and passes the cached slice to `f`.
-/// Falls back to a transient `Vec<u8>` if the buffer is re-entered or `raw` exceeds the cap.
+/// `MAX_WC_BUF_BYTES` retention per thread) — or the single shared oversized buffer
+/// for `16..=64 MiB` pulls — and passes the cached slice to `f`.
 pub(crate) fn with_wc_pull_buf<R>(raw: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     if raw.len() > MAX_WC_BUF_BYTES {
-        let tmp = victory_core::nt_copy::copy_from_wc_to_vec(raw);
+        if raw.len() <= MAX_OVERSIZED_WC_BUF_BYTES
+            && let Some(mut slot) = OVERSIZED_WC_BUF.try_lock()
+        {
+            let mut buf = slot.take().unwrap_or_default();
+            drop(slot);
+            fill_wc_buf(&mut buf, raw);
+            let out = f(&buf);
+            buf.clear();
+            if buf.capacity() <= MAX_OVERSIZED_WC_BUF_BYTES {
+                let mut slot = OVERSIZED_WC_BUF.lock();
+                if slot.as_ref().is_none_or(|cur| cur.capacity() < buf.capacity()) {
+                    *slot = Some(buf);
+                }
+            }
+            return out;
+        }
+        let tmp = copy_from_wc_parallel_to_vec(raw);
         return f(&tmp);
     }
     let taken = WC_PULL_BUF.with(|cell| {
         cell.try_borrow_mut().ok().map(|mut g| std::mem::take(&mut *g))
     });
     let Some(mut buf) = taken else {
-        let tmp = victory_core::nt_copy::copy_from_wc_to_vec(raw);
+        let tmp = copy_from_wc_parallel_to_vec(raw);
         return f(&tmp);
     };
-    let reused = buf.capacity() >= raw.len() && !raw.is_empty();
-    buf.clear();
-    if buf.capacity() < raw.len() {
-        buf.reserve(raw.len() - buf.capacity());
-    }
-    // SAFETY: `buf.capacity() >= raw.len()` and `copy_from_wc` initializes every byte of `0..raw.len()`.
-    unsafe {
-        buf.set_len(raw.len());
-    }
-    victory_core::nt_copy::copy_from_wc(&mut buf, raw);
-    if reused {
-        DETILE_WC_BUF_REUSES.fetch_add(1, Ordering::Relaxed);
-        DETILE_WC_BYTES_REUSED.fetch_add(raw.len() as u64, Ordering::Relaxed);
-    }
+    fill_wc_buf(&mut buf, raw);
     let out = f(&buf);
     buf.clear();
     if buf.capacity() <= MAX_WC_BUF_BYTES {
@@ -331,14 +434,15 @@ pub(crate) fn heavy_active_for_test() -> usize {
 }
 
 /// Runs `f` over `specs`, preserving exact output order.
-/// When `in_rayon && specs.len() > 1 && total_bytes >= HEAVY_DETILE_BYTES`, acquires
-/// a bounded heavy-detile permit (preventing 8-way DRAM/LLC thrash) and, if a
-/// fan-out permit is available, fans out slices across up to `MAX_FANOUT_THREADS`
-/// scoped OS threads (no rayon re-entrancy, zero deadlock risk).
+/// When `specs.len() > 1 && total_bytes >= HEAVY_DETILE_BYTES`, acquires a bounded
+/// heavy-detile permit (preventing 8-way DRAM/LLC thrash) and, if a fan-out permit
+/// is available, fans out slices across up to `MAX_FANOUT_THREADS` scoped OS threads
+/// (works both inside rayon and on plain threads like `heap-publish`, with zero
+/// rayon re-entrancy or deadlock risk).
 pub(crate) fn run_detile_specs<S, R, E>(
     specs: &[S],
     total_bytes: usize,
-    in_rayon: bool,
+    _in_rayon: bool,
     f: impl Fn(S) -> Result<R, E> + Sync,
 ) -> Result<Vec<R>, E>
 where
@@ -346,7 +450,7 @@ where
     R: Send,
     E: Send,
 {
-    if specs.len() <= 1 || total_bytes < HEAVY_DETILE_BYTES || !in_rayon {
+    if specs.len() <= 1 || total_bytes < HEAVY_DETILE_BYTES {
         return specs.iter().copied().map(f).collect();
     }
     let began = Instant::now();
@@ -437,6 +541,39 @@ where
         }
     }
     Ok(out)
+}
+
+/// Returns `true` when an image without `block_view_compatible` can still be
+/// safely written by the GPU detile storage-view fallback without VUID errors
+/// (same-format `STORAGE` image, or mutable + compatible `STORAGE_IMAGE` format).
+#[inline]
+pub(super) fn can_view_without_block_flag(
+    device: &victory_vulkan::device::Device,
+    d: &victory_vulkan::image::Description,
+    view_format: ash::vk::Format,
+) -> bool {
+    can_view_without_block_flag_with(d, view_format, |vf| {
+        device
+            .optimal_format_features(vf)
+            .contains(ash::vk::FormatFeatureFlags2::STORAGE_IMAGE)
+    })
+}
+
+#[inline]
+pub(super) fn can_view_without_block_flag_with(
+    d: &victory_vulkan::image::Description,
+    view_format: ash::vk::Format,
+    supports_storage: impl FnOnce(ash::vk::Format) -> bool,
+) -> bool {
+    if !d.usage.contains(ash::vk::ImageUsageFlags::STORAGE) {
+        return false;
+    }
+    if view_format == d.format {
+        return true;
+    }
+    d.mutable_format
+        && victory_vulkan::format::view_format_compatible(d.format, view_format)
+        && supports_storage(view_format)
 }
 
 #[cfg(test)]

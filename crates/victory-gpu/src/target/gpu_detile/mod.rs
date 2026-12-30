@@ -217,6 +217,36 @@ pub(crate) fn try_detile_gpu_in(
     try_detile_layout(device, image, addr, &super::detile::TextureLayout::new(desc), base, mip_shift, in_place)
 }
 
+static DONE: AtomicU64 = AtomicU64::new(0);
+static SCATTERED_DONE: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_NO_VIEW: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_NOT_2D: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_NOT_COMPAT: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_NO_VIEW_FMT: AtomicU64 = AtomicU64::new(0);
+static VIEWLESS_ROUTE_OK: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_NO_LAYOUT: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_UNCOVERED: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_PARAMS: AtomicU64 = AtomicU64::new(0);
+
+/// Exports granular `gpu_detile.*` fallback counters under `lows_v4`.
+pub(super) fn export_fallback_counters(out: &mut Vec<(String, u64)>) {
+    for (name, v) in [
+        ("done", &DONE),
+        ("failed", &FAILED),
+        ("fb_no_view", &FALLBACK_NO_VIEW),
+        ("fb_not_2d", &FALLBACK_NOT_2D),
+        ("fb_not_compat", &FALLBACK_NOT_COMPAT),
+        ("fb_no_view_fmt", &FALLBACK_NO_VIEW_FMT),
+        ("viewless_route_ok", &VIEWLESS_ROUTE_OK),
+        ("fb_no_layout", &FALLBACK_NO_LAYOUT),
+        ("fb_uncovered", &FALLBACK_UNCOVERED),
+        ("fb_params", &FALLBACK_PARAMS),
+    ] {
+        out.push((format!("gpu_detile.{name}"), v.load(Relaxed)));
+    }
+}
+
 pub(super) fn try_detile_layout(
     device: &victory_vulkan::device::Device,
     image: &victory_vulkan::image::Image,
@@ -226,29 +256,33 @@ pub(super) fn try_detile_layout(
     mip_shift: u32,
     in_place: bool,
 ) -> bool {
-    static DONE: AtomicU64 = AtomicU64::new(0);
-    static SCATTERED_DONE: AtomicU64 = AtomicU64::new(0);
-    static FAILED: AtomicU64 = AtomicU64::new(0);
-    static FALLBACK_NO_VIEW: AtomicU64 = AtomicU64::new(0);
-    static FALLBACK_NO_LAYOUT: AtomicU64 = AtomicU64::new(0);
-    static FALLBACK_UNCOVERED: AtomicU64 = AtomicU64::new(0);
-    static FALLBACK_PARAMS: AtomicU64 = AtomicU64::new(0);
-
     if !enabled() {
         return false;
     }
     let _gpu_detile = crate::counters::time(crate::counters::Stage::GpuDetile);
     let d = image.description();
-    if !d.is_2d() || !d.block_view_compatible {
+    if !d.is_2d() {
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
+        FALLBACK_NOT_2D.fetch_add(1, Relaxed);
         return false;
     }
     let Some(view_format) = victory_vulkan::image::detile_view_format(d.format) else {
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
+        FALLBACK_NO_VIEW_FMT.fetch_add(1, Relaxed);
         return false;
     };
     let Some(expected_elem) = victory_vulkan::image::detile_view_bytes(view_format) else {
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
+        FALLBACK_NO_VIEW_FMT.fetch_add(1, Relaxed);
+        return false;
+    };
+    let routed_viewless = if d.block_view_compatible {
+        false
+    } else if lows_v4::enabled() && lows_v4::can_view_without_block_flag(device, &d, view_format) {
+        true
+    } else {
+        FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
+        FALLBACK_NOT_COMPAT.fetch_add(1, Relaxed);
         return false;
     };
     let Some(texture) = texture.get() else {
@@ -412,6 +446,9 @@ pub(super) fn try_detile_layout(
     match ran {
         Ok(()) => {
             let n = DONE.fetch_add(1, Relaxed) + 1;
+            if routed_viewless {
+                VIEWLESS_ROUTE_OK.fetch_add(1, Relaxed);
+            }
             let scat = if scattered {
                 SCATTERED_DONE.fetch_add(1, Relaxed) + 1
             } else {
