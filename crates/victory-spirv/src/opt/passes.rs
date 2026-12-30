@@ -9,7 +9,10 @@ use crate::enums::StorageClass;
 use crate::ops::Op;
 
 use super::Meta;
-use super::info::{Inst, OpInfo, for_each_id_pos, rewrite_id_operands};
+use super::info::{
+    Inst, InstSoa, OpInfo, count_fn_blocks_v12, for_each_id_pos, remap_surviving_v12,
+    rewrite_id_operands, seed_zero_dce_v12,
+};
 use super::cse::{CseKey, cse_candidate};
 use super::liveness::{LivenessScratch, dead_stores};
 
@@ -127,14 +130,10 @@ pub(super) fn compute_fn_external_effects(
 
 /// Pass 1: Copy / algebraic forwarding, intra-block simple `Function`-var
 /// forwarding & overwritten-store elimination, then full operand rewrite.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pass_forward_and_fold(
-    meta: &Meta,
-    insts: &[Inst],
-    infos: &[OpInfo],
-    simple_var: &[bool],
-    fn_external: &[bool],
-    func_buf: &mut [u32],
-    dead: &mut [bool],
+    meta: &Meta, insts: &[Inst], infos: &[OpInfo], soa: Option<&InstSoa>,
+    simple_var: &[bool], fn_external: &[bool], func_buf: &mut [u32], dead: &mut [bool],
 ) {
     let mut alias = vec![0u32; meta.bound];
     let mut bitcast_src = vec![0u32; meta.bound];
@@ -146,15 +145,17 @@ pub(super) fn pass_forward_and_fold(
     let mut bb_bitcast: FxHashMap<(u32, u32), u32> = FxHashMap::default();
     let mut bb_cse: FxHashMap<CseKey, u32> = FxHashMap::default();
     let mut fn_blocks = vec![0u32; meta.bound];
-    let mut scan_fn = 0usize;
-    for &inst in insts {
-        let op = u32::from(inst.op);
-        if op == Op::Function as u32 {
-            scan_fn = inst.ops(func_buf).get(1).copied().unwrap_or(0) as usize;
-        } else if op == Op::FunctionEnd as u32 {
-            scan_fn = 0;
-        } else if op == Op::Label as u32 && scan_fn < meta.bound {
-            fn_blocks[scan_fn] += 1;
+    if !count_fn_blocks_v12(func_buf, soa, &mut fn_blocks) {
+        let mut scan_fn = 0usize;
+        for &inst in insts {
+            let op = u32::from(inst.op);
+            if op == Op::Function as u32 {
+                scan_fn = inst.ops(func_buf).get(1).copied().unwrap_or(0) as usize;
+            } else if op == Op::FunctionEnd as u32 {
+                scan_fn = 0;
+            } else if op == Op::Label as u32 && scan_fn < meta.bound {
+                fn_blocks[scan_fn] += 1;
+            }
         }
     }
     let mut cur_ext = false;
@@ -313,6 +314,9 @@ pub(super) fn pass_forward_and_fold(
     }
 
     // Rewrite every surviving instruction's ID operands (including OpPhi back-edges).
+    if remap_surviving_v12(meta, insts, infos, soa, dead, &mut alias, func_buf, resolve) {
+        return;
+    }
     for (i, (&inst, &info)) in insts.iter().zip(infos).enumerate() {
         if dead[i] {
             continue;
@@ -386,7 +390,9 @@ pub(super) fn pass_dce_and_prune(
     }
 
     let mut worklist = Vec::new();
-    let seeded_blood = if meta.bound >= 256 && victory_blood::spirv_opt_v10::enabled() {
+    let seeded_blood = seed_zero_dce_v12(
+        meta, insts, infos, func_buf, dead, &use_count, &def_inst, &mut worklist,
+    ) || if meta.bound >= 256 && victory_blood::spirv_opt_v10::enabled() {
         let mut zeros = vec![0u32; meta.bound];
         if let Some(nz) = victory_blood::spirv_opt_v10::u32_collect_zero(&use_count, &mut zeros) {
             for &id in &zeros[..nz] {
@@ -435,15 +441,8 @@ pub(super) fn pass_dce_and_prune(
     let mut dead_store_list = Vec::new();
     for _ in 0..4 {
         dead_stores(
-            meta,
-            insts,
-            infos,
-            simple_var,
-            &inst_in_ext_fn,
-            func_buf,
-            dead,
-            &mut lv_scratch,
-            &mut dead_store_list,
+            meta, insts, infos, simple_var, &inst_in_ext_fn, func_buf, dead,
+            &mut lv_scratch, &mut dead_store_list,
         );
         if dead_store_list.is_empty() {
             break;
@@ -452,28 +451,13 @@ pub(super) fn pass_dce_and_prune(
             dead[i] = true;
             let ops = insts[i].ops(func_buf);
             dec_operands(
-                meta,
-                insts,
-                infos,
-                func_buf,
-                &def_inst,
-                infos[i],
-                ops,
-                &mut use_count,
-                dead,
-                &mut worklist,
+                meta, insts, infos, func_buf, &def_inst, infos[i], ops,
+                &mut use_count, dead, &mut worklist,
             );
         }
         drain_dce(
-            meta,
-            insts,
-            infos,
-            func_buf,
-            &def_inst,
-            &mut use_count,
-            &mut load_count,
-            dead,
-            &mut worklist,
+            meta, insts, infos, func_buf, &def_inst, &mut use_count,
+            &mut load_count, dead, &mut worklist,
         );
     }
 

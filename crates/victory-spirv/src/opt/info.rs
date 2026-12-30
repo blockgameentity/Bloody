@@ -453,3 +453,135 @@ pub(super) fn visit_memory_access_ids(
     }
     Some(at)
 }
+
+const OP_KIND_LUT_LEN: usize = 6144;
+
+/// Static `OperandKind` encoding table matching `victory_blood::spirv_opt_v12::OPK_*`.
+pub(super) fn op_kind_lut() -> &'static [u8; OP_KIND_LUT_LEN] {
+    use victory_blood::spirv_opt_v12 as v12;
+    static LUT: std::sync::LazyLock<Box<[u8; OP_KIND_LUT_LEN]>> = std::sync::LazyLock::new(|| {
+        let mut t = Box::new([v12::OPK_SPECIAL; OP_KIND_LUT_LEN]);
+        for (op, slot) in t.iter_mut().enumerate() {
+            let Some(info) = op_info(op as u16) else { continue };
+            *slot = match info.operands {
+                OperandKind::NoIds => v12::OPK_NO_IDS,
+                OperandKind::AllIdsFrom(0) => v12::OPK_ALL_FROM_0,
+                OperandKind::AllIdsFrom(2) => v12::OPK_ALL_FROM_2,
+                OperandKind::IdRange(0, 1) => v12::OPK_RANGE_0_1,
+                OperandKind::IdRange(0, 2) => v12::OPK_RANGE_0_2,
+                OperandKind::IdRange(0, 3) => v12::OPK_RANGE_0_3,
+                OperandKind::IdRange(2, 3) => v12::OPK_RANGE_2_3,
+                OperandKind::IdRange(2, 4) => v12::OPK_RANGE_2_4,
+                OperandKind::GroupOpWithLit | OperandKind::ExtInst => v12::OPK_GROUP_OR_EXT,
+                OperandKind::Function | OperandKind::Variable => v12::OPK_FN_OR_VAR,
+                OperandKind::Load => v12::OPK_LOAD,
+                OperandKind::Store => v12::OPK_STORE,
+                OperandKind::ImageWithMask(2, 4) => v12::OPK_IMG_2_4,
+                OperandKind::ImageWithMask(2, 5) => v12::OPK_IMG_2_5,
+                OperandKind::ImageWithMask(0, 3) => v12::OPK_IMG_0_3,
+                _ => v12::OPK_SPECIAL,
+            };
+        }
+        t
+    });
+    &LUT
+}
+
+/// Shared SoA view of `Section::Function` instructions for `spirv_opt_v12` AVX2 kernels.
+pub(super) struct InstSoa {
+    pub off: Vec<u32>,
+    pub words: Vec<u16>,
+    pub op: Vec<u16>,
+}
+
+impl InstSoa {
+    pub(super) fn from_insts(insts: &[Inst]) -> Option<Self> {
+        if insts.len() < 256 || !victory_blood::spirv_opt_v12::enabled() {
+            return None;
+        }
+        let mut off = Vec::with_capacity(insts.len());
+        let mut words = Vec::with_capacity(insts.len());
+        let mut op = Vec::with_capacity(insts.len());
+        for &inst in insts {
+            off.push(inst.offset);
+            words.push(inst.words);
+            op.push(inst.op);
+        }
+        Some(Self { off, words, op })
+    }
+}
+
+/// `v12::alias_flatten` + `v12::id_remap_insts` fast path; returns `false` to fall back to Rust.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn remap_surviving_v12(
+    meta: &super::Meta,
+    insts: &[Inst],
+    infos: &[OpInfo],
+    soa: Option<&InstSoa>,
+    dead: &[bool],
+    alias: &mut [u32],
+    func_buf: &mut [u32],
+    resolve: fn(&mut [u32], u32) -> u32,
+) -> bool {
+    let Some(s) = soa else { return false };
+    let _ = victory_blood::spirv_opt_v12::alias_flatten(alias);
+    // SAFETY: `bool` has size 1, align 1, and only bit patterns 0/1.
+    let dead_u8 = unsafe { std::slice::from_raw_parts(dead.as_ptr().cast::<u8>(), dead.len()) };
+    let mut special = vec![0u32; (insts.len() / 16).max(64)];
+    let Some(n_sp) = victory_blood::spirv_opt_v12::id_remap_insts(
+        func_buf, &s.off, &s.words, &s.op, op_kind_lut(), dead_u8, alias, &mut special,
+    ) else {
+        return false;
+    };
+    for &idx in &special[..n_sp] {
+        let i = idx as usize;
+        let ops = insts[i].ops_mut(func_buf);
+        rewrite_id_operands(infos[i], ops, &meta.res_type, &meta.int_width, |cur| {
+            if (cur as usize) < meta.bound && alias[cur as usize] != 0 {
+                resolve(alias, cur)
+            } else {
+                cur
+            }
+        });
+    }
+    true
+}
+
+/// `v12::dce_seed_zero` fast path (eliminates intermediate `zeros` buffer); `false` falls back.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seed_zero_dce_v12(
+    meta: &super::Meta,
+    insts: &[Inst],
+    infos: &[OpInfo],
+    func_buf: &[u32],
+    dead: &[bool],
+    use_count: &[u32],
+    def_inst: &[u32],
+    worklist: &mut Vec<usize>,
+) -> bool {
+    if meta.bound < 256 || !victory_blood::spirv_opt_v12::enabled() {
+        return false;
+    }
+    // SAFETY: `bool` has size 1, align 1, and only bit patterns 0/1.
+    let dead_u8 = unsafe { std::slice::from_raw_parts(dead.as_ptr().cast::<u8>(), dead.len()) };
+    let pure_flag: Vec<u8> = insts.iter().zip(infos)
+        .map(|(&inst, &info)| u8::from(meta.is_pure_inst(inst, info, func_buf))).collect();
+    let mut out = vec![0u32; insts.len().min(meta.bound)];
+    let Some(n) = victory_blood::spirv_opt_v12::dce_seed_zero(
+        use_count, def_inst, dead_u8, &pure_flag, &mut out,
+    ) else {
+        return false;
+    };
+    worklist.extend(out[..n].iter().map(|&d| d as usize));
+    true
+}
+
+/// `v12::count_fn_blocks` fast path; returns `false` to fall back to Rust.
+pub(super) fn count_fn_blocks_v12(
+    func_buf: &[u32],
+    soa: Option<&InstSoa>,
+    fn_blocks: &mut [u32],
+) -> bool {
+    let Some(s) = soa else { return false };
+    victory_blood::spirv_opt_v12::count_fn_blocks(func_buf, &s.off, &s.op, fn_blocks).is_some()
+}

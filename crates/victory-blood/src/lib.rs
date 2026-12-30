@@ -93,6 +93,7 @@ pub mod audio_dsp_v2;
 pub mod taint_fast_v2;
 pub mod dxr_fast_v2;
 pub mod heap_scan_v3;
+pub mod spirv_opt_v12;
 
 pub use tile_fast::tile_fast;
 

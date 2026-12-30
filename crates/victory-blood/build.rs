@@ -105,6 +105,7 @@ const KERNEL_FILES: &[&str] = &[
     "taint_fast_v2.blood",
     "dxr_fast_v2.blood",
     "heap_scan_v3.blood",
+    "spirv_opt_v12.blood",
 ];
 
 fn main() {

@@ -41,7 +41,7 @@ use crate::module::{Module, Section};
 use crate::ops::Op;
 use crate::parse::read_string;
 
-use info::{Inst, OpInfo, for_each_id_pos, op_info, visit_memory_access_ids};
+use info::{Inst, InstSoa, OpInfo, for_each_id_pos, op_info, op_kind_lut, visit_memory_access_ids};
 use passes::{compute_fn_external_effects, pass_dce_and_prune, pass_forward_and_fold};
 
 /// Module-level metadata extracted before optimizing `Section::Function`.
@@ -214,8 +214,14 @@ pub fn optimize(module: &mut Module) {
     let Some((insts, infos)) = index_function_section(module.section(Section::Function)) else {
         return;
     };
-    let (is_fn_var, simple_var) =
-        classify_fn_vars(&mut meta, &insts, &infos, module.section(Section::Function));
+    let inst_soa = InstSoa::from_insts(&insts);
+    let (is_fn_var, simple_var) = classify_fn_vars(
+        &mut meta,
+        &insts,
+        &infos,
+        inst_soa.as_ref(),
+        module.section(Section::Function),
+    );
     let mut fn_external =
         compute_fn_external_effects(&meta, &insts, module.section(Section::Function), &is_fn_var);
     if KEEP_FUNCTION_VARIABLES.get() {
@@ -229,6 +235,7 @@ pub fn optimize(module: &mut Module) {
         &meta,
         &insts,
         &infos,
+        inst_soa.as_ref(),
         &simple_var,
         &fn_external,
         func_buf,
@@ -319,16 +326,13 @@ pub fn optimize(module: &mut Module) {
         *func_buf = compacted;
     }
 
-    filter_section(module.section_mut(Section::Debug), |op, ops| {
-        !(op == Op::Name as u32
-            && !ops.is_empty()
-            && deleted_id.get(ops[0] as usize).copied().unwrap_or(0) != 0)
-    });
-    filter_section(module.section_mut(Section::Annotation), |op, ops| {
-        !((op == Op::Decorate as u32 || op == Op::DecorateId as u32)
-            && !ops.is_empty()
-            && deleted_id.get(ops[0] as usize).copied().unwrap_or(0) != 0)
-    });
+    filter_section_ids(module.section_mut(Section::Debug), &deleted_id, Op::Name as u32, Op::Name as u32);
+    filter_section_ids(
+        module.section_mut(Section::Annotation),
+        &deleted_id,
+        Op::Decorate as u32,
+        Op::DecorateId as u32,
+    );
 }
 
 const OP_HAS_RES_LEN: usize = 6144;
@@ -373,6 +377,7 @@ fn classify_fn_vars(
     meta: &mut Meta,
     insts: &[Inst],
     infos: &[OpInfo],
+    soa: Option<&InstSoa>,
     func_words: &[u32],
 ) -> (Vec<bool>, Vec<bool>) {
     let mut is_fn_var = vec![false; meta.bound];
@@ -393,41 +398,73 @@ fn classify_fn_vars(
             *simple = false;
         }
     }
-    for (&inst, &info) in insts.iter().zip(infos) {
-        let ops = inst.ops(func_words);
-        let op = u32::from(inst.op);
-        if op == Op::Load as u32 && ops.len() >= 3 {
-            let volatile = ops.get(3).is_some_and(|&m| m & memory_access::VOLATILE != 0);
-            if volatile && (ops[2] as usize) < meta.bound {
-                simple_var[ops[2] as usize] = false;
+    let marked_blood = if let Some(s) = soa {
+        // SAFETY: `bool` has size 1, align 1, and only bit patterns 0/1.
+        let sv_u8 = unsafe {
+            std::slice::from_raw_parts_mut(simple_var.as_mut_ptr().cast::<u8>(), simple_var.len())
+        };
+        let mut special = vec![0u32; (insts.len() / 16).max(64)];
+        if let Some(n_sp) = victory_blood::spirv_opt_v12::mark_simple_vars(
+            func_words, &s.off, &s.words, &s.op, op_kind_lut(), sv_u8, &mut special,
+        ) {
+            for &idx in &special[..n_sp] {
+                mark_one_simple_var(meta, insts[idx as usize], infos[idx as usize], func_words, &mut simple_var);
             }
-            visit_memory_access_ids(ops, 3, &mut |idx| {
-                if (ops[idx] as usize) < meta.bound {
-                    simple_var[ops[idx] as usize] = false;
-                }
-            });
-        } else if op == Op::Store as u32 && ops.len() >= 2 {
-            let volatile = ops.get(2).is_some_and(|&m| m & memory_access::VOLATILE != 0);
-            if volatile && (ops[0] as usize) < meta.bound {
-                simple_var[ops[0] as usize] = false;
-            }
-            if (ops[1] as usize) < meta.bound {
-                simple_var[ops[1] as usize] = false;
-            }
-            visit_memory_access_ids(ops, 2, &mut |idx| {
-                if (ops[idx] as usize) < meta.bound {
-                    simple_var[ops[idx] as usize] = false;
-                }
-            });
+            true
         } else {
-            for_each_id_pos(info, ops, &meta.res_type, &meta.int_width, |idx| {
-                if (ops[idx] as usize) < meta.bound {
-                    simple_var[ops[idx] as usize] = false;
-                }
-            });
+            false
+        }
+    } else {
+        false
+    };
+    if !marked_blood {
+        for (&inst, &info) in insts.iter().zip(infos) {
+            mark_one_simple_var(meta, inst, info, func_words, &mut simple_var);
         }
     }
     (is_fn_var, simple_var)
+}
+
+#[inline]
+fn mark_one_simple_var(
+    meta: &Meta,
+    inst: Inst,
+    info: OpInfo,
+    func_words: &[u32],
+    simple_var: &mut [bool],
+) {
+    let ops = inst.ops(func_words);
+    let op = u32::from(inst.op);
+    if op == Op::Load as u32 && ops.len() >= 3 {
+        let volatile = ops.get(3).is_some_and(|&m| m & memory_access::VOLATILE != 0);
+        if volatile && (ops[2] as usize) < meta.bound {
+            simple_var[ops[2] as usize] = false;
+        }
+        visit_memory_access_ids(ops, 3, &mut |idx| {
+            if (ops[idx] as usize) < meta.bound {
+                simple_var[ops[idx] as usize] = false;
+            }
+        });
+    } else if op == Op::Store as u32 && ops.len() >= 2 {
+        let volatile = ops.get(2).is_some_and(|&m| m & memory_access::VOLATILE != 0);
+        if volatile && (ops[0] as usize) < meta.bound {
+            simple_var[ops[0] as usize] = false;
+        }
+        if (ops[1] as usize) < meta.bound {
+            simple_var[ops[1] as usize] = false;
+        }
+        visit_memory_access_ids(ops, 2, &mut |idx| {
+            if (ops[idx] as usize) < meta.bound {
+                simple_var[ops[idx] as usize] = false;
+            }
+        });
+    } else {
+        for_each_id_pos(info, ops, &meta.res_type, &meta.int_width, |idx| {
+            if (ops[idx] as usize) < meta.bound {
+                simple_var[ops[idx] as usize] = false;
+            }
+        });
+    }
 }
 
 /// Visits every id an instruction *uses* (result type, result id, and literal words excluded).
@@ -464,6 +501,31 @@ pub fn defined_id_index(op: u16) -> Option<Option<usize>> {
         return Some(Some(0));
     }
     op_info(op).map(|i| i.has_res_ty_and_id.then_some(1))
+}
+
+fn filter_section_ids(section: &mut Vec<u32>, deleted_id: &[u8], op_a: u32, op_b: u32) {
+    if section.is_empty() {
+        return;
+    }
+    if section.len() >= 128 && victory_blood::spirv_opt_v12::enabled() {
+        let mut out = vec![0u32; section.len()];
+        match victory_blood::spirv_opt_v12::filter_section_ids(
+            section, deleted_id, op_a, op_b, &mut out,
+        ) {
+            victory_blood::spirv_opt_v12::FilterOutcome::Unchanged => return,
+            victory_blood::spirv_opt_v12::FilterOutcome::Compacted(n) => {
+                out.truncate(n);
+                *section = out;
+                return;
+            }
+            victory_blood::spirv_opt_v12::FilterOutcome::Invalid => {}
+        }
+    }
+    filter_section(section, |op, ops| {
+        !((op == op_a || op == op_b)
+            && !ops.is_empty()
+            && deleted_id.get(ops[0] as usize).copied().unwrap_or(0) != 0)
+    });
 }
 
 fn filter_section(section: &mut Vec<u32>, keep: impl Fn(u32, &[u32]) -> bool) {
