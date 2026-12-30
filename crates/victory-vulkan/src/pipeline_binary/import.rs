@@ -7,7 +7,7 @@ use ash::vk;
 use smallvec::SmallVec;
 use victory_pipeline::{Binary, Entry};
 
-use super::{Shared, share};
+use super::{Shared, reclaim, share};
 use crate::device::Device;
 
 /// Fixed-capacity stack buffer for a `VkPipelineBinaryKeyKHR` (at most 32 bytes).
@@ -96,13 +96,13 @@ pub(super) fn create_from(
             let owned = make_binaries_all(device, shared, &mut binaries);
             // `vkCreatePipelineBinariesKHR` consumed the bytes; release them (often ~2 MiB
             // per concurrent import thread) before the driver allocates its pipeline memory.
-            drop(binaries);
+            reclaim::release_binaries(binaries);
             owned.and_then(|handles| create_with_handles(device, shared, None, handles, p_next, make))
         }
         Some(shelf) => {
             if share::boot_warm_fast() && !share::any_at_least_min(&binaries) {
                 let owned = make_binaries_all(device, shared, &mut binaries);
-                drop(binaries);
+                reclaim::release_binaries(binaries);
                 owned.and_then(|handles| create_with_handles(device, shared, None, handles, p_next, make))
             } else {
                 let ids = share::ids(&binaries);
@@ -110,10 +110,10 @@ pub(super) fn create_from(
                     // No shareable driver dictionaries in this entry (the common case under
                     // `__GL_SHADER_DISK_CACHE=0`): drop the binary bytes before creating the pipeline.
                     let owned = make_binaries_all(device, shared, &mut binaries);
-                    drop(binaries);
+                    reclaim::release_binaries(binaries);
                     owned.and_then(|handles| create_with_handles(device, shared, None, handles, p_next, make))
                 } else {
-                    share::with_fallback(Some(shelf), |shelf| {
+                    let result = share::with_fallback(Some(shelf), |shelf| {
                         let (handles, owned, used) = match shelf {
                             Some(shelf) => match shelf.assemble(&ids, |missing| make_binaries(device, shared, &mut binaries, missing)) {
                                 Ok(set) => (Some(set.handles), set.owned, set.shared),
@@ -126,7 +126,9 @@ pub(super) fn create_from(
                         };
                         let made = create_with_handles(device, shared, handles.as_deref(), owned, p_next, make);
                         (made, used)
-                    })
+                    });
+                    reclaim::release_binaries(binaries);
+                    result
                 }
             }
         }

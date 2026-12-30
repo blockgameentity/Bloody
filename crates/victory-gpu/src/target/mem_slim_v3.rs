@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_vulkan::blocks::{self, BudgetProfile};
 
+#[path = "mem_seriesx_v4.rs"]
+pub(crate) mod mem_seriesx_v4;
+
 /// Series X target combined title budget: 13.5 GiB.
 pub const SERIES_X_BUDGET_BYTES: u64 = (13 * 1024 + 512) << 20;
 /// Reference GTX 1060 discrete VRAM budget: 6 GiB.
@@ -61,6 +64,7 @@ pub(super) fn note_targets_reclaimed(count: u64, bytes: u64) {
 /// any completely empty image blocks. Safe to call periodically off the hot draw path.
 pub(super) fn sweep() {
     if !enabled() {
+        mem_seriesx_v4::sweep();
         return;
     }
     let Some(shared) = crate::record::shared() else {
@@ -76,6 +80,7 @@ pub(super) fn sweep() {
         BLOCKS_TRIMMED_BYTES.fetch_add(blk_bytes, Relaxed);
     }
     SWEEPS.fetch_add(1, Relaxed);
+    mem_seriesx_v4::sweep();
     if ov_freed > 0 || blk_freed > 0 {
         tracing::info!(
             staging_overflow_freed = ov_freed,
@@ -337,12 +342,16 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("mem_slim_v3.{name}"), val));
     }
+    mem_seriesx_v4::fields(out);
 }
 
-/// Registers the `mem_slim_v3.*` counter provider once.
+/// Registers the `mem_slim_v3.*` and `mem_seriesx_v4.*` counter provider once.
 pub(crate) fn register() {
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(fields));
+    ONCE.call_once(|| {
+        mem_seriesx_v4::mark_provider_attached();
+        crate::counters::register_provider(fields);
+    });
 }
 
 #[cfg(test)]

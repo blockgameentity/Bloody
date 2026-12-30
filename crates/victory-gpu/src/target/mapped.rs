@@ -15,6 +15,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 #[path = "mapped_rows.rs"]
 mod rows;
+#[path = "mapped_reclaim.rs"]
+mod reclaim;
+pub(crate) use reclaim::{ReclaimStats, reclaim_shadows};
 
 use super::TARGETS;
 use crate::resource::ResourceDesc;
@@ -95,6 +98,7 @@ pub(crate) fn note_map(key: usize, desc: &ResourceDesc) {
     }
     let Some((start, end)) = super::made::span_of(key) else { return };
     unknown(key, start, end - start, desc);
+    super::alias_census::mem_slim_v3::mem_seriesx_v4::ensure_standalone_started();
     // Caches that skip a bind may hold it, and the refresh runs at binds.
     crate::list::table_cache::bump_texture(key);
 }

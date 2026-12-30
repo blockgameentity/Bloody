@@ -1,0 +1,279 @@
+//! `VICTORY_MEM_SERIESX_V4=1` — non-blocking background host PSS reclamation & Series X budget telemetry.
+//!
+//! Default-OFF runtime switch (`1|on|true`, trimmed ASCII case-insensitive; shares the cached
+//! `AtomicU8` in [`victory_vulkan::pipeline_binary::mem_seriesx_v4`]; no shader cache key change).
+//!
+//! Design contract (strict):
+//! - **Never** shrink, evict, or degrade live title XMem streaming/asset pools.
+//! - Reclaims only dead/idle/freed host overhead strictly off the hot draw/render path:
+//!   1. Read-once `pipeline_binary` blob pages advised `MADV_DONTNEED` immediately before `drop`
+//!      (tracked via `victory_vulkan::pipeline_binary::seriesx_v4_counts()`).
+//!   2. Orphaned/idle/oversized `target::mapped` shadow buffers and hash tables
+//!      (`target::mapped::reclaim_shadows`), preserving active CPU-mapped texture tracking.
+//!   3. Periodic, rate-limited background `victory_core::arena::trim()` (`malloc_trim(0)` +
+//!      `mi_collect(true)` for abandoned mimalloc segments and free glibc arena/heap pages).
+//!
+//! Honest accounting note from `r200-w10-all-warm` & `r200-w10-vis-fixed` (`smaps.t40`):
+//! - Total host PSS is `16,522 MiB` (`all-warm`) / `16,138 MiB` (`vis-fixed`).
+//! - Title live XMem (`memfd_xmem`) is `~11,802 MiB` (`cgroup.shmem = 11,810 MiB`), and title
+//!   `cached.anon` is `852–877 MiB`.
+//! - `read.mapped_compare` (`2,340 MiB`) is cumulative bytes READ across `1,324` checks (~1.77 MiB
+//!   avg per call), NOT 2.3 GiB resident shadow memory.
+//! - `vk_host.mirror` is only `2.2 MiB` (`n=15`); `vk_import.mirror` (`13.3 GiB`) is zero-copy.
+//! - Largest reclaimable host bucket owned here is `other.mimalloc` (`1,568–1,805 MiB` PSS,
+//!   `3,532–3,763 MiB` committed) plus read-once `pipeline_binary` blobs (`224.7 MiB` read) and
+//!   glibc free arena/heap pages (`fordblks = 1.2–3.0 MiB`).
+
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use victory_vulkan::pipeline_binary;
+
+use super::SERIES_X_BUDGET_BYTES;
+
+/// Default minimum gap between background `mem_seriesx_v4` maintenance sweeps.
+pub const MIN_SWEEP_INTERVAL_MS: u64 = 4_000;
+/// Idle age after which a live mapped texture's cached byte snapshot may be dropped (metadata kept).
+pub const IDLE_SHADOW_AGE: Duration = Duration::from_secs(15);
+/// Cap on idle live shadow snapshots released per maintenance tick.
+const MAX_IDLE_SHADOWS_PER_SWEEP: usize = 32;
+/// Sleep interval for the standalone background thread when `mem_slim_v3` is disabled.
+const STANDALONE_TICK: Duration = Duration::from_secs(5);
+
+static SWEEP_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+static PROVIDER_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+static SWEEPS: AtomicU64 = AtomicU64::new(0);
+static SKIPPED_BUSY: AtomicU64 = AtomicU64::new(0);
+static ALLOCATOR_PURGES: AtomicU64 = AtomicU64::new(0);
+static MAPPED_ORPHANS_FREED: AtomicU64 = AtomicU64::new(0);
+static MAPPED_ORPHANS_BYTES: AtomicU64 = AtomicU64::new(0);
+static MAPPED_IDLE_FREED: AtomicU64 = AtomicU64::new(0);
+static MAPPED_IDLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static MAPPED_SLACK_BYTES: AtomicU64 = AtomicU64::new(0);
+static MAPPED_MAPS_SHRUNK: AtomicU64 = AtomicU64::new(0);
+static MAPPED_SKIPPED_BUSY: AtomicU64 = AtomicU64::new(0);
+static LAST_PSS_BEFORE_KB: AtomicU64 = AtomicU64::new(0);
+static LAST_PSS_AFTER_KB: AtomicU64 = AtomicU64::new(0);
+static LAST_PSS_RECLAIMED_KB: AtomicU64 = AtomicU64::new(0);
+static TOTAL_PSS_RECLAIMED_KB: AtomicU64 = AtomicU64::new(0);
+
+/// Parses `VICTORY_MEM_SERIESX_V4` (`1|on|true`, trimmed ASCII case-insensitive).
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn parse_switch(value: Option<&str>) -> bool {
+    pipeline_binary::parse_mem_seriesx_v4(value)
+}
+
+/// Whether `VICTORY_MEM_SERIESX_V4=1` is enabled (cached single relaxed atomic load).
+#[inline]
+pub fn enabled() -> bool {
+    pipeline_binary::mem_seriesx_v4()
+}
+
+/// Whether a maintenance sweep is due given `last_ms`, `now_ms`, and `interval_ms`.
+#[inline]
+pub fn sweep_due(last_ms: u64, now_ms: u64, interval_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= interval_ms
+}
+
+/// Budget headroom summary relative to the 13.5 GiB Series X target.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeriesXGap {
+    pub pss_bytes: u64,
+    pub target_bytes: u64,
+    pub over_target_bytes: u64,
+    pub under_target_bytes: u64,
+}
+
+/// Computes exact bytes over/under the 13.5 GiB Series X host budget.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn evaluate_seriesx_gap(pss_bytes: u64) -> SeriesXGap {
+    SeriesXGap {
+        pss_bytes,
+        target_bytes: SERIES_X_BUDGET_BYTES,
+        over_target_bytes: pss_bytes.saturating_sub(SERIES_X_BUDGET_BYTES),
+        under_target_bytes: SERIES_X_BUDGET_BYTES.saturating_sub(pss_bytes),
+    }
+}
+
+/// Monotonic millisecond clock starting at `>= 1` so `0` unambiguously means "never swept".
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Tries to reserve the sweep slot non-blockingly when `interval_ms` has elapsed.
+fn try_claim_sweep(last_ms: &AtomicU64, active: &AtomicBool, now: u64, interval_ms: u64) -> bool {
+    if !sweep_due(last_ms.load(Relaxed), now, interval_ms) {
+        return false;
+    }
+    if active
+        .compare_exchange(false, true, std::sync::atomic::Ordering::Acquire, Relaxed)
+        .is_err()
+    {
+        return false;
+    }
+    // Re-check under the claim so concurrent callers cannot double-sweep.
+    if !sweep_due(last_ms.load(Relaxed), now, interval_ms) {
+        active.store(false, std::sync::atomic::Ordering::Release);
+        return false;
+    }
+    last_ms.store(now, Relaxed);
+    true
+}
+
+/// Runs a non-blocking, rate-limited background reclamation sweep:
+/// - Reclaims orphaned/idle/oversized `target::mapped` shadow buffers and maps.
+/// - Runs `victory_core::arena::trim()` (`malloc_trim(0)` + `mi_collect(true)`) to return dead
+///   glibc arena pages and abandoned mimalloc segments to the OS.
+/// - Measures `smaps_rollup` PSS before/after when available.
+pub(super) fn sweep() {
+    if !enabled() {
+        return;
+    }
+    if !try_claim_sweep(&LAST_SWEEP_MS, &SWEEP_ACTIVE, now_ms(), MIN_SWEEP_INTERVAL_MS) {
+        SKIPPED_BUSY.fetch_add(1, Relaxed);
+        return;
+    }
+    let _guard = SweepGuard;
+
+    let before_kb = crate::host_os::own_pss_mib().map(|m| m << 10);
+    let mapped = crate::target::mapped::reclaim_shadows(IDLE_SHADOW_AGE, MAX_IDLE_SHADOWS_PER_SWEEP);
+    if mapped.orphans_freed > 0 {
+        MAPPED_ORPHANS_FREED.fetch_add(mapped.orphans_freed, Relaxed);
+        MAPPED_ORPHANS_BYTES.fetch_add(mapped.orphan_bytes, Relaxed);
+    }
+    if mapped.idle_freed > 0 {
+        MAPPED_IDLE_FREED.fetch_add(mapped.idle_freed, Relaxed);
+        MAPPED_IDLE_BYTES.fetch_add(mapped.idle_bytes, Relaxed);
+    }
+    if mapped.slack_bytes > 0 {
+        MAPPED_SLACK_BYTES.fetch_add(mapped.slack_bytes, Relaxed);
+    }
+    if mapped.maps_shrunk > 0 {
+        MAPPED_MAPS_SHRUNK.fetch_add(mapped.maps_shrunk, Relaxed);
+    }
+    if mapped.skipped_busy > 0 {
+        MAPPED_SKIPPED_BUSY.fetch_add(mapped.skipped_busy, Relaxed);
+    }
+
+    victory_core::arena::trim();
+    ALLOCATOR_PURGES.fetch_add(1, Relaxed);
+    SWEEPS.fetch_add(1, Relaxed);
+
+    let after_kb = crate::host_os::own_pss_mib().map(|m| m << 10);
+    let reclaimed_kb = match (before_kb, after_kb) {
+        (Some(b), Some(a)) => {
+            LAST_PSS_BEFORE_KB.store(b, Relaxed);
+            LAST_PSS_AFTER_KB.store(a, Relaxed);
+            let r = b.saturating_sub(a);
+            LAST_PSS_RECLAIMED_KB.store(r, Relaxed);
+            TOTAL_PSS_RECLAIMED_KB.fetch_add(r, Relaxed);
+            r
+        }
+        _ => 0,
+    };
+
+    if mapped.orphans_freed > 0
+        || mapped.idle_freed > 0
+        || mapped.slack_bytes > 0
+        || mapped.maps_shrunk > 0
+        || reclaimed_kb > 0
+    {
+        tracing::info!(
+            orphans_freed = mapped.orphans_freed,
+            orphan_kib = mapped.orphan_bytes >> 10,
+            idle_freed = mapped.idle_freed,
+            idle_kib = mapped.idle_bytes >> 10,
+            slack_kib = mapped.slack_bytes >> 10,
+            maps_shrunk = mapped.maps_shrunk,
+            pss_reclaimed_mib = reclaimed_kb >> 10,
+            "VICTORY_MEM_SERIESX_V4: background host reclaim sweep completed"
+        );
+    }
+}
+
+struct SweepGuard;
+
+impl Drop for SweepGuard {
+    fn drop(&mut self) {
+        SWEEP_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Ensures `mem_seriesx_v4.*` counters and the background maintenance thread run when
+/// `VICTORY_MEM_SERIESX_V4=1` is used standalone (without `VICTORY_MEM_SLIM_V3=1`).
+/// Skips thread creation during unit tests (no active recorder device).
+pub(crate) fn ensure_standalone_started() {
+    if !enabled() || super::enabled() || crate::record::shared().is_none() {
+        return;
+    }
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        register_once();
+        let _ = std::thread::Builder::new()
+            .name("mem-seriesx-v4".to_owned())
+            .spawn(|| {
+                crate::host_os::lowest_priority();
+                loop {
+                    std::thread::sleep(STANDALONE_TICK);
+                    if crate::record::shared().is_none() {
+                        break;
+                    }
+                    sweep();
+                }
+            });
+    });
+}
+
+/// Marks `mem_seriesx_v4.*` fields as already emitted by `mem_slim_v3::fields` so they are
+/// never registered twice.
+pub(super) fn mark_provider_attached() {
+    PROVIDER_REGISTERED.store(true, Relaxed);
+}
+
+fn register_once() {
+    if !PROVIDER_REGISTERED.swap(true, Relaxed) {
+        crate::counters::register_provider(fields);
+    }
+}
+
+pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
+    let pb = pipeline_binary::seriesx_v4_counts();
+    let pss_after_bytes = LAST_PSS_AFTER_KB.load(Relaxed).saturating_mul(1024);
+    let over_series_x = pss_after_bytes.saturating_sub(SERIES_X_BUDGET_BYTES);
+    for (name, val) in [
+        ("enabled", u64::from(enabled())),
+        ("sweeps", SWEEPS.load(Relaxed)),
+        ("skipped_busy", SKIPPED_BUSY.load(Relaxed)),
+        ("allocator_purges", ALLOCATOR_PURGES.load(Relaxed)),
+        ("mapped_orphans_freed", MAPPED_ORPHANS_FREED.load(Relaxed)),
+        ("mapped_orphans_bytes", MAPPED_ORPHANS_BYTES.load(Relaxed)),
+        ("mapped_idle_freed", MAPPED_IDLE_FREED.load(Relaxed)),
+        ("mapped_idle_bytes", MAPPED_IDLE_BYTES.load(Relaxed)),
+        ("mapped_slack_bytes", MAPPED_SLACK_BYTES.load(Relaxed)),
+        ("mapped_maps_shrunk", MAPPED_MAPS_SHRUNK.load(Relaxed)),
+        ("mapped_skipped_busy", MAPPED_SKIPPED_BUSY.load(Relaxed)),
+        ("pipeline_blobs_released", pb.blobs_released),
+        ("pipeline_blob_bytes_released", pb.blob_bytes_released),
+        ("pipeline_blob_advised_bytes", pb.blob_advised_bytes),
+        ("pipeline_blob_madvise_calls", pb.blob_madvise_calls),
+        ("pipeline_blob_madvise_failed", pb.blob_madvise_failed),
+        ("last_pss_before_kb", LAST_PSS_BEFORE_KB.load(Relaxed)),
+        ("last_pss_after_kb", LAST_PSS_AFTER_KB.load(Relaxed)),
+        ("last_pss_reclaimed_kb", LAST_PSS_RECLAIMED_KB.load(Relaxed)),
+        ("total_pss_reclaimed_kb", TOTAL_PSS_RECLAIMED_KB.load(Relaxed)),
+        ("pss_over_series_x_bytes", over_series_x),
+        ("budget_target_13_5gib_bytes", SERIES_X_BUDGET_BYTES),
+    ] {
+        out.push((format!("mem_seriesx_v4.{name}"), val));
+    }
+}
+
+#[cfg(test)]
+#[path = "mem_seriesx_v4_tests.rs"]
+mod tests;

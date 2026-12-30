@@ -28,7 +28,12 @@
 pub mod driver_cache;
 mod export;
 mod import;
+mod reclaim;
 mod share;
+pub use reclaim::{
+    SeriesXV4Counts, mem_seriesx_v4, page_aligned_inner_range, parse_mem_seriesx_v4,
+    release_vec_pages, seriesx_v4_counts,
+};
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -564,13 +569,24 @@ pub(crate) fn flow(
     };
     let exported = export(pipeline);
     release(pipeline);
-    let outcome = match exported.and_then(|entry| publish(&entry).map(|new| (new, entry.data_bytes()))) {
-        Ok((true, bytes)) => {
-            stats.published.fetch_add(1, Relaxed);
-            stats.bytes_written.fetch_add(bytes, Relaxed);
-            Outcome::Published
+    let outcome = match exported {
+        Ok(entry) => {
+            let result = publish(&entry).map(|new| (new, entry.data_bytes()));
+            reclaim::release_entry(entry);
+            match result {
+                Ok((true, bytes)) => {
+                    stats.published.fetch_add(1, Relaxed);
+                    stats.bytes_written.fetch_add(bytes, Relaxed);
+                    Outcome::Published
+                }
+                Ok((false, _)) => Outcome::Published,
+                Err(why) => {
+                    stats.export_failed.fetch_add(1, Relaxed);
+                    tracing::debug!(%why, "a pipeline binary was not stored");
+                    Outcome::CapturedOnly
+                }
+            }
         }
-        Ok((false, _)) => Outcome::Published,
         Err(why) => {
             stats.export_failed.fetch_add(1, Relaxed);
             tracing::debug!(%why, "a pipeline binary was not stored");
