@@ -76,3 +76,15 @@ blood/build-toolchain.sh
     - Added `swizzle_x86_idx_mode` in `compiler/llvm/simd/lane_ops.blood`: on x86 SSSE3/AVX2/AVX-512BW, elides the `llvm.uadd.sat(..., 112)` saturation bias whenever `idx` is masked by a constant `u8` splat with `(m & 0x70) == 0` (including hoisted unique-store slots), and bypasses the `BitAnd` itself when `m == 0x8f`, emitting direct single-instruction `@llvm.x86.ssse3.pshuf.b.128` / `@llvm.x86.avx2.pshuf.b` / `@llvm.x86.avx512.pshuf.b.512` (leaving `NEON`/`Wasm`/generic masked and `swizzle` `>= 16` zeroing untouched).
     - Exposed `std.simd.{u32,i32}x{4,8}.movemask(v) -> u32` as `@inline(always)` single-stage bootstrap-compatible wrappers over `boolx{4,8}.bitmask(v >= 0x8000_0000u32)` / `boolx{4,8}.bitmask(v < 0i32)`, lowering directly to `vmovmskps` (`@llvm.x86.sse.movmsk.ps` / `@llvm.x86.avx.movmsk.ps.256`) on x86-64 AVX2+.
     - Built & sealed strictly into isolated `$PWD/target/blood-dev/` (installed `~/.blood/toolchains/v0.0.25-bloody/` untouched).
+
+15. **AVX2 saturating pack (`vpackuswb`/`vpackusdw`) and byte/dword lane blend (`vpblendvb`/`vblendvps`)** (`std/simd.blood`, `compiler/llvm/simd/lane_ops.blood`, `compiler/llvm/body/places.blood`, `compiler/llvm/llvm_simd_movemask_tests.blood`)
+    - Exposed single-stage bootstrap-compatible `@inline(always)` zero-trap methods in `std/simd.blood`:
+      - `std.simd.i16x8.pack_us_u8(a, b) -> simd<u8, 16>` (`packuswb`, `[a[0..8], b[0..8]]`),
+      - `std.simd.i16x16.pack_us_u8(a, b) -> simd<u8, 32>` (AVX2 `vpackuswb` 128-bit lane-local `[a[0..8], b[0..8], a[8..16], b[8..16]]`),
+      - `std.simd.i32x8.pack_us_u16(a, b) -> simd<u16, 16>` (AVX2 `vpackusdw` 128-bit lane-local `[a[0..4], b[0..4], a[4..8], b[4..8]]`),
+      - `std.simd.u8x16.blendv(a, b, mask) -> simd<u8, 16>` (`pblendvb` / `vpblendvb`),
+      - `std.simd.u8x32.blendv(a, b, mask) -> simd<u8, 32>` (`vpblendvb`),
+      - `std.simd.f32x8.blendv(a, b, mask: simd<u32, 8>) -> simd<f32, 8>` (`vblendvps`, exact bitwise select preserving `-0.0` and NaN payloads).
+    - Generalized `x86_has_avx2` to `x86_has_tier(c, X86Tier.{Sse2,Sse41,Avx,Avx2})` in `compiler/llvm/body/places.blood` and `swizzle_u8_const_before` / `swizzle_u8_splat_const_in` to width-typed `lane_int_const_before` / `lane_int_splat_const_in` in `compiler/llvm/simd/lane_ops.blood`.
+    - Added `emit_x86_blendv` / `blendv_x86_mask_reg` in `compiler/llvm/simd/lane_ops.blood` emitting `@llvm.x86.sse41.pblendvb`, `@llvm.x86.avx2.pblendvb`, and `@llvm.x86.avx.blendv.ps.256` directly (eliminating `icmp` + `trunc` + `select`), and `maybe_push_vec_packus_array` in `compiler/llvm/body/places.blood` emitting `@llvm.x86.sse2.packuswb.128`, `@llvm.x86.avx2.packuswb`, and `@llvm.x86.avx2.packusdw` directly from the raw unclamped sources (allowing the `min`/`max` clamps to DCE completely).
+    - Built & sealed strictly into isolated `$PWD/target/blood-dev/` (installed `~/.blood/toolchains/v0.0.25-bloody/` untouched).

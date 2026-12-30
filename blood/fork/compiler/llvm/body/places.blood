@@ -2179,13 +2179,21 @@ priv fn x86_i32_vec_in_range(
     l >= want_lo && h < want_hi_excl
 }
 
-/// True when x86-64 AVX2 is enabled for `c`, failing closed to `false` on AVX1-only or generic targets.
-priv fn x86_has_avx2(c: FnCtx) -> bool {
+@derive(Copy)
+priv enum X86Tier { Sse2, Sse41, Avx, Avx2 }
+
+/// True when the named x86-64 ISA tier is enabled for `c`, failing closed on soft-float or
+/// unrecognized CPU/feature attributes.
+priv fn x86_has_tier(c: FnCtx, tier: X86Tier) -> bool {
     if !is_x86_64_target(c.target) { return false }
     let cpu = c.target_attrs.cpu.trim()
     let feats = c.target_attrs.features.trim()
     if cpu == "" && feats == "" {
-        return fn_simd_isa(c.simd_isa, c.simd_features) is (.X86Avx2 | .X86Avx512Bw)
+        let isa = fn_simd_isa(c.simd_isa, c.simd_features)
+        return match tier {
+            .Sse2 => true
+            .Sse41 | .Avx | .Avx2 => isa is (.X86Avx2 | .X86Avx512Bw)
+        }
     }
     if split_cpu_spec(cpu).1 is .Some { return false }
     let .Some(entries) = parse_strict_attr_features(feats) else { return false }
@@ -2193,8 +2201,16 @@ priv fn x86_has_avx2(c: FnCtx) -> bool {
     for e in entries { x86_apply_feature(mut st, e.feat, e.toggle) }
     if st.soft_float { return false }
     if c.simd_features != 0 { return true }
-    st.avx2
+    match tier {
+        .Sse2 => st.sse2
+        .Sse41 => st.sse41
+        .Avx => st.avx
+        .Avx2 => st.avx2
+    }
 }
+
+/// True when x86-64 AVX2 is enabled for `c`, failing closed to `false` on AVX1-only or generic targets.
+priv fn x86_has_avx2(c: FnCtx) -> bool { x86_has_tier(c, .Avx2) }
 
 /// Folds `[u8; 32]` / `[i8; 32]` / `[u16; 16]` / `[i16; 16]` built from 4 (or 2) contiguous 8-lane
 /// `i32`/`u32` SIMD vectors via `IntTrunc` into AVX2 `vpackusdw`/`vpackuswb` (or signed
@@ -2330,6 +2346,246 @@ priv fn maybe_push_vec_narrow_array(
     true
 }
 
+/// Matches one signed `min`/`max` clamp step `select(cmp(v, k), v, k)` (or flipped branch)
+/// inside `insts` before `at_idx`, returning `(v, is_upper, bound_bits)`.
+priv fn packus_clamp_step(
+    c: FnCtx, mut fe: FnEmitter, bi: u64, insts: Vec<BirInst>, at_idx: u64, reg: u32,
+    src_sc: BirScalar,
+) -> Option<(u32, bool, u64)> {
+    let (sel_idx, sr) = f32_resolve_reg(c, mut fe, insts, at_idx, reg)?
+    let .LaneOp { dst, kind: .Select, args, .. } = insts[sel_idx].op else { return .None }
+    if !(dst is .Some(sd) && sd == sr) || args.len() != 3u64 { return .None }
+    let (cmp_idx, cr) = f32_resolve_reg(c, mut fe, insts, sel_idx, args[0])?
+    let .LaneBinary { dst: cd, op, lhs, rhs, .. } = insts[cmp_idx].op else { return .None }
+    if cd != cr { return .None }
+    let (t_id, f_id) = (args[1], args[2])
+    let lhs_k = lane_int_splat_const_in(c.f, bi, cmp_idx, lhs, src_sc)
+    let rhs_k = lane_int_splat_const_in(c.f, bi, cmp_idx, rhs, src_sc)
+    // Determine `(v_reg, k_val, v_is_upper_when_true)`:
+    // - true selects `v` when `v > lo` / `v >= lo` => lower clamp
+    // - true selects `v` when `v < hi` / `v <= hi` => upper clamp
+    let (v_reg, k_val, is_upper): (u32, u64, bool) = match (op, lhs_k, rhs_k) {
+        (.Gt | .Ge, .None, .Some(k)) => {
+            if packus_reg_eq(c, mut fe, insts, sel_idx, t_id, lhs) { (lhs, k, false) }
+            else if packus_reg_eq(c, mut fe, insts, sel_idx, f_id, lhs) { (lhs, k, true) }
+            else { return .None }
+        }
+        (.Lt | .Le, .None, .Some(k)) => {
+            if packus_reg_eq(c, mut fe, insts, sel_idx, t_id, lhs) { (lhs, k, true) }
+            else if packus_reg_eq(c, mut fe, insts, sel_idx, f_id, lhs) { (lhs, k, false) }
+            else { return .None }
+        }
+        (.Lt | .Le, .Some(k), .None) => {
+            if packus_reg_eq(c, mut fe, insts, sel_idx, t_id, rhs) { (rhs, k, false) }
+            else if packus_reg_eq(c, mut fe, insts, sel_idx, f_id, rhs) { (rhs, k, true) }
+            else { return .None }
+        }
+        (.Gt | .Ge, .Some(k), .None) => {
+            if packus_reg_eq(c, mut fe, insts, sel_idx, t_id, rhs) { (rhs, k, true) }
+            else if packus_reg_eq(c, mut fe, insts, sel_idx, f_id, rhs) { (rhs, k, false) }
+            else { return .None }
+        }
+        _ => return .None
+    }
+    let k_reg = if lhs_k is .Some { lhs } else { rhs }
+    let other_arm = if packus_reg_eq(c, mut fe, insts, sel_idx, t_id, v_reg) { f_id } else { t_id }
+    if !packus_reg_eq(c, mut fe, insts, sel_idx, other_arm, k_reg) {
+        match lane_int_splat_const_in(c.f, bi, sel_idx, other_arm, src_sc) {
+            .Some(ok) if ok == k_val => ()
+            _ => return .None
+        }
+    }
+    let v_ok = match lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, v_reg) {
+        .Some(vp) => vp.index < cmp_pos_or(cmp_idx, sel_idx)
+        .None => true
+    }
+    if !v_ok { return .None }
+    .Some((v_reg, is_upper, k_val))
+}
+
+priv fn cmp_pos_or(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+priv fn packus_slot_clean_between(insts: Vec<BirInst>, a: u64, b: u64, slot: u32) -> bool {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let i = lo + 1u64
+    while i < hi {
+        match insts[i].op {
+            .StorePlace { place, .. } => if place.root == slot { return false }
+            .TakeSlot { slot: ts, .. } => if ts == slot { return false }
+            .SwapPlaces { .. } | .LendPlace { .. } | .Call { .. } => return false
+            _ => ()
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn packus_reg_eq(
+    c: FnCtx, mut fe: FnEmitter, insts: Vec<BirInst>, at_idx: u64, a: u32, b: u32,
+) -> bool {
+    if a == b { return true }
+    let ra = f32_resolve_reg(c, mut fe, insts, at_idx, a)
+    let rb = f32_resolve_reg(c, mut fe, insts, at_idx, b)
+    match (ra, rb) {
+        (.Some((ia, xa)), .Some((ib, xb))) => {
+            if ia == ib && xa == xb { return true }
+            match (insts[ia].op, insts[ib].op) {
+                (.LoadPlace { dst: da, place: pa }, .LoadPlace { dst: db, place: pb })
+                    if da == xa && db == xb && pa.projections.len() == 0u64 && pb.projections.len() == 0u64 && pa.root == pb.root => {
+                    match (f32_slot_last_store(insts, ia, pa.root), f32_slot_last_store(insts, ib, pb.root)) {
+                        (.None, .None) => packus_slot_clean_between(insts, ia, ib, pa.root)
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+/// Unwraps `min(max(x, 0), max_val)` (in either order) back to the raw unclamped source vector.
+priv fn unwrap_packus_clamp(
+    c: FnCtx, mut fe: FnEmitter, m: BirModule, bi: u64, insts: Vec<BirInst>, at_idx: u64,
+    clamped: u32, src_sc: BirScalar, src_w: u32, max_val: u64,
+) -> Option<u32> {
+    let (mid, u1, k1) = packus_clamp_step(c, mut fe, bi, insts, at_idx, clamped, src_sc)?
+    let (raw, u2, k2) = packus_clamp_step(c, mut fe, bi, insts, at_idx, mid, src_sc)?
+    let ok_bounds = if !u1 && u2 { k1 == 0u64 && k2 == max_val }
+        else if u1 && !u2 { k1 == max_val && k2 == 0u64 }
+        else { false }
+    if !ok_bounds { return .None }
+    let rty = body_reg_ty(c, raw).to_u64()
+    if rty >= m.types.len() { return .None }
+    match m.types[rty] {
+        .Simd { lane, width } if lane == src_sc && width == src_w => .Some(raw)
+        _ => .None
+    }
+}
+
+/// Folds `std.simd.{i16x8,i16x16}.pack_us_u8` and `std.simd.i32x8.pack_us_u16` (clamped signed
+/// `i16`/`i32` lanes narrowed via `IntTrunc` in exact hardware lane-local order) directly into
+/// `@llvm.x86.sse2.packuswb.128`, `@llvm.x86.avx2.packuswb`, or `@llvm.x86.avx2.packusdw`,
+/// reading the raw unclamped inputs so the `min`/`max` clamps DCE away completely.
+priv fn maybe_push_vec_packus_array(
+    mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo,
+    dst: u32, elems: Vec<u32>,
+) -> bool {
+    let dty = body_reg_ty(c, dst)
+    if dty.to_u64() >= m.types.len() { return false }
+    let .Array { elem, len } = m.types[dty.to_u64()] else { return false }
+    if elem.to_u64() >= m.types.len() { return false }
+    let .Scalar { scalar } = m.types[elem.to_u64()] else { return false }
+    let (src_sc, src_w, half, groups, max_val, tier, intr, src_vt, dst_vt): (BirScalar, u32, u64, u64, u64, X86Tier, str, str, str) = match (scalar, len) {
+        (.U8, 16) => (.I16, 8u32, 8u64, 2u64, 255u64, .Sse2, "llvm.x86.sse2.packuswb.128", "<8 x i16>", "<16 x i8>")
+        (.U8, 32) => (.I16, 16u32, 8u64, 4u64, 255u64, .Avx2, "llvm.x86.avx2.packuswb", "<16 x i16>", "<32 x i8>")
+        (.U16, 16) => (.I32, 8u32, 4u64, 4u64, 65535u64, .Avx2, "llvm.x86.avx2.packusdw", "<8 x i32>", "<16 x i16>")
+        _ => return false
+    }
+    if elems.len() != groups * half || !x86_has_tier(c, tier) { return false }
+    let .Some(pos) = fe.at else { return false }
+    let bi = pos.block
+    if bi.to_u64() >= c.f.blocks.len() || c.f.blocks[bi.to_u64()].id != bi { return false }
+    let bi_u = bi.to_u64()
+    let insts = c.f.blocks[bi_u].insts
+
+    let clamped_a: Option<u32> = .None
+    let clamped_b: Option<u32> = .None
+    for g in 0..groups {
+        let lane_base = (g / 2u64) * half
+        let is_b = (g & 1u64) != 0u64
+        let g_vec: Option<u32> = .None
+        for k in 0..half {
+            let ei = g * half + k
+            let er = elems[ei]
+            if reg_is_dest_field(fe, er, dst, ei) { return false }
+            let .Some(cpos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, er) else { return false }
+            if cpos.index >= pos.index { return false }
+            let .Cast { dst: cdst, kind: .IntTrunc, src_ty, src, .. } = insts[cpos.index].op else {
+                return false
+            }
+            if cdst != er || src_ty.to_u64() >= m.types.len() { return false }
+            let .Scalar { scalar: sty } = m.types[src_ty.to_u64()] else { return false }
+            if sty != src_sc { return false }
+            let .Some(lpos) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, src) else { return false }
+            if lpos.index >= cpos.index { return false }
+            let want_lane = lane_base + k
+            let vraw: u32 = match insts[lpos.index].op {
+                .LaneGet { dst: ld, src: lv, index, .. } if ld == src => {
+                    let .Some(li) = vec_shuffle_const_idx(c, mut fe, insts, lpos.index, index, src_w.to_u64()) else {
+                        return false
+                    }
+                    if li != want_lane { return false }
+                    lv
+                }
+                .LoadPlace { dst: ld, place } if ld == src && place.projections.len() == 1u64 => {
+                    let .Index { index, .. } = place.projections[0] else { return false }
+                    let .Some(li) = vec_shuffle_const_idx(c, mut fe, insts, lpos.index, index, src_w.to_u64()) else {
+                        return false
+                    }
+                    if li != want_lane { return false }
+                    let .Some((_, ssrc)) = f32_slot_last_store(insts, lpos.index, place.root) else {
+                        return false
+                    }
+                    ssrc
+                }
+                _ => return false
+            }
+            let vcur = vraw
+            let v_ok = false
+            for _ in 0..4 {
+                let vty = body_reg_ty(c, vcur).to_u64()
+                if vty < m.types.len() && (m.types[vty] is .Simd { lane: vl, width: vw } && vl == src_sc && vw == src_w) {
+                    v_ok = true
+                    break
+                }
+                let .Some(vp) = lane_prior_def_cached(c.f, mut fe.lane_defs, fe.at, vcur) else { break }
+                if vp.index >= pos.index { break }
+                match insts[vp.index].op {
+                    .Copy { dst: cd, src: cs } if cd == vcur => { vcur = cs }
+                    _ => break
+                }
+            }
+            if !v_ok { return false }
+            match g_vec {
+                .None => { g_vec = .Some(vcur) }
+                .Some(prev) => if !packus_reg_eq(c, mut fe, insts, pos.index, prev, vcur) { return false }
+            }
+        }
+        let .Some(vg) = g_vec else { return false }
+        if is_b {
+            match clamped_b {
+                .None => { clamped_b = .Some(vg) }
+                .Some(prev) => if !packus_reg_eq(c, mut fe, insts, pos.index, prev, vg) { return false }
+            }
+        } else {
+            match clamped_a {
+                .None => { clamped_a = .Some(vg) }
+                .Some(prev) => if !packus_reg_eq(c, mut fe, insts, pos.index, prev, vg) { return false }
+            }
+        }
+    }
+    let (.Some(ca), .Some(cb)) = (clamped_a, clamped_b) else { return false }
+    let .Some(raw_a) = unwrap_packus_clamp(c, mut fe, m, bi_u, insts, pos.index, ca, src_sc, src_w, max_val) else {
+        return false
+    }
+    let .Some(raw_b) = unwrap_packus_clamp(c, mut fe, m, bi_u, insts, pos.index, cb, src_sc, src_w, max_val) else {
+        return false
+    }
+    fe.traps.sites.push(c_decl(intr, "declare $dst_vt @$intr($src_vt, $src_vt) nounwind readnone"))
+    let sal = simd_align(src_sc, src_w)
+    let va = load_lane_value(mut out, mut fe, c.f, raw_a, src_vt, sal)
+    let vb = load_lane_value(mut out, mut fe, c.f, raw_b, src_vt, sal)
+    let n = fresh_tmp(mut fe)
+    let pr = ir_id("%vpkus_", n)
+    emit_ir4(mut out, fe, "  ~0 = call ~1 @~2(~3 ", 0, pr, dst_vt, intr, src_vt)
+    emit_ir3(mut out, fe, "~0, ~1 ~2)\n", 0, va, src_vt, vb)
+    let da = type_size_align(m, mut memo.abi, dty).align
+    store_lane_vec(mut out, fe, dst, dst_vt, pr, da)
+    true
+}
+
 pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, op: BirOp) fails { BodyGap } {
     let ctx = PlaceCtx { c, m }
     match op {
@@ -2342,6 +2598,7 @@ pub fn push_place_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         BirOp.ReadRecTag { dst, enum_hash, place } => push_read_rec_tag(mut out, mut fe, ctx, mut memo, dst, enum_hash, place)?
         .MakeTuple { dst, elems, .. } =>
             if !maybe_push_vec_cast_array(mut out, mut fe, c, m, mut memo, dst, elems)
+                && !maybe_push_vec_packus_array(mut out, mut fe, c, m, mut memo, dst, elems)
                 && !maybe_push_vec_narrow_array(mut out, mut fe, c, m, mut memo, dst, elems)
                 && !maybe_push_vec_shuffle_array(mut out, mut fe, c, m, mut memo, dst, elems)
             {

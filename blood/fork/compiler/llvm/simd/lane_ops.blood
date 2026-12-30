@@ -62,6 +62,7 @@ priv fn emit_lane_store(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, mut mem
 
 priv fn emit_lane_select(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: Option<u32>, args: Vec<u32>) fails { BodyGap } {
     let Option.Some(d) = dst else { fail BodyGap { reason: "lane select missing dst" } }
+    if emit_x86_blendv(mut out, mut fe, ctx, d, args) { return }
     let n = fresh_tmp(mut fe)
     let mv = load_lane_value(mut out, mut fe, ctx.c.f, args[0], "<${ctx.w} x i8>", 1)
     let tv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
@@ -71,6 +72,112 @@ priv fn emit_lane_select(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, dst: O
     out.push(bt); push_inst_end(mut out, fe)
     emit_ir4(mut out, fe, "  %lsel_v_~n = select ~0 %lsel_m_~n, ~1 ~2, ~1 ~3\n", n, bt, ctx.vt, tv, fv)
     bind_lane_vec(mut out, fe, d, ctx.vt, "%lsel_v_$n", ctx.al)
+}
+
+/// Matches a same-block MSB compare defining `m_r` (through `Copy` hops) against a `u8`/`i8` or
+/// `u32`/`i32` vector `mask_r` and verifies `mask_r` is not redefined before the `select`.
+priv fn blendv_x86_mask_reg(
+    f: BirFunction, m: BirModule, mut fe: FnEmitter, m_r: u32, want_w: u32, is_f32_blend: bool,
+) -> Option<u32> {
+    let cur = m_r
+    let cmp_pos_opt: Option<InstPosition> = .None
+    for _ in 0..4 {
+        let .Some(p) = lane_prior_def_cached(f, mut fe.lane_defs, fe.at, cur) else { return .None }
+        match f.blocks[p.block.to_u64()].insts[p.index].op {
+            .Copy { dst, src } if dst == cur => { cur = src }
+            _ => { cmp_pos_opt = .Some(p); break }
+        }
+    }
+    let .Some(cmp_pos) = cmp_pos_opt else { return .None }
+    let bi = cmp_pos.block.to_u64()
+    let insts = f.blocks[bi].insts
+    let .LaneBinary { dst, op, lhs, rhs, .. } = insts[cmp_pos.index].op else { return .None }
+    if dst != cur { return .None }
+    let lhs_ty = if lhs.to_u64() < f.reg_types.len() { f.reg_types[lhs.to_u64()].to_u64() } else { return .None }
+    let rhs_ty = if rhs.to_u64() < f.reg_types.len() { f.reg_types[rhs.to_u64()].to_u64() } else { return .None }
+    if lhs_ty >= m.types.len() || rhs_ty >= m.types.len() { return .None }
+    let .Simd { lane: ll, width: lw } = m.types[lhs_ty] else { return .None }
+    let .Simd { lane: rl, width: rw } = m.types[rhs_ty] else { return .None }
+    if ll != rl || lw != want_w || rw != want_w { return .None }
+    let (u_sc, s_sc, msb, max_pos): (BirScalar, BirScalar, u64, u64) = if is_f32_blend {
+        (.U32, .I32, 0x8000_0000u64, 0x7fff_ffffu64)
+    } else {
+        (.U8, .I8, 0x80u64, 0x7fu64)
+    }
+    let mask_opt: Option<u32> = if ll == u_sc {
+        match op {
+            .Ge => match lane_int_splat_const_in(f, bi, cmp_pos.index, rhs, u_sc) {
+                .Some(v) if v == msb => .Some(lhs)
+                _ => .None
+            }
+            .Le => match lane_int_splat_const_in(f, bi, cmp_pos.index, lhs, u_sc) {
+                .Some(v) if v == msb => .Some(rhs)
+                _ => .None
+            }
+            .Gt => match lane_int_splat_const_in(f, bi, cmp_pos.index, rhs, u_sc) {
+                .Some(v) if v == max_pos => .Some(lhs)
+                _ => .None
+            }
+            .Lt => match lane_int_splat_const_in(f, bi, cmp_pos.index, lhs, u_sc) {
+                .Some(v) if v == max_pos => .Some(rhs)
+                _ => .None
+            }
+            _ => .None
+        }
+    } else if ll == s_sc {
+        match op {
+            .Lt => match lane_int_splat_const_in(f, bi, cmp_pos.index, rhs, s_sc) {
+                .Some(0u64) => .Some(lhs)
+                _ => .None
+            }
+            .Gt => match lane_int_splat_const_in(f, bi, cmp_pos.index, lhs, s_sc) {
+                .Some(0u64) => .Some(rhs)
+                _ => .None
+            }
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let .Some(mask_r) = mask_opt else { return .None }
+    let mask_ok = match lane_prior_def_cached(f, mut fe.lane_defs, fe.at, mask_r) {
+        .Some(mp) => mp.index < cmp_pos.index
+        .None => true
+    }
+    if mask_ok { .Some(mask_r) } else { .None }
+}
+
+/// Lowers `select(mask >= 0x80, b, a)` (`u8x16`/`u8x32`) and `select(mask >= 0x8000_0000, b, a)`
+/// (`f32x8`) directly to x86 `pblendvb` / `vpblendvb` / `vblendvps`.
+priv fn emit_x86_blendv(mut out: str, mut fe: FnEmitter, ctx: LaneOpCtx, d: u32, args: Vec<u32>) -> bool {
+    if ctx.parts.bool_lane || args.len() != 3u64 { return false }
+    let (is_f32, intr): (bool, str) = if (ctx.parts.scalar is (.U8 | .I8)) && ctx.w == 16u64 && x86_has_tier(ctx.c, .Sse41) {
+        (false, "llvm.x86.sse41.pblendvb")
+    } else if (ctx.parts.scalar is (.U8 | .I8)) && ctx.w == 32u64 && x86_has_tier(ctx.c, .Avx2) {
+        (false, "llvm.x86.avx2.pblendvb")
+    } else if (ctx.parts.scalar is .F32) && ctx.w == 8u64 && x86_has_tier(ctx.c, .Avx) {
+        (true, "llvm.x86.avx.blendv.ps.256")
+    } else {
+        return false
+    }
+    let .Some(mask_r) = blendv_x86_mask_reg(ctx.c.f, ctx.m, mut fe, args[0], ctx.parts.width, is_f32) else {
+        return false
+    }
+    fe.traps.sites.push(c_decl(intr, "declare ${ctx.vt} @$intr(${ctx.vt}, ${ctx.vt}, ${ctx.vt}) nounwind readnone"))
+    let av = load_lane_value(mut out, mut fe, ctx.c.f, args[2], ctx.vt, ctx.al)
+    let bv = load_lane_value(mut out, mut fe, ctx.c.f, args[1], ctx.vt, ctx.al)
+    let n = fresh_tmp(mut fe)
+    if is_f32 {
+        let mv_i = load_lane_value(mut out, mut fe, ctx.c.f, mask_r, "<8 x i32>", simd_align(.U32, 8u32))
+        emit_ir1(mut out, fe, "  %lsel_mf_~n = bitcast <8 x i32> ~0 to <8 x float>\n", n, mv_i)
+        emit_ir3(mut out, fe, "  %lsel_v_~n = call <8 x float> @~0(<8 x float> ~1, <8 x float> ~2, <8 x float> %lsel_mf_~n)\n", n, intr, av, bv)
+    } else {
+        let mv = load_lane_value(mut out, mut fe, ctx.c.f, mask_r, ctx.vt, ctx.al)
+        emit_ir4(mut out, fe, "  %lsel_v_~n = call ~0 @~1(~0 ~2, ~0 ~3", n, ctx.vt, intr, av, bv)
+        emit_ir2(mut out, fe, ", ~0 ~1)\n", n, ctx.vt, mv)
+    }
+    bind_lane_vec(mut out, fe, d, ctx.vt, "%lsel_v_$n", ctx.al)
+    true
 }
 
 /// Returns the 16-byte `pshufb` intrinsic when variable-shift `Alignr` can stay in registers
@@ -693,9 +800,9 @@ priv enum SwizzleIdxMode {
     Unbiased { reg: u32 },
 }
 
-/// Returns the low byte of the nearest earlier `u8`/`i8` scalar `Const` defining `reg` before
-/// `limit` in `insts`, failing closed on any other definition of `reg`.
-priv fn swizzle_u8_const_before(insts: Vec<BirInst>, limit: u64, reg: u32) -> Option<u64> {
+/// Returns the low bits of the nearest earlier integer scalar `Const` matching `want`'s width
+/// defining `reg` before `limit` in `insts`, failing closed on any other definition of `reg`.
+priv fn lane_int_const_before(insts: Vec<BirInst>, limit: u64, reg: u32, want: BirScalar) -> Option<u64> {
     let i = limit
     while i > 0u64 {
         i -= 1u64
@@ -703,8 +810,20 @@ priv fn swizzle_u8_const_before(insts: Vec<BirInst>, limit: u64, reg: u32) -> Op
         let (d0, d1) = op_defs(op)
         if !((d0 is .Some(v) && v == reg) || (d1 is .Some(v) && v == reg)) { continue }
         match op {
-            .Const { dst, value: .Scalar { scalar: .U8 | .I8, bits } } if dst == reg => {
-                return .Some(bits & 0xffu64)
+            .Const { dst, value: .Scalar { scalar, bits } } if dst == reg => {
+                let ok = match want {
+                    .U8 | .I8 => scalar is (.U8 | .I8)
+                    .U16 | .I16 => scalar is (.U16 | .I16)
+                    .U32 | .I32 => scalar is (.U32 | .I32)
+                    _ => false
+                }
+                if !ok { return .None }
+                let mask: u64 = match want {
+                    .U8 | .I8 => 0xffu64
+                    .U16 | .I16 => 0xffffu64
+                    _ => 0xffff_ffffu64
+                }
+                return .Some(bits & mask)
             }
             _ => return .None
         }
@@ -712,8 +831,12 @@ priv fn swizzle_u8_const_before(insts: Vec<BirInst>, limit: u64, reg: u32) -> Op
     .None
 }
 
-/// Walks back through up to 8 `Copy` definitions in `insts` to extract a constant byte `LaneSplat`.
-priv fn swizzle_u8_splat_const_in_no_slot(insts: Vec<BirInst>, limit: u64, reg: u32) -> Option<u64> {
+priv fn swizzle_u8_const_before(insts: Vec<BirInst>, limit: u64, reg: u32) -> Option<u64> {
+    lane_int_const_before(insts, limit, reg, .U8)
+}
+
+/// Walks back through up to 8 `Copy` definitions in `insts` to extract a constant integer `LaneSplat`.
+priv fn lane_int_splat_const_in_no_slot(insts: Vec<BirInst>, limit: u64, reg: u32, want: BirScalar) -> Option<u64> {
     let cur = reg
     let lim = limit
     for _ in 0..8 {
@@ -729,7 +852,7 @@ priv fn swizzle_u8_splat_const_in_no_slot(insts: Vec<BirInst>, limit: u64, reg: 
         }
         let .Some(idx) = found else { return .None }
         match insts[idx].op {
-            .LaneSplat { dst, src, .. } if dst == cur => return swizzle_u8_const_before(insts, idx, src)
+            .LaneSplat { dst, src, .. } if dst == cur => return lane_int_const_before(insts, idx, src, want)
             .Copy { dst, src } if dst == cur => { cur = src; lim = idx }
             _ => return .None
         }
@@ -737,9 +860,9 @@ priv fn swizzle_u8_splat_const_in_no_slot(insts: Vec<BirInst>, limit: u64, reg: 
     .None
 }
 
-/// Returns the byte value of a unique whole-slot constant `LaneSplat` stored to `slot`, failing
+/// Returns the integer value of a unique whole-slot constant `LaneSplat` stored to `slot`, failing
 /// closed on partial writes, multiple stores, `TakeSlot`, `LendPlace`, or `SwapPlaces`.
-priv fn swizzle_slot_unique_const_splat(f: BirFunction, slot: u32) -> Option<u64> {
+priv fn lane_slot_unique_int_splat(f: BirFunction, slot: u32, want: BirScalar) -> Option<u64> {
     let found_blk: Option<u64> = .None
     let found_idx: u64 = 0u64
     let found_src: u32 = 0u32
@@ -761,10 +884,10 @@ priv fn swizzle_slot_unique_const_splat(f: BirFunction, slot: u32) -> Option<u64
         }
     }
     let .Some(bi) = found_blk else { return .None }
-    swizzle_u8_splat_const_in_no_slot(f.blocks[bi].insts, found_idx, found_src)
+    lane_int_splat_const_in_no_slot(f.blocks[bi].insts, found_idx, found_src, want)
 }
 
-priv fn swizzle_u8_splat_const_in(f: BirFunction, bi: u64, limit: u64, reg: u32) -> Option<u64> {
+priv fn lane_int_splat_const_in(f: BirFunction, bi: u64, limit: u64, reg: u32, want: BirScalar) -> Option<u64> {
     let insts = f.blocks[bi].insts
     let cur = reg
     let lim = limit
@@ -781,15 +904,19 @@ priv fn swizzle_u8_splat_const_in(f: BirFunction, bi: u64, limit: u64, reg: u32)
         }
         let .Some(idx) = found else { return .None }
         match insts[idx].op {
-            .LaneSplat { dst, src, .. } if dst == cur => return swizzle_u8_const_before(insts, idx, src)
+            .LaneSplat { dst, src, .. } if dst == cur => return lane_int_const_before(insts, idx, src, want)
             .Copy { dst, src } if dst == cur => { cur = src; lim = idx }
             .LoadPlace { dst, place } if dst == cur && place.projections.len() == 0u64 => {
-                return swizzle_slot_unique_const_splat(f, place.root)
+                return lane_slot_unique_int_splat(f, place.root, want)
             }
             _ => return .None
         }
     }
     .None
+}
+
+priv fn swizzle_u8_splat_const_in(f: BirFunction, bi: u64, limit: u64, reg: u32) -> Option<u64> {
+    lane_int_splat_const_in(f, bi, limit, reg, .U8)
 }
 
 /// On x86 SSSE3/AVX2/AVX-512BW, `pshufb`/`vpshufb` ignores bits `4..=6` (`0x70`) and zeroes any
