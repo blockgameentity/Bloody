@@ -99,6 +99,7 @@ const KERNEL_FILES: &[&str] = &[
     "table_store_v2.blood",
     "vk_replay_v3.blood",
     "spirv_opt_v11.blood",
+    "pixel_pack_v2.blood",
 ];
 
 fn main() {
