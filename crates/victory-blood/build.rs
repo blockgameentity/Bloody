@@ -95,6 +95,7 @@ const KERNEL_FILES: &[&str] = &[
     "devmem_v2.blood",
     "dstorage_fast.blood",
     "bcn_decode_v2.blood",
+    "table_store_v2.blood",
 ];
 
 fn main() {

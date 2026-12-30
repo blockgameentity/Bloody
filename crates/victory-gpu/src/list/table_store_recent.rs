@@ -89,7 +89,14 @@ struct Body {
     tex: [AtomicU64; INLINE_TEX],
 }
 
-const _: () = assert!(size_of::<Set>() == 64 && size_of::<Body>() == 128 && INLINE_TEX == 8);
+const _: () = assert!(
+    std::mem::offset_of!(Set, keys) == 0
+        && std::mem::offset_of!(Set, frames) == 32
+        && size_of::<Set>() == 64
+        && size_of::<Body>() == 128
+        && INLINE_TEX == 8
+        && WAYS == 4
+);
 
 /// What [`Recent::get`] found.
 pub(super) enum Got {
@@ -159,15 +166,27 @@ impl Recent {
         let set = &self.sets[at];
         if crate::list::roots::blood::enabled() {
             use victory_blood::root_args::{RecentProbe, recent_probe_raw};
-            // SAFETY: `set.keys` and `set.frames` are fixed-size 4-element arrays (`AtomicU64`/`AtomicU32`
-            // share layout with `u64`/`u32`). Relaxed concurrent reads are re-validated by `Body::read`.
-            let probe = unsafe {
-                recent_probe_raw(
-                    set.keys.as_ptr().cast::<u64>(),
-                    set.frames.as_ptr().cast::<u32>(),
-                    key,
-                    frame as u32,
-                )
+            let probe = if victory_blood::table_store_v2::enabled() {
+                // SAFETY: `Set` starts with `[AtomicU64; 4]` keys (32 B) followed by `[AtomicU32; 4]`
+                // frames (16 B), asserted above. Relaxed concurrent reads are re-validated by `Body::read`.
+                unsafe {
+                    victory_blood::table_store_v2::recent4_probe_avx2_raw(
+                        std::ptr::from_ref(set).cast::<u8>(),
+                        key,
+                        frame as u32,
+                    )
+                }
+            } else {
+                // SAFETY: `set.keys` and `set.frames` are fixed-size 4-element arrays (`AtomicU64`/`AtomicU32`
+                // share layout with `u64`/`u32`). Relaxed concurrent reads are re-validated by `Body::read`.
+                unsafe {
+                    recent_probe_raw(
+                        set.keys.as_ptr().cast::<u64>(),
+                        set.frames.as_ptr().cast::<u32>(),
+                        key,
+                        frame as u32,
+                    )
+                }
             };
             match probe {
                 RecentProbe::Hit(w) => {
@@ -277,6 +296,16 @@ impl Recent {
 #[inline]
 fn victim(set: &Set, key: u64, frame: u64) -> usize {
     if crate::list::roots::blood::enabled() {
+        if victory_blood::table_store_v2::enabled() {
+            // SAFETY: `Set` starts with 48 B of `[AtomicU64; 4]` keys + `[AtomicU32; 4]` frames.
+            return unsafe {
+                victory_blood::table_store_v2::recent4_victim_gpr_raw(
+                    std::ptr::from_ref(set).cast::<u8>(),
+                    key,
+                    frame as u32,
+                )
+            };
+        }
         // SAFETY: `set.keys` and `set.frames` are fixed-size 4-element arrays.
         return unsafe {
             victory_blood::root_args::recent_victim_raw(

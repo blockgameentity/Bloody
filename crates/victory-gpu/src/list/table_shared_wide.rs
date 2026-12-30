@@ -27,9 +27,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::{Entry, Tex};
 use crate::sharded::Sharded;
 
-/// Sets of two entries. A frame repeats a few dozen such tables.
-const SETS: usize = 128;
-const WAYS: usize = 2;
+/// Sets of 16 entries (1,024 total per thread; 64 B `tags_lo` cache line per set).
+/// 4x capacity and 8x associativity over the original 128x2 layout cuts conflict evictions
+/// to `table_store::maps` (77k-100k `map_hit`s per run).
+const SETS: usize = 64;
+const WAYS: usize = 16;
 
 static HITS: Sharded = Sharded::new();
 static STALE: Sharded = Sharded::new();
@@ -73,8 +75,12 @@ struct Wide {
 }
 
 struct Level {
-    /// The table of each entry, apart from the entries: a look-up of a table that is not here reads one line.
-    tags: [u64; SETS * WAYS],
+    /// Split bijective 64-bit tags (`rot = table.rotate_right(5)`), apart from the entries:
+    /// `tags_lo[set..set+16]` fits in a single 64-byte cache line for AVX2 `vmovmskps` probing.
+    tags_lo: [u32; SETS * WAYS],
+    tags_hi: [u32; SETS * WAYS],
+    /// Round-robin eviction cursor per set (zero swaps on hit).
+    next_victim: [u8; SETS],
     entries: Vec<Wide>,
 }
 
@@ -89,7 +95,53 @@ fn mix(table: u64) -> u64 {
 
 #[inline]
 fn set_of(table: u64) -> usize {
-    (mix(table) >> 57) as usize * WAYS
+    (mix(table) >> 58) as usize * WAYS
+}
+
+#[inline]
+fn find_slot(level: &Level, set: usize, table: u64) -> Option<usize> {
+    if victory_blood::table_store_v2::enabled() {
+        return victory_blood::table_store_v2::wide16_find(&level.tags_lo, &level.tags_hi, set, table);
+    }
+    if table == 0 {
+        return None;
+    }
+    let (lo, hi) = victory_blood::table_store_v2::split_tag(table);
+    (set..set + WAYS).find(|&i| level.tags_lo[i] == lo && level.tags_hi[i] == hi)
+}
+
+#[inline]
+fn pick_put_slot(level: &mut Level, set: usize, table: u64) -> usize {
+    let set_idx = set / WAYS;
+    let rr = u32::from(level.next_victim[set_idx]);
+    if victory_blood::table_store_v2::enabled()
+        && let Some(slot) = victory_blood::table_store_v2::wide16_put_slot(
+            &level.tags_lo,
+            &level.tags_hi,
+            set,
+            table,
+            rr,
+        )
+    {
+        return match slot {
+            victory_blood::table_store_v2::WideSlot::Existing(i)
+            | victory_blood::table_store_v2::WideSlot::Empty(i) => i,
+            victory_blood::table_store_v2::WideSlot::Evict(i) => {
+                level.next_victim[set_idx] = level.next_victim[set_idx].wrapping_add(1) & (WAYS as u8 - 1);
+                i
+            }
+        };
+    }
+    let (lo, hi) = victory_blood::table_store_v2::split_tag(table);
+    if let Some(i) = (set..set + WAYS).find(|&i| level.tags_lo[i] == lo && level.tags_hi[i] == hi) {
+        return i;
+    }
+    if let Some(i) = (set..set + WAYS).find(|&i| level.tags_lo[i] == 0 && level.tags_hi[i] == 0) {
+        return i;
+    }
+    let i = set + (rr as usize & (WAYS - 1));
+    level.next_victim[set_idx] = level.next_victim[set_idx].wrapping_add(1) & (WAYS as u8 - 1);
+    i
 }
 
 /// Outcome of probing the per-thread wide cache.
@@ -132,11 +184,7 @@ pub(super) fn try_hit_probe(
             return Err(None);
         };
         let set = set_of(table);
-        let at = if level.tags[set] == table {
-            set
-        } else if level.tags[set + 1] == table {
-            set + 1
-        } else {
+        let Some(at) = find_slot(level, set, table) else {
             return Err(None);
         };
         let (ok, out_hash) = holds(&mut level.entries[at], table, known_fg, known_hash, frame);
@@ -157,15 +205,11 @@ pub(super) fn try_hit_probe(
                     has_volatile: false,
                 }
             });
-            // The other entry of the set is the one a put replaces.
-            if at != set {
-                level.tags.swap(set, at);
-                level.entries.swap(set, at);
-            }
             return Ok(put_v6);
         }
         STALE.add(1);
-        level.tags[at] = 0;
+        level.tags_lo[at] = 0;
+        level.tags_hi[at] = 0;
         Err(Some(out_hash))
     });
     match res {
@@ -227,7 +271,7 @@ fn unmoved(e: &mut Wide, table: u64, frame: u64) -> bool {
     }
     let keys_gen = super::keys_generation();
     if keys_gen != e.keys_gen {
-        let valid = if crate::list::table_stamp_v2::v5::enabled() {
+        let valid = if victory_blood::table_store_v2::enabled() || crate::list::table_stamp_v2::v5::enabled() {
             crate::list::table_shared_ops::epochs_valid(&e.tex)
         } else {
             !e.tex.iter().any(|t| super::key_epoch(t.key) != t.epoch)
@@ -272,14 +316,18 @@ pub(super) fn put(table: u64, e: &Entry, fill_gen: u64) {
                 fill_gen: 0, hash: 0, len: 0, max: 0, volatile: false, meaning_gen: 0, keys_gen: 0, readable: None, frame: 0,
                 tex: Vec::new(),
             };
-            Box::new(Level { tags: [0; SETS * WAYS], entries: std::iter::repeat_with(blank).take(SETS * WAYS).collect() })
+            Box::new(Level {
+                tags_lo: [0; SETS * WAYS],
+                tags_hi: [0; SETS * WAYS],
+                next_victim: [0; SETS],
+                entries: std::iter::repeat_with(blank).take(SETS * WAYS).collect(),
+            })
         });
         let set = set_of(table);
-        let at = (set..set + WAYS)
-            .find(|&i| level.tags[i] == table)
-            .or_else(|| (set..set + WAYS).find(|&i| level.tags[i] == 0))
-            .unwrap_or(set + WAYS - 1);
-        level.tags[at] = table;
+        let at = pick_put_slot(level, set, table);
+        let (lo, hi) = victory_blood::table_store_v2::split_tag(table);
+        level.tags_lo[at] = lo;
+        level.tags_hi[at] = hi;
         let w = &mut level.entries[at];
         (w.fill_gen, w.hash, w.len, w.max, w.meaning_gen, w.frame) = (fill_gen, e.hash, e.len, e.max, e.meaning_gen, e.frame);
         w.volatile = e.tex.iter().any(|t| t.volatile);

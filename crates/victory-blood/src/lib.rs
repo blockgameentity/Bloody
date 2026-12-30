@@ -83,6 +83,7 @@ pub mod barrier_fast_v3;
 pub mod devmem_v2;
 pub mod dstorage_fast;
 pub mod bcn_decode_v2;
+pub mod table_store_v2;
 
 pub use tile_fast::tile_fast;
 
