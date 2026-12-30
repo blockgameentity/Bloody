@@ -199,3 +199,29 @@ fn reask_gate_keys_by_granule_and_does_not_burn_tokens_on_refusal() {
     assert!(gate.allow(g1, t0 + Duration::from_millis(10)));
     assert!(!gate.can_allow(g1, t0 + Duration::from_millis(20)));
 }
+
+#[test]
+fn suppressed_window_mask_isolates_tainted_windows_and_preserves_clean_siblings() {
+    let _serial = crate::test_serial::lock();
+    set_test_override(Some(true));
+    let base = 0x74_0000_0000u64;
+    let w = PROMOTE_WINDOW; // 8 MiB
+    // Taint only the first 1 MiB of window 1 (base + 8 MiB .. base + 9 MiB).
+    let tainted_va = base + w + 0x1000;
+    {
+        let mut book = TAINT.lock();
+        let b = book.get_or_insert_with(TaintBook::default);
+        b.note_aliases(DemotePolicy::FaultCooldown, &[tainted_va], crate::frame::current());
+    }
+    // A 32 MiB view spanning windows 0, 1, 2, 3 suppresses ONLY window 1 (bit 1).
+    assert_eq!(suppressed_window_mask(base, 4 * w), 1u64 << 1);
+    // A small clean view inside window 1 (at +4 MiB, disjoint from the tainted 1 MiB at +0) is NOT suppressed.
+    assert_eq!(suppressed_window_mask(base + w + 4 * MIB, 64 << 10), 0);
+    // A view overlapping the tainted 1 MiB inside window 1 IS suppressed (bit 0).
+    assert_eq!(suppressed_window_mask(base + w + 0x2000, 64 << 10), 1u64);
+    // Clean up static TAINT state.
+    if let Some(b) = TAINT.lock().as_mut() {
+        b.windows.clear();
+    }
+    set_test_override(None);
+}

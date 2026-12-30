@@ -229,7 +229,88 @@ fn exports_new_split_wire_and_no_hitch_counters() {
         "vram_tiles.args_host.split_admit_subpage_mate",
         "vram_tiles.args_host.split_admit_large_exempt",
         "vram_tiles.args_host.split_block_exact",
+        "vram_tiles.args_host.split_stale_local_ignored",
     ] {
         assert!(out.iter().any(|(k, _)| k == key), "missing counter {key}");
     }
+}
+
+#[test]
+fn stale_local_byte_ranges_expire_in_split_mode_while_fresh_exact_stays_blocked() {
+    let _serial = crate::test_serial::lock();
+    let _g = SplitGuard::on(1);
+
+    let stale_page = 0x73_5100_0000u64;
+    let fresh_page = 0x73_5101_0000u64;
+    let stale_args = stale_page + 0x1c20;
+    let stale_mate = stale_page + 0xda00;
+    let fresh_args = fresh_page + 0xffc0;
+    let fresh_mate = fresh_page + 0xf5a0;
+    let fresh_page_mate = fresh_page + 0x1000;
+
+    // Seed stale entry at t=0 and fresh entry at t=20_000 ms.
+    args::test_mark_range_at(stale_args, 12, 0);
+    args::test_mark_range_at(fresh_args, 12, 20_000);
+    let now_ms = 20_500;
+
+    // Past BYTE_RANGES_KEEP_MS (10_000 ms), stale local entry is ignored in split mode.
+    assert_eq!(classify_local_byte_ranges_at(stale_args, 12, now_ms), None);
+    assert_eq!(classify_local_byte_ranges_at(stale_mate, 6144, now_ms), None);
+
+    // Fresh entries still enforce exact block, subpage_mate_disjoint, and page_mate_disjoint.
+    assert_eq!(
+        classify_local_byte_ranges_at(fresh_args, 12, now_ms),
+        Some(GranuleSplit::ExactArgs)
+    );
+    assert_eq!(
+        classify_local_byte_ranges_at(fresh_mate, 2048, now_ms),
+        Some(GranuleSplit::SubpageMateDisjoint)
+    );
+    assert_eq!(
+        classify_local_byte_ranges_at(fresh_page_mate, 256, now_ms),
+        Some(GranuleSplit::PageMateDisjoint)
+    );
+
+    // Sparse 64 KiB tiles remain page-wide guarded while the page is in PAGES.
+    assert!(args::contains(fresh_page_mate));
+    assert!(args::contains(stale_mate));
+
+    args::test_forget_page(stale_page, 1);
+    args::test_forget_page(fresh_page, 1);
+}
+
+#[test]
+fn byte_ranges_coalesce_and_evict_oldest_half_instead_of_dropping_new_args() {
+    let _serial = crate::test_serial::lock();
+    let _g = SplitGuard::on(1);
+
+    let base = 0x73_6000_0000u64;
+    // Overlapping inserts coalesce into one span and refresh timestamp.
+    args::test_mark_range_at(base + 0x100, 32, 10);
+    let len0 = args::test_byte_ranges_len();
+    args::test_mark_range_at(base + 0x110, 48, 20);
+    assert_eq!(args::test_byte_ranges_len(), len0);
+    assert!(args::overlaps_bytes(base + 0x100, 1));
+    assert!(args::overlaps_bytes(base + 0x13f, 1));
+    args::test_forget_page(base, 1);
+
+    // Fill past BYTE_RANGES_MOST with old spans, then insert a fresh exact-args span.
+    let fill_base = 0x73_6100_0000u64;
+    for i in 0..4096u64 {
+        args::test_mark_range_at(fill_base + i * GRANULE + 0x100, 12, 1);
+    }
+    let newest = fill_base + 5000 * GRANULE + 0x200;
+    args::test_mark_range_at(newest, 16, 50_000);
+    // Newest span MUST be tracked (never dropped silently at cap!).
+    assert!(args::overlaps_bytes(newest, 16));
+    assert_eq!(
+        classify_local_byte_ranges_at(newest, 16, 50_100),
+        Some(GranuleSplit::ExactArgs)
+    );
+    // Expired old spans were pruned so table dropped well below cap.
+    assert!(args::test_byte_ranges_len() < 100);
+
+    // Clean up all seeded pages so PAGES_MOST is not exhausted for sibling tests.
+    args::test_forget_page(fill_base, 4096);
+    args::test_forget_page(newest, 1);
 }

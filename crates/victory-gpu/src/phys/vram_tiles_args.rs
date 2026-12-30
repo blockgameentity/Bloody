@@ -50,10 +50,21 @@ const LOG_FIRST: u64 = 16;
 
 static PAGES: RwLock<Option<FxHashSet<u64>>> = RwLock::new(None);
 static PAGES_NONEMPTY: AtomicBool = AtomicBool::new(false);
-/// Exact `[start, end)` byte ranges recorded when `VICTORY_POOL_VRAM_PROMOTE=1` (bounded).
-static BYTE_RANGES: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Exact `[start, end, last_ms)` byte ranges recorded when `VICTORY_POOL_VRAM_PROMOTE=1` or
+/// `VICTORY_ARGS_SHADOW_SPLIT=1` (coalesced and bounded; stale ranges pruned in split mode).
+static BYTE_RANGES: RwLock<Vec<(u64, u64, u64)>> = RwLock::new(Vec::new());
 static BYTE_RANGES_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static BYTE_RANGES_EXPIRED: AtomicU64 = AtomicU64::new(0);
+static BYTE_RANGES_EVICTED: AtomicU64 = AtomicU64::new(0);
 const BYTE_RANGES_MOST: usize = 4096;
+/// Freshness window (ms) for local `BYTE_RANGES` fallback under `VICTORY_ARGS_SHADOW_SPLIT=1`,
+/// aligned with `vram_shadow::args::split::KEEP_MS`.
+pub(super) const BYTE_RANGES_KEEP_MS: u64 = 10_000;
+
+fn local_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
 static NOTES: AtomicU64 = AtomicU64::new(0);
 static MARKED: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
@@ -224,15 +235,49 @@ fn mark(start: u64, len: u64) -> u64 {
 }
 
 fn record_byte_range(start: u64, len: u64) {
+    record_byte_range_at(start, len, local_now_ms());
+}
+
+fn record_byte_range_at(start: u64, len: u64, now_ms: u64) {
     let end = start.saturating_add(len.max(1));
     let mut ranges = BYTE_RANGES.write();
-    if ranges.iter().any(|&(a, b)| a <= start && end <= b) {
+    if let Some(entry) = ranges.iter_mut().find(|(a, b, _)| *a <= start && end <= *b) {
+        entry.2 = entry.2.max(now_ms);
+        return;
+    }
+    if let Some(entry) = ranges.iter_mut().find(|(a, b, _)| *a < end && start < *b) {
+        entry.0 = entry.0.min(start);
+        entry.1 = entry.1.max(end);
+        entry.2 = entry.2.max(now_ms);
         return;
     }
     if ranges.len() >= BYTE_RANGES_MOST {
-        return;
+        if split_wire::enabled() {
+            let before = ranges.len();
+            ranges.retain(|&(_, _, t)| now_ms.saturating_sub(t) <= BYTE_RANGES_KEEP_MS);
+            let expired = (before - ranges.len()) as u64;
+            if expired != 0 {
+                BYTE_RANGES_EXPIRED.fetch_add(expired, Relaxed);
+            }
+        }
+        if ranges.len() >= BYTE_RANGES_MOST {
+            // Keep the newest half so active indirect-args ranges stay tracked instead of dropping new ones.
+            let mut times: Vec<u64> = ranges.iter().map(|&(_, _, t)| t).collect();
+            times.sort_unstable();
+            let cutoff = times[times.len() / 2];
+            let before = ranges.len();
+            ranges.retain(|&(_, _, t)| t >= cutoff);
+            if ranges.len() >= BYTE_RANGES_MOST {
+                let half = ranges.len() / 2;
+                ranges.drain(0..half);
+            }
+            let evicted = (before - ranges.len()) as u64;
+            if evicted != 0 {
+                BYTE_RANGES_EVICTED.fetch_add(evicted, Relaxed);
+            }
+        }
     }
-    ranges.push((start, end));
+    ranges.push((start, end, now_ms));
     BYTE_RANGES_NONEMPTY.store(true, Release);
 }
 
@@ -244,11 +289,11 @@ pub(crate) fn overlaps_bytes(start: u64, len: u64) -> bool {
         return false;
     }
     let end = start.saturating_add(len.max(1));
-    BYTE_RANGES.read().iter().any(|&(a, b)| a < end && start < b)
+    BYTE_RANGES.read().iter().any(|&(a, b, _)| a < end && start < b)
 }
 
 #[inline]
-pub(crate) fn with_byte_ranges<R>(f: impl FnOnce(&[(u64, u64)]) -> R) -> R {
+pub(super) fn with_timed_byte_ranges<R>(f: impl FnOnce(&[(u64, u64, u64)]) -> R) -> R {
     if !BYTE_RANGES_NONEMPTY.load(Acquire) {
         return f(&[]);
     }
@@ -291,12 +336,29 @@ pub(crate) fn test_mark_range(start: u64, len: u64) {
 }
 
 #[cfg(test)]
+pub(crate) fn test_mark_range_at(start: u64, len: u64, at_ms: u64) {
+    record_byte_range_at(start, len, at_ms);
+    let (lo, hi) = pages_of(start, len);
+    let mut pages = PAGES.write();
+    let set = pages.get_or_insert_with(FxHashSet::default);
+    for p in lo..=hi {
+        set.insert(p);
+    }
+    PAGES_NONEMPTY.store(true, Release);
+}
+
+#[cfg(test)]
+pub(crate) fn test_byte_ranges_len() -> usize {
+    BYTE_RANGES.read().len()
+}
+
+#[cfg(test)]
 pub(crate) fn test_forget_page(start: u64, pages: u64) {
     forget(start, pages);
     let lo = start & !(GRANULE - 1);
     let hi = lo.saturating_add(pages.saturating_mul(GRANULE));
     let mut ranges = BYTE_RANGES.write();
-    ranges.retain(|&(a, b)| !(a < hi && lo < b));
+    ranges.retain(|&(a, b, _)| !(a < hi && lo < b));
     if ranges.is_empty() {
         BYTE_RANGES_NONEMPTY.store(false, Release);
     }
@@ -345,6 +407,14 @@ fn fields(out: &mut Vec<(String, u64)>) {
         0
     };
     out.push(("vram_tiles.args_host.byte_ranges".into(), byte_ranges));
+    out.push((
+        "vram_tiles.args_host.byte_ranges_expired".into(),
+        BYTE_RANGES_EXPIRED.load(Relaxed),
+    ));
+    out.push((
+        "vram_tiles.args_host.byte_ranges_evicted".into(),
+        BYTE_RANGES_EVICTED.load(Relaxed),
+    ));
     split_wire::counts(out);
     for (n, v) in [
         ("pages", pages),

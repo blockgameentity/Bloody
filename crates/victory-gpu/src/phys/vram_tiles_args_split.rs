@@ -26,6 +26,7 @@ static C_ADMIT_PAGE_MATE: AtomicU64 = AtomicU64::new(0);
 static C_ADMIT_SUBPAGE_MATE: AtomicU64 = AtomicU64::new(0);
 static C_ADMIT_LARGE_EXEMPT: AtomicU64 = AtomicU64::new(0);
 static C_BLOCK_EXACT: AtomicU64 = AtomicU64::new(0);
+static C_STALE_LOCAL_IGNORED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `vram_shadow::args::split` (`VICTORY_ARGS_SHADOW_SPLIT=1`) is enabled.
 #[inline]
@@ -97,27 +98,38 @@ fn record_decision(decision: AdmitDecision) {
 }
 
 /// Classifies `[start, start + len)` against `vram_tiles_args::BYTE_RANGES` at 4 KiB sub-page
-/// precision. Returns `None` if no recorded byte range touches any overlapping 64 KiB granule.
+/// precision, ignoring entries older than `BYTE_RANGES_KEEP_MS` so ranges already expired in
+/// `vram_shadow::args::split` do not permanently downgrade `Clear` back to mate/exact blocks.
+/// Returns `None` if no fresh recorded byte range touches any overlapping 64 KiB granule.
 fn classify_local_byte_ranges(start: u64, len: u64) -> Option<GranuleSplit> {
+    classify_local_byte_ranges_at(start, len, super::local_now_ms())
+}
+
+fn classify_local_byte_ranges_at(start: u64, len: u64, now_ms: u64) -> Option<GranuleSplit> {
     if len == 0 {
         return None;
     }
     let end = start.saturating_add(len);
     let lo_page = start / GRANULE;
     let hi_page = end.saturating_sub(1) / GRANULE;
-    super::with_byte_ranges(|ranges| {
+    super::with_timed_byte_ranges(|ranges| {
         if ranges.is_empty() {
             return None;
         }
         let mut mate = false;
         let mut sub_mate = false;
-        for &(a, b) in ranges {
+        let mut stale_skipped = 0u64;
+        for &(a, b, last_ms) in ranges {
             if a >= b {
                 continue;
             }
             let r_lo = a / GRANULE;
             let r_hi = b.saturating_sub(1) / GRANULE;
             if r_hi < lo_page || r_lo > hi_page {
+                continue;
+            }
+            if now_ms.saturating_sub(last_ms) > super::BYTE_RANGES_KEEP_MS {
+                stale_skipped += 1;
                 continue;
             }
             mate = true;
@@ -133,6 +145,9 @@ fn classify_local_byte_ranges(start: u64, len: u64) -> Option<GranuleSplit> {
                     sub_mate = true;
                 }
             }
+        }
+        if stale_skipped != 0 {
+            C_STALE_LOCAL_IGNORED.fetch_add(stale_skipped, Relaxed);
         }
         if sub_mate {
             Some(GranuleSplit::SubpageMateDisjoint)
@@ -158,10 +173,12 @@ pub(crate) fn is_args_arena_exempt(start: u64, len: u64) -> bool {
 /// 16-bit mask of 4 KiB sub-pages containing exact `indirect_args` ranges in `va / GRANULE`.
 pub(crate) fn subpage_mask(va: u64) -> u16 {
     let page = va / GRANULE;
-    let mut mask = if enabled() { split::args_subpage_mask(va) } else { 0 };
-    super::with_byte_ranges(|ranges| {
-        for &(a, b) in ranges {
-            if a < b {
+    let now_ms = super::local_now_ms();
+    let check_fresh = enabled();
+    let mut mask = if check_fresh { split::args_subpage_mask(va) } else { 0 };
+    super::with_timed_byte_ranges(|ranges| {
+        for &(a, b, last_ms) in ranges {
+            if a < b && (!check_fresh || now_ms.saturating_sub(last_ms) <= super::BYTE_RANGES_KEEP_MS) {
                 mask |= subpage_mask_in_granule(page, a, b);
             }
         }
@@ -179,15 +196,17 @@ pub(crate) fn overlaps_subpage(start: u64, len: u64) -> bool {
     let end = start.saturating_add(len);
     let lo_page = start / GRANULE;
     let hi_page = end.saturating_sub(1) / GRANULE;
-    if enabled() {
+    let check_fresh = enabled();
+    let now_ms = super::local_now_ms();
+    if check_fresh {
         let gs = split::classify_range_subpage(start, len);
         if matches!(gs, GranuleSplit::ExactArgs | GranuleSplit::SubpageMateDisjoint) {
             return true;
         }
     }
-    super::with_byte_ranges(|ranges| {
-        ranges.iter().any(|&(a, b)| {
-            if a >= b {
+    super::with_timed_byte_ranges(|ranges| {
+        ranges.iter().any(|&(a, b, last_ms)| {
+            if a >= b || (check_fresh && now_ms.saturating_sub(last_ms) > super::BYTE_RANGES_KEEP_MS) {
                 return false;
             }
             let r_lo = a / GRANULE;
@@ -238,6 +257,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         ("split_admit_subpage_mate", C_ADMIT_SUBPAGE_MATE.load(Relaxed)),
         ("split_admit_large_exempt", C_ADMIT_LARGE_EXEMPT.load(Relaxed)),
         ("split_block_exact", C_BLOCK_EXACT.load(Relaxed)),
+        ("split_stale_local_ignored", C_STALE_LOCAL_IGNORED.load(Relaxed)),
     ] {
         out.push((format!("vram_tiles.args_host.{name}"), v));
     }

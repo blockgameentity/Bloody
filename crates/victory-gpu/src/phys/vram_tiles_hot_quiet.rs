@@ -41,6 +41,14 @@ use super::super::demote::DemotePolicy;
 pub(super) const TAINT_WINDOW: u64 = 1 << 20;
 /// Cap on merged hot piece size in `hot::order` under `VICTORY_TILES_QUIET_V2` (16 MiB = 256 tiles).
 pub(super) const MAX_HOT_PIECE_BYTES: u64 = 16 << 20;
+/// Cap on a single cold sweep piece in `hot::order` under `VICTORY_TILES_QUIET_V2` (8 MiB = 128 tiles)
+/// so a `cold_turn` drain can yield to `overdue(250 ms)` instead of sleeping 2.05 s inside one 64 MiB piece.
+pub(super) const MAX_COLD_PIECE_BYTES: u64 = 8 << 20;
+/// Hot-tile drain budget under `VICTORY_TILES_QUIET_V2` (64 MiB; bounded between 16 MiB pieces by `DRAIN_MAX`).
+pub(super) const HOT_DRAIN_TILES_V2: u64 = 1024;
+/// Maximum cold tiles taken on a `cold_turn` while untainted hot backlog still remains (8 MiB:
+/// guarantees forward cold progress without putting a 2.05 s cold sweep ahead of waiting hot views).
+pub(super) const COLD_STARVE_GUARD_TILES: u64 = 128;
 /// Maximum windows touched by one taint/check call (64 MiB span).
 const MAX_WINDOWS_TOUCHED: u64 = 64;
 /// Taint book cap (16,384 × 1 MiB = 16 GiB tracked before sweeping expired entries).
@@ -311,13 +319,46 @@ pub(super) fn is_window_tainted(lo: u64, hi: u64) -> bool {
     tainted
 }
 
-/// Returns `true` if `BOOK` heat should be suppressed for `[address, address + len)`.
-pub(super) fn suppress_heat(address: u64, len: u64) -> bool {
-    let suppress = matches!(range_taint(address, len), Some(TaintKind::Hard | TaintKind::MixedHold));
-    if suppress {
-        C_HEAT_SUPPRESSED.fetch_add(1, Relaxed);
+/// Returns a 64-bit mask of the first `NOTE_WINDOWS_MAX` (64) `PROMOTE_WINDOW`s touched by
+/// `[address, address + len)` whose intersecting bytes overlap active `Hard` or `MixedHold` taint.
+/// Clean sibling windows of a multi-MB view stay unmasked so they still heat and prioritize.
+pub(super) fn suppressed_window_mask(address: u64, len: u64) -> u64 {
+    if len == 0 {
+        return 0;
     }
-    suppress
+    let frame = crate::frame::current();
+    let book = TAINT.lock();
+    let Some(book) = book.as_ref() else { return 0 };
+    if book.windows.is_empty() {
+        return 0;
+    }
+    let w_bytes = super::PROMOTE_WINDOW;
+    let end = address.saturating_add(len);
+    let first = address / w_bytes;
+    let last = end.saturating_sub(1) / w_bytes;
+    let mut mask = 0u64;
+    let mut suppressed = 0u64;
+    for (i, w) in (first..=last.min(first + super::NOTE_WINDOWS_MAX - 1)).enumerate() {
+        let w_lo = address.max(w.saturating_mul(w_bytes));
+        let w_hi = end.min(w.saturating_add(1).saturating_mul(w_bytes));
+        if matches!(
+            book.range_taint(w_lo, w_hi.saturating_sub(w_lo), frame),
+            Some(TaintKind::Hard | TaintKind::MixedHold)
+        ) {
+            mask |= 1u64 << i;
+            suppressed += 1;
+        }
+    }
+    if suppressed != 0 {
+        C_HEAT_SUPPRESSED.fetch_add(suppressed, Relaxed);
+    }
+    mask
+}
+
+/// Returns `true` if `BOOK` heat should be suppressed for `[address, address + len)`.
+#[cfg(test)]
+pub(super) fn suppress_heat(address: u64, len: u64) -> bool {
+    suppressed_window_mask(address, len) != 0
 }
 
 /// Re-asks a pure-read `AskState::Quiet` view if it has zero taint, is not deferred by `coherent`,

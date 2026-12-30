@@ -237,3 +237,100 @@ fn switched_off_no_drain_is_ordered() {
     unsafe { std::env::set_var("VICTORY_PROMOTE_ORDER", "0") };
     assert!(!super::super::hot::order::enabled());
 }
+
+#[test]
+fn cold_sweep_chunks_into_interruptible_pieces_and_defers_for_clean_hot_backlog() {
+    use super::super::hot::order::{SelectOpts, select_with_options};
+    let opts = SelectOpts {
+        hot_budget: 256, // 2 windows (16 MiB)
+        cold_piece_tiles: 128, // 8 MiB chunks
+        split_taint_runs: true,
+        defer_cold_for_clean_hot: true,
+        cold_starve_guard_tiles: 128,
+    };
+    // 3 clean hot windows (0, 1, 2) plus a 64 MiB (1024-tile) cold range at 10*W..18*W.
+    let pending = [(0, 3 * W), (10 * W, 18 * W)];
+    let sel = select_with_options(
+        pending.into_iter(),
+        |w| if w < 3 { 10 } else { 0 },
+        16 << 20,
+        0,
+        true, // cold_turn!
+        1024,
+        opts,
+        |_, _| false,
+    );
+    // Clean hot fills 256 tiles (2 windows), and cold_turn is guarded to 128 tiles (1 chunk) instead of 1024.
+    let hot_tiles: u64 = sel.take.iter().filter(|p| p.heat > 0).map(|p| (p.hi - p.lo) / GRANULE).sum();
+    let cold_chunks: Vec<_> = sel.take.iter().filter(|p| p.heat == 0).collect();
+    assert_eq!(hot_tiles, 256);
+    assert_eq!(cold_chunks.len(), 1);
+    assert_eq!((cold_chunks[0].hi - cold_chunks[0].lo) / GRANULE, 128);
+    assert_eq!(sel.cursor, 10 * W + W);
+
+    // Once no clean hot backlog remains, full 1024-tile cold sweep runs split into 8 x 128-tile chunks.
+    let sel2 = select_with_options(
+        [(10 * W, 18 * W)].into_iter(),
+        |_| 0,
+        16 << 20,
+        0,
+        true,
+        1024,
+        opts,
+        |_, _| false,
+    );
+    assert_eq!(sel2.take.len(), 8);
+    assert!(sel2.take.iter().all(|p| (p.hi - p.lo) / GRANULE == 128));
+    assert_eq!(sel2.cursor, 18 * W);
+    assert!(sel2.take.windows(2).all(|w| w[0].hi == w[1].lo));
+}
+
+#[test]
+fn split_taint_runs_keeps_clean_hot_window_ahead_of_adjacent_tainted_window() {
+    use super::super::hot::order::{SelectOpts, select_with_options};
+    let opts = SelectOpts {
+        hot_budget: 128, // 1 window (8 MiB)
+        cold_piece_tiles: 128,
+        split_taint_runs: true,
+        defer_cold_for_clean_hot: true,
+        cold_starve_guard_tiles: 128,
+    };
+    // Adjacent hot windows 0 (tainted, heat 100) and 1 (clean, heat 5) in ONE pending range [0, 2*W).
+    let sel = select_with_options(
+        [(0, 2 * W)].into_iter(),
+        |w| if w == 0 { 100 } else { 5 },
+        16 << 20,
+        0,
+        false,
+        1024,
+        opts,
+        |lo, _hi| lo < W,
+    );
+    // Clean window 1 must be split off and selected FIRST, never dragged down by window 0.
+    assert_eq!(sel.take, vec![Piece { lo: W, hi: 2 * W, heat: 5 }]);
+}
+
+#[test]
+fn tainted_hot_backlog_does_not_defer_cold_turn() {
+    use super::super::hot::order::{SelectOpts, select_with_options};
+    let opts = SelectOpts {
+        hot_budget: 128,
+        cold_piece_tiles: 128,
+        split_taint_runs: true,
+        defer_cold_for_clean_hot: true,
+        cold_starve_guard_tiles: 128,
+    };
+    // Only tainted hot windows remain beyond hot_budget -> cold_turn takes full 512 tiles (4 x 128 chunks).
+    let sel = select_with_options(
+        [(0, 2 * W), (10 * W, 18 * W)].into_iter(),
+        |w| if w < 2 { 50 } else { 0 },
+        16 << 20,
+        0,
+        true,
+        512,
+        opts,
+        |lo, _hi| lo < 2 * W,
+    );
+    let cold_tiles: u64 = sel.take.iter().filter(|p| p.heat == 0).map(|p| (p.hi - p.lo) / GRANULE).sum();
+    assert_eq!(cold_tiles, 512);
+}

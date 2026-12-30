@@ -37,25 +37,33 @@ pub(in super::super) fn overdue(busy: Duration) -> bool {
     busy >= DRAIN_MAX
 }
 
-/// `[lo, hi)` cut where a window with heat meets one without, each part with the heat of its hottest window.
-fn runs(lo: u64, hi: u64, heat_of: &impl Fn(u64) -> u32, mut each: impl FnMut(Piece)) {
-    let mut cur: Option<Piece> = None;
+/// `[lo, hi)` cut where a window with heat meets one without (and, when `split_taint` is set,
+/// where taint changes between adjacent hot 8 MiB windows so clean hot windows stay prioritized).
+fn runs_with_taint(
+    lo: u64,
+    hi: u64,
+    heat_of: &impl Fn(u64) -> u32,
+    taint_of: Option<&impl Fn(u64, u64) -> bool>,
+    mut each: impl FnMut(Piece, bool),
+) {
+    let mut cur: Option<(Piece, bool)> = None;
     for (a, b) in cut_at(lo, hi, PROMOTE_WINDOW) {
         let heat = heat_of(a / PROMOTE_WINDOW);
+        let tainted = if heat > 0 { taint_of.is_some_and(|f| f(a, b)) } else { false };
         match cur.as_mut() {
-            Some(p) if (p.heat > 0) == (heat > 0) => {
+            Some((p, pt)) if (p.heat > 0) == (heat > 0) && *pt == tainted => {
                 p.hi = b;
                 p.heat = p.heat.max(heat);
             }
             _ => {
-                if let Some(p) = cur.replace(Piece { lo: a, hi: b, heat }) {
-                    each(p);
+                if let Some((p, pt)) = cur.replace((Piece { lo: a, hi: b, heat }, tainted)) {
+                    each(p, pt);
                 }
             }
         }
     }
-    if let Some(p) = cur {
-        each(p);
+    if let Some((p, pt)) = cur {
+        each(p, pt);
     }
 }
 
@@ -90,6 +98,28 @@ pub(in super::super) fn select_with_budget(
     select_with_policy(pending, heat_of, piece, cursor, cold_turn, cold_tiles, |_, _| false)
 }
 
+/// Tuning options for [`select_with_options`].
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) struct SelectOpts {
+    pub hot_budget: u64,
+    pub cold_piece_tiles: u64,
+    pub split_taint_runs: bool,
+    pub defer_cold_for_clean_hot: bool,
+    pub cold_starve_guard_tiles: u64,
+}
+
+impl Default for SelectOpts {
+    fn default() -> Self {
+        Self {
+            hot_budget: HOT_TILES,
+            cold_piece_tiles: u64::MAX,
+            split_taint_runs: false,
+            defer_cold_for_clean_hot: false,
+            cold_starve_guard_tiles: COLD_TILES,
+        }
+    }
+}
+
 /// [`select_with_budget`] with a taint predicate so clean pure-read hot pieces sort ahead of
 /// windows that recently suffered `mixed_hold`, CPU `fault`, or `texture` demotions.
 pub(in super::super) fn select_with_policy(
@@ -101,10 +131,36 @@ pub(in super::super) fn select_with_policy(
     cold_tiles: u64,
     is_tainted: impl Fn(u64, u64) -> bool,
 ) -> Selection {
+    select_with_options(
+        pending,
+        heat_of,
+        piece,
+        cursor,
+        cold_turn,
+        cold_tiles,
+        SelectOpts::default(),
+        is_tainted,
+    )
+}
+
+/// Full selection with configurable hot budget, interruptible cold chunking, taint-run splitting,
+/// and clean-hot-backlog protection on `cold_turn` drains.
+#[allow(clippy::too_many_arguments)]
+pub(in super::super) fn select_with_options(
+    pending: impl Iterator<Item = (u64, u64)>,
+    heat_of: impl Fn(u64) -> u32,
+    piece: u64,
+    cursor: u64,
+    cold_turn: bool,
+    cold_tiles: u64,
+    opts: SelectOpts,
+    is_tainted: impl Fn(u64, u64) -> bool,
+) -> Selection {
     let (mut hot, mut cold) = (Vec::new(), Vec::new());
     let mut s = Selection { cursor, ..Selection::default() };
+    let taint_split = opts.split_taint_runs.then_some(&is_tainted);
     for (lo, hi) in pending {
-        runs(lo, hi, &heat_of, |p| {
+        runs_with_taint(lo, hi, &heat_of, taint_split, |p, _run_tainted| {
             if p.heat > 0 {
                 s.hot_backlog += p.tiles();
                 hot.extend(
@@ -119,42 +175,73 @@ pub(in super::super) fn select_with_policy(
         });
     }
     hot.sort_unstable_by(|&(a, ta), &(b, tb)| ta.cmp(&tb).then(b.heat.cmp(&a.heat)).then(a.lo.cmp(&b.lo)));
-    let mut taken = 0;
-    for (p, _) in hot {
-        if taken == 0 || taken + p.tiles() <= HOT_TILES {
+    let (mut taken, mut clean_hot_left) = (0u64, 0u64);
+    for (p, tainted) in hot {
+        if taken == 0 || taken + p.tiles() <= opts.hot_budget.max(1) {
             taken += p.tiles();
             s.take.push(p);
+        } else if !tainted {
+            clean_hot_left += p.tiles();
         }
     }
     if s.take.is_empty() || cold_turn {
-        sweep(&cold, &mut s, cold_tiles.max(1));
+        let budget = if opts.defer_cold_for_clean_hot && !s.take.is_empty() && clean_hot_left > 0 {
+            COLD_TURN_DEFERRED.fetch_add(1, Relaxed);
+            cold_tiles.min(opts.cold_starve_guard_tiles).max(1)
+        } else {
+            cold_tiles.max(1)
+        };
+        sweep(&cold, &mut s, budget, opts.cold_piece_tiles.max(1));
     }
     s
 }
 
-/// Adds cold pieces from the cursor on (then from the lowest address) up to `cold_tiles`.
-fn sweep(cold: &[Piece], s: &mut Selection, cold_tiles: u64) {
+/// Adds cold pieces from the cursor on (then from the lowest address) up to `cold_tiles`,
+/// splitting each individual piece to at most `piece_cap_tiles` so `overdue(DRAIN_MAX)` can yield
+/// cleanly between cold chunks instead of blocking for 2+ seconds inside one 64 MiB piece.
+fn sweep(cold: &[Piece], s: &mut Selection, cold_tiles: u64, piece_cap_tiles: u64) {
     let cursor = s.cursor;
     let from = cold.partition_point(|p| p.hi <= cursor);
     let ahead = cold[from..].iter().map(|p| Piece { lo: p.lo.max(cursor), ..*p });
     // The part of the first piece ahead that lies below the cursor belongs to the next sweep, with everything before it.
     let behind = cold[..(from + 1).min(cold.len())].iter().map(|p| Piece { hi: p.hi.min(cursor), ..*p });
-    let mut taken = 0;
+    let mut taken = 0u64;
+    let chunking = piece_cap_tiles < cold_tiles;
     for p in ahead.chain(behind).filter(|p| p.lo < p.hi) {
-        let hi = p.hi.min(p.lo + cold_tiles * GRANULE);
-        let p = Piece { hi, ..p };
-        if taken != 0 && taken + p.tiles() > cold_tiles {
-            break;
+        let mut at = p.lo;
+        let stop = p.hi.min(p.lo.saturating_add(cold_tiles.saturating_mul(GRANULE)));
+        while at < stop {
+            let chunk_tiles = if chunking {
+                let left = cold_tiles.saturating_sub(taken);
+                if left == 0 {
+                    return;
+                }
+                left.min(piece_cap_tiles)
+            } else {
+                cold_tiles
+            };
+            let hi = stop.min(at.saturating_add(chunk_tiles.saturating_mul(GRANULE)));
+            let chunk = Piece { lo: at, hi, heat: p.heat };
+            let ct = chunk.tiles();
+            if taken != 0 && taken + ct > cold_tiles {
+                return;
+            }
+            if chunking && hi < p.hi {
+                COLD_PIECES_SPLIT.fetch_add(1, Relaxed);
+            }
+            taken += ct;
+            s.cursor = hi;
+            s.take.push(chunk);
+            at = hi;
         }
-        taken += p.tiles();
-        s.cursor = hi;
-        s.take.push(p);
     }
 }
 
 static DRAINS: AtomicU64 = AtomicU64::new(0);
 static HOT_TAKEN: AtomicU64 = AtomicU64::new(0);
 static COLD_TAKEN: AtomicU64 = AtomicU64::new(0);
+static COLD_PIECES_SPLIT: AtomicU64 = AtomicU64::new(0);
+static COLD_TURN_DEFERRED: AtomicU64 = AtomicU64::new(0);
 static GIVEN_BACK: AtomicU64 = AtomicU64::new(0);
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static HOT_BACKLOG: AtomicU64 = AtomicU64::new(0);
@@ -175,13 +262,21 @@ pub(in super::super) fn pick(pending: &BTreeMap<u64, u64>) -> Vec<Piece> {
         let heat_of = |w| g.as_ref().map_or(0, |b| b.of_window(w, now, cfg.half_life));
         if super::quiet::enabled() {
             let max_piece = cfg.piece.min(super::quiet::MAX_HOT_PIECE_BYTES);
-            select_with_policy(
+            let opts = SelectOpts {
+                hot_budget: super::quiet::HOT_DRAIN_TILES_V2,
+                cold_piece_tiles: super::quiet::MAX_COLD_PIECE_BYTES / GRANULE,
+                split_taint_runs: true,
+                defer_cold_for_clean_hot: true,
+                cold_starve_guard_tiles: super::quiet::COLD_STARVE_GUARD_TILES,
+            };
+            select_with_options(
                 pending.iter().map(|(&lo, &hi)| (lo, hi)),
                 heat_of,
                 max_piece,
                 CURSOR.load(Relaxed),
                 turn,
                 cold_tiles,
+                opts,
                 super::quiet::is_window_tainted,
             )
         } else {
@@ -213,6 +308,8 @@ pub(super) fn push(out: &mut Vec<(String, u64)>) {
         ("drains", DRAINS.load(Relaxed)),
         ("taken_hot_tiles", HOT_TAKEN.load(Relaxed)),
         ("taken_cold_tiles", COLD_TAKEN.load(Relaxed)),
+        ("cold_pieces_split", COLD_PIECES_SPLIT.load(Relaxed)),
+        ("cold_turn_deferred", COLD_TURN_DEFERRED.load(Relaxed)),
         ("given_back_tiles", GIVEN_BACK.load(Relaxed)),
         ("backlog_hot_tiles", HOT_BACKLOG.load(Relaxed)),
         ("backlog_hot_tiles_max", HOT_BACKLOG_MAX.load(Relaxed)),

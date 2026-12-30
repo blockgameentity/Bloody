@@ -122,6 +122,10 @@ fn decayed(score: u32, then: u64, now: u64, half_life: u64) -> u32 {
 
 impl Book {
     fn note(&mut self, address: u64, len: u64, now: u64, half_life: u64) {
+        self.note_masked(address, len, now, half_life, 0);
+    }
+
+    fn note_masked(&mut self, address: u64, len: u64, now: u64, half_life: u64, suppressed_mask: u64) {
         if self.heat.len() >= BOOK_MAX {
             self.heat.retain(|_, v| decayed(v.0, v.1, now, half_life) > 1);
             if self.heat.len() >= BOOK_MAX {
@@ -130,7 +134,10 @@ impl Book {
         }
         let first = window_of(address);
         let last = window_of(address.saturating_add(len.max(1) - 1));
-        for w in first..=last.min(first + NOTE_WINDOWS_MAX - 1) {
+        for (i, w) in (first..=last.min(first + NOTE_WINDOWS_MAX - 1)).enumerate() {
+            if (suppressed_mask & (1u64 << i)) != 0 {
+                continue;
+            }
             let e = self.heat.entry(w).or_insert((0, now));
             e.0 = decayed(e.0, e.1, now, half_life).saturating_add(1);
             e.1 = now;
@@ -159,8 +166,15 @@ pub(crate) fn note_host_view(address: u64, len: u64) {
     }
     NOTES.fetch_add(1, Relaxed);
     if quiet::enabled() {
-        if !quiet::suppress_heat(address, len) {
-            BOOK.lock().get_or_insert_with(Book::default).note(address, len, crate::frame::current(), config().half_life);
+        // Check taint outside `BOOK.lock()` to keep lock hold minimal and strictly acyclic.
+        let mask = quiet::suppressed_window_mask(address, len);
+        let first = window_of(address);
+        let count = (window_of(address.saturating_add(len.max(1) - 1)) - first + 1).min(NOTE_WINDOWS_MAX);
+        let all_suppressed = if count == 64 { u64::MAX } else { (1u64 << count) - 1 };
+        if (mask & all_suppressed) != all_suppressed {
+            BOOK.lock()
+                .get_or_insert_with(Book::default)
+                .note_masked(address, len, crate::frame::current(), config().half_life, mask);
         }
         quiet::maybe_reask_quiet(address, len);
         return;
