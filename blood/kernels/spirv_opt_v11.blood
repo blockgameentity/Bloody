@@ -1,0 +1,917 @@
+/// Zero-allocation, zero-trap AVX2 SPIR-V kernels for W12-05 (`spirv_opt_v11`):
+/// Uses Patch #13 (`vpmovmskb`), Patch #14 (`vmovmskps` / `vpshufb`), and Patch #15
+/// (`vpblendvb` / `vblendvps` / `vpackusdw` / `vpackuswb`) to accelerate:
+///   - SPIR-V parsing, header validation, opcode classification, def-table & use-hist indexing
+///   - Dominator Euler-tour interval batch containment, bitmask packing, LCA & reachability checks
+///   - Linear register-pressure prefix-sum/peak sweeps, branchless cost blends & saturating packs
+///
+/// 100% safe Blood (ZERO `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+/// `@overflow(wrap)`, zero traps (`bad=0`).
+namespace kernels
+
+const V11_NONE: u32 = 0xffff_ffffu32
+const V11_ERR: u32 = 0xffff_ffffu32
+const V11_ERR64: u64 = 0xffff_ffff_ffff_ffffu64
+
+@repr(C)
+pub struct SpirvInstV11 {
+    pub at: u64,
+    pub len: u64,
+    pub op: u32,
+    pub head: u32,
+}
+
+@inline(always) @overflow(wrap)
+fn v11_g32(arr: [u32], at: u64) -> u32 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u32
+}
+
+@inline(always) @overflow(wrap)
+fn v11_g8(arr: [u8], at: u64) -> u8 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0u8
+}
+
+@inline(always) @overflow(wrap)
+fn v11_gi32(arr: [i32], at: u64) -> i32 {
+    if at < arr.len() {
+        return arr[at]
+    }
+    0i32
+}
+
+@inline(always) @overflow(wrap)
+fn v11_s32(mut arr: [u32], at: u64, v: u32) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v11_s8(mut arr: [u8], at: u64, v: u8) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v11_si32(mut arr: [i32], at: u64, v: i32) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v11_s16(mut arr: [u16], at: u64, v: u16) {
+    if at < arr.len() {
+        arr[at] = v
+    }
+}
+
+/// Bit `k` (`0..8`) is 1 iff lane `k` of `v` is `0` (Patch #14 `vmovmskps`).
+@inline(always) @overflow(wrap)
+fn v11_zero_mask_u32x8(v: simd<u32, 8>) -> u32 {
+    let one = std.simd.u32x8.splat(1u32)
+    let all1 = std.simd.u32x8.splat(0xffff_ffffu32)
+    std.simd.u32x8.movemask(std.simd.u32x8.wrapping_sub(v, one) & (v ^ all1))
+}
+
+/// Bit `k` (`0..8`) is 1 iff lane `k` of `v` is nonzero (Patch #14 `vmovmskps`).
+@inline(always) @overflow(wrap)
+fn v11_nz_mask_u32x8(v: simd<u32, 8>) -> u32 {
+    v11_zero_mask_u32x8(v) ^ 0xffu32
+}
+
+/// Bit `k` (`0..32`) is 1 iff byte `k` of `v` is nonzero (Patch #13 `vpmovmskb`).
+@inline(always) @overflow(wrap)
+fn v11_nz_mask_u8x32(v: simd<u8, 32>) -> u32 {
+    let one = std.simd.u8x32.splat(1u8)
+    let ff = std.simd.u8x32.splat(0xffu8)
+    std.simd.u8x32.movemask(std.simd.u8x32.wrapping_sub(v, one) & (v ^ ff)) ^ 0xffff_ffffu32
+}
+
+/// Builds a 32-byte vector by duplicating a 16-byte table across both 128-bit AVX2 lanes.
+@inline(always) @overflow(wrap)
+fn v11_load_lut16_dup(lut: [u8]) -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        v11_g8(lut, 0), v11_g8(lut, 1), v11_g8(lut, 2), v11_g8(lut, 3),
+        v11_g8(lut, 4), v11_g8(lut, 5), v11_g8(lut, 6), v11_g8(lut, 7),
+        v11_g8(lut, 8), v11_g8(lut, 9), v11_g8(lut, 10), v11_g8(lut, 11),
+        v11_g8(lut, 12), v11_g8(lut, 13), v11_g8(lut, 14), v11_g8(lut, 15),
+        v11_g8(lut, 0), v11_g8(lut, 1), v11_g8(lut, 2), v11_g8(lut, 3),
+        v11_g8(lut, 4), v11_g8(lut, 5), v11_g8(lut, 6), v11_g8(lut, 7),
+        v11_g8(lut, 8), v11_g8(lut, 9), v11_g8(lut, 10), v11_g8(lut, 11),
+        v11_g8(lut, 12), v11_g8(lut, 13), v11_g8(lut, 14), v11_g8(lut, 15),
+    ])
+}
+
+/// 1. Fast single-pass SPIR-V instruction walker writing `SpirvInstV11` records.
+/// Uses an invariant-checked `room >= end - 5` fast loop (no per-instruction room check)
+/// and exact scalar word arithmetic for low latency on dependent variable-length strides.
+@c_fn("victory_blood_v11_spirv_parse_insts", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_spirv_parse_insts(
+    module: [u32],
+    mut out: [SpirvInstV11],
+    base: u64,
+) -> u64 {
+    let end = module.len()
+    if end < 5 {
+        return V11_ERR64
+    }
+    let magic = module[0]
+    let version = module[1]
+    if magic != 0x07230203u32 || version < 0x00010000u32 || version > 0x00010600u32 {
+        return V11_ERR64
+    }
+    let room = out.len()
+    let max_insts = end - 5u64
+    let at: u64 = 5u64
+    let n: u64 = 0u64
+    if room >= max_insts {
+        while at < end {
+            let head = module[at]
+            let words = (head >> 16u32).to_u64()
+            let next = at + words
+            if words == 0u64 || next > end || n >= max_insts {
+                return V11_ERR64
+            }
+            let op = head & 0xffffu32
+            out[n] = SpirvInstV11 {
+                at: base + (at << 2u64) + 4u64,
+                len: (words << 2u64) - 4u64,
+                op: op,
+                head: head,
+            }
+            n = n + 1u64
+            at = next
+        }
+        return n
+    }
+    while at < end {
+        let head = module[at]
+        let words = (head >> 16u32).to_u64()
+        let next = at + words
+        if words == 0u64 || next > end || n >= room {
+            return V11_ERR64
+        }
+        out[n] = SpirvInstV11 {
+            at: base + (at << 2u64) + 4u64,
+            len: (words << 2u64) - 4u64,
+            op: head & 0xffffu32,
+            head: head,
+        }
+        n = n + 1u64
+        at = next
+    }
+    n
+}
+
+/// 2. 4x-unrolled AVX2 `u32x8.movemask` (`vmovmskps`) bulk SPIR-V header validator.
+/// Returns the first index `i < n` where `(w >> 16) == 0 || (w >> 16) > max_wc || (w & 0xffff) > max_op`,
+/// or `n_u` if all headers are valid.
+@c_fn("victory_blood_v11_spirv_validate_headers", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_spirv_validate_headers(
+    headers: [u32],
+    n_u: u32,
+    max_wc: u32,
+    max_op: u32,
+) -> u32 {
+    let n = n_u.to_u64()
+    if n > headers.len() {
+        return V11_ERR
+    }
+    let hi_mask = std.simd.u32x8.splat(0xffff_0000u32)
+    let lo_mask = std.simd.u32x8.splat(0x0000_ffffu32)
+    let sh16 = std.simd.u32x8.splat(16u32)
+    let max_wc_v = std.simd.u32x8.splat(max_wc)
+    let max_op_v = std.simd.u32x8.splat(max_op)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let w0 = std.simd.u32x8.load_slice(headers, i)
+        let w1 = std.simd.u32x8.load_slice(headers, i + 8u64)
+        let w2 = std.simd.u32x8.load_slice(headers, i + 16u64)
+        let w3 = std.simd.u32x8.load_slice(headers, i + 24u64)
+        let b0 = v11_zero_mask_u32x8(w0 & hi_mask)
+            | std.simd.boolx8.bitmask((w0 >> sh16) > max_wc_v)
+            | std.simd.boolx8.bitmask((w0 & lo_mask) > max_op_v)
+        let b1 = v11_zero_mask_u32x8(w1 & hi_mask)
+            | std.simd.boolx8.bitmask((w1 >> sh16) > max_wc_v)
+            | std.simd.boolx8.bitmask((w1 & lo_mask) > max_op_v)
+        let b2 = v11_zero_mask_u32x8(w2 & hi_mask)
+            | std.simd.boolx8.bitmask((w2 >> sh16) > max_wc_v)
+            | std.simd.boolx8.bitmask((w2 & lo_mask) > max_op_v)
+        let b3 = v11_zero_mask_u32x8(w3 & hi_mask)
+            | std.simd.boolx8.bitmask((w3 >> sh16) > max_wc_v)
+            | std.simd.boolx8.bitmask((w3 & lo_mask) > max_op_v)
+        let packed = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        if packed != 0u32 {
+            return (i + std.u32.trailing_zeros(packed).to_u64()).to_u32()
+        }
+        i = i + 32u64
+    }
+    while i + 8u64 <= n {
+        let w = std.simd.u32x8.load_slice(headers, i)
+        let b = v11_zero_mask_u32x8(w & hi_mask)
+            | std.simd.boolx8.bitmask((w >> sh16) > max_wc_v)
+            | std.simd.boolx8.bitmask((w & lo_mask) > max_op_v)
+        if b != 0u32 {
+            return (i + std.u32.trailing_zeros(b).to_u64()).to_u32()
+        }
+        i = i + 8u64
+    }
+    while i < n {
+        let w = v11_g32(headers, i)
+        let wc = w >> 16u32
+        let op = w & 0xffffu32
+        if wc == 0u32 || wc > max_wc || op > max_op {
+            return i.to_u32()
+        }
+        i = i + 1u64
+    }
+    n_u
+}
+
+/// 3. Patch #14 `vpshufb` (`u8x32.shuffle_bytes`) + Patch #15 `vpblendvb` (`u8x32.blendv`)
+/// 32-wide split-nibble opcode classifier.
+/// For each `i < n`:
+///   - `cls = lut_lo[ops_lo[i] & 0x0f] & lut_hi[(ops_lo[i] >> 4) & 0x0f]`
+///   - if `ops_hi[i] != 0`: `out[i] = ext_class` (via `vpblendvb`)
+///   - else: `out[i] = cls`.
+@c_fn("victory_blood_v11_classify_opcodes_vpshufb", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_classify_opcodes_vpshufb(
+    ops_lo: [u8],
+    ops_hi: [u8],
+    n_u: u32,
+    lut_lo: [u8],
+    lut_hi: [u8],
+    ext_class: u8,
+    mut out: [u8],
+) -> u32 {
+    let n = n_u.to_u64()
+    if n > ops_lo.len() || n > ops_hi.len() || n > out.len() || lut_lo.len() < 16 || lut_hi.len() < 16 {
+        return V11_ERR
+    }
+    let t_lo = v11_load_lut16_dup(lut_lo)
+    let t_hi = v11_load_lut16_dup(lut_hi)
+    let nib_mask = std.simd.u8x32.splat(0x0fu8)
+    let sh4 = std.simd.u8x32.splat(4u8)
+    let zero_v = std.simd.u8x32.splat(0u8)
+    let one_v = std.simd.u8x32.splat(1u8)
+    let ff_v = std.simd.u8x32.splat(0xffu8)
+    let ext_v = std.simd.u8x32.splat(ext_class)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let lo_b = std.simd.u8x32.load_slice(ops_lo, i)
+        let hi_b = std.simd.u8x32.load_slice(ops_hi, i)
+        let c_lo = std.simd.u8x32.shuffle_bytes(t_lo, lo_b & nib_mask)
+        let c_hi = std.simd.u8x32.shuffle_bytes(t_hi, (lo_b >> sh4) & nib_mask)
+        let cls = c_lo & c_hi
+        // High byte nonzero -> set MSB (0x80) in blend mask; zero -> 0x00.
+        let is_zero = std.simd.u8x32.wrapping_sub(hi_b, one_v) & (hi_b ^ ff_v)
+        let ext_mask = is_zero ^ ff_v
+        let res = std.simd.u8x32.blendv(cls, ext_v, ext_mask)
+        std.simd.u8x32.store_slice(res, mut out, i)
+        i = i + 32u64
+    }
+    while i < n {
+        let hi = v11_g8(ops_hi, i)
+        if hi != 0u8 {
+            v11_s8(mut out, i, ext_class)
+        } else {
+            let lo = v11_g8(ops_lo, i)
+            let c0 = v11_g8(lut_lo, (lo & 0x0fu8).to_u64())
+            let c1 = v11_g8(lut_hi, ((lo >> 4u8) & 0x0fu8).to_u64())
+            v11_s8(mut out, i, c0 & c1)
+        }
+        i = i + 1u64
+    }
+    n_u
+}
+
+/// 4. Single-pass SPIR-V instruction walk building `opcode_hist`, `def_inst[id]`, and `max_id`.
+/// `def_off_lut[op]`: operand index (1-based from inst start) of result ID, or `0xff` if none.
+/// Writes `out_meta[0..3] = [n_insts, max_id, n_defs]`. Returns `n_insts` or `V11_ERR`.
+@c_fn("victory_blood_v11_spirv_index_defs_hist", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_spirv_index_defs_hist(
+    words: [u32],
+    def_off_lut: [u8],
+    mut op_hist: [u32],
+    mut def_inst: [u32],
+    mut out_meta: [u32],
+) -> u32 {
+    let n_words = words.len()
+    if n_words < 5 || out_meta.len() < 3 {
+        return V11_ERR
+    }
+    if words[0] != 0x07230203u32 || words[1] < 0x00010000u32 || words[1] > 0x00010600u32 {
+        return V11_ERR
+    }
+    let lut_len = def_off_lut.len()
+    let hist_len = op_hist.len()
+    let def_len = def_inst.len()
+    let at: u64 = 5u64
+    let n_insts: u32 = 0u32
+    let n_defs: u32 = 0u32
+    let max_id: u32 = 0u32
+    while at < n_words {
+        let head = v11_g32(words, at)
+        let wc = (head >> 16u32).to_u64()
+        if wc == 0u64 || wc > n_words - at {
+            return V11_ERR
+        }
+        let op = (head & 0xffffu32).to_u64()
+        if op < hist_len {
+            v11_s32(mut op_hist, op, v11_g32(op_hist, op) + 1u32)
+        }
+        if op < lut_len {
+            let doff = v11_g8(def_off_lut, op).to_u64()
+            if doff != 0xffu64 && doff < wc {
+                let id = v11_g32(words, at + doff)
+                if id > max_id {
+                    max_id = id
+                }
+                let id64 = id.to_u64()
+                if id64 < def_len {
+                    v11_s32(mut def_inst, id64, at.to_u32())
+                }
+                n_defs = n_defs + 1u32
+            }
+        }
+        n_insts = n_insts + 1u32
+        at = at + wc
+    }
+    v11_s32(mut out_meta, 0, n_insts)
+    v11_s32(mut out_meta, 1, max_id)
+    v11_s32(mut out_meta, 2, n_defs)
+    n_insts
+}
+
+/// 5. Patch #14 `u32x8.movemask` (`vmovmskps`) bulk ID use-count histogram.
+/// Increments `use_count[w]` for every `w` in `ids[0..n]` with `1 <= w < bound`.
+/// Returns total increments performed, or `V11_ERR`.
+@c_fn("victory_blood_v11_spirv_use_hist_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_spirv_use_hist_batch(
+    ids: [u32],
+    n_u: u32,
+    mut use_count: [u32],
+    bound_u: u32,
+) -> u32 {
+    let n = n_u.to_u64()
+    let bound = bound_u.to_u64()
+    if n > ids.len() || bound > use_count.len() {
+        return V11_ERR
+    }
+    let bv = std.simd.u32x8.splat(bound_u)
+    let total: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let v = std.simd.u32x8.load_slice(ids, i)
+        let mask = v11_nz_mask_u32x8(v) & std.simd.boolx8.bitmask(v < bv)
+        if mask == 0xffu32 {
+            let a: [u32; 8] = std.simd.u32x8.to_array(v)
+            let id0 = a[0].to_u64()
+            let id1 = a[1].to_u64()
+            let id2 = a[2].to_u64()
+            let id3 = a[3].to_u64()
+            let id4 = a[4].to_u64()
+            let id5 = a[5].to_u64()
+            let id6 = a[6].to_u64()
+            let id7 = a[7].to_u64()
+            v11_s32(mut use_count, id0, v11_g32(use_count, id0) + 1u32)
+            v11_s32(mut use_count, id1, v11_g32(use_count, id1) + 1u32)
+            v11_s32(mut use_count, id2, v11_g32(use_count, id2) + 1u32)
+            v11_s32(mut use_count, id3, v11_g32(use_count, id3) + 1u32)
+            v11_s32(mut use_count, id4, v11_g32(use_count, id4) + 1u32)
+            v11_s32(mut use_count, id5, v11_g32(use_count, id5) + 1u32)
+            v11_s32(mut use_count, id6, v11_g32(use_count, id6) + 1u32)
+            v11_s32(mut use_count, id7, v11_g32(use_count, id7) + 1u32)
+            total = total + 8u32
+        } else {
+            while mask != 0u32 {
+                let bit = std.u32.trailing_zeros(mask)
+                let id = v11_g32(ids, i + bit.to_u64()).to_u64()
+                v11_s32(mut use_count, id, v11_g32(use_count, id) + 1u32)
+                total = total + 1u32
+                mask = mask & (mask - 1u32)
+            }
+        }
+        i = i + 8u64
+    }
+    while i < n {
+        let id = v11_g32(ids, i).to_u64()
+        if id != 0u64 && id < bound {
+            v11_s32(mut use_count, id, v11_g32(use_count, id) + 1u32)
+            total = total + 1u32
+        }
+        i = i + 1u64
+    }
+    total
+}
+
+/// 6. Patch #14 `vmovmskps` linear dominator-interval bitmask query over `node_start[0..n]`.
+/// Bit `u` of `out_words[u / 32]` is 1 iff `s_h <= node_start[u] && node_start[u] < e_h`.
+/// Returns total number of dominated nodes, or `V11_ERR`.
+@c_fn("victory_blood_v11_dom_contains_bitmask", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_dom_contains_bitmask(
+    node_start: [u32],
+    n_u: u32,
+    s_h: u32,
+    e_h: u32,
+    mut out_words: [u32],
+) -> u32 {
+    let n = n_u.to_u64()
+    let need_words = (n + 31u64) >> 5u64
+    if n > node_start.len() || need_words > out_words.len() {
+        return V11_ERR
+    }
+    if s_h >= e_h {
+        let z: u64 = 0u64
+        while z < need_words {
+            v11_s32(mut out_words, z, 0u32)
+            z = z + 1u64
+        }
+        return 0u32
+    }
+    let lo_v = std.simd.u32x8.splat(s_h)
+    let rng_v = std.simd.u32x8.splat(e_h - s_h)
+    let hits: u32 = 0u32
+    let i: u64 = 0u64
+    let w_idx: u64 = 0u64
+    while i + 32u64 <= n {
+        let d0 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i), lo_v)
+        let d1 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i + 8u64), lo_v)
+        let d2 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i + 16u64), lo_v)
+        let d3 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i + 24u64), lo_v)
+        let m0 = std.simd.boolx8.bitmask(d0 < rng_v)
+        let m1 = std.simd.boolx8.bitmask(d1 < rng_v)
+        let m2 = std.simd.boolx8.bitmask(d2 < rng_v)
+        let m3 = std.simd.boolx8.bitmask(d3 < rng_v)
+        let packed = m0 | (m1 << 8u32) | (m2 << 16u32) | (m3 << 24u32)
+        v11_s32(mut out_words, w_idx, packed)
+        hits = hits + packed.popcount()
+        w_idx = w_idx + 1u64
+        i = i + 32u64
+    }
+    if i < n {
+        let tail_word: u32 = 0u32
+        let shift: u32 = 0u32
+        while i + 8u64 <= n {
+            let d = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i), lo_v)
+            let m = std.simd.boolx8.bitmask(d < rng_v)
+            tail_word = tail_word | (m << shift)
+            shift = shift + 8u32
+            i = i + 8u64
+        }
+        let rng = e_h - s_h
+        while i < n {
+            let x = v11_g32(node_start, i) - s_h
+            if x < rng {
+                tail_word = tail_word | (1u32 << shift)
+            }
+            shift = shift + 1u32
+            i = i + 1u64
+        }
+        v11_s32(mut out_words, w_idx, tail_word)
+        hits = hits + tail_word.popcount()
+    }
+    hits
+}
+
+/// 7. Patch #14 `vmovmskps` linear check: returns `1` iff every `node_start[i]` (`i < n`)
+/// lies in `[s_h, e_h)`, `0` otherwise, or `V11_ERR` on invalid lengths.
+@c_fn("victory_blood_v11_dom_contains_all_linear", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_dom_contains_all_linear(
+    node_start: [u32],
+    n_u: u32,
+    s_h: u32,
+    e_h: u32,
+) -> u32 {
+    let n = n_u.to_u64()
+    if n > node_start.len() {
+        return V11_ERR
+    }
+    if n == 0u64 {
+        return 1u32
+    }
+    if s_h >= e_h {
+        return 0u32
+    }
+    let rng = e_h - s_h
+    let lo_v = std.simd.u32x8.splat(s_h)
+    let rng_v = std.simd.u32x8.splat(rng)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let d0 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i), lo_v)
+        let d1 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i + 8u64), lo_v)
+        let d2 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i + 16u64), lo_v)
+        let d3 = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i + 24u64), lo_v)
+        let m = std.simd.boolx8.bitmask(d0 < rng_v)
+            & std.simd.boolx8.bitmask(d1 < rng_v)
+            & std.simd.boolx8.bitmask(d2 < rng_v)
+            & std.simd.boolx8.bitmask(d3 < rng_v)
+        if m != 0xffu32 {
+            return 0u32
+        }
+        i = i + 32u64
+    }
+    while i + 8u64 <= n {
+        let d = std.simd.u32x8.wrapping_sub(std.simd.u32x8.load_slice(node_start, i), lo_v)
+        if std.simd.boolx8.bitmask(d < rng_v) != 0xffu32 {
+            return 0u32
+        }
+        i = i + 8u64
+    }
+    while i < n {
+        if (v11_g32(node_start, i) - s_h) >= rng {
+            return 0u32
+        }
+        i = i + 1u64
+    }
+    1u32
+}
+
+/// 8. Batch dominator-tree `contains(hs[i], us[i])` pair query using `u32x8` + `vmovmskps` bounds checks.
+/// Writes `out_flags[i] = 1` iff `hs[i]` dominates `us[i]`. Returns count of true pairs or `V11_ERR`.
+@c_fn("victory_blood_v11_dom_contains_pairs", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_dom_contains_pairs(
+    span_s: [u32],
+    span_e: [u32],
+    hs: [u32],
+    us: [u32],
+    n_u: u32,
+    mut out_flags: [u8],
+) -> u32 {
+    let n = n_u.to_u64()
+    let nn = if span_s.len() < span_e.len() { span_s.len() } else { span_e.len() }
+    if n > hs.len() || n > us.len() || n > out_flags.len() {
+        return V11_ERR
+    }
+    let nn_v = std.simd.u32x8.splat(nn.to_u32())
+    let hits: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let hv = std.simd.u32x8.load_slice(hs, i)
+        let uv = std.simd.u32x8.load_slice(us, i)
+        let ok_m = std.simd.boolx8.bitmask(hv < nn_v) & std.simd.boolx8.bitmask(uv < nn_v)
+        let ha: [u32; 8] = std.simd.u32x8.to_array(hv)
+        let ua: [u32; 8] = std.simd.u32x8.to_array(uv)
+        if ok_m == 0xffu32 {
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let h = ha[k].to_u64()
+                let u = ua[k].to_u64()
+                let sh = v11_g32(span_s, h)
+                let eh = v11_g32(span_e, h)
+                let su = v11_g32(span_s, u)
+                let f: u8 = if su >= sh && su < eh { 1u8 } else { 0u8 }
+                v11_s8(mut out_flags, i + k, f)
+                hits = hits + f.to_u32()
+                k = k + 1u64
+            }
+        } else {
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let h = ha[k].to_u64()
+                let u = ua[k].to_u64()
+                let f: u8 = 0u8
+                if h < nn && u < nn {
+                    let sh = v11_g32(span_s, h)
+                    let eh = v11_g32(span_e, h)
+                    let su = v11_g32(span_s, u)
+                    if su >= sh && su < eh {
+                        f = 1u8
+                    }
+                }
+                v11_s8(mut out_flags, i + k, f)
+                hits = hits + f.to_u32()
+                k = k + 1u64
+            }
+        }
+        i = i + 8u64
+    }
+    while i < n {
+        let h = v11_g32(hs, i).to_u64()
+        let u = v11_g32(us, i).to_u64()
+        let f: u8 = 0u8
+        if h < nn && u < nn {
+            let sh = v11_g32(span_s, h)
+            let eh = v11_g32(span_e, h)
+            let su = v11_g32(span_s, u)
+            if su >= sh && su < eh {
+                f = 1u8
+            }
+        }
+        v11_s8(mut out_flags, i, f)
+        hits = hits + f.to_u32()
+        i = i + 1u64
+    }
+    hits
+}
+
+/// 9. Batch dominator-tree `LCA(a[i], b[i])` using Euler-tour intervals `(span_s, span_e)`
+/// and `idom` (no `dom_depth` table required).
+@c_fn("victory_blood_v11_dom_lca_batch", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_dom_lca_batch(
+    idom: [u32],
+    span_s: [u32],
+    span_e: [u32],
+    as_: [u32],
+    bs: [u32],
+    n_u: u32,
+    mut out_lca: [u32],
+) -> u32 {
+    let n = n_u.to_u64()
+    let nn = idom.len()
+    if span_s.len() < nn || span_e.len() < nn || n > as_.len() || n > bs.len() || n > out_lca.len() {
+        return V11_ERR
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let a = v11_g32(as_, i)
+        let b = v11_g32(bs, i)
+        if a.to_u64() >= nn || b.to_u64() >= nn {
+            v11_s32(mut out_lca, i, V11_NONE)
+        } else {
+            let sa = v11_g32(span_s, a.to_u64())
+            let ea = v11_g32(span_e, a.to_u64())
+            let sb = v11_g32(span_s, b.to_u64())
+            let eb = v11_g32(span_e, b.to_u64())
+            if sa == V11_NONE || sb == V11_NONE {
+                v11_s32(mut out_lca, i, V11_NONE)
+            } else if a == b || (sb >= sa && sb < ea) {
+                v11_s32(mut out_lca, i, a)
+            } else if sa >= sb && sa < eb {
+                v11_s32(mut out_lca, i, b)
+            } else {
+                let cur = a
+                let c_s = sa
+                let c_e = ea
+                let steps: u32 = 0u32
+                while !(sb >= c_s && sb < c_e) {
+                    let p = v11_g32(idom, cur.to_u64())
+                    if p == V11_NONE || p == cur || p.to_u64() >= nn || steps >= nn.to_u32() {
+                        cur = V11_NONE
+                        break
+                    }
+                    cur = p
+                    c_s = v11_g32(span_s, cur.to_u64())
+                    c_e = v11_g32(span_e, cur.to_u64())
+                    steps = steps + 1u32
+                }
+                v11_s32(mut out_lca, i, cur)
+            }
+        }
+        i = i + 1u64
+    }
+    n_u
+}
+
+/// 10. Patch #13 `vpmovmskb` + Patch #15 `vpblendvb` reachability mismatch check & byte blend.
+/// Returns `1` if any `i < n` has `reach[i] != 0 && seen[i] == 0`, `0` otherwise, or `V11_ERR`.
+@c_fn("victory_blood_v11_dom_any_unseen_reach", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_dom_any_unseen_reach(
+    reach: [u8],
+    seen: [u8],
+    n_u: u32,
+) -> u32 {
+    let n = n_u.to_u64()
+    if n > reach.len() || n > seen.len() {
+        return V11_ERR
+    }
+    let zero_v = std.simd.u8x32.splat(0u8)
+    let one_v = std.simd.u8x32.splat(1u8)
+    let ff_v = std.simd.u8x32.splat(0xffu8)
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let rv = std.simd.u8x32.load_slice(reach, i)
+        let sv = std.simd.u8x32.load_slice(seen, i)
+        // Seen nonzero -> MSB 0x80 -> blendv picks 0 instead of rv.
+        let s_zero = std.simd.u8x32.wrapping_sub(sv, one_v) & (sv ^ ff_v)
+        let s_nz_msb = s_zero ^ ff_v
+        let unseen = std.simd.u8x32.blendv(rv, zero_v, s_nz_msb)
+        if v11_nz_mask_u8x32(unseen) != 0u32 {
+            return 1u32
+        }
+        i = i + 32u64
+    }
+    while i < n {
+        if v11_g8(reach, i) != 0u8 && v11_g8(seen, i) == 0u8 {
+            return 1u32
+        }
+        i = i + 1u64
+    }
+    0u32
+}
+
+/// 11. AVX2 `i32x8` Hillis-Steele linear live-range prefix-sum + per-block peak pressure sweep.
+/// For each block `b < n_blocks`, walks `inst_delta[blk_start[b]..blk_end[b])` starting from
+/// `blk_live_in[b]`, writes `out_cur[i]`, `blk_peak[b]`, `blk_live_out[b]`, and
+/// `out_meta[0..2] = [global_peak, first_block_over_cap_or_NONE]`.
+@c_fn("victory_blood_v11_live_pressure_sweep", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_live_pressure_sweep(
+    inst_delta: [i32],
+    blk_start: [u32],
+    blk_end: [u32],
+    blk_live_in: [i32],
+    n_blocks_u: u32,
+    cap: i32,
+    mut out_cur: [i32],
+    mut blk_peak: [i32],
+    mut blk_live_out: [i32],
+    mut out_meta: [u32],
+) -> u32 {
+    let nb = n_blocks_u.to_u64()
+    if nb > blk_start.len() || nb > blk_end.len() || nb > blk_live_in.len()
+        || nb > blk_peak.len() || nb > blk_live_out.len() || out_meta.len() < 2
+    {
+        return V11_ERR
+    }
+    let d_len = inst_delta.len()
+    let c_len = out_cur.len()
+    let global_peak: i32 = 0i32
+    let first_over: u32 = V11_NONE
+    let cap_v = std.simd.i32x8.splat(cap)
+    let b: u64 = 0u64
+    while b < nb {
+        let s = v11_g32(blk_start, b).to_u64()
+        let e = v11_g32(blk_end, b).to_u64()
+        if s > e || e > d_len || e > c_len {
+            return V11_ERR
+        }
+        let cur: i32 = v11_gi32(blk_live_in, b)
+        let peak: i32 = cur
+        let over: u32 = if cur > cap { 1u32 } else { 0u32 }
+        let peak_v = std.simd.i32x8.splat(cur)
+        let i = s
+        while i + 8u64 <= e {
+            let v = std.simd.i32x8.load_slice(inst_delta, i)
+            let va: [i32; 8] = std.simd.i32x8.to_array(v)
+            // Hillis-Steele inclusive prefix sum in 3 SIMD steps.
+            let sh1 = std.simd.i32x8.from_array([0i32, va[0], va[1], va[2], va[3], va[4], va[5], va[6]])
+            let p1 = std.simd.i32x8.wrapping_add(v, sh1)
+            let p1a: [i32; 8] = std.simd.i32x8.to_array(p1)
+            let sh2 = std.simd.i32x8.from_array([0i32, 0i32, p1a[0], p1a[1], p1a[2], p1a[3], p1a[4], p1a[5]])
+            let p2 = std.simd.i32x8.wrapping_add(p1, sh2)
+            let p2a: [i32; 8] = std.simd.i32x8.to_array(p2)
+            let sh4 = std.simd.i32x8.from_array([0i32, 0i32, 0i32, 0i32, p2a[0], p2a[1], p2a[2], p2a[3]])
+            let pref = std.simd.i32x8.wrapping_add(p2, sh4)
+            let run = std.simd.i32x8.wrapping_add(pref, std.simd.i32x8.splat(cur))
+            std.simd.i32x8.store_slice(run, mut out_cur, i)
+            peak_v = std.simd.i32x8.max(peak_v, run)
+            if std.simd.boolx8.bitmask(run > cap_v) != 0u32 {
+                over = 1u32
+            }
+            cur = std.simd.i32x8.lane(run, 7u64)
+            i = i + 8u64
+        }
+        let pa: [i32; 8] = std.simd.i32x8.to_array(peak_v)
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if pa[k] > peak {
+                peak = pa[k]
+            }
+            k = k + 1u64
+        }
+        while i < e {
+            cur = cur + v11_gi32(inst_delta, i)
+            v11_si32(mut out_cur, i, cur)
+            if cur > peak {
+                peak = cur
+            }
+            if cur > cap {
+                over = 1u32
+            }
+            i = i + 1u64
+        }
+        v11_si32(mut blk_peak, b, peak)
+        v11_si32(mut blk_live_out, b, cur)
+        if b == 0u64 || peak > global_peak {
+            global_peak = peak
+        }
+        if over != 0u32 && first_over == V11_NONE {
+            first_over = b.to_u32()
+        }
+        b = b + 1u64
+    }
+    v11_s32(mut out_meta, 0, global_peak.to_u32())
+    v11_s32(mut out_meta, 1, first_over)
+    1u32
+}
+
+/// 12. Patch #15 `vblendvps` (`f32x8.blendv`) + Patch #14 `vmovmskps` branchless live-cost update.
+/// For each `i < n`: `out[i] = (mask[i] & 0x8000_0000 != 0) ? cand[i] : prev[i]` (exact bitwise select).
+/// Returns count of `out[i] > threshold`, or `V11_ERR`.
+@c_fn("victory_blood_v11_live_cost_blend_f32", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_live_cost_blend_f32(
+    prev: [f32],
+    cand: [f32],
+    sel_mask: [u32],
+    n_u: u32,
+    threshold: f32,
+    mut out: [f32],
+) -> u32 {
+    let n = n_u.to_u64()
+    if n > prev.len() || n > cand.len() || n > sel_mask.len() || n > out.len() {
+        return V11_ERR
+    }
+    let thr_v = std.simd.f32x8.splat(threshold)
+    let over: u32 = 0u32
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let pv = std.simd.f32x8.load_slice(prev, i)
+        let cv = std.simd.f32x8.load_slice(cand, i)
+        let mv = std.simd.u32x8.load_slice(sel_mask, i)
+        let res = std.simd.f32x8.blendv(pv, cv, mv)
+        std.simd.f32x8.store_slice(res, mut out, i)
+        over = over + std.simd.boolx8.bitmask(res > thr_v).popcount()
+        i = i + 8u64
+    }
+    while i < n {
+        let pick = (v11_g32(sel_mask, i) & 0x8000_0000u32) != 0u32
+        let val: f32 = if pick { cand[i] } else { prev[i] }
+        out[i] = val
+        if val > threshold {
+            over = over + 1u32
+        }
+        i = i + 1u64
+    }
+    over
+}
+
+/// 13. Patch #15 `vpackusdw` (`i32x8.pack_us_u16`) saturating register-pressure packer.
+/// Processes 16 `i32` lanes per step, emitting AVX2 `vpackusdw` 128-bit lane-local layout:
+/// `[a[0..4], b[0..4], a[4..8], b[4..8]]` clamped to `0..=65535`.
+/// Requires `n_u` to be a multiple of 16 (or pads tail linearly if `n_u % 16 != 0`).
+@c_fn("victory_blood_v11_live_pack_u16_sat", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_live_pack_u16_sat(
+    src: [i32],
+    n_u: u32,
+    mut dst: [u16],
+) -> u32 {
+    let n = n_u.to_u64()
+    if n > src.len() || n > dst.len() {
+        return V11_ERR
+    }
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let a = std.simd.i32x8.load_slice(src, i)
+        let b = std.simd.i32x8.load_slice(src, i + 8u64)
+        let p = std.simd.i32x8.pack_us_u16(a, b)
+        std.simd.u16x16.store_slice(p, mut dst, i)
+        i = i + 16u64
+    }
+    while i < n {
+        let v = v11_gi32(src, i)
+        let clamped: u16 = if v <= 0i32 {
+            0u16
+        } else if v >= 65535i32 {
+            65535u16
+        } else {
+            v.to_u16()
+        }
+        v11_s16(mut dst, i, clamped)
+        i = i + 1u64
+    }
+    n_u
+}
+
+/// 14. Patch #15 `vpackuswb` (`i16x16.pack_us_u8`) saturating register-pressure byte packer.
+/// Processes 32 `i16` lanes per step, emitting AVX2 `vpackuswb` 128-bit lane-local layout:
+/// `[a[0..8], b[0..8], a[8..16], b[8..16]]` clamped to `0..=255`.
+@c_fn("victory_blood_v11_live_pack_u8_sat", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_v11_live_pack_u8_sat(
+    src: [i16],
+    n_u: u32,
+    mut dst: [u8],
+) -> u32 {
+    let n = n_u.to_u64()
+    if n > src.len() || n > dst.len() {
+        return V11_ERR
+    }
+    let i: u64 = 0u64
+    while i + 32u64 <= n {
+        let a = std.simd.i16x16.load_slice(src, i)
+        let b = std.simd.i16x16.load_slice(src, i + 16u64)
+        let p = std.simd.i16x16.pack_us_u8(a, b)
+        std.simd.u8x32.store_slice(p, mut dst, i)
+        i = i + 32u64
+    }
+    while i < n {
+        let v = src[i]
+        let clamped: u8 = if v <= 0i16 {
+            0u8
+        } else if v >= 255i16 {
+            255u8
+        } else {
+            v.to_u8()
+        }
+        v11_s8(mut dst, i, clamped)
+        i = i + 1u64
+    }
+    n_u
+}

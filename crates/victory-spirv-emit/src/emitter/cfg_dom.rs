@@ -452,7 +452,12 @@ fn reverse_tree(succs: &[Vec<usize>], reachable: &[bool], sets_needed: bool) -> 
             stack.pop();
         }
     }
-    if (0..n).any(|i| reachable[i] && !seen[i]) {
+    // SAFETY: `bool` is guaranteed 1-byte `0`/`1` representation matching `u8`.
+    let has_unseen = if victory_blood::spirv_opt_v11::enabled() {
+        let (r_u8, s_u8) = unsafe { (std::slice::from_raw_parts(reachable.as_ptr().cast::<u8>(), n), std::slice::from_raw_parts(seen.as_ptr().cast::<u8>(), n)) };
+        victory_blood::spirv_opt_v11::dom_any_unseen_reach(r_u8, s_u8).unwrap_or_else(|| (0..n).any(|i| reachable[i] && !seen[i]))
+    } else { (0..n).any(|i| reachable[i] && !seen[i]) };
+    if has_unseen {
         let post = super::cfg_graph::post_dominators_fixpoint(succs, reachable);
         let parents = (0..n).map(|i| {
             if reachable[i] { super::cfg_graph::immediate_postdom(&post, i, None) } else { None }

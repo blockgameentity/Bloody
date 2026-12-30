@@ -121,6 +121,7 @@ pub struct Instruction<'a> {
 #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
 const _: () = {
     use std::mem::{align_of, offset_of, size_of};
+    use victory_blood::spirv_opt_v11::Inst as V11Inst;
     use victory_blood::spirv_scan::Inst as BloodInst;
     assert!(size_of::<Instruction<'_>>() == size_of::<BloodInst>());
     assert!(align_of::<Instruction<'_>>() == align_of::<BloodInst>());
@@ -128,6 +129,12 @@ const _: () = {
     assert!(offset_of!(Instruction<'_>, operands) + offset_of!(Operands<'_>, len) == offset_of!(BloodInst, len));
     assert!(offset_of!(Instruction<'_>, op) == offset_of!(BloodInst, op));
     assert!(offset_of!(Instruction<'_>, count) == offset_of!(BloodInst, head));
+    assert!(size_of::<Instruction<'_>>() == size_of::<V11Inst>());
+    assert!(align_of::<Instruction<'_>>() == align_of::<V11Inst>());
+    assert!(offset_of!(Instruction<'_>, operands) == offset_of!(V11Inst, at));
+    assert!(offset_of!(Instruction<'_>, operands) + offset_of!(Operands<'_>, len) == offset_of!(V11Inst, len));
+    assert!(offset_of!(Instruction<'_>, op) == offset_of!(V11Inst, op));
+    assert!(offset_of!(Instruction<'_>, count) == offset_of!(V11Inst, head));
 };
 
 impl<'a> Instruction<'a> {
@@ -176,6 +183,18 @@ pub fn parse(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
 fn parse_blood(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
     // SAFETY: caller verified `module.len().is_multiple_of(4)` and 4-byte alignment.
     let words = unsafe { std::slice::from_raw_parts(module.as_ptr().cast::<u32>(), module.len() / 4) };
+    if victory_blood::spirv_opt_v11::enabled() {
+        let mut out = Vec::<victory_blood::spirv_opt_v11::Inst>::with_capacity(words.len());
+        let n = victory_blood::spirv_opt_v11::spirv_parse_insts(words, out.spare_capacity_mut())?.len();
+        // SAFETY: `spirv_parse_insts` initialized the first `n` entries.
+        unsafe { out.set_len(n) };
+        let mut out = std::mem::ManuallyDrop::new(out);
+        // SAFETY: layout asserted identical to `victory_blood::spirv_opt_v11::Inst` above;
+        // `Operands::words_slice` restores the exposed provenance from `spirv_parse_insts`.
+        return Some(unsafe {
+            Vec::from_raw_parts(out.as_mut_ptr().cast::<Instruction<'_>>(), out.len(), out.capacity())
+        });
+    }
     let mut out = Vec::<victory_blood::spirv_scan::Inst>::with_capacity(words.len());
     let n = victory_blood::spirv_scan::insts(words, out.spare_capacity_mut())?.len();
     // SAFETY: `insts` initialized the first `n` entries.
