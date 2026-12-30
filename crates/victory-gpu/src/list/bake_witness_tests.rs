@@ -162,3 +162,90 @@ fn release_keeps_copy_baselines_for_in_flight_later_reads() {
     assert_eq!(seen.get(&(0x100, done_img, 0)), None, "idle released image dropped");
     assert_eq!(seen.get(&(other_key, done_img, 0)), Some(&Held::Zero), "other resource untouched");
 }
+
+#[test]
+fn cross_family_compress_programs_do_not_match_unrelated_bc_formats() {
+    use ash::vk::Format as F;
+    // Exact Wave 10 ab-safe mismatches: BC3_UNORM (137) under CS_CompressBC7Mip0,
+    // BC1_UNORM (133) under CS_CompressBC3Mip0, and BC7_SRGB (146) under CS_CompressBC3Mip0.
+    assert!(!pair::program_matches_format("texturecompression:CS_CompressBC7Mip0", F::BC3_UNORM_BLOCK.as_raw()));
+    assert!(!pair::program_matches_format("texturecompression:CS_CompressBC3Mip0", F::BC1_RGBA_UNORM_BLOCK.as_raw()));
+    assert!(!pair::program_matches_format("texturecompression:CS_CompressBC3Mip0", F::BC7_SRGB_BLOCK.as_raw()));
+    assert!(!pair::program_matches_format("MSNC_VS_BakeDecorations", F::BC3_SRGB_BLOCK.as_raw()));
+    // Matching BC families pass.
+    assert!(pair::program_matches_format("texturecompression:CS_CompressBC3Mip0", F::BC3_SRGB_BLOCK.as_raw()));
+    assert!(pair::program_matches_format("texturecompression:CS_CompressBC3Mip0", F::BC3_UNORM_BLOCK.as_raw()));
+    assert!(pair::program_matches_format("texturecompression:CS_CompressBC1Mip0", F::BC1_RGBA_UNORM_BLOCK.as_raw()));
+    assert!(pair::program_matches_format("texturecompression:CS_CompressBC7Mip0", F::BC7_SRGB_BLOCK.as_raw()));
+    assert_eq!(pair::unmatched_label(F::BC1_RGBA_UNORM_BLOCK.as_raw()), "a copy of a baked texture (unmatched BC1)");
+    assert_eq!(pair::unmatched_label(F::BC3_UNORM_BLOCK.as_raw()), "a copy of a baked texture (unmatched BC3)");
+}
+
+#[test]
+fn colorspace_filter_prevents_srgb_and_unorm_cross_pairing() {
+    use ash::vk::Format as F;
+    assert!(pair::colorspace_matches(F::BC3_SRGB_BLOCK.as_raw(), F::R8G8B8A8_SRGB.as_raw()));
+    assert!(pair::colorspace_matches(F::BC7_SRGB_BLOCK.as_raw(), F::R8G8B8A8_SRGB.as_raw()));
+    assert!(pair::colorspace_matches(F::BC3_UNORM_BLOCK.as_raw(), F::R8G8B8A8_UNORM.as_raw()));
+    assert!(pair::colorspace_matches(F::BC1_RGBA_UNORM_BLOCK.as_raw(), F::R8G8B8A8_UNORM.as_raw()));
+    assert!(pair::colorspace_matches(F::BC4_UNORM_BLOCK.as_raw(), F::R8G8B8A8_UNORM.as_raw()));
+    // Wave 8-10 false-positive pairs: UNORM normal/mask vs SRGB albedo target (43).
+    assert!(!pair::colorspace_matches(F::BC3_UNORM_BLOCK.as_raw(), F::R8G8B8A8_SRGB.as_raw()));
+    assert!(!pair::colorspace_matches(F::BC1_RGBA_UNORM_BLOCK.as_raw(), F::R8G8B8A8_SRGB.as_raw()));
+    assert!(!pair::colorspace_matches(F::BC3_SRGB_BLOCK.as_raw(), F::R8G8B8A8_UNORM.as_raw()));
+    assert!(!pair::colorspace_matches(F::BC5_UNORM_BLOCK.as_raw(), F::R8G8B8A8_SRGB.as_raw()));
+}
+
+#[test]
+fn pair_allocation_requires_two_free_ring_slots() {
+    assert!(!can_pair_slots(0, true));
+    assert!(!can_pair_slots(1, true));
+    assert!(can_pair_slots(2, true));
+    assert!(!can_pair_slots(2, false));
+}
+
+#[test]
+fn resolve_attribution_drops_mismatched_bc_family_and_colorspace_targets() {
+    use ash::vk::Format as F;
+    let srgb_rt = image(F::R8G8B8A8_SRGB, (2048, 2048), 12);
+    let unorm_rt = image(F::R8G8B8A8_UNORM, (2048, 2048), 12);
+    let look = |k: usize| match k {
+        1 => Some(srgb_rt),
+        2 => Some(unorm_rt),
+        _ => None,
+    };
+
+    // Matching BC3_SRGB keeps only the SRGB target (not the leftover UNORM target in the same table).
+    let got = pair::resolve_attribution(
+        F::BC3_SRGB_BLOCK.as_raw(),
+        Some("texturecompression:CS_CompressBC3Mip0"),
+        None,
+        false,
+        vec![1, 2],
+        look,
+    );
+    assert_eq!(got.map(|(p, t)| (p, t.into_iter().map(|(k, _)| k).collect::<Vec<_>>())), Some(("texturecompression:CS_CompressBC3Mip0", vec![1])));
+
+    // Cross-family fallback (BC3_UNORM under CS_CompressBC7Mip0) drops targets and uses unmatched label.
+    let mismatch = pair::resolve_attribution(
+        F::BC3_UNORM_BLOCK.as_raw(),
+        Some("texturecompression:CS_CompressBC7Mip0"),
+        None,
+        false,
+        vec![1, 2],
+        look,
+    );
+    assert_eq!(mismatch, Some(("a copy of a baked texture (unmatched BC3)", vec![])));
+
+    // Untracked copy with no matching compressor is ignored.
+    assert_eq!(pair::resolve_attribution(F::BC3_SRGB_BLOCK.as_raw(), None, None, false, vec![1], look), None);
+}
+
+#[test]
+fn order_pair_preserves_copy_and_target_metadata_in_either_arrival_order() {
+    use ash::vk::Format as F;
+    let copy_half = pair::Half { held: Held::Flat, key: 0x2009_3641_960, level: 1, format: F::BC1_RGBA_UNORM_BLOCK.as_raw(), size: (256, 256) };
+    let target_half = pair::Half { held: Held::Picture, key: 0x2003_b91d_820, level: 4, format: F::R8G8B8A8_UNORM.as_raw(), size: (2048, 2048) };
+    assert_eq!(pair::order_pair(pair::BESIDE, target_half, copy_half), (copy_half, target_half));
+    assert_eq!(pair::order_pair("copy", copy_half, target_half), (copy_half, target_half));
+}

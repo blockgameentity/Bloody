@@ -89,26 +89,157 @@ fn verdict(copy: Held, target: Held) -> Verdict {
     }
 }
 
+/// The BC family name substring (`"BC1"`..=`"BC7"`) used by `CS_CompressBC*` shader names.
+pub(super) fn bc_family(format: i32) -> Option<&'static str> {
+    use ash::vk::Format as F;
+    match F::from_raw(format) {
+        F::BC1_RGB_UNORM_BLOCK
+        | F::BC1_RGB_SRGB_BLOCK
+        | F::BC1_RGBA_UNORM_BLOCK
+        | F::BC1_RGBA_SRGB_BLOCK => Some("BC1"),
+        F::BC2_UNORM_BLOCK | F::BC2_SRGB_BLOCK => Some("BC2"),
+        F::BC3_UNORM_BLOCK | F::BC3_SRGB_BLOCK => Some("BC3"),
+        F::BC4_UNORM_BLOCK | F::BC4_SNORM_BLOCK => Some("BC4"),
+        F::BC5_UNORM_BLOCK | F::BC5_SNORM_BLOCK => Some("BC5"),
+        F::BC6H_UFLOAT_BLOCK | F::BC6H_SFLOAT_BLOCK => Some("BC6"),
+        F::BC7_UNORM_BLOCK | F::BC7_SRGB_BLOCK => Some("BC7"),
+        _ => None,
+    }
+}
+
+/// Whether `program` is a `CS_Compress*` shader matching `dst_format`'s BC family.
+/// Rejects cross-family fallbacks (e.g. `CS_CompressBC7Mip0` attributed to a `BC3_UNORM` copy).
+pub(super) fn program_matches_format(program: &str, dst_format: i32) -> bool {
+    bc_family(dst_format).is_some_and(|tag| program.contains("CS_Compress") && program.contains(tag))
+}
+
+/// Honest static attribution label when no matching `CS_CompressBC*` work was on the list.
+pub(super) fn unmatched_label(dst_format: i32) -> &'static str {
+    match bc_family(dst_format) {
+        Some("BC1") => "a copy of a baked texture (unmatched BC1)",
+        Some("BC2") => "a copy of a baked texture (unmatched BC2)",
+        Some("BC3") => "a copy of a baked texture (unmatched BC3)",
+        Some("BC4") => "a copy of a baked texture (unmatched BC4)",
+        Some("BC5") => "a copy of a baked texture (unmatched BC5)",
+        Some("BC6") => "a copy of a baked texture (unmatched BC6)",
+        Some("BC7") => "a copy of a baked texture (unmatched BC7)",
+        _ => "a copy of a baked texture (unmatched)",
+    }
+}
+
+/// Whether `format` is an sRGB colour format.
+pub(super) fn is_srgb(format: i32) -> bool {
+    use ash::vk::Format as F;
+    matches!(
+        F::from_raw(format),
+        F::R8_SRGB
+            | F::R8G8_SRGB
+            | F::R8G8B8_SRGB
+            | F::B8G8R8_SRGB
+            | F::R8G8B8A8_SRGB
+            | F::B8G8R8A8_SRGB
+            | F::A8B8G8R8_SRGB_PACK32
+            | F::BC1_RGB_SRGB_BLOCK
+            | F::BC1_RGBA_SRGB_BLOCK
+            | F::BC2_SRGB_BLOCK
+            | F::BC3_SRGB_BLOCK
+            | F::BC7_SRGB_BLOCK
+    )
+}
+
+/// Whether a compressed destination texture and a candidate source render target share
+/// compatible colorspace encoding (preventing `BC3_UNORM`/`BC1_UNORM` normal/mask maps
+/// from being paired with `R8G8B8A8_SRGB` albedo targets, and vice versa).
+pub(super) fn colorspace_matches(dst_format: i32, target_format: i32) -> bool {
+    if matches!(bc_family(dst_format), Some("BC4" | "BC5" | "BC6")) {
+        !is_srgb(target_format)
+    } else {
+        is_srgb(dst_format) == is_srgb(target_format)
+    }
+}
+
+/// Resolves the attribution label and colorspace-filtered target list for a copied
+/// baked texture of format `dst_format`. Drops unrelated targets whenever the matched
+/// `CS_Compress*` program belongs to a different BC family.
+pub(super) fn resolve_attribution(
+    dst_format: i32,
+    matched_program: Option<&'static str>,
+    last_program: Option<&'static str>,
+    is_tracked_copy: bool,
+    targets: Vec<usize>,
+    mut look_shown: impl FnMut(usize) -> Option<Shown>,
+) -> Option<(&'static str, Vec<(usize, Shown)>)> {
+    match matched_program {
+        Some(p) if program_matches_format(p, dst_format) => {
+            let filtered = targets
+                .into_iter()
+                .filter_map(|t| look_shown(t).filter(|ts| colorspace_matches(dst_format, ts.format)).map(|ts| (t, ts)))
+                .collect();
+            Some((p, filtered))
+        }
+        Some(_) => Some((unmatched_label(dst_format), Vec::new())),
+        None => match last_program {
+            Some(p) if !p.contains("CS_Compress") => Some((p, Vec::new())),
+            Some(_) => Some((unmatched_label(dst_format), Vec::new())),
+            None if is_tracked_copy => Some(("a copy of a baked texture", Vec::new())),
+            None => None,
+        },
+    }
+}
+
+/// One side of an in-flight copy/target comparison pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Half {
+    pub(super) held: Held,
+    pub(super) key: usize,
+    pub(super) level: u32,
+    pub(super) format: i32,
+    pub(super) size: (u32, u32),
+}
+
+impl Half {
+    fn of(r: &Read, held: Held) -> Self {
+        Self { held, key: r.key, level: r.level, format: r.shown.format, size: r.shown.size }
+    }
+}
+
+/// Combines the two halves into `(copy, target)` regardless of which arrived last.
+pub(super) fn order_pair(last_what: &str, last: Half, other: Half) -> (Half, Half) {
+    if last_what == BESIDE { (other, last) } else { (last, other) }
+}
+
 /// One half was read; with the other known, the pair is judged.
 pub(super) fn judged(r: &Read, held: Held) {
-    static HALF: Mutex<Option<FxHashMap<u64, Held>>> = Mutex::new(None);
+    static HALF: Mutex<Option<FxHashMap<u64, Half>>> = Mutex::new(None);
     let mut half = HALF.lock();
     let half = half.get_or_insert_default();
+    let this = Half::of(r, held);
     let Some(other) = half.remove(&r.pair) else {
         if half.len() >= HALVES {
             half.clear();
         }
-        half.insert(r.pair, held);
+        half.insert(r.pair, this);
         return;
     };
-    let (copy, target) = if r.what == BESIDE { (other, held) } else { (held, other) };
+    let (copy, target) = order_pair(r.what, this, other);
     PAIRED.fetch_add(1, Relaxed);
-    match verdict(copy, target) {
+    match verdict(copy.held, target.held) {
         Verdict::FlatSource => _ = FLAT_SOURCE.fetch_add(1, Relaxed),
         Verdict::Lost => {
             if LOST.fetch_add(1, Relaxed) < super::LINES {
                 tracing::warn!(
-                    last = r.what, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program, image = ?r.shown, ?copy,
+                    last = r.what,
+                    copy_key = format_args!("{:#x}", copy.key),
+                    copy_level = copy.level,
+                    copy_format = copy.format,
+                    copy_size = ?copy.size,
+                    target_key = format_args!("{:#x}", target.key),
+                    target_level = target.level,
+                    target_format = target.format,
+                    target_size = ?target.size,
+                    frame = r.frame,
+                    program = r.program,
+                    copy = ?copy.held,
                     "a copy holds none of its target's picture"
                 );
             }

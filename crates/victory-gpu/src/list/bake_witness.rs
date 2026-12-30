@@ -170,11 +170,14 @@ fn part_in(s: &Shown, level: u32, rect: Option<(u32, u32, u32, u32)>) -> Option<
 
 /// Reads level `level` of the image `s` of `key` (inside `rect` when given) at the end of `stream` as it is now.
 fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, rect: Option<(u32, u32, u32, u32)>, what: &'static str, program: &'static str) {
-    read_paired(stream, key, s, level, rect, what, program, 0);
+    let mut ring = RING.lock();
+    let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return };
+    push_read(ring, stream, key, s, level, rect, what, program, 0);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_paired(
+fn push_read(
+    ring: &mut Ring,
     stream: &mut Stream,
     key: usize,
     s: Shown,
@@ -185,8 +188,6 @@ fn read_paired(
     pair: u64,
 ) -> bool {
     let Some((offset, extent, grid, len, block)) = part_in(&s, level, rect) else { return false };
-    let mut ring = RING.lock();
-    let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return false };
     let Some(piece) = ring.free.pop() else {
         tally::full.fetch_add(1, Relaxed);
         return false;
@@ -199,6 +200,37 @@ fn read_paired(
     stream.push(Command::CopyImageToBuffer(copy));
     ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now(), pair });
     true
+}
+
+/// Decides whether the ring has enough free slots to allocate a copy/target pair atomically.
+fn can_pair_slots(free_len: usize, has_source: bool) -> bool {
+    has_source && free_len >= 2
+}
+
+/// Queues the `copy` read and, when `source` is present and at least two ring pieces are free,
+/// its paired `BESIDE` target read under one ring lock so a half is never orphaned.
+#[allow(clippy::too_many_arguments)]
+fn read_copy_and_beside(
+    stream: &mut Stream,
+    key: usize,
+    s: Shown,
+    level: u32,
+    rect: (u32, u32, u32, u32),
+    program: &'static str,
+    source: Option<(usize, Shown, u32)>,
+) -> bool {
+    let mut ring = RING.lock();
+    let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return false };
+    let pairing = can_pair_slots(ring.free.len(), source.is_some());
+    let id = if pairing { pair::next() } else { 0 };
+    let copy_queued = push_read(ring, stream, key, s, level, Some(rect), "copy", program, id);
+    if copy_queued
+        && pairing
+        && let Some((target, t, at)) = source
+    {
+        push_read(ring, stream, target, t, at, Some(rect), pair::BESIDE, program, id);
+    }
+    copy_queued
 }
 
 /// The mip level of `t` whose dimensions match the copied rectangle (or `size` when empty).
@@ -235,30 +267,20 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     }
     let with_tables = level == 0 || (level == 1 && (rect.0, rect.1) == (0, 0));
     let (matched_program, mut targets) = super::bake::compressed_for(list, s.format, with_tables);
-    // Deduplicate root-table target keys while preserving order: duplicate
-    // entries previously broke `pair::source_of` (18/127 level-0 copies in w6)
-    // and queued redundant `target` readbacks.
     let mut seen_targets = FxHashSet::default();
     targets.retain(|&t| seen_targets.insert(t));
-    let program = match matched_program.or_else(|| super::bake::last(list).map(|(p, _)| p)) {
-        Some(program) => program,
-        // A level taken over from a baked texture into its next version.
-        None if BAKED.lock().iter().any(|b| b.key == from || b.key == key) => "a copy of a baked texture",
-        None => return,
+    let last_program = matched_program.is_none().then(|| super::bake::last(list).map(|(p, _)| p)).flatten();
+    let is_tracked = matched_program.is_none() && last_program.is_none() && BAKED.lock().iter().any(|b| b.key == from || b.key == key);
+    let Some((program, targets)) = pair::resolve_attribution(s.format, matched_program, last_program, is_tracked, targets, shown) else {
+        return;
     };
     let Some(mut recorded) = super::vulkan(list) else { return };
     let stream = recorded.stream_mut();
-    let source = pair::source(level, rect, s.size, targets.iter().filter_map(|&t| shown(t).map(|s| (t, s))));
-    let id = if source.is_some() { pair::next() } else { 0 };
-    let copy_queued = read_paired(stream, key, s, level, Some(rect), "copy", program, id);
-    if let Some((target, t, at)) = source {
-        read_paired(stream, target, t, at, Some(rect), pair::BESIDE, program, id);
-    }
+    let source = pair::source(level, rect, s.size, targets.iter().copied());
+    let copy_queued = read_copy_and_beside(stream, key, s, level, rect, program, source);
     if level == 0 {
-        for target in targets {
-            if let Some(t) = shown(target)
-                && let Some(at) = target_level(&t, s.size, rect)
-            {
+        for (target, t) in targets {
+            if let Some(at) = target_level(&t, s.size, rect) {
                 read(stream, target, t, at, None, "target", program);
             }
         }
