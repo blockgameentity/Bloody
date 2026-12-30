@@ -94,9 +94,13 @@ pub(super) fn is_pure_val_op(op: u32) -> bool {
             | OP_SCONVERT
             | OP_BITCAST
             | OP_CONVERT_UTOPTR
+            | OP_ACCESS_CHAIN
             | OP_IADD
             | OP_ISUB
             | OP_IMUL
+            | OP_BITWISE_AND
+            | OP_BITWISE_OR
+            | OP_BITWISE_XOR
             | OP_SHL
             | OP_SHR_L
             | OP_SHR_A
@@ -118,7 +122,9 @@ pub(super) fn is_pure_val_op(op: u32) -> bool {
             | OP_SELECT
             | OP_FNEGATE
             | OP_COMPOSITE_EXTRACT
-    ) || op == Op::FAdd as u32
+    ) || op == Op::InBoundsAccessChain as u32
+        || op == Op::UMulExtended as u32
+        || op == Op::FAdd as u32
         || op == Op::FSub as u32
         || op == Op::FMul as u32
         || op == Op::FDiv as u32
@@ -526,7 +532,7 @@ impl ModIr {
             let op = inst_op(inst);
             if op == OP_DECORATE
                 && inst.len() >= 3
-                && inst[2] == DEC_NO_CONTRACTION
+                && (inst[2] == DEC_NO_CONTRACTION || inst[2] == Decoration::NonUniform as u32)
                 && !live_ids.contains(&inst[1])
             {
                 continue;

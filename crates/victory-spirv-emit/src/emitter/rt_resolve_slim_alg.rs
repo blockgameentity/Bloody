@@ -12,6 +12,9 @@ use super::ir::{
 };
 use super::med3::try_fold_med3;
 
+#[path = "rt_resolve_slim_alg_extra.rs"]
+mod extra;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AlgStats {
     pub(super) med3_folded: usize,
@@ -39,8 +42,8 @@ impl AlgStats {
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
     let mut m = ModIr::parse(bytes)?;
     let mut stats = AlgStats::default();
-    let true_id = m.ensure_bool_const(true)?;
-    let false_id = m.ensure_bool_const(false)?;
+    let true_id = m.ensure_bool_const(true).unwrap_or(0);
+    let false_id = m.ensure_bool_const(false).unwrap_or(0);
     // Collect defs across each function (O(N)) and apply safe rewrites.
     let mut fns = std::mem::take(&mut m.funcs);
     for f in &mut fns {
@@ -253,7 +256,7 @@ fn opt_fn(f: &mut FnIr, m: &mut ModIr, true_id: u32, false_id: u32) -> AlgStats 
                                 inst[4] = c32;
                                 st.ucmp64_narrowed += 1;
                             }
-                        } else {
+                        } else if true_id != 0 && false_id != 0 {
                             let res = matches!(op, OP_ULT | OP_ULE | OP_INEQ);
                             remap.insert(rid, if res { true_id } else { false_id });
                             st.ucmp64_narrowed += 1;
@@ -269,7 +272,7 @@ fn opt_fn(f: &mut FnIr, m: &mut ModIr, true_id: u32, false_id: u32) -> AlgStats 
                                 inst[4] = sb;
                                 st.ucmp64_narrowed += 1;
                             }
-                        } else {
+                        } else if true_id != 0 && false_id != 0 {
                             let res = matches!(op, OP_UGT | OP_UGE | OP_INEQ);
                             remap.insert(rid, if res { true_id } else { false_id });
                             st.ucmp64_narrowed += 1;
@@ -419,7 +422,9 @@ fn opt_fn(f: &mut FnIr, m: &mut ModIr, true_id: u32, false_id: u32) -> AlgStats 
                     } else if m.const_bool.get(&a) == Some(&true) {
                         remap.insert(rid, b);
                         st.identities += 1;
-                    } else if m.const_bool.get(&a) == Some(&false) || m.const_bool.get(&b) == Some(&false) {
+                    } else if false_id != 0
+                        && (m.const_bool.get(&a) == Some(&false) || m.const_bool.get(&b) == Some(&false))
+                    {
                         remap.insert(rid, false_id);
                         st.identities += 1;
                     }
@@ -433,14 +438,18 @@ fn opt_fn(f: &mut FnIr, m: &mut ModIr, true_id: u32, false_id: u32) -> AlgStats 
                     } else if m.const_bool.get(&a) == Some(&false) {
                         remap.insert(rid, b);
                         st.identities += 1;
-                    } else if m.const_bool.get(&a) == Some(&true) || m.const_bool.get(&b) == Some(&true) {
+                    } else if true_id != 0
+                        && (m.const_bool.get(&a) == Some(&true) || m.const_bool.get(&b) == Some(&true))
+                    {
                         remap.insert(rid, true_id);
                         st.identities += 1;
                     }
                 }
                 OP_LOG_NOT if inst.len() == 4 => {
                     let x = resolve_id(&remap, inst[3]);
-                    if let Some(&bv) = m.const_bool.get(&x) {
+                    if true_id != 0 && false_id != 0
+                        && let Some(&bv) = m.const_bool.get(&x)
+                    {
                         remap.insert(rid, if bv { false_id } else { true_id });
                         st.identities += 1;
                     } else if let Some(inner) = defs.get(&x)
@@ -512,6 +521,30 @@ fn opt_fn(f: &mut FnIr, m: &mut ModIr, true_id: u32, false_id: u32) -> AlgStats 
                     }
                 }
                 _ => {}
+            }
+            if !remap.contains_key(&rid)
+                && matches!(
+                    op,
+                    OP_BITWISE_AND
+                        | OP_BITWISE_OR
+                        | OP_ISUB
+                        | OP_LOG_AND
+                        | OP_LOG_OR
+                        | OP_EXT_INST
+                        | super::ir::OP_SHL
+                        | super::ir::OP_SHR_L
+                        | super::ir::OP_SHR_A
+                        | super::ir::OP_IMUL
+                        | super::ir::OP_COMPOSITE_EXTRACT
+                )
+            {
+                let prefix = newly_emitted_blocks.entry((bi, ii)).or_default();
+                if extra::try_fold_extra(inst, rid, ty, glsl, &defs, &use_cnt, &mut remap, m, prefix) {
+                    st.identities += 1;
+                }
+                if prefix.is_empty() {
+                    newly_emitted_blocks.remove(&(bi, ii));
+                }
             }
         }
         // Reset per-block alignment cache at every block boundary to guarantee dominance.

@@ -7,13 +7,108 @@
 
 use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::enums::StorageClass;
+use victory_spirv::ops::Op;
 
 use super::super::ir::{
-    FnIr, OP_IADD, OP_INEQ, OP_LOAD, OP_LOG_AND, OP_PHI, OP_SELECT, OP_STORE, OP_ULE, inst_def,
-    inst_op,
+    FnIr, ModIr, OP_ACCESS_CHAIN, OP_CONTROL_BARRIER, OP_CONVERT_UTOPTR, OP_FUNCTION_CALL,
+    OP_IADD, OP_INEQ, OP_KILL, OP_LOAD, OP_LOG_AND, OP_MEMORY_BARRIER, OP_PHI, OP_SELECT,
+    OP_STORE, OP_ULE, OP_VARIABLE, inst_def, inst_op,
 };
+use super::super::meta::{MemMeta, OP_IN_BOUNDS_ACCESS_CHAIN};
 
 const MAX_FUEL_TRACE_NODES: usize = 256;
+const OP_DEMOTE: u32 = 5380;
+const OP_IMAGE_DREF_GATHER: u32 = 97;
+const OP_GROUP_NONUNIFORM_START: u32 = Op::GroupNonUniformElect as u32;
+const OP_GROUP_NONUNIFORM_END: u32 = Op::GroupNonUniformQuadSwap as u32;
+const OP_ATOMIC_MIN_OP: u32 = Op::AtomicLoad as u32;
+const OP_ATOMIC_MAX_OP: u32 = Op::AtomicUMax as u32;
+const OP_IMAGE_SAMPLE_MIN: u32 = Op::ImageSampleImplicitLod as u32;
+const OP_IMAGE_QUERY_MAX: u32 = Op::ImageQueryLevels as u32;
+const OP_SAMPLED_IMAGE: u32 = Op::SampledImage as u32;
+const OP_IMAGE_OP: u32 = Op::Image as u32;
+const OP_IMAGE_TEXEL_PTR: u32 = Op::ImageTexelPointer as u32;
+
+pub(super) fn collect_ptr_sc(f: &FnIr, m: &ModIr) -> HashMap<u32, u32> {
+    let mut sc = HashMap::default();
+    for (&v, &pty) in &m.var_ptr_ty {
+        if let Some(&(s, _)) = m.ptr_tys.get(&pty) {
+            sc.insert(v, s);
+        }
+    }
+    for inst in &f.header {
+        if inst_op(inst) == OP_VARIABLE && inst.len() >= 4 {
+            sc.insert(inst[2], inst[3]);
+        }
+    }
+    for (_, body) in &f.blocks {
+        for inst in body {
+            match inst_op(inst) {
+                OP_VARIABLE if inst.len() >= 4 => {
+                    sc.insert(inst[2], inst[3]);
+                }
+                OP_CONVERT_UTOPTR | OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN
+                    if inst.len() >= 4 =>
+                {
+                    if let Some(&(s, _)) = m.ptr_tys.get(&inst[1]) {
+                        sc.insert(inst[2], s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    sc
+}
+
+pub(super) fn is_forbidden_in_body(op: u32) -> bool {
+    if matches!(
+        op,
+        OP_CONTROL_BARRIER
+            | OP_MEMORY_BARRIER
+            | OP_FUNCTION_CALL
+            | OP_KILL
+            | OP_DEMOTE
+            | OP_SAMPLED_IMAGE
+            | OP_IMAGE_OP
+            | OP_IMAGE_TEXEL_PTR
+    ) {
+        return true;
+    }
+    if (OP_GROUP_NONUNIFORM_START..=OP_GROUP_NONUNIFORM_END).contains(&op)
+        || (OP_ATOMIC_MIN_OP..=OP_ATOMIC_MAX_OP).contains(&op)
+        || (OP_IMAGE_SAMPLE_MIN..=OP_IMAGE_QUERY_MAX).contains(&op)
+    {
+        return true;
+    }
+    matches!(
+        op,
+        x if x == Op::ImageRead as u32
+            || x == Op::ImageWrite as u32
+            || x == Op::ImageFetch as u32
+            || x == Op::ImageGather as u32
+            || x == OP_IMAGE_DREF_GATHER
+    )
+}
+
+pub(super) fn is_allowed_body_load(
+    ptr: u32,
+    ptr_sc: &HashMap<u32, u32>,
+    imm_ptrs: &HashSet<u32>,
+    meta: &MemMeta,
+) -> bool {
+    if imm_ptrs.contains(&ptr) || meta.is_immutable_var(ptr) {
+        return true;
+    }
+    matches!(
+        ptr_sc.get(&ptr).copied(),
+        Some(x)
+            if x == StorageClass::PhysicalStorageBuffer as u32
+                || x == StorageClass::Function as u32
+                || x == StorageClass::Private as u32
+                || x == StorageClass::Input as u32
+    )
+}
 
 /// One header `OpPhi` with incoming `(pre_val, latch_val)` edges.
 pub(super) struct HdrPhi {
@@ -195,6 +290,115 @@ pub(super) fn parse_latch(q: LatchQuery<'_>, latch: usize) -> Option<LatchInfo> 
         ssa_fuel,
         fuel_next_remaps,
     })
+}
+
+/// Harvests SSA fuel-chain edges from ALL `BroadcastFirst` waterfall loops
+/// (including non-unwrapped loops such as image-fetch loops) so downstream pure
+/// loops can prove their shared fuel started at 0 and stays below `limit`
+/// (since any `BroadcastFirst` loop over a loop-invariant source terminates in
+/// at most 64 iterations on wave64).
+pub(super) fn collect_all_bf_fuel_links(
+    f: &FnIr,
+    l2i: &HashMap<u32, usize>,
+    preds: &[Vec<usize>],
+    ptr_sc: &HashMap<u32, u32>,
+    const_u64: &HashMap<u32, (u32, u64)>,
+    wf_fuel_phi_pre: &mut HashMap<u32, u32>,
+    wf_fuel_next_to_phi: &mut HashMap<u32, u32>,
+) {
+    use super::super::super::guard_spv::{OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_LOOP_MERGE, OP_SELECTION_MERGE};
+    use super::super::ir::{OP_GROUP_BCAST_FIRST, OP_IEQ};
+    let n = f.blocks.len();
+    for h in 0..n {
+        let hbody = &f.blocks[h].1;
+        let Some(lm) = hbody.iter().find(|i| inst_op(i) == OP_LOOP_MERGE) else { continue };
+        let (exit_lbl, cont_lbl) = (lm[1], lm[2]);
+        let (Some(&_exit), Some(&body)) = (l2i.get(&exit_lbl), l2i.get(&cont_lbl)) else { continue };
+        if preds[h].len() != 2 {
+            continue;
+        }
+        let Some(hterm) = hbody.last() else { continue };
+        if inst_op(hterm) != OP_BRANCH || hterm[1] != cont_lbl {
+            continue;
+        }
+        let bbody = &f.blocks[body].1;
+        let Some(bc_i) = bbody.iter().find(|i| inst_op(i) == OP_GROUP_BCAST_FIRST && i.len() == 5) else {
+            continue;
+        };
+        let (bc_res, src_val) = (bc_i[2], bc_i[4]);
+        let Some(eq_i) = bbody.iter().find(|i| {
+            inst_op(i) == OP_IEQ
+                && i.len() == 5
+                && ((i[3] == bc_res && i[4] == src_val) || (i[3] == src_val && i[4] == bc_res))
+        }) else {
+            continue;
+        };
+        let eq_res = eq_i[2];
+        let Some(sm_i) = bbody.iter().rev().nth(1).filter(|i| inst_op(i) == OP_SELECTION_MERGE) else {
+            continue;
+        };
+        let Some(br_i) = bbody.last().filter(|i| inst_op(i) == OP_BRANCH_CONDITIONAL && i.len() >= 4) else {
+            continue;
+        };
+        if br_i[3] != sm_i[1] {
+            continue;
+        }
+        let Some(&latch) = l2i.get(&sm_i[1]) else { continue };
+        if !preds[h].contains(&latch) {
+            continue;
+        }
+        let pre = if preds[h][0] == latch { preds[h][1] } else { preds[h][0] };
+        let Some(hdr_phis) = parse_hdr_phis(hbody, f.blocks[pre].0, f.blocks[latch].0) else {
+            continue;
+        };
+        if hdr_phis.iter().any(|p| p.res == src_val) {
+            continue;
+        }
+        if bbody.iter().any(|i| super::super::ir::inst_def(i) == Some(src_val) && i != bc_i) {
+            // Only allow `src_val` defined in `body` if it is an invariant Function load.
+            let Some(ld) = bbody.iter().find(|i| super::super::ir::inst_def(i) == Some(src_val)) else {
+                continue;
+            };
+            if inst_op(ld) != OP_LOAD
+                || ld.len() < 4
+                || ptr_sc.get(&ld[3]).copied() != Some(StorageClass::Function as u32)
+            {
+                continue;
+            }
+            let sv = ld[3];
+            let written = (body..=latch).any(|bi| {
+                f.blocks[bi]
+                    .1
+                    .iter()
+                    .any(|i| inst_op(i) == OP_STORE && i.len() >= 2 && i[1] == sv)
+            });
+            if written {
+                continue;
+            }
+        }
+        let Some(li) = parse_latch(
+            LatchQuery {
+                f,
+                header_lbl: f.blocks[h].0,
+                exit_lbl,
+                bc_res,
+                eq_res,
+                src_val,
+                hdr_phis: &hdr_phis,
+                ptr_sc,
+                const_u64,
+            },
+            latch,
+        ) else {
+            continue;
+        };
+        if let Some((phi_res, next_res, _)) = li.ssa_fuel
+            && let Some(hp) = hdr_phis.iter().find(|p| p.res == phi_res)
+        {
+            wf_fuel_phi_pre.insert(phi_res, hp.pre_val);
+            wf_fuel_next_to_phi.insert(next_res, phi_res);
+        }
+    }
 }
 
 /// Proves that an SSA fuel `OpPhi` originates solely from constant `0` through

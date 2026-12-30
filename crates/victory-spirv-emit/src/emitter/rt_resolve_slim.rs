@@ -40,10 +40,16 @@ mod dom;
 mod fn_opt;
 #[path = "rt_resolve_slim_gvn.rs"]
 mod gvn;
+#[path = "rt_resolve_slim_hoist.rs"]
+mod hoist;
 #[path = "rt_resolve_slim_ir.rs"]
 mod ir;
 #[path = "rt_resolve_slim_med3.rs"]
 mod med3;
+#[path = "rt_resolve_slim_mem.rs"]
+mod mem;
+#[path = "rt_resolve_slim_meta.rs"]
+mod meta;
 #[path = "rt_resolve_slim_wf.rs"]
 mod wf;
 
@@ -53,6 +59,8 @@ const MAX_ROUNDS: usize = 3;
 pub(crate) struct Stats {
     pub(crate) wf_loops_unwrapped: usize,
     pub(crate) fn_opt: fn_opt::FnMemStats,
+    pub(crate) mem: mem::MemStats,
+    pub(crate) hoist: hoist::HoistStats,
     pub(crate) alg: alg::AlgStats,
     pub(crate) gvn: gvn::GvnStats,
     pub(crate) cfg: cfg::CfgStats,
@@ -65,6 +73,8 @@ impl Stats {
     pub(crate) fn any(self) -> bool {
         self.wf_loops_unwrapped > 0
             || self.fn_opt.any()
+            || self.mem.any()
+            || self.hoist.any()
             || self.alg.any()
             || self.gvn.any()
             || self.cfg.any()
@@ -133,12 +143,33 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             }
         }
 
-        if let Some((next, fst)) = fn_opt::run(&cur) {
-            let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);
-            if let Some(pk) = accept(&mut cur, cleaned) {
-                stats.fn_opt.add(fst);
-                stats.after_peak = pk;
-                changed = true;
+        for do_fwd in [true, false] {
+            if let Some((next, fst)) = fn_opt::run(&cur, do_fwd) {
+                let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);
+                if let Some(pk) = accept(&mut cur, cleaned) {
+                    stats.fn_opt.add(fst);
+                    stats.after_peak = pk;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+
+        // Read-only memory GVN: Full -> Near (<=64 blocks) -> ImmutableOnly -> LocalOnly.
+        for mode in [
+            mem::MemMode::Full,
+            mem::MemMode::Near,
+            mem::MemMode::ImmutableOnly,
+            mem::MemMode::LocalOnly,
+        ] {
+            if let Some((next, mst)) = mem::run(&cur, mode) {
+                let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);
+                if let Some(pk) = accept(&mut cur, cleaned) {
+                    stats.mem.add(mst);
+                    stats.after_peak = pk;
+                    changed = true;
+                    break;
+                }
             }
         }
 
@@ -148,6 +179,24 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
                 stats.alg.add(ast);
                 stats.after_peak = pk;
                 changed = true;
+            }
+        }
+
+        // Common-dominator (LCA) sibling hoisting with pressure-aware fallbacks.
+        for hcfg in [
+            hoist::HoistCfg { min_sites: 2, allow_entry: true, max_span: None },
+            hoist::HoistCfg { min_sites: 2, allow_entry: false, max_span: None },
+            hoist::HoistCfg { min_sites: 3, allow_entry: false, max_span: None },
+            hoist::HoistCfg { min_sites: 2, allow_entry: false, max_span: Some(64) },
+        ] {
+            if let Some((next, hst)) = hoist::run(&cur, hcfg) {
+                let cleaned = ir::pure_dce_and_prune(&next).unwrap_or(next);
+                if let Some(pk) = accept(&mut cur, cleaned) {
+                    stats.hoist.add(hst);
+                    stats.after_peak = pk;
+                    changed = true;
+                    break;
+                }
             }
         }
 
@@ -201,3 +250,6 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
 #[cfg(test)]
 #[path = "tests_rt_resolve_slim.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "rt_resolve_slim_w12_tests.rs"]
+mod w12_tests;
