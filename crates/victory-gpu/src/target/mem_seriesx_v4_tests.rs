@@ -68,6 +68,11 @@ fn counter_fields_export_complete_mem_seriesx_v4_schema() {
         "mem_seriesx_v4.sweeps",
         "mem_seriesx_v4.skipped_busy",
         "mem_seriesx_v4.allocator_purges",
+        "mem_seriesx_v4.purge_epoch",
+        "mem_seriesx_v4.worker_purges",
+        "mem_seriesx_v4.boot_phase_purges",
+        "mem_seriesx_v4.mimalloc_tuned",
+        "mem_seriesx_v4.dead_caches_dropped",
         "mem_seriesx_v4.mapped_orphans_freed",
         "mem_seriesx_v4.mapped_orphans_bytes",
         "mem_seriesx_v4.mapped_idle_freed",
@@ -90,4 +95,31 @@ fn counter_fields_export_complete_mem_seriesx_v4_schema() {
         assert!(get(key).is_some(), "missing counter {key}");
     }
     assert_eq!(get("mem_seriesx_v4.budget_target_13_5gib_bytes"), Some(SERIES_X_BUDGET_BYTES));
+}
+
+#[test]
+fn epoch_triggered_worker_purge_fires_once_per_epoch_and_tracks_dead_caches() {
+    let before_worker = WORKER_PURGES.load(Relaxed);
+    let mut last_epoch = 5;
+    let mut calls = 0usize;
+
+    // Same epoch: zero work.
+    assert!(!maybe_purge_thread_at(&mut last_epoch, 5, || calls += 1));
+    assert_eq!(calls, 0);
+
+    // Advanced epoch: purges exactly once and updates caller's epoch cursor.
+    assert!(maybe_purge_thread_at(&mut last_epoch, 6, || calls += 1));
+    assert_eq!(calls, 1);
+    assert_eq!(last_epoch, 6);
+    assert_eq!(WORKER_PURGES.load(Relaxed), before_worker + 1);
+
+    // Repeating same epoch does not re-purge.
+    assert!(!maybe_purge_thread_at(&mut last_epoch, 6, || calls += 1));
+    assert_eq!(calls, 1);
+
+    // Dead cache drop accounting ignores zero and accumulates positive counts.
+    let dead_before = DEAD_CACHES_DROPPED.load(Relaxed);
+    note_dead_cache_dropped(0);
+    note_dead_cache_dropped(743);
+    assert_eq!(DEAD_CACHES_DROPPED.load(Relaxed), dead_before + 743);
 }

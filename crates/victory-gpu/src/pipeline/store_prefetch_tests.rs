@@ -271,3 +271,70 @@ fn the_pipelines_of_bakes_come_first_waited_for_before_or_not() {
     assert_eq!(bakes_first(&mut entries, &hot, bake), 2);
     assert_eq!(tokens(&entries), [B, C, A], "B was never waited for; C is there once; a compute entry is no prefetch");
 }
+
+#[test]
+fn entry_shaders_cached_uses_stage_aware_index_and_allows_discard_twin() {
+    use super::super::warm_book::v3::StageCachedIndex;
+
+    let base = std::env::temp_dir().join(format!("victory-sp-stage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let vs_dir = base.join("vs");
+    let ps_dir = base.join("ps");
+    let empty_default = base.join("empty");
+    for d in [&vs_dir, &ps_dir, &empty_default] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let vs_h = "1111111111111111";
+    let ps_h = "2222222222222222";
+    std::fs::create_dir_all(vs_dir.join(&vs_h[..2])).expect("vs prefix");
+    std::fs::create_dir_all(ps_dir.join(&ps_h[..2])).expect("ps prefix");
+    std::fs::write(vs_dir.join(&vs_h[..2]).join(format!("{vs_h}.zst")), b"z").expect("vs zst");
+    std::fs::write(ps_dir.join(&ps_h[..2]).join(format!("{ps_h}.zst")), b"z").expect("ps zst");
+
+    let idx = StageCachedIndex::from_dirs(
+        [Some(vs_dir), Some(ps_dir), None, None],
+        Some(&empty_default),
+    )
+    .expect("stage idx");
+
+    let hit_entry = Entry::Graphics {
+        color: vec![],
+        depth: None,
+        topology: 4,
+        elements: vec![],
+        shaders: vec![
+            ("vertex".to_owned(), vs_h.to_owned()),
+            ("pixel".to_owned(), format!("{ps_h}@q5")),
+        ],
+        dual: false,
+    };
+    assert!(entry_shaders_cached(&hit_entry, Some(&idx)));
+
+    let discard_entry = Entry::Graphics {
+        color: vec![],
+        depth: None,
+        topology: 4,
+        elements: vec![],
+        shaders: vec![
+            ("vertex".to_owned(), vs_h.to_owned()),
+            ("pixel".to_owned(), format!("{}@q3", discard_source())),
+        ],
+        dual: false,
+    };
+    assert!(entry_shaders_cached(&discard_entry, Some(&idx)));
+
+    let miss_entry = Entry::Graphics {
+        color: vec![],
+        depth: None,
+        topology: 4,
+        elements: vec![],
+        shaders: vec![
+            ("vertex".to_owned(), vs_h.to_owned()),
+            ("pixel".to_owned(), "9999999999999999".to_owned()),
+        ],
+        dual: false,
+    };
+    assert!(!entry_shaders_cached(&miss_entry, Some(&idx)));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

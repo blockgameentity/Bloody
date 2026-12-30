@@ -46,26 +46,6 @@ use plan::*;
 
 use super::hot_pipelines::{Entry, discard_source, parse_text, split_quad};
 
-#[inline]
-fn atomic_env_flag(cell: &'static AtomicU8, env: &'static str, default_on: bool) -> bool {
-    match cell.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => init_atomic_env_flag(cell, env, default_on),
-    }
-}
-
-#[cold]
-fn init_atomic_env_flag(cell: &AtomicU8, env: &str, default_on: bool) -> bool {
-    let on = match std::env::var(env) {
-        Ok(v) if default_on => v.trim() != "0",
-        Ok(v) => v.trim() == "1",
-        Err(_) => default_on,
-    };
-    cell.store(if on { 2 } else { 1 }, Relaxed);
-    on
-}
-
 /// Whether binds with ready parts jump the queue (`VICTORY_STORE_FASTPATH=0` = off).
 #[inline]
 pub(super) fn fastpath() -> bool {
@@ -270,6 +250,7 @@ fn containers(
                         let _ = remaining.fetch_update(Relaxed, Relaxed, |v| Some(v.saturating_sub(1)));
                     }
                 }
+                crate::target::alias_census::mem_slim_v3::mem_seriesx_v4::purge_worker_exit();
             });
         }
     });
@@ -461,6 +442,7 @@ fn run(archive: &std::path::Path) {
     }
     let idle = std::env::var("VICTORY_STORE_PREFETCH_IDLE").map_or(true, |v| v.trim() != "0");
     let miss_stop = env_num("VICTORY_STORE_PREFETCH_MISS_STOP", 256);
+    let stage_idx = keep.then(super::warm_book::stage_cached_index).flatten();
     let sched = boot_fast_v2::enabled().then(|| {
         let s = boot_fast_v2::build_schedule(&entries, bakes);
         boot_fast_v2::note_schedule(&s);
@@ -469,7 +451,8 @@ fn run(archive: &std::path::Path) {
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for n in 0..threads {
-            let (entries, containers, next, sched) = (&entries, &containers, &next, &sched);
+            let (entries, containers, next, sched, stage_idx) =
+                (&entries, &containers, &next, &sched, &stage_idx);
             let _ = std::thread::Builder::new().name(format!("store-pf-{n}")).spawn_scoped(s, move || {
                 let _clock = CpuClock;
                 if idle { crate::host_os::idle_priority(); }
@@ -487,7 +470,7 @@ fn run(archive: &std::path::Path) {
                         return false;
                     }
                     if STOPPED.load(Relaxed) != 0 || MISS_STOPPED.load(Relaxed) != 0 { return false; }
-                    if let Some(hit) = prefetch_one(&entries[entry_idx], containers, keep) {
+                    if let Some(hit) = prefetch_one(&entries[entry_idx], containers, keep, stage_idx.as_ref()) {
                         if miss_streak_over(&MISS_STREAK, hit, miss_stop) { MISS_STOPPED.store(1, Relaxed); }
                         if hit { boot_fast_v2::trim_after_cache_hit(); }
                     }
@@ -506,14 +489,20 @@ fn run(archive: &std::path::Path) {
                     }
                 }
                 victory_pipeline::binary_zstd::clear_thread_cache();
+                crate::target::alias_census::mem_slim_v3::mem_seriesx_v4::purge_worker_exit();
             });
         }
     });
+    let planned = entries.len();
+    drop(stage_idx);
+    drop(sched);
+    drop(entries);
     drop(containers);
     MS.store(began.elapsed().as_millis() as u64, Relaxed);
     boot_fast_v2::trim_after_prefetch_done(IMPORTED.load(Relaxed), scanned);
+    crate::target::alias_census::mem_slim_v3::mem_seriesx_v4::purge_after_boot_phase("store_prefetch");
     tracing::info!(
-        planned = entries.len(), done = DONE.load(Relaxed), imported = IMPORTED.load(Relaxed),
+        planned, done = DONE.load(Relaxed), imported = IMPORTED.load(Relaxed),
         prelinked = PRELINKED.load(Relaxed), reused = REUSED.load(Relaxed),
         missed = MISSED.load(Relaxed), no_container = NO_CONTAINER.load(Relaxed),
         stopped_low_memory = STOPPED.load(Relaxed) != 0, ms = MS.load(Relaxed),
@@ -523,8 +512,18 @@ fn run(archive: &std::path::Path) {
 
 /// `Some(imported)` when the store was asked, `None` when it was not (no container, not graphics).
 /// `keep`: the pipeline is not evicted while it waits for its first bind.
-fn prefetch_one(entry: &Entry, containers: &FxHashMap<u64, ContainerBytes>, keep: bool) -> Option<bool> {
+fn prefetch_one(
+    entry: &Entry,
+    containers: &FxHashMap<u64, ContainerBytes>,
+    keep: bool,
+    stage_idx: Option<&super::warm_book::v3::StageCachedIndex>,
+) -> Option<bool> {
     let Entry::Graphics { color, depth, topology, elements, shaders, dual } = entry else { return None };
+    // Nothing is translated here: check stage-aware SPIR-V cache before building `Arc<Shader>` wrappers.
+    if keep && !entry_shaders_cached(entry, stage_idx) {
+        MISSED.fetch_add(1, Relaxed);
+        return Some(false);
+    }
     let mut all = Vec::with_capacity(shaders.len());
     for (stage, hash) in shaders {
         let stage = super::record::STAGES.iter().copied().find(|s| *s == stage.as_str());
@@ -548,11 +547,6 @@ fn prefetch_one(entry: &Entry, containers: &FxHashMap<u64, ContainerBytes>, keep
             Some(bits) => super::quad_mask::twin_of(&plain, bits),
             None => plain,
         });
-    }
-    // Nothing is translated here: an import needs the module the binary was made from.
-    if keep && !entry.hashes().into_iter().all(victory_shaders::fast_cache::is_cached) {
-        MISSED.fetch_add(1, Relaxed);
-        return Some(false);
     }
     let hit = {
         let _name = ScopedThreadName::enter(c"vk-drv-pf");

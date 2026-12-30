@@ -48,6 +48,11 @@ static PROVIDER_REGISTERED: AtomicBool = AtomicBool::new(false);
 static SWEEPS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_BUSY: AtomicU64 = AtomicU64::new(0);
 static ALLOCATOR_PURGES: AtomicU64 = AtomicU64::new(0);
+static PURGE_EPOCH: AtomicU64 = AtomicU64::new(0);
+static WORKER_PURGES: AtomicU64 = AtomicU64::new(0);
+static BOOT_PHASE_PURGES: AtomicU64 = AtomicU64::new(0);
+static MIMALLOC_TUNED: AtomicU64 = AtomicU64::new(0);
+static DEAD_CACHES_DROPPED: AtomicU64 = AtomicU64::new(0);
 static MAPPED_ORPHANS_FREED: AtomicU64 = AtomicU64::new(0);
 static MAPPED_ORPHANS_BYTES: AtomicU64 = AtomicU64::new(0);
 static MAPPED_IDLE_FREED: AtomicU64 = AtomicU64::new(0);
@@ -69,8 +74,124 @@ pub fn parse_switch(value: Option<&str>) -> bool {
 
 /// Whether `VICTORY_MEM_SERIESX_V4=1` is enabled (cached single relaxed atomic load).
 #[inline]
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     pipeline_binary::mem_seriesx_v4()
+}
+
+/// Current cross-thread purge epoch; bumped on every `sweep()` so long-lived
+/// worker threads (`tex-make-*`) collect their own per-thread mimalloc heaps.
+#[inline]
+pub(crate) fn current_purge_epoch() -> u64 {
+    PURGE_EPOCH.load(Relaxed)
+}
+
+/// If `VICTORY_MEM_SERIESX_V4=1` and a new purge epoch has been published since
+/// `last_epoch`, purges the calling worker thread's own mimalloc heap once and
+/// returns `true`. Safe and cheap (single relaxed load) on worker loops.
+#[inline]
+pub(crate) fn maybe_purge_thread(last_epoch: &mut u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    maybe_purge_thread_at(last_epoch, current_purge_epoch(), || {
+        victory_core::arena::trim_thread_soon();
+    })
+}
+
+fn maybe_purge_thread_at(last_epoch: &mut u64, epoch: u64, purge: impl FnOnce()) -> bool {
+    if epoch == *last_epoch {
+        return false;
+    }
+    *last_epoch = epoch;
+    purge();
+    WORKER_PURGES.fetch_add(1, Relaxed);
+    true
+}
+
+/// Purges the calling short-lived worker thread's mimalloc heap right before exit
+/// (no `malloc_trim(0)` lock contention across exiting worker pools).
+#[inline]
+pub(crate) fn purge_worker_exit() {
+    if !enabled() {
+        return;
+    }
+    victory_core::arena::trim_thread_soon();
+    WORKER_PURGES.fetch_add(1, Relaxed);
+}
+
+/// Runs one coordinator heap trim after a boot phase drops its dead staging buffers
+/// (`warm_book`, `store_prefetch`, `boot_fast_v3::prime_candidates_v3`).
+pub(crate) fn purge_after_boot_phase(phase: &'static str) {
+    if !enabled() {
+        return;
+    }
+    apply_mimalloc_tuning_once();
+    PURGE_EPOCH.fetch_add(1, Relaxed);
+    victory_core::arena::trim();
+    BOOT_PHASE_PURGES.fetch_add(1, Relaxed);
+    ALLOCATOR_PURGES.fetch_add(1, Relaxed);
+    tracing::debug!(phase, "VICTORY_MEM_SERIESX_V4: purged coordinator heap after boot phase");
+}
+
+/// Records a dead boot-time Rust cache that was cleared/dropped (`REFUSED_KEYS`, etc.).
+#[inline]
+pub(crate) fn note_dead_cache_dropped(count: u64) {
+    if count > 0 {
+        DEAD_CACHES_DROPPED.fetch_add(count, Relaxed);
+    }
+}
+
+/// Mimalloc v2 `mi_option_t` tuning applied dynamically when symbols are exported.
+#[cfg(target_os = "linux")]
+const MI_OPT_PURGE_DECOMMITS: std::ffi::c_int = 5;
+#[cfg(target_os = "linux")]
+const MI_OPT_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
+#[cfg(target_os = "linux")]
+const MI_OPT_PURGE_DELAY: std::ffi::c_int = 15;
+#[cfg(target_os = "linux")]
+const MI_OPT_MAX_SEGMENT_RECLAIM: std::ffi::c_int = 21;
+#[cfg(target_os = "linux")]
+const MI_OPT_ARENA_PURGE_MULT: std::ffi::c_int = 24;
+#[cfg(target_os = "linux")]
+const MI_OPT_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
+#[cfg(target_os = "linux")]
+const MI_OPT_ABANDONED_RECLAIM_ON_FREE: std::ffi::c_int = 26;
+#[cfg(target_os = "linux")]
+const MI_OPT_ALLOW_THP: std::ffi::c_int = 37;
+
+/// Attempts to apply aggressive zero-retention mimalloc v2 options once via
+/// `dlsym(RTLD_DEFAULT, ...)`. Gracefully no-ops when mimalloc symbols are not
+/// dynamically exported (statically hidden binary or unit tests).
+pub(crate) fn apply_mimalloc_tuning_once() {
+    static DONE: Once = Once::new();
+    DONE.call_once(|| {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            type SetFn = unsafe extern "C" fn(std::ffi::c_int, std::ffi::c_long);
+            type SetEnFn = unsafe extern "C" fn(std::ffi::c_int, bool);
+            let p_set = libc::dlsym(libc::RTLD_DEFAULT, c"mi_option_set".as_ptr());
+            let p_en = libc::dlsym(libc::RTLD_DEFAULT, c"mi_option_set_enabled".as_ptr());
+            if !p_set.is_null() && !p_en.is_null() {
+                let set: SetFn = std::mem::transmute(p_set);
+                let set_en: SetEnFn = std::mem::transmute(p_en);
+                set_en(MI_OPT_PURGE_DECOMMITS, true);
+                set_en(MI_OPT_ABANDONED_PAGE_PURGE, true);
+                set_en(MI_OPT_ABANDONED_RECLAIM_ON_FREE, true);
+                set(MI_OPT_PURGE_DELAY, 0);
+                set(MI_OPT_MAX_SEGMENT_RECLAIM, 100);
+                set(MI_OPT_ARENA_PURGE_MULT, 1);
+                set(MI_OPT_PURGE_EXTEND_DELAY, 0);
+                set_en(MI_OPT_ALLOW_THP, false);
+                MIMALLOC_TUNED.store(1, Relaxed);
+                tracing::info!(
+                    max_segment_reclaim_pct = 100,
+                    purge_delay_ms = 0,
+                    allow_thp = false,
+                    "VICTORY_MEM_SERIESX_V4: applied mimalloc v2 aggressive purge options"
+                );
+            }
+        }
+    });
 }
 
 /// Whether a maintenance sweep is due given `last_ms`, `now_ms`, and `interval_ms`.
@@ -140,6 +261,8 @@ pub(super) fn sweep() {
         return;
     }
     let _guard = SweepGuard;
+    apply_mimalloc_tuning_once();
+    PURGE_EPOCH.fetch_add(1, Relaxed);
 
     let before_kb = crate::host_os::own_pss_mib().map(|m| m << 10);
     let mapped = crate::target::mapped::reclaim_shadows(IDLE_SHADOW_AGE, MAX_IDLE_SHADOWS_PER_SWEEP);
@@ -214,6 +337,7 @@ pub(crate) fn ensure_standalone_started() {
     }
     static STARTED: Once = Once::new();
     STARTED.call_once(|| {
+        apply_mimalloc_tuning_once();
         register_once();
         let _ = std::thread::Builder::new()
             .name("mem-seriesx-v4".to_owned())
@@ -251,6 +375,11 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         ("sweeps", SWEEPS.load(Relaxed)),
         ("skipped_busy", SKIPPED_BUSY.load(Relaxed)),
         ("allocator_purges", ALLOCATOR_PURGES.load(Relaxed)),
+        ("purge_epoch", PURGE_EPOCH.load(Relaxed)),
+        ("worker_purges", WORKER_PURGES.load(Relaxed)),
+        ("boot_phase_purges", BOOT_PHASE_PURGES.load(Relaxed)),
+        ("mimalloc_tuned", MIMALLOC_TUNED.load(Relaxed)),
+        ("dead_caches_dropped", DEAD_CACHES_DROPPED.load(Relaxed)),
         ("mapped_orphans_freed", MAPPED_ORPHANS_FREED.load(Relaxed)),
         ("mapped_orphans_bytes", MAPPED_ORPHANS_BYTES.load(Relaxed)),
         ("mapped_idle_freed", MAPPED_IDLE_FREED.load(Relaxed)),

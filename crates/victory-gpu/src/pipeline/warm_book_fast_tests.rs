@@ -269,3 +269,66 @@ fn microbench_warm_book_fast_vs_legacy_on_synthetic_book() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stage_cached_index_hits_per_stage_dirs_when_default_dir_is_empty() {
+    use super::super::v3::{StageCachedIndex, stage_from_name, stage_from_record_id};
+    use victory_spirv_emit::Stage;
+
+    let base = std::env::temp_dir().join(format!("victory-warm-stage-idx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let empty_default = base.join("default-empty");
+    let vs_dir = base.join("vs-mesh");
+    let ps_dir = base.join("ps");
+    let cs_dir = base.join("cs");
+    for d in [&empty_default, &vs_dir, &ps_dir, &cs_dir] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let seed = |dir: &Path, hex: &str| {
+        let sub = dir.join(&hex[..2]);
+        std::fs::create_dir_all(&sub).expect("mkdir prefix");
+        std::fs::write(sub.join(format!("{hex}.zst")), b"z").expect("write zst");
+    };
+    seed(&vs_dir, "1111111111111111");
+    seed(&ps_dir, "2222222222222222");
+    seed(&cs_dir, "3333333333333333");
+
+    // Vertex and Mesh share `vs_dir` -> deduplicated to 3 unique directory scans.
+    let idx = StageCachedIndex::from_dirs(
+        [
+            Some(vs_dir.clone()),
+            Some(ps_dir.clone()),
+            Some(cs_dir.clone()),
+            Some(vs_dir.clone()),
+        ],
+        Some(&empty_default),
+    )
+    .expect("stage index");
+    assert_eq!(idx.unique_dir_count(), 3);
+
+    // Every stage hits its own directory even though `empty_default` has 0 files.
+    assert!(idx.contains_stage(Stage::Vertex, b"1111111111111111"));
+    assert!(idx.contains_stage(Stage::Mesh, b"1111111111111111"));
+    assert!(idx.contains_stage(Stage::Pixel, b"2222222222222222"));
+    assert!(idx.contains_stage(Stage::Compute, b"3333333333333333"));
+    assert!(!idx.contains_stage(Stage::Pixel, b"3333333333333333"));
+    assert!(idx.contains_record_stage(0, b"1111111111111111"));
+    assert!(idx.contains_record_stage(1, b"2222222222222222"));
+    assert!(idx.contains_record_stage(5, b"3333333333333333"));
+    assert!(idx.contains_record_stage(7, b"1111111111111111"));
+    assert!(idx.contains_stage_name("vertex", "1111111111111111"));
+    assert!(idx.contains_stage_name("pixel", "2222222222222222"));
+    assert!(idx.contains_stage_name("compute", "3333333333333333"));
+    assert!(idx.contains_stage_name("mesh", "1111111111111111"));
+    assert!(!idx.contains_stage_name("pixel", "short"));
+
+    assert_eq!(stage_from_record_id(0), Stage::Vertex);
+    assert_eq!(stage_from_record_id(1), Stage::Pixel);
+    assert_eq!(stage_from_record_id(4), Stage::Mesh);
+    assert_eq!(stage_from_record_id(5), Stage::Compute);
+    assert_eq!(stage_from_record_id(7), Stage::Mesh);
+    assert_eq!(stage_from_name("geometry"), Stage::Mesh);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

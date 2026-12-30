@@ -270,9 +270,11 @@ pub(crate) fn prime_candidates_v3(
                     if !local.is_empty() {
                         found.lock().extend(local);
                     }
+                    crate::target::alias_census::mem_slim_v3::mem_seriesx_v4::purge_worker_exit();
                 });
         }
     });
+    drop(wanted_u64);
     let mut hits = found.into_inner();
     hits.sort_unstable_by_key(|&(_, idx)| idx);
     let mut seen = FxHashSet::default();

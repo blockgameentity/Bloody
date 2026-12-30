@@ -13,6 +13,17 @@ use rustc_hash::FxHashSet;
 
 #[path = "warm_book_fast.rs"]
 mod fast;
+#[path = "warm_book_v3.rs"]
+pub(crate) mod v3;
+
+pub(crate) fn stage_cached_index() -> Option<v3::StageCachedIndex> {
+    v3::StageCachedIndex::scan_active()
+}
+
+pub(crate) use v3::{
+    boot_fast_v3_enabled, boot_world_now, tex_make_batch_for, tex_make_steady_batch_max,
+    tex_make_workers_for,
+};
 
 use super::Shader;
 use super::async_make::{self, Lane};
@@ -235,67 +246,20 @@ fn hash16_hex(hash: &[u8; 32]) -> String {
     out
 }
 
-fn skip_rt_enabled_from(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "off" | "false")
-    )
-}
+pub(super) use fast::{
+    in_world_enabled, in_world_enabled_from, max_container_bytes, max_container_bytes_from,
+    should_skip_large, should_skip_rt_shader, skip_rt_enabled, skip_rt_enabled_from,
+};
 
-/// `VICTORY_WARM_BOOK_SKIP_RT` (default ON; `0`/`off`/`false` disables).
-fn skip_rt_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("VICTORY_WARM_BOOK_SKIP_RT").ok();
-        skip_rt_enabled_from(raw.as_deref())
-    })
-}
-
-fn in_world_enabled_from(raw: Option<&str>) -> bool {
-    matches!(
-        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("1" | "on" | "true")
-    )
-}
-
-/// `VICTORY_WARM_BOOK_IN_WORLD` (default OFF; `1`/`on`/`true` keeps warming during gameplay).
-fn in_world_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("VICTORY_WARM_BOOK_IN_WORLD").ok();
-        in_world_enabled_from(raw.as_deref())
-    })
-}
-
-const DEFAULT_MAX_CONTAINER_KIB: usize = 256;
-
-fn max_container_bytes_from(raw: Option<&str>) -> usize {
-    let kib = match raw.map(str::trim) {
-        None | Some("") => DEFAULT_MAX_CONTAINER_KIB,
-        Some(v) => v.parse::<usize>().unwrap_or(DEFAULT_MAX_CONTAINER_KIB),
+fn clear_refused_keys() {
+    let n = {
+        let mut r = refused_set().lock();
+        let len = r.len();
+        *r = FxHashSet::default();
+        len
     };
-    kib.saturating_mul(1024)
-}
-
-/// `VICTORY_WARM_BOOK_MAX_CONTAINER_KIB` (default `256` KiB; `0` = no limit).
-fn max_container_bytes() -> usize {
-    static MAX: OnceLock<usize> = OnceLock::new();
-    *MAX.get_or_init(|| {
-        let raw = std::env::var("VICTORY_WARM_BOOK_MAX_CONTAINER_KIB").ok();
-        max_container_bytes_from(raw.as_deref())
-    })
-}
-
-fn should_skip_rt_shader(stage: u8, hex16: &str, rt_enabled: bool, skip_rt: bool) -> bool {
-    if stage != 5 || rt_enabled || !skip_rt {
-        return false;
-    }
-    victory_shaders::names::name_of(hex16)
-        .is_some_and(|name| super::pc_graphics::is_skipped_when_rt_off(&name))
-}
-
-fn should_skip_large(len: usize, max_bytes: usize) -> bool {
-    max_bytes != 0 && len > max_bytes
+    crate::target::alias_census::mem_slim_v3::mem_seriesx_v4::note_dead_cache_dropped(n as u64);
+    crate::target::alias_census::mem_slim_v3::mem_seriesx_v4::purge_after_boot_phase("warm_book");
 }
 
 pub(crate) fn warm_book_blocking(book_dir: &Path) {
@@ -333,8 +297,7 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         FxHashSet::default()
     };
     let mut cached_idx = if fast_mode {
-        victory_shaders::fast_cache::spirv_cache_dir()
-            .and_then(|dir| fast::CachedIndex::scan_dir(&dir))
+        v3::StageCachedIndex::scan_active()
     } else {
         None
     };
@@ -353,8 +316,8 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
     let skip_rt = skip_rt_enabled();
     let max_bytes = max_container_bytes();
     if v3_mode {
-        let cfg = fast::WarmV3Config { rt_max, max_bytes, skip_rt, allow_world };
-        let (done, translated, cached, refused, stopped) = fast::run_warm_v3(
+        let cfg = v3::WarmV3Config { rt_max, max_bytes, skip_rt, allow_world };
+        let (done, translated, cached, refused, stopped) = v3::run_warm_v3(
             book_dir, &book, &entries, &mut cached_idx, &mut known_non_dxbc, cfg, refused_set(), began,
         );
         tally.done = done;
@@ -366,6 +329,12 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         }
         tracing::info!("warm book finished {}", tally.describe(began.elapsed().as_millis() as u64));
         publish_status(WarmStatus { active: false, done, total, refused, eta_secs: None });
+        // Drop dead boot-time book structures and refused-key set before purging mimalloc.
+        drop(entries);
+        drop(cached_idx);
+        drop(known_non_dxbc);
+        drop(book);
+        clear_refused_keys();
         return;
     }
     let mut shader_file = book.open_shaders();
@@ -442,7 +411,7 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
                 continue;
             }
             let is_cached = match cached_idx.as_ref() {
-                Some(idx) => idx.contains(&hex_buf),
+                Some(idx) => idx.contains_record_stage(stage, &hex_buf),
                 None => victory_shaders::fast_cache::is_cached(hex16),
             };
             if is_cached {
@@ -491,7 +460,7 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
                 Ok(hit) => {
                     warm_tally::note(hit);
                     if let Some(idx) = cached_idx.as_mut() {
-                        idx.insert(hex_buf);
+                        idx.insert_record_stage(stage, hex_buf);
                     }
                     if hit { tally.cached += 1 } else { tally.translated += 1 }
                 }
@@ -563,6 +532,12 @@ pub(crate) fn warm_book_blocking(book_dir: &Path) {
         refused,
         eta_secs: None,
     });
+    drop(cached_idx);
+    drop(known_non_dxbc);
+    drop(seen_shaders);
+    drop(book);
+    drop(shader_file);
+    clear_refused_keys();
 }
 
 /// Entry point (`PrepareAllShaders`) warming all translated shader libraries

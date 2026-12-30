@@ -70,3 +70,45 @@ pub(super) fn bakes_first(entries: &mut Vec<Entry>, hot: &str, bake: impl Fn(&st
     *entries = front;
     n
 }
+
+/// Whether every non-synthetic shader in `entry` is present in the stage-aware SPIR-V cache.
+pub(super) fn entry_shaders_cached(
+    entry: &Entry,
+    stage_idx: Option<&super::super::warm_book::v3::StageCachedIndex>,
+) -> bool {
+    let Entry::Graphics { shaders, .. } = entry else {
+        return false;
+    };
+    let discard = discard_source();
+    shaders.iter().all(|(stage, hash)| {
+        let (source, _) = split_quad(hash);
+        if source == discard {
+            return true;
+        }
+        match stage_idx {
+            Some(idx) => idx.contains_stage_name(stage, source),
+            None => victory_shaders::fast_cache::is_cached(source),
+        }
+    })
+}
+
+/// Cached `AtomicU8` env flag (`0` = unset, `1` = false, `2` = true).
+#[inline]
+pub(super) fn atomic_env_flag(cell: &'static AtomicU8, env: &'static str, default_on: bool) -> bool {
+    match cell.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_atomic_env_flag(cell, env, default_on),
+    }
+}
+
+#[cold]
+fn init_atomic_env_flag(cell: &AtomicU8, env: &'static str, default_on: bool) -> bool {
+    let on = match std::env::var(env) {
+        Ok(v) if default_on => v.trim() != "0",
+        Ok(v) => v.trim() == "1",
+        Err(_) => default_on,
+    };
+    cell.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
