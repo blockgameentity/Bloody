@@ -23,6 +23,7 @@ const TOOLING: &[&str] = &[
     "VICTORY_BLOOD_SPIRV_OPT_V7",
     "VICTORY_BLOOD_SPIRV_OPT_V8",
     "VICTORY_BLOOD_SPIRV_OPT_V9",
+    "VICTORY_BLOOD_SPIRV_OPT_V10",
     // The same instruction list from Blood and from Rust (`victory_spirv::parse`).
     "VICTORY_BLOOD_SPIRV_SCAN",
     // Two-stage incremental SPIR-V cache toggle (tooling; changes no emitted module).
@@ -191,6 +192,9 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_RT_RESOLVE_SLIM",
         "VICTORY_PIXEL_PBR_V2",
         "VICTORY_TAIL_SLIM",
+        "VICTORY_TILED_DOF_SLIM",
+        "VICTORY_RT_REFLECTIONS_V2",
+        "VICTORY_RAY_QUERY_POSITION_FETCH",
         "VICTORY_REG_SINK_COMPUTE",
         "VICTORY_BRANCH_FUSE",
         "VICTORY_IMG_DESC_CSE",

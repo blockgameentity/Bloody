@@ -27,6 +27,7 @@ const NOT_OUTPUT: &[&str] = &[
     "VICTORY_BLOOD_SPIRV_OPT_V7",
     "VICTORY_BLOOD_SPIRV_OPT_V8",
     "VICTORY_BLOOD_SPIRV_OPT_V9",
+    "VICTORY_BLOOD_SPIRV_OPT_V10",
     // The same instruction list from Blood and from Rust (`victory_spirv::parse`).
     "VICTORY_BLOOD_SPIRV_SCAN",
     "VICTORY_LICM_TRACE",

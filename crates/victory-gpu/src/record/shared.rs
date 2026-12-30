@@ -82,6 +82,7 @@ static BLOCKED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 impl Shared {
     pub(super) fn new(recorder: Recorder) -> Shared {
         let device = recorder.ring.shared_device();
+        victory_shader::rt_sites::cut::listed::set_position_fetch(device.extensions.ray_tracing.position_fetch);
         let graphics_timeline = recorder.timeline_arc();
         let (compute, compute_timeline) =
             if async_compute_enabled() && device.has_async_compute() {

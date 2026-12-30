@@ -229,6 +229,7 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let seen = std::array::from_fn(|k| FALLBACK[k].load(Ordering::Acquire) != 0);
         let rt = crate::record::shared().map(|q| q.device().extensions.ray_tracing);
+        victory_shader::rt_sites::cut::listed::set_position_fetch(rt.is_some_and(|r| r.position_fetch));
         let mode = decide(seen, rt.is_some_and(|r| r.acceleration_structure), rt.is_some_and(|r| r.ray_query));
         match mode {
             Mode::Host => tracing::info!(

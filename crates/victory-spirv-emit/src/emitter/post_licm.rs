@@ -328,6 +328,9 @@ pub(crate) fn apply_post_passes(stage: Stage, spirv: &mut Vec<u8>) {
     super::rt_resolve_slim::apply(stage, spirv);
     super::pixel_pbr_v2::apply(stage, spirv);
     super::tail_slim::apply(stage, spirv);
+    if super::tiled_dof_slim::enabled() {
+        *spirv = super::tiled_dof_slim::apply(stage, std::mem::take(spirv));
+    }
     super::reg_sink_mesh::apply(stage, spirv);
     super::reg_sink_compute::apply(stage, spirv);
     super::ftz_slim::apply(stage, spirv);

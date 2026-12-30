@@ -308,6 +308,11 @@ pub fn is_tabled_rt_shader(hash: &str) -> bool {
         || victory_shader::rt_sites::cut::listed::VERIFIED
             .iter()
             .any(|&(_, _, h)| h == ours)
+        || (victory_shader::rt_sites::cut::listed::reflections_v2()
+            && victory_shader::rt_sites::cut::listed::position_fetch_enabled()
+            && victory_shader::rt_sites::cut::listed::REFLECTIONS_V2
+                .iter()
+                .any(|&(_, _, h)| h == ours))
 }
 
 /// Whether host RT ray-query execution is active on this device (tier T0):

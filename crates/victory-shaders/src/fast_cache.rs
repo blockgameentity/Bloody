@@ -410,6 +410,12 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_PIXEL_PBR_V2",
     // `1`: lightweight Compute/Pixel/Mesh tail slimming pass (`emitter/tail_slim.rs`).
     "VICTORY_TAIL_SLIM",
+    // `1`: tiled lighting & DoF compute slimming pass (`emitter/tiled_dof_slim.rs`).
+    "VICTORY_TILED_DOF_SLIM",
+    // `1`: enable Vulkan ray-query + position-fetch reflections (`0f82c700`).
+    "VICTORY_RT_REFLECTIONS_V2",
+    // `0`: disable `VK_KHR_ray_tracing_position_fetch` cuts in `rt_sites/cut/listed.rs`.
+    "VICTORY_RAY_QUERY_POSITION_FETCH",
     // `1`: pressure-driven sinking and split-range rematerialization for Mesh shaders (`emitter/reg_sink_mesh.rs`).
     "VICTORY_REG_SINK_MESH",
     // `1`: compute register-pressure sinking, constant composite folding, and pure rematerialization (`emitter/reg_sink_compute.rs`).
