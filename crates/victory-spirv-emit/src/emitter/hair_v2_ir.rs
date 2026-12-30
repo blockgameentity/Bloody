@@ -445,7 +445,7 @@ impl ModuleIr {
         id
     }
 
-    fn insert_const(&mut self, inst: Vec<u32>) {
+    pub(super) fn insert_const(&mut self, inst: Vec<u32>) {
         // Insert right after the type/constant block (before the first global OpVariable).
         let pos = self
             .preamble

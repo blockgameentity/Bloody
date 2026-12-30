@@ -31,8 +31,13 @@ impl AlgStats {
 
 /// Strictly IEEE-754 non-subnormal float32 values (cannot produce non-zero
 /// subnormals even without `DenormFlushToZero`). Propagates through `Bitcast`
-/// roundtrips, `Select`, and `Phi` (targets `8465baaa`!).
-fn compute_no_subnorm(m: &ModIr, defs: &HashMap<u32, Vec<u32>>) -> HashSet<u32> {
+/// roundtrips, unescaped `Function` vars whose stores are all non-subnormal,
+/// `Select`, and `Phi` (targets `8465baaa`!).
+fn compute_no_subnorm(
+    m: &ModIr,
+    defs: &HashMap<u32, Vec<u32>>,
+    f: &super::ir::FuncIr,
+) -> HashSet<u32> {
     let mut ns: HashSet<u32> = HashSet::default();
     for (&id, &bits) in &m.const_f32 {
         let exp = (bits >> 23) & 0xff;
@@ -41,9 +46,44 @@ fn compute_no_subnorm(m: &ModIr, defs: &HashMap<u32, Vec<u32>>) -> HashSet<u32> 
             ns.insert(id);
         }
     }
+    // Collect unescaped Function vars and their stored value IDs.
+    let mut fn_vars: HashSet<u32> = HashSet::default();
+    let mut fn_has_init: HashSet<u32> = HashSet::default();
+    for b in &f.blocks {
+        for iw in &b.insts {
+            if inst_op(iw) == super::ir::OP_VARIABLE
+                && iw.len() >= 4
+                && iw[3] == super::ir::SC_FUNCTION
+            {
+                fn_vars.insert(iw[2]);
+                if iw.len() >= 5 {
+                    fn_has_init.insert(iw[2]);
+                }
+            }
+        }
+    }
+    let mut fn_stores: HashMap<u32, Vec<u32>> = HashMap::default();
+    let mut fn_escaped: HashSet<u32> = HashSet::default();
+    for b in &f.blocks {
+        for iw in &b.insts {
+            let op = inst_op(iw);
+            if op == super::ir::OP_STORE && iw.len() >= 3 && fn_vars.contains(&iw[1]) {
+                fn_stores.entry(iw[1]).or_default().push(iw[2]);
+            } else if op == super::ir::OP_LOAD && iw.len() >= 4 && fn_vars.contains(&iw[3]) {
+                continue;
+            } else if op != super::ir::OP_VARIABLE {
+                for &w in &iw[1..] {
+                    if fn_vars.contains(&w) {
+                        fn_escaped.insert(w);
+                    }
+                }
+            }
+        }
+    }
     let mut changed = true;
     let mut iters = 0usize;
-    while changed && iters < 6 {
+    let _ = (f,);
+    while changed && iters < 10 {
         changed = false;
         iters += 1;
         for (&id, iw) in defs {
@@ -52,6 +92,15 @@ fn compute_no_subnorm(m: &ModIr, defs: &HashMap<u32, Vec<u32>>) -> HashSet<u32> 
             }
             let op = inst_op(iw);
             let ok = match op {
+                super::ir::OP_LOAD if iw.len() >= 4 => {
+                    let var = iw[3];
+                    fn_vars.contains(&var)
+                        && !fn_escaped.contains(&var)
+                        && !fn_has_init.contains(&var)
+                        && fn_stores
+                            .get(&var)
+                            .is_some_and(|vs| !vs.is_empty() && vs.iter().all(|v| ns.contains(v)))
+                }
                 OP_CONVERT_S_TO_F | OP_CONVERT_U_TO_F => true,
                 OP_FNEGATE if iw.len() == 4 => ns.contains(&iw[3]),
                 OP_BITCAST if iw.len() == 4 => {
@@ -136,7 +185,7 @@ pub(super) fn run(m: &mut ModIr) -> AlgStats {
                 }
             }
         }
-        let no_sub = compute_no_subnorm(m, &defs);
+        let no_sub = compute_no_subnorm(m, &defs, &m.funcs[fi]);
         let mut bool_not_of: HashMap<u32, u32> = HashMap::default();
         let mut fneg_of: HashMap<u32, u32> = HashMap::default();
         let mut fabs_of: HashMap<u32, u32> = HashMap::default();
@@ -222,6 +271,28 @@ pub(super) fn run(m: &mut ModIr) -> AlgStats {
                         stats.folded += 1;
                         continue;
                     }
+                    if let Some(aiw) = defs.get(&a)
+                        && aiw.len() == 5
+                    {
+                        let inv_op = match inst_op(aiw) {
+                            OP_IEQUAL => Some(OP_INOT_EQUAL),
+                            OP_INOT_EQUAL => Some(OP_IEQUAL),
+                            x if x == victory_spirv::ops::Op::ULessThan as u32 => Some(victory_spirv::ops::Op::UGreaterThanEqual as u32),
+                            x if x == victory_spirv::ops::Op::ULessThanEqual as u32 => Some(victory_spirv::ops::Op::UGreaterThan as u32),
+                            x if x == victory_spirv::ops::Op::UGreaterThan as u32 => Some(victory_spirv::ops::Op::ULessThanEqual as u32),
+                            x if x == victory_spirv::ops::Op::UGreaterThanEqual as u32 => Some(victory_spirv::ops::Op::ULessThan as u32),
+                            x if x == victory_spirv::ops::Op::SLessThan as u32 => Some(victory_spirv::ops::Op::SGreaterThanEqual as u32),
+                            x if x == victory_spirv::ops::Op::SLessThanEqual as u32 => Some(victory_spirv::ops::Op::SGreaterThan as u32),
+                            x if x == victory_spirv::ops::Op::SGreaterThan as u32 => Some(victory_spirv::ops::Op::SLessThanEqual as u32),
+                            x if x == victory_spirv::ops::Op::SGreaterThanEqual as u32 => Some(victory_spirv::ops::Op::SLessThan as u32),
+                            _ => None,
+                        };
+                        if let Some(nop) = inv_op {
+                            rewrite_queue.push((fi, bi, ii, enc(nop, &[iw[1], dst, aiw[3], aiw[4]])));
+                            stats.folded += 1;
+                            continue;
+                        }
+                    }
                     bool_not_of.insert(dst, a);
                     continue;
                 }
@@ -290,6 +361,21 @@ pub(super) fn run(m: &mut ModIr) -> AlgStats {
                     }
                     if m.const_bool.get(&t) == Some(&true) && m.const_bool.get(&f) == Some(&false) {
                         repl.insert(dst, c);
+                        stats.folded += 1;
+                        continue;
+                    }
+                    if m.const_bool.get(&t) == Some(&false) && m.const_bool.get(&f) == Some(&true) {
+                        rewrite_queue.push((fi, bi, ii, enc(OP_LOGICAL_NOT, &[ty, dst, c])));
+                        stats.folded += 1;
+                        continue;
+                    }
+                    if m.const_bool.get(&t) == Some(&true) {
+                        rewrite_queue.push((fi, bi, ii, enc(OP_LOGICAL_OR, &[ty, dst, c, f])));
+                        stats.folded += 1;
+                        continue;
+                    }
+                    if m.const_bool.get(&f) == Some(&false) {
+                        rewrite_queue.push((fi, bi, ii, enc(OP_LOGICAL_AND, &[ty, dst, c, t])));
                         stats.folded += 1;
                         continue;
                     }
@@ -434,8 +520,9 @@ pub(super) fn run(m: &mut ModIr) -> AlgStats {
                     }
                 }
 
-                // 6. Strictly IEEE-754 exact: FOrdLt(FAbs(x), FLT_MIN) -> FOrdEq(x, +0.0)
-                //    (and Ge -> Ne) when `x` is proven non-subnormal (even through Bitcast/Select!).
+                // 6. Strictly IEEE-754 exact:
+                //    - FOrdLt(FAbs(x), FLT_MIN) -> FOrdEq(x, +0.0) (and Ge -> Ne) when `no_subnorm`.
+                //    - FOrdEq/Ne(FAbs(x) | -x, +0.0) -> FOrdEq/Ne(x, +0.0).
                 if matches!(op, OP_FORD_LT | OP_FORD_GE) && iw.len() == 5
                     && let Some(zf) = zero_f32
                 {
@@ -448,6 +535,30 @@ pub(super) fn run(m: &mut ModIr) -> AlgStats {
                         rewrite_queue.push((fi, bi, ii, enc(nop, &[iw[1], dst, x, zf])));
                         stats.fltmin_lowered += 1;
                     }
+                } else if matches!(op, OP_FORD_EQ | OP_FORD_NE) && iw.len() == 5
+                    && let Some(zf) = zero_f32
+                {
+                    let (a, b) = (resolve_alias(&repl, iw[3]), resolve_alias(&repl, iw[4]));
+                    let other = if m.const_f32.get(&b) == Some(&0) {
+                        Some(a)
+                    } else if m.const_f32.get(&a) == Some(&0) {
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    if let Some(x) = other
+                        && let Some(inner) = fabs_of.get(&x).or_else(|| fneg_of.get(&x)).copied()
+                    {
+                        rewrite_queue.push((fi, bi, ii, enc(op, &[iw[1], dst, inner, zf])));
+                        stats.folded += 1;
+                    }
+                } else if op == super::ir::OP_BITFIELD_U_EXTRACT && iw.len() == 6
+                    && m.int_width.get(&iw[1]) == Some(&32)
+                    && m.const_int.get(&iw[4]).is_some_and(|&(_, off)| off == 0)
+                    && m.const_int.get(&iw[5]).is_some_and(|&(_, cnt)| cnt == 32)
+                {
+                    repl.insert(dst, resolve_alias(&repl, iw[3]));
+                    stats.folded += 1;
                 }
             }
         }

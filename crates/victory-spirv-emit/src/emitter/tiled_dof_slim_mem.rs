@@ -18,11 +18,16 @@ use victory_spirv::det::{HashMap, HashSet};
 use super::super::compute_opt::visit_value_uses;
 use super::ir::{
     ModIr, NO_DOM, OP_ACCESS_CHAIN, OP_CONTROL_BARRIER, OP_CONVERT_UTOPTR, OP_COPY_MEMORY,
-    OP_COPY_MEMORY_SIZED, OP_FUNCTION_CALL, OP_IN_BOUNDS_AC, OP_LOAD, OP_LOOP_MERGE,
-    OP_MEMORY_BARRIER, OP_STORE, OP_VARIABLE, SC_FUNCTION, SC_PRIVATE, SC_WORKGROUP,
+    OP_COPY_MEMORY_SIZED, OP_FUNCTION_CALL, OP_IADD, OP_IN_BOUNDS_AC, OP_LOAD, OP_LOOP_MERGE,
+    OP_MEMORY_BARRIER, OP_STORE, OP_VARIABLE, SC_FUNCTION, SC_INPUT, SC_PRIVATE, SC_WORKGROUP,
     SCOPE_WORKGROUP, WG_ONLY_SEM_MASK, apply_replacements, build_cfg, inst_op, is_atomic_op,
     may_have_psb_write,
 };
+
+#[path = "tiled_dof_slim_mem_ext.rs"]
+mod ext;
+
+use self::ext::{canon_addr, has_psb_write_between, is_blk_psb_write};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct MemStats {
@@ -48,6 +53,14 @@ impl MemStats {
 struct LoadKey {
     ty: u32,
     key: u32,
+    flags: Vec<u32>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct BaseOffKey {
+    ty: u32,
+    base: u32,
+    off: u64,
     flags: Vec<u32>,
 }
 
@@ -112,7 +125,13 @@ fn is_wg_only_barrier(m: &ModIr, iw: &[u32]) -> bool {
     }
 }
 
-pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -> MemStats {
+pub(super) fn run_mode(
+    m: &mut ModIr,
+    do_imm: bool,
+    do_builtins: bool,
+    do_psb: bool,
+    do_fn: bool,
+) -> MemStats {
     let mut stats = MemStats::default();
     let mut repl: HashMap<u32, u32> = HashMap::default();
 
@@ -126,6 +145,7 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
 
         let mut ac_map: HashMap<u32, (u32, Vec<u32>)> = HashMap::default();
         let mut utoptr_addr: HashMap<u32, u32> = HashMap::default();
+        let mut addr_add: HashMap<u32, (u32, u32)> = HashMap::default();
         let mut is_loop_hdr = vec![false; n];
         for (bi, b) in m.funcs[fi].blocks.iter().enumerate() {
             for iw in &b.insts {
@@ -134,16 +154,24 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                     ac_map.insert(iw[2], (iw[3], iw[4..].to_vec()));
                 } else if op == OP_CONVERT_UTOPTR && iw.len() == 4 {
                     utoptr_addr.insert(iw[2], iw[3]);
+                } else if op == OP_IADD && iw.len() == 5 && m.int_width.get(&iw[1]) == Some(&64) {
+                    addr_add.insert(iw[2], (iw[3], iw[4]));
                 } else if op == OP_LOOP_MERGE {
                     is_loop_hdr[bi] = true;
                 }
             }
         }
+        let blk_writes: Vec<bool> = m.funcs[fi]
+            .blocks
+            .iter()
+            .map(|b| is_blk_psb_write(m, b, &ac_map))
+            .collect();
 
         // 1. Dominator-tree immutable + clobber-safe PSB load CSE.
         let mut imm_map: HashMap<LoadKey, u32> = HashMap::default();
         let mut psb_ptr_map: HashMap<LoadKey, u32> = HashMap::default();
         let mut psb_addr_map: HashMap<LoadKey, u32> = HashMap::default();
+        let mut psb_bo_map: HashMap<BaseOffKey, u32> = HashMap::default();
         let mut drop_insts: HashMap<usize, HashSet<usize>> = HashMap::default();
         if !do_imm && !do_psb {
             // Skip load CSE pass completely when neither mode is requested.
@@ -152,7 +180,8 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
         // Pre-order DFS over the dominator tree for exact scoping.
         let mut stack: Vec<(usize, bool)> = vec![(0, false)];
         let mut saved_imm: Vec<Vec<(LoadKey, Option<u32>)>> = Vec::new();
-        let mut saved_psb_snap: Vec<(HashMap<LoadKey, u32>, HashMap<LoadKey, u32>)> = Vec::new();
+        type PsbSnap = (HashMap<LoadKey, u32>, HashMap<LoadKey, u32>, HashMap<BaseOffKey, u32>);
+        let mut saved_psb_snap: Vec<PsbSnap> = Vec::new();
         while let Some((bi, leaving)) = stack.pop() {
             if leaving {
                 if let Some(undo) = saved_imm.pop() {
@@ -163,25 +192,28 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                         }
                     }
                 }
-                if let Some((pp, pa)) = saved_psb_snap.pop() {
+                if let Some((pp, pa, pb)) = saved_psb_snap.pop() {
                     psb_ptr_map = pp;
                     psb_addr_map = pa;
+                    psb_bo_map = pb;
                 }
                 continue;
             }
             stack.push((bi, true));
             let mut undo_imm: Vec<(LoadKey, Option<u32>)> = Vec::new();
-            let snap_psb = (psb_ptr_map.clone(), psb_addr_map.clone());
+            let snap_psb = (psb_ptr_map.clone(), psb_addr_map.clone(), psb_bo_map.clone());
 
-            // Invalidate PSB cache at loop headers or when crossing a merge with reachable writes.
+            // Invalidate PSB cache at loop headers or when a write may occur between idom and bi.
             if is_loop_hdr[bi] {
                 psb_ptr_map.clear();
                 psb_addr_map.clear();
+                psb_bo_map.clear();
             } else if cfg.preds[bi].len() > 1 {
                 let idom = cfg.idom[bi];
-                if idom == NO_DOM || may_w[bi] || cfg.preds[bi].iter().any(|&p| may_w[p]) {
+                if idom == NO_DOM || has_psb_write_between(&cfg, &blk_writes, idom, bi) {
                     psb_ptr_map.clear();
                     psb_addr_map.clear();
+                    psb_bo_map.clear();
                 }
             }
 
@@ -195,7 +227,8 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                     }
                     let (ty, dst, ptr) = (iw[1], iw[2], iw[3]);
                     let flags = iw[4..].to_vec();
-                    if do_imm && m.is_immutable_ptr(ptr, &ac_map) {
+                    let is_builtin = m.var_sc.get(&ptr) == Some(&SC_INPUT);
+                    if do_imm && (do_builtins || !is_builtin) && m.is_immutable_ptr(ptr, &ac_map) {
                         let k = LoadKey { ty, key: ptr, flags };
                         if let Some(&prev) = imm_map.get(&k) {
                             repl.insert(dst, prev);
@@ -209,7 +242,11 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                     }
                     if do_psb && m.is_psb_ptr(ptr, &ac_map) {
                         let kp = LoadKey { ty, key: ptr, flags: flags.clone() };
-                        let ka = utoptr_addr.get(&ptr).map(|&a| LoadKey { ty, key: a, flags });
+                        let ka = utoptr_addr.get(&ptr).map(|&a| LoadKey { ty, key: a, flags: flags.clone() });
+                        let kbo = utoptr_addr.get(&ptr).map(|&a| {
+                            let (base, off) = canon_addr(m, &addr_add, a);
+                            BaseOffKey { ty, base, off, flags }
+                        });
                         if let Some(&prev) = psb_ptr_map.get(&kp) {
                             repl.insert(dst, prev);
                             drop_insts.entry(bi).or_default().insert(ii);
@@ -220,10 +257,19 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                             repl.insert(dst, prev);
                             drop_insts.entry(bi).or_default().insert(ii);
                             stats.psb_loads_cse += 1;
+                        } else if let Some(ref kbo) = kbo
+                            && let Some(&prev) = psb_bo_map.get(kbo)
+                        {
+                            repl.insert(dst, prev);
+                            drop_insts.entry(bi).or_default().insert(ii);
+                            stats.psb_loads_cse += 1;
                         } else {
                             psb_ptr_map.insert(kp, dst);
                             if let Some(ka) = ka {
                                 psb_addr_map.insert(ka, dst);
+                            }
+                            if let Some(kbo) = kbo {
+                                psb_bo_map.insert(kbo, dst);
                             }
                         }
                     }
@@ -237,11 +283,13 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                     if !matches!(sc, Some(SC_FUNCTION | SC_PRIVATE | SC_WORKGROUP)) {
                         psb_ptr_map.clear();
                         psb_addr_map.clear();
+                        psb_bo_map.clear();
                         blk_may_w = true;
                     }
                 } else if matches!(op, OP_COPY_MEMORY | OP_COPY_MEMORY_SIZED) {
                     psb_ptr_map.clear();
                     psb_addr_map.clear();
+                    psb_bo_map.clear();
                     blk_may_w = true;
                 } else if is_atomic_op(op) {
                     let ptr = iw.get(3).copied().unwrap_or(0);
@@ -253,12 +301,14 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                     if !(is_wg_ptr && scope_wg) {
                         psb_ptr_map.clear();
                         psb_addr_map.clear();
+                        psb_bo_map.clear();
                         blk_may_w = true;
                     }
                 } else if op == OP_FUNCTION_CALL && iw.len() >= 4 {
                     if !m.readonly_fns.contains(&iw[3]) {
                         psb_ptr_map.clear();
                         psb_addr_map.clear();
+                        psb_bo_map.clear();
                         blk_may_w = true;
                     }
                 } else if matches!(op, OP_CONTROL_BARRIER | OP_MEMORY_BARRIER)
@@ -266,6 +316,7 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
                 {
                     psb_ptr_map.clear();
                     psb_addr_map.clear();
+                    psb_bo_map.clear();
                 }
             }
             saved_imm.push(undo_imm);
@@ -291,7 +342,7 @@ pub(super) fn run_mode(m: &mut ModIr, do_imm: bool, do_psb: bool, do_fn: bool) -
             let mut out_init = vec![false; n];
             let mut changed = true;
             let mut iters = 0usize;
-            while changed && iters < 6 {
+            while changed && iters < 12 {
                 changed = false;
                 iters += 1;
                 for &bi in &cfg.rpo {

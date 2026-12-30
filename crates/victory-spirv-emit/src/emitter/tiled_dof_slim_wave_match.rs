@@ -8,8 +8,8 @@ use super::super::ir::{
     Cfg, FuncIr, ModIr, OP_ACCESS_CHAIN, OP_BITWISE_XOR, OP_BRANCH, OP_BRANCH_CONDITIONAL,
     OP_COMPOSITE_EXTRACT, OP_CONTROL_BARRIER, OP_GROUP_BALLOT, OP_IADD, OP_IEQUAL,
     OP_IN_BOUNDS_AC, OP_INOT_EQUAL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR,
-    OP_LOOP_MERGE, OP_MEMORY_BARRIER, OP_SELECTION_MERGE, OP_STORE, SC_WORKGROUP,
-    SCOPE_SUBGROUP, SCOPE_WORKGROUP, inst_op, is_atomic_op, succ_labels,
+    OP_LOOP_MERGE, OP_MEMORY_BARRIER, OP_SELECTION_MERGE, OP_STORE, SC_FUNCTION, SC_PRIVATE,
+    SC_WORKGROUP, SCOPE_SUBGROUP, SCOPE_WORKGROUP, inst_op, is_atomic_op, succ_labels,
 };
 
 pub(in crate::emitter::tiled_dof_slim) fn is_const_u32(m: &ModIr, id: u32, val: u32) -> bool {
@@ -158,6 +158,15 @@ pub(super) fn match_ballot_xchg(
         let iw = &insts[ii];
         let op = inst_op(iw);
         if op == OP_STORE && iw.len() >= 3 {
+            let sc = m
+                .type_of
+                .get(&iw[1])
+                .and_then(|t| m.ptr_sc.get(t))
+                .copied()
+                .or_else(|| m.var_sc.get(&iw[1]).copied());
+            if matches!(sc, Some(SC_FUNCTION | SC_PRIVATE)) {
+                continue;
+            }
             store_ii = Some(ii);
             break;
         }
@@ -225,8 +234,19 @@ pub(super) fn match_ballot_xchg(
             }
             return None;
         }
-        if matches!(op, OP_CONTROL_BARRIER | OP_MEMORY_BARRIER | OP_STORE) || is_atomic_op(op) {
+        if matches!(op, OP_CONTROL_BARRIER | OP_MEMORY_BARRIER) || is_atomic_op(op) {
             return None;
+        }
+        if op == OP_STORE && iw.len() >= 2 {
+            let sc = m
+                .type_of
+                .get(&iw[1])
+                .and_then(|t| m.ptr_sc.get(t))
+                .copied()
+                .or_else(|| m.var_sc.get(&iw[1]).copied());
+            if !matches!(sc, Some(SC_FUNCTION | SC_PRIVATE)) {
+                return None;
+            }
         }
     }
     let load_ii = load_ii?;

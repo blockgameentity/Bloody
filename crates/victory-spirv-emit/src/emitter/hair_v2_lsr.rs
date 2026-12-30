@@ -8,9 +8,48 @@ use super::ir::{
     inst_op, remap_func,
 };
 
+fn get_or_add_const(
+    ty: u32,
+    val: u32,
+    cu: &mut HashMap<u32, u32>,
+    tc: &mut HashMap<u32, u32>,
+    nc: &mut Vec<(u32, u32, u32)>,
+    nid: &mut u32,
+) -> u32 {
+    if let Some((&id, _)) = cu.iter().find(|&(id, &v)| v == val && tc.get(id) == Some(&ty)) {
+        return id;
+    }
+    let id = *nid;
+    *nid += 1;
+    cu.insert(id, val);
+    tc.insert(id, ty);
+    nc.push((ty, id, val));
+    id
+}
+
 pub(super) fn loop_strength_reduce(
     f: &mut FuncIr,
-    const_u32: &HashMap<u32, u32>,
+    const_u32: &mut HashMap<u32, u32>,
+    type_of_const: &mut HashMap<u32, u32>,
+    new_consts: &mut Vec<(u32, u32, u32)>,
+    next_id: &mut u32,
+) -> usize {
+    let mut total = 0usize;
+    for _ in 0..4 {
+        let reduced = loop_strength_reduce_one(f, const_u32, type_of_const, new_consts, next_id);
+        if reduced == 0 {
+            break;
+        }
+        total += reduced;
+    }
+    total
+}
+
+fn loop_strength_reduce_one(
+    f: &mut FuncIr,
+    const_u32: &mut HashMap<u32, u32>,
+    type_of_const: &mut HashMap<u32, u32>,
+    new_consts: &mut Vec<(u32, u32, u32)>,
     next_id: &mut u32,
 ) -> usize {
     let cfg = Cfg::build(f);
@@ -64,12 +103,8 @@ pub(super) fn loop_strength_reduce(
                 }
             }
         }
-        let is_inv = |id: u32| -> bool {
-            const_u32.contains_key(&id)
-                || def_blk.get(&id).is_some_and(|&db| db != h && cfg.dominates(db, pre))
-        };
         let mut found: Option<(u32, u32, u32, u32, u32, u32, u32)> = None;
-        for &bi in &cfg.rpo {
+        'search: for &bi in &cfg.rpo {
             if !cfg.dominates(h, bi) || cfg.loop_depth[bi] != cfg.loop_depth[h] {
                 continue;
             }
@@ -82,7 +117,9 @@ pub(super) fn loop_strength_reduce(
                     continue;
                 }
                 for (base, mul_id) in [(a, e), (e, a)] {
-                    if !is_inv(base) {
+                    if !(const_u32.contains_key(&base)
+                        || def_blk.get(&base).is_some_and(|&db| db != h && cfg.dominates(db, pre)))
+                    {
                         continue;
                     }
                     let Some(minst) = defs.get(&mul_id) else {
@@ -105,61 +142,49 @@ pub(super) fn loop_strength_reduce(
                             for (iv_cand, off_cand) in [(iinst[3], iinst[4]), (iinst[4], iinst[3])] {
                                 if let Some(&(iv_ty, init_iv, next_iv)) = ivs.get(&iv_cand)
                                     && iv_ty == ty
-                                    && is_inv(off_cand)
+                                    && (const_u32.contains_key(&off_cand)
+                                        || def_blk
+                                            .get(&off_cand)
+                                            .is_some_and(|&db| db != h && cfg.dominates(db, pre)))
                                     && let Some(ninst) = defs.get(&next_iv)
                                     && inst_op(ninst) == OP_IADD
                                     && ninst.len() == 5
                                     && ninst[3] == iv_cand
                                     && let Some(&step) = const_u32.get(&ninst[4])
+                                    && step.wrapping_mul(stride) != 0
                                 {
                                     found =
                                         Some((addr_id, ty, base, init_iv, off_cand, step, stride));
-                                    break;
+                                    break 'search;
                                 }
                             }
                         }
-                        if found.is_some() {
-                            break;
-                        }
-                    }
-                    if found.is_some() {
-                        break;
                     }
                 }
-                if let Some((addr_id, ty, base, init_iv, off_id, step, stride)) = found {
-                    let delta = step.wrapping_mul(stride);
-                    let stride_id = const_u32.iter().find(|&(_, &v)| v == stride).map_or(0, |(&id, _)| id);
-                    let delta_id = const_u32.iter().find(|&(_, &v)| v == delta).map_or(0, |(&id, _)| id);
-                    if delta == 0 || stride_id == 0 || delta_id == 0 {
-                        found = None;
-                        continue;
-                    }
-                    let (t1, t2, init_addr, phi_addr, next_addr) =
-                        (*next_id, *next_id + 1, *next_id + 2, *next_id + 3, *next_id + 4);
-                    *next_id += 5;
-                    let ppos = before_term(&f.blocks[pre]);
-                    f.blocks[pre].insts.insert(ppos, enc(OP_IADD, &[ty, t1, init_iv, off_id]));
-                    f.blocks[pre].insts.insert(ppos + 1, enc(OP_IMUL, &[ty, t2, t1, stride_id]));
-                    f.blocks[pre].insts.insert(ppos + 2, enc(OP_IADD, &[ty, init_addr, base, t2]));
-                    let hpos = after_phis(&f.blocks[h]);
-                    f.blocks[h].insts.insert(
-                        hpos,
-                        enc(OP_PHI, &[ty, phi_addr, init_addr, pre_lbl, next_addr, latch_lbl]),
-                    );
-                    let lpos = before_term(&f.blocks[latch]);
-                    f.blocks[latch].insts.insert(lpos, enc(OP_IADD, &[ty, next_addr, phi_addr, delta_id]));
-                    let mut remap = HashMap::default();
-                    remap.insert(addr_id, phi_addr);
-                    remap_func(f, &remap);
-                    reduced += 1;
-                    break;
-                }
-            }
-            if reduced > 0 {
-                break;
             }
         }
-        if reduced > 0 {
+        if let Some((addr_id, ty, base, init_iv, off_id, step, stride)) = found {
+            let delta = step.wrapping_mul(stride);
+            let stride_id = get_or_add_const(ty, stride, const_u32, type_of_const, new_consts, next_id);
+            let delta_id = get_or_add_const(ty, delta, const_u32, type_of_const, new_consts, next_id);
+            let (t1, t2, init_addr, phi_addr, next_addr) =
+                (*next_id, *next_id + 1, *next_id + 2, *next_id + 3, *next_id + 4);
+            *next_id += 5;
+            let ppos = before_term(&f.blocks[pre]);
+            f.blocks[pre].insts.insert(ppos, enc(OP_IADD, &[ty, t1, init_iv, off_id]));
+            f.blocks[pre].insts.insert(ppos + 1, enc(OP_IMUL, &[ty, t2, t1, stride_id]));
+            f.blocks[pre].insts.insert(ppos + 2, enc(OP_IADD, &[ty, init_addr, base, t2]));
+            let hpos = after_phis(&f.blocks[h]);
+            f.blocks[h].insts.insert(
+                hpos,
+                enc(OP_PHI, &[ty, phi_addr, init_addr, pre_lbl, next_addr, latch_lbl]),
+            );
+            let lpos = before_term(&f.blocks[latch]);
+            f.blocks[latch].insts.insert(lpos, enc(OP_IADD, &[ty, next_addr, phi_addr, delta_id]));
+            let mut remap = HashMap::default();
+            remap.insert(addr_id, phi_addr);
+            remap_func(f, &remap);
+            reduced += 1;
             break;
         }
     }

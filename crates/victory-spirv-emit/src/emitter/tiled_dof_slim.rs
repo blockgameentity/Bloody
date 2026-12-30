@@ -177,21 +177,25 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             }
         }
 
-        // 2a. PSB + Function-var + GVN + DCE (captures collapsed descriptor cascades).
+        // 2a. PSB + non-builtin imm + Function-var + GVN + DCE (captures collapsed descriptor cascades
+        //     without hoisting SC_INPUT builtins across 10k-inst shaders like 993228c8).
         let mut mem_ok = false;
-        for (label, do_imm, do_psb, do_fn, do_gvn) in [
-            ("psb+fn+gvn", false, true, true, true),
-            ("psb+gvn", false, true, false, true),
-            ("fn+gvn", false, false, true, true),
-            ("psb+fn", false, true, true, false),
-            ("fn", false, false, true, false),
-            ("imm+gvn", true, false, false, true),
+        for (label, do_imm, do_builtins, do_psb, do_fn, do_gvn) in [
+            ("psb+imm_ro+fn+gvn", true, false, true, true, true),
+            ("psb+fn+gvn", false, false, true, true, true),
+            ("psb+imm_ro+gvn", true, false, true, false, true),
+            ("psb+gvn", false, false, true, false, true),
+            ("fn+gvn", false, false, false, true, true),
+            ("psb+fn", false, false, true, true, false),
+            ("fn", false, false, false, true, false),
+            ("imm_ro+gvn", true, false, false, false, true),
+            ("imm_all+gvn", true, true, false, false, true),
         ] {
             if mem_ok && !do_imm {
                 continue;
             }
             if let Some(mut m) = ir::ModIr::parse(&cur) {
-                let ms = mem::run_mode(&mut m, do_imm, do_psb, do_fn);
+                let ms = mem::run_mode(&mut m, do_imm, do_builtins, do_psb, do_fn);
                 if ms.any() {
                     let mut dce = ir::pure_dce(&mut m);
                     let gvn_extra = if do_gvn { gvn::run(&mut m, false) } else { 0 };
@@ -288,3 +292,6 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
 #[cfg(test)]
 #[path = "tests_tiled_dof_slim.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "tiled_dof_slim_verify.rs"]
+mod verify;

@@ -117,12 +117,76 @@ struct Mode {
 /// dwords do not exceed the input module's peak (`after_peak <= initial_peak`).
 pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let initial_peak = super::rt_shadow_slim::max_peak_dwords(bytes)?;
+    let mut best: Option<(Vec<u8>, Stats)> = None;
     for mode in mode_list() {
         if let Some(res) = run_mode(bytes, initial_peak, mode) {
-            return Some(res);
+            best = Some(res);
+            break;
         }
     }
-    None
+    let (mut cur, mut total) = best.unwrap_or_else(|| (bytes.to_vec(), Stats::default()));
+    // Try independent pressure-gated passes on top of the best result (or baseline)
+    // so a peak bump in mem2reg or full LICM cannot drop safe LICM/LSR/math/bool wins.
+    let accept = |cur: &mut Vec<u8>, cand: Vec<u8>| -> bool {
+        if cand == *cur {
+            return false;
+        }
+        if let Some(pk) = super::rt_shadow_slim::max_peak_dwords(&cand)
+            && pk <= initial_peak
+        {
+            *cur = cand;
+            true
+        } else {
+            false
+        }
+    };
+    if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+        let bs = bool_opt::run(&mut m, true, 2);
+        let ms = math::run(&mut m, false);
+        if (bs.any() || ms.any()) && accept(&mut cur, m.rebuild()) {
+            total.bool_opt.add(bs);
+            total.math.add(ms);
+        }
+    }
+    // LICM: try full first, then progressively smaller budgets.
+    let mut licm_done = false;
+    for lim in [usize::MAX, 32, 16, 8, 4] {
+        if licm_done {
+            break;
+        }
+        if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+            let const_ids: victory_spirv::det::HashSet<u32> =
+                m.type_of_const.keys().copied().collect();
+            let glsl_ext = m.glsl_ext;
+            let mut moved = 0usize;
+            for f in &mut m.funcs {
+                moved += licm::run_with_limit(f, glsl_ext, &const_ids, lim);
+            }
+            if moved > 0 && accept(&mut cur, m.rebuild()) {
+                total.licm += moved;
+                licm_done = true;
+            }
+        }
+    }
+    // LSR standalone.
+    if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+        let ms = math::run(&mut m, true);
+        if ms.any() && accept(&mut cur, m.rebuild()) {
+            total.math.add(ms);
+        }
+    }
+    // GVN standalone (without forcing sink_mode=2).
+    for (cross, sink) in [(true, 0), (false, 0), (true, 1)] {
+        if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+            let gs = gvn::run(&mut m, cross, sink);
+            if gs.any() && accept(&mut cur, m.rebuild()) {
+                total.gvn.add(gs);
+                break;
+            }
+        }
+    }
+    let after_peak = super::rt_shadow_slim::max_peak_dwords(&cur)?;
+    (cur != bytes && after_peak <= initial_peak && total.any()).then_some((cur, total))
 }
 
 fn mode_list() -> [Mode; 16] {

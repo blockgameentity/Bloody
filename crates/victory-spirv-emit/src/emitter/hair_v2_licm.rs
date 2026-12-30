@@ -20,12 +20,29 @@ use super::ir::{
 };
 
 pub(super) fn run(f: &mut FuncIr, glsl_ext: u32, const_ids: &HashSet<u32>) -> usize {
+    run_with_limit(f, glsl_ext, const_ids, usize::MAX)
+}
+
+pub(super) fn run_with_limit(
+    f: &mut FuncIr,
+    glsl_ext: u32,
+    const_ids: &HashSet<u32>,
+    limit: usize,
+) -> usize {
     let n = f.blocks.len();
-    if n <= 2 {
+    if n <= 2 || limit == 0 {
         return 0;
     }
     let cfg = Cfg::build(f);
     let mut total = 0usize;
+    let mut all_def_loc: HashMap<u32, usize> = HashMap::default();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for inst in &b.insts {
+            if let Some(d) = def_id(inst) {
+                all_def_loc.insert(d, bi);
+            }
+        }
+    }
 
     // Collect candidate natural loops with a unique preheader.
     let mut loops: Vec<(usize, usize, HashSet<usize>)> = Vec::new();
@@ -76,14 +93,15 @@ pub(super) fn run(f: &mut FuncIr, glsl_ext: u32, const_ids: &HashSet<u32>) -> us
     loops.sort_by_key(|&(h, _, _)| std::cmp::Reverse(cfg.loop_depth[h]));
 
     for (h, pre, body) in loops {
+        if total >= limit {
+            break;
+        }
         let header_depth = cfg.loop_depth[h];
         let mut in_defs: HashSet<u32> = HashSet::default();
-        let mut def_loc: HashMap<u32, usize> = HashMap::default();
         for &bi in &body {
             for inst in &f.blocks[bi].insts {
                 if let Some(d) = def_id(inst) {
                     in_defs.insert(d);
-                    def_loc.insert(d, bi);
                 }
             }
         }
@@ -106,6 +124,9 @@ pub(super) fn run(f: &mut FuncIr, glsl_ext: u32, const_ids: &HashSet<u32>) -> us
             let mut round = 0usize;
             for &bi in &loop_rpo {
                 for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
+                    if total + moved.len() >= limit {
+                        break;
+                    }
                     if drop_set.contains(&(bi, ii)) {
                         continue;
                     }
@@ -132,7 +153,7 @@ pub(super) fn run(f: &mut FuncIr, glsl_ext: u32, const_ids: &HashSet<u32>) -> us
                             return;
                         }
                         // Ensure any outside def actually dominates `pre`.
-                        if let Some(&db) = def_loc.get(&u)
+                        if let Some(&db) = all_def_loc.get(&u)
                             && !cfg.dominates(db, pre)
                         {
                             all_inv = false;
@@ -146,7 +167,7 @@ pub(super) fn run(f: &mut FuncIr, glsl_ext: u32, const_ids: &HashSet<u32>) -> us
                     }
                 }
             }
-            if round == 0 {
+            if round == 0 || total + moved.len() >= limit {
                 break;
             }
         }
