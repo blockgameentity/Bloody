@@ -265,7 +265,7 @@ fn opt_fn(fb: &mut FnBlocks, info: &ModInfo, widths: &Widths) -> GvnStats {
                     Some(0u8)
                 } else if sc == SC_STORAGE_BUFFER && ptr_nw.contains(&ptr) {
                     Some(1u8)
-                } else if sc == SC_PSB && !local_psb_dirty {
+                } else if (sc == SC_PSB || sc == SC_STORAGE_BUFFER) && !local_psb_dirty {
                     Some(2u8)
                 } else {
                     None

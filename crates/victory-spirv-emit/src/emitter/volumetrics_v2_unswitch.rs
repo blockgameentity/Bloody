@@ -4,7 +4,7 @@
 //! the loop under `if (cond) { true_loop } else { false_loop }` (omitting each dead arm),
 //! and commits only if peak live dwords do not exceed `global_cap`.
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::opt::defined_id_index;
 
@@ -32,7 +32,7 @@ pub(super) fn unswitch_one(
     let local_vars: HashSet<u32> = fn_vars.union(&priv_vars).copied().collect();
     let cfg = build_cfg(blocks);
     let loops = find_loops(blocks, &cfg);
-    let mut def_block: HashMap<u32, usize> = HashMap::new();
+    let mut def_block: HashMap<u32, usize> = HashMap::default();
     for (bi, b) in blocks.iter().enumerate() {
         for iw in &b.insts {
             let (op, o) = (iw[0] & 0xffff, &iw[1..]);
@@ -114,7 +114,7 @@ pub(super) fn unswitch_one(
         let saved_blocks = blocks.clone();
         let saved_bound = *bound;
 
-        let mut id_map: HashMap<u32, u32> = HashMap::new();
+        let mut id_map: HashMap<u32, u32> = HashMap::default();
         for &bi in &lp.body_sorted {
             let nl = *bound;
             *bound += 1;
@@ -296,7 +296,7 @@ pub(super) fn unswitch_one(
         // Add join OpPhis in `lp.merge` for any `outside_live` values defined in `lp.body`
         // and rewrite ONLY outside uses to the new join OpPhi IDs.
         if !outside_live.is_empty() {
-            let mut out_map: HashMap<u32, u32> = HashMap::new();
+            let mut out_map: HashMap<u32, u32> = HashMap::default();
             for &(orig_id, _) in &outside_live {
                 let Some(&ty) = meta.type_of.get(&orig_id) else {
                     continue;
@@ -379,7 +379,7 @@ pub(super) fn unswitch_one(
 }
 
 fn collect_outside_live_defs(blocks: &[Block], lp: &LoopInfo, cfg: &Cfg) -> Vec<(u32, usize)> {
-    let mut def_blk: HashMap<u32, usize> = HashMap::new();
+    let mut def_blk: HashMap<u32, usize> = HashMap::default();
     for &bi in &lp.body {
         for iw in &blocks[bi].insts {
             let (op, o) = (iw[0] & 0xffff, &iw[1..]);
@@ -388,7 +388,7 @@ fn collect_outside_live_defs(blocks: &[Block], lp: &LoopInfo, cfg: &Cfg) -> Vec<
             }
         }
     }
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut seen: HashSet<u32> = HashSet::default();
     let mut out: Vec<(u32, usize)> = Vec::new();
     for (bi, b) in blocks.iter().enumerate() {
         if !cfg.reachable[bi] || lp.body.contains(&bi) {
@@ -445,7 +445,7 @@ fn collect_disjoint_regions(
         if cfg.preds[entry] != [db] || !lp.body.contains(&entry) {
             return None;
         }
-        let mut reg = HashSet::new();
+        let mut reg = HashSet::default();
         let mut stack = vec![entry];
         reg.insert(entry);
         while let Some(u) = stack.pop() {

@@ -175,7 +175,17 @@ fn find_unswitch_candidate(
             if is_barrier_call_or_cross_lane(op) {
                 return None;
             }
-            if op == OP_LOOP_MERGE && bi != lp.header {
+            if op == OP_LOOP_MERGE
+                && (bi != lp.header
+                    || iw.len() < 3
+                    || !lmap.get(&iw[2]).is_some_and(|&ci| lp.body_set.contains(&ci)))
+            {
+                return None;
+            }
+            if op == OP_SELECTION_MERGE
+                && (iw.len() < 2
+                    || !lmap.get(&iw[1]).is_some_and(|&mi| lp.body_set.contains(&mi)))
+            {
                 return None;
             }
             if let Some(d) = inst_def(iw) {

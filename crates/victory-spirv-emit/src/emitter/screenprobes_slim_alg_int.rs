@@ -128,10 +128,13 @@ pub(super) fn fold_int_and_logical(
                 && info.int_width.get(&iw[1]) == Some(&32)
                 && let Some(ad) = defs.get(&a)
                 && ad.len() == 5
-                && ad[1] == iw[1]
+                && info.int_width.get(&ad[1]) == Some(&32)
                 && u32_of(info, resolve(alias, ad[4])) == Some(k)
                 && ((op == OP_LSHR && inst_op(ad) == OP_SHL)
                     || (op == OP_SHL && inst_op(ad) == OP_LSHR))
+                && let Some(xd) = defs.get(&resolve(alias, ad[3]))
+                && xd.len() >= 2
+                && xd[1] == iw[1]
             {
                 let mask = if op == OP_LSHR { u32::MAX >> k } else { !((1u32 << k) - 1) };
                 let x = resolve(alias, ad[3]);
@@ -329,11 +332,27 @@ pub(super) fn fuse_cond_store_before_same_branch(fb: &mut FnBlocks, fn_vars: &Ha
     let lmap = fb.label_map();
     let succs = fb.succs(&lmap);
     let preds = FnBlocks::preds(&succs);
+    let mut merge_target_count: HashMap<u32, usize> = HashMap::default();
+    for (_, body) in &fb.blocks {
+        for iw in body {
+            let op = inst_op(iw);
+            if op == OP_SELECTION_MERGE && iw.len() >= 2 {
+                *merge_target_count.entry(iw[1]).or_insert(0) += 1;
+            } else if op == super::super::super::guard_spv::OP_LOOP_MERGE && iw.len() >= 3 {
+                *merge_target_count.entry(iw[1]).or_insert(0) += 1;
+                *merge_target_count.entry(iw[2]).or_insert(0) += 1;
+            }
+        }
+    }
     let mut fused = 0usize;
     let mut lbl_remap: HashMap<u32, u32> = HashMap::default();
+    let mut dead_blocks: HashSet<usize> = HashSet::default();
 
     let n = fb.blocks.len();
     for bi in 0..n {
+        if dead_blocks.contains(&bi) {
+            continue;
+        }
         let len = fb.blocks[bi].1.len();
         if len < 2 {
             continue;
@@ -349,9 +368,15 @@ pub(super) fn fuse_cond_store_before_same_branch(fb: &mut FnBlocks, fn_vars: &Ha
         if f_lbl != merge_lbl || t_lbl == merge_lbl {
             continue;
         }
+        if merge_target_count.get(&merge_lbl).copied().unwrap_or(0) > 1 {
+            continue;
+        }
         let (Some(&ti), Some(&mi)) = (lmap.get(&t_lbl), lmap.get(&merge_lbl)) else {
             continue;
         };
+        if dead_blocks.contains(&mi) || dead_blocks.contains(&ti) {
+            continue;
+        }
         if preds[ti].len() != 1 || preds[mi].len() != 2 {
             continue;
         }
@@ -376,11 +401,14 @@ pub(super) fn fuse_cond_store_before_same_branch(fb: &mut FnBlocks, fn_vars: &Ha
         }
         let next_merge = m_body[0][1];
         let next_merge_ctl = m_body[0][2];
+        if next_merge == merge_lbl {
+            continue;
+        }
         let (next_t, next_f) = (m_body[1][2], m_body[1][3]);
         let (Some(&nti), Some(&nfi)) = (lmap.get(&next_t), lmap.get(&next_f)) else {
             continue;
         };
-        if preds[nti].len() != 1 || nti == nfi {
+        if preds[nti].len() != 1 || nti == nfi || nti == mi || nfi == mi || nti == bi || nfi == bi {
             continue;
         }
         let stores: Vec<Vec<u32>> = t_body[..t_body.len() - 1].to_vec();
@@ -390,6 +418,8 @@ pub(super) fn fuse_cond_store_before_same_branch(fb: &mut FnBlocks, fn_vars: &Ha
         fb.blocks[bi].1[len - 2] = enc(OP_SELECTION_MERGE, &[next_merge, next_merge_ctl]);
         fb.blocks[bi].1[len - 1] = enc(OP_BRANCH_CONDITIONAL, &[cond, next_t_lbl, next_f]);
         lbl_remap.insert(merge_lbl, bi_lbl);
+        dead_blocks.insert(ti);
+        dead_blocks.insert(mi);
         fused += 1;
     }
 

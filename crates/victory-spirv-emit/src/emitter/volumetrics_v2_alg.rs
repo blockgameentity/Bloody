@@ -10,7 +10,7 @@
 //!    which is unsimulated in `sim/ops.rs`).
 //! 4. Single-store dominating `Function`-variable forwarding and dead store/var removal.
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
@@ -106,7 +106,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
     let funcs = find_functions(&insts);
     let mut bound = w[3];
     let mut new_consts: Vec<Vec<u32>> = Vec::new();
-    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
+    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::default();
     let mut total = AlgStats::default();
 
     for &(fstart, fend) in &funcs {
@@ -121,7 +121,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
         st.fn_var_fwd += forward_single_store_fn_vars(&mut fd.blocks, &cfg, &fn_vars, &meta);
 
         // Build def table for pattern matching.
-        let mut def_map: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut def_map: HashMap<u32, Vec<u32>> = HashMap::default();
         for b in &fd.blocks {
             for iw in &b.insts {
                 let (op, o) = (iw[0] & 0xffff, &iw[1..]);
@@ -131,8 +131,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
             }
         }
 
-        let mut alias: HashMap<u32, u32> = HashMap::new();
-        let mut remove: HashSet<(usize, usize)> = HashSet::new();
+        let mut alias: HashMap<u32, u32> = HashMap::default();
+        let mut remove: HashSet<(usize, usize)> = HashSet::default();
 
         // Sub-pass B: Local exact algebraic & 64-bit sign-extend shift-truncate collapse.
         for (bi, b) in fd.blocks.iter_mut().enumerate() {
@@ -384,9 +384,9 @@ fn demorgan_dom(
     alias: &mut HashMap<u32, u32>,
     remove: &mut HashSet<(usize, usize)>,
 ) -> usize {
-    let mut ord_tbl: HashMap<(u32, u32, u32), u32> = HashMap::new();
-    let mut logic_tbl: HashMap<(u32, u32, u32), u32> = HashMap::new();
-    let mut not_src: HashMap<u32, u32> = HashMap::new();
+    let mut ord_tbl: HashMap<(u32, u32, u32), u32> = HashMap::default();
+    let mut logic_tbl: HashMap<(u32, u32, u32), u32> = HashMap::default();
+    let mut not_src: HashMap<u32, u32> = HashMap::default();
     let mut count = 0usize;
 
     type Undo = (Vec<(u32, u32, u32)>, Vec<(u32, u32, u32)>);
@@ -482,11 +482,11 @@ fn forward_single_store_fn_vars(
     if fn_vars.is_empty() {
         return 0;
     }
-    let mut escaped: HashSet<u32> = HashSet::new();
-    let mut stores: HashMap<u32, Vec<(usize, usize, u32, u32)>> = HashMap::new();
+    let mut escaped: HashSet<u32> = HashSet::default();
+    let mut stores: HashMap<u32, Vec<(usize, usize, u32, u32)>> = HashMap::default();
     type LoadSite = (usize, usize, u32, u32, u32);
-    let mut loads: HashMap<u32, Vec<LoadSite>> = HashMap::new();
-    let mut def_block: HashMap<u32, usize> = HashMap::new();
+    let mut loads: HashMap<u32, Vec<LoadSite>> = HashMap::default();
+    let mut def_block: HashMap<u32, usize> = HashMap::default();
 
     for (bi, b) in blocks.iter().enumerate() {
         for (ii, iw) in b.insts.iter().enumerate() {
@@ -522,8 +522,8 @@ fn forward_single_store_fn_vars(
         }
     }
 
-    let mut alias: HashMap<u32, u32> = HashMap::new();
-    let mut remove: HashSet<(usize, usize)> = HashSet::new();
+    let mut alias: HashMap<u32, u32> = HashMap::default();
+    let mut remove: HashSet<(usize, usize)> = HashSet::default();
     let mut count = 0usize;
 
     for &var in fn_vars {

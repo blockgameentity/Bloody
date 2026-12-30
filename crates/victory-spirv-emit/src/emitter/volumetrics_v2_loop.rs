@@ -8,7 +8,7 @@
 //!    non-escaped `Function`-variable loads.
 //! 2. **Structured loop-invariant `if` unswitching** ([`unswitch::unswitch_one`]).
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::opt::defined_id_index;
 
@@ -54,7 +54,7 @@ pub(super) fn run(
     let widths = Widths::of(&w, &insts);
     let funcs = find_functions(&insts);
     let mut bound = w[3];
-    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
+    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::default();
     let mut total = LoopStats::default();
 
     for &(fstart, fend) in &funcs {
@@ -64,6 +64,9 @@ pub(super) fn run(
         let mut fn_st = LoopStats::default();
 
         if allow_unswitch {
+            let snap_blocks = fd.blocks.clone();
+            let snap_bound = bound;
+            let snap_types = meta.type_of.clone();
             let mut unswitched = 0usize;
             while unswitched < MAX_UNSWITCHES_PER_FN {
                 let Some(n) =
@@ -71,15 +74,37 @@ pub(super) fn run(
                 else {
                     break;
                 };
-                fn_st.loops_unswitched += n;
                 unswitched += n;
             }
+            if unswitched > 0 {
+                let (h, ld, q) = hoist_always_exec(&mut fd.blocks, &meta, &widths, &mut bound);
+                if ld > 0 || q > 0 {
+                    fn_st.loops_unswitched += unswitched;
+                    fn_st.licm_hoisted += h;
+                    fn_st.licm_loads += ld;
+                    fn_st.licm_queries += q;
+                } else {
+                    // Revert speculative unswitch when it unlocked zero hoisted loads/queries.
+                    fd.blocks = snap_blocks;
+                    bound = snap_bound;
+                    meta.type_of = snap_types;
+                    let (h, ld, q) = hoist_always_exec(&mut fd.blocks, &meta, &widths, &mut bound);
+                    fn_st.licm_hoisted += h;
+                    fn_st.licm_loads += ld;
+                    fn_st.licm_queries += q;
+                }
+            } else {
+                let (h, ld, q) = hoist_always_exec(&mut fd.blocks, &meta, &widths, &mut bound);
+                fn_st.licm_hoisted += h;
+                fn_st.licm_loads += ld;
+                fn_st.licm_queries += q;
+            }
+        } else {
+            let (h, ld, q) = hoist_always_exec(&mut fd.blocks, &meta, &widths, &mut bound);
+            fn_st.licm_hoisted += h;
+            fn_st.licm_loads += ld;
+            fn_st.licm_queries += q;
         }
-
-        let (h, ld, q) = hoist_always_exec(&mut fd.blocks, &meta, &widths, &mut bound);
-        fn_st.licm_hoisted += h;
-        fn_st.licm_loads += ld;
-        fn_st.licm_queries += q;
 
         if fn_st.any() {
             total.loops_unswitched += fn_st.loops_unswitched;
@@ -122,7 +147,7 @@ fn hoist_always_exec(
     let local_vars: HashSet<u32> = fn_vars.union(&priv_vars).copied().collect();
     let has_buf_wr = has_buffer_write(blocks, &local_vars);
 
-    let mut escaped_fn_vars: HashSet<u32> = HashSet::new();
+    let mut escaped_fn_vars: HashSet<u32> = HashSet::default();
     for b in blocks.iter() {
         for iw in &b.insts {
             let (op, o) = (iw[0] & 0xffff, &iw[1..]);
@@ -145,8 +170,8 @@ fn hoist_always_exec(
         return (0, 0, 0);
     }
     let base_peak = fn_peak_dwords(widths, blocks, &cfg);
-    let mut def_block: HashMap<u32, usize> = HashMap::new();
-    let mut def_inst: HashMap<u32, (usize, usize)> = HashMap::new();
+    let mut def_block: HashMap<u32, usize> = HashMap::default();
+    let mut def_inst: HashMap<u32, (usize, usize)> = HashMap::default();
     for (bi, b) in blocks.iter().enumerate() {
         for (ii, iw) in b.insts.iter().enumerate() {
             let (op, o) = (iw[0] & 0xffff, &iw[1..]);
@@ -166,8 +191,8 @@ fn hoist_always_exec(
         if peak_checks >= MAX_PEAK_CHECKS_PER_FN {
             break;
         }
-        let mut in_loop_defs: HashSet<u32> = HashSet::new();
-        let mut stored_in_loop: HashSet<u32> = HashSet::new();
+        let mut in_loop_defs: HashSet<u32> = HashSet::default();
+        let mut stored_in_loop: HashSet<u32> = HashSet::default();
         for &bi in &lp.body {
             for iw in &blocks[bi].insts {
                 let (op, o) = (iw[0] & 0xffff, &iw[1..]);
@@ -182,9 +207,9 @@ fn hoist_always_exec(
 
         let ae = always_exec_chain(lp, &cfg);
         let mut hoisted: Vec<(usize, usize, Vec<u32>)> = Vec::new();
-        let mut hoisted_ids: HashSet<u32> = HashSet::new();
-        let mut cloned_img_for_query: HashMap<usize, Vec<u32>> = HashMap::new();
-        let mut img_clone_map: HashMap<u32, u32> = HashMap::new();
+        let mut hoisted_ids: HashSet<u32> = HashSet::default();
+        let mut cloned_img_for_query: HashMap<usize, Vec<u32>> = HashMap::default();
+        let mut img_clone_map: HashMap<u32, u32> = HashMap::default();
         let mut lp_loads = 0usize;
         let mut lp_queries = 0usize;
 
@@ -275,7 +300,8 @@ fn hoist_always_exec(
                                 .is_some_and(|&db| cfg.iv.contains(db, lp.preheader));
                         let is_uc_ld = meta.is_uc_ptr_ty(ptr_ty) && is_inv(ptr);
                         let is_psb_ld = !has_buf_wr && meta.is_psb_ptr_ty(ptr_ty) && is_inv(ptr);
-                        if is_fn_ld || is_uc_ld || is_psb_ld {
+                        let is_sb_ld = !has_buf_wr && meta.is_sb_ptr_ty(ptr_ty) && is_inv(ptr);
+                        if is_fn_ld || is_uc_ld || is_psb_ld || is_sb_ld {
                             hoisted_ids.insert(res);
                             hoisted.push((bi, ii, iw.clone()));
                             lp_loads += 1;
@@ -284,9 +310,9 @@ fn hoist_always_exec(
                         continue;
                     }
 
-                    // Case 3: `UniformConstant` `OpAccessChain` / `OpInBoundsAccessChain`.
+                    // Case 3: `UniformConstant` / `StorageBuffer` `OpAccessChain` / `OpInBoundsAccessChain`.
                     let is_uc_ac = (op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_AC)
-                        && meta.is_uc_ptr_ty(o[0]);
+                        && (meta.is_uc_ptr_ty(o[0]) || meta.is_sb_ptr_ty(o[0]));
                     if is_uc_ac || is_pure_hoistable(op, &o[2..], meta.glsl_id) {
                         let ops = inst_value_operands(iw);
                         if ops.iter().all(|&id| is_inv(id)) {
@@ -304,7 +330,7 @@ fn hoist_always_exec(
         }
         let rem: HashSet<(usize, usize)> = hoisted.iter().map(|&(bi, ii, _)| (bi, ii)).collect();
         let touched: HashSet<usize> = rem.iter().map(|&(bi, _)| bi).collect();
-        let mut saved_blocks: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
+        let mut saved_blocks: HashMap<usize, Vec<Vec<u32>>> = HashMap::default();
         saved_blocks.insert(lp.preheader, blocks[lp.preheader].insts.clone());
         for bi in touched {
             saved_blocks.insert(bi, blocks[bi].insts.clone());
@@ -401,11 +427,11 @@ fn hoist_selective(
     def_block: &mut HashMap<u32, usize>,
     peak_checks: &mut usize,
 ) -> (usize, usize, usize) {
-    let mut def_to_hidx: HashMap<u32, usize> = HashMap::new();
+    let mut def_to_hidx: HashMap<u32, usize> = HashMap::default();
     for (idx, (_, _, iw)) in hoisted.iter().enumerate() {
         def_to_hidx.insert(iw[2], idx);
     }
-    let mut accepted: HashSet<usize> = HashSet::new();
+    let mut accepted: HashSet<usize> = HashSet::default();
     let mut total_h = 0usize;
     let mut total_l = 0usize;
     let mut total_q = 0usize;
@@ -425,7 +451,7 @@ fn hoist_selective(
             continue;
         }
         let mut need: Vec<usize> = Vec::new();
-        let mut seen: HashSet<usize> = HashSet::new();
+        let mut seen: HashSet<usize> = HashSet::default();
         let mut stack = vec![root_idx];
         while let Some(cur) = stack.pop() {
             if accepted.contains(&cur) || !seen.insert(cur) {
@@ -445,7 +471,7 @@ fn hoist_selective(
             continue;
         }
         let saved_pre = blocks[lp.preheader].insts.clone();
-        let mut saved_src: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
+        let mut saved_src: HashMap<usize, Vec<Vec<u32>>> = HashMap::default();
         let rem: HashSet<(usize, usize)> = need.iter().map(|&k| (hoisted[k].0, hoisted[k].1)).collect();
         for &k in &need {
             let bi = hoisted[k].0;

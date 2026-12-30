@@ -246,3 +246,6 @@ mod tests;
 #[cfg(test)]
 #[path = "screenprobes_slim_tests.rs"]
 mod extra_tests;
+#[cfg(test)]
+#[path = "screenprobes_slim_tests_w13.rs"]
+mod w13_tests;

@@ -17,7 +17,7 @@
 //! branch op), replaces all dominated occurrences, and commits ONLY if the function's
 //! peak live dwords do not exceed `base_peak`.
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
@@ -84,7 +84,7 @@ fn ncd(cfg: &Cfg, mut a: usize, mut b: usize) -> usize {
 }
 
 fn collect_vec_info(w: &[u32], insts: &[Inst]) -> HashMap<u32, (u32, u32)> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for &i in insts {
         if i.op == OP_TYPE_VECTOR && i.len == 4 {
             out.insert(w[i.at + 1], (w[i.at + 2], w[i.at + 3]));
@@ -103,9 +103,9 @@ pub(super) fn hoist_bracketed_psb(
     bound: &mut u32,
 ) -> usize {
     let vec_info = collect_vec_info(w, insts);
-    let mut def_block: HashMap<u32, usize> = HashMap::new();
-    let mut u2p_map: HashMap<u32, (u32, u32)> = HashMap::new(); // u2p_id -> (ptr_ty, addr_id)
-    let mut add_map: HashMap<u32, (u32, u64, u32)> = HashMap::new(); // add_id -> (base, off, off_const_id)
+    let mut def_block: HashMap<u32, usize> = HashMap::default();
+    let mut u2p_map: HashMap<u32, (u32, u32)> = HashMap::default(); // u2p_id -> (ptr_ty, addr_id)
+    let mut add_map: HashMap<u32, (u32, u64, u32)> = HashMap::default(); // add_id -> (base, off, off_const_id)
 
     for (bi, b) in blocks.iter().enumerate() {
         for iw in &b.insts {
@@ -126,8 +126,8 @@ pub(super) fn hoist_bracketed_psb(
     }
 
     // Group all non-volatile PSB (base + off) loads and record per-block loaded ranges.
-    let mut groups: HashMap<PsbKey, Vec<LoadSite>> = HashMap::new();
-    let mut blk_ranges: HashMap<(usize, u32), Vec<(u64, u64)>> = HashMap::new();
+    let mut groups: HashMap<PsbKey, Vec<LoadSite>> = HashMap::default();
+    let mut blk_ranges: HashMap<(usize, u32), Vec<(u64, u64)>> = HashMap::default();
 
     for (bi, b) in blocks.iter().enumerate() {
         if !cfg.reachable[bi] {
@@ -176,7 +176,7 @@ pub(super) fn hoist_bracketed_psb(
 
     let base_peak = fn_peak_dwords(widths, blocks, cfg);
     let mut total_elim = 0usize;
-    let mut removed_sites: HashSet<(usize, usize)> = HashSet::new();
+    let mut removed_sites: HashSet<(usize, usize)> = HashSet::default();
 
     for (key, sites) in cands {
         if sites.iter().any(|s| removed_sites.contains(&(s.bi, s.ii))) {
@@ -311,5 +311,173 @@ pub(super) fn hoist_bracketed_psb(
             b.insts.retain(|iw| (iw[0] & 0xffff) != Op::Nop as u32);
         }
     }
-    total_elim
+    total_elim + hoist_sibling_sb_loads(blocks, cfg, meta, widths, bound)
+}
+
+/// When `!has_buffer_write`, any identical non-volatile `StorageBuffer` `OpLoad` whose
+/// pointer dominates the nearest common dominator `dom` of its sites can be hoisted to
+/// `dom` (no 4 KiB bracketing needed for descriptor-bound SSBO pointers).
+fn hoist_sibling_sb_loads(
+    blocks: &mut [Block],
+    cfg: &Cfg,
+    meta: &ModMeta,
+    widths: &Widths,
+    bound: &mut u32,
+) -> usize {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct SbKey {
+        ty: u32,
+        ptr: u32,
+        tail: Vec<u32>,
+    }
+    type SbSite = (usize, usize, u32);
+    let mut def_block: HashMap<u32, usize> = HashMap::default();
+    let mut groups: HashMap<SbKey, Vec<SbSite>> = HashMap::default();
+    for (bi, b) in blocks.iter().enumerate() {
+        for iw in &b.insts {
+            let (op, o) = (iw[0] & 0xffff, &iw[1..]);
+            if o.len() >= 2 && matches!(defined_id_index(op as u16), Some(Some(1))) {
+                def_block.insert(o[1], bi);
+            }
+        }
+    }
+    for (bi, b) in blocks.iter().enumerate() {
+        if !cfg.reachable[bi] {
+            continue;
+        }
+        for (ii, iw) in b.insts.iter().enumerate() {
+            let (op, o) = (iw[0] & 0xffff, &iw[1..]);
+            if op != OP_LOAD || o.len() < 3 {
+                continue;
+            }
+            let mem_ops = if o.len() >= 4 { o[3] } else { 0 };
+            if (mem_ops & MEM_OP_BLOCKED) != 0 {
+                continue;
+            }
+            let (ty, res, ptr) = (o[0], o[1], o[2]);
+            let ptr_ty = meta.type_of.get(&ptr).copied().unwrap_or(0);
+            if !meta.is_sb_ptr_ty(ptr_ty) || meta.other_dec.contains(&res) {
+                continue;
+            }
+            groups
+                .entry(SbKey { ty, ptr, tail: o[3..].to_vec() })
+                .or_default()
+                .push((bi, ii, res));
+        }
+    }
+    let mut cands: Vec<(SbKey, Vec<SbSite>)> =
+        groups.into_iter().filter(|(_, v)| v.len() >= 2).collect();
+    cands.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.ptr.cmp(&b.0.ptr)));
+    cands.truncate(MAX_GROUPS_PER_FN);
+    let base_peak = fn_peak_dwords(widths, blocks, cfg);
+    let mut total = 0usize;
+    let mut removed: HashSet<(usize, usize)> = HashSet::default();
+    let try_sb = |dom: usize,
+                      key: &SbKey,
+                      sites: &[(usize, usize, u32)],
+                      blocks: &mut [Block],
+                      removed: &mut HashSet<(usize, usize)>,
+                      bound: &mut u32|
+     -> usize {
+        if sites.len() < 2 || !cfg.reachable[dom] || sites.iter().any(|&(bi, _, _)| bi == dom) {
+            return 0;
+        }
+        if sites.iter().any(|&(bi, ii, _)| removed.contains(&(bi, ii))) {
+            return 0;
+        }
+        if let Some(&pdb) = def_block.get(&key.ptr)
+            && !cfg.iv.contains(pdb, dom)
+        {
+            return 0;
+        }
+        let saved_dom = blocks[dom].insts.clone();
+        let saved_bound = *bound;
+        let new_ld = *bound;
+        *bound += 1;
+        let mut ld_iw =
+            vec![(((4 + key.tail.len()) as u32) << 16) | OP_LOAD, key.ty, new_ld, key.ptr];
+        ld_iw.extend_from_slice(&key.tail);
+        let insert_at = blocks[dom]
+            .insts
+            .iter()
+            .position(|iw| matches!(iw[0] & 0xffff, OP_SELECTION_MERGE | OP_LOOP_MERGE))
+            .unwrap_or_else(|| blocks[dom].insts.len().saturating_sub(1));
+        blocks[dom].insts.insert(insert_at, ld_iw);
+
+        let mut saved_rw: Vec<(usize, usize, Vec<u32>)> = Vec::new();
+        let alias: HashMap<u32, u32> = sites.iter().map(|&(_, _, r)| (r, new_ld)).collect();
+        for &(bi, ii, _) in sites {
+            saved_rw.push((bi, ii, blocks[bi].insts[ii].clone()));
+            blocks[bi].insts[ii] = vec![(1 << 16) | (Op::Nop as u32)];
+        }
+        for (bi, b) in blocks.iter_mut().enumerate() {
+            for (ii, iw) in b.insts.iter_mut().enumerate() {
+                let op = iw[0] & 0xffff;
+                let before = iw.clone();
+                rewrite_values(op, &mut iw[1..], |id| alias.get(&id).copied().unwrap_or(id));
+                if *iw != before {
+                    saved_rw.push((bi, ii, before));
+                }
+            }
+        }
+        if fn_peak_dwords(widths, blocks, cfg) <= base_peak {
+            for &(bi, ii, _) in sites {
+                removed.insert((bi, ii));
+            }
+            sites.len() - 1
+        } else {
+            for (bi, ii, old) in saved_rw.into_iter().rev() {
+                blocks[bi].insts[ii] = old;
+            }
+            blocks[dom].insts = saved_dom;
+            *bound = saved_bound;
+            0
+        }
+    };
+    for (key, sites) in cands {
+        let mut dom = sites[0].0;
+        for &(bi, _, _) in &sites[1..] {
+            dom = ncd(cfg, dom, bi);
+        }
+        let el = try_sb(dom, &key, &sites, blocks, &mut removed, bound);
+        if el > 0 {
+            total += el;
+            continue;
+        }
+        // Fallback: hoist within each direct dominator-child subtree of `dom`.
+        if sites.len() < 4 {
+            continue;
+        }
+        let mut by_child: HashMap<usize, Vec<(usize, usize, u32)>> = HashMap::default();
+        for &s in &sites {
+            if s.0 == dom {
+                continue;
+            }
+            let mut cur = s.0;
+            while cur != 0 && cfg.idom[cur] != dom && cfg.idom[cur] != cur && cfg.idom[cur] != usize::MAX {
+                cur = cfg.idom[cur];
+            }
+            if cfg.idom[cur] == dom {
+                by_child.entry(cur).or_default().push(s);
+            }
+        }
+        for (_, sub) in by_child {
+            if sub.len() < 2 {
+                continue;
+            }
+            let mut sd = sub[0].0;
+            for &(bi, _, _) in &sub[1..] {
+                sd = ncd(cfg, sd, bi);
+            }
+            if sd != dom {
+                total += try_sb(sd, &key, &sub, blocks, &mut removed, bound);
+            }
+        }
+    }
+    if total > 0 {
+        for b in blocks.iter_mut() {
+            b.insts.retain(|iw| (iw[0] & 0xffff) != Op::Nop as u32);
+        }
+    }
+    total
 }

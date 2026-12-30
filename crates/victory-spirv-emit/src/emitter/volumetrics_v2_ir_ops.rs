@@ -1,7 +1,8 @@
 //! CFG, dominator, loop discovery, and instruction-purity helpers for
 //! [`super::super::volumetrics_v2`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
@@ -92,8 +93,8 @@ pub(in super::super) fn collect_local_vars(
     blocks: &[Block],
     meta: &ModMeta,
 ) -> (HashSet<u32>, HashSet<u32>) {
-    let mut fn_vars = HashSet::new();
-    let mut priv_vars = HashSet::new();
+    let mut fn_vars = HashSet::default();
+    let mut priv_vars = HashSet::default();
     for b in blocks {
         for iw in &b.insts {
             let (op, o) = (iw[0] & 0xffff, &iw[1..]);
@@ -258,7 +259,7 @@ pub(in super::super) fn find_loops(blocks: &[Block], cfg: &Cfg) -> Vec<LoopInfo>
             continue;
         };
         let Some(&merge) = cfg.label_to_idx.get(&lm[1]) else { continue };
-        let mut body = HashSet::new();
+        let mut body = HashSet::default();
         let mut q = VecDeque::new();
         body.insert(hi);
         q.push_back(hi);

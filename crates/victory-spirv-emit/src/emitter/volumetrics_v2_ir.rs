@@ -1,6 +1,6 @@
 //! Shared IR, metadata, and module-rebuild helpers for [`super::volumetrics_v2`].
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::enums::{Decoration, StorageClass};
 use victory_spirv::ops::Op;
@@ -100,6 +100,7 @@ pub(super) struct ModMeta {
     pub(super) int_const_by_val: HashMap<(u32, u64), u32>,
     pub(super) const_f32: HashMap<u32, u32>,
     pub(super) psb_ptr_tys: HashSet<u32>,
+    pub(super) sb_ptr_tys: HashSet<u32>,
     pub(super) uc_ptr_tys: HashSet<u32>,
     pub(super) fn_ptr_tys: HashSet<u32>,
     pub(super) priv_ptr_tys: HashSet<u32>,
@@ -143,6 +144,8 @@ impl ModMeta {
                     let sc = o[1];
                     if sc == StorageClass::PhysicalStorageBuffer as u32 {
                         m.psb_ptr_tys.insert(o[0]);
+                    } else if sc == StorageClass::StorageBuffer as u32 {
+                        m.sb_ptr_tys.insert(o[0]);
                     } else if sc == StorageClass::UniformConstant as u32 {
                         m.uc_ptr_tys.insert(o[0]);
                     } else if sc == StorageClass::Function as u32 {
@@ -242,6 +245,10 @@ impl ModMeta {
         self.psb_ptr_tys.contains(&ty)
     }
 
+    pub(super) fn is_sb_ptr_ty(&self, ty: u32) -> bool {
+        self.sb_ptr_tys.contains(&ty)
+    }
+
     pub(super) fn is_uc_ptr_ty(&self, ty: u32) -> bool {
         self.uc_ptr_tys.contains(&ty)
     }
@@ -322,7 +329,7 @@ pub(super) fn rebuild_module(
         .map(|(&(fs, fe), words)| (fs, (fe, words.as_slice())))
         .collect();
     let live_defs: Option<HashSet<u32>> = (!by_start.is_empty()).then(|| {
-        let mut defs = HashSet::with_capacity(insts.len());
+        let mut defs = HashSet::with_capacity_and_hasher(insts.len(), Default::default());
         let mut idx = 0usize;
         while idx < insts.len() {
             if let Some(&(fend, words)) = by_start.get(&idx) {
@@ -395,7 +402,7 @@ pub(super) fn rebuild_module(
 /// is no longer defined in the module.
 pub(super) fn prune_dangling_decorations(bytes: &[u8]) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
-    let mut defs = HashSet::with_capacity(insts.len());
+    let mut defs = HashSet::with_capacity_and_hasher(insts.len(), Default::default());
     let mut has_nc = false;
     for &i in &insts {
         if i.op == OP_DECORATE && i.len >= 3 && w[i.at + 2] == Decoration::NoContraction as u32 {

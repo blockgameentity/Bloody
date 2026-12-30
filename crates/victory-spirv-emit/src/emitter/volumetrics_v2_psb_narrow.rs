@@ -29,7 +29,7 @@
 //!   constant).
 //! - Always respects `meta.other_dec` (never drops a decorated load result).
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::enums::StorageClass;
 use victory_spirv::ops::Op;
@@ -77,8 +77,8 @@ fn scan_types(
     first_fn: usize,
     meta: &ModMeta,
 ) -> (HashMap<u32, (u32, u32)>, HashMap<u32, u32>) {
-    let mut vec_info = HashMap::new();
-    let mut psb_scalar_ptr: HashMap<u32, u32> = HashMap::new();
+    let mut vec_info = HashMap::default();
+    let mut psb_scalar_ptr: HashMap<u32, u32> = HashMap::default();
     for &i in insts.iter().take(first_fn) {
         if i.op == OP_TYPE_VECTOR && i.len == 4 {
             let (vty, ety, cnt) = (w[i.at + 1], w[i.at + 2], w[i.at + 3]);
@@ -114,7 +114,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, NarrowStats)> {
     let funcs = find_functions(&insts);
     let mut bound = w[3];
     let mut new_consts: Vec<Vec<u32>> = Vec::new();
-    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
+    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::default();
     let mut total = NarrowStats::default();
 
     for &(fstart, fend) in &funcs {
@@ -123,8 +123,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, NarrowStats)> {
         };
 
         // Map `u2p_id -> addr_id` and `iadd_id -> (base, off_u64)`.
-        let mut u2p_addr: HashMap<u32, u32> = HashMap::new();
-        let mut add_off: HashMap<u32, (u32, u64)> = HashMap::new();
+        let mut u2p_addr: HashMap<u32, u32> = HashMap::default();
+        let mut add_off: HashMap<u32, (u32, u64)> = HashMap::default();
         struct VecLoadInfo {
             bi: usize,
             ii: usize,
@@ -134,7 +134,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, NarrowStats)> {
             mem_ops: u32,
             align: u32,
         }
-        let mut load_info: HashMap<u32, VecLoadInfo> = HashMap::new();
+        let mut load_info: HashMap<u32, VecLoadInfo> = HashMap::default();
         for (bi, b) in fd.blocks.iter().enumerate() {
             for (ii, iw) in b.insts.iter().enumerate() {
                 let op = iw[0] & 0xffff;
@@ -174,8 +174,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, NarrowStats)> {
             One(u32),
             Bad,
         }
-        let mut use_state: HashMap<u32, UseState> = HashMap::new();
-        let mut extract_ids: HashMap<u32, Vec<(usize, usize, u32)>> = HashMap::new();
+        let mut use_state: HashMap<u32, UseState> = HashMap::default();
+        let mut extract_ids: HashMap<u32, Vec<(usize, usize, u32)>> = HashMap::default();
 
         for (bi, b) in fd.blocks.iter().enumerate() {
             for (ii, iw) in b.insts.iter().enumerate() {
@@ -258,10 +258,10 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, NarrowStats)> {
         }
         plan.sort_by_key(|p| (p.info.bi, p.info.ii));
 
-        let mut alias: HashMap<u32, u32> = HashMap::new();
-        let mut remove: HashSet<(usize, usize)> = HashSet::new();
+        let mut alias: HashMap<u32, u32> = HashMap::default();
+        let mut remove: HashSet<(usize, usize)> = HashSet::default();
         // Per `(bi, ii)` replacement sequence (may prepend OpIAdd + OpConvertUToPtr).
-        let mut replacements: HashMap<(usize, usize), Vec<Vec<u32>>> = HashMap::new();
+        let mut replacements: HashMap<(usize, usize), Vec<Vec<u32>>> = HashMap::default();
         let mut fn_narrowed = 0usize;
         let mut fn_saved = 0usize;
 

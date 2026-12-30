@@ -21,14 +21,15 @@ use super::super::guard_spv::{OP_LOOP_MERGE, OP_SELECTION_MERGE, to_words};
 use super::super::hoist_gate::{Gate, Widths};
 use super::super::late_gvn::is_literal_tail;
 use super::ir::{
-    FnBlocks, ModInfo, OP_BAND, OP_BITCAST, OP_BOR, OP_BXOR, OP_COMPOSITE_CONSTRUCT,
-    OP_CONVERT_UTOPTR, OP_EXT_COS, OP_EXT_EXP2, OP_EXT_FABS, OP_EXT_FIND_ILSB, OP_EXT_FLOOR,
-    OP_EXT_FMA, OP_EXT_FMAX, OP_EXT_FMIN, OP_EXT_FRACT, OP_EXT_INST, OP_EXT_INVERSE_SQRT,
-    OP_EXT_LOG2, OP_EXT_NMAX, OP_EXT_NMIN, OP_EXT_PACK_HALF, OP_EXT_ROUND_EVEN, OP_EXT_SIN,
-    OP_EXT_SMAX, OP_EXT_SMIN, OP_EXT_SQRT, OP_EXT_TRUNC, OP_EXT_UMAX, OP_EXT_UMIN,
-    OP_EXT_UNPACK_HALF, OP_FADD, OP_FMUL, OP_FNEGATE, OP_FSUB, OP_IADD, OP_IEQUAL, OP_IMUL,
-    OP_INOTEQUAL, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_LSHR, OP_NOT, OP_PHI,
-    OP_SELECT, OP_SHL, OP_UMUL_EXTENDED, inst_def, inst_op, remap_value_ids,
+    FnBlocks, ModInfo, OP_ACCESS_CHAIN, OP_ASHR, OP_BAND, OP_BITCAST, OP_BOR, OP_BXOR,
+    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_UTOPTR, OP_EXT_COS, OP_EXT_EXP2,
+    OP_EXT_FABS, OP_EXT_FIND_ILSB, OP_EXT_FLOOR, OP_EXT_FMA, OP_EXT_FMAX, OP_EXT_FMIN,
+    OP_EXT_FRACT, OP_EXT_INST, OP_EXT_INVERSE_SQRT, OP_EXT_LOG2, OP_EXT_NMAX, OP_EXT_NMIN,
+    OP_EXT_PACK_HALF, OP_EXT_ROUND_EVEN, OP_EXT_SIN, OP_EXT_SMAX, OP_EXT_SMIN, OP_EXT_SQRT,
+    OP_EXT_TRUNC, OP_EXT_UMAX, OP_EXT_UMIN, OP_EXT_UNPACK_HALF, OP_FADD, OP_FMUL, OP_FNEGATE,
+    OP_FSUB, OP_IADD, OP_IEQUAL, OP_IMUL, OP_INOTEQUAL, OP_IN_BOUNDS_AC, OP_ISUB, OP_LOGICAL_AND,
+    OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_LSHR, OP_NOT, OP_PHI, OP_SELECT, OP_SHL, OP_UMUL_EXTENDED,
+    collect_fn_vars, inst_def, inst_op, remap_value_ids,
 };
 
 const MIN_SITES: usize = 2;
@@ -43,7 +44,7 @@ struct ExprKey {
     args: Vec<u32>,
 }
 
-fn is_sibling_hoistable(op: u32, iw: &[u32], info: &ModInfo) -> bool {
+fn is_sibling_hoistable(op: u32, iw: &[u32], info: &ModInfo, fn_vars: &HashSet<u32>) -> bool {
     if op == OP_EXT_INST {
         return info.glsl_ext.is_some()
             && iw.len() >= 5
@@ -75,6 +76,9 @@ fn is_sibling_hoistable(op: u32, iw: &[u32], info: &ModInfo) -> bool {
                     | OP_EXT_COS
             );
     }
+    if op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_AC {
+        return iw.len() >= 4 && !fn_vars.contains(&iw[3]);
+    }
     op == OP_IADD
         || op == OP_ISUB
         || op == OP_IMUL
@@ -88,6 +92,7 @@ fn is_sibling_hoistable(op: u32, iw: &[u32], info: &ModInfo) -> bool {
         || op == OP_LOGICAL_OR
         || op == OP_SHL
         || op == OP_LSHR
+        || op == OP_ASHR
         || op == OP_IEQUAL
         || op == OP_INOTEQUAL
         || op == OP_BITCAST
@@ -96,7 +101,9 @@ fn is_sibling_hoistable(op: u32, iw: &[u32], info: &ModInfo) -> bool {
         || op == OP_FADD
         || op == OP_FSUB
         || op == OP_FMUL
+        || op == Op::FDiv as u32
         || op == OP_COMPOSITE_CONSTRUCT
+        || op == OP_COMPOSITE_EXTRACT
         || op == OP_CONVERT_UTOPTR
         || op == Op::UConvert as u32
         || op == Op::SConvert as u32
@@ -110,6 +117,22 @@ fn is_sibling_hoistable(op: u32, iw: &[u32], info: &ModInfo) -> bool {
         || op == Op::ULessThanEqual as u32
         || op == Op::UGreaterThan as u32
         || op == Op::UGreaterThanEqual as u32
+        || op == Op::SLessThan as u32
+        || op == Op::SLessThanEqual as u32
+        || op == Op::SGreaterThan as u32
+        || op == Op::SGreaterThanEqual as u32
+        || op == Op::FOrdEqual as u32
+        || op == Op::FOrdNotEqual as u32
+        || op == Op::FOrdLessThan as u32
+        || op == Op::FOrdLessThanEqual as u32
+        || op == Op::FOrdGreaterThan as u32
+        || op == Op::FOrdGreaterThanEqual as u32
+        || op == Op::FUnordEqual as u32
+        || op == Op::FUnordNotEqual as u32
+        || op == Op::FUnordLessThan as u32
+        || op == Op::FUnordLessThanEqual as u32
+        || op == Op::FUnordGreaterThan as u32
+        || op == Op::FUnordGreaterThanEqual as u32
 }
 
 fn is_comm(op: u32, iw: &[u32], info: &ModInfo) -> bool {
@@ -123,7 +146,12 @@ fn is_comm(op: u32, iw: &[u32], info: &ModInfo) -> bool {
                     | OP_EXT_UMIN | OP_EXT_UMAX
             )
         }
-        _ => false,
+        _ => {
+            op == Op::FOrdEqual as u32
+                || op == Op::FOrdNotEqual as u32
+                || op == Op::FUnordEqual as u32
+                || op == Op::FUnordNotEqual as u32
+        }
     }
 }
 
@@ -197,6 +225,7 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
     let preds = FnBlocks::preds(&succs);
     let (idom, _) = fb.idom(&succs);
     let depth = dom_depths(&idom);
+    let fn_vars = collect_fn_vars(fb);
 
     // Map each defined ID -> defining block index.
     let mut def_blk: HashMap<u32, usize> = HashMap::default();
@@ -226,7 +255,7 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
         }
         for (ii, iw) in body.iter().enumerate() {
             let op = inst_op(iw);
-            if op == OP_PHI || !is_sibling_hoistable(op, iw, info) {
+            if op == OP_PHI || !is_sibling_hoistable(op, iw, info, &fn_vars) {
                 continue;
             }
             let Some(def) = inst_def(iw) else { continue };
@@ -242,6 +271,9 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
                     args.push(id);
                     val_args.push(id);
                 }
+            } else if op == OP_COMPOSITE_EXTRACT {
+                args.extend_from_slice(&iw[3..]);
+                val_args.push(iw[3]);
             } else {
                 for (p, &id) in iw[3..].iter().enumerate() {
                     args.push(id);
@@ -273,21 +305,60 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
         }
     }
 
-    let mut cands: Vec<(usize, Vec<Site>)> = groups
-        .into_values()
-        .filter(|sites| sites.len() >= MIN_SITES)
-        .filter_map(|sites| {
-            let mut home = sites[0].bi;
-            for s in &sites[1..] {
-                home = common_dom(&idom, &depth, home, s.bi)?;
-            }
-            // All value operands must be defined strictly dominating `home`.
-            let op_ok = sites[0].args.iter().all(|id| {
+    let mut cands: Vec<(usize, Vec<Site>)> = Vec::new();
+    for sites in groups.into_values() {
+        if sites.len() < MIN_SITES {
+            continue;
+        }
+        // Only require operands to dominate the chosen `home`.
+        let ops_dom = |home: usize, s: &Site| {
+            s.args.iter().all(|id| {
                 def_blk.get(id).is_none_or(|&db| FnBlocks::dominates(&idom, db, home))
-            });
-            op_ok.then_some((home, sites))
-        })
-        .collect();
+            })
+        };
+        let mut home = sites[0].bi;
+        let mut ok = true;
+        for s in &sites[1..] {
+            match common_dom(&idom, &depth, home, s.bi) {
+                Some(h) => home = h,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && ops_dom(home, &sites[0]) {
+            cands.push((home, sites));
+            continue;
+        }
+        // Fallback: cluster sites that share a closer valid common dominator (e.g. per-loop
+        // or per-switch-arm clusters whose global LCA doesn't dominate an operand or sits
+        // above a peak block).
+        let mut by_idom: HashMap<usize, Vec<Site>> = HashMap::default();
+        for s in sites {
+            let p = if s.bi == 0 { 0 } else { idom[s.bi] };
+            by_idom.entry(p).or_default().push(s);
+        }
+        for (_, sub) in by_idom {
+            if sub.len() < MIN_SITES {
+                continue;
+            }
+            let mut sh = sub[0].bi;
+            let mut sok = true;
+            for s in &sub[1..] {
+                match common_dom(&idom, &depth, sh, s.bi) {
+                    Some(h) => sh = h,
+                    None => {
+                        sok = false;
+                        break;
+                    }
+                }
+            }
+            if sok && ops_dom(sh, &sub[0]) {
+                cands.push((sh, sub));
+            }
+        }
+    }
     // Largest groups first so we get maximum op reduction within the peak budget.
     cands.sort_by_key(|(_, sites)| std::cmp::Reverse(sites.len()));
 
@@ -306,19 +377,25 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
     let mut hoisted_groups = 0usize;
     let mut eliminated = 0usize;
 
-    for (home, sites) in cands {
-        if hoisted_groups >= MAX_HOISTS_PER_PASS {
-            break;
+    let try_hoist = |home: usize,
+                     sites: &[Site],
+                     info: &mut ModInfo,
+                     gate: &mut Gate,
+                     alias: &mut HashMap<u32, u32>,
+                     insert_at_end: &mut HashMap<usize, Vec<Vec<u32>>>,
+                     removed: &mut HashSet<(usize, usize)>,
+                     removed_defs: &mut HashSet<u32>,
+                     hoisted_refs: &mut HashSet<u32>|
+     -> usize {
+        if sites.len() < MIN_SITES {
+            return 0;
         }
-        // Defer candidates whose operand was already removed in this batch; next pass picks them up.
         if sites[0].args.iter().any(|id| removed_defs.contains(id)) {
-            continue;
+            return 0;
         }
-        // Also defer if removing any site would delete an ID referenced by an already-queued hoist.
-        if sites.iter().any(|s| hoisted_refs.contains(&s.def)) {
-            continue;
+        if sites.iter().any(|s| hoisted_refs.contains(&s.def) || removed.contains(&(s.bi, s.ii))) {
+            return 0;
         }
-        // Reuse an existing copy already in `home`, if any.
         let keep_site = sites.iter().find(|s| s.bi == home);
         let list: Vec<(usize, usize, u32)> = sites
             .iter()
@@ -326,11 +403,11 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
             .map(|s| (s.bi, s.ii, s.def))
             .collect();
         if list.is_empty() {
-            continue;
+            return 0;
         }
         let keep_id = keep_site.map(|k| k.def);
         if !gate.admit(home, keep_id, &list, &sites[0].args) {
-            continue;
+            return 0;
         }
         let target_id = if let Some(kid) = keep_id {
             kid
@@ -343,16 +420,96 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
             insert_at_end.entry(home).or_default().push(new_iw);
             nid
         };
+        let mut el = 0usize;
         for &(bi, ii, def) in &list {
             if def != target_id {
                 alias.insert(def, target_id);
                 removed.insert((bi, ii));
                 removed_defs.insert(def);
                 info.drop_decos.insert(def);
-                eliminated += 1;
+                el += 1;
             }
         }
-        hoisted_groups += 1;
+        el
+    };
+
+    for (home, sites) in cands {
+        if hoisted_groups >= MAX_HOISTS_PER_PASS {
+            break;
+        }
+        let el = try_hoist(
+            home,
+            &sites,
+            info,
+            &mut gate,
+            &mut alias,
+            &mut insert_at_end,
+            &mut removed,
+            &mut removed_defs,
+            &mut hoisted_refs,
+        );
+        if el > 0 {
+            eliminated += el;
+            hoisted_groups += 1;
+            continue;
+        }
+        // Global LCA was rejected by the peak gate: try direct dominator-child subtrees
+        // (e.g. each unswitched loop independently) with >= MIN_SITES sites.
+        if sites.len() < 4 || depth[home] >= idom.len() {
+            continue;
+        }
+        let h_depth = depth[home];
+        let mut by_child: HashMap<usize, Vec<&Site>> = HashMap::default();
+        for s in &sites {
+            if s.bi == home {
+                continue;
+            }
+            let mut cur = s.bi;
+            while depth[cur] > h_depth + 1 && idom[cur] != cur && idom[cur] != usize::MAX {
+                cur = idom[cur];
+            }
+            if idom[cur] == home {
+                by_child.entry(cur).or_default().push(s);
+            }
+        }
+        for (_, sub_refs) in by_child {
+            if hoisted_groups >= MAX_HOISTS_PER_PASS || sub_refs.len() < MIN_SITES {
+                continue;
+            }
+            let mut sh = sub_refs[0].bi;
+            let mut sok = true;
+            for s in &sub_refs[1..] {
+                match common_dom(&idom, &depth, sh, s.bi) {
+                    Some(h) => sh = h,
+                    None => {
+                        sok = false;
+                        break;
+                    }
+                }
+            }
+            if !sok || sh == home {
+                continue;
+            }
+            let sub: Vec<Site> = sub_refs
+                .into_iter()
+                .map(|s| Site { bi: s.bi, ii: s.ii, def: s.def, iw: s.iw.clone(), args: s.args.clone() })
+                .collect();
+            let sub_el = try_hoist(
+                sh,
+                &sub,
+                info,
+                &mut gate,
+                &mut alias,
+                &mut insert_at_end,
+                &mut removed,
+                &mut removed_defs,
+                &mut hoisted_refs,
+            );
+            if sub_el > 0 {
+                eliminated += sub_el;
+                hoisted_groups += 1;
+            }
+        }
     }
 
     if eliminated == 0 {

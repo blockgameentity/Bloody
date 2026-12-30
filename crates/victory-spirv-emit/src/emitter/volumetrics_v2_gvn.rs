@@ -11,7 +11,8 @@
 //! - Keeps `OpImage` / `OpSampledImage` CSE strictly same-block to satisfy Vulkan
 //!   standalone SPIR-V validation rules.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::opt::defined_id_index;
 
@@ -112,7 +113,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, GvnStats)> {
     }
     let widths = Widths::of(&w, &insts);
     let funcs = find_functions(&insts);
-    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
+    let mut fn_out: HashMap<(usize, usize), Vec<u32>> = HashMap::default();
     let mut total = GvnStats::default();
 
     let mut bound = w[3];
@@ -124,7 +125,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, GvnStats)> {
         let local_vars: HashSet<u32> = fn_vars.union(&priv_vars).copied().collect();
 
         // Map `OpConvertUToPtr` result IDs to their integer address operand.
-        let mut u2p_addr: HashMap<u32, u32> = HashMap::new();
+        let mut u2p_addr: HashMap<u32, u32> = HashMap::default();
         for b in &fd.blocks {
             for iw in &b.insts {
                 if (iw[0] & 0xffff) == OP_CONVERT_UTOPTR && iw.len() == 4 {
@@ -142,11 +143,11 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, GvnStats)> {
             .collect();
         let mut gate = Gate::new(&widths, &view, cfg.preds.clone(), None);
 
-        let mut pure_tbl: HashMap<PureKey, (u32, usize, usize, bool)> = HashMap::new();
-        let mut uc_tbl: HashMap<LoadKey, (u32, usize, usize)> = HashMap::new();
-        let mut psb_tbl: HashMap<LoadKey, (u32, usize, usize)> = HashMap::new();
-        let mut alias: HashMap<u32, u32> = HashMap::new();
-        let mut remove: HashSet<(usize, usize)> = HashSet::new();
+        let mut pure_tbl: HashMap<PureKey, (u32, usize, usize, bool)> = HashMap::default();
+        let mut uc_tbl: HashMap<LoadKey, (u32, usize, usize)> = HashMap::default();
+        let mut psb_tbl: HashMap<LoadKey, (u32, usize, usize)> = HashMap::default();
+        let mut alias: HashMap<u32, u32> = HashMap::default();
+        let mut remove: HashSet<(usize, usize)> = HashSet::default();
         let mut fn_st = GvnStats::default();
 
         type Undo = (
@@ -180,8 +181,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, GvnStats)> {
             let mut pure_added = Vec::new();
             let mut uc_added = Vec::new();
             let mut psb_added = Vec::new();
-            let mut local_psb: HashMap<LoadKey, (u32, usize, usize)> = HashMap::new();
-            let mut local_img: HashMap<PureKey, u32> = HashMap::new();
+            let mut local_psb: HashMap<LoadKey, (u32, usize, usize)> = HashMap::default();
+            let mut local_img: HashMap<PureKey, u32> = HashMap::default();
             let mut cleared_in_blk = false;
 
             for (ii, iw) in fd.blocks[bi].insts.iter().enumerate() {
@@ -232,11 +233,15 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, GvnStats)> {
                         continue;
                     }
 
-                    if meta.is_psb_ptr_ty(ptr_ty) {
-                        let canon_addr = u2p_addr
-                            .get(&raw_ptr)
-                            .or_else(|| u2p_addr.get(&ptr))
-                            .map_or(ptr, |&a| resolve(&alias, a));
+                    if meta.is_psb_ptr_ty(ptr_ty) || meta.is_sb_ptr_ty(ptr_ty) {
+                        let canon_addr = if meta.is_psb_ptr_ty(ptr_ty) {
+                            u2p_addr
+                                .get(&raw_ptr)
+                                .or_else(|| u2p_addr.get(&ptr))
+                                .map_or(ptr, |&a| resolve(&alias, a))
+                        } else {
+                            ptr
+                        };
                         let lk = LoadKey { ty, addr: canon_addr, tail: o[3..].to_vec() };
                         if let Some(&(prev, _, _)) = local_psb.get(&lk) {
                             alias.insert(res, prev);
