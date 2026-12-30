@@ -139,8 +139,9 @@ pub(crate) fn blood_detile_enabled() -> bool {
     }
 }
 
-/// Detiles one subresource into `linear`, using `victory_blood::detile_v2::detile` by default
-/// (AVX2+BMI1+BMI2 gated; `VICTORY_BLOOD_DETILE_V2=0|off|false` falls back to `detile_swizzle`;
+/// Detiles one subresource into `linear`, using `victory_blood::detile_v3::detile` by default
+/// (AVX2+BMI1+BMI2 gated; `VICTORY_BLOOD_DETILE_V3=0|off|false` falls back to `detile_v2`;
+/// `VICTORY_BLOOD_DETILE_V2=0|off|false` falls back to `detile_swizzle`;
 /// `VICTORY_BLOOD_DETILE=0` disables all Blood detile kernels) and falling back to [`victory_formats::texture::Layout::detile`].
 #[inline]
 pub(crate) fn detile_into(
@@ -153,6 +154,11 @@ pub(crate) fn detile_into(
     depth_pitch: usize,
 ) -> Result<(), victory_formats::texture::Error> {
     if blood_detile_enabled() {
+        if victory_blood::detile_v3::enabled()
+            && victory_blood::detile_v3::detile(layout, tiled, mip, slice, linear, row_pitch, depth_pitch)
+        {
+            return Ok(());
+        }
         if victory_blood::detile_v2::enabled()
             && victory_blood::detile_v2::detile(layout, tiled, mip, slice, linear, row_pitch, depth_pitch)
         {

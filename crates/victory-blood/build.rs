@@ -16,6 +16,7 @@ const KERNEL_FILES: &[&str] = &[
     "detile.blood",
     "detile_swizzle.blood",
     "detile_v2.blood",
+    "detile_v3.blood",
     "tuned.blood",
     "raw.blood",
     "win64.blood",

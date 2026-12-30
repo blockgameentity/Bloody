@@ -1,0 +1,2482 @@
+/// 100%-safe, zero-trap, zero-`ud2` AVX2 + Patch #14 `vpshufb` 256B micro-tile
+/// texture detile (`victory_blood_detile_v3`).
+///
+/// Key wins over `detile_v2.blood`:
+/// - **256B-contiguous full-tile AVX2 YMM kernels** (`u8x32` loads/stores + in-register
+///   `vperm2i128` / `vpshufb` / `vpblendd` 2D transposes, zero scalar scatters):
+///   - `kind 10` (`tile4x64_s`): 4 rows x 64B (256B) for `S`/`S_X`/`S_T` (BC1, BC3, BC7, RGBA16F, RGBA32F).
+///   - `kind 11` (`tile8x32_s`): 8 rows x 32B (256B, paired to 64B cache-line writes) for `S`/`S_X`/`S_T` (RGBA8, R16) and `D`/`D_X` (R16).
+///   - `kind 12` (`tile8x32_d4`): 8 rows x 32B (256B) for `D`/`D_X`/`D_T` (RGBA8).
+///   - `kind 13` (`tile4x64_d16`): 4 rows x 64B (256B, zero shuffles!) for `D`/`D_X`/`R_X`/`Z_X` (BC3, BC7, RGBA32F).
+///   - `kind 14` (`tile4x64_d8`): 4 rows x 64B (256B) for `D`/`D_X`/`D_T` (BC1, RGBA16F).
+///   - `kind 15` (`tile4x64_m8`): 4 rows x 64B (256B) for `R_X`/`Z_X` (BC1, RGBA16F).
+///   - `kind 16` (`tile8x32_m4`): 8 rows x 32B (256B, in-register `vpshufb` 64-bit interleave!) for `R_X`/`Z_X` (RGBA8, R32).
+///   - `kind 17` (`tile8x16_m2`): 8 rows x 16B (256B, Patch #14 `u8x32.shuffle_bytes` -> `vpshufb`!) for `R_X`/`Z_X` (R16, RG8).
+///   - `kind 18` (`tile8x16_m1`): 8 rows x 16B (128B/256B, Patch #14 `u8x32.shuffle_bytes` -> `vpshufb`!) for `Z_X` (R8).
+///   - `kind 19` (`tile8x16_d1`): 8 rows x 16B (128B/256B, in-register `vpshufb` 64-bit interleave!) for `D`/`D_X`/`D_T` (R8).
+///   - `kind 20` (`tile16x32_s1`): 16 rows x 32B (512B paired) for `S`/`S_X`/`S_T`/`R_X` (R8).
+/// - **Full fallback coverage** to `detile_v2`-equivalent band (`1..7`), single-row, and general detilers.
+/// - **100% safe**: ZERO `std.Unsafe`, ZERO `setjmp`, `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+///   `@overflow(wrap)`, explicit bounds guards on every load/store (0 `ud2`, 0 `__blood_trap*`).
+namespace kernels
+
+// ---------- AVX2 YMM in-register transpose primitives ----------
+
+/// Constant mask selecting bytes `0..16` (low 128-bit lane) from `t` and `16..32` from `f`.
+@inline(always)
+fn v3_mask_lo16() -> simd<bool, 32> {
+    std.simd.boolx32.from_array([
+        true, true, true, true, true, true, true, true,
+        true, true, true, true, true, true, true, true,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+    ])
+}
+
+/// Constant mask selecting even qwords (`0..8`, `16..24`) from `t` and odd qwords (`8..16`, `24..32`) from `f`.
+@inline(always)
+fn v3_mask_even_q() -> simd<bool, 32> {
+    std.simd.boolx32.from_array([
+        true, true, true, true, true, true, true, true,
+        false, false, false, false, false, false, false, false,
+        true, true, true, true, true, true, true, true,
+        false, false, false, false, false, false, false, false,
+    ])
+}
+
+/// Constant mask selecting even dwords (`0..4`, `8..12`, `16..20`, `24..28`).
+@inline(always)
+fn v3_mask_even_d() -> simd<bool, 32> {
+    std.simd.boolx32.from_array([
+        true, true, true, true, false, false, false, false,
+        true, true, true, true, false, false, false, false,
+        true, true, true, true, false, false, false, false,
+        true, true, true, true, false, false, false, false,
+    ])
+}
+
+/// `vpshufb` mask swapping the two 8-byte qwords inside each 128-bit lane.
+@inline(always)
+fn v3_idx_swap_q() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        8u8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+        8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+    ])
+}
+
+/// `vpshufb` mask swapping adjacent 4-byte dwords inside each 64-bit half.
+@inline(always)
+fn v3_idx_swap_d01() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        4u8, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+        4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+    ])
+}
+
+/// `vpshufb` mask de-interleaving a 4x4 Morton Z-curve `u16` tile (32B = 2 rows per 16B lane):
+/// `[r0_x01, r1_x01, r0_x23, r1_x23]` -> `[r0_x01, r0_x23, r1_x01, r1_x23]`.
+@inline(always)
+fn v3_idx_morton_b2() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0u8, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15,
+        0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15,
+    ])
+}
+
+/// `vpshufb` mask de-interleaving a 4x4 Morton Z-curve `u8` tile (16B per lane):
+/// `[r0_01, r1_01, r0_23, r1_23, r2_01, r3_01, r2_23, r3_23]`
+/// -> `[r0(4B), r1(4B), r2(4B), r3(4B)]`.
+@inline(always)
+fn v3_idx_morton_b1() -> simd<u8, 32> {
+    std.simd.u8x32.from_array([
+        0u8, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15,
+        0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15,
+    ])
+}
+
+/// `[a.lo128 | b.lo128]` (lowers to `vperm2i128 $0x20`).
+@inline(always)
+fn v3_lo128_pair(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let b_swap = std.simd.u8x32.alignr(b, b, 16)
+    std.simd.u8x32.select(v3_mask_lo16(), a, b_swap)
+}
+
+/// `[a.hi128 | b.hi128]` (lowers to `vperm2i128 $0x31`).
+@inline(always)
+fn v3_hi128_pair(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let a_swap = std.simd.u8x32.alignr(a, a, 16)
+    std.simd.u8x32.select(v3_mask_lo16(), a_swap, b)
+}
+
+/// De-interleaves two 64-bit-paired vectors `[a0, a1 | a2, a3]` and `[b0, b1 | b2, b3]`
+/// into `([a0, a2 | b0, b2], [a1, a3 | b1, b3])` using `vperm2i128` + `vpshufb` + `vpblendd`.
+@inline(always)
+fn v3_deinterleave_q64_lo(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let m0 = v3_lo128_pair(a, b)
+    let m1 = v3_hi128_pair(a, b)
+    let m1s = std.simd.u8x32.shuffle_bytes(m1, v3_idx_swap_q())
+    std.simd.u8x32.select(v3_mask_even_q(), m0, m1s)
+}
+
+@inline(always)
+fn v3_deinterleave_q64_hi(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let m0 = v3_lo128_pair(a, b)
+    let m1 = v3_hi128_pair(a, b)
+    let m0s = std.simd.u8x32.shuffle_bytes(m0, v3_idx_swap_q())
+    std.simd.u8x32.select(v3_mask_even_q(), m0s, m1)
+}
+
+/// De-interleaves 8B qwords already in `[a0, a1 | b0, b1]` and `[a2, a3 | b2, b3]` order
+/// into `([a0, a2 | b0, b2], [a1, a3 | b1, b3])` using `vpshufb` + `vpblendd`.
+@inline(always)
+fn v3_unpack_q_even(m0: simd<u8, 32>, m1: simd<u8, 32>) -> simd<u8, 32> {
+    let m1s = std.simd.u8x32.shuffle_bytes(m1, v3_idx_swap_q())
+    std.simd.u8x32.select(v3_mask_even_q(), m0, m1s)
+}
+
+@inline(always)
+fn v3_unpack_q_odd(m0: simd<u8, 32>, m1: simd<u8, 32>) -> simd<u8, 32> {
+    let m0s = std.simd.u8x32.shuffle_bytes(m0, v3_idx_swap_q())
+    std.simd.u8x32.select(v3_mask_even_q(), m0s, m1)
+}
+
+// ---------- Inline copy & nibble LUT helpers ----------
+
+@inline(always) @overflow(wrap)
+fn v3_copy_inline(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, len: u64) {
+    let sl = src.len()
+    let dl = dst.len()
+    if len == 0 || len > sl || len > dl || src_off > sl - len || dst_off > dl - len {
+        return
+    }
+    let i: u64 = 0
+    if len >= 256 {
+        let lim256 = len - 256
+        let s_lim256 = sl - 256
+        let d_lim256 = dl - 256
+        while i <= lim256 {
+            let so = src_off + i
+            let doff = dst_off + i
+            if so > s_lim256 || doff > d_lim256 { break }
+            let v0 = std.simd.u8x32.load(src, so)
+            let v1 = std.simd.u8x32.load(src, so + 32)
+            let v2 = std.simd.u8x32.load(src, so + 64)
+            let v3 = std.simd.u8x32.load(src, so + 96)
+            let v4 = std.simd.u8x32.load(src, so + 128)
+            let v5 = std.simd.u8x32.load(src, so + 160)
+            let v6 = std.simd.u8x32.load(src, so + 192)
+            let v7 = std.simd.u8x32.load(src, so + 224)
+            std.simd.u8x32.store(v0, mut dst, doff)
+            std.simd.u8x32.store(v1, mut dst, doff + 32)
+            std.simd.u8x32.store(v2, mut dst, doff + 64)
+            std.simd.u8x32.store(v3, mut dst, doff + 96)
+            std.simd.u8x32.store(v4, mut dst, doff + 128)
+            std.simd.u8x32.store(v5, mut dst, doff + 160)
+            std.simd.u8x32.store(v6, mut dst, doff + 192)
+            std.simd.u8x32.store(v7, mut dst, doff + 224)
+            i += 256
+        }
+    }
+    if len >= 32 {
+        let lim32 = len - 32
+        let s_lim32 = sl - 32
+        let d_lim32 = dl - 32
+        while i <= lim32 {
+            let so = src_off + i
+            let doff = dst_off + i
+            if so > s_lim32 || doff > d_lim32 { break }
+            std.simd.u8x32.store(std.simd.u8x32.load(src, so), mut dst, doff)
+            i += 32
+        }
+    }
+    if len >= 16 && i <= len - 16 {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so <= sl - 16 && doff <= dl - 16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(src, so), mut dst, doff)
+            i += 16
+        }
+    }
+    if len >= 8 && i <= len - 8 {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so <= sl - 8 && doff <= dl - 8 {
+            std.bytes.store_u64_le_slice(mut dst, doff, std.bytes.load_u64_le(src, so))
+            i += 8
+        }
+    }
+    if len >= 4 && i <= len - 4 {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so <= sl - 4 && doff <= dl - 4 {
+            std.bytes.store_u32_le_slice(mut dst, doff, std.bytes.load_u32_le(src, so))
+            i += 4
+        }
+    }
+    while i < len {
+        let so = src_off + i
+        let doff = dst_off + i
+        if so >= sl || doff >= dl { break }
+        dst[doff] = src[so]
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_xor_axis(masks: [u32], bits: u64, v: u32, lane: u64) -> u64 {
+    let ml = masks.len()
+    if bits > 32 || ml < bits * 3 { return 0 }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < bits {
+        let idx = i * 3 + lane
+        if idx >= ml { break }
+        let parity = v & masks[idx]
+        out |= (parity.popcount().to_u64() & 1) << i
+        i += 1
+    }
+    out
+}
+
+@inline(never) @overflow(wrap)
+fn v3_fill_nibble_lut(masks: [u32], bits: u64, lane: u64, mut luts: [u32], base: u64) {
+    let ml = masks.len()
+    let ll = luts.len()
+    if bits > 32 || ml < bits * 3 || base > ll || ll - base < 64 { return }
+    let nib: u64 = 0
+    while nib < 4 {
+        let shift = (nib * 4).to_u32()
+        let m0 = 1u32 << shift
+        let m1 = 1u32 << (shift + 1)
+        let m2 = 1u32 << (shift + 2)
+        let m3 = 1u32 << (shift + 3)
+        let b0: u32 = 0
+        let b1: u32 = 0
+        let b2: u32 = 0
+        let b3: u32 = 0
+        let b: u64 = 0
+        while b < bits {
+            let idx = b * 3 + lane
+            if idx >= ml { break }
+            let m = masks[idx]
+            let bit = 1u32 << b.to_u32()
+            if (m & m0) != 0 { b0 ^= bit }
+            if (m & m1) != 0 { b1 ^= bit }
+            if (m & m2) != 0 { b2 ^= bit }
+            if (m & m3) != 0 { b3 ^= bit }
+            b += 1
+        }
+        let off = base + nib * 16
+        if off > ll - 16 { break }
+        luts[off] = 0
+        luts[off + 1] = b0
+        luts[off + 2] = b1
+        luts[off + 3] = b1 ^ b0
+        luts[off + 4] = b2
+        luts[off + 5] = b2 ^ b0
+        luts[off + 6] = b2 ^ b1
+        luts[off + 7] = b2 ^ b1 ^ b0
+        luts[off + 8] = b3
+        luts[off + 9] = b3 ^ b0
+        luts[off + 10] = b3 ^ b1
+        luts[off + 11] = b3 ^ b1 ^ b0
+        luts[off + 12] = b3 ^ b2
+        luts[off + 13] = b3 ^ b2 ^ b0
+        luts[off + 14] = b3 ^ b2 ^ b1
+        luts[off + 15] = b3 ^ b2 ^ b1 ^ b0
+        nib += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_lut_lookup(luts: [u32], base: u64, v: u32) -> u64 {
+    let ll = luts.len()
+    if base > ll || ll - base < 64 { return 0 }
+    let n0 = (v & 15).to_u64()
+    let n1 = ((v >> 4) & 15).to_u64() + 16
+    let n2 = ((v >> 8) & 15).to_u64() + 32
+    let n3 = ((v >> 12) & 15).to_u64() + 48
+    (luts[base + n0] ^ luts[base + n1] ^ luts[base + n2] ^ luts[base + n3]).to_u64()
+}
+
+// ---------- Column table builder ----------
+
+struct V3ColInfo {
+    size: u64
+    last: u64
+    count: u64
+    furthest: u64
+    furthest_last: u64
+    tail_col: u64
+    status: u32
+}
+
+@inline(always) @overflow(wrap)
+fn v3_fill_columns_pat(g: Geometry, px: [u32], mut cols: [u32]) -> V3ColInfo {
+    let mixed = V3ColInfo { size: 0, last: 0, count: 0, furthest: 0, furthest_last: 0, tail_col: 0, status: 2 }
+    let bits = g.block_log2.to_u64()
+    let pxl = px.len()
+    let cap = cols.len()
+    let bw = g.block_w
+    if bw == 0 || pxl < bw.to_u64() { return mixed }
+    let bw_pow2 = (bw & (bw - 1)) == 0
+    let bw_shift = bw.trailing_zeros()
+    let bw_mask = bw - 1
+    let n = g.element_bytes.to_u64()
+    let bytes = g.width.to_u64() * n
+    let x0i = (if bw_pow2 { g.tail_x & bw_mask } else { g.tail_x % bw }).to_u64()
+    if x0i >= pxl { return mixed }
+    let x0b = if bw_pow2 { g.tail_x >> bw_shift } else { g.tail_x / bw }
+    let tiled = (x0b.to_u64() << bits) + px[x0i].to_u64()
+    let linear: u64 = 0
+    let count: u64 = 0
+    let size: u64 = 0
+    let last: u64 = 0
+    let furthest: u64 = 0
+    let prev_at: u64 = 0
+    let x: u32 = 1
+    while x < g.width {
+        let xs = x + g.tail_x
+        let xi = (if bw_pow2 { xs & bw_mask } else { xs % bw }).to_u64()
+        if xi >= pxl { return mixed }
+        let xb = if bw_pow2 { xs >> bw_shift } else { xs / bw }
+        let offset = (xb.to_u64() << bits) + px[xi].to_u64()
+        let at_lin = x.to_u64() * n
+        if offset != tiled + (at_lin - linear) {
+            let len = at_lin - linear
+            if tiled >= 4294967296 { return mixed }
+            if count == 0 {
+                size = len
+            } else if last != size {
+                return mixed
+            } else if prev_at > furthest {
+                furthest = prev_at
+            }
+            if count >= cap { return mixed }
+            cols[count] = tiled.to_u32()
+            prev_at = tiled
+            count += 1
+            last = len
+            tiled = offset
+            linear = at_lin
+        }
+        x += 1
+    }
+    let len = bytes - linear
+    if tiled >= 4294967296 { return mixed }
+    if count == 0 {
+        size = len
+    } else if last != size {
+        return mixed
+    } else if prev_at > furthest {
+        furthest = prev_at
+    }
+    if count >= cap { return mixed }
+    cols[count] = tiled.to_u32()
+    prev_at = tiled
+    count += 1
+    last = len
+    if count == 0 || last > size { return mixed }
+    let body = if last == size { count } else { count - 1 }
+    if body == count && prev_at > furthest {
+        furthest = prev_at
+    }
+    let fl: u64 = if body < count { prev_at } else { 0 }
+    V3ColInfo { size, last, count, furthest, furthest_last: fl, tail_col: prev_at, status: 1 }
+}
+
+@inline(never) @overflow(wrap)
+fn v3_fill_columns_xor(g: Geometry, masks: [u32], mut cols: [u32], mut luts: [u32]) -> V3ColInfo {
+    let mixed = V3ColInfo { size: 0, last: 0, count: 0, furthest: 0, furthest_last: 0, tail_col: 0, status: 2 }
+    let bw = g.block_w
+    if bw == 0 { return mixed }
+    let bw_pow2 = (bw & (bw - 1)) == 0
+    let bw_shift = bw.trailing_zeros()
+    let bits = g.block_log2.to_u64()
+    if bits > 31 || masks.len() < bits * 3 || luts.len() < 192 { return mixed }
+    v3_fill_nibble_lut(masks, bits, 0, mut luts, 0)
+    v3_fill_nibble_lut(masks, bits, 1, mut luts, 64)
+    v3_fill_nibble_lut(masks, bits, 2, mut luts, 128)
+    let n = g.element_bytes.to_u64()
+    let cap = cols.len()
+    let count: u64 = 0
+    let size: u64 = 0
+    let last: u64 = 0
+    let furthest: u64 = 0
+    let prev_at: u64 = 0
+    let run = if g.xor_run == 0 { 1u32 } else { g.xor_run }
+    let x: u32 = 0
+    while x < g.width {
+        let xs = x + g.tail_x
+        let len_el: u32 = if xs % run == 0 && x + run <= g.width { run } else { 1 }
+        let len = len_el.to_u64() * n
+        let x_xor = if xs < 65536 {
+            v3_lut_lookup(luts, 0, xs)
+        } else {
+            v3_xor_axis(masks, bits, xs, 0)
+        }
+        let xb = if bw_pow2 { xs >> bw_shift } else { xs / bw }
+        let at = (xb.to_u64() << bits) | x_xor
+        if at >= 4294967296 { return mixed }
+        if count == 0 {
+            size = len
+        } else if last != size {
+            return mixed
+        } else if prev_at > furthest {
+            furthest = prev_at
+        }
+        if count >= cap { return mixed }
+        cols[count] = at.to_u32()
+        prev_at = at
+        count += 1
+        last = len
+        x += len_el
+    }
+    if count == 0 || last > size { return mixed }
+    let body = if last == size { count } else { count - 1 }
+    if body == count && prev_at > furthest {
+        furthest = prev_at
+    }
+    let fl: u64 = if body < count { prev_at } else { 0 }
+    let tile = 1u64 << bits
+    if size > tile || last > tile { return mixed }
+    if body > 0 { furthest = furthest | (tile - size) }
+    if body < count { fl = fl | (tile - last) }
+    V3ColInfo { size, last, count, furthest, furthest_last: fl, tail_col: prev_at, status: 1 }
+}
+
+// ---------- Exact mathematical bit-mask predicate helpers ----------
+
+@inline(always) @overflow(wrap)
+fn v3_xor_bit_eq(masks: [u32], b: u64, mx: u32, my: u32, mz: u32) -> bool {
+    masks[b * 3] == mx && masks[b * 3 + 1] == my && masks[b * 3 + 2] == mz
+}
+
+@inline(always) @overflow(wrap)
+fn v3_xor_clean_outside(masks: [u32], bits: u64, b_lo: u64, b_hi: u64, cx: u32, cy: u32) -> bool {
+    let b: u64 = 0
+    while b < bits {
+        if b < b_lo || b > b_hi {
+            if (masks[b * 3] & cx) != 0 || (masks[b * 3 + 1] & cy) != 0 {
+                return false
+            }
+        }
+        b += 1
+    }
+    true
+}
+
+/// Exact 256B + fallback band detector for XOR modes.
+/// Returns:
+///   10 = tile4x64_s   (S/S_X/S_T, bpe=8,16: b4=y0, b5=y1, b6=x0', b7=x1')
+///   11 = tile8x32_s   (S/S_X/S_T bpe=2,4; D/D_X/D_T bpe=2: b4=y0, b5=y1, b6=y2, b7=x0')
+///   12 = tile8x32_d4  (D/D_X/D_T bpe=4: b4=y0, b5=y1, b6=x2, b7=y2)
+///   13 = tile4x64_d16 (D/D_X/R_X/Z_X bpe=16: b4=x0, b5=y0, b6=x1, b7=y1)
+///   14 = tile4x64_d8  (D/D_X/D_T bpe=8: b3=x0, b4=y0, b5=x1, b6=x2, b7=y1)
+///   15 = tile4x64_m8  (R_X/Z_X bpe=8: b3=x0, b4=y0, b5=x1, b6=y1, b7=x2)
+///   16 = tile8x32_m4  (R_X/Z_X bpe=4: b2=x0, b3=y0, b4=x1, b5=y1, b6=x2, b7=y2)
+///   17 = tile8x16_m2  (R_X/Z_X bpe=2: b1=x0, b2=y0, b3=x1, b4=y1, b5=x2, b6=y2, b7=x3)
+///   18 = tile8x16_m1  (Z_X bpe=1: b0=x0, b1=y0, b2=x1, b3=y1, b4=x2, b5=y2, b6=x3, b7=y3)
+///   19 = tile8x16_d1  (D/D_X/D_T bpe=1: b3=y1, b4=y0, b5=y2, b6=x3, b7=y3)
+///   20 = tile16x32_s1 (S/S_X/S_T/R_X bpe=1: b4=y0, b5=y1, b6=y2, b7=y3)
+///   1..7 = detile_v2 band fallbacks, 0 = single-row.
+@inline(never) @overflow(wrap)
+fn v3_detect_band_xor(g: Geometry, masks: [u32], csize: u64) -> u32 {
+    let bits = g.block_log2.to_u64()
+    if bits > 31 || masks.len() < bits * 3 { return 0 }
+    let bh = g.block_h
+    let bw = g.block_w
+    let bpe = g.element_bytes
+    if bits >= 8 && (bpe == 1 || bpe == 2 || bpe == 4 || bpe == 8 || bpe == 16) {
+        let el = bpe.trailing_zeros()
+        // kind 13: D/D_X/R_X/Z_X bpe=16 (4x4 blocks = 256B, zero shuffles)
+        if bpe == 16 && csize == 16 && bw >= 4 && (bw & 3) == 0 && bh >= 4 && (bh & 3) == 0 {
+            if v3_xor_bit_eq(masks, 4, 1, 0, 0) && v3_xor_bit_eq(masks, 5, 0, 1, 0)
+                && v3_xor_bit_eq(masks, 6, 2, 0, 0) && v3_xor_bit_eq(masks, 7, 0, 2, 0)
+                && v3_xor_clean_outside(masks, bits, 4, 7, 3, 3)
+            {
+                return 13
+            }
+        }
+        // kind 14 & 15: bpe=8 (8x4 blocks = 256B)
+        if bpe == 8 && csize == 8 && bw >= 8 && (bw & 7) == 0 && bh >= 4 && (bh & 3) == 0 {
+            if v3_xor_bit_eq(masks, 3, 1, 0, 0) && v3_xor_bit_eq(masks, 4, 0, 1, 0)
+                && v3_xor_bit_eq(masks, 5, 2, 0, 0) && v3_xor_bit_eq(masks, 6, 4, 0, 0)
+                && v3_xor_bit_eq(masks, 7, 0, 2, 0)
+                && v3_xor_clean_outside(masks, bits, 3, 7, 7, 3)
+            {
+                return 14
+            }
+            if v3_xor_bit_eq(masks, 3, 1, 0, 0) && v3_xor_bit_eq(masks, 4, 0, 1, 0)
+                && v3_xor_bit_eq(masks, 5, 2, 0, 0) && v3_xor_bit_eq(masks, 6, 0, 2, 0)
+                && v3_xor_bit_eq(masks, 7, 4, 0, 0)
+                && v3_xor_clean_outside(masks, bits, 3, 7, 7, 3)
+            {
+                return 15
+            }
+        }
+        // kind 16: R_X/Z_X bpe=4 (8x8 texels = 256B)
+        if bpe == 4 && csize == 4 && bw >= 8 && (bw & 7) == 0 && bh >= 8 && (bh & 7) == 0 {
+            if v3_xor_bit_eq(masks, 2, 1, 0, 0) && v3_xor_bit_eq(masks, 3, 0, 1, 0)
+                && v3_xor_bit_eq(masks, 4, 2, 0, 0) && v3_xor_bit_eq(masks, 5, 0, 2, 0)
+                && v3_xor_bit_eq(masks, 6, 4, 0, 0) && v3_xor_bit_eq(masks, 7, 0, 4, 0)
+                && v3_xor_clean_outside(masks, bits, 2, 7, 7, 7)
+            {
+                return 16
+            }
+        }
+        // kind 17: R_X/Z_X bpe=2 (16x8 texels = 256B)
+        if bpe == 2 && csize == 2 && bw >= 16 && (bw & 15) == 0 && bh >= 8 && (bh & 7) == 0 {
+            if v3_xor_bit_eq(masks, 1, 1, 0, 0) && v3_xor_bit_eq(masks, 2, 0, 1, 0)
+                && v3_xor_bit_eq(masks, 3, 2, 0, 0) && v3_xor_bit_eq(masks, 4, 0, 2, 0)
+                && v3_xor_bit_eq(masks, 5, 4, 0, 0) && v3_xor_bit_eq(masks, 6, 0, 4, 0)
+                && v3_xor_bit_eq(masks, 7, 8, 0, 0)
+                && v3_xor_clean_outside(masks, bits, 1, 7, 15, 7)
+            {
+                return 17
+            }
+        }
+        // kind 18: Z_X bpe=1 (16x16 texels = 256B)
+        if bpe == 1 && csize == 1 && bw >= 16 && (bw & 15) == 0 && bh >= 16 && (bh & 15) == 0 {
+            if v3_xor_bit_eq(masks, 0, 1, 0, 0) && v3_xor_bit_eq(masks, 1, 0, 1, 0)
+                && v3_xor_bit_eq(masks, 2, 2, 0, 0) && v3_xor_bit_eq(masks, 3, 0, 2, 0)
+                && v3_xor_bit_eq(masks, 4, 4, 0, 0) && v3_xor_bit_eq(masks, 5, 0, 4, 0)
+                && v3_xor_bit_eq(masks, 6, 8, 0, 0) && v3_xor_bit_eq(masks, 7, 0, 8, 0)
+                && v3_xor_clean_outside(masks, bits, 0, 7, 15, 15)
+            {
+                return 18
+            }
+        }
+        // kind 19: D/D_X/D_T bpe=1 (16x16 texels = 256B)
+        if bpe == 1 && csize == 8 && bw >= 16 && (bw & 15) == 0 && bh >= 16 && (bh & 15) == 0 {
+            if v3_xor_bit_eq(masks, 3, 0, 2, 0) && v3_xor_bit_eq(masks, 4, 0, 1, 0)
+                && v3_xor_bit_eq(masks, 5, 0, 4, 0) && v3_xor_bit_eq(masks, 6, 8, 0, 0)
+                && v3_xor_bit_eq(masks, 7, 0, 8, 0)
+                && v3_xor_clean_outside(masks, bits, 3, 7, 8, 15)
+            {
+                return 19
+            }
+        }
+        // kind 20: S/S_X/S_T/R_X bpe=1 (16x16 texels = 256B)
+        if bpe == 1 && csize == 16 && bh >= 16 && (bh & 15) == 0 {
+            if v3_xor_bit_eq(masks, 4, 0, 1, 0) && v3_xor_bit_eq(masks, 5, 0, 2, 0)
+                && v3_xor_bit_eq(masks, 6, 0, 4, 0) && v3_xor_bit_eq(masks, 7, 0, 8, 0)
+                && v3_xor_clean_outside(masks, bits, 4, 7, 0, 15)
+            {
+                return 20
+            }
+        }
+        // kind 10: S/S_X/S_T bpe=8,16 (4 rows x 64B = 256B)
+        if (bpe == 8 || bpe == 16) && csize == 16 && bh >= 4 && (bh & 3) == 0 {
+            let sx = 4u32 - el
+            let x0m = 1u32 << sx
+            let x1m = 2u32 << sx
+            let xmask = 3u32 << sx
+            if bw >= (4u32 << sx) && v3_xor_bit_eq(masks, 4, 0, 1, 0) && v3_xor_bit_eq(masks, 5, 0, 2, 0)
+                && v3_xor_bit_eq(masks, 6, x0m, 0, 0) && v3_xor_bit_eq(masks, 7, x1m, 0, 0)
+                && v3_xor_clean_outside(masks, bits, 4, 7, xmask, 3)
+            {
+                return 10
+            }
+        }
+        // kind 11 & 12: bpe=2,4 (8 rows x 32B = 256B)
+        if (bpe == 2 || bpe == 4) && csize == 16 && bh >= 8 && (bh & 7) == 0 {
+            let sx = 4u32 - el
+            let xm = 1u32 << sx
+            if bw >= (2u32 << sx) {
+                if v3_xor_bit_eq(masks, 4, 0, 1, 0) && v3_xor_bit_eq(masks, 5, 0, 2, 0)
+                    && v3_xor_bit_eq(masks, 6, 0, 4, 0) && v3_xor_bit_eq(masks, 7, xm, 0, 0)
+                    && v3_xor_clean_outside(masks, bits, 4, 7, xm, 7)
+                {
+                    return 11
+                }
+                if v3_xor_bit_eq(masks, 4, 0, 1, 0) && v3_xor_bit_eq(masks, 5, 0, 2, 0)
+                    && v3_xor_bit_eq(masks, 6, xm, 0, 0) && v3_xor_bit_eq(masks, 7, 0, 4, 0)
+                    && v3_xor_clean_outside(masks, bits, 4, 7, xm, 7)
+                {
+                    return 12
+                }
+            }
+        }
+    }
+    // ---- detile_v2 band fallbacks (1..7) ----
+    if csize == 16 && bits >= 6 && bh >= 4 && (bh & 3) == 0 {
+        if v3_xor_bit_eq(masks, 4, 0, 1, 0) && v3_xor_bit_eq(masks, 5, 0, 2, 0)
+            && v3_xor_clean_outside(masks, bits, 4, 5, 0, 3)
+        {
+            return 1
+        }
+    }
+    if csize == 16 && bpe == 16 && bits >= 6 && bw >= 2 && (bw & 1) == 0 && bh >= 2 && (bh & 1) == 0 {
+        if v3_xor_bit_eq(masks, 4, 1, 0, 0) && v3_xor_bit_eq(masks, 5, 0, 1, 0)
+            && v3_xor_clean_outside(masks, bits, 4, 5, 1, 1)
+        {
+            return 2
+        }
+    }
+    if csize == 16 && bits >= 5 && bh >= 2 && (bh & 1) == 0 {
+        if v3_xor_bit_eq(masks, 4, 0, 1, 0) && v3_xor_clean_outside(masks, bits, 4, 4, 0, 1) {
+            return 3
+        }
+    }
+    if csize == 8 && bits >= 5 && bh >= 4 && (bh & 3) == 0 {
+        if v3_xor_bit_eq(masks, 3, 0, 2, 0) && v3_xor_bit_eq(masks, 4, 0, 1, 0)
+            && v3_xor_clean_outside(masks, bits, 3, 4, 0, 3)
+        {
+            return 4
+        }
+    }
+    if (bpe == 1 || bpe == 2 || bpe == 4) && csize == bpe.to_u64()
+        && bw >= 4 && (bw & 3) == 0 && bh >= 4 && (bh & 3) == 0
+    {
+        let el = bpe.trailing_zeros().to_u64()
+        if bits >= el + 4
+            && v3_xor_bit_eq(masks, el, 1, 0, 0) && v3_xor_bit_eq(masks, el + 1, 0, 1, 0)
+            && v3_xor_bit_eq(masks, el + 2, 2, 0, 0) && v3_xor_bit_eq(masks, el + 3, 0, 2, 0)
+            && v3_xor_clean_outside(masks, bits, el, el + 3, 3, 3)
+        {
+            if bpe == 1 { return 5 }
+            if bpe == 2 { return 6 }
+            return 7
+        }
+    }
+    0
+}
+
+@inline(always) @overflow(wrap)
+fn v3_pat_clean_z(pz: [u32], slab: u64, mask: u32) -> bool {
+    let k: u64 = 0
+    while k < slab {
+        if (pz[k] & mask) != 0 { return false }
+        k += 1
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn v3_pat_clean_x(px: [u32], bw: u64, mask: u32) -> bool {
+    let i: u64 = 0
+    while i < bw {
+        if (px[i] & mask) != 0 { return false }
+        i += 1
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn v3_pat_y_seq4(py: [u32], bh: u64) -> bool {
+    let j: u64 = 0
+    while j < bh {
+        let want = (py[j & 0xFFFFFFFFFFFFFFFC] & 0xFFFFFFCF) | ((j & 3).to_u32() << 4)
+        if py[j] != want { return false }
+        j += 1
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn v3_pat_y_seq8(py: [u32], bh: u64) -> bool {
+    let j: u64 = 0
+    while j < bh {
+        let want = (py[j & 0xFFFFFFFFFFFFFFF8] & 0xFFFFFF8F) | ((j & 7).to_u32() << 4)
+        if py[j] != want { return false }
+        j += 1
+    }
+    true
+}
+
+@inline(always) @overflow(wrap)
+fn v3_pat_y_seq16(py: [u32], bh: u64) -> bool {
+    let j: u64 = 0
+    while j < bh {
+        let want = (py[j & 0xFFFFFFFFFFFFFFF0] & 0xFFFFFF0F) | ((j & 15).to_u32() << 4)
+        if py[j] != want { return false }
+        j += 1
+    }
+    true
+}
+
+@inline(never) @overflow(wrap)
+fn v3_detect_band_pat(g: Geometry, px: [u32], py: [u32], pz: [u32], csize: u64) -> u32 {
+    let bits = g.block_log2.to_u64()
+    let bw = g.block_w.to_u64()
+    let bh = g.block_h.to_u64()
+    let slab = g.slab.to_u64()
+    let bpe = g.element_bytes
+    if px.len() < bw || py.len() < bh || pz.len() < slab { return 0 }
+    if bits >= 8 {
+        // kind 13: D bpe=16 (4x4 blocks = 256B, zero shuffles)
+        if bpe == 16 && csize == 16 && bw >= 4 && (bw & 3) == 0 && bh >= 4 && (bh & 3) == 0
+            && v3_pat_clean_z(pz, slab, 0xF0)
+        {
+            let ok = true
+            let i: u64 = 0
+            while i < bw {
+                let x0 = (i & 1).to_u32() << 4
+                let x1 = (i & 2).to_u32() << 5
+                if px[i] != ((px[i & 0xFFFFFFFFFFFFFFFC] & 0xFFFFFF0F) | x0 | x1) { ok = false; break }
+                i += 1
+            }
+            if ok {
+                let j: u64 = 0
+                while j < bh {
+                    let y0 = (j & 1).to_u32() << 5
+                    let y1 = (j & 2).to_u32() << 6
+                    if py[j] != ((py[j & 0xFFFFFFFFFFFFFFFC] & 0xFFFFFF0F) | y0 | y1) { ok = false; break }
+                    j += 1
+                }
+            }
+            if ok { return 13 }
+        }
+        // kind 14: D bpe=8 (8x4 blocks = 256B: x0=+8, y0=+16, x1=+32, x2=+64, y1=+128)
+        if bpe == 8 && csize == 8 && bw >= 8 && (bw & 7) == 0 && bh >= 4 && (bh & 3) == 0
+            && v3_pat_clean_z(pz, slab, 0xF8)
+        {
+            let ok = true
+            let i: u64 = 0
+            while i < bw {
+                let x0 = (i & 1).to_u32() << 3
+                let x12 = (i & 6).to_u32() << 4
+                if px[i] != ((px[i & 0xFFFFFFFFFFFFFFF8] & 0xFFFFFF07) | x0 | x12) { ok = false; break }
+                i += 1
+            }
+            if ok {
+                let j: u64 = 0
+                while j < bh {
+                    let y0 = (j & 1).to_u32() << 4
+                    let y1 = (j & 2).to_u32() << 6
+                    if py[j] != ((py[j & 0xFFFFFFFFFFFFFFFC] & 0xFFFFFF07) | y0 | y1) { ok = false; break }
+                    j += 1
+                }
+            }
+            if ok { return 14 }
+        }
+        // kind 19: D bpe=1 (16x16 texels = 256B: y1=+8, y0=+16, y2=+32, x3=+64, y3=+128)
+        if bpe == 1 && csize == 8 && bw >= 16 && (bw & 15) == 0 && bh >= 16 && (bh & 15) == 0
+            && v3_pat_clean_z(pz, slab, 0xF8)
+        {
+            let ok = true
+            let i: u64 = 0
+            while i < bw {
+                let x3 = (i & 8).to_u32() << 3
+                if px[i] != ((px[i & 0xFFFFFFFFFFFFFFF7] & 0xFFFFFF07) | x3) { ok = false; break }
+                i += 1
+            }
+            if ok {
+                let j: u64 = 0
+                while j < bh {
+                    let y0 = (j & 1).to_u32() << 4
+                    let y1 = (j & 2).to_u32() << 2
+                    let y2 = (j & 4).to_u32() << 3
+                    let y3 = (j & 8).to_u32() << 4
+                    if py[j] != ((py[j & 0xFFFFFFFFFFFFFFF0] & 0xFFFFFF07) | y0 | y1 | y2 | y3) { ok = false; break }
+                    j += 1
+                }
+            }
+            if ok { return 19 }
+        }
+        // kind 20: S bpe=1 (16x16 texels = 256B)
+        if bpe == 1 && csize == 16 && bh >= 16 && (bh & 15) == 0
+            && v3_pat_clean_x(px, bw, 0xF0) && v3_pat_clean_z(pz, slab, 0xF0)
+            && v3_pat_y_seq16(py, bh)
+        {
+            return 20
+        }
+        // kind 10: S bpe=8,16 (4 rows x 64B = 256B)
+        if (bpe == 8 || bpe == 16) && csize == 16 && bh >= 4 && (bh & 3) == 0
+            && v3_pat_clean_z(pz, slab, 0xF0) && v3_pat_y_seq4(py, bh)
+        {
+            let step = (16u32 / bpe).to_u64()
+            let mask4 = step * 4 - 1
+            if bw >= step * 4 && (bw & mask4) == 0 {
+                let ok = true
+                let i: u64 = 0
+                while i < bw {
+                    let cidx = ((i / step) & 3).to_u32() << 6
+                    if px[i] != ((px[i & ~mask4] & 0xFFFFFF0F) | cidx) { ok = false; break }
+                    i += 1
+                }
+                if ok { return 10 }
+            }
+        }
+        // kind 11 & 12: bpe=2,4 (8 rows x 32B = 256B)
+        if (bpe == 2 || bpe == 4) && csize == 16 && bh >= 8 && (bh & 7) == 0
+            && v3_pat_clean_z(pz, slab, 0xF0)
+        {
+            let step = (16u32 / bpe).to_u64()
+            let mask2 = step * 2 - 1
+            if bw >= step * 2 && (bw & mask2) == 0 {
+                if v3_pat_y_seq8(py, bh) {
+                    let ok = true
+                    let i: u64 = 0
+                    while i < bw {
+                        let cidx = ((i / step) & 1).to_u32() << 7
+                        if px[i] != ((px[i & ~mask2] & 0xFFFFFF0F) | cidx) { ok = false; break }
+                        i += 1
+                    }
+                    if ok { return 11 }
+                }
+                let ok = true
+                let i: u64 = 0
+                while i < bw {
+                    let cidx = ((i / step) & 1).to_u32() << 6
+                    if px[i] != ((px[i & ~mask2] & 0xFFFFFF0F) | cidx) { ok = false; break }
+                    i += 1
+                }
+                if ok {
+                    let j: u64 = 0
+                    while j < bh {
+                        let y01 = (j & 3).to_u32() << 4
+                        let y2 = (j & 4).to_u32() << 5
+                        if py[j] != ((py[j & 0xFFFFFFFFFFFFFFF8] & 0xFFFFFF0F) | y01 | y2) { ok = false; break }
+                        j += 1
+                    }
+                }
+                if ok { return 12 }
+            }
+        }
+    }
+    // ---- detile_v2 band fallbacks (1..4) ----
+    if csize == 16 && bits >= 6 && bh >= 4 && (bh & 3) == 0
+        && v3_pat_clean_x(px, bw, 48) && v3_pat_clean_z(pz, slab, 48) && v3_pat_y_seq4(py, bh)
+    {
+        return 1
+    }
+    if csize == 16 && bpe == 16 && bits >= 6 && bw >= 2 && (bw & 1) == 0 && bh >= 2 && (bh & 1) == 0
+        && v3_pat_clean_z(pz, slab, 48)
+    {
+        let ok = true
+        let i: u64 = 0
+        while i < bw {
+            let want = (px[i & 0xFFFFFFFFFFFFFFFE] & 0xFFFFFFCF) | ((i & 1).to_u32() << 4)
+            if px[i] != want { ok = false; break }
+            i += 1
+        }
+        if ok {
+            let j: u64 = 0
+            while j < bh {
+                let want = (py[j & 0xFFFFFFFFFFFFFFFE] & 0xFFFFFFCF) | ((j & 1).to_u32() << 5)
+                if py[j] != want { ok = false; break }
+                j += 1
+            }
+        }
+        if ok { return 2 }
+    }
+    if csize == 16 && bits >= 5 && bh >= 2 && (bh & 1) == 0
+        && v3_pat_clean_x(px, bw, 16) && v3_pat_clean_z(pz, slab, 16)
+    {
+        let ok = true
+        let j: u64 = 0
+        while j < bh {
+            let want = (py[j & 0xFFFFFFFFFFFFFFFE] & 0xFFFFFFEF) | ((j & 1).to_u32() << 4)
+            if py[j] != want { ok = false; break }
+            j += 1
+        }
+        if ok { return 3 }
+    }
+    if csize == 8 && bits >= 5 && bh >= 4 && (bh & 3) == 0
+        && v3_pat_clean_x(px, bw, 24) && v3_pat_clean_z(pz, slab, 24)
+    {
+        let ok = true
+        let j: u64 = 0
+        while j < bh {
+            let y0 = (j & 1).to_u32() << 4
+            let y1 = (j & 2).to_u32() << 2
+            let want = (py[j & 0xFFFFFFFFFFFFFFFC] & 0xFFFFFFE7) | y0 | y1
+            if py[j] != want { ok = false; break }
+            j += 1
+        }
+        if ok { return 4 }
+    }
+    0
+}
+
+// ---------- 256B-contiguous AVX2 YMM micro-tile band kernels ----------
+
+/// kind 10: S/S_X/S_T (BC1, BC3, BC7, RGBA16F, RGBA32F): 4 rows x 64B per 256B block.
+/// 8x 32B loads -> 8x `vperm2i128` -> 8x 32B stores (4 full 64B cache lines in & out).
+@inline(never) @overflow(wrap)
+fn v3_tile4x64_s(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 4 || sl < 256 || n * 16 > dl { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - n * 16 { return 0 }
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 16
+        let p0 = std.simd.u8x32.load(src, a)
+        let q0 = std.simd.u8x32.load(src, a + 32)
+        let p1 = std.simd.u8x32.load(src, a + 64)
+        let q1 = std.simd.u8x32.load(src, a + 96)
+        let p2 = std.simd.u8x32.load(src, a + 128)
+        let q2 = std.simd.u8x32.load(src, a + 160)
+        let p3 = std.simd.u8x32.load(src, a + 192)
+        let q3 = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_lo128_pair(p2, p3), mut dst, row0 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p2, p3), mut dst, row1 + o + 32)
+        std.simd.u8x32.store(v3_lo128_pair(q0, q1), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q2, q3), mut dst, row2 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(q0, q1), mut dst, row3 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q2, q3), mut dst, row3 + o + 32)
+        i += 4
+    }
+    i
+}
+
+/// kind 11: S/S_X/S_T (RGBA8, R16) & D/D_X (R16): 8 rows x 32B per 256B block (`b7=x0'`).
+@inline(never) @overflow(wrap)
+fn v3_tile8x32_s(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 2 || sl < 256 || n * 16 > dl { return 0 }
+    let row4 = row0 + row_pitch * 4
+    let row7 = row0 + row_pitch * 7
+    if row7 < row0 || row7 > dl - n * 16 { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    let row5 = row4 + row_pitch
+    let row6 = row5 + row_pitch
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        let b = cols[i + 2].to_u64() ^ flip
+        if (a | b) > lim { break }
+        let o = i * 16
+        let p0 = std.simd.u8x32.load(src, a)
+        let p1 = std.simd.u8x32.load(src, a + 128)
+        let q0 = std.simd.u8x32.load(src, b)
+        let q1 = std.simd.u8x32.load(src, b + 128)
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q0, q1), mut dst, row0 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q0, q1), mut dst, row1 + o + 32)
+        let p2 = std.simd.u8x32.load(src, a + 32)
+        let p3 = std.simd.u8x32.load(src, a + 160)
+        let q2 = std.simd.u8x32.load(src, b + 32)
+        let q3 = std.simd.u8x32.load(src, b + 160)
+        std.simd.u8x32.store(v3_lo128_pair(p2, p3), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q2, q3), mut dst, row2 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p2, p3), mut dst, row3 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q2, q3), mut dst, row3 + o + 32)
+        let p4 = std.simd.u8x32.load(src, a + 64)
+        let p5 = std.simd.u8x32.load(src, a + 192)
+        let q4 = std.simd.u8x32.load(src, b + 64)
+        let q5 = std.simd.u8x32.load(src, b + 192)
+        std.simd.u8x32.store(v3_lo128_pair(p4, p5), mut dst, row4 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q4, q5), mut dst, row4 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p4, p5), mut dst, row5 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q4, q5), mut dst, row5 + o + 32)
+        let p6 = std.simd.u8x32.load(src, a + 96)
+        let p7 = std.simd.u8x32.load(src, a + 224)
+        let q6 = std.simd.u8x32.load(src, b + 96)
+        let q7 = std.simd.u8x32.load(src, b + 224)
+        std.simd.u8x32.store(v3_lo128_pair(p6, p7), mut dst, row6 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q6, q7), mut dst, row6 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p6, p7), mut dst, row7 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q6, q7), mut dst, row7 + o + 32)
+        i += 4
+    }
+    while i + 2 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 16
+        let p0 = std.simd.u8x32.load(src, a)
+        let p1 = std.simd.u8x32.load(src, a + 128)
+        let p2 = std.simd.u8x32.load(src, a + 32)
+        let p3 = std.simd.u8x32.load(src, a + 160)
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_lo128_pair(p2, p3), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p2, p3), mut dst, row3 + o)
+        let p4 = std.simd.u8x32.load(src, a + 64)
+        let p5 = std.simd.u8x32.load(src, a + 192)
+        let p6 = std.simd.u8x32.load(src, a + 96)
+        let p7 = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(v3_lo128_pair(p4, p5), mut dst, row4 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p4, p5), mut dst, row5 + o)
+        std.simd.u8x32.store(v3_lo128_pair(p6, p7), mut dst, row6 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p6, p7), mut dst, row7 + o)
+        i += 2
+    }
+    i
+}
+
+/// kind 12: D/D_X/D_T (RGBA8): 8 rows x 32B per 256B block (`b6=x2, b7=y2`).
+@inline(never) @overflow(wrap)
+fn v3_tile8x32_d4(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 2 || sl < 256 || n * 16 > dl { return 0 }
+    let row4 = row0 + row_pitch * 4
+    let row7 = row0 + row_pitch * 7
+    if row7 < row0 || row7 > dl - n * 16 { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    let row5 = row4 + row_pitch
+    let row6 = row5 + row_pitch
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        let b = cols[i + 2].to_u64() ^ flip
+        if (a | b) > lim { break }
+        let o = i * 16
+        let p0 = std.simd.u8x32.load(src, a)
+        let p1 = std.simd.u8x32.load(src, a + 64)
+        let q0 = std.simd.u8x32.load(src, b)
+        let q1 = std.simd.u8x32.load(src, b + 64)
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q0, q1), mut dst, row0 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q0, q1), mut dst, row1 + o + 32)
+        let p2 = std.simd.u8x32.load(src, a + 32)
+        let p3 = std.simd.u8x32.load(src, a + 96)
+        let q2 = std.simd.u8x32.load(src, b + 32)
+        let q3 = std.simd.u8x32.load(src, b + 96)
+        std.simd.u8x32.store(v3_lo128_pair(p2, p3), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q2, q3), mut dst, row2 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p2, p3), mut dst, row3 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q2, q3), mut dst, row3 + o + 32)
+        let p4 = std.simd.u8x32.load(src, a + 128)
+        let p5 = std.simd.u8x32.load(src, a + 192)
+        let q4 = std.simd.u8x32.load(src, b + 128)
+        let q5 = std.simd.u8x32.load(src, b + 192)
+        std.simd.u8x32.store(v3_lo128_pair(p4, p5), mut dst, row4 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q4, q5), mut dst, row4 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p4, p5), mut dst, row5 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q4, q5), mut dst, row5 + o + 32)
+        let p6 = std.simd.u8x32.load(src, a + 160)
+        let p7 = std.simd.u8x32.load(src, a + 224)
+        let q6 = std.simd.u8x32.load(src, b + 160)
+        let q7 = std.simd.u8x32.load(src, b + 224)
+        std.simd.u8x32.store(v3_lo128_pair(p6, p7), mut dst, row6 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q6, q7), mut dst, row6 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p6, p7), mut dst, row7 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q6, q7), mut dst, row7 + o + 32)
+        i += 4
+    }
+    while i + 2 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 16
+        let p0 = std.simd.u8x32.load(src, a)
+        let p1 = std.simd.u8x32.load(src, a + 64)
+        let p2 = std.simd.u8x32.load(src, a + 32)
+        let p3 = std.simd.u8x32.load(src, a + 96)
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_lo128_pair(p2, p3), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p2, p3), mut dst, row3 + o)
+        let p4 = std.simd.u8x32.load(src, a + 128)
+        let p5 = std.simd.u8x32.load(src, a + 192)
+        let p6 = std.simd.u8x32.load(src, a + 160)
+        let p7 = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(v3_lo128_pair(p4, p5), mut dst, row4 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p4, p5), mut dst, row5 + o)
+        std.simd.u8x32.store(v3_lo128_pair(p6, p7), mut dst, row6 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p6, p7), mut dst, row7 + o)
+        i += 2
+    }
+    i
+}
+
+/// kind 13: D/D_X/R_X/Z_X bpe=16 (BC3, BC7, RGBA32F): 4 rows x 64B (256B, ZERO shuffles!).
+@inline(never) @overflow(wrap)
+fn v3_tile4x64_d16(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 4 || sl < 256 || n * 16 > dl { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - n * 16 { return 0 }
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 16
+        let r0a = std.simd.u8x32.load(src, a)
+        let r1a = std.simd.u8x32.load(src, a + 32)
+        let r0b = std.simd.u8x32.load(src, a + 64)
+        let r1b = std.simd.u8x32.load(src, a + 96)
+        let r2a = std.simd.u8x32.load(src, a + 128)
+        let r3a = std.simd.u8x32.load(src, a + 160)
+        let r2b = std.simd.u8x32.load(src, a + 192)
+        let r3b = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(r0a, mut dst, row0 + o)
+        std.simd.u8x32.store(r0b, mut dst, row0 + o + 32)
+        std.simd.u8x32.store(r1a, mut dst, row1 + o)
+        std.simd.u8x32.store(r1b, mut dst, row1 + o + 32)
+        std.simd.u8x32.store(r2a, mut dst, row2 + o)
+        std.simd.u8x32.store(r2b, mut dst, row2 + o + 32)
+        std.simd.u8x32.store(r3a, mut dst, row3 + o)
+        std.simd.u8x32.store(r3b, mut dst, row3 + o + 32)
+        i += 4
+    }
+    i
+}
+
+/// kind 14: D/D_X/D_T bpe=8 (BC1, RGBA16F): 4 rows x 64B (256B, `x1=+32, x2=+64, y1=+128`).
+@inline(never) @overflow(wrap)
+fn v3_tile4x64_d8(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 8 || sl < 256 || n * 8 > dl { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - n * 8 { return 0 }
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 8
+        let p0 = std.simd.u8x32.load(src, a)
+        let p1 = std.simd.u8x32.load(src, a + 32)
+        let p2 = std.simd.u8x32.load(src, a + 64)
+        let p3 = std.simd.u8x32.load(src, a + 96)
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_lo128_pair(p2, p3), mut dst, row0 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p2, p3), mut dst, row1 + o + 32)
+        let q0 = std.simd.u8x32.load(src, a + 128)
+        let q1 = std.simd.u8x32.load(src, a + 160)
+        let q2 = std.simd.u8x32.load(src, a + 192)
+        let q3 = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(v3_lo128_pair(q0, q1), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q2, q3), mut dst, row2 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(q0, q1), mut dst, row3 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q2, q3), mut dst, row3 + o + 32)
+        i += 8
+    }
+    i
+}
+
+/// kind 15: R_X/Z_X bpe=8 (BC1, RGBA16F): 4 rows x 64B (256B, `x1=+32, y1=+64, x2=+128`).
+@inline(never) @overflow(wrap)
+fn v3_tile4x64_m8(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 8 || sl < 256 || n * 8 > dl { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - n * 8 { return 0 }
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 8
+        let p0 = std.simd.u8x32.load(src, a)
+        let p1 = std.simd.u8x32.load(src, a + 32)
+        let p2 = std.simd.u8x32.load(src, a + 128)
+        let p3 = std.simd.u8x32.load(src, a + 160)
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_lo128_pair(p2, p3), mut dst, row0 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p2, p3), mut dst, row1 + o + 32)
+        let q0 = std.simd.u8x32.load(src, a + 64)
+        let q1 = std.simd.u8x32.load(src, a + 96)
+        let q2 = std.simd.u8x32.load(src, a + 192)
+        let q3 = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(v3_lo128_pair(q0, q1), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q2, q3), mut dst, row2 + o + 32)
+        std.simd.u8x32.store(v3_hi128_pair(q0, q1), mut dst, row3 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q2, q3), mut dst, row3 + o + 32)
+        i += 8
+    }
+    i
+}
+
+/// kind 16: R_X/Z_X bpe=4 (RGBA8, R32): 8 rows x 32B per 256B block using in-register
+/// `vperm2i128` + `vpshufb` + `vpblendd` 64-bit de-interleave (ZERO scalar scatters!).
+@inline(never) @overflow(wrap)
+fn v3_tile8x32_m4(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 8 || sl < 256 || n * 4 > dl { return 0 }
+    let row4 = row0 + row_pitch * 4
+    let row7 = row0 + row_pitch * 7
+    if row7 < row0 || row7 > dl - n * 4 { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    let row5 = row4 + row_pitch
+    let row6 = row5 + row_pitch
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 4
+        let a0 = std.simd.u8x32.load(src, a)
+        let b0 = std.simd.u8x32.load(src, a + 64)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(a0, b0), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(a0, b0), mut dst, row1 + o)
+        let a1 = std.simd.u8x32.load(src, a + 32)
+        let b1 = std.simd.u8x32.load(src, a + 96)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(a1, b1), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(a1, b1), mut dst, row3 + o)
+        let a2 = std.simd.u8x32.load(src, a + 128)
+        let b2 = std.simd.u8x32.load(src, a + 192)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(a2, b2), mut dst, row4 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(a2, b2), mut dst, row5 + o)
+        let a3 = std.simd.u8x32.load(src, a + 160)
+        let b3 = std.simd.u8x32.load(src, a + 224)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(a3, b3), mut dst, row6 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(a3, b3), mut dst, row7 + o)
+        i += 8
+    }
+    i
+}
+
+/// kind 17: R_X/Z_X bpe=2 (R16, RG8): 8 rows x 32B per 256B block using Patch #14
+/// `std.simd.u8x32.shuffle_bytes` (`vpshufb`) 4x4 Morton Z-curve de-interleave!
+@inline(never) @overflow(wrap)
+fn v3_tile8x32_m2(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 16 || sl < 256 || n * 2 > dl { return 0 }
+    let row4 = row0 + row_pitch * 4
+    let row7 = row0 + row_pitch * 7
+    if row7 < row0 || row7 > dl - n * 2 { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    let row5 = row4 + row_pitch
+    let row6 = row5 + row_pitch
+    let m2 = v3_idx_morton_b2()
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 2
+        // Rows 0..3: 4x4 tiles at a+0 (c0..3), a+32 (c4..7), a+128 (c8..11), a+160 (c12..15)
+        let s0 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a), m2)
+        let s1 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 32), m2)
+        let s2 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 128), m2)
+        let s3 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 160), m2)
+        let p01_lo = v3_lo128_pair(s0, s1)
+        let p23_lo = v3_lo128_pair(s2, s3)
+        let p01_hi = v3_hi128_pair(s0, s1)
+        let p23_hi = v3_hi128_pair(s2, s3)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(p01_lo, p23_lo), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(p01_lo, p23_lo), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(p01_hi, p23_hi), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(p01_hi, p23_hi), mut dst, row3 + o)
+        // Rows 4..7: a+64, a+96, a+192, a+224
+        let t0 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 64), m2)
+        let t1 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 96), m2)
+        let t2 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 192), m2)
+        let t3 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 224), m2)
+        let q01_lo = v3_lo128_pair(t0, t1)
+        let q23_lo = v3_lo128_pair(t2, t3)
+        let q01_hi = v3_hi128_pair(t0, t1)
+        let q23_hi = v3_hi128_pair(t2, t3)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(q01_lo, q23_lo), mut dst, row4 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(q01_lo, q23_lo), mut dst, row5 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_lo(q01_hi, q23_hi), mut dst, row6 + o)
+        std.simd.u8x32.store(v3_deinterleave_q64_hi(q01_hi, q23_hi), mut dst, row7 + o)
+        i += 16
+    }
+    i
+}
+
+/// Decodes 8x16 bytes of Z_X bpe=1 (`64KB_Z_X` R8) from a 256B block (`a..a+256`) using Patch #14
+/// `std.simd.u8x32.shuffle_bytes` (`vpshufb`)!
+/// `b0=x0, b1=y0, b2=x1, b3=y1, b4=x2, b5=y2, b6=x3, b7=y3` (16x16 texels = 256B).
+@inline(never) @overflow(wrap)
+fn v3_tile8x16_m1(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 16 || sl < 256 || n > dl { return 0 }
+    let row4 = row0 + row_pitch * 4
+    let row7 = row0 + row_pitch * 7
+    if row7 < row0 || row7 > dl - n { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    let row5 = row4 + row_pitch
+    let row6 = row5 + row_pitch
+    let m1 = v3_idx_morton_b1()
+    let sw_d = v3_idx_swap_d01()
+    let ed = v3_mask_even_d()
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 32 <= n {
+        let a = cols[i].to_u64() ^ flip
+        let b = cols[i + 16].to_u64() ^ flip
+        if (a | b) > lim { break }
+        let s0 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a), m1)
+        let s1 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 64), m1)
+        let p0 = v3_lo128_pair(s0, s1)
+        let p1 = v3_hi128_pair(s0, s1)
+        let r02_a = std.simd.u8x32.select(ed, p0, std.simd.u8x32.shuffle_bytes(p1, sw_d))
+        let r13_a = std.simd.u8x32.select(ed, std.simd.u8x32.shuffle_bytes(p0, sw_d), p1)
+        let t0 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 128), m1)
+        let t1 = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a + 192), m1)
+        let q0 = v3_lo128_pair(t0, t1)
+        let q1 = v3_hi128_pair(t0, t1)
+        let r02_b = std.simd.u8x32.select(ed, q0, std.simd.u8x32.shuffle_bytes(q1, sw_d))
+        let r13_b = std.simd.u8x32.select(ed, std.simd.u8x32.shuffle_bytes(q0, sw_d), q1)
+        let r02_l = v3_lo128_pair(r02_a, r02_b)
+        let r02_h = v3_hi128_pair(r02_a, r02_b)
+        let r0_r4 = v3_unpack_q_even(r02_l, r02_h)
+        let r2_r6 = v3_unpack_q_odd(r02_l, r02_h)
+        let r13_l = v3_lo128_pair(r13_a, r13_b)
+        let r13_h = v3_hi128_pair(r13_a, r13_b)
+        let r1_r5 = v3_unpack_q_even(r13_l, r13_h)
+        let r3_r7 = v3_unpack_q_odd(r13_l, r13_h)
+        let s0b = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, b), m1)
+        let s1b = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, b + 64), m1)
+        let p0b = v3_lo128_pair(s0b, s1b)
+        let p1b = v3_hi128_pair(s0b, s1b)
+        let r02_ab = std.simd.u8x32.select(ed, p0b, std.simd.u8x32.shuffle_bytes(p1b, sw_d))
+        let r13_ab = std.simd.u8x32.select(ed, std.simd.u8x32.shuffle_bytes(p0b, sw_d), p1b)
+        let t0b = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, b + 128), m1)
+        let t1b = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, b + 192), m1)
+        let q0b = v3_lo128_pair(t0b, t1b)
+        let q1b = v3_hi128_pair(t0b, t1b)
+        let r02_bb = std.simd.u8x32.select(ed, q0b, std.simd.u8x32.shuffle_bytes(q1b, sw_d))
+        let r13_bb = std.simd.u8x32.select(ed, std.simd.u8x32.shuffle_bytes(q0b, sw_d), q1b)
+        let r02_lb = v3_lo128_pair(r02_ab, r02_bb)
+        let r02_hb = v3_hi128_pair(r02_ab, r02_bb)
+        let r0_r4b = v3_unpack_q_even(r02_lb, r02_hb)
+        let r2_r6b = v3_unpack_q_odd(r02_lb, r02_hb)
+        let r13_lb = v3_lo128_pair(r13_ab, r13_bb)
+        let r13_hb = v3_hi128_pair(r13_ab, r13_bb)
+        let r1_r5b = v3_unpack_q_even(r13_lb, r13_hb)
+        let r3_r7b = v3_unpack_q_odd(r13_lb, r13_hb)
+        std.simd.u8x32.store(v3_lo128_pair(r0_r4, r0_r4b), mut dst, row0 + i)
+        std.simd.u8x32.store(v3_lo128_pair(r1_r5, r1_r5b), mut dst, row1 + i)
+        std.simd.u8x32.store(v3_lo128_pair(r2_r6, r2_r6b), mut dst, row2 + i)
+        std.simd.u8x32.store(v3_lo128_pair(r3_r7, r3_r7b), mut dst, row3 + i)
+        std.simd.u8x32.store(v3_hi128_pair(r0_r4, r0_r4b), mut dst, row4 + i)
+        std.simd.u8x32.store(v3_hi128_pair(r1_r5, r1_r5b), mut dst, row5 + i)
+        std.simd.u8x32.store(v3_hi128_pair(r2_r6, r2_r6b), mut dst, row6 + i)
+        std.simd.u8x32.store(v3_hi128_pair(r3_r7, r3_r7b), mut dst, row7 + i)
+        i += 32
+    }
+    i
+}
+
+/// kind 19: D/D_X/D_T bpe=1 (R8): 8 rows x 32B per 512B (2x 256B blocks, `y1=+8, y0=+16, y2=+32, x3=+64, y3=+128`).
+@inline(never) @overflow(wrap)
+fn v3_tile8x16_d1(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 2 || sl < 256 || n * 8 > dl { return 0 }
+    let row4 = row0 + row_pitch * 4
+    let row7 = row0 + row_pitch * 7
+    if row7 < row0 || row7 > dl - n * 8 { return 0 }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    let row5 = row4 + row_pitch
+    let row6 = row5 + row_pitch
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        let b = cols[i + 2].to_u64() ^ flip
+        if (a | b) > lim { break }
+        let o = i * 8
+        // Block a (cols 0..15): a+0 = [r0,r2,r1,r3] c0..7; a+64 = [r0,r2,r1,r3] c8..15
+        let pa0 = std.simd.u8x32.load(src, a)
+        let pa1 = std.simd.u8x32.load(src, a + 64)
+        let pb0 = std.simd.u8x32.load(src, b)
+        let pb1 = std.simd.u8x32.load(src, b + 64)
+        let m0 = v3_lo128_pair(pa0, pb0)
+        let m1 = v3_lo128_pair(pa1, pb1)
+        let n0 = v3_hi128_pair(pa0, pb0)
+        let n1 = v3_hi128_pair(pa1, pb1)
+        std.simd.u8x32.store(v3_unpack_q_even(m0, m1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_unpack_q_even(n0, n1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_unpack_q_odd(m0, m1), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_unpack_q_odd(n0, n1), mut dst, row3 + o)
+        // Rows 4..7: a+32, a+96, b+32, b+96
+        let qa0 = std.simd.u8x32.load(src, a + 32)
+        let qa1 = std.simd.u8x32.load(src, a + 96)
+        let qb0 = std.simd.u8x32.load(src, b + 32)
+        let qb1 = std.simd.u8x32.load(src, b + 96)
+        let p0 = v3_lo128_pair(qa0, qb0)
+        let p1 = v3_lo128_pair(qa1, qb1)
+        let q0 = v3_hi128_pair(qa0, qb0)
+        let q1 = v3_hi128_pair(qa1, qb1)
+        std.simd.u8x32.store(v3_unpack_q_even(p0, p1), mut dst, row4 + o)
+        std.simd.u8x32.store(v3_unpack_q_even(q0, q1), mut dst, row5 + o)
+        std.simd.u8x32.store(v3_unpack_q_odd(p0, p1), mut dst, row6 + o)
+        std.simd.u8x32.store(v3_unpack_q_odd(q0, q1), mut dst, row7 + o)
+        i += 4
+    }
+    i
+}
+
+/// kind 20: S/S_X/S_T/R_X bpe=1 (R8): 16 rows x 32B per 512B (2x 256B blocks, `y0..y3=+16..+128`).
+@inline(never) @overflow(wrap)
+fn v3_tile16x32_s1(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) -> u64 {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 2 || sl < 256 || n * 16 > dl { return 0 }
+    let row15 = row0 + row_pitch * 15
+    if row15 < row0 || row15 > dl - n * 16 { return 0 }
+    let lim = sl - 256
+    let i: u64 = 0
+    while i + 2 <= n {
+        let a = cols[i].to_u64() ^ flip
+        let b = cols[i + 1].to_u64() ^ flip
+        if (a | b) > lim { break }
+        let o = i * 16
+        let r: u64 = 0
+        while r < 16 {
+            let p = std.simd.u8x32.load(src, a + r * 16)
+            let q = std.simd.u8x32.load(src, b + r * 16)
+            let ry = row0 + r * row_pitch + o
+            std.simd.u8x32.store(v3_lo128_pair(p, q), mut dst, ry)
+            std.simd.u8x32.store(v3_hi128_pair(p, q), mut dst, ry + row_pitch)
+            r += 2
+        }
+        i += 2
+    }
+    i
+}
+
+// ---------- Fallback detile_v2-class band kernels (1..7) ----------
+
+@inline(never) @overflow(wrap)
+fn v3_band4_16(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    let body_bytes = n * 16
+    if n == 0 || sl < 64 || body_bytes > dl { return }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - body_bytes { return }
+    let lim = sl - 64
+    let i: u64 = 0
+    while i + 2 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        if (a0 | a1) > lim { break }
+        let p0 = std.simd.u8x32.load(src, a0)
+        let p1 = std.simd.u8x32.load(src, a1)
+        let q0 = std.simd.u8x32.load(src, a0 + 32)
+        let q1 = std.simd.u8x32.load(src, a1 + 32)
+        let o = i * 16
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        std.simd.u8x32.store(v3_lo128_pair(q0, q1), mut dst, row2 + o)
+        std.simd.u8x32.store(v3_hi128_pair(q0, q1), mut dst, row3 + o)
+        i += 2
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 16
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a), mut dst, row0 + o)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a + 16), mut dst, row1 + o)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a + 32), mut dst, row2 + o)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a + 48), mut dst, row3 + o)
+        i += 1
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn v3_band2_32(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    let body_bytes = n * 16
+    if n == 0 || sl < 64 || body_bytes > dl { return }
+    let row1 = row0 + row_pitch
+    if row0 > row1 || row1 > dl - body_bytes { return }
+    let lim = sl - 64
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 2].to_u64() ^ flip
+        if (a0 | a1) > lim { break }
+        let o = i * 16
+        let v00 = std.simd.u8x32.load(src, a0)
+        let v01 = std.simd.u8x32.load(src, a0 + 32)
+        let v10 = std.simd.u8x32.load(src, a1)
+        let v11 = std.simd.u8x32.load(src, a1 + 32)
+        std.simd.u8x32.store(v00, mut dst, row0 + o)
+        std.simd.u8x32.store(v10, mut dst, row0 + o + 32)
+        std.simd.u8x32.store(v01, mut dst, row1 + o)
+        std.simd.u8x32.store(v11, mut dst, row1 + o + 32)
+        i += 4
+    }
+    while i + 2 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 16
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a), mut dst, row0 + o)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 32), mut dst, row1 + o)
+        i += 2
+    }
+    if i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a <= sl - 48 {
+            let o = i * 16
+            std.simd.u8x16.store(std.simd.u8x16.load(src, a), mut dst, row0 + o)
+            std.simd.u8x16.store(std.simd.u8x16.load(src, a + 32), mut dst, row1 + o)
+        }
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn v3_band2_16(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    let body_bytes = n * 16
+    if n == 0 || sl < 32 || body_bytes > dl { return }
+    let row1 = row0 + row_pitch
+    if row0 > row1 || row1 > dl - body_bytes { return }
+    let lim = sl - 32
+    let i: u64 = 0
+    while i + 2 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        if (a0 | a1) > lim { break }
+        let p0 = std.simd.u8x32.load(src, a0)
+        let p1 = std.simd.u8x32.load(src, a1)
+        let o = i * 16
+        std.simd.u8x32.store(v3_lo128_pair(p0, p1), mut dst, row0 + o)
+        std.simd.u8x32.store(v3_hi128_pair(p0, p1), mut dst, row1 + o)
+        i += 2
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 16
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a), mut dst, row0 + o)
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a + 16), mut dst, row1 + o)
+        i += 1
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn v3_band4_8_d(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    let body_bytes = n * 8
+    if n == 0 || sl < 32 || body_bytes > dl { return }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - body_bytes { return }
+    let lim = sl - 32
+    let i: u64 = 0
+    while i + 2 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        if (a0 | a1) > lim { break }
+        let o = i * 8
+        let u00 = std.bytes.load_u64_le(src, a0)
+        let u02 = std.bytes.load_u64_le(src, a0 + 8)
+        let u01 = std.bytes.load_u64_le(src, a0 + 16)
+        let u03 = std.bytes.load_u64_le(src, a0 + 24)
+        let u10 = std.bytes.load_u64_le(src, a1)
+        let u12 = std.bytes.load_u64_le(src, a1 + 8)
+        let u11 = std.bytes.load_u64_le(src, a1 + 16)
+        let u13 = std.bytes.load_u64_le(src, a1 + 24)
+        std.bytes.store_u64_le_slice(mut dst, row0 + o, u00)
+        std.bytes.store_u64_le_slice(mut dst, row0 + o + 8, u10)
+        std.bytes.store_u64_le_slice(mut dst, row1 + o, u01)
+        std.bytes.store_u64_le_slice(mut dst, row1 + o + 8, u11)
+        std.bytes.store_u64_le_slice(mut dst, row2 + o, u02)
+        std.bytes.store_u64_le_slice(mut dst, row2 + o + 8, u12)
+        std.bytes.store_u64_le_slice(mut dst, row3 + o, u03)
+        std.bytes.store_u64_le_slice(mut dst, row3 + o + 8, u13)
+        i += 2
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 8
+        std.bytes.store_u64_le_slice(mut dst, row0 + o, std.bytes.load_u64_le(src, a))
+        std.bytes.store_u64_le_slice(mut dst, row2 + o, std.bytes.load_u64_le(src, a + 8))
+        std.bytes.store_u64_le_slice(mut dst, row1 + o, std.bytes.load_u64_le(src, a + 16))
+        std.bytes.store_u64_le_slice(mut dst, row3 + o, std.bytes.load_u64_le(src, a + 24))
+        i += 1
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn v3_morton4x4_b1(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    if n < 4 || sl < 16 || n > dl { return }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - n { return }
+    let lim = sl - 16
+    let m1 = std.simd.u8x16.from_array([0u8, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15])
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let v = std.simd.u8x16.shuffle_bytes(std.simd.u8x16.load(src, a), m1)
+        let bytes = std.simd.u8x16.to_array(v)
+        let r0 = bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16) | (bytes[3].to_u32() << 24)
+        let r1 = bytes[4].to_u32() | (bytes[5].to_u32() << 8) | (bytes[6].to_u32() << 16) | (bytes[7].to_u32() << 24)
+        let r2 = bytes[8].to_u32() | (bytes[9].to_u32() << 8) | (bytes[10].to_u32() << 16) | (bytes[11].to_u32() << 24)
+        let r3 = bytes[12].to_u32() | (bytes[13].to_u32() << 8) | (bytes[14].to_u32() << 16) | (bytes[15].to_u32() << 24)
+        std.bytes.store_u32_le_slice(mut dst, row0 + i, r0)
+        std.bytes.store_u32_le_slice(mut dst, row1 + i, r1)
+        std.bytes.store_u32_le_slice(mut dst, row2 + i, r2)
+        std.bytes.store_u32_le_slice(mut dst, row3 + i, r3)
+        i += 4
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn v3_morton4x4_b2(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    let body_bytes = n * 2
+    if n < 4 || sl < 32 || body_bytes > dl { return }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - body_bytes { return }
+    let m2 = v3_idx_morton_b2()
+    let lim = sl - 32
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let v = std.simd.u8x32.shuffle_bytes(std.simd.u8x32.load(src, a), m2)
+        let q = std.simd.u8x32.to_array(v)
+        let o = i * 2
+        let r0 = q[0].to_u64() | (q[1].to_u64() << 8) | (q[2].to_u64() << 16) | (q[3].to_u64() << 24)
+            | (q[4].to_u64() << 32) | (q[5].to_u64() << 40) | (q[6].to_u64() << 48) | (q[7].to_u64() << 56)
+        let r1 = q[8].to_u64() | (q[9].to_u64() << 8) | (q[10].to_u64() << 16) | (q[11].to_u64() << 24)
+            | (q[12].to_u64() << 32) | (q[13].to_u64() << 40) | (q[14].to_u64() << 48) | (q[15].to_u64() << 56)
+        let r2 = q[16].to_u64() | (q[17].to_u64() << 8) | (q[18].to_u64() << 16) | (q[19].to_u64() << 24)
+            | (q[20].to_u64() << 32) | (q[21].to_u64() << 40) | (q[22].to_u64() << 48) | (q[23].to_u64() << 56)
+        let r3 = q[24].to_u64() | (q[25].to_u64() << 8) | (q[26].to_u64() << 16) | (q[27].to_u64() << 24)
+            | (q[28].to_u64() << 32) | (q[29].to_u64() << 40) | (q[30].to_u64() << 48) | (q[31].to_u64() << 56)
+        std.bytes.store_u64_le_slice(mut dst, row0 + o, r0)
+        std.bytes.store_u64_le_slice(mut dst, row1 + o, r1)
+        std.bytes.store_u64_le_slice(mut dst, row2 + o, r2)
+        std.bytes.store_u64_le_slice(mut dst, row3 + o, r3)
+        i += 4
+    }
+}
+
+@inline(never) @overflow(wrap)
+fn v3_morton4x4_b4(src: [u8], mut dst: [u8], row0: u64, row_pitch: u64, cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    let dl = dst.len()
+    let body_bytes = n * 4
+    if n < 4 || sl < 64 || body_bytes > dl { return }
+    let row1 = row0 + row_pitch
+    let row2 = row1 + row_pitch
+    let row3 = row2 + row_pitch
+    if row0 > row1 || row1 > row2 || row2 > row3 || row3 > dl - body_bytes { return }
+    let lim = sl - 64
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 4
+        let p00 = std.bytes.load_u64_le(src, a)
+        let p01 = std.bytes.load_u64_le(src, a + 8)
+        let p20 = std.bytes.load_u64_le(src, a + 16)
+        let p21 = std.bytes.load_u64_le(src, a + 24)
+        let p02 = std.bytes.load_u64_le(src, a + 32)
+        let p03 = std.bytes.load_u64_le(src, a + 40)
+        let p22 = std.bytes.load_u64_le(src, a + 48)
+        let p23 = std.bytes.load_u64_le(src, a + 56)
+        std.bytes.store_u64_le_slice(mut dst, row0 + o, p00)
+        std.bytes.store_u64_le_slice(mut dst, row0 + o + 8, p20)
+        std.bytes.store_u64_le_slice(mut dst, row1 + o, p01)
+        std.bytes.store_u64_le_slice(mut dst, row1 + o + 8, p21)
+        std.bytes.store_u64_le_slice(mut dst, row2 + o, p02)
+        std.bytes.store_u64_le_slice(mut dst, row2 + o + 8, p22)
+        std.bytes.store_u64_le_slice(mut dst, row3 + o, p03)
+        std.bytes.store_u64_le_slice(mut dst, row3 + o + 8, p23)
+        i += 4
+    }
+}
+
+// ---------- Single-row zero-trap kernels ----------
+
+@inline(always) @overflow(wrap)
+fn v3_row1(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl == 0 || out.len() < n { return }
+    let lim = sl - 1
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let w = src[a0].to_u64() | (src[a1].to_u64() << 8) | (src[a2].to_u64() << 16) | (src[a3].to_u64() << 24)
+            | (src[a4].to_u64() << 32) | (src[a5].to_u64() << 40) | (src[a6].to_u64() << 48) | (src[a7].to_u64() << 56)
+        std.bytes.store_u64_le_slice(mut out, i, w)
+        i += 8
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        out[i] = src[a]
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row2(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 2 || out.len() < n * 2 { return }
+    let lim = sl - 2
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3) > lim { break }
+        let w = std.bytes.load_u16_le(src, a0).to_u64() | (std.bytes.load_u16_le(src, a1).to_u64() << 16)
+            | (std.bytes.load_u16_le(src, a2).to_u64() << 32) | (std.bytes.load_u16_le(src, a3).to_u64() << 48)
+        std.bytes.store_u64_le_slice(mut out, i * 2, w)
+        i += 4
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.bytes.store_u16_le_slice(mut out, i * 2, std.bytes.load_u16_le(src, a))
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row4(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 4 || out.len() < n * 4 { return }
+    let lim = sl - 4
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let o = i * 4
+        std.bytes.store_u64_le_slice(mut out, o, std.bytes.load_u32_le(src, a0).to_u64() | (std.bytes.load_u32_le(src, a1).to_u64() << 32))
+        std.bytes.store_u64_le_slice(mut out, o + 8, std.bytes.load_u32_le(src, a2).to_u64() | (std.bytes.load_u32_le(src, a3).to_u64() << 32))
+        std.bytes.store_u64_le_slice(mut out, o + 16, std.bytes.load_u32_le(src, a4).to_u64() | (std.bytes.load_u32_le(src, a5).to_u64() << 32))
+        std.bytes.store_u64_le_slice(mut out, o + 24, std.bytes.load_u32_le(src, a6).to_u64() | (std.bytes.load_u32_le(src, a7).to_u64() << 32))
+        i += 8
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.bytes.store_u32_le_slice(mut out, i * 4, std.bytes.load_u32_le(src, a))
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row8(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 8 || out.len() < n * 8 { return }
+    let lim = sl - 8
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let o = i * 8
+        std.bytes.store_u64_le_slice(mut out, o, std.bytes.load_u64_le(src, a0))
+        std.bytes.store_u64_le_slice(mut out, o + 8, std.bytes.load_u64_le(src, a1))
+        std.bytes.store_u64_le_slice(mut out, o + 16, std.bytes.load_u64_le(src, a2))
+        std.bytes.store_u64_le_slice(mut out, o + 24, std.bytes.load_u64_le(src, a3))
+        std.bytes.store_u64_le_slice(mut out, o + 32, std.bytes.load_u64_le(src, a4))
+        std.bytes.store_u64_le_slice(mut out, o + 40, std.bytes.load_u64_le(src, a5))
+        std.bytes.store_u64_le_slice(mut out, o + 48, std.bytes.load_u64_le(src, a6))
+        std.bytes.store_u64_le_slice(mut out, o + 56, std.bytes.load_u64_le(src, a7))
+        i += 8
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.bytes.store_u64_le_slice(mut out, i * 8, std.bytes.load_u64_le(src, a))
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row16(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 16 || out.len() < n * 16 { return }
+    let lim = sl - 16
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        let a4 = cols[i + 4].to_u64() ^ flip
+        let a5 = cols[i + 5].to_u64() ^ flip
+        let a6 = cols[i + 6].to_u64() ^ flip
+        let a7 = cols[i + 7].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3 | a4 | a5 | a6 | a7) > lim { break }
+        let o = i * 16
+        let v0 = std.simd.u8x16.load(src, a0)
+        let v1 = std.simd.u8x16.load(src, a1)
+        let v2 = std.simd.u8x16.load(src, a2)
+        let v3 = std.simd.u8x16.load(src, a3)
+        let v4 = std.simd.u8x16.load(src, a4)
+        let v5 = std.simd.u8x16.load(src, a5)
+        let v6 = std.simd.u8x16.load(src, a6)
+        let v7 = std.simd.u8x16.load(src, a7)
+        std.simd.u8x16.store(v0, mut out, o)
+        std.simd.u8x16.store(v1, mut out, o + 16)
+        std.simd.u8x16.store(v2, mut out, o + 32)
+        std.simd.u8x16.store(v3, mut out, o + 48)
+        std.simd.u8x16.store(v4, mut out, o + 64)
+        std.simd.u8x16.store(v5, mut out, o + 80)
+        std.simd.u8x16.store(v6, mut out, o + 96)
+        std.simd.u8x16.store(v7, mut out, o + 112)
+        i += 8
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.simd.u8x16.store(std.simd.u8x16.load(src, a), mut out, i * 16)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row32(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 32 || out.len() < n * 32 { return }
+    let lim = sl - 32
+    let i: u64 = 0
+    while i + 4 <= n {
+        let a0 = cols[i].to_u64() ^ flip
+        let a1 = cols[i + 1].to_u64() ^ flip
+        let a2 = cols[i + 2].to_u64() ^ flip
+        let a3 = cols[i + 3].to_u64() ^ flip
+        if (a0 | a1 | a2 | a3) > lim { break }
+        let o = i * 32
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a0), mut out, o)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a1), mut out, o + 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a2), mut out, o + 64)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a3), mut out, o + 96)
+        i += 4
+    }
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a), mut out, i * 32)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row64(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 64 || out.len() < n * 64 { return }
+    let lim = sl - 64
+    let i: u64 = 0
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 64
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a), mut out, o)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 32), mut out, o + 32)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row128(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 128 || out.len() < n * 128 { return }
+    let lim = sl - 128
+    let i: u64 = 0
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 128
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a), mut out, o)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 32), mut out, o + 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 64), mut out, o + 64)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 96), mut out, o + 96)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_row256(src: [u8], mut out: [u8], cols: [u32], flip: u64) {
+    let n = cols.len()
+    let sl = src.len()
+    if sl < 256 || out.len() < n * 256 { return }
+    let lim = sl - 256
+    let i: u64 = 0
+    while i < n {
+        let a = cols[i].to_u64() ^ flip
+        if a > lim { break }
+        let o = i * 256
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a), mut out, o)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 32), mut out, o + 32)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 64), mut out, o + 64)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 96), mut out, o + 96)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 128), mut out, o + 128)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 160), mut out, o + 160)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 192), mut out, o + 192)
+        std.simd.u8x32.store(std.simd.u8x32.load(src, a + 224), mut out, o + 224)
+        i += 1
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn v3_dispatch_single_row(
+    src: [u8], from: u64, mut dst: [u8], row: u64, body_bytes: u64,
+    cols_body: [u32], flip: u64, csize: u64, has_tail: bool, tail_col: u64, last_len: u64,
+) {
+    let sl = src.len()
+    let dl = dst.len()
+    let row_end = row + body_bytes
+    if row_end < row || row_end > dl || from > sl { return }
+    let src_win = src[from..sl]
+    match csize {
+        1 => v3_row1(src_win, mut dst[row..row_end], cols_body, flip)
+        2 => v3_row2(src_win, mut dst[row..row_end], cols_body, flip)
+        4 => v3_row4(src_win, mut dst[row..row_end], cols_body, flip)
+        8 => v3_row8(src_win, mut dst[row..row_end], cols_body, flip)
+        16 => v3_row16(src_win, mut dst[row..row_end], cols_body, flip)
+        32 => v3_row32(src_win, mut dst[row..row_end], cols_body, flip)
+        64 => v3_row64(src_win, mut dst[row..row_end], cols_body, flip)
+        128 => v3_row128(src_win, mut dst[row..row_end], cols_body, flip)
+        _ => v3_row256(src_win, mut dst[row..row_end], cols_body, flip)
+    }
+    if has_tail {
+        v3_copy_inline(src, from + (tail_col ^ flip), mut dst, row + body_bytes, last_len)
+    }
+}
+
+/// Copies remaining columns `done..body` plus optional `tail_col` for `rows` rows of a band.
+@inline(never) @overflow(wrap)
+fn v3_band_tail_rows(
+    g: Geometry, masks: [u32], py: [u32], src: [u8], base: u64, y_blk_base: u64,
+    blocks: u64, bits: u64, pz_val: u32, z_flip: u64, mut luts: [u32],
+    mut dst: [u8], row0: u64, row_pitch: u64, ys: u32, rows: u32,
+    cols: [u32], done: u64, body: u64, csize: u64,
+    has_tail: bool, tail_col: u64, last_len: u64, body_bytes: u64,
+) {
+    let _ = y_blk_base
+    let bh = g.block_h
+    let bh_pow2 = (bh & (bh - 1)) == 0
+    let bh_shift = bh.trailing_zeros()
+    let bh_mask = bh - 1
+    let sl = src.len()
+    let cl = cols.len()
+    let ri: u32 = 0
+    while ri < rows {
+        let ysr = ys + ri
+        let ry = row0 + ri.to_u64() * row_pitch
+        let y_blk = if bh_pow2 { ysr >> bh_shift } else { ysr / bh }
+        let from = base + ((y_blk.to_u64() * blocks) << bits)
+        let flip: u64 = 0
+        if g.kind == 2 {
+            let y_xor = if ysr < 65536 { v3_lut_lookup(luts, 64, ysr) } else { v3_xor_axis(masks, bits, ysr, 1) }
+            flip = y_xor ^ z_flip
+        } else {
+            let yi = (if bh_pow2 { ysr & bh_mask } else { ysr % bh }).to_u64()
+            if yi >= py.len() { return }
+            from += (py[yi] | pz_val).to_u64()
+        }
+        if done < body && from <= sl {
+            let ci = done
+            while ci < body && ci < cl {
+                v3_copy_inline(src, from + (cols[ci].to_u64() ^ flip), mut dst, ry + ci * csize, csize)
+                ci += 1
+            }
+        }
+        if has_tail {
+            v3_copy_inline(src, from + (tail_col ^ flip), mut dst, ry + body_bytes, last_len)
+        }
+        ri += 1
+    }
+}
+
+/// General fallback for mixed runs, odd `tail_x` in mip tails, unusual chunk sizes, and >=4 GiB offsets.
+@inline(never) @overflow(wrap)
+fn v3_general_detile(
+    g: Geometry, masks: [u32], px: [u32], py: [u32], pz: [u32],
+    src: [u8], mut dst: [u8], mut luts: [u32], row_pitch: u64, depth_pitch: u64,
+) -> i32 {
+    let sl = src.len()
+    let dl = dst.len()
+    let n = g.element_bytes.to_u64()
+    let bits = g.block_log2.to_u64()
+    let bw = g.block_w
+    let bh = g.block_h
+    let slab = g.slab
+    if bw == 0 || bh == 0 || slab == 0 || bits > 32 { return 0 }
+    if g.kind == 2 {
+        if masks.len() < bits * 3 { return 0 }
+        if luts.len() >= 192 {
+            v3_fill_nibble_lut(masks, bits, 0, mut luts, 0)
+            v3_fill_nibble_lut(masks, bits, 1, mut luts, 64)
+            v3_fill_nibble_lut(masks, bits, 2, mut luts, 128)
+        }
+    } else if g.kind == 1 {
+        if px.len() < bw.to_u64() || py.len() < bh.to_u64() || pz.len() < slab.to_u64() { return 0 }
+    } else {
+        return 0
+    }
+    let blocks = (g.pitch / bw).to_u64()
+    let row_bytes = g.width.to_u64() * n
+    if row_bytes > dl { return 0 }
+    let use_lut = g.kind == 2 && luts.len() >= 192
+    let run = if g.xor_run == 0 { 1u32 } else { g.xor_run }
+    let z: u32 = 0
+    while z < g.depth {
+        let zs = g.first + z
+        let base = (zs / slab).to_u64() * g.slice_size + g.mip_offset
+        let z_row = z.to_u64() * depth_pitch
+        let pz_val: u32 = if g.kind == 1 { pz[(zs % slab).to_u64()] } else { 0 }
+        let z_flip: u64 = if g.kind == 2 {
+            if use_lut && zs < 65536 { v3_lut_lookup(luts, 128, zs) } else { v3_xor_axis(masks, bits, zs, 2) }
+        } else { 0 }
+        let y: u32 = 0
+        while y < g.height {
+            let row = z_row + y.to_u64() * row_pitch
+            if row > dl - row_bytes { return 0 }
+            let ys = y + g.tail_y
+            let from = base + (((ys / bh).to_u64() * blocks) << bits)
+            if g.kind == 2 {
+                let y_xor = if use_lut && ys < 65536 { v3_lut_lookup(luts, 64, ys) } else { v3_xor_axis(masks, bits, ys, 1) }
+                let row_xor = y_xor ^ z_flip
+                let x: u32 = 0
+                while x < g.width {
+                    let xs = x + g.tail_x
+                    let len_el: u32 = if xs % run == 0 && x + run <= g.width { run } else { 1 }
+                    let len = len_el.to_u64() * n
+                    let x_xor = if use_lut && xs < 65536 { v3_lut_lookup(luts, 0, xs) } else { v3_xor_axis(masks, bits, xs, 0) }
+                    let tiled = from + ((xs / bw).to_u64() << bits) + (x_xor ^ row_xor)
+                    if len > sl || tiled > sl - len { return 0 }
+                    v3_copy_inline(src, tiled, mut dst, row + x.to_u64() * n, len)
+                    x += len_el
+                }
+            } else {
+                let row_base = from + (py[(ys % bh).to_u64()] | pz_val).to_u64()
+                let cur_tiled = row_base + ((g.tail_x / bw).to_u64() << bits) + px[(g.tail_x % bw).to_u64()].to_u64()
+                let cur_lin: u64 = 0
+                let x: u32 = 1
+                while x < g.width {
+                    let xs = x + g.tail_x
+                    let off = row_base + ((xs / bw).to_u64() << bits) + px[(xs % bw).to_u64()].to_u64()
+                    let at_lin = x.to_u64() * n
+                    if off != cur_tiled + (at_lin - cur_lin) {
+                        let len = at_lin - cur_lin
+                        if len > sl || cur_tiled > sl - len { return 0 }
+                        v3_copy_inline(src, cur_tiled, mut dst, row + cur_lin, len)
+                        cur_tiled = off
+                        cur_lin = at_lin
+                    }
+                    x += 1
+                }
+                let tail_len = row_bytes - cur_lin
+                if tail_len > sl || cur_tiled > sl - tail_len { return 0 }
+                v3_copy_inline(src, cur_tiled, mut dst, row + cur_lin, tail_len)
+            }
+            y += 1
+        }
+        z += 1
+    }
+    1
+}
+
+/// 100%-safe, zero-`setjmp`, zero-`ud2`, zero-`__blood_trap*` AVX2 + Patch #14 `vpshufb`
+/// 256B micro-tile texture detile covering ALL RDNA2 swizzle modes.
+@c_fn("victory_blood_detile_v3", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_detile_v3(
+    g: Geometry,
+    masks: [u32],
+    px: [u32],
+    py: [u32],
+    pz: [u32],
+    src: [u8],
+    mut dst: [u8],
+    mut luts: [u32],
+    mut cols: [u32],
+    row_pitch: u64,
+    depth_pitch: u64,
+) -> i32 {
+    if g.height == 0 || g.depth == 0 || g.width == 0 { return 1 }
+    if g.slab == 0 { return 0 }
+    let src_len = src.len()
+    let dst_len = dst.len()
+    if g.kind == 0 {
+        let n = g.element_bytes.to_u64()
+        let row_bytes = g.width.to_u64() * n
+        let stride = g.pitch.to_u64() * n
+        if row_bytes > src_len || row_bytes > dst_len { return 0 }
+        let s_lim = src_len - row_bytes
+        let d_lim = dst_len - row_bytes
+        let z: u32 = 0
+        while z < g.depth {
+            let zs = g.first + z
+            let base = (zs / g.slab).to_u64() * g.slice_size + g.mip_offset
+            let z_row = z.to_u64() * depth_pitch
+            let y: u32 = 0
+            while y < g.height {
+                let from = base + y.to_u64() * stride
+                let row = z_row + y.to_u64() * row_pitch
+                if from > s_lim || row > d_lim { return 0 }
+                v3_copy_inline(src, from, mut dst, row, row_bytes)
+                y += 1
+            }
+            z += 1
+        }
+        return 1
+    }
+    if g.block_w == 0 || g.block_h == 0 || g.block_log2 > 31 || cols.len() < g.width.to_u64() + 1 {
+        return v3_general_detile(g, masks, px, py, pz, src, mut dst, mut luts, row_pitch, depth_pitch)
+    }
+    let c = if g.kind == 2 {
+        v3_fill_columns_xor(g, masks, mut cols, mut luts)
+    } else if g.kind == 1 {
+        v3_fill_columns_pat(g, px, mut cols)
+    } else {
+        return 0
+    }
+    let fixed = c.status == 1 && (
+        c.size == 1 || c.size == 2 || c.size == 4 || c.size == 8
+        || c.size == 16 || c.size == 32 || c.size == 64 || c.size == 128 || c.size == 256
+    )
+    if !fixed {
+        return v3_general_detile(g, masks, px, py, pz, src, mut dst, mut luts, row_pitch, depth_pitch)
+    }
+    let bits = g.block_log2.to_u64()
+    let body = if c.last == c.size { c.count } else { c.count - 1 }
+    let has_tail = body < c.count
+    let body_bytes = body * c.size
+    let total_bytes = body_bytes + (if has_tail { c.last } else { 0 })
+    let max_off = if body > 0 { c.furthest + c.size } else { 0 }
+    if has_tail {
+        let tail_off = c.furthest_last + c.last
+        if tail_off > max_off { max_off = tail_off }
+    }
+    if max_off > src_len || total_bytes > dst_len { return 0 }
+    let src_limit = src_len - max_off
+    let dst_limit = dst_len - total_bytes
+    let blocks = (g.pitch / g.block_w).to_u64()
+    let bh = g.block_h
+    let bh_pow2 = (bh & (bh - 1)) == 0
+    let bh_shift = bh.trailing_zeros()
+    let bh_mask = bh - 1
+    let slab = g.slab
+    let slab_pow2 = (slab & (slab - 1)) == 0
+    let slab_shift = slab.trailing_zeros()
+    let slab_mask = slab - 1
+    let pyl = py.len()
+    let pzl = pz.len()
+    if body > cols.len() { return 0 }
+    let cols_body = cols[0..body]
+    let band_kind: u32 = if g.height >= 2 {
+        if g.kind == 2 {
+            v3_detect_band_xor(g, masks, c.size)
+        } else {
+            v3_detect_band_pat(g, px, py, pz, c.size)
+        }
+    } else {
+        0
+    }
+    // Check `tail_x` alignment for 256B full-tile bands; downgrade cleanly to v2 fallback when unaligned.
+    let el = g.element_bytes.trailing_zeros()
+    let tx_ok = true
+    if band_kind == 10 { tx_ok = (g.tail_x & ((4u32 << (4u32 - el)) - 1)) == 0 && body >= 4 }
+    else if band_kind == 11 || band_kind == 12 { tx_ok = (g.tail_x & ((2u32 << (4u32 - el)) - 1)) == 0 && body >= 2 }
+    else if band_kind == 13 { tx_ok = (g.tail_x & 3) == 0 && body >= 4 }
+    else if band_kind == 14 || band_kind == 15 { tx_ok = (g.tail_x & 7) == 0 && body >= 8 }
+    else if band_kind == 16 { tx_ok = (g.tail_x & 7) == 0 && body >= 8 }
+    else if band_kind == 17 { tx_ok = (g.tail_x & 15) == 0 && body >= 16 }
+    else if band_kind == 18 { tx_ok = (g.tail_x & 15) == 0 && body >= 16 }
+    else if band_kind == 19 { tx_ok = (g.tail_x & 15) == 0 && body >= 2 }
+    else if band_kind == 20 { tx_ok = body >= 2 }
+    if !tx_ok { band_kind = 0 }
+    if band_kind == 2 && ((g.tail_x & 1) != 0 || body < 2) { band_kind = 0 }
+    if band_kind >= 5 && band_kind <= 7 && ((g.tail_x & 3) != 0 || body < 4) { band_kind = 0 }
+    // L2/L3-warm vs DRAM-bound gates measured on pinned core 0:
+    // - kind 20 (16-row stride) hits 8-way L1d set thrashing at 4K R8 (row_pitch=4096); use 4-row band4_16.
+    // - kind 10 (256B tile4x64_s) wins at >= 12 MiB (4K BC3/BC7, 2K RGBA16F); below that use band4_16.
+    // - kind 11 (8-row tile8x32_s) wins at >= 16 MiB (4K RGBA8/R16); below that use band4_16.
+    let plane_bytes = total_bytes * g.height.to_u64()
+    if band_kind == 20 && plane_bytes >= 8388608 { band_kind = 1 }
+    if band_kind == 10 && plane_bytes < 12582912 { band_kind = 1 }
+    if (band_kind == 11 || band_kind == 12) && plane_bytes < 16777216 { band_kind = 1 }
+    // kind 18 (8-row tile8x16_m1) measured 0.91x-0.96x vs 4-row vpshufb morton4x4_b1 on 2K/4K 64KB_Z_X R8.
+    if band_kind == 18 { band_kind = 5 }
+    let band_src_limit = src_limit
+    if band_kind >= 10 {
+        let band_max = (max_off + 255) & 0xFFFFFFFFFFFFFF00
+        if band_max <= src_len { band_src_limit = src_len - band_max } else { band_kind = 0 }
+    } else if band_kind == 1 || band_kind == 2 {
+        let band_max = (max_off + 63) & 0xFFFFFFFFFFFFFFC0
+        if band_max <= src_len { band_src_limit = src_len - band_max } else { band_kind = 0 }
+    } else if band_kind == 3 || band_kind == 4 {
+        let band_max = (max_off + 31) & 0xFFFFFFFFFFFFFFE0
+        if band_max <= src_len { band_src_limit = src_len - band_max } else { band_kind = 0 }
+    }
+    let morton_rem_start: u64 = (body / 4) * 4
+    let z: u32 = 0
+    while z < g.depth {
+        let zs = g.first + z
+        let z_slice = if slab_pow2 { zs >> slab_shift } else { zs / slab }
+        let base = z_slice.to_u64() * g.slice_size + g.mip_offset
+        let z_row = z.to_u64() * depth_pitch
+        let pz_val: u32 = 0
+        let z_flip: u64 = 0
+        if g.kind == 2 {
+            z_flip = if zs < 65536 { v3_lut_lookup(luts, 128, zs) } else { v3_xor_axis(masks, bits, zs, 2) }
+        } else {
+            let zi = (if slab_pow2 { zs & slab_mask } else { zs % slab }).to_u64()
+            if zi >= pzl { return 0 }
+            pz_val = pz[zi]
+        }
+        let y: u32 = 0
+        while y < g.height {
+            let ys = y + g.tail_y
+            let row = z_row + y.to_u64() * row_pitch
+            let y_blk = if bh_pow2 { ys >> bh_shift } else { ys / bh }
+            let from = base + ((y_blk.to_u64() * blocks) << bits)
+            let flip: u64 = 0
+            if g.kind == 2 {
+                let y_xor = if ys < 65536 { v3_lut_lookup(luts, 64, ys) } else { v3_xor_axis(masks, bits, ys, 1) }
+                flip = y_xor ^ z_flip
+            } else {
+                let yi = (if bh_pow2 { ys & bh_mask } else { ys % bh }).to_u64()
+                if yi >= pyl { return 0 }
+                from += (py[yi] | pz_val).to_u64()
+            }
+            if from > src_limit || row > dst_limit { return 0 }
+            // ---- 256B-contiguous AVX2 YMM full-tile bands (10..20) ----
+            if band_kind == 20 && (ys & 15) == 0 && y + 16 <= g.height && from <= band_src_limit {
+                let done = v3_tile16x32_s1(src[from..src_len], mut dst, row, row_pitch, cols_body, flip)
+                if done < body || has_tail {
+                    v3_band_tail_rows(g, masks, py, src, base, y_blk.to_u64(), blocks, bits, pz_val, z_flip, mut luts,
+                        mut dst, row, row_pitch, ys, 16, cols_body, done, body, c.size, has_tail, c.tail_col, c.last, body_bytes)
+                }
+                y += 16
+                continue
+            }
+            if band_kind >= 10 && band_kind != 20 && from <= band_src_limit {
+                let bh_need: u32 = if band_kind == 10 || band_kind == 13 || band_kind == 14 || band_kind == 15 { 4 } else { 8 }
+                if (ys & (bh_need - 1)) == 0 && y + bh_need <= g.height {
+                    let src_win = src[from..src_len]
+                    let done: u64 = 0
+                    if band_kind == 10 { done = v3_tile4x64_s(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 11 { done = v3_tile8x32_s(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 12 { done = v3_tile8x32_d4(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 13 { done = v3_tile4x64_d16(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 14 { done = v3_tile4x64_d8(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 15 { done = v3_tile4x64_m8(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 16 { done = v3_tile8x32_m4(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 17 { done = v3_tile8x32_m2(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 18 { done = v3_tile8x16_m1(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    else if band_kind == 19 { done = v3_tile8x16_d1(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                    if done < body || has_tail {
+                        v3_band_tail_rows(g, masks, py, src, base, y_blk.to_u64(), blocks, bits, pz_val, z_flip, mut luts,
+                            mut dst, row, row_pitch, ys, bh_need, cols_body, done, body, c.size, has_tail, c.tail_col, c.last, body_bytes)
+                    }
+                    y += bh_need
+                    continue
+                }
+            }
+            // ---- Secondary band fallbacks (1..7) ----
+            if (band_kind == 1 || band_kind == 10 || band_kind == 11 || band_kind == 12 || band_kind == 20)
+                && c.size == 16 && (ys & 3) == 0 && y + 4 <= g.height && from <= src_limit && from + 64 <= src_len
+            {
+                let lim4 = if band_kind == 1 { band_src_limit } else {
+                    let b4 = (max_off + 63) & 0xFFFFFFFFFFFFFFC0
+                    if b4 <= src_len { src_len - b4 } else { 0 }
+                }
+                if from <= lim4 {
+                    v3_band4_16(src[from..src_len], mut dst, row, row_pitch, cols_body, flip)
+                    if has_tail {
+                        let ta = from + (c.tail_col ^ flip)
+                        let td = row + body_bytes
+                        v3_copy_inline(src, ta, mut dst, td, c.last)
+                        v3_copy_inline(src, ta + 16, mut dst, td + row_pitch, c.last)
+                        v3_copy_inline(src, ta + 32, mut dst, td + row_pitch * 2, c.last)
+                        v3_copy_inline(src, ta + 48, mut dst, td + row_pitch * 3, c.last)
+                    }
+                    y += 4
+                    continue
+                }
+            }
+            if band_kind == 2 && (ys & 1) == 0 && y + 2 <= g.height && from <= band_src_limit {
+                v3_band2_32(src[from..src_len], mut dst, row, row_pitch, cols_body, flip)
+                if has_tail {
+                    let ta = from + (c.tail_col ^ flip)
+                    let td = row + body_bytes
+                    v3_copy_inline(src, ta, mut dst, td, c.last)
+                    v3_copy_inline(src, ta + 32, mut dst, td + row_pitch, c.last)
+                }
+                y += 2
+                continue
+            }
+            if band_kind == 3 && (ys & 1) == 0 && y + 2 <= g.height && from <= band_src_limit {
+                v3_band2_16(src[from..src_len], mut dst, row, row_pitch, cols_body, flip)
+                if has_tail {
+                    let ta = from + (c.tail_col ^ flip)
+                    let td = row + body_bytes
+                    v3_copy_inline(src, ta, mut dst, td, c.last)
+                    v3_copy_inline(src, ta + 16, mut dst, td + row_pitch, c.last)
+                }
+                y += 2
+                continue
+            }
+            if band_kind == 4 && (ys & 3) == 0 && y + 4 <= g.height && from <= band_src_limit {
+                v3_band4_8_d(src[from..src_len], mut dst, row, row_pitch, cols_body, flip)
+                if has_tail {
+                    let ta = from + (c.tail_col ^ flip)
+                    let td = row + body_bytes
+                    v3_copy_inline(src, ta, mut dst, td, c.last)
+                    v3_copy_inline(src, ta + 16, mut dst, td + row_pitch, c.last)
+                    v3_copy_inline(src, ta + 8, mut dst, td + row_pitch * 2, c.last)
+                    v3_copy_inline(src, ta + 24, mut dst, td + row_pitch * 3, c.last)
+                }
+                y += 4
+                continue
+            }
+            if band_kind >= 5 && band_kind <= 7 && (ys & 3) == 0 && y + 4 <= g.height {
+                let src_win = src[from..src_len]
+                if band_kind == 5 { v3_morton4x4_b1(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                else if band_kind == 6 { v3_morton4x4_b2(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                else { v3_morton4x4_b4(src_win, mut dst, row, row_pitch, cols_body, flip) }
+                if morton_rem_start < body || has_tail {
+                    v3_band_tail_rows(g, masks, py, src, base, y_blk.to_u64(), blocks, bits, pz_val, z_flip, mut luts,
+                        mut dst, row, row_pitch, ys, 4, cols_body, morton_rem_start, body, c.size, has_tail, c.tail_col, c.last, body_bytes)
+                }
+                y += 4
+                continue
+            }
+            v3_dispatch_single_row(src, from, mut dst, row, body_bytes, cols_body, flip, c.size, has_tail, c.tail_col, c.last)
+            y += 1
+        }
+        z += 1
+    }
+    1
+}
+
+/// Safe AVX2 strided row packer (`rows` of `row_bytes`, `src_pitch` -> `dst_pitch`).
+@c_fn("victory_blood_detile_v3_pack_rows", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_detile_v3_pack_rows(
+    src: [u8],
+    mut dst: [u8],
+    rows: u64,
+    row_bytes: u64,
+    src_pitch: u64,
+    dst_pitch: u64,
+) -> i32 {
+    if rows == 0 || row_bytes == 0 { return 1 }
+    let sl = src.len()
+    let dl = dst.len()
+    if row_bytes > sl || row_bytes > dl { return 0 }
+    if src_pitch == row_bytes && dst_pitch == row_bytes {
+        let total = rows * row_bytes
+        if total / row_bytes != rows || total > sl || total > dl { return 0 }
+        let _ = std.slice.copy_bytes(mut dst[0..total], src[0..total])
+        return 1
+    }
+    let last = rows - 1
+    let src_span = last * src_pitch
+    if last > 0 && src_pitch > 0 && src_span / src_pitch != last { return 0 }
+    let src_need = src_span + row_bytes
+    if src_need < src_span || src_need > sl { return 0 }
+    let dst_span = last * dst_pitch
+    if last > 0 && dst_pitch > 0 && dst_span / dst_pitch != last { return 0 }
+    let dst_need = dst_span + row_bytes
+    if dst_need < dst_span || dst_need > dl { return 0 }
+    let r: u64 = 0
+    let so: u64 = 0
+    let doff: u64 = 0
+    while r < rows {
+        v3_copy_inline(src, so, mut dst, doff, row_bytes)
+        so += src_pitch
+        doff += dst_pitch
+        r += 1
+    }
+    1
+}
+
+extern service DetileV3Syms {
+    @c_symbol("victory_blood_detile_v3")
+    fn detile_v3() -> std.ffi.CFn<fn(Geometry, [u32], [u32], [u32], [u32], [u8], mut [u8], mut [u32], mut [u32], u64, u64) -> i32>
+
+    @c_symbol("victory_blood_detile_v3_pack_rows")
+    fn pack_rows() -> std.ffi.CFn<fn([u8], mut [u8], u64, u64, u64, u64) -> i32>
+}
+
+@export("victory_blood_detile_v3_anchor")
+pub fn victory_blood_detile_v3_anchor() -> u64 needs { DetileV3Syms } {
+    std.ffi.CFn.raw(DetileV3Syms.detile_v3()) ^ std.ffi.CFn.raw(DetileV3Syms.pack_rows())
+}

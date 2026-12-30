@@ -6,6 +6,7 @@
 pub mod content_hash;
 pub mod detile_swizzle;
 pub mod detile_v2;
+pub mod detile_v3;
 pub mod probe_reduce;
 pub mod raw;
 pub mod range_scan;
