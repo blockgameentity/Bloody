@@ -193,6 +193,92 @@ fn filter_matching_gone_slots(
     out
 }
 
+/// The exact placed sampled view described by `words`, if it is a valid GPU image view.
+type PlacedViewKey = (u64, crate::resource::ResourceDesc, u32, crate::target::Plane, u32, victory_vulkan::view_shape::ViewShape);
+
+fn placed_view_of(words: [u32; 3]) -> Option<PlacedViewKey> {
+    let (view, _, _held) = pinned_view_of_record(words)?;
+    let View::Placed(false, res_words, view_words) = view else { return None };
+    if res_words[0] == 1 {
+        return None;
+    }
+    let addr = u64::from(view_words[10]) | (u64::from(view_words[11]) << 32);
+    if addr < 0x10000 {
+        return None;
+    }
+    let desc = crate::resource::ResourceDesc::from_words(res_words);
+    if desc.vulkan_image().is_err() {
+        return None;
+    }
+    let view_dxgi = view_words[0];
+    let plane = crate::target::Plane::from_dxgi(view_dxgi);
+    let first = crate::resource::first_mip(&view_words);
+    let shape = stamp::resolved_shape(false, Some(&view_words[..]), Some(&desc));
+    Some((addr, desc, first, plane, view_dxgi, shape))
+}
+
+/// Synchronously rebuilds the distinct placed views for gone `slots` still holding their
+/// original descriptor `words`, deduplicating identical views.
+/// Returns `(rebuilt_count, rebuilt_keys, failed_keys, done)`.
+pub(super) fn remake_gone_placed_with<K>(
+    slots: &[(u64, [u32; 3])],
+    deadline: Instant,
+    mut current_slot: impl FnMut(u64) -> Option<([u32; 3], u32)>,
+    mut decode: impl FnMut([u32; 3]) -> Option<(usize, K)>,
+    mut make_view: impl FnMut(&K) -> u32,
+) -> (usize, FxHashSet<usize>, FxHashSet<usize>, bool)
+where
+    K: Eq + std::hash::Hash,
+{
+    let mut seen_views = FxHashSet::default();
+    let mut rebuilt_keys = FxHashSet::default();
+    let mut failed = FxHashSet::default();
+    let mut rebuilt = 0usize;
+    let mut done = true;
+    for &(slot, words) in slots {
+        if !current_slot(slot).is_some_and(|(cur, _)| cur == words) {
+            continue;
+        }
+        let Some((key, view)) = decode(words) else { continue };
+        if seen_views.contains(&view) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            done = false;
+            failed.insert(key);
+            seen_views.insert(view);
+            continue;
+        }
+        if make_view(&view) != 0 {
+            rebuilt += 1;
+            rebuilt_keys.insert(key);
+        } else {
+            failed.insert(key);
+        }
+        seen_views.insert(view);
+    }
+    (rebuilt, rebuilt_keys, failed, done)
+}
+
+fn remake_gone_placed(
+    slots: &[(u64, [u32; 3])],
+    deadline: Instant,
+) -> (usize, FxHashSet<usize>, FxHashSet<usize>, bool) {
+    remake_gone_placed_with(
+        slots,
+        deadline,
+        super::look,
+        |words| placed_view_of(words).map(|v| (v.0 as usize, v)),
+        |&(addr, ref desc, first, plane, view_dxgi, shape)| {
+            let slot = crate::pipeline::vulkan::bind_placed_texture(addr, desc, first, plane, view_dxgi, shape);
+            if slot != 0 {
+                crate::target::gpu_detile::wait_if_pending_owner(addr as usize);
+            }
+            slot
+        },
+    )
+}
+
 /// Decides whether source `key` should be checked against memory under the unique-source
 /// `unreported` cap (`limit`), ignoring duplicates and keeping dirty keys always eligible.
 fn should_refresh_source(
@@ -215,6 +301,7 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool
     let mut seen = FxHashSet::default();
     let mut bytes = UNREPORTED_BYTES;
     let mut gone = FxHashSet::default();
+    let mut gone_info: Vec<(usize, &'static str, u64, u64, bool, bool)> = Vec::new();
     let mut old = 0;
     let mut timed_out = false;
     for s in sources.iter() {
@@ -241,13 +328,7 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool
         tally::source_old.fetch_add(1, Relaxed);
         if fresh == Fresh::Gone {
             gone.insert(s.key);
-            if LOG_GONE.fetch_add(1, Relaxed) < LOGGED {
-                tracing::warn!(
-                    program = s.program, frame = crate::frame::current(), slot = format_args!("{:#x}", s.slot),
-                    memory = format_args!("{:#x}", s.at), placed = s.placed, unreported, ?fresh,
-                    "a bake's source had an image older than its memory: evicted and queued for restamp"
-                );
-            }
+            gone_info.push((s.key, s.program, s.slot, s.at, s.placed, unreported));
         } else if unreported {
             if LOG_UNREPORTED.fetch_add(1, Relaxed) < LOGGED {
                 tracing::warn!(
@@ -269,7 +350,28 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool
     } else {
         // Their slots show the stand-in now. Stamped here: a slot of a root table is in no list of owners.
         let slots = filter_matching_gone_slots(sources, &gone, super::look);
-        if slots.is_empty() { true } else { restamp_slots(&slots, deadline).1 }
+        let (rebuilt, rebuilt_keys, failed, sync_done) = if slots.is_empty() {
+            (0, FxHashSet::default(), FxHashSet::default(), true)
+        } else {
+            remake_gone_placed(&slots, deadline)
+        };
+        for (key, program, slot, at, placed, unreported) in gone_info {
+            if placed && sync_done && rebuilt_keys.contains(&key) && !failed.contains(&key) {
+                tracing::info!(
+                    program, frame = crate::frame::current(), slot = format_args!("{:#x}", slot),
+                    memory = format_args!("{:#x}", at), placed, unreported, rebuilt,
+                    "a bake's placed source could not be remade in place: rebuilt synchronously before the bake"
+                );
+            } else if LOG_GONE.fetch_add(1, Relaxed) < LOGGED {
+                tracing::warn!(
+                    program, frame = crate::frame::current(), slot = format_args!("{:#x}", slot),
+                    memory = format_args!("{:#x}", at), placed, unreported, fresh = ?Fresh::Gone,
+                    "a bake's source had an image older than its memory: evicted and queued for restamp"
+                );
+            }
+        }
+        let restamp_done = if slots.is_empty() { true } else { restamp_slots(&slots, deadline).1 };
+        sync_done && restamp_done
     };
     (old, !timed_out && done)
 }
@@ -305,73 +407,5 @@ pub(super) fn in_tables(w: &Work) -> Vec<usize> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_source(slot: u64, key: usize, words: [u32; 3]) -> Source {
-        Source {
-            slot,
-            key,
-            placed: false,
-            words,
-            program: "MSNC_VS_BakeDecorations",
-            shown: false,
-            at: 0,
-            len: None,
-            hash: None,
-        }
-    }
-
-    #[test]
-    fn gone_slots_skip_reused_slots_and_dedup() {
-        let live_w = [VIEW_TAG, 10, 1];
-        let old_w = [VIEW_TAG, 20, 1];
-        let new_w = [VIEW_TAG, 21, 1];
-        let sources = [
-            mk_source(0x1000, 1, live_w),
-            mk_source(0x1000, 1, live_w), // duplicate slot for same gone key
-            mk_source(0x2000, 2, old_w),  // guest overwrote this slot with new_w
-            mk_source(0x3000, 3, live_w), // key 3 is not gone
-        ];
-        let mut gone = FxHashSet::default();
-        gone.insert(1);
-        gone.insert(2);
-        let out = filter_matching_gone_slots(&sources, &gone, |slot| match slot {
-            0x1000 => Some((live_w, 0)),
-            0x2000 => Some((new_w, 7)),
-            _ => Some((live_w, 5)),
-        });
-        assert_eq!(out, vec![(0x1000, live_w)]);
-    }
-
-    #[test]
-    fn unique_source_budget_is_not_starved_by_aliased_slots() {
-        let mut seen = FxHashSet::default();
-        // 300 aliased descriptor slots pointing to only 2 unique texture keys.
-        for _ in 0..150 {
-            let _ = should_refresh_source(100, false, 4, &mut seen);
-            let _ = should_refresh_source(200, false, 4, &mut seen);
-        }
-        assert_eq!(seen.len(), 2);
-        // Unique keys 3 and 4 must still be checked for unreported writes.
-        assert!(should_refresh_source(300, false, 4, &mut seen));
-        assert!(should_refresh_source(400, false, 4, &mut seen));
-        // Past the unique cap, clean keys stop spending unreported hash budget while dirty keys still run.
-        assert!(!should_refresh_source(500, false, 4, &mut seen));
-        assert!(should_refresh_source(600, true, 4, &mut seen));
-    }
-
-    #[test]
-    fn duplicate_key_after_stale_slot_still_refreshes_live_alias() {
-        let old_w = [VIEW_TAG, 1, 1];
-        let new_w = [VIEW_TAG, 2, 1];
-        let mut slot_a = [VIEW_TAG, 99, 1, 0, 0, 0, 0, 0]; // overwritten
-        let mut slot_b = [VIEW_TAG, 1, 1, 0, 0, 0, 5, 0];  // still holds old_w
-        assert!(!super::super::look(slot_a.as_ptr() as u64).is_some_and(|(w, _)| w == old_w));
-        assert!(super::super::look(slot_b.as_ptr() as u64).is_some_and(|(w, _)| w == old_w));
-        assert_ne!(new_w, old_w);
-        // Keep buffers alive across assertions.
-        slot_a[0] = VIEW_TAG;
-        slot_b[0] = VIEW_TAG;
-    }
-}
+#[path = "bake_sources_tests.rs"]
+mod tests;

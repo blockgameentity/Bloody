@@ -61,7 +61,13 @@ fn is_commutative(op: u32) -> bool {
     )
 }
 
-fn expr_key(ins: &[u32], glsl: u32, repl: &HashMap<u32, u32>, imm_ptrs: &HashSet<u32>) -> Option<ExprKey> {
+fn expr_key(
+    ins: &[u32],
+    glsl: u32,
+    repl: &HashMap<u32, u32>,
+    imm_ptrs: &HashSet<u32>,
+    allow_sampled_image: bool,
+) -> Option<ExprKey> {
     let op = inst_op(ins);
     if ins.len() < 4 {
         return None;
@@ -74,6 +80,7 @@ fn expr_key(ins: &[u32], glsl: u32, repl: &HashMap<u32, u32>, imm_ptrs: &HashSet
             }
             imm_ptrs.contains(&resolve_id(repl, ins[3]))
         }
+        OP_SAMPLED_IMAGE => allow_sampled_image,
         OP_ACCESS_CHAIN
         | OP_IN_BOUNDS_ACCESS_CHAIN
         | OP_CONVERT_UTOPTR
@@ -83,7 +90,6 @@ fn expr_key(ins: &[u32], glsl: u32, repl: &HashMap<u32, u32>, imm_ptrs: &HashSet
         | OP_COMPOSITE_EXTRACT
         | OP_COMPOSITE_CONSTRUCT
         | OP_IMAGE
-        | OP_SAMPLED_IMAGE
         | OP_IMAGE_QUERY_LEVELS
         | OP_IMAGE_QUERY_SIZE
         | OP_IMAGE_QUERY_SIZE_LOD
@@ -205,7 +211,6 @@ fn hoist_both_arms_block(
                     | OP_IN_BOUNDS_ACCESS_CHAIN
                     | OP_CONVERT_UTOPTR
                     | OP_IMAGE
-                    | OP_SAMPLED_IMAGE
                     | OP_IMAGE_QUERY_LEVELS
                     | OP_IMAGE_QUERY_SIZE
                     | OP_IMAGE_QUERY_SIZE_LOD
@@ -217,7 +222,8 @@ fn hoist_both_arms_block(
             ) {
                 continue;
             }
-            if let Some(k) = expr_key(ins, glsl, repl, imm_ptrs)
+            // SPIR-V requires `OpSampledImage` to stay in the same basic block as every consumer.
+            if let Some(k) = expr_key(ins, glsl, repl, imm_ptrs, false)
                 && k.args.iter().all(|a| !t_defs.contains(a))
                 && !matches!(op, OP_BRANCH | OP_BRANCH_CONDITIONAL)
             {
@@ -230,7 +236,7 @@ fn hoist_both_arms_block(
         let mut move_from_t: Vec<(usize, u32, u32)> = Vec::new();
         let mut drop_f: HashSet<usize> = HashSet::default();
         for (fi_idx, ins) in blocks[fi].insts.iter().enumerate() {
-            if let Some(k) = expr_key(ins, glsl, repl, imm_ptrs)
+            if let Some(k) = expr_key(ins, glsl, repl, imm_ptrs, false)
                 && k.args.iter().all(|a| !f_defs.contains(a))
                 && let Some(&(ti_idx, t_res)) = t_map.get(&k)
                 && !move_from_t.iter().any(|&(x, _, _)| x == ti_idx)
@@ -315,7 +321,7 @@ pub(super) fn run(m: &mut ModIr, local_only: bool) -> GvnStats {
             for b in &mut f.blocks {
                 let mut table: HashMap<ExprKey, u32> = HashMap::default();
                 b.insts.retain(|ins| {
-                    if let Some(k) = expr_key(ins, glsl, &repl, &imm_ptrs) {
+                    if let Some(k) = expr_key(ins, glsl, &repl, &imm_ptrs, true) {
                         let res = ins[2];
                         if let Some(&prev) = table.get(&k) {
                             repl.insert(res, prev);
@@ -344,7 +350,8 @@ pub(super) fn run(m: &mut ModIr, local_only: bool) -> GvnStats {
                     continue;
                 }
                 for (ii, ins) in f.blocks[u].insts.iter().enumerate() {
-                    if let Some(k) = expr_key(ins, glsl, &repl, &imm_ptrs) {
+                    // Never CSE `OpSampledImage` across basic blocks (SPIR-V requires same-block use).
+                    if let Some(k) = expr_key(ins, glsl, &repl, &imm_ptrs, false) {
                         let res = ins[2];
                         if let Some(&prev) = table.get(&k) {
                             repl.insert(res, prev);
@@ -380,4 +387,107 @@ pub(super) fn run(m: &mut ModIr, local_only: bool) -> GvnStats {
     }
     apply_replacements(&mut m.funcs, &repl);
     stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::ir::{FnIr, OP_RETURN};
+
+    fn mk_sampled_image(ty: u32, res: u32, img: u32, smp: u32) -> Vec<u32> {
+        vec![(5 << 16) | OP_SAMPLED_IMAGE, ty, res, img, smp]
+    }
+
+    fn mk_branch(target: u32) -> Vec<u32> {
+        vec![(2 << 16) | OP_BRANCH, target]
+    }
+
+    fn mk_ir_with_blocks(blocks: Vec<FnBlock>) -> ModIr {
+        ModIr {
+            header: [0x0723_0203, 0x0001_0500, 0, 100, 0],
+            preamble: Vec::new(),
+            funcs: vec![FnIr { header: Vec::new(), blocks }],
+            glsl_ext: 1,
+            int_width: HashMap::default(),
+            vec_info: HashMap::default(),
+            ptr_sc: HashMap::default(),
+            struct_nonwritable: HashSet::default(),
+            member_nonwritable: HashSet::default(),
+            var_sc: HashMap::default(),
+            var_nonwritable: HashSet::default(),
+            type_of: HashMap::default(),
+            const_u64: HashMap::default(),
+            const_bool: HashMap::default(),
+            bool_ty: None,
+            no_contraction: HashSet::default(),
+            orig_fn_defs: HashSet::default(),
+        }
+    }
+
+    #[test]
+    fn sampled_image_is_never_deduped_across_blocks_or_hoisted_from_arms() {
+        // Cross-block dominator GVN must keep each OpSampledImage in its own block.
+        let mut cross = mk_ir_with_blocks(vec![
+            FnBlock {
+                label: 10,
+                insts: vec![
+                    mk_sampled_image(43, 50, 20, 21),
+                    vec![(4 << 16) | 88, 44, 51, 50], // OpImageSampleExplicitLod-like use
+                    mk_branch(11),
+                ],
+            },
+            FnBlock {
+                label: 11,
+                insts: vec![
+                    mk_sampled_image(43, 52, 20, 21),
+                    vec![(4 << 16) | 88, 44, 53, 52],
+                    vec![(1 << 16) | OP_RETURN],
+                ],
+            },
+        ]);
+        let st = run(&mut cross, false);
+        assert_eq!(st.exprs_deduped, 0);
+        assert_eq!(cross.funcs[0].blocks[1].insts[0][2], 52);
+        assert_eq!(cross.funcs[0].blocks[1].insts[1][3], 52);
+
+        // Both-arms hoist must NOT move OpSampledImage out of selection arms into header.
+        let mut diamond = mk_ir_with_blocks(vec![
+            FnBlock {
+                label: 10,
+                insts: vec![
+                    vec![(3 << 16) | OP_SELECTION_MERGE, 13, 0],
+                    vec![(4 << 16) | OP_BRANCH_CONDITIONAL, 9, 11, 12],
+                ],
+            },
+            FnBlock {
+                label: 11,
+                insts: vec![mk_sampled_image(43, 60, 20, 21), mk_branch(13)],
+            },
+            FnBlock {
+                label: 12,
+                insts: vec![mk_sampled_image(43, 61, 20, 21), mk_branch(13)],
+            },
+            FnBlock {
+                label: 13,
+                insts: vec![vec![(1 << 16) | OP_RETURN]],
+            },
+        ]);
+        let st = run(&mut diamond, false);
+        assert_eq!(st.both_hoisted, 0);
+        assert_eq!(diamond.funcs[0].blocks[0].insts.len(), 2);
+
+        // Same-block (`local_only`) GVN may still deduplicate identical OpSampledImage.
+        let mut local = mk_ir_with_blocks(vec![FnBlock {
+            label: 10,
+            insts: vec![
+                mk_sampled_image(43, 70, 20, 21),
+                mk_sampled_image(43, 71, 20, 21),
+                vec![(4 << 16) | 88, 44, 72, 71],
+                vec![(1 << 16) | OP_RETURN],
+            ],
+        }]);
+        let st = run(&mut local, true);
+        assert_eq!(st.exprs_deduped, 1);
+        assert_eq!(local.funcs[0].blocks[0].insts[1][3], 70);
+    }
 }
