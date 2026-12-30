@@ -219,6 +219,7 @@ pub(crate) mod rtgi_loop_slim;
 pub(crate) mod scattering_slim;
 pub(crate) mod volumetrics_v2;
 pub(crate) mod tiled_taa_slim;
+pub(crate) mod tiled_dof_slim;
 pub(crate) mod pixel_4k_slim;
 pub(crate) mod pixel_pbr_v2;
 pub(crate) mod tail_slim;
