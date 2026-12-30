@@ -15,18 +15,21 @@ use victory_spirv::enums::StorageClass;
 
 use super::super::guard_spv::{find_functions, to_words};
 use super::ir::{
-    GLSL_CEIL, GLSL_FABS, GLSL_FLOOR, GLSL_FMA, GLSL_FRACT, GLSL_INVERSE_SQRT, GLSL_NMAX,
-    GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX,
-    GLSL_UMIN, GLSL_UNPACK_HALF2X16, ModMeta, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND,
-    OP_BITWISE_OR, OP_BITWISE_XOR, OP_CALL, OP_COMPOSITE_EXTRACT, OP_CONTROL_BARRIER,
-    OP_CONVERT_U_TO_PTR, OP_COPY_MEMORY, OP_COPY_MEMORY_SIZED, OP_EXT_INST, OP_FADD, OP_FMUL,
-    OP_FNEGATE, OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT, OP_FORD_NE, OP_FSUB,
-    OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS,
-    OP_IMAGE_QUERY_SIZE_LOD, OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-    OP_IMAGE_WRITE, OP_IMUL, OP_IN_BOUNDS_ACCESS_CHAIN, OP_INOT_EQUAL, OP_IS_NAN, OP_ISUB,
-    OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_MEMORY_BARRIER, OP_SAMPLED_IMAGE,
-    OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL,
-    OP_STORE, OP_S_CONVERT, OP_UGREATER_EQUAL, OP_UGREATER_THAN, OP_ULESS_EQUAL, OP_ULESS_THAN,
+    GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FLOOR, GLSL_FMA, GLSL_FRACT,
+    GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SIN, GLSL_SMAX,
+    GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN, GLSL_UNPACK_HALF2X16, ModMeta,
+    OP_ACCESS_CHAIN, OP_BITCAST, OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND,
+    OP_BITWISE_OR, OP_BITWISE_XOR, OP_CALL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
+    OP_CONTROL_BARRIER, OP_CONVERT_STOF, OP_CONVERT_U_TO_PTR, OP_CONVERT_UTOF, OP_COPY_MEMORY,
+    OP_COPY_MEMORY_SIZED, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FORD_EQ,
+    OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT, OP_FORD_NE, OP_FSUB, OP_IADD, OP_IEQUAL,
+    OP_IMAGE, OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_SIZE_LOD,
+    OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMAGE_WRITE, OP_IMUL,
+    OP_IN_BOUNDS_ACCESS_CHAIN, OP_INOT_EQUAL, OP_IS_NAN, OP_ISUB, OP_LOAD, OP_LOGICAL_AND,
+    OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_MEMORY_BARRIER, OP_NOT, OP_SAMPLED_IMAGE, OP_SELECT,
+    OP_SGREATER_EQUAL, OP_SGREATER_THAN, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC,
+    OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_EQUAL, OP_SLESS_THAN, OP_STORE, OP_S_CONVERT,
+    OP_UGREATER_EQUAL, OP_UGREATER_THAN, OP_ULESS_EQUAL, OP_ULESS_THAN, OP_UMUL_EXTENDED,
     OP_U_CONVERT, OP_VARIABLE, analyze_fns, build_cfg, def_id_of, is_atomic_op, rebuild_module,
     rewrite_inst, scan_mod_meta, serialize_fn, split_fn,
 };
@@ -70,6 +73,8 @@ enum CseMode {
     DescHoistAllDom,
     /// Hoist descriptors only, descriptor/addr/img/extract/ro-call CSE (no extra ALU live ranges).
     DescOnly,
+    /// No hoisting, cross-block CSE for immutable loads + ro-calls only; same-block for pure/addr.
+    ImmAndSameBlock,
     /// No hoisting, full dominator-tree CSE.
     DomAll,
     /// No hoisting, same-block CSE only (zero cross-block register-pressure growth).
@@ -88,6 +93,10 @@ pub(super) fn run_desc_only(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
     run_inner(bytes, CseMode::DescOnly)
 }
 
+pub(super) fn run_imm_and_same_block(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
+    run_inner(bytes, CseMode::ImmAndSameBlock)
+}
+
 pub(super) fn run_dom_only(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
     run_inner(bytes, CseMode::DomAll)
 }
@@ -99,8 +108,16 @@ pub(super) fn run_same_block_only(bytes: &[u8]) -> Option<(Vec<u8>, CseStats)> {
 fn run_inner(bytes: &[u8], mode: CseMode) -> Option<(Vec<u8>, CseStats)> {
     let do_hoist = matches!(mode, CseMode::Full | CseMode::DescHoistAllDom | CseMode::DescOnly);
     let hoist_pure = matches!(mode, CseMode::Full);
-    let cse_pure = matches!(mode, CseMode::Full | CseMode::DescHoistAllDom | CseMode::DomAll | CseMode::SameBlockOnly);
+    let cse_pure = matches!(
+        mode,
+        CseMode::Full
+            | CseMode::DescHoistAllDom
+            | CseMode::DomAll
+            | CseMode::ImmAndSameBlock
+            | CseMode::SameBlockOnly
+    );
     let same_block_only = matches!(mode, CseMode::SameBlockOnly);
+    let imm_and_same_block = matches!(mode, CseMode::ImmAndSameBlock);
     let (w, insts) = to_words(bytes)?;
     let meta = scan_mod_meta(&w, &insts);
     if meta.first_fn >= insts.len() {
@@ -237,10 +254,18 @@ fn run_inner(bytes: &[u8], mode: CseMode) -> Option<(Vec<u8>, CseStats)> {
                         local_imp.clear();
                     }
                     if let Some((key, raw_kind)) =
-                        classify(&ins, &meta, &var_sc, &nw_ptrs, &facts.read_only, cse_pure)
+                        classify(&ins, &meta, &var_sc, &nw_ptrs, &facts.read_only, facts.no_global_writes, cse_pure)
                         && let Some(res) = def_id_of(&ins)
                     {
-                        let kind = if same_block_only { Kind::SameBlock } else { raw_kind };
+                        let kind = if same_block_only
+                            || (imm_and_same_block
+                                && !matches!(key, Key::UcLoad { .. } | Key::PsbLoad { .. })
+                                && (ins[0] & 0xffff) != OP_CALL)
+                        {
+                            Kind::SameBlock
+                        } else {
+                            raw_kind
+                        };
                         match kind {
                             Kind::Imm => {
                                 if let Some(&prev) = dom_imm.get(&key) {
@@ -353,6 +378,7 @@ fn classify(
     var_sc: &HashMap<u32, u32>,
     nw_ptrs: &HashSet<u32>,
     read_only_fns: &HashSet<u32>,
+    no_global_writes: bool,
     allow_pure: bool,
 ) -> Option<(Key, Kind)> {
     let op = ins[0] & 0xffff;
@@ -363,7 +389,10 @@ fn classify(
                 return None;
             }
             let sc = var_sc.get(&ins[3]).copied();
-            if sc == Some(StorageClass::UniformConstant as u32) || nw_ptrs.contains(&ins[3]) {
+            if sc == Some(StorageClass::UniformConstant as u32)
+                || nw_ptrs.contains(&ins[3])
+                || (no_global_writes && sc == Some(StorageClass::StorageBuffer as u32))
+            {
                 return Some((Key::UcLoad { ty: ins[1], ptr: ins[3], flags }, Kind::Imm));
             }
             if sc == Some(StorageClass::PhysicalStorageBuffer as u32) {
@@ -384,10 +413,12 @@ fn classify(
         OP_COMPOSITE_EXTRACT if ins.len() >= 5 => {
             Some((Key::Extract { ty: ins[1], comp: ins[3], idxs: ins[4..].to_vec() }, Kind::Imm))
         }
-        OP_IMAGE | OP_SAMPLED_IMAGE | OP_IMAGE_QUERY_SIZE_LOD | OP_IMAGE_QUERY_LEVELS
-            if ins.len() >= 4 =>
-        {
+        OP_IMAGE | OP_IMAGE_QUERY_SIZE_LOD | OP_IMAGE_QUERY_LEVELS if ins.len() >= 4 => {
             Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Imm))
+        }
+        // Never move `OpSampledImage` out of its consumer's basic block.
+        OP_SAMPLED_IMAGE if ins.len() >= 4 => {
+            Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::SameBlock))
         }
         OP_IMAGE_FETCH | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_IMAGE_GATHER if ins.len() >= 5 => {
             Some((Key::Img { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Vol))
@@ -403,13 +434,20 @@ fn classify(
         OP_CALL if ins.len() >= 4 && read_only_fns.contains(&ins[3]) => {
             Some((Key::Pure { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Vol))
         }
+        OP_COMPOSITE_CONSTRUCT | OP_BITFIELD_U_EXTRACT | OP_BITFIELD_S_EXTRACT
+        | OP_UMUL_EXTENDED
+            if ins.len() >= 4 =>
+        {
+            Some((Key::Pure { op, ty: ins[1], args: ins[3..].to_vec() }, Kind::Imm))
+        }
         OP_ISUB | OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL | OP_SHIFT_RIGHT_ARITHMETIC
-        | OP_FMUL | OP_FADD | OP_FSUB
+        | OP_FMUL | OP_FADD | OP_FSUB | OP_FDIV
             if ins.len() == 5 =>
         {
             Some((Key::Pure { op, ty: ins[1], args: vec![ins[3], ins[4]] }, Kind::Imm))
         }
-        OP_BITCAST | OP_U_CONVERT | OP_S_CONVERT | OP_LOGICAL_NOT | OP_FNEGATE | OP_IS_NAN
+        OP_BITCAST | OP_U_CONVERT | OP_S_CONVERT | OP_CONVERT_UTOF | OP_CONVERT_STOF
+        | OP_LOGICAL_NOT | OP_NOT | OP_FNEGATE | OP_IS_NAN
             if ins.len() == 4 =>
         {
             Some((Key::Pure { op, ty: ins[1], args: vec![ins[3]] }, Kind::Imm))
@@ -422,6 +460,7 @@ fn classify(
             Some((Key::Pure { op, ty: ins[1], args: vec![a, b] }, Kind::Imm))
         }
         OP_UGREATER_EQUAL | OP_ULESS_EQUAL | OP_ULESS_THAN | OP_UGREATER_THAN
+        | OP_SGREATER_EQUAL | OP_SLESS_EQUAL | OP_SLESS_THAN | OP_SGREATER_THAN
         | OP_FORD_LT | OP_FORD_LE | OP_FORD_GT | OP_FORD_GE
             if ins.len() == 5 =>
         {
@@ -447,6 +486,10 @@ fn classify(
                         | GLSL_SMAX
                         | GLSL_SQRT
                         | GLSL_INVERSE_SQRT
+                        | GLSL_EXP2
+                        | GLSL_LOG2
+                        | GLSL_SIN
+                        | GLSL_COS
                         | GLSL_FLOOR
                         | GLSL_CEIL
                         | GLSL_FRACT

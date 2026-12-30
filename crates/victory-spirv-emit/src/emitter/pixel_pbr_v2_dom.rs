@@ -18,9 +18,12 @@ use victory_spirv::det::{HashMap, HashSet};
 
 use super::super::guard_spv::{encode, find_functions, to_words};
 use super::ir::{
-    FnBlock, ModMeta, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_LOGICAL_AND, OP_LOGICAL_NOT,
-    OP_LOGICAL_OR, OP_LOOP_MERGE, OP_PHI, OP_SELECT, OP_SELECTION_MERGE, OP_VARIABLE, build_cfg,
-    rebuild_module, rewrite_inst, scan_mod_meta, serialize_fn, split_fn,
+    FnBlock, GLSL_SMAX, GLSL_UMAX, GLSL_UMIN, ModMeta, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND,
+    OP_BITWISE_OR, OP_BITWISE_XOR, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_EXT_INST, OP_IADD,
+    OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_NOT, OP_PHI,
+    OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL,
+    OP_UGREATER_EQUAL, OP_ULESS_THAN, OP_VARIABLE, build_cfg, rebuild_module, rewrite_inst,
+    scan_mod_meta, serialize_fn, split_fn,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,6 +80,9 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, DomStats)> {
 
         let mut facts = Facts::default();
         let mut repl: HashMap<u32, u32> = HashMap::default();
+        // `no_wrap_add[res] = (a, b)` when `res = a + b` is proven not to wrap u32.
+        let mut no_wrap_add: HashMap<u32, (u32, u32)> = HashMap::default();
+        let mut not_of: HashMap<u32, u32> = HashMap::default();
         let mut fn_changed = false;
 
         struct Frame {
@@ -114,6 +120,258 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, DomStats)> {
                         rewrite_inst(&mut ins, &repl);
                     }
                     let op = ins[0] & 0xffff;
+                    let is_i32_ty = ins.len() >= 3
+                        && (ins[1] == meta.u32_ty || ins[1] == meta.i32_ty);
+
+                    // Record definition-based unsigned/signed range facts & fold identities.
+                    if is_i32_ty && ins.len() == 5 && op == OP_BITWISE_AND {
+                        let (a, b) = (ins[3], ins[4]);
+                        let ca = meta.const_int_bits(a);
+                        let cb = meta.const_int_bits(b);
+                        if ca == Some(0) || cb == Some(0) {
+                            let z = if ca == Some(0) { a } else { b };
+                            repl.insert(ins[2], z);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        } else if ca == Some(u32::MAX) || cb == Some(u32::MAX) || a == b {
+                            let x = if ca == Some(u32::MAX) { b } else { a };
+                            repl.insert(ins[2], x);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                        if let Some(mask) = ca.or(cb) {
+                            let other = if cb.is_some() { a } else { b };
+                            let (_, ohi) = facts.u_bounds(other, &meta);
+                            facts.tighten_u(ins[2], 0, mask.min(ohi));
+                            if mask <= i32::MAX as u32 {
+                                facts.tighten_s(ins[2], 0, mask.min(ohi) as i32);
+                            }
+                        }
+                    } else if is_i32_ty && ins.len() == 5 && op == OP_BITWISE_OR {
+                        let (a, b) = (ins[3], ins[4]);
+                        let ca = meta.const_int_bits(a);
+                        let cb = meta.const_int_bits(b);
+                        if ca == Some(0) || cb == Some(0) || a == b {
+                            let x = if ca == Some(0) { b } else { a };
+                            repl.insert(ins[2], x);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        } else if ca == Some(u32::MAX) || cb == Some(u32::MAX) {
+                            let all = if ca == Some(u32::MAX) { a } else { b };
+                            repl.insert(ins[2], all);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                    } else if is_i32_ty && ins.len() == 5 && op == OP_BITWISE_XOR {
+                        let (a, b) = (ins[3], ins[4]);
+                        if meta.const_int_bits(b) == Some(0) {
+                            repl.insert(ins[2], a);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        } else if meta.const_int_bits(a) == Some(0) {
+                            repl.insert(ins[2], b);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                    } else if is_i32_ty && ins.len() == 5 && op == OP_IADD {
+                        let (a, b) = (ins[3], ins[4]);
+                        if meta.const_int_bits(b) == Some(0) {
+                            repl.insert(ins[2], a);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        } else if meta.const_int_bits(a) == Some(0) {
+                            repl.insert(ins[2], b);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                        let (alo, ahi) = facts.u_bounds(a, &meta);
+                        let (blo, bhi) = facts.u_bounds(b, &meta);
+                        if (ahi as u64) + (bhi as u64) <= u32::MAX as u64 {
+                            facts.tighten_u(ins[2], alo + blo, ahi + bhi);
+                            no_wrap_add.insert(ins[2], (a, b));
+                        }
+                    } else if is_i32_ty && ins.len() == 5 && op == OP_ISUB {
+                        let (a, b) = (ins[3], ins[4]);
+                        if meta.const_int_bits(b) == Some(0) {
+                            repl.insert(ins[2], a);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                        let (alo, ahi) = facts.u_bounds(a, &meta);
+                        let (blo, bhi) = facts.u_bounds(b, &meta);
+                        if alo >= bhi {
+                            facts.tighten_u(ins[2], alo - bhi, ahi - blo);
+                        }
+                    } else if is_i32_ty
+                        && ins.len() == 5
+                        && matches!(op, OP_SHIFT_LEFT_LOGICAL | OP_SHIFT_RIGHT_LOGICAL)
+                    {
+                        let (a, b) = (ins[3], ins[4]);
+                        if meta.const_int_bits(b) == Some(0) {
+                            repl.insert(ins[2], a);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                        if op == OP_SHIFT_RIGHT_LOGICAL
+                            && let Some(sh) = meta.const_int_bits(b)
+                            && sh < 32
+                        {
+                            let (alo, ahi) = facts.u_bounds(a, &meta);
+                            facts.tighten_u(ins[2], alo >> sh, ahi >> sh);
+                            if (ahi >> sh) <= i32::MAX as u32 {
+                                facts.tighten_s(ins[2], (alo >> sh) as i32, (ahi >> sh) as i32);
+                            }
+                        }
+                    } else if is_i32_ty && ins.len() == 6 && op == OP_BITFIELD_U_EXTRACT {
+                        if let Some(cnt) = meta.const_int_bits(ins[5]) {
+                            let hi = if cnt >= 32 { u32::MAX } else { (1u32 << cnt).saturating_sub(1) };
+                            facts.tighten_u(ins[2], 0, hi);
+                            if hi <= i32::MAX as u32 {
+                                facts.tighten_s(ins[2], 0, hi as i32);
+                            }
+                        }
+                    } else if is_i32_ty
+                        && ins.len() == 7
+                        && meta.glsl_id != 0
+                        && op == OP_EXT_INST
+                        && ins[3] == meta.glsl_id
+                    {
+                        let (a, b) = (ins[5], ins[6]);
+                        let (alo, ahi) = facts.u_bounds(a, &meta);
+                        let (blo, bhi) = facts.u_bounds(b, &meta);
+                        match ins[4] {
+                            GLSL_UMIN => {
+                                if a == b || meta.const_int_bits(b) == Some(u32::MAX) {
+                                    repl.insert(ins[2], a);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                } else if meta.const_int_bits(a) == Some(u32::MAX) {
+                                    repl.insert(ins[2], b);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                } else if ahi <= blo {
+                                    repl.insert(ins[2], a);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                } else if bhi <= alo {
+                                    repl.insert(ins[2], b);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                }
+                                facts.tighten_u(ins[2], alo.min(blo), ahi.min(bhi));
+                                if ahi.min(bhi) <= i32::MAX as u32 {
+                                    facts.tighten_s(ins[2], 0, ahi.min(bhi) as i32);
+                                }
+                            }
+                            GLSL_UMAX => {
+                                if a == b || meta.const_int_bits(b) == Some(0) {
+                                    repl.insert(ins[2], a);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                } else if meta.const_int_bits(a) == Some(0) {
+                                    repl.insert(ins[2], b);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                } else if alo >= bhi {
+                                    repl.insert(ins[2], a);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                } else if blo >= ahi {
+                                    repl.insert(ins[2], b);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                }
+                                facts.tighten_u(ins[2], alo.max(blo), ahi.max(bhi));
+                            }
+                            GLSL_SMAX => {
+                                if a == b {
+                                    repl.insert(ins[2], a);
+                                    stats.logic_folded += 1;
+                                    fn_changed = true;
+                                    continue;
+                                }
+                                if meta.const_int_bits(b) == Some(0) {
+                                    if ahi <= i32::MAX as u32 {
+                                        repl.insert(ins[2], a);
+                                        stats.logic_folded += 1;
+                                        fn_changed = true;
+                                        continue;
+                                    } else if alo >= 0x8000_0000 {
+                                        repl.insert(ins[2], b);
+                                        stats.logic_folded += 1;
+                                        fn_changed = true;
+                                        continue;
+                                    }
+                                    facts.tighten_u(ins[2], 0, i32::MAX as u32);
+                                    facts.tighten_s(ins[2], 0, i32::MAX);
+                                } else if meta.const_int_bits(a) == Some(0) {
+                                    if bhi <= i32::MAX as u32 {
+                                        repl.insert(ins[2], b);
+                                        stats.logic_folded += 1;
+                                        fn_changed = true;
+                                        continue;
+                                    } else if blo >= 0x8000_0000 {
+                                        repl.insert(ins[2], a);
+                                        stats.logic_folded += 1;
+                                        fn_changed = true;
+                                        continue;
+                                    }
+                                    facts.tighten_u(ins[2], 0, i32::MAX as u32);
+                                    facts.tighten_s(ins[2], 0, i32::MAX);
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if is_i32_ty && ins.len() == 4 && op == OP_NOT {
+                        if let Some(&orig) = not_of.get(&ins[3]) {
+                            repl.insert(ins[2], orig);
+                            stats.logic_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                        not_of.insert(ins[2], ins[3]);
+                    } else if is_i32_ty && ins.len() == 6 && op == OP_SELECT {
+                        let (alo, ahi) = facts.u_bounds(ins[4], &meta);
+                        let (blo, bhi) = facts.u_bounds(ins[5], &meta);
+                        facts.tighten_u(ins[2], alo.min(blo), ahi.max(bhi));
+                    }
+
+                    // Fold wrap-around checks: `OpUGreaterThanEqual(a + b, a) -> true` when no-wrap.
+                    if matches!(op, OP_UGREATER_EQUAL | OP_ULESS_THAN)
+                        && ins.len() == 5
+                        && ins[1] == meta.bool_ty
+                        && let Some(&(x, y)) = no_wrap_add.get(&ins[3])
+                        && (ins[4] == x || ins[4] == y)
+                    {
+                        let v = op == OP_UGREATER_EQUAL;
+                        let cid = meta.bool_const_id(v);
+                        if cid != 0 {
+                            repl.insert(ins[2], cid);
+                            facts.set_bool(ins[2], v);
+                            stats.cmps_folded += 1;
+                            fn_changed = true;
+                            continue;
+                        }
+                    }
+
                     if is_int_cmp(op) && ins.len() == 5 && ins[1] == meta.bool_ty {
                         // Only fold 32-bit int comparisons (check consts/ranges safely).
                         if let Some(v) = facts.eval_cmp(op, ins[3], ins[4], &meta) {

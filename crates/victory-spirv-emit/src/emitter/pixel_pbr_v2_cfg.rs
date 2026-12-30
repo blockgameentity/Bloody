@@ -53,6 +53,8 @@ pub(in super::super) struct Cfg {
     pub(in super::super) succs: Vec<Vec<usize>>,
     pub(in super::super) preds: Vec<Vec<usize>>,
     pub(in super::super) rpo: Vec<usize>,
+    pub(in super::super) idom: Vec<usize>,
+    pub(in super::super) depth: Vec<u32>,
     pub(in super::super) children: Vec<Vec<usize>>,
     pub(in super::super) tin: Vec<u32>,
     pub(in super::super) tout: Vec<u32>,
@@ -61,6 +63,31 @@ pub(in super::super) struct Cfg {
 impl Cfg {
     pub(in super::super) fn dominates(&self, a: usize, b: usize) -> bool {
         self.tin[a] != 0 && self.tin[a] <= self.tin[b] && self.tout[b] <= self.tout[a]
+    }
+
+    pub(in super::super) fn lca(&self, mut a: usize, mut b: usize) -> Option<usize> {
+        if a >= self.idom.len() || b >= self.idom.len() {
+            return None;
+        }
+        if self.tin[a] == 0 || self.tin[b] == 0 {
+            return None;
+        }
+        while self.depth[a] > self.depth[b] {
+            a = self.idom[a];
+        }
+        while self.depth[b] > self.depth[a] {
+            b = self.idom[b];
+        }
+        while a != b {
+            let pa = self.idom[a];
+            let pb = self.idom[b];
+            if pa == usize::MAX || pb == usize::MAX || (pa == a && pb == b) {
+                return None;
+            }
+            a = pa;
+            b = pb;
+        }
+        Some(a)
     }
 }
 
@@ -147,9 +174,10 @@ pub(in super::super) fn build_cfg(blocks: &[FnBlock]) -> Cfg {
             children[idom[b]].push(b);
         }
     }
-    // Euler tour for O(1) dominance queries.
+    // Euler tour + dominator depth for O(1) dominance queries and fast LCA.
     let mut tin = vec![0u32; n];
     let mut tout = vec![0u32; n];
+    let mut depth = vec![0u32; n];
     if n > 0 {
         let mut timer = 0u32;
         let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
@@ -161,6 +189,7 @@ pub(in super::super) fn build_cfg(blocks: &[FnBlock]) -> Cfg {
                 *ci += 1;
                 timer += 1;
                 tin[v] = timer;
+                depth[v] = depth[*u] + 1;
                 stack.push((v, 0));
             } else {
                 tout[*u] = timer;
@@ -168,7 +197,7 @@ pub(in super::super) fn build_cfg(blocks: &[FnBlock]) -> Cfg {
             }
         }
     }
-    Cfg { idx, succs, preds, rpo, children, tin, tout }
+    Cfg { idx, succs, preds, rpo, idom, depth, children, tin, tout }
 }
 
 pub(in super::super) fn def_id_of(ins: &[u32]) -> Option<u32> {

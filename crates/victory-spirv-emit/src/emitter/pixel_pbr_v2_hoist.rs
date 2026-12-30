@@ -12,15 +12,16 @@ use victory_spirv::enums::StorageClass;
 
 use super::super::ir::{
     FnBlock, GLSL_FABS, GLSL_NMAX, GLSL_NMIN, GLSL_SMAX, GLSL_SMIN, GLSL_UMAX, GLSL_UMIN,
-    GLSL_UNPACK_HALF2X16, ModMeta, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND, OP_BITWISE_OR,
-    OP_BITWISE_XOR, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CALL, OP_COMPOSITE_EXTRACT,
+    GLSL_UNPACK_HALF2X16, ModMeta, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITFIELD_S_EXTRACT,
+    OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR, OP_BRANCH,
+    OP_BRANCH_CONDITIONAL, OP_CALL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
     OP_CONVERT_U_TO_PTR, OP_EXT_INST, OP_FNEGATE, OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE,
     OP_FORD_LT, OP_FORD_NE, OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IN_BOUNDS_ACCESS_CHAIN,
     OP_INOT_EQUAL, OP_IS_NAN, OP_ISUB, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR,
-    OP_SAMPLED_IMAGE, OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL,
-    OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_S_CONVERT, OP_UGREATER_EQUAL,
-    OP_UGREATER_THAN, OP_ULESS_EQUAL, OP_ULESS_THAN, OP_U_CONVERT, build_cfg, def_id_of,
-    rewrite_inst,
+    OP_NOT, OP_SELECT, OP_SELECTION_MERGE, OP_SGREATER_EQUAL, OP_SGREATER_THAN,
+    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_EQUAL,
+    OP_SLESS_THAN, OP_S_CONVERT, OP_UGREATER_EQUAL, OP_UGREATER_THAN, OP_ULESS_EQUAL,
+    OP_ULESS_THAN, OP_UMUL_EXTENDED, OP_U_CONVERT, build_cfg, def_id_of, rewrite_inst,
 };
 use super::Key;
 
@@ -57,7 +58,8 @@ pub(super) fn hoist_key(
         OP_CONVERT_U_TO_PTR if ins.len() == 4 => {
             Some(Key::Addr { op, ty: ins[1], args: vec![ins[3]] })
         }
-        OP_IMAGE | OP_SAMPLED_IMAGE if ins.len() >= 4 => {
+        // Never move `OpSampledImage` out of its consumer's basic block.
+        OP_IMAGE if ins.len() >= 4 => {
             Some(Key::Img { op, ty: ins[1], args: ins[3..].to_vec() })
         }
         OP_IADD if ins.len() == 5 => {
@@ -78,6 +80,7 @@ pub(super) fn hoist_key(
             Some(Key::Pure { op, ty: ins[1], args: vec![a, b] })
         }
         OP_UGREATER_EQUAL | OP_ULESS_EQUAL | OP_ULESS_THAN | OP_UGREATER_THAN
+        | OP_SGREATER_EQUAL | OP_SLESS_EQUAL | OP_SLESS_THAN | OP_SGREATER_THAN
         | OP_FORD_LT | OP_FORD_LE | OP_FORD_GT | OP_FORD_GE
             if ins.len() == 5 =>
         {
@@ -86,7 +89,14 @@ pub(super) fn hoist_key(
         OP_COMPOSITE_EXTRACT if ins.len() >= 5 => {
             Some(Key::Extract { ty: ins[1], comp: ins[3], idxs: ins[4..].to_vec() })
         }
-        OP_BITCAST | OP_U_CONVERT | OP_S_CONVERT | OP_LOGICAL_NOT | OP_FNEGATE | OP_IS_NAN
+        OP_COMPOSITE_CONSTRUCT | OP_BITFIELD_U_EXTRACT | OP_BITFIELD_S_EXTRACT
+        | OP_UMUL_EXTENDED
+            if ins.len() >= 4 =>
+        {
+            Some(Key::Pure { op, ty: ins[1], args: ins[3..].to_vec() })
+        }
+        OP_BITCAST | OP_U_CONVERT | OP_S_CONVERT | OP_LOGICAL_NOT | OP_NOT | OP_FNEGATE
+        | OP_IS_NAN
             if ins.len() == 4 =>
         {
             Some(Key::Pure { op, ty: ins[1], args: vec![ins[3]] })

@@ -6,7 +6,7 @@ use super::super::ir::{
     Cfg, FnBlock, GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FLOOR, GLSL_FMA, GLSL_FRACT,
     GLSL_INVERSE_SQRT, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SIN, GLSL_SQRT, GLSL_TRUNC,
     ModMeta, OP_COMPOSITE_EXTRACT, OP_CONVERT_STOF, OP_CONVERT_UTOF, OP_EXT_INST, OP_FADD,
-    OP_FNEGATE, OP_PHI, OP_SELECT,
+    OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FSUB, OP_PHI, OP_SELECT,
 };
 
 #[derive(Clone, Copy, Default)]
@@ -138,14 +138,67 @@ pub(super) fn propagate_facts(
                             let pos_normal = (fa.nonneg && fb.pos_normal)
                                 || (fb.nonneg && fa.pos_normal);
                             let nonneg = fa.nonneg && fb.nonneg;
+                            let non_nan = pos_normal || nonneg || (fa.finite && fb.finite);
                             (
                                 ins[2],
                                 F32Facts {
                                     nonneg,
                                     pos_normal,
                                     finite: false,
-                                    non_nan: pos_normal || nonneg,
+                                    non_nan,
                                     non_subnormal: pos_normal,
+                                    in_u32_range: false,
+                                },
+                            )
+                        }
+                        OP_FSUB if ins.len() == 5 && ins[1] == meta.f32_ty => {
+                            let fa = facts.get(&ins[3]).copied().unwrap_or_default();
+                            let fb = facts.get(&ins[4]).copied().unwrap_or_default();
+                            (
+                                ins[2],
+                                F32Facts {
+                                    nonneg: false,
+                                    pos_normal: false,
+                                    finite: false,
+                                    non_nan: fa.finite && fb.finite,
+                                    non_subnormal: false,
+                                    in_u32_range: false,
+                                },
+                            )
+                        }
+                        OP_FMUL if ins.len() == 5 && ins[1] == meta.f32_ty => {
+                            let fa = facts.get(&ins[3]).copied().unwrap_or_default();
+                            let fb = facts.get(&ins[4]).copied().unwrap_or_default();
+                            let same_sq = ins[3] == ins[4] && fa.non_nan;
+                            let safe_prod =
+                                same_sq || (fa.finite && fb.finite) || (fa.pos_normal && fb.pos_normal);
+                            let nonneg =
+                                same_sq || (safe_prod && fa.nonneg && fb.nonneg);
+                            (
+                                ins[2],
+                                F32Facts {
+                                    nonneg,
+                                    pos_normal: false,
+                                    finite: false,
+                                    non_nan: safe_prod,
+                                    non_subnormal: false,
+                                    in_u32_range: false,
+                                },
+                            )
+                        }
+                        OP_FDIV if ins.len() == 5 && ins[1] == meta.f32_ty => {
+                            let fa = facts.get(&ins[3]).copied().unwrap_or_default();
+                            let fb = facts.get(&ins[4]).copied().unwrap_or_default();
+                            let nonneg =
+                                fa.pos_normal && fa.finite && fb.pos_normal && fb.finite;
+                            (
+                                ins[2],
+                                F32Facts {
+                                    nonneg,
+                                    pos_normal: false,
+                                    finite: false,
+                                    non_nan: nonneg,
+                                    non_subnormal: false,
                                     in_u32_range: false,
                                 },
                             )
@@ -236,11 +289,20 @@ pub(super) fn propagate_facts(
                                         },
                                     )
                                 }
-                                GLSL_FMA if ins.len() == 8 && ins[5] == ins[6] => {
-                                    // Fma(x, x, c) >= c for all non-NaN x (even +-Inf gives +Inf)!
-                                    let fx = facts.get(&ins[5]).copied().unwrap_or_default();
+                                GLSL_FMA if ins.len() == 8 => {
+                                    let fa = facts.get(&ins[5]).copied().unwrap_or_default();
+                                    let fb = facts.get(&ins[6]).copied().unwrap_or_default();
                                     let fc = facts.get(&ins[7]).copied().unwrap_or_default();
-                                    if fx.non_nan && fc.nonneg {
+                                    let same_sq = ins[5] == ins[6] && fa.non_nan;
+                                    let prod_nonneg = same_sq
+                                        || (fa.nonneg
+                                            && fb.nonneg
+                                            && ((fa.finite && fb.finite)
+                                                || (fa.pos_normal && fb.pos_normal)));
+                                    let prod_non_nan = prod_nonneg
+                                        || (fa.finite && fb.finite)
+                                        || (fa.pos_normal && fb.pos_normal);
+                                    if prod_nonneg && fc.nonneg {
                                         (
                                             ins[2],
                                             F32Facts {
@@ -249,6 +311,18 @@ pub(super) fn propagate_facts(
                                                 finite: false,
                                                 non_nan: true,
                                                 non_subnormal: fc.pos_normal,
+                                                in_u32_range: false,
+                                            },
+                                        )
+                                    } else if prod_non_nan && fc.finite {
+                                        (
+                                            ins[2],
+                                            F32Facts {
+                                                nonneg: false,
+                                                pos_normal: false,
+                                                finite: false,
+                                                non_nan: true,
+                                                non_subnormal: false,
                                                 in_u32_range: false,
                                             },
                                         )

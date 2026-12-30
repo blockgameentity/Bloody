@@ -68,7 +68,7 @@ impl Facts {
         self.bools.insert(id, val);
     }
 
-    fn tighten_u(&mut self, id: u32, lo: u32, hi: u32) {
+    pub(super) fn tighten_u(&mut self, id: u32, lo: u32, hi: u32) {
         let prev = self.urange.get(&id).copied();
         let (olo, ohi) = prev.unwrap_or((0, u32::MAX));
         let (nlo, nhi) = (olo.max(lo), ohi.min(hi));
@@ -79,7 +79,7 @@ impl Facts {
         self.urange.insert(id, (nlo, nhi));
     }
 
-    fn tighten_s(&mut self, id: u32, lo: i32, hi: i32) {
+    pub(super) fn tighten_s(&mut self, id: u32, lo: i32, hi: i32) {
         let prev = self.srange.get(&id).copied();
         let (olo, ohi) = prev.unwrap_or((i32::MIN, i32::MAX));
         let (nlo, nhi) = (olo.max(lo), ohi.min(hi));
@@ -90,14 +90,14 @@ impl Facts {
         self.srange.insert(id, (nlo, nhi));
     }
 
-    fn u_bounds(&self, id: u32, meta: &ModMeta) -> (u32, u32) {
+    pub(super) fn u_bounds(&self, id: u32, meta: &ModMeta) -> (u32, u32) {
         if let Some(c) = meta.const_int_bits(id) {
             return (c, c);
         }
         self.urange.get(&id).copied().unwrap_or((0, u32::MAX))
     }
 
-    fn s_bounds(&self, id: u32, meta: &ModMeta) -> (i32, i32) {
+    pub(super) fn s_bounds(&self, id: u32, meta: &ModMeta) -> (i32, i32) {
         if let Some(c) = meta.const_int_bits(id) {
             let s = c as i32;
             return (s, s);
@@ -166,6 +166,12 @@ impl Facts {
     }
 
     pub(super) fn eval_cmp(&self, op: u32, lhs: u32, rhs: u32, meta: &ModMeta) -> Option<bool> {
+        if lhs == rhs {
+            return Some(matches!(
+                op,
+                OP_IEQUAL | OP_UGREATER_EQUAL | OP_ULESS_EQUAL | OP_SGREATER_EQUAL | OP_SLESS_EQUAL
+            ));
+        }
         let (ulo, uhi) = self.u_bounds(lhs, meta);
         let (vlo, vhi) = self.u_bounds(rhs, meta);
         let (slo, shi) = self.s_bounds(lhs, meta);

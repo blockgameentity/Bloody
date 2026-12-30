@@ -259,6 +259,47 @@ fn run_inner(bytes: &[u8], allow_phi: bool) -> Option<(Vec<u8>, MemStats)> {
                         }
                     }
                 }
+            } else if cfg.preds[bi].len() >= 2
+                && cfg.preds[bi]
+                    .iter()
+                    .all(|&p| out_maps[p].is_some() || cfg.dominates(bi, p))
+            {
+                // Reducible loop header: carry forward variables written NOWHERE in
+                // the dominated subtree (conservative superset of the loop body)
+                // when every external predecessor agrees on the reaching value.
+                let ext_preds: Vec<usize> = cfg.preds[bi]
+                    .iter()
+                    .copied()
+                    .filter(|&p| !cfg.dominates(bi, p))
+                    .collect();
+                if !ext_preds.is_empty() && ext_preds.iter().all(|&p| out_maps[p].is_some()) {
+                    let mut written_in_sub: HashSet<u32> = HashSet::default();
+                    for (sub_bi, sb) in blocks.iter().enumerate() {
+                        if !cfg.dominates(bi, sub_bi) {
+                            continue;
+                        }
+                        for ins in &sb.insts {
+                            if (ins[0] & 0xffff) == OP_STORE
+                                && ins.len() == 3
+                                && info.id_to_bit.contains_key(&ins[1])
+                            {
+                                written_in_sub.insert(ins[1]);
+                            }
+                        }
+                    }
+                    let first_map = out_maps[ext_preds[0]].as_ref().unwrap();
+                    for (&var, &v0) in first_map {
+                        if written_in_sub.contains(&var) {
+                            continue;
+                        }
+                        if ext_preds[1..]
+                            .iter()
+                            .all(|&p| out_maps[p].as_ref().unwrap().get(&var) == Some(&v0))
+                        {
+                            cur.insert(var, v0);
+                        }
+                    }
+                }
             }
             in_maps[bi] = cur.clone();
             for ins in &blocks[bi].insts {

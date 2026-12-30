@@ -51,6 +51,10 @@ mod fp;
 mod fuse;
 #[path = "pixel_pbr_v2_ir.rs"]
 mod ir;
+#[path = "pixel_pbr_v2_lca.rs"]
+mod lca;
+#[path = "pixel_pbr_v2_licm.rs"]
+mod licm;
 #[path = "pixel_pbr_v2_mem.rs"]
 mod mem;
 
@@ -74,6 +78,10 @@ pub(crate) struct Stats {
     pub(crate) cse_imgs: usize,
     pub(crate) cse_extracts: usize,
     pub(crate) cse_pure: usize,
+    pub(crate) lca_hoisted: usize,
+    pub(crate) lca_deduped: usize,
+    pub(crate) licm_hoisted: usize,
+    pub(crate) licm_loops: usize,
     pub(crate) branches_fused: usize,
     pub(crate) fp_guards_folded: usize,
     pub(crate) fp_cvt_simplified: usize,
@@ -101,6 +109,9 @@ impl Stats {
             + self.cse_imgs
             + self.cse_extracts
             + self.cse_pure
+            + self.lca_hoisted
+            + self.lca_deduped
+            + self.licm_hoisted
             + self.branches_fused
             + self.fp_guards_folded
             + self.fp_cvt_simplified
@@ -179,6 +190,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
                 cse::run,
                 cse::run_desc_hoist_all_dom,
                 cse::run_desc_only,
+                cse::run_imm_and_same_block,
                 cse::run_dom_only,
                 cse::run_same_block_only,
             ];
@@ -199,6 +211,52 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             total.cse_imgs += st.imgs;
             total.cse_extracts += st.extracts;
             total.cse_pure += st.pure;
+            cur = cleaned;
+            changed = true;
+        }
+        // Dominator-tree LCA hoisting across sibling blocks: try per-candidate
+        // slack-gated full LCA first, then coarse leverage fallbacks.
+        let lca_try = lca::run(&cur)
+            .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            .or_else(|| {
+                lca::run_gated(&cur, initial_peak)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            })
+            .or_else(|| {
+                [
+                    lca::run_high_leverage,
+                    lca::run_loads_and_calls,
+                    lca::run_dominated_only,
+                    lca::run_high_dups_only,
+                ]
+                .into_iter()
+                .find_map(|f| f(&cur).and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st))))
+            });
+        if let Some((cleaned, st)) = lca_try {
+            total.lca_hoisted += st.hoisted;
+            total.lca_deduped += st.deduped;
+            cur = cleaned;
+            changed = true;
+        }
+        // Loop-invariant code motion into unique preheaders: full first, then
+        // per-op slack-gated, then high-leverage and per-loop gated fallbacks.
+        let licm_try = licm::run(&cur)
+            .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            .or_else(|| {
+                licm::run_gated(&cur, initial_peak)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            })
+            .or_else(|| {
+                licm::run_high_leverage(&cur)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            })
+            .or_else(|| {
+                licm::run_per_loop_gated(&cur, initial_peak)
+                    .and_then(|(n, st)| finish_cand(n).map(|(c, _)| (c, st)))
+            });
+        if let Some((cleaned, st)) = licm_try {
+            total.licm_hoisted += st.hoisted;
+            total.licm_loops += st.loops_touched;
             cur = cleaned;
             changed = true;
         }
@@ -276,15 +334,20 @@ pub(super) fn diagnose(bytes: &[u8]) -> String {
     let s_mem = fmt("mem", mem::run(bytes).map(|(b, _)| b));
     let s_dom = fmt("dom", dom::run(bytes).map(|(b, _)| b));
     let s_cse = fmt("cse", cse::run(bytes).map(|(b, _)| b));
+    let s_lca = fmt("lca", lca::run(bytes).map(|(b, _)| b));
+    let s_licm = fmt("licm", licm::run(bytes).map(|(b, _)| b));
     let s_fus = fmt("fuse", fuse::run(bytes).map(|(b, _)| b));
     let s_fc = fmt(
         "fuse+cse",
         fuse::run(bytes).map(|(b, _)| cse::run(&b).map(|(c, _)| c).unwrap_or(b)),
     );
     let s_fp = fmt("fp", fp::run(bytes).map(|(b, _)| b));
-    format!("{s_mem} | {s_dom} | {s_cse} | {s_fus} | {s_fc} | {s_fp}")
+    format!("{s_mem} | {s_dom} | {s_cse} | {s_lca} | {s_licm} | {s_fus} | {s_fc} | {s_fp}")
 }
 
 #[cfg(test)]
 #[path = "tests_pixel_pbr_v2.rs"]
 mod tests_pixel_pbr_v2;
+#[cfg(test)]
+#[path = "pixel_pbr_v2_tests.rs"]
+mod pixel_pbr_v2_tests;

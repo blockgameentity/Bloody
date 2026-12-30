@@ -24,10 +24,11 @@ use victory_spirv::det::{HashMap, HashSet};
 
 use super::super::guard_spv::{encode, find_functions, to_words};
 use super::ir::{
-    GLSL_FABS, GLSL_FMA, GLSL_UNPACK_HALF2X16, ModMeta, OP_BITCAST, OP_BITWISE_AND, OP_EXT_INST,
-    OP_FADD, OP_FMUL, OP_FNEGATE, OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT,
-    OP_FORD_NE, OP_FSUB, OP_IS_NAN, OP_LOAD, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_SELECT, build_cfg,
-    def_id_of, rebuild_module, rewrite_inst, scan_mod_meta, serialize_fn, split_fn,
+    GLSL_FABS, GLSL_FMA, GLSL_NMAX, GLSL_NMIN, GLSL_SMAX, GLSL_SMIN, GLSL_UMAX, GLSL_UMIN,
+    GLSL_UNPACK_HALF2X16, ModMeta, OP_BITCAST, OP_BITWISE_AND, OP_EXT_INST, OP_FADD, OP_FMUL,
+    OP_FNEGATE, OP_FORD_EQ, OP_FORD_GE, OP_FORD_GT, OP_FORD_LE, OP_FORD_LT, OP_FORD_NE, OP_FSUB,
+    OP_IS_NAN, OP_LOAD, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_SELECT, build_cfg, def_id_of,
+    rebuild_module, rewrite_inst, scan_mod_meta, serialize_fn, split_fn,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -335,6 +336,22 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
                 }
 
                 // 3. FAbs(x) -> x when x is strictly positive normal (bit-exact, no -0.0/NaN!).
+                //    Also NMin/NMax/UMin/UMax/SMin/SMax(x, x) -> x.
+                if meta.glsl_id != 0
+                    && op == OP_EXT_INST
+                    && ins.len() == 7
+                    && ins[3] == meta.glsl_id
+                    && matches!(
+                        ins[4],
+                        GLSL_NMIN | GLSL_NMAX | GLSL_UMIN | GLSL_UMAX | GLSL_SMIN | GLSL_SMAX
+                    )
+                    && ins[5] == ins[6]
+                {
+                    repl.insert(res_id, ins[5]);
+                    stats.alg_folded += 1;
+                    fn_changed = true;
+                    continue;
+                }
                 if meta.glsl_id != 0
                     && op == OP_EXT_INST
                     && ins.len() == 6
@@ -410,17 +427,18 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
                             .copied()
                             .map(|p| (p, true))
                             .or_else(|| {
-                                (!meta.no_contraction.contains(&ins[5]))
-                                    .then(|| fmul_pair.get(&ins[5]).copied().map(|p| (p, false)))
-                                    .flatten()
+                                fmul_pair.get(&ins[5]).copied().map(|p| (p, false))
                             })
                     {
                         let fa = facts.get(&a).copied().unwrap_or_default();
                         let fb = facts.get(&b).copied().unwrap_or_default();
-                        let ok_norm = meta.denorm_ftz_32
-                            || (fa.non_subnormal && fb.non_subnormal)
-                            || (fa.pos_normal && fb.pos_normal);
+                        let fmul_is_nc = !is_fma_zero && meta.no_contraction.contains(&ins[5]);
                         let ok_fin = fa.finite && fb.finite;
+                        let eq_only = cond_is_eq_zero_only(ins[3], a, b, &meta, &eq_zero_of, &or_pair);
+                        let ok_norm = meta.denorm_ftz_32
+                            || (fa.pos_normal && fb.pos_normal)
+                            || (fa.non_subnormal && fb.non_subnormal && fa.nonneg && fb.nonneg)
+                            || (eq_only && fa.nonneg && fb.nonneg);
                         let guards = cond_guards_pair(
                             ins[3],
                             a,
@@ -431,7 +449,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
                             &or_pair,
                         );
                         if ok_fin && ok_norm && guards {
-                            if is_fma_zero {
+                            if is_fma_zero || fmul_is_nc {
+                                // Keep `FMul` verbatim so its `NoContraction` stays intact!
                                 repl.insert(res_id, ins[5]);
                                 stats.legacy_dropped += 1;
                                 fn_changed = true;
@@ -472,6 +491,22 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, FpStats)> {
         return None;
     }
     Some((rebuild_module(&w, &insts, meta.first_fn, &fns, &fn_words, meta.next_bound), stats))
+}
+
+fn cond_is_eq_zero_only(
+    cond: u32,
+    a: u32,
+    b: u32,
+    meta: &ModMeta,
+    eq_zero_of: &HashMap<u32, u32>,
+    or_pair: &HashMap<u32, (u32, u32)>,
+) -> bool {
+    let g = |c: u32, x: u32| eq_zero_of.get(&c).copied() == Some(x);
+    if let Some(&(l, r)) = or_pair.get(&cond) {
+        return (g(l, a) && g(r, b)) || (g(l, b) && g(r, a));
+    }
+    (g(cond, a) && is_finite_nonzero_normal_const(b, meta))
+        || (g(cond, b) && is_finite_nonzero_normal_const(a, meta))
 }
 
 fn cond_guards_pair(
