@@ -62,6 +62,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
 /// legitimately exceed `MAX_ENCODED_RUN` (still checked for extension, size, magic, and NULs).
 const HEX_TABLE_EXCEPTIONS: &[&str] = &[
     "blood/kernels/bc7_decode.blood",
+    "blood/kernels/bcn_decode_v2.blood",
     "blood/kernels/pixel_conv.blood",
     "crates/victory-blood/benches/bc7_decode.rs",
     "crates/victory-shader/src/psv.rs",
