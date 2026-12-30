@@ -132,7 +132,9 @@ pub(super) fn is_pure_glsl_ext(ext_op: u32) -> bool {
 }
 
 pub(super) fn is_atomic_op(op: u32) -> bool {
-    (Op::AtomicLoad as u32..=Op::AtomicXor as u32).contains(&op) || matches!(op, 225 | 226)
+    (Op::AtomicLoad as u32..=Op::AtomicXor as u32).contains(&op)
+        || matches!(op, 225 | 226)
+        || (6035..=6037).contains(&op)
 }
 
 pub(super) fn is_derivative_or_implicit_op(op: u32) -> bool {
@@ -261,6 +263,36 @@ pub(super) fn visit_operand_ids(inst: &mut [u32], mut f: impl FnMut(&mut u32)) {
             f(&mut inst[1]);
             f(&mut inst[2]);
             f(&mut inst[3]);
+            // Skip literal ImageOperands mask at inst[4], visit any trailing ID operands.
+            if inst.len() > 5 {
+                for w in &mut inst[5..] {
+                    f(w);
+                }
+            }
+        }
+        79 | 82 if inst.len() >= 5 => {
+            // OpVectorShuffle (79) and OpCompositeInsert (82): operands 5.. are literal indices.
+            f(&mut inst[3]);
+            f(&mut inst[4]);
+        }
+        349..=364 if inst.len() >= 6 => {
+            // OpGroupNonUniform* reductions/scans: inst[4] is literal GroupOperation.
+            f(&mut inst[3]);
+            for w in &mut inst[5..] {
+                f(w);
+            }
+        }
+        228 => {
+            // OpAtomicStore: no result type/id; all operands are IDs.
+            for w in &mut inst[1..] {
+                f(w);
+            }
+        }
+        227 | 229..=242 | 6035..=6037 if inst.len() >= 4 => {
+            // Result-producing OpAtomic* (including EXT float atomics): skip result type & ID.
+            for w in &mut inst[3..] {
+                f(w);
+            }
         }
         OP_CONTROL_BARRIER | OP_MEMORY_BARRIER => {
             for w in &mut inst[1..] {
@@ -284,10 +316,11 @@ pub(super) fn visit_operand_ids(inst: &mut [u32], mut f: impl FnMut(&mut u32)) {
             }
         }
         OP_IMAGE_FETCH | OP_IMAGE_GATHER | OP_IMAGE_SAMPLE_IMPLICIT_LOD
-        | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_IMAGE_QUERY_SIZE_LOD => {
+        | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_IMAGE_QUERY_SIZE_LOD
+        | 89 | 90 | 91 | 92 | 93 | 94 | 97 | 98 => {
             // Skip literal image operand mask after fixed operands where present.
             let mask_pos = match op {
-                OP_IMAGE_GATHER => 6,
+                OP_IMAGE_GATHER | 89 | 90 | 93 | 94 | 97 => 6,
                 OP_IMAGE_QUERY_SIZE_LOD => inst.len(),
                 _ => 5,
             };

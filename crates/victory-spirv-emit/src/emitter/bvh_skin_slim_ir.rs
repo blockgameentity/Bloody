@@ -116,6 +116,52 @@ pub(super) fn inst_ref_ids(inst: &[u32], mut f: impl FnMut(u32)) {
         }
         return;
     }
+    if op == Op::ImageWrite as u32 {
+        for &id in args.iter().take(3) {
+            f(id);
+        }
+        for &id in args.iter().skip(4) {
+            f(id);
+        }
+        return;
+    }
+    if (op == Op::VectorShuffle as u32 || op == Op::CompositeInsert as u32) && args.len() >= 4 {
+        f(args[2]);
+        f(args[3]);
+        return;
+    }
+    if (349..=364).contains(&op) && args.len() >= 5 {
+        f(args[2]);
+        for &id in &args[4..] {
+            f(id);
+        }
+        return;
+    }
+    if (87..=98).contains(&op) {
+        let mask_pos = if matches!(op, 89 | 90 | 93 | 94 | 96 | 97) { 5 } else { 4 };
+        let end = args.len().min(mask_pos);
+        for &id in &args[2..end] {
+            f(id);
+        }
+        if mask_pos + 1 < args.len() {
+            for &id in &args[mask_pos + 1..] {
+                f(id);
+            }
+        }
+        return;
+    }
+    if op == Op::AtomicStore as u32 {
+        for &id in args {
+            f(id);
+        }
+        return;
+    }
+    if matches!(op, 227 | 229..=242 | 6035..=6037) && args.len() >= 3 {
+        for &id in &args[2..] {
+            f(id);
+        }
+        return;
+    }
     if op == OP_SELECTION_MERGE || op == OP_LOOP_MERGE {
         for &id in args.iter().take(args.len().saturating_sub(1)) {
             f(id);
@@ -185,6 +231,58 @@ pub(super) fn remap_inst(inst: &mut [u32], map: &HashMap<u32, u32>) -> bool {
             if inst.len() > 2 {
                 rep(&mut inst[1]);
                 rep(&mut inst[2]);
+            }
+        }
+        99 => {
+            // OpImageWrite: skip literal ImageOperands mask at inst[4].
+            let end = inst.len().min(4);
+            for slot in &mut inst[1..end] {
+                rep(slot);
+            }
+            if inst.len() > 5 {
+                for slot in &mut inst[5..] {
+                    rep(slot);
+                }
+            }
+        }
+        79 | 82 => {
+            // OpVectorShuffle / OpCompositeInsert: literal indices start at inst[5].
+            if inst.len() >= 5 {
+                rep(&mut inst[3]);
+                rep(&mut inst[4]);
+            }
+        }
+        349..=364 => {
+            // OpGroupNonUniform* reductions/scans: inst[4] is literal GroupOperation.
+            if inst.len() >= 6 {
+                rep(&mut inst[3]);
+                for slot in &mut inst[5..] {
+                    rep(slot);
+                }
+            }
+        }
+        87..=98 => {
+            let mask_pos = if matches!(op, 89 | 90 | 93 | 94 | 96 | 97) { 6 } else { 5 };
+            let end = inst.len().min(mask_pos);
+            for slot in &mut inst[3..end] {
+                rep(slot);
+            }
+            if mask_pos + 1 < inst.len() {
+                for slot in &mut inst[mask_pos + 1..] {
+                    rep(slot);
+                }
+            }
+        }
+        228 => {
+            for slot in &mut inst[1..] {
+                rep(slot);
+            }
+        }
+        227 | 229..=242 | 6035..=6037 => {
+            if inst.len() >= 4 {
+                for slot in &mut inst[3..] {
+                    rep(slot);
+                }
             }
         }
         OP_BRANCH_CONDITIONAL | OP_SWITCH => {
@@ -388,5 +486,60 @@ impl FnBlocks {
         }
         self.blocks = kept;
         true
+    }
+}
+
+#[cfg(test)]
+mod ir_operand_tests {
+    use super::*;
+
+    #[test]
+    fn ref_and_remap_preserve_literals_and_cover_atomics() {
+        let map = HashMap::from([(1u32, 101u32), (2u32, 102u32), (30u32, 300u32), (55u32, 550u32)]);
+        let refs = |ins: &[u32]| {
+            let mut out = Vec::new();
+            inst_ref_ids(ins, |id| out.push(id));
+            out
+        };
+
+        let mut shf = enc(Op::VectorShuffle as u32, &[10, 20, 30, 40, 1, 2]);
+        assert_eq!(refs(&shf), vec![30, 40]);
+        assert!(remap_inst(&mut shf, &map));
+        assert_eq!(&shf[3..], &[300, 40, 1, 2]);
+
+        let mut ci = enc(Op::CompositeInsert as u32, &[10, 20, 30, 40, 2]);
+        assert_eq!(refs(&ci), vec![30, 40]);
+        assert!(remap_inst(&mut ci, &map));
+        assert_eq!(&ci[3..], &[300, 40, 2]);
+
+        let mut iw = enc(Op::ImageWrite as u32, &[11, 22, 30, 2, 55]);
+        assert_eq!(refs(&iw), vec![11, 22, 30, 55]);
+        assert!(remap_inst(&mut iw, &map));
+        assert_eq!(&iw[1..], &[11, 22, 300, 2, 550]);
+
+        let mut sd = enc(Op::ImageSampleDrefExplicitLod as u32, &[10, 20, 30, 40, 50, 2, 55]);
+        assert_eq!(refs(&sd), vec![30, 40, 50, 55]);
+        assert!(remap_inst(&mut sd, &map));
+        assert_eq!(&sd[3..], &[300, 40, 50, 2, 550]);
+
+        let mut gn = enc(Op::GroupNonUniformIAdd as u32, &[10, 20, 30, 1, 55]);
+        assert_eq!(refs(&gn), vec![30, 55]);
+        assert!(remap_inst(&mut gn, &map));
+        assert_eq!(&gn[3..], &[300, 1, 550]);
+
+        let mut at = enc(Op::AtomicIAdd as u32, &[10, 20, 30, 2, 0, 55]);
+        assert_eq!(refs(&at), vec![30, 2, 0, 55]);
+        assert!(remap_inst(&mut at, &map));
+        assert_eq!(&at[3..], &[300, 102, 0, 550]);
+
+        let mut ast = enc(Op::AtomicStore as u32, &[30, 2, 0, 55]);
+        assert_eq!(refs(&ast), vec![30, 2, 0, 55]);
+        assert!(remap_inst(&mut ast, &map));
+        assert_eq!(&ast[1..], &[300, 102, 0, 550]);
+
+        let mut af = enc(6035, &[10, 20, 30, 2, 0, 55]);
+        assert_eq!(refs(&af), vec![30, 2, 0, 55]);
+        assert!(remap_inst(&mut af, &map));
+        assert_eq!(&af[3..], &[300, 102, 0, 550]);
     }
 }

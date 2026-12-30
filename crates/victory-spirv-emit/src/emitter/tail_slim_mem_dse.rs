@@ -38,6 +38,9 @@ pub(super) fn collect_promotable_fn_vars(blocks: &[FnBlock]) -> (Vec<u32>, HashM
                     }
                 }
                 OP_STORE if ins.len() >= 3 => {
+                    if ins.get(3).is_some_and(|&fl| (fl & 1) != 0) {
+                        escaped.insert(ins[1]);
+                    }
                     if cand_set.contains(&ins[2]) {
                         escaped.insert(ins[2]);
                     }

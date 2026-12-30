@@ -16,30 +16,11 @@ use super::super::ir::{
 };
 
 const DESC_MAGIC: u32 = 1_162_434_166;
-const OP_ATOMIC_AND: u32 = victory_spirv::ops::Op::AtomicAnd as u32;
-const OP_ATOMIC_OR: u32 = victory_spirv::ops::Op::AtomicOr as u32;
-const OP_ATOMIC_IADD: u32 = victory_spirv::ops::Op::AtomicIAdd as u32;
-const OP_ATOMIC_EXCHANGE: u32 = victory_spirv::ops::Op::AtomicExchange as u32;
-const OP_ATOMIC_CMP_EXCH: u32 = victory_spirv::ops::Op::AtomicCompareExchange as u32;
-const OP_ATOMIC_MIN_U: u32 = victory_spirv::ops::Op::AtomicUMin as u32;
-const OP_ATOMIC_MAX_U: u32 = victory_spirv::ops::Op::AtomicUMax as u32;
-const OP_ATOMIC_MIN_S: u32 = victory_spirv::ops::Op::AtomicSMin as u32;
-const OP_ATOMIC_MAX_S: u32 = victory_spirv::ops::Op::AtomicSMax as u32;
-
 #[inline]
 pub(super) fn is_atomic(op: u32) -> bool {
-    matches!(
-        op,
-        OP_ATOMIC_AND
-            | OP_ATOMIC_OR
-            | OP_ATOMIC_IADD
-            | OP_ATOMIC_EXCHANGE
-            | OP_ATOMIC_CMP_EXCH
-            | OP_ATOMIC_MIN_U
-            | OP_ATOMIC_MAX_U
-            | OP_ATOMIC_MIN_S
-            | OP_ATOMIC_MAX_S
-    )
+    (victory_spirv::ops::Op::AtomicLoad as u32..=victory_spirv::ops::Op::AtomicXor as u32)
+        .contains(&op)
+        || (6035..=6037).contains(&op)
 }
 
 #[inline]

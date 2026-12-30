@@ -198,6 +198,9 @@ pub(super) fn run(m: &mut ModIr, allow_derivatives: bool) -> FuseStats {
                 let Some(&r_i) = cfg.lbl_idx.get(&r_lbl) else {
                     continue;
                 };
+                if cfg.preds[r_i].len() != 2 {
+                    continue;
+                }
                 // Only handle simple 1-block arms (T2/F2 directly branching to R)
                 // so we never create nested-merge conflicts inside T1/F1.
                 let t2_is_empty = t2_lbl == r_lbl;
@@ -415,14 +418,11 @@ pub(super) fn run(m: &mut ModIr, allow_derivatives: bool) -> FuseStats {
                         } else if !f2_is_empty && ins[j] == f2_lbl {
                             ins[j] = f1_lbl;
                         } else if ins[j] == m_lbl {
-                            // Empty arm: duplicate the incoming value for both T1 and F1.
-                            let val = ins[j - 1];
-                            ins[j] = t1_lbl;
-                            ins.push(val);
-                            ins.push(f1_lbl);
-                            let wc = (ins.len() as u32) << 16;
-                            ins[0] = wc | OP_PHI;
-                            break;
+                            if t2_is_empty {
+                                ins[j] = t1_lbl;
+                            } else if f2_is_empty {
+                                ins[j] = f1_lbl;
+                            }
                         }
                         j += 2;
                     }

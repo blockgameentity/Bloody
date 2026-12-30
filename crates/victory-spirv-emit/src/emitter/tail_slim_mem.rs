@@ -491,3 +491,7 @@ pub(super) fn run(m: &mut ModIr) -> MemStats {
     apply_replacements(&mut m.funcs, &repl);
     stats
 }
+
+#[cfg(test)]
+#[path = "tail_slim_mem_tests.rs"]
+mod w11_tests;

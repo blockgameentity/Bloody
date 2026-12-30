@@ -91,7 +91,7 @@ fn prove_typed_enc_noop(fb: &FnBlocks, meta: &ModMeta) -> bool {
         return false;
     }
     let ret_val = ret[1];
-    // No side effects (no stores, atomics, barriers, calls).
+    // No side effects (no stores, atomics, image writes, copy memory, barriers, calls).
     for inst in body {
         let op = inst_op(inst);
         if matches!(
@@ -100,7 +100,13 @@ fn prove_typed_enc_noop(fb: &FnBlocks, meta: &ModMeta) -> bool {
                 | super::ir::OP_FUNCTION_CALL
                 | super::ir::OP_CONTROL_BARRIER
                 | super::ir::OP_MEMORY_BARRIER
-        ) {
+                | 63 // OpCopyMemory
+                | 64 // OpCopyMemorySized
+                | 99 // OpImageWrite
+        ) || (victory_spirv::ops::Op::AtomicLoad as u32..=victory_spirv::ops::Op::AtomicXor as u32)
+            .contains(&op)
+            || (6035..=6037).contains(&op)
+        {
             return false;
         }
     }
