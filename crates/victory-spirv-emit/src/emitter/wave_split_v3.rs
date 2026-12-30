@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 use victory_spirv::det::{HashMap, HashSet};
 
-use super::cfg_dom::idom as compute_idom;
+use super::cfg_dom::Intervals;
 use super::cfg_graph::{reachable_from_entry, reachable_preds};
 use super::guard_spv::{is_id_annotation, rewrite_values};
 use super::wave_split_v3_fuse::fuse_exchanges;
@@ -313,31 +313,27 @@ fn optimize_fn(
         stats.collapsed_reductions =
             collapse_two_barrier_reductions(&mut xchgs, &blocks, &defs, &matched.hazards, ctx, &mut reps);
 
-        let mut dom: Vec<Vec<u64>> = vec![Vec::new(); blocks.len()];
-        if xchgs.len() >= 2 {
-            let idom = compute_idom(&reach, &preds);
-            for x in &xchgs {
-                if dom[x.blk].is_empty() && idom[x.blk] != usize::MAX {
-                    dom[x.blk] = super::wave_split_slim::dom_bitset_of(&idom, x.blk);
-                }
-            }
-        }
-        let rule_a_replaced: HashSet<u32> = reps.keys().copied().collect();
-        let (fused_same, fused_diam, max_fused_extra) = fuse_exchanges(
-            &mut xchgs,
-            &blocks,
-            &succs,
-            &preds,
-            &reach,
-            &dom,
-            &matched.hazards,
-            &wg_acs,
-            ctx,
-            &rule_a_replaced,
-            &mut extra_before_store,
-            &mut remove_ops,
-            &mut fuse_children,
-        );
+        let (fused_same, fused_diam, max_fused_extra) = if xchgs.len() >= 2 {
+            let (dom, _) = Intervals::build_with_idom(&reach, &preds);
+            let rule_a_replaced: HashSet<u32> = reps.keys().copied().collect();
+            fuse_exchanges(
+                &mut xchgs,
+                &blocks,
+                &succs,
+                &preds,
+                &reach,
+                &dom,
+                &matched.hazards,
+                &wg_acs,
+                ctx,
+                &rule_a_replaced,
+                &mut extra_before_store,
+                &mut remove_ops,
+                &mut fuse_children,
+            )
+        } else {
+            (0, 0, 0)
+        };
         stats.fused_same_block = fused_same;
         stats.fused_across_diamond = fused_diam;
         extra_slots_used = if isolate_slot0 {

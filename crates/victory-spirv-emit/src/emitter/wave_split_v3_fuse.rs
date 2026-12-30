@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use victory_spirv::det::{HashMap, HashSet};
 
-use super::cfg_graph::bit_is_set;
+use super::cfg_dom::Intervals;
 use super::wave_split_v3_ir::*;
 use super::wave_split_v3_match::{Xchg, has_hazard_between};
 
@@ -22,7 +22,7 @@ pub(super) fn fuse_exchanges(
     succs: &[Vec<usize>],
     preds: &[Vec<usize>],
     reach: &[bool],
-    dom: &[Vec<u64>],
+    dom: &Intervals,
     hazards: &HashSet<(usize, usize)>,
     wg_acs: &HashMap<u32, u32>,
     ctx: &Ctx,
@@ -106,7 +106,7 @@ pub(super) fn fuse_exchanges(
                     &blk_slices,
                     &def_loc,
                     ctx,
-                    &dom[a],
+                    dom,
                     a,
                     xchgs[pi].store_at,
                     &forbidden[&pi],
@@ -157,7 +157,7 @@ pub(super) fn fuse_exchanges(
 fn find_diamond_parent(
     b: usize,
     reach: &[bool],
-    dom: &[Vec<u64>],
+    dom: &Intervals,
     succs: &[Vec<usize>],
     preds: &[Vec<usize>],
     blocks: &[Vec<Inst>],
@@ -170,7 +170,7 @@ fn find_diamond_parent(
     for &p in &preds[b] {
         if p != b
             && reach[p]
-            && bit_is_set(&dom[b], p)
+            && dom.contains(p, b)
             && last_surviving.contains_key(&p)
             && let Some((region, sg_ok)) = clean_diamond(p, b, succs, preds, blocks, hazards, wg_acs, ctx)
         {
@@ -178,7 +178,7 @@ fn find_diamond_parent(
         }
     }
     for &a in last_surviving.keys() {
-        if a == b || !reach[a] || !bit_is_set(&dom[b], a) {
+        if a == b || !reach[a] || !dom.contains(a, b) {
             continue;
         }
         if let Some((region, sg_ok)) = clean_diamond(a, b, succs, preds, blocks, hazards, wg_acs, ctx) {
@@ -311,7 +311,7 @@ fn collect_hoist_slice(
     blk_insts: &[&[Inst]],
     def_loc: &HashMap<u32, (usize, usize)>,
     ctx: &Ctx,
-    dom_of_a: &[u64],
+    dom: &Intervals,
     a_blk: usize,
     a_bar_at: usize,
     forbidden: &HashSet<u32>,
@@ -335,7 +335,7 @@ fn collect_hoist_slice(
         if already_removed.contains(&(b, k)) {
             continue;
         }
-        if (b == a_blk && k < a_bar_at) || (b != a_blk && bit_is_set(dom_of_a, b)) {
+        if (b == a_blk && k < a_bar_at) || (b != a_blk && dom.contains(b, a_blk)) {
             continue;
         }
         let inst = &blk_insts[b][k];

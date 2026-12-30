@@ -62,6 +62,21 @@ pub(super) fn run(m: &mut ModuleIr, use_lsr: bool) -> MathStats {
     let true_id = if bool_ty != 0 { m.get_or_add_bool(true) } else { 0 };
     let false_id = if bool_ty != 0 { m.get_or_add_bool(false) } else { 0 };
     let zero_f32 = m.f32_by_bits.get(&0).copied().unwrap_or(0);
+    let mut scalar_bits: HashMap<u32, u32> = HashMap::default();
+    let mut vec_info: HashMap<u32, (u32, u32)> = HashMap::default();
+    for inst in &m.preamble {
+        let op = inst_op(inst);
+        if (op == Op::TypeInt as u32 && inst.len() >= 4)
+            || (op == Op::TypeFloat as u32 && inst.len() >= 3)
+        {
+            scalar_bits.insert(inst[1], inst[2]);
+        } else if op == Op::TypeVector as u32
+            && inst.len() >= 4
+            && let Some(&eb) = scalar_bits.get(&inst[2])
+        {
+            vec_info.insert(inst[1], (inst[3], eb.saturating_mul(inst[3])));
+        }
+    }
     let mut next_id = m.word_header[3];
 
     for f in &mut m.funcs {
@@ -77,6 +92,7 @@ pub(super) fn run(m: &mut ModuleIr, use_lsr: bool) -> MathStats {
             &const_f32,
             &const_u32,
             &type_of_const,
+            &vec_info,
             &mut next_id,
         );
         stats.add(s);
@@ -102,6 +118,7 @@ fn run_func(
     const_f32: &HashMap<u32, u32>,
     const_u32: &HashMap<u32, u32>,
     type_of_const: &HashMap<u32, u32>,
+    vec_info: &HashMap<u32, (u32, u32)>,
     next_id: &mut u32,
 ) -> MathStats {
     let mut st = MathStats::default();
@@ -269,7 +286,15 @@ fn run_func(
                             break;
                         }
                     }
-                    if ok && src_vec != 0 {
+                    if ok
+                        && src_vec != 0
+                        && let Some(&src_ty) = ty_of.get(&src_vec)
+                        && let Some(&(src_cnt, src_bits)) = vec_info.get(&src_ty)
+                        && let Some(&(dst_cnt, dst_bits)) = vec_info.get(&inst[1])
+                        && src_cnt as usize == elems.len()
+                        && dst_cnt as usize == elems.len()
+                        && src_bits == dst_bits
+                    {
                         replacements.push((bi, ii, enc(OP_BITCAST, &[inst[1], inst[2], src_vec])));
                         st.bitcasts += 1;
                     }

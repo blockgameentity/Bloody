@@ -262,25 +262,35 @@ pub(super) fn run(m: &mut ModIr) -> CfgStats {
                 let before = f.blocks.len();
                 f.blocks.retain(|b| !dead_labels.contains(&b.label));
                 stats.blocks_pruned += before - f.blocks.len();
-                for b in &mut f.blocks {
-                    for ins in &mut b.insts {
-                        if inst_op(ins) != OP_PHI {
-                            break;
+            }
+        }
+
+        // 4b. Filter every live block's OpPhis against its actual CFG predecessors
+        //     (catches both pruned dead blocks AND edges dropped by branch folding
+        //     where the predecessor block remained reachable).
+        let cfg2 = build_cfg(&f.blocks);
+        let block_labels: Vec<u32> = f.blocks.iter().map(|b| b.label).collect();
+        for (bi, b) in f.blocks.iter_mut().enumerate() {
+            let live_pred_lbls: HashSet<u32> = cfg2.preds[bi]
+                .iter()
+                .map(|&pi| block_labels[pi])
+                .collect();
+            for ins in &mut b.insts {
+                if inst_op(ins) != OP_PHI {
+                    break;
+                }
+                if ins.len() >= 5 {
+                    let mut new_ops = vec![ins[1], ins[2]];
+                    let mut j = 3;
+                    while j + 1 < ins.len() {
+                        if live_pred_lbls.contains(&ins[j + 1]) {
+                            new_ops.push(ins[j]);
+                            new_ops.push(ins[j + 1]);
                         }
-                        if ins.len() >= 5 {
-                            let mut new_ops = vec![ins[1], ins[2]];
-                            let mut j = 3;
-                            while j + 1 < ins.len() {
-                                if !dead_labels.contains(&ins[j + 1]) {
-                                    new_ops.push(ins[j]);
-                                    new_ops.push(ins[j + 1]);
-                                }
-                                j += 2;
-                            }
-                            if new_ops.len() < ins.len() - 1 && new_ops.len() >= 4 {
-                                *ins = enc(OP_PHI, &new_ops);
-                            }
-                        }
+                        j += 2;
+                    }
+                    if new_ops.len() < ins.len() - 1 && new_ops.len() >= 4 {
+                        *ins = enc(OP_PHI, &new_ops);
                     }
                 }
             }
