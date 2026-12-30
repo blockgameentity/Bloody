@@ -249,3 +249,84 @@ fn order_pair_preserves_copy_and_target_metadata_in_either_arrival_order() {
     assert_eq!(pair::order_pair(pair::BESIDE, target_half, copy_half), (copy_half, target_half));
     assert_eq!(pair::order_pair("copy", copy_half, target_half), (copy_half, target_half));
 }
+
+#[test]
+fn multi_target_group_returns_flat_source_only_when_every_target_is_flat() {
+    use ash::vk::Format as F;
+    let mk_read = |what, key, level, format, pair_id, total| Read {
+        piece: 0,
+        len: 4096,
+        block: 16,
+        what,
+        program: "texturecompression:CS_CompressBC1Mip0",
+        key,
+        level,
+        shown: image(format, (256, 256), 9),
+        frame: 14752,
+        at: Instant::now(),
+        pair: pair_id,
+        pair_total: total,
+    };
+    let rt1 = image(F::R8G8B8A8_UNORM, (2048, 2048), 12);
+    let rt2 = image(F::R8G8B8A8_UNORM, (2048, 2048), 12);
+    let found = pair::sources(0, (0, 0, 256, 256), (256, 256), [(1, rt1), (2, rt2), (1, rt1)].into_iter());
+    assert_eq!(found.len(), 2);
+
+    // Copy arrives first, then two flat targets (matching frame 14752 BC1 with 000000ff & 0032ffff).
+    let id = pair::next();
+    assert!(pair::submit(mk_read("copy", 0x10, 0, F::BC1_RGBA_UNORM_BLOCK, id, 2), Held::Zero, vec![0; 8], 1).is_none());
+    assert!(pair::submit(mk_read(pair::BESIDE, 1, 3, F::R8G8B8A8_UNORM, id, 2), Held::Flat, vec![0, 0, 0, 0xff], 2).is_none());
+    let done = pair::submit(mk_read(pair::BESIDE, 2, 3, F::R8G8B8A8_UNORM, id, 2), Held::Flat, vec![0, 0x32, 0xff, 0xff], 3).unwrap();
+    assert_eq!(done.verdict, pair::Verdict::FlatSource);
+
+    // Two targets where one has a picture yields AmbiguousLost (never claims false Lost, still reports copy).
+    let id2 = pair::next();
+    assert!(pair::submit(mk_read(pair::BESIDE, 1, 3, F::R8G8B8A8_UNORM, id2, 2), Held::Flat, vec![0; 4], 1).is_none());
+    assert!(pair::submit(mk_read(pair::BESIDE, 2, 3, F::R8G8B8A8_UNORM, id2, 2), Held::Picture, vec![1; 4], 2).is_none());
+    let amb = pair::submit(mk_read("copy", 0x11, 0, F::BC1_RGBA_UNORM_BLOCK, id2, 2), Held::Zero, vec![0; 8], 3).unwrap();
+    assert_eq!(amb.verdict, pair::Verdict::AmbiguousLost);
+
+    // Single target holding a picture with zero copy is Lost.
+    let id3 = pair::next();
+    assert!(pair::submit(mk_read("copy", 0x12, 0, F::BC3_UNORM_BLOCK, id3, 1), Held::Zero, vec![0; 16], 1).is_none());
+    let lost = pair::submit(mk_read(pair::BESIDE, 3, 3, F::R8G8B8A8_UNORM, id3, 1), Held::Picture, vec![1; 4], 2).unwrap();
+    assert_eq!(lost.verdict, pair::Verdict::Lost);
+}
+
+#[test]
+fn can_pair_group_requires_copy_plus_all_targets() {
+    assert!(!can_pair_group(0, 1));
+    assert!(!can_pair_group(1, 1));
+    assert!(can_pair_group(2, 1));
+    assert!(!can_pair_group(2, 2));
+    assert!(can_pair_group(3, 2));
+    assert!(!can_pair_group(4, 0));
+}
+
+#[test]
+fn classify_non_picture_filters_flat_source_mips_tails_and_targets() {
+    use pair::{ReadAction as A, Verdict as V, classify_non_picture as c};
+    assert_eq!(c("copy", Held::Zero, 0, 256, Some(V::FlatSource), false), A::SkipFlatSource);
+    assert_eq!(c("copy", Held::Flat, 0, 256, Some(V::FlatSource), false), A::SkipFlatSource);
+    assert_eq!(c("copy", Held::Zero, 0, 256, Some(V::Lost), false), A::Report);
+    assert_eq!(c("copy", Held::Zero, 0, 256, Some(V::AmbiguousLost), false), A::Report);
+    assert_eq!(c("copy", Held::Zero, 2, 256, None, true), A::SkipFlatMip);
+    assert_eq!(c("copy", Held::Zero, 2, 256, None, false), A::Report);
+    assert_eq!(c("copy", Held::Zero, 8, 1, None, false), A::SkipTailZero);
+    assert_eq!(c("copy", Held::Zero, 0, 16, None, false), A::Report);
+    assert_eq!(c("target", Held::Flat, 3, 256, None, false), A::InfoTargetFlat);
+    assert_eq!(c("target", Held::Zero, 3, 256, None, false), A::InfoTargetFlat);
+    assert_eq!(c("target", Held::Unread, 3, 256, None, false), A::Report);
+    assert_eq!(c("later", Held::Zero, 0, 256, None, false), A::Report);
+}
+
+#[test]
+fn flat_level0_tracking_requires_exact_same_held_kind_and_prunes_on_release() {
+    let key = 0xDEAD_1234_5678;
+    let img = 0xBEEF_0001u64;
+    pair::note_flat_level0(key, img, Held::Flat);
+    assert!(pair::is_flat_level0(key, img, Held::Flat));
+    assert!(!pair::is_flat_level0(key, img, Held::Zero), "Flat -> Zero degradation must still report");
+    pair::retain_flat_level0(key, &FxHashSet::default());
+    assert!(!pair::is_flat_level0(key, img, Held::Flat));
+}

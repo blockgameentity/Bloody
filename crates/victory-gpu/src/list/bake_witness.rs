@@ -48,8 +48,9 @@ macro_rules! tallies {
         }
     };
 }
-// textures: watched. reads: looked at. zero, flat: of a copy, a target or a later look. source_zero: of a source. unread: the copy never ran.
-// full: no room for a read. first_empty, lower_empty: copies of level 0 / of a lower level of 16 blocks and more that hold nothing.
+// textures: watched. reads: looked at. zero, flat: of an unexpected copy or later look (not flat-source pairs or 1-block tails).
+// source_zero: of a source. unread: the copy never ran. full: no room for a read.
+// first_empty, lower_empty: non-flat-source copies of level 0 / lower level >= 16 blocks holding nothing.
 // replaced: the baked resource's own image changed or vanished. mem_other: a different placed image sits at its memory address.
 tallies!(textures, reads, zero, flat, source_zero, unread, full, replaced, mem_other, retired, covered, first_empty, lower_empty);
 
@@ -103,8 +104,9 @@ struct Read {
     shown: Shown,
     frame: u64,
     at: Instant,
-    /// The read it is compared with ([`pair`]), 0 = none.
+    /// The read group it is compared with ([`pair`]), 0 = none, and how many `BESIDE` targets share it.
     pair: u64,
+    pair_total: u8,
 }
 
 struct Ring {
@@ -172,7 +174,7 @@ fn part_in(s: &Shown, level: u32, rect: Option<(u32, u32, u32, u32)>) -> Option<
 fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, rect: Option<(u32, u32, u32, u32)>, what: &'static str, program: &'static str) {
     let mut ring = RING.lock();
     let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return };
-    push_read(ring, stream, key, s, level, rect, what, program, 0);
+    push_read(ring, stream, key, s, level, rect, what, program, (0, 0));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,7 +187,7 @@ fn push_read(
     rect: Option<(u32, u32, u32, u32)>,
     what: &'static str,
     program: &'static str,
-    pair: u64,
+    (pair, pair_total): (u64, u8),
 ) -> bool {
     let Some((offset, extent, grid, len, block)) = part_in(&s, level, rect) else { return false };
     let Some(piece) = ring.free.pop() else {
@@ -198,17 +200,22 @@ fn push_read(
         .at(offset.0, offset.1)
         .grid(grid.0, grid.1);
     stream.push(Command::CopyImageToBuffer(copy));
-    ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now(), pair });
+    ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now(), pair, pair_total });
     true
 }
 
-/// Decides whether the ring has enough free slots to allocate a copy/target pair atomically.
-fn can_pair_slots(free_len: usize, has_source: bool) -> bool {
-    has_source && free_len >= 2
+/// Decides whether the ring has enough free slots to allocate a copy + `target_count` reads atomically.
+fn can_pair_group(free_len: usize, target_count: usize) -> bool {
+    target_count > 0 && free_len >= 1 + target_count
 }
 
-/// Queues the `copy` read and, when `source` is present and at least two ring pieces are free,
-/// its paired `BESIDE` target read under one ring lock so a half is never orphaned.
+#[cfg(test)]
+fn can_pair_slots(free_len: usize, has_source: bool) -> bool {
+    can_pair_group(free_len, usize::from(has_source))
+}
+
+/// Queues the `copy` read and, when `sources` is non-empty and enough ring pieces are free,
+/// its paired `BESIDE` target reads under one ring lock so a group is never orphaned.
 #[allow(clippy::too_many_arguments)]
 fn read_copy_and_beside(
     stream: &mut Stream,
@@ -217,18 +224,17 @@ fn read_copy_and_beside(
     level: u32,
     rect: (u32, u32, u32, u32),
     program: &'static str,
-    source: Option<(usize, Shown, u32)>,
+    sources: &[(usize, Shown, u32)],
 ) -> bool {
     let mut ring = RING.lock();
     let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return false };
-    let pairing = can_pair_slots(ring.free.len(), source.is_some());
-    let id = if pairing { pair::next() } else { 0 };
-    let copy_queued = push_read(ring, stream, key, s, level, Some(rect), "copy", program, id);
-    if copy_queued
-        && pairing
-        && let Some((target, t, at)) = source
-    {
-        push_read(ring, stream, target, t, at, Some(rect), pair::BESIDE, program, id);
+    let pairing = can_pair_group(ring.free.len(), sources.len());
+    let group = if pairing { (pair::next(), sources.len() as u8) } else { (0, 0) };
+    let copy_queued = push_read(ring, stream, key, s, level, Some(rect), "copy", program, group);
+    if copy_queued && pairing {
+        for &(target, t, at) in sources {
+            push_read(ring, stream, target, t, at, Some(rect), pair::BESIDE, program, group);
+        }
     }
     copy_queued
 }
@@ -276,8 +282,8 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     };
     let Some(mut recorded) = super::vulkan(list) else { return };
     let stream = recorded.stream_mut();
-    let source = pair::source(level, rect, s.size, targets.iter().copied());
-    let copy_queued = read_copy_and_beside(stream, key, s, level, rect, program, source);
+    let sources = pair::sources(level, rect, s.size, targets.iter().copied());
+    let copy_queued = read_copy_and_beside(stream, key, s, level, rect, program, &sources);
     if level == 0 {
         for (target, t) in targets {
             if let Some(at) = target_level(&t, s.size, rect) {
@@ -438,6 +444,7 @@ pub(crate) fn released(key: usize) {
     if let Some(seen) = SEEN_COPY.lock().as_mut() {
         retain_seen_copy(seen, key, &in_flight);
     }
+    pair::retain_flat_level0(key, &in_flight);
 }
 
 /// The image of `key` is about to be filled from title memory `start..end`.
@@ -503,22 +510,27 @@ fn look() {
             out.push((r, verdict));
         }
     }
+    // Only wait for a `copy` read until all of its `BESIDE` targets finish so flat-source pairs
+    // never emit false warnings before their matching target verdict arrives.
     for (r, ((held, common), hash)) in out {
         tally::reads.fetch_add(1, Relaxed);
-        if r.pair != 0 {
-            pair::judged(&r, held);
-        }
-        if r.what == pair::BESIDE {
+        let (r, held, common, hash, verdict) = if r.pair != 0 {
+            let Some(res) = pair::submit(r, held, common, hash) else { continue };
+            (res.read, res.held, res.common, res.hash, Some(res.verdict))
+        } else if r.what == pair::BESIDE {
             continue;
-        }
+        } else {
+            (r, held, common, hash, None)
+        };
         let source = r.what == "source";
         if r.what == "copy" {
             let mut seen = SEEN_COPY.lock();
             let map = seen.get_or_insert_default();
-            if map.len() >= 8192 {
-                map.clear();
-            }
+            if map.len() >= 8192 { map.clear(); }
             map.insert((r.key, r.shown.image, r.level), held);
+        }
+        if pair::suppress_non_picture(&r, held, &common, verdict) {
+            continue;
         }
         if r.what == "later" && matches!(held, Held::Zero | Held::Flat) {
             let prior = SEEN_COPY.lock().as_ref().and_then(|m| m.get(&(r.key, r.shown.image, r.level)).copied());

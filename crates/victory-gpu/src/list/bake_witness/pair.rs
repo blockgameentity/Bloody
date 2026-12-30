@@ -37,8 +37,36 @@ pub(super) fn next() -> u64 {
     NEXT.fetch_add(1, Relaxed)
 }
 
+/// The unique targets, and their matching mip levels, that a whole-mip copy into `level`
+/// of a texture of `size` may have been made from (capped at 4).
+pub(super) fn sources(
+    level: u32,
+    rect: (u32, u32, u32, u32),
+    size: (u32, u32),
+    targets: impl Iterator<Item = (usize, Shown)>,
+) -> Vec<(usize, Shown, u32)> {
+    let mip_size = ((size.0 >> level).max(1), (size.1 >> level).max(1));
+    if (rect.0, rect.1) != (0, 0) || rect.2 < mip_size.0 || rect.3 < mip_size.1 {
+        return Vec::new();
+    }
+    let mut out: Vec<(usize, Shown, u32)> = Vec::new();
+    for (key, t) in targets {
+        let Some(at) = (0..t.mips).find(|&l| ((t.size.0 >> l).max(1), (t.size.1 >> l).max(1)) == mip_size) else {
+            continue;
+        };
+        if !out.iter().any(|(prev, _, _)| *prev == key) {
+            out.push((key, t, at));
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The one target, and its level, that a whole-mip copy into `level` of a texture of `size`
 /// was made from. Duplicate entries for the same target key count as one target.
+#[cfg(test)]
 pub(super) fn source(
     level: u32,
     rect: (u32, u32, u32, u32),
@@ -48,44 +76,42 @@ pub(super) fn source(
     source_of(level, rect, size, targets)
 }
 
+#[cfg(test)]
 fn source_of(
     level: u32,
     rect: (u32, u32, u32, u32),
     size: (u32, u32),
     targets: impl Iterator<Item = (usize, Shown)>,
 ) -> Option<(usize, Shown, u32)> {
-    let mip_size = ((size.0 >> level).max(1), (size.1 >> level).max(1));
-    if (rect.0, rect.1) != (0, 0) || rect.2 < mip_size.0 || rect.3 < mip_size.1 {
-        return None;
-    }
-    let mut one: Option<(usize, Shown, u32)> = None;
-    for (key, t) in targets {
-        let Some(at) = (0..t.mips).find(|&l| ((t.size.0 >> l).max(1), (t.size.1 >> l).max(1)) == mip_size) else {
-            continue;
-        };
-        match one {
-            None => one = Some((key, t, at)),
-            Some((prev, _, _)) if prev == key => {}
-            Some(_) => return None,
-        }
-    }
-    one
+    let mut all = sources(level, rect, size, targets);
+    (all.len() == 1).then(|| all.pop().unwrap())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     Picture,
     FlatSource,
     Lost,
+    AmbiguousLost,
     Unknown,
 }
 
+#[cfg(test)]
 fn verdict(copy: Held, target: Held) -> Verdict {
-    match (copy, target) {
-        (Held::Unread, _) | (_, Held::Unread) => Verdict::Unknown,
-        (Held::Picture, _) => Verdict::Picture,
-        (_, Held::Picture) => Verdict::Lost,
-        _ => Verdict::FlatSource,
+    verdict_group(copy, &[target])
+}
+
+fn verdict_group(copy: Held, targets: &[Held]) -> Verdict {
+    if copy == Held::Unread || targets.iter().any(|&t| t == Held::Unread) {
+        Verdict::Unknown
+    } else if copy == Held::Picture {
+        Verdict::Picture
+    } else if !targets.is_empty() && targets.iter().all(|&t| matches!(t, Held::Zero | Held::Flat)) {
+        Verdict::FlatSource
+    } else if targets.len() == 1 {
+        Verdict::Lost
+    } else {
+        Verdict::AmbiguousLost
     }
 }
 
@@ -204,47 +230,189 @@ impl Half {
 }
 
 /// Combines the two halves into `(copy, target)` regardless of which arrived last.
+#[cfg(test)]
 pub(super) fn order_pair(last_what: &str, last: Half, other: Half) -> (Half, Half) {
     if last_what == BESIDE { (other, last) } else { (last, other) }
 }
 
-/// One half was read; with the other known, the pair is judged.
-pub(super) fn judged(r: &Read, held: Held) {
-    static HALF: Mutex<Option<FxHashMap<u64, Half>>> = Mutex::new(None);
-    let mut half = HALF.lock();
-    let half = half.get_or_insert_default();
-    let this = Half::of(r, held);
-    let Some(other) = half.remove(&r.pair) else {
-        if half.len() >= HALVES {
-            half.clear();
+/// Completed copy read together with the resolved group verdict against its `BESIDE` targets.
+pub(super) struct Resolved {
+    pub(super) read: Read,
+    pub(super) held: Held,
+    pub(super) common: Vec<u8>,
+    pub(super) hash: u64,
+    pub(super) verdict: Verdict,
+}
+
+struct PendingGroup {
+    expected: usize,
+    copy: Option<(Read, Held, Vec<u8>, u64)>,
+    targets: Vec<Half>,
+}
+
+/// Buffers a `copy` or `BESIDE` read until all reads in `r.pair` have arrived, then returns
+/// the completed copy read with its resolved [`Verdict`].
+pub(super) fn submit(r: Read, held: Held, common: Vec<u8>, hash: u64) -> Option<Resolved> {
+    static GROUPS: Mutex<Option<FxHashMap<u64, PendingGroup>>> = Mutex::new(None);
+    let pair_id = r.pair;
+    let expected = (r.pair_total as usize).max(1);
+    let completed = {
+        let mut groups = GROUPS.lock();
+        let groups = groups.get_or_insert_default();
+        if !groups.contains_key(&pair_id) && groups.len() >= HALVES {
+            groups.clear();
         }
-        half.insert(r.pair, this);
-        return;
-    };
-    let (copy, target) = order_pair(r.what, this, other);
-    PAIRED.fetch_add(1, Relaxed);
-    match verdict(copy.held, target.held) {
-        Verdict::FlatSource => _ = FLAT_SOURCE.fetch_add(1, Relaxed),
+        let g = groups.entry(pair_id).or_insert_with(|| PendingGroup {
+            expected,
+            copy: None,
+            targets: Vec::with_capacity(expected),
+        });
+        if r.what == BESIDE {
+            g.targets.push(Half::of(&r, held));
+        } else {
+            g.copy = Some((r, held, common, hash));
+        }
+        if g.copy.is_some() && g.targets.len() >= g.expected {
+            groups.remove(&pair_id)
+        } else {
+            None
+        }
+    }?;
+    let (read, copy_held, common, hash) = completed.copy?;
+    let target_held: Vec<Held> = completed.targets.iter().map(|t| t.held).collect();
+    let v = verdict_group(copy_held, &target_held);
+    if completed.targets.len() == 1 {
+        PAIRED.fetch_add(1, Relaxed);
+    }
+    match v {
+        Verdict::FlatSource => {
+            FLAT_SOURCE.fetch_add(1, Relaxed);
+        }
         Verdict::Lost => {
+            let target = completed.targets[0];
             if LOST.fetch_add(1, Relaxed) < super::LINES {
                 tracing::warn!(
-                    last = r.what,
-                    copy_key = format_args!("{:#x}", copy.key),
-                    copy_level = copy.level,
-                    copy_format = copy.format,
-                    copy_size = ?copy.size,
+                    copy_key = format_args!("{:#x}", read.key),
+                    copy_level = read.level,
+                    copy_format = read.shown.format,
+                    copy_size = ?read.shown.size,
                     target_key = format_args!("{:#x}", target.key),
                     target_level = target.level,
                     target_format = target.format,
                     target_size = ?target.size,
-                    frame = r.frame,
-                    program = r.program,
-                    copy = ?copy.held,
+                    frame = read.frame,
+                    program = read.program,
+                    copy = ?copy_held,
                     "a copy holds none of its target's picture"
                 );
             }
         }
-        Verdict::Picture | Verdict::Unknown => {}
+        Verdict::AmbiguousLost | Verdict::Picture | Verdict::Unknown => {}
+    }
+    Some(Resolved { read, held: copy_held, common, hash, verdict: v })
+}
+
+static FLAT_LEVEL0: Mutex<Option<FxHashMap<(usize, u64), Held>>> = Mutex::new(None);
+
+/// Records that level 0 of `(key, image)` was proven `FlatSource` with `held` (`Zero` or `Flat`).
+pub(super) fn note_flat_level0(key: usize, image: u64, held: Held) {
+    if !matches!(held, Held::Zero | Held::Flat) {
+        return;
+    }
+    let mut map = FLAT_LEVEL0.lock();
+    let map = map.get_or_insert_default();
+    if map.len() >= 4096 {
+        map.clear();
+    }
+    map.insert((key, image), held);
+}
+
+/// Whether `(key, image)` had a proven `FlatSource` level 0 with the exact same `Held` kind.
+pub(super) fn is_flat_level0(key: usize, image: u64, held: Held) -> bool {
+    matches!(held, Held::Zero | Held::Flat)
+        && FLAT_LEVEL0.lock().as_ref().and_then(|m| m.get(&(key, image)).copied()) == Some(held)
+}
+
+/// Outcome of inspecting a completed `copy` or `target` read before emitting warnings/counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadAction {
+    /// Proceed with standard fault warning/counter handling.
+    Report,
+    /// Copy is flat/zero matching its paired target(s) (`Verdict::FlatSource`).
+    SkipFlatSource,
+    /// Lower mip matches a proven `FlatSource` level 0 of the same `(key, image)` and `Held`.
+    SkipFlatMip,
+    /// Sub-16-block `Zero` copy tail (matches `lower_empty` and `Held::Flat` block threshold).
+    SkipTailZero,
+    /// Whole-level `target` read is flat/zero (informational only; `BESIDE` checks lost copies).
+    InfoTargetFlat,
+}
+
+/// Pure classification deciding whether a `Zero`/`Flat` read is a real fault or an expected
+/// flat/tail/target observation.
+pub(super) fn classify_non_picture(
+    what: &str,
+    held: Held,
+    level: u32,
+    blocks: usize,
+    verdict: Option<Verdict>,
+    matches_flat_level0: bool,
+) -> ReadAction {
+    if what == "copy" {
+        if verdict == Some(Verdict::FlatSource) {
+            ReadAction::SkipFlatSource
+        } else if verdict.is_none() && level > 0 && matches_flat_level0 {
+            ReadAction::SkipFlatMip
+        } else if held == Held::Zero && blocks < 16 {
+            ReadAction::SkipTailZero
+        } else {
+            ReadAction::Report
+        }
+    } else if what == "target" && matches!(held, Held::Zero | Held::Flat) {
+        ReadAction::InfoTargetFlat
+    } else {
+        ReadAction::Report
+    }
+}
+
+/// Evaluates a completed `copy` or `target` read before emitting warnings/counters; returns
+/// `true` when handled (skip standard fault warning/tally), `false` when it should report.
+pub(super) fn suppress_non_picture(
+    r: &Read,
+    held: Held,
+    common: &[u8],
+    verdict: Option<Verdict>,
+) -> bool {
+    let flat0 = r.what == "copy" && verdict.is_none() && r.level > 0 && is_flat_level0(r.key, r.shown.image, held);
+    let blocks = r.len / r.block.max(1);
+    match classify_non_picture(r.what, held, r.level, blocks, verdict, flat0) {
+        ReadAction::SkipFlatSource => {
+            if r.level == 0 {
+                note_flat_level0(r.key, r.shown.image, held);
+            }
+            tracing::debug!(key = format_args!("{:#x}", r.key), level = r.level, ?held, frame = r.frame, program = r.program, "a baked texture is flat like its target");
+            true
+        }
+        ReadAction::SkipFlatMip => {
+            tracing::debug!(key = format_args!("{:#x}", r.key), level = r.level, ?held, frame = r.frame, program = r.program, "a baked texture mip matches its flat level 0");
+            true
+        }
+        ReadAction::SkipTailZero => {
+            tracing::debug!(key = format_args!("{:#x}", r.key), level = r.level, blocks, frame = r.frame, program = r.program, "a baked texture tail block is zero");
+            true
+        }
+        ReadAction::InfoTargetFlat => {
+            tracing::info!(?held, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program, image = ?r.shown, common = format_args!("{common:02x?}"), "a bake's target is flat");
+            true
+        }
+        ReadAction::Report => false,
+    }
+}
+
+/// Drops released resource entries not currently kept alive by in-flight reads.
+pub(super) fn retain_flat_level0(key: usize, in_flight: &rustc_hash::FxHashSet<u64>) {
+    if let Some(map) = FLAT_LEVEL0.lock().as_mut() {
+        map.retain(|&(k, img), _| k != key || in_flight.contains(&img));
     }
 }
 

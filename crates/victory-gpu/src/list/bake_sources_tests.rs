@@ -148,3 +148,15 @@ fn remake_gone_placed_tracks_partial_key_failure_and_deadline() {
     assert!(failed.contains(&0x50000));
     assert!(!done);
 }
+
+#[test]
+fn unreported_source_warnings_are_capped_per_key() {
+    let mut counts = rustc_hash::FxHashMap::default();
+    let key_a = 0x731d_9d00_00usize;
+    let key_b = 0x731d_9e00_00usize;
+    for _ in 0..LOGGED_PER_KEY {
+        assert!(allow_warn(&mut counts, 0, key_a, LOGGED_PER_KEY));
+    }
+    assert!(!allow_warn(&mut counts, 0, key_a, LOGGED_PER_KEY), "repeating dynamic committed source stops spamming warnings");
+    assert!(allow_warn(&mut counts, 0, key_b, LOGGED_PER_KEY), "other source keys still warn");
+}

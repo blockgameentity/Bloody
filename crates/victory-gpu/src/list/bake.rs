@@ -25,7 +25,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -41,6 +41,7 @@ const DEFAULT_MS: u64 = 500;
 const MOST_MS: u64 = 2_000;
 /// Time all waits of a run may lose to sources that did not come.
 const BUDGET: Duration = Duration::from_secs(8);
+const SPIN: Duration = Duration::from_micros(32);
 const POLL: Duration = Duration::from_micros(200);
 const LATER: Duration = Duration::from_secs(2);
 /// Draws kept a list, sources a submission (and those of them looked at again later), submissions waiting for their second look.
@@ -263,16 +264,63 @@ fn memory_hash(at: u64, len: Option<u64>) -> Option<u64> {
     any.then(|| xxhash_rust::xxh3::xxh3_64(&buf))
 }
 
-/// Waits until `ready` or `deadline`.
+static WAKE_GEN: AtomicU64 = AtomicU64::new(0);
+static WAKE_LOCK: Mutex<()> = Mutex::new(());
+static WAKE_CV: Condvar = Condvar::new();
+
+/// Wakes any thread currently waiting inside [`until`] or [`wait_step`].
+/// Leaf lock only: safe to call from any worker thread without lock-order risk.
+pub(crate) fn wake() {
+    WAKE_GEN.fetch_add(1, Release);
+    let _guard = WAKE_LOCK.lock();
+    WAKE_CV.notify_all();
+}
+
+/// Parks on `WAKE_CV` (`futex_wait` on Linux, never `hrtimer_nanosleep`) until [`wake`]
+/// advances `WAKE_GEN`, `POLL` elapses, or `deadline` passes.
+pub(super) fn wait_step(seen_gen: u64, deadline: Instant) {
+    let now = Instant::now();
+    if now >= deadline {
+        return;
+    }
+    let step_end = (now + POLL).min(deadline);
+    let mut guard = WAKE_LOCK.lock();
+    if WAKE_GEN.load(Acquire) == seen_gen {
+        WAKE_CV.wait_until(&mut guard, step_end);
+    }
+}
+
+/// Waits until `ready` or `deadline`, spinning briefly before parking on `WAKE_CV`.
 fn until(deadline: Instant, mut ready: impl FnMut() -> bool) -> bool {
+    let mut seen_gen = WAKE_GEN.load(Acquire);
+    if ready() {
+        return true;
+    }
+    if Instant::now() >= deadline {
+        return false;
+    }
+    let spin_until = (Instant::now() + SPIN).min(deadline);
+    while Instant::now() < spin_until {
+        std::hint::spin_loop();
+        seen_gen = WAKE_GEN.load(Acquire);
+        if ready() {
+            return true;
+        }
+        std::thread::yield_now();
+        seen_gen = WAKE_GEN.load(Acquire);
+        if ready() {
+            return true;
+        }
+    }
     loop {
+        wait_step(seen_gen, deadline);
+        seen_gen = WAKE_GEN.load(Acquire);
         if ready() {
             return true;
         }
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(POLL);
     }
 }
 
@@ -296,9 +344,13 @@ pub(crate) fn before_submit(lists: &[This]) {
     let spent = Duration::from_micros(tally::expired_us.load(Relaxed)) >= BUDGET;
     let deadline = if spent { began } else { began + limit() };
     let mark = super::heap_roots::settle::mark();
+    let t0 = Instant::now();
     let settled = until(deadline, || mark.settled());
+    let settle_us = t0.elapsed().as_micros() as u64;
     let mut sources = sources::sources_of(&works);
+    let t1 = Instant::now();
     let (late_stamped, late_waited) = late::wait(&works, sources.is_empty(), deadline);
+    let late_us = t1.elapsed().as_micros() as u64;
     // Re-collect after waiting on late heap slots so newly stamped descriptors are included
     // in tex-make prioritization, refresh, stand-in settling, and witnessing.
     if late_waited {
@@ -307,11 +359,19 @@ pub(crate) fn before_submit(lists: &[This]) {
     let stamped = late_stamped && settled;
     let slots: Vec<u64> = if sources.is_empty() { super::tex_lazy::first::all() } else { sources.iter().map(|s| s.slot).collect() };
     let owed = super::tex_lazy::first::first(&slots);
+    let t2 = Instant::now();
     let made = owed == 0 || until(deadline, || super::tex_lazy::first::left(&slots) == 0);
+    let owed_us = t2.elapsed().as_micros() as u64;
     let makers = crate::target::prep::makers();
+    let t3 = Instant::now();
     let uploaded = makers.is_empty() || until(deadline, || !crate::target::prep::still_making(&makers));
+    let makers_us = t3.elapsed().as_micros() as u64;
+    let t4 = Instant::now();
     let (old, refreshed_done) = sources::refresh(&mut sources, deadline);
+    let refresh_us = t4.elapsed().as_micros() as u64;
+    let t5 = Instant::now();
     let (restamped, settled_done) = sources::settle_stand_ins(&sources, deadline);
+    let restamp_us = t5.elapsed().as_micros() as u64;
     let post_uploaded = if old != 0 || restamped != 0 {
         let post_makers = crate::target::prep::makers();
         post_makers.is_empty() || until(deadline, || !crate::target::prep::still_making(&post_makers))
@@ -360,7 +420,8 @@ pub(crate) fn before_submit(lists: &[This]) {
         let mut programs: Vec<&str> = works.iter().map(|w| w.program).collect();
         programs.dedup();
         tracing::info!(
-            n, frame = crate::frame::current(), ?programs, sources = sources.len(), stand_ins, old, restamped, owed, makers = makers.len(), us, stamped, made,
+            n, frame = crate::frame::current(), ?programs, sources = sources.len(), stand_ins, old, restamped, owed, makers = makers.len(),
+            us, settle_us, late_us, owed_us, makers_us, refresh_us, restamp_us, stamped, made,
             uploaded, "a bake is submitted"
         );
     }
@@ -409,9 +470,9 @@ fn verdict(s: &Source, now: Option<([u32; 3], u32)>, hash: Option<u64>) -> (bool
 
 /// Per-`(kind, key)` warning cap so repeating dynamic pool textures cannot starve other leads
 /// inside the global [`LOGGED`] budget.
-const LOGGED_PER_KEY: u32 = 4;
+pub(super) const LOGGED_PER_KEY: u32 = 4;
 
-fn allow_warn(counts: &mut FxHashMap<(u8, usize), u32>, kind: u8, key: usize, cap: u32) -> bool {
+pub(super) fn allow_warn(counts: &mut FxHashMap<(u8, usize), u32>, kind: u8, key: usize, cap: u32) -> bool {
     let n = counts.entry((kind, key)).or_insert(0);
     if *n >= cap {
         return false;

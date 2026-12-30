@@ -288,3 +288,36 @@ fn a_submission_waits_for_a_texture_another_thread_is_making() {
     forget(list);
     before_submit(&[list]);
 }
+
+#[test]
+fn wake_before_wait_step_returns_immediately_without_sleeping() {
+    let seen = WAKE_GEN.load(Acquire);
+    wake();
+    let began = Instant::now();
+    wait_step(seen, began + Duration::from_secs(2));
+    assert!(began.elapsed() < Duration::from_millis(5), "stale gen must return immediately: {:?}", began.elapsed());
+}
+
+#[test]
+fn wake_notifies_until_without_waiting_for_poll_timeout() {
+    use std::sync::{Arc, atomic::AtomicBool};
+    let ready = Arc::new(AtomicBool::new(false));
+    let signal_ns = Arc::new(AtomicU64::new(0));
+    let epoch = Instant::now();
+    let ready_w = Arc::clone(&ready);
+    let signal_w = Arc::clone(&signal_ns);
+    let notifier = std::thread::spawn(move || {
+        // Long enough for the waiter to park on WAKE_CV past the short spin phase.
+        std::thread::sleep(Duration::from_millis(5));
+        signal_w.store(epoch.elapsed().as_nanos() as u64, Release);
+        ready_w.store(true, Release);
+        wake();
+    });
+    let ok = until(Instant::now() + Duration::from_secs(2), || ready.load(Acquire));
+    let woke_ns = epoch.elapsed().as_nanos() as u64;
+    notifier.join().unwrap();
+    assert!(ok);
+    let sig = signal_ns.load(Acquire);
+    let latency = Duration::from_nanos(woke_ns.saturating_sub(sig));
+    assert!(latency < Duration::from_millis(2), "condvar wake latency too high: {latency:?}");
+}

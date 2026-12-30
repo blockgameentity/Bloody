@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use rustc_hash::FxHashSet;
 
-use super::{AGAIN, BYTES, FIRST_INDEX, LOGGED, POLL, Relaxed, SLOTS, SOURCES, Source, VIEW_TAG, Work, tally, until};
+use super::{AGAIN, BYTES, FIRST_INDEX, LOGGED, LOGGED_PER_KEY, Relaxed, SLOTS, SOURCES, Source, VIEW_TAG, Work, allow_warn, tally, until};
 use crate::descriptor::View;
 use crate::descriptor::live::pinned_view_of_record;
 use crate::list::{heap_roots, stamp, tex_lazy};
@@ -155,7 +155,8 @@ pub(super) fn restamp_slots_with(
             done = false;
             break;
         }
-        std::thread::sleep(POLL);
+        let seen_gen = super::WAKE_GEN.load(std::sync::atomic::Ordering::Acquire);
+        super::wait_step(seen_gen, deadline);
         pending = retry;
     }
     if !owed.is_empty() && !wait_owed(&owed, deadline) {
@@ -298,6 +299,7 @@ fn should_refresh_source(
 pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool) {
     static LOG_GONE: super::AtomicU64 = super::AtomicU64::new(0);
     static LOG_UNREPORTED: super::AtomicU64 = super::AtomicU64::new(0);
+    static LOG_UNREPORTED_KEY: parking_lot::Mutex<Option<rustc_hash::FxHashMap<(u8, usize), u32>>> = parking_lot::Mutex::new(None);
     let mut seen = FxHashSet::default();
     let mut bytes = UNREPORTED_BYTES;
     let mut gone = FxHashSet::default();
@@ -330,8 +332,15 @@ pub(super) fn refresh(sources: &mut [Source], deadline: Instant) -> (usize, bool
             gone.insert(s.key);
             gone_info.push((s.key, s.program, s.slot, s.at, s.placed, unreported));
         } else if unreported {
-            if LOG_UNREPORTED.fetch_add(1, Relaxed) < LOGGED {
+            let key_ok = allow_warn(LOG_UNREPORTED_KEY.lock().get_or_insert_default(), 0, s.key, LOGGED_PER_KEY);
+            if key_ok && LOG_UNREPORTED.fetch_add(1, Relaxed) < LOGGED {
                 tracing::warn!(
+                    program = s.program, frame = crate::frame::current(), slot = format_args!("{:#x}", s.slot),
+                    memory = format_args!("{:#x}", s.at), placed = s.placed, unreported, ?fresh,
+                    "a bake's source had an unreported write: made again in place before the bake"
+                );
+            } else {
+                tracing::debug!(
                     program = s.program, frame = crate::frame::current(), slot = format_args!("{:#x}", s.slot),
                     memory = format_args!("{:#x}", s.at), placed = s.placed, unreported, ?fresh,
                     "a bake's source had an unreported write: made again in place before the bake"
