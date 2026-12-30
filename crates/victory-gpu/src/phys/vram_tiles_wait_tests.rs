@@ -203,3 +203,63 @@ fn the_plan_takes_the_newest_of_every_tile() {
     let tiles = [Tile { born: [10, 9], vas: &a }, Tile { born: [10, 9], vas: &b }];
     assert_eq!(plan(&tiles, [10, 9], [0, 0], Mode::Bound).0, [0, 0]);
 }
+
+#[test]
+fn fault_fast_v2_switch_parsing_and_mode_selection() {
+    assert!(!parse_switch(None));
+    assert!(!parse_switch(Some("0")));
+    assert!(!parse_switch(Some("off")));
+    assert!(!parse_switch(Some("false")));
+    assert!(parse_switch(Some("1")));
+    assert!(parse_switch(Some(" ON ")));
+    assert!(parse_switch(Some("True")));
+
+    assert_eq!(mode_for_with(None, false), Mode::Bound);
+    assert_eq!(mode_for_with(None, true), Mode::Ledger);
+    assert_eq!(mode_for_with(Some("1"), true), Mode::Ledger);
+    assert_eq!(mode_for_with(Some("0"), true), Mode::Off);
+    assert_eq!(mode_for_with(Some("check"), true), Mode::Check);
+    assert_eq!(mode_for_with(Some("2"), false), Mode::Ledger);
+}
+
+#[test]
+fn fault_fast_v2_completed_written_tile_skips_wait_and_only_waits_for_own_writer() {
+    let mut l = Ledger::default();
+    // Writer 11 on gfx wrote va(1); writer 12 on gfx wrote va(2); writer 13 on gfx wrote va(3).
+    l.on_issued(0, 11, Writes::of(vec![(va(1), 64)]));
+    l.on_issued(0, 12, Writes::of(vec![(va(2), 64)]));
+    l.on_issued(0, 13, Writes::of(vec![(va(3), 64)]));
+    let issued = [13, 0];
+
+    // (b) GPU-written tile with completed >= last_write_fence (11) skips GPU wait (0),
+    // even while unrelated later submissions 12 and 13 are still in flight.
+    let tg = l.target_with_clamp(true, true, [0, 0], &[va(1)], issued, [11, 0]);
+    assert_eq!(tg.lanes, [0, 0]);
+    assert!(tg.tracked);
+
+    // (c) GPU-written tile with completed < last_write_fence waits ONLY for 11, never 12 or 13.
+    let tg = l.target_with_clamp(true, true, [0, 0], &[va(1)], issued, [10, 0]);
+    assert_eq!(tg.lanes, [11, 0]);
+    assert!(tg.tracked);
+
+    // Bound mode with clamp_done also zeroes completed targets.
+    let tg = l.target_with_clamp(false, true, [0, 0], &[va(1)], [13, 4], [13, 4]);
+    assert_eq!(tg.lanes, [0, 0]);
+    assert!(!tg.tracked);
+    let tg = l.target_with_clamp(false, true, [0, 0], &[va(1)], [13, 4], [13, 3]);
+    assert_eq!(tg.lanes, [0, 4]);
+}
+
+#[test]
+fn fault_fast_v2_written_since_proves_unrelated_submissions_not_stale() {
+    let mut l = Ledger::default();
+    l.on_issued(0, 11, Writes::of(vec![(va(2), 64)]));
+    // Only va(2) was written after since_issued=[10, 0], and completed=[10, 0] (no pruning past 10).
+    assert!(!l.written_since(&[va(1)], [10, 0], [10, 0]));
+    assert!(l.written_since(&[va(2)], [10, 0], [10, 0]));
+    // If completed > since_issued, a post-since_issued writer might have been pruned: conservative true.
+    assert!(l.written_since(&[va(1)], [10, 0], [11, 0]));
+    // Viewed tile conservatively returns true.
+    l.note_view(va(1), 16);
+    assert!(l.written_since(&[va(1)], [10, 0], [10, 0]));
+}

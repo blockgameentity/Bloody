@@ -39,6 +39,31 @@ pub(crate) enum Mode {
     Check,
 }
 
+/// Whether `VICTORY_FAULT_FAST_V2` is active (default off; `1|on|true`, trimmed ASCII case-insensitive).
+#[inline]
+pub(crate) fn fast_v2_enabled() -> bool {
+    #[cfg(test)]
+    match FAST_V2_FORCE.load(Relaxed) { 1 => return true, 2 => return false, _ => {} }
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Acquire) { 2 => true, 1 => false, _ => init_fast_v2(&ON) }
+}
+
+/// Test hook for `VICTORY_FAULT_FAST_V2`: 0 = env decides, 1 = forced on, 2 = forced off.
+#[cfg(test)]
+pub(crate) static FAST_V2_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+pub(crate) fn parse_switch(v: Option<&str>) -> bool {
+    matches!(v.map(str::trim).map(str::to_ascii_lowercase).as_deref(), Some("1" | "on" | "true"))
+}
+
+#[cold]
+fn init_fast_v2(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = parse_switch(std::env::var("VICTORY_FAULT_FAST_V2").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Release);
+    on
+}
+
 #[inline]
 pub(crate) fn mode() -> Mode {
     static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -53,7 +78,10 @@ pub(crate) fn mode() -> Mode {
 
 #[cold]
 fn init_mode(slot: &std::sync::atomic::AtomicU8) -> Mode {
-    let m = mode_for(std::env::var("VICTORY_VRAM_TILES_WAIT_EXACT").ok().as_deref());
+    let m = mode_for_with(
+        std::env::var("VICTORY_VRAM_TILES_WAIT_EXACT").ok().as_deref(),
+        fast_v2_enabled(),
+    );
     let code = match m {
         Mode::Off => 1,
         Mode::Bound => 2,
@@ -64,13 +92,25 @@ fn init_mode(slot: &std::sync::atomic::AtomicU8) -> Mode {
     m
 }
 
-fn mode_for(v: Option<&str>) -> Mode {
+fn mode_for_with(v: Option<&str>, fast_v2: bool) -> Mode {
     match v {
         Some("0" | "off") => Mode::Off,
         Some("2") => Mode::Ledger,
         Some("check") => Mode::Check,
+        _ if fast_v2 => Mode::Ledger,
         _ => Mode::Bound,
     }
+}
+
+#[cfg(test)]
+fn mode_for(v: Option<&str>) -> Mode {
+    mode_for_with(v, false)
+}
+
+/// Clamps per-lane timeline targets to `0` when the GPU has already completed them.
+#[inline]
+pub(crate) fn clamp_completed(target: Lanes, completed: Lanes) -> Lanes {
+    [0, 1].map(|l| if target[l] > completed[l] { target[l] } else { 0 })
 }
 
 /// Whether lists must report their writes and submissions carry them.
@@ -173,9 +213,18 @@ impl Ledger {
     }
 
     /// The wait one tile (its alias granules `vas`) needs, never later than `issued` and never for
-    /// a value at or before `born` or `completed`.
-    pub(crate) fn target(&self, ledger: bool, born: Lanes, vas: &[u64], issued: Lanes, completed: Lanes) -> Target {
-        let bound = [0, 1].map(|l| if issued[l] > born[l] { issued[l] } else { 0 });
+    /// a value at or before `born` or `completed` (when `clamp_done` is set, also clamps `bound`).
+    pub(crate) fn target_with_clamp(
+        &self,
+        ledger: bool,
+        clamp_done: bool,
+        born: Lanes,
+        vas: &[u64],
+        issued: Lanes,
+        completed: Lanes,
+    ) -> Target {
+        let raw_bound = [0, 1].map(|l| if issued[l] > born[l] { issued[l] } else { 0 });
+        let bound = if clamp_done { clamp_completed(raw_bound, completed) } else { raw_bound };
         if !ledger || vas.is_empty() || vas.iter().any(|&va| self.viewed(va)) {
             return Target { lanes: bound, tracked: false };
         }
@@ -190,6 +239,27 @@ impl Ledger {
             }
         }
         Target { lanes, tracked: true }
+    }
+
+    /// Backwards-compatible wrapper used by existing unit tests.
+    #[cfg(test)]
+    pub(crate) fn target(&self, ledger: bool, born: Lanes, vas: &[u64], issued: Lanes, completed: Lanes) -> Target {
+        self.target_with_clamp(ledger, false, born, vas, issued, completed)
+    }
+
+    /// Returns `true` if any submission issued strictly after `since_issued` may have written `vas`.
+    /// Sound under pruning: if `completed[l] > since_issued[l]`, a post-`since_issued` batch may
+    /// already have been pruned, so this conservatively returns `true`.
+    pub(crate) fn written_since(&self, vas: &[u64], since_issued: Lanes, completed: Lanes) -> bool {
+        if vas.is_empty() || vas.iter().any(|&va| self.viewed(va)) {
+            return true;
+        }
+        if (0..2).any(|l| completed[l] > since_issued[l]) {
+            return true;
+        }
+        self.batches
+            .iter()
+            .any(|b| b.value > since_issued[b.lane] && vas.iter().any(|&va| b.writes.hits(va)))
     }
 }
 
@@ -305,6 +375,22 @@ static DRAINED: AtomicU64 = AtomicU64::new(0);
 static LAG_FULL: AtomicU64 = AtomicU64::new(0);
 static LAG_EXACT: AtomicU64 = AtomicU64::new(0);
 
+static FAST_V2_READONLY_SNAPSHOT_SKIPS: AtomicU64 = AtomicU64::new(0);
+static FAST_V2_READONLY_DEMOTE_SKIPS: AtomicU64 = AtomicU64::new(0);
+static FAST_V2_COMPLETED_SKIPS: AtomicU64 = AtomicU64::new(0);
+static FAST_V2_EXACT_LEDGER_WAITS: AtomicU64 = AtomicU64::new(0);
+static FAST_V2_EXACT_SAVED: AtomicU64 = AtomicU64::new(0);
+static FAST_V2_STALE_AVOIDED: AtomicU64 = AtomicU64::new(0);
+static FAST_V2_UNLOCKED_RETRIES: AtomicU64 = AtomicU64::new(0);
+static FAST_V2_GATED_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+#[inline] pub(crate) fn note_readonly_snapshot_skip() { FAST_V2_READONLY_SNAPSHOT_SKIPS.fetch_add(1, Relaxed); }
+#[inline] pub(crate) fn note_readonly_demote_skip() { FAST_V2_READONLY_DEMOTE_SKIPS.fetch_add(1, Relaxed); }
+#[inline] pub(crate) fn note_completed_skip() { FAST_V2_COMPLETED_SKIPS.fetch_add(1, Relaxed); }
+#[inline] pub(crate) fn note_stale_avoided() { FAST_V2_STALE_AVOIDED.fetch_add(1, Relaxed); }
+#[inline] pub(crate) fn note_unlocked_retry() { FAST_V2_UNLOCKED_RETRIES.fetch_add(1, Relaxed); }
+#[inline] pub(crate) fn note_gated_fallback() { FAST_V2_GATED_FALLBACKS.fetch_add(1, Relaxed); }
+
 pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in [
         ("calls", &CALLS),
@@ -318,6 +404,19 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("tiles_wait.{n}"), v.load(Relaxed)));
     }
+    out.push(("fault_fast_v2.on".into(), u64::from(fast_v2_enabled())));
+    for (n, v) in [
+        ("readonly_snapshot_skips", &FAST_V2_READONLY_SNAPSHOT_SKIPS),
+        ("readonly_demote_skips", &FAST_V2_READONLY_DEMOTE_SKIPS),
+        ("completed_skips", &FAST_V2_COMPLETED_SKIPS),
+        ("exact_ledger_waits", &FAST_V2_EXACT_LEDGER_WAITS),
+        ("exact_wait_saved", &FAST_V2_EXACT_SAVED),
+        ("stale_avoided", &FAST_V2_STALE_AVOIDED),
+        ("unlocked_retries", &FAST_V2_UNLOCKED_RETRIES),
+        ("gated_fallbacks", &FAST_V2_GATED_FALLBACKS),
+    ] {
+        out.push((format!("fault_fast_v2.{n}"), v.load(Relaxed)));
+    }
 }
 
 /// One tile of a wait: its `born` mark and its alias granules.
@@ -328,6 +427,16 @@ pub(crate) struct Tile<'a> {
 
 /// The wait for `tiles` (their newest possible writers, per lane the maximum).
 pub(crate) fn plan(tiles: &[Tile<'_>], issued: Lanes, completed: Lanes, mode: Mode) -> (Lanes, bool) {
+    plan_with_clamp(tiles, issued, completed, mode, fast_v2_enabled())
+}
+
+pub(crate) fn plan_with_clamp(
+    tiles: &[Tile<'_>],
+    issued: Lanes,
+    completed: Lanes,
+    mode: Mode,
+    clamp_done: bool,
+) -> (Lanes, bool) {
     let ledger = matches!(mode, Mode::Ledger | Mode::Check);
     let mut lanes = [0u64; 2];
     let mut all_tracked = true;
@@ -337,13 +446,41 @@ pub(crate) fn plan(tiles: &[Tile<'_>], issued: Lanes, completed: Lanes, mode: Mo
         led.prune(completed);
     }
     for t in tiles {
-        let tg = led.target(ledger, t.born, t.vas, issued, completed);
+        let tg = led.target_with_clamp(ledger, clamp_done, t.born, t.vas, issued, completed);
         all_tracked &= tg.tracked;
         for l in 0..2 {
             lanes[l] = lanes[l].max(tg.lanes[l]);
         }
     }
     (lanes, all_tracked)
+}
+
+/// Computes the exact pending GPU timeline target `[gfx, cmp]` for `tiles` right now.
+/// `[0, 0]` means zero GPU wait is needed (either never written or already completed).
+pub(crate) fn target_for_tiles(tiles: &[Tile<'_>]) -> (Lanes, bool) {
+    let m = mode();
+    if m == Mode::Off || tiles.is_empty() {
+        return ([0, 0], false);
+    }
+    let issued = crate::devmem::issued();
+    let completed = completed_now();
+    plan(tiles, issued, completed, m)
+}
+
+/// Sound check whether any submission issued after `since_issued` may have written `vas`.
+pub(crate) fn written_since(vas: &[u64], since_issued: Lanes) -> bool {
+    if !fast_v2_enabled() || !ledger_on() {
+        return true;
+    }
+    let issued = crate::devmem::issued();
+    if issued == since_issued {
+        return false;
+    }
+    let completed = completed_now();
+    let mut guard = LEDGER.lock();
+    let led = guard.get_or_insert_with(Ledger::default);
+    led.prune(completed);
+    led.written_since(vas, since_issued, completed)
 }
 
 fn lag(t: Lanes, completed: Lanes) -> u64 {
@@ -357,6 +494,9 @@ fn completed_now() -> Lanes {
 }
 
 fn wait_lanes(t: Lanes) {
+    if t == [0, 0] {
+        return;
+    }
     use crate::record::QueueLane;
     let Some(q) = crate::record::shared() else { return };
     if !crate::devmem::svc::in_service() {
@@ -420,11 +560,22 @@ pub(crate) fn wait_tiles(tiles: &[Tile<'_>]) {
     UNTRACKED.fetch_add(u64::from(!tracked), Relaxed);
     if lag(issued, completed) == 0 {
         DRAINED.fetch_add(1, Relaxed);
+        if fast_v2_enabled() {
+            FAST_V2_COMPLETED_SKIPS.fetch_add(1, Relaxed);
+        }
     } else if lag(lanes, completed) == 0 {
         NOTHING.fetch_add(1, Relaxed);
+        if fast_v2_enabled() {
+            FAST_V2_COMPLETED_SKIPS.fetch_add(1, Relaxed);
+        }
+    } else if tracked && fast_v2_enabled() {
+        FAST_V2_EXACT_LEDGER_WAITS.fetch_add(1, Relaxed);
     }
     if (0..2).any(|l| lanes[l] < issued[l]) {
         CUT.fetch_add(1, Relaxed);
+        if fast_v2_enabled() {
+            FAST_V2_EXACT_SAVED.fetch_add(1, Relaxed);
+        }
     }
     wait_lanes(if mode == Mode::Check { issued } else { lanes });
 }

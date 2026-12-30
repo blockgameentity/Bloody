@@ -223,17 +223,34 @@ pub(super) fn snapshot_tile_to_read(key: PageKey, tile: &Arc<TileState>) -> Resu
 
 pub(super) fn snapshot_tile_to_read_status(key: PageKey, tile: &Arc<TileState>) -> Result<super::async_demote::SnapshotOutcome, String> {
     use super::async_demote::SnapshotOutcome;
-    let pre_waited = super::pool_fast::pre_wait_snapshot(key, tile);
-    // A service thread waits for the gate only so long (`None`: busy, the access faults again).
-    let Some(_gate) = fault::lock_gate(tile) else {
-        fault::outcome(Outcome::Gate);
-        return Ok(SnapshotOutcome::Skipped);
+    let fast_v2_on = super::super::vram_tiles_wait::fast_v2_enabled();
+    let (v2_vas, v2_needs_readback, issued, _gate) = if fast_v2_on {
+        let Some(prep) = super::demote::fast_v2::prepare_snapshot(key, tile) else {
+            if !tile.dead.load(SeqCst) {
+                fault::outcome(Outcome::Gate);
+            }
+            return Ok(SnapshotOutcome::Skipped);
+        };
+        (prep.vas, prep.needs_readback, prep.issued_anchor, prep.gate)
+    } else {
+        let pre_waited = super::pool_fast::pre_wait_snapshot(key, tile);
+        // A service thread waits for the gate only so long (`None`: busy, the access faults again).
+        let Some(gate) = fault::lock_gate(tile) else {
+            fault::outcome(Outcome::Gate);
+            return Ok(SnapshotOutcome::Skipped);
+        };
+        if tile.dead.load(SeqCst) { return Ok(SnapshotOutcome::Skipped); }
+        let issued = crate::devmem::issued();
+        if super::async_demote::snapshot_needs_readback(tile, issued)
+            && !super::pool_fast::wait_covered(pre_waited, issued)
+        {
+            wait_for_tiles(&[(key, tile)]);
+        }
+        (Vec::new(), super::async_demote::snapshot_needs_readback(tile, issued), issued, gate)
     };
     if tile.dead.load(SeqCst) { return Ok(SnapshotOutcome::Skipped); }
     let rearms = REG.lock_for(super::remap_fast::Inflight::None).get(key).map(|e| e.rearms);
-    let issued = crate::devmem::issued();
-    if super::async_demote::snapshot_needs_readback(tile, issued) {
-        if !super::pool_fast::wait_covered(pre_waited, issued) { wait_for_tiles(&[(key, tile)]); }
+    if v2_needs_readback {
         svc::phase(Phase::Readback);
         let written = readback_tile_to_fd(key, tile);
         svc::phase(Phase::Answer);
@@ -241,8 +258,15 @@ pub(super) fn snapshot_tile_to_read_status(key: PageKey, tile: &Arc<TileState>) 
         READBACK_BYTES.fetch_add(written, Relaxed);
         tile.punched.store(false, SeqCst);
     }
+    let accept_now = if !v2_needs_readback && fast_v2_on {
+        !tile.gpu_writable.load(SeqCst) && !tile.wrote.load(SeqCst) && !tile.punched.load(SeqCst)
+    } else if fast_v2_on {
+        super::demote::fast_v2::snapshot_accept(key, &v2_vas, issued)
+    } else {
+        crate::devmem::issued() == issued || fault::stale_accept(key)
+    };
     if super::smooth::enabled() {
-        let accept = crate::devmem::issued() == issued || fault::stale_accept(key);
+        let accept = accept_now;
         let fast_on = fast::fast_enabled();
         return super::smooth::run_booked_outside_reg(
             |reg| {
@@ -297,7 +321,7 @@ pub(super) fn snapshot_tile_to_read_status(key: PageKey, tile: &Arc<TileState>) 
     };
     // Rearmed meanwhile: stay trapped, the faulting read retries with a new snapshot. A submission issued
     // meanwhile makes it stale (`vram_tiles_fault.rs`), unless this tile has gone stale too often in a row.
-    if entry.prot_none && Some(entry.rearms) == rearms && (crate::devmem::issued() == issued || fault::stale_accept(key)) {
+    if entry.prot_none && Some(entry.rearms) == rearms && accept_now {
         fault::exposed(key);
         fault::outcome(Outcome::Snapshot);
         let ranges: Vec<(u64, u64)> = if fast::fast_enabled() {
