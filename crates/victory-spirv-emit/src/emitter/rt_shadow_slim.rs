@@ -29,13 +29,17 @@
 mod alg;
 #[path = "rt_shadow_slim_blk.rs"]
 mod blk;
+#[path = "rt_shadow_slim_extra.rs"]
+mod extra;
 #[path = "rt_shadow_slim_nonneg.rs"]
 mod nonneg;
 
 pub(crate) use self::alg::AlgStats;
 pub(crate) use self::blk::BlkStats;
+pub(crate) use self::extra::ExtraStats;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use victory_spirv::det::HashMap;
 
 use victory_spirv::ops::Op;
 
@@ -50,11 +54,12 @@ const MAX_ROUNDS: usize = 4;
 pub(crate) struct Stats {
     pub(crate) alg: AlgStats,
     pub(crate) blk: BlkStats,
+    pub(crate) extra: ExtraStats,
 }
 
 impl Stats {
     pub(crate) fn any(self) -> bool {
-        self.alg.any() || self.blk.any()
+        self.alg.any() || self.blk.any() || self.extra.any()
     }
 }
 
@@ -79,22 +84,40 @@ pub(crate) fn apply(spirv: &mut Vec<u8>) {
 /// dwords do not exceed the input module's peak.
 pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let initial_peak = max_peak_dwords(bytes)?;
-    if let Some(res) = run_mode(bytes, initial_peak, true, true) {
-        return Some(res);
+    let configs = [
+        // Full pipeline.
+        (Some(blk::BlkCfg { ballot_cse: true, bcast_cse: true, fn_fwd: true, fn_dse: true, local_gvn: true }), true),
+        // Drop local_gvn if it extends live ranges across a big block.
+        (Some(blk::BlkCfg { ballot_cse: true, bcast_cse: true, fn_fwd: true, fn_dse: true, local_gvn: false }), true),
+        // Drop fn_fwd (keeps ballot/bcast CSE + non-pressure-growing fn_dse).
+        (Some(blk::BlkCfg { ballot_cse: true, bcast_cse: true, fn_fwd: false, fn_dse: true, local_gvn: false }), true),
+        // fn_dse only (strictly never grows peak live dwords).
+        (Some(blk::BlkCfg { ballot_cse: false, bcast_cse: false, fn_fwd: false, fn_dse: true, local_gvn: false }), true),
+        // alg + extra only.
+        (None, true),
+        // alg only fallback.
+        (None, false),
+    ];
+    for (blk_cfg, use_extra) in configs {
+        if let Some(res) = run_mode(bytes, initial_peak, blk_cfg, use_extra) {
+            return Some(res);
+        }
     }
-    if let Some(res) = run_mode(bytes, initial_peak, true, false) {
-        return Some(res);
-    }
-    run_mode(bytes, initial_peak, false, false)
+    None
 }
 
-fn run_mode(bytes: &[u8], initial_peak: u32, use_blk: bool, use_local_gvn: bool) -> Option<(Vec<u8>, Stats)> {
+fn run_mode(
+    bytes: &[u8],
+    initial_peak: u32,
+    blk_cfg: Option<blk::BlkCfg>,
+    use_extra: bool,
+) -> Option<(Vec<u8>, Stats)> {
     let mut cur = bytes.to_vec();
     let mut total = Stats::default();
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
-        if use_blk
-            && let Some((next, st)) = blk::run(&cur, use_local_gvn)
+        if let Some(cfg) = blk_cfg
+            && let Some((next, st)) = blk::run_cfg(&cur, cfg)
         {
             total.blk.add(st);
             cur = next;
@@ -102,6 +125,13 @@ fn run_mode(bytes: &[u8], initial_peak: u32, use_blk: bool, use_local_gvn: bool)
         }
         if let Some((next, st)) = alg::run(&cur) {
             total.alg.add(st);
+            cur = next;
+            changed = true;
+        }
+        if use_extra
+            && let Some((next, st)) = extra::run(&cur)
+        {
+            total.extra.add(st);
             cur = next;
             changed = true;
         }
@@ -113,12 +143,16 @@ fn run_mode(bytes: &[u8], initial_peak: u32, use_blk: bool, use_local_gvn: bool)
             break;
         }
     }
+    if let Some((pruned, n)) = extra::prune_dangling_decorations(&cur) {
+        total.extra.dangling_dec += n;
+        cur = pruned;
+    }
     if !total.any() && cur.len() >= bytes.len() {
         return None;
     }
     let after_peak = max_peak_dwords(&cur)?;
     if after_peak > initial_peak {
-        tracing::debug!(initial_peak, after_peak, use_blk, use_local_gvn, "rt_shadow_slim reverted: peak live dwords grew");
+        tracing::debug!(initial_peak, after_peak, ?blk_cfg, use_extra, "rt_shadow_slim reverted: peak live dwords grew");
         return None;
     }
     (cur != bytes).then_some((cur, total))

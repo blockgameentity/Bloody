@@ -1,7 +1,7 @@
 //! Exact algebraic, bitfield, clamp, and non-negative `SMax(x, 0)` rules for
 //! [`super::rt_shadow_slim`] (`VICTORY_RT_SHADOW_SLIM=1`).
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
@@ -310,14 +310,14 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
         f32_ty: 0,
         true_id: 0,
         false_id: 0,
-        const_bits: HashMap::new(),
-        const_f32: HashMap::new(),
-        const_by_ty_val: HashMap::new(),
-        const_f32_by_val: HashMap::new(),
-        type_of: HashMap::new(),
-        defs: HashMap::new(),
-        pinned: HashSet::new(),
-        nonneg: HashSet::new(),
+        const_bits: HashMap::default(),
+        const_f32: HashMap::default(),
+        const_by_ty_val: HashMap::default(),
+        const_f32_by_val: HashMap::default(),
+        type_of: HashMap::default(),
+        defs: HashMap::default(),
+        pinned: HashSet::default(),
+        nonneg: HashSet::default(),
         bound: w[3],
         new_consts: Vec::new(),
     };
@@ -383,8 +383,8 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, AlgStats)> {
     }
     m.compute_nonneg();
 
-    let mut alias: HashMap<u32, u32> = HashMap::new();
-    let mut replace: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
+    let mut alias: HashMap<u32, u32> = HashMap::default();
+    let mut replace: HashMap<usize, Vec<Vec<u32>>> = HashMap::default();
     let mut stats = AlgStats::default();
 
     for (idx, &i) in insts.iter().enumerate().skip(first_fn) {

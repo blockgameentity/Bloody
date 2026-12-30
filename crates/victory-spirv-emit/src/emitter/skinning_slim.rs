@@ -34,6 +34,8 @@ use crate::module::Stage;
 mod cascade;
 #[path = "skinning_slim_dom.rs"]
 mod dom;
+#[path = "skinning_slim_extra.rs"]
+mod extra;
 #[path = "skinning_slim_fn.rs"]
 mod fn_opt;
 #[path = "skinning_slim_ir.rs"]
@@ -54,6 +56,7 @@ pub(crate) struct Stats {
     pub(crate) wf: wf::WfStats,
     pub(crate) fn_opt: fn_opt::FnStats,
     pub(crate) math: math::MathStats,
+    pub(crate) extra: extra::ExtraStats,
     pub(crate) gvn: usize,
 }
 
@@ -64,6 +67,7 @@ impl Stats {
             || self.wf.any()
             || self.fn_opt.any()
             || self.math.any()
+            || self.extra.any()
             || self.gvn > 0
     }
 }
@@ -92,6 +96,7 @@ struct Mode {
     use_typed_switch: bool,
     use_gvn: bool,
     use_math_push: bool,
+    use_smax_cse: bool,
 }
 
 /// Runs the full `skinning_slim` pass pipeline on raw SPIR-V bytes.
@@ -99,8 +104,8 @@ struct Mode {
 /// dwords do not exceed the input module's peak (`after_peak <= initial_peak`).
 pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let initial_peak = super::rt_shadow_slim::max_peak_dwords(bytes)?;
-    // 1. Pre-pass computed ONCE: cascade collapse + fn_opt + exact math/bitcast roundtrip fold
-    //    so bitcast-wrapped Function-var descriptor indices unify before waterfall hoisting.
+    // 1. Pre-pass computed ONCE: cascade collapse + fn_opt + extra folds + exact math/bitcast
+    //    roundtrip fold so bitcast-wrapped Function-var descriptor indices unify before waterfall hoisting.
     let mut pre = bytes.to_vec();
     let mut pre_stats = Stats::default();
     if let Some((next, st)) = cascade::run(&pre) {
@@ -111,7 +116,11 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
         pre_stats.fn_opt.add(st);
         pre = next;
     }
-    if let Some((next, st, gn)) = math::run(&pre, false, false) {
+    if let Some((next, st)) = extra::run(&pre) {
+        pre_stats.extra.add(st);
+        pre = next;
+    }
+    if let Some((next, st, gn)) = math::run(&pre, false, false, false) {
         pre_stats.math.add(st);
         pre_stats.gvn += gn;
         pre = next;
@@ -132,45 +141,21 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let top1_wf =
         wf::WfConfig { strict_no_store: false, unwrap_loops: true, max_groups: 1, max_span: 0 };
     let modes = [
-        Mode { wf_cfg: Some(full_wf), use_typed_switch: true, use_gvn: true, use_math_push: true },
-        Mode { wf_cfg: Some(full_wf), use_typed_switch: true, use_gvn: false, use_math_push: true },
-        Mode { wf_cfg: Some(full_wf), use_typed_switch: true, use_gvn: false, use_math_push: false },
-        Mode {
-            wf_cfg: Some(span250_wf),
-            use_typed_switch: true,
-            use_gvn: false,
-            use_math_push: true,
-        },
-        Mode {
-            wf_cfg: Some(span120_wf),
-            use_typed_switch: true,
-            use_gvn: false,
-            use_math_push: true,
-        },
-        Mode {
-            wf_cfg: Some(span60_wf),
-            use_typed_switch: true,
-            use_gvn: false,
-            use_math_push: true,
-        },
-        Mode {
-            wf_cfg: Some(span30_wf),
-            use_typed_switch: true,
-            use_gvn: false,
-            use_math_push: false,
-        },
-        Mode {
-            wf_cfg: Some(span120_wf),
-            use_typed_switch: true,
-            use_gvn: false,
-            use_math_push: false,
-        },
-        Mode { wf_cfg: Some(top2_wf), use_typed_switch: true, use_gvn: false, use_math_push: false },
-        Mode { wf_cfg: Some(top1_wf), use_typed_switch: true, use_gvn: false, use_math_push: false },
-        Mode { wf_cfg: None, use_typed_switch: true, use_gvn: true, use_math_push: true },
-        Mode { wf_cfg: None, use_typed_switch: true, use_gvn: false, use_math_push: true },
-        Mode { wf_cfg: None, use_typed_switch: true, use_gvn: false, use_math_push: false },
-        Mode { wf_cfg: None, use_typed_switch: false, use_gvn: false, use_math_push: false },
+        Mode { wf_cfg: Some(full_wf), use_typed_switch: true, use_gvn: true, use_math_push: true, use_smax_cse: true },
+        Mode { wf_cfg: Some(full_wf), use_typed_switch: true, use_gvn: false, use_math_push: true, use_smax_cse: true },
+        Mode { wf_cfg: Some(full_wf), use_typed_switch: true, use_gvn: false, use_math_push: true, use_smax_cse: false },
+        Mode { wf_cfg: Some(full_wf), use_typed_switch: true, use_gvn: false, use_math_push: false, use_smax_cse: false },
+        Mode { wf_cfg: Some(span250_wf), use_typed_switch: true, use_gvn: false, use_math_push: true, use_smax_cse: false },
+        Mode { wf_cfg: Some(span120_wf), use_typed_switch: true, use_gvn: false, use_math_push: true, use_smax_cse: false },
+        Mode { wf_cfg: Some(span60_wf), use_typed_switch: true, use_gvn: false, use_math_push: true, use_smax_cse: false },
+        Mode { wf_cfg: Some(span30_wf), use_typed_switch: true, use_gvn: false, use_math_push: false, use_smax_cse: false },
+        Mode { wf_cfg: Some(span120_wf), use_typed_switch: true, use_gvn: false, use_math_push: false, use_smax_cse: false },
+        Mode { wf_cfg: Some(top2_wf), use_typed_switch: true, use_gvn: false, use_math_push: false, use_smax_cse: false },
+        Mode { wf_cfg: Some(top1_wf), use_typed_switch: true, use_gvn: false, use_math_push: false, use_smax_cse: false },
+        Mode { wf_cfg: None, use_typed_switch: true, use_gvn: true, use_math_push: true, use_smax_cse: true },
+        Mode { wf_cfg: None, use_typed_switch: true, use_gvn: false, use_math_push: true, use_smax_cse: false },
+        Mode { wf_cfg: None, use_typed_switch: true, use_gvn: false, use_math_push: false, use_smax_cse: false },
+        Mode { wf_cfg: None, use_typed_switch: false, use_gvn: false, use_math_push: false, use_smax_cse: false },
     ];
     for mode in modes {
         if let Some(res) = run_mode(bytes, &pre, pre_stats, initial_peak, mode) {
@@ -209,9 +194,16 @@ fn run_mode(
             changed = true;
         }
         let do_gvn = mode.use_gvn && round == 0;
-        if let Some((next, st, gn)) = math::run(&cur, mode.use_math_push, do_gvn) {
+        if let Some((next, st, gn)) =
+            math::run(&cur, mode.use_math_push, mode.use_smax_cse, do_gvn)
+        {
             total.math.add(st);
             total.gvn += gn;
+            cur = next;
+            changed = true;
+        }
+        if let Some((next, st)) = extra::run(&cur) {
+            total.extra.add(st);
             cur = next;
             changed = true;
         }
@@ -222,6 +214,10 @@ fn run_mode(
         if !changed {
             break;
         }
+    }
+    if let Some((pruned, n)) = extra::prune_dangling_decorations(&cur) {
+        total.extra.dangling_dec += n;
+        cur = pruned;
     }
     if !total.any() && cur.len() >= orig.len() {
         return None;

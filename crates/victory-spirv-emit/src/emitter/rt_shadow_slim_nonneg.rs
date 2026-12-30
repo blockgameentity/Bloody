@@ -1,6 +1,6 @@
 //! Sound `[0, 0x7FFF_FFFF]` non-negativity dataflow for [`super::rt_shadow_slim`].
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 
@@ -31,13 +31,13 @@ pub(super) fn compute_nonneg(
     let is_i32_like = |ty: u32| (u32_ty != 0 && ty == u32_ty) || (i32_ty != 0 && ty == i32_ty);
     let const_int = |id: u32| const_bits.get(&id).copied();
 
-    let mut nonneg: HashSet<u32> = HashSet::new();
+    let mut nonneg: HashSet<u32> = HashSet::default();
     for (&id, &bits) in const_bits {
         if bits & 0x8000_0000 == 0 {
             nonneg.insert(id);
         }
     }
-    let mut field_sources: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let mut field_sources: HashMap<(u32, u32), Vec<u32>> = HashMap::default();
     for (&id, iw) in defs {
         if (iw[0] & 0xffff) == OP_COMPOSITE_CONSTRUCT && iw.len() >= 3 {
             for (fi, &src) in iw[3..].iter().enumerate() {

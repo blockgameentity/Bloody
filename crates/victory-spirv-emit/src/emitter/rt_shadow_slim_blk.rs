@@ -6,7 +6,7 @@
 //! 3. Same-block pure GVN (collapses duplicate ballot mask extract/shift/select chains
 //!    and redundant pure ops with zero cross-block live-range extension).
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::enums::{Decoration, StorageClass};
 use victory_spirv::ops::Op;
@@ -141,14 +141,23 @@ fn resolve(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
     id
 }
 
-/// Runs same-block ballot/broadcastFirst CSE, `Function`-local forwarding/DSE, and optional local pure GVN.
-pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStats)> {
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BlkCfg {
+    pub(super) ballot_cse: bool,
+    pub(super) bcast_cse: bool,
+    pub(super) fn_fwd: bool,
+    pub(super) fn_dse: bool,
+    pub(super) local_gvn: bool,
+}
+
+/// Runs configured same-block ballot/broadcastFirst CSE, `Function`-local forwarding/DSE, and local pure GVN.
+pub(super) fn run_cfg(bytes: &[u8], cfg: BlkCfg) -> Option<(Vec<u8>, BlkStats)> {
     let (w, insts) = to_words(bytes)?;
     let first_fn = insts.iter().position(|i| i.op == OP_FUNCTION)?;
     let mut glsl_id = 0u32;
-    let mut ptr_pointee: HashMap<u32, u32> = HashMap::new();
-    let mut nc_ids: HashSet<u32> = HashSet::new();
-    let mut other_dec: HashSet<u32> = HashSet::new();
+    let mut ptr_pointee: HashMap<u32, u32> = HashMap::default();
+    let mut nc_ids: HashSet<u32> = HashSet::default();
+    let mut other_dec: HashSet<u32> = HashSet::default();
     for &i in &insts[..first_fn] {
         let o = ops_of(&w, i);
         match i.op {
@@ -176,14 +185,14 @@ pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStat
     }
 
     let mut stats = BlkStats::default();
-    let mut remove: HashSet<usize> = HashSet::new();
-    let mut alias: HashMap<u32, u32> = HashMap::new();
+    let mut remove: HashSet<usize> = HashSet::default();
+    let mut alias: HashMap<u32, u32> = HashMap::default();
 
     for (fstart, fend) in find_functions(&insts) {
         // Strictly track non-escaping Function-storage variables in this function.
-        let mut fn_vars: HashSet<u32> = HashSet::new();
-        let mut escaped: HashSet<u32> = HashSet::new();
-        let mut var_ty: HashMap<u32, u32> = HashMap::new();
+        let mut fn_vars: HashSet<u32> = HashSet::default();
+        let mut escaped: HashSet<u32> = HashSet::default();
+        let mut var_ty: HashMap<u32, u32> = HashMap::default();
         for &i in &insts[fstart..=fend] {
             let o = ops_of(&w, i);
             match i.op {
@@ -225,11 +234,11 @@ pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStat
         let local_vars: HashSet<u32> = fn_vars.difference(&escaped).copied().collect();
 
         // State reset at every OpLabel.
-        let mut ballots: HashMap<(u32, u32, u32), u32> = HashMap::new();
-        let mut bcasts: HashMap<(u32, u32, u32), u32> = HashMap::new();
-        let mut pure_tbl: HashMap<Key, u32> = HashMap::new();
-        let mut fn_val: HashMap<u32, (u32, u32)> = HashMap::new(); // var -> (ty, val_id)
-        let mut fn_last_st: HashMap<u32, usize> = HashMap::new(); // var -> inst idx of unread store
+        let mut ballots: HashMap<(u32, u32, u32), u32> = HashMap::default();
+        let mut bcasts: HashMap<(u32, u32, u32), u32> = HashMap::default();
+        let mut pure_tbl: HashMap<Key, u32> = HashMap::default();
+        let mut fn_val: HashMap<u32, (u32, u32)> = HashMap::default(); // var -> (ty, val_id)
+        let mut fn_last_st: HashMap<u32, usize> = HashMap::default(); // var -> inst idx of unread store
 
         for (offset, &i) in insts[fstart..=fend].iter().enumerate() {
             let idx = fstart + offset;
@@ -259,21 +268,26 @@ pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStat
             if i.op == OP_STORE && o.len() == 2 && local_vars.contains(&o[0]) {
                 let var = o[0];
                 let val = resolve(&alias, o[1]);
-                if let Some(prev_idx) = fn_last_st.insert(var, idx) {
+                if let Some(prev_idx) = fn_last_st.insert(var, idx)
+                    && cfg.fn_dse
+                {
                     remove.insert(prev_idx);
                     stats.fn_dse += 1;
                 }
-                if let Some(&ty) = var_ty.get(&var) {
-                    fn_val.insert(var, (ty, val));
-                } else {
-                    fn_val.remove(&var);
+                if cfg.fn_fwd {
+                    if let Some(&ty) = var_ty.get(&var) {
+                        fn_val.insert(var, (ty, val));
+                    } else {
+                        fn_val.remove(&var);
+                    }
                 }
                 continue;
             }
             if i.op == OP_LOAD && o.len() == 3 && local_vars.contains(&o[2]) {
                 let (ty, id, var) = (o[0], o[1], o[2]);
                 var_ty.insert(var, ty);
-                if !other_dec.contains(&id)
+                if cfg.fn_fwd
+                    && !other_dec.contains(&id)
                     && let Some(&(vty, val)) = fn_val.get(&var)
                     && vty == ty
                 {
@@ -283,7 +297,9 @@ pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStat
                     continue;
                 }
                 fn_last_st.remove(&var);
-                fn_val.insert(var, (ty, id));
+                if cfg.fn_fwd {
+                    fn_val.insert(var, (ty, id));
+                }
                 continue;
             }
             if !matches!(defined_id_index(i.op as u16), Some(Some(1))) || o.len() < 3 {
@@ -294,7 +310,7 @@ pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStat
                 continue;
             }
             // Same-block OpGroupNonUniformBallot CSE.
-            if i.op == OP_GROUP_BALLOT && o.len() == 4 {
+            if cfg.ballot_cse && i.op == OP_GROUP_BALLOT && o.len() == 4 {
                 let key = (ty, resolve(&alias, o[2]), resolve(&alias, o[3]));
                 if let Some(&prev) = ballots.get(&key) {
                     alias.insert(id, prev);
@@ -306,7 +322,7 @@ pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStat
                 continue;
             }
             // Same-block OpGroupNonUniformBroadcastFirst CSE.
-            if i.op == OP_GROUP_BCAST_FIRST && o.len() == 4 {
+            if cfg.bcast_cse && i.op == OP_GROUP_BCAST_FIRST && o.len() == 4 {
                 let key = (ty, resolve(&alias, o[2]), resolve(&alias, o[3]));
                 if let Some(&prev) = bcasts.get(&key) {
                     alias.insert(id, prev);
@@ -318,7 +334,7 @@ pub(super) fn run(bytes: &[u8], use_local_gvn: bool) -> Option<(Vec<u8>, BlkStat
                 continue;
             }
             // Same-block pure GVN.
-            if !use_local_gvn || !is_pure_local_op(i.op, o, glsl_id) {
+            if !cfg.local_gvn || !is_pure_local_op(i.op, o, glsl_id) {
                 continue;
             }
             let mut args = o[2..].to_vec();

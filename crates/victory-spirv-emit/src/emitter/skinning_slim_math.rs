@@ -54,6 +54,7 @@ impl MathStats {
 pub(super) fn run(
     bytes: &[u8],
     use_smax_push: bool,
+    use_smax_cse: bool,
     use_gvn: bool,
 ) -> Option<(Vec<u8>, MathStats, usize)> {
     let (w, insts, mut meta) = ModMeta::parse(bytes)?;
@@ -63,7 +64,7 @@ pub(super) fn run(
     let mut fn_words = Vec::with_capacity(funcs.len());
     for &(fs, fe) in &funcs {
         let mut fb = FnBlocks::split(&w, &insts[fs..=fe])?;
-        stats.add(opt_fn(&mut fb, &mut meta, use_smax_push));
+        stats.add(opt_fn(&mut fb, &mut meta, use_smax_push, use_smax_cse));
         if use_gvn {
             gvn_total += run_dom_gvn(&mut fb, &meta);
         }
@@ -136,7 +137,7 @@ fn nonneg_ids(fb: &FnBlocks, meta: &ModMeta) -> HashSet<u32> {
     nn
 }
 
-fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, use_smax_push: bool) -> MathStats {
+fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, use_smax_push: bool, use_smax_cse: bool) -> MathStats {
     let mut st = MathStats::default();
     let (idom, _) = compute_idom(&fb.blocks);
     let nn = nonneg_ids(fb, meta);
@@ -151,7 +152,7 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, use_smax_push: bool) -> MathSta
     }
 
     let mut existing_smax_sub: HashMap<(u32, u32), Vec<(usize, u32)>> = HashMap::default();
-    if use_smax_push {
+    if use_smax_cse {
         for (bi, (_, body)) in fb.blocks.iter().enumerate() {
             for inst in body {
                 if inst_op(inst) == OP_EXT_INST
@@ -313,7 +314,8 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, use_smax_push: bool) -> MathSta
                         continue;
                     }
                     let base = sub[3];
-                    if let Some(cands) = existing_smax_sub.get(&(base, k))
+                    if use_smax_cse
+                        && let Some(cands) = existing_smax_sub.get(&(base, k))
                         && let Some(&(_, dom_def)) =
                             cands.iter().find(|&&(cb, cd)| cd != def && cb != bi && dominates(&idom, cb, bi))
                     {
@@ -333,12 +335,16 @@ fn opt_fn(fb: &mut FnBlocks, meta: &mut ModMeta, use_smax_push: bool) -> MathSta
                     } else {
                         continue;
                     };
-                    let dom_safe = existing_smax_sub.get(&(len_val, k)).and_then(|cands| {
-                        cands
-                            .iter()
-                            .find(|&&(cb, _)| cb != bi && dominates(&idom, cb, bi))
-                            .map(|&(_, d)| d)
-                    });
+                    let dom_safe = if use_smax_cse {
+                        existing_smax_sub.get(&(len_val, k)).and_then(|cands| {
+                            cands
+                                .iter()
+                                .find(|&&(cb, _)| cb != bi && dominates(&idom, cb, bi))
+                                .map(|&(_, d)| d)
+                        })
+                    } else {
+                        None
+                    };
                     let clamped = if let Some(d) = dom_safe {
                         st.smax_cse += 1;
                         d

@@ -429,6 +429,8 @@ fn add_uint_fast_path(
         meta.fresh_id(), meta.fresh_id(), meta.fresh_id(),
         meta.fresh_id(), meta.fresh_id(), meta.fresh_id(),
     );
+    // Reuse the shared alignment/bounds-check values in `entry_lbl` across both
+    // `fast_lbl` and `slow_lbl` (saves ~11 duplicate ops in `typed_st`).
     let head = vec![
         enc(OP_IEQUAL, &[bool_ty, is_r8, fmt, c_r8u]),
         enc(OP_IEQUAL, &[bool_ty, is_r16, fmt, c_r16u]),
@@ -439,10 +441,6 @@ fn add_uint_fast_path(
         enc(OP_IEQUAL, &[bool_ty, h_even, h_odd, c0]),
         enc(OP_LOGICAL_AND, &[bool_ty, h_r16e, is_r16, h_even]),
         enc(super::ir::OP_LOGICAL_OR, &[bool_ty, is_fast, is_r8, h_r16e]),
-        enc(OP_SELECTION_MERGE, &[slow_lbl, 0]),
-        enc(OP_BRANCH_CONDITIONAL, &[is_fast, fast_lbl, slow_lbl]),
-    ];
-    let fast_blk = vec![
         enc(OP_BITWISE_AND, &[u64_ty, base, addr, cu64_a]),
         enc(OP_UGT_EQ, &[bool_ty, ok, h_off1, off]),
         enc(OP_SELECT, &[u64_ty, sbase, ok, base, cu64_0]),
@@ -451,6 +449,10 @@ fn add_uint_fast_path(
         enc(OP_IADD, &[u32_ty, slen1, mn, h_b0]),
         enc(OP_SELECT, &[u32_ty, slen, ok, slen1, c0]),
         enc(OP_BITWISE_AND, &[u32_ty, aoff, h_off1, c_align32]),
+        enc(OP_SELECTION_MERGE, &[slow_lbl, 0]),
+        enc(OP_BRANCH_CONDITIONAL, &[is_fast, fast_lbl, slow_lbl]),
+    ];
+    let fast_blk = vec![
         enc(OP_EXT_INST, &[u32_ty, sm1, meta.glsl_id, super::ir::GLSL_SMAX, slen, c0]),
         enc(super::ir::OP_ISUB, &[u32_ty, sub3, sm1, c3]),
         enc(OP_EXT_INST, &[u32_ty, sm2, meta.glsl_id, super::ir::GLSL_SMAX, sub3, c0]),
@@ -492,6 +494,53 @@ fn add_uint_fast_path(
             }
         }
     }
+    // Deduplicate `orig_body`'s identical alignment/bounds-check ops against `head`
+    // so `slow_lbl` reuses them even when dominator GVN is skipped.
+    let mut head_exprs: HashMap<Vec<u32>, u32> = HashMap::default();
+    for inst in &head {
+        if let Some(d) = inst_def(inst)
+            && !matches!(inst_op(inst), OP_SELECTION_MERGE | OP_BRANCH_CONDITIONAL)
+        {
+            let mut key = Vec::with_capacity(inst.len());
+            key.push(inst[0]);
+            key.push(inst[1]);
+            key.extend_from_slice(&inst[3..]);
+            head_exprs.insert(key, d);
+        }
+    }
+    let mut slow_map: HashMap<u32, u32> = HashMap::default();
+    let mut slow_body = Vec::with_capacity(orig_body.len());
+    for mut inst in orig_body {
+        remap_inst(&mut inst, &slow_map);
+        if let Some(d) = inst_def(&inst) {
+            let op = inst_op(&inst);
+            if matches!(
+                op,
+                OP_UCONVERT | OP_BITWISE_AND | OP_IADD | OP_UGT_EQ | OP_SELECT | super::ir::OP_NOT | OP_EXT_INST
+            ) {
+                let mut key = Vec::with_capacity(inst.len());
+                key.push(inst[0]);
+                key.push(inst[1]);
+                key.extend_from_slice(&inst[3..]);
+                if let Some(&hid) = head_exprs.get(&key) {
+                    slow_map.insert(d, hid);
+                    continue;
+                }
+            }
+        }
+        slow_body.push(inst);
+    }
+    if !slow_map.is_empty() {
+        super::ir::flatten_remap(&mut slow_map);
+        for inst in &mut slow_body {
+            remap_inst(inst, &slow_map);
+        }
+        for (_, b) in fb.blocks.iter_mut().skip(1) {
+            for inst in b {
+                remap_inst(inst, &slow_map);
+            }
+        }
+    }
     fb.blocks[0].1 = head;
     fb.blocks.splice(
         1..1,
@@ -502,7 +551,7 @@ fn add_uint_fast_path(
             (r16_lbl, r16_only),
             (r16_m, r16_m_end),
             (ret_lbl, ret_blk),
-            (slow_lbl, orig_body),
+            (slow_lbl, slow_body),
         ],
     );
     true
