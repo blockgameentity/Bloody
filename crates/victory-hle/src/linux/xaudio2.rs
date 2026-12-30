@@ -1310,6 +1310,16 @@ impl Source {
 
 /// Mixes `out` (`src` channels) into `into` (`dst` channels) through `m`.
 fn mix_into(out: &[f32], src: usize, into: &mut [f32], dst: usize, m: &[f32]) {
+    if victory_blood::audio_dsp_v3::enabled() && dst == 2 {
+        if src == 2 && m.len() == 4 {
+            victory_blood::audio_dsp_v3::f32_xaudio_mix_2x2(out, into, m[0], m[1], m[2], m[3]);
+            return;
+        }
+        if src == 1 && m.len() == 2 {
+            victory_blood::audio_dsp_v3::f32_xaudio_mix_1x2(out, into, m[0], m[1]);
+            return;
+        }
+    }
     for (frame, target) in out.chunks_exact(src).zip(into.chunks_exact_mut(dst)) {
         for (d, t) in target.iter_mut().enumerate() {
             *t += (0..src).map(|s| frame[s] * m[d * src + s]).sum::<f32>();
@@ -1394,8 +1404,16 @@ impl Mix {
                 _ => out.copy_from_slice(&v.input),
             }
             let channels = v.channels;
-            for (f, x) in out.iter_mut().enumerate() {
-                *x *= v.volume * v.channel_volumes[f % channels];
+            if victory_blood::audio_dsp_v3::enabled() && matches!(channels, 1 | 2 | 4 | 6 | 8) {
+                victory_blood::audio_dsp_v3::f32_apply_chan_vol(
+                    &mut out,
+                    v.volume,
+                    &v.channel_volumes,
+                );
+            } else {
+                for (f, x) in out.iter_mut().enumerate() {
+                    *x *= v.volume * v.channel_volumes[f % channels];
+                }
             }
             let sends: Vec<(usize, Vec<f32>)> =
                 v.sends.iter().map(|s| (s.to, s.matrix.clone())).collect();

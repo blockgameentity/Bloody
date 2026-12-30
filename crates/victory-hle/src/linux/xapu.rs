@@ -373,11 +373,15 @@ fn process(
         let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
         if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
             let (left, right) = out.split_at_mut(frames * 4);
-            let (left, _) = left.as_chunks_mut::<4>();
-            let (right, _) = right.as_chunks_mut::<4>();
-            for (index, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
-                left[index] = frame[0].to_le_bytes();
-                right[index] = frame[1].to_le_bytes();
+            if victory_blood::audio_dsp_v3::enabled() {
+                victory_blood::audio_dsp_v3::f32_deinterleave_bytes(kept, left, right);
+            } else {
+                let (left, _) = left.as_chunks_mut::<4>();
+                let (right, _) = right.as_chunks_mut::<4>();
+                for (index, frame) in kept.as_chunks::<2>().0.iter().enumerate() {
+                    left[index] = frame[0].to_le_bytes();
+                    right[index] = frame[1].to_le_bytes();
+                }
             }
         } else {
             #[cfg(target_endian = "little")]

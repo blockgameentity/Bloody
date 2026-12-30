@@ -244,6 +244,10 @@ pub fn map_interleaved(src: &[f32], src_channels: usize, layout: Layout, out: &m
         }
         return;
     }
+    if layout == Layout::Stereo && src_ch == 8 && victory_blood::audio_dsp_v3::enabled() {
+        victory_blood::audio_dsp_v3::f32_downmix_71_to_stereo(&src[..frames * 8], out);
+        return;
+    }
     for f in 0..frames {
         let s = &src[f * src_ch..];
         let d = &mut out[f * dst_ch..(f + 1) * dst_ch];

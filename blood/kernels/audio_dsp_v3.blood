@@ -1,0 +1,701 @@
+/// Zero-trap, 100%-safe AVX2 + Patch #14/#15/#16 audio DSP v3 kernels.
+///
+/// Uses:
+/// - Patch #16: `std.simd.i16x16.madd_i32` (`vpmaddwd`) for Q15 FIR filtering,
+///   exact overflow-free RMS/energy accumulation, and stereo matrix mixing.
+/// - Patch #15: `std.simd.f32x8.blendv` (`vblendvps`) and
+///   `std.simd.i32x8.pack_us_u16` (`vpackusdw`) for branchless NaN/Inf sanitization
+///   and saturating PCM packing.
+/// - Patch #14: `std.simd.u8x32.shuffle_bytes` (`vpshufb`) for in-lane stereo
+///   interleaving after `vpackusdw`.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`,
+/// `@overflow(wrap)`, zero `ud2`, zero `__blood_trap*`, zero `setjmp`/`longjmp`.
+namespace kernels
+
+const ADV3_ABS_MASK: u32 = 0x7fff_ffff
+const ADV3_INF_BITS: u32 = 0x7f80_0000
+const ADV3_NONFIN_ADD: u32 = 0x0080_0000
+const ADV3_FRAC_1_SQRT_2: f32 = 0.7071067811865476f32
+
+@inline(always)
+fn adv3_f32x8_bits(v: simd<f32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.f32x8.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+fn adv3_i32x8_u32(v: simd<i32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store(v, mut t, 0u64)
+    std.simd.u32x8.load(t, 0u64)
+}
+
+@inline(always)
+fn adv3_u16x16_u8(v: simd<u16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u16x16.store(v, mut t, 0u64)
+    std.simd.u8x32.load(t, 0u64)
+}
+
+@inline(always)
+fn adv3_u8x32_i16(v: simd<u8, 32>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0u8; 32]
+    std.simd.u8x32.store(v, mut t, 0u64)
+    std.simd.i16x16.load(t, 0u64)
+}
+
+@inline(always) @overflow(wrap)
+fn adv3_sanitize_blendv(
+    v: simd<f32, 8>,
+    abs_m: simd<u32, 8>,
+    nonfin_add: simd<u32, 8>,
+    zero: simd<f32, 8>,
+) -> simd<f32, 8> {
+    let nonfin = (adv3_f32x8_bits(v) & abs_m) + nonfin_add
+    std.simd.f32x8.blendv(v, zero, nonfin)
+}
+
+@inline(always) @overflow(wrap)
+fn adv3_load_i16x16(xs: [i16], at: u64) -> simd<i16, 16> {
+    if xs.len() < 16 || at > xs.len() - 16 { return std.simd.i16x16.splat(0i16) }
+    std.simd.i16x16.load_slice(xs, at)
+}
+
+@inline(always) @overflow(wrap)
+fn adv3_load_f32x8(xs: [f32], at: u64) -> simd<f32, 8> {
+    if xs.len() < 8 || at > xs.len() - 8 { return std.simd.f32x8.splat(0.0f32) }
+    std.simd.f32x8.load_slice(xs, at)
+}
+
+@inline(always) @overflow(wrap)
+fn adv3_store_f32x8(v: simd<f32, 8>, mut dst: [f32], at: u64) {
+    if dst.len() < 8 || at > dst.len() - 8 { return }
+    std.simd.f32x8.store_slice(v, mut dst, at)
+}
+
+@inline(always) @overflow(wrap)
+fn adv3_clamp_q15_i16(acc: i32) -> i16 {
+    let y = (acc + 16384i32) >> 15
+    if y < -32768i32 {
+        -32768i16
+    } else if y > 32767i32 {
+        32767i16
+    } else {
+        y.to_i16()
+    }
+}
+
+/// Q15 FIR filter over signed `i16` samples using Patch #16 `i16x16.madd_i32` (`vpmaddwd`).
+/// Unrolled 4 outputs at a time so each coefficient vector is loaded once per 4 outputs.
+///   `acc = sum_{k=0..taps} src[n + k] as i32 * coeffs[k] as i32`
+///   `dst[n] = clamp((acc + 16384) >> 15, -32768, 32767) as i16`
+/// Returns number of samples written (`0` if `coeffs` is empty or `src` is too short).
+@c_fn("victory_blood_adv3_i16_fir_maddwd", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_i16_fir_maddwd(
+    src: [i16],
+    coeffs: [i16],
+    mut dst: [i16],
+) -> u64 {
+    let taps = coeffs.len()
+    let out_n = dst.len()
+    let src_n = src.len()
+    if taps == 0 || out_n == 0 || taps > src_n || out_n - 1 > src_n - taps {
+        return 0
+    }
+    let zero32 = std.simd.i32x8.splat(0i32)
+    let n: u64 = 0
+    while n + 4 <= out_n {
+        let a0 = zero32
+        let a1 = zero32
+        let a2 = zero32
+        let a3 = zero32
+        let k: u64 = 0
+        while k + 16 <= taps {
+            let c = adv3_load_i16x16(coeffs, k)
+            let b = n + k
+            a0 = a0 + std.simd.i16x16.madd_i32(adv3_load_i16x16(src, b), c)
+            a1 = a1 + std.simd.i16x16.madd_i32(adv3_load_i16x16(src, b + 1), c)
+            a2 = a2 + std.simd.i16x16.madd_i32(adv3_load_i16x16(src, b + 2), c)
+            a3 = a3 + std.simd.i16x16.madd_i32(adv3_load_i16x16(src, b + 3), c)
+            k += 16
+        }
+        let s0 = std.simd.i32x8.reduce_add(a0)
+        let s1 = std.simd.i32x8.reduce_add(a1)
+        let s2 = std.simd.i32x8.reduce_add(a2)
+        let s3 = std.simd.i32x8.reduce_add(a3)
+        while k < taps {
+            let ck = coeffs[k].to_i32()
+            let b = n + k
+            if b + 3 < src_n {
+                s0 = s0 + src[b].to_i32() * ck
+                s1 = s1 + src[b + 1].to_i32() * ck
+                s2 = s2 + src[b + 2].to_i32() * ck
+                s3 = s3 + src[b + 3].to_i32() * ck
+            }
+            k += 1
+        }
+        dst[n] = adv3_clamp_q15_i16(s0)
+        dst[n + 1] = adv3_clamp_q15_i16(s1)
+        dst[n + 2] = adv3_clamp_q15_i16(s2)
+        dst[n + 3] = adv3_clamp_q15_i16(s3)
+        n += 4
+    }
+    while n < out_n {
+        let vacc = zero32
+        let k: u64 = 0
+        while k + 16 <= taps {
+            let c = adv3_load_i16x16(coeffs, k)
+            vacc = vacc + std.simd.i16x16.madd_i32(adv3_load_i16x16(src, n + k), c)
+            k += 16
+        }
+        let acc = std.simd.i32x8.reduce_add(vacc)
+        while k < taps {
+            if n + k < src_n {
+                acc = acc + src[n + k].to_i32() * coeffs[k].to_i32()
+            }
+            k += 1
+        }
+        dst[n] = adv3_clamp_q15_i16(acc)
+        n += 1
+    }
+    out_n
+}
+
+/// Exact overflow-free sum of squares `sum(src[i] as i64 * src[i] as i64)` using Patch #16
+/// `i16x16.madd_i32(v, v)` (`vpmaddwd`). Each `i32` lane wraps `(-32768)^2 * 2 = 2^31` into
+/// `0x8000_0000`, which reinterpreted as `u32` is exact for every possible `i16` pair.
+@c_fn("victory_blood_adv3_i16_rms_energy_maddwd", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_i16_rms_energy_maddwd(src: [i16]) -> u64 {
+    let n = src.len()
+    let z64 = std.simd.u64x4.splat(0u64)
+    let acc0 = z64
+    let acc1 = z64
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = std.simd.i16x16.load_slice(src, i)
+        let sq = adv3_i32x8_u32(std.simd.i16x16.madd_i32(v, v))
+        let sa = std.simd.u32x8.to_array(sq)
+        acc0 = acc0 + std.simd.u64x4.from_array([
+            sa[0].to_u64(), sa[1].to_u64(), sa[2].to_u64(), sa[3].to_u64(),
+        ])
+        acc1 = acc1 + std.simd.u64x4.from_array([
+            sa[4].to_u64(), sa[5].to_u64(), sa[6].to_u64(), sa[7].to_u64(),
+        ])
+        i += 16
+    }
+    let a = std.simd.u64x4.to_array(acc0 + acc1)
+    let total = a[0] + a[1] + a[2] + a[3]
+    while i < n {
+        let s = src[i].to_i64()
+        total = total + (s * s).to_u64()
+        i += 1
+    }
+    total
+}
+
+/// Stereo `i16` interleaved matrix mix using Patch #16 `vpmaddwd`, Patch #15 `vpackusdw`,
+/// and Patch #14 `vpshufb`:
+///   `dst[2*f]     = clamp((src[2*f]*gl0 + src[2*f+1]*gr0 + 16384) >> 15, -32768, 32767)`
+///   `dst[2*f + 1] = clamp((src[2*f]*gl1 + src[2*f+1]*gr1 + 16384) >> 15, -32768, 32767)`
+/// Uses wrapping 32-bit multiply-add matching `vpmaddwd` (exact without overflow for Q15 gains
+/// in `-32767..=32767`). Returns number of stereo frames written.
+@c_fn("victory_blood_adv3_i16_stereo_mix_maddwd", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_i16_stereo_mix_maddwd(
+    src: [i16],
+    mut dst: [i16],
+    gl0: i16,
+    gr0: i16,
+    gl1: i16,
+    gr1: i16,
+) -> u64 {
+    let sf = src.len() >> 1
+    let df = dst.len() >> 1
+    let frames = if sf < df { sf } else { df }
+    let cl = std.simd.i16x16.from_array([
+        gl0, gr0, gl0, gr0, gl0, gr0, gl0, gr0,
+        gl0, gr0, gl0, gr0, gl0, gr0, gl0, gr0,
+    ])
+    let cr = std.simd.i16x16.from_array([
+        gl1, gr1, gl1, gr1, gl1, gr1, gl1, gr1,
+        gl1, gr1, gl1, gr1, gl1, gr1, gl1, gr1,
+    ])
+    let rnd = std.simd.i32x8.splat(16384i32)
+    let bias = std.simd.i32x8.splat(32768i32)
+    let sign_xor = std.simd.u16x16.splat(0x8000u16)
+    let interleave = std.simd.u8x32.from_array([
+        0u8, 1u8, 8u8, 9u8, 2u8, 3u8, 10u8, 11u8,
+        4u8, 5u8, 12u8, 13u8, 6u8, 7u8, 14u8, 15u8,
+        0u8, 1u8, 8u8, 9u8, 2u8, 3u8, 10u8, 11u8,
+        4u8, 5u8, 12u8, 13u8, 6u8, 7u8, 14u8, 15u8,
+    ])
+    let f: u64 = 0
+    while f + 8 <= frames {
+        let v = std.simd.i16x16.load_slice(src, f << 1)
+        let l = ((std.simd.i16x16.madd_i32(v, cl) + rnd) >> 15) + bias
+        let r = ((std.simd.i16x16.madd_i32(v, cr) + rnd) >> 15) + bias
+        let packed = std.simd.i32x8.pack_us_u16(l, r) ^ sign_xor
+        let shuffled = std.simd.u8x32.shuffle_bytes(adv3_u16x16_u8(packed), interleave)
+        std.simd.i16x16.store_slice(adv3_u8x32_i16(shuffled), mut dst, f << 1)
+        f += 8
+    }
+    while f < frames {
+        let o = f << 1
+        let sl = src[o].to_i32()
+        let sr = src[o + 1].to_i32()
+        dst[o] = adv3_clamp_q15_i16(sl * gl0.to_i32() + sr * gr0.to_i32())
+        dst[o + 1] = adv3_clamp_q15_i16(sl * gl1.to_i32() + sr * gr1.to_i32())
+        f += 1
+    }
+    frames
+}
+
+/// Multi-tap `f32` FIR filter using AVX2 `f32x8.fma` (`vfmadd`) and Patch #15 `f32x8.blendv`
+/// (`vblendvps`) for non-finite sanitization (`NaN`/`±Inf` -> `0.0`).
+/// Computes `dst[n] = sum_{k=0..taps} sanitize(src[n + k]) * coeffs[k]`.
+@c_fn("victory_blood_adv3_f32_fir_fma", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_f32_fir_fma(
+    src: [f32],
+    coeffs: [f32],
+    mut dst: [f32],
+) -> u64 {
+    let taps = coeffs.len()
+    let out_n = dst.len()
+    let src_n = src.len()
+    if taps == 0 || out_n == 0 || taps > src_n || out_n - 1 > src_n - taps {
+        return 0
+    }
+    let abs_m = std.simd.u32x8.splat(ADV3_ABS_MASK)
+    let nonfin_add = std.simd.u32x8.splat(ADV3_NONFIN_ADD)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let n: u64 = 0
+    while n + 8 <= out_n {
+        let acc = zero
+        let k: u64 = 0
+        while k + 4 <= taps {
+            let b = n + k
+            let s0 = adv3_sanitize_blendv(adv3_load_f32x8(src, b), abs_m, nonfin_add, zero)
+            let s1 = adv3_sanitize_blendv(adv3_load_f32x8(src, b + 1), abs_m, nonfin_add, zero)
+            let s2 = adv3_sanitize_blendv(adv3_load_f32x8(src, b + 2), abs_m, nonfin_add, zero)
+            let s3 = adv3_sanitize_blendv(adv3_load_f32x8(src, b + 3), abs_m, nonfin_add, zero)
+            acc = std.simd.f32x8.fma(s0, std.simd.f32x8.splat(coeffs[k]), acc)
+            acc = std.simd.f32x8.fma(s1, std.simd.f32x8.splat(coeffs[k + 1]), acc)
+            acc = std.simd.f32x8.fma(s2, std.simd.f32x8.splat(coeffs[k + 2]), acc)
+            acc = std.simd.f32x8.fma(s3, std.simd.f32x8.splat(coeffs[k + 3]), acc)
+            k += 4
+        }
+        while k < taps {
+            let s = adv3_sanitize_blendv(adv3_load_f32x8(src, n + k), abs_m, nonfin_add, zero)
+            acc = std.simd.f32x8.fma(s, std.simd.f32x8.splat(coeffs[k]), acc)
+            k += 1
+        }
+        adv3_store_f32x8(acc, mut dst, n)
+        n += 8
+    }
+    while n < out_n {
+        let acc: f32 = 0.0f32
+        let k: u64 = 0
+        while k < taps {
+            if n + k < src_n {
+                let v = src[n + k]
+                let sv = if (v.to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { v } else { 0.0f32 }
+                acc = acc + sv * coeffs[k]
+            }
+            k += 1
+        }
+        dst[n] = acc
+        n += 1
+    }
+    out_n
+}
+
+/// XAudio2 `mix_into` specialized for stereo-to-stereo (`2 -> 2`) matrix mix-accumulate:
+///   `into[2*f]     += out[2*f]*m0 + out[2*f+1]*m1`
+///   `into[2*f + 1] += out[2*f]*m2 + out[2*f+1]*m3`
+/// Non-FMA so IEEE-754 rounding matches scalar Rust bit-for-bit.
+@c_fn("victory_blood_adv3_f32_xaudio_mix_2x2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_f32_xaudio_mix_2x2(
+    src: [f32],
+    mut into: [f32],
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+) -> u64 {
+    let sf = src.len() >> 1
+    let df = into.len() >> 1
+    let frames = if sf < df { sf } else { df }
+    let ml = std.simd.f32x8.from_array([m0, m2, m0, m2, m0, m2, m0, m2])
+    let mr = std.simd.f32x8.from_array([m1, m3, m1, m3, m1, m3, m1, m3])
+    let f: u64 = 0
+    while f + 4 <= frames {
+        let o = f << 1
+        let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src, o))
+        let ll = std.simd.f32x8.from_array([a[0], a[0], a[2], a[2], a[4], a[4], a[6], a[6]])
+        let rr = std.simd.f32x8.from_array([a[1], a[1], a[3], a[3], a[5], a[5], a[7], a[7]])
+        let acc = std.simd.f32x8.load_slice(into, o)
+        std.simd.f32x8.store_slice(acc + (ll * ml + rr * mr), mut into, o)
+        f += 4
+    }
+    while f < frames {
+        let o = f << 1
+        let l = src[o]
+        let r = src[o + 1]
+        into[o] = into[o] + (l * m0 + r * m1)
+        into[o + 1] = into[o + 1] + (l * m2 + r * m3)
+        f += 1
+    }
+    frames
+}
+
+/// XAudio2 `mix_into` specialized for mono-to-stereo (`1 -> 2`) matrix mix-accumulate:
+///   `into[2*f]     += src[f] * m0`
+///   `into[2*f + 1] += src[f] * m1`
+@c_fn("victory_blood_adv3_f32_xaudio_mix_1x2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_f32_xaudio_mix_1x2(
+    src: [f32],
+    mut into: [f32],
+    m0: f32,
+    m1: f32,
+) -> u64 {
+    let df = into.len() >> 1
+    let frames = if src.len() < df { src.len() } else { df }
+    let mg = std.simd.f32x8.from_array([m0, m1, m0, m1, m0, m1, m0, m1])
+    let f: u64 = 0
+    while f + 4 <= frames {
+        let a = std.simd.f32x8.from_array([
+            src[f], src[f], src[f + 1], src[f + 1],
+            src[f + 2], src[f + 2], src[f + 3], src[f + 3],
+        ])
+        let o = f << 1
+        let acc = std.simd.f32x8.load_slice(into, o)
+        std.simd.f32x8.store_slice(acc + a * mg, mut into, o)
+        f += 4
+    }
+    while f < frames {
+        let s = src[f]
+        let o = f << 1
+        into[o] = into[o] + s * m0
+        into[o + 1] = into[o + 1] + s * m1
+        f += 1
+    }
+    frames
+}
+
+/// Applies voice volume and per-channel volumes in place without inner-loop modulo:
+///   `buf[f * ch + c] *= vol * chan_vols[c]`
+/// Zero-trap fast paths for `ch` in `{1, 2, 4, 6, 8}`; returns `0` for other channel counts.
+@c_fn("victory_blood_adv3_f32_apply_chan_vol", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_f32_apply_chan_vol(
+    mut buf: [f32],
+    vol: f32,
+    chan_vols: [f32],
+) -> u64 {
+    let ch = chan_vols.len()
+    let n = buf.len()
+    if ch == 1 {
+        let gs = vol * chan_vols[0]
+        let g = std.simd.f32x8.splat(gs)
+        let i: u64 = 0
+        while i + 8 <= n {
+            adv3_store_f32x8(adv3_load_f32x8(buf, i) * g, mut buf, i)
+            i += 8
+        }
+        while i < n {
+            buf[i] = buf[i] * gs
+            i += 1
+        }
+        return n
+    }
+    if ch == 2 {
+        let g0 = vol * chan_vols[0]
+        let g1 = vol * chan_vols[1]
+        let gv = std.simd.f32x8.from_array([g0, g1, g0, g1, g0, g1, g0, g1])
+        let o: u64 = 0
+        while o + 8 <= n {
+            adv3_store_f32x8(adv3_load_f32x8(buf, o) * gv, mut buf, o)
+            o += 8
+        }
+        while o + 2 <= n {
+            buf[o] = buf[o] * g0
+            buf[o + 1] = buf[o + 1] * g1
+            o += 2
+        }
+        return n >> 1
+    }
+    if ch == 4 {
+        let g0 = vol * chan_vols[0]
+        let g1 = vol * chan_vols[1]
+        let g2 = vol * chan_vols[2]
+        let g3 = vol * chan_vols[3]
+        let gv = std.simd.f32x8.from_array([g0, g1, g2, g3, g0, g1, g2, g3])
+        let o: u64 = 0
+        while o + 8 <= n {
+            adv3_store_f32x8(adv3_load_f32x8(buf, o) * gv, mut buf, o)
+            o += 8
+        }
+        while o + 4 <= n {
+            buf[o] = buf[o] * g0
+            buf[o + 1] = buf[o + 1] * g1
+            buf[o + 2] = buf[o + 2] * g2
+            buf[o + 3] = buf[o + 3] * g3
+            o += 4
+        }
+        return n >> 2
+    }
+    if ch == 6 {
+        let g0 = vol * chan_vols[0]
+        let g1 = vol * chan_vols[1]
+        let g2 = vol * chan_vols[2]
+        let g3 = vol * chan_vols[3]
+        let g4 = vol * chan_vols[4]
+        let g5 = vol * chan_vols[5]
+        let frames: u64 = 0
+        let o: u64 = 0
+        while o + 6 <= n {
+            buf[o] = buf[o] * g0
+            buf[o + 1] = buf[o + 1] * g1
+            buf[o + 2] = buf[o + 2] * g2
+            buf[o + 3] = buf[o + 3] * g3
+            buf[o + 4] = buf[o + 4] * g4
+            buf[o + 5] = buf[o + 5] * g5
+            o += 6
+            frames += 1
+        }
+        return frames
+    }
+    if ch == 8 {
+        let gv = adv3_load_f32x8(chan_vols, 0) * std.simd.f32x8.splat(vol)
+        let o: u64 = 0
+        while o + 8 <= n {
+            adv3_store_f32x8(adv3_load_f32x8(buf, o) * gv, mut buf, o)
+            o += 8
+        }
+        return n >> 3
+    }
+    0
+}
+
+/// Spatial audio object accumulate (`wasapi_spatial::mix_spatial_period`):
+/// sanitizes mono `src` with `f32x8.blendv` (`vblendvps`) and accumulates `src[f] * gains[c]`
+/// into interleaved `dst` (`gains.len()` in `{2, 6, 8}`). Returns `0` for other layouts.
+@c_fn("victory_blood_adv3_f32_spatial_accum", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_f32_spatial_accum(
+    src: [f32],
+    gains: [f32],
+    mut dst: [f32],
+) -> u64 {
+    let ch = gains.len()
+    let slen = src.len()
+    let dlen = dst.len()
+    let abs_m = std.simd.u32x8.splat(ADV3_ABS_MASK)
+    let nonfin_add = std.simd.u32x8.splat(ADV3_NONFIN_ADD)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    if ch == 2 {
+        let g0 = gains[0]
+        let g1 = gains[1]
+        let gv = std.simd.f32x8.from_array([g0, g1, g0, g1, g0, g1, g0, g1])
+        let f: u64 = 0
+        let o: u64 = 0
+        while f + 8 <= slen && o + 16 <= dlen {
+            let s = std.simd.f32x8.to_array(adv3_sanitize_blendv(adv3_load_f32x8(src, f), abs_m, nonfin_add, zero))
+            let s0 = std.simd.f32x8.from_array([s[0], s[0], s[1], s[1], s[2], s[2], s[3], s[3]])
+            let s1 = std.simd.f32x8.from_array([s[4], s[4], s[5], s[5], s[6], s[6], s[7], s[7]])
+            adv3_store_f32x8(adv3_load_f32x8(dst, o) + s0 * gv, mut dst, o)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 8) + s1 * gv, mut dst, o + 8)
+            f += 8
+            o += 16
+        }
+        while f < slen && o + 2 <= dlen {
+            let raw = src[f]
+            let s = if (raw.to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { raw } else { 0.0f32 }
+            dst[o] = dst[o] + s * g0
+            dst[o + 1] = dst[o + 1] + s * g1
+            f += 1
+            o += 2
+        }
+        return f
+    }
+    if ch == 6 {
+        let g0 = gains[0]
+        let g1 = gains[1]
+        let g2 = gains[2]
+        let g3 = gains[3]
+        let g4 = gains[4]
+        let g5 = gains[5]
+        let f: u64 = 0
+        let o: u64 = 0
+        while f < slen && o + 6 <= dlen {
+            let raw = src[f]
+            let s = if (raw.to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { raw } else { 0.0f32 }
+            dst[o] = dst[o] + s * g0
+            dst[o + 1] = dst[o + 1] + s * g1
+            dst[o + 2] = dst[o + 2] + s * g2
+            dst[o + 3] = dst[o + 3] + s * g3
+            dst[o + 4] = dst[o + 4] + s * g4
+            dst[o + 5] = dst[o + 5] + s * g5
+            f += 1
+            o += 6
+        }
+        return f
+    }
+    if ch == 8 {
+        let gv = adv3_load_f32x8(gains, 0)
+        let f: u64 = 0
+        let o: u64 = 0
+        while f + 8 <= slen && o + 64 <= dlen {
+            let s = std.simd.f32x8.to_array(adv3_sanitize_blendv(adv3_load_f32x8(src, f), abs_m, nonfin_add, zero))
+            adv3_store_f32x8(adv3_load_f32x8(dst, o) + std.simd.f32x8.splat(s[0]) * gv, mut dst, o)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 8) + std.simd.f32x8.splat(s[1]) * gv, mut dst, o + 8)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 16) + std.simd.f32x8.splat(s[2]) * gv, mut dst, o + 16)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 24) + std.simd.f32x8.splat(s[3]) * gv, mut dst, o + 24)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 32) + std.simd.f32x8.splat(s[4]) * gv, mut dst, o + 32)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 40) + std.simd.f32x8.splat(s[5]) * gv, mut dst, o + 40)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 48) + std.simd.f32x8.splat(s[6]) * gv, mut dst, o + 48)
+            adv3_store_f32x8(adv3_load_f32x8(dst, o + 56) + std.simd.f32x8.splat(s[7]) * gv, mut dst, o + 56)
+            f += 8
+            o += 64
+        }
+        while f < slen && o + 8 <= dlen {
+            let raw = src[f]
+            let s = if (raw.to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { raw } else { 0.0f32 }
+            adv3_store_f32x8(adv3_load_f32x8(dst, o) + std.simd.f32x8.splat(s) * gv, mut dst, o)
+            f += 1
+            o += 8
+        }
+        return f
+    }
+    0
+}
+
+/// Energy-preserving 7.1 -> Stereo downmix matching `audio_mix::map_interleaved` bit-for-bit,
+/// using Patch #15 `f32x8.blendv` (`vblendvps`) for non-finite sanitization.
+@c_fn("victory_blood_adv3_f32_downmix_71_to_stereo", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_f32_downmix_71_to_stereo(src: [f32], mut dst: [f32]) -> u64 {
+    let sf = src.len() >> 3
+    let df = dst.len() >> 1
+    let frames = if sf < df { sf } else { df }
+    let h = ADV3_FRAC_1_SQRT_2
+    let abs_m = std.simd.u32x8.splat(ADV3_ABS_MASK)
+    let nonfin_add = std.simd.u32x8.splat(ADV3_NONFIN_ADD)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let vhalf = std.simd.f32x8.splat(0.5f32)
+    let weights = std.simd.f32x8.from_array([1.0f32, 1.0f32, h, 0.5f32, h, h, h, h])
+    let f: u64 = 0
+    while f + 4 <= frames {
+        let b = f << 3
+        let w0 = std.simd.f32x8.to_array(adv3_sanitize_blendv(std.simd.f32x8.load_slice(src, b), abs_m, nonfin_add, zero) * weights)
+        let w1 = std.simd.f32x8.to_array(adv3_sanitize_blendv(std.simd.f32x8.load_slice(src, b + 8), abs_m, nonfin_add, zero) * weights)
+        let w2 = std.simd.f32x8.to_array(adv3_sanitize_blendv(std.simd.f32x8.load_slice(src, b + 16), abs_m, nonfin_add, zero) * weights)
+        let w3 = std.simd.f32x8.to_array(adv3_sanitize_blendv(std.simd.f32x8.load_slice(src, b + 24), abs_m, nonfin_add, zero) * weights)
+        let l0 = ((w0[0] + w0[2]) + w0[3]) + (w0[4] + w0[6])
+        let r0 = ((w0[1] + w0[2]) + w0[3]) + (w0[5] + w0[7])
+        let l1 = ((w1[0] + w1[2]) + w1[3]) + (w1[4] + w1[6])
+        let r1 = ((w1[1] + w1[2]) + w1[3]) + (w1[5] + w1[7])
+        let l2 = ((w2[0] + w2[2]) + w2[3]) + (w2[4] + w2[6])
+        let r2 = ((w2[1] + w2[2]) + w2[3]) + (w2[5] + w2[7])
+        let l3 = ((w3[0] + w3[2]) + w3[3]) + (w3[4] + w3[6])
+        let r3 = ((w3[1] + w3[2]) + w3[3]) + (w3[5] + w3[7])
+        std.simd.f32x8.store_slice(
+            std.simd.f32x8.from_array([l0, r0, l1, r1, l2, r2, l3, r3]) * vhalf,
+            mut dst,
+            f << 1,
+        )
+        f += 4
+    }
+    while f < frames {
+        let s = f << 3
+        let fl = if (src[s].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s] } else { 0.0f32 }
+        let fr = if (src[s + 1].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s + 1] } else { 0.0f32 }
+        let fc = (if (src[s + 2].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s + 2] } else { 0.0f32 }) * h
+        let lfe = (if (src[s + 3].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s + 3] } else { 0.0f32 }) * 0.5f32
+        let bl = (if (src[s + 4].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s + 4] } else { 0.0f32 }) * h
+        let br = (if (src[s + 5].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s + 5] } else { 0.0f32 }) * h
+        let sl = (if (src[s + 6].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s + 6] } else { 0.0f32 }) * h
+        let sr = (if (src[s + 7].to_bits() & ADV3_ABS_MASK) < ADV3_INF_BITS { src[s + 7] } else { 0.0f32 }) * h
+        let d = f << 1
+        dst[d] = ((fl + fc + lfe) + (bl + sl)) * 0.5f32
+        dst[d + 1] = ((fr + fc + lfe) + (br + sr)) * 0.5f32
+        f += 1
+    }
+    frames
+}
+
+/// Stereo `f32` deinterleave into byte slices (`xapu::process` `DEINTERLEAVED_OUTPUT`).
+/// Uses AVX2 loads/stores without requiring 4-byte alignment on `left_bytes` / `right_bytes`.
+@c_fn("victory_blood_adv3_f32_deinterleave_bytes", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_adv3_f32_deinterleave_bytes(
+    src: [f32],
+    mut left_bytes: [u8],
+    mut right_bytes: [u8],
+) -> u64 {
+    let sf = src.len() >> 1
+    let lf = left_bytes.len() >> 2
+    let rf = right_bytes.len() >> 2
+    let f0 = if sf < lf { sf } else { lf }
+    let frames = if f0 < rf { f0 } else { rf }
+    let f: u64 = 0
+    while f + 8 <= frames {
+        let a = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src, f << 1))
+        let b = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(src, (f << 1) + 8))
+        let lv = std.simd.f32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]])
+        let rv = std.simd.f32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]])
+        std.simd.f32x8.store(lv, mut left_bytes, f << 2)
+        std.simd.f32x8.store(rv, mut right_bytes, f << 2)
+        f += 8
+    }
+    while f < frames {
+        let lv = src[f << 1].to_bits()
+        let rv = src[(f << 1) + 1].to_bits()
+        let o = f << 2
+        left_bytes[o] = (lv & 0xffu32).to_u8()
+        left_bytes[o + 1] = ((lv >> 8) & 0xffu32).to_u8()
+        left_bytes[o + 2] = ((lv >> 16) & 0xffu32).to_u8()
+        left_bytes[o + 3] = ((lv >> 24) & 0xffu32).to_u8()
+        right_bytes[o] = (rv & 0xffu32).to_u8()
+        right_bytes[o + 1] = ((rv >> 8) & 0xffu32).to_u8()
+        right_bytes[o + 2] = ((rv >> 16) & 0xffu32).to_u8()
+        right_bytes[o + 3] = ((rv >> 24) & 0xffu32).to_u8()
+        f += 1
+    }
+    frames
+}
+
+extern service AudioDspV3Syms {
+    @c_symbol("victory_blood_adv3_i16_fir_maddwd")
+    fn i16_fir_maddwd() -> std.ffi.CFn<fn([i16], [i16], mut [i16]) -> u64>
+    @c_symbol("victory_blood_adv3_i16_rms_energy_maddwd")
+    fn i16_rms_energy_maddwd() -> std.ffi.CFn<fn([i16]) -> u64>
+    @c_symbol("victory_blood_adv3_i16_stereo_mix_maddwd")
+    fn i16_stereo_mix_maddwd() -> std.ffi.CFn<fn([i16], mut [i16], i16, i16, i16, i16) -> u64>
+    @c_symbol("victory_blood_adv3_f32_fir_fma")
+    fn f32_fir_fma() -> std.ffi.CFn<fn([f32], [f32], mut [f32]) -> u64>
+    @c_symbol("victory_blood_adv3_f32_xaudio_mix_2x2")
+    fn f32_xaudio_mix_2x2() -> std.ffi.CFn<fn([f32], mut [f32], f32, f32, f32, f32) -> u64>
+    @c_symbol("victory_blood_adv3_f32_xaudio_mix_1x2")
+    fn f32_xaudio_mix_1x2() -> std.ffi.CFn<fn([f32], mut [f32], f32, f32) -> u64>
+    @c_symbol("victory_blood_adv3_f32_apply_chan_vol")
+    fn f32_apply_chan_vol() -> std.ffi.CFn<fn(mut [f32], f32, [f32]) -> u64>
+    @c_symbol("victory_blood_adv3_f32_spatial_accum")
+    fn f32_spatial_accum() -> std.ffi.CFn<fn([f32], [f32], mut [f32]) -> u64>
+    @c_symbol("victory_blood_adv3_f32_downmix_71_to_stereo")
+    fn f32_downmix_71_to_stereo() -> std.ffi.CFn<fn([f32], mut [f32]) -> u64>
+    @c_symbol("victory_blood_adv3_f32_deinterleave_bytes")
+    fn f32_deinterleave_bytes() -> std.ffi.CFn<fn([f32], mut [u8], mut [u8]) -> u64>
+}
+
+/// Roots all `audio_dsp_v3` `@c_fn` symbols in the staticlib.
+@export("victory_blood_audio_dsp_v3_anchor")
+pub fn victory_blood_audio_dsp_v3_anchor() -> u64 needs { AudioDspV3Syms } {
+    (std.ffi.CFn.raw(AudioDspV3Syms.i16_fir_maddwd())
+        ^ std.ffi.CFn.raw(AudioDspV3Syms.i16_rms_energy_maddwd())
+        ^ std.ffi.CFn.raw(AudioDspV3Syms.i16_stereo_mix_maddwd())
+        ^ std.ffi.CFn.raw(AudioDspV3Syms.f32_fir_fma())
+        ^ std.ffi.CFn.raw(AudioDspV3Syms.f32_xaudio_mix_2x2()))
+        ^ (std.ffi.CFn.raw(AudioDspV3Syms.f32_xaudio_mix_1x2())
+            ^ std.ffi.CFn.raw(AudioDspV3Syms.f32_apply_chan_vol())
+            ^ std.ffi.CFn.raw(AudioDspV3Syms.f32_spatial_accum())
+            ^ std.ffi.CFn.raw(AudioDspV3Syms.f32_downmix_71_to_stereo())
+            ^ std.ffi.CFn.raw(AudioDspV3Syms.f32_deinterleave_bytes()))
+}

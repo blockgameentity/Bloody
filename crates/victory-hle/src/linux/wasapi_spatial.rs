@@ -413,11 +413,15 @@ fn mix_spatial_period(objects: &[Arc<ObjectState>], layout: Layout, out: &mut Ve
         let n_frames = (obj.frames.swap(FRAMES, Ordering::AcqRel) as usize).min(frames);
         let mut buf = obj.buffer.lock();
         let copy = n_frames.min(buf.len());
-        for f in 0..copy {
-            let s = audio_mix::sanitize_sample(buf[f]);
-            let base = f * ch;
-            for c in 0..ch {
-                out[base + c] += s * gains[c];
+        if victory_blood::audio_dsp_v3::enabled() && matches!(ch, 2 | 6 | 8) {
+            victory_blood::audio_dsp_v3::f32_spatial_accum(&buf[..copy], &gains[..ch], out);
+        } else {
+            for f in 0..copy {
+                let s = audio_mix::sanitize_sample(buf[f]);
+                let base = f * ch;
+                for c in 0..ch {
+                    out[base + c] += s * gains[c];
+                }
             }
         }
         buf.fill(0.0);

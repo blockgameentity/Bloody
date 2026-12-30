@@ -90,6 +90,7 @@ pub mod spirv_opt_v11;
 pub mod pixel_pack_v2;
 pub mod indirect_fast_v2;
 pub mod audio_dsp_v2;
+pub mod audio_dsp_v3;
 pub mod taint_fast_v2;
 pub mod dxr_fast_v2;
 pub mod heap_scan_v3;

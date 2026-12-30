@@ -102,6 +102,7 @@ const KERNEL_FILES: &[&str] = &[
     "pixel_pack_v2.blood",
     "indirect_fast_v2.blood",
     "audio_dsp_v2.blood",
+    "audio_dsp_v3.blood",
     "taint_fast_v2.blood",
     "dxr_fast_v2.blood",
     "heap_scan_v3.blood",
