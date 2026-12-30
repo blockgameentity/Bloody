@@ -1,7 +1,9 @@
 //! CFG, dominator-tree, unreachable-block pruning, and purity helpers for
 //! [`super::screenprobes_slim`].
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 use victory_spirv::opt::defined_id_index;
@@ -419,7 +421,7 @@ pub(super) fn clone_inst_remapped(iw: &[u32], id_map: &HashMap<u32, u32>) -> Vec
 
 /// Collects all `StorageClass::Function` variable IDs declared in a function (prefix or entry block).
 pub(super) fn collect_fn_vars(fb: &FnBlocks) -> HashSet<u32> {
-    let mut vars = HashSet::new();
+    let mut vars = HashSet::default();
     for iw in &fb.prefix {
         if inst_op(iw) == OP_VARIABLE && iw.len() >= 4 && iw[3] == SC_FUNCTION {
             vars.insert(iw[2]);

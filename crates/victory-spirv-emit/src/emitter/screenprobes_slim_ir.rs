@@ -3,7 +3,7 @@
 
 pub(super) use super::cfg::{FnBlocks, clone_inst_remapped, collect_fn_vars, is_pure_op_for_hoist};
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::enums::{Decoration, StorageClass};
 use victory_spirv::ops::Op;
@@ -62,6 +62,7 @@ pub(super) const OP_FMUL: u32 = Op::FMul as u32;
 pub(super) const OP_IADD: u32 = Op::IAdd as u32;
 pub(super) const OP_ISUB: u32 = Op::ISub as u32;
 pub(super) const OP_IMUL: u32 = Op::IMul as u32;
+pub(super) const OP_UMUL_EXTENDED: u32 = Op::UMulExtended as u32;
 pub(super) const OP_BAND: u32 = Op::BitwiseAnd as u32;
 pub(super) const OP_BOR: u32 = Op::BitwiseOr as u32;
 pub(super) const OP_BXOR: u32 = Op::BitwiseXor as u32;
@@ -74,7 +75,19 @@ pub(super) const OP_LSHR: u32 = Op::ShiftRightLogical as u32;
 pub(super) const OP_ASHR: u32 = Op::ShiftRightArithmetic as u32;
 pub(super) const OP_IEQUAL: u32 = Op::IEqual as u32;
 pub(super) const OP_INOTEQUAL: u32 = Op::INotEqual as u32;
+pub(super) const OP_ULESS_THAN_EQUAL: u32 = Op::ULessThanEqual as u32;
+pub(super) const OP_UGREATER_THAN_EQUAL: u32 = Op::UGreaterThanEqual as u32;
 pub(super) const OP_EXT_FABS: u32 = 4;
+pub(super) const OP_EXT_FLOOR: u32 = 8;
+pub(super) const OP_EXT_TRUNC: u32 = 3;
+pub(super) const OP_EXT_ROUND_EVEN: u32 = 2;
+pub(super) const OP_EXT_FRACT: u32 = 10;
+pub(super) const OP_EXT_SIN: u32 = 13;
+pub(super) const OP_EXT_COS: u32 = 14;
+pub(super) const OP_EXT_EXP2: u32 = 29;
+pub(super) const OP_EXT_LOG2: u32 = 30;
+pub(super) const OP_EXT_SQRT: u32 = 31;
+pub(super) const OP_EXT_INVERSE_SQRT: u32 = 32;
 pub(super) const OP_EXT_FMIN: u32 = 37;
 pub(super) const OP_EXT_FMAX: u32 = 40;
 pub(super) const OP_EXT_NMIN: u32 = 79;
@@ -84,6 +97,9 @@ pub(super) const OP_EXT_SMIN: u32 = 39;
 pub(super) const OP_EXT_SMAX: u32 = 42;
 pub(super) const OP_EXT_UMIN: u32 = 38;
 pub(super) const OP_EXT_UMAX: u32 = 41;
+pub(super) const OP_EXT_PACK_HALF: u32 = 58;
+pub(super) const OP_EXT_UNPACK_HALF: u32 = 62;
+pub(super) const OP_EXT_FIND_ILSB: u32 = 73;
 
 pub(super) const SC_UNIFORM_CONSTANT: u32 = StorageClass::UniformConstant as u32;
 pub(super) const SC_STORAGE_BUFFER: u32 = StorageClass::StorageBuffer as u32;
@@ -301,6 +317,7 @@ pub(super) struct ModInfo {
     pub(super) decos_by_id: HashMap<u32, Vec<Vec<u32>>>,
     pub(super) drop_decos: HashSet<u32>,
     pub(super) extra_decos: Vec<Vec<u32>>,
+    pub(super) extra_consts: Vec<Vec<u32>>,
     pub(super) bound: u32,
     pub(super) no_contraction: HashSet<u32>,
     pub(super) non_writable_vars: HashSet<u32>,
@@ -311,7 +328,11 @@ pub(super) struct ModInfo {
     pub(super) var_ty: HashMap<u32, u32>,
     pub(super) const_u32: HashMap<u32, u32>,
     pub(super) const_f32: HashMap<u32, u32>,
+    pub(super) const_int_by_ty: HashMap<(u32, u32), u32>,
+    pub(super) const_f32_by_ty: HashMap<(u32, u32), u32>,
     pub(super) const_bool: HashMap<u32, bool>,
+    pub(super) const_bool_ids: [Option<u32>; 2],
+    pub(super) const_ids: HashSet<u32>,
     pub(super) int_width: HashMap<u32, u32>,
     pub(super) float_ty: HashSet<u32>,
     pub(super) bool_ty: Option<u32>,
@@ -340,28 +361,33 @@ impl ModInfo {
                     )
                 })
                 .unwrap_or(header_end),
-            decos_by_id: HashMap::new(),
-            drop_decos: HashSet::new(),
+            decos_by_id: HashMap::default(),
+            drop_decos: HashSet::default(),
             extra_decos: Vec::new(),
+            extra_consts: Vec::new(),
             bound: w[3],
-            no_contraction: HashSet::new(),
-            non_writable_vars: HashSet::new(),
-            non_writable_members: HashSet::new(),
-            ptr_sc: HashMap::new(),
-            ptr_elem_ty: HashMap::new(),
-            var_sc: HashMap::new(),
-            var_ty: HashMap::new(),
-            const_u32: HashMap::new(),
-            const_f32: HashMap::new(),
-            const_bool: HashMap::new(),
-            int_width: HashMap::new(),
-            float_ty: HashSet::new(),
+            no_contraction: HashSet::default(),
+            non_writable_vars: HashSet::default(),
+            non_writable_members: HashSet::default(),
+            ptr_sc: HashMap::default(),
+            ptr_elem_ty: HashMap::default(),
+            var_sc: HashMap::default(),
+            var_ty: HashMap::default(),
+            const_u32: HashMap::default(),
+            const_f32: HashMap::default(),
+            const_int_by_ty: HashMap::default(),
+            const_f32_by_ty: HashMap::default(),
+            const_bool: HashMap::default(),
+            const_bool_ids: [None, None],
+            const_ids: HashSet::default(),
+            int_width: HashMap::default(),
+            float_ty: HashSet::default(),
             bool_ty: None,
-            opaque_ty: HashSet::new(),
+            opaque_ty: HashSet::default(),
             glsl_ext: None,
         };
-        let mut u32_tys = HashSet::new();
-        let mut f32_tys = HashSet::new();
+        let mut u32_tys = HashSet::default();
+        let mut f32_tys = HashSet::default();
         for inst in &insts[..header_end] {
             let s = &w[inst.at..inst.at + inst.len];
             match inst.op {
@@ -407,18 +433,31 @@ impl ModInfo {
                     info.ptr_elem_ty.insert(s[1], s[3]);
                 }
                 OP_CONSTANT if s.len() == 4 => {
+                    info.const_ids.insert(s[2]);
                     if u32_tys.contains(&s[1]) {
                         info.const_u32.insert(s[2], s[3]);
+                        info.const_int_by_ty.entry((s[1], s[3])).or_insert(s[2]);
                     }
                     if f32_tys.contains(&s[1]) {
                         info.const_f32.insert(s[2], s[3]);
+                        info.const_f32_by_ty.entry((s[1], s[3])).or_insert(s[2]);
                     }
                 }
                 OP_CONSTANT_TRUE if s.len() == 3 => {
                     info.const_bool.insert(s[2], true);
+                    info.const_bool_ids[1].get_or_insert(s[2]);
+                    info.const_ids.insert(s[2]);
                 }
                 OP_CONSTANT_FALSE if s.len() == 3 => {
                     info.const_bool.insert(s[2], false);
+                    info.const_bool_ids[0].get_or_insert(s[2]);
+                    info.const_ids.insert(s[2]);
+                }
+                op if op == Op::ConstantNull as u32 && s.len() == 3 => {
+                    info.const_ids.insert(s[2]);
+                }
+                op if op == Op::SpecConstant as u32 && s.len() >= 3 => {
+                    info.const_ids.insert(s[2]);
                 }
                 OP_VARIABLE if s.len() >= 4 => {
                     info.var_ty.insert(s[2], s[1]);
@@ -437,9 +476,26 @@ impl ModInfo {
         id
     }
 
+    /// Returns an existing 32-bit `OpConstant %ty val` ID or appends a new one at the end
+    /// of the header (after all `OpType*` declarations, before the first `OpFunction`).
+    pub(super) fn ensure_int_const(&mut self, ty: u32, val: u32) -> Option<u32> {
+        if self.int_width.get(&ty) != Some(&32) {
+            return None;
+        }
+        if let Some(&id) = self.const_int_by_ty.get(&(ty, val)) {
+            return Some(id);
+        }
+        let id = self.fresh_id();
+        self.extra_consts.push(enc(OP_CONSTANT, &[ty, id, val]));
+        self.const_u32.insert(id, val);
+        self.const_int_by_ty.insert((ty, val), id);
+        self.const_ids.insert(id);
+        Some(id)
+    }
+
     pub(super) fn finish(&self, fn_words: Vec<Vec<u32>>) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.words.len() * 4);
-        if self.drop_decos.is_empty() && self.extra_decos.is_empty() {
+        if self.drop_decos.is_empty() && self.extra_decos.is_empty() && self.extra_consts.is_empty() {
             let mut hdr = self.words[..self.header_end].to_vec();
             hdr[3] = self.bound;
             for w in hdr {
@@ -471,6 +527,11 @@ impl ModInfo {
                     for &w in d {
                         out.extend_from_slice(&w.to_le_bytes());
                     }
+                }
+            }
+            for c in &self.extra_consts {
+                for &w in c {
+                    out.extend_from_slice(&w.to_le_bytes());
                 }
             }
         }

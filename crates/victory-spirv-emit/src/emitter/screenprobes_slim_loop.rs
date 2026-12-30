@@ -20,7 +20,9 @@
 //!    Note: keeps `OpImage` / `OpSampledImage` inside their consuming block to
 //!    satisfy Vulkan SPIR-V standalone rules.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 
@@ -54,7 +56,7 @@ impl LoopStats {
     }
 }
 
-pub(super) fn run(bytes: &[u8], do_unswitch: bool) -> Option<(Vec<u8>, LoopStats)> {
+pub(super) fn run(bytes: &[u8], do_unswitch: bool, allow_spec: bool) -> Option<(Vec<u8>, LoopStats)> {
     let (mut info, ranges) = ModInfo::parse(bytes)?;
     let mut fn_words = Vec::with_capacity(ranges.len());
     let mut total = LoopStats::default();
@@ -64,7 +66,7 @@ pub(super) fn run(bytes: &[u8], do_unswitch: bool) -> Option<(Vec<u8>, LoopStats
             if do_unswitch {
                 total.loops_unswitched += unswitch_one_level(&mut fb, &mut info);
             }
-            let (h, d) = hoist_invariants(&mut fb, &info);
+            let (h, d) = hoist_invariants(&mut fb, &mut info, allow_spec);
             total.inv_hoisted += h;
             total.desc_hoisted += d;
         }
@@ -99,7 +101,7 @@ pub(super) fn find_structured_loops(fb: &FnBlocks) -> Vec<LoopRegion> {
         let (Some(&merge), Some(&cont)) = (lmap.get(&lm[1]), lmap.get(&lm[2])) else {
             continue;
         };
-        let mut bset = HashSet::new();
+        let mut bset = HashSet::default();
         let mut q = VecDeque::new();
         bset.insert(hi);
         q.push_back(hi);
@@ -166,7 +168,7 @@ fn find_unswitch_candidate(
     let lmap = fb.label_map();
     let succs = fb.succs(&lmap);
     let preds = FnBlocks::preds(&succs);
-    let mut defs_in_loop = HashSet::new();
+    let mut defs_in_loop = HashSet::default();
     for &bi in &lp.body {
         for iw in &fb.blocks[bi].1 {
             let op = inst_op(iw);
@@ -289,8 +291,8 @@ fn clone_loop_side(fb: &FnBlocks, lp: &LoopRegion, info: &mut ModInfo, spec: Clo
     let orig_hdr_lbl = fb.blocks[lp.header].0;
 
     // Assign fresh IDs for every label and every defined value inside `lp.body` (except `drop_arm`).
-    let mut id_map: HashMap<u32, u32> = HashMap::new();
-    let mut lbl_map: HashMap<u32, u32> = HashMap::new();
+    let mut id_map: HashMap<u32, u32> = HashMap::default();
+    let mut lbl_map: HashMap<u32, u32> = HashMap::default();
     for &bi in &lp.body {
         if bi == drop_arm {
             for iw in &fb.blocks[bi].1 {
@@ -464,7 +466,7 @@ fn unswitch_one_level(fb: &mut FnBlocks, info: &mut ModInfo) -> usize {
         }
         fb.blocks = new_blocks;
         // Collapse single-entry `OpPhi`s created inside `arm_merge_t` and `arm_merge_f`.
-        let mut phi_alias: HashMap<u32, u32> = HashMap::new();
+        let mut phi_alias: HashMap<u32, u32> = HashMap::default();
         for (_, body) in &fb.blocks {
             for iw in body {
                 if inst_op(iw) == OP_PHI && iw.len() == 5 && iw[2] != iw[3] {

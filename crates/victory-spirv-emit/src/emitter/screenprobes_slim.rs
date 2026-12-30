@@ -32,6 +32,8 @@
 mod alg;
 #[path = "screenprobes_slim_cfg.rs"]
 mod cfg;
+#[path = "screenprobes_slim_fn.rs"]
+mod fn_var;
 #[path = "screenprobes_slim_gvn.rs"]
 mod gvn;
 #[path = "screenprobes_slim_hoist.rs"]
@@ -46,6 +48,7 @@ mod sibling;
 use crate::module::Stage;
 
 pub(crate) use self::alg::AlgStats;
+pub(crate) use self::fn_var::FnVarStats;
 pub(crate) use self::gvn::GvnStats;
 pub(crate) use self::loop_opt::LoopStats;
 
@@ -54,6 +57,7 @@ const MAX_ROUNDS: usize = 3;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Stats {
     pub(crate) loop_opt: LoopStats,
+    pub(crate) fn_var: FnVarStats,
     pub(crate) alg: AlgStats,
     pub(crate) gvn: GvnStats,
     pub(crate) sibling_elim: usize,
@@ -68,6 +72,7 @@ pub(crate) struct Stats {
 impl Stats {
     pub(crate) fn any(self) -> bool {
         self.loop_opt.any()
+            || self.fn_var.any()
             || self.alg.any()
             || self.gvn.any()
             || self.sibling_elim > 0
@@ -109,7 +114,10 @@ pub(crate) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
     let mut cur = bytes.to_vec();
     let mut total = Stats { initial_peak, after_peak: initial_peak, ..Stats::default() };
 
-    let accept = |cur: &mut Vec<u8>, cand: Vec<u8>| -> Option<u32> {
+    let accept = |cur: &mut Vec<u8>, mut cand: Vec<u8>| -> Option<u32> {
+        if let Some(cleaned) = super::guard_coalesce::pure_dce(&cand) {
+            cand = cleaned;
+        }
         let pk = super::rt_shadow_slim::max_peak_dwords(&cand)?;
         if pk <= initial_peak && cand != *cur {
             *cur = cand;
@@ -119,32 +127,32 @@ pub(crate) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
         }
     };
 
-    // 1. Loop unswitching + invariant/descriptor hoisting (fall back to hoist-only if unswitch grows peak).
-    if let Some((cand, st)) = loop_opt::run(&cur, true)
+    // 1. Multi-block non-escaping Function variable forwarding + backward DSE + dead-var removal
+    //    (fall back to DSE + dead-var only if forwarding raises peak live dwords).
+    if let Some((cand, st)) = fn_var::run(&cur, true)
         && let Some(pk) = accept(&mut cur, cand)
     {
-        total.loop_opt.add(st);
+        total.fn_var.add(st);
         total.after_peak = pk;
-        if let Some(cleaned) = super::guard_coalesce::pure_dce(&cur)
-            && let Some(pk) = accept(&mut cur, cleaned)
-        {
-            total.dce_rounds += 1;
-            total.after_peak = pk;
-        }
-    } else if let Some((cand, st)) = loop_opt::run(&cur, false)
+    } else if let Some((cand, st)) = fn_var::run(&cur, false)
         && let Some(pk) = accept(&mut cur, cand)
     {
-        total.loop_opt.add(st);
+        total.fn_var.add(st);
         total.after_peak = pk;
-        if let Some(cleaned) = super::guard_coalesce::pure_dce(&cur)
-            && let Some(pk) = accept(&mut cur, cleaned)
+    }
+
+    // 2. Loop unswitching + invariant/descriptor/speculative hoisting with smooth peak fallbacks.
+    for (do_unswitch, allow_spec) in [(true, true), (false, true), (true, false), (false, false)] {
+        if let Some((cand, st)) = loop_opt::run(&cur, do_unswitch, allow_spec)
+            && let Some(pk) = accept(&mut cur, cand)
         {
-            total.dce_rounds += 1;
+            total.loop_opt.add(st);
             total.after_peak = pk;
+            break;
         }
     }
 
-    // 2. Reuse BVH skinning slimming (bit-cascade collapse, waterfall resolve hoist/unwrap,
+    // 3. Reuse BVH skinning slimming (bit-cascade collapse, waterfall resolve hoist/unwrap,
     //    typed_st ncomp gating, SMax-Select pushdown, dup loop caps, Function-local fwd/DSE).
     if let Some((cand, _)) = super::bvh_skin_slim::run(&cur)
         && let Some(pk) = accept(&mut cur, cand)
@@ -153,9 +161,22 @@ pub(crate) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
         total.after_peak = pk;
     }
 
-    // 3. Iterative ScreenProbes exact algebraic folds + UC/NW-SB/PSB load CSE + pure GVN + DCE.
+    // 4. Iterative ScreenProbes exact algebraic folds + Function-var cleanup + UC/NW-SB/PSB load CSE + pure GVN + sibling hoist + DCE.
     for _ in 0..MAX_ROUNDS {
         let mut changed = false;
+        if let Some((cand, st)) = fn_var::run(&cur, true)
+            && let Some(pk) = accept(&mut cur, cand)
+        {
+            total.fn_var.add(st);
+            total.after_peak = pk;
+            changed = true;
+        } else if let Some((cand, st)) = fn_var::run(&cur, false)
+            && let Some(pk) = accept(&mut cur, cand)
+        {
+            total.fn_var.add(st);
+            total.after_peak = pk;
+            changed = true;
+        }
         if let Some((cand, st)) = alg::run(&cur)
             && let Some(pk) = accept(&mut cur, cand)
         {
@@ -222,3 +243,6 @@ pub(crate) fn run_with_stats(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
 #[cfg(test)]
 #[path = "tests_screenprobes_slim.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "screenprobes_slim_tests.rs"]
+mod extra_tests;

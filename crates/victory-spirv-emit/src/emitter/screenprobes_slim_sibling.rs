@@ -13,7 +13,7 @@
 //! [`super::hoist_gate::Gate::admit`] (`<= +0` peak live dwords), and hoists one
 //! shared computation to the end of `home` (or reuses an existing copy in `home`).
 
-use std::collections::{HashMap, HashSet};
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 
@@ -21,16 +21,19 @@ use super::super::guard_spv::{OP_LOOP_MERGE, OP_SELECTION_MERGE, to_words};
 use super::super::hoist_gate::{Gate, Widths};
 use super::super::late_gvn::is_literal_tail;
 use super::ir::{
-    FnBlocks, ModInfo, OP_BAND, OP_BITCAST, OP_BOR, OP_BXOR, OP_EXT_FMAX, OP_EXT_FMIN,
-    OP_EXT_INST, OP_EXT_NMAX, OP_EXT_NMIN, OP_EXT_SMAX, OP_EXT_SMIN, OP_EXT_UMAX, OP_EXT_UMIN,
-    OP_FADD, OP_FMUL, OP_IADD, OP_IEQUAL, OP_IMUL, OP_INOTEQUAL, OP_ISUB, OP_LOGICAL_AND,
-    OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_LSHR, OP_NOT, OP_PHI, OP_SELECT, OP_SHL, inst_def, inst_op,
-    remap_value_ids,
+    FnBlocks, ModInfo, OP_BAND, OP_BITCAST, OP_BOR, OP_BXOR, OP_COMPOSITE_CONSTRUCT,
+    OP_CONVERT_UTOPTR, OP_EXT_COS, OP_EXT_EXP2, OP_EXT_FABS, OP_EXT_FIND_ILSB, OP_EXT_FLOOR,
+    OP_EXT_FMA, OP_EXT_FMAX, OP_EXT_FMIN, OP_EXT_FRACT, OP_EXT_INST, OP_EXT_INVERSE_SQRT,
+    OP_EXT_LOG2, OP_EXT_NMAX, OP_EXT_NMIN, OP_EXT_PACK_HALF, OP_EXT_ROUND_EVEN, OP_EXT_SIN,
+    OP_EXT_SMAX, OP_EXT_SMIN, OP_EXT_SQRT, OP_EXT_TRUNC, OP_EXT_UMAX, OP_EXT_UMIN,
+    OP_EXT_UNPACK_HALF, OP_FADD, OP_FMUL, OP_FNEGATE, OP_FSUB, OP_IADD, OP_IEQUAL, OP_IMUL,
+    OP_INOTEQUAL, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_OR, OP_LSHR, OP_NOT, OP_PHI,
+    OP_SELECT, OP_SHL, OP_UMUL_EXTENDED, inst_def, inst_op, remap_value_ids,
 };
 
-const MIN_SITES: usize = 3;
-const MAX_PASSES: usize = 8;
-const MAX_HOISTS_PER_PASS: usize = 64;
+const MIN_SITES: usize = 2;
+const MAX_PASSES: usize = 40;
+const MAX_HOISTS_PER_PASS: usize = 128;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ExprKey {
@@ -40,10 +43,42 @@ struct ExprKey {
     args: Vec<u32>,
 }
 
-fn is_sibling_hoistable(op: u32) -> bool {
+fn is_sibling_hoistable(op: u32, iw: &[u32], info: &ModInfo) -> bool {
+    if op == OP_EXT_INST {
+        return info.glsl_ext.is_some()
+            && iw.len() >= 5
+            && iw[3] == info.glsl_ext.unwrap()
+            && matches!(
+                iw[4],
+                OP_EXT_FABS
+                    | OP_EXT_FMIN
+                    | OP_EXT_FMAX
+                    | OP_EXT_NMIN
+                    | OP_EXT_NMAX
+                    | OP_EXT_SMIN
+                    | OP_EXT_SMAX
+                    | OP_EXT_UMIN
+                    | OP_EXT_UMAX
+                    | OP_EXT_FMA
+                    | OP_EXT_PACK_HALF
+                    | OP_EXT_UNPACK_HALF
+                    | OP_EXT_FIND_ILSB
+                    | OP_EXT_SQRT
+                    | OP_EXT_INVERSE_SQRT
+                    | OP_EXT_FLOOR
+                    | OP_EXT_TRUNC
+                    | OP_EXT_ROUND_EVEN
+                    | OP_EXT_FRACT
+                    | OP_EXT_EXP2
+                    | OP_EXT_LOG2
+                    | OP_EXT_SIN
+                    | OP_EXT_COS
+            );
+    }
     op == OP_IADD
         || op == OP_ISUB
         || op == OP_IMUL
+        || op == OP_UMUL_EXTENDED
         || op == OP_BAND
         || op == OP_BOR
         || op == OP_BXOR
@@ -57,10 +92,18 @@ fn is_sibling_hoistable(op: u32) -> bool {
         || op == OP_INOTEQUAL
         || op == OP_BITCAST
         || op == OP_SELECT
+        || op == OP_FNEGATE
+        || op == OP_FADD
+        || op == OP_FSUB
+        || op == OP_FMUL
+        || op == OP_COMPOSITE_CONSTRUCT
+        || op == OP_CONVERT_UTOPTR
         || op == Op::UConvert as u32
         || op == Op::SConvert as u32
         || op == Op::ConvertUToF as u32
         || op == Op::ConvertSToF as u32
+        || op == Op::ConvertFToU as u32
+        || op == Op::ConvertFToS as u32
         || op == Op::BitFieldUExtract as u32
         || op == Op::BitFieldSExtract as u32
         || op == Op::ULessThan as u32
@@ -156,7 +199,7 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
     let depth = dom_depths(&idom);
 
     // Map each defined ID -> defining block index.
-    let mut def_blk: HashMap<u32, usize> = HashMap::new();
+    let mut def_blk: HashMap<u32, usize> = HashMap::default();
     for (bi, (_, body)) in fb.blocks.iter().enumerate() {
         if idom[bi] == usize::MAX {
             continue;
@@ -176,14 +219,14 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
         iw: Vec<u32>,
         args: Vec<u32>,
     }
-    let mut groups: HashMap<ExprKey, Vec<Site>> = HashMap::new();
+    let mut groups: HashMap<ExprKey, Vec<Site>> = HashMap::default();
     for (bi, (_, body)) in fb.blocks.iter().enumerate() {
         if idom[bi] == usize::MAX {
             continue;
         }
         for (ii, iw) in body.iter().enumerate() {
             let op = inst_op(iw);
-            if op == OP_PHI || !is_sibling_hoistable(op) {
+            if op == OP_PHI || !is_sibling_hoistable(op, iw, info) {
                 continue;
             }
             let Some(def) = inst_def(iw) else { continue };
@@ -192,14 +235,27 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
             }
             let mut args = Vec::with_capacity(iw.len() - 3);
             let mut val_args = Vec::with_capacity(iw.len() - 3);
-            for (p, &id) in iw[3..].iter().enumerate() {
-                args.push(id);
-                if !is_literal_tail(op, p) {
+            if op == OP_EXT_INST {
+                args.push(iw[3]);
+                args.push(iw[4]);
+                for &id in &iw[5..] {
+                    args.push(id);
                     val_args.push(id);
                 }
+            } else {
+                for (p, &id) in iw[3..].iter().enumerate() {
+                    args.push(id);
+                    if !is_literal_tail(op, p) {
+                        val_args.push(id);
+                    }
+                }
             }
-            if is_comm(op, iw, info) && args.len() == 2 && args[0] > args[1] {
-                args.swap(0, 1);
+            if is_comm(op, iw, info) {
+                if op == OP_EXT_INST && args.len() == 4 && args[2] > args[3] {
+                    args.swap(2, 3);
+                } else if args.len() == 2 && args[0] > args[1] {
+                    args.swap(0, 1);
+                }
             }
             let key = ExprKey {
                 op,
@@ -242,11 +298,11 @@ fn hoist_pass(fb: &mut FnBlocks, info: &mut ModInfo, widths: &Widths) -> usize {
         .collect();
     let mut gate = Gate::new(widths, &block_views, preds, None);
 
-    let mut alias: HashMap<u32, u32> = HashMap::new();
-    let mut insert_at_end: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
-    let mut removed: HashSet<(usize, usize)> = HashSet::new();
-    let mut removed_defs: HashSet<u32> = HashSet::new();
-    let mut hoisted_refs: HashSet<u32> = HashSet::new();
+    let mut alias: HashMap<u32, u32> = HashMap::default();
+    let mut insert_at_end: HashMap<usize, Vec<Vec<u32>>> = HashMap::default();
+    let mut removed: HashSet<(usize, usize)> = HashSet::default();
+    let mut removed_defs: HashSet<u32> = HashSet::default();
+    let mut hoisted_refs: HashSet<u32> = HashSet::default();
     let mut hoisted_groups = 0usize;
     let mut eliminated = 0usize;
 

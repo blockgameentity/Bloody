@@ -15,7 +15,9 @@
 //!
 //! Every replacement is gated via [`super::hoist_gate::Gate`] (`<= +0` peak live dwords).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+
+use victory_spirv::det::{HashMap, HashSet};
 
 use victory_spirv::ops::Op;
 
@@ -200,9 +202,9 @@ fn opt_fn(fb: &mut FnBlocks, info: &ModInfo, widths: &Widths) -> GvnStats {
     let mut gate = Gate::new(widths, &block_views, preds, None);
 
     // Iterative DFS over dominator tree with scoped pure + load tables.
-    let mut alias: HashMap<u32, u32> = HashMap::new();
-    let mut pure_tbl: HashMap<PureKey, (u32, usize)> = HashMap::new();
-    let mut load_tbl: HashMap<LoadKey, (u32, usize)> = HashMap::new();
+    let mut alias: HashMap<u32, u32> = HashMap::default();
+    let mut pure_tbl: HashMap<PureKey, (u32, usize)> = HashMap::default();
+    let mut load_tbl: HashMap<LoadKey, (u32, usize)> = HashMap::default();
     let mut psb_dirty_depth: usize = 0;
 
     struct DomFrame {
@@ -289,9 +291,9 @@ fn opt_fn(fb: &mut FnBlocks, info: &ModInfo, widths: &Widths) -> GvnStats {
                 continue;
             }
 
-            // 2. Pure expression GVN (incl. OpAccessChain / OpConvertUToPtr / ExtInst).
+            // 2. Pure expression GVN (incl. OpAccessChain / OpConvertUToPtr / OpUMulExtended / ExtInst).
             let is_ac = op == OP_ACCESS_CHAIN || op == OP_IN_BOUNDS_AC;
-            if !is_ac && !is_pure_op_for_hoist(op, iw, info) {
+            if !is_ac && op != super::ir::OP_UMUL_EXTENDED && !is_pure_op_for_hoist(op, iw, info) {
                 continue;
             }
             if is_ac && iw.len() >= 4 && fn_vars.contains(&iw[3]) {
