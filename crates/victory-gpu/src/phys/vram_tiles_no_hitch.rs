@@ -102,6 +102,7 @@ pub(crate) struct State {
     rip_granules: FxHashMap<u64, smallvec::SmallVec<[u64; 4]>>,
     bulk_rips: FxHashSet<u64>,
     struck_write_granules: FxHashSet<u64>,
+    struck_write_subpages: FxHashMap<u64, u16>,
     args_arena_pages: FxHashMap<u64, smallvec::SmallVec<[u64; 4]>>,
     args_arenas: FxHashSet<u64>,
 }
@@ -115,8 +116,11 @@ impl State {
         if write {
             if self.struck_write_granules.len() >= MAX_STRUCK && !self.struck_write_granules.contains(&g) {
                 self.struck_write_granules.clear();
+                self.struck_write_subpages.clear();
             }
             self.struck_write_granules.insert(g);
+            let sub_bit = 1u16 << (((va % GRANULE) / crate::phys::vram_shadow::args::split::SUBPAGE_BYTES) as u32);
+            *self.struck_write_subpages.entry(g).or_default() |= sub_bit;
         }
         let mut is_bulk_rip = false;
         if rip != 0 {
@@ -192,8 +196,33 @@ impl State {
         }
     }
 
+    pub(crate) fn has_struck_write_subpage_in(&self, start: u64, len: u64) -> bool {
+        if len == 0 || self.struck_write_subpages.is_empty() {
+            return false;
+        }
+        let end = start.saturating_add(len);
+        let lo = start / GRANULE;
+        let hi = end.saturating_sub(1) / GRANULE;
+        let span_pages = hi.saturating_sub(lo);
+        let mask_fn = crate::phys::vram_shadow::args::split::subpage_mask_in_granule;
+        if span_pages > 64 && (self.struck_write_subpages.len() as u64) < span_pages {
+            self.struck_write_subpages
+                .iter()
+                .any(|(&g, &mask)| g >= lo && g <= hi && (mask & mask_fn(g, start, end)) != 0)
+        } else {
+            (lo..=hi).any(|g| {
+                self.struck_write_subpages
+                    .get(&g)
+                    .is_some_and(|&mask| (mask & mask_fn(g, start, end)) != 0)
+            })
+        }
+    }
+
     pub(crate) fn record_args_range(&mut self, start: u64, len: u64) -> bool {
         if len == 0 || start < 0x10000 {
+            return false;
+        }
+        if super::args::split_wire::enabled() && len >= super::args::split_wire::large_buffer_exempt_bytes() {
             return false;
         }
         let lo = start / GRANULE;
@@ -230,6 +259,7 @@ impl State {
         self.rip_granules.clear();
         self.bulk_rips.clear();
         self.struck_write_granules.clear();
+        self.struck_write_subpages.clear();
         self.args_arena_pages.clear();
         self.args_arenas.clear();
     }
@@ -244,6 +274,9 @@ static WINDOWS_QUARANTINED: AtomicU64 = AtomicU64::new(0);
 static WINDOW_SKIPS: AtomicU64 = AtomicU64::new(0);
 static ARENAS_CLASSIFIED: AtomicU64 = AtomicU64::new(0);
 static ARENA_SKIPS: AtomicU64 = AtomicU64::new(0);
+static ARENA_SPECULATIVE_SKIPS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_SUBPAGE_ALLOWS: AtomicU64 = AtomicU64::new(0);
+static SHADOW_SUBPAGE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 static DEDUP_FAULTS: AtomicU64 = AtomicU64::new(0);
 static GATE_SPINS_WON: AtomicU64 = AtomicU64::new(0);
 static GATE_CONTENDED: AtomicU64 = AtomicU64::new(0);
@@ -327,8 +360,12 @@ pub(crate) fn keep_on_host(va: u64) -> bool {
     let guard = STATE.read();
     let Some(st) = guard.as_ref() else { return false };
     if check_arena && st.in_args_arena(va) {
-        ARENA_SKIPS.fetch_add(1, Relaxed);
-        return true;
+        if super::args::split_wire::enabled() && !super::args::split_wire::arena_blocks_page(va) {
+            ARENA_SPECULATIVE_SKIPS.fetch_add(1, Relaxed);
+        } else {
+            ARENA_SKIPS.fetch_add(1, Relaxed);
+            return true;
+        }
     }
     if check_win && st.is_window_quarantined(va, crate::frame::current()) {
         WINDOW_SKIPS.fetch_add(1, Relaxed);
@@ -352,8 +389,12 @@ pub(crate) fn any_on_host(vas: &[u64]) -> bool {
     let now = crate::frame::current();
     for &va in vas {
         if check_arena && st.in_args_arena(va) {
-            ARENA_SKIPS.fetch_add(1, Relaxed);
-            return true;
+            if super::args::split_wire::enabled() && !super::args::split_wire::arena_blocks_page(va) {
+                ARENA_SPECULATIVE_SKIPS.fetch_add(1, Relaxed);
+            } else {
+                ARENA_SKIPS.fetch_add(1, Relaxed);
+                return true;
+            }
         }
         if check_win && st.is_window_quarantined(va, now) {
             WINDOW_SKIPS.fetch_add(1, Relaxed);
@@ -377,7 +418,9 @@ pub(crate) fn reason(va: u64) -> Option<&'static str> {
     let guard = STATE.read();
     let st = guard.as_ref()?;
     if check_arena && st.in_args_arena(va) {
-        return Some("indirect_args_arena");
+        if !super::args::split_wire::enabled() || super::args::split_wire::arena_blocks_page(va) {
+            return Some("indirect_args_arena");
+        }
     }
     if check_win && st.is_window_quarantined(va, crate::frame::current()) {
         return Some("cpu_fault_quarantine");
@@ -393,8 +436,17 @@ pub(crate) fn overlaps_args_arena(start: u64, len: u64) -> bool {
     }
     let lo = start / ARENA_BYTES;
     let hi = start.saturating_add(len.max(1) - 1) / ARENA_BYTES;
-    let guard = STATE.read();
-    guard.as_ref().is_some_and(|st| (lo..=hi).any(|a| st.args_arenas.contains(&a)))
+    let in_arena = {
+        let guard = STATE.read();
+        guard.as_ref().is_some_and(|st| (lo..=hi).any(|a| st.args_arenas.contains(&a)))
+    };
+    if !in_arena {
+        return false;
+    }
+    if super::args::split_wire::enabled() {
+        return super::args::split_wire::arena_blocks_range(start, len);
+    }
+    true
 }
 
 /// Cross-system handoff to `vram_shadow`: refuse to shadow ranges with a guest CPU write fault.
@@ -403,7 +455,19 @@ pub(crate) fn blocks_shadow(start: u64, len: u64) -> bool {
     if !enabled() || !ANY_STRUCK.load(Acquire) || len == 0 {
         return false;
     }
-    STATE.read().as_ref().is_some_and(|st| st.has_struck_write_in(start, len))
+    let guard = STATE.read();
+    let Some(st) = guard.as_ref() else { return false };
+    if super::args::split_wire::enabled() {
+        if st.has_struck_write_subpage_in(start, len) {
+            SHADOW_SUBPAGE_BLOCKS.fetch_add(1, Relaxed);
+            return true;
+        }
+        if st.has_struck_write_in(start, len) {
+            SHADOW_SUBPAGE_ALLOWS.fetch_add(1, Relaxed);
+        }
+        return false;
+    }
+    st.has_struck_write_in(start, len)
 }
 
 /// Batch gate limit for `vram_tiles_demote::demote_group`.
@@ -453,6 +517,9 @@ fn counts(out: &mut Vec<(String, u64)>) {
         ("window_skips", WINDOW_SKIPS.load(Relaxed)),
         ("arenas_classified", ARENAS_CLASSIFIED.load(Relaxed)),
         ("arena_skips", ARENA_SKIPS.load(Relaxed)),
+        ("arena_speculative_skips", ARENA_SPECULATIVE_SKIPS.load(Relaxed)),
+        ("shadow_subpage_allows", SHADOW_SUBPAGE_ALLOWS.load(Relaxed)),
+        ("shadow_subpage_blocks", SHADOW_SUBPAGE_BLOCKS.load(Relaxed)),
         ("dedup_faults", DEDUP_FAULTS.load(Relaxed)),
         ("gate_spins_won", GATE_SPINS_WON.load(Relaxed)),
         ("gate_contended", GATE_CONTENDED.load(Relaxed)),

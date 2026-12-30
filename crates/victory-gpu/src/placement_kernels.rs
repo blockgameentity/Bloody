@@ -357,18 +357,32 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
         // All the pages of a host view, not only the first: an edge page shared with a neighbour, or the whole view.
         let [granules, tiles, banned, cooling] = if host { crate::phys::vram_tiles::granule_census(a, n) } else { [0; 4] };
         let args_arena = host && crate::phys::vram_tiles::written::no_hitch::overlaps_args_arena(a, n);
+        let split_suffix = split_diag_suffix(a, n, host);
         let mates: Vec<String> = page_mates(&views, i)
             .iter()
             .map(|&(x, s, l)| format!("{}:{s:#x}+{l}", if x == Access::Write { "W" } else { "R" }))
             .collect();
         tracing::info!(
-            "placement-kernel|{hash}|{label}|{}|{a:#x}+{n}|page_off={:#x}|{cell}|first_blocking_page={page:#x} reason={reason}|page_mates=[{}]|granules={granules} tiles={tiles} banned={banned} cooling={cooling}{}{}",
+            "placement-kernel|{hash}|{label}|{}|{a:#x}+{n}|page_off={:#x}|{cell}|first_blocking_page={page:#x} reason={reason}|page_mates=[{}]|granules={granules} tiles={tiles} banned={banned} cooling={cooling}{}{split_suffix}{}",
             if access == Access::Write { "W" } else { "R" },
             a % GRANULE,
             mates.join(" "),
             if args_arena { "|args_arena=1" } else { "" },
             if skipped { "|skipped" } else { "" }
         );
+    }
+}
+
+/// Optional `|args_split=<decision>|args_exempt=<0|1>` suffix for `placement-kernel` lines when
+/// `VICTORY_ARGS_SHADOW_SPLIT=1` is active (empty string when disabled or not host-placed).
+#[inline]
+fn split_diag_suffix(a: u64, n: u64, host: bool) -> String {
+    if !host {
+        return String::new();
+    }
+    match crate::phys::vram_tiles::written::args::split_wire::split_diag(a, n) {
+        Some((label, exempt)) => format!("|args_split={label}|args_exempt={exempt}"),
+        None => String::new(),
     }
 }
 
@@ -476,6 +490,37 @@ mod tests {
         assert_eq!(old, new2);
         crate::indirect_audit::clear_compute_list(list);
         AUDIT_LABEL_CACHE_FORCE.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn split_diag_suffix_reports_subpage_and_exempt_states_only_when_enabled() {
+        let _serial = crate::test_serial::lock();
+        let args = crate::phys::vram_tiles::written::args::test_mark_range;
+        let forget = crate::phys::vram_tiles::written::args::test_forget_page;
+        let page = 0xf54f_0000u64;
+        let exact = 0xf54f_dc00u64;
+        let mate = 0xf54f_59e0u64;
+        let sub_mate = 0xf54f_d000u64;
+        let eed = 0x73_4b25_0000u64;
+        let eed_len = 1_835_008u64;
+        let eed_args_page = 0x73_4b41_0000u64;
+
+        crate::phys::vram_shadow::args::split::set_test_override(Some(false));
+        assert_eq!(split_diag_suffix(exact, 480, true), "");
+        assert_eq!(split_diag_suffix(mate, 128, false), "");
+
+        crate::phys::vram_shadow::args::split::set_test_override(Some(true));
+        args(exact, 480);
+        args(eed_args_page, 16_384);
+        assert_eq!(split_diag_suffix(exact, 480, true), "|args_split=exact_args|args_exempt=0");
+        assert_eq!(split_diag_suffix(mate, 128, true), "|args_split=page_mate_disjoint|args_exempt=0");
+        assert_eq!(split_diag_suffix(sub_mate, 128, true), "|args_split=subpage_mate_disjoint|args_exempt=0");
+        assert_eq!(split_diag_suffix(eed, eed_len, true), "|args_split=clear|args_exempt=1");
+        assert_eq!(split_diag_suffix(exact, 480, false), "");
+
+        forget(page, 1);
+        forget(eed_args_page, 1);
+        crate::phys::vram_shadow::args::split::set_test_override(None);
     }
 
     #[test]

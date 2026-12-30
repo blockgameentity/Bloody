@@ -39,6 +39,9 @@ use parking_lot::RwLock;
 use rustc_hash::FxHashSet;
 use victory_devmem::GRANULE;
 
+#[path = "vram_tiles_args_split.rs"]
+pub(crate) mod split_wire;
+
 /// Most pages kept: arguments are small, a run has tens of them.
 const PAGES_MOST: usize = 4096;
 /// Most bytes one call keeps (`stride * max` of a long run is not a page count worth trusting).
@@ -184,7 +187,10 @@ pub(crate) fn note(start: u64, len: u64) {
 
 /// Puts the pages of `[start, start + len)` in the set; how many were new.
 fn mark(start: u64, len: u64) -> u64 {
-    if crate::phys::pool_promote::enabled() || crate::phys::pcie_slim_v3::enabled() {
+    if crate::phys::pool_promote::enabled()
+        || crate::phys::pcie_slim_v3::enabled()
+        || split_wire::enabled()
+    {
         record_byte_range(start, len);
     }
     let (lo, hi) = pages_of(start, len);
@@ -239,6 +245,33 @@ pub(crate) fn overlaps_bytes(start: u64, len: u64) -> bool {
     }
     let end = start.saturating_add(len.max(1));
     BYTE_RANGES.read().iter().any(|&(a, b)| a < end && start < b)
+}
+
+#[inline]
+pub(crate) fn with_byte_ranges<R>(f: impl FnOnce(&[(u64, u64)]) -> R) -> R {
+    if !BYTE_RANGES_NONEMPTY.load(Acquire) {
+        return f(&[]);
+    }
+    let ranges = BYTE_RANGES.read();
+    f(&ranges)
+}
+
+/// Admission decision for `[start, start + len)` against live exact `indirect_args` spans.
+#[inline]
+pub(crate) fn admit_range(
+    start: u64,
+    len: u64,
+) -> (
+    crate::phys::vram_shadow::args::split::GranuleSplit,
+    crate::phys::vram_shadow::args::split::AdmitDecision,
+) {
+    split_wire::admit_range(start, len)
+}
+
+/// Whether `[start, start + len)` is a large buffer exempt from speculative `args_arena` blocks.
+#[inline]
+pub(crate) fn is_args_arena_exempt(start: u64, len: u64) -> bool {
+    split_wire::is_args_arena_exempt(start, len)
 }
 
 /// Whether `[start, start + len)` shares a 64 KiB page with an `indirect_args` range while its
@@ -312,6 +345,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         0
     };
     out.push(("vram_tiles.args_host.byte_ranges".into(), byte_ranges));
+    split_wire::counts(out);
     for (n, v) in [
         ("pages", pages),
         ("notes", NOTES.load(Relaxed)),

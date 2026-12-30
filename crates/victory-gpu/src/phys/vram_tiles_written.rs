@@ -49,10 +49,7 @@ fn allowed_for(value: Option<&std::ffi::OsStr>) -> bool {
 /// Whether dispatches must report their writes.
 #[inline]
 pub(crate) fn tracking() -> bool {
-    #[cfg(test)]
-    if TEST_TRACKING.load(Relaxed) {
-        return true;
-    }
+    #[cfg(test)] if TEST_TRACKING.load(Relaxed) { return true; }
     super::enabled() && (!allowed() || super::coherent::wants_marks() || super::hostview::wants_marks())
 }
 
@@ -499,6 +496,15 @@ pub(super) fn any_on_host(vas: &[u64]) -> bool {
         SKIPPED.fetch_add(1, Relaxed);
     }
     hit
+}
+
+/// Diagnostic label for `[start, start + len)`, consulting `args::split` when enabled.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn reason_range(start: u64, len: u64) -> Option<&'static str> {
+    if args::split_wire::enabled() && !args::admit_range(start, len).1.allows_shadow() {
+        return Some("indirect_args");
+    }
+    reason(start)
 }
 
 /// Diagnostic label when `va` is kept on the host under `GPU_WRITTEN=0`.
