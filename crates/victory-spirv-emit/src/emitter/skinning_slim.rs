@@ -211,6 +211,24 @@ fn run_mode(
             cur = cleaned;
             changed = true;
         }
+        if let Some((w, insts, meta)) = ir::ModMeta::parse(&cur) {
+            let funcs = super::guard_spv::find_functions(&insts);
+            let mut dce_n = 0usize;
+            let mut fn_words = Vec::with_capacity(funcs.len());
+            let mut ok = true;
+            for &(fs, fe) in &funcs {
+                let Some(mut fb) = ir::FnBlocks::split(&w, &insts[fs..=fe]) else {
+                    ok = false;
+                    break;
+                };
+                dce_n += ir::dead_cycle_dce(&mut fb);
+                fn_words.push(fb.into_words());
+            }
+            if ok && dce_n > 0 {
+                cur = meta.finish(fn_words);
+                changed = true;
+            }
+        }
         if !changed {
             break;
         }

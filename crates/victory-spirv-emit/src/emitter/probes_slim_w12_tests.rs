@@ -10,14 +10,16 @@ use super::super::guard_spv::{ops_of, to_words};
 use super::run;
 
 const DEFAULT_BASE_CACHE: &str =
-    "/home/desu/.cache/victory/cache/spirv-base-e694c0785422e660-60a2c2e54dc681bb-w32-fc788-sf7f-il";
-const FALLBACK_SPIRV_VAL: &str =
-    "/nix/store/2077gjwvya4qyvhw28jjvas4s4zf4z6i-spirv-tools-1.4.363.0/bin/spirv-val";
+    "/home/desu/.cache/victory/cache/spirv-base-cb190ea2e3e5f2c6-f45f3274598dcd71-w32-fc788-sf7f-il";
 
 const W12_TARGETS: &[(&str, &str)] = &[
+    ("280dbe2298c76016", "w13_opimage_280dbe22"),
+    ("6776381b4464461e", "w13_opimage_6776381b"),
     ("fa264909039d99a6", "CS_ComputeDerivedLightClusters"),
     ("eed314cee7b7ecba", "CS_Primary_GatherCopy"),
     ("c586043076766ad1", "CS_IrradianceCache_Shade"),
+    ("c781bc43a98d3bfd", "w13_probe_c781bc43"),
+    ("af8781e8edffa24e", "w13_probe_af8781e8"),
     ("80229e66e8afc02b", "CS_IrradianceCache_GatherCopy"),
     ("050657f8367fbfc2", "CS_AtomicIAdd_RegTest"),
 ];
@@ -34,7 +36,7 @@ fn load_cached(cache: &str, hash: &str) -> Option<Vec<u8>> {
     (spv_len <= n).then(|| raw[..spv_len].to_vec())
 }
 
-fn run_spirv_val(bytes: &[u8]) -> Result<(), String> {
+fn run_spirv_val(bytes: &[u8]) -> Result<bool, String> {
     let path = std::env::temp_dir().join(format!(
         "probes_slim_w12_val_{}_{}.spv",
         std::process::id(),
@@ -43,21 +45,16 @@ fn run_spirv_val(bytes: &[u8]) -> Result<(), String> {
             .map_or(0, |d| d.as_nanos())
     ));
     std::fs::write(&path, bytes).map_err(|e| format!("write: {e}"))?;
-    let bin = if std::process::Command::new("spirv-val").arg("--version").output().is_ok() {
-        "spirv-val"
-    } else {
-        FALLBACK_SPIRV_VAL
-    };
-    let out = std::process::Command::new(bin)
+    let out = std::process::Command::new("spirv-val")
         .args(["--target-env", "vulkan1.4", "--scalar-block-layout"])
         .arg(&path)
         .output();
     let _ = std::fs::remove_file(&path);
-    let out = out.map_err(|e| format!("exec {bin}: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    match out {
+        Ok(o) if o.status.success() => Ok(true),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("exec spirv-val: {e}")),
     }
 }
 
@@ -156,7 +153,8 @@ fn w12_targets_report() {
             Some((out, st)) => {
                 let a = measure(&out);
                 let val = match run_spirv_val(&out) {
-                    Ok(()) => "OK".to_string(),
+                    Ok(true) => "OK".to_string(),
+                    Ok(false) => "SKIP(no spirv-val)".to_string(),
                     Err(e) => {
                         val_fails += 1;
                         format!("FAIL({e})")
@@ -242,4 +240,130 @@ fn w12_targets_archdiff() {
         std::env::remove_var("ARCHDIFF_UPPER_FIRST");
     }
     assert_eq!(mismatches, 0, "archdiff had {mismatches} mismatches");
+}
+
+#[test]
+fn subst_uses_rewrites_op_image_and_image_queries() {
+    use std::collections::HashMap;
+    // OpImage %img_ty %res %sampled_img
+    let mut img = super::super::guard_spv::encode(Op::Image as u32, &[23, 31185, 31184]);
+    // OpImageQuerySizeLod %v2uint %res %img %lod
+    let mut qsize = super::super::guard_spv::encode(
+        Op::ImageQuerySizeLod as u32,
+        &[40, 31186, 31185, 10],
+    );
+    // OpImageQueryLevels %uint %res %img
+    let mut qlvl =
+        super::super::guard_spv::encode(Op::ImageQueryLevels as u32, &[6, 31189, 31185]);
+    // OpImageQuerySize %v2uint %res %img
+    let mut qsize0 = super::super::guard_spv::encode(Op::ImageQuerySize as u32, &[40, 31190, 31185]);
+    // OpImageQuerySamples %uint %res %img
+    let mut qsamp =
+        super::super::guard_spv::encode(Op::ImageQuerySamples as u32, &[6, 31191, 31185]);
+
+    let subst = HashMap::from_iter([(31184u32, 100u32), (31185u32, 200u32), (10u32, 20u32)]);
+    assert!(super::ops::subst_uses(&mut img, &subst));
+    assert_eq!(img[3], 100);
+    assert_eq!(img[2], 31185); // result ID untouched
+
+    assert!(super::ops::subst_uses(&mut qsize, &subst));
+    assert_eq!(qsize[3], 200);
+    assert_eq!(qsize[4], 20);
+    assert_eq!(qsize[2], 31186);
+
+    assert!(super::ops::subst_uses(&mut qlvl, &subst));
+    assert_eq!(qlvl[3], 200);
+
+    assert!(super::ops::subst_uses(&mut qsize0, &subst));
+    assert_eq!(qsize0[3], 200);
+
+    assert!(super::ops::subst_uses(&mut qsamp, &subst));
+    assert_eq!(qsamp[3], 200);
+}
+
+#[test]
+fn cse_uc_loads_rewrites_op_image_and_passes_spirv_val() {
+    use super::super::guard_spv::{OP_DECORATE, encode, to_bytes};
+    use victory_spirv::enums::Decoration;
+
+    let str_w = |s: &str| -> Vec<u32> {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect()
+    };
+    let mut w = vec![0x0723_0203u32, 0x0001_0500, 0, 80, 0];
+    let mut push = |inst: Vec<u32>| w.extend(inst);
+    push(encode(Op::Capability as u32, &[1])); // Shader
+    push(encode(Op::Capability as u32, &[50])); // ImageQuery
+    let mut ext = vec![1];
+    ext.extend(str_w("GLSL.std.450"));
+    push(encode(Op::ExtInstImport as u32, &ext));
+    push(encode(Op::MemoryModel as u32, &[0, 1])); // Logical GLSL450
+    let mut ep = vec![5, 4]; // GLCompute %main
+    ep.extend(str_w("main"));
+    ep.extend([25, 26]);
+    push(encode(Op::EntryPoint as u32, &ep));
+    push(encode(Op::ExecutionMode as u32, &[4, 17, 32, 1, 1])); // LocalSize 32 1 1
+    push(encode(OP_DECORATE, &[25, Decoration::DescriptorSet as u32, 0]));
+    push(encode(OP_DECORATE, &[25, Decoration::Binding as u32, 0]));
+    push(encode(OP_DECORATE, &[24, Decoration::Block as u32]));
+    push(encode(Op::MemberDecorate as u32, &[24, 0, Decoration::Offset as u32, 0]));
+    push(encode(OP_DECORATE, &[26, Decoration::DescriptorSet as u32, 0]));
+    push(encode(OP_DECORATE, &[26, Decoration::Binding as u32, 1]));
+    push(encode(Op::TypeVoid as u32, &[2]));
+    push(encode(Op::TypeFunction as u32, &[3, 2]));
+    push(encode(Op::TypeInt as u32, &[6, 32, 0])); // u32
+    push(encode(Op::TypeInt as u32, &[7, 32, 1])); // i32
+    push(encode(Op::TypeFloat as u32, &[8, 32])); // f32
+    push(encode(Op::TypeVector as u32, &[9, 6, 2])); // v2uint
+    push(encode(Op::Constant as u32, &[7, 10, 0])); // i32 0
+    push(encode(Op::Constant as u32, &[6, 11, 0])); // u32 0
+    // %20 = OpTypeImage %float 2D 0 0 0 1 Unknown
+    push(encode(Op::TypeImage as u32, &[20, 8, 1, 0, 0, 0, 1, 0]));
+    // %21 = OpTypeSampledImage %20
+    push(encode(Op::TypeSampledImage as u32, &[21, 20]));
+    // %22 = OpTypePointer UniformConstant %21
+    push(encode(Op::TypePointer as u32, &[22, 0, 21]));
+    // %23 = OpTypePointer StorageBuffer %u32
+    push(encode(Op::TypePointer as u32, &[23, 12, 6]));
+    push(encode(Op::TypeStruct as u32, &[24, 6]));
+    push(encode(Op::TypePointer as u32, &[27, 12, 24]));
+    push(encode(Op::Variable as u32, &[22, 25, 0])); // UniformConstant sampled image
+    push(encode(Op::Variable as u32, &[27, 26, 12])); // StorageBuffer out
+    push(encode(Op::Function as u32, &[2, 4, 0, 3]));
+    push(encode(Op::Label as u32, &[30]));
+    // Two identical loads from the same UniformConstant sampled image pointer:
+    // cse_uc_loads deletes %41 and substitutes %40; OpImage MUST be rewritten to %40!
+    push(encode(Op::Load as u32, &[21, 40, 25]));
+    push(encode(Op::Image as u32, &[20, 42, 40]));
+    push(encode(Op::ImageQuerySizeLod as u32, &[9, 43, 42, 10]));
+    push(encode(Op::Load as u32, &[21, 41, 25]));
+    push(encode(Op::Image as u32, &[20, 44, 41]));
+    push(encode(Op::ImageQueryLevels as u32, &[6, 45, 44]));
+    push(encode(Op::CompositeExtract as u32, &[6, 46, 43, 0]));
+    push(encode(Op::IAdd as u32, &[6, 47, 46, 45]));
+    push(encode(Op::AccessChain as u32, &[23, 48, 26, 11]));
+    push(encode(Op::Store as u32, &[48, 47]));
+    push(encode(Op::Return as u32, &[]));
+    push(encode(Op::FunctionEnd as u32, &[]));
+
+    let spv = to_bytes(&w);
+    let (out, st) = run(&spv).expect("probes_slim must CSE duplicate UC sampled-image load");
+    assert!(st.desc.uc_load_cse >= 1, "expected uc_load_cse >= 1, got {st:?}");
+    let (_, insts) = to_words(&out).unwrap();
+    // Ensure no OpImage references deleted ID %41.
+    let (ow, oinsts) = to_words(&out).unwrap();
+    assert!(
+        !oinsts
+            .iter()
+            .any(|&i| i.op == Op::Image as u32 && ops_of(&ow, i).get(2) == Some(&41)),
+        "OpImage still references deleted UC load %41"
+    );
+    let _ = insts;
+    if let Err(e) = run_spirv_val(&out) {
+        panic!("spirv-val failed on OpImage CSE regression module: {e}");
+    }
 }

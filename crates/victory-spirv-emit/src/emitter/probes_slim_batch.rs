@@ -46,13 +46,14 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut extra_consts: Vec<Vec<u32>> = Vec::new();
     let mut replacements: HashMap<usize, Vec<Vec<u32>>> = HashMap::new();
     let mut total_fused = 0usize;
+    let mut s4_helper: Option<raw::S4Helper> = None;
 
     for &(fs, fe) in &fn_spans {
         if ops_of(&w, insts[fs])[1] == splat_id {
             continue;
         }
         let Some(mut cfg) = FnCfg::parse(&w, &insts, fs, fe) else { continue };
-        let fused = fuse_in_fn(&w, &insts, &mut cfg, &mut info, &ty, splat_id, &mut bound, &mut extra_consts);
+        let fused = fuse_in_fn(&w, &insts, &mut cfg, &mut info, &ty, splat_id, &mut s4_helper, &mut bound, &mut extra_consts);
         if fused > 0 {
             total_fused += fused;
             let mut body = Vec::new();
@@ -63,15 +64,11 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     if total_fused == 0 {
         return None;
     }
-    let out = rebuild_module(
-        &w,
-        &insts,
-        bound,
-        info.const_end_idx,
-        &extra_consts,
-        &replacements,
-        &fn_spans,
-    );
+    let mut out = rebuild_module(&w, &insts, bound, info.const_end_idx, &extra_consts, &replacements, &fn_spans);
+    if let Some(ref h) = s4_helper {
+        let c_not3 = info.const_u32_by_ty[&(ty.u32_ty, 0xFFFF_FFFC)];
+        out = raw::append_s4_helper(out, h, ty.bool_ty, ty.u32_ty, ty.u64_ty, c_not3);
+    }
     Some((out, total_fused))
 }
 
@@ -193,6 +190,7 @@ fn fuse_in_fn(
     info: &mut ModInfo,
     ty: &PsbScalarTypes,
     splat_id: u32,
+    s4_helper: &mut Option<raw::S4Helper>,
     bound: &mut u32,
     extra_consts: &mut Vec<Vec<u32>>,
 ) -> usize {
@@ -299,6 +297,7 @@ fn fuse_in_fn(
             void_ty,
             splat_id,
             (c0, c1, c3, c48, c52, c255, c65535, c_not3, cu64k_64, cu_not3_64),
+            s4_helper,
             bound,
             &mut new_blocks,
         );
@@ -317,6 +316,7 @@ fn emit_fused_chain(
     void_ty: u32,
     splat_id: u32,
     consts: (u32, u32, u32, u32, u32, u32, u32, u32, u32, u32),
+    s4_helper: &mut Option<raw::S4Helper>,
     bound: &mut u32,
     out: &mut Vec<Block>,
 ) {
@@ -468,19 +468,8 @@ fn emit_fused_chain(
     let offs: Vec<u32> = chain.iter().map(|s| s.off).collect();
     let vals: Vec<u32> = chain.iter().map(|s| s.val).collect();
     if raw::try_emit_fused_raw(
-        out,
-        lbl_raw,
-        done_lbl,
-        old_blocks,
-        &else_lists,
-        &bases,
-        &offs,
-        &vals,
-        ty.bool_ty,
-        ty.u32_ty,
-        ty.u64_ty,
-        c_not3,
-        &mut fresh,
+        out, lbl_raw, done_lbl, old_blocks, &else_lists, &bases, &offs, &vals,
+        void_ty, ty.bool_ty, ty.u32_ty, ty.u64_ty, c_not3, s4_helper, &mut fresh,
     ) {
         return;
     }

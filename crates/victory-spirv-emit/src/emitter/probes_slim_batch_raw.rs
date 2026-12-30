@@ -174,6 +174,126 @@ pub(super) fn match_raw_splat_arm(
     })
 }
 
+pub(super) struct S4Helper {
+    pub(super) fn_id: u32,
+    pub(super) fn_ty_id: u32,
+    pub(super) void_ty: u32,
+    pub(super) ptr_u32_ty: u32,
+    pub(super) deltas: [u32; 4],
+}
+
+impl S4Helper {
+    pub(super) fn build_fn(
+        &self,
+        bool_ty: u32,
+        u32_ty: u32,
+        u64_ty: u32,
+        c_not3: u32,
+        fresh: &mut dyn FnMut() -> u32,
+    ) -> Vec<Vec<u32>> {
+        let (p_base, p_off, p_l0, p_l1, p_l2, p_l3, p_val) =
+            (fresh(), fresh(), fresh(), fresh(), fresh(), fresh(), fresh());
+        let lims = [p_l0, p_l1, p_l2, p_l3];
+        let mut lines = vec![
+            encode(Op::Function as u32, &[self.void_ty, self.fn_id, 0, self.fn_ty_id]),
+            encode(Op::FunctionParameter as u32, &[u64_ty, p_base]),
+            encode(Op::FunctionParameter as u32, &[u32_ty, p_off]),
+            encode(Op::FunctionParameter as u32, &[u32_ty, p_l0]),
+            encode(Op::FunctionParameter as u32, &[u32_ty, p_l1]),
+            encode(Op::FunctionParameter as u32, &[u32_ty, p_l2]),
+            encode(Op::FunctionParameter as u32, &[u32_ty, p_l3]),
+            encode(Op::FunctionParameter as u32, &[u32_ty, p_val]),
+        ];
+        let mut cur_lbl = fresh();
+        for j in 0..4 {
+            let st_lbl = fresh();
+            let next_lbl = fresh();
+            lines.push(encode(Op::Label as u32, &[cur_lbl]));
+            let off_j = if j == 0 {
+                p_off
+            } else {
+                let id = fresh();
+                lines.push(encode(Op::IAdd as u32, &[u32_ty, id, p_off, self.deltas[j]]));
+                id
+            };
+            let (cmp, al_off, o64, addr, ptr) = (fresh(), fresh(), fresh(), fresh(), fresh());
+            lines.push(encode(Op::ULessThan as u32, &[bool_ty, cmp, off_j, lims[j]]));
+            lines.push(encode(OP_SELECTION_MERGE, &[next_lbl, 0]));
+            lines.push(encode(OP_BRANCH_CONDITIONAL, &[cmp, st_lbl, next_lbl]));
+            lines.push(encode(Op::Label as u32, &[st_lbl]));
+            lines.push(encode(Op::BitwiseAnd as u32, &[u32_ty, al_off, off_j, c_not3]));
+            lines.push(encode(Op::UConvert as u32, &[u64_ty, o64, al_off]));
+            lines.push(encode(Op::IAdd as u32, &[u64_ty, addr, p_base, o64]));
+            lines.push(encode(OP_CONVERT_U_TO_PTR, &[self.ptr_u32_ty, ptr, addr]));
+            lines.push(encode(OP_STORE, &[ptr, p_val, 2, 4]));
+            lines.push(encode(OP_BRANCH, &[next_lbl]));
+            cur_lbl = next_lbl;
+        }
+        lines.push(encode(Op::Label as u32, &[cur_lbl]));
+        lines.push(encode(Op::Return as u32, &[]));
+        lines.push(encode(Op::FunctionEnd as u32, &[]));
+        lines
+    }
+}
+
+/// Inserts `raw_st_s4` helper function definition and name into finished module bytes.
+pub(super) fn append_s4_helper(
+    bytes: Vec<u8>,
+    helper: &S4Helper,
+    bool_ty: u32,
+    u32_ty: u32,
+    u64_ty: u32,
+    c_not3: u32,
+) -> Vec<u8> {
+    use super::super::super::guard_spv::{find_functions, to_bytes, to_words};
+    let Some((w, insts)) = to_words(&bytes) else { return bytes };
+    let mut bound = w[3];
+    let mut fresh = || {
+        let id = bound;
+        bound += 1;
+        id
+    };
+    let fn_lines = helper.build_fn(bool_ty, u32_ty, u64_ty, c_not3, &mut fresh);
+    let ty_line = encode(
+        Op::TypeFunction as u32,
+        &[helper.fn_ty_id, helper.void_ty, u64_ty, u32_ty, u32_ty, u32_ty, u32_ty, u32_ty, u32_ty],
+    );
+    let mut name_b = b"raw_st_s4\0".to_vec();
+    while name_b.len() % 4 != 0 {
+        name_b.push(0);
+    }
+    let mut name_ops = vec![helper.fn_id];
+    for &c in name_b.as_chunks::<4>().0 {
+        name_ops.push(u32::from_le_bytes(c));
+    }
+    let name_line = encode(Op::Name as u32, &name_ops);
+    let fn_spans = find_functions(&insts);
+    let Some(&(_, last_fe)) = fn_spans.last() else { return bytes };
+    let first_fn = fn_spans[0].0;
+    let mut out = Vec::with_capacity(w.len() + fn_lines.len() * 5 + 16);
+    out.extend_from_slice(&w[..5]);
+    out[3] = bound;
+    let mut ins_name = false;
+    let mut ins_ty = false;
+    for (idx, &inst) in insts.iter().enumerate() {
+        if !ins_ty && idx == first_fn {
+            out.extend_from_slice(&ty_line);
+            ins_ty = true;
+        }
+        out.extend_from_slice(&w[inst.at..inst.at + inst.len]);
+        if !ins_name && inst.op == Op::Name as u32 {
+            out.extend_from_slice(&name_line);
+            ins_name = true;
+        }
+        if idx == last_fe {
+            for line in &fn_lines {
+                out.extend_from_slice(line);
+            }
+        }
+    }
+    to_bytes(&out)
+}
+
 /// Emits one fused `if (stride_ge_16)` branching to `k` straight-line `v4uint`
 /// stores or `k` scalar 4-dword chains sharing `lim15` / `lims`.
 #[allow(clippy::too_many_arguments)]
@@ -186,10 +306,12 @@ pub(super) fn try_emit_fused_raw(
     bases: &[u32],
     offs: &[u32],
     vals: &[u32],
+    void_ty: u32,
     bool_ty: u32,
     u32_ty: u32,
     u64_ty: u32,
     c_not3: u32,
+    s4_helper: &mut Option<S4Helper>,
     fresh: &mut dyn FnMut() -> u32,
 ) -> bool {
     if else_lists.len() < 2 {
@@ -275,6 +397,44 @@ pub(super) fn try_emit_fused_raw(
         preds: Vec::new(),
         merge: None,
     });
+
+    // `stride < 16` arm: outline into shared `raw_st_s4` helper when `arms.len() >= 3`.
+    if arms.len() >= 3
+        && let Some(h) = match s4_helper {
+            Some(h) if h.ptr_u32_ty == ptr_u32_ty && h.deltas == deltas => Some(h.fn_id),
+            None => {
+                let fn_id = fresh();
+                let fn_ty_id = fresh();
+                *s4_helper = Some(S4Helper { fn_id, fn_ty_id, void_ty, ptr_u32_ty, deltas });
+                Some(fn_id)
+            }
+            _ => None,
+        }
+    {
+        let mut call_insts = Vec::with_capacity(arms.len() + 1);
+        for a in &arms {
+            call_insts.push(encode(
+                Op::FunctionCall as u32,
+                &[void_ty, fresh(), h, base, a.off, lims[0], lims[1], lims[2], lims[3], a.val],
+            ));
+        }
+        call_insts.push(encode(OP_BRANCH, &[raw_merge_lbl]));
+        out.push(Block {
+            label: lbl_sc,
+            insts: call_insts,
+            succs: Vec::new(),
+            preds: Vec::new(),
+            merge: None,
+        });
+        out.push(Block {
+            label: raw_merge_lbl,
+            insts: vec![encode(OP_BRANCH, &[exit_lbl])],
+            succs: Vec::new(),
+            preds: Vec::new(),
+            merge: None,
+        });
+        return true;
+    }
 
     // `stride < 16` arm: `k` x 4 scalar stores sharing `lims`!
     let mut cur_sc = lbl_sc;

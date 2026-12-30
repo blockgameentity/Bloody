@@ -150,7 +150,27 @@ pub(super) fn subst_uses(words: &mut [u32], subst: &HashMap<u32, u32>) -> bool {
                 rep(slot);
             }
         }
-        _ => {}
+        _ if op == Op::Branch as u32
+            || op == Op::SelectionMerge as u32
+            || op == Op::LoopMerge as u32
+            || op == Op::Label as u32
+            || op == Op::Function as u32
+            || op == Op::FunctionParameter as u32
+            || op == Op::FunctionEnd as u32
+            || op == Op::Variable as u32 => {}
+        _ => {
+            // Cover remaining SPIR-V value/image/query ops (e.g. OpImage, OpImageQuerySizeLod,
+            // OpImageQueryLevels, OpImageTexelPointer, OpVectorExtractDynamic, OpBitCount, etc.)
+            // via the canonical opcode table so substituted IDs are never left dangling.
+            super::super::compute_opt::rewrite_value_uses(op as u16, &mut words[1..], |id| {
+                if let Some(&r) = subst.get(&id) {
+                    changed = true;
+                    r
+                } else {
+                    id
+                }
+            });
+        }
     }
     changed
 }

@@ -58,7 +58,7 @@ pub(super) const GLSL_UMIN: u32 = 38;
 pub(super) const GLSL_UMAX: u32 = 41;
 pub(super) const GLSL_SMIN: u32 = 39;
 pub(super) const GLSL_SMAX: u32 = 42;
-pub(super) const GLSL_UNPACK_HALF_2X16: u32 = 58;
+pub(super) const GLSL_UNPACK_HALF_2X16: u32 = 62;
 
 #[derive(Clone, Default)]
 pub(super) struct ModInfo {

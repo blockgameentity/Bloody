@@ -51,6 +51,8 @@ mod ssa;
 mod st_splat;
 #[path = "probes_slim_typed.rs"]
 mod typed;
+#[path = "probes_slim_typed_ld.rs"]
+mod typed_ld;
 
 const MAX_ROUNDS: usize = 3;
 
@@ -62,6 +64,7 @@ pub(crate) struct Stats {
     pub(crate) branch: branch::BranchStats,
     pub(crate) st_splat: usize,
     pub(crate) st_batch: usize,
+    pub(crate) ld_outlined: usize,
     pub(crate) fdiv_guarded: usize,
     pub(crate) dce_rounds: usize,
     pub(crate) initial_peak: u32,
@@ -76,6 +79,7 @@ impl Stats {
             || self.branch.any()
             || self.st_splat > 0
             || self.st_batch > 0
+            || self.ld_outlined > 0
             || self.fdiv_guarded > 0
             || self.dce_rounds > 0
     }
@@ -188,6 +192,11 @@ fn run_mode(orig: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Stat
         if !changed {
             break;
         }
+    }
+
+    if let Some((next, n)) = typed_ld::run(&cur) {
+        total.ld_outlined += n;
+        cur = next;
     }
 
     if mode.use_fdiv

@@ -467,3 +467,79 @@ impl FnBlocks {
         out
     }
 }
+
+/// Mark-and-sweep DCE that also eliminates dead `OpPhi` cycles (e.g. unused
+/// loop induction variables such as `41fa1c8d`'s duplicate `%1982/%1987/%1992`).
+pub(super) fn dead_cycle_dce(fb: &mut FnBlocks) -> usize {
+    let is_removable = |inst: &[u32]| -> bool {
+        let op = inst_op(inst);
+        if op == OP_PHI {
+            return true;
+        }
+        matches!(
+            op,
+            OP_IADD
+                | OP_ISUB
+                | OP_IMUL
+                | OP_BITWISE_AND
+                | OP_BITWISE_OR
+                | OP_BITWISE_XOR
+                | OP_NOT
+                | OP_BITFIELD_UEXTRACT
+                | OP_SHIFT_LEFT
+                | OP_SHIFT_RIGHT
+                | OP_UCONVERT
+                | OP_BITCAST
+                | OP_IEQUAL
+                | OP_INOT_EQ
+                | OP_UGT
+                | OP_UGT_EQ
+                | OP_ULT
+                | OP_ULE
+                | OP_LOGICAL_AND
+                | OP_LOGICAL_OR
+                | OP_LOGICAL_NOT
+                | OP_SELECT
+                | OP_COMPOSITE_EXTRACT
+                | OP_COMPOSITE_CONSTRUCT
+                | OP_FNEGATE
+                | OP_CONVERT_UTOPTR
+                | OP_ACCESS_CHAIN
+                | OP_EXT_INST
+        )
+    };
+    let mut def_loc: HashMap<u32, (usize, usize)> = HashMap::default();
+    let mut work: Vec<u32> = Vec::new();
+    let mut live: HashSet<(usize, usize)> = HashSet::default();
+    for (bi, (_, body)) in fb.blocks.iter().enumerate() {
+        for (ii, inst) in body.iter().enumerate() {
+            if let Some(d) = inst_def(inst) {
+                def_loc.insert(d, (bi, ii));
+            }
+            if !is_removable(inst) {
+                live.insert((bi, ii));
+                inst_ref_ids(inst, |id| work.push(id));
+            }
+        }
+    }
+    while let Some(id) = work.pop() {
+        if let Some(&loc) = def_loc.get(&id)
+            && live.insert(loc)
+        {
+            inst_ref_ids(&fb.blocks[loc.0].1[loc.1], |dep| work.push(dep));
+        }
+    }
+    let mut removed = 0usize;
+    for (bi, (_, body)) in fb.blocks.iter_mut().enumerate() {
+        let mut keep = Vec::with_capacity(body.len());
+        for (ii, inst) in std::mem::take(body).into_iter().enumerate() {
+            if live.contains(&(bi, ii)) {
+                keep.push(inst);
+            } else {
+                removed += 1;
+            }
+        }
+        *body = keep;
+    }
+    removed
+}
