@@ -29,10 +29,14 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
+#[path = "pool_v4.rs"]
+pub(super) mod pool_v4;
+
 use super::counters::{self, Moving};
+use super::knobs::promote_v4;
 use super::large_move::{self, Step};
-use super::life::{By, Why, create, prepare};
-use super::{calm, gpu_wait, is_medium_len, is_small_len, making, notes, seal, verdict, wide};
+use super::life::{By, Why, create, live_bytes, obstructed, prepare, standing_blocked};
+use super::{calm, gpu_wait, is_medium_len, is_small_len, making, notes, seal, standing, verdict, wide};
 
 /// The most bytes of one batch (a longer range is a batch of its own): ~20 ms of copies.
 const BYTES: u64 = 64 << 20;
@@ -41,8 +45,8 @@ const PREPARE: Duration = Duration::from_millis(100);
 
 /// What the copy of a batch should take, by the rate of those before it, what it may, and the longest a submission waits for a batch of several.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Pace {
-    aim: Duration,
+pub(super) struct Pace {
+    pub(super) aim: Duration,
     most: Duration,
     hold: Duration,
 }
@@ -55,7 +59,7 @@ const LONG: Pace = Pace { aim: Duration::from_millis(130), most: Duration::from_
 const LONG_FROM: u64 = 48 << 20;
 
 impl Pace {
-    fn of(left: u64) -> Pace {
+    pub(super) fn of(left: u64) -> Pace {
         if left >= LONG_FROM { LONG } else { SHORT }
     }
 }
@@ -101,13 +105,13 @@ fn may_share((start, len, wide): Range) -> bool {
 
 /// How far a batch may go.
 #[derive(Clone, Copy)]
-struct Bounds {
+pub(super) struct Bounds {
     members: usize,
     bytes: u64,
 }
 
 impl Bounds {
-    fn halved(members: usize, times: u32, aim: Duration, (bytes, us): (u64, u64)) -> Bounds {
+    pub(super) fn halved(members: usize, times: u32, aim: Duration, (bytes, us): (u64, u64)) -> Bounds {
         // Under a few MiB the calls are timed, not the bytes.
         let by_rate = if bytes < BYTES_LEAST { BYTES } else { (u128::from(bytes) * aim.as_micros() / u128::from(us.max(1))) as u64 };
         Bounds { members: (members >> times).max(1), bytes: by_rate.clamp(BYTES_LEAST, BYTES) >> times }
@@ -178,21 +182,52 @@ fn ended((start, len, _): Range, moved: bool, result: &Result<(), Why>) {
 }
 
 fn alone(r: Range) {
+    if standing_blocked(r.0, r.1, r.2) {
+        standing::note_pre_gated();
+        return;
+    }
+    let v4 = promote_v4::enabled();
+    let frame = crate::frame::current();
+    let now = Instant::now();
+    if v4 {
+        let cfg = pool_v4::PreGateConfig::from_promote_v4();
+        let live = live_bytes();
+        let cap = promote_v4::shadow_cap_bytes();
+        if pool_v4::PRE_GATE.check(&cfg, frame, 1, r.1, live, cap, r.1, now) != pool_v4::PreDecision::Proceed {
+            again(r);
+            return;
+        }
+    }
     let (moved, held) = match go(r) {
         Go::No | Go::Wait => return,
         Go::Refuse => (false, None),
         Go::Move(held) => (true, held),
     };
     let result = create(r.0, r.1, by(r.2));
+    if v4 && moved {
+        let admitted = !matches!(result, Err(Why::Later));
+        let was_tiny = 1 < promote_v4::MIN_BATCH_SHADOWS && r.1 < promote_v4::MIN_BATCH_BYTES;
+        let budget_ok = live_bytes().saturating_add(r.1) <= promote_v4::shadow_cap_bytes();
+        pool_v4::PRE_GATE.note_settled(frame, now, admitted, was_tiny, budget_ok);
+    }
     ended(r, moved, &result);
     drop(held);
 }
 
 /// The short ones first. w421: 8 s of ranges of 37 to 4 MB, the longest first, left the GPU at 80-90 ms a frame; `19f092b5` went from 23 ms a dispatch to 0.1 when those
 /// of 2 to 4 MB had their turn (its ray lists have 3.7 MB). All ranges up to 4 MB are ~70 MB of the 600.
-fn in_turn(shared: &mut [Range]) {
+pub(super) fn in_turn(shared: &mut [Range]) {
+    let pv4 = pool_v4::enabled();
     let v3 = crate::phys::pcie_slim_v3::enabled();
-    if v3 {
+    if pv4 {
+        let boosted = shared
+            .iter()
+            .filter(|r| crate::phys::pool_promote::is_priority(r.0, r.1) || pool_v4::is_hot_pool(r.0, r.1))
+            .count() as u64;
+        if boosted > 1 {
+            pool_v4::note_reordered(boosted);
+        }
+    } else if v3 {
         let prio = shared.iter().filter(|r| crate::phys::pool_promote::is_priority(r.0, r.1)).count() as u64;
         if prio > 1 {
             crate::phys::pcie_slim_v3::note_pool_batch_reordered(prio);
@@ -200,17 +235,37 @@ fn in_turn(shared: &mut [Range]) {
     }
     shared.sort_by_key(|r| {
         let prio = crate::phys::pool_promote::is_priority(r.0, r.1);
-        crate::phys::pcie_slim_v3::pool_batch_sort_key(v3, prio, r.1, r.0)
+        let hot_pool = pv4 && pool_v4::is_hot_pool(r.0, r.1);
+        pool_v4::sort_key(pv4, v3, prio, hot_pool, r.1, r.0)
     });
+}
+
+/// Pre-gates standing-blocked ranges out of `ripe` before `go()` / `life::prepare()`.
+/// Returns `(kept, standing_skipped)`.
+pub(super) fn filter_standing(ranges: Vec<Range>) -> (Vec<Range>, usize) {
+    let mut kept = Vec::with_capacity(ranges.len());
+    let mut skipped = 0usize;
+    for r in ranges {
+        if standing_blocked(r.0, r.1, r.2) {
+            standing::note_pre_gated();
+            skipped += 1;
+        } else {
+            kept.push(r);
+        }
+    }
+    (kept, skipped)
 }
 
 /// The ripe ranges of this tick.
 pub(super) fn take(ripe: Vec<Range>) {
+    let (ripe, _) = filter_standing(ripe);
     let (mut shared, single): (Vec<Range>, Vec<Range>) = ripe.into_iter().partition(|r| members() > 0 && may_share(*r));
     in_turn(&mut shared);
+    let pv4 = pool_v4::enabled();
     let large = shared.iter().any(|r| {
         large_move::watches(r.1)
             || crate::phys::pool_promote::is_priority(r.0, r.1)
+            || (pv4 && pool_v4::is_hot_pool(r.0, r.1))
             || crate::phys::vram_tiles::written::ring::fast_track(r.0, r.1)
     });
     if waits_for_more(&mut FEW_SINCE.lock(), shared.len(), large, Instant::now()) {
@@ -220,6 +275,25 @@ pub(super) fn take(ripe: Vec<Range>) {
     let mut rest = VecDeque::from(shared);
     let (mut first, mut waiting) = (true, Vec::new());
     while !rest.is_empty() {
+        // Pre-gate cooloff / tiny-coalesce / budget BEFORE calm::wait(), go(), or life::prepare()
+        // so skipped batches allocate 0 VRAM bytes and bump 0 shadow epochs.
+        if promote_v4::enabled() {
+            let cfg = pool_v4::PreGateConfig::from_promote_v4();
+            let frame = crate::frame::current();
+            let live = live_bytes();
+            let cap = promote_v4::shadow_cap_bytes();
+            let viable: Vec<Range> = rest.iter().copied().filter(|r| !obstructed(r.0, r.1, r.2)).collect();
+            if !viable.is_empty() {
+                let total_bytes: u64 = viable.iter().chain(&waiting).map(|r| r.1).sum();
+                let min_len = viable.iter().map(|r| r.1).min().unwrap_or(0);
+                if pool_v4::PRE_GATE.check(&cfg, frame, viable.len(), total_bytes, live, cap, min_len, Instant::now())
+                    != pool_v4::PreDecision::Proceed
+                {
+                    rest.drain(..).for_each(again);
+                    break;
+                }
+            }
+        }
         if !std::mem::take(&mut first) {
             std::thread::sleep(GAP);
         }
@@ -228,7 +302,11 @@ pub(super) fn take(ripe: Vec<Range>) {
             break;
         }
         let pace = Pace::of(rest.iter().chain(&waiting).map(|r| r.1).sum());
-        together(&mut rest, &mut waiting, pace, Bounds::halved(members(), HALVED.load(Relaxed), pace.aim, making::copied()));
+        let bounds = Bounds::halved(members(), HALVED.load(Relaxed), pace.aim, making::copied());
+        if !together(&mut rest, &mut waiting, pace, bounds) {
+            rest.drain(..).for_each(again);
+            break;
+        }
         keep_looked(rest.iter().chain(&waiting));
     }
     single.into_iter().for_each(alone);
@@ -269,16 +347,61 @@ fn again((start, len, wide): Range) {
 }
 
 /// One batch off the front of `rest`; `waiting` gets the ranges that wait for the next tick.
-fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, pace: Pace, most: Bounds) {
+/// Returns `false` if pre-gating deferred the batch (cooloff / tiny-wait / budget full) so the
+/// caller stops draining `rest` for this tick with 0 allocations and 0 shadow epoch bumps.
+pub(super) fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, pace: Pace, most: Bounds) -> bool {
+    let v4 = promote_v4::enabled();
+    let pv4 = pool_v4::enabled();
+    let frame = crate::frame::current();
     let began = Instant::now();
+    let live = live_bytes();
+    let cap = if v4 { promote_v4::shadow_cap_bytes() } else { super::budget() };
+    let max_members = if v4 { most.members.min(promote_v4::MAX_BATCH_SHADOWS) } else { most.members };
+    let max_bytes = if v4 { most.bytes.min(promote_v4::MAX_BATCH_BYTES) } else { most.bytes };
+    let room_bytes = cap.saturating_sub(live);
+    let picked = if v4 || pv4 {
+        pool_v4::pop_selected(rest, pv4, max_members, max_bytes, room_bytes)
+    } else {
+        let mut out = Vec::new();
+        let mut bytes = 0u64;
+        while let Some(&r) = rest.front() {
+            if !most.takes(out.len(), bytes, r.1, began.elapsed()) {
+                break;
+            }
+            bytes += r.1;
+            out.push(rest.pop_front().expect("checked front"));
+        }
+        out
+    };
+    if picked.is_empty() {
+        return false;
+    }
+    if v4 {
+        let cfg = pool_v4::PreGateConfig::from_promote_v4();
+        let viable: Vec<Range> = picked.iter().copied().filter(|r| !obstructed(r.0, r.1, r.2)).collect();
+        if !viable.is_empty() {
+            let total_bytes: u64 = viable.iter().map(|r| r.1).sum();
+            let min_len = viable.iter().map(|r| r.1).min().unwrap_or(0);
+            if pool_v4::PRE_GATE.check(&cfg, frame, viable.len(), total_bytes, live, cap, min_len, began)
+                != pool_v4::PreDecision::Proceed
+            {
+                picked.into_iter().for_each(again);
+                return false;
+            }
+        }
+    }
     // Dropped together at the end: the first one dropped says that no move is under way.
     let mut held = Vec::new();
-    let (mut ranges, mut members, mut refused, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0);
-    while let Some(&r) = rest.front() {
+    let (mut ranges, mut members, mut refused, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+    for r in picked {
         if !most.takes(members.len(), bytes, r.1, began.elapsed()) {
-            break;
+            again(r);
+            continue;
         }
-        rest.pop_front();
+        if standing_blocked(r.0, r.1, r.2) {
+            standing::note_pre_gated();
+            continue;
+        }
         match go(r) {
             Go::No => continue,
             Go::Wait => waiting.push(r),
@@ -297,12 +420,19 @@ fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, pace: Pace, mo
             }
         }
     }
+    let mut keep_going = true;
     if !members.is_empty() {
-        let began = Instant::now();
+        let settle_began = Instant::now();
         let done = making::settle(&members, true, if members.len() > 1 { pace.hold } else { seal::HOLD }, pace.most, gpu_wait::idle_ungated);
-        LONGEST_US.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+        LONGEST_US.fetch_max(settle_began.elapsed().as_micros() as u64, Relaxed);
         MOVES.fetch_add(1, Relaxed);
         MOST.fetch_max(members.len() as u64, Relaxed);
+        let all_later = !done.broke && !done.results.is_empty() && done.results.iter().all(|r| matches!(r, Err(Why::Later)));
+        if v4 {
+            let was_tiny = members.len() < promote_v4::MIN_BATCH_SHADOWS && bytes < promote_v4::MIN_BATCH_BYTES;
+            let budget_ok = live.saturating_add(bytes) <= cap;
+            pool_v4::PRE_GATE.note_settled(frame, settle_began, !all_later, was_tiny, budget_ok);
+        }
         if done.broke {
             broke(&ranges, done.held_out);
         } else {
@@ -317,12 +447,16 @@ fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, pace: Pace, mo
                     ended(*r, true, result);
                 }
             }
+            if all_later {
+                keep_going = false;
+            }
         }
     }
     drop(held);
     for r in refused {
         ended(r, false, &create(r.0, r.1, by(r.2)));
     }
+    keep_going
 }
 
 /// A batch gave up with nothing moved: its ranges stay candidates. `held_out`: a submission waited for it as long as it could, so the next is smaller.
@@ -345,6 +479,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in making::counts() {
         out.push((format!("vram_shadow.batch.{n}"), v));
     }
+    pool_v4::counts(out);
 }
 
 #[cfg(test)]

@@ -155,6 +155,17 @@ fn over_budget(reg: &super::Reg, len: u64, small: bool) -> bool {
     reg.bytes + len > budget() || (small && reg.by_id.values().filter(|s| s.plan.is_small()).count() >= super::small_cap())
 }
 
+/// Current live shadow bytes tracked in `REG` (lock released immediately).
+pub(super) fn live_bytes() -> u64 {
+    super::REG.lock().bytes
+}
+
+/// Side-effect-free check: whether a remembered straddling view blocks `[start, start + len)`.
+pub(super) fn standing_blocked(start: u64, len: u64, wide: bool) -> bool {
+    let Ok(plan) = plan_for(start, len, if wide { By::Wide } else { By::Lists }) else { return false };
+    standing::would_block(&plan)
+}
+
 /// Whether [`create`] would refuse the range at once, for what is known without touching it (no counter, no log).
 pub(super) fn obstructed(start: u64, len: u64, wide: bool) -> bool {
     let Ok(plan) = plan_for(start, len, if wide { By::Wide } else { By::Lists }) else { return true };

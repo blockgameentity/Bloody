@@ -60,6 +60,19 @@ fn hold_ms(strikes: u32) -> u64 {
     BASE_MS.saturating_mul(GROWTH.saturating_pow(strikes.saturating_sub(1))).min(MAX_MS)
 }
 
+/// Outcome of checking a planned shadow against remembered straddling views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StandingVerdict {
+    /// Disjoint from all active straddling views (or previously blocked view expired).
+    Allow,
+    /// Holds the entire remembered view (`Cover::Inside`): safe for read-only/reusable views.
+    AllowSuperset,
+    /// Straddled by an active non-arena view (`now < until`).
+    BlockedView,
+    /// Straddled by a confirmed arena view (`>= ARENA_MIN`, e.g. `0xf5200000+182452224`).
+    BlockedArena,
+}
+
 impl Standing {
     pub(super) const fn new() -> Standing {
         Standing { views: Vec::new() }
@@ -88,15 +101,56 @@ impl Standing {
         true
     }
 
+    /// Classifies `plan` against remembered views at `now`.
+    /// Returns `(verdict, saw_expired_straddle)`.
+    ///
+    /// Non-straddling views (`Cover::Inside` supersets and `Cover::Outside` disjoint ranges) and
+    /// expired non-arena / large-shadow holds are safely allowed without risking straddle demotions
+    /// or CPU races.
+    pub(super) fn classify(&self, plan: &Plan, now: u64) -> (StandingVerdict, bool) {
+        let mut expired = false;
+        let mut superset = false;
+        for v in &self.views {
+            match plan.cover(v.start, v.len) {
+                Cover::Straddles => {
+                    if now < v.until {
+                        let kind = if v.arena {
+                            StandingVerdict::BlockedArena
+                        } else {
+                            StandingVerdict::BlockedView
+                        };
+                        return (kind, expired);
+                    }
+                    if v.arena && plan.is_small() {
+                        return (StandingVerdict::BlockedArena, expired);
+                    }
+                    expired = true;
+                }
+                Cover::Inside => superset = true,
+                Cover::Outside => {}
+            }
+        }
+        let verdict = if superset {
+            StandingVerdict::AllowSuperset
+        } else {
+            StandingVerdict::Allow
+        };
+        (verdict, expired)
+    }
+
     /// Whether a remembered view would straddle a shadow `plan` made at `now`.
     pub(super) fn blocks(&self, plan: &Plan, now: u64) -> bool {
-        self.views.iter().any(|v| (now < v.until || v.arena && plan.is_small()) && plan.cover(v.start, v.len) == Cover::Straddles)
+        matches!(self.classify(plan, now).0, StandingVerdict::BlockedArena | StandingVerdict::BlockedView)
     }
 }
 
 static BOOK: Mutex<Standing> = Mutex::new(Standing::new());
 static STRIKES: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+static PRE_GATED: AtomicU64 = AtomicU64::new(0);
+static ALLOWED_SUPERSET: AtomicU64 = AtomicU64::new(0);
+static BLOCKED_ARENA: AtomicU64 = AtomicU64::new(0);
+static EXPIRED_REUSED: AtomicU64 = AtomicU64::new(0);
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -112,9 +166,34 @@ pub(super) fn note(start: u64, len: u64, plan: &Plan) {
 
 /// Whether no shadow may be made over `plan` now, because a view in use would send it home again.
 pub(super) fn blocks(plan: &Plan) -> bool {
-    let blocked = enabled() && BOOK.lock().blocks(plan, super::bans::now_ms());
-    REFUSED.fetch_add(u64::from(blocked), Relaxed);
-    blocked
+    if !enabled() {
+        return false;
+    }
+    let (verdict, expired) = BOOK.lock().classify(plan, super::bans::now_ms());
+    if expired {
+        EXPIRED_REUSED.fetch_add(1, Relaxed);
+    }
+    match verdict {
+        StandingVerdict::Allow => false,
+        StandingVerdict::AllowSuperset => {
+            ALLOWED_SUPERSET.fetch_add(1, Relaxed);
+            false
+        }
+        StandingVerdict::BlockedArena => {
+            BLOCKED_ARENA.fetch_add(1, Relaxed);
+            REFUSED.fetch_add(1, Relaxed);
+            true
+        }
+        StandingVerdict::BlockedView => {
+            REFUSED.fetch_add(1, Relaxed);
+            true
+        }
+    }
+}
+
+/// Records that `batch.rs` pre-gated a standing-blocked range before `go()` / `life::prepare()`.
+pub(super) fn note_pre_gated() {
+    PRE_GATED.fetch_add(1, Relaxed);
 }
 
 /// Side-effect-free check for diagnostics: does not increment `REFUSED`.
@@ -129,7 +208,16 @@ pub(super) fn in_arena(start: u64, len: u64) -> bool {
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     let views = BOOK.lock().views.len() as u64;
-    for (n, v) in [("on", u64::from(enabled())), ("views", views), ("strikes", STRIKES.load(Relaxed)), ("refused", REFUSED.load(Relaxed))] {
+    for (n, v) in [
+        ("on", u64::from(enabled())),
+        ("views", views),
+        ("strikes", STRIKES.load(Relaxed)),
+        ("refused", REFUSED.load(Relaxed)),
+        ("pre_gated", PRE_GATED.load(Relaxed)),
+        ("allowed_superset", ALLOWED_SUPERSET.load(Relaxed)),
+        ("blocked_arena", BLOCKED_ARENA.load(Relaxed)),
+        ("expired_reused", EXPIRED_REUSED.load(Relaxed)),
+    ] {
         out.push((format!("vram_shadow.standing.{n}"), v));
     }
 }
