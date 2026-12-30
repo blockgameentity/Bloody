@@ -22,6 +22,9 @@ pub fn anchor() -> u64 {
 /// Converts `min(src.len(), dst.len())` 8-bit UNORM channels to `f32` (`b as f32 / 255.0`).
 #[inline]
 pub fn rgba8_to_f32(src: &[u8], dst: &mut [f32]) -> usize {
+    if crate::pixel_pack_v2::enabled() {
+        return crate::pixel_pack_v2::rgba8_to_f32_unpack(src, dst);
+    }
     let n = src.len().min(dst.len());
     // SAFETY: pointers and lengths match live slices truncated to `n`; `dst` is exclusive.
     unsafe { victory_blood_rgba8_to_f32(src.as_ptr(), n, dst.as_mut_ptr(), n) as usize }

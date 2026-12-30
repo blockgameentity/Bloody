@@ -99,6 +99,7 @@ pub mod dxr_fast_v2;
 pub mod heap_scan_v3;
 pub mod spirv_opt_v12;
 pub mod root_args_v2;
+pub mod rgba_scan_v2;
 
 pub use tile_fast::tile_fast;
 

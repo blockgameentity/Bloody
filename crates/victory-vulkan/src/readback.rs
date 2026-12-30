@@ -363,6 +363,24 @@ pub fn float_rgba(format: vk::Format, bytes: &[u8]) -> (Vec<u8>, FloatStats) {
     let wide = matches!(format, vk::Format::R32G32B32A32_SFLOAT);
     let per = if wide { 16 } else { 8 };
     let lut = srgb_lut();
+    if !wide && !crate::readback_grid::active() && victory_blood::pixel_pack_v2::enabled() {
+        let usable = (bytes.len() / 8) * 8;
+        // SAFETY: `u16` has no invalid bit patterns; unaligned inputs fall through below.
+        let (prefix, halves, suffix) = unsafe { bytes[..usable].align_to::<u16>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            let mut out = vec![0u8; (usable / 8) * 4];
+            let (_, a) =
+                victory_blood::pixel_pack_v2::f16_to_rgba8_srgb_with_stats(halves, lut, &mut out);
+            return (
+                out,
+                FloatStats {
+                    nan_px: a.nan_px,
+                    inf_px: a.inf_px,
+                    neg_px: a.neg_px,
+                },
+            );
+        }
+    }
     let mut out = Vec::with_capacity((bytes.len() / per) * 4);
     let mut stats = FloatStats::default();
     let mut grid = crate::readback_grid::Collector::start();

@@ -111,6 +111,7 @@ const KERNEL_FILES: &[&str] = &[
     "heap_scan_v3.blood",
     "spirv_opt_v12.blood",
     "root_args_v2.blood",
+    "rgba_scan_v2.blood",
 ];
 
 fn main() {

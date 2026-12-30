@@ -220,7 +220,11 @@ pub(super) fn summarize_rgba_with_format(
     float_stats: FloatStats,
 ) -> RgbaSummary {
     if blood_rgba_scan_enabled() {
-        let s = victory_blood::rgba_scan::summarize_rgba8(rgba);
+        let s = if victory_blood::rgba_scan_v2::enabled() {
+            victory_blood::rgba_scan_v2::summarize_rgba8(rgba)
+        } else {
+            victory_blood::rgba_scan::summarize_rgba8(rgba)
+        };
         return RgbaSummary {
             width,
             height,

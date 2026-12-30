@@ -28,6 +28,12 @@ pub fn request(width: u32, height: u32) {
     WANT.with(|w| w.set(Some((width.max(1), height.max(1)))));
 }
 
+/// Whether a float cell grid has been requested on this thread.
+#[inline]
+pub fn active() -> bool {
+    WANT.with(|w| w.get().is_some())
+}
+
 /// The grid the last float readback on this thread collected, if it was asked to.
 pub fn take() -> Option<Grid> {
     WANT.with(|w| w.set(None));
