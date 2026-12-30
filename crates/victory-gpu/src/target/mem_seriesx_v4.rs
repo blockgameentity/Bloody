@@ -195,23 +195,29 @@ pub(crate) fn note_dead_cache_dropped(count: u64) {
     }
 }
 
-/// Mimalloc v2 `mi_option_t` tuning applied dynamically when symbols are exported.
+/// Mimalloc `mi_option_t` indices for dynamic `dlsym` fallback (shared + v2/v3).
 #[cfg(target_os = "linux")]
 const MI_OPT_PURGE_DECOMMITS: std::ffi::c_int = 5;
 #[cfg(target_os = "linux")]
-const MI_OPT_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
-#[cfg(target_os = "linux")]
 const MI_OPT_PURGE_DELAY: std::ffi::c_int = 15;
-#[cfg(target_os = "linux")]
-const MI_OPT_MAX_SEGMENT_RECLAIM: std::ffi::c_int = 21;
 #[cfg(target_os = "linux")]
 const MI_OPT_ARENA_PURGE_MULT: std::ffi::c_int = 24;
 #[cfg(target_os = "linux")]
-const MI_OPT_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
+const MI_OPT_V2_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
 #[cfg(target_os = "linux")]
-const MI_OPT_ABANDONED_RECLAIM_ON_FREE: std::ffi::c_int = 26;
+const MI_OPT_V2_MAX_SEGMENT_RECLAIM: std::ffi::c_int = 21;
 #[cfg(target_os = "linux")]
-const MI_OPT_ALLOW_THP: std::ffi::c_int = 37;
+const MI_OPT_V2_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
+#[cfg(target_os = "linux")]
+const MI_OPT_V2_ABANDONED_RECLAIM_ON_FREE: std::ffi::c_int = 26;
+#[cfg(target_os = "linux")]
+const MI_OPT_V2_ALLOW_THP: std::ffi::c_int = 37;
+#[cfg(target_os = "linux")]
+const MI_OPT_V3_PAGE_RECLAIM_ON_FREE: std::ffi::c_int = 35;
+#[cfg(target_os = "linux")]
+const MI_OPT_V3_PAGE_CROSS_THREAD_MAX_RECLAIM: std::ffi::c_int = 42;
+#[cfg(target_os = "linux")]
+const MI_OPT_V3_ALLOW_THP: std::ffi::c_int = 43;
 
 /// Marks mimalloc as tuned if `victory_core::heap_sample` already applied
 /// static options (`start_from_env()`), otherwise falls back to
@@ -227,25 +233,39 @@ pub(crate) fn apply_mimalloc_tuning_once() {
         unsafe {
             type SetFn = unsafe extern "C" fn(std::ffi::c_int, std::ffi::c_long);
             type SetEnFn = unsafe extern "C" fn(std::ffi::c_int, bool);
+            type VerFn = unsafe extern "C" fn() -> std::ffi::c_int;
             let p_set = libc::dlsym(libc::RTLD_DEFAULT, c"mi_option_set".as_ptr());
             let p_en = libc::dlsym(libc::RTLD_DEFAULT, c"mi_option_set_enabled".as_ptr());
+            let p_ver = libc::dlsym(libc::RTLD_DEFAULT, c"mi_version".as_ptr());
             if !p_set.is_null() && !p_en.is_null() {
                 let set: SetFn = std::mem::transmute(p_set);
                 let set_en: SetEnFn = std::mem::transmute(p_en);
+                let is_v3 = if !p_ver.is_null() {
+                    let ver: VerFn = std::mem::transmute(p_ver);
+                    ver() >= 300
+                } else {
+                    true
+                };
                 set_en(MI_OPT_PURGE_DECOMMITS, true);
-                set_en(MI_OPT_ABANDONED_PAGE_PURGE, true);
-                set_en(MI_OPT_ABANDONED_RECLAIM_ON_FREE, true);
                 set(MI_OPT_PURGE_DELAY, 0);
-                set(MI_OPT_MAX_SEGMENT_RECLAIM, 100);
                 set(MI_OPT_ARENA_PURGE_MULT, 1);
-                set(MI_OPT_PURGE_EXTEND_DELAY, 0);
-                set_en(MI_OPT_ALLOW_THP, false);
+                if is_v3 {
+                    set(MI_OPT_V3_PAGE_RECLAIM_ON_FREE, 1);
+                    set(MI_OPT_V3_PAGE_CROSS_THREAD_MAX_RECLAIM, 100);
+                    set_en(MI_OPT_V3_ALLOW_THP, false);
+                } else {
+                    set_en(MI_OPT_V2_ABANDONED_PAGE_PURGE, true);
+                    set_en(MI_OPT_V2_ABANDONED_RECLAIM_ON_FREE, true);
+                    set(MI_OPT_V2_MAX_SEGMENT_RECLAIM, 100);
+                    set(MI_OPT_V2_PURGE_EXTEND_DELAY, 0);
+                    set_en(MI_OPT_V2_ALLOW_THP, false);
+                }
                 MIMALLOC_TUNED.store(1, Relaxed);
                 tracing::info!(
-                    max_segment_reclaim_pct = 100,
+                    is_v3,
                     purge_delay_ms = 0,
                     allow_thp = false,
-                    "VICTORY_MEM_SERIESX_V4: applied mimalloc v2 aggressive purge options"
+                    "VICTORY_MEM_SERIESX_V4: applied mimalloc aggressive purge options"
                 );
             }
         }

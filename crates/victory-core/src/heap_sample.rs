@@ -185,19 +185,26 @@ unsafe extern "C" {
         peak_rss: *mut usize, cur_commit: *mut usize, peak_commit: *mut usize, faults: *mut usize,
     );
     fn mi_collect(force: bool);
+    fn mi_version() -> std::ffi::c_int;
     fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
     fn mi_option_set_enabled(option: std::ffi::c_int, enable: bool);
 }
 
-/// Exact mimalloc v2 (`libmimalloc-sys` 0.1.49) `mi_option_t` indices.
+/// Shared mimalloc v2/v3 (`libmimalloc-sys` 0.1.49) `mi_option_t` indices.
 const MI_OPTION_PURGE_DECOMMITS: std::ffi::c_int = 5;
-const MI_OPTION_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
 const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
-const MI_OPTION_MAX_SEGMENT_RECLAIM: std::ffi::c_int = 21;
 const MI_OPTION_ARENA_PURGE_MULT: std::ffi::c_int = 24;
-const MI_OPTION_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
-const MI_OPTION_ABANDONED_RECLAIM_ON_FREE: std::ffi::c_int = 26;
-const MI_OPTION_ALLOW_THP: std::ffi::c_int = 37;
+/// Mimalloc v2-only (`mi_version() < 300`) indices; in v3 index 26 is
+/// `mi_option_disallow_arena_alloc` and index 37 is `mi_option_page_max_candidates`.
+const MI_OPTION_V2_ABANDONED_PAGE_PURGE: std::ffi::c_int = 12;
+const MI_OPTION_V2_MAX_SEGMENT_RECLAIM: std::ffi::c_int = 21;
+const MI_OPTION_V2_PURGE_EXTEND_DELAY: std::ffi::c_int = 25;
+const MI_OPTION_V2_ABANDONED_RECLAIM_ON_FREE: std::ffi::c_int = 26;
+const MI_OPTION_V2_ALLOW_THP: std::ffi::c_int = 37;
+/// Mimalloc v3 (`mi_version() >= 300`, default in `libmimalloc-sys` 0.1.49) indices.
+const MI_OPTION_V3_PAGE_RECLAIM_ON_FREE: std::ffi::c_int = 35;
+const MI_OPTION_V3_PAGE_CROSS_THREAD_MAX_RECLAIM: std::ffi::c_int = 42;
+const MI_OPTION_V3_ALLOW_THP: std::ffi::c_int = 43;
 
 /// Proactive mimalloc purge cadence under `VICTORY_RECLAIM_ZERO`.
 const PURGE_IDLE_MS: u64 = 2000;
@@ -298,21 +305,46 @@ pub fn reclaim_zero_purge_cycles() -> usize {
     PURGE_CYCLES.load(Relaxed)
 }
 
-/// Writes `t` directly to the statically linked mimalloc instance.
+/// Builds the `(option_index, value, is_bool)` list for mimalloc v2 or v3
+/// (`libmimalloc-sys` 0.1.49) without requiring mimalloc in unit tests.
+fn mimalloc_option_ops(t: MimallocTune, reclaim_on_free: bool, is_v3: bool) -> Vec<(std::ffi::c_int, std::ffi::c_long, bool)> {
+    let mut ops = vec![
+        (MI_OPTION_PURGE_DECOMMITS, std::ffi::c_long::from(t.purge_decommits), true),
+        (MI_OPTION_PURGE_DELAY, t.purge_delay_ms as std::ffi::c_long, false),
+        (MI_OPTION_ARENA_PURGE_MULT, t.arena_purge_mult as std::ffi::c_long, false),
+    ];
+    if is_v3 {
+        if reclaim_on_free && t.abandoned_reclaim_on_free {
+            ops.push((MI_OPTION_V3_PAGE_RECLAIM_ON_FREE, 1, false));
+        }
+        ops.push((MI_OPTION_V3_PAGE_CROSS_THREAD_MAX_RECLAIM, t.max_segment_reclaim_pct as std::ffi::c_long, false));
+        ops.push((MI_OPTION_V3_ALLOW_THP, std::ffi::c_long::from(t.allow_thp), true));
+    } else {
+        ops.push((MI_OPTION_V2_ABANDONED_PAGE_PURGE, std::ffi::c_long::from(t.abandoned_page_purge), true));
+        if reclaim_on_free {
+            ops.push((MI_OPTION_V2_ABANDONED_RECLAIM_ON_FREE, std::ffi::c_long::from(t.abandoned_reclaim_on_free), true));
+        }
+        ops.push((MI_OPTION_V2_MAX_SEGMENT_RECLAIM, t.max_segment_reclaim_pct as std::ffi::c_long, false));
+        ops.push((MI_OPTION_V2_PURGE_EXTEND_DELAY, t.purge_extend_delay as std::ffi::c_long, false));
+        ops.push((MI_OPTION_V2_ALLOW_THP, std::ffi::c_long::from(t.allow_thp), true));
+    }
+    ops
+}
+
+/// Writes `t` directly to the statically linked mimalloc instance, selecting
+/// exact v2 vs v3 `mi_option_t` indices via `mi_version()`.
 fn apply_mimalloc_options(t: MimallocTune, set_reclaim_on_free: bool) {
     // SAFETY: `mimalloc` is statically linked into every binary that calls
-    // `start_from_env()`, and option indices match `libmimalloc-sys` 0.1.49 (v2).
+    // `start_from_env()`, and indices match `libmimalloc-sys` 0.1.49 v2/v3 headers.
     unsafe {
-        mi_option_set_enabled(MI_OPTION_PURGE_DECOMMITS, t.purge_decommits);
-        mi_option_set_enabled(MI_OPTION_ABANDONED_PAGE_PURGE, t.abandoned_page_purge);
-        if set_reclaim_on_free {
-            mi_option_set_enabled(MI_OPTION_ABANDONED_RECLAIM_ON_FREE, t.abandoned_reclaim_on_free);
+        let is_v3 = mi_version() >= 300;
+        for (opt, val, is_bool) in mimalloc_option_ops(t, set_reclaim_on_free, is_v3) {
+            if is_bool {
+                mi_option_set_enabled(opt, val != 0);
+            } else {
+                mi_option_set(opt, val);
+            }
         }
-        mi_option_set(MI_OPTION_PURGE_DELAY, t.purge_delay_ms as std::ffi::c_long);
-        mi_option_set(MI_OPTION_MAX_SEGMENT_RECLAIM, t.max_segment_reclaim_pct as std::ffi::c_long);
-        mi_option_set(MI_OPTION_ARENA_PURGE_MULT, t.arena_purge_mult as std::ffi::c_long);
-        mi_option_set(MI_OPTION_PURGE_EXTEND_DELAY, t.purge_extend_delay as std::ffi::c_long);
-        mi_option_set_enabled(MI_OPTION_ALLOW_THP, t.allow_thp);
     }
 }
 
@@ -537,5 +569,19 @@ mod tests {
         assert_eq!(s4.arena_purge_mult, 1);
         assert!(s4.purge_decommits && s4.abandoned_page_purge && s4.abandoned_reclaim_on_free);
         assert!(!s4.allow_thp);
+    }
+
+    #[test]
+    fn seriesx_v4_mimalloc_v3_never_disables_arena_alloc_or_page_candidates() {
+        let v3_ops = mimalloc_option_ops(MimallocTune::seriesx_v4(), true, true);
+        // Index 26 is `mi_option_disallow_arena_alloc` in v3; 37 is `mi_option_page_max_candidates`.
+        assert!(v3_ops.iter().all(|&(opt, _, _)| opt != 26 && opt != 37), "{v3_ops:?}");
+        assert!(v3_ops.contains(&(MI_OPTION_V3_PAGE_RECLAIM_ON_FREE, 1, false)));
+        assert!(v3_ops.contains(&(MI_OPTION_V3_PAGE_CROSS_THREAD_MAX_RECLAIM, 100, false)));
+        assert!(v3_ops.contains(&(MI_OPTION_V3_ALLOW_THP, 0, true)));
+
+        let v2_ops = mimalloc_option_ops(MimallocTune::seriesx_v4(), true, false);
+        assert!(v2_ops.contains(&(MI_OPTION_V2_ABANDONED_RECLAIM_ON_FREE, 1, true)));
+        assert!(v2_ops.contains(&(MI_OPTION_V2_ALLOW_THP, 0, true)));
     }
 }
