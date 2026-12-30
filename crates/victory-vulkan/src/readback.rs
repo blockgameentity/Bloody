@@ -316,8 +316,12 @@ pub fn decode_copied(format: vk::Format, copied: Vec<u8>) -> Result<(Vec<u8>, Fl
         (copied, FloatStats::default())
     };
     if swizzle {
-        for texel in rgba.as_chunks_mut::<4>().0 {
-            texel.swap(0, 2);
+        if victory_blood::bcn_decode_v2::enabled() {
+            victory_blood::bcn_decode_v2::bgra_rgba_swizzle_inplace(&mut rgba);
+        } else {
+            for texel in rgba.as_chunks_mut::<4>().0 {
+                texel.swap(0, 2);
+            }
         }
     }
     Ok((rgba, stats))
@@ -326,6 +330,15 @@ pub fn decode_copied(format: vk::Format, copied: Vec<u8>) -> Result<(Vec<u8>, Fl
 /// Unpacks `A2B10G10R10_UNORM_PACK32` (DXGI `R10G10B10A2_UNORM`, format 64)
 /// into 8-bit RGBA for diagnostic `VICTORY_PASS_TARGETS=1` dumps.
 fn rgb10a2_rgba(bytes: &[u8]) -> Vec<u8> {
+    if victory_blood::bcn_decode_v2::enabled() && bytes.len().is_multiple_of(4) {
+        // SAFETY: `u32` has no invalid bit patterns; fallback handles unaligned slices.
+        let (prefix, words, suffix) = unsafe { bytes.align_to::<u32>() };
+        if prefix.is_empty() && suffix.is_empty() {
+            let mut out = vec![0u8; bytes.len()];
+            victory_blood::bcn_decode_v2::r10g10b10a2_to_rgba8(words, &mut out);
+            return out;
+        }
+    }
     let mut out = Vec::with_capacity(bytes.len());
     for px in bytes.as_chunks::<4>().0 {
         let w = u32::from_le_bytes(*px);

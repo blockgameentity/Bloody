@@ -94,6 +94,7 @@ const KERNEL_FILES: &[&str] = &[
     "barrier_fast_v3.blood",
     "devmem_v2.blood",
     "dstorage_fast.blood",
+    "bcn_decode_v2.blood",
 ];
 
 fn main() {

@@ -151,14 +151,22 @@ impl Capture {
         // and the copy that filled it has completed.
         let pixels = unsafe { std::slice::from_raw_parts(self.mapped as *const u8, bytes) };
         let mut rgba = pixels.to_vec();
-        if bgra {
-            for texel in rgba.as_chunks_mut::<4>().0 {
-                texel.swap(0, 2);
+        if victory_blood::bcn_decode_v2::enabled() {
+            if bgra {
+                victory_blood::bcn_decode_v2::bgra_to_rgba_opaque_inplace(&mut rgba);
+            } else {
+                victory_blood::bcn_decode_v2::set_alpha_opaque_inplace(&mut rgba);
             }
-        }
-        // The swapchain is opaque: its alpha byte is whatever the blit left.
-        for texel in rgba.as_chunks_mut::<4>().0 {
-            texel[3] = 255;
+        } else {
+            if bgra {
+                for texel in rgba.as_chunks_mut::<4>().0 {
+                    texel.swap(0, 2);
+                }
+            }
+            // The swapchain is opaque: its alpha byte is whatever the blit left.
+            for texel in rgba.as_chunks_mut::<4>().0 {
+                texel[3] = 255;
+            }
         }
         let png = crate::png::rgba_png(width, height, &rgba);
         match std::fs::write(&self.path, png) {
