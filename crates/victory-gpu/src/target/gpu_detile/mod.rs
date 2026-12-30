@@ -7,6 +7,7 @@
 //! write directly into an integer storage view (`R8_UINT`, `R16_UINT`,
 //! `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`).
 
+mod buffered;
 pub(crate) mod lows_v4;
 mod pending;
 pub(crate) mod ready;
@@ -261,17 +262,21 @@ pub(super) fn try_detile_layout(
     }
     let _gpu_detile = crate::counters::time(crate::counters::Stage::GpuDetile);
     let d = image.description();
+    let fallback_buf = || buffered::try_detile_buffered(device, image, addr, texture, base, mip_shift, in_place);
     if !d.is_2d() {
+        if fallback_buf() { return true; }
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
         FALLBACK_NOT_2D.fetch_add(1, Relaxed);
         return false;
     }
     let Some(view_format) = victory_vulkan::image::detile_view_format(d.format) else {
+        if fallback_buf() { return true; }
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
         FALLBACK_NO_VIEW_FMT.fetch_add(1, Relaxed);
         return false;
     };
     let Some(expected_elem) = victory_vulkan::image::detile_view_bytes(view_format) else {
+        if fallback_buf() { return true; }
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
         FALLBACK_NO_VIEW_FMT.fetch_add(1, Relaxed);
         return false;
@@ -281,6 +286,7 @@ pub(super) fn try_detile_layout(
     } else if lows_v4::enabled() && lows_v4::can_view_without_block_flag(device, &d, view_format) {
         true
     } else {
+        if fallback_buf() { return true; }
         FALLBACK_NO_VIEW.fetch_add(1, Relaxed);
         FALLBACK_NOT_COMPAT.fetch_add(1, Relaxed);
         return false;
@@ -316,22 +322,14 @@ pub(super) fn try_detile_layout(
     }
     let tables = layout.pattern_tables();
     let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
-    let pattern_key = if is_linear {
-        PatternKey { p0: 0, p1: 0, lens: u64::MAX }
-    } else {
+    if !is_linear {
         let bw = layout.block[0].max(1) as usize;
         let bh = layout.block[1].max(1) as usize;
         if tables[0].len() < bw || tables[1].len() < bh {
             FALLBACK_PARAMS.fetch_add(1, Relaxed);
             return false;
         }
-        // `Layout::pattern` points into immutable `'static` `SwizzlePattern` tables.
-        PatternKey {
-            p0: tables[0].as_ptr() as usize,
-            p1: tables[1].as_ptr() as usize,
-            lens: (bw as u64) | ((bh as u64) << 32),
-        }
-    };
+    }
     let resolving = GPU_SOURCE.time();
     let resolved = crate::phys::vram_tiles::without_promotion(|| {
         resolve_gpu_source(addr, reads, expected_elem)
@@ -343,37 +341,8 @@ pub(super) fn try_detile_layout(
     };
 
     let all_shaders = shaders();
-    let device_raw = device.device().handle().as_raw();
-    let cached_bda = PATTERN_BDA_CACHE.with(|cell| {
-        cell.get_or_init(|| RefCell::new(Box::new(PatternBdaCache::new(device_raw))))
-            .borrow_mut()
-            .get(device_raw, pattern_key)
-    });
-    let tables_bda = match cached_bda {
-        Some(bda) => bda,
-        None => {
-            let table_words: SmallVec<[u32; 128]> = if is_linear {
-                smallvec::smallvec![0, 0]
-            } else {
-                let bw = layout.block[0].max(1) as usize;
-                let bh = layout.block[1].max(1) as usize;
-                let mut v = SmallVec::with_capacity(bw + bh);
-                v.extend_from_slice(&tables[0][..bw]);
-                v.extend_from_slice(&tables[1][..bh]);
-                v
-            };
-            let Ok(bda) =
-                victory_vulkan::detile::upload_pattern_table(device, all_shaders, &table_words)
-            else {
-                return false;
-            };
-            PATTERN_BDA_CACHE.with(|cell| {
-                cell.get_or_init(|| RefCell::new(Box::new(PatternBdaCache::new(device_raw))))
-                    .borrow_mut()
-                    .insert(device_raw, pattern_key, bda);
-            });
-            bda
-        }
+    let Some(tables_bda) = pattern_table_bda(device, layout, all_shaders) else {
+        return false;
     };
 
     let (src_bda, scattered, first_offset) = match &source {
@@ -541,6 +510,39 @@ impl PushParams {
             first_offset: if scattered { first_offset } else { 0 },
         }
     }
+}
+
+/// Looks up or uploads the swizzle pattern table BDA for `layout`.
+pub(super) fn pattern_table_bda(
+    device: &victory_vulkan::device::Device,
+    layout: &victory_formats::texture::Layout,
+    all_shaders: victory_vulkan::detile::DetileShaders<'_>,
+) -> Option<u64> {
+    let tables = layout.pattern_tables();
+    let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
+    let key = if is_linear {
+        PatternKey { p0: 0, p1: 0, lens: u64::MAX }
+    } else {
+        let bw = layout.block[0].max(1) as usize;
+        let bh = layout.block[1].max(1) as usize;
+        if tables[0].len() < bw || tables[1].len() < bh { return None; }
+        PatternKey { p0: tables[0].as_ptr() as usize, p1: tables[1].as_ptr() as usize, lens: (bw as u64) | ((bh as u64) << 32) }
+    };
+    let raw = device.device().handle().as_raw();
+    let hit = PATTERN_BDA_CACHE.with(|c| c.get_or_init(|| RefCell::new(Box::new(PatternBdaCache::new(raw)))).borrow_mut().get(raw, key));
+    if let Some(bda) = hit { return Some(bda); }
+    let words: SmallVec<[u32; 128]> = if is_linear {
+        smallvec::smallvec![0, 0]
+    } else {
+        let (bw, bh) = (layout.block[0].max(1) as usize, layout.block[1].max(1) as usize);
+        let mut v = SmallVec::with_capacity(bw + bh);
+        v.extend_from_slice(&tables[0][..bw]);
+        v.extend_from_slice(&tables[1][..bh]);
+        v
+    };
+    let bda = victory_vulkan::detile::upload_pattern_table(device, all_shaders, &words).ok()?;
+    PATTERN_BDA_CACHE.with(|c| c.get_or_init(|| RefCell::new(Box::new(PatternBdaCache::new(raw)))).borrow_mut().insert(raw, key, bda));
+    Some(bda)
 }
 
 #[cfg(test)]

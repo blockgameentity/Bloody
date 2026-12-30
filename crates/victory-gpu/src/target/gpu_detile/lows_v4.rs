@@ -134,6 +134,7 @@ pub(crate) fn export_counters(out: &mut Vec<(String, u64)>) {
     push(out, "detile_wc_bytes_reused", &DETILE_WC_BYTES_REUSED);
     push(out, "detile_wc_parallel_pulls", &DETILE_WC_PARALLEL_PULLS);
     super::export_fallback_counters(out);
+    super::buffered::export_counters(out);
     push(out, "source_fast_retries", &SOURCE_FAST_RETRIES);
     push(out, "source_fast_retry_hits", &SOURCE_FAST_RETRY_HITS);
     push(out, "source_slow_imports_over_10ms", &SOURCE_SLOW_IMPORTS_OVER_10MS);

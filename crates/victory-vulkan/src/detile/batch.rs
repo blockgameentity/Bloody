@@ -365,6 +365,15 @@ fn release(mut work: Work, cb: Option<vk::CommandBuffer>, value: Option<u64>) {
     });
 }
 
+/// Submits a buffer-only detile command buffer via the shared combiner/timeline.
+pub(super) fn submit_external(
+    device: &Device,
+    st: &DetileStatic,
+    cb: vk::CommandBuffer,
+    rewrites: bool,
+) -> Result<u64, String> {
+    st.combiner.submit(&QueueSubmitter { device, timeline: st.timeline.handle() }, Recorded { cb, rewrites })
+}
 /// The batched twin of `run_detile`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(

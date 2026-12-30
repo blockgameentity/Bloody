@@ -348,13 +348,36 @@ fn filter_sweep_ranges_splits_mixed_window_and_counts_subblock_skips() {
 fn mark_sweep_clean_sub_ttl_refreshes_half_aged_block() {
     let blocks = CleanBlocks::new();
     let t0 = 5_000u64;
+    let half_plus = CLEAN_TTL_SUBBLOCK_MS / 2 + 50;
     blocks.mark_sweep_clean_sub_ttl(0, 64, t0, CLEAN_TTL_SUBBLOCK_MS);
-    assert!(blocks.is_range_clean_sub(0, 64, t0 + 100));
+    assert!(blocks.is_range_clean_sub(0, 64, t0 + CLEAN_TTL_SUBBLOCK_MS / 2));
 
-    // At t0 + 150 (> 50% of 250 ms aged), marking sub-block 1 must start a fresh window
-    // instead of truncating sub-block 1 to t0 + 250.
-    blocks.mark_sweep_clean_sub_ttl(64, 128, t0 + 150, CLEAN_TTL_SUBBLOCK_MS);
-    assert!(blocks.is_range_clean_sub(64, 128, t0 + 350));
-    assert!(!blocks.is_range_clean_sub(0, 64, t0 + 350));
-    assert!(!blocks.is_range_clean_sub(64, 128, t0 + 150 + CLEAN_TTL_SUBBLOCK_MS));
+    // Past 50% aged, marking sub-block 1 must start a fresh window instead of
+    // truncating sub-block 1 to the old expiry.
+    blocks.mark_sweep_clean_sub_ttl(64, 128, t0 + half_plus, CLEAN_TTL_SUBBLOCK_MS);
+    let after_old_exp = t0 + CLEAN_TTL_SUBBLOCK_MS + 100;
+    assert!(blocks.is_range_clean_sub(64, 128, after_old_exp));
+    assert!(!blocks.is_range_clean_sub(0, 64, after_old_exp));
+    assert!(!blocks.is_range_clean_sub(64, 128, t0 + half_plus + CLEAN_TTL_SUBBLOCK_MS));
+}
+
+#[test]
+fn subblock_ttl_survives_full_342k_heap_sweep_wrap_and_invalidates_on_write() {
+    let _serial = crate::test_serial::lock();
+    clear_clean_blocks();
+    lows_v4::TEST_ON.with(|c| c.set(Some(true)));
+
+    // Model r200-w12-rt-warm: 341,783 live slots, 1,024-slot window, ~4.77 ms/sweep
+    // => full wrap ~1,612 ms. Previously 250 ms expired 6x before revisit => 0 skips.
+    let wrap_ms = 1_612u64;
+    let t0 = 10_000u64;
+    mark_sweep_ranges_clean(&[(0, 1024)], t0);
+    // Announced write in sub-block 2 (128..192) still invalidates immediately.
+    note_dirty_indices(140, 141);
+    let mut ranges = vec![(0, 1024)];
+    filter_sweep_ranges(&mut ranges, t0 + wrap_ms);
+    assert_eq!(ranges, vec![(128, 192)], "other 15 sub-blocks must be skipped after one wrap");
+
+    lows_v4::TEST_ON.with(|c| c.set(None));
+    clear_clean_blocks();
 }

@@ -27,10 +27,12 @@ const MAX_BLOCKS: usize = (1 << 21) / SKIP_BLOCK_SLOTS;
 /// Short safety TTL (ms) before a verified-clean block is re-swept to catch
 /// any unannounced guest descriptor writes (8x the 4 ms sweep interval).
 pub(super) const CLEAN_TTL_MS: u64 = 32;
-/// Extended sub-block clean TTL under `VICTORY_LOWS_V4=1` so verified-clean
-/// 64-slot sub-blocks survive between streaming bursts while still re-sweeping
-/// at least 4x per second.
-pub(super) const CLEAN_TTL_SUBBLOCK_MS: u64 = 250;
+/// Extended sub-block clean TTL under `VICTORY_LOWS_V4=1`: must exceed one
+/// round-robin sweep wrap of a live descriptor heap (~1.35-1.61 s for ~342k
+/// slots at 1,024 slots / 4 ms) so verified-clean 64-slot sub-blocks are
+/// actually skipped on the next wrap while announced writes still invalidate
+/// immediately via `note_dirty_addr`.
+pub(super) const CLEAN_TTL_SUBBLOCK_MS: u64 = 2_000;
 
 static REGISTER_COUNTERS: Once = Once::new();
 static PUBLISH_CHUNKS: AtomicU64 = AtomicU64::new(0);

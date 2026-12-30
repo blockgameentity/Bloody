@@ -238,6 +238,77 @@ pub(super) fn reserve(
     Some(Reservation { epoch: p.epoch, segment, buffer: p.buffer, offset, bda: p.bda + offset })
 }
 
+/// Oldest sealed timeline value holding the scratch ring's tail, if any.
+pub(super) fn oldest_sealed() -> Option<u64> {
+    POOL.lock().as_ref().and_then(|p| p.arena.ring.oldest_value())
+}
+
+/// Result of attempting a mandatory buffer-only scratch reservation.
+pub(super) enum BufferedResult {
+    Ready(Box<Buffered>),
+    Full,
+    TooBig,
+    Refused(String),
+}
+
+/// Buffer-only path that requires only `TRANSFER_DST` (no `STORAGE`,
+/// `MUTABLE_FORMAT`, `EXTENDED_USAGE`, or `BLOCK_TEXEL_VIEW_COMPATIBLE`).
+pub(super) fn try_buffered_forced(
+    device: &Device,
+    st: &DetileStatic,
+    image: &Image,
+    elem_bytes: u32,
+    is_block: bool,
+    dispatches: &[DetileDispatch],
+    done: impl FnOnce() -> u64,
+) -> BufferedResult {
+    let Some(pipes) = st.to_buffer.as_ref() else {
+        return BufferedResult::Refused("detile buffer pipelines unavailable".to_owned());
+    };
+    if !matches!(elem_bytes, 1 | 2 | 4 | 8 | 16) {
+        return BufferedResult::Refused(format!("unsupported buffer detile element size {elem_bytes}"));
+    }
+    let d = image.description();
+    if !d.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+        return BufferedResult::Refused("image lacks TRANSFER_DST usage".to_owned());
+    }
+    let target = plan::Target {
+        width: d.width,
+        height: d.height,
+        depth: d.depth,
+        mips: d.mips,
+        layers: d.array_layers(),
+        is_3d: d.is_3d(),
+        block: if is_block { 4 } else { 1 },
+        elem: elem_bytes,
+    };
+    let mut regions = SmallVec::new();
+    let Some(bytes) = plan::plan(target, dispatches, &mut regions) else {
+        return BufferedResult::Refused("detile dispatch outside image bounds".to_owned());
+    };
+    let raw = device.device().handle().as_raw();
+    if REFUSED.load(Relaxed) == raw {
+        return BufferedResult::Refused("detile scratch buffer refused on device".to_owned());
+    }
+    let before_full = FULL.load(Relaxed);
+    let before_big = TOO_BIG.load(Relaxed);
+    let Some(scratch) = reserve(device, bytes, done) else {
+        if TOO_BIG.load(Relaxed) > before_big {
+            return BufferedResult::TooBig;
+        }
+        if FULL.load(Relaxed) > before_full {
+            return BufferedResult::Full;
+        }
+        return BufferedResult::Refused("detile scratch buffer allocation failed".to_owned());
+    };
+    BufferedResult::Ready(Box::new(Buffered {
+        pipe: pipes.pipes[elem_bytes.trailing_zeros() as usize],
+        layout: pipes.layout,
+        regions,
+        scratch,
+    }))
+}
+
 /// One texture's way through the scratch buffer, made by [`try_buffered`].
 pub(super) struct Buffered {
     pub pipe: vk::Pipeline,
@@ -247,6 +318,13 @@ pub(super) struct Buffered {
 }
 
 impl Buffered {
+    /// Exact byte span reserved inside the scratch buffer for this job.
+    pub fn total_bytes(&self) -> u64 {
+        self.regions
+            .last()
+            .map_or(0, |r| r.offset + r.bytes())
+    }
+
     /// The submission that copies it signals `value`.
     pub fn submitted(self, value: u64) {
         TEXTURES.fetch_add(1, Relaxed);
@@ -280,8 +358,10 @@ pub(super) fn try_buffered(
     let target = plan::Target {
         width: d.width,
         height: d.height,
+        depth: d.depth,
         mips: d.mips,
         layers: d.array_layers(),
+        is_3d: d.is_3d(),
         block: if block_view_format(d.format).is_some() { 4 } else { 1 },
         elem,
     };

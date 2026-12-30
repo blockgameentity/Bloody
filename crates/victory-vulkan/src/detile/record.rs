@@ -185,6 +185,23 @@ fn push_of(d: &DetileDispatch, page_table_bda: Option<u64>) -> [u8; BUF_PUSH_BYT
     push
 }
 
+/// Builds one `VkBufferImageCopy` for `r` at scratch buffer offset `scratch_offset`.
+/// For 3D images, `r.layer` is `0` and `r.z_offset` populates `imageOffset.z`.
+pub(super) fn copy_for_region(scratch_offset: u64, r: &Region) -> vk::BufferImageCopy {
+    vk::BufferImageCopy::default()
+        .buffer_offset(scratch_offset + r.offset)
+        .buffer_row_length(r.row_texels)
+        .image_subresource(
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(r.mip)
+                .base_array_layer(r.layer)
+                .layer_count(1),
+        )
+        .image_offset(vk::Offset3D { x: 0, y: 0, z: r.z_offset as i32 })
+        .image_extent(vk::Extent3D { width: r.extent.0, height: r.extent.1, depth: 1 })
+}
+
 /// The dispatches and copies of one texture detiled through `scratch`, laid out as
 /// `regions` says (one per dispatch). Makes no Vulkan object.
 #[allow(clippy::too_many_arguments)]
@@ -204,19 +221,7 @@ pub(super) fn prepare_buffered(
         push[PUSH_BYTES..PUSH_BYTES + 8].copy_from_slice(&(scratch.bda + r.offset).to_ne_bytes());
         push[PUSH_BYTES + 8..].copy_from_slice(&r.row_bytes.to_ne_bytes());
         out.push(Dispatch { set: vk::DescriptorSet::null(), push, x: r.groups.0, y: r.groups.1 });
-        copies.push(
-            vk::BufferImageCopy::default()
-                .buffer_offset(scratch.offset + r.offset)
-                .buffer_row_length(r.row_texels)
-                .image_subresource(
-                    vk::ImageSubresourceLayers::default()
-                        .aspect_mask(vk::ImageAspectFlags::COLOR)
-                        .mip_level(r.mip)
-                        .base_array_layer(r.layer)
-                        .layer_count(1),
-                )
-                .image_extent(vk::Extent3D { width: r.extent.0, height: r.extent.1, depth: 1 }),
-        );
+        copies.push(copy_for_region(scratch.offset, r));
     }
     Job {
         image: image.handle(),
@@ -410,6 +415,73 @@ pub(super) fn barrier_in(
     }
 }
 
+/// Scoped `VkBufferMemoryBarrier2` between the compute dispatches writing the
+/// scratch buffer range and `vkCmdCopyBufferToImage` reading it.
+pub(super) fn scratch_buffer_barrier(
+    buffer: vk::Buffer,
+    offset: u64,
+    size: u64,
+) -> vk::BufferMemoryBarrier2<'static> {
+    vk::BufferMemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .buffer(buffer)
+        .offset(offset)
+        .size(size)
+}
+
+/// Records a single buffer-only detile job using a range-scoped
+/// `VkBufferMemoryBarrier2` before `vkCmdCopyBufferToImage`.
+pub(super) fn record_buffer_job(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    job: &Job,
+    dispatches: &[Dispatch],
+    copies: &[vk::BufferImageCopy],
+    scratch_offset: u64,
+    scratch_bytes: u64,
+) -> Result<(), String> {
+    let begin =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    // SAFETY: `cb` is freshly reset or allocated and exclusively owned here.
+    unsafe { dev.begin_command_buffer(cb, &begin) }
+        .map_err(|e| format!("vkBeginCommandBuffer (detile buffered): {e}"))?;
+
+    let into = barriers_in(std::slice::from_ref(job));
+    let dep_in = vk::DependencyInfo::default().image_memory_barriers(&into);
+    // SAFETY: `cb` is recording; `job.image` is live until submission completes.
+    unsafe {
+        dev.cmd_pipeline_barrier2(cb, &dep_in);
+        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, job.pipe);
+        for d in &dispatches[job.dispatches.clone()] {
+            dev.cmd_push_constants(cb, job.layout, vk::ShaderStageFlags::COMPUTE, 0, &d.push);
+            dev.cmd_dispatch(cb, d.x, d.y, 1);
+        }
+    }
+    let buf_barrier = [scratch_buffer_barrier(job.scratch, scratch_offset, scratch_bytes)];
+    let dep_buf = vk::DependencyInfo::default().buffer_memory_barriers(&buf_barrier);
+    let out = barriers_out(std::slice::from_ref(job));
+    let dep_out = vk::DependencyInfo::default().image_memory_barriers(&out);
+    // SAFETY: scratch range stays reserved until the submission's timeline value passes.
+    unsafe {
+        dev.cmd_pipeline_barrier2(cb, &dep_buf);
+        dev.cmd_copy_buffer_to_image(
+            cb,
+            job.scratch,
+            job.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &copies[job.copies.clone()],
+        );
+        dev.cmd_pipeline_barrier2(cb, &dep_out);
+        dev.end_command_buffer(cb)
+    }
+    .map_err(|e| format!("vkEndCommandBuffer (detile buffered): {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,5 +560,38 @@ mod tests {
             job(4, 7, false),
         ];
         assert_eq!(by_pipeline(&jobs).as_slice(), [1, 3, 0, 2]);
+    }
+
+    #[test]
+    fn copy_for_region_and_buffer_barrier_preserve_vuid_fields() {
+        let r_3d = Region {
+            offset: 64,
+            row_bytes: 128,
+            row_texels: 32,
+            rows: 16,
+            mip: 1,
+            layer: 0,
+            z_offset: 3,
+            extent: (32, 16),
+            groups: (4, 2),
+        };
+        let c = copy_for_region(256, &r_3d);
+        assert_eq!(c.buffer_offset, 320);
+        assert_eq!(c.buffer_row_length, 32);
+        assert_eq!(c.image_subresource.mip_level, 1);
+        assert_eq!(c.image_subresource.base_array_layer, 0);
+        assert_eq!(c.image_subresource.layer_count, 1);
+        assert_eq!((c.image_offset.x, c.image_offset.y, c.image_offset.z), (0, 0, 3));
+        assert_eq!((c.image_extent.width, c.image_extent.height, c.image_extent.depth), (32, 16, 1));
+
+        let b = scratch_buffer_barrier(vk::Buffer::from_raw(42), 256, 2048);
+        assert_eq!(b.buffer, vk::Buffer::from_raw(42));
+        assert_eq!((b.offset, b.size), (256, 2048));
+        assert_eq!(b.src_stage_mask, vk::PipelineStageFlags2::COMPUTE_SHADER);
+        assert_eq!(b.src_access_mask, vk::AccessFlags2::SHADER_STORAGE_WRITE);
+        assert_eq!(b.dst_stage_mask, vk::PipelineStageFlags2::COPY);
+        assert_eq!(b.dst_access_mask, vk::AccessFlags2::TRANSFER_READ);
+        assert_eq!(b.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        assert_eq!(b.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
     }
 }

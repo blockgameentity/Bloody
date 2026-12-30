@@ -13,6 +13,7 @@
 //! a `BLOCK_TEXEL_VIEW_COMPATIBLE | MUTABLE_FORMAT | EXTENDED_USAGE` image.
 
 mod batch;
+mod buffered;
 mod buffers;
 mod combine;
 mod fast;
@@ -168,6 +169,7 @@ pub fn batch_stats() -> (u64, u64, u64) {
 }
 
 pub use batch::{abort_batch, begin_batch, end_batch, flush_batch, in_batch};
+pub use buffered::run_detile_buffered;
 pub use combine::ProducerGuard;
 pub use tables::upload_pattern_table;
 
