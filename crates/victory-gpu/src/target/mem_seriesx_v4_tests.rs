@@ -68,6 +68,9 @@ fn counter_fields_export_complete_mem_seriesx_v4_schema() {
         "mem_seriesx_v4.sweeps",
         "mem_seriesx_v4.skipped_busy",
         "mem_seriesx_v4.allocator_purges",
+        "mem_seriesx_v4.glibc_trim_calls",
+        "mem_seriesx_v4.glibc_trim_freed",
+        "mem_seriesx_v4.target_map_shrinks",
         "mem_seriesx_v4.purge_epoch",
         "mem_seriesx_v4.worker_purges",
         "mem_seriesx_v4.boot_phase_purges",
@@ -122,4 +125,14 @@ fn epoch_triggered_worker_purge_fires_once_per_epoch_and_tracks_dead_caches() {
     note_dead_cache_dropped(0);
     note_dead_cache_dropped(743);
     assert_eq!(DEAD_CACHES_DROPPED.load(Relaxed), dead_before + 743);
+}
+
+#[test]
+fn glibc_trim_helper_tracks_calls_on_linux_gnu() {
+    let calls_before = GLIBC_TRIM_CALLS.load(Relaxed);
+    let _ = trim_glibc_pages();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    assert!(GLIBC_TRIM_CALLS.load(Relaxed) > calls_before || !glibc_trim_allowed());
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    assert_eq!(GLIBC_TRIM_CALLS.load(Relaxed), calls_before);
 }

@@ -11,13 +11,41 @@ use rustc_hash::{FxHashMap, FxHashSet};
 /// Keeps small BRDF LUTs, SH probes, and exposure buffers pinned forever.
 pub(super) const MIN_RT_BYTES: u64 = 1 << 20;
 /// Grace period after world entry before pre-world transient RTs may be evicted.
-pub(super) const PRE_WORLD_GRACE_FRAMES: u64 = 600;
-pub(super) const PRE_WORLD_GRACE_MS: u64 = 10_000;
+pub(super) const PRE_WORLD_GRACE_FRAMES: u64 = 300;
+pub(super) const PRE_WORLD_GRACE_MS: u64 = 5_000;
 /// Steady-state idle horizon before an in-world cold transient RT may be evicted.
-pub(super) const STEADY_COLD_FRAMES: u64 = 1800;
-pub(super) const STEADY_COLD_MS: u64 = 30_000;
+pub(super) const STEADY_COLD_FRAMES: u64 = 900;
+pub(super) const STEADY_COLD_MS: u64 = 15_000;
 /// Hard cap on tracked reuse ledger entries so host tracking stays tiny.
 pub(super) const MAX_LEDGER_ENTRIES: usize = 4096;
+
+/// Parses `VICTORY_RT_REUSE_EVICT_WRITTEN` (default ON under `VICTORY_MEM_BUDGET_V2=1`;
+/// `0|off|false` restores legacy `made::copied::must_stay` blocking of GPU-written RTs).
+#[inline]
+pub(super) fn parse_evict_written(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+/// Whether cold GPU-written RTs may be reclaimed past the idle grace horizon
+/// (while read-only `is_copied` textures remain unconditionally protected).
+#[inline]
+pub(super) fn evict_written_enabled() -> bool {
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = parse_evict_written(
+                std::env::var("VICTORY_RT_REUSE_EVICT_WRITTEN").ok().as_deref(),
+            );
+            STATE.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
 
 /// Parses `VICTORY_RT_RETIRE_FIX` (`1|on|true`, trimmed ASCII case-insensitive).
 /// Also activates automatically when `VICTORY_MEM_SLIM_V3=1` is enabled.

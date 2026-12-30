@@ -48,6 +48,9 @@ static PROVIDER_REGISTERED: AtomicBool = AtomicBool::new(false);
 static SWEEPS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED_BUSY: AtomicU64 = AtomicU64::new(0);
 static ALLOCATOR_PURGES: AtomicU64 = AtomicU64::new(0);
+static GLIBC_TRIM_CALLS: AtomicU64 = AtomicU64::new(0);
+static GLIBC_TRIM_FREED: AtomicU64 = AtomicU64::new(0);
+static TARGET_MAP_SHRINKS: AtomicU64 = AtomicU64::new(0);
 static PURGE_EPOCH: AtomicU64 = AtomicU64::new(0);
 static WORKER_PURGES: AtomicU64 = AtomicU64::new(0);
 static BOOT_PHASE_PURGES: AtomicU64 = AtomicU64::new(0);
@@ -119,6 +122,54 @@ pub(crate) fn purge_worker_exit() {
     WORKER_PURGES.fetch_add(1, Relaxed);
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn glibc_trim_allowed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_MALLOC_TRIM").is_some_and(|v| v == "0"))
+}
+
+/// Calls glibc `malloc_trim(0)` directly on Linux/GNU to return freed arena and
+/// driver heap pages to the OS, recording call and release telemetry.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn trim_glibc_pages() -> bool {
+    if !glibc_trim_allowed() {
+        return false;
+    }
+    // SAFETY: glibc `malloc_trim(0)` is thread-safe (takes arena locks internally)
+    // and returns non-zero when it released free pages back to the OS.
+    let released = unsafe { libc::malloc_trim(0) };
+    GLIBC_TRIM_CALLS.fetch_add(1, Relaxed);
+    if released != 0 {
+        GLIBC_TRIM_FREED.fetch_add(1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn trim_glibc_pages() -> bool {
+    false
+}
+
+/// Purges both glibc arenas (`malloc_trim(0)` with telemetry) and the calling
+/// thread's mimalloc heap without running `malloc_trim(0)` twice on Linux/GNU.
+fn purge_allocators() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let glibc_freed = {
+        let freed = trim_glibc_pages();
+        victory_core::arena::trim_thread_soon();
+        freed
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let glibc_freed = {
+        victory_core::arena::trim();
+        false
+    };
+    ALLOCATOR_PURGES.fetch_add(1, Relaxed);
+    glibc_freed
+}
+
 /// Runs one coordinator heap trim after a boot phase drops its dead staging buffers
 /// (`warm_book`, `store_prefetch`, `boot_fast_v3::prime_candidates_v3`).
 pub(crate) fn purge_after_boot_phase(phase: &'static str) {
@@ -127,10 +178,13 @@ pub(crate) fn purge_after_boot_phase(phase: &'static str) {
     }
     apply_mimalloc_tuning_once();
     PURGE_EPOCH.fetch_add(1, Relaxed);
-    victory_core::arena::trim();
+    let glibc_freed = purge_allocators();
     BOOT_PHASE_PURGES.fetch_add(1, Relaxed);
-    ALLOCATOR_PURGES.fetch_add(1, Relaxed);
-    tracing::debug!(phase, "VICTORY_MEM_SERIESX_V4: purged coordinator heap after boot phase");
+    tracing::debug!(
+        phase,
+        glibc_freed,
+        "VICTORY_MEM_SERIESX_V4: purged coordinator heap after boot phase"
+    );
 }
 
 /// Records a dead boot-time Rust cache that was cleared/dropped (`REFUSED_KEYS`, etc.).
@@ -159,10 +213,14 @@ const MI_OPT_ABANDONED_RECLAIM_ON_FREE: std::ffi::c_int = 26;
 #[cfg(target_os = "linux")]
 const MI_OPT_ALLOW_THP: std::ffi::c_int = 37;
 
-/// Attempts to apply aggressive zero-retention mimalloc v2 options once via
-/// `dlsym(RTLD_DEFAULT, ...)`. Gracefully no-ops when mimalloc symbols are not
-/// dynamically exported (statically hidden binary or unit tests).
+/// Marks mimalloc as tuned if `victory_core::heap_sample` already applied
+/// static options (`start_from_env()`), otherwise falls back to
+/// `dlsym(RTLD_DEFAULT, ...)` for dynamically exported builds.
 pub(crate) fn apply_mimalloc_tuning_once() {
+    if victory_core::heap_sample::seriesx_v4_mimalloc_tuned() {
+        MIMALLOC_TUNED.store(1, Relaxed);
+        return;
+    }
     static DONE: Once = Once::new();
     DONE.call_once(|| {
         #[cfg(target_os = "linux")]
@@ -284,8 +342,10 @@ pub(super) fn sweep() {
         MAPPED_SKIPPED_BUSY.fetch_add(mapped.skipped_busy, Relaxed);
     }
 
-    victory_core::arena::trim();
-    ALLOCATOR_PURGES.fetch_add(1, Relaxed);
+    crate::target::residency::shrink_maps();
+    TARGET_MAP_SHRINKS.fetch_add(1, Relaxed);
+
+    let glibc_freed = purge_allocators();
     SWEEPS.fetch_add(1, Relaxed);
 
     let after_kb = crate::host_os::own_pss_mib().map(|m| m << 10);
@@ -305,6 +365,7 @@ pub(super) fn sweep() {
         || mapped.idle_freed > 0
         || mapped.slack_bytes > 0
         || mapped.maps_shrunk > 0
+        || glibc_freed
         || reclaimed_kb > 0
     {
         tracing::info!(
@@ -314,6 +375,7 @@ pub(super) fn sweep() {
             idle_kib = mapped.idle_bytes >> 10,
             slack_kib = mapped.slack_bytes >> 10,
             maps_shrunk = mapped.maps_shrunk,
+            glibc_freed,
             pss_reclaimed_mib = reclaimed_kb >> 10,
             "VICTORY_MEM_SERIESX_V4: background host reclaim sweep completed"
         );
@@ -375,6 +437,9 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
         ("sweeps", SWEEPS.load(Relaxed)),
         ("skipped_busy", SKIPPED_BUSY.load(Relaxed)),
         ("allocator_purges", ALLOCATOR_PURGES.load(Relaxed)),
+        ("glibc_trim_calls", GLIBC_TRIM_CALLS.load(Relaxed)),
+        ("glibc_trim_freed", GLIBC_TRIM_FREED.load(Relaxed)),
+        ("target_map_shrinks", TARGET_MAP_SHRINKS.load(Relaxed)),
         ("purge_epoch", PURGE_EPOCH.load(Relaxed)),
         ("worker_purges", WORKER_PURGES.load(Relaxed)),
         ("boot_phase_purges", BOOT_PHASE_PURGES.load(Relaxed)),

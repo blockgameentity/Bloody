@@ -311,9 +311,11 @@ fn counters_report_expected_rt_reuse_names() {
     for name in [
         "rt_reuse.enabled",
         "rt_reuse.retire_fix_enabled",
+        "rt_reuse.evict_written_enabled",
         "rt_reuse.sweeps",
         "rt_reuse.evicted_pre_world",
         "rt_reuse.evicted_cold_steady",
+        "rt_reuse.evicted_gpu_written",
         "rt_reuse.freed_bytes",
         "rt_reuse.retired_bytes",
         "rt_reuse.fence_completed_bytes",
@@ -342,5 +344,15 @@ fn counters_report_expected_rt_reuse_names() {
         "mem_budget_v2.vram_ledger_over_6gib_bytes",
     ] {
         assert!(out.iter().any(|(k, _)| k == name), "missing counter {name}");
+    }
+}
+
+#[test]
+fn evict_written_switch_defaults_on_and_allows_legacy_opt_out() {
+    for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("auto")] {
+        assert!(parse_evict_written(on), "{on:?}");
+    }
+    for off in [Some("0"), Some(" 0 "), Some("off"), Some("OFF"), Some("false"), Some(" False ")] {
+        assert!(!parse_evict_written(off), "{off:?}");
     }
 }

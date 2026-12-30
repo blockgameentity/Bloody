@@ -183,6 +183,7 @@ static LAST_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
 static SWEEPS: AtomicU64 = AtomicU64::new(0);
 static EVICTED_PRE_WORLD: AtomicU64 = AtomicU64::new(0);
 static EVICTED_COLD_STEADY: AtomicU64 = AtomicU64::new(0);
+static EVICTED_GPU_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static FREED_BYTES: AtomicU64 = AtomicU64::new(0);
 static RECREATED_PINNED: AtomicU64 = AtomicU64::new(0);
 static PENDING_FENCE: AtomicU64 = AtomicU64::new(0);
@@ -251,9 +252,11 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     let (ledger_total, ledger_images, ledger_over_6g) = vram_ledger_snapshot();
     out.push(("rt_reuse.enabled".into(), u64::from(crate::pipeline::cold_evict::mem_budget_v2())));
     out.push(("rt_reuse.retire_fix_enabled".into(), u64::from(retire_fix_enabled())));
+    out.push(("rt_reuse.evict_written_enabled".into(), u64::from(evict_written_enabled())));
     out.push(("rt_reuse.sweeps".into(), SWEEPS.load(Relaxed)));
     out.push(("rt_reuse.evicted_pre_world".into(), EVICTED_PRE_WORLD.load(Relaxed)));
     out.push(("rt_reuse.evicted_cold_steady".into(), EVICTED_COLD_STEADY.load(Relaxed)));
+    out.push(("rt_reuse.evicted_gpu_written".into(), EVICTED_GPU_WRITTEN.load(Relaxed)));
     out.push(("rt_reuse.freed_bytes".into(), retired));
     out.push(("rt_reuse.retired_bytes".into(), retired));
     out.push(("rt_reuse.fence_completed_bytes".into(), completed_bytes));
@@ -348,8 +351,23 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
         advance_ledger_fences(ledger, done_gfx, done_compute);
         sync_pending_counters(ledger);
 
-        for (key, raw, tracked_refs, last_used_frame, shape, is_2d, array_layers, mip_levels, has_uav_twin) in snapshot {
+        let evict_written = evict_written_enabled();
+        for (key, raw, tracked_refs, raw_last_used, shape, is_2d, array_layers, mip_levels, has_uav_twin) in snapshot {
+            // Take the latest of render/SRV bind frame and storage/UAV bind frame
+            // so a recently UAV-written RT is never misclassified as cold.
+            let last_storage = crate::hazard::last_storage_frame(key).unwrap_or(0);
+            let last_used_frame = raw_last_used.max(last_storage);
             let idle_ms = ledger.idle_elapsed_ms(key, last_used_frame, now_ms);
+            // `made::copied::must_stay` ORs `hazard::gpu_written(key)` in front of
+            // `is_copied(key)`. `is_copied` is only set for read-only (`!writable`)
+            // textures, so blocking `must_stay` unconditionally starved all 1,066
+            // GPU-written RTs in W12 (`rt_reuse.evicted_* = 0`).
+            let must_stay = super::super::made::copied::must_stay(key);
+            let copied_must_stay = if evict_written {
+                must_stay && !crate::hazard::gpu_written(key)
+            } else {
+                must_stay
+            };
             let probe = RtProbe {
                 key,
                 shape,
@@ -358,7 +376,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
                 gpu_writable: DESCRIPTIONS.get(key).is_some_and(|d| d.gpu_writable()),
                 is_mapped: super::super::mapped::is_mapped(key),
                 is_quiet: super::super::prep::quiet(key),
-                copied_must_stay: super::super::made::copied::must_stay(key),
+                copied_must_stay,
                 has_uav_twin,
                 shared_image: tracked_refs > 1 || raw_refs.get(&raw).is_some_and(|&n| n > 1),
                 is_2d,
@@ -396,17 +414,26 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
         return (0, 0);
     }
 
+    let evict_written = evict_written_enabled();
     let mut retired = 0u64;
     let mut freed = 0u64;
     let mut retired_records = Vec::with_capacity(victims.len());
     for (v, reason) in victims {
+        let was_gpu_written = crate::hazard::gpu_written(v.key);
+        let must_stay = super::super::made::copied::must_stay(v.key);
+        let copied_blocked = if evict_written {
+            must_stay && !was_gpu_written
+        } else {
+            must_stay
+        };
+        let last_storage = crate::hazard::last_storage_frame(v.key).unwrap_or(0);
         let still_ok = !UPLOADED.contains(v.key)
             && !super::super::mapped::is_mapped(v.key)
             && super::super::prep::quiet(v.key)
-            && !super::super::made::copied::must_stay(v.key)
+            && !copied_blocked
             && TARGETS
                 .with_ref(v.key, |t| {
-                    t.last_used_frame.load(Relaxed) == v.last_used_frame
+                    t.last_used_frame.load(Relaxed).max(last_storage) == v.last_used_frame
                         && Arc::strong_count(&t._tracked) == 1
                         && t.depth_uav_twin.is_none()
                         && t.stencil_uav_twin.is_none()
@@ -417,6 +444,9 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
             continue;
         }
         super::super::made::retire(v.key);
+        if was_gpu_written {
+            EVICTED_GPU_WRITTEN.fetch_add(1, Relaxed);
+        }
         let (due_gfx, due_compute, gate) = if retire_fix_enabled() {
             crate::remap::retire_due_with_gate()
         } else {
