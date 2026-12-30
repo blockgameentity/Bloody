@@ -747,24 +747,22 @@ pub(in crate::list) unsafe fn scan_table_record_raw_skip(
                 } else if (entry & RENEW_FRAME_REFRESH) != 0 {
                     table.set_hot_frame(slot, ctx.params.cur_frame);
                     if shared_on && let Some((h, c)) = table.get_hot_cold(slot) {
-                        let key = [h.key as u32, (h.key >> 32) as u32];
-                        let epochs = [h.epoch0, h.epoch1];
-                        if super::super::table_shared::coalesce_v6::should_put_shared(
-                            key, ctx.params.cur_frame, h.frees, epochs, h.size, c.full, h.dev,
-                        ) {
-                            if !v5 || !super::shared::matches_current(key, ctx.params.cur_frame, h.frees, epochs, h.dev, h.size, c.full) {
+                        use super::super::table_shared::coalesce_v6 as v6;
+                        let (key, epochs, fr) = ([h.key as u32, (h.key >> 32) as u32], [h.epoch0, h.epoch1], ctx.params.cur_frame);
+                        if v6::should_put_shared(key, fr, h.frees, epochs, h.size, c.full, h.dev) {
+                            if !v5 || !super::shared::matches_current(key, fr, h.frees, epochs, h.dev, h.size, c.full) {
                                 super::shared::put(&decode(h, c));
+                                v6::note_shared_sent(key, fr, h.frees, epochs, h.size, c.full, h.dev);
+                            } else {
+                                v6::note_shared_known(key, fr, h.frees, epochs, h.size, c.full, h.dev);
                             }
-                            super::super::table_shared::coalesce_v6::note_shared_sent(
-                                key, ctx.params.cur_frame, h.frees, epochs, h.size, c.full, h.dev,
-                            );
                         }
                     }
                 } else if (entry & RENEW_FRAME_SHARED) != 0 {
                     table.set_hot_frame(slot, ctx.params.cur_frame);
                     if shared_on && let Some((h, c)) = table.get_hot_cold(slot) {
                         let key = [h.key as u32, (h.key >> 32) as u32];
-                        super::super::table_shared::coalesce_v6::note_shared_sent(
+                        super::super::table_shared::coalesce_v6::note_shared_known(
                             key, ctx.params.cur_frame, h.frees, [h.epoch0, h.epoch1], h.size, c.full, h.dev,
                         );
                     }

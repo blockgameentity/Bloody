@@ -369,26 +369,36 @@ fn non_hooked_wide_tables_hit_v6_coalesce_touch_and_invalidate() {
     table_store::put_with_fill(t1, make_entry(t1, 10), 0);
 
     let before = counters_snapshot();
-    // 1st bind hits `maps` and populates both `wide` and V6.
+    // 1st bind hits `maps` and populates both `wide` and V6's standby victim cache.
     assert!(matches!(table_shared::lookup(t0, 10), table_shared::Lookup::Done));
     assert!(matches!(table_shared::lookup(t1, 10), table_shared::Lookup::Done));
-    // 2nd & 3rd binds hit V6 directly (`frame_table_hit`).
+    // While resident in `wide`, V6 yields `Miss` so `wide_hit` is never suppressed.
+    assert_eq!(table_hit_any(t0, None, 10), TableHit::Miss);
+    assert_eq!(table_hit_any(t1, None, 10), TableHit::Miss);
     assert!(matches!(table_shared::lookup(t0, 10), table_shared::Lookup::Done));
     assert!(matches!(table_shared::lookup(t0, 10), table_shared::Lookup::Done));
     assert!(matches!(table_shared::lookup(t1, 10), table_shared::Lookup::Done));
     let mid = counters_snapshot();
     assert!(mid[1] >= before[1] + 2, "expected non-hooked frame_table_put >= 2, got {}", mid[1] - before[1]);
-    assert!(mid[0] >= before[0] + 3, "expected non-hooked frame_table_hit >= 3, got {}", mid[0] - before[0]);
+    assert_eq!(mid[0], before[0], "wide-resident tables must hit wide, not V6");
 
-    // Advance frame: V6 misses -> `wide::unmoved` runs `touch_coalesced` and re-populates V6.
+    // Advance frame: V6 yields -> `wide::unmoved` runs `touch_coalesced`.
     // Unregistered test keys make `target::touch` return `false`, so they must miss and NOT be cached.
     assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Done));
     assert!(matches!(table_shared::lookup(t1, 11), table_shared::Lookup::Done));
     let after_f = counters_snapshot();
     assert!(after_f[5] >= mid[5] + 20, "expected touch_miss >= 20 from wide::unmoved");
     assert_eq!(after_f[4], mid[4], "missing target must not be cached as touch_hit");
+
+    // Evict t0 from `wide_tags` shadow (simulating 3-way set overflow) so V6 victim cache serves it.
+    TLS.with(|c| {
+        if let Some(st) = c.borrow_mut().as_deref_mut() {
+            let ws = tables::wide_set(t0);
+            st.wide_tags[ws] = 0;
+            st.wide_tags[ws + 1] = 0;
+        }
+    });
     assert!(matches!(table_hit_any(t0, None, 11), TableHit::Hit));
-    assert!(matches!(table_hit_any(t1, None, 11), TableHit::Hit));
 
     // Byte mutation returns `StaleHash` and invalidates lookup.
     mem[5][2] ^= 0x10;
@@ -396,9 +406,8 @@ fn non_hooked_wide_tables_hit_v6_coalesce_touch_and_invalidate() {
     assert_eq!(table_hit_any(t0, None, 11), TableHit::StaleHash { len: 16, hash: stale_hash });
     table_store::put_with_fill(t0, make_entry(t0, 11), 0);
     assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Done));
-    assert!(matches!(table_hit_any(t0, None, 11), TableHit::Hit));
 
-    // Meaning bump + texture retire invalidate V6 cleanly.
+    // Meaning bump + texture retire invalidate both `wide` and V6 cleanly.
     table_cache::bump_meaning_range(t0, t0 + 32);
     assert_eq!(table_hit_any(t0, None, 11), TableHit::Miss);
     assert!(matches!(table_shared::lookup(t0, 11), table_shared::Lookup::Stamp(_)));

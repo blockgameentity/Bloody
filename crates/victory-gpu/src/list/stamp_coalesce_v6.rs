@@ -64,7 +64,7 @@ const C_SHARED_SENT: usize = 7;
 const C_LATE_COALESCED: usize = 8;
 const C_RECENT_FAST_PUT: usize = 9;
 
-const COUNT_FLUSH_AT: u32 = 16;
+const COUNT_FLUSH_AT: u32 = 64;
 
 const COUNT_NAMES: [&str; N_COUNTS] = [
     "frame_table_hit",
@@ -216,6 +216,7 @@ impl SharedSent {
 
 /// All V6 per-thread state in one lazy heap box (8 bytes in `PT_TLS` when unused or V6=0).
 struct TlsState {
+    wide_tags: [u64; tables::WIDE_TAGS_LEN],
     table_tags: [u64; tables::TABLE_LEN],
     tables: [tables::TableEntry; tables::TABLE_LEN],
     touched: [TouchEntry; TOUCH_ENTRIES],
@@ -227,6 +228,7 @@ struct TlsState {
 impl TlsState {
     fn new() -> Box<Self> {
         Box::new(Self {
+            wide_tags: [0; tables::WIDE_TAGS_LEN],
             table_tags: [0; tables::TABLE_LEN],
             tables: [tables::TableEntry::EMPTY; tables::TABLE_LEN],
             touched: [TouchEntry::EMPTY; TOUCH_ENTRIES],
@@ -242,6 +244,7 @@ impl TlsState {
         {
             let cur = TEST_CLEAR_EPOCH.load(Relaxed);
             if self.clear_epoch != cur {
+                self.wide_tags = [0; tables::WIDE_TAGS_LEN];
                 self.table_tags = [0; tables::TABLE_LEN];
                 self.tables = [tables::TableEntry::EMPTY; tables::TABLE_LEN];
                 self.touched = [TouchEntry::EMPTY; TOUCH_ENTRIES];
@@ -455,10 +458,32 @@ pub(in crate::list) fn should_put_shared(
     true
 }
 
-/// Records that `(words, now, frees, epochs, size, full, dev)` is now confirmed in `stamp_memo_shared`.
+/// Records that `(words, now, frees, epochs, size, full, dev)` was actually published via
+/// `stamp_memo_shared::put` on this thread.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::list) fn note_shared_sent(
+    words: [u32; 2],
+    now: u64,
+    frees: u32,
+    epochs: [u32; 2],
+    size: u32,
+    full: u32,
+    dev: u64,
+) {
+    if !enabled() {
+        return;
+    }
+    note_shared_known(words, now, frees, epochs, size, full, dev);
+    count_add(C_SHARED_SENT, 1);
+}
+
+/// Records that `(words, now, frees, epochs, size, full, dev)` is already confirmed in
+/// `stamp_memo_shared` (e.g. `matches_current == true` or `RENEW_FRAME_SHARED`) without
+/// incrementing `shared_put_sent`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::list) fn note_shared_known(
     words: [u32; 2],
     now: u64,
     frees: u32,
@@ -478,7 +503,6 @@ pub(in crate::list) fn note_shared_sent(
         state.sync_clear();
         state.shared_sent[idx] = sent;
     });
-    count_add(C_SHARED_SENT, 1);
 }
 
 /// Clears all V6 caches across threads (tests).
@@ -493,6 +517,7 @@ pub(in crate::list) fn clear_all() {
 pub(in crate::list) fn clear_here() {
     TLS.with(|cell| {
         if let Some(state) = cell.borrow_mut().as_deref_mut() {
+            state.wide_tags = [0; tables::WIDE_TAGS_LEN];
             state.table_tags = [0; tables::TABLE_LEN];
             state.tables = [tables::TableEntry::EMPTY; tables::TABLE_LEN];
             state.touched = [TouchEntry::EMPTY; TOUCH_ENTRIES];

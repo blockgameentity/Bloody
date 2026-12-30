@@ -21,10 +21,22 @@ pub(super) const TABLE_SETS: usize = 256;
 pub(super) const TABLE_WAYS: usize = 2;
 pub(super) const TABLE_LEN: usize = TABLE_SETS * TABLE_WAYS;
 
+/// Shadow of `table_shared_wide`'s 128-set x 2-way LRU tag array so non-hooked (`fill_gen == 0`)
+/// tables resident in `wide` are served by `wide::try_hit_probe` (preserving `wide_hit`), while
+/// tables evicted from `wide` are served strictly additively from V6's victim cache.
+pub(super) const WIDE_SETS: usize = 128;
+pub(super) const WIDE_WAYS: usize = 2;
+pub(super) const WIDE_TAGS_LEN: usize = WIDE_SETS * WIDE_WAYS;
+
 const FLAG_READABLE: u8 = 1;
-const FLAG_VOLATILE: u8 = 2;
 
 pub(super) type Gens = (u64, u64, u64, u64);
+
+#[inline]
+pub(super) fn wide_set(table: u64) -> usize {
+    let h = (table >> 5).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h >> 57) as usize * WIDE_WAYS
+}
 
 /// Outcome of probing the V6 frame-local table-hit cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,32 +130,23 @@ fn evict_entry(table: u64, set: usize) {
 /// Hooked-only non-volatile convenience check (keeps `stamp_late::ensure` conservative).
 #[inline]
 pub(in crate::list) fn table_hit(table: u64, fg: u64, frame: u64) -> bool {
-    if fg == 0 || !enabled() || table < 0x10000 {
-        return false;
-    }
-    let set = table_set(table);
-    let is_volatile = TLS.with(|cell| {
-        let guard = cell.borrow();
-        let Some(state) = guard.as_deref() else {
-            return false;
-        };
-        (state.table_tags[set] == table && (state.tables[set].flags & FLAG_VOLATILE) != 0)
-            || (state.table_tags[set + 1] == table && (state.tables[set + 1].flags & FLAG_VOLATILE) != 0)
-    });
-    !is_volatile && matches!(table_hit_any(table, Some(fg), frame), TableHit::Hit)
+    fg != 0 && matches!(table_hit_any(table, Some(fg), frame), TableHit::Hit)
 }
 
 /// Probes the V6 frame-local table-hit cache for either a hooked (`fg = Some(fg)`) or
 /// non-hooked (`fg = None`) table.
 ///
-/// Soundness:
-/// - Volatile entries (`FLAG_VOLATILE`) are admitted ONLY for same-frame hits (`e.frame == frame`),
-///   matching `table_shared::validate` and `table_shared_wide::unmoved` verbatim: on `frame + 1`
-///   they miss and fall through to the full frame check / restamp.
-/// - Every hit verifies `frame`, `meaning_gen`, and `keys_gen`.
+/// Soundness & additive hit rules:
+/// - Volatile entries are never admitted (avoiding cross-frame zombie misses in front of `wide`).
+/// - Non-hooked tables (`fg = None`) that are resident in `table_shared_wide`'s 128x2 shadow
+///   return `Miss` immediately so `wide::try_hit_probe` serves them and preserves `wide_hit`;
+///   non-hooked tables *evicted* from `wide` are served directly from V6 (`frame_table_hit`),
+///   making `frame_table_hit + wide_hit` strictly additive.
+/// - Every hit verifies `frame`, `meaning_gen`, and `keys_gen`; stale entries are evicted
+///   immediately instead of lingering as dead probes.
 /// - Hooked entries (`e.fill_gen != 0`) additionally verify `fg == Some(e.fill_gen)` and
 ///   `write_gen_for(table, len * 32) == e.write_gen`.
-/// - Non-hooked entries (`e.fill_gen == 0`) additionally verify `fg.is_none()`,
+/// - Non-hooked victim entries (`e.fill_gen == 0`) additionally verify `fg.is_none()`,
 ///   `readable_gens_quiescent()` (else `max_slots_at(table) == max`), and
 ///   `content_hash(table, len) == e.hash`.
 #[inline]
@@ -152,10 +155,22 @@ pub(in crate::list) fn table_hit_any(table: u64, fg: Option<u64>, frame: u64) ->
         return TableHit::Miss;
     }
     let set = table_set(table);
+    let wset = if fg.is_none() { wide_set(table) } else { 0 };
     let candidate = TLS.with(|cell| {
         let mut guard = cell.borrow_mut();
         let state = guard.as_deref_mut()?;
         state.sync_clear();
+        // Keep `wide`'s resident working set going straight to `wide::try_hit_probe`.
+        if fg.is_none() {
+            if state.wide_tags[wset] == table {
+                return None;
+            }
+            if state.wide_tags[wset + 1] == table {
+                // Mirror `table_shared_wide::try_hit_probe` MRU swap.
+                state.wide_tags.swap(wset, wset + 1);
+                return None;
+            }
+        }
         let at = if state.table_tags[set] == table {
             set
         } else if state.table_tags[set + 1] == table {
@@ -176,10 +191,13 @@ pub(in crate::list) fn table_hit_any(table: u64, fg: Option<u64>, frame: u64) ->
             state.tables[at] = TableEntry::EMPTY;
             return None;
         }
+        // Evict stale entries immediately so they never cause repeated dead probes.
         if e.frame != frame
             || e.meaning_gen != table_cache::meaning_generation()
             || e.keys_gen != keys_generation()
         {
+            state.table_tags[at] = 0;
+            state.tables[at] = TableEntry::EMPTY;
             return None;
         }
         if at != set {
@@ -255,13 +273,13 @@ pub(super) fn table_put(
     });
 }
 
-/// Inserts a settled hooked OR non-hooked entry into the V6 frame-local cache.
-/// Volatile entries are tagged with `FLAG_VOLATILE` so `table_hit_any` serves same-frame
-/// repeat binds (matching `wide::unmoved` / `table_shared::validate`), while `table_hit`
-/// (used by `stamp_late`) continues to reject volatile entries.
+/// Inserts a settled, non-volatile hooked entry or non-hooked `wide`-victim standby entry
+/// into the V6 frame-local cache. Volatile entries are rejected so they never linger as
+/// zombie misses in front of `wide::try_hit_probe`.
 #[inline]
 pub(in crate::list) fn table_put_any(p: TablePut) {
     if !enabled()
+        || p.has_volatile
         || p.len == 0
         || p.table < 0x10000
         || (p.fill_gen == 0 && p.hash == 0)
@@ -269,13 +287,10 @@ pub(in crate::list) fn table_put_any(p: TablePut) {
     {
         return;
     }
-    let (readable, mut flags) = match p.readable {
+    let (readable, flags) = match p.readable {
         Some(g) => (g, FLAG_READABLE),
         None => ((0, 0, 0, 0), 0),
     };
-    if p.has_volatile {
-        flags |= FLAG_VOLATILE;
-    }
     let entry = TableEntry {
         fill_gen: p.fill_gen >> 32,
         hash: p.hash,
@@ -289,27 +304,56 @@ pub(in crate::list) fn table_put_any(p: TablePut) {
         flags,
     };
     let set = table_set(p.table);
-    let evicted = TLS.with(|cell| {
+    let (stored, evicted) = TLS.with(|cell| {
         let mut guard = cell.borrow_mut();
         let state = guard.get_or_insert_with(TlsState::new);
         state.sync_clear();
+        // Mirror `table_shared_wide::put` slot-for-slot (empty slot, else replace `set + 1`).
+        if p.fill_gen == 0 {
+            let wset = wide_set(p.table);
+            if state.wide_tags[wset] != p.table && state.wide_tags[wset + 1] != p.table {
+                let slot = if state.wide_tags[wset] == 0 { wset } else { wset + 1 };
+                state.wide_tags[slot] = p.table;
+            }
+        }
         let mut ev = false;
-        if state.table_tags[set] == p.table {
+        let changed = if state.table_tags[set] == p.table {
+            let prev = state.tables[set];
             state.tables[set] = entry;
+            prev.fill_gen != entry.fill_gen
+                || prev.hash != entry.hash
+                || prev.len != entry.len
+                || prev.max != entry.max
+                || prev.meaning_gen != entry.meaning_gen
+                || prev.keys_gen != entry.keys_gen
+                || prev.frame != entry.frame
+                || prev.write_gen != entry.write_gen
         } else if state.table_tags[set + 1] == p.table {
+            let prev = state.tables[set + 1];
             state.tables[set + 1] = entry;
             state.table_tags.swap(set, set + 1);
             state.tables.swap(set, set + 1);
+            prev.fill_gen != entry.fill_gen
+                || prev.hash != entry.hash
+                || prev.len != entry.len
+                || prev.max != entry.max
+                || prev.meaning_gen != entry.meaning_gen
+                || prev.keys_gen != entry.keys_gen
+                || prev.frame != entry.frame
+                || prev.write_gen != entry.write_gen
         } else {
             ev = state.table_tags[set + 1] != 0;
             state.table_tags[set + 1] = state.table_tags[set];
             state.tables[set + 1] = state.tables[set];
             state.table_tags[set] = p.table;
             state.tables[set] = entry;
-        }
-        ev
+            true
+        };
+        (changed, ev)
     });
-    count_add(C_TABLE_PUT, 1);
+    if stored {
+        count_add(C_TABLE_PUT, 1);
+    }
     if evicted {
         count_add(C_TABLE_EVICT, 1);
     }

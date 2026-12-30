@@ -127,7 +127,12 @@ fn run_memo_v3(list: usize, direct: bool) -> bool {
     }
     use crate::list::hooks_memo_v3::{self as memo, HookProbe};
     let Some((epochs, probe)) = memo::probe_hooks(list) else {
-        return false;
+        // Outer guards already proved audit, devmem, placement census, shadow audit,
+        // skin alloc, and ledger are inactive for this dispatch; run only taint directly
+        // instead of bouncing back through the full hook chain (~959k wasted calls in
+        // r200-w10-all-warm when a pending compute pipeline poisoned PENDING_FRAME).
+        crate::taint::on_dispatch(list);
+        return true;
     };
     if probe == HookProbe::Hit {
         phase::mark(Phase::Handoff);
