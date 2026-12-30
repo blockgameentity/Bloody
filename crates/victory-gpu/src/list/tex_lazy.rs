@@ -241,6 +241,7 @@ pub(crate) fn retire_range(start: u64, end: u64) {
     if wake_deferred {
         WAKE.notify_all();
     }
+    crate::list::bake::wake();
 }
 
 pub(super) fn host_addr_readable(addr: u64) -> bool {
@@ -572,6 +573,7 @@ fn make_batch(batch: &mut Vec<(u64, Want)>, built: &mut Vec<(u64, Want, u32, u32
     if wake_deferred {
         WAKE.notify_all();
     }
+    crate::list::bake::wake();
     if zero_addr_n > 0 {
         ZERO_ADDRESS.add(zero_addr_n);
     }

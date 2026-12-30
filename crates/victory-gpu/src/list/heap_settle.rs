@@ -19,6 +19,7 @@ pub(super) fn running() -> Running {
 impl Drop for Running {
     fn drop(&mut self) {
         ENDED.fetch_add(1, Ordering::SeqCst);
+        crate::list::bake::wake();
     }
 }
 

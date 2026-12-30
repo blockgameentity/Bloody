@@ -180,6 +180,8 @@ impl<K: Copy + Eq + Hash> Drop for Guard<'_, K> {
         if st.waiters > 0 {
             self.claims.released.notify_all();
         }
+        drop(st);
+        crate::list::bake::wake();
     }
 }
 
@@ -288,6 +290,8 @@ impl<K: Copy + Eq + Hash> Claims<K> {
         if st.waiters > 0 {
             self.released.notify_all();
         }
+        drop(st);
+        crate::list::bake::wake();
     }
 }
 

@@ -291,6 +291,7 @@ impl Late {
             self.work.notify_all();
         }
         self.stamped.notify_all();
+        crate::list::bake::wake();
         if full {
             self.commit();
         }
