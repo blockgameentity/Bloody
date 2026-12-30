@@ -47,7 +47,7 @@ impl Cut<'_> {
 
 /// What may be wrong with a register's content.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Kind {
+pub(super) enum Kind {
     /// The walk would have written it and the query does not.
     Dead,
     /// A candidate register: what [`Kind::Dead`] is, except in this site's body.
@@ -87,6 +87,9 @@ struct Flow<'a> {
     first: HashSet<(usize, usize)>,
     /// The VGPRs any walk writes.
     walk_vgprs: BTreeSet<Reg>,
+    /// Offsets of NOP'd `v_cndmask` HitKind selects and sentinel-proved dead clears.
+    kind_nops: HashSet<usize>,
+    sentinels: HashMap<usize, BTreeSet<Reg>>,
 }
 
 /// Whether bit L of each scalar `inst` writes comes only from lane L's values: a compare's
@@ -203,6 +206,17 @@ impl Flow<'_> {
         let cuts = self.cuts;
         let Some(k) = cuts.iter().position(|c| c.body.as_ref().is_some_and(|r| r.c == (b, i))) else { return };
         let Some(body) = &cuts[k].site.body else { return };
+        let range = cuts[k].body.as_ref().expect("body range");
+        // Hoisted scalar constants and wave32 shared instance SGPRs live at body entry
+        // (restored by `cut::listed` in the query head before C).
+        for (s, _) in super::body_pre::hoisted_consts(self.p, range) {
+            state.remove(&Reg::S(s));
+        }
+        for s in super::body_pre::body_instance_sgprs(self.p, &cuts[k].walk, cuts[k].site, range) {
+            let mut t = Taint::new();
+            t.insert(Kind::Address, Bool::TRUE);
+            state.insert(Reg::S(s), t);
+        }
         // EXEC as the body begins (not known where the block sets it before reading it).
         let insts = &self.p.blocks[b].insts[i..];
         let first = insts.iter().find(|i| touches_exec(self.p.wave64, i));
@@ -248,11 +262,15 @@ impl Flow<'_> {
         };
         let at = inst.machine.offset;
         let listed = self.listed.get(&at).copied();
+        if self.kind_nops.contains(&at) {
+            return Ok(());
+        }
         let alu = matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_));
         let dead_store = self.lds_write_only && matches!(inst.fields, Fields::Ds { .. });
         let mut address = Bool::FALSE;
         let mut shifted_unknown = 0u32;
-        for r in reads_of(inst) {
+        let reads = if inst.name() == "v_writelane_b32" { inst.reads[..inst.src_reads].iter().map(|r| r.0).collect() } else { reads_of(inst) };
+        for r in reads {
             if is_exec(self.p.wave64, r) {
                 continue;
             }
@@ -328,6 +346,11 @@ impl Flow<'_> {
             if !t.is_empty() {
                 state.insert(r, t);
             }
+        }
+        if let Some(regs) = self.sentinels.get(&at)
+            && let Some(m) = self.p.blocks[b].insts.get(i + 1).and_then(|n| self.lanes.exec(n))
+        {
+            super::sentinel::clear_dead(state, regs, &mut self.lanes, m);
         }
         Ok(())
     }
@@ -502,6 +525,8 @@ pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
         lds_write_only: true,
         first: first_lane::held(p),
         walk_vgprs: BTreeSet::new(),
+        kind_nops: cuts.iter().filter_map(|c| super::body_pre::body_kind_select(p, c.site, c.body.as_ref()?)).collect(),
+        sentinels: super::sentinel::proved(p, cuts),
     };
     for (k, c) in cuts.iter().enumerate() {
         let e = block_at(p, c.site.entry).ok_or("no block at E")?;

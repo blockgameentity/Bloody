@@ -182,37 +182,85 @@ struct WaterfallOps {
 /// 1. Part of a single-block DXC descriptor waterfall loop (`v_readfirstlane_b32 s_idx, v_idx`,
 ///    `v_cmpx_eq_u32 exec, s_idx, v_idx`, `s_load* ..., soff=s_idx`, `s_andn2_wrexec*`,
 ///    `s_cbranch_execnz` back to the loop block). Every active lane runs with its own descriptor.
-/// 2. A bare `v_readfirstlane_b32 s_idx, v_idx` whose `s_idx` only feeds a read-only `s_load*`
-///    `soffset` in the same block before being overwritten (the cut replaces such bare reads with
-///    `Op::OwnLane { source: v_idx }`).
+/// 2. A bare `v_readfirstlane_b32 s_idx, v_idx` whose every reachable read before overwrite
+///    (strictly inside `range`, never escaping past J) is either a read-only `s_load*`
+///    `soffset` (not `base`) or a non-cross-lane VALU instruction. The cut replaces such bare
+///    reads with `Op::OwnLane { source: v_idx }`, giving every lane its own value.
 fn allowed_waterfall_ops(p: &Program, range: &Range) -> WaterfallOps {
     let mut out = WaterfallOps::default();
     let soff_code = |inst: &Inst| match &inst.fields {
         Fields::Smem { soffset: Operand::Scalar { code, .. }, .. } => Some(*code),
         _ => None,
     };
+    let base_has = |inst: &Inst, s: u8| match &inst.fields {
+        Fields::Smem { base: Operand::Scalar { code, dwords }, .. } => (*code..*code + *dwords).contains(&s),
+        _ => false,
+    };
     let is_sload = |inst: &Inst| matches!(inst.fields, Fields::Smem { .. }) && inst.name().starts_with("s_load_dword");
+    let bare_rfl_uses = |start_b: usize, start_pos: usize, s_idx: u8| -> Option<Vec<usize>> {
+        let mut sloads = Vec::new();
+        let mut saw_use = false;
+        let mut visited = std::collections::HashSet::new();
+        let mut work = vec![(start_b, start_pos)];
+        while let Some((cb, start_i)) = work.pop() {
+            let block = &p.blocks[cb];
+            let mut killed = false;
+            for (i, inst) in block.insts.iter().enumerate().skip(start_i) {
+                if cb == range.j.0 && i >= range.j.1 {
+                    return None;
+                }
+                if inst.read(Reg::S(s_idx)).is_some() {
+                    if is_sload(inst) && soff_code(inst) == Some(s_idx) && !base_has(inst, s_idx) {
+                        sloads.push(inst.machine.offset);
+                        saw_use = true;
+                    } else if matches!(inst.fields, Fields::Valu(_)) && !across_lanes(inst) {
+                        saw_use = true;
+                    } else {
+                        return None;
+                    }
+                }
+                if inst.write(Reg::S(s_idx)).is_some() {
+                    killed = true;
+                    break;
+                }
+            }
+            if killed {
+                continue;
+            }
+            if cb == range.j.0 {
+                return None;
+            }
+            for succ in block.exit.successors() {
+                if !range.blocks[succ] {
+                    return None;
+                }
+                if visited.insert(succ) {
+                    work.push((succ, 0));
+                }
+            }
+        }
+        saw_use.then_some(sloads)
+    };
     for (b, block) in p.blocks.iter().enumerate() {
         if !range.blocks[b] {
             continue;
         }
-        let in_body: Vec<&Inst> = block
+        let in_body: Vec<(usize, &Inst)> = block
             .insts
             .iter()
             .enumerate()
             .filter(|(i, _)| range.contains(b, *i))
-            .map(|(_, inst)| inst)
             .collect();
         let is_self_waterfall = b != range.c.0
             && b != range.j.0
             && block.exit.successors().contains(&b)
             && in_body.len() >= 4
-            && in_body.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
-            && in_body.iter().any(|i| i.name().starts_with("s_andn2_wrexec"));
+            && in_body.last().is_some_and(|(_, i)| i.name() == "s_cbranch_execnz")
+            && in_body.iter().any(|(_, i)| i.name().starts_with("s_andn2_wrexec"));
         if is_self_waterfall {
             let mut rfl_dst: Option<(u8, u8)> = None;
             let mut cmpx_ok = false;
-            for inst in &in_body {
+            for &(_, inst) in &in_body {
                 if inst.name() == "v_readfirstlane_b32"
                     && let Fields::Valu(v) = &inst.fields
                     && let (Some(Operand::Scalar { code, dwords: 1 }), Some(Operand::Vector { reg, dwords: 1 })) =
@@ -233,15 +281,15 @@ fn allowed_waterfall_ops(p: &Program, range: &Range) -> WaterfallOps {
                 }
             }
             if !cmpx_ok {
-                for inst in &in_body {
+                for &(_, inst) in &in_body {
                     out.rfl.remove(&inst.machine.offset);
                     out.smem.remove(&inst.machine.offset);
                 }
             }
             continue;
         }
-        // Bare descriptor index `v_readfirstlane_b32 s_idx, v_idx` feeding `s_load* soff=s_idx`.
-        for (pos, inst) in in_body.iter().enumerate() {
+        // Bare `v_readfirstlane_b32 s_idx, v_idx` feeding only VALU or `s_load* soff=s_idx`.
+        for &(pos, inst) in &in_body {
             if inst.name() != "v_readfirstlane_b32" {
                 continue;
             }
@@ -251,26 +299,9 @@ fn allowed_waterfall_ops(p: &Program, range: &Range) -> WaterfallOps {
             else {
                 continue;
             };
-            let mut used_as_soff = None;
-            for next in &in_body[pos + 1..] {
-                if is_sload(next) && soff_code(next) == Some(s_idx) {
-                    used_as_soff = Some(next.machine.offset);
-                    if next.write(Reg::S(s_idx)).is_some() {
-                        break;
-                    }
-                    continue;
-                }
-                if next.read(Reg::S(s_idx)).is_some() {
-                    used_as_soff = None;
-                    break;
-                }
-                if next.write(Reg::S(s_idx)).is_some() {
-                    break;
-                }
-            }
-            if let Some(sload_off) = used_as_soff {
+            if let Some(sloads) = bare_rfl_uses(b, pos + 1, s_idx) {
                 out.rfl.insert(inst.machine.offset);
-                out.smem.insert(sload_off);
+                out.smem.extend(sloads);
             }
         }
     }

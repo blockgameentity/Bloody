@@ -176,7 +176,10 @@ pub(super) fn independent(p: &Program, w: &[bool], e: usize, commits: &Commits) 
         }
     }
     for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
-        let commit = |inst: &Inst| inst.reads.iter().any(|r| taint.class(r.1) == Class::Commit);
+        let commit = |inst: &Inst| {
+            inst.reads[..inst.src_reads].iter().any(|r| taint.class(r.1) == Class::Commit)
+                || inst.reads[inst.src_reads..].iter().any(|r| is_exec(p.wave64, r.0) && taint.class(r.1) == Class::Commit)
+        };
         if let Some(test) = block.insts.iter().find(|i| i.name().starts_with("image_bvh") && commit(i)) {
             return Err(format!("a commit reaches the node test at {:#x}", test.machine.offset));
         }

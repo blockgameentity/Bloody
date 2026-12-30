@@ -17,6 +17,7 @@ use std::sync::{Arc, OnceLock};
 
 use super::asm::{self, EXEC};
 use super::input::{Bound, Commit};
+use super::listed_extra;
 use super::{Cut, Flags, Op, Ray, Word, matcher};
 use crate::gfx10::{self, Instruction};
 use crate::ir::{self, Inst, Reg};
@@ -69,12 +70,17 @@ struct Found {
     outputs: Vec<(u8, Meaning)>,
     /// Root pointer loads: forced non-zero, by the move placed per dword.
     roots: Vec<(usize, Vec<u32>)>,
-    loads: Vec<(usize, Word)>,
+    loads: Vec<(usize, Word, bool)>,
+    /// Hoisted scalar constants, wave32 instance SGPRs, and optional NOP'd HitKind select.
+    pre_consts: Vec<(u8, u32)>,
+    pre_inst_sgprs: Vec<u8>,
+    kind_nop: Option<usize>,
     /// Whether committed fields are read after X, so the walk keeps them.
     commits: bool,
 }
 
 struct Ctx<'a> {
+    p: &'a ir::Program,
     raw: &'a [Instruction],
     insts: Vec<&'a Inst>,
     defs: Defs<'a>,
@@ -179,7 +185,8 @@ impl<'a> Ctx<'a> {
                 Some((b.c, b.j, b.decision, commit))
             }
         };
-        let end = self.end(entry, exit, body.map(|(c, j, ..)| (c, j)))?;
+        let span_end = listed_extra::span_end(self.p, self.raw, entry, exit);
+        let end = self.end(entry, span_end, body.map(|(c, j, ..)| (c, j)))?;
         if body.is_some_and(|(_, j, ..)| j >= end) {
             return Err("the body reaches the miss epilogue".into());
         }
@@ -200,7 +207,7 @@ impl<'a> Ctx<'a> {
         }
         let mut roots = Vec::new();
         for &at in site.roots {
-            if (entry..exit).contains(&at) {
+            if (entry..span_end).contains(&at) {
                 continue;
             }
             let load = self.at(at)?;
@@ -241,8 +248,9 @@ impl<'a> Ctx<'a> {
             if !inside && (at < exit || walks.iter().enumerate().any(between)) {
                 return Err(format!("the field load at {at:#x} is not this walk's alone"));
             }
-            loads.push((at, word(field)));
+            loads.push((at, word(field), inside));
         }
+        let (pre_consts, pre_inst_sgprs, kind_nop) = listed_extra::body_extras(self.p, site);
         let table = (self.view(w)?, w.view_offset);
         let flags = if body.is_some() { site.flags } else { site.flags | FORCE_OPAQUE };
         let [tmax, ox, oy, oz, dx, dy, dz] = site.ray;
@@ -270,6 +278,9 @@ impl<'a> Ctx<'a> {
             outputs: site.outputs.to_vec(),
             roots,
             loads,
+            pre_consts,
+            pre_inst_sgprs,
+            kind_nop,
             commits: commits(walks, k),
         })
     }
@@ -342,6 +353,12 @@ fn blocks(f: &Found, free: Free, wave64: bool) -> Result<(Block, Block), String>
                     Meaning::Zero | Meaning::CommittedTOrEntry => b.push(asm::v_mov(v, asm::int(0))),
                 }
             }
+            for &(s, val) in &f.pre_consts {
+                b.words.extend(listed_extra::s_mov_const(s, val));
+            }
+            for &s in &f.pre_inst_sgprs {
+                b.push(asm::s_mov(u32::from(s), asm::int(1)));
+            }
         }
         (b, top)
     };
@@ -392,7 +409,7 @@ pub fn of_listed(native: &NativeProgram, ours: u64) -> Result<Cut, String> {
     let tables = tables
         .filter_map(|(n, e)| Some((native.stage.user_sgpr(e.user_data), u16::try_from(n).ok()?)))
         .collect();
-    let cx = Ctx { raw: &raw, insts, defs: Defs::new(&p), tables };
+    let cx = Ctx { p: &p, raw: &raw, insts, defs: Defs::new(&p), tables };
     let (temp, (_, save, _)) = matcher::free_registers(&p, native)?;
     let body_top = if native.wave64 { BODY + 1 } else { BODY };
     let body_used = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -432,12 +449,15 @@ pub fn of_listed(native: &NativeProgram, ours: u64) -> Result<Cut, String> {
         for (at, words) in &f.roots {
             put(&mut cut.code, *at, words);
         }
-        for &(at, w) in &f.loads {
-            let inside = (f.entry..f.exit).contains(&at);
+        for &(at, w, inside) in &f.loads {
             cut.ops.insert(at, if inside { Op::Candidate(w) } else { Op::Committed(w) });
         }
+        if let Some(at) = f.kind_nop {
+            let n = raw.iter().find(|i| i.offset == at).map_or(1, |i| i.words.len());
+            put(&mut cut.code, at, &vec![asm::S_NOP; n]);
+        }
         if let Some((c, j, ..)) = f.body {
-            for (at, source) in bare_body_rfl(&p, c, j) {
+            for (at, source) in listed_extra::bare_body_rfl(&p, c, j) {
                 cut.ops.insert(at, Op::OwnLane { source });
             }
             cut.bodies.push((c, j));
@@ -479,39 +499,6 @@ pub static VERIFIED: &[(usize, u64, u64)] = &[
     (12224, 0x2c4a6d2bbb4db241, 0xf5af2ebda10653e9), // ppr raytrace (wave32)
 ];
 
-/// Non-waterfall `v_readfirstlane_b32 s_idx, v_idx` inside candidate body `[c, j)`.
-/// Single-block waterfall loops (`s_andn2_wrexec` + `s_cbranch_execnz`) are kept as-is
-/// because they already execute per distinct descriptor index; bare reads are replaced
-/// with `Op::OwnLane` so each lane reads its own descriptor.
-fn bare_body_rfl(p: &ir::Program, c: usize, j: usize) -> Vec<(usize, u8)> {
-    let mut out = Vec::new();
-    for (b, block) in p.blocks.iter().enumerate() {
-        let in_body: Vec<&Inst> = block
-            .insts
-            .iter()
-            .filter(|i| (c..j).contains(&i.machine.offset))
-            .collect();
-        if in_body.is_empty() {
-            continue;
-        }
-        let is_waterfall = block.exit.successors().contains(&b)
-            && in_body.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
-            && in_body.iter().any(|i| i.name().starts_with("s_andn2_wrexec"));
-        if is_waterfall {
-            continue;
-        }
-        for inst in in_body {
-            if inst.name() == "v_readfirstlane_b32"
-                && let gfx10::Fields::Valu(v) = &inst.fields
-                && let Some(gfx10::Operand::Vector { reg, dwords: 1 }) = v.src.first()
-            {
-                out.push((inst.machine.offset, *reg));
-            }
-        }
-    }
-    out
-}
-
 /// Whether `VICTORY_RT_REFLECTIONS_V2` is enabled (default OFF for A/B testing).
 pub fn reflections_v2() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -543,6 +530,11 @@ pub fn position_fetch_enabled() -> bool {
 #[rustfmt::skip]
 pub static REFLECTIONS_V2: &[(usize, u64, u64)] = &[
     (57152, 0x819b5549368af520, 0x0f82c70098f4c4df), // sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    (30464, 0xc46ae4d2728f03c6, 0x3af674742c912c95), // sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    (34048, 0x1e7759296a0c3ea4, 0xdfead47ca98a2025), // sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    (34240, 0xb45b79d06f097bca, 0xfb9cb39dee4f4d33), // sr_tracing:CS_RaytraceVBuffer_ShaderBinning
+    (65216, 0x4c0445eed7734714, 0x3bcd4237acc7f032), // sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    (65472, 0xb1ff1c277dc854c6, 0xe68ea90fe4be3c5b), // sr_tracing:CS_RaytraceVBuffer_ShaderBinning_WithFar
 ];
 
 /// The index in [`VERIFIED`] of `native`'s code.

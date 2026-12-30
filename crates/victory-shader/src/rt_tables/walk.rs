@@ -260,6 +260,14 @@ pub(super) fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
 /// pointer (a triangle's) and for the query's 1 alike. Either gives the same for the walk's
 /// pointer and the query's value.
 pub(super) fn status_test(inst: &Inst, r: Reg) -> bool {
+    if let Reg::S(code) = r
+        && let Fields::Sop { src, .. } = &inst.fields
+        && matches!(inst.name(), "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32")
+    {
+        let this = Operand::Scalar { code, dwords: 1 };
+        let zero = Operand::Const(128);
+        return src[..] == [this, zero] || src[..] == [zero, this];
+    }
     let Reg::V(reg) = r else { return false };
     let Fields::Valu(v) = &inst.fields else { return false };
     if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {

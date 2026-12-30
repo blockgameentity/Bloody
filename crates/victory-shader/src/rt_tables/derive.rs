@@ -211,6 +211,16 @@ fn find(p: &Program, insts: &[&Inst], tmax: u8) -> Found {
                     found.masks.insert((!k) >> 24);
                 }
             }
+            "v_cmp_gt_u32" | "v_cmpx_gt_u32" | "s_cmp_gt_u32" => {
+                if let Some(k) = d.constant(inst, b)
+                    && k >= 0x00FF_FFFF
+                    && k != u32::MAX
+                    && (k + 1).is_power_of_two()
+                    && d.loaded(inst, a)
+                {
+                    found.masks.insert((!k) >> 24);
+                }
+            }
             // Bit 31 alone, as a sign test.
             "s_cmp_lt_i32" => {
                 // (a sign test says bit 31 of any word, so the word must be the instance's)

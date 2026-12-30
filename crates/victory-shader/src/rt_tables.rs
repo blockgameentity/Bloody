@@ -10,6 +10,7 @@
 //! unproven site keeps all its walks.
 
 mod body;
+pub(crate) mod body_pre;
 mod data;
 mod derive;
 mod entry_values;
@@ -23,6 +24,7 @@ mod limits;
 mod lowering;
 mod meanings;
 mod ray_value;
+mod sentinel;
 mod stop;
 mod types;
 mod view;

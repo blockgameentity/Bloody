@@ -15,7 +15,12 @@ mod ppr_raytrace;
 mod gather_alpha;
 mod irradiance_gather;
 mod primary_gather;
+mod raytrace_vbuffer_binned;
+mod raytrace_vbuffer_binned_far;
+mod raytrace_vbuffer_mixed;
 mod raytrace_vbuffer_mixed_far;
+mod raytrace_vbuffer_shared;
+mod raytrace_vbuffer_shared_far;
 mod deferred_gather_shared;
 mod screen_probes_trace_rays_bvh_mixed_shader_binning_with_far;
 mod screen_probes_trace_rays_bvh_shared_shader_binning;
@@ -46,7 +51,12 @@ pub static TABLE: &[&super::Entry] = &[
     &gather_alpha::ENTRY,
     &irradiance_gather::ENTRY,
     &primary_gather::ENTRY,
+    &raytrace_vbuffer_binned::ENTRY,
+    &raytrace_vbuffer_binned_far::ENTRY,
+    &raytrace_vbuffer_mixed::ENTRY,
     &raytrace_vbuffer_mixed_far::ENTRY,
+    &raytrace_vbuffer_shared::ENTRY,
+    &raytrace_vbuffer_shared_far::ENTRY,
 ];
 
 /// The entries with a site of the approximate class.
