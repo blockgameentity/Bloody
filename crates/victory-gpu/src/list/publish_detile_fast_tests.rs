@@ -215,3 +215,99 @@ fn legacy_mode_override_disables_fast_path() {
     assert!(enabled());
     TEST_ON.with(|c| c.set(None));
 }
+
+#[test]
+fn lows_v4_adaptive_micro_chunking_cuts_first_commit_and_max_chunk_latency() {
+    let jobs: Vec<usize> = (0..512).collect();
+    let measure = |v4: bool| -> (u64, u64, usize) {
+        lows_v4::TEST_ON.with(|c| c.set(Some(v4)));
+        let mut results = Vec::new();
+        let mut queue = jobs.clone();
+        let mut committed = Vec::with_capacity(jobs.len());
+        let mut first_commit_us = None;
+        let mut max_chunk_us = 0u64;
+        let mut chunks = 0usize;
+        let t0 = Instant::now();
+        while !queue.is_empty() {
+            let batch = std::mem::take(&mut queue);
+            stamp_chunked_with(
+                &batch,
+                PUBLISH_CHUNK_JOBS,
+                PUBLISH_BUDGET_US,
+                &mut results,
+                |slice, out| {
+                    let c0 = Instant::now();
+                    for &idx in slice {
+                        // Simulate ~60 us per job (256 jobs -> ~15 ms monolithic chunk).
+                        std::thread::sleep(Duration::from_micros(60));
+                        out.push(idx);
+                    }
+                    max_chunk_us = max_chunk_us.max(c0.elapsed().as_micros() as u64);
+                    chunks += 1;
+                },
+                |done| {
+                    if first_commit_us.is_none() {
+                        first_commit_us = Some(t0.elapsed().as_micros() as u64);
+                    }
+                    committed.extend_from_slice(done);
+                },
+                |rest| queue.extend_from_slice(rest),
+            );
+        }
+        lows_v4::TEST_ON.with(|c| c.set(None));
+        assert_eq!(committed, jobs, "v4={v4}: exact order, zero drops");
+        (first_commit_us.unwrap(), max_chunk_us, chunks)
+    };
+
+    let (base_first, base_max, _base_chunks) = measure(false);
+    let (v4_first, v4_max, v4_chunks) = measure(true);
+    assert!(
+        v4_first < base_first / 2,
+        "expected v4 first commit ({v4_first} us) << base ({base_first} us)"
+    );
+    assert!(
+        v4_max < base_max / 2,
+        "expected v4 max chunk ({v4_max} us) << base ({base_max} us)"
+    );
+    assert!(v4_chunks >= 8, "expected micro-chunks under v4, got {v4_chunks}");
+}
+
+#[test]
+fn lows_v4_subblock_clean_tracking_skips_partial_ranges_and_isolates_writes() {
+    let blocks = CleanBlocks::new();
+    let t0 = 1_000u64;
+    // Mark a partial sweep (128 slots = 2 sub-blocks, far below 1024).
+    blocks.mark_sweep_clean_sub(0, 128, t0);
+    assert!(blocks.is_range_clean_sub(0, 64, t0 + 1));
+    assert!(blocks.is_range_clean_sub(64, 128, t0 + CLEAN_TTL_MS - 1));
+    assert!(!blocks.is_range_clean_sub(128, 192, t0 + 1));
+    assert!(!blocks.is_range_clean_sub(0, 64, t0 + CLEAN_TTL_MS));
+
+    // Dirtying slot 10 invalidates only sub-block 0 (0..64), leaving 64..128 clean.
+    blocks.mark_dirty_indices(10, 11);
+    assert!(!blocks.is_range_clean_sub(0, 64, t0 + 1));
+    assert!(blocks.is_range_clean_sub(64, 128, t0 + 1));
+
+    // Multi-thread dirty vs clean stress: no panics and final clear resets everything.
+    let blocks = Arc::new(blocks);
+    blocks.mark_sweep_clean_sub(0, 4096, t0);
+    std::thread::scope(|s| {
+        for w in 0..4usize {
+            let b = Arc::clone(&blocks);
+            s.spawn(move || {
+                for i in 0..256usize {
+                    let slot = w * 1024 + (i * 4);
+                    if i % 2 == 0 {
+                        b.mark_dirty_indices(slot, slot + 1);
+                    } else {
+                        b.mark_sweep_clean_sub(slot & !63, (slot & !63) + 64, t0 + 2);
+                    }
+                    let _ = b.is_range_clean_sub(slot, slot + 1, t0 + 3);
+                }
+            });
+        }
+    });
+    blocks.clear();
+    assert!(!blocks.is_range_clean_sub(0, 64, t0 + 1));
+    assert!(!blocks.is_range_clean_sub(64, 128, t0 + 1));
+}

@@ -13,6 +13,7 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+use crate::target::gpu_detile::lows_v4;
 use parking_lot::Mutex;
 
 /// Maximum jobs stamped before committing results and checking the time budget.
@@ -124,24 +125,52 @@ pub(super) fn stamp_chunked_with<J, R>(
     if jobs.is_empty() {
         return (0, false);
     }
-    let chunk_len = chunk_size.max(1);
+    let adaptive = lows_v4::enabled();
+    let eff_budget = if adaptive {
+        budget_us.min(lows_v4::PUBLISH_BUDGET_US)
+    } else {
+        budget_us
+    };
+    let mut cur_chunk = if adaptive {
+        chunk_size.min(lows_v4::PUBLISH_CHUNK_INITIAL).max(1)
+    } else {
+        chunk_size.max(1)
+    };
+    let max_chunk = if adaptive {
+        chunk_size.min(lows_v4::PUBLISH_CHUNK_MAX).max(cur_chunk)
+    } else {
+        cur_chunk
+    };
+    let min_chunk = if adaptive {
+        lows_v4::PUBLISH_CHUNK_MIN.min(cur_chunk).max(1)
+    } else {
+        cur_chunk
+    };
     let pass_began = Instant::now();
     let mut processed = 0usize;
     while processed < jobs.len() {
-        let end = processed.saturating_add(chunk_len).min(jobs.len());
+        let end = processed.saturating_add(cur_chunk).min(jobs.len());
         let chunk_began = Instant::now();
         results.clear();
         stamp_chunk(&jobs[processed..end], results);
         commit_chunk(results);
         results.clear();
-        record_chunk_us(chunk_began.elapsed().as_micros() as u64);
+        let chunk_us = chunk_began.elapsed().as_micros() as u64;
+        record_chunk_us(chunk_us);
         processed = end;
         if processed < jobs.len()
-            && pass_began.elapsed().as_micros() as u64 >= budget_us
+            && pass_began.elapsed().as_micros() as u64 >= eff_budget
         {
             requeue_rest(&jobs[processed..]);
             record_pass_us(pass_began.elapsed().as_micros() as u64);
             return (processed, true);
+        }
+        if adaptive && processed < jobs.len() {
+            cur_chunk = lows_v4::next_chunk_len(cur_chunk, chunk_us, min_chunk, max_chunk);
+            if chunk_us >= lows_v4::PUBLISH_YIELD_CHUNK_US {
+                lows_v4::note_publish_yield();
+                std::thread::yield_now();
+            }
         }
     }
     record_pass_us(pass_began.elapsed().as_micros() as u64);
@@ -238,26 +267,51 @@ pub(super) fn drain_leftover_ranges(
 // Lock-free clean-region sweep skip tracker (16 KiB static, zero allocation)
 // ---------------------------------------------------------------------------
 
-/// Tracks verified-clean 1024-slot descriptor blocks so background sweeps skip
-/// redundant scans for up to `CLEAN_TTL_MS` unless invalidated by a write or retry.
+/// Slot span of each fine-grained sub-block (16 sub-blocks per 1024-slot block).
+pub(super) const SUB_BLOCK_SLOTS: usize = SKIP_BLOCK_SLOTS / 16;
+
+/// Tracks verified-clean 1024-slot descriptor blocks (and, under `VICTORY_LOWS_V4=1`,
+/// lock-free linearizable 64-slot sub-blocks packed as `(expiry_ms << 16) | clean_mask`)
+/// so background sweeps skip redundant scans for up to `CLEAN_TTL_MS` unless invalidated.
 pub(super) struct CleanBlocks {
     until_ms: [AtomicU64; MAX_BLOCKS],
+    /// Packed `(expiry_ms << 16) | clean_mask_u16` for 64-slot sub-blocks (`lows_v4`).
+    sub_state: [AtomicU64; MAX_BLOCKS],
 }
 
 impl CleanBlocks {
     pub(super) const fn new() -> Self {
         Self {
             until_ms: [const { AtomicU64::new(0) }; MAX_BLOCKS],
+            sub_state: [const { AtomicU64::new(0) }; MAX_BLOCKS],
         }
     }
 
     pub(super) fn clear(&self) {
-        for slot in &self.until_ms {
+        for (slot, sub) in self.until_ms.iter().zip(&self.sub_state) {
             slot.store(0, Relaxed);
+            sub.store(0, Relaxed);
         }
     }
 
-    /// Invalidates every block touched by descriptor indices `[first, end)`.
+    #[inline]
+    fn sub_mask_for_block(block: usize, first: usize, end: usize) -> u16 {
+        let base = block * SKIP_BLOCK_SLOTS;
+        let lo = first.saturating_sub(base).min(SKIP_BLOCK_SLOTS);
+        let hi = end.saturating_sub(base).min(SKIP_BLOCK_SLOTS);
+        if lo >= hi {
+            return 0;
+        }
+        let s0 = lo / SUB_BLOCK_SLOTS;
+        let s1 = (hi - 1) / SUB_BLOCK_SLOTS;
+        let mut mask = 0u16;
+        for s in s0..=s1 {
+            mask |= 1u16 << s;
+        }
+        mask
+    }
+
+    /// Invalidates every block (and 64-slot sub-block) touched by `[first, end)`.
     #[inline]
     pub(super) fn mark_dirty_indices(&self, first: usize, end: usize) {
         if first >= end {
@@ -268,6 +322,13 @@ impl CleanBlocks {
         for b in b0..=b1 {
             if self.until_ms[b].load(Relaxed) != 0 {
                 self.until_ms[b].store(0, Relaxed);
+            }
+            let cur = self.sub_state[b].load(Relaxed);
+            if cur != 0 {
+                let clr = u64::from(Self::sub_mask_for_block(b, first, end));
+                if clr != 0 && (cur & clr) != 0 {
+                    self.sub_state[b].fetch_and(!clr, Relaxed);
+                }
             }
         }
     }
@@ -320,6 +381,63 @@ impl CleanBlocks {
             self.until_ms[b].store(expiry, Relaxed);
         }
     }
+
+    /// Fine-grained 64-slot sub-block clean check (`VICTORY_LOWS_V4=1`).
+    #[inline]
+    pub(super) fn is_range_clean_sub(&self, lo: usize, hi: usize, now_ms: u64) -> bool {
+        if lo >= hi || hi > MAX_BLOCKS * SKIP_BLOCK_SLOTS {
+            return false;
+        }
+        let b0 = lo / SKIP_BLOCK_SLOTS;
+        let b1 = (hi - 1) / SKIP_BLOCK_SLOTS;
+        for b in b0..=b1 {
+            let need = u64::from(Self::sub_mask_for_block(b, lo, hi));
+            let packed = self.sub_state[b].load(Relaxed);
+            let expiry = packed >> 16;
+            if expiry <= now_ms || (packed & need) != need {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Marks every full aligned 64-slot sub-block contained in `[lo, hi)` as clean
+    /// until `now_ms + CLEAN_TTL_MS` using a single CAS loop (`VICTORY_LOWS_V4=1`).
+    #[inline]
+    pub(super) fn mark_sweep_clean_sub(&self, lo: usize, hi: usize, now_ms: u64) {
+        if hi.saturating_sub(lo) < SUB_BLOCK_SLOTS || lo >= MAX_BLOCKS * SKIP_BLOCK_SLOTS {
+            return;
+        }
+        let hi_clamped = hi.min(MAX_BLOCKS * SKIP_BLOCK_SLOTS);
+        let b0 = lo / SKIP_BLOCK_SLOTS;
+        let b1 = (hi_clamped - 1) / SKIP_BLOCK_SLOTS;
+        let expiry = now_ms.saturating_add(CLEAN_TTL_MS).max(1);
+        for b in b0..=b1 {
+            let base = b * SKIP_BLOCK_SLOTS;
+            let blo = lo.max(base) - base;
+            let bhi = hi_clamped.min(base + SKIP_BLOCK_SLOTS) - base;
+            let s0 = blo.div_ceil(SUB_BLOCK_SLOTS);
+            let s1 = bhi / SUB_BLOCK_SLOTS;
+            if s0 >= s1 {
+                continue;
+            }
+            let mut add = 0u64;
+            for s in s0..s1 {
+                add |= 1u64 << s;
+            }
+            let mut cur = self.sub_state[b].load(Relaxed);
+            loop {
+                let cur_exp = cur >> 16;
+                let base_mask = if cur_exp <= now_ms { 0 } else { cur & 0xFFFF };
+                let next_exp = if cur_exp <= now_ms { expiry } else { cur_exp };
+                let next = (next_exp << 16) | base_mask | add;
+                match self.sub_state[b].compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+                    Ok(_) => break,
+                    Err(v) => cur = v,
+                }
+            }
+        }
+    }
 }
 
 static CLEAN_BLOCKS: CleanBlocks = CleanBlocks::new();
@@ -342,9 +460,15 @@ pub(super) fn note_dirty_indices(first: usize, end: usize) {
 /// Filters out background sweep ranges whose covering blocks are still verified
 /// clean at `now_ms`, counting skipped slots in `publish_detile_fast.scan_skipped`.
 pub(super) fn filter_sweep_ranges(ranges: &mut Vec<(usize, usize)>, now_ms: u64) {
+    let sub = lows_v4::enabled();
     let mut skipped = 0u64;
     ranges.retain(|&(lo, hi)| {
-        if CLEAN_BLOCKS.is_range_clean(lo, hi, now_ms) {
+        let clean = if sub {
+            CLEAN_BLOCKS.is_range_clean_sub(lo, hi, now_ms)
+        } else {
+            CLEAN_BLOCKS.is_range_clean(lo, hi, now_ms)
+        };
+        if clean {
             skipped = skipped.saturating_add((hi - lo) as u64);
             false
         } else {
@@ -353,13 +477,21 @@ pub(super) fn filter_sweep_ranges(ranges: &mut Vec<(usize, usize)>, now_ms: u64)
     });
     if skipped != 0 {
         SCAN_SKIPPED.fetch_add(skipped, Relaxed);
+        if sub {
+            lows_v4::note_publish_subblock_skip(skipped);
+        }
     }
 }
 
 /// Marks swept ranges that yielded zero jobs as clean until `now_ms + CLEAN_TTL_MS`.
 pub(super) fn mark_sweep_ranges_clean(ranges: &[(usize, usize)], now_ms: u64) {
+    let sub = lows_v4::enabled();
     for &(lo, hi) in ranges {
-        CLEAN_BLOCKS.mark_sweep_clean(lo, hi, now_ms);
+        if sub {
+            CLEAN_BLOCKS.mark_sweep_clean_sub(lo, hi, now_ms);
+        } else {
+            CLEAN_BLOCKS.mark_sweep_clean(lo, hi, now_ms);
+        }
     }
 }
 

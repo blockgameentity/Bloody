@@ -7,6 +7,7 @@
 //! write directly into an integer storage view (`R8_UINT`, `R16_UINT`,
 //! `R32_UINT`, `R32G32_UINT`, `R32G32B32A32_UINT`).
 
+pub(crate) mod lows_v4;
 mod pending;
 pub(crate) mod ready;
 mod shader;

@@ -313,17 +313,9 @@ pub(super) fn detile_placed_with_layout(
     }
 
     crate::counters::memory::read(Reader::Detile, addr, reads);
-    let tiled = match copy {
-        Some(copy) => Cow::Borrowed(&copy[..reads as usize]),
-        None => {
-            // SAFETY: `addr..addr+reads` lies in readable memory (checked above).
-            let raw_tiled = unsafe { std::slice::from_raw_parts(addr as *const u8, reads as usize) };
-            // Pull WC/UC source ONCE via AVX2 MOVNTDQA so every mip/layer detiles from cached RAM.
-            pull_if_wc(addr, raw_tiled)
-        }
-    };
-    let keep_raw = copy.is_some() || is_uncached_wc(addr);
-    let tiled_slice: &[u8] = tiled.as_ref();
+    let is_wc = copy.is_none() && is_uncached_wc(addr);
+    let keep_raw = copy.is_some() || is_wc;
+    let run_detile = |tiled_slice: &[u8]| -> CpuDetiledLevels {
 
     let element = layout.desc.element_bytes as usize;
     let want_detile_mip0 = base == 0
@@ -364,12 +356,15 @@ pub(super) fn detile_placed_with_layout(
             .map(|()| ((mip, layer), rows))
     };
 
+    let in_rayon = rayon::current_thread_index().is_some();
     // Not from inside a rayon pool (`heap-scan-N`): its busy workers would run other
     // stamp jobs while waiting for these (`victory_formats` `worth_splitting`).
-    let split = specs.len() > 1 && total_bytes >= 256 * 1024 && rayon::current_thread_index().is_none();
+    let split = specs.len() > 1 && total_bytes >= 256 * 1024 && !in_rayon;
     let detiled_all: Result<Vec<_>, _> = if split {
         use rayon::prelude::*;
         specs.par_iter().copied().map(detile_one).collect()
+    } else if super::gpu_detile::lows_v4::enabled() {
+        super::gpu_detile::lows_v4::run_detile_specs(&specs, total_bytes, in_rayon, detile_one)
     } else {
         specs.into_iter().map(detile_one).collect()
     };
@@ -423,6 +418,20 @@ pub(super) fn detile_placed_with_layout(
         mip0,
         raw_mip0,
         rest,
+    }
+    };
+    match copy {
+        Some(copy) => run_detile(&copy[..reads as usize]),
+        None => {
+            // SAFETY: `addr..addr+reads` lies in readable memory (checked above).
+            let raw_tiled = unsafe { std::slice::from_raw_parts(addr as *const u8, reads as usize) };
+            if is_wc && super::gpu_detile::lows_v4::enabled() {
+                super::gpu_detile::lows_v4::with_wc_pull_buf(raw_tiled, run_detile)
+            } else {
+                let tiled = pull_if_wc(addr, raw_tiled);
+                run_detile(tiled.as_ref())
+            }
+        }
     }
 }
 

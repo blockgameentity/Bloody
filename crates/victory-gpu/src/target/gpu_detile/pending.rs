@@ -639,12 +639,19 @@ fn wait_pending_for(find: impl Fn(&PendingState) -> Option<u64>, bound: Option<D
         }
         let slept = PENDING_WAIT.time();
         let _crit = crate::critspan::WAIT_PENDING_BATCH.span();
+        let lows_v4 = super::lows_v4::enabled();
+        let slice_deadline = if deadline.is_none() && lows_v4 {
+            Some(Instant::now() + super::lows_v4::PENDING_WAIT_SLICE)
+        } else {
+            deadline
+        };
+        let wait_began = lows_v4.then(Instant::now);
         let timed_out = if fast
             && let Some(s) = owner_slot
         {
             let slot = &OWNER_SLOTS[s];
             slot.waiters.fetch_add(1, Relaxed);
-            let to = match deadline {
+            let to = match slice_deadline {
                 Some(d) => slot.cv.wait_until(&mut g, d).timed_out(),
                 None => {
                     slot.cv.wait(&mut g);
@@ -655,7 +662,7 @@ fn wait_pending_for(find: impl Fn(&PendingState) -> Option<u64>, bound: Option<D
             to
         } else {
             g.global_waiters += 1;
-            let to = match deadline {
+            let to = match slice_deadline {
                 Some(d) => PENDING_CV.wait_until(&mut g, d).timed_out(),
                 None => {
                     PENDING_CV.wait(&mut g);
@@ -666,6 +673,13 @@ fn wait_pending_for(find: impl Fn(&PendingState) -> Option<u64>, bound: Option<D
             to
         };
         drop(slept);
+        if let Some(t) = wait_began {
+            super::lows_v4::note_pending_wait_us(t.elapsed().as_micros() as u64);
+        }
+        if timed_out && deadline.is_none() && lows_v4 {
+            super::lows_v4::note_pending_reprobe();
+            continue;
+        }
         if timed_out && find(&g).is_some() {
             return false;
         }
@@ -1075,6 +1089,43 @@ mod tests {
         });
         owner.join().unwrap();
         waiter.join().unwrap();
+        assert_eq!(PENDING_COUNT.load(Acquire), 0);
+    }
+
+    #[test]
+    fn lows_v4_unbounded_wait_reprobes_on_slice_and_wakes_on_clear() {
+        let _serial = crate::test_serial::lock();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            mark_pending_owner(0xF8000, 0xF8001);
+            ready_tx.send(()).unwrap();
+            // Hold past at least two 2 ms re-probe slices before flushing.
+            std::thread::sleep(Duration::from_millis(8));
+            clear_thread_pending(my_tid());
+        });
+        ready_rx.recv().unwrap();
+        let mut before = Vec::new();
+        super::super::lows_v4::export_counters(&mut before);
+        let reprobes_before = before
+            .iter()
+            .find(|(k, _)| k == "lows_v4.pending_ask_reprobes")
+            .unwrap()
+            .1;
+        super::super::lows_v4::TEST_ON.with(|c| c.set(Some(true)));
+        wait_if_pending_owner(0xF8000);
+        super::super::lows_v4::TEST_ON.with(|c| c.set(None));
+        owner.join().unwrap();
+        let mut after = Vec::new();
+        super::super::lows_v4::export_counters(&mut after);
+        let reprobes_after = after
+            .iter()
+            .find(|(k, _)| k == "lows_v4.pending_ask_reprobes")
+            .unwrap()
+            .1;
+        assert!(
+            reprobes_after > reprobes_before,
+            "expected at least one bounded wake/re-probe slice ({reprobes_before} -> {reprobes_after})"
+        );
         assert_eq!(PENDING_COUNT.load(Acquire), 0);
     }
 

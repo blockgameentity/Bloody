@@ -97,38 +97,54 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
     if let Some(res) = super::vram_tiles::on_fault(addr, held, f) {
         return Some(res);
     }
+    let lows_v4 = crate::target::gpu_detile::lows_v4::enabled();
     let mut book = lock(Site::Fault);
-    let Some(key) = book.owner(addr) else {
-        if book.was_freed(addr) {
-            bump(19, 1);
-            return Some(true);
+    let key = loop {
+        let Some(k) = book.owner(addr) else {
+            if book.was_freed(addr) {
+                bump(19, 1);
+                return Some(true);
+            }
+            return book.is_lost(addr).then_some(false);
+        };
+        // A chunk still being made (data pages copying in, outside the lock): wait for the maker, then
+        // look again. A failed make unprotected its views (`was_freed` answers the retry).
+        if split()
+            && let Some(c) = book.get(k).map(|e| e.chunk.clone())
+            && c.ready.is_pending()
+        {
+            drop(book);
+            c.ready.wait();
+            if lows_v4 {
+                crate::target::gpu_detile::lows_v4::note_fault_ready_retry();
+                book = lock(Site::Fault);
+                continue;
+            }
+            return on_fault(addr, held, f);
         }
-        return book.is_lost(addr).then_some(false);
+        break k;
     };
-    // A chunk still being made (data pages copying in, outside the lock): wait for the maker, then
-    // look again. A failed make unprotected its views (`was_freed` answers the retry).
-    if split()
-        && let Some(c) = book.get(key).map(|e| e.chunk.clone())
-        && c.ready.is_pending()
-    {
-        drop(book);
-        c.ready.wait();
-        return on_fault(addr, held, f);
-    }
     let known = f.rip != 0;
     let (ours, at) = if known { place_of(f.rip) } else { (false, None) };
     bump(if ours { 30 } else { 29 }, 1);
     let what = answer(known, f.write, ours, title_reads());
     if LOGGED.fetch_add(1, Relaxed) < LOG_FIRST {
+        let (thread, stack) = if lows_v4 {
+            // Avoid blocking `/proc` open + `process_vm_readv` + loader-lock `dladdr` stack walks on hot faults.
+            crate::target::gpu_detile::lows_v4::note_fault_stack_skip();
+            (String::new(), String::new())
+        } else {
+            (thread_name(f.tid), stack_frames(f.rsp))
+        };
         tracing::warn!(
             address = format_args!("{addr:#x}"),
-            thread = thread_name(f.tid),
+            thread,
             tid = f.tid,
             rip = format_args!("{:#x}", f.rip),
             at = at.as_deref().unwrap_or("unknown code"),
             write = f.write,
             answer = ?what,
-            stack = stack_frames(f.rsp),
+            stack,
             backing = key.0,
             start = key.1,
             "VICTORY_VRAM_POOL: the CPU touched pool memory"
@@ -144,8 +160,12 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
             let outcome = match chunk.as_ref() {
                 // The GPU wait and the copy-out run without the book's lock (b14: 1,999 snapshots, each
                 // waiting for all issued GPU work, stalled every other thread behind the lock).
-                Some(c) if split() => {
+                // Under `VICTORY_LOWS_V4=1`, never hold `Site::Fault` across `snapshot` even if `split()` is off.
+                Some(c) if split() || lows_v4 => {
                     drop(book);
+                    if lows_v4 {
+                        crate::target::gpu_detile::lows_v4::note_fault_unlocked_snapshot();
+                    }
                     let r = c.snapshot_gated(s.key.1, &s);
                     book = lock(Site::Fault);
                     r

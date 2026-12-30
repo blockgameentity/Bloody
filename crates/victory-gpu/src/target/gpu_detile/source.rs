@@ -14,7 +14,14 @@ static IMPORT: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::Stat::
 
 fn timed_import(va: u64) -> Option<u64> {
     let _time = IMPORT.time();
-    crate::resource::import_at(va)
+    if super::lows_v4::enabled() {
+        let began = std::time::Instant::now();
+        let got = crate::resource::import_at(va);
+        super::lows_v4::note_source_import_us(began.elapsed().as_micros() as u64);
+        got
+    } else {
+        crate::resource::import_at(va)
+    }
 }
 
 #[cold]
@@ -251,53 +258,82 @@ pub(super) fn resolve_gpu_source(addr: u64, reads: u64, elem_bytes: u32) -> Opti
         reads
     };
     if fast_source_enabled() {
-        let g0 = crate::phys::vram_tiles::generation();
-        if (g0 & 1) == 0 && !crate::phys::vram_tiles::owns(addr, cover_len) {
-            let first_len = cover_len.min(PAGE_BYTES - (addr & (PAGE_BYTES - 1)));
-            if let Some(mut span) = crate::resource::device_address_pinned_span(addr, first_len) {
-                if span.1 < cover_len && span.2.is_none()
-                    && let Some(full) = crate::resource::device_address_pinned_span(addr, cover_len)
-                {
-                    span = full;
+        let max_attempts = if super::lows_v4::enabled() {
+            1 + super::lows_v4::FAST_SOURCE_MAX_RETRIES
+        } else {
+            1
+        };
+        for attempt in 0..max_attempts {
+            let g0 = crate::phys::vram_tiles::generation();
+            if (g0 & 1) != 0 {
+                if attempt + 1 < max_attempts {
+                    super::lows_v4::note_source_fast_retry();
+                    std::hint::spin_loop();
+                    continue;
                 }
-                if span.1 >= cover_len {
+                break;
+            }
+            if crate::phys::vram_tiles::owns(addr, cover_len) {
+                break;
+            }
+            let first_len = cover_len.min(PAGE_BYTES - (addr & (PAGE_BYTES - 1)));
+            let Some(mut span) = crate::resource::device_address_pinned_span(addr, first_len) else {
+                break;
+            };
+            if span.1 < cover_len && span.2.is_none()
+                && let Some(full) = crate::resource::device_address_pinned_span(addr, cover_len)
+            {
+                span = full;
+            }
+            if span.1 >= cover_len {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                if crate::phys::vram_tiles::generation() == g0 {
+                    if attempt > 0 {
+                        super::lows_v4::note_source_fast_retry_hit();
+                    }
+                    return Some(GpuSource::Contiguous {
+                        bda: span.0,
+                        pin: span.2,
+                    });
+                }
+            } else {
+                let est_pages = ((addr & (PAGE_BYTES - 1)).saturating_add(cover_len))
+                    .div_ceil(PAGE_BYTES)
+                    .min(65_536) as usize;
+                let mut page_bdas = PageBdaScratch::take(est_pages);
+                let mut pins: PinVec<victory_vulkan::mirror::Held> = PinVec::new();
+                let mut first = Some(span);
+                if let Some(first_offset) = resolve_scattered_pages(
+                    addr,
+                    cover_len,
+                    &mut page_bdas.0,
+                    &mut pins,
+                    |seg_va, seg_len| {
+                        if seg_va == addr {
+                            first.take()
+                        } else {
+                            crate::resource::device_address_pinned_span(seg_va, seg_len)
+                        }
+                    },
+                ) {
                     std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                     if crate::phys::vram_tiles::generation() == g0 {
-                        return Some(GpuSource::Contiguous {
-                            bda: span.0,
-                            pin: span.2,
+                        if attempt > 0 {
+                            super::lows_v4::note_source_fast_retry_hit();
+                        }
+                        return Some(GpuSource::Scattered {
+                            page_bdas,
+                            first_offset,
+                            pins,
                         });
                     }
                 } else {
-                    let est_pages = ((addr & (PAGE_BYTES - 1)).saturating_add(cover_len))
-                        .div_ceil(PAGE_BYTES)
-                        .min(65_536) as usize;
-                    let mut page_bdas = PageBdaScratch::take(est_pages);
-                    let mut pins: PinVec<victory_vulkan::mirror::Held> = PinVec::new();
-                    let mut first = Some(span);
-                    if let Some(first_offset) = resolve_scattered_pages(
-                        addr,
-                        cover_len,
-                        &mut page_bdas.0,
-                        &mut pins,
-                        |seg_va, seg_len| {
-                            if seg_va == addr {
-                                first.take()
-                            } else {
-                                crate::resource::device_address_pinned_span(seg_va, seg_len)
-                            }
-                        },
-                    ) {
-                        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
-                        if crate::phys::vram_tiles::generation() == g0 {
-                            return Some(GpuSource::Scattered {
-                                page_bdas,
-                                first_offset,
-                                pins,
-                            });
-                        }
-                    }
+                    break;
                 }
+            }
+            if attempt + 1 < max_attempts {
+                super::lows_v4::note_source_fast_retry();
+                std::thread::yield_now();
             }
         }
     }
