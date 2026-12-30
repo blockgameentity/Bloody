@@ -3,7 +3,7 @@
 //! elimination, and loop strength reduction for [`super::hair_v2`].
 
 #[path = "hair_v2_math_dom.rs"]
-mod dom;
+pub(super) mod dom;
 
 use victory_spirv::det::HashMap;
 use victory_spirv::ops::Op;

@@ -38,10 +38,14 @@ mod bool_opt;
 mod bool_dom;
 #[path = "hair_v2_cfg.rs"]
 mod cfg;
+#[path = "hair_v2_desc.rs"]
+mod desc;
 #[path = "hair_v2_fn.rs"]
 mod fn_ssa;
 #[path = "hair_v2_gvn.rs"]
 mod gvn;
+#[path = "hair_v2_hoist.rs"]
+mod hoist;
 #[path = "hair_v2_inline.rs"]
 mod inline_spec;
 #[path = "hair_v2_ir.rs"]
@@ -54,6 +58,10 @@ mod lsr;
 mod lut;
 #[path = "hair_v2_math.rs"]
 mod math;
+#[path = "hair_v2_math_extra.rs"]
+mod math_extra;
+#[path = "hair_v2_tail_merge.rs"]
+mod tail_merge;
 
 const MAX_ROUNDS: usize = 5;
 
@@ -64,6 +72,10 @@ pub(crate) struct Stats {
     pub(crate) bool_opt: bool_opt::BoolStats,
     pub(crate) gvn: gvn::GvnStats,
     pub(crate) math: math::MathStats,
+    pub(crate) math_extra: math_extra::ExtraMathStats,
+    pub(crate) desc: desc::DescStats,
+    pub(crate) tail_merge: usize,
+    pub(crate) hoist: usize,
     pub(crate) licm: usize,
     pub(crate) spec: usize,
     pub(crate) const_folds: usize,
@@ -76,6 +88,10 @@ impl Stats {
             || self.bool_opt.any()
             || self.gvn.any()
             || self.math.any()
+            || self.math_extra.any()
+            || self.desc.any()
+            || self.tail_merge > 0
+            || self.hoist > 0
             || self.licm > 0
             || self.spec > 0
             || self.const_folds > 0
@@ -140,17 +156,104 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             false
         }
     };
+    // Run each independent pressure-gated cleanup separately (with pure_dce BEFORE
+    // checking peak live dwords) so one pass's peak bump cannot discard other wins.
+    let accept_clean = |cur: &mut Vec<u8>, cand: Vec<u8>| -> bool {
+        let cand = super::guard_coalesce::pure_dce(&cand).unwrap_or(cand);
+        if cand == *cur {
+            return false;
+        }
+        if let Some(pk) = super::rt_shadow_slim::max_peak_dwords(&cand)
+            && pk <= initial_peak
+        {
+            *cur = cand;
+            true
+        } else {
+            false
+        }
+    };
+    // Structured nested-branch isomorphic tail merge (run BEFORE math_extra so
+    // `Fma(-0.0, finite, x)` leaves both inner blocks opcode-identical).
+    if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+        let tm = tail_merge::run(&mut m);
+        if tm > 0 && accept_clean(&mut cur, m.rebuild()) {
+            total.tail_merge += tm;
+            // After tail merge, try promoting scalar Function vars (now fewer phis!).
+            if let Some(mut m2) = ir::ModuleIr::parse(&cur) {
+                let fs = fn_ssa::run(&mut m2, None);
+                if fs.any() && accept_clean(&mut cur, m2.rebuild()) {
+                    total.fn_ssa.add(fs);
+                }
+            }
+        }
+    }
+    if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+        let es = math_extra::run(&mut m);
+        if es.any() && accept_clean(&mut cur, m.rebuild()) {
+            total.math_extra.add(es);
+        }
+    }
+    if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+        let ds = desc::run(&mut m);
+        let gs = gvn::run(&mut m, true, 0);
+        if (ds.any() || gs.any()) && accept_clean(&mut cur, m.rebuild()) {
+            total.desc.add(ds);
+            total.gvn.add(gs);
+        }
+    }
     if let Some(mut m) = ir::ModuleIr::parse(&cur) {
         let bs = bool_opt::run(&mut m, true, 2);
+        if bs.any() && accept_clean(&mut cur, m.rebuild()) {
+            total.bool_opt.add(bs);
+        }
+    }
+    if let Some(mut m) = ir::ModuleIr::parse(&cur) {
         let ms = math::run(&mut m, false);
-        if (bs.any() || ms.any()) && accept(&mut cur, m.rebuild()) {
+        if ms.any() && accept_clean(&mut cur, m.rebuild()) {
+            total.math.add(ms);
+        }
+    }
+    if let Some(folded) = super::dead_branches::fold(&cur)
+        && accept_clean(&mut cur, folded)
+    {
+        total.const_folds += 1;
+    }
+    // Sibling-branch pure common-code hoisting (pressure-gated).
+    let mut hoist_done = false;
+    for lim in [usize::MAX, 64, 32, 16, 8] {
+        if hoist_done {
+            break;
+        }
+        if let Some(mut m) = ir::ModuleIr::parse(&cur) {
+            let moved = hoist::run(&mut m, lim);
+            if moved > 0 && accept_clean(&mut cur, m.rebuild()) {
+                total.hoist += moved;
+                hoist_done = true;
+            }
+        }
+    }
+    // Re-run pure math/desc/bool/GVN after hoisting to catch newly exposed CSE & folds.
+    if hoist_done
+        && let Some(mut m) = ir::ModuleIr::parse(&cur)
+    {
+        let es = math_extra::run(&mut m);
+        let ds = desc::run(&mut m);
+        let bs = bool_opt::run(&mut m, true, 2);
+        let ms = math::run(&mut m, false);
+        let gs = gvn::run(&mut m, true, 0);
+        if (es.any() || ds.any() || bs.any() || ms.any() || gs.any())
+            && accept_clean(&mut cur, m.rebuild())
+        {
+            total.math_extra.add(es);
+            total.desc.add(ds);
             total.bool_opt.add(bs);
             total.math.add(ms);
+            total.gvn.add(gs);
         }
     }
     // LICM: try full first, then progressively smaller budgets.
     let mut licm_done = false;
-    for lim in [usize::MAX, 32, 16, 8, 4] {
+    for lim in [usize::MAX, 32, 16, 8, 4, 2] {
         if licm_done {
             break;
         }
@@ -162,7 +265,7 @@ pub(crate) fn run(bytes: &[u8]) -> Option<(Vec<u8>, Stats)> {
             for f in &mut m.funcs {
                 moved += licm::run_with_limit(f, glsl_ext, &const_ids, lim);
             }
-            if moved > 0 && accept(&mut cur, m.rebuild()) {
+            if moved > 0 && accept_clean(&mut cur, m.rebuild()) {
                 total.licm += moved;
                 licm_done = true;
             }
@@ -241,6 +344,16 @@ fn run_mode(bytes: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Sta
                 round_changed = true;
             }
         }
+        let es = math_extra::run(&mut m);
+        if es.any() {
+            total.math_extra.add(es);
+            round_changed = true;
+        }
+        let ds = desc::run(&mut m);
+        if ds.any() {
+            total.desc.add(ds);
+            round_changed = true;
+        }
         let bs = bool_opt::run(&mut m, mode.use_factor, mode.funord_mode);
         if bs.any() {
             total.bool_opt.add(bs);
@@ -303,3 +416,6 @@ fn run_mode(bytes: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Sta
 #[cfg(test)]
 #[path = "tests_hair_v2.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "hair_v2_extra_tests.rs"]
+mod extra_tests;
