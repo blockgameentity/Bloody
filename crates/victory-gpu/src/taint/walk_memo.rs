@@ -273,25 +273,46 @@ pub(super) fn apply_at(addr: u64, words: &[[u32; 3]], out: &mut Roots) -> Walked
                 && let Some(l0) = m.l0.as_mut()
             {
                 let slot = &mut l0[l0_idx(addr)];
-                if slot.addr == addr && usize::from(slot.words_len) == words.len() && &slot.words[..words.len()] == words {
-                    if frees_match(&slot.frees[..usize::from(slot.frees_len)], frees_ptr) {
-                        let u = usize::from(slot.uav_len);
-                        let t = usize::from(slot.tables_len);
-                        if u != 0 {
-                            out.uav.extend_from_slice(&slot.ranges[..u]);
+                if slot.addr == addr && usize::from(slot.words_len) == words.len() {
+                    let matched = if words.len() == 16 && victory_blood::taint_fast_v2::enabled() {
+                        // SAFETY: `frees_ptr` points to `1 << 18` readable `u32`s.
+                        match unsafe {
+                            victory_blood::taint_fast_v2::l0_verify(
+                                &slot.words[..words.len()],
+                                words,
+                                &slot.frees[..usize::from(slot.frees_len)],
+                                frees_ptr,
+                            )
+                        } {
+                            victory_blood::taint_fast_v2::L0Verdict::Hit => Some(true),
+                            victory_blood::taint_fast_v2::L0Verdict::Stale => Some(false),
+                            _ => None,
                         }
-                        if t != 0 {
-                            out.tables.extend_from_slice(&slot.ranges[u..u + t]);
+                    } else if &slot.words[..words.len()] == words {
+                        Some(frees_match(&slot.frees[..usize::from(slot.frees_len)], frees_ptr))
+                    } else {
+                        None
+                    };
+                    if let Some(fresh) = matched {
+                        if fresh {
+                            let u = usize::from(slot.uav_len);
+                            let t = usize::from(slot.tables_len);
+                            if u != 0 {
+                                out.uav.extend_from_slice(&slot.ranges[..u]);
+                            }
+                            if t != 0 {
+                                out.tables.extend_from_slice(&slot.ranges[u..u + t]);
+                            }
+                            if u + t < slot.ranges.len() {
+                                out.uav_placed.extend_from_slice(&slot.ranges[u + t..]);
+                            }
+                            out.uav_other += slot.uav_other;
+                            m.count_hit();
+                            return Walked::Hit;
                         }
-                        if u + t < slot.ranges.len() {
-                            out.uav_placed.extend_from_slice(&slot.ranges[u + t..]);
-                        }
-                        out.uav_other += slot.uav_other;
-                        m.count_hit();
-                        return Walked::Hit;
+                        // Stale: drop L0 slot and fall through so Blood reports Stale and updates counts.
+                        slot.addr = 0;
                     }
-                    // Stale: drop L0 slot and fall through so Blood reports Stale and updates counts.
-                    slot.addr = 0;
                 }
             }
             let opt = opt_enabled();

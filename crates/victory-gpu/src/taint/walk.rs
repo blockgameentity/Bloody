@@ -276,20 +276,32 @@ fn walk_params_into(
 #[inline]
 fn walk_extra_tail(addr: u64, max_slots: u64, use_blood: bool, out: &mut Vec<(u64, u64)>) {
     // Skip leading zero slots without entering TLS or calling Blood; empty/terminated tails return immediately.
-    let mut i = 16;
-    let first_tag = loop {
-        if i >= max_slots {
+    let first_tag = if victory_blood::taint_fast_v2::enabled() && max_slots.saturating_sub(16) >= 8 {
+        let tail_slots = (max_slots - 16) as usize;
+        // SAFETY: `addr + 16*32 .. addr + max_slots*32` is readable (`readable_end`).
+        let tail_bytes = unsafe {
+            std::slice::from_raw_parts((addr + 16 * 32) as *const u8, tail_slots * 32)
+        };
+        let Some(rel) = victory_blood::taint_fast_v2::find_tail_tag(tail_bytes, tail_slots) else {
             return;
+        };
+        16 + rel as u64
+    } else {
+        let mut i = 16;
+        loop {
+            if i >= max_slots {
+                return;
+            }
+            // SAFETY: `addr + i*32 .. addr + i*32 + 12` is readable (`readable_end`).
+            let w = unsafe { ((addr + i * 32) as *const [u32; 3]).read_unaligned() };
+            if w[0] == VIEW_TAG {
+                break i;
+            }
+            if w != [0; 3] {
+                return;
+            }
+            i += 1;
         }
-        // SAFETY: `addr + i*32 .. addr + i*32 + 12` is readable (`readable_end`).
-        let w = unsafe { ((addr + i * 32) as *const [u32; 3]).read_unaligned() };
-        if w[0] == VIEW_TAG {
-            break i;
-        }
-        if w != [0; 3] {
-            return;
-        }
-        i += 1;
     };
     // SAFETY: `addr + first_tag*32 .. addr + max_slots*32` is readable (`readable_end`).
     if super::extra_memo::enabled() && unsafe { super::extra_memo::walk(addr, first_tag, max_slots, out) } {

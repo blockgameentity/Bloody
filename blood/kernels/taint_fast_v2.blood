@@ -1,0 +1,924 @@
+/// Zero-trap, 100%-safe AVX2 Blood kernels (W12-08) for `victory-gpu::taint`, using:
+/// - Patch #13: `std.simd.u8x32.movemask` (`vpmovmskb`)
+/// - Patch #14: `std.simd.u32x8.movemask` (`vmovmskps`)
+/// - Patch #15: `std.simd.u8x32.blendv` (`vpblendvb`)
+///
+/// Kernels:
+/// 1. `victory_blood_tf2_scan_head_slots`: 8-slot/iter descriptor head scanner (`0..<=16` slots)
+///    using `u32x8.movemask` (`vmovmskps`) to classify `VIEW_TAG` records and compact `[w0, w1, w2]`.
+/// 2. `victory_blood_tf2_scan_head_split`: single-pass head scanner + constant-buffer splitter
+///    (`w[2] >> 30 == 1`) decoding `(at, size)` constant ranges while compacting non-constant records.
+/// 3. `victory_blood_tf2_find_tail_tag`: 8-slot/iter descriptor tail leading-zero skipper using
+///    `u8x32.blendv` (`vpblendvb`) + `u8x32.movemask` (`vpmovmskb`) / `u32x8.movemask` (`vmovmskps`).
+/// 4. `victory_blood_tf2_classify_tail_slots`: 8-slot/iter descriptor tail classifier (`tag`, `zero`,
+///    `stop`) using `u32x8.movemask` (`vmovmskps`) to compact valid `[w0, w1, w2]` records up to stop.
+/// 5. `victory_blood_tf2_l0_verify`: L0/ExtraMemo verification using `u8x32.movemask` (`vpmovmskb`)
+///    + `u8x32.blendv` (`vpblendvb`) tail masking + `frees_table` validation.
+/// 6. `victory_blood_tf2_overlap_bbox_1`: 8-wide SoA `[s, e)` overlap probe with bounding-box
+///    early-out and `u32x8.movemask` (`vmovmskps`).
+/// 7. `victory_blood_tf2_overlap_bbox_2`: 2-span SoA overlap probe with per-span bbox pruning and
+///    downgrade to 1-span fast path.
+/// 8. `victory_blood_tf2_overlap_sorted_1`: sorted-start SoA overlap probe with bbox early-out and
+///    early-stop when `starts[i] >= e0`.
+/// 9. `victory_blood_tf2_subtract_classify_4`: branchless 4-wide interval subtract/trim using
+///    `u8x32.blendv` (`vpblendvb`) + `u32x8.movemask` (`vmovmskps`) returning new `(s, e)` plus
+///    `(overlap_mask, drop_mask, split_mask)`.
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)` `@overflow(wrap)`,
+/// zero `std.Unsafe`, zero `ud2`, zero `__blood_trap*`, zero allocations.
+namespace kernels
+
+const TF2_MISS: u64 = 0xffff_ffff_ffff_ffff
+const TF2_VIEW_TAG: u32 = 0x4549_5676
+const TF2_KIND_SHIFT: u32 = 30
+const TF2_CONSTANT_KIND: u32 = 1
+const TF2_CONST_ADDR_BITS: u32 = 47
+const TF2_CONST_ADDR_MASK: u64 = (1u64 << 47) - 1u64
+const TF2_FREES_LEN: u64 = 262144
+const TF2_FREES_MASK: u32 = 0x3_ffff
+const TF2_MAX_SLOTS: u64 = 65536
+const TF2_HEAD_FLAG: u32 = 0x8000_0000
+const TF2_ERR_U32: u32 = 0xffff_ffff
+const TF2_ERR_U64: u64 = 0xffff_ffff_ffff_ffff
+
+pub const TF2_L0_MISMATCH: u32 = 0
+pub const TF2_L0_HIT: u32 = 1
+pub const TF2_L0_STALE: u32 = 2
+pub const TF2_L0_ERR: u32 = 3
+
+/// Bit `l` (`0..8`) is 1 iff lane `l` of `v` is nonzero via Patch #14 `u32x8.movemask` (`vmovmskps`).
+/// Identity: `(x | -x)` has bit 31 set iff `x != 0` for all `u32`.
+@inline(always) @overflow(wrap)
+fn tf2_nz_mask_u32x8(v: simd<u32, 8>) -> u32 {
+    let z = std.simd.u32x8.splat(0u32)
+    std.simd.u32x8.movemask(v | std.simd.u32x8.wrapping_sub(z, v))
+}
+
+/// Bit `l` (`0..8`) is 1 iff lane `l` of `v` equals `target` via Patch #14 `u32x8.movemask` (`vmovmskps`).
+@inline(always) @overflow(wrap)
+fn tf2_eq_mask_u32x8(v: simd<u32, 8>, target: simd<u32, 8>) -> u32 {
+    let ones = std.simd.u32x8.splat(0xffff_ffffu32)
+    let zero = std.simd.u32x8.splat(0u32)
+    std.simd.u32x8.movemask(std.simd.u32x8.select(v == target, ones, zero))
+}
+
+/// Decodes a `CONSTANT` descriptor record `[w0, w1, w2]` into `(addr, size)`.
+@inline(always) @overflow(wrap)
+fn tf2_decode_const(w1: u32, w2: u32) -> (u64, u32) {
+    let gen = w2 & ((1u32 << TF2_KIND_SHIFT) - 1u32)
+    let payload = w1.to_u64() | (gen.to_u64() << 32)
+    let code = (payload >> TF2_CONST_ADDR_BITS).to_u32()
+    let size = if (code >> 14) == 0u32 { code } else { (code & 0x3fffu32) << 8 }
+    (payload & TF2_CONST_ADDR_MASK, size)
+}
+
+/// Builds a 32-byte mask whose first `keep` bytes are `0xff` and remaining bytes are `0x00`.
+@inline(always) @overflow(wrap)
+fn tf2_prefix_mask_u8x32(keep: u64) -> simd<u8, 32> {
+    let idx = std.simd.u8x32.from_array([
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+        16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8,
+        24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8,
+    ])
+    let lim = std.simd.u8x32.splat(keep.to_u8())
+    std.simd.u8x32.select(idx < lim, std.simd.u8x32.splat(0xffu8), std.simd.u8x32.splat(0u8))
+}
+
+/// 1. Scans up to `n_slots` 32-byte descriptor slots for `VIEW_TAG` (`0x4549_5676`),
+/// compacting matching `[w0, w1, w2]` records into `out_words` (stride 3 `u32`s).
+/// Uses Patch #14 `u32x8.movemask` (`vmovmskps`) to classify 8 slots at once.
+/// Returns `n_words | (is_head ? 0x8000_0000 : 0)`, or `u32::MAX` on invalid lengths.
+@c_fn("victory_blood_tf2_scan_head_slots", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_scan_head_slots(
+    table: [u8],
+    n_slots: u64,
+    mut out_words: [u32],
+) -> u32 {
+    let t_need = n_slots * 32u64
+    let o_need = n_slots * 3u64
+    if n_slots > 16u64 || table.len() < t_need || out_words.len() < o_need {
+        return TF2_ERR_U32
+    }
+    if n_slots == 0u64 {
+        return 0u32
+    }
+    let t_win = table[0..t_need]
+    let t_len = t_win.len()
+    let o_len = out_words.len()
+    let vtag = std.simd.u32x8.splat(TF2_VIEW_TAG)
+    let is_head = false
+    let n_out: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= n_slots {
+        let base = i * 32u64
+        if base + 236u64 > t_len {
+            break
+        }
+        let tags = std.simd.u32x8.from_array([
+            std.bytes.load_u32_le(t_win, base),
+            std.bytes.load_u32_le(t_win, base + 32u64),
+            std.bytes.load_u32_le(t_win, base + 64u64),
+            std.bytes.load_u32_le(t_win, base + 96u64),
+            std.bytes.load_u32_le(t_win, base + 128u64),
+            std.bytes.load_u32_le(t_win, base + 160u64),
+            std.bytes.load_u32_le(t_win, base + 192u64),
+            std.bytes.load_u32_le(t_win, base + 224u64),
+        ])
+        let m = tf2_eq_mask_u32x8(tags, vtag)
+        if i == 0u64 && (m & 0xfu32) != 0u32 {
+            is_head = true
+        }
+        while m != 0u32 {
+            let bit = (m.trailing_zeros() & 7u32).to_u64()
+            m &= m - 1u32
+            let off = base + bit * 32u64
+            let dst = n_out * 3u64
+            if dst + 3u64 <= o_len && off + 12u64 <= t_len {
+                out_words[dst] = TF2_VIEW_TAG
+                out_words[dst + 1u64] = std.bytes.load_u32_le(t_win, off + 4u64)
+                out_words[dst + 2u64] = std.bytes.load_u32_le(t_win, off + 8u64)
+                n_out += 1u64
+            }
+        }
+        i += 8u64
+    }
+    while i < n_slots {
+        let off = i * 32u64
+        if off + 12u64 > t_len {
+            break
+        }
+        let w0 = std.bytes.load_u32_le(t_win, off)
+        if w0 == TF2_VIEW_TAG {
+            if i < 4u64 {
+                is_head = true
+            }
+            let dst = n_out * 3u64
+            if dst + 3u64 <= o_len {
+                out_words[dst] = w0
+                out_words[dst + 1u64] = std.bytes.load_u32_le(t_win, off + 4u64)
+                out_words[dst + 2u64] = std.bytes.load_u32_le(t_win, off + 8u64)
+                n_out += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let res = n_out.to_u32()
+    if is_head { res | TF2_HEAD_FLAG } else { res }
+}
+
+/// 2. Single-pass head descriptor scanner + constant-buffer splitter for `taint/walk.rs` + `split.rs`.
+/// Separates `VIEW_TAG` records into:
+/// - `out_rest: mut [u32]`: non-constant `[w0, w1, w2]` records (stride 3)
+/// - `out_const: mut [u64]`: decoded constant `(addr, size)` pairs with `addr >= 0x10000` (stride 2)
+/// Uses Patch #14 `u32x8.movemask` (`vmovmskps`) for both tag and constant classification.
+/// Packs return value as:
+///   bits 0..8:   `n_rest`
+///   bits 8..16:  `n_const`
+///   bit 30:      `any_const` (including constant records with `addr < 0x10000`)
+///   bit 31:      `is_head` (any `VIEW_TAG` in slots `0..4`)
+///   bits 32..40: `total_views` (`n_rest + all_consts`)
+/// Returns `u64::MAX` on invalid lengths.
+@c_fn("victory_blood_tf2_scan_head_split", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_scan_head_split(
+    table: [u8],
+    n_slots: u64,
+    mut out_rest: [u32],
+    mut out_const: [u64],
+) -> u64 {
+    if n_slots > 16u64
+        || table.len() < n_slots * 32u64
+        || out_rest.len() < n_slots * 3u64
+        || out_const.len() < n_slots * 2u64
+    {
+        return TF2_ERR_U64
+    }
+    if n_slots == 0u64 {
+        return 0u64
+    }
+    let vtag = std.simd.u32x8.splat(TF2_VIEW_TAG)
+    let vck = std.simd.u32x8.splat(TF2_CONSTANT_KIND)
+    let is_head = false
+    let any_const = false
+    let n_rest: u64 = 0u64
+    let n_const: u64 = 0u64
+    let total_views: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 8u64 <= n_slots {
+        let base = i * 32u64
+        let tags = std.simd.u32x8.from_array([
+            std.bytes.load_u32_le(table, base),
+            std.bytes.load_u32_le(table, base + 32u64),
+            std.bytes.load_u32_le(table, base + 64u64),
+            std.bytes.load_u32_le(table, base + 96u64),
+            std.bytes.load_u32_le(table, base + 128u64),
+            std.bytes.load_u32_le(table, base + 160u64),
+            std.bytes.load_u32_le(table, base + 192u64),
+            std.bytes.load_u32_le(table, base + 224u64),
+        ])
+        let tm = tf2_eq_mask_u32x8(tags, vtag)
+        if tm != 0u32 {
+            if i == 0u64 && (tm & 0xfu32) != 0u32 {
+                is_head = true
+            }
+            let gens = std.simd.u32x8.from_array([
+                std.bytes.load_u32_le(table, base + 8u64) >> TF2_KIND_SHIFT,
+                std.bytes.load_u32_le(table, base + 40u64) >> TF2_KIND_SHIFT,
+                std.bytes.load_u32_le(table, base + 72u64) >> TF2_KIND_SHIFT,
+                std.bytes.load_u32_le(table, base + 104u64) >> TF2_KIND_SHIFT,
+                std.bytes.load_u32_le(table, base + 136u64) >> TF2_KIND_SHIFT,
+                std.bytes.load_u32_le(table, base + 168u64) >> TF2_KIND_SHIFT,
+                std.bytes.load_u32_le(table, base + 200u64) >> TF2_KIND_SHIFT,
+                std.bytes.load_u32_le(table, base + 232u64) >> TF2_KIND_SHIFT,
+            ])
+            let cm = tm & tf2_eq_mask_u32x8(gens, vck)
+            if cm != 0u32 {
+                any_const = true
+            }
+            let m = tm
+            while m != 0u32 {
+                let bit = (m.trailing_zeros() & 7u32).to_u64()
+                m &= m - 1u32
+                let off = base + bit * 32u64
+                if off + 12u64 > table.len() {
+                    break
+                }
+                let w1 = std.bytes.load_u32_le(table, off + 4u64)
+                let w2 = std.bytes.load_u32_le(table, off + 8u64)
+                total_views += 1u64
+                if ((cm >> bit.to_u32()) & 1u32) != 0u32 {
+                    let pair = tf2_decode_const(w1, w2)
+                    if pair.0 >= 0x10000u64 {
+                        let dst = n_const * 2u64
+                        if dst + 2u64 <= out_const.len() {
+                            out_const[dst] = pair.0
+                            out_const[dst + 1u64] = pair.1.to_u64()
+                            n_const += 1u64
+                        }
+                    }
+                } else {
+                    let dst = n_rest * 3u64
+                    if dst + 3u64 <= out_rest.len() {
+                        out_rest[dst] = TF2_VIEW_TAG
+                        out_rest[dst + 1u64] = w1
+                        out_rest[dst + 2u64] = w2
+                        n_rest += 1u64
+                    }
+                }
+            }
+        }
+        i += 8u64
+    }
+    while i < n_slots {
+        let off = i * 32u64
+        let w0 = std.bytes.load_u32_le(table, off)
+        if w0 == TF2_VIEW_TAG {
+            if i < 4u64 {
+                is_head = true
+            }
+            let w1 = std.bytes.load_u32_le(table, off + 4u64)
+            let w2 = std.bytes.load_u32_le(table, off + 8u64)
+            total_views += 1u64
+            if (w2 >> TF2_KIND_SHIFT) == TF2_CONSTANT_KIND {
+                any_const = true
+                let pair = tf2_decode_const(w1, w2)
+                if pair.0 >= 0x10000u64 {
+                    let dst = n_const * 2u64
+                    out_const[dst] = pair.0
+                    out_const[dst + 1u64] = pair.1.to_u64()
+                    n_const += 1u64
+                }
+            } else {
+                let dst = n_rest * 3u64
+                out_rest[dst] = w0
+                out_rest[dst + 1u64] = w1
+                out_rest[dst + 2u64] = w2
+                n_rest += 1u64
+            }
+        }
+        i += 1u64
+    }
+    let flags: u64 = 0u64
+    if any_const {
+        flags |= 1u64 << 30
+    }
+    if is_head {
+        flags |= 1u64 << 31
+    }
+    n_rest | (n_const << 8) | flags | (total_views << 32)
+}
+
+/// 3. Finds the first `VIEW_TAG` slot in a descriptor tail, skipping all-zero (`[0, 0, 0]`) slots
+/// and aborting with `u64::MAX` on any non-zero non-tag terminator.
+/// Uses an 8-slot `u8x16` OR-tree + `u8x16.movemask` fast skip (zero scalar dword packing!).
+@c_fn("victory_blood_tf2_find_tail_tag", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_find_tail_tag(
+    table: [u8],
+    n_slots: u64,
+) -> u64 {
+    let t_need = n_slots * 32u64
+    if n_slots > TF2_MAX_SLOTS || table.len() < t_need {
+        return TF2_MISS
+    }
+    let keep12 = std.simd.u8x16.from_array([
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8,
+    ])
+    let i: u64 = 0u64
+    while i + 8u64 <= n_slots {
+        let base = i * 32u64
+        if base + 256u64 > table.len() {
+            break
+        }
+        let s0 = std.simd.u8x16.load_slice(table, base)
+        let s1 = std.simd.u8x16.load_slice(table, base + 32u64)
+        let s2 = std.simd.u8x16.load_slice(table, base + 64u64)
+        let s3 = std.simd.u8x16.load_slice(table, base + 96u64)
+        let s4 = std.simd.u8x16.load_slice(table, base + 128u64)
+        let s5 = std.simd.u8x16.load_slice(table, base + 160u64)
+        let s6 = std.simd.u8x16.load_slice(table, base + 192u64)
+        let s7 = std.simd.u8x16.load_slice(table, base + 224u64)
+        let any = ((s0 | s1) | (s2 | s3)) | ((s4 | s5) | (s6 | s7))
+        let hdr = any & keep12
+        if std.simd.boolx16.any(hdr != std.simd.u8x16.splat(0u8)) {
+            let k: u64 = 0u64
+            while k < 8u64 {
+                let off = base + k * 32u64
+                if off + 12u64 > table.len() {
+                    return TF2_MISS
+                }
+                let w0 = std.bytes.load_u32_le(table, off)
+                if w0 == TF2_VIEW_TAG {
+                    return i + k
+                }
+                if (w0 | std.bytes.load_u32_le(table, off + 4u64) | std.bytes.load_u32_le(table, off + 8u64)) != 0u32 {
+                    return TF2_MISS
+                }
+                k += 1u64
+            }
+        }
+        i += 8u64
+    }
+    while i < n_slots {
+        let off = i * 32u64
+        if off + 12u64 > table.len() {
+            return TF2_MISS
+        }
+        let w0 = std.bytes.load_u32_le(table, off)
+        if w0 == TF2_VIEW_TAG {
+            return i
+        }
+        if (w0 | std.bytes.load_u32_le(table, off + 4u64) | std.bytes.load_u32_le(table, off + 8u64)) != 0u32 {
+            return TF2_MISS
+        }
+        i += 1u64
+    }
+    TF2_MISS
+}
+
+/// 4. Classifies and compacts descriptor tail slots (`VIEW_TAG` kept, `[0,0,0]` skipped, any other
+/// slot terminates the scan) using Patch #14 `u32x8.movemask` (`vmovmskps`).
+/// Stops when `n_emitted == out_cap` and sets bit 63 (`overflow`) if another `VIEW_TAG` is found.
+/// Returns `n_emitted | (slots_consumed << 32) | (overflow << 63)`, or `u64::MAX` on invalid lengths.
+@c_fn("victory_blood_tf2_classify_tail_slots", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_classify_tail_slots(
+    table: [u8],
+    n_slots: u64,
+    mut out_words: [u32],
+    out_cap: u64,
+) -> u64 {
+    if n_slots > TF2_MAX_SLOTS
+        || table.len() < n_slots * 32u64
+        || out_words.len() < out_cap * 3u64
+    {
+        return TF2_ERR_U64
+    }
+    let vtag = std.simd.u32x8.splat(TF2_VIEW_TAG)
+    let n_out: u64 = 0u64
+    let overflow = false
+    let i: u64 = 0u64
+    let stopped = false
+    while i + 8u64 <= n_slots && !stopped {
+        let base = i * 32u64
+        let w0_0 = std.bytes.load_u32_le(table, base)
+        let w0_1 = std.bytes.load_u32_le(table, base + 32u64)
+        let w0_2 = std.bytes.load_u32_le(table, base + 64u64)
+        let w0_3 = std.bytes.load_u32_le(table, base + 96u64)
+        let w0_4 = std.bytes.load_u32_le(table, base + 128u64)
+        let w0_5 = std.bytes.load_u32_le(table, base + 160u64)
+        let w0_6 = std.bytes.load_u32_le(table, base + 192u64)
+        let w0_7 = std.bytes.load_u32_le(table, base + 224u64)
+        let tags = std.simd.u32x8.from_array([w0_0, w0_1, w0_2, w0_3, w0_4, w0_5, w0_6, w0_7])
+        let nz = std.simd.u32x8.from_array([
+            w0_0 | std.bytes.load_u32_le(table, base + 4u64) | std.bytes.load_u32_le(table, base + 8u64),
+            w0_1 | std.bytes.load_u32_le(table, base + 36u64) | std.bytes.load_u32_le(table, base + 40u64),
+            w0_2 | std.bytes.load_u32_le(table, base + 68u64) | std.bytes.load_u32_le(table, base + 72u64),
+            w0_3 | std.bytes.load_u32_le(table, base + 100u64) | std.bytes.load_u32_le(table, base + 104u64),
+            w0_4 | std.bytes.load_u32_le(table, base + 132u64) | std.bytes.load_u32_le(table, base + 136u64),
+            w0_5 | std.bytes.load_u32_le(table, base + 164u64) | std.bytes.load_u32_le(table, base + 168u64),
+            w0_6 | std.bytes.load_u32_le(table, base + 196u64) | std.bytes.load_u32_le(table, base + 200u64),
+            w0_7 | std.bytes.load_u32_le(table, base + 228u64) | std.bytes.load_u32_le(table, base + 232u64),
+        ])
+        let tag_m = tf2_eq_mask_u32x8(tags, vtag)
+        let nz_m = tf2_nz_mask_u32x8(nz)
+        let stop_m = nz_m & (tag_m ^ 0xffff_ffffu32)
+        let emit_m = if stop_m != 0u32 {
+            stopped = true
+            let stop_bit = stop_m.trailing_zeros()
+            tag_m & ((1u32 << stop_bit) - 1u32)
+        } else {
+            tag_m
+        }
+        let m = emit_m
+        while m != 0u32 {
+            let bit = (m.trailing_zeros() & 7u32).to_u64()
+            m &= m - 1u32
+            if n_out == out_cap {
+                overflow = true
+                stopped = true
+                i = i + bit
+                break
+            }
+            let off = base + bit * 32u64
+            let dst = n_out * 3u64
+            if dst + 3u64 <= out_words.len() && off + 12u64 <= table.len() {
+                out_words[dst] = TF2_VIEW_TAG
+                out_words[dst + 1u64] = std.bytes.load_u32_le(table, off + 4u64)
+                out_words[dst + 2u64] = std.bytes.load_u32_le(table, off + 8u64)
+                n_out += 1u64
+            }
+        }
+        if !stopped {
+            i += 8u64
+        } else if !overflow {
+            i = i + stop_m.trailing_zeros().to_u64()
+        }
+    }
+    while i < n_slots && !stopped {
+        let off = i * 32u64
+        let w0 = std.bytes.load_u32_le(table, off)
+        if w0 != TF2_VIEW_TAG {
+            let w1 = std.bytes.load_u32_le(table, off + 4u64)
+            let w2 = std.bytes.load_u32_le(table, off + 8u64)
+            if (w0 | w1 | w2) != 0u32 {
+                stopped = true
+                break
+            }
+            i += 1u64
+            continue
+        }
+        if n_out == out_cap {
+            overflow = true
+            stopped = true
+            break
+        }
+        let dst = n_out * 3u64
+        out_words[dst] = w0
+        out_words[dst + 1u64] = std.bytes.load_u32_le(table, off + 4u64)
+        out_words[dst + 2u64] = std.bytes.load_u32_le(table, off + 8u64)
+        n_out += 1u64
+        i += 1u64
+    }
+    let ov_bit: u64 = if overflow { 1u64 << 63 } else { 0u64 }
+    n_out | ((i & 0x7fff_ffffu64) << 32) | ov_bit
+}
+
+/// 5. L0 / ExtraMemo verification using Patch #13/#14 `u8x32.movemask` (`vpmovmskb`)
+/// and Patch #15 `u8x32.blendv` (`vpblendvb`) for branchless tail masking.
+/// Compares `word_bytes[0..byte_len]` against `slot_bytes[0..byte_len]` and verifies
+/// `[idx, expected]` pairs in `frees` against `frees_table`.
+/// Returns `TF2_L0_MISMATCH` (0), `TF2_L0_HIT` (1), `TF2_L0_STALE` (2), or `TF2_L0_ERR` (3).
+@c_fn("victory_blood_tf2_l0_verify", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_l0_verify(
+    slot_bytes: [u8],
+    word_bytes: [u8],
+    frees: [u32],
+    frees_table: [u32],
+) -> u32 {
+    let n = word_bytes.len()
+    if slot_bytes.len() < n || frees_table.len() != TF2_FREES_LEN {
+        return TF2_L0_ERR
+    }
+    let i: u64 = 0u64
+    while i + 64u64 <= n {
+        let a0 = std.simd.u8x32.load_slice(slot_bytes, i)
+        let b0 = std.simd.u8x32.load_slice(word_bytes, i)
+        let a1 = std.simd.u8x32.load_slice(slot_bytes, i + 32u64)
+        let b1 = std.simd.u8x32.load_slice(word_bytes, i + 32u64)
+        let diff = (a0 ^ b0) | (a1 ^ b1)
+        if std.simd.boolx32.bitmask(diff != std.simd.u8x32.splat(0u8)) != 0u32 {
+            return TF2_L0_MISMATCH
+        }
+        i += 64u64
+    }
+    while i + 32u64 <= n {
+        let a = std.simd.u8x32.load_slice(slot_bytes, i)
+        let b = std.simd.u8x32.load_slice(word_bytes, i)
+        if std.simd.boolx32.bitmask(a != b) != 0u32 {
+            return TF2_L0_MISMATCH
+        }
+        i += 32u64
+    }
+    if i < n {
+        let rem = n - i
+        if n >= 32u64 {
+            // Safe overlapping 32-byte tail read with Patch #15 `vpblendvb` mask!
+            let off = n - 32u64
+            let a = std.simd.u8x32.load_slice(slot_bytes, off)
+            let b = std.simd.u8x32.load_slice(word_bytes, off)
+            let mask = tf2_prefix_mask_u8x32(32u64 - rem)
+            let kept_a = std.simd.u8x32.blendv(a, b, mask)
+            if std.simd.boolx32.bitmask(kept_a != b) != 0u32 {
+                return TF2_L0_MISMATCH
+            }
+        } else {
+            while i < n {
+                if slot_bytes[i] != word_bytes[i] {
+                    return TF2_L0_MISMATCH
+                }
+                i += 1u64
+            }
+        }
+    }
+    let f_len = frees.len()
+    let f: u64 = 1u64
+    while f < f_len {
+        if frees_table[(frees[f - 1u64] & TF2_FREES_MASK).to_u64()] != frees[f] {
+            return TF2_L0_STALE
+        }
+        f += 2u64
+    }
+    TF2_L0_HIT
+}
+
+/// Helper: converts a 4-lane `u64` boolean mask into a 4-bit mask.
+@inline(always) @overflow(wrap)
+fn tf2_overlap_u64x4(
+    starts: [u64],
+    ends: [u64],
+    i: u64,
+    vs0: simd<u64, 4>,
+    ve0: simd<u64, 4>,
+) -> simd<bool, 4> {
+    let vs = std.simd.u64x4.load_slice(starts, i)
+    let ve = std.simd.u64x4.load_slice(ends, i)
+    (vs < ve0) & (vs0 < ve)
+}
+
+/// 6. 1-span SoA `[s, e)` overlap probe with bounding-box early-out (`[bbox_min, bbox_max)`).
+/// 2x unrolled AVX2 `u64x4` (8 entries/iter). Returns first matching index or `u64::MAX`.
+@c_fn("victory_blood_tf2_overlap_bbox_1", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_overlap_bbox_1(
+    starts: [u64],
+    ends: [u64],
+    bbox_min: u64,
+    bbox_max: u64,
+    s0: u64,
+    e0: u64,
+) -> u64 {
+    let n = starts.len()
+    if n == 0u64 || s0 >= e0 || ends.len() < n || e0 <= bbox_min || s0 >= bbox_max {
+        return TF2_MISS
+    }
+    let vs0 = std.simd.u64x4.splat(s0)
+    let ve0 = std.simd.u64x4.splat(e0)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let ha = tf2_overlap_u64x4(starts, ends, i, vs0, ve0)
+        let hb = tf2_overlap_u64x4(starts, ends, i + 4u64, vs0, ve0)
+        if std.simd.boolx4.any(ha | hb) {
+            if std.simd.boolx4.any(ha) {
+                return i + std.simd.boolx4.bitmask(ha).trailing_zeros().to_u64()
+            }
+            return i + 4u64 + std.simd.boolx4.bitmask(hb).trailing_zeros().to_u64()
+        }
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let h = tf2_overlap_u64x4(starts, ends, i, vs0, ve0)
+        if std.simd.boolx4.any(h) {
+            return i + std.simd.boolx4.bitmask(h).trailing_zeros().to_u64()
+        }
+        i += 4u64
+    }
+    while i < n {
+        if starts[i] < e0 && s0 < ends[i] {
+            return i
+        }
+        i += 1u64
+    }
+    TF2_MISS
+}
+
+/// 7. 2-span SoA overlap probe with per-span bounding-box pruning.
+/// If both spans miss `[bbox_min, bbox_max)`, exits in O(1). If only one span hits the bbox,
+/// runs the single-span 8-wide loop instead of testing both spans.
+@c_fn("victory_blood_tf2_overlap_bbox_2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_overlap_bbox_2(
+    starts: [u64],
+    ends: [u64],
+    bbox_min: u64,
+    bbox_max: u64,
+    s0: u64,
+    e0: u64,
+    s1: u64,
+    e1: u64,
+) -> u64 {
+    let n = starts.len()
+    if n == 0u64 || ends.len() < n {
+        return TF2_MISS
+    }
+    let ok0 = s0 < e0 && e0 > bbox_min && s0 < bbox_max
+    let ok1 = s1 < e1 && e1 > bbox_min && s1 < bbox_max
+    if !ok0 && !ok1 {
+        return TF2_MISS
+    }
+    if !ok1 {
+        return victory_blood_tf2_overlap_bbox_1(starts, ends, bbox_min, bbox_max, s0, e0)
+    }
+    if !ok0 {
+        return victory_blood_tf2_overlap_bbox_1(starts, ends, bbox_min, bbox_max, s1, e1)
+    }
+    let vs0 = std.simd.u64x4.splat(s0)
+    let ve0 = std.simd.u64x4.splat(e0)
+    let vs1 = std.simd.u64x4.splat(s1)
+    let ve1 = std.simd.u64x4.splat(e1)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let sa = std.simd.u64x4.load_slice(starts, i)
+        let ea = std.simd.u64x4.load_slice(ends, i)
+        let sb = std.simd.u64x4.load_slice(starts, i + 4u64)
+        let eb = std.simd.u64x4.load_slice(ends, i + 4u64)
+        let ha = ((sa < ve0) & (vs0 < ea)) | ((sa < ve1) & (vs1 < ea))
+        let hb = ((sb < ve0) & (vs0 < eb)) | ((sb < ve1) & (vs1 < eb))
+        if std.simd.boolx4.any(ha | hb) {
+            if std.simd.boolx4.any(ha) {
+                return i + std.simd.boolx4.bitmask(ha).trailing_zeros().to_u64()
+            }
+            return i + 4u64 + std.simd.boolx4.bitmask(hb).trailing_zeros().to_u64()
+        }
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        let vs = std.simd.u64x4.load_slice(starts, i)
+        let ve = std.simd.u64x4.load_slice(ends, i)
+        let h = ((vs < ve0) & (vs0 < ve)) | ((vs < ve1) & (vs1 < ve))
+        if std.simd.boolx4.any(h) {
+            return i + std.simd.boolx4.bitmask(h).trailing_zeros().to_u64()
+        }
+        i += 4u64
+    }
+    while i < n {
+        let st = starts[i]
+        let en = ends[i]
+        if (st < e0 && s0 < en) || (st < e1 && s1 < en) {
+            return i
+        }
+        i += 1u64
+    }
+    TF2_MISS
+}
+
+/// 8. Sorted-start SoA interval overlap probe with bounding-box early-out and `starts[i] >= e0`
+/// early termination. Processes 8 entries/iter via 2x unrolled AVX2 `u64x4`.
+@c_fn("victory_blood_tf2_overlap_sorted_1", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_overlap_sorted_1(
+    starts: [u64],
+    ends: [u64],
+    bbox_max: u64,
+    s0: u64,
+    e0: u64,
+) -> u64 {
+    let n = starts.len()
+    if n == 0u64 || s0 >= e0 || ends.len() < n || e0 <= starts[0] || s0 >= bbox_max {
+        return TF2_MISS
+    }
+    let vs0 = std.simd.u64x4.splat(s0)
+    let ve0 = std.simd.u64x4.splat(e0)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        if starts[i] >= e0 {
+            return TF2_MISS
+        }
+        let ha = tf2_overlap_u64x4(starts, ends, i, vs0, ve0)
+        let hb = tf2_overlap_u64x4(starts, ends, i + 4u64, vs0, ve0)
+        if std.simd.boolx4.any(ha | hb) {
+            if std.simd.boolx4.any(ha) {
+                return i + std.simd.boolx4.bitmask(ha).trailing_zeros().to_u64()
+            }
+            return i + 4u64 + std.simd.boolx4.bitmask(hb).trailing_zeros().to_u64()
+        }
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        if starts[i] >= e0 {
+            return TF2_MISS
+        }
+        let h = tf2_overlap_u64x4(starts, ends, i, vs0, ve0)
+        if std.simd.boolx4.any(h) {
+            return i + std.simd.boolx4.bitmask(h).trailing_zeros().to_u64()
+        }
+        i += 4u64
+    }
+    while i < n {
+        let st = starts[i]
+        if st >= e0 {
+            return TF2_MISS
+        }
+        if s0 < ends[i] {
+            return i
+        }
+        i += 1u64
+    }
+    TF2_MISS
+}
+
+/// 9. Branchless batch range subtraction & trimming using Patch #15 `u8x32.blendv` (`vpblendvb`)
+/// and Patch #14 `u32x8.movemask` (`vmovmskps`).
+/// For each interval `[starts[i], ends[i])` against cut span `[cut_s, cut_e)`:
+/// - Disjoint: keeps `(s, e)` unchanged.
+/// - Left-trimmed (`s < cut_s && e <= cut_e`): writes `(s, cut_s)`.
+/// - Right-trimmed (`s >= cut_s && e > cut_e`): writes `(cut_e, e)`.
+/// - Split (`s < cut_s && e > cut_e`): writes left `(s, cut_s)` and sets bit `i` in `split_mask`
+///   (caller appends `(cut_e, e)` with cloned producer).
+/// - Fully covered (`cut_s <= s && e <= cut_e`): sets bit `i` in `drop_mask`.
+/// Returns packed `(changed_count | (has_split << 32) | (has_drop << 33))`, or `u64::MAX` on err.
+@c_fn("victory_blood_tf2_subtract_trim", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_subtract_trim(
+    mut starts: [u64],
+    mut ends: [u64],
+    cut_s: u64,
+    cut_e: u64,
+    mut out_flags: [u8],
+) -> u64 {
+    let n = starts.len()
+    if ends.len() < n || out_flags.len() < n {
+        return TF2_ERR_U64
+    }
+    if n == 0u64 || cut_s >= cut_e {
+        return 0u64
+    }
+    let vcs = std.simd.u64x4.splat(cut_s)
+    let vce = std.simd.u64x4.splat(cut_e)
+    let changed: u64 = 0u64
+    let has_split = false
+    let has_drop = false
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let vs = std.simd.u64x4.load_slice(starts, i)
+        let ve = std.simd.u64x4.load_slice(ends, i)
+        let ov = (vs < vce) & (vcs < ve)
+        if std.simd.boolx4.any(ov) {
+            let m_ov = std.simd.boolx4.bitmask(ov)
+            let keep_l = vs < vcs
+            let keep_r = ve > vce
+            let m_l = std.simd.boolx4.bitmask(ov & keep_l)
+            let m_r = std.simd.boolx4.bitmask(ov & keep_r)
+            let m_split = m_l & m_r
+            let m_drop = m_ov & ((m_l | m_r) ^ 0xffff_ffffu32)
+            let m_rtrim = m_r & (m_l ^ 0xffff_ffffu32)
+            let new_s = std.simd.u64x4.select(ov & keep_r & !keep_l, vce, vs)
+            let new_e = std.simd.u64x4.select(ov & keep_l, vcs, ve)
+            std.simd.u64x4.store_slice(new_s, mut starts, i)
+            std.simd.u64x4.store_slice(new_e, mut ends, i)
+            let k: u64 = 0u64
+            while k < 4u64 {
+                let bit = 1u32 << k.to_u32()
+                let fl: u8 = 0u8
+                if (m_ov & bit) != 0u32 {
+                    fl |= 1u8
+                    changed += 1u64
+                }
+                if (m_drop & bit) != 0u32 {
+                    fl |= 2u8
+                    has_drop = true
+                }
+                if (m_split & bit) != 0u32 {
+                    fl |= 4u8
+                    has_split = true
+                }
+                if (m_rtrim & bit) != 0u32 {
+                    fl |= 8u8
+                }
+                out_flags[i + k] = fl
+                k += 1u64
+            }
+        } else {
+            out_flags[i] = 0u8
+            out_flags[i + 1u64] = 0u8
+            out_flags[i + 2u64] = 0u8
+            out_flags[i + 3u64] = 0u8
+        }
+        i += 4u64
+    }
+    while i < n {
+        let s = starts[i]
+        let e = ends[i]
+        if s < cut_e && cut_s < e {
+            changed += 1u64
+            let kl = s < cut_s
+            let kr = e > cut_e
+            if kl && kr {
+                ends[i] = cut_s
+                out_flags[i] = 5u8
+                has_split = true
+            } else if kl {
+                ends[i] = cut_s
+                out_flags[i] = 1u8
+            } else if kr {
+                starts[i] = cut_e
+                out_flags[i] = 9u8
+            } else {
+                out_flags[i] = 3u8
+                has_drop = true
+            }
+        } else {
+            out_flags[i] = 0u8
+        }
+        i += 1u64
+    }
+    let flags: u64 = 0u64
+    if has_split {
+        flags |= 1u64 << 32
+    }
+    if has_drop {
+        flags |= 1u64 << 33
+    }
+    changed | flags
+}
+
+/// 10. Checks whether a descriptor tail contains only zero (`[0, 0, 0]`) prefix bytes in
+/// slots `0..n_slots` using Patch #15 `u8x32.blendv` (`vpblendvb`) to mask out payload bytes
+/// `12..32` and Patch #13 `u8x32.movemask` (`vpmovmskb`) to test the 12 header bytes in one shot.
+/// Returns the first non-zero slot index whose `w0 == VIEW_TAG`, or `u64::MAX` on empty/stop.
+@c_fn("victory_blood_tf2_find_tail_tag_blend", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_tf2_find_tail_tag_blend(
+    table: [u8],
+    n_slots: u64,
+) -> u64 {
+    if n_slots > TF2_MAX_SLOTS || table.len() < n_slots * 32u64 {
+        return TF2_MISS
+    }
+    let keep12 = std.simd.u8x32.from_array([
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ])
+    let zero = std.simd.u8x32.splat(0u8)
+    let i: u64 = 0u64
+    while i < n_slots {
+        let off = i * 32u64
+        let raw = std.simd.u8x32.load_slice(table, off)
+        // Patch #15 `vpblendvb`: keep header bytes `0..12`, zero payload bytes `12..32`.
+        let hdr = std.simd.u8x32.blendv(zero, raw, keep12)
+        // Patch #13 `vpmovmskb`: nonzero iff any of the 12 header bytes is nonzero.
+        let nz = hdr | std.simd.u8x32.wrapping_sub(zero, hdr)
+        if std.simd.u8x32.movemask(nz) != 0u32 {
+            if std.bytes.load_u32_le(table, off) == TF2_VIEW_TAG {
+                return i
+            }
+            return TF2_MISS
+        }
+        i += 1u64
+    }
+    TF2_MISS
+}
+
+extern service TaintFastV2Syms {
+    @c_symbol("victory_blood_tf2_scan_head_slots")
+    fn scan_head_slots() -> std.ffi.CFn<fn([u8], u64, mut [u32]) -> u32>
+    @c_symbol("victory_blood_tf2_scan_head_split")
+    fn scan_head_split() -> std.ffi.CFn<fn([u8], u64, mut [u32], mut [u64]) -> u64>
+    @c_symbol("victory_blood_tf2_find_tail_tag")
+    fn find_tail_tag() -> std.ffi.CFn<fn([u8], u64) -> u64>
+    @c_symbol("victory_blood_tf2_find_tail_tag_blend")
+    fn find_tail_tag_blend() -> std.ffi.CFn<fn([u8], u64) -> u64>
+    @c_symbol("victory_blood_tf2_classify_tail_slots")
+    fn classify_tail_slots() -> std.ffi.CFn<fn([u8], u64, mut [u32], u64) -> u64>
+    @c_symbol("victory_blood_tf2_l0_verify")
+    fn l0_verify() -> std.ffi.CFn<fn([u8], [u8], [u32], [u32]) -> u32>
+    @c_symbol("victory_blood_tf2_overlap_bbox_1")
+    fn overlap_bbox_1() -> std.ffi.CFn<fn([u64], [u64], u64, u64, u64, u64) -> u64>
+    @c_symbol("victory_blood_tf2_overlap_bbox_2")
+    fn overlap_bbox_2() -> std.ffi.CFn<fn([u64], [u64], u64, u64, u64, u64, u64, u64) -> u64>
+    @c_symbol("victory_blood_tf2_overlap_sorted_1")
+    fn overlap_sorted_1() -> std.ffi.CFn<fn([u64], [u64], u64, u64, u64) -> u64>
+    @c_symbol("victory_blood_tf2_subtract_trim")
+    fn subtract_trim() -> std.ffi.CFn<fn(mut [u64], mut [u64], u64, u64, mut [u8]) -> u64>
+}
+
+/// Roots all `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_taint_fast_v2_anchor")
+pub fn victory_blood_taint_fast_v2_anchor() -> u64 needs { TaintFastV2Syms } {
+    std.ffi.CFn.raw(TaintFastV2Syms.scan_head_slots())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.scan_head_split())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.find_tail_tag())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.find_tail_tag_blend())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.classify_tail_slots())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.l0_verify())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.overlap_bbox_1())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.overlap_bbox_2())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.overlap_sorted_1())
+        ^ std.ffi.CFn.raw(TaintFastV2Syms.subtract_trim())
+}

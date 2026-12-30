@@ -17,6 +17,7 @@ use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use victory_blood::range_scan::EytzRanges;
 use victory_blood::taint_fast;
+use victory_blood::taint_fast_v2;
 use victory_blood::taint_scan;
 
 /// Queries the page filters answered "no overlap" / queries that needed an exact scan of the entries.
@@ -161,6 +162,7 @@ impl EytzFilter {
 pub(super) fn first_overlap_soa(
     starts: &[u64],
     ends: &[u64],
+    bbox: (u64, u64),
     filter: &mut EytzFilter,
     spans: &[(u64, u64)],
 ) -> Option<usize> {
@@ -168,10 +170,21 @@ pub(super) fn first_overlap_soa(
         return None;
     }
     let use_blood = blood_enabled();
+    let use_v2 = use_blood && taint_fast_v2::enabled() && bbox.0 < bbox.1;
     let hit = match spans {
         &[(s0, l0)] => {
             let e0 = end_of(s0, l0);
-            if use_blood {
+            if use_v2 {
+                if s0 >= e0 || e0 <= bbox.0 || s0 >= bbox.1 {
+                    return None;
+                }
+                if let Some(ey) = filter.active()
+                    && !ey.overlaps_one(s0, e0)
+                {
+                    return None;
+                }
+                taint_fast_v2::overlap_bbox_1(starts, ends, bbox.0, bbox.1, s0, e0)
+            } else if use_blood {
                 if let Some(ey) = filter.active()
                     && !ey.overlaps_one(s0, e0)
                 {
@@ -184,7 +197,20 @@ pub(super) fn first_overlap_soa(
         }
         &[(s0, l0), (s1, l1)] => {
             let (e0, e1) = (end_of(s0, l0), end_of(s1, l1));
-            if use_blood {
+            if use_v2 {
+                let in0 = s0 < e0 && e0 > bbox.0 && s0 < bbox.1;
+                let in1 = s1 < e1 && e1 > bbox.0 && s1 < bbox.1;
+                if !in0 && !in1 {
+                    return None;
+                }
+                if let Some(ey) = filter.active()
+                    && !(in0 && ey.overlaps_one(s0, e0))
+                    && !(in1 && ey.overlaps_one(s1, e1))
+                {
+                    return None;
+                }
+                taint_fast_v2::overlap_bbox_2(starts, ends, bbox.0, bbox.1, s0, e0, s1, e1)
+            } else if use_blood {
                 if let Some(ey) = filter.active()
                     && !ey.overlaps_one(s0, e0)
                     && !ey.overlaps_one(s1, e1)
@@ -224,12 +250,26 @@ pub(super) fn first_overlap_soa(
 
 /// SoA list of tainted `(start, end, producer)` ranges for [`super::book::Book::ranges`].
 /// Keeps scan data contiguous at 16 B/entry instead of 40 B AoS.
-#[derive(Default)]
 pub(super) struct RangeList {
     pub starts: Vec<u64>,
     pub ends: Vec<u64>,
     pub producers: Vec<String>,
+    bbox_min: u64,
+    bbox_max: u64,
     eytz: EytzFilter,
+}
+
+impl Default for RangeList {
+    fn default() -> Self {
+        Self {
+            starts: Vec::new(),
+            ends: Vec::new(),
+            producers: Vec::new(),
+            bbox_min: u64::MAX,
+            bbox_max: 0,
+            eytz: EytzFilter::default(),
+        }
+    }
 }
 
 impl RangeList {
@@ -243,6 +283,8 @@ impl RangeList {
         self.starts.clear();
         self.ends.clear();
         self.producers.clear();
+        self.bbox_min = u64::MAX;
+        self.bbox_max = 0;
         self.eytz.clear();
     }
 
@@ -265,6 +307,8 @@ impl RangeList {
             self.starts.push(start);
             self.ends.push(end);
             self.producers.push(producer.to_owned());
+            self.bbox_min = self.bbox_min.min(start);
+            self.bbox_max = self.bbox_max.max(end);
             self.eytz.mark_dirty();
         }
     }
@@ -272,8 +316,23 @@ impl RangeList {
     /// Subtracts `ranges` from every overlapping entry (splitting when needed). Returns changed count.
     pub(super) fn subtract(&mut self, ranges: &[(u64, u64)]) -> u64 {
         let mut changed = 0;
+        let use_v2 = blood_enabled() && taint_fast_v2::enabled();
         for &(start, len) in ranges {
             let end = end_of(start, len);
+            if use_v2
+                && self.bbox_min < self.bbox_max
+                && taint_fast_v2::overlap_bbox_1(
+                    &self.starts,
+                    &self.ends,
+                    self.bbox_min,
+                    self.bbox_max,
+                    start,
+                    end,
+                )
+                .is_none()
+            {
+                continue;
+            }
             let old_len = self.starts.len();
             let mut out_s = Vec::with_capacity(old_len);
             let mut out_e = Vec::with_capacity(old_len);
@@ -307,6 +366,8 @@ impl RangeList {
             self.producers = out_p;
         }
         if changed != 0 {
+            self.bbox_min = self.starts.iter().copied().min().unwrap_or(u64::MAX);
+            self.bbox_max = self.ends.iter().copied().max().unwrap_or(0);
             self.eytz.mark_dirty();
         }
         changed
@@ -314,7 +375,7 @@ impl RangeList {
 
     #[inline]
     pub(super) fn first_overlap(&mut self, spans: &[(u64, u64)]) -> Option<usize> {
-        first_overlap_soa(&self.starts, &self.ends, &mut self.eytz, spans)
+        first_overlap_soa(&self.starts, &self.ends, (self.bbox_min, self.bbox_max), &mut self.eytz, spans)
     }
 }
 
@@ -326,7 +387,6 @@ pub(super) struct Found {
     pub end: u64,
 }
 
-#[derive(Default)]
 pub(super) struct Index {
     starts: Vec<u64>,
     ends: Vec<u64>,
@@ -338,7 +398,27 @@ pub(super) struct Index {
     held: [u32; 4],
     /// Positions in SoA arrays of ranges too big for every filter (scanned by every query).
     huge: Vec<u32>,
+    bbox_min: u64,
+    bbox_max: u64,
     eytz: EytzFilter,
+}
+
+impl Default for Index {
+    fn default() -> Self {
+        Self {
+            starts: Vec::new(),
+            ends: Vec::new(),
+            seqs: Vec::new(),
+            producers: Vec::new(),
+            seen: FxHashSet::default(),
+            filters: Default::default(),
+            held: [0; 4],
+            huge: Vec::new(),
+            bbox_min: u64::MAX,
+            bbox_max: 0,
+            eytz: EytzFilter::default(),
+        }
+    }
 }
 
 fn slot(page: u64, bits_log2: u32) -> (usize, u64) {
@@ -369,6 +449,8 @@ impl Index {
         self.producers.clear();
         self.seen.clear();
         self.huge.clear();
+        self.bbox_min = u64::MAX;
+        self.bbox_max = 0;
         self.eytz.clear();
         for (f, n) in self.filters.iter_mut().zip(&mut self.held) {
             if *n != 0 {
@@ -404,6 +486,8 @@ impl Index {
         self.ends.push(end);
         self.seqs.push(seq);
         self.producers.push(producer.to_owned());
+        self.bbox_min = self.bbox_min.min(start);
+        self.bbox_max = self.bbox_max.max(end);
         self.eytz.mark_dirty();
     }
 
@@ -438,7 +522,7 @@ impl Index {
         }
         let idx = if spans.iter().any(|&(s, l)| self.maybe(s, end_of(s, l))) {
             SCANNED.fetch_add(1, Relaxed);
-            first_overlap_soa(&self.starts, &self.ends, &mut self.eytz, spans)
+            first_overlap_soa(&self.starts, &self.ends, (self.bbox_min, self.bbox_max), &mut self.eytz, spans)
         } else {
             FILTERED.fetch_add(1, Relaxed);
             if self.huge.is_empty() {
