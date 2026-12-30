@@ -24,7 +24,7 @@ pub static ENTRY: super::super::Entry = super::super::Entry {
             view: 0x5c,
             roots: &[0x17c],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
-            mask: 0x40,
+            mask: 0x40, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[(10, Meaning::Hit)],
             loads: &[],

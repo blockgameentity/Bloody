@@ -136,28 +136,31 @@ pub(super) fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> R
     }
     let mut range = Range { c, j, blocks, compare: (0, 0) };
     let r = &range;
+    let waterfall = allowed_waterfall_ops(p, &range);
     let insts = || {
         p.blocks.iter().enumerate().flat_map(move |(b, block)| {
             block.insts.iter().enumerate().filter(move |(i, _)| r.contains(b, *i)).map(|(_, inst)| inst)
         })
     };
     for inst in insts() {
+        let at = inst.machine.offset;
         if inst.name().starts_with("image_bvh") {
-            return Err(format!("body: a node test at {:#x}", inst.machine.offset));
+            return Err(format!("body: a node test at {at:#x}"));
         }
         if matches!(inst.fields, Fields::Ds { .. }) {
-            return Err(format!("body: an LDS access at {:#x}", inst.machine.offset));
+            return Err(format!("body: an LDS access at {at:#x}"));
         }
         // (on the host the lanes in a body need not share a candidate, as the console's
-        // did)
-        if matches!(inst.fields, Fields::Smem { .. }) {
-            return Err(format!("body: a scalar load at {:#x}", inst.machine.offset));
+        // did; allow only read-only descriptor loads paired with a verified waterfall or
+        // a per-lane OwnLane descriptor index read)
+        if matches!(inst.fields, Fields::Smem { .. }) && !waterfall.smem.contains(&at) {
+            return Err(format!("body: a scalar load at {at:#x}"));
         }
-        if across_lanes(inst) {
-            return Err(format!("body: a cross-lane operation at {:#x} ({})", inst.machine.offset, inst.name()));
+        if across_lanes(inst) && !waterfall.rfl.contains(&at) {
+            return Err(format!("body: a cross-lane operation at {at:#x} ({})", inst.name()));
         }
         if let Some(&(r, _)) = inst.writes.iter().find(|w| site.output(w.0)) {
-            return Err(format!("body: it writes the output {r:?} at {:#x}", inst.machine.offset));
+            return Err(format!("body: it writes the output {r:?} at {at:#x}"));
         }
     }
     if !insts().any(|i| i.write(Reg::V(body.decision)).is_some()) {
@@ -165,6 +168,113 @@ pub(super) fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool]) -> R
     }
     range.compare = commit_check(body, p, &range)?;
     Ok(range)
+}
+
+/// Verified waterfall and descriptor-table `v_readfirstlane_b32` / `s_load` ops in a body.
+#[derive(Default)]
+struct WaterfallOps {
+    rfl: std::collections::HashSet<usize>,
+    smem: std::collections::HashSet<usize>,
+}
+
+/// Finds `v_readfirstlane_b32` and read-only `s_load*` instructions inside `range` that are
+/// either:
+/// 1. Part of a single-block DXC descriptor waterfall loop (`v_readfirstlane_b32 s_idx, v_idx`,
+///    `v_cmpx_eq_u32 exec, s_idx, v_idx`, `s_load* ..., soff=s_idx`, `s_andn2_wrexec*`,
+///    `s_cbranch_execnz` back to the loop block). Every active lane runs with its own descriptor.
+/// 2. A bare `v_readfirstlane_b32 s_idx, v_idx` whose `s_idx` only feeds a read-only `s_load*`
+///    `soffset` in the same block before being overwritten (the cut replaces such bare reads with
+///    `Op::OwnLane { source: v_idx }`).
+fn allowed_waterfall_ops(p: &Program, range: &Range) -> WaterfallOps {
+    let mut out = WaterfallOps::default();
+    let soff_code = |inst: &Inst| match &inst.fields {
+        Fields::Smem { soffset: Operand::Scalar { code, .. }, .. } => Some(*code),
+        _ => None,
+    };
+    let is_sload = |inst: &Inst| matches!(inst.fields, Fields::Smem { .. }) && inst.name().starts_with("s_load_dword");
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !range.blocks[b] {
+            continue;
+        }
+        let in_body: Vec<&Inst> = block
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| range.contains(b, *i))
+            .map(|(_, inst)| inst)
+            .collect();
+        let is_self_waterfall = b != range.c.0
+            && b != range.j.0
+            && block.exit.successors().contains(&b)
+            && in_body.len() >= 4
+            && in_body.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
+            && in_body.iter().any(|i| i.name().starts_with("s_andn2_wrexec"));
+        if is_self_waterfall {
+            let mut rfl_dst: Option<(u8, u8)> = None;
+            let mut cmpx_ok = false;
+            for inst in &in_body {
+                if inst.name() == "v_readfirstlane_b32"
+                    && let Fields::Valu(v) = &inst.fields
+                    && let (Some(Operand::Scalar { code, dwords: 1 }), Some(Operand::Vector { reg, dwords: 1 })) =
+                        (v.dst, v.src.first())
+                {
+                    rfl_dst = Some((code, *reg));
+                    out.rfl.insert(inst.machine.offset);
+                } else if let Some((s, vreg)) = rfl_dst
+                    && inst.name() == "v_cmpx_eq_u32"
+                    && let Fields::Valu(v) = &inst.fields
+                    && v.src.contains(&Operand::Scalar { code: s, dwords: 1 })
+                    && v.src.contains(&Operand::Vector { reg: vreg, dwords: 1 })
+                {
+                    cmpx_ok = true;
+                }
+                if cmpx_ok && is_sload(inst) && rfl_dst.is_some_and(|(s, _)| soff_code(inst) == Some(s)) {
+                    out.smem.insert(inst.machine.offset);
+                }
+            }
+            if !cmpx_ok {
+                for inst in &in_body {
+                    out.rfl.remove(&inst.machine.offset);
+                    out.smem.remove(&inst.machine.offset);
+                }
+            }
+            continue;
+        }
+        // Bare descriptor index `v_readfirstlane_b32 s_idx, v_idx` feeding `s_load* soff=s_idx`.
+        for (pos, inst) in in_body.iter().enumerate() {
+            if inst.name() != "v_readfirstlane_b32" {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else { continue };
+            let (Some(Operand::Scalar { code: s_idx, dwords: 1 }), Some(Operand::Vector { dwords: 1, .. })) =
+                (v.dst, v.src.first())
+            else {
+                continue;
+            };
+            let mut used_as_soff = None;
+            for next in &in_body[pos + 1..] {
+                if is_sload(next) && soff_code(next) == Some(s_idx) {
+                    used_as_soff = Some(next.machine.offset);
+                    if next.write(Reg::S(s_idx)).is_some() {
+                        break;
+                    }
+                    continue;
+                }
+                if next.read(Reg::S(s_idx)).is_some() {
+                    used_as_soff = None;
+                    break;
+                }
+                if next.write(Reg::S(s_idx)).is_some() {
+                    break;
+                }
+            }
+            if let Some(sload_off) = used_as_soff {
+                out.rfl.insert(inst.machine.offset);
+                out.smem.insert(sload_off);
+            }
+        }
+    }
+    out
 }
 
 /// Whether `inst` makes a lane's value from other lanes': a cross-lane read (DPP, lane reads
@@ -323,5 +433,48 @@ pub(super) fn constant(op: &Operand) -> Option<u32> {
         Operand::Const(c @ 193..=208) => Some((192 - i32::from(c)) as u32),
         Operand::Literal(x) => Some(x),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir;
+
+    #[test]
+    fn bare_rfl_without_sload_and_unpaired_sload_are_refused() {
+        // v_readfirstlane_b32 s12, v0 (no s_load using s12) -> refused
+        let bare_rfl: [u32; 2] = [0x7E18_0500, 0xBF81_0000];
+        let code: Vec<u8> = bare_rfl.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).expect("builds");
+        let range = Range { c: (0, 0), j: (0, 1), blocks: vec![true; p.blocks.len()], compare: (0, 0) };
+        let wf = allowed_waterfall_ops(&p, &range);
+        assert!(wf.rfl.is_empty(), "bare rfl without s_load must not be allowed");
+        assert!(wf.smem.is_empty());
+
+        // s_load_dwordx4 s[4:7], s[0:1], 0 (no matching rfl or waterfall loop) -> refused
+        let sload: [u32; 3] = [0xF408_0100, 0xFA00_0000, 0xBF81_0000];
+        let code: Vec<u8> = sload.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).expect("builds");
+        let range = Range { c: (0, 0), j: (0, 1), blocks: vec![true; p.blocks.len()], compare: (0, 0) };
+        let wf = allowed_waterfall_ops(&p, &range);
+        assert!(wf.rfl.is_empty());
+        assert!(wf.smem.is_empty(), "unpaired s_load must not be allowed");
+    }
+
+    #[test]
+    fn bare_rfl_feeding_sload_soffset_is_allowed() {
+        // v_readfirstlane_b32 s4, v0; s_load_dwordx4 s[4:7], s[0:1], s4; s_endpgm
+        let words: [u32; 4] = [
+            0x7E08_0500, // 0x0: v_readfirstlane_b32 s4, v0
+            0xF408_0100, 0x0800_0000, // 0x4: s_load_dwordx4 s[4:7], s[0:1], s4
+            0xBF81_0000,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).expect("builds");
+        let range = Range { c: (0, 0), j: (0, 2), blocks: vec![true; p.blocks.len()], compare: (0, 0) };
+        let wf = allowed_waterfall_ops(&p, &range);
+        assert!(wf.rfl.contains(&0x0));
+        assert!(wf.smem.contains(&0x4));
     }
 }

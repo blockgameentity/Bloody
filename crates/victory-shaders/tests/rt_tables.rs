@@ -86,6 +86,7 @@ fn copy(s: &Site) -> Site {
         roots: s.roots,
         flags: s.flags,
         mask: s.mask,
+        mask_reg: s.mask_reg,
         tmin: s.tmin,
         outputs: s.outputs,
         loads: s.loads,

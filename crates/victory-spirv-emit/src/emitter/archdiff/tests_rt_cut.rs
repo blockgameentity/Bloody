@@ -233,7 +233,7 @@ impl Query {
             Word::Geometry => scene.triangles[self.candidate].geometry << 8,
             Word::Primitive => scene.triangles[self.candidate].primitive,
             Word::InstanceIndex => 0,
-            Word::Zero => 0,
+            Word::Zero | Word::VertexPos(_) | Word::WorldToObjectCol(_) => 0,
         }
     }
 }

@@ -251,6 +251,7 @@ impl Flow<'_> {
         let alu = matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_));
         let dead_store = self.lds_write_only && matches!(inst.fields, Fields::Ds { .. });
         let mut address = Bool::FALSE;
+        let mut shifted_unknown = 0u32;
         for r in reads_of(inst) {
             if is_exec(self.p.wave64, r) {
                 continue;
@@ -278,8 +279,13 @@ impl Flow<'_> {
                         }
                         _ => Some("the structure's address"),
                     },
-                    Kind::Unknown(bits) if drops(inst, r, bits) => None,
-                    Kind::Unknown(_) => Some("with bits the query does not give"),
+                    Kind::Unknown(bits) => match propagated_unknown(inst, r, bits) {
+                        Some(new_bits) => {
+                            shifted_unknown |= new_bits;
+                            None
+                        }
+                        None => Some("with bits the query does not give"),
+                    },
                 };
                 if let Some(wrong) = wrong
                     && check
@@ -288,7 +294,7 @@ impl Flow<'_> {
                 }
             }
         }
-        let (mut gives_address, mut gives_unknown) = (address, 0);
+        let (mut gives_address, mut gives_unknown) = (address, shifted_unknown);
         match listed {
             Some(Listed::View) => gives_address = guard,
             Some(Listed::Root) => gives_address = Bool::FALSE,
@@ -422,23 +428,28 @@ impl Flow<'_> {
     }
 }
 
-/// Whether `inst` removes every bit of `unknown` from `r`.
-fn drops(inst: &Inst, r: Reg, unknown: u32) -> bool {
-    let Fields::Valu(v) = &inst.fields else { return false };
+/// Exact unknown-bit mask after `inst` reads `r` (whose `unknown` bits are unprovided).
+/// Returns `Some(0)` if every unknown bit is cleared, `Some(new_bits)` if the operation is a
+/// pure positional bit move/mask that preserves which bits are unknown, or `None` if unknown
+/// bits could leak into other bits or control/memory.
+fn propagated_unknown(inst: &Inst, r: Reg, unknown: u32) -> Option<u32> {
+    let Fields::Valu(v) = &inst.fields else { return None };
     if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.sdwa.is_some() || v.dpp.is_some() {
-        return false;
+        return None;
     }
     let this = |op: &Operand| regs_of(op).first() == Some(&r);
     let k = |n: usize| v.src.get(n).and_then(constant);
     match (inst.name(), &v.src[..]) {
-        ("v_and_b32", [a, c]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
-        ("v_and_b32", [c, a]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
-        ("v_lshrrev_b32", [_, a]) if this(a) => k(0).is_some_and(|s| s < 32 && unknown >> s == 0),
+        ("v_and_b32", [a, c]) if this(a) => constant(c).map(|c| c & unknown),
+        ("v_and_b32", [c, a]) if this(a) => constant(c).map(|c| c & unknown),
+        ("v_lshrrev_b32", [_, a]) if this(a) => k(0).filter(|&s| s < 32).map(|s| unknown >> s),
+        ("v_lshlrev_b32", [_, a]) if this(a) => k(0).filter(|&s| s < 32).map(|s| unknown << s),
         ("v_bfe_u32", [a, _, _]) if this(a) => match (k(1), k(2)) {
-            (Some(off), Some(width)) if off < 32 && width < 32 => (unknown >> off) & ((1u32 << width) - 1) == 0,
-            _ => false,
+            (Some(off), Some(width)) if off < 32 && width < 32 => Some((unknown >> off) & ((1u32 << width) - 1)),
+            _ => None,
         },
-        _ => false,
+        ("v_mov_b32", [a]) if this(a) => Some(unknown),
+        _ => None,
     }
 }
 
@@ -536,4 +547,29 @@ pub(super) fn check(p: &Program, cuts: &[Cut]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn propagated_unknown_tracks_shift_and_mask_precisely() {
+        // v_lshrrev_b32 v1, 23, v1 (shifts 0xFF00_0000 -> 0x0000_01FE)
+        // v_and_b32 v1, 1, v1 (0x01FE & 1 == 0: clears all unknown bits)
+        // v_and_b32 v1, 2, v1 (0x01FE & 2 == 2: still unknown!)
+        let words: [u32; 4] = [
+            0x2C02_0297, // v_lshrrev_b32 v1, 23, v1
+            0x3602_0281, // v_and_b32 v1, 1, v1
+            0x3602_0282, // v_and_b32 v1, 2, v1
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).expect("builds");
+        let insts = &p.blocks[0].insts;
+        let shifted = propagated_unknown(&insts[0], Reg::V(1), 0xFF00_0000);
+        assert_eq!(shifted, Some(0x0000_01FE));
+        assert_eq!(propagated_unknown(&insts[1], Reg::V(1), shifted.unwrap()), Some(0));
+        assert_eq!(propagated_unknown(&insts[2], Reg::V(1), shifted.unwrap()), Some(2));
+    }
 }

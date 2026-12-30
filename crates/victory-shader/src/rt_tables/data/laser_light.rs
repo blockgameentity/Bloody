@@ -37,7 +37,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x74,
             roots: &[0xc4],
             flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
-            mask: 0xd5,
+            mask: 0xd5, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[(7, Meaning::Hit), (14, Meaning::Zero), (4, Meaning::CommittedTOrEntry)],
             loads: &[],

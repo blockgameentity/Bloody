@@ -33,7 +33,7 @@ const PLAIN: Site = Site {
     view: 0,
     roots: &[],
     flags: 0,
-    mask: 0xff,
+    mask: 0xff, mask_reg: None,
     tmin: Tmin::Const(0.0),
     outputs: &[],
     loads: &[],

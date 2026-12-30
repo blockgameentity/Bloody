@@ -138,11 +138,39 @@ impl Defs<'_> {
 #[derive(Debug, Default, PartialEq)]
 struct Found {
     masks: BTreeSet<u32>,
+    mask_regs: BTreeSet<Reg>,
     culls: BTreeSet<u32>,
     /// `Some`: the constant opacity bits; `None`: a register's.
     opacity: BTreeSet<Option<u32>>,
     /// `Ok`: a constant's bits; `Err`: a VGPR.
     tmins: BTreeSet<Result<u32, u8>>,
+}
+
+impl Defs<'_> {
+    /// If `op` is a dynamic instance mask shifted left by 24 (`s_lshl_b32 tmp, s_mask, 24`),
+    /// returns `Some(Reg::S(s_mask))` (walking through plain scalar moves).
+    fn mask_reg_shifted24(&self, inst: &Inst, op: &Operand) -> Option<Reg> {
+        let mut d = self.def(inst, op)?;
+        for _ in 0..4 {
+            match d.name() {
+                "s_mov_b32" => {
+                    d = self.def(d, operands(d).first()?)?;
+                }
+                "s_lshl_b32" => {
+                    let src = operands(d);
+                    if word(src.get(1)?) == Some(24) {
+                        return match src.first()? {
+                            Operand::Scalar { code, dwords: 1 } => Some(Reg::S(*code)),
+                            _ => None,
+                        };
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
 }
 
 fn find(p: &Program, insts: &[&Inst], tmax: u8) -> Found {
@@ -166,6 +194,10 @@ fn find(p: &Program, insts: &[&Inst], tmax: u8) -> Found {
                         && d.loaded(inst, r)
                     {
                         found.masks.insert(k >> 24);
+                    } else if let Some(reg) = d.mask_reg_shifted24(inst, k)
+                        && d.loaded(inst, r)
+                    {
+                        found.mask_regs.insert(reg);
                     }
                 }
             }
@@ -378,8 +410,29 @@ pub(super) fn check(
     body: Option<&Range>,
 ) -> Result<(), String> {
     let found = find(p, insts, site.ray[0]);
-    if found.masks != BTreeSet::from([site.mask]) {
-        return Err(format!("instance mask {:#x}: the walk tests {:x?}", site.mask, found.masks));
+    match site.mask_reg {
+        Some(s) => {
+            if site.mask != 0
+                || !found.masks.is_empty()
+                || found.mask_regs != BTreeSet::from([Reg::S(s)])
+            {
+                return Err(format!(
+                    "instance mask reg s{s} (mask {:#x}): the walk tests const={:x?} regs={:?}",
+                    site.mask, found.masks, found.mask_regs
+                ));
+            }
+            if insts.iter().any(|i| i.write(Reg::S(s)).is_some()) {
+                return Err(format!("instance mask reg s{s}: the walk writes it"));
+            }
+        }
+        None => {
+            if !found.mask_regs.is_empty() || found.masks != BTreeSet::from([site.mask]) {
+                return Err(format!(
+                    "instance mask {:#x}: the walk tests {:x?} regs={:?}",
+                    site.mask, found.masks, found.mask_regs
+                ));
+            }
+        }
     }
     let cull = match (
         site.flags & flags::CULL_BACK_FACING_TRIANGLES != 0,

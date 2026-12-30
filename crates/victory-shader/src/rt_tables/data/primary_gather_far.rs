@@ -50,7 +50,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x34c,
             roots: &[0x8d8],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (22, Meaning::Hit),
@@ -113,7 +113,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x344,
             roots: &[0xb38],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (11, Meaning::Hit),
@@ -173,7 +173,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x344,
             roots: &[0x2ab4],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (20, Meaning::Hit),
@@ -233,7 +233,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x34c,
             roots: &[0x39a8],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (20, Meaning::Hit),
@@ -296,7 +296,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x34c,
             roots: &[0xd48],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (20, Meaning::Hit),
@@ -359,7 +359,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x344,
             roots: &[0x45d4],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (20, Meaning::Hit),
@@ -414,7 +414,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x7724,
             roots: &[0x779c],
             flags: FORCE_NON_OPAQUE,
-            mask: 0xff,
+            mask: 0xff, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[(19, Meaning::Hit), (14, Meaning::CommittedTOrEntry), (46, Meaning::Zero)],
             loads: &[],
@@ -453,7 +453,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x344,
             roots: &[0x51d8],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (20, Meaning::Hit),

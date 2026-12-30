@@ -12,7 +12,7 @@
 //! OUT:   EXEC of E; every listed output; COMMIT; branch X
 //! ```
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::asm::{self, EXEC};
@@ -47,10 +47,12 @@ fn word(field: Field) -> Word {
     match field {
         Field::InstanceId => Word::CustomIndex,
         Field::Contribution => Word::Contribution,
-        Field::Base => Word::Zero,
+        Field::Base | Field::Zero => Word::Zero,
         Field::InstanceIndex => Word::InstanceIndex,
         Field::Geometry => Word::Geometry,
         Field::Primitive => Word::Primitive,
+        Field::VertexPos(k) => Word::VertexPos(k),
+        Field::WorldToObjectCol(k) => Word::WorldToObjectCol(k),
     }
 }
 
@@ -222,8 +224,9 @@ impl<'a> Ctx<'a> {
         let mut loads = Vec::new();
         let body_loads = site.body.iter().flat_map(|b| b.loads);
         for (&(at, field), inside) in body_loads.map(|l| (l, true)).chain(site.loads.iter().map(|l| (l, false))) {
-            if self.at(at)?.writes.len() != 1 {
-                return Err(format!("the field load at {at:#x} is not one dword"));
+            let writes = self.at(at)?.writes.len();
+            if writes != field.dwords() {
+                return Err(format!("the field load at {at:#x} writes {writes} dwords, expected {}", field.dwords()));
             }
             // After X: on no path from here to the load may another walk, of
             // another pair, have run since this one. Only a walk that keeps
@@ -259,6 +262,7 @@ impl<'a> Ctx<'a> {
                 tmax: Bound::Reg(tmax),
                 flags: Flags::Fixed(flags),
                 mask: site.mask,
+                mask_reg: site.mask_reg,
                 slot: 0,
                 table: Some(table),
             },
@@ -433,6 +437,9 @@ pub fn of_listed(native: &NativeProgram, ours: u64) -> Result<Cut, String> {
             cut.ops.insert(at, if inside { Op::Candidate(w) } else { Op::Committed(w) });
         }
         if let Some((c, j, ..)) = f.body {
+            for (at, source) in bare_body_rfl(&p, c, j) {
+                cut.ops.insert(at, Op::OwnLane { source });
+            }
             cut.bodies.push((c, j));
         }
         cut.wired.push(k);
@@ -472,32 +479,111 @@ pub static VERIFIED: &[(usize, u64, u64)] = &[
     (12224, 0x2c4a6d2bbb4db241, 0xf5af2ebda10653e9), // ppr raytrace (wave32)
 ];
 
+/// Non-waterfall `v_readfirstlane_b32 s_idx, v_idx` inside candidate body `[c, j)`.
+/// Single-block waterfall loops (`s_andn2_wrexec` + `s_cbranch_execnz`) are kept as-is
+/// because they already execute per distinct descriptor index; bare reads are replaced
+/// with `Op::OwnLane` so each lane reads its own descriptor.
+fn bare_body_rfl(p: &ir::Program, c: usize, j: usize) -> Vec<(usize, u8)> {
+    let mut out = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        let in_body: Vec<&Inst> = block
+            .insts
+            .iter()
+            .filter(|i| (c..j).contains(&i.machine.offset))
+            .collect();
+        if in_body.is_empty() {
+            continue;
+        }
+        let is_waterfall = block.exit.successors().contains(&b)
+            && in_body.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
+            && in_body.iter().any(|i| i.name().starts_with("s_andn2_wrexec"));
+        if is_waterfall {
+            continue;
+        }
+        for inst in in_body {
+            if inst.name() == "v_readfirstlane_b32"
+                && let gfx10::Fields::Valu(v) = &inst.fields
+                && let Some(gfx10::Operand::Vector { reg, dwords: 1 }) = v.src.first()
+            {
+                out.push((inst.machine.offset, *reg));
+            }
+        }
+    }
+    out
+}
+
+/// Whether `VICTORY_RT_REFLECTIONS_V2` is enabled (default OFF for A/B testing).
+pub fn reflections_v2() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_RT_REFLECTIONS_V2").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE")
+        )
+    })
+}
+
+/// Whether `VK_KHR_ray_tracing_position_fetch` is available for ray-query cuts.
+/// Can be disabled by the backend via [`set_position_fetch`] or `VICTORY_RAY_QUERY_POSITION_FETCH=0`.
+static POSITION_FETCH: AtomicBool = AtomicBool::new(true);
+
+pub fn set_position_fetch(supported: bool) {
+    POSITION_FETCH.store(supported, Ordering::Relaxed);
+}
+
+pub fn position_fetch_enabled() -> bool {
+    POSITION_FETCH.load(Ordering::Relaxed)
+        && !matches!(
+            std::env::var("VICTORY_RAY_QUERY_POSITION_FETCH").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE")
+        )
+}
+
+/// Reflection programs gated behind `VICTORY_RT_REFLECTIONS_V2=1` and position fetch support.
+#[rustfmt::skip]
+pub static REFLECTIONS_V2: &[(usize, u64, u64)] = &[
+    (57152, 0x819b5549368af520, 0x0f82c70098f4c4df), // sr_tracing:CS_RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+];
+
 /// The index in [`VERIFIED`] of `native`'s code.
 pub fn verified(native: &NativeProgram) -> Option<usize> {
     let (len, fnv) = super::key(&native.code);
     VERIFIED.iter().position(|v| v.0 == len && v.1 == fnv)
 }
 
-/// The cut of a program of [`VERIFIED`], made once: whole or not at all.
+/// The cut of a program of [`VERIFIED`] (or [`REFLECTIONS_V2`] when
+/// `VICTORY_RT_REFLECTIONS_V2=1` and `position_fetch_enabled()`), made once: whole or not at all.
 pub(super) fn wanted(native: &NativeProgram) -> Option<Arc<Cut>> {
-    static MADE: [OnceLock<Option<Arc<Cut>>>; VERIFIED.len()] = [const { OnceLock::new() }; VERIFIED.len()];
-    let index = verified(native)?;
-    MADE[index]
-        .get_or_init(|| {
-            let ours = VERIFIED[index].2;
-            match of_listed(native, ours) {
-                Ok(cut) if cut.refused.is_empty() => {
-                    super::WIRED.fetch_add(cut.wired.len() as u64, Ordering::Relaxed);
-                    eprintln!("rt_cut: {ours:016x}: {} walks cut, 0 left", cut.wired.len());
-                    Some(Arc::new(cut))
-                }
-                made => {
-                    let why = made.map_or_else(|why| why, |cut| format!("walks left: {:?}", cut.refused));
-                    super::REFUSED.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("rt_cut: {ours:016x}: not cut: {why}");
-                    None
-                }
-            }
-        })
-        .clone()
+    if let Some(index) = verified(native) {
+        static MADE: [OnceLock<Option<Arc<Cut>>>; VERIFIED.len()] = [const { OnceLock::new() }; VERIFIED.len()];
+        return MADE[index]
+            .get_or_init(|| make_cut(VERIFIED[index].2, native))
+            .clone();
+    }
+    if reflections_v2() && position_fetch_enabled() {
+        static MADE: [OnceLock<Option<Arc<Cut>>>; REFLECTIONS_V2.len()] = [const { OnceLock::new() }; REFLECTIONS_V2.len()];
+        let (len, fnv) = super::key(&native.code);
+        if let Some(index) = REFLECTIONS_V2.iter().position(|v| v.0 == len && v.1 == fnv) {
+            return MADE[index]
+                .get_or_init(|| make_cut(REFLECTIONS_V2[index].2, native))
+                .clone();
+        }
+    }
+    None
+}
+
+fn make_cut(ours: u64, native: &NativeProgram) -> Option<Arc<Cut>> {
+    match of_listed(native, ours) {
+        Ok(cut) if cut.refused.is_empty() => {
+            super::WIRED.fetch_add(cut.wired.len() as u64, Ordering::Relaxed);
+            eprintln!("rt_cut: {ours:016x}: {} walks cut, 0 left", cut.wired.len());
+            Some(Arc::new(cut))
+        }
+        made => {
+            let why = made.map_or_else(|why| why, |cut| format!("walks left: {:?}", cut.refused));
+            super::REFUSED.fetch_add(1, Ordering::Relaxed);
+            eprintln!("rt_cut: {ours:016x}: not cut: {why}");
+            None
+        }
+    }
 }

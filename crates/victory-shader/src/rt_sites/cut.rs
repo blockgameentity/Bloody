@@ -128,6 +128,9 @@ pub struct Ray {
     pub tmax: input::Bound,
     pub flags: Flags,
     pub mask: u32,
+    /// Optional SGPR holding a dynamic instance mask (bits 0..7) at E.
+    /// When `Some(s)`, `mask` is unused and the query reads `s`.
+    pub mask_reg: Option<u8>,
     /// First of the four SGPRs holding the structure view's slot from +12:
     /// the mark, the device address.
     pub slot: u8,
@@ -152,6 +155,10 @@ pub enum Word {
     Primitive,
     /// Instance +112.
     InstanceIndex,
+    /// Committed triangle object-space vertex position (`0`, `1`, or `2`; 3 dwords).
+    VertexPos(u8),
+    /// Column `0`, `1`, or `2` of committed `WorldToObject` (`mat4x3`) as `(col.xyz, 0.0)` (4 dwords).
+    WorldToObjectCol(u8),
 }
 
 /// What the emitter does at a carrier (or a replaced load).

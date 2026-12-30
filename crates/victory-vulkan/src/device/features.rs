@@ -156,6 +156,13 @@ pub struct Extensions {
 }
 
 impl Extensions {
+    /// Whether inline ray queries can fetch committed triangle vertex positions
+    /// (`VK_KHR_ray_query` + `VK_KHR_ray_tracing_position_fetch`). Always `false`
+    /// on non-RT adapters (e.g. Pascal) or when masked off via `VICTORY_CAPS_MASK`.
+    pub fn ray_query_position_fetch(&self) -> bool {
+        self.ray_tracing.ray_query && self.ray_tracing.position_fetch
+    }
+
     /// Records the extras (`extras.rs`) that were enabled.
     pub(super) fn with_extras(mut self, extras: super::extras::Extras) -> Self {
         self.extras = extras;
@@ -257,6 +264,7 @@ impl Extensions {
             fragment_shader_interlock = self.fragment_shader_interlock,
             sparse_strict = self.sparse_strict,
             sparse_residency_aliased = self.sparse.residency_aliased,
+            ray_query_position_fetch = self.ray_query_position_fetch(),
             "device created"
         );
         tracing::info!("device dynamic state: {}", self.describe());
@@ -453,5 +461,22 @@ impl Offered {
         &self,
     ) -> vk::PhysicalDeviceDescriptorHeapFeaturesEXT<'static> {
         vk::PhysicalDeviceDescriptorHeapFeaturesEXT::default().descriptor_heap(self.descriptor_heap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ray_query_position_fetch_requires_both_features() {
+        let mut ext = Extensions::default();
+        assert!(!ext.ray_query_position_fetch());
+        ext.ray_tracing.ray_query = true;
+        assert!(!ext.ray_query_position_fetch());
+        ext.ray_tracing.position_fetch = true;
+        assert!(ext.ray_query_position_fetch());
+        ext.ray_tracing.ray_query = false;
+        assert!(!ext.ray_query_position_fetch());
     }
 }

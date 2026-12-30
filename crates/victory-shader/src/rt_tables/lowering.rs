@@ -22,6 +22,8 @@ pub struct Walk {
     /// D3D12 ray flags and the instance inclusion mask, constants of the walk's code.
     pub flags: u32,
     pub mask: u32,
+    /// Optional SGPR holding the dynamic instance mask (bits 0..7) at E.
+    pub mask_reg: Option<u8>,
     /// The `s_load_dwordx4` of the structure view: its base SGPR pair and byte offset.
     pub view_base: u8,
     pub view_offset: u32,
@@ -43,6 +45,7 @@ fn walk(site: &'static Site, p: &Program) -> Option<Walk> {
         tmin: site.tmin,
         flags: site.flags,
         mask: site.mask,
+        mask_reg: site.mask_reg,
         view_base,
         view_offset: u32::try_from(offset).ok()?,
     })

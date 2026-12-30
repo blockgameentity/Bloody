@@ -62,6 +62,8 @@ pub enum Field {
     Contribution,
     /// Instance +56 or +60: only a base for further listed loads; 0.
     Base,
+    /// Triangle/geometry metadata word read only by replaced dequant/rotation/permutation code: 0, no address taint.
+    Zero,
     /// Instance +112: InstanceIndex.
     InstanceIndex,
     /// Triangle +48: GeometryIndex << 8. Bit 0 (the geometry's opaque flag on the console)
@@ -70,6 +72,12 @@ pub enum Field {
     /// Triangle +52 or +56, chosen by the node pointer's kind (`& 7`): PrimitiveIndex (the
     /// query's hit is one triangle, whichever of a node's two the console's pointer named).
     Primitive,
+    /// Object-space vertex position `0`, `1`, or `2` of the committed triangle (`global_load_dwordx3`).
+    /// Lowered via `OpRayQueryGetIntersectionTriangleVertexPositionsKHR` (`VK_KHR_ray_tracing_position_fetch`).
+    VertexPos(u8),
+    /// Column `0`, `1`, or `2` of committed `WorldToObject` (`mat4x3`) as `(col.xyz, 0.0)` (`global_load_dwordx4`).
+    /// Dot product with an object-space normal yields the world-space normal (`transpose(WorldToObject) * n`).
+    WorldToObjectCol(u8),
 }
 
 impl Field {
@@ -81,7 +89,16 @@ impl Field {
             Field::InstanceIndex => Some(2),
             Field::Geometry => Some(3),
             Field::Primitive => Some(4),
-            Field::Base => None,
+            Field::Base | Field::Zero | Field::VertexPos(_) | Field::WorldToObjectCol(_) => None,
+        }
+    }
+
+    /// Number of dwords this field load writes.
+    pub fn dwords(self) -> usize {
+        match self {
+            Field::VertexPos(_) => 3,
+            Field::WorldToObjectCol(_) => 4,
+            _ => 1,
         }
     }
 
@@ -175,6 +192,9 @@ pub struct Site {
     pub roots: &'static [usize],
     pub flags: u32,
     pub mask: u32,
+    /// Optional SGPR holding a dynamic instance mask (bits 0..7) at E.
+    /// When `Some(s)`, `mask` must be `0` and the walk tests `(s << 24) & instance_word`.
+    pub mask_reg: Option<u8>,
     pub tmin: Tmin,
     pub outputs: &'static [(u8, Meaning)],
     /// The loads of committed fields after X. For a pair, those after both
@@ -229,10 +249,16 @@ impl Site {
         self.outputs.iter().any(|o| o.1 == Meaning::CommittedTOrEntry)
     }
 
-    /// The registers the query reads besides EXEC: the ray, t min's register, and the
-    /// outputs whose value at E it gives on a miss.
+    /// The registers the query reads besides EXEC: the ray, t min's register,
+    /// the dynamic instance mask register (if any), and the outputs whose value
+    /// at E it gives on a miss.
     pub(super) fn inputs(&self) -> Vec<Reg> {
-        dedup(self.ray_inputs().into_iter().chain(self.entry_outputs()).collect())
+        let mut regs = self.ray_inputs();
+        if let Some(s) = self.mask_reg {
+            regs.push(Reg::S(s));
+        }
+        regs.extend(self.entry_outputs());
+        dedup(regs)
     }
 }
 

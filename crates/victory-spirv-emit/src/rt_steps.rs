@@ -30,6 +30,12 @@ pub struct State {
     pub primitive: Id,
     pub custom: Id,
     pub instance: Id,
+    /// Optional `vec3<f32>` Function variables holding committed object-space vertex
+    /// positions (`VK_KHR_ray_tracing_position_fetch`), allocated only when used.
+    pub vertices: Option<[Id; 3]>,
+    /// Optional `vec3<f32>` Function variables holding committed `WorldToObject` columns
+    /// `0..3` (`transpose(WorldToObject) * n`), allocated only when used.
+    pub w2o_cols: Option<[Id; 3]>,
 }
 
 /// A structured `if cond { then }`.
@@ -228,7 +234,8 @@ pub fn output(b: &mut Builder, state: &State, int: Id, m: Meaning, entry: Id, tm
 
 /// Keeps the committed fields of a walk that hit.
 pub fn commit(b: &mut Builder, state: &State) {
-    let u32_ty = b.int(32, false);
+    let (u32_ty, f32_ty) = (b.int(32, false), b.float(32));
+    let v3 = b.vector(f32_ty, 3);
     let hit = hit(b, state);
     when(b, hit, |b| {
         let get = |b: &mut Builder, op: Op| b.ray_query_get(op, u32_ty, state.query, Intersection::Committed);
@@ -244,6 +251,25 @@ pub fn commit(b: &mut Builder, state: &State) {
         b.store(state.custom, custom);
         let instance = get(b, Op::RayQueryGetIntersectionInstanceIdKHR);
         b.store(state.instance, instance);
+        if let Some(verts) = state.vertices {
+            let positions = crate::rt_walk::committed_positions(b, state.query);
+            for (k, var) in verts.into_iter().enumerate() {
+                let p = b.composite_extract(v3, positions, k as u32);
+                b.store(var, p);
+            }
+        }
+        if let Some(cols) = state.w2o_cols {
+            let mat_ty = b.matrix(v3, 4);
+            let w2o = b.id();
+            let which = b.constant_u32(Intersection::Committed as u32);
+            // `OpRayQueryGetIntersectionWorldToObjectKHR` (`spirv::Op = 6032`, SPV_KHR_ray_query).
+            let at = b.module.function_len();
+            b.module.insert_function_words(at, &[(5u32 << 16) | 6032, mat_ty.0, w2o.0, state.query.0, which.0]);
+            for (k, var) in cols.into_iter().enumerate() {
+                let col = b.composite_extract(v3, w2o, k as u32);
+                b.store(var, col);
+            }
+        }
     });
 }
 
@@ -256,7 +282,37 @@ pub fn committed(b: &mut Builder, state: &State, word: Word) -> Id {
         Word::Primitive => b.load(u32_ty, state.primitive),
         Word::CustomIndex => b.load(u32_ty, state.custom),
         Word::InstanceIndex => b.load(u32_ty, state.instance),
-        Word::Zero => b.constant_u32(0),
+        Word::Zero | Word::VertexPos(_) | Word::WorldToObjectCol(_) => b.constant_u32(0),
+    }
+}
+
+/// The 3 or 4 `i32` bit words of a committed vector load (`VertexPos` / `WorldToObjectCol`).
+pub fn committed_vec(b: &mut Builder, state: &State, word: Word) -> Option<Vec<Id>> {
+    let (f32_ty, i32_ty) = (b.float(32), b.int(32, true));
+    let v3 = b.vector(f32_ty, 3);
+    match word {
+        Word::VertexPos(k) => {
+            let var = state.vertices?[(k as usize).min(2)];
+            let p = b.load(v3, var);
+            let mut out = Vec::with_capacity(3);
+            for c in 0..3u32 {
+                let f = b.composite_extract(f32_ty, p, c);
+                out.push(b.bitcast(i32_ty, f));
+            }
+            Some(out)
+        }
+        Word::WorldToObjectCol(k) => {
+            let var = state.w2o_cols?[(k as usize).min(2)];
+            let col = b.load(v3, var);
+            let mut out = Vec::with_capacity(4);
+            for c in 0..3u32 {
+                let f = b.composite_extract(f32_ty, col, c);
+                out.push(b.bitcast(i32_ty, f));
+            }
+            out.push(b.constant_i32(0));
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -269,7 +325,7 @@ pub fn candidate(b: &mut Builder, state: &State, word: Word) -> Id {
         Word::Geometry => Op::RayQueryGetIntersectionGeometryIndexKHR,
         Word::Primitive => Op::RayQueryGetIntersectionPrimitiveIndexKHR,
         Word::InstanceIndex => Op::RayQueryGetIntersectionInstanceIdKHR,
-        Word::Zero => return b.constant_u32(0),
+        Word::Zero | Word::VertexPos(_) | Word::WorldToObjectCol(_) => return b.constant_u32(0),
     };
     let value = b.ray_query_get(op, u32_ty, state.query, Intersection::Candidate);
     if word == Word::Geometry {

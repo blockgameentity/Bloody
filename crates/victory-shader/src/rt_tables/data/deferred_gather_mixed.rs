@@ -21,7 +21,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x610,
             roots: &[0x6b4],
             flags: FORCE_OPAQUE | CULL_BACK_FACING_TRIANGLES,
-            mask: 0xc0,
+            mask: 0xc0, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[(21, Meaning::Hit), (23, Meaning::Instance), (17, Meaning::CommittedTOrEntry), (18, Meaning::HitKind), (19, Meaning::BaryI), (20, Meaning::BaryJ), (37, Meaning::Zero), ],
             loads: &[(0xf4c, Field::Base), (0xf7c, Field::Geometry), (0xfc4, Field::InstanceIndex), (0xff0, Field::Base), (0x103c, Field::Primitive), ],

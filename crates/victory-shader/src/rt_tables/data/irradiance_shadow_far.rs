@@ -20,7 +20,7 @@ pub static ENTRY: Entry = Entry {
         // Near: structure view at table +0x80 (s[20:23], loaded at 0x5c); the root pointer
         // loaded at 0x384 from header +48. The loop is entered at 0x438 (from 0x428);
         // 0x430, which puts EXEC back, is reached only by its back edge from 0xb34; the
-        // walk leaves to 0xb38. Instance mask: the instance's bit 30 of +48 (0x7d0), mask
+        // walk leaves to 0xb38. Instance mask: the instance's bit 30 of +48 (0x7d0), mask_reg: None, mask
         // bit 6. The cull multiplier folded at 0x940 is 0: no culling. The triangle path
         // commits without an opaque test (force opaque) and a commit ends the lane's walk
         // (0x9f8, 0xb28: accept the first hit). A triangle is taken at 0 <= t < t max
@@ -34,7 +34,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x5c,
             roots: &[0x384],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH,
-            mask: 0x40,
+            mask: 0x40, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[(7, Meaning::Hit)],
             loads: &[],
@@ -58,7 +58,7 @@ pub static ENTRY: Entry = Entry {
             view: 0xb58,
             roots: &[0xbc4],
             flags: FORCE_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_FRONT_FACING_TRIANGLES,
-            mask: 0x40,
+            mask: 0x40, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[(7, Meaning::Hit)],
             loads: &[],

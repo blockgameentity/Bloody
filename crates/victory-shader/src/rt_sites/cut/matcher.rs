@@ -194,6 +194,7 @@ impl<'a> Ctx<'a> {
                 tmax: Bound::Const(site.tmax),
                 flags: walk.flags,
                 mask: walk.mask,
+                mask_reg: None,
                 slot,
             },
             t,

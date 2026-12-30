@@ -58,6 +58,18 @@ impl Emitter<'_> {
                 rt_steps::commit(b, &state);
                 Some(b.constant_i32(0))
             }
+            Cut::Committed(word @ (victory_shader::rt_sites::cut::Word::VertexPos(_) | victory_shader::rt_sites::cut::Word::WorldToObjectCol(_))) => {
+                if let Some(words) = rt_steps::committed_vec(b, &state, word) {
+                    for (k, val) in words.into_iter().enumerate() {
+                        if let Some(&(reg, _)) = inst.writes.get(k) {
+                            self.store_i32(b, reg, val);
+                        }
+                    }
+                    return true;
+                }
+                self.gap = self.gap.take().or_else(|| Some(super::body::unsupported(inst)));
+                return true;
+            }
             Cut::Committed(word) => Some(rt_steps::committed(b, &state, word)),
         };
         match (dst, value) {
@@ -104,11 +116,18 @@ impl Emitter<'_> {
             Bound::Const(bits) => (b.constant_f32(f32::from_bits(bits)), Some(f32::from_bits(bits))),
         };
         self.cut_tmax = constant;
+        let mask = match ray.mask_reg {
+            Some(s) => {
+                let bits = self.load_reg_i32(b, Reg::S(s));
+                b.bitcast(u32_ty, bits)
+            }
+            None => b.constant_u32(ray.mask),
+        };
         Walk {
             query: self.cut_state.expect("declared").query,
             structure,
             flags,
-            mask: b.constant_u32(ray.mask),
+            mask,
             origin,
             direction,
             tmin,
@@ -199,12 +218,26 @@ impl Emitter<'_> {
         if let Some(state) = self.cut_state {
             return state;
         }
-        rt_walk::declare(b, false);
-        let (bool_ty, u32_ty) = (self.types.bool_, self.types.u32_);
+        use victory_shader::rt_sites::cut::Word;
+        let uses_pos_fetch = self
+            .cut
+            .as_ref()
+            .is_some_and(|c| c.ops.values().any(|o| matches!(o, Cut::Committed(Word::VertexPos(_)))));
+        let uses_w2o = self
+            .cut
+            .as_ref()
+            .is_some_and(|c| c.ops.values().any(|o| matches!(o, Cut::Committed(Word::WorldToObjectCol(_)))));
+        rt_walk::declare(b, uses_pos_fetch);
+        let (bool_ty, u32_ty, f32_ty) = (self.types.bool_, self.types.u32_, self.types.f32_);
         let query_ty = b.type_ray_query();
         let query = self.new_variable(b, query_ty);
         let no = b.constant_bool(false);
         let zero = b.constant_u32(0);
+        let zero_f = b.constant_f32(0.0);
+        let v3 = b.vector(f32_ty, 3);
+        let zero_v3 = b.constant_composite(v3, &[zero_f, zero_f, zero_f]);
+        let vertices = uses_pos_fetch.then(|| std::array::from_fn(|_| self.new_variable_init(b, v3, Some(zero_v3))));
+        let w2o_cols = uses_w2o.then(|| std::array::from_fn(|_| self.new_variable_init(b, v3, Some(zero_v3))));
         let state = State {
             query,
             live: self.new_variable_init(b, bool_ty, Some(no)),
@@ -215,6 +248,8 @@ impl Emitter<'_> {
             primitive: self.new_variable_init(b, u32_ty, Some(zero)),
             custom: self.new_variable_init(b, u32_ty, Some(zero)),
             instance: self.new_variable_init(b, u32_ty, Some(zero)),
+            vertices,
+            w2o_cols,
         };
         self.cut_state = Some(state);
         state

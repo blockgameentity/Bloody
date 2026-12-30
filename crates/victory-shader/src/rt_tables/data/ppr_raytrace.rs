@@ -18,7 +18,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x948,
             roots: &[0xafc],
             flags: CULL_BACK_FACING_TRIANGLES,
-            mask: 0xd8,
+            mask: 0xd8, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (16, Meaning::Hit),
@@ -59,7 +59,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x163c,
             roots: &[0x16e0],
             flags: CULL_BACK_FACING_TRIANGLES,
-            mask: 0xd8,
+            mask: 0xd8, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (16, Meaning::Hit),
@@ -100,7 +100,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x948,
             roots: &[0x208c],
             flags: CULL_BACK_FACING_TRIANGLES,
-            mask: 0xd8,
+            mask: 0xd8, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (16, Meaning::Hit),

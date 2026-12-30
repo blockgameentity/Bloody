@@ -19,7 +19,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x22c,
             roots: &[0x7d4],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (19, Meaning::Hit),
@@ -74,7 +74,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x22c,
             roots: &[0x1864],
             flags: FORCE_NON_OPAQUE,
-            mask: 0x58,
+            mask: 0x58, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (20, Meaning::Hit),
@@ -129,7 +129,7 @@ pub static ENTRY: Entry = Entry {
             view: 0x3810,
             roots: &[0x3890],
             flags: FORCE_NON_OPAQUE,
-            mask: 0xff,
+            mask: 0xff, mask_reg: None,
             tmin: Tmin::Const(0.0),
             outputs: &[
                 (28, Meaning::Hit),
