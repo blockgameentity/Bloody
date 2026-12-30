@@ -149,13 +149,28 @@ fn fuse_complementary(cfg: &mut FnCfg) -> bool {
             continue;
         }
         let Some(t_end) = eq::unique_exit_in(cfg, &t_sub, m1) else { continue };
-        if cfg.blocks[m1].preds.len() != 2 {
+        if cfg.blocks[m1].preds.len() != 2
+            || !cfg.blocks[m1].preds.contains(&h1)
+            || !cfg.blocks[m1].preds.contains(&t_end)
+            || h1 == t_end
+        {
             continue;
         }
         let h1_lbl = cfg.blocks[h1].label;
         let m1_lbl = cfg.blocks[m1].label;
         let m2_lbl = cfg.blocks[m2].label;
         let t_end_lbl = cfg.blocks[t_end].label;
+        if cfg.blocks.iter().enumerate().any(|(bi, blk)| {
+            (bi != h1 && blk.merge.is_some_and(|(_, ml)| ml == m1_lbl))
+                || (bi != m2
+                    && bi != e1
+                    && blk.insts.iter().any(|inst| {
+                        (inst[0] & 0xFFFF) == OP_PHI
+                            && inst.iter().skip(4).step_by(2).any(|&lbl| lbl == m1_lbl)
+                    }))
+        }) {
+            continue;
+        }
         // Verify every OpPhi in M1 has incoming value from H1 and is used ONLY inside `e_set`.
         let mut phi_subst: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
         let mut phi_ids: HashSet<u32> = HashSet::default();
@@ -213,6 +228,17 @@ fn fuse_complementary(cfg: &mut FnCfg) -> bool {
         for &eb in &e_sub {
             for inst in &mut cfg.blocks[eb].insts {
                 subst_uses(inst, &phi_subst);
+            }
+        }
+        for inst in &mut cfg.blocks[e1].insts {
+            if (inst[0] & 0xFFFF) == OP_PHI {
+                let mut k = 4;
+                while k < inst.len() {
+                    if inst[k] == m1_lbl {
+                        inst[k] = h1_lbl;
+                    }
+                    k += 2;
+                }
             }
         }
         for inst in &mut cfg.blocks[m2].insts {
@@ -338,6 +364,17 @@ fn hoist_common_head(
         }
         let Some(t_sub) = eq::collect_sese(cfg, t, t_join) else { continue };
         let Some(e_sub) = eq::collect_sese(cfg, e, e_join) else { continue };
+        let t_sub_set: HashSet<usize> = t_sub.iter().copied().collect();
+        let e_sub_set: HashSet<usize> = e_sub.iter().copied().collect();
+        if cfg.blocks[t_join].preds.is_empty()
+            || cfg.blocks[e_join].preds.is_empty()
+            || cfg.blocks[t_join].preds.iter().any(|p| !t_sub_set.contains(p))
+            || cfg.blocks[e_join].preds.iter().any(|p| !e_sub_set.contains(p))
+            || t_join >= m
+            || (e_join < t_join && cfg.blocks[e_join].succs.as_slice() != [m])
+        {
+            continue;
+        }
         if !e_skipped_defs.is_empty() {
             for &eb in &e_sub[1..] {
                 for ei in &cfg.blocks[eb].insts {
@@ -435,17 +472,20 @@ fn hoist_common_head(
         let mut e_join_rest = e_skipped;
         e_join_rest.extend(cfg.blocks[e_join].insts.split_off(e_phi_end));
 
-        // Update any `OpPhi` in `m` that named `t_join` or `e_join`.
-        for inst in &mut cfg.blocks[m].insts {
-            if (inst[0] & 0xFFFF) == OP_PHI {
-                let mut k = 4;
-                while k < inst.len() {
-                    if inst[k] == t_join_lbl {
-                        inst[k] = t_after_lbl;
-                    } else if inst[k] == e_join_lbl {
-                        inst[k] = e_after_lbl;
+        // Update every `OpPhi` in the function (including nested merges reached from
+        // `t_join_rest`/`e_join_rest`, not only `m`) that named `t_join` or `e_join`.
+        for blk in &mut cfg.blocks {
+            for inst in &mut blk.insts {
+                if (inst[0] & 0xFFFF) == OP_PHI {
+                    let mut k = 4;
+                    while k < inst.len() {
+                        if inst[k] == t_join_lbl {
+                            inst[k] = t_after_lbl;
+                        } else if inst[k] == e_join_lbl {
+                            inst[k] = e_after_lbl;
+                        }
+                        k += 2;
                     }
-                    k += 2;
                 }
             }
         }

@@ -241,6 +241,15 @@ pub(super) fn sink_common_tail(
         for &tb in &t_tail[1..] {
             let mut insts = cfg.blocks[tb].insts.clone();
             for inst in &mut insts {
+                if (inst[0] & 0xFFFF) == OP_PHI {
+                    let mut k = 4;
+                    while k < inst.len() {
+                        if inst[k] == th_lbl {
+                            inst[k] = new_merge_lbl;
+                        }
+                        k += 2;
+                    }
+                }
                 subst_uses(inst, &param_subst);
             }
             new_tail_blocks.push(Block {
