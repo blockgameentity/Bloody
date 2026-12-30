@@ -111,13 +111,24 @@ pub(super) fn plan(prev: Option<Seen>, now: u64, base: u64, max: u64) -> (u64, u
 }
 
 /// [`plan`] with the backoff: the view's entry after a fallback at `now`. `permanent`: a page of it is banned, so it will be mixed
-/// again whenever its other pages are tiles; it starts at [`LONG_HOLD`].
+/// again whenever its other pages are tiles; it starts at [`LONG_HOLD`] (capped under `VICTORY_COOLING_LEASE_V3`).
 pub(super) fn plan_backoff(prev: Option<Seen>, now: u64, base: u64, max: u64, permanent: bool) -> (u64, u64, u32) {
     let prev = prev.map(|p| Episode { last: p.last, until: p.until, repeats: p.repeats });
-    if prev.is_some_and(|p| p.repeats != 0) && backoff::next(prev, now, base, max).repeats == 0 {
+    let v3 = super::lease::cooling_lease_v3::enabled();
+    let eff_base = if permanent && !v3 {
+        base.max(LONG_HOLD)
+    } else if permanent {
+        base.max(super::lease::cooling_lease_v3::PERMANENT_CLEAN_HOLD_FRAMES)
+    } else {
+        base
+    };
+    let e = backoff::next(prev, now, eff_base, max);
+    if prev.is_some_and(|p| p.repeats != 0) && e.repeats == 0 {
         backoff::VIEW_RESETS.fetch_add(1, Relaxed);
+        if v3 {
+            super::lease::cooling_lease_v3::note_backoff_reset();
+        }
     }
-    let e = backoff::next(prev, now, if permanent { base.max(LONG_HOLD) } else { base }, max);
     (e.last, e.until, e.repeats)
 }
 
@@ -158,6 +169,9 @@ pub(super) struct Quarantine {
     pub keys: Vec<PageKey>,
     /// The pages of `keys` that belong to other views, taken along (`vram_tiles_lease.rs`).
     pub joined: Vec<PageKey>,
+    /// Under `VICTORY_COOLING_LEASE_V3`: capped hold for clean non-tile, non-faulted pages so they
+    /// are never locked into a long collateral quarantine alongside a faulted/banned seam page.
+    pub clean_until: Option<u64>,
 }
 
 impl Quarantine {
@@ -195,6 +209,7 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
         }
         return None;
     }
+    let v3 = super::lease::cooling_lease_v3::enabled();
     let until = match cause {
         // Mixed only while a page cools for somebody else: it waits for that page, all its pages together, and is not a view that
         // relapses. A hold of its own would make the next view over its pages mixed, and that one the next.
@@ -203,7 +218,17 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             if crate::phys::pcie_slim_v3::enabled() {
                 crate::phys::pcie_slim_v3::note_cool_collateral(until.saturating_sub(now));
             }
-            let capped = super::async_demote::cap_collateral_hold(until, now);
+            let capped = if v3 {
+                super::lease::cooling_lease_v3::cap_admit_hold(
+                    super::lease::cooling_lease_v3::AdmitKind::Collateral,
+                    until,
+                    Some(until),
+                    now,
+                )
+            } else {
+                until
+            };
+            let capped = super::async_demote::cap_collateral_hold(capped, now);
             super::super::pool_promote::cooling_slim_v2::cap_collateral(capped, now)
         }
         _ => {
@@ -214,6 +239,17 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
                 super::super::pool_promote::cooling_slim_v2::until_max_frames(max_frames())
             } else {
                 max_frames()
+            };
+            let raw_max = if v3 {
+                let cap = match cause {
+                    Cause::Other => super::lease::cooling_lease_v3::OTHER_MAX_HOLD_FRAMES,
+                    Cause::Until(_) => super::lease::cooling_lease_v3::ROOT_MAX_HOLD_FRAMES,
+                    Cause::Permanent => super::lease::cooling_lease_v3::PERMANENT_CLEAN_HOLD_FRAMES,
+                    Cause::Collateral(_) => super::lease::cooling_lease_v3::COLLATERAL_MAX_HOLD_FRAMES,
+                };
+                raw_max.min(cap)
+            } else {
+                raw_max
             };
             let (base, max, v2_capped) = if super::seam::adapt_v2_active() && matches!(cause, Cause::Until(_)) {
                 (super::seam::v2_quarantine_first().min(raw_base), super::seam::v2_quarantine_max().min(raw_max), true)
@@ -226,6 +262,23 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             let (prev, until) = book(slot, hash, now, (base, max), cause_hold, repeat_only(), split);
             drop(table);
             let mut until = until?;
+            if v3 {
+                let kind = match cause {
+                    Cause::Collateral(_) => super::lease::cooling_lease_v3::AdmitKind::Collateral,
+                    Cause::Until(_) => super::lease::cooling_lease_v3::AdmitKind::Until,
+                    Cause::Other => super::lease::cooling_lease_v3::AdmitKind::Other,
+                    Cause::Permanent => super::lease::cooling_lease_v3::AdmitKind::Permanent,
+                };
+                let v3_until = super::lease::cooling_lease_v3::cap_admit_hold(kind, until, cause_hold, now);
+                if v3_until < until {
+                    until = v3_until;
+                    let mut table = TABLE.lock();
+                    let slot = &mut table[slot_of(hash)];
+                    if slot.hash == hash {
+                        slot.until = v3_until;
+                    }
+                }
+            }
             if matches!(cause, Cause::Until(_))
                 && let Some(ch) = cause_hold
             {
@@ -278,10 +331,11 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
             until
         }
     };
+    let clean_until = v3.then(|| super::lease::cooling_lease_v3::clean_sibling_cap(until, now));
     let mut keys = keys_of(start, len, key_at);
     let lease = super::lease::frames();
     if lease == 0 {
-        return Some(Quarantine { until, base: cause_hold.unwrap_or(now), keys, joined: Vec::new() });
+        return Some(Quarantine { until, base: cause_hold.unwrap_or(now).min(until), keys, joined: Vec::new(), clean_until });
     }
     // The hold is the view's: a tile of it that is let go early has nothing else to wait for (`base` = now).
     let root = !matches!(cause, Cause::Collateral(_));
@@ -295,7 +349,7 @@ pub(super) fn admit(start: u64, len: u64, cause: Cause, cause_hold: Option<u64>,
     }
     let joined = super::lease::LEASES.admit(start, len, &keys, until, root, now, (lease, join_limit != 0));
     keys.extend_from_slice(&joined);
-    Some(Quarantine { until, base: now, keys, joined })
+    Some(Quarantine { until, base: now, keys, joined, clean_until })
 }
 
 /// The hold the view's tiles are demoted with: the longer of the cause's and the quarantine's.
@@ -306,10 +360,38 @@ pub(super) fn hold(cause_hold: Option<u64>, q: Option<&Quarantine>) -> Option<u6
     }
 }
 
+/// Generic core of [`record`]: splits clean non-tile, non-faulted pages onto `q.clean_until`
+/// while preserving `q.until` for live tiles (matching `demote_mixed_range`'s `MixedHold`) and
+/// faulted/struck/own-cooling pages.
+pub(super) fn record_with<T>(reg: &mut victory_devmem::vram_tiles::TileRegistry<T>, q: &Quarantine, now: u64, cap: usize) -> usize {
+    match q.clean_until {
+        Some(cu) if cu < q.until => {
+            let saved = q.until - cu;
+            let mut n = 0;
+            for &k in &q.keys {
+                if reg.is_host(k) {
+                    continue;
+                }
+                let keep_full = reg.get(k).is_some() || reg.is_struck_at(k, now) || reg.own_cooldown(k, now) > now;
+                let page_until = if keep_full { q.until } else { cu };
+                let a = reg.quarantine_pages(&[k], page_until, q.base, now, cap);
+                if a != 0 && !keep_full {
+                    super::lease::cooling_lease_v3::note_clean_page_rescued(saved);
+                }
+                n += a;
+            }
+            n
+        }
+        _ => reg.quarantine_pages(&q.keys, q.until, q.base, now, cap),
+    }
+}
+
 /// Records the quarantine in the registry (under the caller's `REG` scope: the demotion's first lookup).
+/// Under `VICTORY_COOLING_LEASE_V3`, clean non-tile, non-faulted pages are capped to `q.clean_until`
+/// instead of inheriting the full hold of a faulted/banned seam page; live tiles keep `q.until` so
+/// `host_cooldowns` stays in sync with `quarantine.pages` for `shorten_quarantine`.
 pub(super) fn record(reg: &mut Registry, q: &Quarantine) {
-    let now = crate::frame::current();
-    let added = reg.quarantine_pages(&q.keys, q.until, q.base, now, max_pages());
+    let added = record_with(reg, q, crate::frame::current(), max_pages());
     ADDED.fetch_add(added as u64, Relaxed);
     ACTIVE.store(reg.quarantine_len() as u64, Relaxed);
 }

@@ -56,7 +56,7 @@ fn the_keys_of_a_view_are_its_backed_granules_once() {
 
 #[test]
 fn the_tiles_hold_is_the_longer_of_the_cause_and_the_quarantine() {
-    let q = Quarantine { until: 500, base: 0, keys: Vec::new(), joined: Vec::new() };
+    let q = Quarantine { until: 500, base: 0, keys: Vec::new(), joined: Vec::new(), clean_until: None };
     assert_eq!(hold(None, Some(&q)), Some(500));
     assert_eq!(hold(Some(900), Some(&q)), Some(900));
     assert_eq!(hold(Some(30), Some(&q)), Some(500));
@@ -371,8 +371,123 @@ fn v2_caps_transient_until_quarantine_but_preserves_cause_hold_and_permanent() {
     let (_, until) = book(&mut adapt_slot, hash, 100, (v2_base, v2_max), Some(700), false, Some(Cause::Until(700)));
     assert_eq!(until, Some(700));
 
-    // Permanent views keep LONG_HOLD (600+).
+    // Permanent views keep LONG_HOLD (600+) when v3 is off.
+    super::super::lease::cooling_lease_v3::set_test_override(Some(false));
     let mut perm_slot = EMPTY;
     let (_, until) = book(&mut perm_slot, hash, 100, (60, MAX), None, false, Some(Cause::Permanent));
+    super::super::lease::cooling_lease_v3::set_test_override(None);
     assert!(until.unwrap() >= 700);
+}
+
+#[test]
+fn v3_record_rescues_clean_nontile_pages_and_keeps_live_tile_and_struck_sync() {
+    use super::super::lease::cooling_lease_v3;
+    let now = 100u64;
+    let mut reg: TileRegistry<u32> = TileRegistry::default();
+    let banned = (77, 0);
+    let struck = (77, 1);
+    let tile = (77, 2);
+    let clean: Vec<PageKey> = (3..8).map(|p| (77, p)).collect();
+    reg.mark_host(banned);
+    reg.insert_tile(struck, 0, &[va(struck)], false);
+    reg.demote_page_cooldown(struck, now, 30, 3, false);
+    reg.mark_cpu_struck(struck);
+    reg.insert_tile(tile, 0, &[va(tile)], false);
+
+    let mut keys = vec![banned, struck, tile];
+    keys.extend_from_slice(&clean);
+    let q = Quarantine { until: now + 192, base: now, keys, joined: Vec::new(), clean_until: Some(now + 24) };
+
+    let mut before = Vec::new();
+    cooling_lease_v3::counts(&mut before);
+    let get = |v: &[(String, u64)], name: &str| v.iter().find(|(k, _)| k.ends_with(name)).map_or(0, |(_, x)| *x);
+
+    record_with(&mut reg, &q, now, 64);
+    // Match what `demote_mixed_range` does for live tiles.
+    reg.demote_page_hold(tile, q.until).unwrap();
+
+    let mut after = Vec::new();
+    cooling_lease_v3::counts(&mut after);
+    assert_eq!(get(&after, ".clean_pages_rescued") - get(&before, ".clean_pages_rescued"), 5);
+    assert_eq!(
+        get(&after, ".collateral_quarantines_avoided") - get(&before, ".collateral_quarantines_avoided"),
+        5
+    );
+    assert_eq!(
+        get(&after, ".clean_frames_rescued") - get(&before, ".clean_frames_rescued"),
+        5 * (192 - 24)
+    );
+
+    // Banned page stays permanently host-resident and out of quarantine.
+    assert!(reg.is_host(banned) && !reg.is_quarantined(banned, now));
+    // Struck page retains full 192-frame quarantine and live strike.
+    assert!(reg.is_quarantined(struck, now + 191) && !reg.is_quarantined(struck, now + 192));
+    assert!(reg.is_struck_at(struck, now + 1));
+    // Clean non-tile pages expire after 24 frames, NOT 192.
+    assert!(clean.iter().all(|&k| reg.is_quarantined(k, now + 23) && !reg.is_quarantined(k, now + 24)));
+    assert!(clean.iter().all(|&k| !reg.is_host_or_cooling(k, now + 24)));
+    // Live tile's quarantine matches `host_cooldowns`, so `shorten_quarantine` frees it cleanly (no `Page::Held` desync).
+    assert!(reg.shorten_quarantine(tile, 0, now + 5));
+    assert!(!reg.is_host_or_cooling(tile, now + 5));
+}
+
+#[test]
+fn v3_caps_collateral_other_and_permanent_holds_at_admit() {
+    if !enabled() || !backoff::enabled() || !super::super::fast::fast_enabled() {
+        return;
+    }
+    use super::super::lease::cooling_lease_v3;
+    cooling_lease_v3::set_test_override(Some(true));
+    crate::phys::pool_promote::cooling_slim_v2::set_test_override(Some(false));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            cooling_lease_v3::set_test_override(None);
+            crate::phys::pool_promote::cooling_slim_v2::set_test_override(None);
+        }
+    }
+    let _g = Guard;
+
+    let now = 5_000u64;
+    // Collateral capped to 24 even with `cooling_slim_v2` OFF.
+    let qc = admit(0x7cd1_0000_0000, 4 * P, Cause::Collateral(now + 600), Some(now + 600), now).unwrap();
+    assert_eq!(qc.until, now + cooling_lease_v3::COLLATERAL_MAX_HOLD_FRAMES);
+    assert_eq!(qc.clean_until, Some(now + cooling_lease_v3::COLLATERAL_MAX_HOLD_FRAMES));
+    assert!(qc.base <= qc.until);
+
+    // `Cause::Other` capped to 64 even across repeated relapses (never 19,200).
+    let (os, ol) = (0x7cd2_0000_0000, 4 * P);
+    let mut t = now;
+    for _ in 0..8 {
+        let qo = admit(os, ol, Cause::Other, None, t).unwrap();
+        assert!(qo.until <= t + cooling_lease_v3::OTHER_MAX_HOLD_FRAMES, "got {}", qo.until - t);
+        assert_eq!(qo.clean_until, Some(t + cooling_lease_v3::COLLATERAL_MAX_HOLD_FRAMES));
+        assert!(TABLE.lock()[slot_of(view_hash(os, ol))].until <= t + cooling_lease_v3::OTHER_MAX_HOLD_FRAMES);
+        t = qo.until + 1;
+    }
+
+    // `Cause::Permanent` capped to 192 (not 600..19,200), clean siblings capped to 24.
+    let (ps, pl) = (0x7cd3_0000_0000, 4 * P);
+    let qp = admit(ps, pl, Cause::Permanent, Some(now + 240), now).unwrap();
+    assert!(qp.until <= now + cooling_lease_v3::PERMANENT_CLEAN_HOLD_FRAMES, "got {}", qp.until - now);
+    assert_eq!(qp.clean_until, Some(now + cooling_lease_v3::COLLATERAL_MAX_HOLD_FRAMES));
+    assert_eq!(TABLE.lock()[slot_of(view_hash(ps, pl))].until, qp.until);
+}
+
+#[test]
+fn v3_model_keeps_thrashing_seam_banned_without_fault_spike() {
+    super::super::lease::cooling_lease_v3::set_test_override(Some(true));
+    let hot_v3 = model(Rule::Backoff, 10_000, 10);
+    super::super::lease::cooling_lease_v3::set_test_override(Some(false));
+    let hot_legacy = model(Rule::Backoff, 10_000, 10);
+    super::super::lease::cooling_lease_v3::set_test_override(None);
+
+    assert!(hot_v3.reg.is_host((1, 7)), "thrashing seam must still be banned under v3");
+    assert!(hot_legacy.reg.is_host((1, 7)));
+    assert!(
+        hot_v3.fallbacks <= hot_legacy.fallbacks + 2,
+        "v3 must not spike fallbacks: {} vs {}",
+        hot_v3.fallbacks,
+        hot_legacy.fallbacks
+    );
 }

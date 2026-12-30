@@ -111,7 +111,7 @@ pub(super) struct Episode {
 
 /// The hold for something that must be held at `now` and was last held in `prev`.
 pub(super) fn next(prev: Option<Episode>, now: u64, base: u64, max: u64) -> Episode {
-    next_on(fine_grid(), prev, now, base, max)
+    next_on_v3(fine_grid(), super::lease::cooling_lease_v3::enabled(), prev, now, base, max)
 }
 
 /// `VICTORY_COOLING_FINE_GRID` (default on, `=0` = off).
@@ -121,18 +121,33 @@ fn fine_grid() -> bool {
 }
 
 pub(super) fn next_on(fine: bool, prev: Option<Episode>, now: u64, base: u64, max: u64) -> Episode {
+    next_on_v3(fine, false, prev, now, base, max)
+}
+
+/// Like [`next_on`], with prompt clean-expiry backoff resets when `v3` (`VICTORY_COOLING_LEASE_V3`)
+/// is active: a view that survives one clean hold-length (`[64, 240]` frames) after expiry without
+/// another fallback resets `repeats` to 0, while relapses inside that window still escalate.
+pub(super) fn next_on_v3(fine: bool, v3: bool, prev: Option<Episode>, now: u64, base: u64, max: u64) -> Episode {
     let repeats = match prev {
         None => 0,
         Some(p) if now < p.until => return p,
         Some(p) => {
             let healthy = now - p.until.max(p.last).min(now);
-            let worth = p.until.saturating_sub(p.last).max(RELAPSE);
-            if healthy >= worth.saturating_mul(4) {
-                0
-            } else if healthy >= worth {
-                p.repeats
+            if v3 {
+                let worth = p.until.saturating_sub(p.last).clamp(
+                    super::lease::cooling_lease_v3::BACKOFF_RESET_MIN_FRAMES,
+                    super::lease::cooling_lease_v3::BACKOFF_RESET_MAX_FRAMES,
+                );
+                if healthy >= worth { 0 } else { p.repeats.saturating_add(1) }
             } else {
-                p.repeats.saturating_add(1)
+                let worth = p.until.saturating_sub(p.last).max(RELAPSE);
+                if healthy >= worth.saturating_mul(4) {
+                    0
+                } else if healthy >= worth {
+                    p.repeats
+                } else {
+                    p.repeats.saturating_add(1)
+                }
             }
         }
     };

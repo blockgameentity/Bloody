@@ -209,3 +209,25 @@ fn a_thrashing_view_is_held_no_more_often_on_the_fine_grid() {
     assert_eq!(next_on(true, Some(first), first.until + RELAPSE - 1, 60, 19_200).repeats, 1);
     assert_eq!(next_on(true, Some(first), first.until + RELAPSE, 60, 19_200).repeats, 0);
 }
+
+#[test]
+fn v3_resets_backoff_promptly_after_clean_expiry_but_escalates_on_relapse() {
+    // Short hold (60 frames -> until = 1072, hold_len = 72).
+    let first = next_on_v3(true, true, None, 1000, 60, 19_200);
+    assert_eq!(first, Episode { last: 1000, until: 1072, repeats: 0 });
+    // Immediate relapse inside 72-frame clean window escalates backoff.
+    let relapsed = next_on_v3(true, true, Some(first), first.until + 10, 60, 19_200);
+    assert_eq!(relapsed.repeats, 1);
+    let relapsed2 = next_on_v3(true, true, Some(relapsed), relapsed.until + 10, 60, 19_200);
+    assert_eq!(relapsed2.repeats, 2);
+    // Clean expiry surviving 72 frames resets promptly to 0 under v3 (legacy still escalates!).
+    assert_eq!(next_on_v3(true, true, Some(first), first.until + 72, 60, 19_200).repeats, 0);
+    assert_eq!(next_on_v3(true, false, Some(first), first.until + 72, 60, 19_200).repeats, 1);
+
+    // Long hold (600 frames): reset window clamped to BACKOFF_RESET_MAX_FRAMES (240).
+    let long = Episode { last: 100, until: 700, repeats: 4 };
+    assert_eq!(next_on_v3(true, true, Some(long), 700 + 239, 60, 19_200).repeats, 5);
+    assert_eq!(next_on_v3(true, true, Some(long), 700 + 240, 60, 19_200).repeats, 0);
+    // Legacy still requires 600 * 4 = 2,400 quiet frames to reset.
+    assert_eq!(next_on_v3(true, false, Some(long), 700 + 240, 60, 19_200).repeats, 5);
+}

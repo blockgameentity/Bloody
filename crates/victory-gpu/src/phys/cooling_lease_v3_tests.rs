@@ -418,6 +418,56 @@ fn v3_caps_collateral_admit_to_24_frames_and_unblocks_208_page_clean_sibling() {
 }
 
 #[test]
+fn v3_collateral_with_non_struck_cools_never_escalates_to_root() {
+    // Collateral view whose `cools` came from a sibling hold (zero CPU strikes) stays Case 1.
+    let (dec, notes) = decide_settle(ViewInput {
+        now: 120,
+        near: 184,
+        admitted_at: 100,
+        initial_until: 124,
+        until: 124,
+        own: 0,
+        cools: 900,
+        struck: 0,
+        hard: false,
+        root_owned: false,
+        ext_count: 0,
+        neigh_root_block: 900,
+    });
+    assert_eq!(dec, SettleDecision::Keep { blocked: 124 });
+    assert!(notes.collateral_ext_blocked);
+
+    // Once a collateral view actually owns a live CPU-struck page, Case 2 keeps it protected.
+    let (dec, notes) = decide_settle(ViewInput {
+        now: 120,
+        near: 184,
+        admitted_at: 100,
+        initial_until: 124,
+        until: 124,
+        own: 0,
+        cools: 900,
+        struck: 900,
+        hard: false,
+        root_owned: false,
+        ext_count: 0,
+        neigh_root_block: 0,
+    });
+    assert_eq!(dec, SettleDecision::ExtendFaulted { new_until: 100 + ROOT_MAX_HOLD_FRAMES });
+    assert!(notes.root_extended && notes.root_ext_capped);
+}
+
+#[test]
+fn v3_cap_admit_hold_pure_covers_all_admit_kinds() {
+    assert_eq!(cap_admit_hold_pure(AdmitKind::Collateral, 700, Some(700), 100), (124, 576));
+    assert_eq!(cap_admit_hold_pure(AdmitKind::Collateral, 110, Some(110), 100), (110, 0));
+    assert_eq!(cap_admit_hold_pure(AdmitKind::Other, 19_200, None, 100), (164, 19_036));
+    assert_eq!(cap_admit_hold_pure(AdmitKind::Permanent, 704, Some(340), 100), (292, 412));
+    // `Until` caps extra quarantine padding without shortening a live CPU `cause_hold`.
+    assert_eq!(cap_admit_hold_pure(AdmitKind::Until, 700, Some(130), 100).0, 160);
+    assert_eq!(cap_admit_hold_pure(AdmitKind::Until, 700, Some(400), 100).0, 400);
+}
+
+#[test]
 fn telemetry_exports_cooling_lease_v3_namespace() {
     let mut out = Vec::new();
     counts(&mut out);
@@ -426,6 +476,14 @@ fn telemetry_exports_cooling_lease_v3_namespace() {
         "vram_tiles.cooling_lease_v3.settles",
         "vram_tiles.cooling_lease_v3.collateral_exited_clean",
         "vram_tiles.cooling_lease_v3.collateral_ext_blocked",
+        "vram_tiles.cooling_lease_v3.collateral_quarantines_avoided",
+        "vram_tiles.cooling_lease_v3.clean_pages_rescued",
+        "vram_tiles.cooling_lease_v3.clean_frames_rescued",
+        "vram_tiles.cooling_lease_v3.admit_other_capped",
+        "vram_tiles.cooling_lease_v3.admit_until_capped",
+        "vram_tiles.cooling_lease_v3.admit_permanent_capped",
+        "vram_tiles.cooling_lease_v3.admit_frames_saved",
+        "vram_tiles.cooling_lease_v3.backoff_resets",
         "vram_tiles.cooling_lease_v3.root_extended",
         "vram_tiles.cooling_lease_v3.root_ext_capped",
         "vram_tiles.cooling_lease_v3.ext_count_capped",

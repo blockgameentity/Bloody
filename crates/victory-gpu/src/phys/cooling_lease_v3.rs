@@ -53,12 +53,39 @@ pub(crate) const ROOT_MAX_EXT: u16 = 1;
 pub(crate) const MIN_EXTEND_DELTA_FRAMES: u64 = 16;
 /// Proactive `join()` page limit under v3 (0 = never blast overlapping clean neighbours).
 pub(crate) const MAX_JOIN_PAGES: usize = 0;
+/// Maximum admission hold (frames) for `Cause::Other` mixed views under v3.
+/// In `r200-w12-rt-warm`, 364/452 (80.5%) of `quarantine.views` were `Cause::Other` and bypassed
+/// `cooling_slim_v2`/`seam_adapt_v2`/`pcie_slim_v3` caps, doubling up to 19,200 frames.
+pub(crate) const OTHER_MAX_HOLD_FRAMES: u64 = 64;
+/// Maximum quarantine hold (frames) for a `Cause::Permanent` view's non-banned pages under v3.
+/// The banned page itself remains permanently protected in `TileRegistry::host_pages`.
+pub(crate) const PERMANENT_CLEAN_HOLD_FRAMES: u64 = HARD_MAX_HOLD_FRAMES;
+/// Minimum/maximum clean-expiry quiet window (frames) before v3 resets a view's backoff `repeats`.
+pub(crate) const BACKOFF_RESET_MIN_FRAMES: u64 = 64;
+pub(crate) const BACKOFF_RESET_MAX_FRAMES: u64 = 240;
+
+/// Classification of a mixed-view admission for `cooling_lease_v3` capping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdmitKind {
+    Collateral,
+    Until,
+    Other,
+    Permanent,
+}
 
 static C_SETTLES: AtomicU64 = AtomicU64::new(0);
 static C_COLLATERAL_EXITED_CLEAN: AtomicU64 = AtomicU64::new(0);
 static C_COLLATERAL_EXT_BLOCKED: AtomicU64 = AtomicU64::new(0);
 static C_COLLATERAL_SHORTENED: AtomicU64 = AtomicU64::new(0);
 static C_COLLATERAL_ADMIT_CAPPED: AtomicU64 = AtomicU64::new(0);
+static C_COLLATERAL_QUARANTINES_AVOIDED: AtomicU64 = AtomicU64::new(0);
+static C_CLEAN_PAGES_RESCUED: AtomicU64 = AtomicU64::new(0);
+static C_CLEAN_FRAMES_RESCUED: AtomicU64 = AtomicU64::new(0);
+static C_ADMIT_OTHER_CAPPED: AtomicU64 = AtomicU64::new(0);
+static C_ADMIT_UNTIL_CAPPED: AtomicU64 = AtomicU64::new(0);
+static C_ADMIT_PERMANENT_CAPPED: AtomicU64 = AtomicU64::new(0);
+static C_ADMIT_FRAMES_SAVED: AtomicU64 = AtomicU64::new(0);
+static C_BACKOFF_RESETS: AtomicU64 = AtomicU64::new(0);
 static C_ROOT_EXTENDED: AtomicU64 = AtomicU64::new(0);
 static C_ROOT_EXT_CAPPED: AtomicU64 = AtomicU64::new(0);
 static C_EXT_COUNT_CAPPED: AtomicU64 = AtomicU64::new(0);
@@ -149,11 +176,13 @@ pub(crate) enum SettleDecision {
 ///   hysteresis and never past their anchored cap.
 pub(crate) fn decide_settle(in_: ViewInput) -> (SettleDecision, SettleNotes) {
     let mut notes = SettleNotes::default();
-    // Case 1: Clean collateral view (not a root, zero live own cooldown/strike).
+    // Case 1: Clean collateral view (not a root, zero live own CPU strike).
     // Permanently banned (`hard`) pages are already protected forever in `reg.host_pages`,
-    // so grazing one on an edge never justifies extending a collateral view's lease.
+    // and importer/sibling holds in `cools` are preserved by `shorten_quarantine` via `r.base`,
+    // so neither justifies escalating a collateral view into a rooted extension.
     let has_own_cooldown = in_.cools > in_.now || in_.struck > in_.now;
-    if !in_.root_owned && !has_own_cooldown {
+    let has_own_strike = in_.struck > in_.now;
+    if !in_.root_owned && !has_own_strike {
         let cap = in_.initial_until.min(in_.admitted_at.saturating_add(COLLATERAL_MAX_HOLD_FRAMES));
         if in_.neigh_root_block <= in_.now || in_.now >= cap {
             notes.collateral_exited_clean = true;
@@ -262,10 +291,63 @@ pub(crate) fn cap_collateral_admit(until: u64, now: u64) -> u64 {
     let cap = now.saturating_add(COLLATERAL_MAX_HOLD_FRAMES);
     if until > cap {
         C_COLLATERAL_ADMIT_CAPPED.fetch_add(1, Relaxed);
+        C_ADMIT_FRAMES_SAVED.fetch_add(until - cap, Relaxed);
         cap
     } else {
         until
     }
+}
+
+/// Pure hold cap for `mixedq::admit` under `VICTORY_COOLING_LEASE_V3`.
+/// Never shortens a live `cause_hold` on `AdmitKind::Until` and never increases `planned_until`.
+#[inline]
+pub(crate) fn cap_admit_hold_pure(kind: AdmitKind, planned_until: u64, cause_hold: Option<u64>, now: u64) -> (u64, u64) {
+    let cap = match kind {
+        AdmitKind::Collateral => now.saturating_add(COLLATERAL_MAX_HOLD_FRAMES),
+        AdmitKind::Other => now.saturating_add(OTHER_MAX_HOLD_FRAMES),
+        AdmitKind::Permanent => now.saturating_add(PERMANENT_CLEAN_HOLD_FRAMES),
+        AdmitKind::Until => {
+            let ch = cause_hold.unwrap_or(now);
+            let extra = ch.saturating_add(MIN_EXTEND_DELTA_FRAMES).checked_next_multiple_of(16).unwrap_or(u64::MAX);
+            extra.min(now.saturating_add(ROOT_MAX_HOLD_FRAMES)).max(ch)
+        }
+    };
+    let capped = planned_until.min(cap);
+    (capped, planned_until.saturating_sub(capped))
+}
+
+/// Caps a `mixedq::admit` hold under `VICTORY_COOLING_LEASE_V3` and updates admission telemetry.
+#[inline]
+pub(crate) fn cap_admit_hold(kind: AdmitKind, planned_until: u64, cause_hold: Option<u64>, now: u64) -> u64 {
+    let (capped, saved) = cap_admit_hold_pure(kind, planned_until, cause_hold, now);
+    if saved != 0 {
+        C_ADMIT_FRAMES_SAVED.fetch_add(saved, Relaxed);
+        match kind {
+            AdmitKind::Collateral => C_COLLATERAL_ADMIT_CAPPED.fetch_add(1, Relaxed),
+            AdmitKind::Other => C_ADMIT_OTHER_CAPPED.fetch_add(1, Relaxed),
+            AdmitKind::Until => C_ADMIT_UNTIL_CAPPED.fetch_add(1, Relaxed),
+            AdmitKind::Permanent => C_ADMIT_PERMANENT_CAPPED.fetch_add(1, Relaxed),
+        };
+    }
+    capped
+}
+
+/// Maximum hold frame for clean non-tile, non-faulted pages of a mixed view under v3.
+#[inline]
+pub(crate) fn clean_sibling_cap(view_until: u64, now: u64) -> u64 {
+    now.saturating_add(COLLATERAL_MAX_HOLD_FRAMES).min(view_until)
+}
+
+#[inline]
+pub(crate) fn note_clean_page_rescued(frames_saved: u64) {
+    C_COLLATERAL_QUARANTINES_AVOIDED.fetch_add(1, Relaxed);
+    C_CLEAN_PAGES_RESCUED.fetch_add(1, Relaxed);
+    C_CLEAN_FRAMES_RESCUED.fetch_add(frames_saved, Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_backoff_reset() {
+    C_BACKOFF_RESETS.fetch_add(1, Relaxed);
 }
 
 /// Clamps a `look()` hard-page renewal for a rooted view to its anchored cap.
@@ -326,6 +408,14 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
         ("collateral_ext_blocked", C_COLLATERAL_EXT_BLOCKED.load(Relaxed)),
         ("collateral_shortened", C_COLLATERAL_SHORTENED.load(Relaxed)),
         ("collateral_admit_capped", C_COLLATERAL_ADMIT_CAPPED.load(Relaxed)),
+        ("collateral_quarantines_avoided", C_COLLATERAL_QUARANTINES_AVOIDED.load(Relaxed)),
+        ("clean_pages_rescued", C_CLEAN_PAGES_RESCUED.load(Relaxed)),
+        ("clean_frames_rescued", C_CLEAN_FRAMES_RESCUED.load(Relaxed)),
+        ("admit_other_capped", C_ADMIT_OTHER_CAPPED.load(Relaxed)),
+        ("admit_until_capped", C_ADMIT_UNTIL_CAPPED.load(Relaxed)),
+        ("admit_permanent_capped", C_ADMIT_PERMANENT_CAPPED.load(Relaxed)),
+        ("admit_frames_saved", C_ADMIT_FRAMES_SAVED.load(Relaxed)),
+        ("backoff_resets", C_BACKOFF_RESETS.load(Relaxed)),
         ("root_extended", C_ROOT_EXTENDED.load(Relaxed)),
         ("root_ext_capped", C_ROOT_EXT_CAPPED.load(Relaxed)),
         ("ext_count_capped", C_EXT_COUNT_CAPPED.load(Relaxed)),
