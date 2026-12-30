@@ -30,6 +30,9 @@ use super::ir::{
 use super::ops::is_pure_gvn_op;
 use super::spv::{PsbScalarTypes, find_psb_scalar_types, get_or_add_u64_const};
 
+#[path = "probes_slim_batch_raw.rs"]
+mod raw;
+
 pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let (w, insts) = to_words(bytes)?;
     let mut info = ModInfo::scan(&w, &insts);
@@ -458,7 +461,29 @@ fn emit_fused_chain(
         merge: None,
     });
 
-    // Raw path: chain all original `else_blocks` sequentially into `done_lbl`.
+    // Raw path: fuse into a single `if (stride >= 16)` when all arms match,
+    // otherwise chain original `else_blocks` sequentially into `done_lbl`.
+    let else_lists: Vec<&[usize]> = chain.iter().map(|s| s.else_blocks.as_slice()).collect();
+    let bases: Vec<u32> = chain.iter().map(|s| s.base).collect();
+    let offs: Vec<u32> = chain.iter().map(|s| s.off).collect();
+    let vals: Vec<u32> = chain.iter().map(|s| s.val).collect();
+    if raw::try_emit_fused_raw(
+        out,
+        lbl_raw,
+        done_lbl,
+        old_blocks,
+        &else_lists,
+        &bases,
+        &offs,
+        &vals,
+        ty.bool_ty,
+        ty.u32_ty,
+        ty.u64_ty,
+        c_not3,
+        &mut fresh,
+    ) {
+        return;
+    }
     out.push(Block {
         label: lbl_raw,
         insts: vec![encode(OP_BRANCH, &[old_blocks[chain[0].else_idx].label])],

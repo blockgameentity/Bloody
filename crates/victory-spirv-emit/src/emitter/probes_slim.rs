@@ -25,6 +25,8 @@ use crate::module::Stage;
 mod alg;
 #[path = "probes_slim_batch.rs"]
 mod batch;
+#[path = "probes_slim_branch.rs"]
+mod branch;
 #[path = "probes_slim_desc.rs"]
 mod desc;
 #[path = "probes_slim_fdiv.rs"]
@@ -37,6 +39,10 @@ mod fold;
 mod ir;
 #[path = "probes_slim_ops.rs"]
 mod ops;
+#[path = "probes_slim_peep.rs"]
+mod peep;
+#[path = "probes_slim_psb.rs"]
+mod psb;
 #[path = "probes_slim_spv.rs"]
 mod spv;
 #[path = "probes_slim_ssa.rs"]
@@ -53,6 +59,7 @@ pub(crate) struct Stats {
     pub(crate) fn_opt: fn_opt::FnStats,
     pub(crate) desc: desc::DescStats,
     pub(crate) alg: alg::AlgStats,
+    pub(crate) branch: branch::BranchStats,
     pub(crate) st_splat: usize,
     pub(crate) st_batch: usize,
     pub(crate) fdiv_guarded: usize,
@@ -66,6 +73,7 @@ impl Stats {
         self.fn_opt.any()
             || self.desc.any()
             || self.alg.any()
+            || self.branch.any()
             || self.st_splat > 0
             || self.st_batch > 0
             || self.fdiv_guarded > 0
@@ -167,6 +175,11 @@ fn run_mode(orig: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Stat
             cur = next;
             changed = true;
         }
+        if let Some((next, st)) = branch::run(&cur) {
+            total.branch.add(st);
+            cur = next;
+            changed = true;
+        }
         if let Some(cleaned) = super::guard_coalesce::pure_dce(&cur) {
             total.dce_rounds += 1;
             cur = cleaned;
@@ -208,3 +221,7 @@ fn run_mode(orig: &[u8], initial_peak: u32, mode: Mode) -> Option<(Vec<u8>, Stat
 #[cfg(test)]
 #[path = "tests_probes_slim.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "probes_slim_w12_tests.rs"]
+mod w12_tests;

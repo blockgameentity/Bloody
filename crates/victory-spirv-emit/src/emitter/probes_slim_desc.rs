@@ -9,8 +9,8 @@ use super::super::guard_spv::{
     OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_SELECTION_MERGE, encode, find_functions, ops_of, to_words,
 };
 use super::ir::{
-    Block, FnCfg, ModInfo, OP_ACCESS_CHAIN, OP_CONVERT_U_TO_PTR, OP_IMAGE_WRITE, OP_LOAD,
-    OP_STORE, SC_PHYSICAL_STORAGE_BUFFER, SC_UNIFORM_CONSTANT, branch_targets, is_barrier_or_call,
+    Block, FnCfg, ModInfo, OP_ACCESS_CHAIN, OP_IMAGE_WRITE, OP_LOAD,
+    OP_STORE, SC_UNIFORM_CONSTANT, branch_targets, is_barrier_or_call,
     rebuild_module,
 };
 use super::ops::apply_subst_to_fn;
@@ -74,7 +74,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, DescStats)> {
             total.uc_load_cse += st_uc;
             changed = true;
         }
-        let st_psb = cse_psb_loads(&mut cfg, &info);
+        let st_psb = super::psb::cse_psb_loads(&mut cfg, &info, is_psb_write_or_sync);
         if st_psb > 0 {
             total.psb_load_cse += st_psb;
             changed = true;
@@ -182,10 +182,6 @@ fn is_uc_ptr_ty(info: &ModInfo, ty: u32) -> bool {
     info.ptr_storage.get(&ty).is_some_and(|&(sc, _)| sc == SC_UNIFORM_CONSTANT)
 }
 
-fn is_psb_ptr_ty(info: &ModInfo, ty: u32) -> bool {
-    info.ptr_storage.get(&ty).is_some_and(|&(sc, _)| sc == SC_PHYSICAL_STORAGE_BUFFER)
-}
-
 fn cse_uc_loads(cfg: &mut FnCfg, info: &ModInfo) -> usize {
     let mut uc_ptrs: HashSet<u32> = HashSet::new();
     for (&gid, &gty) in &info.globals {
@@ -289,61 +285,6 @@ fn is_psb_write_or_sync(inst: &[u32]) -> bool {
         || op == Op::AtomicUMin as u32
         || op == Op::AtomicXor as u32)
         || (op == OP_STORE && inst.len() >= 4)
-}
-
-fn cse_psb_loads(cfg: &mut FnCfg, info: &ModInfo) -> usize {
-    let mut subst: HashMap<u32, u32> = HashMap::new();
-    let mut saved = 0usize;
-    for blk in &mut cfg.blocks {
-        let mut ptr_addr: HashMap<u32, u32> = HashMap::new();
-        let mut seen_ld: HashMap<Vec<u32>, u32> = HashMap::new();
-        let mut seen_c2p: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut kept = Vec::with_capacity(blk.insts.len());
-        for mut inst in std::mem::take(&mut blk.insts) {
-            if is_psb_write_or_sync(&inst) {
-                seen_ld.clear();
-                kept.push(inst);
-                continue;
-            }
-            let op = inst[0] & 0xFFFF;
-            if op == OP_CONVERT_U_TO_PTR && inst.len() == 4 && is_psb_ptr_ty(info, inst[1]) {
-                let addr = resolve(&subst, inst[3]);
-                if let Some(&prev) = seen_c2p.get(&(inst[1], addr)) {
-                    subst.insert(inst[2], prev);
-                    ptr_addr.insert(inst[2], addr);
-                    saved += 1;
-                    continue;
-                }
-                inst[3] = addr;
-                seen_c2p.insert((inst[1], addr), inst[2]);
-                ptr_addr.insert(inst[2], addr);
-                kept.push(inst);
-                continue;
-            }
-            if op == OP_LOAD
-                && inst.len() >= 4
-                && let Some(&addr) = ptr_addr.get(&resolve(&subst, inst[3]))
-            {
-                let mut key = Vec::with_capacity(inst.len());
-                key.push(inst[1]);
-                key.push(addr);
-                key.extend_from_slice(&inst[4..]);
-                if let Some(&prev) = seen_ld.get(&key) {
-                    subst.insert(inst[2], prev);
-                    saved += 1;
-                    continue;
-                }
-                inst[3] = resolve(&subst, inst[3]);
-                seen_ld.insert(key, inst[2]);
-            }
-            kept.push(inst);
-        }
-        blk.insts = kept;
-    }
-    if saved > 0 {
-        apply_subst_to_fn(cfg, &subst);
-    }
-    saved
 }
 
 /// Lifts a repeated `if (%outer_cond) { if (%inner_cond) { load; imageWrite } else { ... } }`

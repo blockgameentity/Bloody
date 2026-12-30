@@ -81,6 +81,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     let mut typed_st_id = 0u32;
     let mut typed_st_span = None;
     let mut typed_enc_id = 0u32;
+    let mut typed_enc_span = None;
     let mut already_has_splat = false;
     for &(fs, fe) in &fn_spans {
         let fid = ops_of(&w, insts[fs])[1];
@@ -90,6 +91,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
                 typed_st_span = Some((fs, fe));
             } else if name == "typed_enc" {
                 typed_enc_id = fid;
+                typed_enc_span = Some((fs, fe));
             } else if name == "typed_st_splat" {
                 already_has_splat = true;
             }
@@ -102,17 +104,23 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
     if count_splat_calls(&w, &insts, &fn_spans, typed_st_id) == 0 {
         return None;
     }
-    let ts_ty = find_splat_types(&w, &insts, &info, ts_span, typed_enc_id)?;
+    let mut ts_ty = find_splat_types(&w, &insts, &info, ts_span, typed_enc_id)?;
     let param_count = insts[ts_span.0..=ts_span.1]
         .iter()
         .filter(|i| i.op == Op::FunctionParameter as u32)
         .count();
-    if param_count != 8 || !is_constant_def(&w, &insts, ts_ty.null_v4) {
+    if param_count != 8 {
         return None;
     }
 
     let mut bound = w[3];
     let mut extra_consts: Vec<Vec<u32>> = Vec::new();
+    // Base shaders construct the initial zero `v4uint` inside `%typed_st` with
+    // `OpCompositeConstruct` instead of `OpConstantNull %v4uint`; ensure a
+    // module-scope zero constant exists so `typed_st_splat` can fire on both!
+    if !is_constant_def(&w, &insts, ts_ty.null_v4) {
+        ts_ty.null_v4 = get_or_add_v4_null(&w, &insts, ts_ty.v4u_ty, &mut bound, &mut extra_consts);
+    }
     let fn_ty_id = bound;
     bound += 1;
     extra_consts.push(encode(
@@ -162,10 +170,12 @@ pub(super) fn run(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
             inserted_name = true;
             continue;
         }
-        if idx == ts_span.0 && inst.op == Op::Function as u32 {
+        if (idx == ts_span.0 || typed_enc_span.is_some_and(|(es, _)| idx == es))
+            && inst.op == Op::Function as u32
+        {
             let mut fn_w = w[inst.at..inst.at + inst.len].to_vec();
             if fn_w.len() == 5 {
-                fn_w[3] &= !1; // clear Inline -> None (0) for rare fallback
+                fn_w[3] &= !1; // clear Inline -> None (0) for cold fallback & typed_enc
             }
             out.extend_from_slice(&fn_w);
             continue;
@@ -245,6 +255,30 @@ fn is_constant_def(w: &[u32], insts: &[super::super::guard_spv::Inst], id: u32) 
         }
     }
     false
+}
+
+fn get_or_add_v4_null(
+    w: &[u32],
+    insts: &[super::super::guard_spv::Inst],
+    v4u_ty: u32,
+    bound: &mut u32,
+    extra_consts: &mut Vec<Vec<u32>>,
+) -> u32 {
+    for &inst in insts {
+        if inst.op == Op::Function as u32 {
+            break;
+        }
+        if inst.op == Op::ConstantNull as u32 {
+            let o = ops_of(w, inst);
+            if o.len() == 2 && o[0] == v4u_ty {
+                return o[1];
+            }
+        }
+    }
+    let id = *bound;
+    *bound += 1;
+    extra_consts.push(encode(Op::ConstantNull as u32, &[v4u_ty, id]));
+    id
 }
 
 fn encode_name(id: u32, name: &str) -> Vec<u32> {

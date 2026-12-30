@@ -8,6 +8,7 @@ use victory_spirv::ops::Op;
 
 use super::super::guard_spv::{OP_EXT_INST, encode, find_functions, to_words};
 use super::fold::try_fold_identity;
+use super::peep::PeepState;
 use super::ir::{
     FnCfg, GLSL_CEIL, GLSL_FABS, GLSL_FLOOR, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_NMAX,
     GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SMAX, GLSL_SQRT, GLSL_TRUNC, GLSL_UMIN,
@@ -242,11 +243,13 @@ fn optimize_fn(
         nz_ints: &nz_ints,
         fabs_of: HashMap::new(),
         bitcast_of: HashMap::new(),
+        val_ty: HashMap::new(),
         not_of: HashMap::new(),
         nmax_of: HashMap::new(),
         nmin_of: HashMap::new(),
         ctor_of: HashMap::new(),
         udiv_of: HashMap::new(),
+        peep: PeepState::new(),
         dom_exprs: HashMap::new(),
         subst: HashMap::new(),
         f32_zero: None,
@@ -271,11 +274,13 @@ struct WalkCtx<'a> {
     nz_ints: &'a HashSet<u32>,
     fabs_of: HashMap<u32, u32>,
     bitcast_of: HashMap<u32, (u32, u32)>,
+    val_ty: HashMap<u32, u32>,
     not_of: HashMap<u32, u32>,
     nmax_of: HashMap<u32, (u32, u32)>,
     nmin_of: HashMap<u32, (u32, u32)>,
     ctor_of: HashMap<u32, Vec<u32>>,
     udiv_of: HashMap<(u32, u32, u32), u32>,
+    peep: PeepState,
     dom_exprs: HashMap<Vec<u32>, u32>,
     subst: HashMap<u32, u32>,
     f32_zero: Option<u32>,
@@ -390,6 +395,37 @@ fn dom_walk_alg(b: usize, cfg: &mut FnCfg, ctx: &mut WalkCtx<'_>) {
             }
         }
 
+        // Bit-exact non-constant `Bitcast(T, Bitcast(_, x)) -> x` round-trip fold.
+        if op == Op::Bitcast as u32
+            && inst.len() == 4
+            && let Some(&(_, orig)) = ctx.bitcast_of.get(&inst[3])
+            && ctx
+                .val_ty
+                .get(&orig)
+                .or_else(|| ctx.info.ty_of_const.get(&orig))
+                .copied()
+                == Some(inst[1])
+        {
+            ctx.subst.insert(inst[2], orig);
+            ctx.st.identities += 1;
+            continue;
+        }
+
+        if let Some(dropped) = ctx.peep.try_rewrite(
+            &mut inst,
+            &mut kept,
+            ctx.info,
+            &ctx.not_of,
+            &mut ctx.subst,
+            ctx.bound,
+            ctx.extra_consts,
+        ) {
+            ctx.st.identities += 1;
+            if dropped {
+                continue;
+            }
+        }
+
         if let Some(rep) = try_fold_identity(
             &inst,
             ctx.info,
@@ -406,7 +442,11 @@ fn dom_walk_alg(b: usize, cfg: &mut FnCfg, ctx: &mut WalkCtx<'_>) {
             continue;
         }
 
+        if inst.len() >= 3 {
+            ctx.val_ty.insert(inst[2], inst[1]);
+        }
         if inst.len() >= 4 {
+            ctx.peep.record(inst[0] & 0xFFFF, &inst, ctx.info);
             match op {
                 x if x == Op::Bitcast as u32 && inst.len() == 4 => {
                     ctx.bitcast_of.insert(inst[2], (inst[1], inst[3]));
